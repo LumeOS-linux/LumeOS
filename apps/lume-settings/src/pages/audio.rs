@@ -8,7 +8,6 @@
 //! shown.
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use cosmic::Element;
@@ -25,10 +24,6 @@ use super::Ctx;
 use crate::look::Look;
 use crate::icons::glyph;
 use crate::widgets::{card_pad, card_ruled, fill, group, label, page, slider, text};
-
-/// Single shared receiver for `lume_shell_core::audio::spawn()` so revisiting
-/// the page does not spawn duplicate `pactl subscribe` loops.
-static SHELL_AUDIO: OnceLock<tokio::sync::watch::Receiver<shell_audio::State>> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq)]
 struct AppGroup {
@@ -111,16 +106,18 @@ fn read_notification() -> Task<Msg> {
     })
 }
 
+/// The service lives as long as its receiver, this stream: leaving the page (or
+/// hiding the window) ends it and its `pactl subscribe`. Kept for revisits, it
+/// read the volumes again on every change for the rest of the session.
 fn shell_audio_changes() -> impl cosmic::iced::futures::Stream<Item = Msg> {
     cosmic::iced::stream::channel(4, async |mut out| {
         use cosmic::iced::futures::SinkExt;
-        let mut rx = SHELL_AUDIO.get_or_init(shell_audio::spawn).clone();
-        loop {
+        let mut rx = shell_audio::spawn();
+        // It starts empty: the page keeps what it last showed until the first
+        // reading is in.
+        while rx.changed().await.is_ok() {
             let state = rx.borrow_and_update().clone();
             if out.send(Msg::ShellAudio(state)).await.is_err() {
-                return;
-            }
-            if rx.changed().await.is_err() {
                 return;
             }
         }

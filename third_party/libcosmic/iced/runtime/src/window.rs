@@ -206,6 +206,85 @@ pub trait Window: HasWindowHandle + HasDisplayHandle {}
 
 impl<T> Window for T where T: HasWindowHandle + HasDisplayHandle {}
 
+/// lume: what the message being handled said of the windows it changes.
+enum Changed {
+    Unsaid,
+    Windows(Vec<Id>),
+    All,
+}
+
+thread_local! {
+    static CHANGED: std::cell::RefCell<Changed> =
+        const { std::cell::RefCell::new(Changed::Unsaid) };
+}
+
+/// lume: the message being handled changes nothing but what the windows `ids`
+/// show; nothing at all if there are none. To be called while updating, and
+/// again for more of them.
+///
+/// The views of all windows are built again after a message that says nothing.
+/// That is a lot to ask for something that moves in one of them, every frame.
+pub fn changed(ids: impl IntoIterator<Item = Id>) {
+    CHANGED.with_borrow_mut(|changed| match changed {
+        Changed::Unsaid => *changed = Changed::Windows(ids.into_iter().collect()),
+        Changed::Windows(windows) => windows.extend(ids),
+        Changed::All => {}
+    });
+}
+
+/// lume: the message being handled changes every window, whatever else it says
+/// with [`changed`]. For a part of an update that cannot tell, next to others
+/// that can.
+pub fn all_changed() {
+    CHANGED.set(Changed::All);
+}
+
+thread_local! {
+    static AUTOSIZES: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// lume: what is being laid out asks for the size it needs. Its window is
+/// asked for it (`RequestResize`) once it is; no other is.
+pub fn autosizes() {
+    AUTOSIZES.set(true);
+}
+
+/// Whether something said so since this was last asked.
+pub fn take_autosizes() -> bool {
+    AUTOSIZES.take()
+}
+
+/// The windows the last message has [`changed`], `None` for all of them.
+pub fn take_changed() -> Option<Vec<Id>> {
+    match CHANGED.replace(Changed::Unsaid) {
+        Changed::Windows(windows) => Some(windows),
+        Changed::Unsaid | Changed::All => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_changes_all_windows_unless_it_says_which() {
+        let (a, b) = (Id::unique(), Id::unique());
+        assert_eq!(take_changed(), None);
+        changed(None);
+        assert_eq!(take_changed(), Some(vec![]));
+        changed([a]);
+        changed([b]);
+        assert_eq!(take_changed(), Some(vec![a, b]));
+        // Said once for all, before or after the rest.
+        changed([a]);
+        all_changed();
+        changed([b]);
+        assert_eq!(take_changed(), None);
+        assert_eq!(take_changed(), None, "it was of the last message");
+    }
+}
+
 /// Subscribes to the frames of the window of the running application.
 ///
 /// The resulting [`Subscription`] will produce items at a rate equal to the

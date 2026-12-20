@@ -65,6 +65,10 @@ pub struct Fps {
 }
 
 impl Fps {
+    pub fn is_on(&self) -> bool {
+        self.on
+    }
+
     fn refresh(&mut self, shared: &Shared) {
         self.outputs =
             if self.on { shared.sv.hypr.monitors.iter().map(|m| m.name.clone()).collect() } else { Vec::new() };
@@ -76,6 +80,11 @@ impl Overlay for Fps {
     const NAMESPACE: &'static str = "lume_fps_hud";
     const SHORTCUTS: &'static [(&'static str, &'static str, &'static str, &'static str)] =
         &[("fps-toggle", "FPS monitor: show / hide on every screen", "fps", "toggle")];
+    const SERVICES: &'static [&'static str] = &["hypr", "sys"];
+
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        self.on && Self::SERVICES.contains(&changed)
+    }
 
     fn outputs(&self) -> Vec<String> {
         self.outputs.clone()

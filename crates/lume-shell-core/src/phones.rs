@@ -10,13 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use lume_settings_core::store;
 use serde_json::Value;
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use crate::hypr::publish;
-use crate::shell;
+use crate::{file_watch, shell};
 
 /// Which Android device a call addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +215,24 @@ impl Phone {
         }
     }
 
+    /// This state without what only the device's own page shows, and which
+    /// differs on every read: see [`mutate_and_publish`].
+    fn at_rest(&self) -> Phone {
+        Phone {
+            in_flight: false,
+            updated_at: 0,
+            temperature: -1.0,
+            rssi: 0,
+            cell_level: -1,
+            cell_type: String::new(),
+            tailscale: self
+                .tailscale
+                .as_ref()
+                .map(|t| Tailscale { cur_addr: String::new(), last_seen: String::new(), ..t.clone() }),
+            ..self.clone()
+        }
+    }
+
     pub fn can_send(&self) -> bool {
         self.enabled
             && (self.reachable || (self.taildrop && self.tailscale.as_ref().is_some_and(|t| t.online)))
@@ -247,6 +265,7 @@ impl State {
 enum DevCmd {
     SetWatching(bool),
     Refresh,
+    SettingsChanged,
     RefreshBt,
     Set(Switch, bool),
     MoveBt { mac: String, to_pc: bool },
@@ -263,7 +282,15 @@ struct Bus {
     tablet_rx: Mutex<Option<mpsc::UnboundedReceiver<DevCmd>>>,
     state: Arc<Mutex<State>>,
     watch_tx: watch::Sender<State>,
+    /// The device's page is on screen (phone, tablet).
+    watched: [AtomicBool; 2],
     started: AtomicBool,
+}
+
+impl Bus {
+    fn watched(&self, which: Which) -> &AtomicBool {
+        &self.watched[which as usize]
+    }
 }
 
 static BUS: LazyLock<Bus> = LazyLock::new(|| {
@@ -277,6 +304,7 @@ static BUS: LazyLock<Bus> = LazyLock::new(|| {
         tablet_rx: Mutex::new(Some(tablet_rx)),
         state: Arc::new(Mutex::new(State::default())),
         watch_tx,
+        watched: [AtomicBool::new(false), AtomicBool::new(false)],
         started: AtomicBool::new(false),
     }
 });
@@ -350,11 +378,25 @@ pub fn spawn() -> watch::Receiver<State> {
         {
             tokio::spawn(device_loop(Which::Tablet, rx));
         }
+        // Watch settings.json via async inotify so configuring phone_host or
+        // tablet_host while the bar is running enables the tab and status loop
+        // immediately without polling unconfigured devices.
+        tokio::spawn(watch_settings_changes());
     }
     BUS.watch_tx.subscribe()
 }
 
-#[derive(Debug, Clone)]
+async fn watch_settings_changes() {
+    let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+    tokio::spawn(file_watch::watch_to_channel("phones", store::default_path(), tx, || ()));
+    while rx.recv().await.is_some() {
+        while rx.try_recv().is_ok() {}
+        send_cmd(Which::Phone, DevCmd::SettingsChanged);
+        send_cmd(Which::Tablet, DevCmd::SettingsChanged);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct DeviceConfig {
     host: String,
     port: i64,
@@ -442,13 +484,36 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Changes `which`'s state and publishes it when it shows. Each state published
+/// redraws every window of the bar, and a status read alone would make two a
+/// minute per device (in flight, then a new time, signal and temperature) that
+/// nobody sees while its page is closed: those wait for the next real change,
+/// or for the page to open.
 fn mutate_and_publish(which: Which, f: impl FnOnce(&mut Phone)) {
     let snapshot = {
         let Ok(mut guard) = BUS.state.lock() else { return };
         f(guard.get_mut(which));
         guard.clone()
     };
-    publish(&BUS.watch_tx, snapshot);
+    let watched = [Which::Phone, Which::Tablet].map(|w| (w, BUS.watched(w).load(Ordering::Relaxed)));
+    BUS.watch_tx.send_if_modified(|shown| {
+        let news = watched.iter().any(|&(w, watched)| differs(shown.get(w), snapshot.get(w), watched));
+        if news {
+            *shown = snapshot;
+        }
+        news
+    });
+}
+
+fn differs(shown: &Phone, next: &Phone, watched: bool) -> bool {
+    shown != next && (watched || shown.at_rest() != next.at_rest())
+}
+
+/// How long until the next status read while the page is closed. A device that
+/// does not answer (away, off) is asked ever less often, up to 4 min: each
+/// try is a process and an SSH timeout. Opening its page asks at once.
+fn idle_cadence(misses: u32) -> Duration {
+    Duration::from_secs(60 << misses.saturating_sub(1).min(2))
 }
 
 fn read_phone(which: Which) -> Phone {
@@ -728,6 +793,35 @@ async fn poll_opt<T>(slot: &mut Option<BoxFut<T>>) -> T {
     }
 }
 
+fn next_status_delay(enabled: bool, watching: bool, misses: u32) -> Option<Duration> {
+    if !enabled {
+        return None;
+    }
+    Some(if watching { Duration::from_secs(30) } else { idle_cadence(misses) })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigTransition {
+    Unchanged,
+    Disabled,
+    StartNow,
+    KeepSchedule,
+}
+
+fn config_transition(prev: &DeviceConfig, next: &DeviceConfig, has_timer: bool) -> ConfigTransition {
+    if prev == next {
+        return ConfigTransition::Unchanged;
+    }
+    if !next.enabled() {
+        return ConfigTransition::Disabled;
+    }
+    if !prev.enabled() || !has_timer {
+        ConfigTransition::StartNow
+    } else {
+        ConfigTransition::KeepSchedule
+    }
+}
+
 async fn sleep_opt(deadline: Option<Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
@@ -740,9 +834,11 @@ async fn device_loop(which: Which, mut cmd_rx: mpsc::UnboundedReceiver<DevCmd>) 
     sync_config_to_state(which, &cfg);
 
     let mut watching = false;
+    // Status reads in a row the device did not answer.
+    let mut misses = 0u32;
     let mut pending_set: Option<(Switch, bool)> = None;
     let mut status_task: Option<BoxFut<Option<String>>> = None;
-    let mut status_next: Option<Instant> = Some(Instant::now());
+    let mut status_next: Option<Instant> = cfg.enabled().then(Instant::now);
 
     let mut bt_list_task: Option<BoxFut<(u64, String)>> = None;
     let mut bt_list_gen: u64 = 0;
@@ -881,23 +977,57 @@ async fn device_loop(which: Which, mut cmd_rx: mpsc::UnboundedReceiver<DevCmd>) 
                     DevCmd::SetWatching(on) => {
                         let changed = watching != on;
                         watching = on;
+                        if changed {
+                            BUS.watched(which).store(on, Ordering::Relaxed);
+                            // What was held back while nobody looked.
+                            mutate_and_publish(which, |_| {});
+                        }
                         if on && changed {
                             start_status(&mut cfg, &mut status_task, &mut pending_set);
                             if cfg.enabled() && !cfg.bt_cmd.is_empty() {
                                 start_bt_list(&cfg, &mut bt_list_task, &mut bt_list_gen, bt_move_task.is_some());
                                 bt_next = Some(Instant::now() + Duration::from_secs(60));
                             }
-                            status_next = Some(Instant::now() + Duration::from_secs(30));
+                            status_next = next_status_delay(cfg.enabled(), true, misses).map(|d| Instant::now() + d);
                         } else if !on {
                             bt_next = None;
-                            // Step back to the 60 s idle cadence immediately when closing.
+                            // Step back to the idle cadence immediately when closing.
                             if status_task.is_none() {
-                                status_next = Some(Instant::now() + Duration::from_secs(60));
+                                status_next = next_status_delay(cfg.enabled(), false, misses).map(|d| Instant::now() + d);
                             }
                         }
                     }
                     DevCmd::Refresh => {
                         start_status(&mut cfg, &mut status_task, &mut pending_set);
+                        if status_task.is_none() {
+                            status_next = next_status_delay(cfg.enabled(), watching, misses).map(|d| Instant::now() + d);
+                        }
+                    }
+                    DevCmd::SettingsChanged => {
+                        let next_cfg = load_config(which);
+                        let action = config_transition(&cfg, &next_cfg, status_next.is_some());
+                        if action == ConfigTransition::Unchanged {
+                            continue;
+                        }
+                        cfg = next_cfg;
+                        sync_config_to_state(which, &cfg);
+                        match action {
+                            ConfigTransition::Unchanged => {}
+                            ConfigTransition::Disabled => {
+                                status_next = None;
+                                bt_next = None;
+                                pending_set = None;
+                            }
+                            ConfigTransition::StartNow => {
+                                misses = 0;
+                                start_status(&mut cfg, &mut status_task, &mut pending_set);
+                                if status_task.is_none() {
+                                    status_next = next_status_delay(cfg.enabled(), watching, misses)
+                                        .map(|d| Instant::now() + d);
+                                }
+                            }
+                            ConfigTransition::KeepSchedule => {}
+                        }
                     }
                     DevCmd::RefreshBt => {
                         start_bt_list(&cfg, &mut bt_list_task, &mut bt_list_gen, bt_move_task.is_some());
@@ -969,16 +1099,16 @@ async fn device_loop(which: Which, mut cmd_rx: mpsc::UnboundedReceiver<DevCmd>) 
                         apply_optimistic_switch(p, sw, on);
                     }
                 });
-                let cadence = if watching { Duration::from_secs(30) } else { Duration::from_secs(60) };
-                status_next = Some(Instant::now() + cadence);
+                misses = if read_phone(which).reachable { 0 } else { misses.saturating_add(1) };
+                status_next = next_status_delay(cfg.enabled(), watching, misses).map(|d| Instant::now() + d);
                 if pending_set.is_some() {
                     start_status(&mut cfg, &mut status_task, &mut pending_set);
                 }
             }
 
             () = sleep_opt(status_next), if status_task.is_none() && status_next.is_some() => {
-                status_next = Some(Instant::now() + if watching { Duration::from_secs(30) } else { Duration::from_secs(60) });
                 start_status(&mut cfg, &mut status_task, &mut pending_set);
+                status_next = next_status_delay(cfg.enabled(), watching, misses).map(|d| Instant::now() + d);
             }
 
             (seq, out) = poll_opt(&mut bt_list_task), if bt_list_task.is_some() => {
@@ -1066,5 +1196,68 @@ async fn device_loop(which: Which, mut cmd_rx: mpsc::UnboundedReceiver<DevCmd>) 
                 start_next_send(&cfg, &mut send_task, &mut send_queue);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_status_read_is_news_only_when_it_shows() {
+        let shown = Phone { enabled: true, known: true, reachable: true, battery: 80, updated_at: 1, ..Default::default() };
+        let reading = Phone { in_flight: true, ..shown.clone() };
+        assert!(!differs(&shown, &reading, false));
+        assert!(differs(&shown, &reading, true), "its page has a spinner");
+        let again = Phone { updated_at: 2, temperature: 31.5, rssi: -60, cell_level: 3, ..shown.clone() };
+        assert!(!differs(&shown, &again, false));
+        assert!(differs(&shown, &again, true));
+        for news in [
+            Phone { battery: 79, ..shown.clone() },
+            Phone { charging: true, ..shown.clone() },
+            Phone { reachable: false, error: "offline".into(), ..shown.clone() },
+            Phone { sending: true, ..shown.clone() },
+        ] {
+            assert!(differs(&shown, &news, false), "{news:?}");
+        }
+        assert!(!differs(&shown, &shown.clone(), true));
+    }
+
+    #[test]
+    fn a_device_that_is_away_is_asked_less_often() {
+        let secs = |misses| idle_cadence(misses).as_secs();
+        assert_eq!([0, 1, 2, 3, 4, 99].map(secs), [60, 60, 120, 240, 240, 240]);
+    }
+
+    #[test]
+    fn disabled_device_disarms_status_timer() {
+        assert_eq!(next_status_delay(false, false, 0), None);
+        assert_eq!(next_status_delay(false, true, 0), None);
+        assert_eq!(next_status_delay(true, false, 0), Some(Duration::from_secs(60)));
+        assert_eq!(next_status_delay(true, true, 3), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn config_transition_enables_disables_and_ignores_unrelated_writes() {
+        let mk = |host: &str| DeviceConfig {
+            host: host.into(),
+            port: 8022,
+            noun: "tablet",
+            name: String::new(),
+            taildrop: false,
+            env: Vec::new(),
+            bt_cmd: Vec::new(),
+            mirror_cmd: Vec::new(),
+        };
+        let off = mk("");
+        let on = mk("100.64.0.2");
+        let on_other = mk("100.64.0.3");
+
+        assert_eq!(config_transition(&off, &off, false), ConfigTransition::Unchanged);
+        assert_eq!(config_transition(&off, &on, false), ConfigTransition::StartNow);
+        assert_eq!(config_transition(&on, &on, true), ConfigTransition::Unchanged);
+        assert_eq!(config_transition(&on, &on_other, true), ConfigTransition::KeepSchedule);
+        assert_eq!(config_transition(&on, &on_other, false), ConfigTransition::StartNow);
+        assert_eq!(config_transition(&on, &off, true), ConfigTransition::Disabled);
     }
 }

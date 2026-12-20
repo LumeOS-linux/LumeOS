@@ -14,6 +14,10 @@
 
 use std::time::{Duration, Instant};
 
+use cosmic::iced::advanced::subscription::{self, EventStream, Hasher, Recipe};
+use cosmic::iced::futures::stream::BoxStream;
+use cosmic::iced::{Event, Subscription, window};
+
 /// Theme.motionScale.
 pub const MOTION_SCALE: f32 = 0.75;
 /// Theme._attentionScale: flashes and pulses keep a slower pace.
@@ -155,6 +159,118 @@ pub mod ease {
     }
 }
 
+/// The display's frames while something moves: one tick a frame, however many
+/// windows the program has.
+///
+/// `window::frames()` ticks once per window, and every tick is a message: with
+/// the bar, the dock and the overlays up, one animation rebuilt all of their
+/// views many times over for each frame shown. And on two displays the windows
+/// of each are drawn at their own moment of the refresh: the ticks of both
+/// came as two uneven steps for every frame shown.
+pub fn frames() -> Subscription<Instant> {
+    subscription::from_recipe(Frames)
+}
+
+/// Redraws of a window this close are of the same frame: under the 6.9 ms of
+/// 144 Hz.
+const SAME_FRAME: Duration = Duration::from_millis(5);
+
+/// How long after its last frame the window that sets the pace may stay silent
+/// while another one is drawn: a frame and a half at 60 Hz. Only the windows
+/// that change are drawn, so what set the pace for one animation has nothing to
+/// say in the next.
+const SILENCE: Duration = Duration::from_millis(25);
+
+/// Whose frames are told: one window's, as a display refreshes evenly and two
+/// of them do not refresh together.
+#[derive(Debug, Default)]
+struct Pace {
+    /// The window that sets it, and its last frame.
+    leader: Option<(window::Id, Instant)>,
+    /// The others drawn since then.
+    others: Vec<(window::Id, Instant)>,
+}
+
+impl Pace {
+    /// Whether `id` redrawn at `at` starts a new frame.
+    fn starts_frame(&mut self, id: window::Id, at: Instant) -> bool {
+        match self.leader {
+            Some((leader, last)) if leader == id => {
+                if at.saturating_duration_since(last) < SAME_FRAME {
+                    return false;
+                }
+            }
+            Some(_) => match self.others.iter().find(|(other, _)| *other == id) {
+                None => {
+                    self.others.push((id, at));
+                    return false;
+                }
+                Some((_, last)) if at.saturating_duration_since(*last) < SAME_FRAME => return false,
+                // Twice without a frame of the leader's in between: it is on
+                // a faster display, or the leader went away.
+                Some(_) => {}
+            },
+            None => {}
+        }
+        self.leader = Some((id, at));
+        self.others.clear();
+        true
+    }
+
+    /// When to stop waiting for the leader: drawn no more (closed, behind a
+    /// blanked display), it would never tick, and nothing else asks the others
+    /// to be drawn again.
+    fn patience(&self) -> Option<Instant> {
+        let (_, other) = self.others.first()?;
+        Some(self.leader.map_or(*other, |(_, last)| (last + SILENCE).max(*other)))
+    }
+
+    /// The leader is gone: the next one drawn sets the pace.
+    fn give_up(&mut self) {
+        self.leader = None;
+        self.others.clear();
+    }
+}
+
+struct Frames;
+
+impl Recipe for Frames {
+    type Output = Instant;
+
+    fn hash(&self, state: &mut Hasher) {
+        use std::hash::Hash;
+        std::any::TypeId::of::<Self>().hash(state);
+    }
+
+    fn stream(self: Box<Self>, input: EventStream) -> BoxStream<'static, Instant> {
+        use cosmic::iced::futures::{StreamExt, stream};
+
+        Box::pin(stream::unfold((input, Pace::default()), |(mut input, mut pace)| async move {
+            loop {
+                let event = match pace.patience() {
+                    Some(until) => match tokio::time::timeout_at(until.into(), input.next()).await {
+                        Ok(event) => event?,
+                        Err(_) => {
+                            pace.give_up();
+                            return Some((Instant::now(), (input, pace)));
+                        }
+                    },
+                    None => input.next().await?,
+                };
+                if let subscription::Event::Interaction {
+                    window,
+                    event: Event::Window(window::Event::RedrawRequested(at)),
+                    ..
+                } = event
+                    && pace.starts_frame(window, at)
+                {
+                    return Some((at, (input, pace)));
+                }
+            }
+        }))
+    }
+}
+
 /// A topbar popup's open/close: in, a short OutQuad fade and a longer
 /// OutQuint travel (a slide or a growth, as the caller draws it); out, an
 /// InOutQuad fade.
@@ -255,6 +371,65 @@ fn inverse_in_out_quad(y: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ticks of these redraws: `(window, ms)`.
+    fn ticks(redraws: impl IntoIterator<Item = (window::Id, f64)>) -> Vec<f64> {
+        let t0 = Instant::now();
+        let mut pace = Pace::default();
+        redraws
+            .into_iter()
+            .filter(|(id, ms)| pace.starts_frame(*id, t0 + Duration::from_secs_f64(ms / 1000.0)))
+            .map(|(_, ms)| ms)
+            .collect()
+    }
+
+    #[test]
+    fn the_windows_of_one_frame_tick_once() {
+        let windows: Vec<_> = (0..7).map(|_| window::Id::unique()).collect();
+        // Seven windows redrawn in a burst, at each refresh of 60 Hz.
+        let burst = |frame: usize| {
+            windows.iter().enumerate().map(move |(n, id)| (*id, frame as f64 * 16.667 + n as f64 * 0.6))
+        };
+        assert_eq!(ticks((0..10).flat_map(burst)).len(), 10);
+        // No frame of a 144 Hz display is missed.
+        assert_eq!(ticks((0..10).map(|n| (windows[0], n as f64 * 6.944))).len(), 10);
+        // A window drawn twice for the same frame.
+        assert_eq!(ticks([(windows[0], 0.0), (windows[0], 1.0), (windows[0], 16.7)]), [0.0, 16.7]);
+    }
+
+    #[test]
+    fn two_displays_do_not_make_two_frames_of_one() {
+        let (a, b) = (window::Id::unique(), window::Id::unique());
+        // The same rate, the second one drawn 9 ms after the first.
+        let told = ticks((0..20).flat_map(|n| [(a, n as f64 * 16.667), (b, n as f64 * 16.667 + 9.0)]));
+        assert_eq!(told.len(), 20);
+        assert!(told.windows(2).all(|w| (w[1] - w[0] - 16.667).abs() < 0.01), "{told:?}");
+        // A faster display takes the pace over.
+        let mut both: Vec<_> = (0..20).map(|n| (a, n as f64 * 16.667)).chain((0..48).map(|n| (b, 1.0 + n as f64 * 6.944))).collect();
+        both.sort_by(|x, y| x.1.total_cmp(&y.1));
+        let told = ticks(both);
+        assert!(told.len() >= 46, "{}", told.len());
+        assert!(told.windows(2).skip(2).all(|w| w[1] - w[0] < 7.0), "{told:?}");
+    }
+
+    #[test]
+    fn a_window_that_goes_away_does_not_stop_the_others() {
+        let (a, b) = (window::Id::unique(), window::Id::unique());
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut pace = Pace::default();
+        assert!(pace.starts_frame(a, at(0)));
+        assert_eq!(pace.patience(), None, "nothing to wait for until another one is drawn");
+        assert!(!pace.starts_frame(b, at(3)));
+        // The message of the tick at 0 asked for this redraw, and nobody asks
+        // for the next one before another tick.
+        assert_eq!(pace.patience(), Some(at(0) + SILENCE));
+        pace.give_up();
+        assert!(pace.starts_frame(b, at(60)));
+        // Long silent: there is nothing to wait for.
+        assert!(!pace.starts_frame(a, at(500)));
+        assert_eq!(pace.patience(), Some(at(500)));
+    }
 
     #[test]
     fn a_menu_shows_at_once_and_fades_out() {

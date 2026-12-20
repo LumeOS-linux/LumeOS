@@ -16,7 +16,8 @@ use crate::core::{Color, Pixels, Point, Rectangle, Size, Transformation};
 
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::sync::{Arc, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::thread::JoinHandle;
 
 /// A text primitive.
 #[derive(Debug, Clone, PartialEq)]
@@ -127,22 +128,80 @@ impl Text {
 pub const FIRA_SANS_REGULAR: &[u8] =
     include_bytes!("../fonts/FiraSans-Regular.ttf").as_slice();
 
+static FONT_SYSTEM: OnceLock<RwLock<FontSystem>> = OnceLock::new();
+static PRELOAD_FONTS: OnceLock<&'static [&'static [u8]]> = OnceLock::new();
+static PRELOAD_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+/// Guard that joins the background font-preload thread on drop so a short-lived
+/// process does not exit while the face cache is still being written.
+pub struct FinishPreload;
+
+impl Drop for FinishPreload {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = PRELOAD_THREAD.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+/// Starts initializing the global [`FontSystem`] on a background thread with
+/// `extra_fonts` included atomically in the initial database.
+///
+/// Any caller that reaches [`font_system`] before the background thread
+/// finishes blocks on the `OnceLock` until both system fonts and `extra_fonts`
+/// are ready, so text is never shaped with a partial font database.
+pub fn preload_fonts_async(extra_fonts: &'static [&'static [u8]]) {
+    let installed_before_init =
+        PRELOAD_FONTS.set(extra_fonts).is_ok() && FONT_SYSTEM.get().is_none();
+
+    if installed_before_init {
+        if let Ok(mut guard) = PRELOAD_THREAD.lock() {
+            if guard.is_none() {
+                if let Ok(handle) = std::thread::Builder::new()
+                    .name("font-preload".into())
+                    .spawn(|| {
+                        let _ = font_system();
+                    })
+                {
+                    *guard = Some(handle);
+                }
+            }
+        }
+    } else {
+        // `font_system()` was already initialized before `preload_fonts_async`
+        // (e.g. an app touched `font_system()` in `main()` before `run()`):
+        // ensure `extra_fonts` are still loaded.
+        let mut fs = font_system().write().unwrap();
+        for &font in extra_fonts {
+            fs.load_font(Cow::Borrowed(font));
+        }
+    }
+}
+
 /// Returns the global [`FontSystem`].
 pub fn font_system() -> &'static RwLock<FontSystem> {
-    static FONT_SYSTEM: OnceLock<RwLock<FontSystem>> = OnceLock::new();
-
     FONT_SYSTEM.get_or_init(|| {
+        let extra = PRELOAD_FONTS.get().copied().unwrap_or(&[]);
+        let mut sources = Vec::with_capacity(2 + extra.len());
+        sources.push(cosmic_text::fontdb::Source::Binary(Arc::new(
+            include_bytes!("../fonts/Iced-Icons.ttf").as_slice(),
+        )));
+        #[cfg(feature = "fira-sans")]
+        sources.push(cosmic_text::fontdb::Source::Binary(Arc::new(
+            include_bytes!("../fonts/FiraSans-Regular.ttf").as_slice(),
+        )));
+
+        let mut loaded_fonts = HashSet::with_capacity(extra.len());
+        for &bytes in extra {
+            let _ = loaded_fonts.insert(bytes.as_ptr() as usize);
+            sources.push(cosmic_text::fontdb::Source::Binary(Arc::new(bytes)));
+        }
+
         RwLock::new(FontSystem {
-            raw: cosmic_text::FontSystem::new_with_fonts([
-                cosmic_text::fontdb::Source::Binary(Arc::new(
-                    include_bytes!("../fonts/Iced-Icons.ttf").as_slice(),
-                )),
-                #[cfg(feature = "fira-sans")]
-                cosmic_text::fontdb::Source::Binary(Arc::new(
-                    include_bytes!("../fonts/FiraSans-Regular.ttf").as_slice(),
-                )),
-            ]),
-            loaded_fonts: HashSet::new(),
+            raw: cosmic_text::FontSystem::new_with_fonts(sources),
+            loaded_fonts,
             version: Version::default(),
         })
     })
@@ -179,9 +238,11 @@ impl FontSystem {
             }
         }
 
-        let _ = self.raw.db_mut().load_font_source(
-            cosmic_text::fontdb::Source::Binary(Arc::new(bytes.into_owned())),
-        );
+        let source = match bytes {
+            Cow::Borrowed(bytes) => cosmic_text::fontdb::Source::Binary(Arc::new(bytes)),
+            Cow::Owned(bytes) => cosmic_text::fontdb::Source::Binary(Arc::new(bytes)),
+        };
+        let _ = self.raw.db_mut().load_font_source(source);
 
         self.version = Version(self.version.0 + 1);
     }

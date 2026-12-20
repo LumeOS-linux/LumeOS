@@ -16,15 +16,16 @@ workspace = true
 [features]
 wayland = [
     "winit/wayland",
-    "wayland-csd-adwaita",
     "wayland-protocols",
     "raw-window-handle",
     "iced_runtime/wayland",
     "wayland-backend",
+    "dep:wayland-scanner",
     "xkbcommon",
     "xkbcommon-dl",
     "xkeysym",
     "dep:cctk",
+    "dep:smithay-clipboard",
 ]
 default = ["x11", "wayland-dlopen"]
 debug = ["iced_debug/enable"]
@@ -53,7 +54,9 @@ rustc-hash.workspace = true
 thiserror.workspace = true
 window_clipboard.workspace = true
 dnd.workspace = true
-winit.workspace = true
+# Disable winit's default features so `wayland-csd-adwaita` stays opt-in;
+# `iced_winit` explicitly forwards `x11`, `wayland`, and `wayland-dlopen`.
+winit = { git = "https://github.com/pop-os/winit.git", rev = "9567503", default-features = false }
 winit-core.workspace = true
 cursor-icon.workspace = true
 
@@ -72,12 +75,15 @@ mundy.optional = true
 raw-window-handle = { version = "0.6", optional = true }
 cctk.workspace = true
 cctk.optional = true
+smithay-clipboard.workspace = true
+smithay-clipboard.optional = true
 wayland-protocols.workspace = true
 wayland-protocols.optional = true
 wayland-client.workspace = true
 wayland-backend = { version = "0.3.1", features = [
     "client_system",
 ], optional = true }
+wayland-scanner = { version = "0.31", optional = true }
 xkbcommon = { version = "0.7", features = ["wayland"], optional = true }
 xkbcommon-dl = { version = "0.4.1", optional = true }
 xkeysym = { version = "0.2.0", optional = true }

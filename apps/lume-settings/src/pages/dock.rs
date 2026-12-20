@@ -21,9 +21,12 @@ use lume_shell_core::dock::{
     AutohideTiledRule, DockConfig, DockDisplayMode, DockPosition, PREVIEW_SIZE_DEFAULT,
     PREVIEW_SIZE_MAX, PREVIEW_SIZE_MIN,
 };
+use lume_shell_core::launchpad::{LaunchpadConfig, LaunchpadDensity, LaunchpadSortMode};
 
 pub struct Page {
     autohide_tiled_labels: Vec<String>,
+    launchpad_density_labels: Vec<String>,
+    launchpad_sort_labels: Vec<String>,
     /// Live drag preview for the Dock sliders (persisted on release).
     dock_size: Option<f32>,
     dock_mag: Option<f32>,
@@ -33,6 +36,10 @@ pub struct Page {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Enabled(bool),
+    ShowLaunchpad(bool),
+    LaunchpadDensity(usize),
+    LaunchpadSort(usize),
+    LaunchpadBlur(bool),
     Autohide(bool),
     AutohideTiledOnly(bool),
     AutohideTiledRule(usize),
@@ -51,6 +58,8 @@ impl Page {
     pub fn new(_ctx: &Ctx) -> (Page, Task<Msg>) {
         let page = Page {
             autohide_tiled_labels: AutohideTiledRule::LABELS.iter().map(|s| (*s).to_string()).collect(),
+            launchpad_density_labels: LaunchpadDensity::LABELS.iter().map(|s| (*s).to_string()).collect(),
+            launchpad_sort_labels: LaunchpadSortMode::LABELS.iter().map(|s| (*s).to_string()).collect(),
             dock_size: None,
             dock_mag: None,
             dock_preview: None,
@@ -65,6 +74,16 @@ impl Page {
     pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
         match msg {
             Msg::Enabled(on) => ctx.set("dock_enabled", json!(on)),
+            Msg::ShowLaunchpad(on) => ctx.set("dock_show_launchpad", json!(on)),
+            Msg::LaunchpadDensity(idx) => {
+                let d = LaunchpadDensity::from_index(idx);
+                ctx.set("launchpad_density", json!(d.as_key()));
+            }
+            Msg::LaunchpadSort(idx) => {
+                let s = LaunchpadSortMode::from_index(idx);
+                ctx.set("launchpad_default_sort", json!(s.as_key()));
+            }
+            Msg::LaunchpadBlur(on) => ctx.set("launchpad_blur", json!(on)),
             Msg::Autohide(on) => ctx.set("dock_autohide", json!(on)),
             Msg::AutohideTiledOnly(on) => ctx.set("dock_autohide_tiled_only", json!(on)),
             Msg::AutohideTiledRule(idx) => {
@@ -263,8 +282,51 @@ impl Page {
             look,
         );
 
+        // Launchpad (macOS-style horizontal-scroll app grid) settings card.
+        let lp_cfg = LaunchpadConfig::from_store(store);
+        let lp_rows: Vec<Element<'a, Msg>> = vec![
+            switch_row(
+                "Show Launchpad in Dock",
+                Some("Pin the horizontal-scroll all-apps grid icon at the start of the Dock".into()),
+                store.bool("dock_show_launchpad", true),
+                Msg::ShowLaunchpad,
+                look,
+            ),
+            row(
+                "Grid density",
+                Some("Number of app icons per horizontal Launchpad page".into()),
+                select(
+                    &self.launchpad_density_labels,
+                    Some(lp_cfg.density.index()),
+                    Msg::LaunchpadDensity,
+                    look,
+                ),
+                look,
+            ),
+            row(
+                "Default sorting",
+                Some("Order used when opening Launchpad (Super + G or Launchpad key)".into()),
+                select(
+                    &self.launchpad_sort_labels,
+                    Some(lp_cfg.default_sort.index()),
+                    Msg::LaunchpadSort,
+                    look,
+                ),
+                look,
+            ),
+            switch_row(
+                "Background blur",
+                Some("Blur the wallpaper behind the fullscreen Launchpad grid".into()),
+                lp_cfg.blur,
+                Msg::LaunchpadBlur,
+                look,
+            ),
+        ];
+        let lp_card = card(lp_rows, look);
+
         page(vec![
             group_flush("DOCK", dock_card, look),
+            group("LAUNCHPAD", lp_card, look),
             group("DISPLAYS & EDGE ZONES", displays_card, look),
             widget::Space::new().height(Length::Fixed(8.0)).into(),
         ])

@@ -23,15 +23,121 @@ pub fn path() -> PathBuf {
     PathBuf::from(home).join(".config/hypr/config/keybinds.lua")
 }
 
-/// Reads and parses `~/.config/hypr/config/keybinds.lua`.
+/// Native `lume-comp` default keyboard shortcuts (matching `lume-comp/src/lume/keybinds.rs`).
+pub fn lume_comp_defaults() -> Vec<BindGroup> {
+    let bind = |keys: &str, action: &str, repeating: bool| Bind {
+        keys: keys.to_string(),
+        action: action.to_string(),
+        flags: if repeating { "repeating = true".to_string() } else { String::new() },
+        repeating,
+    };
+    vec![
+        BindGroup {
+            title: "WINDOW MANAGEMENT".to_string(),
+            binds: vec![
+                bind("Super + Q", "Close focused window", false),
+                bind("Super + D", "Toggle maximize", false),
+                bind("Super + M", "Minimize focused window", false),
+                bind("Super + F", "Toggle fullscreen", false),
+                bind("Super + T", "Toggle floating window", false),
+                bind("Super + V", "Toggle split orientation", false),
+                bind("Super + Alt + T", "Toggle auto-tiling", false),
+                bind("Super + Y", "Pin window on all workspaces", false),
+                bind("Super + U", "Toggle window tabs (stack)", false),
+                bind("Super + Alt + J / L", "Previous / next tab in stack", false),
+                bind("Super + I / J / K / L", "Focus window (up / left / down / right)", false),
+                bind("Super + Shift + I / J / K / L", "Move window (up / left / down / right), past the edge to the next display", true),
+                bind("Super + O / P", "Resize window vertically (- / +)", true),
+                bind("Super + Shift + O / P", "Resize window horizontally (- / +)", true),
+                bind("Alt + Space", "Open window actions menu", false),
+                bind("Alt + Tab", "Focus next window", false),
+                bind("Alt + Shift + Tab", "Focus previous window", false),
+                bind("Super + Shift + M", "Show minimized windows", false),
+            ],
+        },
+        BindGroup {
+            title: "WORKSPACES".to_string(),
+            binds: vec![
+                bind("Super + 1..9", "Switch to workspace", false),
+                bind("Super + Shift + 1..9", "Move window to workspace (follow)", false),
+                bind("Super + Alt + 1..9", "Move window to workspace (stay)", false),
+                bind("Super + Ctrl + Left / Right", "Switch to previous / next workspace", false),
+                bind("Super + Ctrl + Shift + Left / Right", "Move window to previous / next workspace", false),
+                bind("Super + Tab", "Toggle Desktop Overview", false),
+            ],
+        },
+        BindGroup {
+            title: "APPLICATIONS & SHELL".to_string(),
+            binds: vec![
+                bind("Super + Space", "Toggle Launcher", false),
+                bind("Super + G", "Toggle Launchpad", false),
+                bind("Super + Return", "Open Terminal", false),
+                bind("Super + Shift + Return", "Open Terminal (tmux)", false),
+                bind("Super + Shift + F", "Open tmux sessionizer", false),
+                bind("Super + E", "Open Files", false),
+                bind("Super + C", "Open Calculator", false),
+                bind("Super + Alt + ,", "Open Settings", false),
+                bind("Super + ,", "Toggle Voice Dictation", false),
+                bind("Super + .", "Toggle Emoji Picker", false),
+                bind("Super + N", "Toggle Notifications", false),
+                bind("Super + X", "Power Menu", false),
+                bind("Super + B", "Display Mode", false),
+                bind("Super + W", "Toggle focused window opaque", false),
+                bind("Super + Shift + V", "Toggle Clipboard History", false),
+                bind("Super + Shift + T", "Toggle Light / Dark Theme", false),
+                bind("Super + Shift + Escape", "Open btop", false),
+                bind("Ctrl + Shift + Escape", "Toggle System Monitor", false),
+                bind("Super + Alt + F", "Toggle FPS Monitor", false),
+                bind("Super + Alt + K", "Cast Screen", false),
+                bind("Super + Alt + P", "Open Pyxis", false),
+                bind("Super + Alt + M", "Mirror phone screen", false),
+                bind("Super + Shift + N", "Lock session", false),
+                bind("Super + Shift + E", "Exit LumeOS session", false),
+            ],
+        },
+        BindGroup {
+            title: "UTILITIES".to_string(),
+            binds: vec![
+                bind("Super + Shift + S", "Screenshot (region)", false),
+                bind("Super + Shift + X", "Annotate screenshot", false),
+                bind("Super + Ctrl + S", "Annotate clipboard image", false),
+                bind("Super + Alt + S", "OCR text from region", false),
+                bind("Super + Shift + C", "Color picker", false),
+                bind("Super + Shift + G", "Record screen region", false),
+            ],
+        },
+        BindGroup {
+            title: "HARDWARE CONTROLS".to_string(),
+            binds: vec![
+                bind("XF86AudioRaiseVolume", "Volume up", true),
+                bind("XF86AudioLowerVolume", "Volume down", true),
+                bind("XF86AudioMute", "Mute audio", false),
+                bind("XF86AudioMicMute", "Mute microphone", false),
+                bind("XF86MonBrightnessUp", "Brightness up", true),
+                bind("XF86MonBrightnessDown", "Brightness down", true),
+                bind("XF86AudioPlay", "Play / pause media", false),
+                bind("XF86AudioNext", "Next media track", false),
+                bind("XF86AudioPrev", "Previous media track", false),
+            ],
+        },
+    ]
+}
+
+/// Reads shortcuts for the active compositor: native `lume-comp` defaults on
+/// `lume-comp`, or `~/.config/hypr/config/keybinds.lua` on Hyprland.
 pub fn read() -> Vec<BindGroup> {
+    if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp {
+        return lume_comp_defaults();
+    }
     std::fs::read_to_string(path()).map(|raw| parse(&raw)).unwrap_or_default()
 }
 
 /// Opens `~/.config/hypr/config/keybinds.lua` with `xdg-open`, as the QML does.
 pub fn open_in_editor() -> std::io::Result<()> {
+    let p = path();
+    if lume_wm::lume_comp::try_exec_command("xdg-open", [p.as_os_str()]).handled() { return Ok(()); }
     let status = Command::new("xdg-open")
-        .arg(path())
+        .arg(p)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -453,5 +559,19 @@ hl.bind("SUPER + J", CustomFn, { description = "desc first", repeating = true })
         assert_eq!(pretty_action("window.close"), "close window");
         assert_eq!(pretty_action("workspace.toggle_special"), "toggle special workspace");
         assert_eq!(pretty_action("global"), "global");
+    }
+
+    #[test]
+    fn lume_comp_defaults_are_populated() {
+        let groups = lume_comp_defaults();
+        assert_eq!(groups.len(), 5);
+        assert!(groups.iter().all(|g| !g.binds.is_empty()));
+        assert!(groups.iter().any(|g| g.binds.iter().any(|b| b.keys == "Super + Space")));
+        let mut actions = std::collections::HashSet::new();
+        let mut keys = std::collections::HashSet::new();
+        for b in groups.iter().flat_map(|g| &g.binds) {
+            assert!(actions.insert(b.action.to_lowercase()), "duplicate action: {}", b.action);
+            assert!(keys.insert(b.keys.to_lowercase()), "duplicate keys: {}", b.keys);
+        }
     }
 }

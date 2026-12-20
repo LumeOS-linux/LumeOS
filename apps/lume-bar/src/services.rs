@@ -15,7 +15,7 @@ use cosmic::iced::Subscription;
 use lume_shell_core::*;
 
 macro_rules! services {
-    ($($field:ident: $module:ident $(if $piece:literal)?),* $(,)?) => {
+    ($($field:ident: $module:ident $(if $piece:literal)? $(@ $defer:ident)?),* $(,)?) => {
         /// The services' latest states.
         #[derive(Default)]
         pub struct Services {
@@ -51,10 +51,33 @@ macro_rules! services {
 
             /// Every service, but a piece's only while Rust runs it.
             pub fn subscription(&self) -> Subscription<Update> {
+                self.subscription_for(true)
+            }
+
+            /// Services needed for the bar's first frame always run; background
+            /// and popup-only services marked `@deferred` start only once
+            /// `include_deferred` becomes true (right after the first frame).
+            pub fn subscription_for(&self, include_deferred: bool) -> Subscription<Update> {
                 Subscription::batch([$({
-                    let on = true $(&& self.pieces.owns($piece))?;
+                    let ready = true $(&& { let _ = stringify!($defer); include_deferred })?;
+                    let on = ready $(&& self.pieces.owns($piece))?;
                     if on { Subscription::run(streams::$field) } else { Subscription::none() }
                 }),*])
+            }
+
+            #[cfg(test)]
+            pub fn startup_split() -> (Vec<&'static str>, Vec<&'static str>) {
+                let mut eager = Vec::new();
+                let mut deferred = Vec::new();
+                $({
+                    let is_deferred = false $(|| { let _ = stringify!($defer); true })?;
+                    if is_deferred {
+                        deferred.push(stringify!($field));
+                    } else {
+                        eager.push(stringify!($field));
+                    }
+                })*
+                (eager, deferred)
             }
         }
 
@@ -83,31 +106,33 @@ macro_rules! services {
 
 // The media service also takes commands (main.rs: media_stream, MEDIA_TX),
 // so it is not on this list.
+// Services marked `@deferred` do not contribute to the topbar's first paint
+// and are started immediately after the bar's first frame commits.
 services! {
     hypr: hypr,
     power: power,
     audio: audio,
     net: net,
     bt: bluetooth,
-    buds: buds,
+    buds: buds @ deferred,
     sys: system,
-    phones: phones,
+    phones: phones @ deferred,
     tray: tray,
-    cast: cast,
-    backlight: brightness,
+    cast: cast @ deferred,
+    backlight: brightness @ deferred,
     // settings.json rust_owns: the pieces Rust runs (docs/pieces.md).
     pieces: pieces,
     notifications: notifications if "notifications",
-    alerts: alerts if "alerts",
-    bluelight: bluelight,
-    caffeine: caffeine,
+    alerts: alerts if "alerts" @ deferred,
+    bluelight: bluelight @ deferred,
+    caffeine: caffeine @ deferred,
     // settings.json hypr_decorations re-applied on every Hyprland reload; Super+W.
-    decorations: decorations,
+    decorations: decorations @ deferred,
     // Software dimming (gamma) below the backlight's floor.
-    dim: dim,
+    dim: dim @ deferred,
     // The lid: the internal panel off while an external is lit (energy).
-    lidswitch: lidswitch,
-    airplane: airplane,
+    lidswitch: lidswitch @ deferred,
+    airplane: airplane @ deferred,
     // The windows' recent-use order, for the window switcher.
-    focus: focus,
+    focus: focus @ deferred,
 }

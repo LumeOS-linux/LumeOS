@@ -546,10 +546,14 @@ impl Resources {
             self.warm_icons();
         }
         // Keep `last_snap` fresh if the sampler advanced before the host called `on_snapshot`.
-        let live = handle.snapshot();
-        if (live.ready && self.last_sample_seq != Some(live.sample_seq))
-            || live.ending != self.last_snap.ending
-        {
+        // Most messages (a hover, a scroll) find it fresh: look before copying the
+        // whole process list.
+        let advanced = {
+            let live = handle.rx.borrow();
+            ((live.ready && self.last_sample_seq != Some(live.sample_seq)) || live.ending != self.last_snap.ending)
+                .then(|| live.clone())
+        };
+        if let Some(live) = advanced {
             self.on_snapshot(&live);
         }
 
@@ -727,25 +731,7 @@ impl Resources {
                             self.config.monitor_app
                         );
                     } else {
-                        // Reaped in a task: a child never waited on stays a
-                        // zombie of the bar for as long as the bar lives.
-                        let terminal = self.config.terminal.clone();
-                        let app = self.config.monitor_app.clone();
-                        tasks.push(cosmic::task::future(async move {
-                            match tokio::process::Command::new(&terminal)
-                                .args(["-e", &app])
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .spawn()
-                            {
-                                Ok(mut child) => {
-                                    let _ = child.wait().await;
-                                }
-                                Err(err) => log::warn!("lume-resources: failed to spawn {app}: {err}"),
-                            }
-                            Msg::Noop
-                        }));
+                        lume_shell_core::detached::launch(&self.config.terminal, ["-e", &self.config.monitor_app]);
                     }
                     self.close_requested = true;
                 }

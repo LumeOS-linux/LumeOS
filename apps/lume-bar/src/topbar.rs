@@ -6,8 +6,8 @@
 //! not opened or closed here either: that goes back to main as a message
 //! (`Message::Press` for the popover segments, `Message::ClosePopup`).
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -20,7 +20,7 @@ use cosmic::iced::{Alignment, Border, Color, Event, Length, Padding, Point, Rect
 use cosmic::widget::{self, container, image, mouse_area, svg};
 use cosmic::Element;
 use lume_settings_core::store;
-use lume_shell_core::{audio, desks, hypr, icons, media, net, notifications, shell, tray};
+use lume_shell_core::{audio, desks, hypr, icons, media, net, notifications, tray};
 use lume_ui::anim;
 
 use crate::{Look, Message, Seg, glyphs, left, right, run, surfaces};
@@ -435,9 +435,10 @@ impl Default for TopbarConfig {
 
 impl TopbarConfig {
     pub fn read() -> Self {
-        let Some(v) = shell::settings() else {
+        let v = crate::settings::current();
+        if v.is_null() {
             return Self::default();
-        };
+        }
         let flag = |k: &str, d: bool| v.get(k).and_then(|x| x.as_bool()).unwrap_or(d);
         let num = |k: &str, d: f32, lo: f32, hi: f32| {
             v.get(k)
@@ -524,9 +525,9 @@ pub struct Ctx<'a> {
     pub island: surfaces::island::PillState,
     /// True while the unified expanded Dynamic Island layer surface is open.
     pub island_open: bool,
-    /// Smooth opacity `[0..1]` for companion side orbs while the Dynamic Island
-    /// expands/collapses so neighbor orbs emerge smoothly instead of vanishing.
-    pub island_orb_alpha: f32,
+    /// The island's shape while it is open, for the orbs beside its pill: they
+    /// leave and come back with it.
+    pub island_morph: Option<&'a Cell<surfaces::island::Morph>>,
     /// Effective look for bare items sitting on the topbar (may have adaptive Tahoe ink).
     pub look: Look,
     /// Base system palette for self-backed Tactile Card surfaces (Dynamic Island pill, floating islands).
@@ -603,8 +604,10 @@ pub enum Msg {
     DragMove(Point),
     /// The left button released anywhere.
     DragEnd,
-    /// The pointer over a workspace pill (the drop target).
+    /// The pointer over a workspace pill (the drop target), during a drag.
     WsHover(i32, bool),
+    /// Windows' icons, drawn off the UI thread.
+    Icons(Vec<(String, Option<AppIcon>)>),
     /// Right click on a pill: its desktop to the next monitor.
     WsToMonitor(i32),
     /// Right click on an app icon: its windows, all minimized or not.
@@ -658,6 +661,13 @@ pub enum Msg {
     IslandAbsorb,
 }
 
+/// The window previews over the bar's workspaces and icons: off, at the
+/// user's request (a click goes straight there). While off nothing opens the
+/// preview, so neither the probes that would feed it nor the presses it would
+/// hold its input for are sent: each was a message, and a message rebuilds
+/// every window's view.
+pub(crate) const HOVER_PREVIEWS: bool = false;
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PreviewTarget {
@@ -666,8 +676,16 @@ enum PreviewTarget {
 }
 
 pub struct Topbar {
+    /// The hovered segment, of those the bar acts on (the island, which wakes;
+    /// the usage pill, which warms the Monitor). The veil under the others is
+    /// the widget's own (hover.rs).
     pub hover: Option<Seg>,
+    /// What main must do within the same update (`Bar::update`).
+    pub forward: Option<Message>,
+    /// The windows' icons by class; None inside: the class has none.
     pub icons: HashMap<String, Option<AppIcon>>,
+    /// Classes whose icon is being made off the UI thread.
+    icons_pending: HashSet<String>,
     /// The tray's raster icons by item, with the hash of their picture
     /// (`tray_raster`).
     tray_cache: RefCell<HashMap<String, (u64, image::Handle)>>,
@@ -732,19 +750,15 @@ pub struct Topbar {
     orb_drag_layout: Option<OrbLayout>,
     /// Start timestamp of the liquid swallow pulse when a popup is absorbed by the island.
     island_absorb_at: Option<Instant>,
-    /// Smoothly animated wake progress for the dormant frosted idle island (`0.0` = 48×7 handle, `1.0` = 88×23 "Open Hub").
-    island_idle_hover: f32,
-    /// Velocity for the 2nd-order spring waking/sleeping the idle handle.
-    island_idle_vel: f32,
-    /// Last animation frame timestamp while waking/sleeping the idle handle (`None` = 0 FPS at rest).
-    island_idle_anim_at: Option<Instant>,
 }
 
 impl Topbar {
     pub fn new(look: Look) -> Topbar {
         let mut t = Topbar {
             hover: None,
+            forward: None,
             icons: HashMap::new(),
+            icons_pending: HashSet::new(),
             tray_cache: RefCell::new(HashMap::new()),
             speaker: glyphs::speaker(0.5, look.fg),
             battery: glyphs::battery(1.0, false, true, look.fg, look.pill),
@@ -784,9 +798,6 @@ impl Topbar {
             island_bounds: None,
             orb_drag_layout: None,
             island_absorb_at: None,
-            island_idle_hover: 0.0,
-            island_idle_vel: 0.0,
-            island_idle_anim_at: None,
         };
         t.read_settings();
         t
@@ -794,7 +805,7 @@ impl Topbar {
 
     /// The pills' switches the QML settings keep.
     pub fn read_settings(&mut self) {
-        let v = shell::settings().unwrap_or_default();
+        let v = crate::settings::current();
         let flag = |k: &str, d: bool| v.get(k).and_then(|x| x.as_bool()).unwrap_or(d);
         self.group_saved = v
             .get("bar_group_order")
@@ -855,22 +866,58 @@ impl Topbar {
         Some(handle)
     }
 
+    /// Drops cached raster handles for tray items no longer present in `state`.
+    pub fn prune_tray_cache(&self, state: &tray::State) {
+        let mut cache = self.tray_cache.borrow_mut();
+        if cache.is_empty() {
+            return;
+        }
+        let live: HashSet<String> = state.items.iter().map(tray_cache_key).collect();
+        cache.retain(|k, _| live.contains(k));
+    }
+
     /// The icons of the windows' classes, looked up once each.
     /// Native/core LumeOS apps resolve to our bespoke squircle SVG family first.
-    pub fn sync_icons(&mut self, state: &hypr::State) {
+    /// The rest off the UI thread: a class seen for the first time walks the
+    /// icon themes and draws an SVG (the very first one reads every .desktop
+    /// file too), and an app opening must not stop the bar for that.
+    pub fn sync_icons(&mut self, state: &hypr::State) -> Task<Message> {
+        let mut wanted = Vec::new();
         for c in &state.clients {
-            if self.icons.contains_key(&c.class) {
+            if self.icons.contains_key(&c.class) || self.icons_pending.contains(&c.class) {
                 continue;
             }
-            let icon = lume_ui::lume_icons::svg_for_class(&c.class)
-                .map(|bytes| AppIcon::Svg(svg::Handle::from_memory(bytes)))
-                .or_else(|| {
-                    icons::for_class(&c.class).and_then(|p: PathBuf| {
-                        crate::surfaces::dock::draw_icon(&p, 36).map(AppIcon::Raster)
-                    })
-                });
-            self.icons.insert(c.class.clone(), icon);
+            if let Some(bytes) = lume_ui::lume_icons::svg_for_class(&c.class) {
+                self.icons.insert(c.class.clone(), Some(AppIcon::Svg(svg::Handle::from_memory(bytes))));
+                continue;
+            }
+            self.icons_pending.insert(c.class.clone());
+            wanted.push(c.class.clone());
         }
+        if wanted.is_empty() {
+            return Task::none();
+        }
+        cosmic::task::future(async move {
+            let classes = wanted.clone();
+            let made = tokio::task::spawn_blocking(move || {
+                let icon = |class: &str| {
+                    icons::for_class(class).and_then(|p: PathBuf| crate::surfaces::dock::draw_icon(&p, 36).map(AppIcon::Raster))
+                };
+                classes
+                    .into_iter()
+                    .map(|class| {
+                        let icon = icon(&class);
+                        (class, icon)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_else(|e| {
+                log::warn!("window icons not drawn: {e}");
+                wanted.into_iter().map(|class| (class, None)).collect()
+            });
+            Message::Topbar(Msg::Icons(made))
+        })
     }
 
     /// LumeOS Dynamic Island (iOS Obsidian default / Frosted): minimalist idle
@@ -884,7 +931,7 @@ impl Topbar {
         if !s.config.island_enabled {
             return widget::Space::new().width(0).height(0).into();
         }
-        if s.island_open && s.island_orb_alpha <= 0.01 {
+        if s.island_open && s.config.island_max_orbs == 0 {
             return widget::Space::new().width(0).height(0).into();
         }
 
@@ -1193,25 +1240,7 @@ impl Topbar {
             })
             .unwrap_or(0.0);
 
-        let idle_h = if s.island_open { 0.0 } else { self.island_idle_hover.clamp(0.0, 1.0) };
-        let inner: Element<'a, Msg> = if is_idle {
-            if idle_h >= 0.35 {
-                let txt_a = ((idle_h - 0.35) / 0.65).clamp(0.0, 1.0);
-                ui_text::emphasized("Open Hub", TextStyle::Subheadline)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.94 * txt_a)))
-                    .into()
-            } else {
-                widget::Space::new().width(0).height(0).into()
-            }
-        } else {
-            inner
-        };
-
-        let base_pill_h = if is_idle {
-            let open_h = if is_notch { 24.0 } else { 24.0 };
-            8.0 + (open_h - 8.0) * idle_h
-        } else if is_notch {
+        let base_pill_h = if is_notch {
             32.0
         } else if is_compact {
             26.0
@@ -1220,9 +1249,7 @@ impl Topbar {
         };
         let pill_h = (base_pill_h + 2.2 * absorb_swell).clamp(8.0, 34.0);
         let extra_pad = (7.5 * absorb_swell).max(0.0);
-        let pad_x = if is_idle {
-            (0.0, 0.0)
-        } else if is_compact {
+        let pad_x = if is_compact {
             (8.0 + extra_pad, 9.0 + extra_pad)
         } else if is_notch {
             (13.0 + extra_pad, 14.0 + extra_pad)
@@ -1230,71 +1257,62 @@ impl Topbar {
             (9.0 + extra_pad, 11.0 + extra_pad)
         };
 
-        // Solid Obsidian black idle capsule (exact integer 48×8 @ y=15, r=4) with the same
-        // crisp opaque rim border as "Open Hub" — 100% opaque fill + 100% opaque border means
-        // bit-identical pixel handoff with `island.rs` (zero double-blending, zero blink).
-        let (capsule_bg, pill_edge, capsule_shadow, border_w) = if is_idle {
-            let fbg = Color::from_rgb(0.020, 0.024, 0.035);
-            let boost = (0.12 * absorb_swell).max(0.0);
-            let fedge = Color::from_rgb(
-                (0.22 + boost).min(0.45),
-                (0.24 + boost).min(0.47),
-                (0.29 + boost).min(0.52),
-            );
-            let fshadow = Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.18 * idle_h),
-                offset: Vector::new(0.0, 1.0 * idle_h),
-                blur_radius: 5.0 * idle_h,
-            };
-            (fbg, fedge, fshadow, if is_notch { 0.0 } else { 0.75 })
+        let pill_edge = if absorb_swell > 0.02 {
+            let boost = 0.16 * absorb_swell;
+            Color { a: (edge.a + boost).min(0.32), ..edge }
         } else {
-            let pe = if absorb_swell > 0.02 {
-                let boost = 0.16 * absorb_swell;
-                Color { a: (edge.a + boost).min(0.32), ..edge }
-            } else {
-                edge
-            };
-            let sh = Shadow {
-                color: shadow_color,
-                offset: Vector::new(0.0, 0.5),
-                blur_radius: 3.5,
-            };
-            (bg, pe, sh, if is_notch { 0.0 } else { 0.5 })
+            edge
         };
+        let capsule_shadow = Shadow {
+            color: shadow_color,
+            offset: Vector::new(0.0, 0.5),
+            blur_radius: 3.5,
+        };
+        let border_w = if is_notch { 0.0 } else { 0.5 };
 
         let radius = if is_notch {
-            let br = if is_idle { 7.0 + 5.0 * idle_h } else { 14.0 };
             cosmic::iced::border::Radius {
                 top_left: 0.0,
                 top_right: 0.0,
-                bottom_right: br,
-                bottom_left: br,
+                bottom_right: 14.0,
+                bottom_left: 14.0,
             }
         } else {
             (pill_h / 2.0).into()
         };
 
-        let mut capsule = container(inner)
-            .id(Seg::Island.id())
-            .height(pill_h)
-            .padding(Padding { top: 0.0, bottom: 0.0, left: pad_x.0, right: pad_x.1 })
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(capsule_bg.into()),
-                border: Border {
-                    radius,
-                    width: border_w,
-                    color: if is_notch { Color::TRANSPARENT } else { pill_edge },
-                },
-                shadow: capsule_shadow,
-                ..Default::default()
-            })));
-        if is_idle {
-            let (rest_w, open_w) = if is_notch { (54.0, 94.0) } else { (48.0, 88.0) };
-            let idle_w = rest_w + (open_w - rest_w) * idle_h + 16.0 * absorb_swell;
-            capsule = capsule.width(idle_w.max(44.0));
-        }
+        let capsule: Element<'a, Msg> = if is_idle {
+            crate::idle_pill::IdlePill {
+                id: Seg::Island.id(),
+                label: ui_text::emphasized("Open Hub", TextStyle::Subheadline)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.94)))
+                    .into(),
+                awake: hovered && !s.island_open,
+                animated: self.animations,
+                notch: is_notch,
+                swell: absorb_swell,
+            }
+            .into()
+        } else {
+            container(inner)
+                .id(Seg::Island.id())
+                .height(pill_h)
+                .padding(Padding { top: 0.0, bottom: 0.0, left: pad_x.0, right: pad_x.1 })
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(bg.into()),
+                    border: Border {
+                        radius,
+                        width: border_w,
+                        color: if is_notch { Color::TRANSPARENT } else { pill_edge },
+                    },
+                    shadow: capsule_shadow,
+                    ..Default::default()
+                })))
+                .into()
+        };
 
         let mut main_area = mouse_area(capsule)
             .interaction(mouse::Interaction::Pointer)
@@ -1316,10 +1334,9 @@ impl Topbar {
             // `lume_island` owns the pill visuals on `Layer::Overlay`.
             widget::motion(main_area).opacity(0.0).into()
         } else if is_idle {
-            // Generous invisible hover target around the dormant 48×7 handle so
-            // waking it up is effortless and never flickers during growth.
-            let pad = (22.0 * (1.0 - idle_h)).max(4.0);
-            bar_hit_x(main_area, pad, pad)
+            // All the woken pill's place, and a little more: the handle is easy
+            // to find and the pointer stays on it while it grows.
+            bar_hit_x(main_area, 4.0, 4.0)
         } else {
             bar_hit(main_area)
         };
@@ -1449,10 +1466,9 @@ impl Topbar {
                 area = area.on_right_press(Msg::MediaCmd(media::Command::PlayPause));
             }
             let hit = bar_hit(area);
-            if s.island_orb_alpha < 0.995 {
-                widget::motion(hit).opacity(s.island_orb_alpha.clamp(0.0, 1.0)).into()
-            } else {
-                hit
+            match s.island_morph {
+                Some(morph) => surfaces::island::beside(hit, morph),
+                None => hit,
             }
         };
 
@@ -1479,7 +1495,18 @@ impl Topbar {
     /// Tray/Load/Connections + Status/Search/CC + Clock/Notifications right.
     pub fn view<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
         self.sync_presence(s);
-        self.ws_switch.borrow_mut().see(s.sv.hypr.active, self.animations, Instant::now());
+        let now = Instant::now();
+        let switching = {
+            let mut sw = self.ws_switch.borrow_mut();
+            sw.see(s.sv.hypr.active, self.animations, now);
+            sw.running(now)
+        };
+        let recording = s.sv.sys.screenrec.is_some() || s.sv.sys.voice.is_some();
+        let animating = (recording && self.animations)
+            || !self.group_slides.is_empty()
+            || self.presence_animating()
+            || switching
+            || self.island_absorb_at.is_some();
         let radius = s.config.topbar_radius;
         let dark = s.base_look.dark;
         let opaque_mode = s.base_look.card.bg.a >= 0.995;
@@ -1580,31 +1607,17 @@ impl Topbar {
             .align_x(Alignment::Center)
             .align_y(center_align);
 
-        stack![base, center]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        lume_ui::pace::paced(
+            stack![base, center]
+                .width(Length::Fill)
+                .height(Length::Fill),
+            animating,
+            |_| Msg::Frame,
+        )
     }
 
     pub fn subscription(&self, s: &Ctx<'_>) -> Subscription<Message> {
-        self.sync_presence(s);
-        let now = Instant::now();
-        let switching = {
-            let mut sw = self.ws_switch.borrow_mut();
-            sw.see(s.sv.hypr.active, self.animations, now);
-            sw.running(now)
-        };
         let recording = s.sv.sys.screenrec.is_some() || s.sv.sys.voice.is_some();
-        let absorbing = self
-            .island_absorb_at
-            .is_some_and(|t0| now.saturating_duration_since(t0) < Duration::from_millis(440));
-        let idle_waking = self.island_idle_anim_at.is_some();
-        let animating = (recording && self.animations)
-            || !self.group_slides.is_empty()
-            || self.presence_animating()
-            || switching
-            || absorbing
-            || idle_waking;
         let tray_key = self.tray_layout_key(s);
         Subscription::batch([
             if recording {
@@ -1612,17 +1625,21 @@ impl Topbar {
             } else {
                 Subscription::none()
             },
-            if animating {
-                window::frames().map(|_| Message::Topbar(Msg::Frame))
+            event::listen_with(|event, _, _| match event {
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Message::Topbar(Msg::DragEnd)),
+                Event::Mouse(mouse::Event::ButtonReleased(_)) if HOVER_PREVIEWS => Some(Message::Topbar(Msg::PointerUp)),
+                _ => None,
+            }),
+            // Leaving ANY of the process's windows (a toast, the dock) says
+            // this: worth a message only with a hover here to end.
+            if self.hover.is_some() || self.ws_hover.is_some() {
+                event::listen_with(|event, _, _| match event {
+                    Event::Mouse(mouse::Event::CursorLeft) => Some(Message::Topbar(Msg::PointerLeft)),
+                    _ => None,
+                })
             } else {
                 Subscription::none()
             },
-            event::listen_with(|event, _, _| match event {
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Message::Topbar(Msg::DragEnd)),
-                Event::Mouse(mouse::Event::ButtonReleased(_)) => Some(Message::Topbar(Msg::PointerUp)),
-                Event::Mouse(mouse::Event::CursorLeft) => Some(Message::Topbar(Msg::PointerLeft)),
-                _ => None,
-            }),
             if self.drag.is_some() {
                 event::listen_with(|event, _, _| match event {
                     Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Message::Topbar(Msg::DragMove(position))),
@@ -1800,16 +1817,8 @@ impl Topbar {
             Msg::PointerLeft => {
                 // A drag keeps its target: the release still lands on the bar.
                 if self.drag.is_none() {
-                    let was_island = self.hover == Some(Seg::Island);
                     self.hover = None;
                     self.ws_hover = None;
-                    if s.island_open {
-                        self.island_idle_hover = 0.0;
-                        self.island_idle_vel = 0.0;
-                        self.island_idle_anim_at = None;
-                    } else if was_island {
-                        self.sync_island_idle_hover();
-                    }
                 }
             }
             Msg::DragEnd => {
@@ -1821,6 +1830,8 @@ impl Topbar {
             Msg::DragEndInner => {
                 let Some(d) = self.drag.take() else { return Task::none() };
                 let over = self.group_over.take();
+                // The pills tell of the pointer only while a drag runs.
+                let target = self.ws_hover.take();
                 self.group_slots.clear();
                 self.group_slides.clear();
                 if !d.active {
@@ -1828,7 +1839,7 @@ impl Topbar {
                     return match d.what {
                         Dragged::Orb(kind) => {
                             if kind == OrbKind::Buds {
-                                Task::done(cosmic::Action::App(Message::Press(Seg::Devices)))
+                                self.update(Msg::Press(Seg::Devices), s)
                             } else {
                                 surface_ipc("island", &format!("tab\t{}", kind.tab()))
                             }
@@ -1836,7 +1847,7 @@ impl Topbar {
                         Dragged::Group(seg) => self.update(Msg::Press(seg), s),
                         Dragged::Desk(id) => {
                             if id == s.sv.hypr.active {
-                                Task::done(cosmic::Action::App(Message::Press(Seg::WsActive)))
+                                self.update(Msg::Press(Seg::WsActive), s)
                             } else {
                                 self.update(Msg::FocusWorkspace(id), s)
                             }
@@ -1887,6 +1898,7 @@ impl Topbar {
                     if let Some(next) = self.orb_drag_layout.take() && next != s.config.island_orbs {
                         return run(async move {
                             next.save();
+                            crate::settings::reload();
                         })
                         .chain(Task::done(cosmic::Action::App(Message::SettingsChanged)));
                     }
@@ -1901,7 +1913,7 @@ impl Topbar {
                     }
                     return Task::none();
                 }
-                let Some(target) = self.ws_hover else { return Task::none() };
+                let Some(target) = target else { return Task::none() };
                 let state = s.sv.hypr.clone();
                 match d.what {
                     Dragged::Desk(src) if src != target && target != left::SPECIAL_WS => {
@@ -1920,6 +1932,12 @@ impl Topbar {
                         });
                     }
                     _ => {}
+                }
+            }
+            Msg::Icons(made) => {
+                for (class, icon) in made {
+                    self.icons_pending.remove(&class);
+                    self.icons.insert(class, icon);
                 }
             }
             Msg::WsHover(id, inside) => {
@@ -1974,9 +1992,6 @@ impl Topbar {
             Msg::Hover(seg) => {
                 let prev = self.hover;
                 self.hover = seg;
-                if (seg == Some(Seg::Island)) != (prev == Some(Seg::Island)) {
-                    self.sync_island_idle_hover();
-                }
                 // Fallback hover-based swap only if base slot rects haven't arrived yet.
                 if self.group_slots.is_empty()
                     && let Some(Drag { what: Dragged::Group(dragged), active: true, .. }) = &self.drag
@@ -2000,7 +2015,8 @@ impl Topbar {
             Msg::Press(seg) => {
                 // The popovers are main's.
                 if seg.popup().is_some() {
-                    return Task::done(cosmic::Action::App(Message::Press(seg)));
+                    self.forward = Some(Message::Press(seg));
+                    return Task::none();
                 }
                 // Overflowing tray: the chevron toggles the flyout (SysTray.qml); a
                 // tray folded by the user unfolds instead (Collapse).
@@ -2008,8 +2024,15 @@ impl Topbar {
                     return surfaces::trayflyout::toggle_task(self.tray_entries(s), seg.id());
                 }
                 let then = match seg {
-                    Seg::Bell => return request(surfaces::Request::Toggle("notifications", Some(seg.id()))),
-                    Seg::Search => return Task::done(cosmic::Action::App(Message::Press(Seg::Search))),
+                    Seg::Bell => {
+                        let open = surfaces::Request::Toggle("notifications", Some(seg.id()));
+                        self.forward = Some(Message::Surfaces(surfaces::Event::Request(open)));
+                        return Task::none();
+                    }
+                    Seg::Search => {
+                        self.forward = Some(Message::Press(Seg::Search));
+                        return Task::none();
+                    }
                     Seg::Ram => {
                         self.ram_hover_gen = self.ram_hover_gen.wrapping_add(1);
                         run(monitor_send("toggle", "toggle"))
@@ -2030,9 +2053,6 @@ impl Topbar {
             Msg::HoverExit(seg) => {
                 if self.hover == Some(seg) {
                     self.hover = None;
-                    if seg == Seg::Island {
-                        self.sync_island_idle_hover();
-                    }
                     if seg == Seg::Ram {
                         self.ram_hover_gen = self.ram_hover_gen.wrapping_add(1);
                     }
@@ -2075,32 +2095,7 @@ impl Topbar {
                 if let Some(h) = self.hover
                     && !self.seg_present(h)
                 {
-                    let was_island = h == Seg::Island;
                     self.hover = None;
-                    if was_island {
-                        self.sync_island_idle_hover();
-                    }
-                }
-                if let Some(prev_t) = self.island_idle_anim_at {
-                    // Deduplicate multi-surface `window::frames()` callbacks firing within the
-                    // same VSync tick (<4 ms) so the spring advances cleanly once per refresh.
-                    let raw = now.saturating_duration_since(prev_t).as_secs_f32();
-                    if raw >= 0.004 {
-                        let dt = raw.min(0.025);
-                        let target = if self.hover == Some(Seg::Island) { 1.0 } else { 0.0 };
-                        // Silky iOS damped spring (ω ≈ 16.5, ζ ≈ 0.84) for wake/sleep morph.
-                        let (k, d) = if target > self.island_idle_hover { (280.0, 27.0) } else { (240.0, 26.5) };
-                        let acc = (target - self.island_idle_hover) * k - self.island_idle_vel * d;
-                        self.island_idle_vel += acc * dt;
-                        self.island_idle_hover = (self.island_idle_hover + self.island_idle_vel * dt).clamp(-0.04, 1.06);
-                        if (target - self.island_idle_hover).abs() < 0.003 && self.island_idle_vel.abs() < 0.02 {
-                            self.island_idle_hover = target;
-                            self.island_idle_vel = 0.0;
-                            self.island_idle_anim_at = None;
-                        } else {
-                            self.island_idle_anim_at = Some(now);
-                        }
-                    }
                 }
             }
             // Topbar app/workspace hover previews disabled by user request:
@@ -2209,23 +2204,6 @@ impl Topbar {
         let left = self.group_slots.iter().map(|(_, r)| r.x).reduce(f32::min)?;
         let seg_x = self.group_slots.iter().find(|(s, _)| *s == seg)?.1.x;
         Some(seg_x - left)
-    }
-
-    fn sync_island_idle_hover(&mut self) {
-        let target = if self.hover == Some(Seg::Island) { 1.0 } else { 0.0 };
-        if !self.animations {
-            self.island_idle_hover = target;
-            self.island_idle_vel = 0.0;
-            self.island_idle_anim_at = None;
-        } else if (self.island_idle_hover - target).abs() > 0.003 || self.island_idle_vel.abs() > 0.02 {
-            let now = Instant::now();
-            self.frame_now = now;
-            self.island_idle_anim_at = Some(now);
-        } else {
-            self.island_idle_hover = target;
-            self.island_idle_vel = 0.0;
-            self.island_idle_anim_at = None;
-        }
     }
 
     /// Current horizontal slide offset (px) for a neighbor segment during a group drag.
@@ -2354,8 +2332,12 @@ pub(crate) async fn monitor_send(cmd: &'static str, fallback: &'static str) {
 pub(crate) async fn monitor_launch(word: &'static str) {
     let local = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin/lume-monitor"));
     let bin = local.filter(|p| p.exists()).unwrap_or_else(|| PathBuf::from("lume-monitor"));
-    // Out of the bar's cgroup: the Monitor stays when the bar restarts.
-    lume_shell_core::detached::launch(&bin.to_string_lossy(), [word]);
+    // Out of the bar's cgroup, inside lume-ui.slice: stays when the bar restarts.
+    lume_shell_core::detached::launch_in_slice(
+        lume_shell_core::detached::UI_SLICE,
+        &bin.to_string_lossy(),
+        [word],
+    );
 }
 
 /// Extends a target's hit area vertically to the full bar height (`0..BAR_H`)
@@ -2494,6 +2476,17 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for BarHit<'_, M> {
     }
 }
 
+/// The hover veil of a bare bar item: 7 px corners, right on the bar
+/// (docs/topbar-tahoe.html `.bi`).
+pub(crate) fn item_veil<'a>(look: &Look, item: impl Into<Element<'a, Msg>>) -> crate::hover::Veil<'a, Msg> {
+    let tint = if look.dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+    } else {
+        Color::from_rgba(0.059, 0.090, 0.165, 0.08)
+    };
+    crate::hover::veil(item, tint, 7.0)
+}
+
 /// Whatever popover is open closes (main owns them).
 fn close_popup() -> Task<Message> {
     Task::done(cosmic::Action::App(Message::ClosePopup))
@@ -2545,6 +2538,9 @@ pub(crate) async fn screenrec_stop() {
 }
 
 fn preview_msg(msg: surfaces::preview::Msg) -> Task<Message> {
+    if !HOVER_PREVIEWS {
+        return Task::none();
+    }
     Task::done(cosmic::Action::App(Message::Surfaces(surfaces::Event::Overlay(surfaces::OverlayMsg::preview(msg)))))
 }
 
@@ -2646,6 +2642,11 @@ fn shared_eq_epoch() -> Instant {
     *EPOCH.get_or_init(Instant::now)
 }
 
+#[derive(Default)]
+struct EqState {
+    next_redraw: Option<Instant>,
+}
+
 struct Equalizer {
     epoch: Instant,
     playing: bool,
@@ -2655,6 +2656,14 @@ struct Equalizer {
 }
 
 impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Equalizer {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<EqState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(EqState::default())
+    }
+
     fn size(&self) -> Size<Length> {
         // 4 bars × 2.0px + 3 gaps × 1.6px = 12.8px wide
         Size::new(Length::Fixed(12.8), Length::Fixed(self.max_h))
@@ -2671,7 +2680,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Equalizer {
 
     fn update(
         &mut self,
-        _tree: &mut cosmic::iced::core::widget::Tree,
+        tree: &mut cosmic::iced::core::widget::Tree,
         event: &Event,
         _layout: cosmic::iced::core::Layout<'_>,
         _cursor: mouse::Cursor,
@@ -2682,9 +2691,21 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Equalizer {
     ) {
         if self.playing
             && self.animated
-            && matches!(event, Event::Window(cosmic::iced::window::Event::RedrawRequested(_)))
+            && let Event::Window(cosmic::iced::window::Event::RedrawRequested(now)) = event
         {
-            shell.request_redraw();
+            // Throttle equalizer to ~15 FPS (66 ms) via scheduled redraws so
+            // `AutoNoVsync` / multi-monitor compositors never spin at 100%+ CPU.
+            const EQ_INTERVAL: Duration = Duration::from_millis(66);
+            let state = tree.state.downcast_mut::<EqState>();
+            let target = match state.next_redraw {
+                Some(t) if t > *now => t,
+                _ => {
+                    let t = *now + EQ_INTERVAL;
+                    state.next_redraw = Some(t);
+                    t
+                }
+            };
+            shell.request_redraw_at(window::RedrawRequest::At(target));
         }
     }
 
@@ -3458,5 +3479,40 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Reveal<'_, M> {
         if let Some(child_layout) = layout.children().next() {
             self.content.as_widget().drag_destinations(&state.children[0], child_layout, renderer, dnd_rectangles);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tray_item(service: &str, path: &str) -> tray::Item {
+        tray::Item {
+            service: service.into(),
+            path: path.into(),
+            key: service.to_ascii_lowercase(),
+            title: service.into(),
+            icon: tray::Icon::Pixels { width: 2, height: 2, rgba: vec![255; 16] },
+            monochrome: false,
+            status: "Active".into(),
+            only_menu: false,
+            menu: String::new(),
+        }
+    }
+
+    #[test]
+    fn prune_tray_cache_keeps_live_items_and_drops_gone_ones() {
+        let tb = Topbar::new(Look::new(true, Color::WHITE, 0.85));
+        let live = tray_item(":1.10", "/StatusNotifierItem");
+        let gone = tray_item(":1.20", "/StatusNotifierItem");
+        assert!(tb.tray_raster(&live, None, [255, 255, 255, 255]).is_some());
+        assert!(tb.tray_raster(&gone, None, [255, 255, 255, 255]).is_some());
+        assert_eq!(tb.tray_cache.borrow().len(), 2);
+
+        tb.prune_tray_cache(&tray::State { items: vec![live.clone()], ..tray::State::default() });
+        let cache = tb.tray_cache.borrow();
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key(&tray_cache_key(&live)));
+        assert!(!cache.contains_key(&tray_cache_key(&gone)));
     }
 }

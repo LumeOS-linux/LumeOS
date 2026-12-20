@@ -74,6 +74,27 @@ pub trait Renderer {
         self.end_opacity();
     }
 
+    /// lume: whether what is drawn until [`Renderer::end_motion`] is on its
+    /// way somewhere: then it goes where it is told, between pixels too.
+    ///
+    /// At rest an image and the edges of a [`Quad`] are moved to the nearest
+    /// pixel, to be sharp. On the way each of them would round on its own and
+    /// step at another moment than the one next to it: the whole trembles.
+    ///
+    /// Where nothing is said, what is drawn larger or smaller than it is laid
+    /// out is taken to be on its way. The innermost word counts.
+    fn start_motion(&mut self, _moving: bool) {}
+
+    /// lume: ends the last [`Renderer::start_motion`].
+    fn end_motion(&mut self) {}
+
+    /// lume: draws `f` as something on its way, or at rest.
+    fn with_motion(&mut self, moving: bool, f: impl FnOnce(&mut Self)) {
+        self.start_motion(moving);
+        f(self);
+        self.end_motion();
+    }
+
     fn fill_quad(&mut self, quad: Quad, background: impl Into<Background>);
 
     /// Resets the [`Renderer`] to start drawing in the `new_bounds` from scratch.
@@ -87,6 +108,9 @@ pub trait Renderer {
         + Send
         + 'static,
     );
+
+    /// Evicts the given [`image::Id`]s from the renderer cache.
+    fn evict_images(&mut self, _ids: &[image::Id]) {}
 }
 
 /// A polygon with four sides.

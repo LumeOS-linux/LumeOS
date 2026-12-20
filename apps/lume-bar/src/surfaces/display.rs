@@ -131,6 +131,7 @@ impl Surface for Display {
     const NAMESPACE: &'static str = "lume_brightness_popover";
     type Msg = Msg;
     const WIDTH: f32 = 290.0;
+    const SERVICES: &'static [&'static str] = &["dim", "hypr"];
 
     fn on_warm(&mut self, _: &Shared) -> Task<Msg> {
         cosmic::task::future(async {

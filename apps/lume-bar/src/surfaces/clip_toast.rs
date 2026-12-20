@@ -9,10 +9,13 @@
 //!   silences these, only these);
 //! - the phone's screen mirroring starting, or why it could not;
 //! - a noise mode picked on the Buds themselves;
-//! - a media player going from playing to paused, or back.
+//! - a media player going from playing to paused, or back;
+//! - the focused window becoming a stack, or windows again.
 //!
-//! The first two come from files (`clip_events`), the others from the buds
-//! and media services. An event of the same seq updates the card in place.
+//! The first two come from files (`clip_events`), the next two from the buds
+//! and media services, the last one from the compositor over the bar's socket
+//! (`stack on`, `stack off`). An event of the same seq updates the card in
+//! place.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -25,7 +28,7 @@ use cosmic::iced::{Alignment, Border, Color, Length, Padding, Rectangle, Shadow,
 use cosmic::widget::{self, container, image, text};
 use lume_shell_core::clip_events::{self, Event};
 use lume_shell_core::clipsync::size_text;
-use lume_shell_core::{media, shell};
+use lume_shell_core::media;
 use lume_ui::anim::{self, ease};
 use lume_ui::palette;
 
@@ -60,9 +63,12 @@ pub enum Msg {
     /// A player's state held since the change numbered here.
     MediaHeld(String, u64),
     Thumb(Key, image::Handle),
+    /// Windows were put on a stack, or taken off it.
+    Stacked(bool),
     Hide(u64),
     Settle(u64),
     Spin,
+    Step,
 }
 
 /// What is on the card: an event of a file (its source and seq) or one of
@@ -78,6 +84,7 @@ enum Content {
     File(Event),
     Noise(i32),
     Media { playing: bool, title: String, artist: String },
+    Stack { on: bool },
 }
 
 /// What the card says, and for how long.
@@ -131,6 +138,11 @@ impl Content {
             Content::Media { playing, title, artist } => {
                 (card.heading, card.glyph) = if *playing { ("Playing", "play_fill") } else { ("Paused", "pause_fill") };
                 card.line = [title.as_str(), artist].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" — ");
+                card.hold = 900;
+            }
+            Content::Stack { on } => {
+                (card.heading, card.glyph) =
+                    if *on { ("Stacked", "rectangle_fill_on_rectangle_fill") } else { ("Unstacked", "rectangle_on_rectangle") };
                 card.hold = 900;
             }
             Content::File(e) if e.kind == "mirror" => {
@@ -225,19 +237,31 @@ struct Motion {
 }
 
 impl Motion {
+    fn progress_at(&self, now: Instant) -> f32 {
+        if self.ms == 0 {
+            1.0
+        } else {
+            (now.saturating_duration_since(self.start).as_secs_f32() * 1000.0 / self.ms as f32).min(1.0)
+        }
+    }
+
     fn progress(&self) -> f32 {
-        if self.ms == 0 { 1.0 } else { (self.start.elapsed().as_secs_f32() * 1000.0 / self.ms as f32).min(1.0) }
+        self.progress_at(Instant::now())
+    }
+
+    fn opacity_at(&self, now: Instant) -> f32 {
+        let t = self.progress_at(now);
+        if self.opening { self.from + (1.0 - self.from) * ease::out_quint(t) } else { self.from * (1.0 - ease::in_quad(t)) }
     }
 
     fn opacity(&self) -> f32 {
-        let t = self.progress();
-        if self.opening { self.from + (1.0 - self.from) * ease::out_quint(t) } else { self.from * (1.0 - ease::in_quad(t)) }
+        self.opacity_at(Instant::now())
     }
 
     /// Vertical offset: drops down from behind the Dynamic Island on open,
     /// and pulls straight UP into the Dynamic Island when absorbed on close!
-    fn drop(&self) -> f32 {
-        let t = self.progress();
+    fn drop_at(&self, now: Instant) -> f32 {
+        let t = self.progress_at(now);
         if self.opening {
             if self.rises { -18.0 * (1.0 - ease::out_quint(t)) } else { 0.0 }
         } else {
@@ -245,8 +269,8 @@ impl Motion {
         }
     }
 
-    fn scale(&self) -> f32 {
-        let t = self.progress();
+    fn scale_at(&self, now: Instant) -> f32 {
+        let t = self.progress_at(now);
         if self.opening {
             if self.rises { 0.80 + 0.20 * ease::out_quint(t) } else { 1.0 }
         } else {
@@ -254,8 +278,12 @@ impl Motion {
         }
     }
 
+    fn running_at(&self, now: Instant) -> bool {
+        self.progress_at(now) < 1.0
+    }
+
     fn running(&self) -> bool {
-        self.progress() < 1.0
+        self.running_at(Instant::now())
     }
 }
 
@@ -417,7 +445,7 @@ impl ClipToast {
 
 /// settings.json `clip_toast`, default on.
 fn clip_toast_on() -> bool {
-    shell::settings().and_then(|v| v.get("clip_toast")?.as_bool()).unwrap_or(true)
+    crate::settings::flag("clip_toast", true)
 }
 
 /// Decodes a picture to a small square off the UI thread: the clip may be a
@@ -492,6 +520,15 @@ fn event_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
 impl Overlay for ClipToast {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_clip_toast";
+    const SERVICES: &'static [&'static str] = &["media", "buds"];
+
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        Self::SERVICES.contains(&changed) && self.motion.is_some()
+    }
+
+    fn draws_on(&self, output: &str) -> bool {
+        self.shown_on(output)
+    }
 
     fn outputs(&self) -> Vec<String> {
         self.warm.clone()
@@ -558,6 +595,10 @@ impl Overlay for ClipToast {
                 }
                 return Task::batch([task, thumb(key, async move { media::art_file(&art).await })]);
             }
+            Msg::Stacked(on) => {
+                let key = self.own_key();
+                return self.present(key, Content::Stack { on }, cx.shared);
+            }
             Msg::Thumb(key, handle) => {
                 if self.shown.as_ref().is_some_and(|(k, _)| *k == key) {
                     self.thumb = Some((key, handle));
@@ -577,7 +618,7 @@ impl Overlay for ClipToast {
             // Gone: the sync after this parks the layer. The key stays, so a
             // verdict later than the hold still finds its card.
             Msg::Settle(epoch) if epoch == self.epoch => self.motion = None,
-            Msg::Hide(_) | Msg::Settle(_) => {}
+            Msg::Hide(_) | Msg::Settle(_) | Msg::Step => {}
             Msg::Spin => self.spin = (self.spin + 1) % SPINNER_SPOKES,
         }
         Task::none()
@@ -587,18 +628,28 @@ impl Overlay for ClipToast {
         let (Some((_, content)), Some(motion), true) = (&self.shown, self.motion, self.shown_on(output)) else {
             return widget::Space::new().into();
         };
+        let now = Instant::now();
+        let busy = motion.running_at(now);
         let dark_look = kit::obsidian_popup_look(&shared.look, 1.0);
         let card = pill(&dark_look, content.card(), self.thumb.as_ref().map(|(_, h)| h), self.spin);
         let card = widget::motion(card)
-            .opacity(motion.opacity())
-            .scale(motion.scale())
-            .offset(Vector::new(0.0, motion.drop()));
-        container(card)
+            .opacity(motion.opacity_at(now))
+            .scale(motion.scale_at(now))
+            .offset(Vector::new(0.0, motion.drop_at(now)));
+        let body = container(card)
             .padding(Padding { top: TOP_GAP, ..Padding::ZERO })
             .width(MAX_W + 2.0 * BLEED)
             .height(TOP_GAP + CARD_H + TRAVEL + BLEED_BELOW)
-            .align_x(Alignment::Center)
-            .into()
+            .align_x(Alignment::Center);
+        lume_ui::pace::paced(body, busy, |_| Msg::Step)
+    }
+
+    fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {
+        match (verb, arg) {
+            ("stack", "on") => Some(Msg::Stacked(true)),
+            ("stack", "off") => Some(Msg::Stacked(false)),
+            _ => None,
+        }
     }
 
     fn take_absorbed(&mut self) -> bool {
@@ -613,10 +664,6 @@ impl Overlay for ClipToast {
     fn subscription(&self) -> Subscription<Msg> {
         let events = Subscription::run(event_stream);
         if self.busy() { Subscription::batch([events, Subscription::run(spin_stream)]) } else { events }
-    }
-
-    fn animating(&self) -> bool {
-        self.motion.is_some_and(|m| m.running())
     }
 }
 
@@ -747,6 +794,22 @@ mod tests {
         assert_eq!(hold("mirror", "connecting", ""), 30_000);
         assert_eq!(hold("mirror", "failed", ""), 2500);
         assert_eq!(hold("mirror", "started", ""), 1000);
+    }
+
+    #[test]
+    fn stacking_says_so_for_as_long_as_the_buds() {
+        let card = |arg: &str| match ClipToast::default().ipc("stack", arg) {
+            Some(Msg::Stacked(on)) => Some(Content::Stack { on }.card()),
+            _ => None,
+        };
+        let (on, off) = (card("on").unwrap(), card("off").unwrap());
+        assert_eq!((on.heading, off.heading), ("Stacked", "Unstacked"));
+        assert_ne!(on.glyph, off.glyph);
+        for c in [&on, &off] {
+            assert_eq!(c.hold, Content::Noise(1).card().hold);
+            assert!(c.line.is_empty() && c.detail.is_empty());
+        }
+        assert!(card("").is_none() && ClipToast::default().ipc("toggle", "on").is_none());
     }
 
     fn player(playing: bool, stopped: bool) -> media::Player {

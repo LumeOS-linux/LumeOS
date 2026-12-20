@@ -1,0 +1,12 @@
+[package]
+name = "lume-wm"
+description = "Compositor-agnostic Window Manager abstraction layer and lume-comp IPC client for LumeOS"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt", "macros"] }
+log = "0.4"

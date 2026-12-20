@@ -403,4 +403,69 @@ mod tests {
         assert!((light.div.a - light.chrome_bg.a).abs() < 1e-4);
         assert!(light.div.r > 0.80 && light.div.g > 0.80 && light.div.b > 0.80);
     }
+
+    #[test]
+    fn dropping_terminal_clears_scrollback_even_when_term_arc_is_held() {
+        use std::sync::Arc;
+
+        use alacritty_terminal::{
+            grid::Dimensions,
+            term::{Config as TermConfig, color::Colors},
+            tty::{Options, Shell},
+            vte::ansi::Processor,
+        };
+        use cosmic::widget::{pane_grid, segmented_button};
+        use cosmic_term::{Terminal, config::Config as AppConfig};
+        use tokio::sync::mpsc;
+
+        let mut tabs = segmented_button::SingleSelectModel::default();
+        let entity = tabs.insert().id();
+        let (_panes, pane) = pane_grid::State::new(tabs);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let term_config = TermConfig { scrolling_history: 2_000, ..Default::default() };
+        let options = Options {
+            shell: Some(Shell::new("/bin/sh".to_string(), vec!["-c".to_string(), "true".to_string()])),
+            ..Default::default()
+        };
+        let app_config = AppConfig::default();
+
+        let terminal = Terminal::new(
+            pane,
+            entity,
+            tx,
+            term_config,
+            options,
+            &app_config,
+            Colors::default(),
+            None,
+            None,
+        )
+        .expect("spawn test terminal");
+
+        // Fill scrollback history beyond the visible 24 rows.
+        let mut parser: Processor = Processor::new();
+        let payload = "scrollback-payload-line\r\n".repeat(500);
+        parser.advance(&mut *terminal.term.lock(), payload.as_bytes());
+        assert!(
+            terminal.term.lock().grid().history_size() >= 400,
+            "expected populated scrollback before drop"
+        );
+
+        // Hold an extra Arc to `Term` simulating a PTY reader thread still
+        // blocked in `Pty::drop` on a child ignoring SIGHUP.
+        let held_term = Arc::clone(&terminal.term);
+        drop(terminal);
+
+        // Teardown runs off the UI thread on the background cleanup worker so
+        // closing a 100k-line tab never stalls a frame; wait briefly for it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while held_term.lock().grid().history_size() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            held_term.lock().grid().history_size(),
+            0,
+            "Terminal::drop must shrink scrolling_history to 0"
+        );
+    }
 }

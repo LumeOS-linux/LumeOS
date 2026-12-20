@@ -55,7 +55,7 @@ impl Compositor {
     ///
     /// Returns `None` if no compatible graphics adapter could be found.
     pub async fn request<W: compositor::Window + Clone>(
-        settings: Settings,
+        mut settings: Settings,
         compatible_window: Option<W>,
         shell: Shell,
     ) -> Result<Self, Error> {
@@ -65,6 +65,15 @@ impl Compositor {
                 .or_else(|| get_x11_device_ids(window))
         });
 
+        // lume: made while the application was starting. With it, there is no
+        // driver left to load; without it, nobody else is loading one, so the
+        // environment can be changed.
+        #[cfg(target_os = "linux")]
+        let ahead = super::driver::take_instance()
+            .filter(|_| settings.backends.contains(Backends::VULKAN));
+        #[cfg(not(target_os = "linux"))]
+        let ahead = None;
+
         // HACK:
         //  1. If we specifically didn't select an nvidia gpu
         //  2. and the user didn't specifically request an nvidia gpu
@@ -72,7 +81,8 @@ impl Compositor {
         //  4. and the user didn't request the high power pref
         // => don't load the nvidia icd, as it might power on the gpu in hybrid setups causing severe delays
         #[cfg(wayland_platform)]
-        if !matches!(ids, Some((0x10de, _)))
+        if ahead.is_none()
+            && !matches!(ids, Some((0x10de, _)))
             && std::env::var_os("__NV_PRIME_RENDER_OFFLOAD")
                 .is_none_or(|var| var == "0")
             && std::env::var_os("WGPU_ADAPTER_NAME").is_none()
@@ -87,24 +97,30 @@ impl Compositor {
         // Otherwise it will panic when it drops the available adapters!
         let non_gl_backends = settings.backends.difference(Backends::GL);
         // only load the instance after setting environment variables, this initializes the vulkan loader
-        let mut instance = wgpu::util::new_instance_with_webgpu_detection(
-            &wgpu::InstanceDescriptor {
-                backends: non_gl_backends,
-                flags: if cfg!(feature = "strict-assertions") {
-                    wgpu::InstanceFlags::debugging()
-                } else {
-                    wgpu::InstanceFlags::empty()
+        let mut instance = if let Some(ahead) = ahead {
+            ahead
+        } else {
+            let instance = wgpu::util::new_instance_with_webgpu_detection(
+                &wgpu::InstanceDescriptor {
+                    backends: non_gl_backends,
+                    flags: if cfg!(feature = "strict-assertions") {
+                        wgpu::InstanceFlags::debugging()
+                    } else {
+                        wgpu::InstanceFlags::empty()
+                    },
+                    ..Default::default()
                 },
-                ..Default::default()
-            },
-        )
-        .await;
+            )
+            .await;
+
+            unsafe {
+                std::env::remove_var("VK_LOADER_DRIVERS_DISABLE");
+            }
+
+            instance
+        };
 
         log::info!("{settings:#?}");
-
-        unsafe {
-            std::env::remove_var("VK_LOADER_DRIVERS_DISABLE");
-        }
 
         // #[cfg(not(target_arch = "wasm32"))]
         // if log::max_level() >= log::LevelFilter::Info {
@@ -201,7 +217,7 @@ impl Compositor {
         };
         log::info!("Selected: {:#?}", adapter.get_info());
 
-        let (format, alpha_mode) = compatible_surface
+        let (format, alpha_mode, present_mode) = compatible_surface
             .as_ref()
             .and_then(|surface: &wgpu::Surface<'_>| {
                 let capabilities = surface.get_capabilities(&adapter);
@@ -248,13 +264,28 @@ impl Compositor {
                     wgpu::CompositeAlphaMode::Auto
                 };
 
-                format.zip(Some(preferred_alpha))
+                let present_mode = supported_present_mode(
+                    settings.present_mode,
+                    &capabilities.present_modes,
+                );
+
+                Some((format?, preferred_alpha, present_mode))
             })
             .ok_or(Error::IncompatibleSurface)?;
 
         log::info!(
             "Selected format: {format:?} with alpha mode: {alpha_mode:?}"
         );
+
+        // lume: settled here, and not each time a surface is configured: asking
+        // what it can do is a round trip to the display server.
+        if present_mode != settings.present_mode {
+            log::warn!(
+                "No {:?} present mode here, {present_mode:?} it is",
+                settings.present_mode
+            );
+            settings.present_mode = present_mode;
+        }
 
         #[cfg(target_arch = "wasm32")]
         let limits = [wgpu::Limits::downlevel_webgl2_defaults()
@@ -291,7 +322,7 @@ impl Compositor {
                     ),
                     required_features,
                     required_limits: required_limits.clone(),
-                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                    memory_hints: crate::device_memory_hints(),
                     trace: wgpu::Trace::Off,
                     experimental_features: wgpu::ExperimentalFeatures::disabled(
                     ),
@@ -325,6 +356,26 @@ impl Compositor {
         }
 
         Err(Error::RequestDeviceFailed(errors))
+    }
+}
+
+/// lume: the present mode to ask for, given the ones a surface has.
+///
+/// To configure a surface with one it does not have is fatal, and what it has
+/// depends on the backend: `Mailbox`, there in Vulkan, is not in GL. `Fifo` is
+/// the one they all have.
+fn supported_present_mode(
+    wanted: wgpu::PresentMode,
+    available: &[wgpu::PresentMode],
+) -> wgpu::PresentMode {
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo};
+
+    // `wgpu` settles the automatic ones by itself.
+    if matches!(wanted, AutoVsync | AutoNoVsync) || available.contains(&wanted)
+    {
+        wanted
+    } else {
+        Fifo
     }
 }
 
@@ -499,6 +550,19 @@ impl graphics::Compositor for Compositor {
         }
     }
 
+    fn is_damaged(
+        &mut self,
+        renderer: &mut Self::Renderer,
+        viewport: &Viewport,
+        background_color: Color,
+    ) -> bool {
+        renderer.is_damaged(background_color, viewport)
+    }
+
+    fn is_provisional(&self, renderer: &Self::Renderer) -> bool {
+        renderer.is_provisional()
+    }
+
     fn present(
         &mut self,
         renderer: &mut Self::Renderer,
@@ -507,13 +571,17 @@ impl graphics::Compositor for Compositor {
         background_color: Color,
         on_pre_present: impl FnOnce(),
     ) -> Result<(), compositor::SurfaceError> {
-        present(
+        let result = present(
             renderer,
             surface,
             viewport,
             background_color,
             on_pre_present,
-        )
+        );
+
+        renderer.set_shown(result.is_ok());
+
+        result
     }
 
     fn screenshot(
@@ -523,5 +591,144 @@ impl graphics::Compositor for Compositor {
         background_color: Color,
     ) -> Vec<u8> {
         renderer.screenshot(viewport, background_color)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_present_mode_the_surface_has_is_asked_for() {
+        use wgpu::PresentMode::*;
+
+        let vulkan = [Immediate, Mailbox, Fifo, FifoRelaxed];
+        let gl = [Fifo];
+
+        for wanted in vulkan {
+            assert_eq!(supported_present_mode(wanted, &vulkan), wanted);
+            assert_eq!(supported_present_mode(wanted, &gl), Fifo);
+        }
+
+        for wanted in [AutoVsync, AutoNoVsync] {
+            assert_eq!(supported_present_mode(wanted, &vulkan), wanted);
+            assert_eq!(supported_present_mode(wanted, &gl), wanted);
+        }
+    }
+
+    #[test]
+    fn large_allocations_cannot_pin_general_blocks() {
+        const EIGHT_MIB: u64 = 8 * 1024 * 1024;
+
+        let hints = crate::device_memory_hints();
+        match &hints {
+            wgpu::MemoryHints::Manual {
+                suballocated_device_memory_block_size,
+            } => {
+                assert!(
+                    suballocated_device_memory_block_size.start >= EIGHT_MIB
+                        && suballocated_device_memory_block_size.end
+                            <= EIGHT_MIB,
+                    "suballocated device block size must stay at 8 MiB so \
+                     startup avoids extra splits while 48 MiB and 14.1 MiB \
+                     captures both get dedicated blocks: {:?}",
+                    suballocated_device_memory_block_size
+                );
+            }
+            other => panic!(
+                "expected MemoryHints::Manual capped at 8 MiB, got {other:?}"
+            ),
+        }
+
+        // If a Vulkan adapter with allocator reports is present, verify end-to-end
+        // that dropping 48 MiB + 14.1 MiB textures returns reserved memory even
+        // when a tiny persistent texture is allocated right after them.
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            flags: wgpu::InstanceFlags::empty(),
+            ..Default::default()
+        });
+        let adapter = futures::executor::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            },
+        ))
+        .ok()
+        .or_else(|| {
+            futures::executor::block_on(instance.request_adapter(
+                &wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    force_fallback_adapter: true,
+                    compatible_surface: None,
+                },
+            ))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, _queue)) = futures::executor::block_on(
+            adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("memory_hints_test"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: hints,
+                trace: wgpu::Trace::Off,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            }),
+        ) else {
+            return;
+        };
+        let Some(_) = device.generate_allocator_report() else {
+            return;
+        };
+
+        let mk_tex = |label: &'static str, w: u32, h: u32, layers: u32| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: layers,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+
+        // Warm up general blocks like a running lume-bar.
+        let _warm = (
+            mk_tex("warm_1", 1024, 1024, 1),
+            mk_tex("warm_2", 1024, 1024, 1),
+            mk_tex("warm_3", 1024, 1024, 1),
+        );
+        let base_report = device.generate_allocator_report().unwrap();
+
+        let cap4k = mk_tex("capture_4k_atlas", 2048, 2048, 3);
+        let cap2 = mk_tex("capture_fhd_atlas", 1920, 1920, 1);
+        let _tiny = mk_tex("trailing_small_icon", 64, 64, 1);
+        let during_report = device.generate_allocator_report().unwrap();
+
+        drop((cap4k, cap2));
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+        let after_report = device.generate_allocator_report().unwrap();
+        assert!(
+            after_report.total_reserved_bytes
+                <= base_report.total_reserved_bytes + EIGHT_MIB,
+            "reserved VRAM did not return after dropping capture textures: \
+             base={} during={} after={}",
+            base_report.total_reserved_bytes,
+            during_report.total_reserved_bytes,
+            after_report.total_reserved_bytes,
+        );
     }
 }

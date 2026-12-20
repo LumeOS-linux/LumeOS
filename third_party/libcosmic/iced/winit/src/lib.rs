@@ -386,7 +386,8 @@ where
                                     (
                                         ControlFlow::WaitUntil(current),
                                         ControlFlow::WaitUntil(new),
-                                    ) if current < new && current > Instant::now() => {}
+                                    ) if current < new
+                                        && current > Instant::now() => {}
                                     (
                                         ControlFlow::WaitUntil(target),
                                         ControlFlow::Wait,
@@ -797,6 +798,13 @@ async fn run_instance<P>(
 
     let mut ui_caches = FxHashMap::default();
     let mut user_interfaces = ManuallyDrop::new(FxHashMap::default());
+    // lume: what is left of the interfaces of the windows no message has
+    // changed. They are built when there is something to do for them.
+    let mut asleep: FxHashMap<window::Id, user_interface::Cache> =
+        FxHashMap::default();
+    // lume: the widgets of any window may be in another state (focused,
+    // scrolled) since the last message: the next one changes them all.
+    let mut operated = false;
     let mut clipboard = Clipboard::unconnected();
     let mut cur_dnd_surface: Option<window::Id> = None;
 
@@ -867,6 +875,60 @@ async fn run_instance<P>(
         };
     }
 
+    macro_rules! wake {
+        ($id:expr, $window:expr) => {
+            if let Some(cache) = asleep.remove(&$id) {
+                let _ = user_interfaces.insert(
+                    $id,
+                    build_user_interface(
+                        &program,
+                        cache,
+                        &mut $window.renderer,
+                        $window.state.logical_size(),
+                        $id,
+                        $window.raw.clone(),
+                        $window.prev_dnd_destination_rectangles_count,
+                        &mut $window.autosize,
+                        &mut clipboard,
+                    ),
+                );
+            }
+        };
+    }
+
+    macro_rules! wake_all {
+        () => {
+            if !asleep.is_empty() {
+                for (id, window) in window_manager.iter_mut() {
+                    wake!(id, window);
+                }
+                asleep.clear();
+            }
+        };
+    }
+
+    // lume: the frame did not get through. The clock brings the next one, see
+    // `Retry`.
+    macro_rules! retry {
+        ($id:expr, $window:expr, $error:expr) => {
+            let now = Instant::now();
+            let at = $window
+                .retry
+                .failed(now, $error == compositor::SurfaceError::Timeout);
+
+            if $window.retry.is_first() {
+                log::error!("Error {:?} when presenting surface.", $error);
+            }
+            if $window.retry.is_hopeless(now) {
+                platform_specific_handler
+                    .give_up($id, $window.raw.rwh_06_window_handle());
+            }
+            let _ = control_sender.start_send(Control::ChangeFlow(
+                winit::event_loop::ControlFlow::WaitUntil(at),
+            ));
+        };
+    }
+
     'next_event: loop {
         // Empty the queue if possible
         let event = if let Ok(event) = event_receiver.try_recv() {
@@ -878,6 +940,17 @@ async fn run_instance<P>(
         let Some(event) = event else {
             break;
         };
+
+        // Any other event knows whom it needs. The pointer's are the many: on a
+        // layer surface each one is `PlatformSpecific`.
+        match &event {
+            Event::StartDnd => wake_all!(),
+            Event::UserEvent(action) if needs_interfaces(action) => {
+                wake_all!();
+                operated = true;
+            }
+            _ => {}
+        }
 
         match event {
             Event::WindowCreated {
@@ -963,6 +1036,7 @@ async fn run_instance<P>(
 
                 let logical_size = window.state.logical_size();
 
+                let _ = asleep.remove(&id);
                 let _ = user_interfaces.insert(
                     id,
                     build_user_interface(
@@ -973,6 +1047,7 @@ async fn run_instance<P>(
                         id,
                         window.raw.clone(),
                         window.prev_dnd_destination_rectangles_count,
+                        &mut window.autosize,
                         &mut clipboard,
                     ),
                 );
@@ -1016,7 +1091,12 @@ async fn run_instance<P>(
             }) => {
                 let now = Instant::now();
 
-                for (_id, window) in window_manager.iter_mut() {
+                for (id, window) in window_manager.iter_mut() {
+                    if window.retry.take_due(now) {
+                        window.raw.request_redraw();
+                        platform_specific_handler
+                            .draw_now(id, window.raw.rwh_06_window_handle());
+                    }
                     if let Some(redraw_at) = window.redraw_at
                         && redraw_at <= now
                     {
@@ -1035,7 +1115,15 @@ async fn run_instance<P>(
                 }
             }
             Event::UserEvent(action) => {
+                let operates = matches!(action, Action::Widget(_));
                 let exited = run_action!(action);
+                if operates {
+                    // What it focused or scrolled shows, though no message may
+                    // come after it.
+                    for (_id, window) in window_manager.iter_mut() {
+                        window.raw.request_redraw();
+                    }
+                }
                 if exited {
                     runtime.track(None.into_iter());
                 }
@@ -1052,6 +1140,11 @@ async fn run_instance<P>(
                     continue;
                 };
                 window.redraw_requested = false;
+                // lume: the last frame failed, see `Retry`.
+                if window.retry.is_waiting(Instant::now()) {
+                    continue;
+                }
+                wake!(id, window);
 
                 if !window.state.is_ready() {
                     control_sender
@@ -1088,8 +1181,12 @@ async fn run_instance<P>(
                     continue;
                 }
 
+                let mut reconfigured = false;
+
                 // Window was resized between redraws
                 if window.surface_version != window.state.surface_version() {
+                    reconfigured = true;
+
                     let ui = user_interfaces
                         .remove(&id)
                         .expect("Remove user interface");
@@ -1132,6 +1229,10 @@ async fn run_instance<P>(
                         &mut messages,
                     );
 
+                    if state.has_layout_changed() {
+                        window.autosize.laid_out();
+                    }
+
                     if message_count == messages.len()
                         && !state.has_layout_changed()
                     {
@@ -1150,16 +1251,26 @@ async fn run_instance<P>(
                     redraw_count += 1;
 
                     if !messages.is_empty() {
-                        let caches: FxHashMap<_, _> =
+                        let mut caches: FxHashMap<_, _> =
                             ManuallyDrop::into_inner(user_interfaces)
                                 .into_iter()
                                 .map(|(id, interface)| {
                                     (id, interface.into_cache())
                                 })
                                 .collect();
+                        caches.extend(asleep.drain());
 
-                        let actions =
+                        let (actions, changed) =
                             update(&mut program, &mut runtime, &mut messages);
+                        let changed =
+                            changed.filter(|_| !std::mem::take(&mut operated));
+                        // It is about to be drawn, whoever was changed.
+                        let is_changed = |window: window::Id| {
+                            window == id
+                                || changed
+                                    .as_ref()
+                                    .is_none_or(|ids| ids.contains(&window))
+                        };
 
                         user_interfaces =
                             ManuallyDrop::new(build_user_interfaces(
@@ -1167,6 +1278,8 @@ async fn run_instance<P>(
                                 &mut window_manager,
                                 caches,
                                 &mut clipboard,
+                                is_changed,
+                                &mut asleep,
                             ));
 
                         for action in actions {
@@ -1176,13 +1289,22 @@ async fn run_instance<P>(
                                 proxy.send_action(action);
                                 continue;
                             }
+                            if needs_interfaces(&action) {
+                                wake_all!();
+                                operated = true;
+                            }
 
                             _ = run_action!(action);
                         }
 
+                        let operated = std::mem::take(&mut operated);
                         for (window_id, window) in window_manager.iter_mut() {
                             // We are already redrawing this window
-                            if window_id == id {
+                            if window_id == id
+                                || !(operated
+                                    || window.autosize.is_on()
+                                    || is_changed(window_id))
+                            {
                                 continue;
                             }
 
@@ -1256,16 +1378,54 @@ async fn run_instance<P>(
 
                 window.draw_preedit();
 
+                platform_specific_handler.before_frame(
+                    id,
+                    window.raw.rwh_06_window_handle(),
+                    window.state.logical_size(),
+                );
+
+                // lume: the frame on screen is this very one. The surface is
+                // committed all the same: the frame callback that paces the
+                // window only comes after a commit.
+                if window.keeps_frames
+                    && !reconfigured
+                    && !current_compositor.is_damaged(
+                        &mut window.renderer,
+                        window.state.viewport(),
+                        window.state.background_color(),
+                    )
+                {
+                    window.raw.pre_present_notify();
+
+                    if platform_specific_handler
+                        .commit_unchanged(id, window.raw.rwh_06_window_handle())
+                    {
+                        window.retry.presented();
+                        continue;
+                    }
+                }
+
                 let present_span = debug::present(id);
+                let mut is_sent = false;
                 match current_compositor.present(
                     &mut window.renderer,
                     &mut window.surface,
                     window.state.viewport(),
                     window.state.background_color(),
-                    || window.raw.pre_present_notify(),
+                    || {
+                        is_sent = true;
+                        window.raw.pre_present_notify();
+                    },
                 ) {
                     Ok(()) => {
                         present_span.finish();
+                        window.retry.presented();
+
+                        if current_compositor.is_provisional(&window.renderer) {
+                            window.request_redraw(
+                                core::window::RedrawRequest::NextFrame,
+                            );
+                        }
                     }
                     Err(error) => match error {
                         compositor::SurfaceError::OutOfMemory => {
@@ -1294,20 +1454,21 @@ async fn run_instance<P>(
                                 );
                             }
 
-                            window.raw.request_redraw();
+                            // lume: this one was presented, though it did not
+                            // fit. Its frame callback is on the way.
+                            if is_sent
+                                && error == compositor::SurfaceError::Outdated
+                            {
+                                window.retry.presented();
+                                window.raw.request_redraw();
+                            } else {
+                                retry!(id, window, error);
+                            }
                         }
                         _ => {
                             present_span.finish();
 
-                            log::error!(
-                                "Error {error:?} when \
-                                        presenting surface."
-                            );
-
-                            // Try rendering all windows again next frame.
-                            for (_id, window) in window_manager.iter_mut() {
-                                window.raw.request_redraw();
-                            }
+                            retry!(id, window, error);
                         }
                     },
                 }
@@ -1410,12 +1571,20 @@ async fn run_instance<P>(
                 }
 
                 let mut uis_stale = false;
+                // Who had something to say: a widget that publishes a message
+                // counts on being drawn after it (a button let go).
+                let mut told = Vec::new();
                 let mut resized = false;
                 for (id, window) in window_manager.iter_mut() {
-                    if skip && !window.resize_enabled {
+                    if skip && !window.autosize.is_due() {
                         continue;
                     }
-                    let interact_span = debug::interact(id);
+                    if asleep.contains_key(&id) {
+                        if !events.iter().any(|(to, _)| *to == Some(id)) {
+                            continue;
+                        }
+                        wake!(id, window);
+                    }
                     let mut window_events = vec![];
 
                     events.retain(|(window_id, event)| {
@@ -1427,12 +1596,22 @@ async fn run_instance<P>(
                         }
                     });
                     #[cfg(wayland_platform)]
-                    window_events.push(core::Event::PlatformSpecific(
-                        core::event::PlatformSpecific::Wayland(
-                            core::event::wayland::Event::RequestResize,
-                        ),
-                    ));
+                    if window.autosize.ask() {
+                        window_events.push(core::Event::PlatformSpecific(
+                            core::event::PlatformSpecific::Wayland(
+                                core::event::wayland::Event::RequestResize,
+                            ),
+                        ));
+                    }
+                    // What happened is another window's affair.
+                    if window_events.is_empty()
+                        && !cfg!(feature = "unconditional-rendering")
+                    {
+                        continue;
+                    }
 
+                    let interact_span = debug::interact(id);
+                    let message_count = messages.len();
                     let (ui_state, statuses) = user_interfaces
                         .get_mut(&id)
                         .expect("Get user interface")
@@ -1443,7 +1622,14 @@ async fn run_instance<P>(
                             &mut clipboard,
                             &mut messages,
                         );
-                    let mut needs_redraw = !messages.is_empty();
+                    if messages.len() > message_count {
+                        told.push(id);
+                    }
+                    if ui_state.has_layout_changed() {
+                        window.autosize.laid_out();
+                    }
+                    // Whoever is changed by the messages is drawn after that.
+                    let mut needs_redraw = false;
                     if let Some(requested_size) =
                         clipboard.requested_logical_size.lock().unwrap().take()
                     {
@@ -1454,13 +1640,12 @@ async fn run_instance<P>(
                             );
 
                         let physical_size = window.state.physical_size();
-                        if requested_physical_size.width != physical_size.width
-                            || requested_physical_size.height
-                                != physical_size.height
+                        if window.autosize.needs(requested_size)
+                            && (requested_physical_size.width
+                                != physical_size.width
+                                || requested_physical_size.height
+                                    != physical_size.height)
                         {
-                            // FIXME what to do when we are stuck in a configure event/resize request loop
-                            // We don't have control over how winit handles this.
-                            window.resize_enabled = true;
                             resized = true;
                             needs_redraw = true;
                             let s = winit::dpi::Size::Logical(
@@ -1552,23 +1737,39 @@ async fn run_instance<P>(
                 }
 
                 if !messages.is_empty() || uis_stale {
-                    let cached_interfaces: FxHashMap<_, _> =
+                    let mut cached_interfaces: FxHashMap<_, _> =
                         ManuallyDrop::into_inner(user_interfaces)
                             .into_iter()
                             .map(|(id, ui)| (id, ui.into_cache()))
                             .collect();
+                    cached_interfaces.extend(asleep.drain());
 
-                    let actions =
+                    let (actions, changed) =
                         update(&mut program, &mut runtime, &mut messages);
+                    let changed = changed.filter(|_| {
+                        !std::mem::take(&mut operated) && !uis_stale
+                    });
+                    let is_changed = |window: window::Id| {
+                        told.contains(&window)
+                            || changed
+                                .as_ref()
+                                .is_none_or(|ids| ids.contains(&window))
+                    };
 
                     user_interfaces = ManuallyDrop::new(build_user_interfaces(
                         &program,
                         &mut window_manager,
                         cached_interfaces,
                         &mut clipboard,
+                        is_changed,
+                        &mut asleep,
                     ));
 
                     for action in actions {
+                        if needs_interfaces(&action) {
+                            wake_all!();
+                            operated = true;
+                        }
                         let exited = run_action!(action);
                         if exited {
                             runtime.track(None.into_iter());
@@ -1580,12 +1781,23 @@ async fn run_instance<P>(
                             || dnd_surface_id == Some(id)
                     });
 
-                    for (_id, window) in window_manager.iter_mut() {
-                        window.raw.request_redraw();
+                    let operated = std::mem::take(&mut operated);
+                    for (id, window) in window_manager.iter_mut() {
+                        if operated
+                            || window.autosize.is_on()
+                            || is_changed(id)
+                        {
+                            window.raw.request_redraw();
+                        }
                     }
                 }
 
-                for (_id, window) in window_manager.iter_mut() {
+                for (id, window) in window_manager.iter_mut() {
+                    if window.retry.take_due(Instant::now()) {
+                        window.raw.request_redraw();
+                        platform_specific_handler
+                            .draw_now(id, window.raw.rwh_06_window_handle());
+                    }
                     if let Some(redraw_at) = window.redraw_at
                         && redraw_at <= Instant::now()
                     {
@@ -1692,6 +1904,8 @@ async fn run_instance<P>(
                     },
                 )
                 .await;
+                // What it built is new.
+                asleep.retain(|id, _| !user_interfaces.contains_key(id));
             }
             Event::StartDnd => {
                 let compositor = match compositor.as_mut() {
@@ -2022,6 +2236,7 @@ fn build_user_interface<'a, P: Program>(
     id: window::Id,
     raw: Arc<dyn winit::window::Window>,
     prev_dnd_destination_rectangles_count: usize,
+    autosize: &mut window::Autosize,
     clipboard: &mut Clipboard,
 ) -> UserInterface<'a, P::Message, P::Theme, P::Renderer>
 where
@@ -2032,7 +2247,9 @@ where
     view_span.finish();
 
     let layout_span = debug::layout(id);
+    let _ = runtime::window::take_autosizes();
     let user_interface = UserInterface::build(view, size, cache, renderer);
+    autosize.built(runtime::window::take_autosizes());
     layout_span.finish();
 
     let dnd_rectangles = user_interface
@@ -2053,16 +2270,22 @@ fn update<P: Program, E: Executor>(
     program: &mut program::Instance<P>,
     runtime: &mut Runtime<E, Proxy<P::Message>, Action<P::Message>>,
     messages: &mut Vec<P::Message>,
-) -> Vec<Action<P::Message>>
+) -> (Vec<Action<P::Message>>, Option<Vec<window::Id>>)
 where
     P::Theme: theme::Base,
 {
     use futures::futures;
 
     let mut actions = Vec::new();
+    let mut changed = (!messages.is_empty()).then(Vec::new);
 
     for message in messages.drain(..) {
+        let _ = runtime::window::take_changed();
         let task = runtime.enter(|| program.update(message));
+        match (runtime::window::take_changed(), &mut changed) {
+            (Some(ids), Some(changed)) => changed.extend(ids),
+            _ => changed = None,
+        }
 
         if let Some(mut stream) = runtime::task::into_stream(task) {
             let waker = futures::task::noop_waker_ref();
@@ -2091,7 +2314,18 @@ where
 
     runtime.track(recipes);
 
-    actions
+    (actions, changed)
+}
+
+/// Whether the interfaces of all windows have to be there for an action, which
+/// may leave any of them in another state.
+fn needs_interfaces<Message>(action: &Action<Message>) -> bool {
+    matches!(
+        action,
+        Action::Widget(_)
+            | Action::Reload
+            | Action::Window(runtime::window::Action::RelayoutAll)
+    )
 }
 
 fn run_action<'a, P, C>(
@@ -2171,8 +2405,12 @@ where
                 }
                 let proxy = clipboard.proxy();
                 #[cfg(wayland_platform)]
-                platform_specific
-                    .send_wayland(platform_specific::Action::RemoveWindow(id));
+                {
+                    platform_specific.send_wayland(
+                        platform_specific::Action::RemoveWindow(id),
+                    );
+                    platform_specific.window_closed(id);
+                }
                 if let Some(window) = window_manager.remove(id) {
                     clipboard.register_dnd_destination(
                         DndSurface(Arc::new(Box::new(window.raw.clone()))),
@@ -2591,6 +2829,13 @@ where
                     );
                 }
             }
+            image::Action::Evict(ids) => {
+                use core::Renderer as _;
+
+                if let Some((_id, window)) = window_manager.iter_mut().next() {
+                    window.renderer.evict_images(&ids);
+                }
+            }
         },
         Action::LoadFont { bytes, channel } => {
             if let Some(compositor) = compositor {
@@ -2619,6 +2864,7 @@ where
                         id,
                         window.raw.clone(),
                         window.prev_dnd_destination_rectangles_count,
+                        &mut window.autosize,
                         clipboard,
                     ),
                 );
@@ -2654,6 +2900,28 @@ where
                 clipboard.set_action(a);
             }
         },
+        #[cfg(wayland_platform)]
+        Action::PlatformSpecific(
+            iced_runtime::platform_specific::Action::Wayland(
+                iced_runtime::platform_specific::wayland::Action::Motion(
+                    id,
+                    motion,
+                    arrived,
+                ),
+            ),
+        ) => {
+            let window = window_manager.get(id).map(|window| &window.raw);
+
+            if platform_specific.start_motion(
+                id,
+                window.map(|raw| raw.rwh_06_window_handle()),
+                motion,
+                arrived,
+            ) && let Some(raw) = window
+            {
+                raw.request_redraw();
+            }
+        }
         Action::PlatformSpecific(a) => {
             platform_specific.send_action(a);
         }
@@ -2667,13 +2935,22 @@ pub fn build_user_interfaces<'a, P: Program, C>(
     window_manager: &mut WindowManager<P, C>,
     mut cached_user_interfaces: FxHashMap<window::Id, user_interface::Cache>,
     clipboard: &mut Clipboard,
+    is_changed: impl Fn(window::Id) -> bool,
+    asleep: &mut FxHashMap<window::Id, user_interface::Cache>,
 ) -> FxHashMap<window::Id, UserInterface<'a, P::Message, P::Theme, P::Renderer>>
 where
     C: Compositor<Renderer = P::Renderer>,
     P::Theme: theme::Base,
 {
+    // One that sizes itself to its contents is always asked what it needs.
+    let is_changed = |id: window::Id, window: &window::Window<P, C>| {
+        window.autosize.is_on() || is_changed(id)
+    };
+
     for (id, window) in window_manager.iter_mut() {
-        window.state.synchronize(program, id, window.raw.as_ref());
+        if is_changed(id, window) {
+            window.state.synchronize(program, id, window.raw.as_ref());
+        }
     }
 
     debug::theme_changed(|| {
@@ -2686,6 +2963,10 @@ where
         .iter_mut()
         .filter_map(|(id, window)| {
             let cache = cached_user_interfaces.remove(&id)?;
+            if !is_changed(id, window) {
+                let _ = asleep.insert(id, cache);
+                return None;
+            }
 
             Some((
                 id,
@@ -2697,6 +2978,7 @@ where
                     id,
                     window.raw.clone(),
                     window.prev_dnd_destination_rectangles_count,
+                    &mut window.autosize,
                     clipboard,
                 ),
             ))

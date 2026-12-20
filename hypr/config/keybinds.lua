@@ -94,6 +94,8 @@ hl.bind("CONTROL + SHIFT + Escape",      hl.dsp.global("lume:procs-toggle"), { d
 hl.bind(mainMod .. " + ALT + F",         hl.dsp.global("lume:fps-toggle"), { description = "FPS monitor overlay" })
 hl.bind(mainMod .. " + SHIFT + Escape",  hl.dsp.exec_cmd(TERMINAL .. " -e btop"))
 hl.bind(mainMod .. " + Space",           hl.dsp.exec_cmd(BIN .. "lume-launcher-ui toggle"), { description = "Launcher" })
+hl.bind("XF86LaunchA",                   hl.dsp.exec_cmd(BIN .. "lume-launchpad toggle"),   { description = "Launchpad (All Apps)" })
+hl.bind(mainMod .. " + G",               hl.dsp.exec_cmd(BIN .. "lume-launchpad toggle"),   { description = "Launchpad (All Apps)" })
 -- Super+Tab / Super+Shift+Tab: second window switcher (or Desktop Overview, configurable in Settings → Window Switcher)
 hl.bind(mainMod .. " + Tab",             hl.dsp.global("lume:super-switcher-next"), { description = "Super window switcher (hold Super, Tab steps) or Overview" })
 hl.bind(mainMod .. " + SHIFT + Tab",     hl.dsp.global("lume:super-switcher-prev"), { description = "Super window switcher, backwards" })

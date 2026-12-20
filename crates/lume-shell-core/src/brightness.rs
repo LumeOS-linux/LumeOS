@@ -17,12 +17,14 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use crate::hypr::publish;
 
@@ -107,10 +109,61 @@ async fn read_ddc(bus: u32) -> (Option<f32>, Option<f32>) {
     (parse_vcp(&text, VCP_BRIGHTNESS), parse_vcp(&text, VCP_CONTRAST))
 }
 
+/// Short coalescing window for [`outputs`]: simultaneous callers (e.g.
+/// `display::on_warm` and `cc::on_warm` at startup) share one `ddcutil` probe
+/// instead of racing on the I²C bus.
+const OUTPUTS_COALESCE: Duration = Duration::from_secs(2);
+
+struct OutputsCache {
+    probe: AsyncMutex<()>,
+    epoch: AtomicU64,
+    cached: Mutex<Option<(Instant, Vec<Output>)>>,
+}
+
+impl OutputsCache {
+    fn new() -> Self {
+        Self { probe: AsyncMutex::new(()), epoch: AtomicU64::new(0), cached: Mutex::new(None) }
+    }
+
+    fn invalidate(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    async fn get_or_probe<F, Fut>(&self, ttl: Duration, probe: F) -> Vec<Output>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Vec<Output>>,
+    {
+        let _guard = self.probe.lock().await;
+        if let Some((at, list)) = self.cached.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && at.elapsed() < ttl
+        {
+            return list.clone();
+        }
+        let start_epoch = self.epoch.load(Ordering::SeqCst);
+        let fresh = probe().await;
+        if self.epoch.load(Ordering::SeqCst) == start_epoch {
+            *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), fresh.clone()));
+        }
+        fresh
+    }
+}
+
+fn outputs_cache() -> &'static OutputsCache {
+    static CACHE: OnceLock<OutputsCache> = OnceLock::new();
+    CACHE.get_or_init(OutputsCache::new)
+}
+
 /// Every output with a brightness control, read now (external ones take
-/// ~0.2 s each: call when a popup opens, not on a timer). A monitor that
+/// ~0.2 s each: call when a popup opens, not on a timer). Concurrent callers
+/// share a single `ddcutil` probe for [`OUTPUTS_COALESCE`]. A monitor that
 /// does not answer DDC/CI is not among them.
 pub async fn outputs() -> Vec<Output> {
+    outputs_cache().get_or_probe(OUTPUTS_COALESCE, probe_outputs).await
+}
+
+async fn probe_outputs() -> Vec<Output> {
     let mut out: Vec<Output> = internal().into_iter().collect();
     let Some(detect) = run("ddcutil", &["detect", "--brief"]).await else { return out };
     for block in detect.split("\n\n") {
@@ -179,6 +232,7 @@ fn write(bus: Option<u32>, vcp: u8, v: f32) {
     if crate::observer::on() {
         return;
     }
+    outputs_cache().invalidate();
     let pct = (v.clamp(0.0, 1.0) * 100.0).round() as i32;
     let queue = if bus.is_some() { &DDC_WRITES } else { &BACKLIGHT_WRITES };
     let lock = || queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -772,5 +826,93 @@ mod tests {
 
         assert!(parse_introspect_child_nodes("<node/>").is_empty());
         assert!(parse_introspect_child_nodes("<node name=\"/outputs\"></node>").is_empty());
+    }
+
+    #[tokio::test]
+    async fn outputs_coalesces_concurrent_probes_and_refreshes_on_invalidation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = OutputsCache::new();
+        let calls = AtomicUsize::new(0);
+        let probe = || async {
+            let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            vec![Output {
+                id: format!("bus-{n}"),
+                name: "Test".into(),
+                connector: "HDMI-A-1".into(),
+                value: 0.5,
+                contrast: None,
+                bus: Some(n as u32),
+            }]
+        };
+        let (a, b) = tokio::join!(
+            cache.get_or_probe(OUTPUTS_COALESCE, probe),
+            cache.get_or_probe(OUTPUTS_COALESCE, probe),
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "concurrent callers must share one ddcutil probe");
+        assert_eq!(a, b);
+
+        // Invalidation (e.g. after brightness::write) forces a fresh probe.
+        cache.invalidate();
+        let c = cache.get_or_probe(OUTPUTS_COALESCE, probe).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(c[0].id, "bus-2");
+    }
+
+    #[tokio::test]
+    async fn in_flight_probe_does_not_cache_stale_value_after_invalidation() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let cache = Arc::new(OutputsCache::new());
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let c1 = cache.clone();
+        let e1 = entered.clone();
+        let r1 = release.clone();
+        let n1 = calls.clone();
+        let first = tokio::spawn(async move {
+            c1.get_or_probe(OUTPUTS_COALESCE, move || async move {
+                n1.fetch_add(1, Ordering::SeqCst);
+                e1.notify_one();
+                r1.notified().await;
+                vec![Output {
+                    id: "stale".into(),
+                    name: "Stale".into(),
+                    connector: "HDMI-A-1".into(),
+                    value: 0.2,
+                    contrast: None,
+                    bus: Some(1),
+                }]
+            })
+            .await
+        });
+
+        // Wait until the first probe is in flight, then invalidate (simulating write()).
+        entered.notified().await;
+        cache.invalidate();
+        release.notify_one();
+        let stale = first.await.unwrap();
+        assert_eq!(stale[0].id, "stale");
+
+        // The next caller must NOT receive the stale probe's cached result.
+        let fresh = cache
+            .get_or_probe(OUTPUTS_COALESCE, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                vec![Output {
+                    id: "fresh".into(),
+                    name: "Fresh".into(),
+                    connector: "HDMI-A-1".into(),
+                    value: 0.8,
+                    contrast: None,
+                    bus: Some(1),
+                }]
+            })
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fresh[0].id, "fresh");
     }
 }

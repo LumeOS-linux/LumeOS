@@ -158,6 +158,13 @@ pub enum Message {
     Close(close::Msg),
     Watch(watch::Msg),
     Drag,
+    /// The window's traffic lights (`lume_ui::lights`): the pointer over
+    /// them, the window's focus, a light pressed.
+    Lights(lume_ui::lights::Event),
+    /// The `⌄` at the header's right end: the compositor's window menu.
+    WindowMenu,
+    /// A double-click on the header: maximized ↔ not.
+    ToggleMaximize,
     MenuToggle,
     MenuClose,
     /// A menu item: closes the menu, then does the item's message.
@@ -202,6 +209,8 @@ pub struct App {
     close: close::State,
     watcher: watch::Watcher,
     session: session::State,
+    /// The traffic lights' state: the window's focus, the pointer on them.
+    lights: lume_ui::lights::State,
 }
 
 impl App {
@@ -503,7 +512,18 @@ impl App {
             .push(lume_ui::header_button(lume_ui::icons::more(), self.menu, Message::MenuToggle))
             .spacing(2)
             .align_y(Alignment::Center);
-        lume_ui::header_bar(start.into(), center, end.into(), Message::Drag)
+        // The window's frame (the compositor leaves `org.lumeos.*` windows to
+        // the app): the lights at the left end, the window menu's `⌄` at the right.
+        let dark = cosmic::theme::active().cosmic().is_dark;
+        lume_ui::header_bar_framed(
+            lume_ui::lights::view(self.lights, dark, Message::Lights),
+            start.into(),
+            center,
+            end.into(),
+            lume_ui::lights::window_menu_button(dark, Message::WindowMenu),
+            Message::Drag,
+            Message::ToggleMaximize,
+        )
     }
 }
 
@@ -550,6 +570,7 @@ impl Application for App {
             close: close::State::default(),
             watcher: watch::Watcher::new(),
             session: session::State::default(),
+            lights: lume_ui::lights::State::default(),
         };
         if let Some(restored) = session::restore(&app.config, ZOOM_MIN, ZOOM_MAX) {
             app.zoom = restored.zoom;
@@ -713,6 +734,7 @@ impl Application for App {
                 _ => None,
             }),
             watch::subscription().map(Message::Watch),
+            lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
         ];
         if self.close.is_open() {
             subscriptions.push(close::escape_subscription().map(Message::Close));
@@ -948,6 +970,22 @@ impl App {
                 }
             },
             Message::Drag => return self.core.drag(None),
+            Message::Lights(event) => match self.lights.update(event) {
+                // As the compositor's close: unsaved changes ask first.
+                Some(lume_ui::lights::Light::Close) => return self.update(Message::Quit),
+                Some(lume_ui::lights::Light::Minimize) => {
+                    self.lights.hovered = false;
+                    lume_ui::lights::minimize();
+                }
+                Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
+                None => {}
+            },
+            Message::WindowMenu => lume_ui::lights::window_menu(),
+            Message::ToggleMaximize => {
+                if let Some(id) = self.core.main_window_id() {
+                    return window::toggle_maximize(id);
+                }
+            }
             Message::ContextMenu(open) => self.context_open = open,
             Message::ContextAction(edit) => {
                 self.context_open = false;

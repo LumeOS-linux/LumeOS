@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cosmic::iced::futures::{SinkExt, channel::mpsc as futures_mpsc, executor};
+use cosmic::iced::futures::channel::mpsc as futures_mpsc;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Point, Subscription, stream};
 use cosmic::Element;
 use cosmic::widget;
@@ -24,8 +24,6 @@ use lume_ui::symbol::Symbol;
 use lume_ui::text::Style::Body;
 use cosmic_files::location::Location;
 use cosmic_files::mounter::{MounterItem, MounterItems, MounterKey};
-use notify_debouncer_full::new_debouncer;
-use notify_debouncer_full::notify::{self};
 
 use crate::Message;
 use crate::layout::Layout;
@@ -210,49 +208,61 @@ fn join_lines(lines: Vec<String>) -> String {
 }
 
 fn write_atomic(file: &Path, content: &str) -> Result<(), String> {
-    let parent = file.parent().ok_or_else(|| "invalid bookmarks path".to_string())?;
-    std::fs::create_dir_all(parent)
-        .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
-    let tmp = parent.join(format!(".bookmarks.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, content)
-        .map_err(|err| format!("failed to write {}: {err}", tmp.display()))?;
-    if let Err(err) = std::fs::rename(&tmp, file) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("failed to replace {}: {err}", file.display()));
-    }
-    Ok(())
+    crate::persist::write_atomic(file, content.as_bytes())
+}
+
+fn update_bookmarks_file<T>(
+    file: &Path,
+    f: impl FnOnce(&str) -> Result<(String, T), String>,
+) -> Result<T, String> {
+    let lock = crate::persist::sibling_lock(file)?;
+    crate::persist::with_lock(&lock, || {
+        let current = std::fs::read_to_string(file).unwrap_or_default();
+        let (updated, value) = f(&current)?;
+        write_atomic(file, &updated)?;
+        Ok(value)
+    })
+}
+
+fn rename_bookmark_in(file: &Path, target: &Path, new_name: &str) -> Result<(), String> {
+    update_bookmarks_file(file, |current| Ok((rewrite_bookmarks_rename(current, target, new_name), ())))
+}
+
+fn toggle_bookmark_in(file: &Path, path: &Path) -> Result<bool, String> {
+    update_bookmarks_file(file, |current| {
+        if parse_bookmarks(current).iter().any(|(p, _)| same_dir(p, path)) {
+            return Ok((rewrite_bookmarks_remove(current, path), false));
+        }
+        let url =
+            url::Url::from_file_path(path).map_err(|()| "bookmark path must be absolute".to_string())?;
+        let mut lines: Vec<String> =
+            current.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect();
+        lines.push(url.to_string());
+        Ok((join_lines(lines), true))
+    })
+}
+
+fn remove_bookmark_in(file: &Path, target: &Path) -> Result<(), String> {
+    update_bookmarks_file(file, |current| Ok((rewrite_bookmarks_remove(current, target), ())))
 }
 
 /// Persists a renamed bookmark label in GTK's bookmarks file atomically.
 pub fn rename_bookmark(target: &Path, new_name: &str) -> Result<(), String> {
     let file = bookmarks_file().ok_or_else(|| "config directory unavailable".to_string())?;
-    let current = std::fs::read_to_string(&file).unwrap_or_default();
-    let updated = rewrite_bookmarks_rename(&current, target, new_name);
-    write_atomic(&file, &updated)
+    rename_bookmark_in(&file, target, new_name)
 }
 
-/// Removes a bookmark from GTK's bookmarks file atomically.
 /// Adds `path` to the GTK bookmarks, or removes it when already there (the
 /// folder menu's Add to / Remove from Bookmarks). `Ok(true)` when added.
 pub fn toggle_bookmark(path: &Path) -> Result<bool, String> {
     let file = bookmarks_file().ok_or_else(|| "XDG config directory unavailable".to_string())?;
-    let current = std::fs::read_to_string(&file).unwrap_or_default();
-    if parse_bookmarks(&current).iter().any(|(p, _)| same_dir(p, path)) {
-        write_atomic(&file, &rewrite_bookmarks_remove(&current, path))?;
-        return Ok(false);
-    }
-    let url = url::Url::from_file_path(path).map_err(|()| "bookmark path must be absolute".to_string())?;
-    let mut lines: Vec<String> = current.lines().filter(|l| !l.trim().is_empty()).map(str::to_string).collect();
-    lines.push(url.to_string());
-    write_atomic(&file, &join_lines(lines))?;
-    Ok(true)
+    toggle_bookmark_in(&file, path)
 }
 
+/// Removes a bookmark from GTK's bookmarks file atomically.
 pub fn remove_bookmark(target: &Path) -> Result<(), String> {
     let file = bookmarks_file().ok_or_else(|| "config directory unavailable".to_string())?;
-    let current = std::fs::read_to_string(&file).unwrap_or_default();
-    let updated = rewrite_bookmarks_remove(&current, target);
-    write_atomic(&file, &updated)
+    remove_bookmark_in(&file, target)
 }
 
 /// Watches `$XDG_CONFIG_HOME/gtk-3.0` via inotify (zero polling) so bookmarks
@@ -264,7 +274,7 @@ pub fn bookmarks_subscription() -> Subscription<()> {
     };
     Subscription::run_with((TypeId::of::<BookmarksWatch>(), config_dir), |(_, config_dir)| {
         let config_dir = config_dir.clone();
-        stream::channel(8, move |mut out: futures_mpsc::Sender<()>| async move {
+        stream::channel(8, move |out: futures_mpsc::Sender<()>| async move {
             let gtk_dir = config_dir.join("gtk-3.0");
             let watch_dir = if gtk_dir.is_dir() {
                 gtk_dir.clone()
@@ -275,49 +285,27 @@ pub fn bookmarks_subscription() -> Subscription<()> {
                 return;
             };
             let watching_gtk = watch_dir == gtk_dir;
-            let mut cb_out = out.clone();
-            let debouncer = new_debouncer(
+            crate::watch::run_flag_watcher(
+                watch_dir,
                 BOOKMARK_WATCH_DEBOUNCE,
-                Some(BOOKMARK_WATCH_DEBOUNCE),
-                move |res: notify_debouncer_full::DebounceEventResult| match res {
-                    Ok(events) => {
-                        let relevant = events.into_iter().any(|ev| {
-                            if matches!(ev.kind, notify::EventKind::Access(_)) {
-                                return false;
-                            }
-                            ev.event.paths.iter().any(|p| {
-                                let name = p.file_name().and_then(|n| n.to_str());
-                                if watching_gtk {
-                                    name == Some("bookmarks")
-                                } else {
-                                    name == Some("gtk-3.0") || name == Some("bookmarks")
-                                }
-                            })
-                        });
-                        if relevant {
-                            let _ = executor::block_on(cb_out.send(()));
+                "bookmarks",
+                move |ev| {
+                    if matches!(ev.kind, notify::EventKind::Access(_)) {
+                        return false;
+                    }
+                    ev.paths.iter().any(|p| {
+                        let name = p.file_name().and_then(|n| n.to_str());
+                        if watching_gtk {
+                            name == Some("bookmarks")
+                        } else {
+                            name == Some("gtk-3.0") || name == Some("bookmarks")
                         }
-                    }
-                    Err(errs) => {
-                        log::warn!("bookmarks watch error: {errs:?}");
-                    }
+                    })
                 },
-            );
-            let _guard = match debouncer {
-                Ok(mut d) => {
-                    if let Err(err) = d.watch(&watch_dir, notify::RecursiveMode::NonRecursive) {
-                        log::debug!("failed to watch {}: {err}", watch_dir.display());
-                    }
-                    Some(d)
-                }
-                Err(err) => {
-                    log::warn!("failed to create bookmarks watcher: {err:?}");
-                    None
-                }
-            };
-            let _ = &mut out;
-            std::future::pending::<()>().await;
-            drop(_guard);
+                out,
+                || (),
+            )
+            .await;
         })
     })
 }
@@ -731,14 +719,22 @@ fn row<'a>(
     }
 }
 
-/// A sidebar bookmark's menu (the Finder's sidebar: Open in New Tab,
-/// Rename…, Remove from Sidebar) for a native Wayland `xdg_popup`.
-/// Returns `(card, width, height)`.
-pub fn bookmark_menu<'a>(menu: &BookmarkMenu) -> (Element<'a, Message>, f32, f32) {
-    use crate::menu_ui::{self, Row};
+/// Rows of a sidebar bookmark's context menu.
+fn bookmark_menu_rows<'a>(menu: &BookmarkMenu, allow_new_window: bool) -> Vec<crate::menu_ui::Row<'a>> {
+    use crate::menu_ui::Row;
     use lume_ui::symbol::sym;
-    let rows = vec![
+    let mut rows = vec![
         Row::action_icon("Open in New Tab", sym::ARROW_UP_RIGHT_SQUARE, "", Message::BookmarkOpenNewTab(menu.path.clone())),
+    ];
+    if allow_new_window {
+        rows.push(Row::action_icon(
+            "Open in New Window",
+            sym::ARROW_UP_RIGHT_SQUARE,
+            "",
+            Message::BookmarkOpenNewWindow(menu.path.clone()),
+        ));
+    }
+    rows.extend([
         Row::Action {
             label: "Rename…".into(),
             icon: Some(sym::PENCIL),
@@ -754,7 +750,16 @@ pub fn bookmark_menu<'a>(menu: &BookmarkMenu) -> (Element<'a, Message>, f32, f32
             message: Some(Message::BookmarkRemove(menu.path.clone())),
             check: None,
         },
-    ];
+    ]);
+    rows
+}
+
+/// A sidebar bookmark's menu (the Finder's sidebar: Open in New Tab,
+/// Open in New Window, Rename…, Remove from Sidebar) for a native Wayland
+/// `xdg_popup`. Returns `(card, width, height)`.
+pub fn bookmark_menu<'a>(menu: &BookmarkMenu, allow_new_window: bool) -> (Element<'a, Message>, f32, f32) {
+    use crate::menu_ui;
+    let rows = bookmark_menu_rows(menu, allow_new_window);
     let width = menu_ui::natural_width(&rows);
     let height = menu_ui::row_top(&rows, rows.len()) + menu_ui::metrics::CARD_PAD;
     let card = menu_ui::card(rows, width, menu.hover, Message::BookmarkMenuHover);
@@ -812,5 +817,47 @@ file:///home/user/Downloads
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_bookmark_edits_do_not_lose_entries() {
+        let dir = std::env::temp_dir().join(format!("lume-files-bookmarks-conc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("bookmarks");
+
+        let mut handles = Vec::new();
+        for w in 0..4usize {
+            let file = file.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..10usize {
+                    let p = PathBuf::from(format!("/tmp/bm-w{w}-{i}"));
+                    assert!(toggle_bookmark_in(&file, &p).unwrap());
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let entries = parse_bookmarks(&std::fs::read_to_string(&file).unwrap());
+        assert_eq!(entries.len(), 40, "concurrent bookmark writes lost entries");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bookmark_menu_hides_open_in_new_window_in_chooser_mode() {
+        let bm = BookmarkMenu {
+            path: PathBuf::from("/tmp"),
+            label: "tmp".into(),
+            point: Point::ORIGIN,
+            hover: None,
+        };
+        let normal = bookmark_menu_rows(&bm, true);
+        assert!(
+            normal.iter().any(|r| matches!(r, crate::menu_ui::Row::Action { label, .. } if label == "Open in New Window"))
+        );
+        let chooser = bookmark_menu_rows(&bm, false);
+        assert!(
+            !chooser.iter().any(|r| matches!(r, crate::menu_ui::Row::Action { label, .. } if label == "Open in New Window"))
+        );
     }
 }

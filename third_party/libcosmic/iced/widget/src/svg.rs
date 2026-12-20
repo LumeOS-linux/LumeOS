@@ -342,6 +342,7 @@ where
                     rotation: self.rotation.radians(),
                     opacity: self.opacity,
                     border_radius: [0., 0., 0., 0.],
+                    snap: true,
                 },
                 drawing_bounds,
                 bounds,

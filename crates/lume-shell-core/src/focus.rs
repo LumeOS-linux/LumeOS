@@ -43,13 +43,24 @@ impl State {
     }
 }
 
-/// Hyprland's address as the requests write it: "0x" first; "" for none.
+/// Normalizes a window address: preserves `lume-comp` IDs (like `"win-2"`) as-is,
+/// adds `"0x"` to bare Hyprland hexadecimal addresses, and returns `""` for none.
 pub fn norm(address: &str) -> String {
     let a = address.trim();
     if a.is_empty() || a == "0x0" || a == "," {
         return String::new();
     }
-    if a.starts_with("0x") { a.to_string() } else { format!("0x{a}") }
+    if let Some(stripped) = a.strip_prefix("0x") {
+        if stripped.starts_with("win-") {
+            return stripped.to_string();
+        }
+        return a.to_string();
+    }
+    if a.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("0x{a}")
+    } else {
+        a.to_string()
+    }
 }
 
 /// The order Hyprland has now (its focus history), to start from.
@@ -82,6 +93,79 @@ async fn seed() -> State {
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
 pub fn spawn() -> watch::Receiver<State> {
+    if hypr::is_lume_comp() {
+        let (tx, rx) = watch::channel(State::default());
+        let mut wm_rx = hypr::wm_states();
+        tokio::spawn(async move {
+            let mut state = State::default();
+            let settle = tokio::time::sleep(Duration::from_secs(3600));
+            tokio::pin!(settle);
+            let mut waiting = false;
+
+            let apply_wm = |wm: &lume_wm::WmState, state: &mut State, settle: &mut std::pin::Pin<&mut tokio::time::Sleep>, waiting: &mut bool| {
+                // Prune closed windows from MRU.
+                state.mru.retain(|id| wm.windows.iter().any(|w| w.id == *id));
+                let next_focused = wm
+                    .focused_window
+                    .as_deref()
+                    .or_else(|| wm.windows.iter().find(|w| w.focused).map(|w| w.id.as_str()))
+                    .map(norm)
+                    .unwrap_or_default();
+                if next_focused != state.focused {
+                    state.focused = next_focused;
+                    if !state.focused.is_empty() {
+                        settle.as_mut().reset(tokio::time::Instant::now() + SETTLE);
+                        *waiting = true;
+                    } else {
+                        *waiting = false;
+                    }
+                }
+                // Seed MRU with any newly opened windows at the tail so Alt+Tab sees them immediately.
+                for w in &wm.windows {
+                    let id = norm(&w.id);
+                    if !id.is_empty() && !state.mru.contains(&id) {
+                        state.mru.push(id);
+                    }
+                }
+                state.mru.truncate(KEEP);
+                if state.mru.is_empty() && !state.focused.is_empty() {
+                    let f = state.focused.clone();
+                    state.note(&f);
+                }
+            };
+
+            {
+                let initial = wm_rx.borrow().clone();
+                if !initial.compositor.is_empty() || !initial.windows.is_empty() {
+                    apply_wm(&initial, &mut state, &mut settle, &mut waiting);
+                    let f = state.focused.clone();
+                    state.note(&f);
+                    hypr::publish(&tx, state.clone());
+                }
+            }
+
+            loop {
+                tokio::select! {
+                    () = tx.closed() => return,
+                    res = wm_rx.changed() => {
+                        if res.is_err() {
+                            return;
+                        }
+                        apply_wm(&wm_rx.borrow_and_update(), &mut state, &mut settle, &mut waiting);
+                        hypr::publish(&tx, state.clone());
+                    }
+                    () = &mut settle, if waiting => {
+                        waiting = false;
+                        let focused = state.focused.clone();
+                        state.note(&focused);
+                        hypr::publish(&tx, state.clone());
+                    }
+                }
+            }
+        });
+        return rx;
+    }
+
     let (tx, rx) = watch::channel(State::default());
     tokio::spawn(async move {
         let mut retry = Duration::from_secs(1);
@@ -166,6 +250,8 @@ mod tests {
     fn norm_adds_the_prefix() {
         assert_eq!(norm("55d0c1b2a3b0"), "0x55d0c1b2a3b0");
         assert_eq!(norm("0x55"), "0x55");
+        assert_eq!(norm("win-2"), "win-2");
+        assert_eq!(norm("0xwin-2"), "win-2");
         assert_eq!(norm(","), "");
         assert_eq!(norm(""), "");
     }

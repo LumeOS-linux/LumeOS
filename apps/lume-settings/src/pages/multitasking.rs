@@ -11,6 +11,7 @@
 //! that class that are already open.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use cosmic::Element;
@@ -33,6 +34,7 @@ pub struct ReadResult {
     force_split: Option<usize>,
     dim_special: Option<f64>,
     open_classes: Option<Vec<String>>,
+    icon_paths: HashMap<String, Option<PathBuf>>,
 }
 
 const TOPBAR_STYLE_KEYS: [&str; 6] = ["transparent", "glass", "islands", "multi_islands", "floating", "solid"];
@@ -86,8 +88,64 @@ pub enum Msg {
     Done,
 }
 
-fn read() -> Task<Msg> {
-    Task::future(async {
+fn resolve_icons_blocking(classes: Vec<String>) -> HashMap<String, Option<PathBuf>> {
+    let mut out = HashMap::new();
+    for cls in classes {
+        let key = cls.to_lowercase();
+        if !out.contains_key(&key) {
+            let path = crate::icons::resolve_app_icon_path(&key);
+            out.insert(key, path);
+        }
+    }
+    out
+}
+
+fn read(stored: Option<serde_json::Map<String, serde_json::Value>>, pinned: Vec<String>) -> Task<Msg> {
+    Task::future(async move {
+        if hypr::is_lume_comp() {
+            let mut classes: Vec<String> = lume_shell_core::monitors::lume_wm::lume_comp::snapshot()
+                .await
+                .map(|wm| {
+                    wm.windows
+                        .into_iter()
+                        .map(|w| w.app_id)
+                        .filter(|c| !c.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            classes.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+            classes.dedup();
+            let mut to_resolve = pinned;
+            to_resolve.extend(classes.iter().cloned());
+            let icon_paths = tokio::task::spawn_blocking(move || resolve_icons_blocking(to_resolve))
+                .await
+                .unwrap_or_default();
+            return Msg::Read(ReadResult {
+                workspace_limit: stored
+                    .as_ref()
+                    .and_then(|m| m.get("workspaceLimit"))
+                    .and_then(serde_json::Value::as_i64),
+                workspace_swipe: stored
+                    .as_ref()
+                    .and_then(|m| m.get("workspaceSwipe"))
+                    .and_then(serde_json::Value::as_bool),
+                preserve_split: stored
+                    .as_ref()
+                    .and_then(|m| m.get("preserveSplit"))
+                    .and_then(serde_json::Value::as_bool),
+                force_split: stored
+                    .as_ref()
+                    .and_then(|m| m.get("forceSplit"))
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|v| v as usize),
+                dim_special: stored
+                    .as_ref()
+                    .and_then(|m| m.get("dimSpecial"))
+                    .and_then(serde_json::Value::as_f64),
+                open_classes: Some(classes),
+                icon_paths,
+            });
+        }
         let (wl, swipe, preserve, force, dim, clients) = tokio::join!(
             hypr::request("j/getoption misc:workspace_limit"),
             hypr::request("j/getoption gestures:workspace_swipe"),
@@ -96,18 +154,30 @@ fn read() -> Task<Msg> {
             hypr::request("j/getoption decoration:dim_special"),
             hypr::request("j/clients"),
         );
+        let open_classes = clients.ok().map(|j| mt::parse_open_classes(&j));
+        let mut to_resolve = pinned;
+        if let Some(ref c) = open_classes {
+            to_resolve.extend(c.iter().cloned());
+        }
+        let icon_paths = tokio::task::spawn_blocking(move || resolve_icons_blocking(to_resolve))
+            .await
+            .unwrap_or_default();
         Msg::Read(ReadResult {
             workspace_limit: wl.ok().and_then(|j| mt::parse_workspace_limit(&j)),
             workspace_swipe: swipe.ok().and_then(|j| mt::parse_bool_option(&j)),
             preserve_split: preserve.ok().and_then(|j| mt::parse_bool_option(&j)),
             force_split: force.ok().and_then(|j| mt::parse_force_split(&j)),
             dim_special: dim.ok().and_then(|j| mt::parse_dim_special(&j)),
-            open_classes: clients.ok().map(|j| mt::parse_open_classes(&j)),
+            open_classes,
+            icon_paths,
         })
     })
 }
 
 async fn hypr_send(request: &str, label: &str) {
+    if hypr::is_lume_comp() {
+        return;
+    }
     match hypr::request(request).await {
         Ok(resp) => {
             let r = resp.trim();
@@ -120,6 +190,9 @@ async fn hypr_send(request: &str, label: &str) {
 }
 
 fn apply_hypr(request: String, label: &'static str) -> Task<Msg> {
+    if hypr::is_lume_comp() {
+        return Task::none();
+    }
     Task::future(async move {
         hypr_send(&request, label).await;
         Msg::Done
@@ -128,11 +201,15 @@ fn apply_hypr(request: String, label: &'static str) -> Task<Msg> {
 
 impl Page {
     pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
-        let mut page = Page {
+        let page = Page {
             state: MultitaskingState::default(),
             force_split_labels: mt::FORCE_SPLIT_LABELS.iter().map(|s| (*s).to_string()).collect(),
             topbar_style_labels: TOPBAR_STYLE_LABELS.iter().map(|s| (*s).to_string()).collect(),
-            tahoe_ink_labels: TAHOE_INK_LABELS.iter().map(|s| (*s).to_string()).collect(),
+            tahoe_ink_labels: TAHOE_INK_KEYS
+                .iter()
+                .enumerate()
+                .map(|(i, _)| TAHOE_INK_LABELS[i].to_string())
+                .collect(),
             icons: HashMap::new(),
             topbar_radius: None,
             topbar_margin: None,
@@ -140,25 +217,21 @@ impl Page {
             pin_gen: 0,
             pending_pins: Vec::new(),
         };
-        page.cache_icons(&ctx.store.strings(mt::PINNED_APPS_KEY));
-        (page, read())
+        let pinned = ctx.store.strings(mt::PINNED_APPS_KEY);
+        let stored = ctx.store.object(mt::SETTINGS_KEY).cloned();
+        (page, read(stored, pinned))
     }
 
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
-        self.cache_icons(&ctx.store.strings(mt::PINNED_APPS_KEY));
-        read()
+        read(ctx.store.object(mt::SETTINGS_KEY).cloned(), ctx.store.strings(mt::PINNED_APPS_KEY))
     }
 
-    fn cache_icons(&mut self, classes: &[String]) {
-        for cls in classes {
-            let key = cls.to_lowercase();
-            self.icons.entry(key.clone()).or_insert_with(|| crate::icons::app_icon(&key));
-        }
-    }
-
-    fn icon_for(&self, cls: &str) -> widget::icon::Handle {
+    fn icon_view<'a>(&self, cls: &str) -> Element<'a, Msg> {
         let key = cls.to_lowercase();
-        self.icons.get(&key).cloned().unwrap_or_else(|| crate::icons::app_icon(&key))
+        match self.icons.get(&key) {
+            Some(handle) => widget::icon::icon(handle.clone()).size(20).into(),
+            None => widget::Space::new().width(20).height(20).into(),
+        }
     }
 
     pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
@@ -180,10 +253,11 @@ impl Page {
                     self.state.dim_special = dim;
                 }
                 if let Some(classes) = r.open_classes {
-                    self.cache_icons(&classes);
                     self.state.open_classes = classes;
                 }
-                self.cache_icons(&ctx.store.strings(mt::PINNED_APPS_KEY));
+                for (key, path) in r.icon_paths {
+                    self.icons.entry(key).or_insert_with(|| crate::icons::handle_from_path(path));
+                }
             }
             Msg::TopbarStyle(i) => {
                 if let Some(&key) = TOPBAR_STYLE_KEYS.get(i) {
@@ -522,7 +596,7 @@ impl Page {
             let cls_for_switch = cls.clone();
             let cls_for_row = cls.clone();
             let item = widget::row::with_children(vec![
-                widget::icon::icon(self.icon_for(&cls)).size(20).into(),
+                self.icon_view(&cls),
                 widget::container(text::<Msg>(cls, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None))
                     .width(Length::Fill)
                     .clip(true)
@@ -553,15 +627,20 @@ impl Page {
         .suffix("%");
         let scratchpad_card = card(vec![row("Special workspace opacity", None, dim_stepper, look)], look);
 
-        page(vec![
+        let mut blocks = vec![
             crate::widgets::group_flush("TOPBAR", topbar_card, look),
             group("TOPBAR MODULES", topbar_modules_card, look),
             group("WORKSPACES", workspaces_card, look),
-            group("LAYOUT", layout_card, look),
-            group("ALWAYS ON EVERY WORKSPACE", pin_card, look),
-            group("SCRATCHPAD", scratchpad_card, look),
-            widget::Space::new().height(Length::Fixed(8.0)).into(),
-        ])
+        ];
+        if !hypr::is_lume_comp() {
+            blocks.push(group("LAYOUT", layout_card, look));
+        }
+        blocks.push(group("ALWAYS ON EVERY WORKSPACE", pin_card, look));
+        if !hypr::is_lume_comp() {
+            blocks.push(group("SCRATCHPAD", scratchpad_card, look));
+        }
+        blocks.push(widget::Space::new().height(Length::Fixed(8.0)).into());
+        page(blocks)
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {

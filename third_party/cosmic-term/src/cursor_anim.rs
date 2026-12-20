@@ -106,8 +106,16 @@ fn ease_in_out(t: f32) -> f32 {
 
 impl CursorAnim {
     /// A key was pressed: the cursor shows steadily and the blink restarts.
-    pub fn key_pressed(&mut self, now: Instant) {
+    ///
+    /// Returns `true` only when the cursor was dimmed (`alpha < 1.0`) and
+    /// needs an immediate redraw to light back up; when it is already fully
+    /// lit, the PTY echo triggers the next frame so a keystroke does not draw
+    /// twice.
+    pub fn key_pressed(&mut self, now: Instant) -> bool {
+        let was_dimmed = self.alpha < 1.0;
         self.key_at = Some(now);
+        self.alpha = 1.0;
+        was_dimmed
     }
 
     /// The cursor's opacity in this frame (the blink).
@@ -135,8 +143,11 @@ impl CursorAnim {
         mode: CursorAnimation,
         focused: bool,
     ) -> Option<RedrawRequest> {
-        let trail = self.step_trail(now, frame, mode == CursorAnimation::Full);
+        let trail = self.step_trail(now, frame, mode == CursorAnimation::Full && focused);
         let blink = self.step_blink(now, mode, focused);
+        if !focused {
+            return None;
+        }
         if trail {
             Some(RedrawRequest::NextFrame)
         } else {
@@ -275,5 +286,137 @@ impl CursorAnim {
         let eased = ease_in_out(t);
         self.alpha = if fading_out { 1.0 - eased } else { eased };
         Some(now + FADE_FRAME)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::iced::Size;
+
+    fn sample_frame() -> CursorFrame {
+        CursorFrame {
+            rect: Some(Rectangle::new(Point::new(0.0, 0.0), Size::new(8.0, 16.0))),
+            terminal: 1,
+            geometry: [8.0, 16.0, 640.0, 480.0],
+            snap: false,
+        }
+    }
+
+    #[test]
+    fn key_pressed_while_lit_skips_redraw_and_keeps_cursor_steady() {
+        let mut anim = CursorAnim::default();
+        let t0 = Instant::now();
+        let req = anim.step(t0, sample_frame(), CursorAnimation::Full, true);
+        assert_eq!(anim.alpha(), 1.0);
+        assert_eq!(req, Some(RedrawRequest::At(t0 + Duration::from_millis(500))));
+
+        // Typing while already lit resets the blink deadline without asking
+        // for a redundant pre-echo redraw.
+        let t_key = t0 + Duration::from_millis(200);
+        assert!(!anim.key_pressed(t_key));
+        assert_eq!(anim.alpha(), 1.0);
+
+        // When the original 500 ms timer fires, the cursor stays fully lit
+        // because the keypress pushed the fade start back to t_key + 500 ms.
+        let req = anim.step(
+            t0 + Duration::from_millis(500),
+            sample_frame(),
+            CursorAnimation::Full,
+            true,
+        );
+        assert_eq!(anim.alpha(), 1.0);
+        assert_eq!(
+            req,
+            Some(RedrawRequest::At(t_key + Duration::from_millis(500)))
+        );
+    }
+
+    #[test]
+    fn key_pressed_while_fading_requests_redraw_and_restores_opacity() {
+        let mut anim = CursorAnim::default();
+        let t0 = Instant::now();
+        anim.step(t0, sample_frame(), CursorAnimation::Full, true);
+
+        // Mid fade-out: alpha is strictly below 1.0.
+        let t_fade = t0 + Duration::from_millis(750);
+        anim.step(t_fade, sample_frame(), CursorAnimation::Full, true);
+        assert!(anim.alpha() < 1.0);
+
+        // Keypress while dimmed must ask for a redraw and snap back to lit.
+        let t_key = t_fade + Duration::from_millis(10);
+        assert!(anim.key_pressed(t_key));
+        assert_eq!(anim.alpha(), 1.0);
+
+        // Subsequent redraw stays steady instead of scheduling a 16 ms fade.
+        let req = anim.step(
+            t_key + Duration::from_millis(5),
+            sample_frame(),
+            CursorAnimation::Full,
+            true,
+        );
+        assert_eq!(anim.alpha(), 1.0);
+        assert_eq!(
+            req,
+            Some(RedrawRequest::At(t_key + Duration::from_millis(500)))
+        );
+    }
+
+    #[test]
+    fn key_pressed_while_off_in_blink_mode_requests_redraw() {
+        let mut anim = CursorAnim::default();
+        let t0 = Instant::now();
+        anim.step(t0, sample_frame(), CursorAnimation::Blink, true);
+
+        let t_off = t0 + Duration::from_millis(600);
+        anim.step(t_off, sample_frame(), CursorAnimation::Blink, true);
+        assert_eq!(anim.alpha(), 0.0);
+
+        assert!(anim.key_pressed(t_off + Duration::from_millis(10)));
+        assert_eq!(anim.alpha(), 1.0);
+    }
+
+    #[test]
+    fn unfocused_cancels_fade_blink_and_returns_none() {
+        let mut anim = CursorAnim::default();
+        let t0 = Instant::now();
+        anim.step(t0, sample_frame(), CursorAnimation::Full, true);
+
+        // Mid fade-out while focused: requests 16 ms fade frames.
+        let t_fade = t0 + Duration::from_millis(750);
+        assert!(anim.step(t_fade, sample_frame(), CursorAnimation::Full, true).is_some());
+        assert!(anim.alpha() < 1.0);
+
+        // Losing focus cancels scheduled frames immediately and restores opacity.
+        let t_blur = t_fade + Duration::from_millis(10);
+        assert_eq!(anim.step(t_blur, sample_frame(), CursorAnimation::Full, false), None);
+        assert_eq!(anim.alpha(), 1.0);
+    }
+
+    #[test]
+    fn unfocused_snaps_trail_and_returns_none() {
+        let mut anim = CursorAnim::default();
+        let t0 = Instant::now();
+        anim.step(t0, sample_frame(), CursorAnimation::Full, true);
+
+        // Jump cursor far across the screen while focused to start a trail.
+        let mut jumped = sample_frame();
+        jumped.rect = Some(Rectangle::new(Point::new(320.0, 240.0), Size::new(8.0, 16.0)));
+        let t1 = t0 + Duration::from_millis(16);
+        assert_eq!(
+            anim.step(t1, jumped, CursorAnimation::Full, true),
+            Some(RedrawRequest::NextFrame)
+        );
+        assert!(anim.trail().is_some());
+
+        // Losing focus mid-trail snaps the trail and schedules no further frames.
+        let mut jumped_again = sample_frame();
+        jumped_again.rect = Some(Rectangle::new(Point::new(400.0, 320.0), Size::new(8.0, 16.0)));
+        let t2 = t1 + Duration::from_millis(16);
+        assert_eq!(
+            anim.step(t2, jumped_again, CursorAnimation::Full, false),
+            None
+        );
+        assert!(anim.trail().is_none());
     }
 }

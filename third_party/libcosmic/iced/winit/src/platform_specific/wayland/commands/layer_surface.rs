@@ -13,8 +13,23 @@ use iced_runtime::{
     },
     task,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use cctk::sctk::shell::wlr_layer::{Anchor, KeyboardInteractivity, Layer};
+
+static KEEPS_UNDRAWN: AtomicBool = AtomicBool::new(false);
+
+/// lume: a layer that has the keyboard and could not be drawn even once is
+/// closed after a while, as if the compositor had done it (`LayerEvent::Done`).
+/// For a program that is all there is on the screen it is worse to have none:
+/// it is tried for as long as it takes.
+pub fn keep_undrawn_layers() {
+    KEEPS_UNDRAWN.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn keeps_undrawn() -> bool {
+    KEEPS_UNDRAWN.load(Ordering::Relaxed)
+}
 
 // TODO ASHLEY: maybe implement as builder that outputs a batched commands
 /// <https://wayland.app/protocols/wlr-layer-shell-unstable-v1#zwlr_layer_shell_v1:request:get_layer_surface>

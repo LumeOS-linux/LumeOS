@@ -91,40 +91,6 @@ fn is_usable(state: u32, gw: &str) -> bool {
     state >= 30 && !(state == 100 && (gw.is_empty() || gw == "0.0.0.0"))
 }
 
-fn parse_default_routes(text: &str) -> (String, bool) {
-    let lines: Vec<Vec<&str>> = text
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.split_whitespace().collect())
-        .collect();
-    let after = |tokens: &[&str], key: &str| {
-        tokens
-            .iter()
-            .position(|w| *w == key)
-            .and_then(|i| tokens.get(i + 1))
-            .map(|s| (*s).to_string())
-    };
-    let Some(first) = lines.first() else {
-        return (String::new(), false);
-    };
-    let metric = |tokens: &[&str]| after(tokens, "metric").and_then(|m| m.parse::<u32>().ok()).unwrap_or(0);
-    // iproute2 prints the FIB in metric order, so the first line is the winner.
-    let tie = lines.len() > 1 && metric(&lines[0]) == metric(&lines[1]);
-    (after(first, "dev").unwrap_or_default(), tie)
-}
-
-async fn default_routes() -> (String, bool) {
-    let out = Command::new("ip")
-        .args(["-4", "route", "show", "default"])
-        .stdin(Stdio::null())
-        .output()
-        .await;
-    let Ok(out) = out else {
-        return (String::new(), false);
-    };
-    parse_default_routes(&String::from_utf8_lossy(&out.stdout))
-}
-
 fn build_status(
     wifi_enabled: bool,
     ssid: String,
@@ -252,7 +218,8 @@ async fn read_nm(conn: &zbus::Connection) -> (bool, String, Option<Dev>, Option<
 }
 
 async fn read_with(conn: &zbus::Connection) -> Status {
-    let ((wifi_enabled, ssid, wifi, lan, tether), (default_dev, tie)) = tokio::join!(read_nm(conn), default_routes());
+    let (wifi_enabled, ssid, wifi, lan, tether) = read_nm(conn).await;
+    let (default_dev, tie) = net::default_routes();
     build_status(wifi_enabled, ssid, wifi, lan, tether, default_dev, tie)
 }
 
@@ -300,6 +267,8 @@ pub fn watch() -> impl futures_util::Stream<Item = Status> + Unpin + Send + 'sta
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             };
+            // Subscribe before the first read: no change slips in between.
+            let changes = Changes::new(&conn, NM, Duration::from_millis(150)).await;
             let initial = read_with(&conn).await;
             if last.as_ref() != Some(&initial) {
                 last = Some(initial.clone());
@@ -307,13 +276,13 @@ pub fn watch() -> impl futures_util::Stream<Item = Status> + Unpin + Send + 'sta
                     return;
                 }
             }
-            let Some(mut changes) = Changes::new(&conn, NM, Duration::from_millis(150)).await else {
+            let Some(mut changes) = changes else {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             };
             // NetworkManager signals every change; the route table settles a
             // moment after the device does, so read again 600 ms later.
-            while changes.next().await.is_some() {
+            while changes.next_where(|msg| !net::is_noise(msg, false)).await.is_some() {
                 let first = read_with(&conn).await;
                 if last.as_ref() != Some(&first) {
                     last = Some(first.clone());
@@ -388,23 +357,6 @@ mod tests {
         assert!(!is_usable(100, ""));
         assert!(!is_usable(100, "0.0.0.0"));
         assert!(is_usable(100, "192.0.2.1"));
-    }
-
-    #[test]
-    fn default_route_parser_detects_winner_and_tie() {
-        assert_eq!(parse_default_routes(""), (String::new(), false));
-        let single = "default via 192.0.2.1 dev wlan0 proto dhcp metric 600\n";
-        assert_eq!(parse_default_routes(single), ("wlan0".into(), false));
-        let distinct = "\
-default via 10.0.0.1 dev enp4s0 proto dhcp metric 100
-default via 192.0.2.1 dev wlan0 proto dhcp metric 600
-";
-        assert_eq!(parse_default_routes(distinct), ("enp4s0".into(), false));
-        let tied = "\
-default via 10.0.0.1 dev enp4s0 proto dhcp metric 100
-default via 198.51.100.1 dev enp4s0f3u2 proto dhcp metric 100
-";
-        assert_eq!(parse_default_routes(tied), ("enp4s0".into(), true));
     }
 
     #[test]

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::platform_specific::shell::commands::layer_surface::Anchor;
+use cosmic::iced::platform_specific::shell::commands::motion;
 use cosmic::iced::{Alignment, Border, Length, Padding, Point, Rectangle, Size, Subscription, Vector};
 use cosmic::widget::{self, container, mouse_area};
 use lume_shell_core::notifications::{self, Command, Id, Notification, State};
@@ -120,13 +121,18 @@ impl Overlay for Toasts {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_notification_popup";
     const PIECE: Option<&'static str> = Some("notifications");
+    const SERVICES: &'static [&'static str] = &[];
     /// Same corner as the centre and the CC, which list them anyway.
     const HIDE_UNDER: &'static [&'static str] = &["notifications", "cc"];
 
-    /// Mapped on every monitor for good (a map swallowed an entrance's first
-    /// frames in the QML); an empty layer with no input costs nothing.
+    /// Map only on monitors that currently have visible toasts so idle sessions
+    /// keep zero 85%-height swapchains allocated across monitors.
     fn outputs(&self) -> Vec<String> {
-        self.monitors.clone()
+        self.monitors
+            .iter()
+            .filter(|m| !self.keys_on(m).is_empty())
+            .cloned()
+            .collect()
     }
 
     /// Card-sized and FIXED: the stack's height animates, and a layer
@@ -179,7 +185,43 @@ impl Overlay for Toasts {
     }
 
     fn blur_region(&self, output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
-        Some(self.input(output))
+        if motion::is_supported() {
+            return Some(self.glass_bounds(output, Instant::now()));
+        }
+        let now = Instant::now();
+        let keys = self.keys_on(output);
+        let mut y = self.top(output);
+        let mut out = Vec::new();
+        let card_x = BLEED + CLOSE_OVERHANG;
+        let card_w = self.card_w;
+        if keys.len() > 1 && !self.deck_expanded {
+            if let Some(key) = keys.first()
+                && let Some((t, latest)) = self.toast_of(key)
+            {
+                let reveal = self.reveal(t, now);
+                if reveal > 0.15 {
+                    let inner_h = pill::card_inner_height(latest) * reveal;
+                    let rect = Rectangle::new(Point::new(card_x, y + CLOSE_OVERHANG), Size::new(card_w, inner_h));
+                    out.extend(super::overlay::rounded_blur_rects(rect, pill::RADIUS));
+                }
+            }
+            return Some(out);
+        }
+        if keys.len() > 1 && self.deck_expanded {
+            y += 26.0 + 6.0;
+        }
+        for key in keys {
+            let Some((t, _)) = self.toast_of(&key) else { continue };
+            let reveal = self.reveal(t, now);
+            let body = self.body_h(&key, t, now);
+            if reveal > 0.15 {
+                let inner_h = (body - CLOSE_OVERHANG).max(0.0) * reveal;
+                let rect = Rectangle::new(Point::new(card_x, y + CLOSE_OVERHANG), Size::new(card_w, inner_h));
+                out.extend(super::overlay::rounded_blur_rects(rect, pill::RADIUS));
+            }
+            y += (body + 2.0 + GAP) * reveal;
+        }
+        Some(out)
     }
 
     fn on_services(&mut self, changed: &'static str, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
@@ -344,9 +386,20 @@ impl Overlay for Toasts {
             col.push(widget::Space::new().height(6).into());
         }
 
+        let enter_dur = Duration::from_millis(TOAST_IN_MS + 20);
+        let expand_dur = Duration::from_millis(TOAST_EXPAND_MS + 20);
+        let mut busy = false;
         for key in keys {
             let Some((toast, latest)) = self.toast_of(&key) else { continue };
             let Some(popup) = self.state.popups.iter().find(|p| p.key == key) else { continue };
+            if self.animations
+                && (now.duration_since(toast.born) < enter_dur
+                    || toast.exit_at.is_some()
+                    || now.duration_since(toast.expand_at) < expand_dur
+                    || toast.peek_at.is_some_and(|p| now.duration_since(p) < Duration::from_millis(200)))
+            {
+                busy = true;
+            }
             let reveal = self.reveal(toast, now);
             let expand = self.expand_t(toast, now);
             let peek_f = self.peek_t(toast, now) * (1.0 - expand);
@@ -435,22 +488,17 @@ impl Overlay for Toasts {
                     .into(),
             );
         }
-        container(widget::column::with_children(col).width(width))
+        let body = container(widget::column::with_children(col).width(width))
             .padding(Padding { top: self.top(output), right: SIDE, left: BLEED, bottom: 0.0 })
             .width(Length::Fill)
-            .align_x(Alignment::End)
-            .into()
+            .align_x(Alignment::End);
+        lume_ui::pace::paced(body, busy, |_| Msg::Tick)
     }
 
     fn subscription(&self) -> Subscription<Msg> {
         let state = Subscription::run(state_stream);
-        let tick = if self.toasts.values().any(|t| t.exit_at.is_some()) || self.animating() {
-            cosmic::iced::time::every(Duration::from_millis(12)).map(|_| Msg::Tick)
-        } else if !self.toasts.is_empty() {
-            cosmic::iced::time::every(Duration::from_millis(250)).map(|_| Msg::Tick)
-        } else {
-            Subscription::none()
-        };
+        // Per-window `lume_ui::pace::paced` draws the motion; this only ends lives and exits.
+        let tick = wake_at(self.next_due()).map(|()| Msg::Tick);
         // A screenshot card's thumbnail decodes off the UI thread: redraw when it lands.
         let thumbs = if self.toasts.is_empty() {
             Subscription::none()
@@ -459,21 +507,34 @@ impl Overlay for Toasts {
         };
         Subscription::batch([state, tick, thumbs])
     }
+}
 
-    fn animating(&self) -> bool {
-        let now = Instant::now();
-        let enter_dur = Duration::from_millis(TOAST_IN_MS + 20);
-        let expand_dur = Duration::from_millis(TOAST_EXPAND_MS + 20);
-        self.toasts.values().any(|t| {
-            now.duration_since(t.born) < enter_dur
-                || t.exit_at.is_some()
-                || now.duration_since(t.expand_at) < expand_dur
-                || t.peek_at.is_some_and(|p| now.duration_since(p) < Duration::from_millis(200))
+/// When a toast's exit is over, counted from its start.
+const EXIT_DONE: Duration = Duration::from_millis(TOAST_OUT_MS + 20);
+
+/// One wake at `at`, none without it: a card standing still needs no clock.
+/// Should what was due not be done by then, again every quarter of a second.
+pub(super) fn wake_at(at: Option<Instant>) -> Subscription<()> {
+    let Some(at) = at else { return Subscription::none() };
+    Subscription::run_with(at, |at| {
+        let at = *at;
+        cosmic::iced::stream::channel(1, async move |mut out: cosmic::iced::futures::channel::mpsc::Sender<()>| {
+            use cosmic::iced::futures::SinkExt;
+            tokio::time::sleep_until(at.into()).await;
+            while out.send(()).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
         })
-    }
+    })
 }
 
 impl Toasts {
+    /// The next moment `reap` has something to do: a life that runs out or an
+    /// exit that ends. None while every card is held, or there is none.
+    fn next_due(&self) -> Option<Instant> {
+        self.toasts.values().filter_map(|t| t.exit_at.map(|at| at + EXIT_DONE).or(t.deadline)).min()
+    }
+
     fn toast_width(&self) -> f32 {
         if self.card_w > 0.0 {
             self.card_w + CLOSE_OVERHANG
@@ -510,6 +571,27 @@ impl Toasts {
         let t = self.toasts.get(key)?;
         let p = self.state.popups.iter().find(|p| p.key == key)?;
         Some((t, p.members.first()?.as_ref()))
+    }
+
+    /// Where lume-comp has to look for something to put glass behind. It finds
+    /// the shape by itself, so this only keeps it from the empty rest of the
+    /// layer: down to the last card, in steps, so that it rarely changes.
+    fn glass_bounds(&self, output: &str, now: Instant) -> Vec<Rectangle> {
+        const STEP: f32 = 64.0;
+        let keys = self.keys_on(output);
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let cards: f32 = if keys.len() > 1 && !self.deck_expanded {
+            let latest = keys.first().and_then(|key| self.toast_of(key));
+            latest.map_or(0.0, |(_, latest)| pill::card_height(latest)) + pill::deck_peek_height(self.total_count(&keys))
+        } else {
+            let header = if keys.len() > 1 { 26.0 + 6.0 } else { 0.0 };
+            let body = |key: &String| self.toast_of(key).map_or(0.0, |(t, _)| self.body_h(key, t, now) + 2.0 + GAP);
+            header + keys.iter().map(body).sum::<f32>()
+        };
+        let bottom = ((self.top(output) + cards) / STEP).ceil() * STEP;
+        vec![Rectangle::new(Point::ORIGIN, Size::new(self.toast_width() + SIDE + BLEED, bottom))]
     }
 
     fn top(&self, _output: &str) -> f32 {
@@ -573,8 +655,11 @@ impl Toasts {
         let regular = |p: &&notifications::Popup| show_all || !p.members.first().is_some_and(|n| n.is_island_actionable());
         let keys: HashSet<&str> = self.state.popups.iter().filter(regular).map(|p| p.key.as_str()).collect();
         // Gone from the service (closed by the app, cleared) or promoted to the
-        // Dynamic Island banner: removed at once.
-        self.toasts.retain(|k, _| keys.contains(k.as_str()));
+        // Dynamic Island banner: release any holds still sent for them before
+        // dropping, or the next toast of that app stays pinned forever.
+        for (key, screen) in drop_unlisted(&mut self.toasts, &keys) {
+            notifications::send(Command::HoldPopup { key, screen, held: false });
+        }
         if self.toasts.len() <= 1 {
             self.deck_expanded = false;
         }
@@ -655,9 +740,8 @@ impl Toasts {
         for k in expired {
             self.start_exit(&k, now);
         }
-        let done = Duration::from_millis(TOAST_OUT_MS + 20);
         let finished: Vec<String> =
-            self.toasts.iter().filter(|(_, t)| t.exit_at.is_some_and(|at| now.duration_since(at) >= done)).map(|(k, _)| k.clone()).collect();
+            self.toasts.iter().filter(|(_, t)| t.exit_at.is_some_and(|at| now.duration_since(at) >= EXIT_DONE)).map(|(k, _)| k.clone()).collect();
         for k in finished {
             let Some(t) = self.toasts.remove(&k) else { continue };
             for output in &t.held_sent {
@@ -774,6 +858,23 @@ fn state_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
     })
 }
 
+/// Removes toasts absent from `keep` and returns every `(key, screen)` hold
+/// they still had outstanding so the caller can release them.
+fn drop_unlisted(toasts: &mut HashMap<String, Toast>, keep: &HashSet<&str>) -> Vec<(String, String)> {
+    let mut released = Vec::new();
+    toasts.retain(|k, t| {
+        if keep.contains(k.as_str()) {
+            true
+        } else {
+            for output in &t.held_sent {
+                released.push((k.clone(), output.clone()));
+            }
+            false
+        }
+    });
+    released
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -811,6 +912,26 @@ mod tests {
         assert!(t.toasts["a"].exit_at.is_some());
         t.reap(now + Duration::from_millis(5000 + TOAST_OUT_MS + 25));
         assert!(t.toasts.is_empty());
+    }
+
+    #[test]
+    fn wakes_only_when_something_is_due() {
+        let now = Instant::now();
+        let mut t = with(vec![popup("a", 1, 1, 0), popup("b", 1, 1, 30_000)]);
+        assert_eq!(t.next_due(), None);
+        t.sync(now);
+        // The shortest life first, then its exit's end, then the other's life.
+        assert_eq!(t.next_due(), Some(now + DEFAULT_LIFE));
+        t.reap(now + DEFAULT_LIFE);
+        assert_eq!(t.next_due(), Some(now + DEFAULT_LIFE + EXIT_DONE));
+        t.reap(now + DEFAULT_LIFE + EXIT_DONE);
+        assert!(!t.toasts.contains_key("a"));
+        t.state.popups.retain(|p| p.key == "b");
+        assert_eq!(t.next_due(), Some(now + Duration::from_secs(30)));
+        // Held: nothing runs, nothing wakes.
+        t.state.holds.insert("b".into(), BTreeSet::from(["DP-1".to_string()]));
+        t.sync(now + Duration::from_secs(1));
+        assert_eq!(t.next_due(), None);
     }
 
     #[test]
@@ -856,6 +977,26 @@ mod tests {
         t.state.popups.clear();
         t.sync(now);
         assert!(t.toasts.is_empty());
+    }
+
+    #[test]
+    fn drop_unlisted_releases_outstanding_holds() {
+        let now = Instant::now();
+        let mut t = with(vec![popup("a", 1, 1, 0), popup("b", 1, 1, 0)]);
+        t.sync(now);
+        t.toasts.get_mut("a").unwrap().held_sent =
+            HashSet::from(["DP-1".to_string(), "HDMI-1".to_string()]);
+        t.toasts.get_mut("b").unwrap().held_sent = HashSet::from(["DP-1".to_string()]);
+
+        let keep = HashSet::from(["b"]);
+        let mut released = drop_unlisted(&mut t.toasts, &keep);
+        released.sort();
+        assert_eq!(
+            released,
+            vec![("a".to_string(), "DP-1".to_string()), ("a".to_string(), "HDMI-1".to_string())]
+        );
+        assert!(!t.toasts.contains_key("a"));
+        assert_eq!(t.toasts["b"].held_sent, HashSet::from(["DP-1".to_string()]));
     }
 
     #[test]

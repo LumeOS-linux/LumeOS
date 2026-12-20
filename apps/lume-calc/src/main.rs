@@ -38,10 +38,21 @@ use engine::{Answer, Entry, Outcome, Prefs};
 const APP_ID: &str = "org.lumeos.Calc";
 const ENTRY_ID: &str = "lume-calc-entry";
 const HISTORY_ID: &str = "lume-calc-history";
-/// GNOME Calculator's window is 360 px wide (window-size).
-const WIDTH: f32 = 360.0;
-const HEIGHT_BASIC: f32 = 560.0;
-const HEIGHT_ADVANCED: f32 = 716.0;
+/// GNOME Calculator's window is 360 px wide (window-size); 30 more for the
+/// window's lights at the header's left end, so Basic | Advanced keeps its
+/// room in the window's middle.
+const WIDTH: f32 = 390.0;
+/// Clear and copy, side by side at the header's right end.
+const HEADER_END_W: f32 = 2.0 * lume_ui::tokens::header::BUTTON + HEADER_END_GAP;
+const HEADER_END_GAP: f32 = 2.0;
+/// Before the modes: as much as the right end is wider than the lights'
+/// side, so the modes sit in the window's middle.
+const HEADER_BALANCE: f32 =
+    HEADER_END_W + lume_ui::framed::WINDOW_MENU_W + lume_ui::framed::END - lume_ui::framed::LEFT - lume_ui::framed::LIGHTS_SLOT;
+/// The heights with a plain 40 header, plus the framed header's extra, so
+/// the history, display and keypad keep their room.
+const HEIGHT_BASIC: f32 = 560.0 + lume_ui::framed::EXTRA_H;
+const HEIGHT_ADVANCED: f32 = 716.0 + lume_ui::framed::EXTRA_H;
 const PAD: f32 = 12.0;
 const GAP: f32 = 6.0;
 const KEY_H: f32 = 46.0;
@@ -206,7 +217,15 @@ enum Message {
     /// A character typed while the entry had lost the focus.
     Typed(String),
     Shortcut(Shortcut),
-    Nop,
+    /// A press on the header's empty part: moves the window.
+    Drag,
+    /// The window's traffic lights (`lume_ui::lights`): the pointer over
+    /// them, the window's focus, a light pressed.
+    Lights(lume_ui::lights::Event),
+    /// The `⌄` at the header's right end: the compositor's window menu.
+    WindowMenu,
+    /// A double-click on the header: maximized ↔ not.
+    ToggleMaximize,
 }
 
 /// What undo goes back to.
@@ -260,6 +279,8 @@ fn ground() -> Color {
 struct App {
     core: Core,
     look: Palette,
+    /// The traffic lights' state: the window's focus, the pointer on them.
+    lights: lume_ui::lights::State,
     prefs: Prefs,
     advanced: bool,
     expression: String,
@@ -384,16 +405,27 @@ impl App {
             ("Advanced", self.advanced, Message::Advanced(true)),
         ]);
         let center = container(modes).center_x(Length::Fill).center_y(Length::Fill);
-        let start: Element<'_, Message> = if self.history.is_empty() {
+        // The lights take the left end: clear sits by copy, both about the
+        // results, its slot kept while there is nothing to clear.
+        let clear: Element<'_, Message> = if self.history.is_empty() {
             lume_ui::header_slot()
         } else {
             lume_ui::header_button(lume_ui::icons::trash(), false, Message::ClearHistory)
         };
-        lume_ui::header_bar(
-            start,
-            center.into(),
+        let end = widget::row::with_children(vec![
+            clear,
             lume_ui::header_button(lume_ui::icons::copy(), false, Message::Copy),
-            Message::Nop,
+        ])
+        .spacing(HEADER_END_GAP)
+        .align_y(Alignment::Center);
+        lume_ui::header_bar_framed(
+            lume_ui::lights::view(self.lights, self.look.dark, Message::Lights),
+            widget::Space::new().width(HEADER_BALANCE).into(),
+            center.into(),
+            end.into(),
+            lume_ui::lights::window_menu_button(self.look.dark, Message::WindowMenu),
+            Message::Drag,
+            Message::ToggleMaximize,
         )
     }
 
@@ -559,13 +591,14 @@ impl cosmic::Application for App {
 
     fn init(mut core: Core, (prefs, expression): (Prefs, String)) -> (Self, Task<Message>) {
         core.window.content_container = false;
-        // The header is ours (view); no window controls: the compositor's
-        // title bar has them.
+        // The header is ours (view), with the window's frame in it: the
+        // compositor leaves `org.lumeos.*` windows to the app.
         core.window.show_headerbar = false;
         let history = engine::load_history();
         let mut app = App {
             core,
             look: lume_ui::theme::current(),
+            lights: lume_ui::lights::State::default(),
             advanced: prefs.advanced,
             prefs,
             expression: String::new(),
@@ -706,7 +739,26 @@ impl cosmic::Application for App {
                 }
                 return Self::focus();
             }
-            Message::Nop => {}
+            Message::Drag => return self.core.drag(None),
+            Message::Lights(event) => match self.lights.update(event) {
+                Some(lume_ui::lights::Light::Close) => {
+                    if let Some(id) = self.core.main_window_id() {
+                        return cosmic::iced::window::close(id);
+                    }
+                }
+                Some(lume_ui::lights::Light::Minimize) => {
+                    self.lights.hovered = false;
+                    lume_ui::lights::minimize();
+                }
+                Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
+                None => {}
+            },
+            Message::WindowMenu => lume_ui::lights::window_menu(),
+            Message::ToggleMaximize => {
+                if let Some(id) = self.core.main_window_id() {
+                    return cosmic::iced::window::toggle_maximize(id);
+                }
+            }
         }
         Task::none()
     }
@@ -731,7 +783,11 @@ impl cosmic::Application for App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        Subscription::batch([lume_ui::theme::subscription().map(Message::Look), event::listen_with(keys)])
+        Subscription::batch([
+            lume_ui::theme::subscription().map(Message::Look),
+            event::listen_with(keys),
+            lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
+        ])
     }
 }
 
@@ -760,6 +816,21 @@ fn keys(event: IcedEvent, status: event::Status, _: iced::window::Id) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modes_fit_in_the_window_middle_between_the_lights_and_the_buttons() {
+        use lume_ui::framed;
+        use lume_ui::tokens::header::SPACING;
+        // Left of the modes: the lights' side, the balance and two gaps.
+        let left = framed::LEFT + framed::LIGHTS_SLOT + SPACING + HEADER_BALANCE + SPACING;
+        // Right of them: clear and copy, the `⌄` and its end, and two gaps.
+        let right = SPACING + HEADER_END_W + SPACING + framed::WINDOW_MENU_W + framed::END;
+        let room = WIDTH - left - right;
+        // Basic | Advanced was 149 wide on the VM3 photo; room to spare for
+        // a wider face.
+        assert!(room >= 170.0, "room for the modes: {room}");
+        assert!((left - right).abs() < 0.5, "the modes sit {} off the window's middle", (left - right) / 2.0);
+    }
 
     #[test]
     fn the_paren_key() {

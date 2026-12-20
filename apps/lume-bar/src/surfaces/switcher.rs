@@ -38,6 +38,7 @@ use cosmic::iced::{
     Alignment, Background, Border, Color, ContentFit, Event, Length, Limits, Padding, Point, Rectangle, Shadow, Size,
     Subscription, Transformation, Vector, event, window,
 };
+use cosmic::iced::runtime::image as image_cache;
 use cosmic::widget::{self, container, image, svg, text};
 use lume_shell_core::capture::{Capturer, Frame};
 use lume_shell_core::switcher::{
@@ -59,8 +60,14 @@ const AFTER_CARD: Duration = Duration::from_millis(40);
 /// events have caught up by then (focus.rs settles in 250 ms).
 const CATCH_UP: Duration = Duration::from_secs(1);
 
-/// Between two captures: the compositor renders one window at a time.
-const THUMB_STEP: Duration = Duration::from_millis(32);
+/// Between two captures on Hyprland (which repaints the monitor per frame);
+/// `lume-comp` captures toplevels offscreen so it steps immediately (0 ms).
+const THUMB_STEP_HYPR: Duration = Duration::from_millis(16);
+/// Reuse recently captured thumbnails across rapid Alt+Tab bursts without
+/// re-capturing every window from scratch.
+const THUMB_FRESH: Duration = Duration::from_secs(4);
+/// Maximum physical capture longest side for switcher thumbnails.
+const CAPTURE_MAX_PX: u32 = 512;
 /// The captures are let go this long after the card closed.
 const THUMB_RELEASE: Duration = Duration::from_secs(60);
 /// A window whose capture fails this often keeps its icon (this pass).
@@ -167,10 +174,13 @@ struct Thumb {
     height: f32,
     /// When its first one landed, for the fade (None: no fade).
     since: Option<Instant>,
+    /// When this thumbnail was captured, to skip redundant recaptures on rapid Alt+Tab.
+    captured_at: Instant,
 }
 
 /// The capture thread, made on the first capture and kept (asleep at rest).
-/// None where Hyprland's export protocol is missing.
+/// Works on both Hyprland (`hyprland-toplevel-export-v1`) and `lume-comp`
+/// (`ext-image-copy-capture-v1`), returning `None` if neither is available.
 async fn capturer() -> Option<Capturer> {
     static CAPTURER: tokio::sync::OnceCell<Option<Capturer>> = tokio::sync::OnceCell::const_new();
     CAPTURER
@@ -647,8 +657,9 @@ pub struct Switcher {
     target_monitor_name: String,
     /// The screen the card opens on (for layout measures).
     screen: (f32, f32),
-    /// The window just activated, first in the order until focus events catch up.
-    activated: Option<(String, Instant)>,
+    /// The window just activated (activated address, previously focused address, timestamp),
+    /// kept first in the order until focus events catch up.
+    activated: Option<(String, String, Instant)>,
     icons: HashMap<String, Option<AppIcon>>,
     /// Hover selects only once the pointer really MOVED since the card opened.
     hover_origin: Option<Point>,
@@ -763,13 +774,15 @@ fn build_entries(
 
     let valid = |c: &&hypr::Client| !c.address.is_empty() && c.address != "0x0";
 
+    let same_monitor = |c: &hypr::Client| target_monitor < 0 || c.monitor < 0 || c.monitor == target_monitor;
+
     let mut ordered: Vec<&hypr::Client> = match mode {
         Mode::Minimized => {
             let mut list: Vec<&hypr::Client> = hypr_state
                 .clients
                 .iter()
                 .filter(valid)
-                .filter(|c| dock::home(c) == Some(target_ws))
+                .filter(|c| dock::home(c) == Some(target_ws) && same_monitor(c))
                 .collect();
             list.sort_by_key(|c| rank(c));
             list
@@ -785,7 +798,8 @@ fn build_entries(
                         && c.workspace.id >= 1
                         && match scope {
                             SwitcherScope::CurrentWorkspace => {
-                                c.workspace.id == target_ws || (c.pinned && c.monitor == target_monitor)
+                                (c.workspace.id == target_ws && same_monitor(c))
+                                    || (c.pinned && c.monitor == target_monitor)
                             }
                             SwitcherScope::AllWorkspaces => true,
                             SwitcherScope::FocusedMonitor => c.monitor == target_monitor,
@@ -802,7 +816,7 @@ fn build_entries(
                     .filter(|c| {
                         let Some(home_ws) = dock::home(c) else { return false };
                         match scope {
-                            SwitcherScope::CurrentWorkspace => home_ws == target_ws,
+                            SwitcherScope::CurrentWorkspace => home_ws == target_ws && same_monitor(c),
                             SwitcherScope::AllWorkspaces => true,
                             SwitcherScope::FocusedMonitor => {
                                 c.monitor == target_monitor
@@ -920,7 +934,7 @@ impl Switcher {
             SwitcherStyle::SpotlightList => self.spotlight_geo().preview_w,
             SwitcherStyle::CoverStrip => self.cover_geo().hero_w,
         };
-        (logical * self.scale).ceil().max(160.0) as u32
+        ((logical * self.scale).ceil() as u32).clamp(160, CAPTURE_MAX_PX)
     }
 
     /// The workspace shown on the focused monitor, that monitor's id, and its name.
@@ -928,8 +942,34 @@ impl Switcher {
         hypr.monitors
             .iter()
             .find(|m| m.focused)
-            .filter(|m| m.active_workspace.id >= 1)
-            .map_or((hypr.active, -1, String::new()), |m| (m.active_workspace.id, m.id, m.name.clone()))
+            .or_else(|| hypr.monitors.first())
+            .map_or((hypr.active.max(1), -1, String::new()), |m| {
+                let ws = if m.active_workspace.id >= 1 { m.active_workspace.id } else { hypr.active.max(1) };
+                (ws, m.id, m.name.clone())
+            })
+    }
+
+    /// The currently focused window address, accounting for an in-flight
+    /// switcher activation and falling back to `hypr.clients` when `focus`
+    /// has not yet reported a focused window.
+    fn effective_focused(&self, shared: &Shared) -> String {
+        if let Some((addr, prev, at)) = &self.activated
+            && at.elapsed() <= CATCH_UP
+            && (shared.sv.focus.focused.is_empty() || shared.sv.focus.focused == *prev)
+        {
+            return addr.clone();
+        }
+        if !shared.sv.focus.focused.is_empty() {
+            return shared.sv.focus.focused.clone();
+        }
+        shared
+            .sv
+            .hypr
+            .clients
+            .iter()
+            .find(|c| dock::focused(c))
+            .map(|c| c.address.clone())
+            .unwrap_or_default()
     }
 
     /// The logical screen size of the target monitor (focused or primary).
@@ -951,9 +991,10 @@ impl Switcher {
     /// The windows to list now, ordered.
     fn compute(&self, shared: &Shared) -> Vec<Entry> {
         let mut mru: Vec<&str> = shared.sv.focus.mru.iter().map(String::as_str).collect();
-        if let Some((a, _)) = &self.activated {
-            mru.retain(|x| x != a);
-            mru.insert(0, a);
+        let focused = self.effective_focused(shared);
+        if !focused.is_empty() {
+            mru.retain(|x| *x != focused);
+            mru.insert(0, &focused);
         }
         build_entries(
             self.mode,
@@ -992,7 +1033,25 @@ impl Switcher {
         self.hover_action = None;
     }
 
+    const ICON_CACHE_CAP: usize = 64;
+
+    fn prune_icons(&mut self, live_classes: impl Fn(&str) -> bool) {
+        if self.icons.len() > Self::ICON_CACHE_CAP {
+            self.icons.retain(|class, _| live_classes(class));
+            if self.icons.len() > Self::ICON_CACHE_CAP {
+                self.icons.clear();
+            }
+        }
+    }
+
     fn resolve_icons(&mut self) {
+        if self.icons.len() >= Self::ICON_CACHE_CAP {
+            let live: std::collections::HashSet<&str> = self.entries.iter().map(|e| e.class.as_str()).collect();
+            self.icons.retain(|class, _| live.contains(class.as_str()));
+            if self.icons.len() >= Self::ICON_CACHE_CAP {
+                self.icons.clear();
+            }
+        }
         for e in &self.entries {
             if !self.icons.contains_key(&e.class) {
                 let icon = icons::for_class(&e.class).map(|p| load_icon(&p));
@@ -1002,7 +1061,7 @@ impl Switcher {
     }
 
     /// Starts running (not yet showing) in `mode`.
-    fn begin(&mut self, mode: Mode, shared: &Shared) {
+    fn begin(&mut self, mode: Mode, shared: &Shared) -> Task<Msg> {
         self.mode = mode;
         self.active = true;
         self.epoch = self.epoch.wrapping_add(1);
@@ -1010,14 +1069,29 @@ impl Switcher {
         (self.screen, self.scale) = self.target_screen(&shared.sv.hypr);
         self.grabbed.clear();
         // The closed windows' captures go.
-        self.thumbs.retain(|a, _| shared.sv.hypr.clients.iter().any(|c| c.address == *a));
+        let mut evicted = Vec::new();
+        self.thumbs.retain(|a, t| {
+            if shared.sv.hypr.clients.iter().any(|c| c.address == *a) {
+                true
+            } else {
+                evicted.push(t.handle.id());
+                false
+            }
+        });
+        self.prune_icons(|class| shared.sv.hypr.clients.iter().any(|c| c.class == class));
         self.hover_armed = false;
         self.hover_origin = None;
         self.hovered = None;
         self.hover_action = None;
         let first = shared.sv.focus.mru.first();
-        self.activated.take_if(|(a, at)| first == Some(a) || at.elapsed() > CATCH_UP);
+        let live_focused = &shared.sv.focus.focused;
+        self.activated.take_if(|(a, prev, at)| {
+            first == Some(a)
+                || (!live_focused.is_empty() && live_focused != prev)
+                || at.elapsed() > CATCH_UP
+        });
         self.rebuild(shared, false);
+        image_cache::evict(evicted)
     }
 
     /// The card shows: icons, fresh titles, captures.
@@ -1045,6 +1119,9 @@ impl Switcher {
             return Task::none();
         }
         let epoch = self.epoch;
+        if wait.is_zero() {
+            return Task::done(cosmic::Action::App(Msg::Grab(epoch)));
+        }
         cosmic::task::future(async move {
             tokio::time::sleep(wait).await;
             Msg::Grab(epoch)
@@ -1052,6 +1129,7 @@ impl Switcher {
     }
 
     /// The next window to capture: the selected one, then outward; failures last.
+    /// Skips windows whose cached thumbnail is still fresh (`< THUMB_FRESH`).
     fn next_grab(&self) -> Option<String> {
         if self.active_style() == SwitcherStyle::MacosIcons {
             return None;
@@ -1059,10 +1137,15 @@ impl Switcher {
         self.entries
             .iter()
             .enumerate()
-            .filter_map(|(i, e)| match self.grabbed.get(&e.address) {
-                None => Some((0, i.abs_diff(self.selected), e)),
-                Some(Grab::Failed(n)) if *n < THUMB_TRIES => Some((*n, i.abs_diff(self.selected), e)),
-                _ => None,
+            .filter_map(|(i, e)| {
+                if self.thumbs.get(&e.address).is_some_and(|t| t.captured_at.elapsed() < THUMB_FRESH) {
+                    return None;
+                }
+                match self.grabbed.get(&e.address) {
+                    None => Some((0, i.abs_diff(self.selected), e)),
+                    Some(Grab::Failed(n)) if *n < THUMB_TRIES => Some((*n, i.abs_diff(self.selected), e)),
+                    _ => None,
+                }
             })
             .min_by_key(|(tries, far, _)| (*tries, *far))
             .map(|(_, _, e)| e.address.clone())
@@ -1084,6 +1167,7 @@ impl Switcher {
         }
     }
 
+    #[cfg(test)]
     fn moving(&self) -> bool {
         let ring_ms = self.profile.effective_ring_ms();
         (self.active_style() == SwitcherStyle::TahoeCards
@@ -1115,14 +1199,14 @@ impl Switcher {
         self.profile = cfg.alt_tab;
         self.slot = SwitcherSlot::AltTab;
         let was_shown = self.shown;
-        self.begin(Mode::Minimized, cx.shared);
+        let evict = self.begin(Mode::Minimized, cx.shared);
         self.holding = false;
         if was_shown {
             self.resolve_icons();
             cx.remeasure();
-            return self.grab_after(Duration::ZERO);
+            return Task::batch([evict, self.grab_after(Duration::ZERO)]);
         }
-        self.show(cx)
+        Task::batch([evict, self.show(cx)])
     }
 
     fn step(&mut self, d: i64) {
@@ -1145,22 +1229,16 @@ impl Switcher {
             return Task::none();
         };
         let wait = self.shown;
+        let prev_focused = self.effective_focused(cx.shared);
         self.stop(cx, true);
-        self.activated = Some((entry.address.clone(), Instant::now()));
-        let sel = format!("'address:{}'", entry.address);
-        let back = entry
-            .origin
-            .map(|n| format!("hl.dispatch(hl.dsp.window.move({{window={sel}, workspace={n}, follow=false}})) "))
-            .unwrap_or_default();
-        let body = format!(
-            "{back}hl.dispatch(hl.dsp.focus({{window={sel}}})) hl.dispatch(hl.dsp.window.alter_zorder({{mode='top', window={sel}}})) "
-        );
-        let cmd = format!("function() if WithoutWorkspaceAnim then WithoutWorkspaceAnim(function() {body}end) else {body}end end");
+        self.activated = Some((entry.address.clone(), prev_focused, Instant::now()));
+        let address = entry.address;
+        let origin = entry.origin;
         cosmic::task::future(async move {
             if wait {
                 tokio::time::sleep(AFTER_CARD).await;
             }
-            hypr::dispatch(&cmd).await;
+            hypr::activate_window(&address, origin).await;
             Msg::Nop
         })
     }
@@ -1181,7 +1259,11 @@ impl Switcher {
         }
         let address = entry.address;
         cosmic::task::future(async move {
-            overview::close_window(&address).await;
+            if hypr::is_lume_comp() {
+                hypr::close_window(&address).await;
+            } else {
+                overview::close_window(&address).await;
+            }
             Msg::Nop
         })
     }
@@ -1214,7 +1296,11 @@ impl Switcher {
             }
         }
         cosmic::task::future(async move {
-            desks::minimize(&address, ws).await;
+            if hypr::is_lume_comp() {
+                hypr::minimize_window(&address, ws).await;
+            } else {
+                desks::minimize(&address, ws).await;
+            }
             Msg::Nop
         })
     }
@@ -1222,14 +1308,8 @@ impl Switcher {
     fn handle(&mut self, msg: Msg, cx: &mut Cx<'_, '_>) -> Task<Msg> {
         match msg {
             Msg::Cycle(slot, d) => {
-                let cfg = SwitcherConfig::read();
-                if slot == SwitcherSlot::SuperTab && cfg.super_tab_action == SuperTabAction::Overview {
-                    if self.active {
-                        self.stop(cx, false);
-                    }
-                    cx.toggle_other("overview");
-                    return Task::none();
-                }
+                // Fast path: already cycling in this slot — avoid re-reading
+                // `settings.json` from disk on every Tab press.
                 if self.active && self.mode == Mode::Window && self.slot == slot {
                     self.holding = true;
                     self.step(d as i64);
@@ -1241,33 +1321,47 @@ impl Switcher {
                     }
                     return Task::none();
                 }
+                let cfg = SwitcherConfig::read();
+                if slot == SwitcherSlot::SuperTab && cfg.super_tab_action == SuperTabAction::Overview {
+                    if self.active {
+                        self.stop(cx, false);
+                    }
+                    cx.toggle_other("overview");
+                    return Task::none();
+                }
                 let was_active = self.active;
                 let was_shown = self.shown;
                 self.slot = slot;
                 self.profile = cfg.profile(slot).clone();
-                self.begin(Mode::Window, cx.shared);
-                if self.entries.is_empty() || (self.entries.len() == 1 && !self.entries[0].is_minimized()) {
+                let evict = self.begin(Mode::Window, cx.shared);
+                let focused = self.effective_focused(cx.shared);
+                if self.entries.is_empty()
+                    || (self.entries.len() == 1
+                        && !self.entries[0].is_minimized()
+                        && self.entries[0].address == focused)
+                {
                     // Nowhere to switch: keep screen clean.
                     self.stop(cx, false);
-                    return Task::none();
+                    return evict;
                 }
                 self.holding = true;
-                self.selected = self.initial(d, &cx.shared.sv.focus.focused);
+                self.selected = self.initial(d, &focused);
                 if was_active && was_shown {
                     self.resolve_icons();
                     cx.remeasure();
-                    return self.grab_after(Duration::ZERO);
+                    return Task::batch([evict, self.grab_after(Duration::ZERO)]);
                 }
                 self.shown = false;
                 let delay = Duration::from_millis(u64::from(self.profile.tap_delay_ms));
                 if delay.is_zero() {
-                    return self.show(cx);
+                    return Task::batch([evict, self.show(cx)]);
                 }
                 let epoch = self.epoch;
-                cosmic::task::future(async move {
+                let show = cosmic::task::future(async move {
                     tokio::time::sleep(delay).await;
                     Msg::Show(epoch)
-                })
+                });
+                Task::batch([evict, show])
             }
             Msg::Show(epoch) if epoch == self.epoch && self.active && !self.shown => self.show(cx),
             Msg::Show(_) => Task::none(),
@@ -1308,15 +1402,21 @@ impl Switcher {
                     return Task::none();
                 }
                 let Some(address) = self.next_grab() else { return Task::none() };
+                let (class, title) = self
+                    .entries
+                    .iter()
+                    .find(|e| e.address == address)
+                    .map(|e| (e.class.clone(), e.title.clone()))
+                    .unwrap_or_default();
                 let max = self.capture_width();
                 if max == 0 {
                     return Task::none();
                 }
                 cosmic::task::future(async move {
-                    let frame = match capturer().await {
-                        Some(c) => c.grab(&address, max).await,
-                        None => None,
+                    let Some(c) = capturer().await else {
+                        return Msg::Nop;
                     };
+                    let frame = c.grab_window(&address, &class, &title, max).await;
                     Msg::Captured { epoch, address, frame }
                 })
             }
@@ -1324,21 +1424,24 @@ impl Switcher {
                 if epoch != self.epoch || !self.shown {
                     return Task::none();
                 }
-                match frame {
+                let evict = match frame {
                     Some(f) => {
                         let bytes = Arc::try_unwrap(f.rgba).unwrap_or_else(|a| (*a).clone());
+                        let now = Instant::now();
                         let since = match self.thumbs.get(&address) {
                             Some(old) => old.since,
-                            None => (cx.shared.animations && self.profile.anim_enabled).then(Instant::now),
+                            None => (cx.shared.animations && self.profile.anim_enabled).then_some(now),
                         };
                         let thumb = Thumb {
                             handle: image::Handle::from_rgba(f.width, f.height, bytes),
                             width: f.width as f32,
                             height: f.height as f32,
                             since,
+                            captured_at: now,
                         };
-                        self.thumbs.insert(address.clone(), thumb);
+                        let evict = self.thumbs.insert(address.clone(), thumb).map(|old| old.handle.id());
                         self.grabbed.insert(address, Grab::Done);
+                        image_cache::evict(evict)
                     }
                     None => {
                         let n = match self.grabbed.get(&address) {
@@ -1346,17 +1449,31 @@ impl Switcher {
                             _ => 1,
                         };
                         self.grabbed.insert(address, Grab::Failed(n));
+                        Task::none()
                     }
-                }
-                self.grab_after(THUMB_STEP)
+                };
+                let step = if hypr::is_lume_comp() { Duration::ZERO } else { THUMB_STEP_HYPR };
+                Task::batch([evict, self.grab_after(step)])
             }
             Msg::Release => {
                 if !self.active {
-                    self.thumbs.clear();
+                    let ids: Vec<image_cache::Id> = self.thumbs.drain().map(|(_, t)| t.handle.id()).collect();
+                    return image_cache::evict(ids);
                 }
                 Task::none()
             }
-            Msg::Frame => Task::none(),
+            Msg::Frame => {
+                let ring_ms = self.profile.effective_ring_ms();
+                if self.slide.is_some_and(|(_, s)| !ring_sliding(s, ring_ms)) {
+                    self.slide = None;
+                }
+                for thumb in self.thumbs.values_mut() {
+                    if thumb.since.is_some_and(|s| !quick_running(s)) {
+                        thumb.since = None;
+                    }
+                }
+                Task::none()
+            }
             Msg::Move(step) => {
                 if !self.active {
                     return Task::none();
@@ -2519,6 +2636,7 @@ impl Surface for Switcher {
     const WIDTH: f32 = EMPTY_W;
     const PLACEMENT: Placement = Placement::Center;
     const KEYBOARD: bool = true;
+    const SERVICES: &'static [&'static str] = &["focus", "hypr"];
     /// Default backdrop dim (overridden dynamically by `profile.scrim_alpha()`).
     const DIM: f32 = 0.28;
     /// Switcher paints `kit::card_frame` itself inside `SwitcherMotion` so the
@@ -2570,17 +2688,19 @@ impl Surface for Switcher {
             let cfg = SwitcherConfig::read();
             self.slot = SwitcherSlot::AltTab;
             self.profile = cfg.alt_tab;
-            self.begin(Mode::Window, shared);
-            self.selected = self.initial(1, &shared.sv.focus.focused);
+            let evict = self.begin(Mode::Window, shared);
+            let focused = self.effective_focused(shared);
+            self.selected = self.initial(1, &focused);
             self.shown = true;
             self.open_started = Some(Instant::now());
             self.resolve_icons();
             self.screen = (screen.width, screen.height);
             let epoch = self.epoch;
-            return cosmic::task::future(async move {
+            let refresh = cosmic::task::future(async move {
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 Msg::Refresh(epoch, 5)
             });
+            return Task::batch([evict, refresh]);
         }
         self.open_started = Some(Instant::now());
         self.screen = (screen.width, screen.height);
@@ -2623,7 +2743,7 @@ impl Surface for Switcher {
         };
         let card = kit::card_frame(card_w, CARD_RADIUS, look, inner);
         let dur_ms = if shared.animations { self.profile.effective_entrance_ms() } else { 0 };
-        match self.open_started {
+        let out = match self.open_started {
             Some(started) if dur_ms > 0 => Element::new(SwitcherMotion {
                 content: card,
                 started,
@@ -2632,7 +2752,12 @@ impl Surface for Switcher {
                 dur_ms,
             }),
             _ => card,
-        }
+        };
+        let busy = (self.active_style() == SwitcherStyle::TahoeCards
+            && self.profile.effective_ring_ms() > 0
+            && self.slide.is_some())
+            || self.thumbs.values().any(|t| t.since.is_some());
+        lume_ui::pace::paced(out, busy, |_| Msg::Frame)
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
@@ -2644,12 +2769,7 @@ impl Surface for Switcher {
                 cosmic::iced::time::every(THUMB_RELEASE).map(|_| Msg::Release)
             };
         }
-        let inputs = event::listen_with(input_event);
-        if self.moving() {
-            Subscription::batch([inputs, window::frames().map(|_| Msg::Frame)])
-        } else {
-            inputs
-        }
+        event::listen_with(input_event)
     }
 
     fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {
@@ -2894,5 +3014,97 @@ mod tests {
         s.profile.anim_enabled = false;
         assert!(!s.moving());
         assert_eq!(s.ring(), to);
+    }
+
+    #[test]
+    fn lume_comp_per_output_workspaces_minimized_and_mru_initial_selection() {
+        // Two monitors on lume-comp both have Workspace 1 (per-output numbering).
+        let st = hypr::State {
+            monitors: vec![
+                hypr::Monitor {
+                    id: 1,
+                    name: "eDP-1".into(),
+                    focused: true,
+                    active_workspace: hypr::WorkspaceRef { id: 1, name: "1".into() },
+                    ..Default::default()
+                },
+                hypr::Monitor {
+                    id: 2,
+                    name: "HDMI-A-1".into(),
+                    focused: false,
+                    active_workspace: hypr::WorkspaceRef { id: 1, name: "1".into() },
+                    ..Default::default()
+                },
+            ],
+            clients: vec![
+                client("win-1", "org.lumeos.Files", 1, "1", 1, 0),
+                client("win-2", "org.lumeos.Term", 1, "1", 1, 1),
+                client("win-3", "firefox", 0, "special:min1", 1, 2),
+                client("win-4", "code", 1, "1", 2, 3),
+            ],
+            active: 1,
+            ..Default::default()
+        };
+
+        // Target picks focused monitor 1 on WS 1.
+        assert_eq!(Switcher::target(&st), (1, 1, "eDP-1".into()));
+
+        // CurrentWorkspace on monitor 1 excludes monitor 2's WS 1 window, includes minimized when enabled.
+        let cur = build_entries(
+            Mode::Window,
+            SwitcherScope::CurrentWorkspace,
+            true,
+            false,
+            1,
+            1,
+            "eDP-1",
+            &st,
+            &["win-1", "win-2", "win-3"],
+        );
+        assert_eq!(
+            cur.iter().map(|e| e.address.as_str()).collect::<Vec<_>>(),
+            ["win-1", "win-2", "win-3"]
+        );
+        assert_eq!(cur[0].ws_label(), "WS 1");
+        assert_eq!(cur[0].monitor_name, "eDP-1");
+        assert!(cur[2].is_minimized());
+        assert_eq!(cur[2].origin, Some(1));
+        assert_eq!(cur[2].ws_label(), "WS 1");
+
+        // AllWorkspaces includes both monitors' windows.
+        let all = build_entries(
+            Mode::Window,
+            SwitcherScope::AllWorkspaces,
+            true,
+            false,
+            1,
+            1,
+            "eDP-1",
+            &st,
+            &["win-1", "win-2", "win-4", "win-3"],
+        );
+        assert_eq!(
+            all.iter().map(|e| e.address.as_str()).collect::<Vec<_>>(),
+            ["win-1", "win-2", "win-4", "win-3"]
+        );
+        assert_eq!(all[2].monitor_name, "HDMI-A-1");
+
+        // Initial selection immediately highlights the 2nd MRU window (index 1) forward,
+        // and the last window backward (never the already-focused window at index 0).
+        let switcher = Switcher { entries: cur, ..Default::default() };
+        assert_eq!(switcher.initial(1, "win-1"), 1);
+        assert_eq!(switcher.initial(-1, "win-1"), 2);
+    }
+
+    #[test]
+    fn switcher_prunes_icon_cache_past_cap() {
+        let mut switcher = Switcher::default();
+        for i in 0..(Switcher::ICON_CACHE_CAP + 20) {
+            switcher.icons.insert(format!("app-{i}"), None);
+        }
+        switcher.prune_icons(|class| class == "app-0" || class == "app-1");
+        assert_eq!(switcher.icons.len(), 2);
+        assert!(switcher.icons.contains_key("app-0"));
+        assert!(switcher.icons.contains_key("app-1"));
     }
 }

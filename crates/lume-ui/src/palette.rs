@@ -115,8 +115,10 @@ impl PopupSurface {
         } else {
             Self {
                 bg: Color::from_rgba(0.965, 0.973, 0.988, a),
-                edge: Color::from_rgba(0.0, 0.0, 0.0, 0.20),
-                shadow: Color::from_rgba(0.0, 0.0, 0.0, 0.18),
+                // Pearlescent Liquid Glass white rim matching the Launchpad folder glass edge
+                // seated over the soft cool ambient shadow.
+                edge: Color::from_rgba(1.0, 1.0, 1.0, if blur_enabled { 0.72 } else { 0.85 }),
+                shadow: Color::from_rgba(0.05, 0.08, 0.14, 0.24),
             }
         }
     }
@@ -265,8 +267,8 @@ impl Palette {
                 divider: over(panel, Color::BLACK, 0.22),
                 card: CardColors {
                     bg,
-                    edge: over(bg, Color::BLACK, if blur_enabled { 0.18 } else { 0.14 }),
-                    shadow: rgba(0.0, 0.0, 0.0, if blur_enabled { 0.18 } else { 0.22 }),
+                    edge: Color::from_rgba(1.0, 1.0, 1.0, if blur_enabled { 0.72 } else { 0.85 }),
+                    shadow: rgba(0.05, 0.08, 0.14, if blur_enabled { 0.24 } else { 0.26 }),
                     divider: over(bg, Color::BLACK, 0.09),
                     track: over(bg, Color::BLACK, 0.12),
                     row_hover: Color { a: 0.08, ..fg },

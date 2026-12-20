@@ -21,7 +21,7 @@ use cosmic::{
     widget::{self, Operation, Widget, canvas::Cache, image::Handle},
 };
 use image::DynamicImage;
-use std::cell::Cell;
+use std::{cell::Cell, sync::Arc};
 use viewer_tools::{
     ToolOperation,
     crop::{CropSelection, DragHandle},
@@ -48,7 +48,7 @@ pub struct ViewportManager {
     frame_index: usize,
     cache: Cache,
     dirty: Cell<bool>,
-    working_image: Option<DynamicImage>,
+    working_image: Option<Arc<DynamicImage>>,
     zoom: f32,
     pan: Vector,
     active_tool: Option<ToolKind>,
@@ -113,10 +113,10 @@ impl ViewportManager {
     pub fn set_image(
         &mut self,
         image: Option<CanvasImage>,
-        base: Option<DynamicImage>,
+        base: Option<Arc<DynamicImage>>,
         fit_to_window: bool,
     ) {
-        let image = match (image, base.as_ref()) {
+        let image = match (image, base.as_deref()) {
             (Some(mut img), Some(base)) => {
                 img.width = base.width();
                 img.height = base.height();
@@ -162,7 +162,7 @@ impl ViewportManager {
 
         self.operations.clear();
         self.redo_stack.clear();
-        self.working_image = Some(working);
+        self.working_image = Some(Arc::new(working));
     }
 
     pub fn rebuild_display(&mut self) {
@@ -178,12 +178,12 @@ impl ViewportManager {
         }
     }
 
-    pub const fn working_image(&self) -> Option<&DynamicImage> {
+    pub const fn working_image(&self) -> Option<&Arc<DynamicImage>> {
         self.working_image.as_ref()
     }
 
-    pub const fn working_image_mut(&mut self) -> Option<&mut DynamicImage> {
-        self.working_image.as_mut()
+    pub fn working_image_mut(&mut self) -> Option<&mut DynamicImage> {
+        self.working_image.as_mut().map(Arc::make_mut)
     }
 
     pub const fn zoom(&self) -> f32 {

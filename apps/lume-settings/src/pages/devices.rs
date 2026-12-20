@@ -397,17 +397,14 @@ impl Page {
                     .map(|d| d.name.clone())
                     .unwrap_or_else(|| id.clone());
                 return Task::future(async move {
-                    let res = tokio::task::spawn_blocking(move || {
-                        std::process::Command::new("scrcpy")
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .spawn()
-                            .map(|_| ())
-                            .map_err(|e| e.to_string())
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(e.to_string()));
+                    let has_scrcpy = std::env::var_os("PATH")
+                        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("scrcpy").is_file()));
+                    let res = if has_scrcpy {
+                        lume_shell_core::detached::launch("scrcpy", std::iter::empty::<&str>());
+                        Ok(())
+                    } else {
+                        Err("scrcpy not found in PATH".to_string())
+                    };
                     match res {
                         Ok(()) => Msg::ActionDone {
                             ok: true,
@@ -757,7 +754,8 @@ impl Page {
     pub fn subscription(&self) -> Subscription<Msg> {
         let mut subs = vec![Subscription::run(buds_stream)];
         if self.modal_animating() {
-            subs.push(cosmic::iced::time::every(Duration::from_millis(12)).map(|_| Msg::ModalTick));
+            // One step per frame drawn, none when the window is not.
+            subs.push(cosmic::iced::window::frames().map(|_| Msg::ModalTick));
         }
         Subscription::batch(subs)
     }

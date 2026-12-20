@@ -94,6 +94,7 @@ impl Surface for Shot {
     const NAMESPACE: &'static str = "lume_shot";
     const WIDTH: f32 = 1.0;
     const MAX_HEIGHT: f32 = 1.0;
+    const SERVICES: &'static [&'static str] = &[];
     const SHORTCUTS: &'static [(&'static str, &'static str, &'static str, &'static str)] = &[
         ("shot-region", "Screenshot: drag, click a window, F = monitor; copies and saves", "shot", "region"),
         ("shot-annotate", "Annotate: the shot just taken, else select a region first", "shot", "annotate"),
@@ -142,12 +143,13 @@ impl Surface for Shot {
     }
 
     fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {
+        let use_native_selector = lume_shell_core::hypr::is_lume_comp();
         match (verb, arg) {
             ("cast", "toggle") => Some(Msg::CastToggle),
-            ("shot", "region" | "copy") => Some(Msg::Start(Act::Region)),
-            ("shot", "annotate") => Some(Msg::Start(Act::Annotate)),
+            ("shot", "" | "region" | "copy") if !use_native_selector => Some(Msg::Start(Act::Region)),
+            ("shot", "annotate") if !use_native_selector => Some(Msg::Start(Act::Annotate)),
             ("shot", "clipboard") => Some(Msg::Start(Act::Clipboard)),
-            ("shot", "ocr") => Some(Msg::Start(Act::Ocr)),
+            ("shot", "ocr") if !use_native_selector => Some(Msg::Start(Act::Ocr)),
             ("shot", "color") | ("color", "pick") => Some(Msg::Start(Act::Color)),
             _ => None,
         }
@@ -217,13 +219,48 @@ async fn capture(run: &Run, serial: u64) {
     let dir = dir.to_string_lossy();
     let fs = flashshot();
     let fs = fs.to_string_lossy();
+    let is_lume_comp = lume_shell_core::hypr::is_lume_comp();
     match act {
         Act::Region => {
-            let out = output(run, &fs, &["-m", "region", "--silent", "-o", &dir]).await;
+            let out = if is_lume_comp {
+                sh(
+                    run,
+                    r#"mkdir -p "$1"
+                       g=$(slurp -d) || exit $?
+                       f="$1/$(date +%Y-%m-%d-%H%M%S).png"
+                       grim -g "$g" "$f" || exit $?
+                       wl-copy --type image/png < "$f" >/dev/null 2>&1 || true
+                       printf '%s\n' "$f""#,
+                    &[&dir],
+                )
+                .await
+            } else {
+                output(run, &fs, &["-m", "region", "--silent", "-o", &dir]).await
+            };
             report_image(act, out).await;
         }
         Act::Annotate => {
-            let out = output(run, &fs, &["-m", "region", "--edit", "--silent", "-o", &dir]).await;
+            let out = if is_lume_comp {
+                let tmp = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into())
+                    + &format!("/lume-shot-ann-{}-{serial}.png", std::process::id());
+                let captured = sh(
+                    run,
+                    r#"g=$(slurp -d) || exit $?
+                       grim -g "$g" "$1" || exit $?
+                       printf '%s\n' "$1""#,
+                    &[&tmp],
+                )
+                .await;
+                let res = if captured.is_some() {
+                    output(run, &fs, &["-i", &tmp, "--silent", "-o", &dir]).await
+                } else {
+                    None
+                };
+                let _ = std::fs::remove_file(&tmp);
+                res
+            } else {
+                output(run, &fs, &["-m", "region", "--edit", "--silent", "-o", &dir]).await
+            };
             report_image(act, out).await;
         }
         Act::Clipboard => {
@@ -350,7 +387,7 @@ fn png_size(path: &str) -> Option<(u32, u32)> {
 }
 
 async fn copy_text(text: &str) -> bool {
-    match outcome(detached::run("wl-copy", &[], text.as_bytes()).await, false) {
+    match outcome(detached::run("wl-copy", &["--type", "text/plain;charset=utf-8"], text.as_bytes()).await, false) {
         Outcome::Done(_) => true,
         other => {
             eprintln!("shot: wl-copy: {other:?}");

@@ -552,9 +552,7 @@ pub struct Tab {
     pub selected: BTreeSet<usize>,
     /// Position in `visible` the keyboard moves from.
     pub cursor: Option<usize>,
-    /// Position in `visible` currently under the pointer (list view).
-    pub hovered: Option<usize>,
-    /// The cascade, crossfade, hover and rename motions (`motion.rs`).
+    /// The cascade, crossfade and rename motions (`motion.rs`).
     pub motion: crate::motion::TabMotion,
     anchor: Option<usize>,
     back: Vec<HistoryEntry>,
@@ -584,6 +582,8 @@ pub struct Tab {
     pub live_gen: Arc<AtomicU64>,
     /// Paths whose thumbnail has already been requested in this `scan_gen`.
     pub thumbs_requested: HashSet<PathBuf>,
+    /// Whether any currently visible item can produce a visual thumbnail.
+    pub has_thumb_items: bool,
     /// Search bar state (`None` when closed).
     pub search: Option<Search>,
     /// Whether `items` currently hold flat multi-folder results (search results
@@ -638,7 +638,6 @@ impl Tab {
             visible: Vec::new(),
             selected: BTreeSet::new(),
             cursor: None,
-            hovered: None,
             motion: crate::motion::TabMotion::new(),
             anchor: None,
             back: Vec::new(),
@@ -657,6 +656,7 @@ impl Tab {
             scan_gen: 0,
             live_gen: Arc::new(AtomicU64::new(0)),
             thumbs_requested: HashSet::new(),
+            has_thumb_items: false,
             search: None,
             is_search_results: false,
             showing_search: false,
@@ -1107,9 +1107,9 @@ impl Tab {
         self.modified_full.clear();
         self.extra_dates.clear();
         self.visible.clear();
+        self.has_thumb_items = false;
         self.selected.clear();
         self.cursor = None;
-        self.hovered = None;
         self.anchor = None;
         self.rename = None;
         self.expanded.clear();
@@ -1160,9 +1160,9 @@ impl Tab {
         self.modified_full.clear();
         self.extra_dates.clear();
         self.visible.clear();
+        self.has_thumb_items = false;
         self.selected.clear();
         self.cursor = None;
-        self.hovered = None;
         self.anchor = None;
         self.expanded.clear();
         self.expand_tweens.clear();
@@ -1241,7 +1241,6 @@ impl Tab {
             self.item_meta = vec![ItemMeta { depth: 0, parent: None }; self.items.len()];
             self.root_indices = (0..self.items.len()).collect();
             sort_indices(&mut self.root_indices, &self.items, self.sort, &self.location);
-            self.hovered = None;
             self.refilter();
         }
     }
@@ -1274,7 +1273,6 @@ impl Tab {
             return Vec::new();
         }
         self.loading = false;
-        self.hovered = None;
         self.motion.scanned();
         // A rescan of the same folder (a file changed, an operation ended)
         // keeps the thumbnails of the files that did not change (including
@@ -1804,10 +1802,10 @@ impl Tab {
     /// and maps the selection and keyboard cursor back by path.
     pub fn refilter(&mut self) {
         let from_pending = !self.select_after_scan.is_empty();
-        let keep: Vec<PathBuf> = if from_pending {
-            self.select_after_scan.clone()
+        let keep: HashSet<PathBuf> = if from_pending {
+            self.select_after_scan.iter().cloned().collect()
         } else {
-            self.selected_paths()
+            self.selected_paths().into_iter().collect()
         };
         let cursor_path = self.cursor.and_then(|c| self.path_at(c));
         let show_hidden = self.show_hidden;
@@ -1828,30 +1826,40 @@ impl Tab {
             Vec::new()
         };
         self.visible = visible;
+        self.has_thumb_items = self
+            .visible
+            .iter()
+            .any(|&i| self.items.get(i).is_some_and(thumbs::watches_scroll));
         self.selected.clear();
         self.cursor = None;
-        for pos in 0..self.visible.len() {
-            let Some(path) = self.path_at(pos) else { continue };
-            if keep.contains(&path) {
+        let mut cursor_match = None;
+        for (pos, &item_idx) in self.visible.iter().enumerate() {
+            let Some(path) = self.items.get(item_idx).and_then(Item::path_opt) else { continue };
+            if keep.contains(path) {
                 self.selected.insert(pos);
                 self.cursor.get_or_insert(pos);
             }
-            if cursor_path.as_ref() == Some(&path) && keep.is_empty() {
-                self.cursor = Some(pos);
+            if cursor_match.is_none() && cursor_path.as_ref() == Some(path) {
+                cursor_match = Some(pos);
             }
         }
-        if !from_pending
-            && let Some(ref cp) = cursor_path
-            && let Some(pos) = (0..self.visible.len()).find(|&p| self.path_at(p).as_ref() == Some(cp))
+        if let Some(pos) = cursor_match
+            && (keep.is_empty() || !from_pending)
         {
             self.cursor = Some(pos);
         }
         self.anchor = self.cursor;
 
         if from_pending {
-            let all_found = self.select_after_scan.iter().all(|p| {
-                self.selected.iter().any(|&pos| self.path_at(pos).as_ref() == Some(p))
-            });
+            let selected_paths: HashSet<&Path> = self
+                .selected
+                .iter()
+                .filter_map(|&pos| self.item_at(pos).and_then(Item::path_opt).map(PathBuf::as_path))
+                .collect();
+            let all_found = self
+                .select_after_scan
+                .iter()
+                .all(|p| selected_paths.contains(p.as_path()));
             if all_found || !self.has_loading_folders() {
                 self.select_after_scan.clear();
             }
@@ -2399,6 +2407,59 @@ mod tests {
         assert_eq!(
             names(&tab),
             vec!["file2.txt", "file10.txt", "alpha", "z.png", "a.txt", "sub", "Beta"]
+        );
+    }
+
+    #[test]
+    fn refilter_with_10000_selected_items_stays_linear() {
+        const N: usize = 10_000;
+        let mut tab = Tab::new(1, Location::Path(PathBuf::from("/big")), View::List);
+        let mut items = Vec::with_capacity(N);
+        let mut paths = Vec::with_capacity(N);
+        for i in 0..N {
+            let name = format!("file_{i:05}.txt");
+            let path = format!("/big/{name}");
+            paths.push(PathBuf::from(&path));
+            items.push(fake_item(&path, &name, false, i as u64, "text/plain"));
+        }
+        let scan_gen = tab.scan_gen;
+        tab.scanned(
+            Scan {
+                tab: 1,
+                scan_gen,
+                items,
+                modified: vec![String::new(); N],
+                modified_full: vec![String::new(); N],
+                free: None,
+            },
+            Columns::default(),
+        );
+
+        let t_none_start = Instant::now();
+        tab.refilter();
+        let t_none = t_none_start.elapsed();
+        assert!(tab.selected.is_empty());
+
+        tab.select_after_scan = paths;
+        let t_pending_start = Instant::now();
+        tab.refilter();
+        let t_pending = t_pending_start.elapsed();
+        assert_eq!(tab.selected.len(), N);
+        assert!(tab.select_after_scan.is_empty());
+
+        let t_keep_start = Instant::now();
+        tab.refilter();
+        let t_keep = t_keep_start.elapsed();
+        assert_eq!(tab.selected.len(), N);
+
+        eprintln!(
+            "refilter 10000 items: none={:?} pending_select={:?} keep_selected={:?}",
+            t_none, t_pending, t_keep
+        );
+        // Quadratic refilter took ~9s even in release mode; linear HashSet must stay well under 1s even unoptimized.
+        assert!(
+            t_pending < Duration::from_secs(1) && t_keep < Duration::from_secs(1),
+            "refilter regressed to quadratic: none={t_none:?}, pending={t_pending:?}, keep={t_keep:?}"
         );
     }
 }

@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""bench/compare <base> <new> [options]
+
+Alternates repeated benchmark runs of <base> and <new> on the lumeos-dev VM,
+estimates per-metric noise, prints better / same / worse per scene, and exits
+with code 1 only when a scene regresses beyond noise (or introduces a panic).
+
+Version specs (<base> / <new>):
+  - A directory containing `lume-bar` and `lume-comp` (and optional `lume-launcher-ui`)
+  - Or `bar_bin:comp_bin[:launcher_bin]`
+"""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib.common import resolve_version_spec, run_benchmark_once
+from lib.stats import compare_runs, format_compare_table
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        prog="bench/compare",
+        description="Alternating A/B benchmark comparison with noise-aware regression gate.",
+    )
+    ap.add_argument("base", help="Base version (directory with lume-bar/lume-comp, or bar:comp[:launcher])")
+    ap.add_argument("new", help="Candidate version (directory with lume-bar/lume-comp, or bar:comp[:launcher])")
+    ap.add_argument("-n", "--repeats", type=int, default=3, help="Number of alternating pairs (default: 3)")
+    ap.add_argument("--scenes", default="", help="Comma-separated subset of scenes (default: all 9)")
+    ap.add_argument("--out", default="", help="Save full comparison report and raw runs to JSON file")
+    ap.add_argument("--json", action="store_true", help="Print JSON only on stdout")
+    ap.add_argument(
+        "--from-json",
+        action="store_true",
+        help="Treat <base> and <new> as directories or JSON files of pre-recorded runs (offline comparison)",
+    )
+    args = ap.parse_args()
+
+    if args.from_json:
+        def load_runs(spec: str) -> list[dict]:
+            p = Path(spec)
+            if p.is_dir():
+                return [json.loads(f.read_text()) for f in sorted(p.glob("*.json"))]
+            raw = json.loads(p.read_text())
+            return raw if isinstance(raw, list) else [raw]
+
+        base_runs = load_runs(args.base)
+        new_runs = load_runs(args.new)
+    else:
+        if args.repeats < 2:
+            print("compare: --repeats must be >= 2 (fewer than 2 pairs cannot estimate noise)", file=sys.stderr)
+            return 2
+        base_bar, base_comp, base_lch = resolve_version_spec(args.base)
+        new_bar, new_comp, new_lch = resolve_version_spec(args.new)
+        scenes = [s.strip() for s in args.scenes.split(",") if s.strip()] if args.scenes else None
+
+        base_runs: list[dict] = []
+        new_runs: list[dict] = []
+
+        # Counterbalanced alternating order (AB, BA, AB, ...) cancels linear thermal/cache drift.
+        for pair_idx in range(args.repeats):
+            order = ("base", "new") if pair_idx % 2 == 0 else ("new", "base")
+            for side in order:
+                if not args.json:
+                    print(f"[pair {pair_idx + 1}/{args.repeats}] running {side}...", file=sys.stderr, flush=True)
+                if side == "base":
+                    base_runs.append(run_benchmark_once(base_bar, base_comp, launcher_bin=base_lch, scenes=scenes))
+                else:
+                    new_runs.append(run_benchmark_once(new_bar, new_comp, launcher_bin=new_lch, scenes=scenes))
+
+    report = compare_runs(base_runs, new_runs)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"report": report, "base_runs": base_runs, "new_runs": new_runs}
+        out_path.write_text(json.dumps(payload, indent=2) + "\n")
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_compare_table(report))
+        if args.out:
+            print(f"\nSaved comparison report: {args.out}")
+
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

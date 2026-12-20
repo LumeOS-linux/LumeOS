@@ -547,6 +547,7 @@ impl<'a, M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Lume
                     rotation: cosmic::iced::Radians(0.0),
                     opacity: 1.0,
                     border_radius: [0.0; 4],
+                    snap: true,
                 },
                 icon_bounds,
                 well,

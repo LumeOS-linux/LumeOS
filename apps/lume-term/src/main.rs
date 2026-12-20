@@ -79,14 +79,17 @@ fn main() -> cosmic::iced::Result {
     };
 
     let lume_prefs = TermPrefs::load();
-    let settings = Settings::default()
-        .theme(config.app_theme.theme())
+    let lume_settings = StartupLumeSettings::load();
+    let mut settings = Settings::default()
         // Keep opaque while blur & transparency are locked OFF so winit emits a
         // full-window wl_surface opaque_region and Hyprland can occlusion-cull.
         .transparent(false)
         .size_limits(Limits::NONE.min_width(420.0).min_height(220.0));
+    if config.app_theme != AppTheme::System {
+        settings = settings.theme(config.app_theme.theme());
+    }
     // Text the size of GNOME's, interface at its own size.
-    let settings = lume_ui::settings(settings);
+    let settings = apply_lume_settings(settings, lume_settings.text_scale);
     let flags = Flags {
         config,
         config_handler,
@@ -97,6 +100,7 @@ fn main() -> cosmic::iced::Result {
             ..Default::default()
         },
         lume_prefs,
+        lume_settings,
     };
     cosmic::app::run::<App>(settings, flags)
 }
@@ -189,21 +193,120 @@ fn term_font(name: &str) -> iced::Font {
     iced::Font::with_name(name)
 }
 
-/// The cursor's animations: kitty's trail and a fading blink, or with the
-/// shell's animations off (settings.json `shell_animations`) a plain blink.
-/// Read once, at start.
-fn cursor_animation() -> CursorAnimation {
-    let path = format!("{}/.config/lumeos/settings.json", std::env::var("HOME").unwrap_or_default());
-    let animations = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|settings| settings.get("shell_animations")?.as_bool())
-        .unwrap_or(true);
-    if animations { CursorAnimation::Full } else { CursorAnimation::Blink }
+/// Startup values read once from `~/.config/lumeos/settings.json` so
+/// `lume-term` avoids re-opening and re-parsing the file multiple times before
+/// the first window appears.
+#[derive(Clone, Debug, PartialEq)]
+struct StartupLumeSettings {
+    text_scale: Option<f32>,
+    accent: Option<Color>,
+    shell_opacity: f32,
+    blur_enabled: bool,
+    shell_animations: bool,
+}
+
+impl Default for StartupLumeSettings {
+    fn default() -> Self {
+        Self {
+            text_scale: None,
+            accent: None,
+            shell_opacity: 1.0,
+            blur_enabled: false,
+            shell_animations: true,
+        }
+    }
+}
+
+impl StartupLumeSettings {
+    fn path() -> PathBuf {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"))
+            .join("lumeos/settings.json")
+    }
+
+    fn load() -> Self {
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .map(|raw| Self::parse(&raw))
+            .unwrap_or_default()
+    }
+
+    fn parse(raw: &str) -> Self {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return Self::default();
+        };
+        let text_scale = val
+            .get("ui_font_size")
+            .and_then(|v| v.as_f64())
+            .filter(|px| px.is_finite())
+            .map(|px| (px.clamp(10.5, 18.0) as f32) / 13.0);
+        let accent = val.get("accent").and_then(|v| v.as_str()).and_then(parse_hex_color);
+        let shell_opacity =
+            val.get("shell_opacity").and_then(|v| v.as_f64()).map_or(1.0, |o| o.clamp(0.5, 1.0) as f32);
+        let blur_enabled = val.get("blur_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let shell_animations = val.get("shell_animations").and_then(|v| v.as_bool()).unwrap_or(true);
+        Self { text_scale, accent, shell_opacity, blur_enabled, shell_animations }
+    }
+
+    fn cursor_animation(&self) -> CursorAnimation {
+        if self.shell_animations { CursorAnimation::Full } else { CursorAnimation::Blink }
+    }
+
+    fn initial_palette(&self, dark: bool, fallback_accent: Color) -> lume_ui::palette::Palette {
+        let accent = self.accent.unwrap_or(fallback_accent);
+        lume_ui::palette::Palette::new_with_blur(dark, accent, self.shell_opacity, self.blur_enabled)
+    }
+}
+
+fn parse_hex_color(s: &str) -> Option<Color> {
+    let h = s.trim().strip_prefix('#')?;
+    if !h.is_ascii() {
+        return None;
+    }
+    let v = |i: usize, n: usize| u8::from_str_radix(h.get(i..i + n)?, 16).ok();
+    match h.len() {
+        6 => Some(Color::from_rgb8(v(0, 2)?, v(2, 2)?, v(4, 2)?)),
+        3 => Some(Color::from_rgb8(v(0, 1)? * 17, v(1, 1)? * 17, v(2, 1)? * 17)),
+        _ => None,
+    }
+}
+
+/// Same text-scale setup as `lume_ui::settings()`, reusing the `ui_font_size`
+/// already parsed by [`StartupLumeSettings::load`] instead of re-reading
+/// `settings.json`.
+fn apply_lume_settings(settings: Settings, saved_scale: Option<f32>) -> Settings {
+    if let Some(scale) = saved_scale {
+        cosmic::font::set_text_scale(scale * 13.0 / 14.0);
+        lume_ui::text::set_scale(scale);
+    } else if let Some(cosmic_scale) = lume_ui::gnome_text_scale() {
+        cosmic::font::set_text_scale(cosmic_scale);
+        lume_ui::text::set_scale(cosmic_scale * 14.0 / 13.0);
+    }
+    settings.scale_factor(1.0)
+}
+
+fn set_monospace_family_if_changed(
+    fs: &mut cosmic::iced::advanced::graphics::text::cosmic_text::FontSystem,
+    name: &str,
+) -> bool {
+    use cosmic::iced::advanced::graphics::text::cosmic_text::Family;
+    if fs.db().family_name(&Family::Monospace) == name {
+        return false;
+    }
+    fs.db_mut().set_monospace_family(name);
+    true
 }
 
 fn set_monospace_family(name: &str) {
-    font_system().write().unwrap().raw().db_mut().set_monospace_family(name);
+    use cosmic::iced::advanced::graphics::text::cosmic_text::Family;
+    let fs = font_system();
+    if fs.read().unwrap().db().family_name(&Family::Monospace) == name {
+        return;
+    }
+    let mut guard = fs.write().unwrap();
+    set_monospace_family_if_changed(guard.raw(), name);
 }
 
 pub struct Flags {
@@ -212,6 +315,7 @@ pub struct Flags {
     startup_options: Option<tty::Options>,
     term_config: term::Config,
     lume_prefs: TermPrefs,
+    lume_settings: StartupLumeSettings,
 }
 
 #[derive(Clone, Debug)]
@@ -528,8 +632,23 @@ impl App {
             options.working_directory = inherited_dir;
         }
         let Some(tabs) = self.pane_model.panes.get_mut(pane) else { return Task::none() };
+        let initial_size = tabs.data::<Mutex<Terminal>>(tabs.active()).map(|t| {
+            let sz = t.lock().unwrap().size();
+            (sz.width, sz.height)
+        });
         let entity = tabs.insert().text(NEW_TAB_TITLE).closable().activate().id();
-        match Terminal::new(pane, entity, tx, self.term_config.clone(), options, &self.config, colors, None, None) {
+        match Terminal::new_with_size(
+            pane,
+            entity,
+            tx,
+            self.term_config.clone(),
+            options,
+            &self.config,
+            colors,
+            None,
+            None,
+            initial_size,
+        ) {
             Ok(mut terminal) => {
                 use cosmic::iced::advanced::graphics::text::cosmic_text::Color as TextColor;
                 let rgb = |(r, g, b): (u8, u8, u8)| TextColor::rgb(r, g, b);
@@ -1411,18 +1530,22 @@ impl Application for App {
         core.window.content_container = false;
         // The header is ours (view), libcosmic's is off.
         core.window.show_headerbar = false;
-        set_monospace_family(&flags.config.font_name);
         let all_palettes = palettes::all(&flags.config);
         let pane_model = TerminalPaneGrid::new(segmented_button::ModelBuilder::default().build());
         let mut terminal_ids = HashMap::new();
         terminal_ids.insert(pane_model.focused(), widget::Id::unique());
+        let look = flags
+            .lume_settings
+            .initial_palette(core.system_is_dark(), cosmic::theme::active().cosmic().accent_color().into());
+        let cursor_animation = flags.lume_settings.cursor_animation();
+        let tab_motion = lume_ui::TabMotion::new(0, 1, flags.lume_settings.shell_animations);
 
         let mut app = App {
             core,
             key_binds: key_binds(&flags.config),
             term_font: term_font(&flags.config.font_name),
             config: flags.config,
-            look: lume_ui::theme::current(),
+            look,
             lume: flags.lume_prefs,
             pane_model,
             terminal_ids,
@@ -1434,7 +1557,7 @@ impl Application for App {
             draft: None,
             startup_options: flags.startup_options,
             term_config: flags.term_config,
-            cursor_animation: cursor_animation(),
+            cursor_animation,
             window_focused: true,
             lights: lume_ui::lights::State::default(),
             title: NEW_TAB_TITLE.to_string(),
@@ -1448,11 +1571,11 @@ impl Application for App {
             menu_anim: None,
             config_handler: flags.config_handler,
             prefs: None,
-            font_names: prefs::monospace_families(),
+            font_names: Vec::new(),
             prefs_anim: None,
             prefs_close_hover: false,
             find_anim: None,
-            tab_motion: lume_ui::TabMotion::new(0, 1, lume_ui::anim::shell_animations()),
+            tab_motion,
             win_size: iced::Size::new(960.0, 640.0),
             applied_blur: None,
             tab_dragging: None,
@@ -1570,14 +1693,7 @@ impl Application for App {
             if animating { iced::window::frames().map(|_| Message::Frame) } else { Subscription::none() },
             lume_ui::theme::subscription().map(Message::Look),
             lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
-            event::listen_with(|event, _status, _window| match event {
-                Event::Keyboard(KeyEvent::KeyPressed { key, physical_key, modifiers, .. }) => {
-                    Some(Message::Key(modifiers, physical_key, key))
-                }
-                Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => Some(Message::Modifiers(modifiers)),
-                Event::Window(iced::window::Event::Resized(size)) => Some(Message::WindowResized(size)),
-                _ => None,
-            }),
+            event::listen_with(|event, status, _window| subscription_event_message(event, status)),
             Subscription::run_with(TypeId::of::<TermEvents>(), |_| {
                 stream::channel(100, |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
                     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1591,6 +1707,79 @@ impl Application for App {
             cosmic_config::config_subscription(TypeId::of::<ConfigWatch>(), COSMIC_TERM_ID.into(), tconfig::CONFIG_VERSION)
                 .map(|update| Message::Config(Box::new(update.config))),
         ])
+    }
+}
+
+/// Decides whether a `KeyPressed` event should be forwarded to `Message::Key`.
+///
+/// Uncaptured (`Ignored`) keys always pass through (including shortcuts left
+/// uncaptured by `TerminalBox`). Already-`Captured` keys are skipped only when
+/// they are plain typing (no Ctrl/Alt/Super and not a function/Insert key), so
+/// typing in the terminal does not trigger a synchronous `view()` + redraw
+/// before the PTY echoes, while shortcuts captured by a focused `text_input`
+/// (such as Ctrl+Shift+T/W/F, Ctrl+comma, zoom, pane focus, F-keys, or
+/// Shift+Insert while the find bar is open) still reach `Message::Key`.
+fn should_dispatch_key(status: event::Status, modifiers: Modifiers, key: &Key) -> bool {
+    use cosmic::iced::keyboard::key::Named;
+    if status == event::Status::Ignored {
+        return true;
+    }
+    if modifiers.control() || modifiers.alt() || modifiers.logo() {
+        return true;
+    }
+    matches!(
+        key,
+        Key::Named(
+            Named::Insert
+                | Named::F1
+                | Named::F2
+                | Named::F3
+                | Named::F4
+                | Named::F5
+                | Named::F6
+                | Named::F7
+                | Named::F8
+                | Named::F9
+                | Named::F10
+                | Named::F11
+                | Named::F12
+                | Named::F13
+                | Named::F14
+                | Named::F15
+                | Named::F16
+                | Named::F17
+                | Named::F18
+                | Named::F19
+                | Named::F20
+                | Named::F21
+                | Named::F22
+                | Named::F23
+                | Named::F24
+                | Named::F25
+                | Named::F26
+                | Named::F27
+                | Named::F28
+                | Named::F29
+                | Named::F30
+                | Named::F31
+                | Named::F32
+                | Named::F33
+                | Named::F34
+                | Named::F35
+        )
+    )
+}
+
+fn subscription_event_message(event: Event, status: event::Status) -> Option<Message> {
+    match event {
+        Event::Keyboard(KeyEvent::KeyPressed { key, physical_key, modifiers, .. })
+            if should_dispatch_key(status, modifiers, &key) =>
+        {
+            Some(Message::Key(modifiers, physical_key, key))
+        }
+        Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => Some(Message::Modifiers(modifiers)),
+        Event::Window(iced::window::Event::Resized(size)) => Some(Message::WindowResized(size)),
+        _ => None,
     }
 }
 
@@ -1608,6 +1797,7 @@ impl App {
                 let first = self.term_tx.is_none();
                 self.term_tx = Some(tx);
                 if first {
+                    set_monospace_family(&self.config.font_name);
                     return self.new_tab();
                 }
             }
@@ -1888,6 +2078,9 @@ impl App {
                 } else {
                     self.find_value.clear();
                     self.find_count = None;
+                    if let Some(t) = self.active_terminal() {
+                        t.lock().unwrap().clear_search();
+                    }
                 }
                 return self.focus_terminal();
             }
@@ -1897,6 +2090,7 @@ impl App {
                     self.find_count = None;
                     if let Some(t) = self.active_terminal() {
                         let mut terminal = t.lock().unwrap();
+                        terminal.clear_search();
                         terminal.term.lock().selection = None;
                         terminal.needs_update = true;
                     }
@@ -1920,11 +2114,7 @@ impl App {
                 return Task::batch([t, self.sync_blur_region()]);
             }
             Message::LaunchUrl(url) => {
-                let _ = std::process::Command::new("xdg-open")
-                    .arg(url)
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
+                open_external_url(&url);
             }
         }
         Task::none()
@@ -2122,5 +2312,249 @@ fn sidebar_new_class(chrome: TermChrome) -> cosmic::style::Button {
         disabled: Box::new(move |_| mk(chrome.ctl)),
         hovered: Box::new(move |_, _| mk(chrome.ctl_hover)),
         pressed: Box::new(move |_, _| mk(chrome.tab_on)),
+    }
+}
+
+/// Open `url` via `xdg-open` and reap the child on a tiny background thread so
+/// the terminal never accumulates zombie processes.
+fn open_external_url(url: &str) {
+    match std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(err) => {
+            log::warn!("xdg-open failed: {err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    const OPEN_LINK_HELPER: &str = "LUME_TERM_TEST_OPEN_LINK_HELPER";
+    const OPEN_LINK_LOG: &str = "LUME_TERM_TEST_OPEN_LINK_LOG";
+
+    fn count_zombie_children(parent_pid: u32) -> usize {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return 0;
+        };
+        let mut zombies = 0usize;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_str().is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit())) {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some((_, after)) = stat.rsplit_once(") ") else {
+                continue;
+            };
+            let mut fields = after.split_whitespace();
+            let Some(state) = fields.next() else { continue };
+            let Some(ppid) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if ppid == parent_pid && state == "Z" {
+                zombies += 1;
+            }
+        }
+        zombies
+    }
+
+    fn count_lines(path: &Path) -> usize {
+        std::fs::read_to_string(path).map_or(0, |s| s.lines().count())
+    }
+
+    /// Subprocess helper for `open_external_url_reaps_children_without_zombies`.
+    /// No-op in a normal test run.
+    #[test]
+    fn open_link_reaper_helper() {
+        if std::env::var_os(OPEN_LINK_HELPER).is_none() {
+            return;
+        }
+        let log_path = std::path::PathBuf::from(std::env::var_os(OPEN_LINK_LOG).unwrap());
+        const RUNS: usize = 10;
+        for i in 0..RUNS {
+            open_external_url(&format!("https://example.com/{i}"));
+        }
+
+        let start = Instant::now();
+        while count_lines(&log_path) < RUNS {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "fake xdg-open only logged {} of {RUNS} runs",
+                count_lines(&log_path)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let my_pid = std::process::id();
+        let reap_start = Instant::now();
+        while count_zombie_children(my_pid) > 0 && reap_start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let zombies = count_zombie_children(my_pid);
+        assert_eq!(zombies, 0, "open_external_url left {zombies} zombie children");
+    }
+
+    #[test]
+    fn open_external_url_reaps_children_without_zombies() {
+        let dir = std::env::temp_dir().join(format!("lume-term-open-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("runs.log");
+        let fake = dir.join("xdg-open");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho \"$1\" >>\"$LUME_TERM_TEST_OPEN_LINK_LOG\"\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::open_link_reaper_helper"])
+            .env(OPEN_LINK_HELPER, "1")
+            .env(OPEN_LINK_LOG, &log_path)
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .status()
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.success(), "open_link_reaper_helper failed (zombie children left behind)");
+    }
+
+    fn key_press_event(modifiers: Modifiers, key: Key) -> Event {
+        use cosmic::iced::keyboard::{Location, key::Code};
+        Event::Keyboard(KeyEvent::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: Physical::Code(Code::KeyA),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    }
+
+    #[test]
+    fn captured_plain_typing_is_not_dispatched() {
+        use cosmic::iced::keyboard::key::Named;
+        for (mods, key) in [
+            (Modifiers::empty(), Key::Character("x".into())),
+            (Modifiers::SHIFT, Key::Character("X".into())),
+            (Modifiers::empty(), Key::Character(" ".into())),
+            (Modifiers::empty(), Key::Named(Named::Enter)),
+            (Modifiers::empty(), Key::Named(Named::Backspace)),
+            (Modifiers::empty(), Key::Named(Named::Tab)),
+            (Modifiers::empty(), Key::Named(Named::ArrowLeft)),
+            (Modifiers::empty(), Key::Named(Named::Escape)),
+        ] {
+            assert!(
+                !should_dispatch_key(event::Status::Captured, mods, &key),
+                "plain typing ({mods:?}, {key:?}) must not dispatch when Captured"
+            );
+            assert!(
+                subscription_event_message(key_press_event(mods, key), event::Status::Captured)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn captured_shortcuts_and_function_keys_still_dispatch() {
+        use cosmic::iced::keyboard::key::Named;
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        for (mods, key) in [
+            (ctrl_shift, Key::Character("t".into())),
+            (ctrl_shift, Key::Character("w".into())),
+            (ctrl_shift, Key::Character("f".into())),
+            (Modifiers::CTRL, Key::Character(",".into())),
+            (Modifiers::CTRL, Key::Character("=".into())),
+            (Modifiers::ALT, Key::Character("1".into())),
+            (Modifiers::LOGO, Key::Character("1".into())),
+            (Modifiers::empty(), Key::Named(Named::F11)),
+            (Modifiers::SHIFT, Key::Named(Named::Insert)),
+        ] {
+            assert!(
+                should_dispatch_key(event::Status::Captured, mods, &key),
+                "shortcut ({mods:?}, {key:?}) must still dispatch when Captured (e.g. find input focused)"
+            );
+            assert!(matches!(
+                subscription_event_message(key_press_event(mods, key), event::Status::Captured),
+                Some(Message::Key(..))
+            ));
+        }
+    }
+
+    #[test]
+    fn ignored_shortcut_dispatches_once() {
+        use cosmic::iced::keyboard::key::Code;
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        let key = Key::Character("t".into());
+
+        // Single KeyPressed with Ignored produces exactly one Message::Key.
+        let pressed = key_press_event(ctrl_shift, key.clone());
+        assert!(matches!(
+            subscription_event_message(pressed, event::Status::Ignored),
+            Some(Message::Key(m, _, k)) if m == ctrl_shift && k == key
+        ));
+
+        // Matching KeyReleased does not dispatch a second Message::Key.
+        let released = Event::Keyboard(KeyEvent::KeyReleased {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: Physical::Code(Code::KeyT),
+            location: cosmic::iced::keyboard::Location::Standard,
+            modifiers: ctrl_shift,
+        });
+        assert!(subscription_event_message(released, event::Status::Ignored).is_none());
+    }
+
+    #[test]
+    fn startup_lume_settings_parses_all_fields_from_single_json() {
+        let parsed = StartupLumeSettings::parse(
+            r##"{"ui_font_size":15.0,"accent":"#0a84ff","shell_opacity":0.85,"blur_enabled":true,"shell_animations":false}"##,
+        );
+        assert_eq!(parsed.text_scale, Some(15.0 / 13.0));
+        assert_eq!(parsed.accent, Some(Color::from_rgb8(0x0a, 0x84, 0xff)));
+        assert!((parsed.shell_opacity - 0.85).abs() < 1e-6);
+        assert!(parsed.blur_enabled);
+        assert!(!parsed.shell_animations);
+        assert_eq!(parsed.cursor_animation(), CursorAnimation::Blink);
+
+        let short_hex = StartupLumeSettings::parse(r##"{"accent":"#0f8","ui_font_size":99.0}"##);
+        assert_eq!(short_hex.accent, Some(Color::from_rgb8(0x00, 0xff, 0x88)));
+        assert_eq!(short_hex.text_scale, Some(18.0 / 13.0));
+        assert_eq!(short_hex.cursor_animation(), CursorAnimation::Full);
+
+        assert_eq!(StartupLumeSettings::parse("not json"), StartupLumeSettings::default());
+    }
+
+    #[test]
+    fn set_monospace_family_if_changed_skips_when_already_matching() {
+        use cosmic::iced::advanced::graphics::text::cosmic_text::{Family, FontSystem, fontdb};
+        let mut db = fontdb::Database::new();
+        db.set_monospace_family("JetBrains Mono");
+        let mut fs = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+
+        assert!(!set_monospace_family_if_changed(&mut fs, "JetBrains Mono"));
+        assert!(set_monospace_family_if_changed(&mut fs, "Fira Code"));
+        assert_eq!(fs.db().family_name(&Family::Monospace), "Fira Code");
+        assert!(!set_monospace_family_if_changed(&mut fs, "Fira Code"));
     }
 }

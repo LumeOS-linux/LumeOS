@@ -576,11 +576,17 @@ pub fn rank(query: &Query, line: &str, slab: &mut Slab) -> Option<Rank> {
 /// A cheap rejection before the scoring: every plain term that stands alone
 /// in its set must at least be a subsequence of the line (ASCII lines only;
 /// the others go straight to the scoring).
+#[cfg(test)]
+#[inline]
 pub fn may_match(query: &Query, line: &str) -> bool {
-    if !line.is_ascii() {
+    may_match_bytes(query, line.as_bytes())
+}
+
+#[inline]
+pub fn may_match_bytes(query: &Query, bytes: &[u8]) -> bool {
+    if !bytes.is_ascii() {
         return true;
     }
-    let bytes = line.as_bytes();
     for set in &query.sets {
         if set.len() != 1 || set[0].inv {
             continue;

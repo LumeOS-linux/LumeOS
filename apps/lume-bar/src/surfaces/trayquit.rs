@@ -18,7 +18,8 @@ use cosmic::iced::{
     Background, Color, ContentFit, Event as IcedEvent, Length, Padding, Subscription, event, keyboard,
 };
 use cosmic::widget::{self, container, image, svg, text};
-use lume_shell_core::{icons, tray};
+use lume_shell_core::tray;
+use crate::icon_cache;
 use lume_ui::palette::over;
 
 use super::kit;
@@ -140,6 +141,7 @@ impl Surface for TrayQuit {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_tray_quit";
     const WIDTH: f32 = 240.0;
+    const SERVICES: &'static [&'static str] = &["tray"];
 
     fn on_open(&mut self, shared: &Shared, screen: &Screen) -> Task<Msg> {
         self.screen = Some(screen.clone());
@@ -449,7 +451,7 @@ fn resolve_icon(target: &Target, fg: [u8; 4]) -> ResolvedIcon {
         Target::Mouseless { icon_path } => {
             let path = (!icon_path.as_os_str().is_empty() && icon_path.is_file())
                 .then(|| icon_path.clone())
-                .or_else(|| icons::lookup(MOUSELESS_ID));
+                .or_else(|| icon_cache::lookup(MOUSELESS_ID));
             match path {
                 Some(p) => icon_from_path(p, false, fg),
                 None => ResolvedIcon::Svg { handle: svg::Handle::from_memory(MOUSE_SVG), monochrome: true },
@@ -463,7 +465,7 @@ fn resolve_icon(target: &Target, fg: [u8; 4]) -> ResolvedIcon {
                     o.desktop
                         .and_then(class_icon)
                         .or_else(|| o.window_class.and_then(class_icon))
-                        .or_else(|| o.icon.and_then(icons::lookup))
+                        .or_else(|| o.icon.and_then(icon_cache::lookup))
                 })
                 .or_else(|| class_icon(key))
                 .or_else(|| {
@@ -479,7 +481,7 @@ fn resolve_icon(target: &Target, fg: [u8; 4]) -> ResolvedIcon {
                     let bytes = if *monochrome { tint_rgba(rgba, fg) } else { rgba.clone() };
                     ResolvedIcon::Raster(image::Handle::from_rgba(*width, *height, bytes))
                 }
-                tray::Icon::None => icons::lookup("application-x-executable")
+                tray::Icon::None => icon_cache::lookup("application-x-executable")
                     .map(|p| icon_from_path(p, false, fg))
                     .unwrap_or(ResolvedIcon::Fallback),
             }
@@ -491,8 +493,8 @@ fn class_icon(id: &str) -> Option<PathBuf> {
     if id.is_empty() {
         return None;
     }
-    let generic = icons::lookup("application-x-executable");
-    icons::for_class(id).filter(|p| generic.as_ref() != Some(p))
+    let generic = icon_cache::lookup("application-x-executable");
+    icon_cache::for_class(id).filter(|p| generic.as_ref() != Some(p))
 }
 
 fn icon_from_path(path: PathBuf, monochrome: bool, fg: [u8; 4]) -> ResolvedIcon {

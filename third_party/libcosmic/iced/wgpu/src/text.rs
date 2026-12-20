@@ -60,6 +60,11 @@ impl Cache {
         })
     }
 
+    /// Tells one state of the [`Cache`] from any other.
+    pub fn key(&self) -> (Id, usize) {
+        (self.id, self.version)
+    }
+
     pub fn update(&mut self, text: Vec<Text>) {
         if self.text.is_empty() && text.is_empty() {
             return;

@@ -8,6 +8,7 @@
 mod data;
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use cosmic::Element;
@@ -17,9 +18,10 @@ use cosmic::iced::event::{self, Event as IcedEvent};
 use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::widget::scrollable::{self, AbsoluteOffset};
 use cosmic::iced::widget::text::LineHeight;
-use cosmic::iced::{Alignment, Background, Border, Color, Font, Length, Padding, Subscription, font::Weight, window};
+use cosmic::iced::{Alignment, Background, Border, Color, Font, Length, Padding, Subscription, font::Weight};
 use cosmic::widget::{self, container, mouse_area, text};
-use lume_ui::shell::fast_wheel::{Viewport, fast_wheel};
+use lume_ui::shell::fast_wheel::fast_wheel;
+use lume_ui::virtual_list;
 use serde::{Deserialize, Serialize};
 
 use self::data::{CATEGORIES, EMOJIS};
@@ -56,13 +58,14 @@ pub struct Recent {
 pub enum Msg {
     Query(String),
     Recents(Vec<Recent>),
+    FontResolved,
     Move(i32),
     Hover(Option<usize>),
     HoverTab(Option<i32>),
     Activate(Option<usize>),
     Category(i32),
     Escape,
-    Scrolled(Viewport),
+    ListRange(virtual_list::Update),
     Frame,
 }
 
@@ -71,6 +74,16 @@ pub enum Msg {
 struct Cell<'a> {
     e: &'a str,
     n: &'a str,
+}
+
+/// Cached filtered indices into `EMOJIS` (empty when `cat < 0` and not searching,
+/// where `recents` is indexed directly).
+#[derive(Default)]
+struct FilterCache {
+    query: String,
+    cat: i32,
+    indices: Vec<usize>,
+    valid: bool,
 }
 
 pub struct Emoji {
@@ -82,8 +95,9 @@ pub struct Emoji {
     loaded: bool,
     hovered: Option<usize>,
     hover_tab: Option<i32>,
-    viewport: Option<Viewport>,
+    vlist: virtual_list::State,
     slide: Slide,
+    cache: std::cell::RefCell<FilterCache>,
     search_id: widget::Id,
     grid_id: widget::Id,
 }
@@ -98,8 +112,9 @@ impl Default for Emoji {
             loaded: false,
             hovered: None,
             hover_tab: None,
-            viewport: None,
+            vlist: virtual_list::State::new(MAX_ROWS).with_slack(ROW_SLACK),
             slide: Slide::default(),
+            cache: std::cell::RefCell::new(FilterCache::default()),
             search_id: widget::Id::unique(),
             grid_id: widget::Id::unique(),
         }
@@ -111,6 +126,7 @@ impl Surface for Emoji {
     const NAMESPACE: &'static str = "lume_emoji";
     const WIDTH: f32 = CARD_W;
     const MAX_HEIGHT: f32 = CARD_H;
+    const SERVICES: &'static [&'static str] = &[];
     const PLACEMENT: Placement = Placement::Spotlight;
     const KEYBOARD: bool = true;
     const RADIUS: f32 = 22.0;
@@ -123,9 +139,17 @@ impl Surface for Emoji {
         self.slide.go(cell_at(0), false);
         // Opens on the recents if there are any.
         self.cat = if self.recents.is_empty() { 0 } else { -1 };
+        self.vlist.reset();
         let mut tasks = vec![widget::text_input::focus(self.search_id.clone()), self.snap_top()];
         if !self.loaded {
             tasks.push(cosmic::task::future(async { Msg::Recents(load_recents().await) }));
+        }
+        if !try_resolve_emoji_font_fast() {
+            tasks.push(cosmic::task::future(async {
+                let found = tokio::task::spawn_blocking(resolve_emoji_font_fc_list).await.ok().flatten();
+                let _ = EMOJI_FONT.set(found);
+                Msg::FontResolved
+            }));
         }
         Task::batch(tasks)
     }
@@ -133,9 +157,6 @@ impl Surface for Emoji {
     fn subscription(&self, open: bool) -> Subscription<Msg> {
         if !open {
             return Subscription::none();
-        }
-        if self.slide.running() {
-            return Subscription::batch([keyboard_subscription(), window::frames().map(|_| Msg::Frame)]);
         }
         keyboard_subscription()
     }
@@ -150,16 +171,18 @@ impl Surface for Emoji {
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let look = &shared.look;
-        let results = self.results();
-        widget::column::with_children(vec![
+        self.ensure_filtered();
+        let cache = self.cache.borrow();
+        let card = widget::column::with_children(vec![
             self.header(look),
-            self.section(look, &results),
-            self.grid(look, &results),
+            self.section(look, &cache),
+            self.grid(look, &cache),
             self.tabs(look),
         ])
         .width(CARD_W)
-        .height(CARD_H)
-        .into()
+        .height(CARD_H);
+        drop(cache);
+        lume_ui::pace::paced(card, self.slide.running(), |_| Msg::Frame)
     }
 }
 
@@ -169,6 +192,7 @@ impl Emoji {
             Msg::Query(q) => {
                 self.query = q;
                 self.selected = 0;
+                self.vlist.reset();
                 return self.snap_top();
             }
             Msg::Recents(r) => {
@@ -177,11 +201,14 @@ impl Emoji {
                     self.recents = r;
                     if self.query.trim().is_empty() && self.cat == 0 {
                         self.cat = -1;
+                        self.vlist.reset();
+                        return self.snap_top();
                     }
                 }
             }
+            Msg::FontResolved => {}
             Msg::Move(d) => {
-                let n = self.results().len();
+                let n = self.results_len();
                 if n > 0 {
                     self.selected = (self.selected as i64 + d as i64).clamp(0, n as i64 - 1) as usize;
                     return self.reveal_selected();
@@ -196,8 +223,7 @@ impl Emoji {
             Msg::HoverTab(t) => self.hover_tab = t,
             Msg::Activate(i) => {
                 let i = i.unwrap_or(self.selected);
-                let Some(cell) = self.results().get(i).copied() else { return Task::none() };
-                let (e, n) = (cell.e.to_string(), cell.n.to_string());
+                let Some((e, n)) = self.cell_owned(i) else { return Task::none() };
                 self.record(&e, &n);
                 cx.close();
                 let recents = self.recents.clone();
@@ -213,10 +239,11 @@ impl Emoji {
                 self.query.clear();
                 self.cat = c;
                 self.selected = 0;
+                self.vlist.reset();
                 return Task::batch([self.snap_top(), widget::text_input::focus(self.search_id.clone())]);
             }
             Msg::Escape => cx.close(),
-            Msg::Scrolled(vp) => self.viewport = Some(vp),
+            Msg::ListRange(u) => self.vlist.apply(u),
             Msg::Frame => self.slide.tick(),
         }
         Task::none()
@@ -226,6 +253,57 @@ impl Emoji {
         !self.query.trim().is_empty()
     }
 
+    fn ensure_filtered(&self) {
+        let mut cache = self.cache.borrow_mut();
+        if cache.valid && cache.query == self.query && cache.cat == self.cat {
+            return;
+        }
+        cache.query.clear();
+        cache.query.push_str(&self.query);
+        cache.cat = self.cat;
+        cache.indices.clear();
+        if self.searching() {
+            let q = self.query.trim().to_lowercase();
+            cache.indices.extend(
+                EMOJIS
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, x)| x.2.contains(&q) || x.1.contains(&q))
+                    .map(|(idx, _)| idx),
+            );
+        } else if self.cat >= 0 {
+            let c = self.cat as u8;
+            cache.indices.extend(EMOJIS.iter().enumerate().filter(|(_, x)| x.3 == c).map(|(idx, _)| idx));
+        }
+        cache.valid = true;
+    }
+
+    fn results_len(&self) -> usize {
+        if !self.searching() && self.cat < 0 {
+            return self.recents.len();
+        }
+        self.ensure_filtered();
+        self.cache.borrow().indices.len()
+    }
+
+    fn cell_at_index<'a>(&'a self, cache: &FilterCache, i: usize) -> Option<Cell<'a>> {
+        if !self.searching() && self.cat < 0 {
+            self.recents.get(i).map(|r| Cell { e: &r.e, n: &r.n })
+        } else {
+            cache.indices.get(i).map(|&idx| {
+                let x = EMOJIS[idx];
+                Cell { e: x.0, n: x.1 }
+            })
+        }
+    }
+
+    fn cell_owned(&self, i: usize) -> Option<(String, String)> {
+        self.ensure_filtered();
+        let cache = self.cache.borrow();
+        self.cell_at_index(&cache, i).map(|c| (c.e.to_string(), c.n.to_string()))
+    }
+
+    #[cfg(test)]
     fn results(&self) -> Vec<Cell<'_>> {
         if self.searching() {
             let q = self.query.trim().to_lowercase();
@@ -249,18 +327,10 @@ impl Emoji {
     }
 
     fn reveal_selected(&self) -> Task<Msg> {
-        let Some(vp) = self.viewport else { return Task::none() };
-        let top = (self.selected / COLUMNS) as f32 * CELL;
-        let bottom = top + CELL;
-        let (cur, h) = (vp.offset(), vp.bounds().height);
-        let target = if top < cur {
-            top
-        } else if bottom > cur + h {
-            bottom - h
-        } else {
+        let Some(target) = self.vlist.reveal_offset(self.selected / COLUMNS, CELL, 0.0, 0.0) else {
             return Task::none();
         };
-        scrollable::scroll_to(self.grid_id.clone(), AbsoluteOffset { x: None, y: Some(target.max(0.0)) })
+        scrollable::scroll_to(self.grid_id.clone(), AbsoluteOffset { x: None, y: Some(target) })
     }
 
     // ===== view =====
@@ -305,7 +375,7 @@ impl Emoji {
             .into()
     }
 
-    fn section<'a>(&'a self, look: &Look, results: &[Cell<'a>]) -> Element<'a, Msg> {
+    fn section<'a>(&'a self, look: &Look, cache: &FilterCache) -> Element<'a, Msg> {
         let title = if self.searching() {
             "Search Results"
         } else if self.cat < 0 {
@@ -313,7 +383,7 @@ impl Emoji {
         } else {
             CATEGORIES[self.cat as usize]
         };
-        let name = results.get(self.selected).map(|c| c.n).unwrap_or("");
+        let name = self.cell_at_index(cache, self.selected).map(|c| c.n).unwrap_or("");
         let row = widget::row::with_children(vec![
             label(title, 11.0, look.fg_subtle).font(font(Weight::Semibold)).into(),
             widget::Space::new().width(12).into(),
@@ -330,8 +400,9 @@ impl Emoji {
             .into()
     }
 
-    fn grid<'a>(&'a self, look: &Look, results: &[Cell<'a>]) -> Element<'a, Msg> {
-        if results.is_empty() {
+    fn grid<'a>(&'a self, look: &Look, cache: &FilterCache) -> Element<'a, Msg> {
+        let len = if !self.searching() && self.cat < 0 { self.recents.len() } else { cache.indices.len() };
+        if len == 0 {
             let msg = if self.searching() {
                 "No emoji found"
             } else if self.cat < 0 {
@@ -347,25 +418,19 @@ impl Emoji {
         let dark = look.dark;
         let sel = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.14) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.075) };
         let hov = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.07) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.035) };
-        let rows_total = results.len().div_ceil(COLUMNS);
-        // Only the rows in view (and a few past it) are real widgets.
-        let (first, last) = match self.viewport {
-            Some(vp) => {
-                let a = (vp.offset() / CELL).floor() as usize;
-                let b = ((vp.offset() + vp.bounds().height) / CELL).ceil() as usize;
-                (a.saturating_sub(ROW_SLACK), (b + ROW_SLACK).min(rows_total))
-            }
-            None => (0, (MAX_ROWS + ROW_SLACK).min(rows_total)),
-        };
-        let mut col: Vec<Element<'a, Msg>> = Vec::new();
-        if first > 0 {
-            col.push(widget::Space::new().height(first as f32 * CELL).into());
-        }
-        for r in first..last {
-            let cells: Vec<Element<'a, Msg>> = (r * COLUMNS..((r + 1) * COLUMNS).min(results.len()))
-                .map(|i| {
+        let emoji_font = cached_emoji_font();
+        let rows_total = len.div_ceil(COLUMNS);
+        // Fixed-slot ring pool: scrolling by k rows rebuilds only the k entering
+        // rows and keeps existing Noto Color Emoji paragraphs intact.
+        let list = virtual_list::virtual_list(&self.vlist, rows_total, CELL, Msg::ListRange, |r| {
+            let cells: Vec<Element<'a, Msg>> = (r * COLUMNS..((r + 1) * COLUMNS).min(len))
+                .filter_map(|i| {
+                    let cell = self.cell_at_index(cache, i)?;
                     let veil = (i != self.selected && self.hovered == Some(i)).then_some(hov);
-                    let glyph = text(results[i].e).size(GLYPH).font(Font::with_name("Noto Color Emoji"));
+                    let glyph: Element<'a, Msg> = match emoji_font {
+                        Some(family) => text(cell.e).size(GLYPH).font(Font::with_name(family)).into(),
+                        None => kit::icon("mood", 18.0, look.fg_subtle),
+                    };
                     let plate = container(glyph).center(CELL - 4.0).class(cosmic::style::Container::Custom(Box::new(move |_| {
                         container::Style {
                             background: veil.map(Background::Color),
@@ -373,18 +438,18 @@ impl Emoji {
                             ..Default::default()
                         }
                     })));
-                    mouse_area(container(plate).center(CELL))
-                        .on_press(Msg::Activate(Some(i)))
-                        .on_enter(Msg::Hover(Some(i)))
-                        .on_exit(Msg::Hover(None))
-                        .into()
+                    Some(
+                        mouse_area(container(plate).center(CELL))
+                            .on_press(Msg::Activate(Some(i)))
+                            .on_enter(Msg::Hover(Some(i)))
+                            .on_exit(Msg::Hover(None))
+                            .into(),
+                    )
                 })
                 .collect();
-            col.push(widget::row::with_children(cells).height(CELL).into());
-        }
-        if last < rows_total {
-            col.push(widget::Space::new().height((rows_total - last) as f32 * CELL).into());
-        }
+            widget::row::with_children(cells).height(CELL).into()
+        })
+        .width(COLUMNS as f32 * CELL);
         // The selection plate slides under the cells.
         let (x, y) = self.slide.at();
         let plate = container(widget::Space::new().width(CELL - 4.0).height(CELL - 4.0)).class(
@@ -395,12 +460,9 @@ impl Emoji {
             })),
         );
         let under = container(plate).padding(Padding { left: x, top: y, right: 0.0, bottom: 0.0 });
-        let layers = cosmic::iced::widget::Stack::new()
-            .push(widget::column::with_children(col).width(COLUMNS as f32 * CELL))
-            .push_under(under);
+        let layers = cosmic::iced::widget::Stack::new().push(list).push_under(under);
         let wheel = fast_wheel(layers)
             .id(self.grid_id.clone())
-            .on_scroll(Msg::Scrolled)
             .step(CELL)
             .height(Length::Fill);
         container(wheel)
@@ -461,6 +523,84 @@ impl Emoji {
     }
 }
 
+/// Known color emoji font families in priority order.
+const EMOJI_FAMILIES: [&str; 7] = [
+    "Noto Color Emoji",
+    "Twemoji",
+    "Twitter Color Emoji",
+    "Apple Color Emoji",
+    "Segoe UI Emoji",
+    "EmojiOne Color",
+    "OpenMoji",
+];
+
+static EMOJI_FONT: OnceLock<Option<String>> = OnceLock::new();
+
+fn pick_emoji_font_from(candidates: &[(&'static str, PathBuf)], fc_emoji_families: &str) -> Option<String> {
+    if let Some((family, _)) = candidates.iter().find(|(_, p)| p.is_file()) {
+        return Some((*family).to_string());
+    }
+    let mut first_other: Option<&str> = None;
+    for line in fc_emoji_families.lines() {
+        for part in line.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(&family) = EMOJI_FAMILIES.iter().find(|&&f| f.eq_ignore_ascii_case(trimmed)) {
+                return Some(family.to_string());
+            }
+            if first_other.is_none() {
+                first_other = Some(trimmed);
+            }
+        }
+    }
+    first_other.map(str::to_string)
+}
+
+/// Fast path checked in `on_open` (only `stat` calls, zero subprocesses).
+/// Returns `true` when `EMOJI_FONT` is already resolved; returns `false` when
+/// `on_open` should run `fc-list` off the UI thread.
+fn try_resolve_emoji_font_fast() -> bool {
+    if EMOJI_FONT.get().is_some() {
+        return true;
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let candidates = [
+        ("Noto Color Emoji", PathBuf::from("/usr/share/fonts/noto/NotoColorEmoji.ttf")),
+        ("Noto Color Emoji", PathBuf::from("/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf")),
+        ("Noto Color Emoji", PathBuf::from("/usr/share/fonts/noto-emoji/NotoColorEmoji.ttf")),
+        ("Noto Color Emoji", home.join(".local/share/fonts/NotoColorEmoji.ttf")),
+        ("Twemoji", PathBuf::from("/usr/share/fonts/twemoji/twemoji.ttf")),
+        ("Twemoji", home.join(".local/share/fonts/twemoji.ttf")),
+        ("Segoe UI Emoji", home.join(".local/share/fonts/microsoft/windows11/seguiemj.ttf")),
+    ];
+    if let Some(found) = pick_emoji_font_from(&candidates, "") {
+        let _ = EMOJI_FONT.set(Some(found));
+        return true;
+    }
+    false
+}
+
+/// Queries fontconfig off the UI thread for any installed color font covering
+/// emoji (`U+1F600`), so systems with custom emoji fonts (e.g. JoyPixels) work
+/// while systems without any emoji font still avoid the 664-font fallback scan.
+fn resolve_emoji_font_fc_list() -> Option<String> {
+    let fc = std::process::Command::new("fc-list")
+        .args([":color=true:charset=1f600", "family"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    pick_emoji_font_from(&[], &fc)
+}
+
+/// Non-blocking view lookup: never forks `fc-list` on the UI thread.
+fn cached_emoji_font() -> Option<&'static str> {
+    EMOJI_FONT.get().and_then(|f| f.as_deref())
+}
+
 /// The plate's corner in the grid for cell `i`.
 fn cell_at(i: usize) -> (f32, f32) {
     ((i % COLUMNS) as f32 * CELL + 2.0, (i / COLUMNS) as f32 * CELL + 2.0)
@@ -496,9 +636,9 @@ fn type_text(s: &str) {
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("wtype").is_file()));
     // Out of the bar's cgroup: the wl-copy outlives a restart of the bar.
     if has_wtype {
-        lume_shell_core::detached::launch("wtype", ["--", s]);
+        lume_shell_core::detached::launch_with_input("wtype", ["-"], s.as_bytes());
     } else {
-        lume_shell_core::detached::launch("sh", ["-c", "printf %s \"$1\" | wl-copy", "sh", s]);
+        lume_shell_core::detached::copy_text(s);
     }
 }
 
@@ -541,5 +681,64 @@ mod tests {
         assert_eq!(e.recents.iter().map(|r| r.e.as_str()).collect::<Vec<_>>(), ["😀", "🎉"]);
         e.cat = -1;
         assert_eq!(e.results().len(), 2);
+    }
+
+    #[test]
+    fn virtual_list_range_tracks_scroll_and_resets_on_category_and_query() {
+        let mut e = Emoji::default();
+        let total_rows = e.results_len().div_ceil(COLUMNS);
+        assert!(total_rows > MAX_ROWS + ROW_SLACK);
+
+        // Apply a scrolled range update inside category 0.
+        let mid = virtual_list::Update {
+            range: virtual_list::Range { start: 3, end: total_rows.min(16) },
+            pool_len: 18,
+        };
+        e.vlist.apply(mid);
+        assert_eq!(e.vlist.range(total_rows), mid.range);
+
+        // Category/query/open resets return the window to the top.
+        e.vlist.reset();
+        let top = e.vlist.range(total_rows);
+        assert_eq!(top.start, 0);
+        assert_eq!(top.end, (MAX_ROWS + 1 + ROW_SLACK).min(total_rows));
+
+        // Shrinking via search query clamps the range cleanly to the new row count.
+        e.vlist.apply(mid);
+        e.query = "grinning".into();
+        let search_rows = e.results_len().div_ceil(COLUMNS);
+        let clamped = e.vlist.range(search_rows);
+        assert!(clamped.end <= search_rows);
+        assert!(!clamped.is_empty());
+    }
+
+    #[test]
+    fn emoji_font_resolution_avoids_fallback_scan_when_missing() {
+        let dir = std::env::temp_dir().join(format!("lume-emoji-font-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing files + empty fc-list emoji output -> None (never falls through to 664-font scan).
+        let missing = vec![("Noto Color Emoji", dir.join("NotoColorEmoji.ttf"))];
+        assert_eq!(pick_emoji_font_from(&missing, ""), None);
+
+        // Custom color emoji font outside the 7 known families (e.g. JoyPixels) still resolves.
+        assert_eq!(pick_emoji_font_from(&missing, "JoyPixels\n"), Some("JoyPixels".to_string()));
+
+        // Known family takes priority over an unlisted one when both are present.
+        assert_eq!(
+            pick_emoji_font_from(&missing, "JoyPixels\nTwemoji\n"),
+            Some("Twemoji".to_string())
+        );
+
+        // Present file hits fast path directly.
+        let present = dir.join("NotoColorEmoji.ttf");
+        std::fs::write(&present, b"stub").unwrap();
+        assert_eq!(
+            pick_emoji_font_from(&[("Noto Color Emoji", present)], ""),
+            Some("Noto Color Emoji".to_string())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

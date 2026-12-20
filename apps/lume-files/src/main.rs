@@ -13,7 +13,7 @@
 //! Alt+Up goes up, Alt+Left/Right back/forward, Ctrl+L types a path, Ctrl+H
 //! hidden files, Ctrl+1/2 list/grid, Ctrl+−/=/0 zoom, Ctrl+T/W tabs.
 //!
-//!   lume-files [--layout nautilus|finder] [PATH...]
+//!   lume-files [--layout nautilus|finder] [--new-window] [PATH...]
 
 mod anim;
 mod chooser;
@@ -36,6 +36,7 @@ mod open;
 mod ops;
 mod other;
 mod pathbar;
+mod persist;
 mod phone;
 mod places;
 mod portal;
@@ -66,7 +67,6 @@ use cosmic_files::clipboard::{ClipboardCopy, ClipboardKind, ClipboardPaste};
 use cosmic_files::config::IconSizes;
 use cosmic_files::item::FsKind;
 use cosmic_files::location::Location;
-use cosmic_files::mime_app::MimeAppCache;
 use cosmic_files::mounter::{MOUNTERS, MounterItem, MounterItems, MounterKey, MounterMessage};
 use cosmic_files::operation::Operation;
 
@@ -77,10 +77,32 @@ use crate::viewprefs::{Column, SortBy, ViewPrefs};
 /// Two clicks on the same item this close make a double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
+/// Opt-in view rebuild counter (`LUME_FILES_PROFILE=/path`): appends one
+/// `<unix_ms> view` line per `App::view()` call; zero cost when unset.
+fn profile_mark_view() {
+    use std::io::Write as _;
+    use std::sync::{Mutex, OnceLock};
+
+    static LOG: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let Some(file) = LOG.get_or_init(|| {
+        let path = std::env::var("LUME_FILES_PROFILE").ok().filter(|p| !p.is_empty())?;
+        std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(Mutex::new)
+    }) else {
+        return;
+    };
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+    if let Ok(mut f) = file.lock() {
+        let _ = writeln!(f, "{ms:.3} view");
+    }
+}
+
 /// How `lume-files` was launched on the command line.
 enum CliMode {
     Normal {
         layout: Option<Layout>,
+        new_window: bool,
         paths: Vec<target::Target>,
     },
     Portal,
@@ -89,6 +111,13 @@ enum CliMode {
         in_path: Option<PathBuf>,
         out_path: Option<PathBuf>,
     },
+}
+
+/// Parsed normal-mode CLI flags and targets.
+struct ParsedArgs {
+    layout: Option<Layout>,
+    new_window: bool,
+    paths: Vec<target::Target>,
 }
 
 fn main() -> cosmic::iced::Result {
@@ -108,13 +137,13 @@ fn main() -> cosmic::iced::Result {
                     std::process::exit(2);
                 }
             };
-            let nautilus = std::thread::spawn(gsettings::read);
+            let nautilus = gsettings::spawn_read();
             cosmic_files::localize::localize();
-            let nautilus = nautilus.join().unwrap_or_default();
             let settings = Settings::default()
                 .size_limits(Limits::NONE.min_width(600.0).min_height(400.0))
                 .size(cosmic::iced::Size::new(980.0, 640.0));
             let settings = lume_ui::settings(settings);
+            let nautilus = nautilus.recv_bounded();
             let layout_from_settings = layout.is_none();
             let layout = layout.unwrap_or_default();
             cosmic::app::run::<ChooserApp>(
@@ -128,19 +157,23 @@ fn main() -> cosmic::iced::Result {
                 },
             )
         }
-        CliMode::Normal { layout, paths } => {
-            if dbus::start_or_forward(&paths) {
+        CliMode::Normal { layout, new_window, paths } => {
+            // Decide multi-window queueing vs single-instance forwarding in
+            // parallel with reading Nautilus's settings in-process via GIO.
+            let single = dbus::spawn_start_or_forward(&paths, new_window);
+            let nautilus = gsettings::spawn_read();
+            if single.forwarded() {
                 return Ok(());
             }
-            // Nautilus's settings, read while the rest starts.
-            let nautilus = std::thread::spawn(gsettings::read);
             cosmic_files::localize::localize();
-            let nautilus = nautilus.join().unwrap_or_default();
+            let settings = lume_ui::settings(
+                Settings::default()
+                    .size_limits(Limits::NONE.min_width(520.0).min_height(320.0))
+                    .exit_on_close(false),
+            );
+            let nautilus = nautilus.recv_bounded();
             let (w, h) = nautilus.initial_size;
-            let settings = Settings::default()
-                .size_limits(Limits::NONE.min_width(520.0).min_height(320.0))
-                .size(cosmic::iced::Size::new(w.max(520.0), h.max(520.0)));
-            let settings = lume_ui::settings(settings);
+            let settings = settings.size(cosmic::iced::Size::new(w.max(520.0), h.max(520.0)));
             let layout_from_settings = layout.is_none();
             let layout = layout.unwrap_or_default();
             cosmic::app::run::<App>(
@@ -171,27 +204,41 @@ fn parse_cli() -> CliMode {
     if portal {
         return CliMode::Portal;
     }
-    let (layout, paths) = parse_args_from(env_layout, rest.into_iter());
+    let parsed = parse_args_from(env_layout, rest.into_iter());
     if chooser {
-        return CliMode::Chooser { layout, in_path, out_path };
+        return CliMode::Chooser { layout: parsed.layout, in_path, out_path };
     }
-    CliMode::Normal { layout, paths }
+    CliMode::Normal { layout: parsed.layout, new_window: parsed.new_window, paths: parsed.paths }
 }
 
-/// The command line: `--layout NAME`, then paths and URIs (the desktop
-/// entry's `%U`, any number of them; `target::Target` says which).
-fn parse_args_from(mut layout: Option<Layout>, mut args: impl Iterator<Item = String>) -> (Option<Layout>, Vec<target::Target>) {
+/// The command line: `--layout NAME`, `--new-window`, then paths and URIs
+/// (the desktop entry's `%U`, any number of them; `target::Target` says which).
+fn parse_args_from(mut layout: Option<Layout>, mut args: impl Iterator<Item = String>) -> ParsedArgs {
+    let mut new_window = false;
     let mut targets = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--layout" => layout = args.next().and_then(|n| Layout::from_name(&n)).or(layout),
-            _ => match target::Target::parse(&arg) {
-                Some(t) => targets.push(t),
-                None => log::warn!("ignored argument {arg:?}"),
-            },
+            "--new-window" => new_window = true,
+            other => {
+                if let Some(val) = other.strip_prefix("--new-window=") {
+                    new_window = true;
+                    if !val.is_empty() {
+                        match target::Target::parse(val) {
+                            Some(t) => targets.push(t),
+                            None => log::warn!("ignored argument {other:?}"),
+                        }
+                    }
+                } else {
+                    match target::Target::parse(other) {
+                        Some(t) => targets.push(t),
+                        None => log::warn!("ignored argument {other:?}"),
+                    }
+                }
+            }
         }
     }
-    (layout, targets)
+    ParsedArgs { layout, new_window, paths: targets }
 }
 
 
@@ -215,6 +262,12 @@ fn unframe_later() -> Task<Message> {
         tokio::time::sleep(Duration::from_millis(50)).await;
         Message::None
     })
+}
+
+/// Removes a tab and releases its per-tab thumbnail request tracking.
+pub(crate) fn remove_tab(tabs: &mut Vec<Tab>, index: usize) {
+    let tab = tabs.remove(index);
+    thumbs::forget(&tab);
 }
 
 /// Reads a folder's subfolders for the path field, off the UI thread.
@@ -281,6 +334,133 @@ fn open_in_terminal(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Converts a tab's current location into a CLI target for `--new-window`.
+fn tab_target(tab: &Tab) -> Option<target::Target> {
+    if tab.is_starred() {
+        return Some(target::Target::Starred);
+    }
+    if tab.is_other_locations() {
+        return Some(target::Target::Network);
+    }
+    location_target(&tab.location)
+}
+
+fn location_target(location: &Location) -> Option<target::Target> {
+    match location {
+        Location::Path(path) => Some(target::Target::Path(path.clone())),
+        Location::Trash => Some(target::Target::Trash),
+        Location::Recents => Some(target::Target::Recent),
+        Location::Network(uri, ..) => target::Target::parse(uri).or(Some(target::Target::Network)),
+        _ => None,
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(unix)]
+fn strip_deleted_suffix(path: &Path) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str()
+        .as_bytes()
+        .strip_suffix(b" (deleted)")
+        .map(|bytes| PathBuf::from(OsStr::from_bytes(bytes)))
+}
+
+#[cfg(not(unix))]
+fn strip_deleted_suffix(_path: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// Resolves an executable path for launching a new `lume-files` window,
+/// recovering cleanly when the running binary was replaced on disk (Linux
+/// appends ` (deleted)` to `/proc/self/exe`) by checking the stripped path,
+/// `PATH`, and standard install locations.
+fn resolve_new_window_exe(
+    current_exe: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(exe) = current_exe {
+        if let Some(stripped) = strip_deleted_suffix(exe) {
+            candidates.push(stripped);
+        } else {
+            candidates.push(exe.to_path_buf());
+        }
+    }
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            candidates.push(dir.join("lume-files"));
+        }
+    }
+    if let Some(home) = home {
+        candidates.push(home.join(".local/bin/lume-files"));
+    }
+    candidates.push(PathBuf::from("/usr/local/bin/lume-files"));
+    candidates.push(PathBuf::from("/usr/bin/lume-files"));
+
+    candidates.into_iter().find(|p| is_executable_file(p))
+}
+
+/// Launches a detached `lume-files --new-window [targets...]` process in its
+/// own session so closing either window never affects the other and leaves no
+/// zombie child behind.
+fn spawn_new_window(targets: &[target::Target], layout: Option<Layout>) -> Result<(), String> {
+    spawn_new_window_with_token(targets, layout, None)
+}
+
+#[cfg(test)]
+static TEST_SPAWNED_WINDOWS: std::sync::Mutex<Option<Vec<(Vec<target::Target>, Option<String>)>>> =
+    std::sync::Mutex::new(None);
+
+fn spawn_new_window_with_token(
+    targets: &[target::Target],
+    layout: Option<Layout>,
+    activation_token: Option<&str>,
+) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(log) = TEST_SPAWNED_WINDOWS.lock().unwrap().as_mut() {
+        log.push((targets.to_vec(), activation_token.map(str::to_string)));
+        return Ok(());
+    }
+    let current = std::env::current_exe().ok();
+    let path_env = std::env::var_os("PATH");
+    let home = dirs::home_dir();
+    let exe = resolve_new_window_exe(current.as_deref(), path_env.as_deref(), home.as_deref())
+        .ok_or_else(|| "Could not locate lume-files executable".to_string())?;
+
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("--new-window");
+    if let Some(l) = layout {
+        cmd.arg("--layout").arg(l.name());
+    }
+    for target in targets {
+        cmd.arg(target.to_arg());
+    }
+    if let Some(tok) = activation_token.filter(|s| !s.is_empty()) {
+        cmd.env("XDG_ACTIVATION_TOKEN", tok);
+    }
+    cosmic_files::spawn_detached::spawn_detached(&mut cmd)
+        .map_err(|err| format!("Failed to open new window: {err}"))
+}
+
 /// Physical-pixel icon sizes for backend scans at the current window `scale`.
 fn icon_sizes(layout: &Layout, scale: f32) -> IconSizes {
     let scale = scale.max(1.0);
@@ -317,10 +497,15 @@ pub enum Message {
     BookmarksChanged,
     ContextBookmark(PathBuf, String, Option<Point>),
     BookmarkOpenNewTab(PathBuf),
+    BookmarkOpenNewWindow(PathBuf),
     BookmarkRenameStart(PathBuf, String),
     BookmarkRenameInput(String),
     BookmarkRenameSubmit,
     BookmarkRemove(PathBuf),
+    BookmarkSaved {
+        action: &'static str,
+        result: Result<Vec<(PathBuf, String)>, String>,
+    },
     ConnectServerInput(String),
     ConnectServerSubmit,
     /// A network place asks who connects; the answer goes back on the sender.
@@ -341,7 +526,15 @@ pub enum Message {
     WindowSize(window::Id, f32, f32),
     WindowScale(window::Id, f32),
     WindowFocus(window::Id, bool),
+    CloseRequested(window::Id),
+    WindowClosed(window::Id),
     PopupClosed(window::Id),
+    Quit,
+    ClosePromptDismiss,
+    CloseWaitForFinish,
+    CloseCancelAndExit,
+    CloseStallCheck(u64),
+    CloseForceExit,
     SetView(View),
     ViewMenuToggle,
     SortBy(SortBy, bool),
@@ -373,6 +566,7 @@ pub enum Message {
     SearchSubmit,
     SearchEvent(search::Event),
     TabNew,
+    NewWindow,
     TabClose(usize),
     TabActivate(usize),
     EditLocation(bool),
@@ -393,11 +587,9 @@ pub enum Message {
     StarToggle(Vec<PathBuf>),
     StarToggleSelected,
     Starred(starred::Event),
-    Hover(usize),
-    HoverExit(usize),
-    HoverClear,
     Open,
     OpenInNewTab,
+    OpenInNewWindow,
     ToggleHidden,
     Copy,
     Cut,
@@ -492,16 +684,208 @@ pub enum Message {
     Chooser(chooser::Event),
 }
 
+/// State of a deferred window close requested while file operations are active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CloseMode {
+    #[default]
+    None,
+    /// User chose "Close When Finished": exit automatically once all active
+    /// operations succeed (cleared if an operation fails with a real error so
+    /// the error banner remains visible).
+    WaitForFinish,
+    /// User chose "Cancel & Close": cancel all active operations and wait until
+    /// they finish rolling back or cleaning up before exiting (no auto-timeout).
+    CancellingToClose,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseAction {
+    KeepOpen,
+    CloseNow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DbusClosePolicy {
+    /// Open the requested targets in this window and cancel any WaitForFinish close.
+    OpenHereAndCancelClose,
+    /// Window is cancelling to exit: forward the request to a fresh `--new-window`.
+    SpawnNewWindow,
+}
+
+fn dbus_policy_for_close_mode(mode: CloseMode) -> DbusClosePolicy {
+    match mode {
+        CloseMode::None | CloseMode::WaitForFinish => DbusClosePolicy::OpenHereAndCancelClose,
+        CloseMode::CancellingToClose => DbusClosePolicy::SpawnNewWindow,
+    }
+}
+
+fn dbus_event_targets(event: dbus::Event) -> (Vec<target::Target>, Option<String>) {
+    match event {
+        dbus::Event::Open { targets, activation_token } => (targets, Some(activation_token)),
+        dbus::Event::ShowFolders { paths, startup_id }
+        | dbus::Event::ShowItems { paths, startup_id }
+        | dbus::Event::ShowItemProperties { paths, startup_id } => (
+            paths.into_iter().map(target::Target::Path).collect(),
+            Some(startup_id),
+        ),
+    }
+}
+
+/// Evaluates whether finishing an operation should now close the window.
+/// In BOTH `WaitForFinish` and `CancellingToClose`, a real operation error
+/// (including incomplete rollback or cleanup failure) aborts the deferred close
+/// so the window stays open and the user sees the persistent error banner.
+fn on_op_finished_close_action(
+    mode: &mut CloseMode,
+    has_remaining_ops: bool,
+    errored: bool,
+) -> CloseAction {
+    match *mode {
+        CloseMode::None => CloseAction::KeepOpen,
+        CloseMode::WaitForFinish | CloseMode::CancellingToClose => {
+            if errored {
+                *mode = CloseMode::None;
+                CloseAction::KeepOpen
+            } else if !has_remaining_ops {
+                *mode = CloseMode::None;
+                CloseAction::CloseNow
+            } else {
+                CloseAction::KeepOpen
+            }
+        }
+    }
+}
+
+/// Duration with zero progress/activity before offering an explicit "Close
+/// Anyway" button during normal transfer. Never auto-exits.
+const CLOSE_STALL_THRESHOLD: Duration = Duration::from_secs(6);
+/// Longer zero-activity ceiling while an operation is flushing/syncing to slow
+/// removable media, rolling back, or finishing source cleanup. Never auto-exits.
+const CLOSE_STALL_SLOW_THRESHOLD: Duration = Duration::from_secs(60);
+/// Maximum wait on close to let queued `gsettings`/`gio` writes finish (0 ns
+/// fast path when no writes are pending).
+const CLOSE_SETTINGS_FLUSH_TIMEOUT: Duration = Duration::from_millis(300);
+
+type ProgressSignature = Vec<(u64, u32, u64, u8)>;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CloseStallTracker {
+    /// Generation counter so stale timer callbacks are ignored.
+    generation: u64,
+    /// Last instant at which any blocking operation made progress/activity (or waiting began).
+    last_activity: Option<Instant>,
+    /// Snapshot of `(op_id, progress_bits, activity, phase)` at `last_activity`.
+    last_signature: ProgressSignature,
+    /// Whether a single stall-check timer for `generation` is currently scheduled.
+    timer_armed: bool,
+    /// True once the active stall threshold elapsed with zero activity; cleared if activity resumes.
+    stalled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StallCheck {
+    Ignore,
+    Rearm { generation: u64, delay: Duration },
+    Stalled,
+}
+
+impl CloseStallTracker {
+    fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.last_activity = None;
+        self.last_signature.clear();
+        self.timer_armed = false;
+        self.stalled = false;
+    }
+
+    fn start(&mut self, now: Instant, signature: ProgressSignature) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.last_activity = Some(now);
+        self.last_signature = signature;
+        self.timer_armed = true;
+        self.stalled = false;
+        self.generation
+    }
+
+    fn note_activity(&mut self, now: Instant, signature: ProgressSignature) -> Option<u64> {
+        self.last_activity = Some(now);
+        self.last_signature = signature;
+        let was_stalled = self.stalled;
+        self.stalled = false;
+        if was_stalled || !self.timer_armed {
+            self.generation = self.generation.wrapping_add(1);
+            self.timer_armed = true;
+            Some(self.generation)
+        } else {
+            None
+        }
+    }
+
+    fn on_timer(
+        &mut self,
+        generation: u64,
+        now: Instant,
+        signature: ProgressSignature,
+        waiting_on_user: bool,
+        threshold: Duration,
+    ) -> StallCheck {
+        if generation != self.generation || !self.timer_armed {
+            return StallCheck::Ignore;
+        }
+        self.timer_armed = false;
+
+        // While waiting on an interactive prompt (Replace/Auth) or whenever any
+        // blocking op's progress, activity counter, or phase changed, I/O is
+        // actively moving and not stalled.
+        if waiting_on_user || signature != self.last_signature {
+            self.last_activity = Some(now);
+            self.last_signature = signature;
+            self.stalled = false;
+            self.generation = self.generation.wrapping_add(1);
+            self.timer_armed = true;
+            return StallCheck::Rearm {
+                generation: self.generation,
+                delay: threshold,
+            };
+        }
+
+        let elapsed = self
+            .last_activity
+            .map_or(threshold, |last| now.saturating_duration_since(last));
+        if elapsed >= threshold {
+            self.stalled = true;
+            return StallCheck::Stalled;
+        }
+
+        let delay = threshold.saturating_sub(elapsed);
+        self.generation = self.generation.wrapping_add(1);
+        self.timer_armed = true;
+        StallCheck::Rearm {
+            generation: self.generation,
+            delay,
+        }
+    }
+}
+
+fn schedule_close_stall_check(generation: u64, delay: Duration) -> Task<Message> {
+    cosmic::task::future(async move {
+        tokio::time::sleep(delay).await;
+        Message::CloseStallCheck(generation)
+    })
+}
+
 pub struct App {
     core: Core,
     layout: Layout,
+    /// Set when `--layout` / `LUME_FILES_LAYOUT` explicitly pinned a preset.
+    explicit_layout: Option<Layout>,
     /// The traffic lights' state (the window's focus, the pointer on them).
     lights: lume_ui::lights::State,
     sizes: IconSizes,
     tabs: Vec<Tab>,
     active: usize,
     next_tab_id: u64,
-    mime_apps: MimeAppCache,
+    mime_apps: open::LazyMimeApps,
     /// The Finder's Quick Look, when open.
     quick_look: Option<quicklook::QuickLook>,
     /// The listing (tab, scan, size) whose apps the groups last learned.
@@ -572,6 +956,11 @@ pub struct App {
     chooser: Option<chooser::ChooserState>,
     /// Selection snapshot taken when a rubber-band (marquee) drag begins.
     marquee_base: Option<std::collections::BTreeSet<usize>>,
+    /// Deferred close state when closing while file operations are running.
+    close_mode: CloseMode,
+    /// Tracks zero-progress stalls during deferred close to surface an explicit
+    /// "Close Anyway" escape hatch without ever auto-exiting.
+    close_stall: CloseStallTracker,
 }
 
 impl App {
@@ -677,8 +1066,6 @@ impl App {
                 self.menu = None;
                 self.bookmark_rename = None;
                 self.tab_mut().rename = None;
-                self.tab_mut().hovered = None;
-                self.tab_mut().motion.hover_clear();
                 self.bookmark_menu = Some(places::BookmarkMenu {
                     path,
                     label,
@@ -688,6 +1075,15 @@ impl App {
             }
             Message::BookmarkOpenNewTab(path) => {
                 return self.new_tab(Location::Path(path), Vec::new());
+            }
+            Message::BookmarkOpenNewWindow(path) => {
+                if self.chooser.is_some() {
+                    return Task::none();
+                }
+                if let Err(err) = spawn_new_window(&[target::Target::Path(path)], self.explicit_layout) {
+                    log::warn!("{err}");
+                    return self.ops.show_error(err);
+                }
             }
             Message::BookmarkRenameStart(path, label) => {
                 self.menu = None;
@@ -710,36 +1106,45 @@ impl App {
                 let Some(rename) = self.bookmark_rename.take() else {
                     return Task::none();
                 };
-                let name = rename.text.trim();
+                let name = rename.text.trim().to_string();
                 if name.is_empty() {
                     return Task::none();
                 }
-                match places::rename_bookmark(&rename.path, name) {
-                    Ok(()) => {
-                        self.bookmarks = places::bookmarks();
-                        self.refresh_places();
-                    }
-                    Err(err) => {
-                        log::warn!("failed to rename bookmark {}: {err}", rename.path.display());
-                        return self.ops.show_error(format!("Could not rename bookmark: {err}"));
-                    }
-                }
+                let path = rename.path;
+                return cosmic::task::future(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        places::rename_bookmark(&path, &name)?;
+                        Ok(places::bookmarks())
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err(format!("bookmark task failed: {err}")));
+                    Message::BookmarkSaved { action: "Could not rename bookmark", result }
+                });
             }
             Message::BookmarkRemove(path) => {
                 if self.bookmark_rename.as_ref().is_some_and(|r| places::same_dir(&r.path, &path)) {
                     self.bookmark_rename = None;
                 }
-                match places::remove_bookmark(&path) {
-                    Ok(()) => {
-                        self.bookmarks = places::bookmarks();
-                        self.refresh_places();
-                    }
-                    Err(err) => {
-                        log::warn!("failed to remove bookmark {}: {err}", path.display());
-                        return self.ops.show_error(format!("Could not remove bookmark: {err}"));
-                    }
-                }
+                return cosmic::task::future(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        places::remove_bookmark(&path)?;
+                        Ok(places::bookmarks())
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err(format!("bookmark task failed: {err}")));
+                    Message::BookmarkSaved { action: "Could not remove bookmark", result }
+                });
             }
+            Message::BookmarkSaved { action, result } => match result {
+                Ok(bookmarks) => {
+                    self.bookmarks = bookmarks;
+                    self.refresh_places();
+                }
+                Err(err) => {
+                    log::warn!("{action}: {err}");
+                    return self.ops.show_error(format!("{action}: {err}"));
+                }
+            },
             Message::ConnectServerInput(text) => {
                 self.other.server_input = text;
             }
@@ -962,6 +1367,7 @@ impl App {
             }
             Message::WindowOpened(id) => {
                 if self.core.main_window_id() == Some(id) {
+                    self.mime_apps.start_loading();
                     return window::scale_factor(id).map(move |s| cosmic::Action::App(Message::WindowScale(id, s)));
                 }
             }
@@ -975,7 +1381,26 @@ impl App {
             Message::WindowFocus(id, focused) => {
                 if self.core.main_window_id() == Some(id) {
                     self.lights.update(lume_ui::lights::Event::Focus(focused));
+                    if focused && self.chooser.is_none() {
+                        dbus::claim_active_window();
+                    }
                 }
+            }
+            Message::CloseRequested(id) => {
+                if self.core.main_window_id() == Some(id) {
+                    return self.request_close();
+                }
+                return self.handle_popup_closed(id);
+            }
+            Message::WindowClosed(id) => {
+                if self.core.main_window_id() == Some(id) {
+                    if let Some(ch) = &mut self.chooser {
+                        ch.finish_cancel();
+                    }
+                    gsettings::flush_pending_writes(CLOSE_SETTINGS_FLUSH_TIMEOUT);
+                    return iced::exit();
+                }
+                return self.handle_popup_closed(id);
             }
             Message::PopupClosed(id) => {
                 if self.core.main_window_id() == Some(id) {
@@ -984,23 +1409,62 @@ impl App {
                     }
                     return Task::none();
                 }
-                if self.submenu_popup.is_some_and(|(_, sid)| sid == id) {
-                    self.submenu_popup = None;
-                    if let Some(m) = &mut self.menu {
-                        m.sub = None;
-                        m.sub_hover = None;
+                return self.handle_popup_closed(id);
+            }
+            Message::Quit => return self.request_close(),
+            Message::ClosePromptDismiss => {
+                self.reset_close_state();
+                self.ops.dismiss_close_while_busy();
+            }
+            Message::CloseWaitForFinish => {
+                self.ops.dismiss_close_while_busy();
+                if !self.ops.has_close_blocking_operations() {
+                    self.reset_close_state();
+                    return self.close_window();
+                }
+                return self.begin_deferred_close(CloseMode::WaitForFinish);
+            }
+            Message::CloseCancelAndExit => {
+                self.ops.dismiss_close_while_busy();
+                let cancel_task = self.ops.cancel_all_operations();
+                if !self.ops.has_close_blocking_operations() {
+                    self.reset_close_state();
+                    return Task::batch([cancel_task, self.close_window()]);
+                }
+                let stall_task = self.begin_deferred_close(CloseMode::CancellingToClose);
+                return Task::batch([cancel_task, stall_task]);
+            }
+            Message::CloseStallCheck(generation) => {
+                if self.close_mode == CloseMode::None || !self.ops.has_close_blocking_operations() {
+                    self.close_stall.reset();
+                    self.sync_close_notice();
+                    return Task::none();
+                }
+                let sig = self.ops.close_blocking_progress_signature();
+                let waiting_on_user = self.ops.has_blocking_prompt();
+                let threshold = self.close_stall_threshold();
+                match self.close_stall.on_timer(
+                    generation,
+                    Instant::now(),
+                    sig,
+                    waiting_on_user,
+                    threshold,
+                ) {
+                    StallCheck::Ignore => {}
+                    StallCheck::Rearm { generation, delay } => {
+                        self.sync_close_notice();
+                        return schedule_close_stall_check(generation, delay);
                     }
-                } else if self.menu_popup == Some(id) {
-                    self.menu_popup = None;
-                    let sub_close = self
-                        .submenu_popup
-                        .take()
-                        .map(|(_, sid)| cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(sid))
-                        .unwrap_or_else(Task::none);
-                    self.menu = None;
-                    self.bookmark_menu = None;
-                    self.folder_menu_gen += 1;
-                    return sub_close;
+                    StallCheck::Stalled => {
+                        self.sync_close_notice();
+                    }
+                }
+            }
+            Message::CloseForceExit => {
+                if self.close_mode != CloseMode::None && self.close_stall.stalled {
+                    self.reset_close_state();
+                    self.ops.dismiss_close_while_busy();
+                    return self.close_window();
                 }
             }
             Message::Reframe => return unframe_later(),
@@ -1040,8 +1504,6 @@ impl App {
                     self.menu = None;
                 } else {
                     self.tab_mut().rename = None;
-                    self.tab_mut().hovered = None;
-                    self.tab_mut().motion.hover_clear();
                     self.path_edit = None;
                     self.menu = Some(menu::ContextMenu::new(menu::Kind::View, Point::ORIGIN));
                 }
@@ -1297,15 +1759,22 @@ impl App {
                 let location = self.tab().location.clone();
                 return self.new_tab(location, Vec::new());
             }
+            Message::NewWindow => {
+                if self.chooser.is_some() {
+                    return Task::none();
+                }
+                let targets: Vec<target::Target> = tab_target(self.tab()).into_iter().collect();
+                if let Err(err) = spawn_new_window(&targets, self.explicit_layout) {
+                    log::warn!("{err}");
+                    return self.ops.show_error(err);
+                }
+            }
             Message::TabClose(i) => {
                 if self.tabs.len() == 1 {
-                    return match self.core.main_window_id() {
-                        Some(id) => window::close(id),
-                        None => iced::exit(),
-                    };
+                    return self.request_close();
                 }
                 if i < self.tabs.len() {
-                    self.tabs.remove(i);
+                    remove_tab(&mut self.tabs, i);
                     if self.active >= self.tabs.len() || self.active > i {
                         self.active = self.active.saturating_sub(1);
                     }
@@ -1318,7 +1787,6 @@ impl App {
             }
             Message::TabActivate(i) => {
                 if i < self.tabs.len() {
-                    self.tab_mut().hovered = None;
                     self.active = i;
                     self.menu = None;
                     self.bookmark_menu = None;
@@ -1382,7 +1850,8 @@ impl App {
                 if target.exists() {
                     // A file: open it with its default app, as a double click does.
                     self.path_edit = None;
-                    open::open(&self.mime_apps, &[target]);
+                    let cache = self.mime_apps.get();
+                    open::open(&cache, &[target]);
                     return Task::none();
                 }
                 // Nothing there: the field stays, with an error border.
@@ -1467,6 +1936,23 @@ impl App {
                 return Task::batch(
                     folders.into_iter().map(|l| self.new_tab(l, Vec::new())).collect::<Vec<_>>(),
                 );
+            }
+            Message::OpenInNewWindow => {
+                if self.chooser.is_some() {
+                    return Task::none();
+                }
+                let targets: Vec<target::Target> = self
+                    .tab()
+                    .selected_items()
+                    .filter(|i| i.metadata.is_dir())
+                    .filter_map(|i| i.location_opt.as_ref().and_then(location_target))
+                    .collect();
+                if !targets.is_empty()
+                    && let Err(err) = spawn_new_window(&targets, self.explicit_layout)
+                {
+                    log::warn!("{err}");
+                    return self.ops.show_error(err);
+                }
             }
             Message::ToggleHidden => {
                 let sizes = self.sizes;
@@ -1572,7 +2058,7 @@ impl App {
             Message::Delete => {
                 if self.tab().location.is_trash() {
                     let items = self.tab().selected_trash_items();
-                    self.ops.open_delete_trash(items);
+                    return self.ops.open_delete_trash(items);
                 } else {
                     let paths = self.tab().selected_paths();
                     let mut trash = Vec::new();
@@ -1586,22 +2072,24 @@ impl App {
                             permanent.push(path);
                         }
                     }
+                    let mut tasks = Vec::new();
                     if !permanent.is_empty() {
-                        self.ops.open_permanently_delete(permanent.into_boxed_slice());
+                        tasks.push(self.ops.open_permanently_delete(permanent.into_boxed_slice()));
                     }
                     if !trash.is_empty() {
-                        return self.ops.start(Operation::Delete { paths: trash });
+                        tasks.push(self.ops.start(Operation::Delete { paths: trash }));
                     }
+                    return Task::batch(tasks);
                 }
             }
             Message::PermanentlyDelete => {
                 if self.tab().location.is_trash() {
                     let items = self.tab().selected_trash_items();
-                    self.ops.open_delete_trash(items);
+                    return self.ops.open_delete_trash(items);
                 } else {
                     let paths = self.tab().selected_paths();
                     if !paths.is_empty() {
-                        self.ops.open_permanently_delete(paths.into_boxed_slice());
+                        return self.ops.open_permanently_delete(paths.into_boxed_slice());
                     }
                 }
             }
@@ -1616,12 +2104,12 @@ impl App {
             Message::DeleteTrash => {
                 if self.tab().location.is_trash() {
                     let items = self.tab().selected_trash_items();
-                    self.ops.open_delete_trash(items);
+                    return self.ops.open_delete_trash(items);
                 }
             }
             Message::EmptyTrashPrompt => {
                 if self.tab().location.is_trash() && !self.tab().items.is_empty() {
-                    self.ops.open_empty_trash();
+                    return self.ops.open_empty_trash();
                 }
             }
             Message::NewFolderOpen => {
@@ -1629,6 +2117,9 @@ impl App {
                     && !self.tab().location.is_trash()
                     && let Some(parent) = self.tab().location.path_opt().cloned()
                 {
+                    if self.ops.is_cancelling_to_close() {
+                        return self.ops.refuse_while_cancelling();
+                    }
                     let dest = unique_new_folder_path(&parent);
                     self.pending_rename = Some((self.tab().id, dest.clone()));
                     return self.ops.start(Operation::NewFolder { path: dest });
@@ -1640,10 +2131,14 @@ impl App {
                     && !self.tab().showing_search()
                     && !self.tab().location.is_trash()
                     && let Some(dir) = self.tab().location.path_opt().cloned()
-                    && let Some((dest, task)) = self.ops.start_template_copy(template, dir)
                 {
-                    self.pending_rename = Some((self.tab().id, dest));
-                    return task;
+                    if self.ops.is_cancelling_to_close() {
+                        return self.ops.refuse_while_cancelling();
+                    }
+                    if let Some((dest, task)) = self.ops.start_template_copy(template, dir) {
+                        self.pending_rename = Some((self.tab().id, dest));
+                        return task;
+                    }
                 }
             }
             Message::ToggleBookmark => {
@@ -1652,15 +2147,15 @@ impl App {
                     && !self.tab().showing_search()
                     && let Some(dir) = self.tab().location.path_opt().cloned()
                 {
-                    match places::toggle_bookmark(&dir) {
-                        Ok(_) => {
-                            self.bookmarks = places::bookmarks();
-                            self.refresh_places();
-                        }
-                        Err(err) => {
-                            return self.ops.show_error(format!("Failed to update bookmarks: {err}"));
-                        }
-                    }
+                    return cosmic::task::future(async move {
+                        let result = tokio::task::spawn_blocking(move || {
+                            places::toggle_bookmark(&dir)?;
+                            Ok(places::bookmarks())
+                        })
+                        .await
+                        .unwrap_or_else(|err| Err(format!("bookmark task failed: {err}")));
+                        Message::BookmarkSaved { action: "Failed to update bookmarks", result }
+                    });
                 }
             }
             Message::OpenInTerminal(dir) => {
@@ -1720,6 +2215,10 @@ impl App {
                 if to.symlink_metadata().is_ok() {
                     return self.ops.show_error("An item with that name already exists".into());
                 }
+                if self.ops.is_cancelling_to_close() {
+                    // Keep the inline rename input open so the typed name is not lost.
+                    return self.ops.refuse_while_cancelling();
+                }
                 self.tab_mut().rename = None;
                 return self.ops.start(Operation::Rename { from: rename.from, to });
             }
@@ -1727,20 +2226,17 @@ impl App {
                 self.bookmark_menu = None;
                 self.bookmark_rename = None;
                 self.tab_mut().rename = None;
-                self.tab_mut().hovered = None;
-                self.tab_mut().motion.hover_clear();
                 if !self.tab().selected.contains(&pos) {
                     self.tab_mut().click(pos, false, false);
                 }
-                self.open_with = open::apps_for(&self.mime_apps, &self.tab().selected_paths());
+                let cache = self.mime_apps.get();
+                self.open_with = open::apps_for(&cache, &self.tab().selected_paths());
                 self.menu = Some(menu::ContextMenu::new(menu::Kind::Item, point.unwrap_or_default()));
             }
             Message::ContextEmpty(point) => {
                 self.bookmark_menu = None;
                 self.bookmark_rename = None;
                 self.tab_mut().rename = None;
-                self.tab_mut().hovered = None;
-                self.tab_mut().motion.hover_clear();
                 self.menu = Some(menu::ContextMenu::new(menu::Kind::Empty, point.unwrap_or_default()));
                 // Its New Document submenu lists the templates as they are now.
                 return cosmic::task::future(async move {
@@ -1767,8 +2263,6 @@ impl App {
             Message::FolderMenuReady(menu_gen, templates) => {
                 if menu_gen == self.folder_menu_gen {
                     self.templates = templates;
-                    self.tab_mut().hovered = None;
-                    self.tab_mut().motion.hover_clear();
                     self.menu = Some(menu::ContextMenu::new(menu::Kind::Folder, Point::ORIGIN));
                 }
             }
@@ -1836,7 +2330,8 @@ impl App {
             }
             Message::QuickLookOpen => {
                 if let Some(path) = self.quick_look.take().and_then(|ql| ql.path().cloned()) {
-                    open::open(&self.mime_apps, &[path]);
+                    let cache = self.mime_apps.get();
+                    open::open(&cache, &[path]);
                 }
             }
             Message::ShareMail => {
@@ -1883,7 +2378,8 @@ impl App {
             }
             Message::OpenWith(id) => {
                 let paths = self.tab().selected_paths();
-                open::open_with(&self.mime_apps, &id, &paths);
+                let cache = self.mime_apps.get();
+                open::open_with(&cache, &id, &paths);
             }
             Message::Duplicate => {
                 let tab = self.tab();
@@ -1995,31 +2491,92 @@ impl App {
             }
             Message::Op(event) => {
                 let op_failed = matches!(event, ops::Event::Error(..));
+                let op_activity = matches!(
+                    event,
+                    ops::Event::Progress(..)
+                        | ops::Event::Activity(..)
+                        | ops::Event::ReplacePrompt(..)
+                        | ops::Event::ReplaceAnswer(..)
+                );
                 let (task, done) = self.ops.update(event);
                 if op_failed {
                     self.pending_rename = None;
                 }
-                if let Some((affected, selection)) = done {
-                    return Task::batch([task, self.rescan_affected(&affected, &selection.selected)]);
+                if let Some(done) = done {
+                    let has_remaining = self.ops.has_close_blocking_operations();
+                    if !has_remaining {
+                        self.ops.dismiss_close_while_busy();
+                    }
+                    let action = on_op_finished_close_action(
+                        &mut self.close_mode,
+                        has_remaining,
+                        done.errored,
+                    );
+                    let stall_task = if self.close_mode == CloseMode::None {
+                        self.close_stall.reset();
+                        Task::none()
+                    } else {
+                        let sig = self.ops.close_blocking_progress_signature();
+                        let threshold = self.close_stall_threshold();
+                        self.close_stall
+                            .note_activity(Instant::now(), sig)
+                            .map(|g| schedule_close_stall_check(g, threshold))
+                            .unwrap_or_else(Task::none)
+                    };
+                    self.sync_close_notice();
+                    let rescan = self.rescan_affected(&done.affected, &done.selection.selected);
+                    return match action {
+                        CloseAction::CloseNow => Task::batch([task, rescan, self.close_window()]),
+                        CloseAction::KeepOpen => Task::batch([task, stall_task, rescan]),
+                    };
+                }
+                if op_activity && self.close_mode != CloseMode::None {
+                    let sig = self.ops.close_blocking_progress_signature();
+                    let threshold = self.close_stall_threshold();
+                    let stall_task = self
+                        .close_stall
+                        .note_activity(Instant::now(), sig)
+                        .map(|g| schedule_close_stall_check(g, threshold))
+                        .unwrap_or_else(Task::none);
+                    self.sync_close_notice();
+                    return Task::batch([task, stall_task]);
                 }
                 return task;
             }
             Message::Dbus(event) => {
+                match dbus_policy_for_close_mode(self.close_mode) {
+                    DbusClosePolicy::SpawnNewWindow => {
+                        let (targets, token) = dbus_event_targets(event);
+                        if let Err(err) = spawn_new_window_with_token(
+                            &targets,
+                            self.explicit_layout,
+                            token.as_deref(),
+                        ) {
+                            log::warn!("{err}");
+                        }
+                        return Task::none();
+                    }
+                    DbusClosePolicy::OpenHereAndCancelClose => {
+                        if self.close_mode != CloseMode::None {
+                            self.reset_close_state();
+                        }
+                    }
+                }
                 let placeholder = std::mem::take(&mut self.placeholder_tab)
                     && self.tabs.len() == 1
                     && !self.tabs[0].can_back()
                     && !self.tabs[0].can_forward();
                 let mut tasks = Vec::new();
                 let startup_id = match event {
-                    dbus::Event::Open(paths) => {
-                        if paths.is_empty() {
+                    dbus::Event::Open { targets, activation_token } => {
+                        if targets.is_empty() {
                             tasks.push(self.new_tab(Location::Path(cosmic_files::home_dir()), Vec::new()));
                         } else {
-                            for target in paths {
+                            for target in targets {
                                 tasks.push(self.open_target(target));
                             }
                         }
-                        None
+                        Some(activation_token)
                     }
                     dbus::Event::ShowFolders { paths, startup_id } => {
                         for path in paths {
@@ -2041,7 +2598,7 @@ impl App {
                     }
                 };
                 if placeholder && self.tabs.len() > 1 {
-                    self.tabs.remove(0);
+                    remove_tab(&mut self.tabs, 0);
                     self.active = self.active.saturating_sub(1);
                     tasks.push(self.update_title());
                 }
@@ -2086,74 +2643,16 @@ impl App {
                 }
                 return Task::batch(tasks);
             }
-            Message::Hover(pos) => {
-                if self.popup_open() {
-                    let tab = self.tab_mut();
-                    tab.hovered = None;
-                    tab.motion.hover_clear();
-                    return Task::none();
-                }
-                let tab = self.tab_mut();
-                tab.hovered = Some(pos);
-                tab.motion.hover(pos, true);
-            }
-            Message::HoverExit(pos) => {
-                let tab = self.tab_mut();
-                if tab.hovered == Some(pos) {
-                    tab.hovered = None;
-                }
-                tab.motion.hover(pos, false);
-            }
-            Message::HoverClear => {
-                let tab = self.tab_mut();
-                tab.hovered = None;
-                tab.motion.hover_clear();
-            }
             Message::Watch(event) => match event {
                 watch::Event::Ready(handle) => {
                     self.watcher.attach(handle, self.tabs.iter().flat_map(Tab::watched_dirs));
                 }
-                watch::Event::Changed(paths) => {
-                    let sizes = self.sizes;
-                    let mut tasks = Vec::new();
-                    for tab in &mut self.tabs {
-                        // A tab showing search results or a virtual view keeps its
-                        // state; folder changes do not rescan it.
-                        if tab.is_search_results || tab.is_virtual() {
-                            continue;
-                        }
-                        if tab.location.path_opt().is_some_and(|dir| watch::affects_dir(&paths, dir)) {
-                            let (scan_gen, target) = tab.rescan();
-                            tasks.push(Self::scan_target_task(tab.id, scan_gen, target, sizes, Vec::new()));
-                        } else if tab.use_tree() {
-                            let affected: Vec<PathBuf> = tab
-                                .expanded_dirs()
-                                .filter(|dir| watch::affects_dir(&paths, dir))
-                                .map(Path::to_path_buf)
-                                .collect();
-                            for dir in affected {
-                                if let Some(req) = tab.rescan_folder(&dir) {
-                                    tasks.push(cosmic::task::future(async move {
-                                        Message::FolderScanned(tab::scan_folder(req, sizes).await)
-                                    }));
-                                }
-                            }
-                        }
-                    }
-                    return Task::batch(tasks);
-                }
+                watch::Event::Changed(paths) => return self.rescan_watched(Some(&paths)),
+                watch::Event::RescanAll => return self.rescan_watched(None),
             },
             Message::Drag => return self.core.drag(None),
             Message::Lights(event) => match self.lights.update(event) {
-                Some(lume_ui::lights::Light::Close) => {
-                    if let Some(ch) = &mut self.chooser {
-                        ch.finish_cancel();
-                    }
-                    return match self.core.main_window_id() {
-                        Some(id) => window::close(id),
-                        None => iced::exit(),
-                    };
-                }
+                Some(lume_ui::lights::Light::Close) => return self.request_close(),
                 Some(lume_ui::lights::Light::Minimize) => lume_ui::lights::minimize(),
                 Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
                 None => {}
@@ -2292,6 +2791,45 @@ impl App {
         self.watcher.sync(self.tabs.iter().flat_map(Tab::watched_dirs));
     }
 
+    /// Rescans watched tabs matching `paths`, or every watched tab (and its
+    /// expanded tree folders via `sync_restored_expanded`) when `paths` is
+    /// `None` after an inotify queue overflow (`RescanAll`).
+    fn rescan_watched(&mut self, paths: Option<&[PathBuf]>) -> Task<Message> {
+        let sizes = self.sizes;
+        let mut tasks = Vec::new();
+        for tab in &mut self.tabs {
+            // A tab showing search results or a virtual view keeps its
+            // state; folder changes do not rescan it.
+            if tab.is_search_results || tab.is_virtual() {
+                continue;
+            }
+            let root_hit = match paths {
+                None => tab.location.path_opt().is_some(),
+                Some(changed) => tab.location.path_opt().is_some_and(|dir| watch::affects_dir(changed, dir)),
+            };
+            if root_hit {
+                let (scan_gen, target) = tab.rescan();
+                tasks.push(Self::scan_target_task(tab.id, scan_gen, target, sizes, Vec::new()));
+            } else if let Some(changed) = paths
+                && tab.use_tree()
+            {
+                let affected: Vec<PathBuf> = tab
+                    .expanded_dirs()
+                    .filter(|dir| watch::affects_dir(changed, dir))
+                    .map(Path::to_path_buf)
+                    .collect();
+                for dir in affected {
+                    if let Some(req) = tab.rescan_folder(&dir) {
+                        tasks.push(cosmic::task::future(async move {
+                            Message::FolderScanned(tab::scan_folder(req, sizes).await)
+                        }));
+                    }
+                }
+            }
+        }
+        Task::batch(tasks)
+    }
+
     fn toggle_expand(&mut self, folder: PathBuf) -> Task<Message> {
         self.menu = None;
         self.last_click = None;
@@ -2323,7 +2861,7 @@ impl App {
                         || tab.items.iter().any(|item| {
                             item.path_opt()
                                 .and_then(|p| p.parent())
-                                .is_some_and(|parent| affected.dirs.iter().any(|d| ops::same_dir(d, parent)))
+                                .is_some_and(|parent| affected.contains_dir(parent))
                         }));
                 if touches_starred {
                     let (scan_gen, target) = tab.rescan();
@@ -2334,7 +2872,7 @@ impl App {
             let root_hit = affected.matches(&tab.location);
             let expanded_hits: Vec<PathBuf> = if !root_hit && tab.use_tree() {
                 tab.expanded_dirs()
-                    .filter(|dir| affected.dirs.iter().any(|d| ops::same_dir(d, dir)))
+                    .filter(|dir| affected.contains_dir(dir))
                     .map(Path::to_path_buf)
                     .collect()
             } else {
@@ -2344,13 +2882,18 @@ impl App {
                 continue;
             }
             if !selected.is_empty() {
+                let mut tab_dirs = std::collections::HashSet::new();
+                if let Some(dir) = tab.location.path_opt() {
+                    tab_dirs.insert(ops::normalize_dir(dir));
+                }
+                for dir in tab.expanded_dirs() {
+                    tab_dirs.insert(ops::normalize_dir(dir));
+                }
                 let matching: Vec<PathBuf> = selected
                     .iter()
                     .filter(|p| {
-                        p.parent().is_some_and(|parent| {
-                            tab.location.path_opt().is_some_and(|dir| ops::same_dir(parent, dir))
-                                || tab.expanded_dirs().any(|dir| ops::same_dir(parent, dir))
-                        })
+                        p.parent()
+                            .is_some_and(|parent| tab_dirs.contains(&ops::normalize_dir(parent)))
                     })
                     .cloned()
                     .collect();
@@ -2408,10 +2951,87 @@ impl App {
     }
 
     fn close_window(&self) -> Task<Message> {
+        gsettings::flush_pending_writes(CLOSE_SETTINGS_FLUSH_TIMEOUT);
         match self.core.main_window_id() {
-            Some(id) => window::close(id),
+            Some(id) => window::close(id).chain(iced::exit()),
             None => iced::exit(),
         }
+    }
+
+    fn close_stall_threshold(&self) -> Duration {
+        if self.ops.has_slow_phase_operation() {
+            CLOSE_STALL_SLOW_THRESHOLD
+        } else {
+            CLOSE_STALL_THRESHOLD
+        }
+    }
+
+    fn sync_close_notice(&mut self) {
+        let stalled = self.close_stall.stalled;
+        let notice = match self.close_mode {
+            CloseMode::None => ops::CloseNotice::None,
+            CloseMode::WaitForFinish => ops::CloseNotice::WaitForFinish { stalled },
+            CloseMode::CancellingToClose => ops::CloseNotice::Cancelling { stalled },
+        };
+        self.ops.set_close_notice(notice);
+    }
+
+    fn reset_close_state(&mut self) {
+        self.close_mode = CloseMode::None;
+        self.close_stall.reset();
+        self.sync_close_notice();
+    }
+
+    fn begin_deferred_close(&mut self, mode: CloseMode) -> Task<Message> {
+        self.close_mode = mode;
+        let sig = self.ops.close_blocking_progress_signature();
+        let generation = self.close_stall.start(Instant::now(), sig);
+        self.sync_close_notice();
+        schedule_close_stall_check(generation, self.close_stall_threshold())
+    }
+
+    /// Handles a user-initiated close request (window close button, WM close,
+    /// closing the last tab, Ctrl+W, Ctrl+Q): closes immediately when idle,
+    /// or asks before closing while file operations are running.
+    fn request_close(&mut self) -> Task<Message> {
+        if let Some(ch) = &mut self.chooser {
+            ch.finish_cancel();
+            return self.close_window();
+        }
+        if !self.ops.has_close_blocking_operations() {
+            self.reset_close_state();
+            return self.close_window();
+        }
+        if self.close_mode == CloseMode::CancellingToClose {
+            // Already cancelling/restoring; keep waiting so rollback or source
+            // cleanup cannot be interrupted. If I/O genuinely stalls, the footer
+            // exposes an explicit "Close Anyway" button.
+            return Task::none();
+        }
+        self.ops.open_close_while_busy();
+        Task::none()
+    }
+
+    fn handle_popup_closed(&mut self, id: window::Id) -> Task<Message> {
+        if self.submenu_popup.is_some_and(|(_, sid)| sid == id) {
+            self.submenu_popup = None;
+            if let Some(m) = &mut self.menu {
+                m.sub = None;
+                m.sub_hover = None;
+            }
+        } else if self.menu_popup == Some(id) {
+            self.menu_popup = None;
+            let sub_close = self
+                .submenu_popup
+                .take()
+                .map(|(_, sid)| cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(sid))
+                .unwrap_or_else(Task::none);
+            self.menu = None;
+            self.bookmark_menu = None;
+            self.folder_menu_gen += 1;
+            return sub_close;
+        }
+        Task::none()
     }
 
     fn chooser_can_confirm(&self) -> bool {
@@ -2826,6 +3446,7 @@ impl App {
             if has_any
                 && let Some(parent) = self.core.main_window_id()
             {
+                let allow_new_window = self.chooser.is_none();
                 let (w, h, anchor_rect, anchor, gravity, offset) = if let Some(m) = self.menu {
                     let built = menu::popup_main(
                         &m,
@@ -2835,6 +3456,7 @@ impl App {
                         &self.open_with,
                         &self.prefs,
                         self.modifiers.alt(),
+                        allow_new_window,
                     );
                     let w = built.width.round();
                     let h = built.height.round();
@@ -2856,7 +3478,7 @@ impl App {
                         }
                     }
                 } else if let Some(bm) = &self.bookmark_menu {
-                    let (_, w, h) = places::bookmark_menu(bm);
+                    let (_, w, h) = places::bookmark_menu(bm, allow_new_window);
                     let x = bm.point.x.round() as i32;
                     let y = bm.point.y.round() as i32;
                     (w.round(), h.round(), iced::Rectangle { x, y, width: 1, height: 1 }, Anchor::BottomRight, Gravity::BottomRight, (0, 0))
@@ -2904,6 +3526,7 @@ impl App {
                     &self.open_with,
                     &self.prefs,
                     self.modifiers.alt(),
+                    self.chooser.is_none(),
                 );
                 let row_y = main_built.sub_row_y.unwrap_or(0.0).round() as i32;
                 let main_w = main_built.width.round() as i32;
@@ -3113,7 +3736,8 @@ impl App {
     /// Quick Look of `item`, its preview on its way.
     fn quick_look_at(&mut self, item: cosmic_files::item::Item) -> Task<Message> {
         let app = item.path_opt().and_then(|p| {
-            open::apps_for(&self.mime_apps, std::slice::from_ref(p)).into_iter().find(|a| a.default).map(|a| a.name)
+            let cache = self.mime_apps.get();
+            open::apps_for(&cache, std::slice::from_ref(p)).into_iter().find(|a| a.default).map(|a| a.name)
         });
         let ql = quicklook::QuickLook::new(item, app);
         let task = ql.load();
@@ -3150,7 +3774,7 @@ impl App {
         if unknown.is_empty() {
             return;
         }
-        let cache = &self.mime_apps;
+        let cache = self.mime_apps.get();
         groups::learn_default_apps(unknown.into_iter().map(|essence| {
             let name = essence
                 .parse::<cosmic_files::mime_app::Mime>()
@@ -3205,17 +3829,22 @@ impl App {
     }
 
     /// Scrolls so the keyboard cursor is in view.
-    fn reveal_cursor(&self) -> Task<Message> {
-        let tab = self.tab();
-        let Some(cursor) = tab.cursor else { return Task::none() };
+    fn reveal_cursor(&mut self) -> Task<Message> {
         let eff = self.effective_layout();
+        let content_w = self.content_w();
+        let cols = self.columns();
+        let tab = self.tab_mut();
+        let Some(cursor) = tab.cursor else { return Task::none() };
         let row = match tab.view {
             // The list's rows are its positions (view::rows places them).
             View::List => cursor,
-            View::Grid => tab.grid_row_starts(self.columns()).partition_point(|&s| s <= cursor).saturating_sub(1),
+            View::Grid => tab.grid_row_starts(cols).partition_point(|&s| s <= cursor).saturating_sub(1),
         };
-        match tab.scroll_for_row(row, &view::rows(tab, &eff, self.content_w())) {
-            Some(y) => view::scroll_task(tab, y),
+        match tab.scroll_for_row(row, &view::rows(tab, &eff, content_w)) {
+            Some(y) => {
+                tab.scroll_y = y;
+                view::scroll_task(tab, y)
+            }
             None => Task::none(),
         }
     }
@@ -3268,7 +3897,8 @@ impl App {
             }
         }
         if !files.is_empty() {
-            open::open(&self.mime_apps, &files);
+            let cache = self.mime_apps.get();
+            open::open(&cache, &files);
         }
         match folders.len() {
             0 => Task::none(),
@@ -3289,6 +3919,18 @@ impl App {
                 _ => {}
             }
             return Task::none();
+        }
+        if mods.control()
+            && !mods.alt()
+            && !mods.logo()
+            && matches!(key.as_ref(), Key::Character(k) if k.eq_ignore_ascii_case("q"))
+            && !self.ops.front_is_close_while_busy()
+        {
+            return if self.chooser.is_some() {
+                self.update(Message::Chooser(chooser::Event::Cancel))
+            } else {
+                self.update(Message::Quit)
+            };
         }
         if self.ops.has_dialog() || self.tab().rename.is_some() || self.bookmark_rename.is_some() {
             return Task::none();
@@ -3332,6 +3974,12 @@ impl App {
         if ctrl {
             return if shift && ch("n") {
                 self.update(Message::NewFolderOpen)
+            } else if ch("n") {
+                if self.chooser.is_some() {
+                    Task::none()
+                } else {
+                    self.update(Message::NewWindow)
+                }
             } else if ch("c") {
                 self.update(Message::Copy)
             } else if ch("x") {
@@ -3807,12 +4455,13 @@ impl Application for App {
         let mut app = App {
             core,
             layout,
+            explicit_layout: (!flags.layout_from_settings).then_some(layout),
             lights: lume_ui::lights::State::default(),
             sizes,
             tabs: Vec::new(),
             active: 0,
             next_tab_id: 0,
-            mime_apps: MimeAppCache::new(),
+            mime_apps: open::LazyMimeApps::new(),
             quick_look: None,
             apps_learned: None,
             bookmarks: places::bookmarks(),
@@ -3857,6 +4506,8 @@ impl Application for App {
             starred: starred::Starred::new(),
             chooser,
             marquee_base: None,
+            close_mode: CloseMode::None,
+            close_stall: CloseStallTracker::default(),
         };
         app.refresh_places();
         let mut tasks = vec![app.starred.load()];
@@ -3922,6 +4573,9 @@ impl Application for App {
         if self.columns_dialog.is_some() {
             return self.update(Message::ColumnsDialog(false));
         }
+        if self.ops.front_is_close_while_busy() {
+            return self.update(Message::ClosePromptDismiss);
+        }
         if self.ops.has_dialog() {
             return self.ops.cancel_dialog();
         }
@@ -3967,6 +4621,7 @@ impl Application for App {
     }
 
     fn view_window(&self, id: window::Id) -> Element<'_, Message> {
+        let allow_new_window = self.chooser.is_none();
         if self.menu_popup == Some(id) {
             if let Some(m) = &self.menu {
                 return menu::popup_main(
@@ -3977,11 +4632,12 @@ impl Application for App {
                     &self.open_with,
                     &self.prefs,
                     self.modifiers.alt(),
+                    allow_new_window,
                 )
                 .element;
             }
             if let Some(bm) = &self.bookmark_menu {
-                return places::bookmark_menu(bm).0;
+                return places::bookmark_menu(bm, allow_new_window).0;
             }
         }
         if let Some((sub, sid)) = self.submenu_popup
@@ -3994,6 +4650,7 @@ impl Application for App {
     }
 
     fn view(&self) -> Element<'_, Message> {
+        profile_mark_view();
         let tab = self.tab();
         let now = Instant::now();
         let popup_open = self.popup_open();
@@ -4169,13 +4826,13 @@ impl Application for App {
             }
             Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => Some(Message::Modifiers(modifiers)),
             Event::Window(window::Event::Opened { .. }) => Some(Message::WindowOpened(window)),
-            Event::Window(window::Event::Closed | window::Event::CloseRequested) => Some(Message::PopupClosed(window)),
+            Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested(window)),
+            Event::Window(window::Event::Closed) => Some(Message::WindowClosed(window)),
             Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Popup(
                 event::wayland::PopupEvent::Done,
                 _,
                 id,
             ))) => Some(Message::PopupClosed(id)),
-            Event::Mouse(iced::mouse::Event::CursorLeft) => Some(Message::HoverClear),
             Event::Window(window::Event::Resized(size)) => Some(Message::WindowSize(window, size.width, size.height)),
             Event::Window(window::Event::Focused) => Some(Message::WindowFocus(window, true)),
             Event::Window(window::Event::Unfocused) => Some(Message::WindowFocus(window, false)),
@@ -4276,10 +4933,428 @@ mod args_tests {
     #[test]
     fn file_uris_and_paths_as_percent_u_passes_them() {
         let args = ["file:///tmp/a%20b", "/etc", "https://example.org/x", "file:///home/u/Docs/c%C3%A1.txt"];
-        let (_, paths) = parse_args_from(None, args.iter().map(|s| s.to_string()));
+        let parsed = parse_args_from(None, args.iter().map(|s| s.to_string()));
         let path = |p: &str| target::Target::Path(PathBuf::from(p));
-        assert_eq!(paths, [path("/tmp/a b"), path("/etc"), path("/home/u/Docs/cá.txt")]);
-        let (_, rel) = parse_args_from(None, ["sub/dir".to_string()].into_iter());
-        assert_eq!(rel, [target::Target::Path(std::env::current_dir().unwrap().join("sub/dir"))]);
+        assert!(!parsed.new_window);
+        assert_eq!(parsed.paths, [path("/tmp/a b"), path("/etc"), path("/home/u/Docs/cá.txt")]);
+        let rel = parse_args_from(None, ["sub/dir".to_string()].into_iter());
+        assert_eq!(rel.paths, [target::Target::Path(std::env::current_dir().unwrap().join("sub/dir"))]);
+    }
+
+    #[test]
+    fn launch_decision_handles_no_path_with_path_and_new_window() {
+        let parse = |raw: &[&str]| parse_args_from(None, raw.iter().map(|s| s.to_string()));
+
+        // No path: always opens a new window (launcher, shortcut, bar "New Window").
+        let empty = parse(&[]);
+        assert_eq!(dbus::launch_action(empty.new_window, !empty.paths.is_empty()), dbus::LaunchAction::NewWindow);
+        assert!(empty.paths.is_empty());
+
+        // Path or URI without --new-window: forwards into an existing window as a tab.
+        let with_path = parse(&["/etc"]);
+        assert_eq!(
+            dbus::launch_action(with_path.new_window, !with_path.paths.is_empty()),
+            dbus::LaunchAction::ForwardOrOpen
+        );
+        let with_uri = parse(&["file:///var/log"]);
+        assert_eq!(
+            dbus::launch_action(with_uri.new_window, !with_uri.paths.is_empty()),
+            dbus::LaunchAction::ForwardOrOpen
+        );
+
+        // --new-window (with or without path, or --new-window=PATH): never forwards.
+        let flag_only = parse(&["--new-window"]);
+        assert!(flag_only.new_window);
+        assert!(flag_only.paths.is_empty());
+        assert_eq!(
+            dbus::launch_action(flag_only.new_window, !flag_only.paths.is_empty()),
+            dbus::LaunchAction::NewWindow
+        );
+
+        let flag_and_path = parse(&["--new-window", "/etc"]);
+        assert!(flag_and_path.new_window);
+        assert_eq!(flag_and_path.paths, [target::Target::Path(PathBuf::from("/etc"))]);
+        assert_eq!(
+            dbus::launch_action(flag_and_path.new_window, !flag_and_path.paths.is_empty()),
+            dbus::LaunchAction::NewWindow
+        );
+
+        let flag_eq = parse(&["--new-window=/var"]);
+        assert!(flag_eq.new_window);
+        assert_eq!(flag_eq.paths, [target::Target::Path(PathBuf::from("/var"))]);
+        assert_eq!(
+            dbus::launch_action(flag_eq.new_window, !flag_eq.paths.is_empty()),
+            dbus::LaunchAction::NewWindow
+        );
+    }
+
+    #[test]
+    fn tab_target_preserves_folder_and_virtual_views() {
+        let folder = Tab::new(1, Location::Path(PathBuf::from("/etc")), View::List);
+        assert_eq!(tab_target(&folder), Some(target::Target::Path(PathBuf::from("/etc"))));
+
+        let trash = Tab::new(2, Location::Trash, View::List);
+        assert_eq!(tab_target(&trash), Some(target::Target::Trash));
+
+        let recents = Tab::new(3, Location::Recents, View::List);
+        assert_eq!(tab_target(&recents), Some(target::Target::Recent));
+
+        let starred = Tab::new_starred(4, View::List);
+        assert_eq!(tab_target(&starred), Some(target::Target::Starred));
+
+        let other = Tab::new_other_locations(5, View::List);
+        assert_eq!(tab_target(&other), Some(target::Target::Network));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_new_window_exe_recovers_from_deleted_binary_and_falls_back_to_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("lume-files-exe-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let updated_dir = dir.join("updated");
+        let path_dir = dir.join("pathbin");
+        std::fs::create_dir_all(&updated_dir).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+
+        let make_exec = |p: &Path| {
+            std::fs::write(p, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // 1. Binary replaced in place: `/proc/self/exe` ends with ` (deleted)`,
+        //    and the stripped path holds the updated executable.
+        let replaced = updated_dir.join("lume-files");
+        make_exec(&replaced);
+        let deleted_exe = PathBuf::from(format!("{} (deleted)", replaced.display()));
+        assert_eq!(
+            resolve_new_window_exe(Some(&deleted_exe), Some(path_dir.as_os_str()), Some(&dir)),
+            Some(replaced.clone())
+        );
+
+        // 2. Old path completely removed: falls back to PATH.
+        std::fs::remove_file(&replaced).unwrap();
+        let fallback_bin = path_dir.join("lume-files");
+        make_exec(&fallback_bin);
+        assert_eq!(
+            resolve_new_window_exe(Some(&deleted_exe), Some(path_dir.as_os_str()), Some(&dir)),
+            Some(fallback_bin)
+        );
+
+        // 3. Normal unreplaced executable is returned directly.
+        make_exec(&replaced);
+        assert_eq!(
+            resolve_new_window_exe(Some(&replaced), Some(path_dir.as_os_str()), Some(&dir)),
+            Some(replaced)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_mode_transitions_handle_idle_wait_error_and_cancel() {
+        let mut mode = CloseMode::None;
+        assert_eq!(on_op_finished_close_action(&mut mode, false, false), CloseAction::KeepOpen);
+        assert_eq!(mode, CloseMode::None);
+
+        // WaitForFinish: stays open while other ops run, closes when last succeeds.
+        mode = CloseMode::WaitForFinish;
+        assert_eq!(on_op_finished_close_action(&mut mode, true, false), CloseAction::KeepOpen);
+        assert_eq!(mode, CloseMode::WaitForFinish);
+        assert_eq!(on_op_finished_close_action(&mut mode, false, false), CloseAction::CloseNow);
+        assert_eq!(mode, CloseMode::None);
+
+        // WaitForFinish: aborts deferred close on real error so user sees the error banner.
+        mode = CloseMode::WaitForFinish;
+        assert_eq!(on_op_finished_close_action(&mut mode, false, true), CloseAction::KeepOpen);
+        assert_eq!(mode, CloseMode::None);
+
+        // CancellingToClose: closes when cancelled ops finish cleanly without error.
+        mode = CloseMode::CancellingToClose;
+        assert_eq!(on_op_finished_close_action(&mut mode, true, false), CloseAction::KeepOpen);
+        assert_eq!(mode, CloseMode::CancellingToClose);
+        assert_eq!(on_op_finished_close_action(&mut mode, false, false), CloseAction::CloseNow);
+        assert_eq!(mode, CloseMode::None);
+
+        // Defect 2: CancellingToClose MUST abort closing and stay open if rollback
+        // or cleanup reported a real error (never close over the error message).
+        mode = CloseMode::CancellingToClose;
+        assert_eq!(on_op_finished_close_action(&mut mode, false, true), CloseAction::KeepOpen);
+        assert_eq!(mode, CloseMode::None);
+        mode = CloseMode::CancellingToClose;
+        assert_eq!(on_op_finished_close_action(&mut mode, true, true), CloseAction::KeepOpen);
+        assert_eq!(mode, CloseMode::None);
+    }
+
+    #[test]
+    fn dbus_open_during_deferred_close_cancels_wait_or_spawns_new_window() {
+        assert_eq!(
+            dbus_policy_for_close_mode(CloseMode::None),
+            DbusClosePolicy::OpenHereAndCancelClose
+        );
+        assert_eq!(
+            dbus_policy_for_close_mode(CloseMode::WaitForFinish),
+            DbusClosePolicy::OpenHereAndCancelClose
+        );
+        assert_eq!(
+            dbus_policy_for_close_mode(CloseMode::CancellingToClose),
+            DbusClosePolicy::SpawnNewWindow
+        );
+
+        let (targets, tok) = dbus_event_targets(dbus::Event::Open {
+            targets: vec![target::Target::Path(PathBuf::from("/tmp/folder"))],
+            activation_token: "tok-123".into(),
+        });
+        assert_eq!(targets, vec![target::Target::Path(PathBuf::from("/tmp/folder"))]);
+        assert_eq!(tok.as_deref(), Some("tok-123"));
+    }
+
+    #[test]
+    fn close_stall_tracker_detects_zero_progress_without_auto_exit_and_resets_on_activity() {
+        let mut tracker = CloseStallTracker::default();
+        let threshold = Duration::from_secs(6);
+        let slow_threshold = Duration::from_secs(60);
+        let t0 = Instant::now();
+        let sig0 = vec![(1, 0.25_f32.to_bits(), 0, 0)];
+
+        let g1 = tracker.start(t0, sig0.clone());
+        assert!(!tracker.stalled);
+
+        // Stale timer generation is ignored.
+        assert_eq!(
+            tracker.on_timer(g1.wrapping_sub(1), t0 + threshold, sig0.clone(), false, threshold),
+            StallCheck::Ignore
+        );
+        assert!(!tracker.stalled);
+
+        // Progress event mid-window updates activity without spawning extra timers.
+        let sig1 = vec![(1, 0.30_f32.to_bits(), 1, 0)];
+        assert_eq!(tracker.note_activity(t0 + Duration::from_secs(4), sig1.clone()), None);
+
+        // First timer fires at t0 + 6s: only 2s elapsed since activity -> rearm for remaining 4s.
+        let check = tracker.on_timer(g1, t0 + threshold, sig1.clone(), false, threshold);
+        let StallCheck::Rearm { generation: g2, delay } = check else {
+            panic!("expected Rearm, got {check:?}");
+        };
+        assert_eq!(delay, Duration::from_secs(4));
+        assert!(!tracker.stalled);
+
+        // Defect 1: Activity bump (e.g. file synced or rollback step) keeps stall off
+        // even when the progress bar float does not move at all.
+        let sig2 = vec![(1, 0.30_f32.to_bits(), 2, 1)];
+        let check = tracker.on_timer(g2, t0 + Duration::from_secs(10), sig2.clone(), false, slow_threshold);
+        let StallCheck::Rearm { generation: g3, delay } = check else {
+            panic!("expected Rearm on activity/phase change, got {check:?}");
+        };
+        assert_eq!(delay, slow_threshold);
+        assert!(!tracker.stalled);
+
+        // Defect 1: During Syncing/RollingBack, 25 s with zero activity (e.g. single
+        // 200 MB file fsync on 10 MB/s USB stick) does NOT trigger stall yet; rearms
+        // for the remaining 35 s of the 60 s window.
+        let check = tracker.on_timer(g3, t0 + Duration::from_secs(35), sig2.clone(), false, slow_threshold);
+        let StallCheck::Rearm { generation: g4, delay } = check else {
+            panic!("expected Rearm at 25 s < 60 s slow threshold, got {check:?}");
+        };
+        assert_eq!(delay, Duration::from_secs(35));
+        assert!(!tracker.stalled);
+
+        // Waiting on an interactive Replace/Auth prompt is not an I/O stall.
+        let check = tracker.on_timer(g4, t0 + Duration::from_secs(70), sig2.clone(), true, slow_threshold);
+        let StallCheck::Rearm { generation: g5, delay } = check else {
+            panic!("expected Rearm while waiting on user prompt, got {check:?}");
+        };
+        assert_eq!(delay, slow_threshold);
+        assert!(!tracker.stalled);
+
+        // Full 60 s threshold with zero activity and no prompt -> Stalled (exposes Close Anyway, never auto-exits).
+        let check = tracker.on_timer(g5, t0 + Duration::from_secs(130), sig2.clone(), false, slow_threshold);
+        assert_eq!(check, StallCheck::Stalled);
+        assert!(tracker.stalled);
+        assert!(!tracker.timer_armed);
+
+        // Resuming activity clears stalled state and arms a fresh timer.
+        let sig3 = vec![(1, 0.35_f32.to_bits(), 3, 0)];
+        let g6 = tracker
+            .note_activity(t0 + Duration::from_secs(135), sig3)
+            .expect("must re-arm timer after recovering from stall");
+        assert!(!tracker.stalled);
+        assert!(tracker.timer_armed);
+
+        // Reset invalidates any in-flight timer.
+        tracker.reset();
+        assert_eq!(
+            tracker.on_timer(g6, t0 + Duration::from_secs(145), vec![], false, threshold),
+            StallCheck::Ignore
+        );
+    }
+
+    fn make_test_app() -> App {
+        let flags = Flags {
+            layout: Layout::default(),
+            layout_from_settings: false,
+            paths: vec![target::Target::Path(PathBuf::from("/tmp"))],
+            settings: gsettings::Settings::default(),
+            chooser: None,
+        };
+        let (app, _init_task) = <App as cosmic::Application>::init(Core::default(), flags);
+        app
+    }
+
+    #[test]
+    fn app_dbus_message_enforces_close_policy_on_wait_and_cancelling() {
+        use cosmic::Application;
+        use cosmic_files::operation::Controller;
+
+        let mut app = make_test_app();
+        let ctrl = Controller::default();
+        app.ops.insert_test_op(
+            1,
+            Operation::Copy {
+                paths: vec![PathBuf::from("/tmp/src")],
+                to: PathBuf::from("/tmp/dst"),
+            },
+            ctrl,
+            0.3,
+        );
+
+        // 1. WaitForFinish + Message::Dbus(Open) MUST cancel deferred close and open here.
+        let _ = app.begin_deferred_close(CloseMode::WaitForFinish);
+        assert_eq!(app.close_mode, CloseMode::WaitForFinish);
+        let tabs_before = app.tabs.len();
+        let _ = app.update(Message::Dbus(dbus::Event::Open {
+            targets: vec![target::Target::Path(PathBuf::from("/usr"))],
+            activation_token: String::new(),
+        }));
+        assert_eq!(
+            app.close_mode,
+            CloseMode::None,
+            "Defect 6: Message::Dbus in WaitForFinish must cancel deferred close"
+        );
+        assert_eq!(app.tabs.len(), tabs_before + 1, "Message::Dbus must open requested folder here");
+
+        // 2. CancellingToClose + Message::Dbus(Open) MUST spawn a new window with the token
+        //    and NOT open a tab in the closing window.
+        *TEST_SPAWNED_WINDOWS.lock().unwrap() = Some(Vec::new());
+        let _ = app.begin_deferred_close(CloseMode::CancellingToClose);
+        let tabs_cancelling = app.tabs.len();
+        let _ = app.update(Message::Dbus(dbus::Event::Open {
+            targets: vec![target::Target::Path(PathBuf::from("/var"))],
+            activation_token: "tok-cancel-1".into(),
+        }));
+        let spawned = TEST_SPAWNED_WINDOWS.lock().unwrap().take().unwrap();
+        assert_eq!(app.close_mode, CloseMode::CancellingToClose);
+        assert_eq!(
+            app.tabs.len(),
+            tabs_cancelling,
+            "Defect 6: Message::Dbus in CancellingToClose must not open tab in closing window"
+        );
+        assert_eq!(
+            spawned,
+            vec![(
+                vec![target::Target::Path(PathBuf::from("/var"))],
+                Some("tok-cancel-1".to_string()),
+            )],
+            "Defect 6: Message::Dbus in CancellingToClose must spawn --new-window with token"
+        );
+    }
+
+    #[test]
+    fn app_close_stall_threshold_and_activity_event_wiring() {
+        use cosmic::Application;
+        use cosmic_files::operation::{Controller, ControllerPhase};
+
+        let mut app = make_test_app();
+        let ctrl = Controller::default();
+        app.ops.insert_test_op(
+            9,
+            Operation::Copy {
+                paths: vec![PathBuf::from("/tmp/src")],
+                to: PathBuf::from("/tmp/dst"),
+            },
+            ctrl.clone(),
+            0.4,
+        );
+
+        assert_eq!(app.close_stall_threshold(), Duration::from_secs(6));
+        ctrl.set_phase(ControllerPhase::Syncing);
+        assert_eq!(
+            app.close_stall_threshold(),
+            Duration::from_secs(60),
+            "Defect 6: close_stall_threshold must return 60 s in Syncing"
+        );
+        ctrl.set_phase(ControllerPhase::RollingBack);
+        assert_eq!(
+            app.close_stall_threshold(),
+            Duration::from_secs(60),
+            "Defect 6: close_stall_threshold must return 60 s in RollingBack"
+        );
+        ctrl.set_finishing();
+        assert_eq!(
+            app.close_stall_threshold(),
+            Duration::from_secs(60),
+            "Defect 6: close_stall_threshold must return 60 s in Finishing"
+        );
+
+        // Event::Activity through App::update clears stall and re-arms timer.
+        let _ = app.begin_deferred_close(CloseMode::WaitForFinish);
+        app.close_stall.stalled = true;
+        app.close_stall.timer_armed = false;
+        ctrl.bump_activity();
+        let task = app.update(Message::Op(ops::Event::Activity(9)));
+        assert!(
+            !app.close_stall.stalled,
+            "Defect 6: Message::Op(Event::Activity) must clear stalled state"
+        );
+        assert!(
+            task.units() > 0,
+            "Defect 6: Message::Op(Event::Activity) must re-arm stall check timer"
+        );
+    }
+
+    #[test]
+    fn app_rename_submit_preserves_input_and_warns_during_cancelling_to_close() {
+        use cosmic::Application;
+        use cosmic_files::operation::Controller;
+
+        let mut app = make_test_app();
+        app.ops.insert_test_op(
+            3,
+            Operation::Copy {
+                paths: vec![PathBuf::from("/tmp/src")],
+                to: PathBuf::from("/tmp/dst"),
+            },
+            Controller::default(),
+            0.5,
+        );
+        let _ = app.begin_deferred_close(CloseMode::CancellingToClose);
+        let dir = std::env::temp_dir().join(format!("lume-rename-cancel-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let orig = dir.join("old.txt");
+        let _ = std::fs::write(&orig, b"hi");
+        app.tab_mut().rename = Some(tab::Rename {
+            from: orig.clone(),
+            text: "my-new-name.txt".into(),
+            id: widget::Id::unique(),
+            opened: Instant::now(),
+        });
+
+        let _ = app.update(Message::RenameSubmit);
+
+        assert_eq!(
+            app.tab().rename.as_ref().map(|r| r.text.as_str()),
+            Some("my-new-name.txt"),
+            "Defect 3: RenameSubmit during Cancel & Close must keep the field open with typed text"
+        );
+        assert!(
+            app.ops
+                .error_messages()
+                .iter()
+                .any(|m| m.contains("cannot start a new operation")),
+            "Defect 3: RenameSubmit refusal must show a one-line notice, got {:?}",
+            app.ops.error_messages()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

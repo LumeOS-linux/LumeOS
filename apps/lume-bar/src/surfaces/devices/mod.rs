@@ -117,6 +117,7 @@ impl Surface for Devices {
     const NAMESPACE: &'static str = "lume_devices_island";
     const WIDTH: f32 = 300.0;
     const PLACEMENT: super::Placement = super::Placement::UnderPill;
+    const SERVICES: &'static [&'static str] = &["audio", "bt", "buds", "phones"];
 
     fn on_open(&mut self, shared: &Shared, _: &super::Screen) -> Task<Msg> {
         self.open = true;

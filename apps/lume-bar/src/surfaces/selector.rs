@@ -44,6 +44,7 @@ use cosmic::iced::{
     Alignment, Background, Border, Color, ContentFit, Event, Length, Padding, Point, Rectangle, Shadow, Size,
     Subscription, Vector, event, mouse, window,
 };
+use cosmic::iced::runtime::image as image_cache;
 use cosmic::widget::{self, container, image, mouse_area, svg, text};
 use lume_shell_core::shot::{self, Action, Config, OutputInfo, Rect, Report, Session, TakeRequest, Target};
 use lume_shell_core::{icons, notifications};
@@ -150,6 +151,8 @@ pub enum Msg {
     FinishClose(u64),
     /// Watchdog check for session `serial`.
     Watchdog(u64),
+    /// Per-window animation step requested by `lume_ui::pace::paced`.
+    Step,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -548,25 +551,30 @@ impl Selector {
     }
     fn open(&mut self, action: Action, cx: &OverlayCx<'_, '_>) -> Task<Msg> {
         // A new shot right during the last one's flash finishes closing first.
-        if self.session.as_ref().is_some_and(|s| s.closing.is_some()) {
-            self.finish_close();
+        let prev_evict = if self.session.as_ref().is_some_and(|s| s.closing.is_some()) {
+            self.finish_close()
         } else if self.starting || self.session.is_some() {
             // Second press while active or starting cancels, like every toggle.
             return self.cancel();
-        }
+        } else {
+            Task::none()
+        };
 
         if action == Action::Ocr && !shot::has_tesseract() {
             let cfg = self.config.clone();
-            return run(async move {
-                shot::report(
-                    &Report::Error(
-                        "Text needs tesseract: pacman -S tesseract tesseract-data-por tesseract-data-eng".to_string(),
-                    ),
-                    &cfg,
-                    false,
-                )
-                .await;
-            });
+            return Task::batch([
+                prev_evict,
+                run(async move {
+                    shot::report(
+                        &Report::Error(
+                            "Text needs tesseract: pacman -S tesseract tesseract-data-por tesseract-data-eng".to_string(),
+                        ),
+                        &cfg,
+                        false,
+                    )
+                    .await;
+                }),
+            ]);
         }
 
         // Hide any on-screen screenshot toast before freezing so it is not captured.
@@ -585,36 +593,42 @@ impl Selector {
         self.start_action = action;
         let window_padding = self.config.window_padding;
 
-        cosmic::task::future(async move {
+        let freeze = cosmic::task::future(async move {
             if hid_toast {
                 tokio::time::sleep(TOAST_UNMAP_DELAY).await;
             }
             Msg::Frozen(serial, shot::freeze(window_padding).await)
-        })
+        });
+        Task::batch([prev_evict, freeze])
     }
 
     fn cancel(&mut self) -> Task<Msg> {
         self.starting = false;
         self.serial = self.serial.wrapping_add(1);
         notifications::send(notifications::Command::HoldShotToasts(false));
-        let dir = self.session.take().and_then(|s| s.owns_dir.then_some(s.dir));
-        match dir {
-            Some(d) => run(async move {
+        let Some(s) = self.session.take() else { return Task::none() };
+        let ids: Vec<image_cache::Id> = s.frames.iter().map(|f| f.handle.id()).collect();
+        let cleanup = if s.owns_dir {
+            let d = s.dir;
+            run(async move {
                 let _ = tokio::task::spawn_blocking(move || shot::cleanup_dir(&d)).await;
-            }),
-            None => Task::none(),
-        }
+            })
+        } else {
+            Task::none()
+        };
+        Task::batch([cleanup, image_cache::evict(ids)])
     }
 
-    fn finish_close(&mut self) {
-        if let Some(s) = self.session.take()
-            && s.owns_dir
-        {
+    fn finish_close(&mut self) -> Task<Msg> {
+        let Some(s) = self.session.take() else { return Task::none() };
+        let ids: Vec<image_cache::Id> = s.frames.iter().map(|f| f.handle.id()).collect();
+        if s.owns_dir {
             let dir = s.dir;
             tokio::spawn(async move {
                 let _ = tokio::task::spawn_blocking(move || shot::cleanup_dir(&dir)).await;
             });
         }
+        image_cache::evict(ids)
     }
 
     fn take(&mut self, output: &str, rect: Rect, k: f32, tag: String, action: Action, animations: bool) -> Task<Msg> {
@@ -659,8 +673,7 @@ impl Selector {
                 Msg::FinishClose(serial)
             })
         } else {
-            self.finish_close();
-            Task::none()
+            self.finish_close()
         };
 
         Task::batch([take_task, close_task])
@@ -702,6 +715,11 @@ impl Overlay for Selector {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_screenshot";
     const LAYER: Layer = Layer::Overlay;
+    const SERVICES: &'static [&'static str] = &["hypr", "notifications"];
+
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        self.session.is_some() && Self::SERVICES.contains(&changed)
+    }
 
     fn outputs(&self) -> Vec<String> {
         match &self.session {
@@ -744,24 +762,6 @@ impl Overlay for Selector {
         }
     }
 
-    fn animating(&self) -> bool {
-        // `window::frames` runs ONLY while an active transition or flash animates.
-        let Some(s) = &self.session else { return false };
-        if s.closing.is_some() {
-            return true;
-        }
-        s.animations && (s.guide_expand.is_running() || s.frames.iter().any(|f| f.ui.animating()))
-    }
-
-    fn frame(&mut self) {
-        let Some(s) = self.session.as_mut() else { return };
-        let now = Instant::now();
-        s.guide_expand.tick(now);
-        for frame in &mut s.frames {
-            frame.ui.tick(now);
-        }
-    }
-
     fn subscription(&self) -> Subscription<Msg> {
         if self.session.as_ref().is_some_and(|s| s.closing.is_none()) {
             event::listen_with(decode_key)
@@ -785,11 +785,12 @@ impl Overlay for Selector {
     }
 
     fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {
-        if verb != "shot-ui" {
+        let is_shot_alias = verb == "shot" && lume_shell_core::hypr::is_lume_comp();
+        if verb != "shot-ui" && !is_shot_alias {
             return None;
         }
         match arg {
-            "copy" | "region" => Some(Msg::Open(Action::Copy)),
+            "" | "copy" | "region" => Some(Msg::Open(Action::Copy)),
             "annotate" => Some(Msg::Open(Action::Annotate)),
             "ocr" => Some(Msg::Open(Action::Ocr)),
             "cancel" => Some(Msg::Cancel),
@@ -1277,7 +1278,7 @@ impl Overlay for Selector {
             }
             Msg::FinishClose(serial) => {
                 if self.session.as_ref().is_some_and(|s| s.serial == serial) {
-                    self.finish_close();
+                    return self.finish_close();
                 }
             }
             Msg::Watchdog(serial) => {
@@ -1295,6 +1296,15 @@ impl Overlay for Selector {
                     tokio::time::sleep(rem).await;
                     Msg::Watchdog(serial)
                 });
+            }
+            Msg::Step => {
+                if let Some(s) = self.session.as_mut() {
+                    let now = Instant::now();
+                    s.guide_expand.tick(now);
+                    for frame in &mut s.frames {
+                        frame.ui.tick(now);
+                    }
+                }
             }
         }
         Task::none()
@@ -1484,10 +1494,15 @@ impl Overlay for Selector {
             widget::Space::new().into()
         };
 
-        stack([base_image, overlay_surface, target_layer, size_layer, guide_layer, loupe_layer, toolbar_layer])
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        let busy = session.closing.as_ref().is_some_and(|f| f.output == output)
+            || (session.animations && (session.guide_expand.is_running() || frame.ui.animating()));
+        lume_ui::pace::paced(
+            stack([base_image, overlay_surface, target_layer, size_layer, guide_layer, loupe_layer, toolbar_layer])
+                .width(Length::Fill)
+                .height(Length::Fill),
+            busy,
+            |_| Msg::Step,
+        )
     }
 }
 

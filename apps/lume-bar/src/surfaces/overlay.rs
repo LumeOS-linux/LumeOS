@@ -19,7 +19,7 @@ use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_anchor, set_input_zone,
     set_keyboard_interactivity, set_margin, set_size,
 };
-use cosmic::iced::{Limits, Rectangle, Subscription, window};
+use cosmic::iced::{Limits, Point, Rectangle, Size, Subscription, window};
 
 use super::{Event, Shared, chain};
 use crate::{Message, WlOutput};
@@ -80,9 +80,10 @@ pub trait Overlay: Default + 'static {
     /// The parts of its layer on `output` that take the pointer.
     fn input(&self, output: &str) -> Vec<Rectangle>;
     /// Regions of this layer that request compositor blur (`ext-background-effect`).
-    /// `None` leaves the layer under Hyprland's layer rules; `Some(vec![])`
-    /// advertises an empty blur region so Hyprland skips live blur on an idle
-    /// keep-warm surface.
+    /// `None` leaves it to the compositor: lume-comp puts glass behind whatever
+    /// the layer draws opaquely enough, Hyprland follows its layer rules.
+    /// `Some(vec![])` asks for none, so that an idle keep-warm surface costs
+    /// nothing.
     fn blur_region(&self, _output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
         None
     }
@@ -95,17 +96,27 @@ pub trait Overlay: Default + 'static {
     fn subscription(&self) -> Subscription<Self::Msg> {
         Subscription::none()
     }
-    /// Something moves: the host sends frames while this is true.
-    fn animating(&self) -> bool {
-        false
-    }
-    /// A frame went by while it is `animating`: where an entrance whose card
-    /// was just drawn for the first time starts its clock.
-    fn frame(&mut self) {}
     /// Returns `true` once when an island-docked overlay is being absorbed into
     /// the Dynamic Island pill, triggering the pill's liquid swallow pulse.
     fn take_absorbed(&mut self) -> bool {
         false
+    }
+    /// Services whose updates change this overlay's view (`&[]` if none).
+    /// Required on every overlay so new overlays cannot silently miss updates.
+    const SERVICES: &'static [&'static str];
+    /// Whether this overlay has visible content that needs redrawing for `changed`.
+    /// Parked 1×1 overlays (auto-hidden dock, hidden OSDs, idle clip toast) can
+    /// override this to skip redraws when nothing on screen changed.
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        Self::SERVICES.contains(&changed)
+    }
+    /// Whether its layer on `output` shows anything a message or a service
+    /// may change. One that was empty before an event and still is has nothing
+    /// to draw for it, whatever its layers on the other displays do. An overlay
+    /// on one display at a time, with layers kept on the others, overrides this:
+    /// the frames of one display are not the others'.
+    fn draws_on(&self, _output: &str) -> bool {
+        true
     }
     /// A service's new state was applied: `changed` is its field in
     /// services.rs (`audio`, `backlight`), its state `cx.shared.sv.<field>`;
@@ -132,6 +143,21 @@ pub(super) struct OWin {
     pub(super) hidden: bool,
 }
 
+#[cfg(test)]
+impl OWin {
+    pub(super) fn dummy_for_test(id: window::Id, output: &str, hidden: bool) -> Self {
+        Self {
+            id,
+            output: output.to_string(),
+            geometry: Geometry { anchor: Anchor::TOP | Anchor::LEFT, margin: (0, 0, 0, 0), size: (1, 1) },
+            input: Vec::new(),
+            blur: None,
+            keyboard: KeyboardInteractivity::None,
+            hidden,
+        }
+    }
+}
+
 pub struct OSlot<O: Overlay> {
     pub overlay: O,
     pub(super) windows: Vec<OWin>,
@@ -143,17 +169,25 @@ impl<O: Overlay> Default for OSlot<O> {
     }
 }
 
+/// What one layer of an overlay shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Showing {
+    pub(super) id: window::Id,
+    hidden: bool,
+    pub(super) draws: bool,
+}
+
 /// The host's side of an overlay slot.
 pub(super) trait AnyOverlay {
-    #[allow(dead_code)] // no reader yet
     fn windows(&self) -> &[OWin];
-    fn animating(&self) -> bool;
-    fn frame(&mut self);
-    fn take_absorbed(&mut self) -> bool;
     fn piece(&self) -> Option<&'static str>;
+    fn hide_under(&self) -> &'static [&'static str];
+    /// Each of its layers, and whether it shows anything.
+    fn showing(&self) -> Vec<Showing>;
     /// Brings its layers in line with what it wants (none unless `live`):
-    /// made, moved, given their input, or destroyed.
-    fn sync(&mut self, screens: &[(Screen, WlOutput)], open: &[&'static str], live: bool) -> Task<Message>;
+    /// made, moved, given their input, or destroyed. Also reports whether any
+    /// existing layer flipped its `hidden` flag (requiring a view rebuild).
+    fn sync(&mut self, screens: &[(Screen, WlOutput)], open: &[&'static str], live: bool) -> (Task<Message>, bool);
 }
 
 impl<O: Overlay> AnyOverlay for OSlot<O> {
@@ -161,26 +195,26 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
         &self.windows
     }
 
-    fn animating(&self) -> bool {
-        self.overlay.animating()
-    }
-
-    fn frame(&mut self) {
-        self.overlay.frame();
-    }
-
-    fn take_absorbed(&mut self) -> bool {
-        self.overlay.take_absorbed()
-    }
-
     fn piece(&self) -> Option<&'static str> {
         O::PIECE
     }
 
-    fn sync(&mut self, screens: &[(Screen, WlOutput)], open: &[&'static str], live: bool) -> Task<Message> {
+    fn hide_under(&self) -> &'static [&'static str] {
+        O::HIDE_UNDER
+    }
+
+    fn showing(&self) -> Vec<Showing> {
+        self.windows
+            .iter()
+            .map(|w| Showing { id: w.id, hidden: w.hidden, draws: !w.hidden && self.overlay.draws_on(&w.output) })
+            .collect()
+    }
+
+    fn sync(&mut self, screens: &[(Screen, WlOutput)], open: &[&'static str], live: bool) -> (Task<Message>, bool) {
         let wanted = if live { self.overlay.outputs() } else { Vec::new() };
         let hidden = O::HIDE_UNDER.iter().any(|n| open.contains(n));
         let mut tasks = Vec::new();
+        let mut flipped = false;
         // Gone: not wanted any more, or its screen left.
         self.windows.retain(|w| {
             let keep = wanted.contains(&w.output) && screens.iter().any(|(s, _)| s.name == w.output);
@@ -219,7 +253,10 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                         tasks.push(set_keyboard_interactivity(w.id, keyboard));
                         w.keyboard = keyboard;
                     }
-                    w.hidden = hidden;
+                    if w.hidden != hidden {
+                        w.hidden = hidden;
+                        flipped = true;
+                    }
                 }
                 None => {
                     let id = window::Id::unique();
@@ -250,8 +287,78 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                 }
             }
         }
-        chain(tasks)
+        (chain(tasks), flipped)
     }
+}
+
+/// Approximates a rounded rectangle as a compact list of axis-aligned
+/// rectangles strictly inside its rounded border so `ext-background-effect-v1`
+/// (`wl_region`) never leaks blurred square corners outside rounded glass pills.
+pub(super) fn rounded_blur_rects(rect: Rectangle, radius: f32) -> Vec<Rectangle> {
+    // Inset slightly so anti-aliased border edges never bleed blur outside.
+    const INSET: f32 = 1.5;
+    let x0 = rect.x + INSET;
+    let y0 = rect.y + INSET;
+    let w = rect.width - 2.0 * INSET;
+    let h = rect.height - 2.0 * INSET;
+    if w < 2.0 || h < 2.0 {
+        return Vec::new();
+    }
+    let r = (radius - INSET).clamp(0.0, (w * 0.5).min(h * 0.5));
+    if r < 2.0 {
+        return vec![Rectangle::new(Point::new(x0.ceil(), y0.ceil()), Size::new((w - 1.0).max(1.0), (h - 1.0).max(1.0)))];
+    }
+
+    let mut out = Vec::new();
+    let step = 2.0_f32;
+    let r_ceil = r.ceil();
+
+    // Top rounded cap (2 px horizontal bands strictly inside the arc).
+    let mut band_y = 0.0_f32;
+    while band_y < r_ceil {
+        let band_h = step.min(r_ceil - band_y);
+        // Evaluate at the outer edge (top of band) so the whole strip stays inside the arc.
+        let dy = (r - band_y).clamp(0.0, r);
+        let dx = (r - (r * r - dy * dy).max(0.0).sqrt()).ceil();
+        let rw = (w - 2.0 * dx).floor();
+        if rw >= 2.0 {
+            out.push(Rectangle::new(
+                Point::new((x0 + dx).round(), (y0 + band_y).round()),
+                Size::new(rw, band_h.ceil()),
+            ));
+        }
+        band_y += step;
+    }
+
+    // Center straight body.
+    let mid_y = (y0 + r_ceil).round();
+    let mid_bottom = (y0 + h - r_ceil).round();
+    if mid_bottom > mid_y {
+        out.push(Rectangle::new(
+            Point::new(x0.round(), mid_y),
+            Size::new(w.floor(), mid_bottom - mid_y),
+        ));
+    }
+
+    // Bottom rounded cap (mirrored, evaluating at the outer bottom edge of each band).
+    let mut band_y = 0.0_f32;
+    while band_y < r_ceil {
+        let band_h = step.min(r_ceil - band_y);
+        let dist_from_bottom = band_y;
+        let dy = (r - dist_from_bottom).clamp(0.0, r);
+        let dx = (r - (r * r - dy * dy).max(0.0).sqrt()).ceil();
+        let rw = (w - 2.0 * dx).floor();
+        if rw >= 2.0 {
+            let sy = (y0 + h - band_y - band_h).round();
+            out.push(Rectangle::new(
+                Point::new((x0 + dx).round(), sy),
+                Size::new(rw, band_h.ceil()),
+            ));
+        }
+        band_y += step;
+    }
+
+    out
 }
 
 /// Lifts an overlay's task into the bar's.

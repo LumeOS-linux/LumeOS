@@ -79,6 +79,14 @@ where
         delegate!(self, renderer, renderer.end_opacity());
     }
 
+    fn start_motion(&mut self, moving: bool) {
+        delegate!(self, renderer, renderer.start_motion(moving));
+    }
+
+    fn end_motion(&mut self) {
+        delegate!(self, renderer, renderer.end_motion());
+    }
+
     fn allocate_image(
         &mut self,
         handle: &image::Handle,
@@ -87,6 +95,10 @@ where
         + 'static,
     ) {
         delegate!(self, renderer, renderer.allocate_image(handle, callback));
+    }
+
+    fn evict_images(&mut self, ids: &[image::Id]) {
+        delegate!(self, renderer, renderer.evict_images(ids));
     }
 }
 
@@ -397,6 +409,35 @@ where
 
     fn max_surface_dimension(&self) -> Option<u32> {
         delegate!(self, compositor, compositor.max_surface_dimension())
+    }
+
+    fn is_damaged(
+        &mut self,
+        renderer: &mut Self::Renderer,
+        viewport: &graphics::Viewport,
+        background_color: Color,
+    ) -> bool {
+        match (self, renderer) {
+            (Self::Primary(compositor), Renderer::Primary(renderer)) => {
+                compositor.is_damaged(renderer, viewport, background_color)
+            }
+            (Self::Secondary(compositor), Renderer::Secondary(renderer)) => {
+                compositor.is_damaged(renderer, viewport, background_color)
+            }
+            _ => true,
+        }
+    }
+
+    fn is_provisional(&self, renderer: &Self::Renderer) -> bool {
+        match (self, renderer) {
+            (Self::Primary(compositor), Renderer::Primary(renderer)) => {
+                compositor.is_provisional(renderer)
+            }
+            (Self::Secondary(compositor), Renderer::Secondary(renderer)) => {
+                compositor.is_provisional(renderer)
+            }
+            _ => false,
+        }
     }
 
     fn present(

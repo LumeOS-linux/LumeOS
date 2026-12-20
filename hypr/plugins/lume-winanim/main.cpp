@@ -42,6 +42,7 @@ extern "C" {
 #include <hyprland/src/config/values/types/BoolValue.hpp>
 #include <hyprland/src/config/values/types/FloatValue.hpp>
 #include <hyprland/src/config/values/types/IntValue.hpp>
+#include <hyprland/src/config/values/types/StringValue.hpp>
 #include <hyprland/src/desktop/rule/windowRule/WindowRuleApplicator.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
@@ -123,11 +124,12 @@ namespace {
             SP<Config::Values::CFloatValue> dockYOffset;
             SP<Config::Values::CBoolValue>  interceptNativeMinimize;
             SP<Config::Values::CBoolValue>  clampTopbarCeiling;
-            SP<Config::Values::CBoolValue>  edgeBarrierEnabled;
-            SP<Config::Values::CFloatValue> edgeBarrierA;
-            SP<Config::Values::CFloatValue> edgeBarrierB;
-            SP<Config::Values::CBoolValue>  edgeBarrierInside;
-            SP<Config::Values::CIntValue>   edgeBarrierMode;
+            SP<Config::Values::CBoolValue>   edgeBarrierEnabled;
+            SP<Config::Values::CFloatValue>  edgeBarrierA;
+            SP<Config::Values::CFloatValue>  edgeBarrierB;
+            SP<Config::Values::CBoolValue>   edgeBarrierInside;
+            SP<Config::Values::CIntValue>    edgeBarrierMode;
+            SP<Config::Values::CStringValue> edgeBarrierOutputs;
         } config;
 
         CConfigValue<Config::IComplexConfigValue> gapsOut;
@@ -154,6 +156,7 @@ namespace {
         CFunctionHook*                                              pointerMoveHook  = nullptr;
         double                                                      softEdgePushAccum = 0.0;
         std::chrono::steady_clock::time_point                       lastEdgePush{};
+        std::chrono::steady_clock::time_point                       barrierCooldownUntil{};
         std::unordered_map<Desktop::View::CWindow*, CHyprSignalListener> stateReqListeners;
     };
 
@@ -1212,6 +1215,33 @@ namespace {
         return false;
     }
 
+    bool outputAllowedByBarrier(const std::string& name) {
+        if (!g_state || !g_state->config.edgeBarrierOutputs)
+            return true;
+        const std::string raw = g_state->config.edgeBarrierOutputs->value();
+        if (raw.empty() || raw == "[[EMPTY]]")
+            return true;
+
+        bool   hasAny = false;
+        size_t start  = 0;
+        while (start <= raw.size()) {
+            const size_t comma = raw.find(',', start);
+            std::string  tok   = (comma == std::string::npos) ? raw.substr(start) : raw.substr(start, comma - start);
+            const size_t first = tok.find_first_not_of(" \t\r\n");
+            if (first != std::string::npos) {
+                const size_t last = tok.find_last_not_of(" \t\r\n");
+                tok               = tok.substr(first, last - first + 1);
+                hasAny            = true;
+                if (tok == name)
+                    return true;
+            }
+            if (comma == std::string::npos)
+                break;
+            start = comma + 1;
+        }
+        return !hasAny;
+    }
+
     // Physical cursor barrier along the Dock Trigger Zone of a stacked upper
     // monitor's bottom edge: behaves as if there were no monitor below inside
     // the configured blue Dock zone while leaving the green pass-through zone
@@ -1231,9 +1261,24 @@ namespace {
             return;
         }
 
+        // Bypass barrier while any mouse button is held (e.g. dragging a window across monitors).
+        const bool dragging = (g_pInputManager && g_pInputManager->hasHeldButtons())
+            || (g_layoutManager && g_layoutManager->dragController() && g_layoutManager->dragController()->target());
+        if (dragging) {
+            g_state->softEdgePushAccum = 0.0;
+            orig(self, delta);
+            return;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now < g_state->barrierCooldownUntil) {
+            orig(self, delta);
+            return;
+        }
+
         const Vector2D pos = self->untransformedPosition();
         const auto     MON = findMonitorContainingPoint(pos);
-        if (!MON || MON->m_size.x <= 1.0 || !hasMonitorBelow(MON)) {
+        if (!MON || MON->m_size.x <= 1.0 || !hasMonitorBelow(MON) || !outputAllowedByBarrier(MON->m_name)) {
             g_state->softEdgePushAccum = 0.0;
             orig(self, delta);
             return;
@@ -1271,15 +1316,21 @@ namespace {
         }
 
         if (mode == 1) {
-            const auto now = std::chrono::steady_clock::now();
-            const auto dt  = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_state->lastEdgePush).count();
+            const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(now - g_state->lastEdgePush).count();
             if (dt > 200 || pos.y < wallY - 8.0)
                 g_state->softEdgePushAccum = 0.0;
             g_state->lastEdgePush = now;
             g_state->softEdgePushAccum += delta.y;
             if (g_state->softEdgePushAccum >= 120.0) {
-                g_state->softEdgePushAccum = 0.0;
-                orig(self, delta);
+                g_state->softEdgePushAccum    = 0.0;
+                g_state->barrierCooldownUntil = now + std::chrono::milliseconds(250);
+                // Advance strictly across the seam so high-polling-rate mice (sub-pixel delta.y)
+                // never re-trap on the next tick.
+                Vector2D breakthrough = delta;
+                const double minCross = (mBottom + 1.0) - pos.y;
+                if (breakthrough.y < minCross)
+                    breakthrough.y = minCross;
+                orig(self, breakthrough);
                 return;
             }
         }
@@ -1317,7 +1368,8 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     config.edgeBarrierA            = makeShared<Config::Values::CFloatValue>("plugin:lume_winanim:edge_barrier_a", "Left boundary percentage (0..100) of the inner split-edge zone", 30.0F);
     config.edgeBarrierB            = makeShared<Config::Values::CFloatValue>("plugin:lume_winanim:edge_barrier_b", "Right boundary percentage (0..100) of the inner split-edge zone", 70.0F);
     config.edgeBarrierInside       = makeShared<Config::Values::CBoolValue>("plugin:lume_winanim:edge_barrier_inside", "True = [a..b] blocks cursor for Dock; false = outside [a..b] blocks cursor for Dock", true);
-    config.edgeBarrierMode         = makeShared<Config::Values::CIntValue>("plugin:lume_winanim:edge_barrier_mode", "Edge barrier resistance: 0=Off, 1=Soft, 2=Firm (solid wall)", 2);
+    config.edgeBarrierMode         = makeShared<Config::Values::CIntValue>("plugin:lume_winanim:edge_barrier_mode", "Edge barrier resistance: 0=Off, 1=Soft, 2=Firm (solid wall)", 1);
+    config.edgeBarrierOutputs      = makeShared<Config::Values::CStringValue>("plugin:lume_winanim:edge_barrier_outputs", "Comma-separated output names where edge barrier applies (empty = all stacked outputs)", "");
 
     g_state->gapsOut.bind("general:gaps_out");
 
@@ -1333,6 +1385,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     HyprlandAPI::addConfigValueV2(PHANDLE, config.edgeBarrierB);
     HyprlandAPI::addConfigValueV2(PHANDLE, config.edgeBarrierInside);
     HyprlandAPI::addConfigValueV2(PHANDLE, config.edgeBarrierMode);
+    HyprlandAPI::addConfigValueV2(PHANDLE, config.edgeBarrierOutputs);
 
     HyprlandAPI::addDispatcherV2(PHANDLE, "lume:minimize", &dispatchMinimize);
     HyprlandAPI::addLuaFunction(PHANDLE, "lume_winanim", "minimize", &luaMinimize);

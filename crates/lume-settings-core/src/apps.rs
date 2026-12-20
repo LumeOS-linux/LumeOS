@@ -206,8 +206,11 @@ pub fn candidates_for(mime: &str, recommended: Vec<String>, entries: &[DesktopEn
     entries.iter().map(|e| e.id.clone()).collect()
 }
 
-/// Starts the application of this .desktop file, detached.
+/// Starts the application of this .desktop file, detached outside `lume-ui.slice`.
 pub fn launch(entry: &DesktopEntry) -> std::io::Result<()> {
+    if lume_wm::lume_comp::try_exec_command("gio", [std::ffi::OsStr::new("launch"), entry.path.as_os_str()]).handled() {
+        return Ok(());
+    }
     Command::new("setsid")
         .arg("-f")
         .arg("gio")

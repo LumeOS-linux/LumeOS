@@ -15,6 +15,8 @@
 //!   lume-settings --status    "shown <section>" of a running one
 
 mod color_picker;
+#[cfg(test)]
+mod harness;
 mod icons;
 mod instance;
 mod look;
@@ -133,7 +135,6 @@ enum Message {
     WindowMenu,
     SelectOpen(select::OpenRequest),
     SelectHover(Option<usize>),
-    SidebarScroll(lume_ui::shell::fast_wheel::Viewport),
     SelectPick(usize),
     SelectClose,
     Resized(window::Id, Size),
@@ -157,6 +158,9 @@ struct App {
     /// Drives 3 `RedrawRequested` frames after `SelectPick` so `LumeSelect::update`
     /// flushes `take_result` immediately even if the user doesn't move the pointer.
     select_flush: u8,
+    /// Mirrors `pages::shortcuts::Page`'s active key-recording target so Escape
+    /// cancels recording instead of dismissing a modal or closing Settings.
+    shortcut_recording: Option<String>,
     ctx: Ctx,
     pages: Pages,
     section: Section,
@@ -167,8 +171,6 @@ struct App {
     /// The account row: the user's name (passwd) and initials.
     account: (String, String),
     lights: lume_ui::lights::State,
-    /// Sidebar scroll viewport for top/bottom edge fade below the profile card.
-    sidebar_vp: Option<lume_ui::shell::fast_wheel::Viewport>,
 }
 
 static PAGE_SCROLL: std::sync::LazyLock<widget::Id> = std::sync::LazyLock::new(|| widget::Id::new("settings-page"));
@@ -235,9 +237,37 @@ fn lua_for_window(body: &str) -> String {
 }
 
 /// Brings the window to the workspace being looked at, focuses and raises
-/// it and puts the cursor on it (an open on an open window, as the QML's
-/// `open()` does).
+/// it (native `lume-comp` IPC when running under `lume-comp`, else Hyprland Lua).
 fn raise_task() -> Task<Message> {
+    if lume_shell_core::hypr::is_lume_comp() {
+        return cosmic::task::future(async move {
+            if let Ok(wm) = lume_shell_core::monitors::lume_wm::lume_comp::snapshot().await
+                && let Some(win) = wm.windows.iter().find(|w| w.app_id == APP_ID)
+            {
+                let active_ws = wm
+                    .focused_output_ref()
+                    .map(|o| o.active_workspace)
+                    .filter(|&id| id > 0)
+                    .or_else(|| wm.workspaces.iter().find(|ws| ws.active && ws.id > 0).map(|ws| ws.id));
+                if let Some(ws_id) = active_ws
+                    && win.workspace_id != ws_id
+                {
+                    let _ = lume_shell_core::monitors::lume_wm::lume_comp::send_action(
+                        lume_shell_core::monitors::lume_wm::WmAction::MoveWindowToWorkspace {
+                            id: win.id.clone(),
+                            workspace: ws_id,
+                        },
+                    )
+                    .await;
+                }
+                let _ = lume_shell_core::monitors::lume_wm::lume_comp::send_action(
+                    lume_shell_core::monitors::lume_wm::WmAction::FocusWindow { id: win.id.clone() },
+                )
+                .await;
+            }
+            Message::Nop
+        });
+    }
     let body = "local ws = hl.get_active_workspace() \
         if ws and w.workspace and w.workspace.id ~= ws.id then \
         hl.dispatch(hl.dsp.window.move({window=sel, workspace=ws.id, follow=false})) end \
@@ -258,6 +288,20 @@ fn raise_task() -> Task<Message> {
 /// still holds the keyboard, and focus goes back to the previous window when
 /// that layer unmaps: shortly after mapping, take it (the QML's focusKick).
 fn focus_kick() -> Task<Message> {
+    if lume_shell_core::hypr::is_lume_comp() {
+        return cosmic::task::future(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if let Ok(wm) = lume_shell_core::monitors::lume_wm::lume_comp::snapshot().await
+                && let Some(win) = wm.windows.iter().find(|w| w.app_id == APP_ID && !w.focused)
+            {
+                let _ = lume_shell_core::monitors::lume_wm::lume_comp::send_action(
+                    lume_shell_core::monitors::lume_wm::WmAction::FocusWindow { id: win.id.clone() },
+                )
+                .await;
+            }
+            Message::Nop
+        });
+    }
     let body = "hl.dispatch(hl.dsp.focus({window=sel})) \
         hl.dispatch(hl.dsp.window.alter_zorder({mode='top', window=sel})) \
         hl.dispatch(hl.dsp.cursor.move({x=math.floor(w.at.x + w.size.x / 2), y=math.floor(w.at.y + w.size.y / 2)}))";
@@ -294,12 +338,6 @@ fn store_changes() -> impl iced::futures::Stream<Item = Message> {
 }
 
 impl App {
-    /// Whether the sidebar lists `section` itself (General's pages only
-    /// while a search finds them).
-    fn listed(&self, section: Section) -> bool {
-        sections::filtered(&self.query).iter().any(|(_, v)| v.iter().any(|i| i.section == section))
-    }
-
     fn animating(&self) -> bool {
         self.demo_scroll.is_some() || self.select_flush > 0
     }
@@ -387,10 +425,12 @@ impl App {
     /// Unmaps the window; the process and its pages stay.
     fn hide(&mut self) -> Task<Message> {
         let popup_close = self.close_select_popup();
+        self.shortcut_recording = None;
         let Some(id) = self.win.take() else {
             return popup_close;
         };
         self.applied_blur = None;
+        self.ctx.page_scroll.reset();
         self.pages.left(self.section);
         self.pages.before_exit();
         self.lights = lume_ui::lights::State::default();
@@ -405,6 +445,9 @@ impl App {
             return self.close_select_popup();
         }
         let popup_close = self.close_select_popup();
+        if self.section == Section::Shortcuts {
+            self.shortcut_recording = None;
+        }
         if record {
             self.back.push(self.section);
             // Into a page of General from elsewhere: General sits between
@@ -419,6 +462,85 @@ impl App {
         self.section = section;
         self.set_status();
         Task::batch([popup_close, self.show_page()])
+    }
+
+    fn dismiss_modal(&mut self) -> Task<Message> {
+        let msg = match self.section {
+            Section::Wifi => Some(PageMsg::Wifi(pages::wifi::Msg::CancelPassword)),
+            Section::Displays => Some(PageMsg::Displays(pages::displays::Msg::Revert)),
+            Section::Appearance => Some(PageMsg::Appearance(pages::appearance::Msg::Picker(
+                color_picker::PickerMsg::Cancel,
+            ))),
+            Section::Decorations => Some(PageMsg::Decorations(pages::decorations::Msg::Picker(
+                color_picker::PickerMsg::Cancel,
+            ))),
+            Section::Devices => Some(PageMsg::Devices(pages::devices::Msg::CloseModal)),
+            Section::Shortcuts => Some(PageMsg::Shortcuts(pages::shortcuts::Msg::CloseNewModal)),
+            _ => None,
+        };
+        match msg {
+            Some(m) => self.update(Message::Page(m)),
+            None => Task::none(),
+        }
+    }
+
+    fn track_shortcut_recording(&mut self, msg: &pages::shortcuts::Msg) {
+        const MODAL_RECORD_ID: &str = "__new_shortcut_modal__";
+        match msg {
+            pages::shortcuts::Msg::StartRecord(id) => {
+                if self.shortcut_recording.as_deref() == Some(id.as_str()) {
+                    self.shortcut_recording = None;
+                } else {
+                    self.shortcut_recording = Some(id.clone());
+                }
+            }
+            pages::shortcuts::Msg::StartModalRecord => {
+                if self.shortcut_recording.as_deref() == Some(MODAL_RECORD_ID) {
+                    self.shortcut_recording = None;
+                } else {
+                    self.shortcut_recording = Some(MODAL_RECORD_ID.to_string());
+                }
+            }
+            pages::shortcuts::Msg::KeyCaptured(key, _) => {
+                let bare = matches!(
+                    key,
+                    Key::Unidentified
+                        | Key::Named(
+                            Named::Shift
+                                | Named::Control
+                                | Named::Alt
+                                | Named::Super
+                                | Named::Meta
+                                | Named::Hyper
+                                | Named::AltGraph
+                                | Named::CapsLock
+                                | Named::NumLock
+                                | Named::ScrollLock
+                                | Named::Fn
+                                | Named::FnLock
+                        )
+                );
+                if !bare {
+                    self.shortcut_recording = None;
+                }
+            }
+            pages::shortcuts::Msg::ResetBind(id) | pages::shortcuts::Msg::DeleteCustom(id) => {
+                if self.shortcut_recording.as_deref() == Some(id.as_str()) {
+                    self.shortcut_recording = None;
+                }
+            }
+            pages::shortcuts::Msg::CloseNewModal | pages::shortcuts::Msg::ClearModalKeys => {
+                if self.shortcut_recording.as_deref() == Some(MODAL_RECORD_ID) {
+                    self.shortcut_recording = None;
+                }
+            }
+            pages::shortcuts::Msg::ResetAll
+            | pages::shortcuts::Msg::OpenNewModal
+            | pages::shortcuts::Msg::SubmitNewShortcut => {
+                self.shortcut_recording = None;
+            }
+            _ => {}
+        }
     }
 
     fn show_page(&mut self) -> Task<Message> {
@@ -442,9 +564,9 @@ impl App {
     /// A sidebar row (matches settings-lume.html `.s-nav-item`): 22 px squircle
     /// icon (translucent white plate when active), 13 px Medium/Semibold label,
     /// subtle hover plate on inactive items, accent pill with soft shadow when active.
-    fn sidebar_item(&self, info: &'static Info) -> Element<'_, Message> {
+    fn sidebar_item(&self, info: &'static Info, active_listed: bool) -> Element<'_, Message> {
         let look = self.ctx.look;
-        let active = info.section == self.section || (info.section == self.section.sidebar_row() && !self.listed(self.section));
+        let active = info.section == self.section || (info.section == self.section.sidebar_row() && !active_listed);
         let ink = if active { Color::WHITE } else { look.fg };
         let weight = if active { Weight::Semibold } else { Weight::Medium };
         let label = text::<Message>(info.label, 13.0, ink, weight).wrapping(iced::widget::text::Wrapping::None);
@@ -496,9 +618,14 @@ impl App {
             34.0,
             text::<Message>(initials.as_str(), 14.0, Color::WHITE, Weight::Bold).into(),
         );
+        let subtitle = if lume_shell_core::hypr::is_lume_comp() {
+            "LumeOS 1.0"
+        } else {
+            "LumeOS 1.0 · Hyprland"
+        };
         let names = widget::column::with_children(vec![
             text::<Message>(name.as_str(), 13.0, look.fg, Weight::Semibold).wrapping(iced::widget::text::Wrapping::None).into(),
-            text::<Message>("LumeOS 1.0 · Hyprland", 11.0, look.fg_subtle, Weight::Normal).into(),
+            text::<Message>(subtitle, 11.0, look.fg_subtle, Weight::Normal).into(),
         ])
         .spacing(1)
         .width(Length::Fill);
@@ -507,16 +634,10 @@ impl App {
         let inner = widget::row::with_children(vec![avatar.into(), names.into(), chev.into()])
             .spacing(10)
             .align_y(Alignment::Center);
-        let blur_on = self.ctx.store.bool("blur_enabled", false);
-        let bg = if blur_on {
-            if look.dark {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.06)
-            } else {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.58)
-            }
-        } else {
-            look.card_bg
-        };
+        // Window uses `transparent: false` (opaque swapchain), so sidebar
+        // controls must remain fully opaque (`alpha = 1.0`) to avoid exposing
+        // cycling uninitialized swapchain buffers (flicker).
+        let bg = look.card_bg;
         let edge = look.card_edge;
         let card = widget::container(inner)
             .width(Length::Fill)
@@ -564,16 +685,7 @@ impl App {
                     .on_press(Message::Query(String::new())),
             );
         }
-        let blur_on = self.ctx.store.bool("blur_enabled", false);
-        let bg = if blur_on {
-            if look.dark {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.08)
-            } else {
-                Color::from_rgba(0.059, 0.090, 0.165, 0.07)
-            }
-        } else {
-            look.sidebar_search
-        };
+        let bg = look.sidebar_search;
         let edge = look.card_edge;
         let capsule = widget::container(row)
             .height(SEARCH_H)
@@ -611,6 +723,7 @@ impl App {
         }
 
         let groups = sections::filtered(&self.query);
+        let active_listed = groups.iter().any(|(_, v)| v.iter().any(|i| i.section == self.section));
         let mut nav = widget::column::with_capacity(groups.len() * 2 + 1).spacing(2);
         if groups.is_empty() {
             nav = nav.push(
@@ -629,30 +742,22 @@ impl App {
                 );
             }
             for item in items {
-                nav = nav.push(self.sidebar_item(item));
+                nav = nav.push(self.sidebar_item(item, active_listed));
             }
         }
-        // Full-bleed straight Sequoia/LumeOS frosted glass sidebar with a crisp 1 px right divider.
-        let blur_on = self.ctx.store.bool("blur_enabled", false);
-        let sidebar_alpha = if blur_on {
-            // Subtle frost: noticeably more opaque than floating shell popups
-            // (0.86..=0.94) so the sidebar stays crisp and legible over any window.
-            let base = self.ctx.store.f64("shell_opacity", 0.93) as f32;
-            (0.86 + (base - 0.50).clamp(0.0, 0.50) * 0.16).clamp(0.86, 0.94)
-        } else {
-            1.0
-        };
-        let bg = Color { a: sidebar_alpha, ..look.sidebar_bg };
+        // Keep the sidebar fully opaque (`alpha = 1.0`) while the window uses
+        // `transparent: false` (opaque swapchain) so `wgpu` never blends
+        // semi-transparent pixels over cycling swapchain garbage.
+        let bg = Color { a: 1.0, ..look.sidebar_bg };
 
-        let list = lume_ui::shell::fast_wheel::fast_wheel(
+        let faded_list = widgets::edge_fade_scroll(
             widget::container(nav).padding([4.0, NAV_PAD_X, 12.0, NAV_PAD_X]).width(Length::Fill),
-        )
-        .locked(self.select_popup.is_some() || self.pages.has_modal(self.section))
-        .on_scroll(Message::SidebarScroll)
-        .height(Length::Fill);
-        let top_fade = self.sidebar_vp.map_or(0.0, |vp| vp.above(22.0));
-        let bottom_fade = self.sidebar_vp.map_or(0.0, |vp| vp.below(18.0));
-        let faded_list = lume_ui::shell::edge_fade::edge_fade_strength(list, bg, top_fade, bottom_fade, 20.0);
+            self.select_popup.is_some() || self.pages.has_modal(self.section),
+            bg,
+            22.0,
+            18.0,
+            20.0,
+        );
         col = col.push(faded_list);
 
         widget::container(col.height(Length::Fill))
@@ -750,30 +855,10 @@ impl App {
         let header: Element<'_, Message> = widget::mouse_area(strip).on_press(Message::Drag).into();
 
         // Tahoe 84 px smooth cubic top fade (no divider line, no solid bar):
-        // scrolled cards pass underneath the floating header and melt seamlessly into `content_bg`.
+        // painted beneath `header` in the same layer so scrolled cards melt
+        // seamlessly into `content_bg` without an extra GPU layer.
         const TOP_FADE_H: f32 = 84.0;
-        let top_fade = widget::container(widget::Space::new())
-            .width(Length::Fill)
-            .height(TOP_FADE_H)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| {
-                let bg = look.content_bg;
-                let at = |a: f32| Color { a: bg.a * a, ..bg };
-                let grad = iced::Gradient::Linear(
-                    iced::gradient::Linear::new(iced::Radians(std::f32::consts::PI))
-                        .add_stop(0.00, at(1.00))
-                        .add_stop(0.42, at(0.96))
-                        .add_stop(0.52, at(0.93))
-                        .add_stop(0.61, at(0.74))
-                        .add_stop(0.71, at(0.50))
-                        .add_stop(0.81, at(0.26))
-                        .add_stop(0.90, at(0.07))
-                        .add_stop(1.00, at(0.00)),
-                );
-                iced::widget::container::Style {
-                    background: Some(Background::Gradient(grad)),
-                    ..Default::default()
-                }
-            })));
+        let header_with_fade = widgets::top_fade_header(header, look.content_bg, TOP_FADE_H);
 
         let page: Element<'_, Message> = match self.pages.view(self.section, &self.ctx) {
             Some(v) => v.map(Message::Page),
@@ -782,9 +867,13 @@ impl App {
         let page = widget::container(page).max_width(widgets::PAGE_MAX_W).width(Length::Fill);
         let page = widget::container(page).center_x(Length::Fill);
         let body = lume_ui::shell::fast_wheel::fast_wheel(
-            widget::container(page)
-                .padding([STRIP_H + PAGE_TOP + 10.0, 26.0, 32.0, 26.0 - SIDEBAR_INSET])
-                .width(Length::Fill),
+            widgets::viewport_spy(
+                widget::container(page)
+                    .padding([STRIP_H + PAGE_TOP + 10.0, 26.0, 32.0, 26.0 - SIDEBAR_INSET])
+                    .width(Length::Fill)
+                    .into(),
+                self.ctx.page_scroll.clone(),
+            ),
         )
         .id(PAGE_SCROLL.clone())
         .locked(self.select_popup.is_some() || self.pages.has_modal(self.section))
@@ -793,8 +882,7 @@ impl App {
 
         let content_stack = Stack::new()
             .push(body)
-            .push(top_fade)
-            .push(header)
+            .push(header_with_fade)
             .width(Length::Fill)
             .height(Length::Fill)
             .clip(true);
@@ -829,7 +917,8 @@ impl Application for App {
         let section = flags.section;
         core.window.content_container = false;
         core.window.show_headerbar = false;
-        let store = Store::open(store::default_path());
+        let mut store = Store::open(store::default_path());
+        store.allow_create();
         let accent = store.get("accent").and_then(|v| v.as_str()).map(str::to_string);
         let look = Look::read(accent.as_deref());
         let mut app = App {
@@ -839,7 +928,8 @@ impl Application for App {
             applied_blur: None,
             select_popup: None,
             select_flush: 0,
-            ctx: Ctx { store, look, goto: None },
+            shortcut_recording: None,
+            ctx: Ctx { store, look, goto: None, page_scroll: pages::PageScroll::default() },
             pages: Pages::default(),
             section,
             // A page inside General opened by name (deep link) goes back to
@@ -850,10 +940,8 @@ impl Application for App {
             demo_scroll: None,
             account: account(),
             lights: lume_ui::lights::State::default(),
-            sidebar_vp: None,
         };
         app.set_status();
-        icons::warm_named();
         let start = if flags.hidden {
             // Every page built and read once, so the first open shows one
             // ready (each refreshes itself when shown).
@@ -1006,19 +1094,35 @@ impl Application for App {
                         _ => return Task::none(),
                     }
                 }
+                if self.section == Section::Shortcuts && self.shortcut_recording.is_some() {
+                    // Let the Shortcuts page's own key-capture subscription handle
+                    // Escape (cancel recording) and recorded combos like Ctrl+F.
+                    return Task::none();
+                }
                 match key {
                     Key::Named(Named::Escape) => {
-                        if !self.query.is_empty() {
+                        if self.pages.has_modal(self.section) {
+                            return self.dismiss_modal();
+                        } else if !self.query.is_empty() {
                             self.close_search();
                         } else {
                             return self.hide();
                         }
                     }
-                    Key::Character(c) if mods.control() && c.as_str().eq_ignore_ascii_case("f") => return self.open_search(),
+                    Key::Character(c)
+                        if mods.control()
+                            && c.as_str().eq_ignore_ascii_case("f")
+                            && !self.pages.has_modal(self.section) =>
+                    {
+                        return self.open_search();
+                    }
                     _ => {}
                 }
             }
             Message::Page(m) => {
+                if let PageMsg::Shortcuts(ref sm) = m {
+                    self.track_shortcut_recording(sm);
+                }
                 let task = self.pages.update(m, &mut self.ctx).map(|m| cosmic::Action::App(Message::Page(m)));
                 let blur_task = self.sync_sidebar_blur();
                 return match self.ctx.goto.take() {
@@ -1032,9 +1136,9 @@ impl Application for App {
                 Request::Status => {}
             },
             Message::Palette(p) => {
-                let flip = p.dark != self.ctx.look.dark || p.dark != cosmic::theme::active().cosmic().is_dark;
+                let cosmic_differs = p.dark != cosmic::theme::active().cosmic().is_dark;
                 self.ctx.look = Look::new(p.dark, p.accent);
-                if flip {
+                if cosmic_differs {
                     let theme = if p.dark { cosmic::theme::system_dark() } else { cosmic::theme::system_light() };
                     return cosmic::command::set_theme(theme);
                 }
@@ -1146,9 +1250,6 @@ impl Application for App {
                     return iced::exit();
                 }
             },
-            Message::SidebarScroll(vp) => {
-                self.sidebar_vp = Some(vp);
-            }
             Message::Nop => {}
         }
         Task::none()
@@ -1252,7 +1353,7 @@ impl Application for App {
                 Event::Window(window::Event::Rescaled(scale)) => Some(Message::Scale(scale)),
                 _ => None,
             }),
-            if self.animating() { window::frames().map(|_| Message::Frame) } else { Subscription::none() },
+            if self.animating() { lume_ui::anim::frames().map(|_| Message::Frame) } else { Subscription::none() },
             // Hidden, the pages cost nothing.
             if self.win.is_some() { self.pages.subscription(self.section).map(Message::Page) } else { Subscription::none() },
             if self.win.is_some() { Subscription::run(select::requests).map(Message::SelectOpen) } else { Subscription::none() },

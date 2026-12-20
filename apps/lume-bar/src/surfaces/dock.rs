@@ -32,6 +32,8 @@ use cosmic::iced::advanced::renderer;
 use cosmic::iced::advanced::widget::{Tree, Widget};
 use cosmic::iced::advanced::{Clipboard, Shell, mouse};
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{Anchor, Layer};
+use cosmic::iced::platform_specific::shell::commands::motion;
+use cosmic::iced::runtime::image as image_cache;
 use cosmic::iced::widget::{image, pin, stack, svg};
 use cosmic::iced::{Border, Color, ContentFit, Event, Length, Point, Rectangle, Shadow, Size, Vector, touch};
 use cosmic::widget::{self, container, mouse_area, text};
@@ -40,6 +42,7 @@ use lume_shell_core::dock::{self as core, App, Click, Layout};
 use lume_shell_core::notifications::apps::Index;
 use lume_shell_core::{desks, hypr, icons, overview};
 use lume_ui::anim::ease;
+use lume_ui::pace::{FrameClock, paced_with_pointer};
 use lume_ui::shell::menu_plate::MenuPlate;
 use resvg::{tiny_skia, usvg};
 
@@ -85,10 +88,10 @@ const PEEK_RADIUS: f32 = 18.0;
 const THUMB_RADIUS: f32 = 8.5;
 /// From the card to the plate: over it, an icon at its largest.
 const PEEK_AIR: f32 = 24.0;
-/// Minimum / maximum capture longest side in physical pixels (crisp for preview
-/// tiles without over-capturing 4K windows).
-const CAPTURE_MIN: u32 = 320;
-const CAPTURE_LIMIT: u32 = 560;
+/// Minimum / maximum capture longest side in physical pixels (crisp 1:1 for
+/// preview tiles without over-capturing 4K windows).
+const CAPTURE_MIN: u32 = 240;
+const CAPTURE_LIMIT: u32 = 480;
 /// Reuse cached dock thumbnails across hides for this long before recapturing.
 const THUMB_TTL: Duration = Duration::from_secs(15);
 /// The pointer rests this long on an icon before its windows show.
@@ -117,7 +120,9 @@ const SHOW_MS: u64 = 300;
 const HIDE_MS: u64 = 300;
 /// How softly each icon's size follows the pointer: a time constant, in
 /// seconds.
-const GLASS_TAU: f32 = 0.06;
+const GLASS_TAU: f32 = 0.042;
+/// The glass is where the pointer is, in logical pixels.
+const LENS_NEAR: f32 = 0.1;
 /// A press that moves this far drags the icon.
 const DRAG_AT: f32 = 6.0;
 /// Installed apps are read again at most this often, as the dock comes up.
@@ -128,6 +133,9 @@ pub enum Msg {
     /// The pointer entered or moved on an output's layer.
     Enter(String),
     Move(String, Point),
+    /// A frame of an output's layer is about to be drawn, with the pointer
+    /// there if it has moved since the last one.
+    Step(String, Option<Point>),
     Leave(String),
     Press,
     Release,
@@ -146,6 +154,8 @@ pub enum Msg {
     CapturedOne(u64, String, Option<Frame>),
     /// Reusable background capturer initialized lazily.
     CapturerReady(Option<Capturer>),
+    /// Releases expired thumbnail handles from RAM/GPU atlas while idle.
+    EvictThumbs(u64),
     /// Icons by class, drawn for a scale.
     Icons(f32, Vec<(String, Option<image::Handle>)>),
     /// From the socket: show (true), hide (false) or toggle, on the focused
@@ -228,7 +238,10 @@ struct Up {
     magnify: bool,
     /// ...and how open it is over each icon, on its way, since the last frame.
     glass: Vec<f32>,
-    glass_at: Option<Instant>,
+    /// Where it is along the dock: it follows the pointer as the icons do, or
+    /// the dock would slide ahead of their growth. Stays until it has closed.
+    lens: Option<f32>,
+    glass_clock: FrameClock,
     pointer: Option<Point>,
     /// When the pointer last did anything here; None until it does (a dock
     /// opened by a command waits for it).
@@ -266,7 +279,8 @@ impl Up {
             slide,
             magnify: false,
             glass: Vec::new(),
-            glass_at: None,
+            lens: None,
+            glass_clock: FrameClock::default(),
             pointer: None,
             seen: None,
             linger: None,
@@ -322,10 +336,15 @@ pub struct Dock {
     ups: u64,
     /// Cached thumbnails by window address: `(captured_at, handle)` — None while in flight.
     thumbs: HashMap<String, (Instant, Option<image::Handle>)>,
-    /// Lazy persistent capture worker (avoids spawning a thread + Wayland conn per hover).
-    capturer: Option<Capturer>,
+    /// Generation for idle thumbnail eviction after `THUMB_TTL`.
+    thumb_evict_gen: u64,
+    /// Lazy persistent capture worker: `None` = not tried, `Some(None)` = unavailable,
+    /// `Some(Some(c))` = ready. Prevents infinite respawn loops on compositors without capture.
+    capturer: Option<Option<Capturer>>,
     capturer_starting: bool,
     pending_capture: Option<String>,
+    /// Last published `lume-dock-targets.tsv` payload to avoid redundant disk writes.
+    last_targets_tsv: String,
     /// Live Dock settings from `settings.json`.
     cfg: core::DockConfig,
     /// Last evaluated auto-hide state for the active monitor/workspace.
@@ -430,7 +449,8 @@ impl Dock {
         up.pointer = None;
         up.magnify = false;
         up.glass.clear();
-        up.glass_at = None;
+        up.lens = None;
+        up.glass_clock.stop();
     }
 
     fn refresh_monitors(&mut self) {
@@ -462,6 +482,9 @@ impl Dock {
     }
 
     fn sync_edge_barrier(&mut self) -> Task<Msg> {
+        if hypr::is_lume_comp() {
+            return Task::none();
+        }
         let mode: u8 = match self.cfg.edge_barrier {
             core::EdgeBarrier::Off => 0,
             core::EdgeBarrier::Soft => 1,
@@ -524,7 +547,7 @@ impl Dock {
     }
 
     fn capture_max(&self) -> u32 {
-        let px = (self.thumb_max() * self.scale.max(1.0) * 1.5).ceil() as u32;
+        let px = (self.thumb_max() * self.scale.max(1.0)).ceil() as u32;
         px.clamp(CAPTURE_MIN, CAPTURE_LIMIT)
     }
 
@@ -548,6 +571,14 @@ impl Dock {
             .copied()
             .or_else(|| self.hypr_monitors.iter().find(|m| m.name == output).map(|m| m.logical_size().1))
             .unwrap_or(1080.0)
+    }
+
+    /// The pixels of `output` per logical one.
+    fn pixels(&self, output: &str) -> f32 {
+        self.hypr_monitors
+            .iter()
+            .find(|m| m.name == output)
+            .map_or(1.0, |m| lume_shell_core::monitors::snap_scale(m.scale) as f32)
     }
 
     fn axis_len(&self, output: &str) -> f32 {
@@ -583,16 +614,42 @@ impl Dock {
             self.axis_len(output),
             self.icon_size(),
             self.magnify_scale(),
+            self.pixels(output),
             lens,
         )
     }
 
     /// The icons where they are drawn now.
     fn layout_now(&self, up: &Up) -> Layout {
-        self.layout(
-            &up.output,
-            up.pointer.map(|p| (self.axis_coord(&up.output, p), up.glass.as_slice())),
-        )
+        self.layout(&up.output, up.lens.map(|x| (x, up.glass.as_slice())))
+    }
+
+    /// Where the glass is heading along the dock, if it is wanted.
+    fn lens_to(&self, up: &Up) -> Option<f32> {
+        up.pointer
+            .filter(|_| up.magnify && self.cfg.magnify)
+            .map(|p| self.axis_coord(&up.output, p))
+    }
+
+    /// Where lume-comp has to look for something to put glass behind. It finds
+    /// the shape by itself, so this only keeps it from the empty rest of the
+    /// layer, and stays the same while the plate slides and its icons grow.
+    fn glass_bounds(&self, up: &Up) -> Option<Vec<Rectangle>> {
+        if up.menu.is_some() || up.peek.is_some() {
+            return None;
+        }
+        let l = self.layout_now(up);
+        let (start, len) = glass_span(l.x, l.width);
+        let depth = BOTTOM + self.plate_h() + 1.0;
+        Some(vec![match self.position(&up.output) {
+            core::DockPosition::Bottom => {
+                Rectangle::new(Point::new(start, self.layer_h() - depth), Size::new(len, depth))
+            }
+            core::DockPosition::Left => Rectangle::new(Point::new(0.0, start), Size::new(depth, len)),
+            core::DockPosition::Right => {
+                Rectangle::new(Point::new(self.sidebar_layer_w(&up.output) - depth, start), Size::new(depth, len))
+            }
+        }])
     }
 
     /// Where the glass is heading, icon by icon.
@@ -615,7 +672,15 @@ impl Dock {
 
     fn glass_moving(&self, up: &Up) -> bool {
         let to = self.glass_to(up);
-        up.glass.len() != to.len() || up.glass.iter().zip(&to).any(|(at, to)| (at - to).abs() > 0.002)
+        up.glass.len() != to.len()
+            || up.glass.iter().zip(&to).any(|(at, to)| (at - to).abs() > 0.002)
+            || self.lens_to(up).is_some_and(|to| up.lens.is_none_or(|at| (at - to).abs() > LENS_NEAR))
+    }
+
+    /// The dock is not at rest: its icons go where they are told, between
+    /// pixels too. Rounded one by one they tremble.
+    fn lively(&self, up: &Up) -> bool {
+        up.drag.is_some() || (up.magnify && self.cfg.magnify) || up.glass.iter().any(|g| *g > 0.0)
     }
 
     /// The icon under the pointer. With a menu open the whole layer takes the
@@ -626,9 +691,21 @@ impl Dock {
             .and_then(|p| self.layout_now(up).at(self.axis_coord(&up.output, p)))
     }
 
+    fn build_apps(&mut self, st: &hypr::State) {
+        let mut apps = core::apps(&st.clients, &self.favorites, &mut self.order, &self.index);
+        if self.cfg.show_launchpad {
+            apps.insert(0, core::launchpad_app());
+        }
+        self.apps = apps;
+    }
+
+    fn lp_offset(&self) -> usize {
+        usize::from(self.apps.first().is_some_and(|a| a.key == core::LAUNCHPAD_KEY))
+    }
+
     /// The apps as Hyprland is now; the task draws the icons not had yet.
     fn rebuild(&mut self, st: &hypr::State) -> Task<Msg> {
-        self.apps = core::apps(&st.clients, &self.favorites, &mut self.order, &self.index);
+        self.build_apps(st);
         self.publish_dock_targets(st);
         let scale = st.monitors.iter().map(|m| m.scale as f32).fold(1.0, f32::max);
         let px = (self.icon_size() * (1.0 + self.magnify_scale()) * scale).ceil().max(48.0) as u32;
@@ -659,7 +736,7 @@ impl Dock {
     /// Publishes each app's exact Dock icon `(x, y)` in monitor-local logical coords
     /// to `$XDG_RUNTIME_DIR/lume-dock-targets.tsv` so `lume-winanim`'s Genie minimize
     /// funnels each window directly into its own icon on the Dock.
-    fn publish_dock_targets(&self, st: &hypr::State) {
+    fn publish_dock_targets(&mut self, st: &hypr::State) {
         let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") else { return };
         let pinned = self.apps.iter().filter(|a| a.pinned).count();
         let edge_off = BOTTOM + DOT_ROOM + self.icon_size() * 0.5;
@@ -674,6 +751,7 @@ impl Dock {
                 axis,
                 self.icon_size(),
                 self.magnify_scale(),
+                lume_shell_core::monitors::snap_scale(m.scale) as f32,
                 None,
             );
             for (app, slot) in self.apps.iter().zip(layout.slots.iter()) {
@@ -697,10 +775,14 @@ impl Dock {
                 }
             }
         }
+        if buf == self.last_targets_tsv {
+            return;
+        }
         let path = format!("{runtime}/lume-dock-targets.tsv");
         let tmp = format!("{path}.tmp");
-        if std::fs::write(&tmp, buf).is_ok() {
+        if std::fs::write(&tmp, &buf).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
+            self.last_targets_tsv = buf;
         }
     }
 
@@ -764,6 +846,59 @@ impl Dock {
         Some(after(dwell, Msg::Dwell(wait, output)))
     }
 
+    fn retain_thumbs(
+        &mut self,
+        mut keep: impl FnMut(&String, &(Instant, Option<image::Handle>)) -> bool,
+    ) -> Task<Msg> {
+        let mut evicted = Vec::new();
+        self.thumbs.retain(|addr, entry| {
+            if keep(addr, entry) {
+                true
+            } else {
+                if let Some(h) = &entry.1 {
+                    evicted.push(h.id());
+                }
+                false
+            }
+        });
+        image_cache::evict(evicted)
+    }
+
+    fn drain_thumbs(&mut self) -> Task<Msg> {
+        let evicted: Vec<image_cache::Id> = self.thumbs.drain().filter_map(|(_, (_, h))| h.map(|h| h.id())).collect();
+        image_cache::evict(evicted)
+    }
+
+    fn schedule_thumb_evict(&mut self) -> Task<Msg> {
+        if self.thumbs.is_empty() {
+            return Task::none();
+        }
+        self.thumb_evict_gen = self.thumb_evict_gen.wrapping_add(1);
+        let evict_gen = self.thumb_evict_gen;
+        after(THUMB_TTL + Duration::from_secs(1), Msg::EvictThumbs(evict_gen))
+    }
+
+    /// Evicts expired thumbnails even while the dock stays visible, sparing only
+    /// windows belonging to a currently open peek card.
+    fn evict_expired_thumbs(&mut self) -> Task<Msg> {
+        let active: Vec<String> = self
+            .up
+            .as_ref()
+            .and_then(|u| u.peek.as_ref().map(|(key, _)| key.as_str()))
+            .and_then(|key| self.app(key))
+            .map(|app| app.windows.iter().map(|w| w.address.clone()).collect())
+            .unwrap_or_default();
+        let evict = self.retain_thumbs(|addr, (at, _)| {
+            at.elapsed() < THUMB_TTL || active.iter().any(|a| a == addr)
+        });
+        let reschedule = if self.thumbs.keys().any(|addr| !active.iter().any(|a| a == addr)) {
+            self.schedule_thumb_evict()
+        } else {
+            Task::none()
+        };
+        Task::batch([evict, reschedule])
+    }
+
     fn bring_up(&mut self, output: String, cx: &OverlayCx<'_, '_>) -> Task<Msg> {
         self.dwell = None;
         self.epoch += 1;
@@ -780,16 +915,16 @@ impl Dock {
         let mut slide = Glide::still(0.0);
         slide.go(1.0, if cx.shared.animations { SHOW_MS } else { 0 }, ease::out_quint);
         self.ups += 1;
-        self.thumbs.retain(|_, (at, _)| at.elapsed() < THUMB_TTL);
+        let evict = self.retain_thumbs(|_, (at, _)| at.elapsed() < THUMB_TTL);
         self.up = Some(Up::new(output, slide));
         if self.index_at.is_some_and(|t| t.elapsed() < INDEX_AGE) {
-            return icons;
+            return Task::batch([evict, icons]);
         }
         self.index_at = Some(Instant::now());
         let installed = cosmic::task::future(async move {
             Msg::Installed(Arc::new(tokio::task::spawn_blocking(Index::load).await.unwrap_or_default()))
         });
-        Task::batch([icons, installed])
+        Task::batch([evict, icons, installed])
     }
 
     fn hide(&mut self, animations: bool) -> Task<Msg> {
@@ -901,42 +1036,54 @@ impl Dock {
     /// streaming each thumbnail individually as soon as it lands.
     fn capture(&mut self, key: &str) -> Task<Msg> {
         let now = Instant::now();
-        let wanted: Vec<String> = self
+        let visible_cap = self
+            .up
+            .as_ref()
+            .and_then(|up| self.peek(up))
+            .map_or(usize::MAX, |(_, widths, _, _)| widths.len());
+        let wanted: Vec<(String, String, String)> = self
             .app(key)
             .map(|a| {
                 a.windows
                     .iter()
-                    .map(|w| w.address.clone())
-                    .filter(|addr| {
-                        self.thumbs.get(addr).is_none_or(|(at, h)| h.is_some() && at.elapsed() >= THUMB_TTL)
+                    .take(visible_cap)
+                    .filter(|w| {
+                        self.thumbs
+                            .get(&w.address)
+                            .is_none_or(|(at, h)| h.is_some() && at.elapsed() >= THUMB_TTL)
                     })
+                    .map(|w| (w.address.clone(), w.class.clone(), w.title.clone()))
                     .collect()
             })
             .unwrap_or_default();
         if wanted.is_empty() {
             return Task::none();
         }
-        let Some(capturer) = self.capturer.clone() else {
-            self.pending_capture = Some(key.to_string());
-            if self.capturer_starting {
-                return Task::none();
+        let capturer = match &self.capturer {
+            Some(Some(c)) => c.clone(),
+            Some(None) => return Task::none(),
+            None => {
+                self.pending_capture = Some(key.to_string());
+                if self.capturer_starting {
+                    return Task::none();
+                }
+                self.capturer_starting = true;
+                return cosmic::task::future(async move {
+                    Msg::CapturerReady(tokio::task::spawn_blocking(Capturer::new).await.ok().flatten())
+                });
             }
-            self.capturer_starting = true;
-            return cosmic::task::future(async move {
-                Msg::CapturerReady(tokio::task::spawn_blocking(Capturer::new).await.ok().flatten())
-            });
         };
-        for addr in &wanted {
+        for (addr, _, _) in &wanted {
             self.thumbs.entry(addr.clone()).and_modify(|(at, _)| *at = now).or_insert((now, None));
         }
         let up = self.ups;
         let capture_max = self.capture_max();
         let tasks: Vec<Task<Msg>> = wanted
             .into_iter()
-            .map(|address| {
+            .map(|(address, class, title)| {
                 let c = capturer.clone();
                 cosmic::task::future(async move {
-                    let frame = c.grab(&address, capture_max).await;
+                    let frame = c.grab_window(&address, &class, &title, capture_max).await;
                     Msg::CapturedOne(up, address, frame)
                 })
             })
@@ -1074,6 +1221,17 @@ impl Overlay for Dock {
     const NAMESPACE: &'static str = "lume_dock";
     const LAYER: Layer = Layer::Top;
     const PIECE: Option<&'static str> = Some("dock");
+    const SERVICES: &'static [&'static str] = &["hypr"];
+
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        changed == "hypr" && self.up.is_some()
+    }
+
+    /// Elsewhere there is only the strip, which shows nothing: it changes when
+    /// a wait to show begins or ends on it.
+    fn draws_on(&self, output: &str) -> bool {
+        self.up.as_ref().is_some_and(|u| u.output == output) || self.dwell.as_ref().is_some_and(|(o, _)| o == output)
+    }
 
     fn outputs(&self) -> Vec<String> {
         if !self.cfg.enabled {
@@ -1124,43 +1282,55 @@ impl Overlay for Dock {
         self.zones(up)
     }
 
-    fn blur_region(&self, output: &str, geometry: Geometry) -> Option<Vec<Rectangle>> {
-        if !self.up.as_ref().is_some_and(|u| u.output == output) {
+    fn blur_region(&self, output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
+        let Some(up) = self.up.as_ref().filter(|u| u.output == output) else {
+            return Some(Vec::new());
+        };
+        if motion::is_supported() {
+            return self.glass_bounds(up);
+        }
+        if up.hiding || up.slide.value() <= 0.85 {
             return Some(Vec::new());
         }
-        Some(vec![Rectangle::new(Point::ORIGIN, Size::new(geometry.size.0 as f32, geometry.size.1 as f32))])
-    }
-
-    fn animating(&self) -> bool {
-        self.up.as_ref().is_some_and(|u| {
-            u.slide.running()
-                || self.glass_moving(u)
-                || u.plate.running(Instant::now())
-                || u.peek_anim.running()
-                || u.peek_axis.running()
-        })
-    }
-
-    /// Each icon's size follows the pointer by itself, so a quick pass
-    /// swells them in a wave instead of carrying the bulge along.
-    fn frame(&mut self) {
-        let Some(to) = self.up.as_ref().map(|u| self.glass_to(u)) else { return };
-        let still = self.still;
-        let Some(up) = self.up.as_mut() else { return };
-        let now = Instant::now();
-        let dt = up.glass_at.map_or(1.0 / 60.0, |t| now.saturating_duration_since(t).as_secs_f32().min(0.05));
-        let k = if still { 1.0 } else { 1.0 - (-dt / GLASS_TAU).exp() };
-        up.glass.resize(to.len(), 0.0);
-        let mut moving = false;
-        for (at, to) in up.glass.iter_mut().zip(to) {
-            *at += (to - *at) * k;
-            if (*at - to).abs() > 0.002 {
-                moving = true;
-            } else {
-                *at = to;
+        let l = self.layout_now(up);
+        // Never round outward past the pill edges (outward ceil causes a visible
+        // blur overhang on the left/right caps). Inset 1px inward so the blurred
+        // region stays strictly inside the rounded Dock glass pill.
+        let q_min = (l.x + 1.0).ceil();
+        let q_max = (l.x + l.width - 1.0).floor().max(q_min + 1.0);
+        let q_w = (q_max - q_min).max(1.0);
+        let plate = match self.position(output) {
+            core::DockPosition::Bottom => {
+                let layer_h = self.layer_h();
+                Rectangle::new(
+                    Point::new(q_min, (layer_h - BOTTOM - self.plate_h()).max(0.0)),
+                    Size::new(q_w, self.plate_h()),
+                )
             }
+            core::DockPosition::Left => Rectangle::new(
+                Point::new(BOTTOM, q_min),
+                Size::new(self.plate_h(), q_w),
+            ),
+            core::DockPosition::Right => {
+                let layer_w = self.sidebar_layer_w(output);
+                Rectangle::new(
+                    Point::new((layer_w - BOTTOM - self.plate_h()).max(0.0), q_min),
+                    Size::new(self.plate_h(), q_w),
+                )
+            }
+        };
+        let mut rects = super::overlay::rounded_blur_rects(plate, PLATE_RADIUS);
+        // Drop the peek card's blur region while dismissing, fading in, or
+        // gliding horizontally between icons so we never spam 60Hz Wayland blur
+        // region updates or leave a ghost blur box behind a disappearing card.
+        if up.peek_closing.is_none()
+            && !up.peek_axis.running()
+            && up.peek_anim.value() > 0.35
+            && let Some((_, _, _, card)) = self.peek(up)
+        {
+            rects.extend(super::overlay::rounded_blur_rects(card, 16.0));
         }
-        up.glass_at = moving.then_some(now);
+        Some(rects)
     }
 
     fn on_services(&mut self, changed: &'static str, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
@@ -1183,12 +1353,14 @@ impl Overlay for Dock {
         // Keep `lume-dock-targets.tsv` fresh even while auto-hidden so Genie minimize
         // always aims at each running app's exact Dock icon X/Y.
         let dragging = self.up.as_ref().is_some_and(|u| u.press.is_some());
-        let icons_task = if !dragging {
+        let (evict_task, icons_task) = if !dragging {
             let st = &cx.shared.sv.hypr;
-            self.thumbs.retain(|addr, _| st.clients.iter().any(|c| c.address == *addr));
-            if self.up.is_none() {
-                self.favorites = core::favorites();
-                self.apps = core::apps(&st.clients, &self.favorites, &mut self.order, &self.index);
+            let evict = self.retain_thumbs(|addr, _| st.clients.iter().any(|c| c.address == *addr));
+            let icons = if self.up.is_none() {
+                if self.favorites.is_empty() && self.apps.is_empty() {
+                    self.favorites = core::favorites();
+                }
+                self.build_apps(st);
                 self.publish_dock_targets(st);
                 if self.icons.is_empty() && !self.apps.is_empty() {
                     self.rebuild(st)
@@ -1197,11 +1369,12 @@ impl Overlay for Dock {
                 }
             } else {
                 self.rebuild(st)
-            }
+            };
+            (evict, icons)
         } else {
-            Task::none()
+            (Task::none(), Task::none())
         };
-        Task::batch([vis_task, barrier_task, icons_task])
+        Task::batch([vis_task, barrier_task, evict_task, icons_task])
     }
 
     fn subscription(&self) -> cosmic::iced::Subscription<Msg> {
@@ -1247,20 +1420,28 @@ impl Overlay for Dock {
                 if let Some((i, start)) = up.press
                     && up.drag.is_none()
                     && (axis_p - start).abs() > DRAG_AT
-                    && self.apps.get(i).is_some_and(|a| a.pinned)
+                    && self.apps.get(i).is_some_and(|a| a.pinned && a.key != core::LAUNCHPAD_KEY)
                 {
                     up.drag = Some(Drag { from: i, to: i });
                     up.peek = None;
                     up.magnify = false;
                 }
                 if self.up.as_ref().is_some_and(|u| u.drag.is_some()) {
-                    let to = self.layout(&output, None).drop_at(axis_p, self.pinned());
+                    let to = self.layout(&output, None).drop_at(axis_p, self.pinned()).max(self.lp_offset());
                     if let Some(drag) = self.up.as_mut().and_then(|u| u.drag.as_mut()) {
                         drag.to = to;
                     }
                     return Task::none();
                 }
                 return self.hovered();
+            }
+            Msg::Step(output, p) => {
+                let moved = match p {
+                    Some(p) => self.update(Msg::Move(output, p), cx),
+                    None => Task::none(),
+                };
+                self.step();
+                return moved;
             }
             Msg::Leave(output) => {
                 if self.dwell.as_ref().is_some_and(|(o, _)| *o == output) {
@@ -1303,6 +1484,7 @@ impl Overlay for Dock {
                         up.peek_hover = None;
                         up.peek_closing = None;
                         up.peek_anim = Glide::still(0.0);
+                        return self.schedule_thumb_evict();
                     } else {
                         up.peek_closing = Some(close_tok);
                         up.peek_anim.go(0.0, PEEK_OUT_MS, ease::in_out_cubic);
@@ -1316,6 +1498,7 @@ impl Overlay for Dock {
                     up.peek_hover = None;
                     up.peek_closing = None;
                     up.peek_anim = Glide::still(0.0);
+                    return self.schedule_thumb_evict();
                 }
             }
             Msg::Linger(wait) => {
@@ -1330,10 +1513,19 @@ impl Overlay for Dock {
             Msg::Hidden(epoch) => {
                 if epoch == self.epoch {
                     self.up = None;
-                    self.thumbs.retain(|_, (at, _)| at.elapsed() < THUMB_TTL);
+                    let evict = self.retain_thumbs(|_, (at, _)| at.elapsed() < THUMB_TTL);
+                    return Task::batch([evict, self.schedule_thumb_evict()]);
+                }
+            }
+            Msg::EvictThumbs(evict_gen) => {
+                if evict_gen == self.thumb_evict_gen {
+                    return self.evict_expired_thumbs();
                 }
             }
             Msg::Check(epoch) => {
+                if hypr::is_lume_comp() {
+                    return Task::none();
+                }
                 let Some(up) = self.up.as_ref().filter(|u| epoch == self.epoch && !u.hiding) else { return Task::none() };
                 if up.seen.is_none_or(|t| t.elapsed() < CHECK) {
                     return after(CHECK, Msg::Check(epoch));
@@ -1371,8 +1563,10 @@ impl Overlay for Dock {
             }
             Msg::CapturerReady(cap) => {
                 self.capturer_starting = false;
-                self.capturer = cap;
+                let available = cap.is_some();
+                self.capturer = Some(cap);
                 if let Some(key) = self.pending_capture.take()
+                    && available
                     && self.up.is_some()
                 {
                     return self.capture(&key);
@@ -1381,12 +1575,15 @@ impl Overlay for Dock {
             Msg::CapturedOne(ups, address, frame) if ups == self.ups && self.up.is_some() => {
                 let handle = frame
                     .map(|f| image::Handle::from_rgba(f.width, f.height, Arc::try_unwrap(f.rgba).unwrap_or_else(|a| (*a).clone())));
-                self.thumbs.insert(address, (Instant::now(), handle));
+                if let Some((_, Some(old))) = self.thumbs.insert(address, (Instant::now(), handle)) {
+                    return image_cache::evict([old.id()]);
+                }
             }
             Msg::Rest(..) | Msg::CapturedOne(..) => {}
             Msg::Press => {
                 let Some(up) = self.up.as_ref().filter(|u| !u.hiding) else { return Task::none() };
                 let menu = up.menu.is_some();
+                let had_peek = up.peek.is_some();
                 let press = self.under(up).zip(up.pointer.map(|p| self.axis_coord(&up.output, p)));
                 let wait = self.wait();
                 if let Some(up) = self.up.as_mut() {
@@ -1397,6 +1594,7 @@ impl Overlay for Dock {
                     // The press that closes a menu does only that.
                     up.press = press.filter(|_| !menu);
                 }
+                let evict_sched = if had_peek { self.schedule_thumb_evict() } else { Task::none() };
                 // Beside the dock too, the pointer is off it as of now, and
                 // no leave will say so before it moves.
                 let off = self.up.as_ref().is_some_and(|u| {
@@ -1405,15 +1603,17 @@ impl Overlay for Dock {
                 if let Some(up) = self.up.as_mut().filter(|_| off) {
                     up.magnify = false;
                     up.linger = Some(wait);
-                    return after(LINGER, Msg::Linger(wait));
+                    return Task::batch([evict_sched, after(LINGER, Msg::Linger(wait))]);
                 }
+                return evict_sched;
             }
             Msg::Release => {
                 let Some(up) = self.up.as_mut() else { return Task::none() };
                 let (press, drag) = (up.press.take(), up.drag.take());
                 if let Some(Drag { from, to }) = drag {
-                    if from != to {
-                        let keys = core::moved(&self.favorites, from, to);
+                    let off = self.lp_offset();
+                    if from != to && from >= off && to >= off {
+                        let keys = core::moved(&self.favorites, from - off, to - off);
                         return self.set_favorites(keys, &cx.shared.sv.hypr);
                     }
                 } else if let Some((i, _)) = press {
@@ -1543,6 +1743,9 @@ impl Overlay for Dock {
             }
             Msg::Pin(key) => {
                 self.close_menu();
+                if key == core::LAUNCHPAD_KEY {
+                    return Task::none();
+                }
                 let mut keys = self.favorites.clone();
                 match keys.iter().position(|k| *k == key) {
                     Some(i) => {
@@ -1569,12 +1772,14 @@ impl Overlay for Dock {
                     self.focused_output =
                         self.hypr_monitors.iter().find(|m| m.focused).map(|m| m.name.clone());
                 }
+                self.favorites = core::favorites();
                 if !self.cfg.enabled {
                     self.monitors.clear();
                     self.up = None;
                     self.dwell = None;
                     self.auto_hiding = false;
-                    return self.sync_edge_barrier();
+                    let evict = self.drain_thumbs();
+                    return Task::batch([evict, self.sync_edge_barrier()]);
                 }
                 self.refresh_monitors();
                 if let (Some(prev_pos), Some(up_out)) = (prev_up_pos, self.up.as_ref().map(|u| u.output.clone()))
@@ -1583,9 +1788,11 @@ impl Overlay for Dock {
                 {
                     Self::reset_up_transient(up);
                 }
-                if (self.cfg.preview_size - prev.preview_size).abs() > 0.5 {
-                    self.thumbs.clear();
-                }
+                let evict_task = if (self.cfg.preview_size - prev.preview_size).abs() > 0.5 {
+                    self.drain_thumbs()
+                } else {
+                    Task::none()
+                };
                 let placement_changed = self.cfg.display_mode != prev.display_mode
                     || self.cfg.specific_display != prev.specific_display
                     || self.cfg.primary_position != prev.primary_position
@@ -1604,7 +1811,7 @@ impl Overlay for Dock {
                     }
                     Task::none()
                 };
-                return Task::batch([vis_task, barrier_task, icons_task]);
+                return Task::batch([evict_task, vis_task, barrier_task, icons_task]);
             }
         }
         Task::none()
@@ -1628,6 +1835,7 @@ impl Overlay for Dock {
                 }
             });
             up.glass = self.glass_to(&up);
+            up.lens = self.lens_to(&up);
             demo = up;
             Some(&demo)
         } else {
@@ -1648,23 +1856,70 @@ impl Overlay for Dock {
             return Element::new(DockEdgeWake {
                 content: strip.into(),
                 output: output.to_string(),
+                waiting: self.dwell.as_ref().is_some_and(|(o, _)| o == output),
             });
         };
         let content: Element<'a, Msg> = self.view_up(up, shared);
-        let at = output.to_string();
-        let at_enter = output.to_string();
-        mouse_area(content)
-            .on_enter(Msg::Enter(at_enter))
+        let area = mouse_area(content)
+            .on_enter(Msg::Enter(output.to_string()))
             .on_exit(Msg::Leave(output.to_string()))
-            .on_move(move |p| Msg::Move(at.clone(), p))
             .on_press(Msg::Press)
             .on_release(Msg::Release)
-            .on_right_press(Msg::Menu)
-            .into()
+            .on_right_press(Msg::Menu);
+        let out_frame = output.to_string();
+        let out_move = output.to_string();
+        paced_with_pointer(
+            area,
+            self.busy(up),
+            move |_, p| Msg::Step(out_frame.clone(), p),
+            move |p| Msg::Move(out_move.clone(), p),
+        )
     }
 }
 
 impl Dock {
+    /// The dock has frames to draw. They are its own ([`paced_with_pointer`]):
+    /// the other windows have nothing to do with them.
+    fn busy(&self, up: &Up) -> bool {
+        up.slide.running()
+            || self.glass_moving(up)
+            || up.plate.running(Instant::now())
+            || up.peek_anim.running()
+            || up.peek_axis.running()
+    }
+
+    /// Each icon's size follows the pointer by itself, so a quick pass
+    /// swells them in a wave instead of carrying the bulge along.
+    fn step(&mut self) {
+        let Some((to, lens)) = self.up.as_ref().map(|u| (self.glass_to(u), self.lens_to(u))) else { return };
+        let still = self.still;
+        let Some(up) = self.up.as_mut() else { return };
+        let dt = up.glass_clock.step(Instant::now());
+        let k = if still { 1.0 } else { 1.0 - (-dt / GLASS_TAU).exp() };
+        up.glass.resize(to.len(), 0.0);
+        let mut moving = false;
+        for (at, to) in up.glass.iter_mut().zip(to) {
+            *at += (to - *at) * k;
+            if (*at - to).abs() > 0.002 {
+                moving = true;
+            } else {
+                *at = to;
+            }
+        }
+        up.lens = match (up.lens, lens) {
+            (Some(at), Some(to)) if !still && (at - to).abs() > LENS_NEAR => {
+                moving = true;
+                Some(at + (to - at) * k)
+            }
+            (_, Some(to)) => Some(to),
+            // It closes where it is.
+            (at, None) => at.filter(|_| up.glass.iter().any(|g| *g > 0.0)),
+        };
+        if !moving {
+            up.glass_clock.stop();
+        }
+    }
+
     /// The parts of the layer that take the pointer with the dock up.
     fn zones(&self, up: &Up) -> Vec<Rectangle> {
         let output = up.output.as_str();
@@ -1794,13 +2049,13 @@ impl Dock {
         if let Some(sep) = l.separator {
             match pos {
                 core::DockPosition::Bottom => {
-                    layers.push(fill(sep.round(), plate_top + 12.0, 1.0, plate_h - 24.0, 0.0, look.divider));
+                    layers.push(fill(sep, plate_top + 12.0, 1.0, plate_h - 24.0, 0.0, look.divider));
                 }
                 core::DockPosition::Left => {
-                    layers.push(fill(BOTTOM + 12.0, sep.round(), plate_h - 24.0, 1.0, 0.0, look.divider));
+                    layers.push(fill(BOTTOM + 12.0, sep, plate_h - 24.0, 1.0, 0.0, look.divider));
                 }
                 core::DockPosition::Right => {
-                    layers.push(fill(plate_left_right + 12.0, sep.round(), plate_h - 24.0, 1.0, 0.0, look.divider));
+                    layers.push(fill(plate_left_right + 12.0, sep, plate_h - 24.0, 1.0, 0.0, look.divider));
                 }
             }
         }
@@ -1902,20 +2157,20 @@ impl Dock {
             }
         } else if let Some((app, widths, thumb_h, card)) = self.peek(up) {
             let t = up.peek_anim.value().clamp(0.0, 1.0);
-            let (draw_x, draw_y, anim_off) = match pos {
-                core::DockPosition::Bottom => {
-                    let dx = if up.peek_axis.running() { up.peek_axis.value() } else { card.x };
-                    (dx, card.y, Vector::new(0.0, (1.0 - t) * 10.0))
-                }
-                core::DockPosition::Left => {
-                    let dy = if up.peek_axis.running() { up.peek_axis.value() } else { card.y };
-                    (card.x, dy, Vector::new(-(1.0 - t) * 10.0, 0.0))
-                }
-                core::DockPosition::Right => {
-                    let dy = if up.peek_axis.running() { up.peek_axis.value() } else { card.y };
-                    (card.x, dy, Vector::new((1.0 - t) * 10.0, 0.0))
-                }
+            // Where it is on its way along the dock. Only the drawing glides:
+            // all of it by the same whole pixels.
+            let (draw_x, draw_y) = match pos {
+                _ if !up.peek_axis.running() => (card.x, card.y),
+                core::DockPosition::Bottom => (up.peek_axis.value(), card.y),
+                core::DockPosition::Left | core::DockPosition::Right => (card.x, up.peek_axis.value()),
             };
+            let rise = (1.0 - t) * 10.0;
+            let anim_off = Vector::new(draw_x - card.x, draw_y - card.y)
+                + match pos {
+                    core::DockPosition::Bottom => Vector::new(0.0, rise),
+                    core::DockPosition::Left => Vector::new(-rise, 0.0),
+                    core::DockPosition::Right => Vector::new(rise, 0.0),
+                };
             let scale = 0.965 + 0.035 * t;
             // Geometric hit-test from `up.pointer` avoids mouse_area on_enter/on_exit races
             // and never loses hover across tile borders, badges, or quick action buttons.
@@ -1925,7 +2180,7 @@ impl Dock {
             // child widget state or drops hover/press tracking.
             let animated: Element<'a, Msg> =
                 widget::motion(card_el).opacity(t).offset(anim_off).scale(scale).into();
-            layers.push(pin(animated).x(draw_x).y(draw_y).into());
+            layers.push(pin(animated).x(card.x).y(card.y).into());
         } else if let Some(i) = hovered.filter(|_| up.drag.is_none() && !up.hiding) {
             let (bg, edge) = (Color { a: 1.0, ..look.card.bg }, look.card.edge);
             let name = container(
@@ -1978,7 +2233,7 @@ impl Dock {
                 container(stack(layers).width(Length::Fill).height(Length::Fill)).width(layer_w).height(Length::Fill)
             }
         };
-        widget::motion(root).offset(slide_off).into()
+        widget::motion(root).offset(slide_off).moving(self.lively(up)).into()
     }
 
     /// An app's windows ("Cards Táteis" Tahoe redesign):
@@ -2584,12 +2839,8 @@ fn config_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
             return;
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        std::thread::spawn(move || {
-            let path = lume_settings_core::store::default_path();
-            let _ = lume_settings_core::watch::watch_file_while(&path, || !tx.is_closed(), || {
-                let _ = tx.send(());
-            });
-        });
+        let path = lume_settings_core::store::default_path();
+        tokio::spawn(lume_shell_core::file_watch::watch_to_channel("lume-dock-settings", path, tx, || ()));
         while rx.recv().await.is_some() {
             while rx.try_recv().is_ok() {}
             let now = core::DockConfig::read();
@@ -2610,6 +2861,9 @@ fn config_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
 struct DockEdgeWake<'a> {
     content: Element<'a, Msg>,
     output: String,
+    /// The pointer's rest is already being counted here: more motion along the
+    /// strip says nothing new, and each message would redraw every window.
+    waiting: bool,
 }
 
 impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for DockEdgeWake<'_> {
@@ -2649,7 +2903,9 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for DockEdgeWake<'_> {
         match event {
             Event::Mouse(mouse::Event::CursorEntered | mouse::Event::CursorMoved { .. })
             | Event::Touch(touch::Event::FingerPressed { .. } | touch::Event::FingerMoved { .. }) => {
-                shell.publish(Msg::Enter(self.output.clone()));
+                if !self.waiting {
+                    shell.publish(Msg::Enter(self.output.clone()));
+                }
             }
             Event::Mouse(mouse::Event::CursorLeft) | Event::Touch(touch::Event::FingerLost { .. }) => {
                 shell.publish(Msg::Leave(self.output.clone()));
@@ -2671,5 +2927,82 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for DockEdgeWake<'_> {
         if let Some(child) = layout.children().next() {
             self.content.as_widget().draw(&tree.children[0], renderer, theme, style, child, cursor, viewport);
         }
+    }
+}
+
+/// The span of a plate in steps, so that it rarely changes while the plate grows.
+fn glass_span(start: f32, len: f32) -> (f32, f32) {
+    const STEP: f32 = 64.0;
+    let from = ((start - 1.0) / STEP).floor() * STEP;
+    let to = ((start + len + 1.0) / STEP).ceil() * STEP;
+    (from.max(0.0), to - from.max(0.0))
+}
+
+#[cfg(test)]
+impl Dock {
+    /// Up on the first of `outputs`, a strip on the others.
+    pub(super) fn up_for_test(outputs: &[&str]) -> Dock {
+        Dock {
+            monitors: outputs.iter().map(|o| o.to_string()).collect(),
+            up: Some(Up::new(outputs[0].into(), Glide::still(1.0))),
+            ..Dock::default()
+        }
+    }
+
+    pub(super) fn gone_for_test(&mut self) {
+        self.up = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glass_span_holds_the_plate_and_rarely_changes() {
+        let mut spans = Vec::new();
+        for grown in 0..60 {
+            let (start, len) = (500.0 - grown as f32 / 2.0, 900.0 + grown as f32);
+            let (from, width) = glass_span(start, len);
+            assert!(from < start && from + width > start + len, "{grown}");
+            spans.push((from, width));
+        }
+        spans.dedup();
+        assert!(spans.len() <= 3, "{spans:?}");
+        assert_eq!(glass_span(0.0, 63.0), (0.0, 64.0));
+    }
+
+    #[test]
+    fn evict_thumbs_runs_while_dock_is_visible_and_spares_active_peek() {
+        let mut dock = Dock::default();
+        let make_app = |key: &str, addr: &str| core::App {
+            key: key.into(),
+            class: key.into(),
+            name: key.into(),
+            entry: None,
+            windows: vec![hypr::Client { address: addr.into(), class: key.into(), mapped: true, ..Default::default() }],
+            pinned: false,
+        };
+        dock.apps = vec![make_app("a", "0x1"), make_app("b", "0x2")];
+        let mut up = Up::new("DP-1".into(), Glide::still(1.0));
+        up.peek = Some(("a".into(), 100.0));
+        dock.up = Some(up);
+
+        let expired = Instant::now() - THUMB_TTL - Duration::from_secs(2);
+        dock.thumbs.insert("0x1".into(), (expired, Some(image::Handle::from_rgba(4, 4, vec![0; 64]))));
+        dock.thumbs.insert("0x2".into(), (expired, Some(image::Handle::from_rgba(4, 4, vec![0; 64]))));
+
+        // While dock is visible with peek open on app "a": "0x2" is evicted, "0x1" is spared.
+        let _ = dock.evict_expired_thumbs();
+        assert!(dock.thumbs.contains_key("0x1"), "active peek window thumbnail must be spared");
+        assert!(!dock.thumbs.contains_key("0x2"), "closed peek thumbnail must be evicted while dock stays visible");
+
+        // Once peek closes, scheduling bumps thumb_evict_gen and eviction clears the rest.
+        let prev_gen = dock.thumb_evict_gen;
+        dock.up.as_mut().unwrap().peek = None;
+        let _ = dock.schedule_thumb_evict();
+        assert_ne!(dock.thumb_evict_gen, prev_gen);
+        let _ = dock.evict_expired_thumbs();
+        assert!(dock.thumbs.is_empty(), "all expired thumbnails must clear while dock stays visible");
     }
 }

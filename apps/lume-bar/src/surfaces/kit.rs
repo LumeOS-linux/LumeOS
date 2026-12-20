@@ -318,31 +318,42 @@ fn row_with<M: Clone + 'static>(
         (10.0, 32.0, 10.0, cosmic::iced::Padding::from([0, 9]), 6.0)
     };
     let content = widget::row::with_children(items).spacing(gap).align_y(Alignment::Center);
-    let (fg, hover, pressed) = (ink(look.fg), look.card.row_hover, look.card.row_pressed);
-    let veil = move |bg: Option<Color>| {
+    let button = widget::button::custom(container(content).padding(inner).height(height).align_y(Alignment::Center))
+        .width(Length::Fill)
+        .padding(0)
+        .class(bare_button(ink(look.fg), radius))
+        .on_press(on_press);
+    // On a plate the accent shows the hover and the press; a grey veil would
+    // cover it.
+    if plated {
+        container(button).padding([0.0, outer]).into()
+    } else {
+        container(row_veil(look, button, radius)).padding([0.0, outer]).into()
+    }
+}
+
+/// A button that draws no background of its own in any state: what is under
+/// it (a [`row_veil`], a menu's plate) shows the pointer.
+pub fn bare_button(fg: Color, radius: f32) -> cosmic::style::Button {
+    let style = move || {
         let mut s = widget::button::Style::new();
-        s.background = bg.map(Background::Color);
         s.border_radius = radius.into();
         s.text_color = Some(fg);
         s.icon_color = Some(fg);
         s
     };
-    container(
-        widget::button::custom(container(content).padding(inner).height(height).align_y(Alignment::Center))
-            .width(Length::Fill)
-            .padding(0)
-            .class(cosmic::style::Button::Custom {
-                active: Box::new(move |_, _| veil(None)),
-                disabled: Box::new(move |_| veil(None)),
-                hovered: Box::new(move |_, _| veil((!plated).then_some(hover))),
-                // On a plate the accent shows the press; a grey veil would
-                // cover it.
-                pressed: Box::new(move |_, _| veil((!plated).then_some(pressed))),
-            })
-            .on_press(on_press),
-    )
-    .padding([0.0, outer])
-    .into()
+    cosmic::style::Button::Custom {
+        active: Box::new(move |_, _| style()),
+        disabled: Box::new(move |_| style()),
+        hovered: Box::new(move |_, _| style()),
+        pressed: Box::new(move |_, _| style()),
+    }
+}
+
+/// A popover row's veil under a [`bare_button`]: the hover fades in and out
+/// in the row itself (hover.rs), the press answers at once.
+pub fn row_veil<'a, M: 'a>(look: &Look, row: impl Into<Element<'a, M>>, radius: f32) -> crate::hover::Veil<'a, M> {
+    crate::hover::veil(row, look.card.row_hover, radius).pressed(look.card.row_pressed)
 }
 
 /// LumeOS popover row with a 28×28 circular icon well (`.pop-well`),
@@ -416,29 +427,12 @@ pub fn well_row<M: Clone + 'static>(
     }
 
     let content = widget::row::with_children(items).spacing(10).align_y(Alignment::Center);
-    let (fg, hover, pressed) = (look.fg, look.card.row_hover, look.card.row_pressed);
-    let veil = move |bg: Option<Color>| {
-        let mut s = widget::button::Style::new();
-        s.background = bg.map(Background::Color);
-        s.border_radius = 10.0.into();
-        s.text_color = Some(fg);
-        s.icon_color = Some(fg);
-        s
-    };
-    container(
-        widget::button::custom(container(content).padding([6, 8]).align_y(Alignment::Center))
-            .width(Length::Fill)
-            .padding(0)
-            .class(cosmic::style::Button::Custom {
-                active: Box::new(move |_, _| veil(None)),
-                disabled: Box::new(move |_| veil(None)),
-                hovered: Box::new(move |_, _| veil(Some(hover))),
-                pressed: Box::new(move |_, _| veil(Some(pressed))),
-            })
-            .on_press(on_press),
-    )
-    .padding([0.0, 6.0])
-    .into()
+    let button = widget::button::custom(container(content).padding([6, 8]).align_y(Alignment::Center))
+        .width(Length::Fill)
+        .padding(0)
+        .class(bare_button(look.fg, 10.0))
+        .on_press(on_press);
+    container(row_veil(look, button, 10.0)).padding([0.0, 6.0]).into()
 }
 
 /// LumeOS segmented control (`html[data-design="lume"] .seg`): 10 px track

@@ -13,7 +13,7 @@ use lume_shell_core::{hypr, net, tray};
 
 use cosmic::app::Task;
 
-use crate::topbar::{Ctx, Dragged, Msg, Topbar, bar_hit, color_rgba8, is_svg, reveal_box};
+use crate::topbar::{Ctx, Dragged, Msg, Topbar, bar_hit, color_rgba8, is_svg, item_veil, reveal_box};
 use crate::{F7_SCALE, Look, Message, PILL_H, Seg, glyph, glyphs, label, pill_class, run, symbols, trayglyphs};
 
 /// Sentinel index for `Seg::Tray(_)` marking the Mouseless entry (which is
@@ -23,6 +23,32 @@ pub const MOUSELESS_SEG: usize = usize::MAX;
 /// Fallback Material `mouse` glyph when Mouseless is running without an
 /// exported icon file on disk (SysTray.qml `mouselessEntry`).
 const MOUSE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 1.07V9h7c0-4.08-3.05-7.44-7-7.93zM4 15c0 4.42 3.58 8 8 8s8-3.58 8-8v-4H4v4zm7-13.93C7.05 1.56 4 4.92 4 9h7V1.07z"/></svg>"#;
+
+static MOUSE_HANDLE: std::sync::LazyLock<svg::Handle> =
+    std::sync::LazyLock::new(|| svg::Handle::from_memory(MOUSE_SVG));
+
+static IS_PT_LOCALE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::env::var("LC_ALL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("LC_TIME").ok().filter(|s| !s.is_empty()))
+        .or_else(|| std::env::var("LANG").ok())
+        .is_some_and(|l| l.starts_with("pt"))
+});
+
+static TRAY_OVERRIDE_SVGS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<&'static str, svg::Handle>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn tray_override_svg(d: &'static str) -> svg::Handle {
+    let mut cache = TRAY_OVERRIDE_SVGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache
+        .entry(d)
+        .or_insert_with(|| {
+            let doc = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="{d}"/></svg>"#);
+            svg::Handle::from_memory(doc.into_bytes())
+        })
+        .clone()
+}
 
 thread_local! {
     /// The Buds glyph (assets/icons/airpods.svg) cut to the 16 px band of its
@@ -91,29 +117,22 @@ fn segment<'a>(
     on_middle: Option<Msg>,
 ) -> Element<'a, Msg> {
     let group_drag = bar.is_group_dragging() && group_id(seg).is_some();
-    let hovered = bar.hover == Some(seg) && !group_drag;
-    let hover = if s.look.dark {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.14)
-    } else {
-        Color::from_rgba(0.059, 0.090, 0.165, 0.08)
-    };
     let boxed = container(content)
         .id(seg.id())
         .padding(Padding { top: 0.0, bottom: 0.0, left: pad.0, right: pad.1 })
         .height(PILL_H)
-        .align_y(Alignment::Center)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: hovered.then_some(hover.into()),
-            border: Border { radius: 7.0.into(), ..Default::default() },
-            ..Default::default()
-        })));
-    let mut area = mouse_area(boxed)
+        .align_y(Alignment::Center);
+    let mut area = mouse_area(item_veil(&s.look, boxed).enabled(!group_drag))
         .interaction(if group_drag { mouse::Interaction::Grabbing } else { mouse::Interaction::Pointer })
-        .on_enter(Msg::Hover(Some(seg)))
-        .on_exit(Msg::HoverExit(seg))
         // A group segment is pressed as a possible drag: released in place
         // it is a click (topbar.rs, Msg::DragEnd).
         .on_press(if group_id(seg).is_some() { Msg::DragStart(Dragged::Group(seg)) } else { Msg::Press(seg) });
+    // The veil keeps to itself; the bar is told only of what it acts on: the
+    // Monitor warms while the pointer rests on the usage pill, and a group
+    // drag takes its target from here until the slots are measured.
+    if seg == Seg::Ram || (bar.drag.is_some() && group_id(seg).is_some()) {
+        area = area.on_enter(Msg::Hover(Some(seg))).on_exit(Msg::HoverExit(seg));
+    }
     if let Some(m) = on_right {
         area = area.on_right_press(m);
     }
@@ -126,7 +145,7 @@ fn segment<'a>(
 fn resolve_mouseless_icon(icon_path: &std::path::Path) -> crate::surfaces::trayflyout::TrayIcon {
     use crate::surfaces::trayflyout::TrayIcon;
     if icon_path.as_os_str().is_empty() {
-        TrayIcon::Svg { handle: svg::Handle::from_memory(MOUSE_SVG), size: 15.0, monochrome: true }
+        TrayIcon::Svg { handle: MOUSE_HANDLE.clone(), size: 15.0, monochrome: true }
     } else if is_svg(icon_path) {
         TrayIcon::Svg { handle: svg::Handle::from_path(icon_path), size: 18.0, monochrome: false }
     } else {
@@ -546,14 +565,8 @@ pub fn monitor_icon(name: &str, color: Color) -> Element<'static, Msg> {
 /// The weekday the QML calendar pill shows ("ddd" in the time locale).
 pub fn weekday(now: &chrono::DateTime<chrono::Local>) -> String {
     use chrono::Datelike;
-    let locale = std::env::var("LC_ALL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("LC_TIME").ok().filter(|s| !s.is_empty()))
-        .or_else(|| std::env::var("LANG").ok())
-        .unwrap_or_default();
     let i = now.weekday().num_days_from_sunday() as usize;
-    if locale.starts_with("pt") {
+    if *IS_PT_LOCALE {
         ["dom.", "seg.", "ter.", "qua.", "qui.", "sex.", "sáb."][i].to_string()
     } else {
         ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][i].to_string()
@@ -732,14 +745,8 @@ fn buds_out(s: &Ctx<'_>) -> bool {
 /// Short month name matching docs/topbar-tahoe.html (`sex, 11 dez · 22:11`).
 fn month_short(now: &chrono::DateTime<chrono::Local>) -> &'static str {
     use chrono::Datelike;
-    let locale = std::env::var("LC_ALL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("LC_TIME").ok().filter(|s| !s.is_empty()))
-        .or_else(|| std::env::var("LANG").ok())
-        .unwrap_or_default();
     let m = now.month0() as usize;
-    if locale.starts_with("pt") {
+    if *IS_PT_LOCALE {
         ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"][m]
     } else {
         ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][m]
@@ -810,27 +817,14 @@ impl Topbar {
                 .into(),
             );
         }
-        let hovered = self.hover == Some(Seg::Bell);
-        let hover_bg = if look.dark {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.14)
-        } else {
-            Color::from_rgba(0.059, 0.090, 0.165, 0.08)
-        };
         let btn = container(row(parts).spacing(6).align_y(Alignment::Center))
             .id(Seg::Bell.id())
             .padding([0, 8])
             .height(PILL_H)
-            .align_y(Alignment::Center)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: hovered.then_some(hover_bg.into()),
-                border: Border { radius: 7.0.into(), ..Default::default() },
-                ..Default::default()
-            })));
+            .align_y(Alignment::Center);
         bar_hit(
-            mouse_area(btn)
+            mouse_area(item_veil(&look, btn))
                 .interaction(mouse::Interaction::Pointer)
-                .on_enter(Msg::Hover(Some(Seg::Bell)))
-                .on_exit(Msg::HoverExit(Seg::Bell))
                 .on_press(Msg::Press(Seg::Bell)),
         )
     }
@@ -879,30 +873,17 @@ impl Topbar {
             None => cc,
         };
         segs.push((Seg::ControlCenter, cc));
-        let hover_bg = if look.dark {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.14)
-        } else {
-            Color::from_rgba(0.059, 0.090, 0.165, 0.08)
-        };
         let items: Vec<Element<'a, Msg>> = segs
             .into_iter()
             .map(|(seg, el)| {
-                let hovered = self.hover == Some(seg);
                 let pad_x = if seg == Seg::Battery { 7.0 } else { 6.5 };
                 let seg_box = container(el)
                     .id(seg.id())
                     .padding([0.0, pad_x])
                     .height(PILL_H)
-                    .align_y(Alignment::Center)
-                    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                        background: hovered.then_some(hover_bg.into()),
-                        border: Border { radius: 7.0.into(), ..Default::default() },
-                        ..Default::default()
-                    })));
-                let area = mouse_area(seg_box)
+                    .align_y(Alignment::Center);
+                let area = mouse_area(item_veil(&look, seg_box))
                     .interaction(mouse::Interaction::Pointer)
-                    .on_enter(Msg::Hover(Some(seg)))
-                    .on_exit(Msg::HoverExit(seg))
                     .on_press(Msg::Press(seg));
                 if seg == Seg::Sound {
                     bar_hit(area.on_scroll(|d| {
@@ -1002,18 +983,13 @@ impl Topbar {
         use crate::surfaces::trayflyout::TrayIcon;
         let ov = trayglyphs::get(&item.key);
         let ov_path = ov.as_ref().and_then(|o| o.path.map(|p| (p, o.scale)));
-        let ov_icon = ov.as_ref().and_then(|o| o.icon).and_then(lume_shell_core::icons::lookup);
+        let ov_icon = ov.as_ref().and_then(|o| o.icon).and_then(crate::icon_cache::lookup);
         match (ov_path, ov_icon) {
-            (Some((d, scale)), _) => {
-                let doc = format!(
-                    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="{d}"/></svg>"#
-                );
-                TrayIcon::Svg {
-                    handle: svg::Handle::from_memory(doc.into_bytes()),
-                    size: 16.0 * scale,
-                    monochrome: true,
-                }
-            }
+            (Some((d, scale)), _) => TrayIcon::Svg {
+                handle: tray_override_svg(d),
+                size: 16.0 * scale,
+                monochrome: true,
+            },
             (None, Some(p)) if is_svg(&p) => {
                 TrayIcon::Svg { handle: svg::Handle::from_path(p), size: 18.0, monochrome: item.monochrome }
             }

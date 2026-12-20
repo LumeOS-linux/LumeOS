@@ -22,7 +22,29 @@ pub struct Tracker {
 #[derive(Debug)]
 pub struct Execution {
     _cancel: futures::channel::oneshot::Sender<()>,
-    listener: Option<futures::channel::mpsc::Sender<Event>>,
+    listener: Listener,
+}
+
+/// How the events reach a subscription.
+enum Listener {
+    /// They do not.
+    Deaf,
+    Stream(mpsc::Sender<Event>),
+    /// It answers on the spot, and only what it has to say is sent.
+    #[cfg(not(target_arch = "wasm32"))]
+    Filter(Box<dyn FnMut(Event) + Send>),
+    #[cfg(target_arch = "wasm32")]
+    Filter(Box<dyn FnMut(Event)>),
+}
+
+impl std::fmt::Debug for Listener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Deaf => "Deaf",
+            Self::Stream(_) => "Stream",
+            Self::Filter(_) => "Filter",
+        })
+    }
 }
 
 impl Tracker {
@@ -86,12 +108,42 @@ impl Tracker {
 
             let (cancel, mut canceled) = futures::channel::oneshot::channel();
 
-            // TODO: Use bus if/when it supports async
-            let (event_sender, event_receiver) =
-                futures::channel::mpsc::channel(100);
-
             let mut receiver = receiver.clone();
-            let mut stream = recipe.stream(event_receiver.boxed());
+
+            let (mut stream, listener) = if recipe.is_listener() {
+                let Some(answer) = recipe.listener() else {
+                    log::error!("A subscription that listens has no answer");
+                    continue;
+                };
+                let (mut sender, messages) = mpsc::channel(100);
+
+                let filter = move |event| {
+                    if let Some(message) = answer(event)
+                        && let Err(error) = sender.try_send(message)
+                    {
+                        log::warn!(
+                            "Error sending message of subscription: {error}"
+                        );
+                    }
+                };
+
+                (
+                    crate::boxed_stream(messages),
+                    Listener::Filter(Box::new(filter)),
+                )
+            } else {
+                // TODO: Use bus if/when it supports async
+                let (event_sender, event_receiver) = mpsc::channel(100);
+                let stream = recipe.stream(event_receiver.boxed());
+
+                let listener = if event_sender.is_closed() {
+                    Listener::Deaf
+                } else {
+                    Listener::Stream(event_sender)
+                };
+
+                (stream, listener)
+            };
 
             let future = async move {
                 loop {
@@ -112,11 +164,7 @@ impl Tracker {
                 id,
                 Execution {
                     _cancel: cancel,
-                    listener: if event_sender.is_closed() {
-                        None
-                    } else {
-                        Some(event_sender)
-                    },
+                    listener,
                 },
             );
 
@@ -139,15 +187,71 @@ impl Tracker {
     ///
     /// [`Recipe::stream`]: crate::subscription::Recipe::stream
     pub fn broadcast(&mut self, event: Event) {
-        self.subscriptions
-            .values_mut()
-            .filter_map(|connection| connection.listener.as_mut())
-            .for_each(|listener| {
-                if let Err(error) = listener.try_send(event.clone()) {
-                    log::warn!(
-                        "Error sending event to subscription: {error:?}"
-                    );
+        for execution in self.subscriptions.values_mut() {
+            match &mut execution.listener {
+                Listener::Deaf => {}
+                Listener::Stream(listener) => {
+                    if let Err(error) = listener.try_send(event.clone()) {
+                        log::warn!(
+                            "Error sending event to subscription: {error:?}"
+                        );
+                    }
                 }
-            });
+                Listener::Filter(filter) => filter(event.clone()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::theme::Mode;
+    use crate::subscription::{filter_map, into_recipes};
+
+    use futures::StreamExt;
+
+    #[test]
+    fn a_filter_is_only_heard_when_it_has_something_to_say() {
+        let mut tracker = Tracker::new();
+        let (sender, mut told) = mpsc::channel(10);
+        let dark = || {
+            filter_map("dark", |event| {
+                (event == Event::SystemThemeChanged(Mode::Dark)).then_some(1)
+            })
+            .map(|n| n + 1)
+            .filter_map(|n| (n == 2).then_some(n))
+            .with("seen")
+        };
+
+        let mut running = tracker
+            .update(into_recipes(dark()).into_iter(), sender.clone());
+        assert_eq!(running.len(), 1);
+        assert!(matches!(
+            tracker.subscriptions.values().next().unwrap().listener,
+            Listener::Filter(_)
+        ));
+        // The same one is left alone.
+        assert!(
+            tracker
+                .update(into_recipes(dark()).into_iter(), sender.clone())
+                .is_empty()
+        );
+
+        for mode in [Mode::Light, Mode::Dark, Mode::Light] {
+            tracker.broadcast(Event::SystemThemeChanged(mode));
+        }
+        // Gone with what it had yet to say.
+        let mut pending = futures::task::Context::from_waker(
+            futures::task::noop_waker_ref(),
+        );
+        assert!(running[0].as_mut().poll(&mut pending).is_pending());
+        assert_eq!(told.try_next().unwrap(), Some(("seen", 2)));
+        assert!(told.try_next().is_err(), "once");
+
+        let none: Vec<Box<dyn Recipe<Output = (&str, i32)>>> = Vec::new();
+        assert!(tracker.update(none.into_iter(), sender).is_empty());
+        assert!(running[0].as_mut().poll(&mut pending).is_ready());
+        let _ = told.next();
     }
 }

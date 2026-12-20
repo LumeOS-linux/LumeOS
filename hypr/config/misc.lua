@@ -16,6 +16,7 @@ hl.config({
         enable_swallow = true,
         swallow_regex = "(lume-term|kitty|ghostty|[Kk]onsole|Alacritty|gnome-terminal|xfce[0-9]?-terminal|org\\.gnome\\.Ptyxis)",
         vrr = 3,
+        allow_session_lock_restore = true,
     },
     render = {
         new_render_scheduling = true,

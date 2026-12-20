@@ -187,6 +187,7 @@ impl Surface for Wifi {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_wifi_island";
     const WIDTH: f32 = 300.0;
+    const SERVICES: &'static [&'static str] = &["net"];
 
     fn on_warm(&mut self, shared: &Shared) -> Task<Msg> {
         if !shared.sv.net.wifi_enabled {
@@ -655,31 +656,13 @@ fn network_row<'a>(
     }
     let content = widget::row::with_children(row_items).spacing(10).align_y(Alignment::Center);
 
-    let (fg, hover, pressed) = (look.fg, look.card.row_hover, look.card.row_pressed);
-    let veil = move |bg: Option<Color>| {
-        let mut s = widget::button::Style::new();
-        s.background = bg.map(Background::Color);
-        s.border_radius = 10.0.into();
-        s.text_color = Some(fg);
-        s.icon_color = Some(fg);
-        s
-    };
-
     let on_press = enabled.then(|| Msg::RowClick(ap.ssid.clone(), ap.secure));
-    container(
-        widget::button::custom(container(content).padding([0, 8]).height(44).align_y(Alignment::Center))
-            .width(Length::Fill)
-            .padding(0)
-            .class(cosmic::style::Button::Custom {
-                active: Box::new(move |_, _| veil(None)),
-                disabled: Box::new(move |_| veil(None)),
-                hovered: Box::new(move |_, _| veil(Some(hover))),
-                pressed: Box::new(move |_, _| veil(Some(pressed))),
-            })
-            .on_press_maybe(on_press),
-    )
-    .padding([0, 6])
-    .into()
+    let button = widget::button::custom(container(content).padding([0, 8]).height(44).align_y(Alignment::Center))
+        .width(Length::Fill)
+        .padding(0)
+        .class(kit::bare_button(look.fg, 10.0))
+        .on_press_maybe(on_press);
+    container(kit::row_veil(look, button, 10.0).enabled(enabled)).padding([0, 6]).into()
 }
 
 /// 92 × 32 px modal action button (`WifiView.qml` `cancelBtn` / `connectBtn`).

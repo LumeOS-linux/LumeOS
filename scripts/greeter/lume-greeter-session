@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Wrapper invoked by greetd to run lume-greeter inside lume-comp (kiosk mode).
+set -euo pipefail
+
+export XDG_CURRENT_DESKTOP=LumeOS
+export XDG_SESSION_TYPE=wayland
+export ICED_PRESENT_MODE=fifo
+export COSMIC_DISABLE_DIRECT_SCANOUT=1
+export COSMIC_DISABLE_OVERLAY_SCANOUT=1
+
+# Load optional greeter defaults (wallpaper path, cursor theme/size).
+if [[ -f /etc/lumeos/greeter.env ]]; then
+    # shellcheck disable=SC1091
+    source /etc/lumeos/greeter.env
+fi
+
+export XCURSOR_THEME="${XCURSOR_THEME:-MacTahoe-shadow}"
+export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
+
+# Seed saved monitor layout + cursor theme into greeter's XDG_CONFIG_HOME so
+# 4K fractional scale and multi-monitor 2D arrangement match the user's desktop.
+GREETER_CFG="${XDG_CONFIG_HOME:-$HOME/.config}"
+mkdir -p "$GREETER_CFG/cosmic/com.system76.CosmicComp/v1" \
+         "$GREETER_CFG/cosmic/com.system76.CosmicTheme.Dark/v1" \
+         "$GREETER_CFG/lumeos"
+
+printf '"%s"\n' "$XCURSOR_THEME" > "$GREETER_CFG/cosmic/com.system76.CosmicTheme.Dark/v1/cursor_theme"
+printf '%s\n' "$XCURSOR_SIZE" > "$GREETER_CFG/cosmic/com.system76.CosmicComp/v1/cursor_size"
+
+if [[ -f /etc/lumeos/outputs.ron ]]; then
+    cp -f /etc/lumeos/outputs.ron "$GREETER_CFG/cosmic/com.system76.CosmicComp/v1/outputs" 2>/dev/null || true
+fi
+
+LUME_COMP="/usr/local/bin/lume-comp"
+LUME_GREETER="/usr/local/bin/lume-greeter"
+
+exec "$LUME_COMP" "$LUME_GREETER"

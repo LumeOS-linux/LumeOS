@@ -3,17 +3,20 @@ resolver = "3"
 exclude = ["third_party"]
 members = [
     "crates/lume-ui",
+    "crates/lume-wm",
     "crates/lume-shell-core",
     "crates/lume-settings-core",
     "crates/lume-resources",
     "crates/plume-core",
     "apps/lume-bar",
     "apps/lume-calc",
+    "apps/lume-desktop",
     "apps/lume-cosmic-theme",
     "apps/lume-edit",
     "apps/lume-files",
     "apps/lume-launcher-ui",
     "apps/lume-launcherd",
+    "apps/lume-launchpad",
     "apps/lume-monitor",
     "apps/lume-player",
     "apps/lume-settings",
@@ -71,6 +74,9 @@ cosmic-text = { path = "third_party/cosmic-text" }
 
 [patch."https://github.com/iced-rs/cryoglyph.git"]
 cryoglyph = { path = "third_party/cryoglyph" }
+
+[patch."https://github.com/pop-os/smithay-clipboard"]
+smithay-clipboard = { path = "third_party/smithay-clipboard" }
 
 [patch."https://github.com/pop-os/libcosmic.git"]
 build_helpers = { path = "third_party/libcosmic/iced/build_helpers" }

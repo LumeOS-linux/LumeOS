@@ -1,0 +1,457 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Discovery, sorting, command parsing, and persistence for Wayland & X11 sessions.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Display server kind for a desktop session entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionKind {
+    Wayland,
+    X11,
+}
+
+impl SessionKind {
+    pub fn xdg_session_type(self) -> &'static str {
+        match self {
+            Self::Wayland => "wayland",
+            Self::X11 => "x11",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Wayland => "Wayland",
+            Self::X11 => "X11",
+        }
+    }
+}
+
+/// A parsed desktop session from `/usr/share/wayland-sessions` or `/usr/share/xsessions`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionEntry {
+    /// Desktop file stem (e.g. `"lumeos-comp"` or `"hyprland"`).
+    pub id: String,
+    /// Human-readable session name (e.g. `"LumeOS (lume-comp)"`).
+    pub name: String,
+    /// Optional description from `Comment=`.
+    pub comment: Option<String>,
+    /// Raw `Exec=` line.
+    pub exec: String,
+    /// Tokenized argv ready for `greetd` `StartSession.cmd`.
+    pub cmd: Vec<String>,
+    /// Desktop names from `DesktopNames=`.
+    pub desktop_names: Vec<String>,
+    /// Wayland or X11.
+    pub kind: SessionKind,
+}
+
+impl SessionEntry {
+    /// Returns true if this entry represents LumeOS (prioritized first in the switcher).
+    pub fn is_lumeos(&self) -> bool {
+        self.name.to_ascii_lowercase().contains("lumeos")
+            || self.id.to_ascii_lowercase().contains("lumeos")
+            || self
+                .desktop_names
+                .iter()
+                .any(|d| d.to_ascii_lowercase().contains("lumeos"))
+    }
+
+    /// Builds standard `XDG_*` environment variables for `greetd` `StartSession.env`.
+    pub fn session_env(&self) -> Vec<String> {
+        let mut env = vec![format!("XDG_SESSION_TYPE={}", self.kind.xdg_session_type())];
+        if !self.desktop_names.is_empty() {
+            let joined = self.desktop_names.join(":");
+            env.push(format!("XDG_CURRENT_DESKTOP={joined}"));
+            if let Some(first) = self.desktop_names.first() {
+                env.push(format!("XDG_SESSION_DESKTOP={first}"));
+            }
+        }
+        env
+    }
+
+    /// Compact display title for the session pill button.
+    pub fn short_label(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Standard Linux session directories in priority order.
+pub fn default_session_dirs() -> Vec<(PathBuf, SessionKind)> {
+    vec![
+        (PathBuf::from("/usr/share/wayland-sessions"), SessionKind::Wayland),
+        (
+            PathBuf::from("/usr/local/share/wayland-sessions"),
+            SessionKind::Wayland,
+        ),
+        (PathBuf::from("/usr/share/xsessions"), SessionKind::X11),
+    ]
+}
+
+/// Discovers sessions across standard system directories, falling back to a default
+/// LumeOS entry if none exist (e.g. minimal container or demo environment).
+pub fn discover_sessions() -> Vec<SessionEntry> {
+    let mut sessions = discover_sessions_in(&default_session_dirs());
+    if sessions.is_empty() {
+        sessions.push(SessionEntry {
+            id: "lumeos".to_string(),
+            name: "LumeOS".to_string(),
+            comment: Some("LumeOS Wayland Session".to_string()),
+            exec: "lume-session-comp".to_string(),
+            cmd: vec!["lume-session-comp".to_string()],
+            desktop_names: vec!["LumeOS".to_string()],
+            kind: SessionKind::Wayland,
+        });
+    }
+    sessions
+}
+
+/// Discovers, deduplicates, and sorts sessions from the specified directories.
+pub fn discover_sessions_in(dirs: &[(PathBuf, SessionKind)]) -> Vec<SessionEntry> {
+    let mut entries = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut seen_keys: HashSet<(String, String)> = HashSet::new();
+
+    for (dir, kind) in dirs {
+        let Ok(read_dir) = fs::read_dir(dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = read_dir
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("desktop"))
+            .collect();
+        files.sort();
+
+        for file in files {
+            let Ok(content) = fs::read_to_string(&file) else {
+                continue;
+            };
+            let id = file
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("session")
+                .to_string();
+            let Some(entry) = parse_desktop_session(&id, &content, *kind) else {
+                continue;
+            };
+
+            let id_key = format!("{}:{:?}", entry.id.to_ascii_lowercase(), entry.kind);
+            let pair_key = (
+                entry.name.to_ascii_lowercase(),
+                entry.exec.trim().to_string(),
+            );
+            if seen_ids.contains(&id_key) || seen_keys.contains(&pair_key) {
+                continue;
+            }
+            seen_ids.insert(id_key);
+            seen_keys.insert(pair_key);
+            entries.push(entry);
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_lumeos()
+            .cmp(&a.is_lumeos())
+            .then_with(|| (a.kind != SessionKind::Wayland).cmp(&(b.kind != SessionKind::Wayland)))
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    entries
+}
+
+/// Parses a `.desktop` session entry string.
+pub fn parse_desktop_session(
+    id: &str,
+    content: &str,
+    kind: SessionKind,
+) -> Option<SessionEntry> {
+    let mut in_desktop_entry = false;
+    let mut name: Option<String> = None;
+    let mut comment: Option<String> = None;
+    let mut exec: Option<String> = None;
+    let mut try_exec: Option<String> = None;
+    let mut desktop_names: Vec<String> = Vec::new();
+    let mut hidden = false;
+    let mut no_display = false;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        match key {
+            "Name" => name = Some(val.to_string()),
+            "Comment" => {
+                if !val.is_empty() {
+                    comment = Some(val.to_string());
+                }
+            }
+            "Exec" => exec = Some(val.to_string()),
+            "TryExec" => {
+                if !val.is_empty() {
+                    try_exec = Some(val.to_string());
+                }
+            }
+            "DesktopNames" => {
+                desktop_names = val
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+            }
+            "Hidden" => hidden = val.eq_ignore_ascii_case("true"),
+            "NoDisplay" => no_display = val.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+
+    if hidden || no_display {
+        return None;
+    }
+
+    if let Some(ref binary) = try_exec
+        && !executable_exists(binary)
+    {
+        return None;
+    }
+
+    let name = name.filter(|s| !s.is_empty())?;
+    let exec = exec.filter(|s| !s.is_empty())?;
+    let cmd = split_exec_command(&exec);
+    if cmd.is_empty() {
+        return None;
+    }
+
+    Some(SessionEntry {
+        id: id.to_string(),
+        name,
+        comment,
+        exec,
+        cmd,
+        desktop_names,
+        kind,
+    })
+}
+
+fn executable_exists(bin: &str) -> bool {
+    let p = Path::new(bin);
+    if p.is_absolute() {
+        return p.is_file();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+}
+
+/// Splits a Desktop Entry `Exec=` value into argv tokens, handling quotes and stripping
+/// desktop field codes (`%u`, `%F`, etc.).
+pub fn split_exec_command(exec: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escape = false;
+
+    for ch in exec.chars() {
+        if escape {
+            current.push(ch);
+            escape = false;
+            continue;
+        }
+        match ch {
+            '\\' if !in_single => escape = true,
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !current.is_empty() {
+                    args.push(std::mem::take(&mut current));
+                }
+            }
+            other => current.push(other),
+        }
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+
+    args.into_iter()
+        .filter(|arg| !is_desktop_field_code(arg))
+        .collect()
+}
+
+fn is_desktop_field_code(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 2
+        && bytes[0] == b'%'
+        && matches!(
+            bytes[1],
+            b'f' | b'F' | b'u' | b'U' | b'd' | b'D' | b'n' | b'N' | b'i' | b'c' | b'k' | b'v' | b'm'
+        )
+}
+
+/// Returns the state file path used to persist the last selected session ID.
+pub fn last_session_state_path() -> PathBuf {
+    if let Ok(state_home) = std::env::var("XDG_STATE_HOME")
+        && !state_home.trim().is_empty()
+    {
+        return PathBuf::from(state_home).join("lume-greeter/last-session");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(".local/state/lume-greeter/last-session");
+    }
+    PathBuf::from("/var/cache/lume-greeter/last-session")
+}
+
+/// Loads the last selected session ID from the default state path.
+pub fn load_last_session() -> Option<String> {
+    load_last_session_at(&last_session_state_path())
+}
+
+/// Loads the last selected session ID from a specific path.
+pub fn load_last_session_at(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Persists the selected session ID to the default state path (best-effort).
+pub fn save_last_session(session_id: &str) {
+    let _ = save_last_session_at(&last_session_state_path(), session_id);
+}
+
+/// Persists the selected session ID to a specific path.
+pub fn save_last_session_at(path: &Path, session_id: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, format!("{session_id}\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_desktop_entry_and_builds_env() {
+        let doc = r#"
+[Desktop Entry]
+Name=LumeOS (lume-comp)
+Comment=LumeOS native Rust Wayland compositor
+Exec=/usr/local/bin/lume-session-comp --profile "default" %u
+DesktopNames=LumeOS;Wayland
+Type=Application
+"#;
+        let entry = parse_desktop_session("lumeos-comp", doc, SessionKind::Wayland)
+            .expect("should parse valid desktop entry");
+        assert_eq!(entry.id, "lumeos-comp");
+        assert_eq!(entry.name, "LumeOS (lume-comp)");
+        assert!(entry.is_lumeos());
+        assert_eq!(
+            entry.cmd,
+            vec!["/usr/local/bin/lume-session-comp", "--profile", "default"]
+        );
+        assert_eq!(
+            entry.session_env(),
+            vec![
+                "XDG_SESSION_TYPE=wayland",
+                "XDG_CURRENT_DESKTOP=LumeOS:Wayland",
+                "XDG_SESSION_DESKTOP=LumeOS",
+            ]
+        );
+    }
+
+    #[test]
+    fn skips_hidden_entries() {
+        let doc = "[Desktop Entry]\nName=Hidden\nExec=/bin/sh\nHidden=true\n";
+        assert!(parse_desktop_session("hidden", doc, SessionKind::Wayland).is_none());
+    }
+
+    #[test]
+    fn discovers_deduplicates_and_prioritizes_lumeos_first() {
+        let root = std::env::temp_dir().join(format!(
+            "lume-greeter-sessions-test-{}",
+            std::process::id()
+        ));
+        let wl1 = root.join("wl1");
+        let wl2 = root.join("wl2");
+        let x11 = root.join("x11");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&wl1).unwrap();
+        fs::create_dir_all(&wl2).unwrap();
+        fs::create_dir_all(&x11).unwrap();
+
+        fs::write(
+            wl1.join("hyprland.desktop"),
+            "[Desktop Entry]\nName=Hyprland\nExec=/usr/bin/start-hyprland\nDesktopNames=Hyprland\n",
+        )
+        .unwrap();
+        fs::write(
+            wl1.join("weston.desktop"),
+            "[Desktop Entry]\nName=Weston\nExec=/usr/bin/weston\n",
+        )
+        .unwrap();
+        fs::write(
+            wl2.join("lumeos-comp.desktop"),
+            "[Desktop Entry]\nName=LumeOS (lume-comp)\nExec=/usr/bin/lume-session-comp\nDesktopNames=LumeOS\n",
+        )
+        .unwrap();
+        // Duplicate of Hyprland in wl2
+        fs::write(
+            wl2.join("hyprland-dup.desktop"),
+            "[Desktop Entry]\nName=Hyprland\nExec=/usr/bin/start-hyprland\n",
+        )
+        .unwrap();
+        fs::write(
+            x11.join("awesome.desktop"),
+            "[Desktop Entry]\nName=Awesome\nExec=/usr/bin/awesome\n",
+        )
+        .unwrap();
+
+        let list = discover_sessions_in(&[
+            (wl1, SessionKind::Wayland),
+            (wl2, SessionKind::Wayland),
+            (x11, SessionKind::X11),
+        ]);
+        let _ = fs::remove_dir_all(&root);
+
+        let names: Vec<&str> = list.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["LumeOS (lume-comp)", "Hyprland", "Weston", "Awesome"]);
+    }
+
+    #[test]
+    fn persists_and_reads_last_session() {
+        let path = std::env::temp_dir().join(format!(
+            "lume-greeter-last-session-{}/state",
+            std::process::id()
+        ));
+        save_last_session_at(&path, "lumeos-comp").unwrap();
+        assert_eq!(load_last_session_at(&path).as_deref(), Some("lumeos-comp"));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+}

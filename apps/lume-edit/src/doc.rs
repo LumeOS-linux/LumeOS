@@ -113,24 +113,6 @@ impl Doc {
         self.tab.reload();
         if let Some(path) = self.tab.path_opt.as_deref() {
             self.disk_stamp = DiskStamp::read(path);
-            // EditorTab::reload returns early without clearing `changed` when the
-            // buffer already matches what is on disk.
-            if self.tab.changed()
-                && let Ok(disk) = std::fs::read_to_string(path)
-            {
-                let mut editor = self.tab.editor.lock().unwrap();
-                let matches = editor.with_buffer(|buffer| {
-                    let mut text = String::new();
-                    for line in &buffer.lines {
-                        text.push_str(line.text());
-                        text.push_str(line.ending().as_str());
-                    }
-                    text == disk
-                });
-                if matches {
-                    editor.save_point();
-                }
-            }
         }
         self.disk_changed = false;
         self.tab.editor.lock().unwrap().set_redraw(true);
@@ -169,4 +151,307 @@ fn tilde(dir: &Path) -> String {
         return if rest.as_os_str().is_empty() { "~".into() } else { format!("~/{}", rest.display()) };
     }
     dir.display().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::close;
+    use cosmic_text::Cursor;
+
+    fn temp_file(tag: &str, content: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "lume-edit-doc-{tag}-{}-{}",
+            std::process::id(),
+            next_draft_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("note.txt");
+        std::fs::write(&path, content).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn undo_after_reload_marks_dirty_and_prompts_to_save() {
+        cosmic_edit::init();
+        let config = Config::default();
+        let (dir, path) = temp_file("undo-reload", "first\nsecond\n");
+
+        let mut doc = Doc::open(&config, path.clone());
+        assert!(!doc.dirty);
+        assert!(!close::State::default().request_tab(std::slice::from_ref(&doc), 0));
+
+        // External write on disk followed by reload updates the buffer cleanly.
+        std::fs::write(&path, "first\nupdated\n").unwrap();
+        doc.reload();
+        doc.refresh();
+        assert_eq!(doc.text(), "first\nupdated\n");
+        assert!(!doc.dirty);
+        assert!(!close::State::default().request_tab(std::slice::from_ref(&doc), 0));
+
+        // Undoing the reload restores the old text, which differs from disk:
+        // the tab must be dirty and ask to save when closed.
+        doc.tab.editor.lock().unwrap().undo();
+        doc.refresh();
+        assert_eq!(doc.text(), "first\nsecond\n");
+        assert!(doc.dirty, "undoing a reload must mark the tab dirty");
+        let mut close_state = close::State::default();
+        assert!(
+            close_state.request_tab(std::slice::from_ref(&doc), 0),
+            "closing a tab after undoing a reload must prompt to save"
+        );
+        assert!(close_state.is_open());
+
+        // Redoing returns to the reloaded disk contents and clears dirty.
+        doc.tab.editor.lock().unwrap().redo();
+        doc.refresh();
+        assert_eq!(doc.text(), "first\nupdated\n");
+        assert!(!doc.dirty);
+        assert!(!close::State::default().request_tab(std::slice::from_ref(&doc), 0));
+
+        // Edit + save, then external reload + undo must also mark dirty.
+        {
+            let mut editor = doc.tab.editor.lock().unwrap();
+            editor.start_change();
+            editor.insert_at(Cursor::new(0, 0), "prefix-", None);
+            editor.finish_change();
+        }
+        doc.refresh();
+        assert!(doc.dirty);
+        assert!(doc.save());
+        doc.refresh();
+        assert!(!doc.dirty);
+
+        std::fs::write(&path, "disk-v3\n").unwrap();
+        doc.reload();
+        doc.refresh();
+        assert_eq!(doc.text(), "disk-v3\n");
+        assert!(!doc.dirty);
+
+        doc.tab.editor.lock().unwrap().undo();
+        doc.refresh();
+        assert_eq!(doc.text(), "prefix-first\nupdated\n");
+        assert!(doc.dirty);
+        assert!(close::State::default().request_tab(std::slice::from_ref(&doc), 0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_or_save_on_clean_file_does_not_hide_next_edit() {
+        cosmic_edit::init();
+        let config = Config::default();
+        let (dir, path) = temp_file("clean-pivot", "hello\n");
+
+        let mut doc = Doc::open(&config, path.clone());
+        // Reloading unchanged content calls save_point() while commands is empty.
+        doc.reload();
+        doc.refresh();
+        assert!(!doc.dirty);
+
+        // The very next edit (command index 0) must still mark the tab dirty.
+        {
+            let mut editor = doc.tab.editor.lock().unwrap();
+            editor.start_change();
+            editor.insert_at(Cursor::new(0, 5), "!", None);
+            editor.finish_change();
+        }
+        doc.refresh();
+        assert!(doc.dirty);
+        assert!(close::State::default().request_tab(std::slice::from_ref(&doc), 0));
+
+        // Undoing back to initial contents clears dirty.
+        doc.tab.editor.lock().unwrap().undo();
+        doc.refresh();
+        assert!(!doc.dirty);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_pushes_only_changed_middle_and_undoes_redoes_grow_and_shrink() {
+        cosmic_edit::init();
+        let config = Config::default();
+
+        // Build a ~100 KB base file (2000 lines of 50 bytes each).
+        let mut base_lines: Vec<String> = (0..2000)
+            .map(|i| format!("line-{i:04}-0123456789abcdefghijklmnopqrstuvwxyz\n"))
+            .collect();
+        let base_text: String = base_lines.concat();
+        let base_len = base_text.len();
+        assert!(base_len >= 90_000);
+
+        let (dir, path) = temp_file("reload-diff", &base_text);
+        let mut doc = Doc::open(&config, path.clone());
+        let mut versions = vec![base_text];
+
+        let mut apply_version = |doc: &mut Doc, lines: &[String]| {
+            let next: String = lines.concat();
+            std::fs::write(&path, &next).unwrap();
+            doc.reload();
+            doc.refresh();
+            assert_eq!(doc.text(), next);
+            assert!(!doc.dirty);
+            versions.push(next);
+        };
+
+        // 1-5: growing tail (appended log lines)
+        for step in 0..5 {
+            base_lines.push(format!("appended-log-entry-{step}\n"));
+            apply_version(&mut doc, &base_lines);
+        }
+        // 6: prepend at start
+        base_lines.insert(0, "header-line-added\n".to_string());
+        apply_version(&mut doc, &base_lines);
+        // 7: insert in middle with multi-byte UTF-8
+        base_lines.insert(1000, "meio-ação-🚀\n".to_string());
+        apply_version(&mut doc, &base_lines);
+        // 8: replace 2 lines in the middle with 1 shorter line
+        base_lines.splice(1000..1002, ["replaced-middle\n".to_string()]);
+        apply_version(&mut doc, &base_lines);
+        // 9: shrink from the end (truncate 4 lines)
+        let new_len = base_lines.len() - 4;
+        base_lines.truncate(new_len);
+        apply_version(&mut doc, &base_lines);
+        // 10: shrink from the start (remove 2 lines)
+        base_lines.drain(0..2);
+        apply_version(&mut doc, &base_lines);
+        // 11: edit only the last line
+        *base_lines.last_mut().unwrap() = "tail-edited-final\n".to_string();
+        apply_version(&mut doc, &base_lines);
+        // 12: insert an interior blank line and switch one line to CRLF
+        base_lines.insert(500, "\n".to_string());
+        base_lines[501] = "crlf-line\r\n".to_string();
+        apply_version(&mut doc, &base_lines);
+        // 13: remove the interior blank line and restore LF
+        base_lines.remove(500);
+        base_lines[500] = "lf-line\n".to_string();
+        apply_version(&mut doc, &base_lines);
+
+        // Without middle-only diffing, 13 reloads of a ~100 KB file would push
+        // ~2.6 MB into the undo stack; with diffing, it stays well under 4 KB.
+        let history_bytes = doc.tab.editor.lock().unwrap().undo_history_bytes();
+        assert!(
+            history_bytes < 4_096,
+            "expected small diff-only undo history, got {history_bytes} bytes (file size {base_len})"
+        );
+
+        // Undo every reload back to the original version.
+        for expected in versions.iter().rev().skip(1) {
+            doc.tab.editor.lock().unwrap().undo();
+            doc.refresh();
+            assert_eq!(doc.text(), *expected);
+            assert!(doc.dirty, "every undone reload must remain dirty vs disk");
+        }
+
+        // Redo every reload back to the latest version on disk.
+        let last_idx = versions.len() - 1;
+        for (i, expected) in versions.iter().enumerate().skip(1) {
+            doc.tab.editor.lock().unwrap().redo();
+            doc.refresh();
+            assert_eq!(doc.text(), *expected);
+            assert_eq!(doc.dirty, i != last_idx);
+        }
+
+        // Also test shrinking all the way to empty and growing back from empty.
+        let non_empty_before_clear = doc.text();
+        std::fs::write(&path, "").unwrap();
+        doc.reload();
+        doc.refresh();
+        assert_eq!(doc.text(), "");
+        assert!(!doc.dirty);
+
+        std::fs::write(&path, "reborn\nline2\n").unwrap();
+        doc.reload();
+        doc.refresh();
+        assert_eq!(doc.text(), "reborn\nline2\n");
+        assert!(!doc.dirty);
+
+        doc.tab.editor.lock().unwrap().undo();
+        doc.refresh();
+        assert_eq!(doc.text(), "");
+        assert!(doc.dirty);
+
+        doc.tab.editor.lock().unwrap().undo();
+        doc.refresh();
+        assert_eq!(doc.text(), non_empty_before_clear);
+        assert!(doc.dirty);
+
+        doc.tab.editor.lock().unwrap().redo();
+        doc.tab.editor.lock().unwrap().redo();
+        doc.refresh();
+        assert_eq!(doc.text(), "reborn\nline2\n");
+        assert!(!doc.dirty);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn line_number_cache_clears_past_4096_entries() {
+        use cosmic::iced::advanced::graphics::text::font_system;
+        use cosmic_edit::line_number::{LineNumberCache, LineNumberKey, MAX_ENTRIES};
+
+        let mut font_system = font_system().write().unwrap();
+        let mut cache = LineNumberCache::new();
+        for n in 1..=MAX_ENTRIES {
+            let _ = cache.get(font_system.raw(), LineNumberKey { number: n, width: 5 });
+        }
+        assert_eq!(cache.len(), MAX_ENTRIES);
+        cache.clear_if_oversized();
+        assert_eq!(cache.len(), MAX_ENTRIES, "must keep entries up to MAX_ENTRIES");
+
+        let _ = cache.get(font_system.raw(), LineNumberKey { number: MAX_ENTRIES + 1, width: 5 });
+        assert_eq!(cache.len(), MAX_ENTRIES + 1);
+        cache.clear_if_oversized();
+        assert!(cache.is_empty(), "must clear once cache exceeds MAX_ENTRIES");
+
+        let _ = cache.get(font_system.raw(), LineNumberKey { number: 42, width: 5 });
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn syntax_cache_truncates_when_buffer_shrinks() {
+        use cosmic::iced::advanced::graphics::text::font_system;
+
+        cosmic_edit::init();
+        let config = Config::default();
+        let dir = std::env::temp_dir().join(format!(
+            "lume-edit-syntax-{}-{}",
+            std::process::id(),
+            next_draft_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sample.rs");
+        let rust_code: String = (0..1_000).map(|i| format!("fn f_{i}() {{ let x = {i}; }}\n")).collect();
+        std::fs::write(&path, &rust_code).unwrap();
+
+        let doc = Doc::open(&config, path);
+        let mut editor = doc.tab.editor.lock().unwrap();
+        let mut font_system = font_system().write().unwrap();
+
+        // Highlight all 1,000 lines.
+        editor.with_buffer_mut(|buffer| {
+            buffer.set_size(Some(800.0), Some(100_000.0));
+        });
+        editor.shape_as_needed(font_system.raw(), false);
+        assert_eq!(editor.syntax_cache_len(), 1_000);
+
+        // Delete down to 1 line and re-shape: syntax_cache must truncate to 1.
+        let end = editor.with_buffer(|buffer| {
+            let last = buffer.lines.len() - 1;
+            Cursor::new(last, buffer.lines[last].text().len())
+        });
+        editor.delete_range(Cursor::new(0, 0), end);
+        editor.shape_as_needed(font_system.raw(), false);
+        assert_eq!(editor.syntax_cache_len(), 1);
+
+        // Inserting new lines afterwards must highlight and grow cleanly again.
+        editor.insert_at(Cursor::new(0, 0), "fn a() {}\nfn b() {}\nfn c() {}", None);
+        editor.shape_as_needed(font_system.raw(), false);
+        assert_eq!(editor.syntax_cache_len(), 3);
+
+        drop(font_system);
+        drop(editor);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

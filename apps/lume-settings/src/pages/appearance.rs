@@ -18,6 +18,8 @@ use super::Ctx;
 use crate::color_picker::{PickerMsg, PickerState};
 use crate::look::{Look, parse_hex};
 use crate::widgets::{FONT_ROW, FONT_SUB, RADIUS_TOOLBAR, SLIDER_COMPACT_W, card, page, row, slider, switch_row};
+use lume_shell_core::hypr;
+use lume_shell_core::monitors::lume_wm;
 
 /// The accent swatches (the QML's list, in its order).
 const SWATCHES: [&str; 9] =
@@ -78,15 +80,92 @@ pub enum Msg {
     Cursor(usize),
     CursorSize(usize),
     Animations(&'static str, bool),
+    Done,
 }
 
-fn gsettings_get(key: &str) -> String {
+fn send_lume_action(action: lume_wm::WmAction) -> Task<Msg> {
+    if !hypr::is_lume_comp() {
+        return Task::none();
+    }
+    Task::future(async move {
+        if let Err(err) = lume_wm::lume_comp::send_action(action).await {
+            log::warn!("lume-comp appearance action failed: {err}");
+        }
+        Msg::Done
+    })
+}
+
+fn write_cosmic_dark_mode(dark: bool) {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+        });
+    let path = base.join("cosmic/com.system76.CosmicTheme.Mode/v1/is_dark");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, if dark { "true\n" } else { "false\n" });
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InterfaceGSettings {
+    dark: bool,
+    ui_font: String,
+    mono_font: String,
+    icon_theme: String,
+    cursor_theme: String,
+    cursor_size: u32,
+}
+
+impl Default for InterfaceGSettings {
+    fn default() -> Self {
+        Self {
+            dark: false,
+            ui_font: String::new(),
+            mono_font: String::new(),
+            icon_theme: String::new(),
+            cursor_theme: String::new(),
+            cursor_size: 24,
+        }
+    }
+}
+
+fn parse_interface_gsettings(raw: &str) -> InterfaceGSettings {
+    let mut out = InterfaceGSettings::default();
+    for line in raw.lines() {
+        let Some(rest) = line.trim().strip_prefix("org.gnome.desktop.interface ") else {
+            continue;
+        };
+        let Some((key, val)) = rest.split_once(' ') else {
+            continue;
+        };
+        let val = val.trim().trim_matches('\'');
+        match key {
+            "color-scheme" => out.dark = val == "prefer-dark",
+            "font-name" => out.ui_font = family(val),
+            "monospace-font-name" => out.mono_font = family(val),
+            "icon-theme" => out.icon_theme = val.to_string(),
+            "cursor-theme" => out.cursor_theme = val.to_string(),
+            "cursor-size" => {
+                if let Ok(n) = val.strip_prefix("uint32 ").unwrap_or(val).trim().parse::<u32>() {
+                    out.cursor_size = n;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn read_interface_gsettings() -> InterfaceGSettings {
     Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", key])
+        .args(["list-recursively", "org.gnome.desktop.interface"])
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_matches('\'').to_string())
+        .map(|o| parse_interface_gsettings(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default()
 }
 
@@ -94,24 +173,35 @@ fn gsettings_get(key: &str) -> String {
 /// toggle-theme (gsettings + COSMIC's mode + kitty, Hyprland, Qt...).
 /// Without the script, at least the gsettings key.
 fn toggle_theme(dark: bool) {
+    if hypr::is_lume_comp() {
+        write_cosmic_dark_mode(dark);
+        gsettings_set("color-scheme", if dark { "prefer-dark" } else { "prefer-light" });
+    }
     let mode = if dark { "dark" } else { "light" };
     let script = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/bin/toggle-theme");
     match Command::new(&script).args(["-q", mode]).stdin(std::process::Stdio::null()).spawn() {
         Ok(mut child) => {
-            // Reaped off the UI thread (it reloads Hyprland, takes a moment).
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
         }
         Err(e) => {
-            log::warn!("{}: {e}", script.display());
-            gsettings_set("color-scheme", if dark { "prefer-dark" } else { "prefer-light" });
+            log::debug!("{}: {e}", script.display());
+            if !hypr::is_lume_comp() {
+                gsettings_set("color-scheme", if dark { "prefer-dark" } else { "prefer-light" });
+            }
         }
     }
 }
 
+/// Waited for on a thread of its own: this process stays for the session, and
+/// so would the zombie of a child never reaped.
 fn gsettings_set(key: &str, value: &str) {
-    let _ = Command::new("gsettings").args(["set", "org.gnome.desktop.interface", key, value]).spawn();
+    let mut cmd = Command::new("gsettings");
+    cmd.args(["set", "org.gnome.desktop.interface", key, value]);
+    std::thread::spawn(move || {
+        let _ = cmd.status();
+    });
 }
 
 /// "SF Pro Text 10" → "SF Pro Text".
@@ -122,20 +212,34 @@ fn family(font: &str) -> String {
     }
 }
 
-/// Theme directories under the icon roots that hold `marker` (index.theme
-/// for icon themes, a cursors folder for cursor themes).
-fn themes(marker: &str) -> Vec<String> {
+/// Theme directories under the icon roots: `index.theme` marks icon themes
+/// and a `cursors` subfolder marks cursor themes. Single directory pass.
+fn scan_themes() -> (Vec<String>, Vec<String>) {
     let home = std::env::var("HOME").unwrap_or_default();
-    let mut out: Vec<String> = ["/usr/share/icons".to_string(), format!("{home}/.local/share/icons")]
-        .iter()
-        .filter_map(|root| std::fs::read_dir(root).ok())
-        .flat_map(|d| d.flatten())
-        .filter(|e| e.path().join(marker).exists())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    out.sort();
-    out.dedup();
-    out
+    let mut icons = Vec::new();
+    let mut cursors = Vec::new();
+    for root in ["/usr/share/icons".to_string(), format!("{home}/.local/share/icons")] {
+        let Ok(rd) = std::fs::read_dir(root) else { continue };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let has_icon = path.join("index.theme").exists();
+            let has_cursor = path.join("cursors").exists();
+            if has_icon || has_cursor {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if has_icon {
+                    icons.push(name.clone());
+                }
+                if has_cursor {
+                    cursors.push(name);
+                }
+            }
+        }
+    }
+    icons.sort();
+    icons.dedup();
+    cursors.sort();
+    cursors.dedup();
+    (icons, cursors)
 }
 
 fn fonts() -> Vec<String> {
@@ -153,16 +257,25 @@ fn fonts() -> Vec<String> {
 }
 
 fn read_system() -> System {
+    // Run `fc-list : family` in parallel with the single batched `gsettings
+    // list-recursively` call and the icon/cursor directory scan.
+    let (fonts, (gs, (icon_themes, cursor_themes))) = std::thread::scope(|scope| {
+        let fonts_job = scope.spawn(fonts);
+        let gs = read_interface_gsettings();
+        let themes = scan_themes();
+        let fonts = fonts_job.join().unwrap_or_default();
+        (fonts, (gs, themes))
+    });
     System {
-        dark: gsettings_get("color-scheme") == "prefer-dark",
-        fonts: fonts(),
-        icon_themes: themes("index.theme"),
-        cursor_themes: themes("cursors"),
-        ui_font: family(&gsettings_get("font-name")),
-        mono_font: family(&gsettings_get("monospace-font-name")),
-        icon_theme: gsettings_get("icon-theme"),
-        cursor_theme: gsettings_get("cursor-theme"),
-        cursor_size: gsettings_get("cursor-size").parse().unwrap_or(24),
+        dark: gs.dark,
+        fonts,
+        icon_themes,
+        cursor_themes,
+        ui_font: gs.ui_font,
+        mono_font: gs.mono_font,
+        icon_theme: gs.icon_theme,
+        cursor_theme: gs.cursor_theme,
+        cursor_size: gs.cursor_size,
     }
 }
 
@@ -244,14 +357,19 @@ impl Page {
                 toggle_theme(on);
                 self.sys.dark = on;
                 ctx.look = Look::new(on, ctx.look.accent);
+                let accent = {
+                    let stored = ctx.store.str("accent", "");
+                    if stored.is_empty() { "#0088FF".to_string() } else { stored.to_string() }
+                };
+                return send_lume_action(lume_wm::WmAction::SetTheme { dark: on, accent });
             }
-            Msg::Accent(hex) => self.set_accent(hex, ctx),
+            Msg::Accent(hex) => return self.set_accent(hex, ctx),
             Msg::HexInput(s) => self.hex = s,
             Msg::HexSubmit => {
                 let t = self.hex.trim();
                 let t = if t.starts_with('#') { t.to_string() } else { format!("#{t}") };
                 if t.len() == 7 && parse_hex(&t).is_some() {
-                    self.set_accent(&t.to_uppercase(), ctx);
+                    return self.set_accent(&t.to_uppercase(), ctx);
                 } else {
                     self.hex = ctx.store.str("accent", "").to_string();
                 }
@@ -265,17 +383,17 @@ impl Page {
                 {
                     self.picker = None;
                     if let Some(hex) = done {
-                        self.set_accent(&hex, ctx);
+                        return self.set_accent(&hex, ctx);
                     }
                 }
             }
             Msg::Transparency(v) => {
-                if !BLUR_TRANSPARENCY_LOCKED {
+                if !BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp() {
                     self.transparency = Some(v);
                 }
             }
             Msg::TransparencyDone => {
-                if !BLUR_TRANSPARENCY_LOCKED
+                if (!BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp())
                     && let Some(v) = self.transparency.take()
                 {
                     let opacity = ((1.0 - v as f64 / 100.0).clamp(0.5, 1.0) * 100.0).round() / 100.0;
@@ -287,22 +405,23 @@ impl Page {
                 }
             }
             Msg::Blur(on) => {
-                if !BLUR_TRANSPARENCY_LOCKED {
+                if !BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp() {
                     ctx.set("blur_enabled", json!(on));
+                    return send_lume_action(lume_wm::WmAction::SetBlur { enabled: on });
                 }
             }
             Msg::BlurWindows(on) => {
-                if !BLUR_TRANSPARENCY_LOCKED {
+                if !BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp() {
                     ctx.set("blur_windows", json!(on));
                 }
             }
             Msg::BlurLevel(v) => {
-                if !BLUR_TRANSPARENCY_LOCKED {
+                if !BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp() {
                     self.blur_level = Some(v);
                 }
             }
             Msg::BlurLevelDone => {
-                if !BLUR_TRANSPARENCY_LOCKED
+                if (!BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp())
                     && let Some(v) = self.blur_level.take()
                 {
                     let level = v.round().clamp(1.0, 10.0) as i64;
@@ -345,6 +464,7 @@ impl Page {
             Msg::IconTheme(i) => {
                 if let Some(t) = self.sys.icon_themes.get(i).cloned() {
                     gsettings_set("icon-theme", &t);
+                    write_cosmic_icon_theme(&t);
                     self.sys.icon_theme = t;
                 }
             }
@@ -360,28 +480,50 @@ impl Page {
                     self.apply_cursor();
                 }
             }
-            Msg::Animations(key, on) => ctx.set(key, json!(on)),
+            Msg::Animations(key, on) => {
+                ctx.set(key, json!(on));
+                if key == "hypr_animations" {
+                    return send_lume_action(lume_wm::WmAction::SetAnimations { enabled: on });
+                }
+            }
+            Msg::Done => {}
         }
         Task::none()
     }
 
-    fn set_accent(&mut self, hex: &str, ctx: &mut Ctx) {
+    fn set_accent(&mut self, hex: &str, ctx: &mut Ctx) -> Task<Msg> {
         ctx.set("accent", json!(hex));
         self.hex = hex.to_string();
         if let Some(c) = parse_hex(hex) {
             ctx.look = Look::new(ctx.look.dark, c);
         }
+        send_lume_action(lume_wm::WmAction::SetTheme {
+            dark: ctx.look.dark,
+            accent: hex.to_string(),
+        })
     }
 
     fn apply_cursor(&self) {
         let (theme, size) = (self.sys.cursor_theme.clone(), self.sys.cursor_size);
+        let is_lume = hypr::is_lume_comp();
         std::thread::spawn(move || {
             let gs = |k: &str, v: &str| {
                 let _ = Command::new("gsettings").args(["set", "org.gnome.desktop.interface", k, v]).status();
             };
             gs("cursor-theme", &theme);
             gs("cursor-size", &size.to_string());
-            let _ = Command::new("hyprctl").args(["setcursor", &theme, &size.to_string()]).status();
+            if is_lume {
+                // `lume-comp` watches cosmic-config's CosmicTheme.{Dark,Light}/v1/cursor_theme
+                // and CosmicComp/v1/cursor_size and reloads all seats + XWayland live.
+                write_cosmic_cursor(&theme, size);
+                let _ = Command::new("dbus-update-activation-environment")
+                    .args(["--systemd", "XCURSOR_THEME", "XCURSOR_SIZE"])
+                    .env("XCURSOR_THEME", &theme)
+                    .env("XCURSOR_SIZE", size.to_string())
+                    .status();
+            } else {
+                let _ = Command::new("hyprctl").args(["setcursor", &theme, &size.to_string()]).status();
+            }
         });
     }
 
@@ -428,7 +570,8 @@ impl Page {
         // Transparency and blur: temporarily locked OFF / Opaque while blur &
         // transparency are being reworked.
         let mut rows: Vec<Element<'a, Msg>> = Vec::with_capacity(4);
-        if BLUR_TRANSPARENCY_LOCKED {
+        let is_lume = hypr::is_lume_comp();
+        if BLUR_TRANSPARENCY_LOCKED && !is_lume {
             rows.push(crate::widgets::slider_row_disabled(
                 "Shell transparency",
                 Some("Temporarily disabled while blur & transparency are being reworked".into()),
@@ -454,9 +597,9 @@ impl Page {
         } else {
             let opacity = store.f64("shell_opacity", 1.0).clamp(0.5, 1.0) as f32;
             let transparency = self.transparency.unwrap_or(((1.0 - opacity) * 100.0).round());
-            let blur = store.bool("blur_enabled", false);
+            let blur = store.bool("blur_enabled", is_lume);
             let level = self.blur_level.unwrap_or(store.i64("blur_intensity", 5).clamp(1, 10) as f32);
-            if blur {
+            if blur && !is_lume {
                 let left_col = crate::widgets::slider_column(
                     "Shell transparency",
                     format!("{}%", transparency.round()),
@@ -490,7 +633,7 @@ impl Page {
                 Msg::Blur,
                 look,
             ));
-            if blur {
+            if blur && !is_lume {
                 rows.push(switch_row(
                     "Blur behind windows",
                     Some("Translucent windows frost what is behind them; same intensity, more GPU".into()),
@@ -606,7 +749,7 @@ impl Page {
         // Animations.
         let anim = [
             ("shell_animations", "Shell", "Bar, control center, launcher and popup transitions"),
-            ("hypr_animations", "Windows (Hyprland)", "Window open, close, move and workspace transitions"),
+            ("hypr_animations", "Windows & Compositor", "Window open, close, move and workspace transitions"),
             ("gtk_animations", "GTK apps", "In-app animations of GTK / GNOME programs"),
         ];
         // Its own card: 14 px margins, rows 12 apart (the divider in the gap).
@@ -746,9 +889,107 @@ fn slider_row<'a>(
     crate::widgets::slider_row(title, subtitle.map(Into::into), value, slider, 4.0, look)
 }
 
+fn ron_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn cosmic_config_dir() -> Option<std::path::PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(std::path::PathBuf::from(xdg).join("cosmic"));
+    }
+    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config/cosmic"))
+}
+
+fn write_cosmic_entry(dir: &std::path::Path, key: &str, ron_value: &str) {
+    if std::fs::create_dir_all(dir).is_ok() {
+        let _ = std::fs::write(dir.join(key), format!("{ron_value}\n"));
+    }
+}
+
+fn write_cosmic_cursor(theme: &str, size: u32) {
+    let Some(base) = cosmic_config_dir() else { return };
+    let theme_ron = if theme.trim().is_empty() {
+        "None".to_string()
+    } else {
+        format!("Some({})", ron_quote(theme.trim()))
+    };
+    let size_ron = format!("Some({size})");
+    for variant in ["com.system76.CosmicTheme.Dark/v1", "com.system76.CosmicTheme.Light/v1"] {
+        write_cosmic_entry(&base.join(variant), "cursor_theme", &theme_ron);
+    }
+    write_cosmic_entry(&base.join("com.system76.CosmicComp/v1"), "cursor_size", &size_ron);
+}
+
+fn write_cosmic_icon_theme(theme: &str) {
+    if theme.trim().is_empty() {
+        return;
+    }
+    let Some(base) = cosmic_config_dir() else { return };
+    let ron = ron_quote(theme.trim());
+    for variant in ["com.system76.CosmicTheme.Dark/v1", "com.system76.CosmicTheme.Light/v1"] {
+        write_cosmic_entry(&base.join(variant), "icon_theme", &ron);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{px_to_pt, text_size_label};
+    use super::{InterfaceGSettings, parse_interface_gsettings, px_to_pt, ron_quote, text_size_label};
+
+    #[test]
+    fn parse_interface_gsettings_reads_all_fields_and_defaults() {
+        let sample = "\
+org.gnome.desktop.interface color-scheme 'prefer-dark'
+org.gnome.desktop.interface cursor-size 24
+org.gnome.desktop.interface cursor-theme 'MacTahoe-shadow'
+org.gnome.desktop.interface font-name 'SF Pro Text 9.75'
+org.gnome.desktop.interface icon-theme 'WhiteSur-yaru-dark'
+org.gnome.desktop.interface monospace-font-name 'SF Mono 10'
+org.gnome.desktop.wm.preferences theme 'ignored'
+";
+        let got = parse_interface_gsettings(sample);
+        assert_eq!(
+            got,
+            InterfaceGSettings {
+                dark: true,
+                ui_font: "SF Pro Text".into(),
+                mono_font: "SF Mono".into(),
+                icon_theme: "WhiteSur-yaru-dark".into(),
+                cursor_theme: "MacTahoe-shadow".into(),
+                cursor_size: 24,
+            }
+        );
+
+        let typed = "\
+org.gnome.desktop.interface color-scheme 'prefer-light'
+org.gnome.desktop.interface cursor-size uint32 48
+org.gnome.desktop.interface font-name 'Inter'
+";
+        let got2 = parse_interface_gsettings(typed);
+        assert!(!got2.dark);
+        assert_eq!(got2.cursor_size, 48);
+        assert_eq!(got2.ui_font, "Inter");
+
+        assert_eq!(parse_interface_gsettings(""), InterfaceGSettings::default());
+        assert_eq!(parse_interface_gsettings("").cursor_size, 24);
+    }
+
+    #[test]
+    fn ron_quote_escapes_quotes_and_backslashes() {
+        assert_eq!(ron_quote("MacTahoe-shadow"), "\"MacTahoe-shadow\"");
+        assert_eq!(ron_quote("A\"B\\C"), "\"A\\\"B\\\\C\"");
+    }
 
     #[test]
     fn text_size_pt_conversion_and_labels() {

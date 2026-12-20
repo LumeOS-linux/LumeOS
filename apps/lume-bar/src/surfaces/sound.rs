@@ -15,7 +15,7 @@ use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Length, Padding};
 use cosmic::widget::{self, container, mouse_area, svg, text};
 use lume_settings_core::audio::{self as notif_audio, NotificationAudio, SinkIconKind};
-use lume_shell_core::{audio, buds, icons, observer, shell};
+use lume_shell_core::{audio, buds, observer, shell};
 
 use super::devices::{self, buds::buds_view};
 use super::kit::{self, KNOB, PAD};
@@ -61,6 +61,9 @@ pub struct Sound {
     notif_preview: bool,
     /// Moved or toggled since the opening: the read coming late loses.
     notif_touched: bool,
+    /// True between `on_open` and `on_close`; stops `view()` during close
+    /// fade-out (`popover_anim`) from re-enabling Buds watching.
+    open: bool,
     /// What Buds watching was last asked for while open (SoundPopover.qml
     /// `Buds.watching: open && budsOut`, followed as the output changes).
     watching: Cell<Option<bool>>,
@@ -146,6 +149,7 @@ impl Surface for Sound {
     const NAMESPACE: &'static str = "lume_sound_popover";
     type Msg = Msg;
     const WIDTH: f32 = 290.0;
+    const SERVICES: &'static [&'static str] = &["audio", "bt"];
 
     fn on_warm(&mut self, _: &Shared) -> Task<Msg> {
         cosmic::task::future(async {
@@ -161,6 +165,7 @@ impl Surface for Sound {
         self.group_drag = None;
         self.notif_preview = false;
         self.notif_touched = false;
+        self.open = true;
         self.watching.set(None);
         self.watch_buds(buds_out(shared));
         // The level lives in WirePlumber's metadata: refresh silently on each opening.
@@ -171,8 +176,9 @@ impl Surface for Sound {
     }
 
     fn on_close(&mut self) {
+        self.open = false;
         buds::set_watching(false);
-        self.watching.set(None);
+        self.watching.set(Some(false));
     }
 
     fn update(&mut self, msg: Msg, cx: &mut Cx) -> Task<Msg> {
@@ -389,9 +395,10 @@ impl Sound {
 
     /// The Buds' battery and noise mode are read while they show here.
     fn watch_buds(&self, on: bool) {
-        if self.watching.get() != Some(on) {
-            self.watching.set(Some(on));
-            buds::set_watching(on);
+        let want = self.open && on;
+        if self.watching.get() != Some(want) {
+            self.watching.set(Some(want));
+            buds::set_watching(want);
         }
     }
 }
@@ -474,8 +481,8 @@ fn app_icon<M: 'static>(look: &Look, g: &Group) -> Element<'static, M> {
     let fade = if g.muted { 0.4_f32 } else { 1.0 };
     g.icon
         .as_deref()
-        .and_then(icons::lookup)
-        .or_else(|| g.binary.as_deref().and_then(icons::for_class))
+        .and_then(crate::icon_cache::lookup)
+        .or_else(|| g.binary.as_deref().and_then(crate::icon_cache::for_class))
         .map(|p| -> Element<'static, M> {
             if p.extension().is_some_and(|e| e == "svg") {
                 svg(svg::Handle::from_path(p)).width(18).height(18).opacity(fade).into()
@@ -557,5 +564,27 @@ mod tests {
         assert_eq!(firefox.volume, 0.8, "the loudest stands for the app");
         assert!(!firefox.muted, "muted only when every stream is");
         assert!(g[0].muted && g[0].key == "mpv");
+    }
+
+    #[test]
+    fn watch_buds_stays_off_after_close_during_fade() {
+        let mut sound = Sound::default();
+        // Closed initially: even if view runs while parked, watching stays off.
+        sound.watch_buds(true);
+        assert_eq!(sound.watching.get(), Some(false));
+
+        // Open with Buds as default output: watching turns on.
+        sound.open = true;
+        sound.watching.set(None);
+        sound.watch_buds(true);
+        assert_eq!(sound.watching.get(), Some(true));
+
+        // Close starts: on_close turns watching off; a view rendered during the
+        // close fade-out must not re-enable it.
+        sound.on_close();
+        assert!(!sound.open);
+        assert_eq!(sound.watching.get(), Some(false));
+        sound.watch_buds(true);
+        assert_eq!(sound.watching.get(), Some(false));
     }
 }

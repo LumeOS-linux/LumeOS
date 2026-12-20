@@ -1,0 +1,502 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Wire protocol for `$XDG_RUNTIME_DIR/lume-comp.sock` (newline-delimited JSON).
+//!
+//! Matches `lume-comp/src/lume/ipc.rs` byte-for-byte:
+//! - `{"op":"snapshot"}` -> `{"ok":true,"state":<WmState>}`
+//! - `{"op":"subscribe"}` -> streams `{"event":"state","state":<WmState>}` and
+//!   `{"event":"touch_gesture","gesture":<TouchGesture>}`
+//! - `{"op":"action","action":<WmAction>}` -> `{"ok":true}` or `{"ok":false,"error":"..."}`
+
+use serde::{Deserialize, Serialize};
+
+/// Client-to-compositor IPC request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WmRequest {
+    Snapshot,
+    Subscribe,
+    Action { action: WmAction },
+}
+
+/// Single-line response to `snapshot` or `action`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WmResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<WmState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Streaming event emitted after `{"op":"subscribe"}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum WmEvent {
+    State { state: WmState },
+    TouchGesture { gesture: TouchGesture },
+}
+
+/// Complete compositor state snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WmState {
+    #[serde(default)]
+    pub compositor: String,
+    #[serde(default)]
+    pub outputs: Vec<WmOutput>,
+    #[serde(default)]
+    pub workspaces: Vec<WmWorkspace>,
+    #[serde(default)]
+    pub windows: Vec<WmWindow>,
+    #[serde(default)]
+    pub focused_output: String,
+    #[serde(default)]
+    pub focused_window: Option<String>,
+}
+
+impl WmState {
+    /// Returns the currently focused output, falling back to the first output.
+    pub fn focused_output_ref(&self) -> Option<&WmOutput> {
+        self.outputs
+            .iter()
+            .find(|o| o.focused || (!self.focused_output.is_empty() && o.name == self.focused_output))
+            .or_else(|| self.outputs.first())
+    }
+}
+
+/// Available display mode reported by a compositor output.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WmOutputMode {
+    pub width: i32,
+    pub height: i32,
+    pub refresh_mhz: u32,
+}
+
+/// Connected compositor output / monitor.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WmOutput {
+    #[serde(default)]
+    pub id: i32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub make: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub serial: String,
+    #[serde(default)]
+    pub x: i32,
+    #[serde(default)]
+    pub y: i32,
+    #[serde(default)]
+    pub width: i32,
+    #[serde(default)]
+    pub height: i32,
+    #[serde(default)]
+    pub refresh_hz: f64,
+    #[serde(default)]
+    pub scale: f64,
+    #[serde(default)]
+    pub transform: i32,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub active_workspace: i32,
+    #[serde(default)]
+    pub modes: Vec<WmOutputMode>,
+}
+
+impl WmOutput {
+    /// Logical `(width, height)` with scale and rotation transform applied.
+    pub fn logical_size(&self) -> (f64, f64) {
+        let scale = if self.scale.is_finite() && self.scale > 0.0 { self.scale } else { 1.0 };
+        let rotated = self.transform.rem_euclid(2) == 1;
+        let (w, h) = if rotated {
+            (f64::from(self.height), f64::from(self.width))
+        } else {
+            (f64::from(self.width), f64::from(self.height))
+        };
+        if w <= 0.0 || h <= 0.0 {
+            return (1920.0, 1080.0);
+        }
+        (w / scale, h / scale)
+    }
+}
+
+/// Workspace owned by an output.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WmWorkspace {
+    #[serde(default)]
+    pub id: i32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub windows: i32,
+}
+
+/// Mapped toplevel window.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WmWindow {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub app_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub workspace_id: i32,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub x: i32,
+    #[serde(default)]
+    pub y: i32,
+    #[serde(default)]
+    pub width: i32,
+    #[serde(default)]
+    pub height: i32,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub floating: bool,
+    #[serde(default)]
+    pub fullscreen: bool,
+    #[serde(default)]
+    pub minimized: bool,
+}
+
+/// Desired output configuration sent via [`WmAction::SetOutputs`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WmOutputSpec {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub refresh_mhz: u32,
+    pub scale: f64,
+    pub transform: i32,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+/// Action sent from shell/apps to the compositor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WmAction {
+    FocusWorkspace { id: i32 },
+    FocusWindow { id: String },
+    CloseWindow { id: String },
+    MinimizeWindow { id: String },
+    ToggleFloat { id: String },
+    ToggleFullscreen { id: String },
+    Exec { cmd: String },
+    SetTheme { dark: bool, accent: String },
+    SetBlur { enabled: bool },
+    SetAnimations { enabled: bool },
+    SetOutputs { outputs: Vec<WmOutputSpec> },
+    MoveWindowToWorkspace { id: String, workspace: i32 },
+    RestoreWindow { id: String },
+    SetInput {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kb_layout: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kb_variant: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kb_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kb_options: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat_rate: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat_delay: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accel_profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accel_speed: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left_handed: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        natural_scroll: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tap_to_click: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disable_while_typing: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scroll_factor: Option<f64>,
+    },
+    SetDecorations {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rounding: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        border_size: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shadow: Option<bool>,
+        /// How strong the shadow of the focused window is: 0 is none, 50 the
+        /// compositor's own and 100 twice as opaque.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shadow_focused: Option<u8>,
+        /// The same for all the other windows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shadow_unfocused: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ssd_enabled: Option<bool>,
+    },
+}
+
+/// Touchpad / touchscreen gesture event streamed by `lume-comp`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct TouchGesture {
+    /// One of `"edge_bottom_up"`, `"edge_top_left_down"`, `"edge_top_right_down"`,
+    /// `"swipe_3_left"`, `"swipe_3_right"`, `"swipe_3_up"`, `"pinch_4_in"`, `"pinch_4_out"`.
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub progress: f32,
+}
+
+impl<'de> Deserialize<'de> for TouchGesture {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum WireGesture {
+            Kind(String),
+            Full {
+                #[serde(default)]
+                kind: String,
+                #[serde(default)]
+                output: String,
+                #[serde(default)]
+                progress: f32,
+            },
+        }
+        match WireGesture::deserialize(deserializer)? {
+            WireGesture::Kind(kind) => Ok(Self { kind, output: String::new(), progress: 1.0 }),
+            WireGesture::Full { kind, output, progress } => Ok(Self { kind, output, progress }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_wm_action_variants_roundtrip() {
+        let set_outputs = WmAction::SetOutputs {
+            outputs: vec![
+                WmOutputSpec {
+                    name: "DP-1".into(),
+                    x: 0,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                    refresh_mhz: 120_000,
+                    scale: 1.25,
+                    transform: 0,
+                    disabled: false,
+                },
+                WmOutputSpec {
+                    name: "eDP-1".into(),
+                    x: 2048,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    refresh_mhz: 60_000,
+                    scale: 1.0,
+                    transform: 1,
+                    disabled: true,
+                },
+            ],
+        };
+        let move_ws = WmAction::MoveWindowToWorkspace { id: "win-42".into(), workspace: 3 };
+        let restore = WmAction::RestoreWindow { id: "win-42".into() };
+        let set_input = WmAction::SetInput {
+            kb_layout: Some("br".into()),
+            kb_variant: Some("abnt2".into()),
+            kb_model: Some("pc105".into()),
+            kb_options: Some("compose:ralt".into()),
+            repeat_rate: Some(30),
+            repeat_delay: Some(400),
+            accel_profile: Some("flat".into()),
+            accel_speed: Some(0.3),
+            left_handed: Some(false),
+            natural_scroll: Some(true),
+            tap_to_click: Some(false),
+            disable_while_typing: Some(true),
+            scroll_factor: Some(1.25),
+        };
+        let set_decorations = WmAction::SetDecorations {
+            rounding: Some(14),
+            border_size: Some(2),
+            shadow: Some(true),
+            shadow_focused: Some(80),
+            shadow_unfocused: Some(0),
+            ssd_enabled: Some(true),
+        };
+
+        for action in [&set_outputs, &move_ws, &restore, &set_input, &set_decorations] {
+            let json = serde_json::to_string(action).unwrap();
+            let decoded: WmAction = serde_json::from_str(&json).unwrap();
+            assert_eq!(&decoded, action);
+        }
+
+        // Verify wire tags, skip_serializing_if, and #[serde(default)] behavior.
+        assert_eq!(
+            serde_json::to_string(&move_ws).unwrap(),
+            r#"{"type":"move_window_to_workspace","id":"win-42","workspace":3}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&restore).unwrap(),
+            r#"{"type":"restore_window","id":"win-42"}"#
+        );
+        let sparse_input: WmAction =
+            serde_json::from_str(r#"{"type":"set_input","natural_scroll":true}"#).unwrap();
+        assert_eq!(
+            sparse_input,
+            WmAction::SetInput {
+                kb_layout: None,
+                kb_variant: None,
+                kb_model: None,
+                kb_options: None,
+                repeat_rate: None,
+                repeat_delay: None,
+                accel_profile: None,
+                accel_speed: None,
+                left_handed: None,
+                natural_scroll: Some(true),
+                tap_to_click: None,
+                disable_while_typing: None,
+                scroll_factor: None,
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&sparse_input).unwrap(),
+            r#"{"type":"set_input","natural_scroll":true}"#
+        );
+        let sparse_deco = WmAction::SetDecorations {
+            rounding: Some(16),
+            border_size: None,
+            shadow: None,
+            shadow_focused: None,
+            shadow_unfocused: None,
+            ssd_enabled: Some(false),
+        };
+        assert_eq!(
+            serde_json::to_string(&sparse_deco).unwrap(),
+            r#"{"type":"set_decorations","rounding":16,"ssd_enabled":false}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<WmAction>(r#"{"type":"set_decorations","rounding":16,"ssd_enabled":false}"#)
+                .unwrap(),
+            sparse_deco
+        );
+        let shadows = WmAction::SetDecorations {
+            rounding: None,
+            border_size: None,
+            shadow: None,
+            shadow_focused: Some(100),
+            shadow_unfocused: Some(0),
+            ssd_enabled: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&shadows).unwrap(),
+            r#"{"type":"set_decorations","shadow_focused":100,"shadow_unfocused":0}"#
+        );
+
+        // A compositor from before the strengths reads what this sends, and the rest of the message
+        // stays; what an older app sends still reads here.
+        #[derive(Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Before {
+            SetDecorations {
+                #[serde(default)]
+                rounding: Option<u8>,
+                #[serde(default)]
+                border_size: Option<u8>,
+                #[serde(default)]
+                shadow: Option<bool>,
+                #[serde(default)]
+                ssd_enabled: Option<bool>,
+            },
+        }
+        let everything = WmAction::SetDecorations {
+            rounding: Some(9),
+            border_size: Some(1),
+            shadow: Some(true),
+            shadow_focused: Some(100),
+            shadow_unfocused: Some(0),
+            ssd_enabled: Some(false),
+        };
+        assert_eq!(
+            serde_json::from_str::<Before>(&serde_json::to_string(&everything).unwrap()).unwrap(),
+            Before::SetDecorations {
+                rounding: Some(9),
+                border_size: Some(1),
+                shadow: Some(true),
+                ssd_enabled: Some(false),
+            }
+        );
+        let old = serde_json::to_string(&Before::SetDecorations {
+            rounding: Some(9),
+            border_size: None,
+            shadow: Some(false),
+            ssd_enabled: None,
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<WmAction>(&old).unwrap(),
+            WmAction::SetDecorations {
+                rounding: Some(9),
+                border_size: None,
+                shadow: Some(false),
+                shadow_focused: None,
+                shadow_unfocused: None,
+                ssd_enabled: None,
+            }
+        );
+        let default_disabled: WmAction = serde_json::from_str(
+            r#"{"type":"set_outputs","outputs":[{"name":"eDP-1","x":0,"y":0,"width":1920,"height":1080,"refresh_mhz":60000,"scale":1.0,"transform":0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            default_disabled,
+            WmAction::SetOutputs {
+                outputs: vec![WmOutputSpec {
+                    name: "eDP-1".into(),
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                    refresh_mhz: 60_000,
+                    scale: 1.0,
+                    transform: 0,
+                    disabled: false,
+                }],
+            }
+        );
+
+        // TouchGesture accepts both string form (lume-comp) and struct form.
+        let ev_str: WmEvent =
+            serde_json::from_str(r#"{"event":"touch_gesture","gesture":"edge_bottom_up"}"#).unwrap();
+        assert_eq!(
+            ev_str,
+            WmEvent::TouchGesture {
+                gesture: TouchGesture {
+                    kind: "edge_bottom_up".into(),
+                    output: String::new(),
+                    progress: 1.0,
+                },
+            }
+        );
+    }
+}

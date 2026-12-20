@@ -1,3 +1,4 @@
+use super::take_where;
 use crate::{
     Control,
     event_loop::popup::{self, PopupManager},
@@ -12,8 +13,10 @@ use crate::{
         Event,
         wayland::{
             handlers::{
-                wp_fractional_scaling::FractionalScalingManager,
-                wp_viewporter::ViewporterState,
+                wp_fractional_scaling::{
+                    FractionalScalingManager, SurfaceFractionalScale,
+                },
+                wp_viewporter::{SurfaceViewport, ViewporterState},
             },
             sctk_event::{LayerSurfaceEventVariant, SctkEvent},
         },
@@ -110,13 +113,11 @@ use wayland_protocols::{
         ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
     },
     wp::{
-        fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1,
         keyboard_shortcuts_inhibit::zv1::client::{
             zwp_keyboard_shortcuts_inhibit_manager_v1,
             zwp_keyboard_shortcuts_inhibitor_v1,
         },
         text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3,
-        viewporter::client::wp_viewport::WpViewport,
     },
     xdg::shell::client::{xdg_surface::XdgSurface, xdg_toplevel::XdgToplevel},
 };
@@ -188,7 +189,7 @@ impl SctkSeat {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SctkLayerSurface {
     pub(crate) id: core::window::Id,
     pub(crate) surface: LayerSurface,
@@ -201,7 +202,7 @@ pub struct SctkLayerSurface {
     pub(crate) last_configure: Option<LayerSurfaceConfigure>,
     pub(crate) _pending_requests:
         Vec<platform_specific::wayland::layer_surface::Action>,
-    pub(crate) wp_fractional_scale: Option<WpFractionalScaleV1>,
+    pub(crate) wp_fractional_scale: Option<SurfaceFractionalScale>,
     pub(crate) common: Arc<Mutex<Common>>,
 }
 
@@ -267,7 +268,7 @@ impl CommonSurface {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Common {
     pub(crate) fractional_scale: Option<f64>,
     pub(crate) has_focus: bool,
@@ -275,7 +276,7 @@ pub struct Common {
     pub(crate) ime_size: LogicalSize<u32>,
     pub(crate) size: LogicalSize<u32>,
     pub(crate) requested_size: (Option<u32>, Option<u32>),
-    pub(crate) wp_viewport: Option<WpViewport>,
+    pub(crate) wp_viewport: Option<SurfaceViewport>,
 }
 
 impl Default for Common {
@@ -306,7 +307,7 @@ pub struct SctkLockSurface {
     pub(crate) id: core::window::Id,
     pub(crate) session_lock_surface: SessionLockSurface,
     pub(crate) last_configure: Option<SessionLockSurfaceConfigure>,
-    pub(crate) wp_fractional_scale: Option<WpFractionalScaleV1>,
+    pub(crate) wp_fractional_scale: Option<SurfaceFractionalScale>,
     pub(crate) common: Arc<Mutex<Common>>,
     pub(crate) output: WlOutput,
 }
@@ -404,6 +405,17 @@ pub(crate) enum FrameStatus {
     Ready,
 }
 
+pub(crate) struct BlurSurface {
+    pub surface: ExtBackgroundEffectSurfaceV1,
+    pub rects: Vec<(i32, i32, i32, i32)>,
+}
+
+impl BlurSurface {
+    pub(crate) fn destroy(self) {
+        self.surface.destroy();
+    }
+}
+
 /// Wrapper to carry sctk state.
 pub struct SctkState {
     pub(crate) connection: Connection,
@@ -417,8 +429,6 @@ pub struct SctkState {
     pub(crate) overlap_notifications:
         HashMap<ObjectId, ZcosmicOverlapNotificationV1>,
 
-    /// all present outputs
-    pub(crate) outputs: Vec<WlOutput>,
     // though (for now) only one seat will be active in an iced application at a time, all ought to be tracked
     // Active seat is the first seat in the list
     pub(crate) seats: Vec<SctkSeat>,
@@ -432,7 +442,7 @@ pub struct SctkState {
     pub(crate) popmgr: PopupManager,
     pub(crate) subsurfaces: Vec<SctkSubsurface>,
     pub(crate) lock_surfaces: Vec<SctkLockSurface>,
-    pub(crate) blur_surfaces: HashMap<core::window::Id, ExtBackgroundEffectSurfaceV1>,
+    pub(crate) blur_surfaces: HashMap<core::window::Id, BlurSurface>,
     pub(crate) corner_radii: HashMap<core::window::Id, (SctkCornerRadius, Option<CornerRadius>)>,
     pub(crate) touch_points: HashMap<touch::Finger, (WlSurface, Point)>,
     /// List of layer surfaces whose keyboard leave was ignored because focus moved
@@ -473,9 +483,9 @@ pub struct SctkState {
     pub(crate) session_lock: Option<SessionLock>,
     pub(crate) id_map: HashMap<ObjectId, core::window::Id>,
     pub(crate) cursor_requests: HashMap<ObjectId, CursorRequest>,
-    pub(crate) to_commit: HashMap<core::window::Id, WlSurface>,
-    pub(crate) destroyed: HashSet<core::window::Id>,
-    pub(crate) pending_popup: Option<(SctkPopupSettings, usize)>,
+    /// Surfaces that closed and whose window is still to be dropped.
+    pub(crate) destroyed: HashSet<ObjectId>,
+    pub(crate) pending_popup: Option<PendingPopup>,
     pub(crate) overlap_notify: Option<OverlapNotifyV1>,
     pub(crate) toplevel_info: Option<ToplevelInfoState>,
     pub(crate) toplevel_manager: Option<ToplevelManagerState>,
@@ -571,6 +581,16 @@ pub(crate) fn receive_frame(
 ) {
     let e = frame_status.entry(s.id()).or_insert(FrameStatus::Received);
     if matches!(e, FrameStatus::RequestedRedraw) {
+        *e = FrameStatus::Ready;
+    }
+}
+
+/// lume: as if the frame callback had come, for who waits for one.
+pub(crate) fn draw_now(
+    frame_status: &mut HashMap<ObjectId, FrameStatus>,
+    surface: &ObjectId,
+) {
+    if let Some(e) = frame_status.get_mut(surface) {
         *e = FrameStatus::Ready;
     }
 }
@@ -947,7 +967,7 @@ impl SctkState {
                 fsm.fractional_scaling(popup.wl_surface(), &self.queue_handle)
             });
         let mut common: Common = LogicalSize::new(size.0, size.1).into();
-        common.wp_viewport = wp_viewport;
+        common.wp_viewport = wp_viewport.map(SurfaceViewport::from);
         let common = Arc::new(Mutex::new(common));
         let positioner = Arc::new(positioner);
 
@@ -963,7 +983,8 @@ impl SctkState {
             },
             last_configure: None,
             _pending_requests: Default::default(),
-            wp_fractional_scale,
+            wp_fractional_scale: wp_fractional_scale
+                .map(SurfaceFractionalScale::from),
             common: common.clone(),
             close_with_children: settings.close_with_children,
         });
@@ -1095,7 +1116,7 @@ impl SctkState {
             size.1.unwrap_or(1),
         ));
         common.requested_size = size;
-        common.wp_viewport = wp_viewport;
+        common.wp_viewport = wp_viewport.map(SurfaceViewport::from);
         let common = Arc::new(Mutex::new(common));
         self.layer_surfaces.push(SctkLayerSurface {
             id,
@@ -1109,7 +1130,8 @@ impl SctkState {
             exclusive_zone,
             last_configure: None,
             _pending_requests: Vec::new(),
-            wp_fractional_scale,
+            wp_fractional_scale: wp_fractional_scale
+                .map(SurfaceFractionalScale::from),
             common: common.clone(),
         });
         if let Some(corners) = self.pending_corner_radius.remove(&id) {
@@ -1150,13 +1172,14 @@ impl SctkState {
                     fsm.fractional_scaling(&wl_surface, &self.queue_handle)
                 });
             let mut common = Common::from(LogicalSize::new(1, 1));
-            common.wp_viewport = wp_viewport;
+            common.wp_viewport = wp_viewport.map(SurfaceViewport::from);
             let common = Arc::new(Mutex::new(common));
             self.lock_surfaces.push(SctkLockSurface {
                 id,
                 session_lock_surface: session_lock_surface.clone(),
                 last_configure: None,
-                wp_fractional_scale,
+                wp_fractional_scale: wp_fractional_scale
+                    .map(SurfaceFractionalScale::from),
                 common: common.clone(),
                 output: output.clone(),
             });
@@ -1204,42 +1227,16 @@ impl SctkState {
                             }
                         },
                         platform_specific::wayland::layer_surface::Action::Destroy(id) => {
-                            if let Some(id) = self.layer_surfaces.iter().find_map(|l| if l.id == id {self.popmgr.popups().find_map(|p| (p.data.parent.wl_surface() == l.surface.wl_surface()).then(|| p.data.id))} else {None}).clone() {
-                                _ = self.handle_action(Action::Popup(platform_specific::wayland::popup::Action::Destroy { id }));
+                            self.forget_pending(id);
+                            if let Some(surface) = self.layer_surfaces.iter().find(|l| l.id == id).map(|l| l.surface.wl_surface().clone()) {
+                                _ = self.close_popups(&surface);
                             }
                             if let Some(i) = self.layer_surfaces.iter().position(|l| l.id == id) {
                                 let l = self.layer_surfaces.remove(i);
-                                _ = self.kbd_leave_to_own_popup.remove(&l.surface.wl_surface().id());
-
-                                if let Some(blurred) = self.blur_surfaces.remove(&l.id) {
-                                    blurred.destroy();
-                                }
-                                _ = self.corner_radii.remove(&id);
-
-                                let (removed, remaining): (Vec<_>, Vec<_>) =  self
-                                    .subsurfaces
-                                    .drain(..)
-                                    .partition(|s| {
-                                        s.instance.parent == *l.surface.wl_surface()
-                                    });
-
-                                self.subsurfaces = remaining;
-                                for s in removed
-                                {
-                                    crate::subsurface_widget::remove_iced_subsurface(
-                                        &s.instance.wl_surface,
-                                    );
-                                    send_event(&self.events_sender, &self.proxy,
-                                        SctkEvent::SubsurfaceEvent( crate::sctk_event::SubsurfaceEventVariant::Destroyed(s.instance) )
-                                    );
-                                }
-
-                                if let Some(destroyed) = self.id_map.remove(&l.surface.wl_surface().id()) {
-                                    _ = self.destroyed.insert(destroyed);
-                                }
+                                self.forget_surface(l.id, l.surface.wl_surface());
 
                                 send_event(&self.events_sender, &self.proxy, SctkEvent::LayerSurfaceEvent {
-                                            variant: LayerSurfaceEventVariant::Done,
+                                            variant: LayerSurfaceEventVariant::Done { asked: true },
                                             id: l.surface.wl_surface().clone(),
                                     }
                                 );
@@ -1249,8 +1246,6 @@ impl SctkState {
                             if let Some(layer_surface) = self.layer_surfaces.iter_mut().find(|l| l.id == id) {
                                 layer_surface.anchor = anchor;
                                 layer_surface.surface.set_anchor(anchor);
-                                _ = self.to_commit.insert(id, layer_surface.surface.wl_surface().clone());
-
                             }
                         }
                         platform_specific::wayland::layer_surface::Action::ExclusiveZone {
@@ -1260,7 +1255,6 @@ impl SctkState {
                             if let Some(layer_surface) = self.layer_surfaces.iter_mut().find(|l| l.id == id) {
                                 layer_surface.exclusive_zone = exclusive_zone;
                                 layer_surface.surface.set_exclusive_zone(exclusive_zone);
-                                _ = self.to_commit.insert(id, layer_surface.surface.wl_surface().clone());
                             }
                         },
                         platform_specific::wayland::layer_surface::Action::Margin {
@@ -1270,15 +1264,12 @@ impl SctkState {
                             if let Some(layer_surface) = self.layer_surfaces.iter_mut().find(|l| l.id == id) {
                                 layer_surface.margin = margin;
                                 layer_surface.surface.set_margin(margin.top, margin.right, margin.bottom, margin.left);
-                                _ = self.to_commit.insert(id, layer_surface.surface.wl_surface().clone());
                             }
                         },
                         platform_specific::wayland::layer_surface::Action::KeyboardInteractivity { id, keyboard_interactivity } => {
                             if let Some(layer_surface) = self.layer_surfaces.iter_mut().find(|l| l.id == id) {
                                 layer_surface.keyboard_interactivity = keyboard_interactivity;
                                 layer_surface.surface.set_keyboard_interactivity(keyboard_interactivity);
-                                _ = self.to_commit.insert(id, layer_surface.surface.wl_surface().clone());
-
                             }
                         },
                         platform_specific::wayland::layer_surface::Action::InputZone { id, zone } => {
@@ -1301,15 +1292,12 @@ impl SctkState {
                                 } else{
                                     layer_surface.surface.set_input_region(None);
                                 }
-                                _ = self.to_commit.insert(id, layer_surface.surface.wl_surface().clone());
                             }
                         }
                         platform_specific::wayland::layer_surface::Action::Layer { id, layer } => {
                             if let Some(layer_surface) = self.layer_surfaces.iter_mut().find(|l| l.id == id) {
                                 layer_surface.layer = layer;
                                 layer_surface.surface.set_layer(layer);
-                                _ = self.to_commit.insert(id, layer_surface.surface.wl_surface().clone());
-
                             }
                         },
                         platform_specific::wayland::layer_surface::Action::Padding { id, padding } => {
@@ -1329,7 +1317,6 @@ impl SctkState {
                                         } else {
                                             manager.unset_show_on_lock(wlr);
                                         }
-                                        _ = self.to_commit.insert(id, layer_surface.surface.wl_surface().clone());
                                     }
                                 }
                             }
@@ -1398,47 +1385,69 @@ impl SctkState {
                             let to_destroy = if settings.grab {
                                 if let Some((grab_chain, p_i)) = self.popmgr.active_grab().and_then(|g| self.popmgr.chain_for_popup(g.popup.wl_surface())) {
 
-                                    if let Some(pos) = grab_chain.iter().position(|p| p.data.id  == settings.parent) {
+                                    if let Some(parent) = grab_chain.iter().find(|p| p.data.id  == settings.parent) {
                                         // destroy children of parent
-                                        grab_chain.get(pos + 1).map(|g| g.data.id)
+                                        self.popmgr.opened_from(parent.popup.wl_surface())
                                     }
                                     else {
                                         // destroy whole chain...
-                                        grab_chain.get(0).map(|g| g.data.id)
+                                        grab_chain.first().map(|g| g.data.id).into_iter().collect()
                                     }
                                 } else {
-                                    None
+                                    Vec::new()
                                 }
                             } else {
-                                None
+                                Vec::new()
                             };
-                            if let Some(to_destroy) = to_destroy {
-                                _ = self.destroy_popup(to_destroy, true);
+                            for to_destroy in to_destroy.into_iter().rev() {
+                                // One may have gone with another.
+                                if self.popmgr.popup_id(to_destroy).is_some() {
+                                    _ = self.destroy_popup(to_destroy, true, settings.id);
+                                }
                             }
 
                             if self.popmgr.popup_id(settings.id).is_some() {
-                                let _  = self.handle_action(Action::Popup(platform_specific::wayland::popup::Action::Destroy { id: settings.id }));
+                                _ = self.destroy_popup(settings.id, false, settings.id);
                             }
-                            if self.pending_popup.replace((settings, 0)).is_none() {
+                            let pending = PendingPopup {
+                                parent: self.surface_of(settings.parent),
+                                settings,
+                                attempt: 0,
+                            };
+                            let popup = pending.settings.id;
+                            let replaced = self.pending_popup.replace(pending);
+                            if let Some(replaced) = &replaced
+                                && replaced.settings.id != popup
+                            {
+                                self.forget_pending(replaced.settings.id);
+                            }
+                            if replaced.is_none() {
                                 let timer = cctk::sctk::reexports::calloop::timer::Timer::from_duration(Duration::from_millis(30));
                                 let queue_handle = self.queue_handle.clone();
                                 _ = self.loop_handle.insert_source(timer, move |_, _, state| {
-                                    let Some((settings, attempt)) = state.pending_popup.take() else {
+                                    let Some(pending) = state.pending_popup.take() else {
                                         return TimeoutAction::Drop;
                                     };
+                                    if pending.is_orphan(state.surface_of(pending.settings.parent).as_ref()) {
+                                        state.forget_pending(pending.settings.id);
+                                        return TimeoutAction::Drop;
+                                    }
+                                    let PendingPopup { settings, attempt, parent } = pending;
                                     // check if the mismatch still exists...
                                     if !state.destroyed.is_empty() || state.popmgr.popup_id(settings.id).is_some_and(|p|
                                     state.popmgr.popups().any(|parent| parent.popup.wl_surface() == p.data.parent.wl_surface() && parent.data.id == settings.parent))
                                     {
                                         if attempt < 5 {
-                                            state.pending_popup = Some((settings, attempt+1));
+                                            state.pending_popup = Some(PendingPopup { settings, attempt: attempt + 1, parent });
                                             TimeoutAction::ToDuration(Duration::from_millis(30))
                                         }
                                         else {
+                                            state.forget_pending(settings.id);
                                             TimeoutAction::Drop
                                         }
                                     } else {
                                         let parent_window = settings.parent;
+                                        let popup = settings.id;
                                         match state.get_popup(settings) {
                                             Ok((id, parent_id, toplevel_id, surface, common)) => {
                                                 let wl_surface = surface.wl_surface().clone();
@@ -1450,6 +1459,7 @@ impl SctkState {
                                             }
                                             Err(err) => {
                                                 log::error!("Failed to create popup. {err:?}");
+                                                state.forget_pending(popup);
                                             }
                                         };
                                         TimeoutAction::Drop
@@ -1458,6 +1468,9 @@ impl SctkState {
                             }
                         } else {
                             let parent_window = settings.parent;
+                            let popup = settings.id;
+                            // Or it would be created once more.
+                            _ = cancel_pending(&mut self.pending_popup, popup);
                             match self.get_popup(settings) {
                                 Ok((id, parent_id, toplevel_id, surface, common)) => {
                                     let wl_surface = surface.wl_surface().clone();
@@ -1471,6 +1484,7 @@ impl SctkState {
                                 }
                                 Err(err) => {
                                     log::error!("Failed to create popup. {err:?}");
+                                    self.forget_pending(popup);
                                 }
                             }
                         }
@@ -1478,7 +1492,8 @@ impl SctkState {
                     // XXX popup destruction must be done carefully
                     // first destroy the uppermost popup, then work down to the requested popup
                     platform_specific::wayland::popup::Action::Destroy { id } => {
-                        if let Some(value) = self.destroy_popup(id, false) {
+                        self.forget_pending(id);
+                        if let Some(value) = self.destroy_popup(id, false, id) {
                             return value;
                         }
                     },
@@ -1644,8 +1659,9 @@ impl SctkState {
                                 SctkEvent::SubsurfaceEvent( crate::sctk_event::SubsurfaceEventVariant::Destroyed(s.instance) )
                             );
                         }
-                        if let Some(id) = self.id_map.remove(&surface.session_lock_surface.wl_surface().id()) {
-                            _ = self.destroyed.insert(id);
+                        let surface_id = surface.session_lock_surface.wl_surface().id();
+                        if self.id_map.remove(&surface_id).is_some() {
+                            _ = self.destroyed.insert(surface_id);
                         }
 
                         send_event(&self.events_sender, &self.proxy, SctkEvent::SessionLockSurfaceDone { surface: surface.session_lock_surface.wl_surface().clone() });
@@ -1872,17 +1888,135 @@ impl SctkState {
                 };
                 self.apply_blur(id, rectangles, &s)
             },
+            // Done by the thread that presents the windows (`run_action`).
+            Action::Motion(..) => {}
         };
         Ok(())
     }
 
+    /// lume: lets go of what is kept for a layer surface or a popup that
+    /// closes, whoever closed it, and of its subsurfaces. Its window may still
+    /// be there: see [`Self::surface_dropped`].
+    pub(crate) fn forget_surface(
+        &mut self,
+        id: core::window::Id,
+        surface: &WlSurface,
+    ) {
+        if let Some(blurred) = self.blur_surfaces.remove(&id) {
+            blurred.destroy();
+        }
+        _ = self.corner_radii.remove(&id);
+        for s in
+            take_where(&mut self.subsurfaces, |s| s.instance.parent == *surface)
+        {
+            crate::subsurface_widget::remove_iced_subsurface(
+                &s.instance.wl_surface,
+            );
+            send_event(
+                &self.events_sender,
+                &self.proxy,
+                SctkEvent::SubsurfaceEvent(
+                    crate::sctk_event::SubsurfaceEventVariant::Destroyed(
+                        s.instance,
+                    ),
+                ),
+            );
+        }
+        let surface = surface.id();
+        _ = self.kbd_leave_to_own_popup.remove(&surface);
+        _ = self.frame_status.remove(&surface);
+        if self.id_map.remove(&surface).is_some() {
+            _ = self.destroyed.insert(surface);
+        }
+    }
+
+    /// lume: closes a layer surface as the compositor would.
+    pub(crate) fn close_layer(&mut self, surface: &ObjectId) {
+        let Some(pos) = self
+            .layer_surfaces
+            .iter()
+            .position(|s| s.surface.wl_surface().id() == *surface)
+        else {
+            return;
+        };
+        let layer = self.layer_surfaces.remove(pos);
+
+        _ = self.close_popups(layer.surface.wl_surface());
+        self.forget_surface(layer.id, layer.surface.wl_surface());
+
+        self.sctk_events.push(SctkEvent::LayerSurfaceEvent {
+            variant: LayerSurfaceEventVariant::Done { asked: false },
+            id: layer.surface.wl_surface().clone(),
+        })
+    }
+
+    /// lume: closes a layer surface that could not be drawn, if it has the
+    /// keyboard. Without one it is in nobody's way.
+    pub(crate) fn give_up_layer(&mut self, surface: &ObjectId) {
+        if self.layer_surfaces.iter().any(|s| {
+            s.surface.wl_surface().id() == *surface
+                && s.keyboard_interactivity != KeyboardInteractivity::None
+        }) {
+            log::error!("Closing a layer that has the keyboard and no frame");
+            self.close_layer(surface);
+        }
+    }
+
+    /// lume: the window of a surface is gone, the last to speak of it.
+    ///
+    /// Only what is kept by surface goes. Another one may be on its way with
+    /// the same window id, and the blur and the corner radius that wait under
+    /// that id are then its own.
+    pub(crate) fn surface_dropped(&mut self, surface: &ObjectId) {
+        _ = self.destroyed.remove(surface);
+        _ = self.frame_status.remove(surface);
+    }
+
+    /// lume: lets go of what was asked for a surface that was not created. The
+    /// program closes it, and has not asked for anything for the next one yet.
+    fn forget_pending(&mut self, id: core::window::Id) {
+        _ = self.pending_blur.remove(&id);
+        _ = self.pending_corner_radius.remove(&id);
+    }
+
+    /// lume: the surface a popup opened from this window has for a parent.
+    fn surface_of(&self, id: core::window::Id) -> Option<WlSurface> {
+        let layer = self.layer_surfaces.iter().find(|l| l.id == id);
+        let window = self.windows.iter().find(|w| w.id == id);
+        let subsurface = self.subsurfaces.iter().find(|s| s.id == id);
+
+        layer
+            .map(|l| l.surface.wl_surface().clone())
+            .or_else(|| window.map(|w| w.wl_surface(&self.connection)))
+            .or_else(|| {
+                let popup = self.popmgr.popup_id(id)?;
+                Some(popup.popup.wl_surface().clone())
+            })
+            .or_else(|| subsurface.map(|s| s.instance.wl_surface.clone()))
+    }
+
+    /// lume: closes every popup opened from a surface that is about to go, the
+    /// last of each chain first. The program asked for none of it.
+    ///
+    /// Whether there was any: they are destroyed once the program lets go of
+    /// their windows, after the `Done` of each, and the parent is to follow.
+    pub(crate) fn close_popups(&mut self, parent: &WlSurface) -> bool {
+        let popups = self.popmgr.opened_from(parent);
+        for popup in &popups {
+            _ = self.destroy_popup(*popup, false, core::window::Id::NONE);
+        }
+        !popups.is_empty()
+    }
+
+    /// `asked` is the surface the program speaks of: the others go with it.
     fn destroy_popup(
         &mut self,
         id: core::window::Id,
         ignore_children: bool,
+        asked: core::window::Id,
     ) -> Option<Result<(), Infallible>> {
         let Some(to_destroy) = self.popmgr.popup_id(id) else {
-            if self.pending_popup.take().is_none_or(|p_id| p_id.0.id != id) {
+            if !cancel_pending(&mut self.pending_popup, id) {
                 log::warn!(
                     "Destroyed popup does not exist. {id:?}, existing: {:?}",
                     self.popmgr.popups().map(|p| p.data.id).collect::<Vec<_>>()
@@ -1901,41 +2035,14 @@ impl SctkState {
         };
 
         for popup in to_destroy {
-            if let Some(id) = self.id_map.remove(&popup.popup.wl_surface().id())
-            {
-                _ = self.destroyed.insert(id);
-            }
-
-            if let Some(blurred) = self.blur_surfaces.remove(&id) {
-                blurred.destroy();
-            }
-            _ = self.corner_radii.remove(&id);
-
-            let (removed, remaining): (Vec<_>, Vec<_>) = self
-                .subsurfaces
-                .drain(..)
-                .partition(|s| s.instance.parent == *popup.popup.wl_surface());
-
-            self.subsurfaces = remaining;
-            for s in removed {
-                crate::subsurface_widget::remove_iced_subsurface(
-                    &s.instance.wl_surface,
-                );
-                send_event(
-                    &self.events_sender,
-                    &self.proxy,
-                    SctkEvent::SubsurfaceEvent(
-                        crate::sctk_event::SubsurfaceEventVariant::Destroyed(
-                            s.instance,
-                        ),
-                    ),
-                );
-            }
+            self.forget_surface(popup.data.id, popup.popup.wl_surface());
             _ = send_event(
                 &self.events_sender,
                 &self.proxy,
                 SctkEvent::PopupEvent {
-                    variant: crate::sctk_event::PopupEventVariant::Done,
+                    variant: crate::sctk_event::PopupEventVariant::Done {
+                        asked: popup.data.id == asked,
+                    },
                     parent_window: popup.data.parent_window,
                     toplevel_id: popup.data.toplevel.clone(),
                     parent_id: popup.data.parent.wl_surface().clone(),
@@ -1952,38 +2059,60 @@ impl SctkState {
         rectangles: Option<Vec<Rectangle>>,
         s: &WlSurface,
     ) {
+        let rounded: Option<Vec<(i32, i32, i32, i32)>> = rectangles.map(|rs| {
+            rs.into_iter()
+                .map(|r| {
+                    (
+                        r.x.round() as i32,
+                        r.y.round() as i32,
+                        r.width.round() as i32,
+                        r.height.round() as i32,
+                    )
+                })
+                .collect()
+        });
+        // Avoid cross-thread wl_surface.commit() colliding with an in-flight wgpu present:
+        // when a redraw/present is already pending, wgpu's vkQueuePresentKHR will commit
+        // the double-buffered blur region cleanly on the next frame.
+        let commit_now = !matches!(
+            self.frame_status.get(&s.id()),
+            Some(FrameStatus::RequestedRedraw | FrameStatus::Ready)
+        );
         let existing_blur = self.blur_surfaces.entry(id);
 
-        match (existing_blur, rectangles) {
+        match (existing_blur, rounded) {
             (Entry::Occupied(occupied_entry), None) => {
                 let blur_surface = occupied_entry.remove();
                 blur_surface.destroy();
-                s.commit();
+                if commit_now {
+                    s.commit();
+                }
             }
-            (Entry::Occupied(mut occupied_entry), Some(rectangles)) => {
-                let blur_surface = occupied_entry.get_mut();
+            (Entry::Occupied(mut occupied_entry), Some(rects)) => {
+                let entry = occupied_entry.get_mut();
+                if entry.rects == rects {
+                    return;
+                }
                 let region = self
                     .compositor_state
                     .wl_compositor()
                     .create_region(&self.queue_handle, ());
-                for rect in rectangles.into_iter() {
-                    region.add(
-                        rect.x.round() as i32,
-                        rect.y.round() as i32,
-                        rect.width.round() as i32,
-                        rect.height.round() as i32,
-                    );
+                for &(x, y, w, h) in &rects {
+                    region.add(x, y, w, h);
                 }
 
                 // update existing blur surfaces
-                blur_surface.set_blur_region(Some(&region));
+                entry.surface.set_blur_region(Some(&region));
+                entry.rects = rects;
                 region.destroy();
-                s.commit();
+                if commit_now {
+                    s.commit();
+                }
             }
             (Entry::Vacant(..), None) => {
                 // nothing to remove
             }
-            (Entry::Vacant(vacant_entry), Some(rectangles)) => {
+            (Entry::Vacant(vacant_entry), Some(rects)) => {
                 if self.ext_background_effect_manager.is_none() {
                     log::error!("Blur effect is not supported.");
                     return;
@@ -1992,13 +2121,8 @@ impl SctkState {
                     .compositor_state
                     .wl_compositor()
                     .create_region(&self.queue_handle, ());
-                for rect in rectangles {
-                    region.add(
-                        rect.x.round() as i32,
-                        rect.y.round() as i32,
-                        rect.width.round() as i32,
-                        rect.height.round() as i32,
-                    );
+                for &(x, y, w, h) in &rects {
+                    region.add(x, y, w, h);
                 }
 
                 let blur_manager =
@@ -2006,8 +2130,13 @@ impl SctkState {
                 let blur_surface = blur_manager.blur(s, &self.queue_handle);
                 blur_surface.set_blur_region(Some(&region));
                 region.destroy();
-                s.commit();
-                _ = vacant_entry.insert(blur_surface);
+                if commit_now {
+                    s.commit();
+                }
+                _ = vacant_entry.insert(BlurSurface {
+                    surface: blur_surface,
+                    rects,
+                });
             }
         }
     }
@@ -2183,7 +2312,7 @@ impl SctkState {
             z: settings.z,
             parent: parent_wl_surface.clone(),
         };
-        common.wp_viewport = Some(wp_viewport);
+        common.wp_viewport = Some(wp_viewport.into());
         let common = Arc::new(Mutex::new(common));
 
         for focus in &mut self.seats {
@@ -2248,6 +2377,97 @@ pub(crate) fn send_event(
     proxy.wake_up();
 }
 
+/// lume: a popup that waits to be created, until others are gone.
+#[derive(Debug)]
+pub(crate) struct PendingPopup<S = WlSurface> {
+    settings: SctkPopupSettings,
+    attempt: usize,
+    /// The surface it was to be opened from when it was asked for.
+    parent: Option<S>,
+}
+
+impl<S: PartialEq> PendingPopup<S> {
+    /// Whether that surface closed meanwhile, `parent` being the one that has
+    /// its window id by now: a menu that is opened again has the same id.
+    fn is_orphan(&self, parent: Option<&S>) -> bool {
+        self.parent.is_some() && self.parent.as_ref() != parent
+    }
+}
+
+/// lume: lets go of the popup that waits to be created, if it is this one.
+fn cancel_pending<S>(
+    pending: &mut Option<PendingPopup<S>>,
+    id: core::window::Id,
+) -> bool {
+    pending.take_if(|popup| popup.settings.id == id).is_some()
+}
+
 delegate_noop!(SctkState: ignore WlSubsurface);
 delegate_noop!(SctkState: ignore WlRegion);
 delegate_noop!(SctkState: CosmicSessionLockLayerManagerV1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending_popup(parent: Option<u32>) -> PendingPopup<u32> {
+        PendingPopup {
+            settings: SctkPopupSettings {
+                parent: core::window::Id::unique(),
+                id: core::window::Id::unique(),
+                positioner: Default::default(),
+                parent_size: None,
+                grab: true,
+                close_with_children: false,
+                input_zone: None,
+            },
+            attempt: 0,
+            parent,
+        }
+    }
+
+    #[test]
+    fn a_window_is_drawn_without_a_frame_callback_if_it_is_waiting() {
+        let surface = ObjectId::null();
+        let mut frame_status = HashMap::new();
+
+        // It is gone, or is not drawn by the frame callbacks of its own.
+        draw_now(&mut frame_status, &surface);
+        assert!(frame_status.is_empty());
+
+        _ = frame_status.insert(surface.clone(), FrameStatus::RequestedRedraw);
+        draw_now(&mut frame_status, &surface);
+        assert!(matches!(
+            frame_status.get(&surface),
+            Some(FrameStatus::Ready)
+        ));
+    }
+
+    #[test]
+    fn a_popup_that_waits_does_not_outlive_its_parent() {
+        let submenu = pending_popup(Some(1));
+        assert!(!submenu.is_orphan(Some(&1)));
+        assert!(submenu.is_orphan(None));
+        // The menu was closed and opened again, with the same window id.
+        assert!(submenu.is_orphan(Some(&2)));
+
+        // Its parent was still to be created.
+        let early = pending_popup(None);
+        assert!(!early.is_orphan(None) && !early.is_orphan(Some(&1)));
+    }
+
+    #[test]
+    fn only_the_popup_that_waits_is_cancelled() {
+        let waiting = pending_popup(Some(1));
+        let gone = core::window::Id::unique();
+        let id = waiting.settings.id;
+        let mut pending = Some(waiting);
+
+        // A menu that closed on its own, and is closed again by the program.
+        assert!(!cancel_pending(&mut pending, gone));
+        assert!(pending.is_some());
+
+        assert!(cancel_pending(&mut pending, id));
+        assert!(pending.is_none());
+    }
+}

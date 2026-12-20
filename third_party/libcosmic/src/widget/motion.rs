@@ -15,7 +15,7 @@ pub fn motion<'a, Message, Theme, E>(content: E) -> Motion<'a, Message, Theme, c
 where
     E: Into<Element<'a, Message, Theme, crate::Renderer>>,
 {
-    Motion { content: content.into(), opacity: 1.0, offset: Vector::ZERO, scale: 1.0 }
+    Motion { content: content.into(), opacity: 1.0, offset: Vector::ZERO, scale: 1.0, moving: false }
 }
 
 #[allow(missing_debug_implementations)]
@@ -24,6 +24,7 @@ pub struct Motion<'a, Message, Theme, Renderer> {
     opacity: f32,
     offset: Vector,
     scale: f32,
+    moving: bool,
 }
 
 impl<Message, Theme, Renderer> Motion<'_, Message, Theme, Renderer> {
@@ -45,6 +46,14 @@ impl<Message, Theme, Renderer> Motion<'_, Message, Theme, Renderer> {
     #[must_use]
     pub fn scale(mut self, scale: f32) -> Self {
         self.scale = scale;
+        self
+    }
+
+    /// Whether what is inside moves by itself: it is then drawn between
+    /// pixels too, as it is while this one scales it.
+    #[must_use]
+    pub fn moving(mut self, moving: bool) -> Self {
+        self.moving = moving;
         self
     }
 }
@@ -123,21 +132,38 @@ where
         if self.opacity <= 0.001 {
             return;
         }
-        let still = self.offset == Vector::ZERO && (self.scale - 1.0).abs() < 0.0005;
-        let draw = |renderer: &mut Renderer| {
-            if still {
+        let scaled = (self.scale - 1.0).abs() >= 0.0005;
+        let offset = if scaled {
+            self.offset
+        } else {
+            // By whole pixels, all of it at once: the parts round to the pixel
+            // each on its own, and would tremble against each other.
+            let pixels = style.scale_factor as f32;
+            let whole = |x: f32| (x * pixels).round() / pixels;
+            Vector::new(whole(self.offset.x), whole(self.offset.y))
+        };
+        let content = |renderer: &mut Renderer, viewport: &Rectangle| {
+            let draw = |renderer: &mut Renderer| {
                 self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+            };
+            if scaled || self.moving {
+                renderer.with_motion(true, draw);
+            } else {
+                draw(renderer);
+            }
+        };
+        let draw = |renderer: &mut Renderer| {
+            if !scaled && offset == Vector::ZERO {
+                content(renderer, viewport);
                 return;
             }
             let c = layout.bounds().center();
-            let transformation = Transformation::translate(c.x + self.offset.x, c.y + self.offset.y)
+            let transformation = Transformation::translate(c.x + offset.x, c.y + offset.y)
                 * Transformation::scale(self.scale)
                 * Transformation::translate(-c.x, -c.y);
             // The viewport grows so a moved or grown drawing is not culled.
             let viewport = viewport.expand(64.0);
-            renderer.with_transformation(transformation, |renderer| {
-                self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, &viewport);
-            });
+            renderer.with_transformation(transformation, |renderer| content(renderer, &viewport));
         };
         if self.opacity >= 0.999 {
             draw(renderer);

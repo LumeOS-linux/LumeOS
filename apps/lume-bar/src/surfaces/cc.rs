@@ -41,6 +41,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -50,7 +51,6 @@ use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::widget::{pin, stack};
 use cosmic::iced::{
     Alignment, Background, Border, Color, Event, Length, Padding, Point, Subscription, Vector, event, keyboard, mouse,
-    window,
 };
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_settings_core::store::{self, Store};
@@ -275,21 +275,17 @@ struct CcSettings {
 }
 
 impl CcSettings {
-    /// Reads Control Center layout keys and `theme_toggle_cmd` from `settings.json`,
-    /// waiting briefly if a prior background write from this process is finishing.
+    /// Control Center layout keys and `theme_toggle_cmd` of `settings.json` as
+    /// last read (settings.rs): an open reads no file, and waits for no write.
     fn load() -> Self {
-        let _guard = persist_state().lock().unwrap_or_else(|e| e.into_inner());
-        let store = Store::open(store::default_path());
-        if store.is_read() {
-            return Self::from_store(&store);
-        }
-        Self::default()
+        let settings = crate::settings::current();
+        Self::from_keys(|key| settings.get(key))
     }
 
-    /// Parses Control Center keys from an already-loaded [`Store`].
-    fn from_store(store: &Store) -> Self {
+    /// Parses the Control Center keys `get` finds.
+    fn from_keys<'v>(get: impl Fn(&str) -> Option<&'v serde_json::Value>) -> Self {
         let mut out = Self::default();
-        if let Some(arr) = store.get("cc_tile_order").and_then(|v| v.as_array()) {
+        if let Some(arr) = get("cc_tile_order").and_then(|v| v.as_array()) {
             for item in arr {
                 if let Some(id) = item.as_str().and_then(TileId::from_key)
                     && !out.order.contains(&id)
@@ -298,7 +294,7 @@ impl CcSettings {
                 }
             }
         }
-        if let Some(arr) = store.get("cc_hidden_tiles").and_then(|v| v.as_array()) {
+        if let Some(arr) = get("cc_hidden_tiles").and_then(|v| v.as_array()) {
             for item in arr {
                 if let Some(s) = item.as_str()
                     && !out.hidden.iter().any(|h| h == s)
@@ -307,7 +303,7 @@ impl CcSettings {
                 }
             }
         }
-        if let Some(obj) = store.get("cc_tile_pos").and_then(|v| v.as_object()) {
+        if let Some(obj) = get("cc_tile_pos").and_then(|v| v.as_object()) {
             for (k, v) in obj {
                 let Some(id) = TileId::from_key(k) else { continue };
                 let Some(pair) = v.as_array() else { continue };
@@ -321,14 +317,14 @@ impl CcSettings {
                 }
             }
         }
-        if let Some(obj) = store.get("cc_tile_spans").and_then(|v| v.as_object()) {
+        if let Some(obj) = get("cc_tile_spans").and_then(|v| v.as_object()) {
             for (k, v) in obj {
                 let Some(id) = TileId::from_key(k) else { continue };
                 let span = if v.as_i64() == Some(1) { 1 } else { 2 };
                 out.spans.insert(id, span);
             }
         }
-        if let Some(arr) = store.get("theme_toggle_cmd").and_then(|v| v.as_array()) {
+        if let Some(arr) = get("theme_toggle_cmd").and_then(|v| v.as_array()) {
             out.theme_toggle_cmd = arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
         }
         out
@@ -430,16 +426,21 @@ fn persist_to_path(path: &Path, patch: &CcPersist) -> Result<(), store::Error> {
     })
 }
 
+/// The newest edit whose write has ended, well or not, with settings.rs
+/// reading the file after it.
+static SETTLED: AtomicU64 = AtomicU64::new(0);
+
 fn persist_serialized(seq: u64, patch: &CcPersist) {
     let mut last_written = persist_state().lock().unwrap_or_else(|e| e.into_inner());
     if seq < *last_written {
         return;
     }
-    if let Err(err) = persist_to_path(&store::default_path(), patch) {
-        log::warn!("cc: failed to persist layout settings: {err}");
-        return;
+    match persist_to_path(&store::default_path(), patch) {
+        Ok(()) => *last_written = seq,
+        Err(err) => log::warn!("cc: failed to persist layout settings: {err}"),
     }
-    *last_written = seq;
+    crate::settings::reload();
+    SETTLED.fetch_max(seq, Ordering::AcqRel);
 }
 
 /// One placed tile in the squeezed 4-column free-layout grid.
@@ -845,6 +846,10 @@ impl Surface for ControlCenter {
     const WIDTH: f32 = CC_W;
     const MAX_HEIGHT: f32 = MAIN_MAX_H;
     const PLACEMENT: Placement = Placement::TopRight;
+    const SERVICES: &'static [&'static str] = &[
+        "airplane", "audio", "backlight", "bluelight", "bt", "caffeine", "cast", "media", "net", "notifications",
+        "pieces", "power",
+    ];
 
     fn max_height(&self, screen: &Screen) -> f32 {
         Self::MAX_HEIGHT.min((screen.height - super::TOP - super::BLEED).max(AUDIO_VIEW_H))
@@ -869,7 +874,10 @@ impl Surface for ControlCenter {
         self.grid_cursor = None;
         self.cancel_edit_gestures();
         self.dirty = DirtyKeys::default();
-        self.settings = CcSettings::load();
+        // Its own edits are ahead of the file until their write has ended.
+        if SETTLED.load(Ordering::Acquire) >= self.persist_seq {
+            self.settings = CcSettings::load();
+        }
         cosmic::task::future(async { Msg::BrightnessOutputs(brightness::outputs().await) })
     }
 
@@ -1163,10 +1171,11 @@ impl Surface for ControlCenter {
     }
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
-        match self.view {
+        let body = match self.view {
             View::Main => self.main_view(shared),
             View::Audio => self.audio_view(shared),
-        }
+        };
+        lume_ui::pace::paced(body, !self.slides.is_empty(), Msg::Frame)
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
@@ -1174,7 +1183,7 @@ impl Surface for ControlCenter {
             return Subscription::none();
         }
         // Keyboard is only held while a sub-view is open (for Esc back to main).
-        let keys = if self.view != View::Main {
+        if self.view != View::Main {
             event::listen_with(|ev, _, _| match ev {
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -1184,14 +1193,7 @@ impl Surface for ControlCenter {
             })
         } else {
             Subscription::none()
-        };
-        // Frames run only while non-dragged tiles are sliding (`anim::QUICK`), never at rest.
-        let frames = if !self.slides.is_empty() {
-            window::frames().map(|(_, now)| Msg::Frame(now))
-        } else {
-            Subscription::none()
-        };
-        Subscription::batch([keys, frames])
+        }
     }
 
     fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {
@@ -2700,7 +2702,7 @@ mod tests {
         assert_eq!(store.strings("cc_tile_order"), vec!["wifiCard", "pmCard", "nlCard"]);
 
         // Round-trip into CcSettings.
-        let loaded = CcSettings::from_store(&store);
+        let loaded = CcSettings::from_keys(|key| store.get(key));
         assert_eq!(loaded.pos.get(&TileId::Wifi), Some(&(0, 2)));
         assert_eq!(loaded.pos.get(&TileId::PowerMode), Some(&(1, 0)));
         assert_eq!(loaded.span(TileId::Wifi), 1);
@@ -2711,7 +2713,8 @@ mod tests {
         // Partial patch leaves untouched CC keys alone.
         let partial = CcPersist { hidden: Some(vec!["soundCard".into()]), ..Default::default() };
         persist_to_path(&path, &partial).unwrap();
-        let reloaded = CcSettings::from_store(&Store::open(&path));
+        let again = Store::open(&path);
+        let reloaded = CcSettings::from_keys(|key| again.get(key));
         assert_eq!(reloaded.hidden_controls(), vec!["soundCard"]);
         assert_eq!(reloaded.pos.get(&TileId::Wifi), Some(&(0, 2)));
         assert_eq!(reloaded.span(TileId::Wifi), 1);

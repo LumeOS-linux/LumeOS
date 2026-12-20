@@ -101,6 +101,9 @@ local MODAL_LAYERS = {
     lume_launcher            = true,
     lume_launcher_rs         = true,
     lume_launcher_rs_scrim   = true,
+    lume_launchpad           = true,
+    lume_display_identify    = true,
+    lume_arrange_wizard      = true,
     lume_switcher            = true,
     lume_overview            = true,
     lume_control_centre      = true,
@@ -590,7 +593,7 @@ local function warpToCenter(addr)
 end
 
 local RECENT_OPEN_MS = 2000
-local LAUNCHER_NS = { lume_launcher = true, lume_launcher_rs = true }
+local LAUNCHER_NS = { lume_launcher = true, lume_launcher_rs = true, lume_launchpad = true }
 local lastOpened = nil
 
 hl.on("layer.closed", function(l)

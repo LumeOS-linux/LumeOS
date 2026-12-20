@@ -7,7 +7,7 @@ use std::time::Duration;
 use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::widget::text::Wrapping;
-use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Subscription};
+use cosmic::iced::{Alignment, Border, Color, Length, Padding, Subscription};
 use cosmic::widget::{self, container, svg, text};
 use lume_shell_core::fan;
 use lume_ui::shell::row::hover_gate;
@@ -72,6 +72,7 @@ impl Surface for Fan {
     const NAMESPACE: &'static str = "lume_fan_island";
     const WIDTH: f32 = 300.0;
     const PLACEMENT: Placement = Placement::UnderPill;
+    const SERVICES: &'static [&'static str] = &[];
 
     fn on_warm(&mut self, _shared: &Shared) -> Task<Msg> {
         self.read_now()
@@ -128,6 +129,9 @@ impl Surface for Fan {
                         // Optimistic: keep the chosen row lit until the confirmation read lands.
                         self.fan.level = level.into();
                         self.fan_error.clear();
+                        // Wake the bar's system sampler immediately so the topbar
+                        // fan pill updates without waiting for the 10 s quiet tick.
+                        lume_shell_core::system::refresh();
                     }
                     Err(e) => self.fan_error = e,
                 }
@@ -339,17 +343,7 @@ fn option_row<'a>(
     ])
     .align_y(Alignment::Center);
 
-    let (fg, hover, pressed) = (look.fg, look.card.row_hover, look.card.row_pressed);
-    let veil = move |bg: Option<Color>| {
-        let mut s = widget::button::Style::new();
-        s.background = bg.map(Background::Color);
-        s.border_radius = 9.0.into();
-        s.text_color = Some(fg);
-        s.icon_color = Some(fg);
-        s
-    };
-
-    widget::button::custom(
+    let button = widget::button::custom(
         container(content)
             .padding(Padding { top: 0.0, right: 10.0, bottom: 0.0, left: 6.0 })
             .height(42)
@@ -358,14 +352,9 @@ fn option_row<'a>(
     )
     .width(Length::Fill)
     .padding(0)
-    .class(cosmic::style::Button::Custom {
-        active: Box::new(move |_, _| veil(None)),
-        disabled: Box::new(move |_| veil(None)),
-        hovered: Box::new(move |_, _| veil(Some(hover))),
-        pressed: Box::new(move |_, _| veil(Some(pressed))),
-    })
-    .on_press_maybe((!busy).then_some(on_pick))
-    .into()
+    .class(kit::bare_button(look.fg, 9.0))
+    .on_press_maybe((!busy).then_some(on_pick));
+    kit::row_veil(look, button, 9.0).enabled(!busy).into()
 }
 
 fn error_row<'a>(look: &Look, msg: &'a str) -> Element<'a, Msg> {

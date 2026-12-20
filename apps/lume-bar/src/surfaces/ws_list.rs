@@ -35,6 +35,7 @@ pub struct WsList {
 
 impl WsList {
     fn sync_icons(&mut self, shared: &Shared<'_>) {
+        self.icon_cache.retain(|class, _| shared.hypr.clients.iter().any(|c| c.class == *class));
         for c in &shared.hypr.clients {
             if self.icon_cache.contains_key(&c.class) {
                 continue;
@@ -78,6 +79,7 @@ impl Surface for WsList {
     const WIDTH: f32 = WIDTH;
     const MAX_HEIGHT: f32 = MAX_HEIGHT;
     const PLACEMENT: Placement = Placement::UnderPill;
+    const SERVICES: &'static [&'static str] = &["hypr"];
     const RADIUS: f32 = RADIUS;
 
     fn on_open(&mut self, shared: &Shared, _screen: &Screen) -> Task<Msg> {

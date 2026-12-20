@@ -9,9 +9,9 @@
 //! warn once and fall back to a plain URI-per-line file at
 //! `~/.local/share/lume-files/starred`.
 //!
-//! External edits (e.g. from Nautilus) are detected via `notify-debouncer-full`
+//! External edits (e.g. from Nautilus) are detected via `notify` (inotify)
 //! watching the database directory for `meta.db` / `meta.db-wal` changes —
-//! event-driven only, zero polling at rest.
+//! event-driven only, zero timers or wakeups at rest.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -21,10 +21,8 @@ use std::sync::{LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
 
 use cosmic::app::Task;
-use cosmic::iced::futures::{SinkExt, channel::mpsc as futures_mpsc, executor};
+use cosmic::iced::futures::channel::mpsc as futures_mpsc;
 use cosmic::iced::{Subscription, stream};
-use notify_debouncer_full::notify::{self};
-use notify_debouncer_full::new_debouncer;
 
 use crate::Message;
 
@@ -217,7 +215,7 @@ impl Starred {
         };
         Subscription::run_with(backend, |backend| {
             let backend = backend.clone();
-            stream::channel(8, move |mut out: futures_mpsc::Sender<Event>| async move {
+            stream::channel(8, move |out: futures_mpsc::Sender<Event>| async move {
                 let (watch_dir, wanted): (PathBuf, Vec<String>) = match &backend {
                     Backend::TinySparql(dir) => (
                         dir.clone(),
@@ -239,47 +237,24 @@ impl Starred {
                     std::future::pending::<()>().await;
                     return;
                 }
-                let mut cb_out = out.clone();
-                let debouncer = new_debouncer(
+                crate::watch::run_flag_watcher(
+                    watch_dir,
                     WATCH_DEBOUNCE,
-                    Some(WATCH_DEBOUNCE),
-                    move |res: notify_debouncer_full::DebounceEventResult| match res {
-                        Ok(events) => {
-                            let relevant = events.into_iter().any(|ev| {
-                                if matches!(ev.kind, notify::EventKind::Access(_)) {
-                                    return false;
-                                }
-                                ev.event.paths.iter().any(|p| {
-                                    p.file_name()
-                                        .and_then(|n| n.to_str())
-                                        .is_some_and(|n| wanted.iter().any(|w| w == n))
-                                })
-                            });
-                            if relevant {
-                                let _ = executor::block_on(cb_out.send(Event::Changed));
-                            }
+                    "starred",
+                    move |ev| {
+                        if matches!(ev.kind, notify::EventKind::Access(_)) {
+                            return false;
                         }
-                        Err(errs) => {
-                            log::warn!("starred watch error: {errs:?}");
-                        }
+                        ev.paths.iter().any(|p| {
+                            p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| wanted.iter().any(|w| w == n))
+                        })
                     },
-                );
-                let _guard = match debouncer {
-                    Ok(mut d) => {
-                        if let Err(err) = d.watch(&watch_dir, notify::RecursiveMode::NonRecursive) {
-                            log::debug!("failed to watch starred dir {}: {err}", watch_dir.display());
-                        }
-                        Some(d)
-                    }
-                    Err(err) => {
-                        log::warn!("failed to create starred watcher: {err:?}");
-                        None
-                    }
-                };
-                // Keep `_guard` alive for the lifetime of this subscription.
-                let _ = &mut out;
-                std::future::pending::<()>().await;
-                drop(_guard);
+                    out,
+                    || Event::Changed,
+                )
+                .await;
             })
         })
     }
@@ -379,22 +354,31 @@ fn tinysparql_read(dir: &Path) -> Result<HashSet<PathBuf>, String> {
     Ok(parse_uri_lines(&String::from_utf8_lossy(&output.stdout)))
 }
 
+fn tinysparql_lock_file() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| cosmic_files::home_dir().join(".local/share"))
+        .join("lume-files/.tinysparql.lock")
+}
+
 fn tinysparql_write(dir: &Path, star: bool, paths: &[PathBuf]) -> Result<(), String> {
     let query = build_update_query(star, paths)?;
-    let output = Command::new("tinysparql")
-        .arg("query")
-        .arg("-d")
-        .arg(dir)
-        .arg("-u")
-        .arg("-q")
-        .arg(&query)
-        .output()
-        .map_err(|err| format!("failed to run tinysparql: {err}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("tinysparql update exited {}: {}", output.status, stderr.trim()));
-    }
-    Ok(())
+    let lock = tinysparql_lock_file();
+    crate::persist::with_lock(&lock, || {
+        let output = Command::new("tinysparql")
+            .arg("query")
+            .arg("-d")
+            .arg(dir)
+            .arg("-u")
+            .arg("-q")
+            .arg(&query)
+            .output()
+            .map_err(|err| format!("failed to run tinysparql: {err}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("tinysparql update exited {}: {}", output.status, stderr.trim()));
+        }
+        Ok(())
+    })
 }
 
 fn read_fallback(file: &Path) -> HashSet<PathBuf> {
@@ -409,29 +393,24 @@ fn read_fallback(file: &Path) -> HashSet<PathBuf> {
 }
 
 fn write_fallback(file: &Path, star: bool, paths: &[PathBuf]) -> Result<(), String> {
-    let mut current = read_fallback(file);
-    for p in paths {
-        if star {
-            current.insert(p.clone());
-        } else {
-            current.remove(p);
+    let lock = crate::persist::sibling_lock(file)?;
+    crate::persist::with_lock(&lock, || {
+        let mut current = read_fallback(file);
+        for p in paths {
+            if star {
+                current.insert(p.clone());
+            } else {
+                current.remove(p);
+            }
         }
-    }
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
-    }
-    let mut uris: Vec<String> = current.iter().filter_map(|p| path_to_uri(p)).collect();
-    uris.sort();
-    let mut body = uris.join("\n");
-    if !body.is_empty() {
-        body.push('\n');
-    }
-    let tmp = file.with_extension("tmp");
-    if std::fs::write(&tmp, &body).is_ok() && std::fs::rename(&tmp, file).is_ok() {
-        return Ok(());
-    }
-    std::fs::write(file, &body).map_err(|err| format!("failed to write {}: {err}", file.display()))
+        let mut uris: Vec<String> = current.iter().filter_map(|p| path_to_uri(p)).collect();
+        uris.sort();
+        let mut body = uris.join("\n");
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        crate::persist::write_atomic(file, body.as_bytes())
+    })
 }
 
 /// Encodes a local path as a `file://` IRI safe inside SPARQL `<...>`.
@@ -529,6 +508,36 @@ mod tests {
         let loaded = read_fallback(&file);
         assert!(!loaded.contains(&p1));
         assert!(loaded.contains(&p2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_fallback_stars_do_not_corrupt_or_lose_entries() {
+        let dir = std::env::temp_dir().join(format!("lume-files-starred-conc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("starred");
+
+        let mut handles = Vec::new();
+        for w in 0..4usize {
+            let file = file.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..10usize {
+                    let p = PathBuf::from(format!("/tmp/star-w{w}-{i}"));
+                    write_fallback(&file, true, &[p]).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let loaded = read_fallback(&file);
+        assert_eq!(loaded.len(), 40, "concurrent starred fallback writes lost entries");
+        let temps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(temps.is_empty(), "leftover temp files: {temps:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

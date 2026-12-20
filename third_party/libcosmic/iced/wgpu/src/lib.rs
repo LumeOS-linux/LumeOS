@@ -33,6 +33,7 @@ pub mod geometry;
 mod buffer;
 mod color;
 mod engine;
+mod frame;
 mod quad;
 mod text;
 mod triangle;
@@ -71,6 +72,20 @@ use crate::graphics::mesh;
 use crate::graphics::text::{Editor, Paragraph};
 use crate::graphics::{Shell, Viewport};
 
+/// Cap suballocated Vulkan memory blocks at 8 MiB device / 4 MiB host (within
+/// the 8–16 MiB manual range) so startup uses the same 8 MiB initial block as
+/// `MemoryUsage`, while both large capture atlases (48 MiB and 14.1 MiB) and
+/// large staging buffers (> 4 MiB) always get dedicated `VkDeviceMemory` blocks
+/// returned to the OS immediately on drop instead of sharing a 64 MiB general
+/// block that subsequent small allocations pin in VRAM indefinitely.
+pub(crate) fn device_memory_hints() -> wgpu::MemoryHints {
+    const EIGHT_MIB: u64 = 8 * 1024 * 1024;
+
+    wgpu::MemoryHints::Manual {
+        suballocated_device_memory_block_size: EIGHT_MIB..EIGHT_MIB,
+    }
+}
+
 /// A [`wgpu`] graphics renderer for [`iced`].
 ///
 /// [`wgpu`]: https://github.com/gfx-rs/wgpu-rs
@@ -83,6 +98,8 @@ pub struct Renderer {
     layers: layer::Stack,
     /// lume: the group opacities in effect, innermost last (multiplied).
     opacity: Vec<f32>,
+    /// lume: what [`core::Renderer::start_motion`] was told, innermost last.
+    motion: Vec<bool>,
 
     quad: quad::State,
     triangle: triangle::State,
@@ -92,11 +109,12 @@ pub struct Renderer {
     #[cfg(any(feature = "svg", feature = "image"))]
     image: image::State,
 
-    // TODO: Centralize all the image feature handling
-    #[cfg(any(feature = "svg", feature = "image"))]
-    image_cache: std::cell::RefCell<image::Cache>,
-
     staging_belt: wgpu::util::StagingBelt,
+
+    /// lume: the frame on screen, unless it is not known for sure.
+    shown: Option<frame::Fingerprint>,
+    /// The frame [`Renderer::is_damaged`] last looked at.
+    next: Option<frame::Fingerprint>,
 }
 
 impl Renderer {
@@ -110,6 +128,7 @@ impl Renderer {
             default_text_size,
             layers: layer::Stack::new(),
             opacity: Vec::new(),
+            motion: Vec::new(),
 
             quad: quad::State::new(),
             triangle: triangle::State::new(
@@ -122,9 +141,6 @@ impl Renderer {
             #[cfg(any(feature = "svg", feature = "image"))]
             image: image::State::new(),
 
-            #[cfg(any(feature = "svg", feature = "image"))]
-            image_cache: std::cell::RefCell::new(engine.create_image_cache()),
-
             // TODO: Resize belt smartly (?)
             // It would be great if the `StagingBelt` API exposed methods
             // for introspection to detect when a resize may be worth it.
@@ -132,6 +148,9 @@ impl Renderer {
                 engine.device.clone(),
                 buffer::MAX_WRITE_SIZE as u64,
             ),
+
+            shown: None,
+            next: None,
 
             engine,
         }
@@ -162,7 +181,6 @@ impl Renderer {
         #[cfg(any(feature = "svg", feature = "image"))]
         {
             self.image.trim();
-            self.image_cache.borrow_mut().trim();
         }
 
         encoder
@@ -181,6 +199,61 @@ impl Renderer {
         let submission = self.engine.queue.submit([encoder.finish()]);
         self.staging_belt.recall();
         submission
+    }
+
+    /// Whether the layers look any different from the frame on screen.
+    ///
+    /// If not, that frame may stay: its images are kept in the cache.
+    pub fn is_damaged(
+        &mut self,
+        clear_color: Color,
+        viewport: &Viewport,
+    ) -> bool {
+        self.layers.flush();
+
+        self.next = frame::Fingerprint::new(
+            &self.layers,
+            viewport.physical_size(),
+            viewport.scale_factor(),
+            clear_color,
+        );
+
+        if self.next.is_none() || self.next != self.shown {
+            return true;
+        }
+
+        #[cfg(any(feature = "svg", feature = "image"))]
+        self.image.keep(
+            &mut self.engine.image_cache.lock().expect("Lock image cache"),
+            self.layers.iter().flat_map(|layer| &layer.images),
+            viewport.scale_factor() as f32,
+        );
+
+        false
+    }
+
+    /// The frame last looked at by [`Renderer::is_damaged`] is on screen, or
+    /// nothing certain is.
+    fn set_shown(&mut self, presented: bool) {
+        let next = self.next.take();
+
+        #[cfg(any(feature = "svg", feature = "image"))]
+        let presented = presented && self.image.is_complete();
+
+        self.shown = next.filter(|_| presented);
+    }
+
+    /// Whether one more frame is wanted for some image to be drawn at its
+    /// very size: the last one was drawn from a copy of another.
+    pub fn is_provisional(&self) -> bool {
+        #[cfg(any(feature = "svg", feature = "image"))]
+        {
+            self.image.is_provisional()
+        }
+        #[cfg(not(any(feature = "svg", feature = "image")))]
+        {
+            false
+        }
     }
 
     /// Renders the current surface to an offscreen buffer.
@@ -317,6 +390,9 @@ impl Renderer {
 
         self.layers.merge();
 
+        #[cfg(any(feature = "svg", feature = "image"))]
+        self.image.begin();
+
         for layer in self.layers.iter() {
             let clip_bounds = layer.bounds * scale_factor as f32;
 
@@ -387,12 +463,15 @@ impl Renderer {
             if !layer.images.is_empty() {
                 let prepare_span = debug::prepare(debug::Primitive::Image);
 
+                let mut image_cache =
+                    self.engine.image_cache.lock().expect("Lock image cache");
+
                 self.image.prepare(
                     &self.engine.image_pipeline,
                     &self.engine.device,
                     &mut self.staging_belt,
                     encoder,
-                    &mut self.image_cache.borrow_mut(),
+                    &mut image_cache,
                     &layer.images,
                     viewport.projection(),
                     scale_factor as f32,
@@ -729,6 +808,13 @@ impl Renderer {
     fn alpha(&self) -> f32 {
         self.opacity.last().copied().unwrap_or(1.0)
     }
+
+    /// lume: whether what is drawn now is on its way somewhere.
+    fn moving(&self) -> bool {
+        self.motion.last().copied().unwrap_or_else(|| {
+            (self.layers.transformation().scale_factor() - 1.0).abs() > 1e-4
+        })
+    }
 }
 
 impl core::Renderer for Renderer {
@@ -739,6 +825,14 @@ impl core::Renderer for Renderer {
 
     fn end_opacity(&mut self) {
         let _ = self.opacity.pop();
+    }
+
+    fn start_motion(&mut self, moving: bool) {
+        self.motion.push(moving);
+    }
+
+    fn end_motion(&mut self) {
+        let _ = self.motion.pop();
     }
 
     fn start_layer(&mut self, bounds: Rectangle) {
@@ -769,12 +863,14 @@ impl core::Renderer for Renderer {
             quad.border.color = quad.border.color.scale_alpha(alpha);
             quad.shadow.color = quad.shadow.color.scale_alpha(alpha);
         }
+        quad.snap &= !self.moving();
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_quad(quad, background, transformation);
     }
 
     fn reset(&mut self, new_bounds: Rectangle) {
         self.opacity.clear();
+        self.motion.clear();
         self.layers.reset(new_bounds);
     }
 
@@ -786,9 +882,20 @@ impl core::Renderer for Renderer {
         + 'static,
     ) {
         #[cfg(feature = "image")]
-        self.image_cache
-            .get_mut()
+        self.engine
+            .image_cache
+            .lock()
+            .expect("Lock image cache")
             .allocate_image(_handle, _callback);
+    }
+
+    fn evict_images(&mut self, _ids: &[core::image::Id]) {
+        #[cfg(feature = "image")]
+        self.engine
+            .image_cache
+            .lock()
+            .expect("Lock image cache")
+            .evict(_ids);
     }
 }
 
@@ -881,15 +988,19 @@ impl core::image::Renderer for Renderer {
         &self,
         handle: &Self::Handle,
     ) -> Result<core::image::Allocation, core::image::Error> {
-        self.image_cache.borrow_mut().load_image(
-            &self.engine.device,
-            &self.engine.queue,
-            handle,
-        )
+        self.engine
+            .image_cache
+            .lock()
+            .expect("Lock image cache")
+            .load_image(&self.engine.device, &self.engine.queue, handle)
     }
 
     fn measure_image(&self, handle: &Self::Handle) -> Option<core::Size<u32>> {
-        self.image_cache.borrow_mut().measure_image(handle)
+        self.engine
+            .image_cache
+            .lock()
+            .expect("Lock image cache")
+            .measure_image(handle)
     }
 
     fn draw_image(
@@ -899,6 +1010,10 @@ impl core::image::Renderer for Renderer {
         clip_bounds: Rectangle,
     ) {
         image.opacity *= self.alpha();
+        if self.moving() {
+            image.snap = false;
+            image.filter_method = core::image::FilterMethod::Linear;
+        }
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_raster(image, bounds, clip_bounds, transformation);
     }
@@ -907,7 +1022,11 @@ impl core::image::Renderer for Renderer {
 #[cfg(feature = "svg")]
 impl core::svg::Renderer for Renderer {
     fn measure_svg(&self, handle: &core::svg::Handle) -> core::Size<u32> {
-        self.image_cache.borrow_mut().measure_svg(handle)
+        self.engine
+            .image_cache
+            .lock()
+            .expect("Lock image cache")
+            .measure_svg(handle)
     }
 
     fn draw_svg(
@@ -917,6 +1036,7 @@ impl core::svg::Renderer for Renderer {
         clip_bounds: Rectangle,
     ) {
         svg.opacity *= self.alpha();
+        svg.snap &= !self.moving();
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_svg(svg, bounds, clip_bounds, transformation);
     }
@@ -1034,7 +1154,7 @@ impl renderer::Headless for Renderer {
                     max_bind_groups: 2,
                     ..wgpu::Limits::default()
                 },
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                memory_hints: device_memory_hints(),
                 trace: wgpu::Trace::Off,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
             })

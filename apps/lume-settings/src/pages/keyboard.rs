@@ -1,10 +1,8 @@
-//! Keyboard (KeyboardPage.qml): keyboard layout, repeat rate and delay,
-//! and NumLock on startup.
+//! Keyboard: layout, variant (e.g. `br` ABNT2 or `custom` / `backslash_p`),
+//! repeat rate and delay, and NumLock on startup.
 //!
-//! Reads live state from Hyprland's socket (`j/getoption`) and the layout
-//! from `~/.config/hypr/config/input.lua` once per visit (`new`/`shown`).
-//! Changes apply live over the socket (`eval hl.config({input={...}})`) and,
-//! as in the QML, are not written to the Hyprland config.
+//! On `lume-comp`, settings persist to `settings.json` (`hypr_input`) and apply
+//! live over `lume-comp.sock` via `WmAction::SetInput`.
 
 use cosmic::Element;
 use cosmic::iced::font::Weight;
@@ -14,11 +12,12 @@ use serde_json::json;
 
 use super::Ctx;
 use crate::widgets::{
-    CARD_PAD_H, RADIUS_GROUP, ROW_MIN_H, ROW_PAD, card, card_flush, group, hover_bg, label, page,
-    row, row_hover_color, stepper, switch_row, text,
+    CARD_PAD_H, FieldEdge, RADIUS_GROUP, ROW_MIN_H, ROW_PAD, card, card_flush, group, hover_bg,
+    label, page, row, row_hover_color, stepper, switch_row, text, text_field,
 };
 use lume_settings_core::hypr_input;
 use lume_shell_core::hypr;
+use lume_shell_core::monitors::lume_wm;
 
 const DEFAULT_REPEAT_RATE: i64 = 25;
 const DEFAULT_REPEAT_DELAY: i64 = 600;
@@ -51,6 +50,8 @@ pub struct Page {
 pub enum Msg {
     Read(Box<KeyboardState>),
     Layout(usize),
+    VariantInput(String),
+    VariantSubmit,
     RepeatRate(f32),
     RepeatDelay(f32),
     Numlock(bool),
@@ -67,6 +68,19 @@ fn read() -> Task<Msg> {
             let layouts = hypr_input::list_keyboard_layouts();
             (layout, variant, layouts)
         });
+
+        if hypr::is_lume_comp() {
+            let (file_layout, kb_variant, layouts) =
+                files_fut.await.unwrap_or_else(|_| (None, String::new(), hypr_input::fallback_layouts()));
+            return Msg::Read(Box::new(KeyboardState {
+                kb_layout: file_layout.unwrap_or_default(),
+                kb_variant,
+                repeat_rate: None,
+                repeat_delay: None,
+                numlock_by_default: None,
+                layouts,
+            }));
+        }
 
         let (files_res, rate_res, delay_res, numlock_res, hypr_layout_res) = tokio::join!(
             files_fut,
@@ -94,7 +108,22 @@ fn read() -> Task<Msg> {
     })
 }
 
+fn apply_lume_input(action: lume_wm::WmAction) -> Task<Msg> {
+    Task::future(async move {
+        if let Err(err) = hypr_input::send_lume_comp_input_async(action).await {
+            log::warn!("lume-comp set_input: {err}");
+        }
+        Msg::Applied
+    })
+}
+
 fn apply_input(key: &'static str, literal: String) -> Task<Msg> {
+    if hypr::is_lume_comp() {
+        if let Some(action) = hypr_input::set_input_action_from_kv(&["input"], key, &literal) {
+            return apply_lume_input(action);
+        }
+        return Task::none();
+    }
     Task::future(async move {
         let eval_req = hypr_input::eval_input(key, &literal);
         match hypr::request(&eval_req).await {
@@ -137,9 +166,8 @@ impl Page {
     pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
         match msg {
             Msg::Read(state) => {
-                let stored_layout = ctx
-                    .store
-                    .object(hypr_input::SETTINGS_KEY)
+                let stored = ctx.store.object(hypr_input::SETTINGS_KEY);
+                let stored_layout = stored
                     .and_then(|o| o.get("kbLayout"))
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
@@ -149,15 +177,39 @@ impl Page {
                     self.kb_layout = saved;
                 } else if !state.kb_layout.is_empty() {
                     self.kb_layout = state.kb_layout;
+                } else if self.kb_layout.is_empty() {
+                    self.kb_layout = "br".to_string();
                 }
-                self.kb_variant = state.kb_variant;
-                if let Some(rate) = state.repeat_rate {
-                    self.repeat_rate = rate;
+
+                let stored_variant = stored
+                    .and_then(|o| o.get("kbVariant"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(|s| s.trim().to_string());
+                if let Some(saved) = stored_variant {
+                    self.kb_variant = saved;
+                } else if !state.kb_variant.is_empty() {
+                    self.kb_variant = state.kb_variant;
                 }
-                if let Some(delay) = state.repeat_delay {
-                    self.repeat_delay = delay;
+
+                if let Some(rate) = state.repeat_rate.or_else(|| {
+                    stored
+                        .and_then(|o| o.get("repeatRate"))
+                        .and_then(serde_json::Value::as_i64)
+                }) {
+                    self.repeat_rate = rate.clamp(RATE_MIN, RATE_MAX);
                 }
-                if let Some(numlock) = state.numlock_by_default {
+                if let Some(delay) = state.repeat_delay.or_else(|| {
+                    stored
+                        .and_then(|o| o.get("repeatDelay"))
+                        .and_then(serde_json::Value::as_i64)
+                }) {
+                    self.repeat_delay = delay.clamp(DELAY_MIN, DELAY_MAX);
+                }
+                if let Some(numlock) = state.numlock_by_default.or_else(|| {
+                    stored
+                        .and_then(|o| o.get("numlockByDefault"))
+                        .and_then(serde_json::Value::as_bool)
+                }) {
                     self.numlock_by_default = numlock;
                 }
                 if !state.layouts.is_empty() {
@@ -171,10 +223,67 @@ impl Page {
                     && code != self.kb_layout
                 {
                     self.kb_layout = code.clone();
+                    // Preserve `backslash_p` for custom; clear incompatible variant when switching to standard layout.
+                    let variant = if code == "custom" {
+                        if self.kb_variant.is_empty() {
+                            self.kb_variant = "backslash_p".to_string();
+                        }
+                        self.kb_variant.clone()
+                    } else if self.kb_variant == "backslash_p" {
+                        self.kb_variant.clear();
+                        String::new()
+                    } else {
+                        self.kb_variant.clone()
+                    };
                     self.sync_layout_options();
                     ctx.set_in_object(hypr_input::SETTINGS_KEY, "kbLayout", json!(code));
+                    ctx.set_in_object(hypr_input::SETTINGS_KEY, "kbVariant", json!(variant));
+                    if hypr::is_lume_comp() {
+                        return apply_lume_input(lume_wm::WmAction::SetInput {
+                            kb_layout: Some(code),
+                            kb_variant: Some(variant),
+                            kb_model: None,
+                            kb_options: None,
+                            repeat_rate: None,
+                            repeat_delay: None,
+                            accel_profile: None,
+                            accel_speed: None,
+                            left_handed: None,
+                            natural_scroll: None,
+                            tap_to_click: None,
+                            disable_while_typing: None,
+                            scroll_factor: None,
+                        });
+                    }
                     return apply_input("kb_layout", hypr_input::lua_string(&code));
                 }
+            }
+            Msg::VariantInput(v) => {
+                self.kb_variant = v;
+            }
+            Msg::VariantSubmit => {
+                let variant = self.kb_variant.trim().to_string();
+                self.kb_variant = variant.clone();
+                ctx.set_in_object(hypr_input::SETTINGS_KEY, "kbVariant", json!(variant));
+                if hypr::is_lume_comp() {
+                    let layout = (!self.kb_layout.is_empty()).then(|| self.kb_layout.clone());
+                    return apply_lume_input(lume_wm::WmAction::SetInput {
+                        kb_layout: layout,
+                        kb_variant: Some(variant),
+                        kb_model: None,
+                        kb_options: None,
+                        repeat_rate: None,
+                        repeat_delay: None,
+                        accel_profile: None,
+                        accel_speed: None,
+                        left_handed: None,
+                        natural_scroll: None,
+                        tap_to_click: None,
+                        disable_while_typing: None,
+                        scroll_factor: None,
+                    });
+                }
+                return apply_input("kb_variant", hypr_input::lua_string(&variant));
             }
             Msg::RepeatRate(v) => {
                 let rate = (v.round() as i64).clamp(RATE_MIN, RATE_MAX);
@@ -208,14 +317,34 @@ impl Page {
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
 
-        let variant_sub = (!self.kb_variant.is_empty()).then(|| format!("Variant: {}", self.kb_variant).into());
         let selected = self.layout_options.iter().position(|l| l == &self.kb_layout);
         let layout_select: Element<'a, Msg> = if self.layout_options.is_empty() {
             label("—", 13.0, look.fg_subtle)
         } else {
             crate::widgets::select(&self.layout_options, selected, Msg::Layout, look)
         };
-        let layout_card = card(vec![row("Keyboard layout", variant_sub, layout_select, look)], look);
+        let variant_input = widget::text_input("Default (e.g. abnt2, backslash_p)", &self.kb_variant)
+            .on_input(Msg::VariantInput)
+            .on_submit(|_| Msg::VariantSubmit)
+            .width(Length::Fixed(210.0));
+        let variant_ctl = text_field(variant_input, 13.0, FieldEdge::Filled, look);
+        let layout_card = card(
+            vec![
+                row(
+                    "Keyboard layout",
+                    Some("XKB layout code (e.g. br for ABNT2, us, custom)".into()),
+                    layout_select,
+                    look,
+                ),
+                row(
+                    "Layout variant",
+                    Some("Press Enter to apply live (e.g. backslash_p, abnt2, intl)".into()),
+                    variant_ctl,
+                    look,
+                ),
+            ],
+            look,
+        );
 
         let rate_stepper = stepper(
             self.repeat_rate as f32,
@@ -244,7 +373,7 @@ impl Page {
         let numlock_card = card(
             vec![switch_row(
                 "NumLock on at startup",
-                Some("Turn on NumLock when Hyprland starts".into()),
+                Some("Turn on NumLock when the LumeOS session starts".into()),
                 self.numlock_by_default,
                 Msg::Numlock,
                 look,
@@ -257,7 +386,7 @@ impl Page {
             widget::Space::new().width(0).height(ROW_MIN_H - 2.0 * ROW_PAD).into(),
             widget::container(row(
                 "Keyboard Shortcuts",
-                Some("Customize Hyprland window, workspace, and shell keybinds".into()),
+                Some("Customize LumeOS window, workspace, and shell shortcuts".into()),
                 chevron,
                 look,
             ))

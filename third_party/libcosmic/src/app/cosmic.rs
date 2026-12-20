@@ -114,26 +114,13 @@ where
     T::Message: Send + 'static,
 {
     pub fn init(
-        (mut core, flags): (Core, T::Flags),
+        (core, flags): (Core, T::Flags),
     ) -> (Self, iced::Task<crate::Action<T::Message>>) {
-        #[cfg(all(feature = "dbus-config", target_os = "linux"))]
-        {
-            use iced_futures::futures::executor::block_on;
-            // lume: only while cosmic-settings-daemon owns its name. A proxy to
-            // an unowned name makes watch_config pick the D-Bus watcher, which
-            // then fails for ever ("Failed to create watcher for
-            // com.system76.CosmicTheme.Mode") and the theme never follows a
-            // change; with None it falls back to the inotify watcher.
-            core.settings_daemon = block_on(async {
-                let proxy = cosmic_config::dbus::settings_daemon_proxy().await.ok()?;
-                let dbus = zbus::fdo::DBusProxy::new(proxy.inner().connection()).await.ok()?;
-                let owned = dbus.name_has_owner(proxy.inner().destination().clone()).await.ok()?;
-                if !owned {
-                    tracing::info!("cosmic-settings-daemon is not running: config watched by inotify");
-                }
-                owned.then_some(proxy)
-            });
-        }
+        // lume (P7-D): do not block window startup with a synchronous D-Bus
+        // `block_on` round-trip to `com.system76.CosmicSettingsDaemon`, which
+        // does not run on LumeOS. With `core.settings_daemon == None`,
+        // `watch_config` and `watch_state` immediately use the local inotify
+        // watcher without opening an idle zbus session connection.
         let id = core.main_window_id().unwrap_or(window::Id::RESERVED);
 
         let (model, command) = T::init(core, flags);
@@ -813,6 +800,10 @@ impl<T: Application> Cosmic<T> {
                 }
             }
 
+            // lume: `WindowState` tells it here. Left unsaid, every window was drawn again for it.
+            #[cfg(wayland_platform)]
+            Action::WindowMaximized(..) => iced_runtime::window::changed(None),
+
             Action::WindowResize(id, width, height) => {
                 if self
                     .app
@@ -822,6 +813,10 @@ impl<T: Application> Cosmic<T> {
                 {
                     self.app.core_mut().set_window_width(width);
                     self.app.core_mut().set_window_height(height);
+                } else {
+                    // lume: the others have nothing to do with it. A bar, a dock and the overlays
+                    // of every display were all drawn again whenever one of them changed its size.
+                    iced_runtime::window::changed(Some(id));
                 }
 
                 self.app.on_window_resize(id, width, height);
@@ -1241,6 +1236,10 @@ impl<T: Application> Cosmic<T> {
                     self.surface_views.remove(&id);
                 }
                 self.surface_views.shrink_to(self.surface_views.len() * 2);
+                // lume: one closed and opened again with its id keeps its title.
+                if !self.opened_surfaces.contains_key(&id) {
+                    self.app.core_mut().title.remove(&id);
+                }
 
                 let mut ret = if let Some(msg) = self.app.on_close_requested(id) {
                     self.app.update(msg)

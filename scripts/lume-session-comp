@@ -1,0 +1,493 @@
+#!/usr/bin/env bash
+# LumeOS native Wayland session powered by lume-comp (standalone, zero Hyprland).
+set -euo pipefail
+
+export PATH="$HOME/.local/bin:$PATH"
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=LumeOS
+export XDG_SESSION_DESKTOP=lumeos
+unset HYPRLAND_CMD HYPRLAND_INSTANCE_SIGNATURE
+export QT_QPA_PLATFORM=wayland
+export QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME:-gtk3}"
+export QT_STYLE_OVERRIDE="${QT_STYLE_OVERRIDE:-kvantum}"
+export MOZ_ENABLE_WAYLAND=1
+export ELECTRON_OZONE_PLATFORM_HINT=auto
+_cursor_theme=""
+_cursor_size=""
+_icon_theme=""
+_color_scheme=""
+if [[ -z "${XCURSOR_THEME:-}" || -z "${XCURSOR_SIZE:-}" || -z "${QS_ICON_THEME:-}" ]]; then
+    while read -r _schema _key _val; do
+        _val="${_val//\'/}"
+        _val="${_val//\"/}"
+        case "$_key" in
+            cursor-theme) _cursor_theme="$_val" ;;
+            cursor-size)  _cursor_size="$_val" ;;
+            icon-theme)   _icon_theme="$_val" ;;
+            color-scheme) _color_scheme="$_val" ;;
+        esac
+    done < <(gsettings list-recursively org.gnome.desktop.interface 2>/dev/null || true)
+fi
+export XCURSOR_THEME="${XCURSOR_THEME:-${_cursor_theme:-Adwaita}}"
+export XCURSOR_SIZE="${XCURSOR_SIZE:-${_cursor_size:-24}}"
+export QS_ICON_THEME="${QS_ICON_THEME:-${_icon_theme:-WhiteSur-yaru}}"
+if [[ -n "$_color_scheme" ]]; then
+    export _LUME_BOOT_COLOR_SCHEME="$_color_scheme"
+fi
+export GTK_IM_MODULE="${GTK_IM_MODULE:-simple}"
+export FREETYPE_PROPERTIES="cff:no-stem-darkening=0 autofitter:no-stem-darkening=0 truetype:interpreter-version=40"
+# Prevent AMD APU DRM overlay/direct-scanout plane-switching flicker on mixed fractional scales
+# and force tear-free VSync presentation in libcosmic/wgpu apps.
+export COSMIC_DISABLE_DIRECT_SCANOUT="${COSMIC_DISABLE_DIRECT_SCANOUT:-1}"
+export COSMIC_DISABLE_OVERLAY_SCANOUT="${COSMIC_DISABLE_OVERLAY_SCANOUT:-1}"
+# Use tear-free Mailbox presentation (never Fifo!) so multi-surface apps like
+# lume-bar (Topbar + Dock + Scrim + Popover) never serialize VSync waits into 15 FPS.
+export ICED_PRESENT_MODE="${ICED_PRESENT_MODE:-mailbox}"
+
+mkdir -p "$HOME/.config/lumeos" "$HOME/.cache/lumeos"
+
+# Ensure COSMIC theme matches LumeOS settings.json
+if command -v lume-cosmic-theme >/dev/null 2>&1; then
+    lume-cosmic-theme >/dev/null 2>&1 || true
+fi
+
+# Resolve lume-comp binary
+COMP_BIN=""
+for c in "$HOME/.local/bin/lume-comp" "$(command -v lume-comp 2>/dev/null || true)"; do
+    if [[ -n "$c" && -x "$c" ]]; then
+        COMP_BIN="$c"
+        break
+    fi
+done
+if [[ -z "$COMP_BIN" ]]; then
+    echo "lume-session-comp: lume-comp binary not found in ~/.local/bin or PATH" >&2
+    exit 1
+fi
+
+INNER="${XDG_RUNTIME_DIR:-/tmp}/lume-session-comp-inner.sh"
+cat > "$INNER" <<'EOF'
+#!/usr/bin/env bash
+export PATH="$HOME/.local/bin:$PATH"
+unset HYPRLAND_CMD HYPRLAND_INSTANCE_SIGNATURE
+_BOOT_COLOR_SCHEME="${_LUME_BOOT_COLOR_SCHEME:-}"
+unset _LUME_BOOT_COLOR_SCHEME
+LOGDIR="${XDG_RUNTIME_DIR:-/tmp}/lume-session"
+mkdir -p "$LOGDIR"
+
+SETPRIV="$(command -v setpriv 2>/dev/null || true)"
+if [[ -z "$SETPRIV" && -x /usr/bin/setpriv ]]; then
+    SETPRIV=/usr/bin/setpriv
+fi
+
+SESSION_PIDS=()
+_UI_PIDS=()
+_UI_LOGS=()
+_UI_MARKS=()
+_UI_ARG_OFF=()
+_UI_ARG_LEN=()
+_UI_ARGV=()
+_CLEANING=0
+PORTAL_DROPIN_DIR=""
+PORTAL_DROPIN=""
+if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+    PORTAL_DROPIN_DIR="$XDG_RUNTIME_DIR/systemd/user/xdg-desktop-portal.service.d"
+    PORTAL_DROPIN="$PORTAL_DROPIN_DIR/zz-lumeos.conf"
+fi
+_PORTAL_GUARD_PID=""
+
+_cleanup_portal_dropin() {
+    [[ -n "$PORTAL_DROPIN" ]] || return 0
+    local had=0
+    if [[ -e "$PORTAL_DROPIN" || -L "$PORTAL_DROPIN" ]]; then
+        had=1
+    fi
+    rm -f "$PORTAL_DROPIN" "$PORTAL_DROPIN".tmp.* 2>/dev/null || true
+    rmdir "$PORTAL_DROPIN_DIR" 2>/dev/null || true
+    if (( had )) && command -v systemctl >/dev/null 2>&1; then
+        systemctl --user daemon-reload 2>/dev/null || true
+    fi
+}
+
+_is_live_own_child() {
+    local pid=$1 ppid="" state="" key val _
+    {
+        while IFS=$' \t' read -r key val _; do
+            case "$key" in
+                State:) state=$val ;;
+                PPid:)  ppid=$val ;;
+            esac
+        done < "/proc/$pid/status"
+    } 2>/dev/null
+    [[ "$ppid" == "$$" && "$state" != "Z" ]]
+}
+
+_cleanup() {
+    (( _CLEANING )) && return 0
+    _CLEANING=1
+
+    _cleanup_portal_dropin
+    (( ${#_UI_MARKS[@]} > 0 )) && rm -f "${_UI_MARKS[@]}" 2>/dev/null || true
+
+    local pid
+    local live=()
+    for pid in "${SESSION_PIDS[@]}"; do
+        if _is_live_own_child "$pid"; then
+            live+=("$pid")
+        fi
+    done
+    if [[ -n "$_PORTAL_GUARD_PID" ]] && _is_live_own_child "$_PORTAL_GUARD_PID"; then
+        live+=("$_PORTAL_GUARD_PID")
+    fi
+    (( ${#live[@]} == 0 )) && return 0
+
+    kill -TERM "${live[@]}" 2>/dev/null || true
+
+    local i
+    local still_alive=("${live[@]}")
+    for (( i = 0; i < 10; i++ )); do
+        local next=()
+        for pid in "${still_alive[@]}"; do
+            if _is_live_own_child "$pid"; then
+                next+=("$pid")
+            fi
+        done
+        still_alive=("${next[@]}")
+        (( ${#still_alive[@]} == 0 )) && break
+        sleep 0.05 || true
+    done
+
+    if (( ${#still_alive[@]} > 0 )); then
+        local final=()
+        for pid in "${still_alive[@]}"; do
+            if _is_live_own_child "$pid"; then
+                final+=("$pid")
+            fi
+        done
+        if (( ${#final[@]} > 0 )); then
+            kill -KILL "${final[@]}" 2>/dev/null || true
+        fi
+    fi
+
+    wait "${live[@]}" 2>/dev/null || true
+}
+
+_on_signal() {
+    local code=$1
+    trap '' TERM HUP INT
+    _cleanup
+    exit "$code"
+}
+
+trap '_cleanup' EXIT
+trap '_on_signal 143' TERM
+trap '_on_signal 129' HUP
+trap '_on_signal 130' INT
+
+_spawn_to() {
+    local redir=$1 log=$2; shift 2
+    if [[ -n "$SETPRIV" ]]; then set -- "$SETPRIV" --pdeathsig=KILL -- "$@"; fi
+    if [[ "$redir" == "append" ]]; then "$@" >>"$log" 2>&1 & else "$@" >"$log" 2>&1 & fi
+    SESSION_PIDS+=("$!")
+}
+
+_spawn() { _spawn_to trunc "$@"; }
+
+SYSTEMD_RUN="$(command -v systemd-run 2>/dev/null || true)"
+[[ -z "$SYSTEMD_RUN" && -x /usr/bin/systemd-run ]] && SYSTEMD_RUN=/usr/bin/systemd-run
+
+_spawn_ui() {
+    local log=$1 desc=$2; shift 2
+    if [[ -n "$SYSTEMD_RUN" && -S "${XDG_RUNTIME_DIR:-}/systemd/private" ]]; then
+        local mark="$LOGDIR/.ui-entered.$$.${#_UI_PIDS[@]}"
+        rm -f "$mark" 2>/dev/null || true
+        _UI_ARG_OFF+=("${#_UI_ARGV[@]}"); _UI_ARG_LEN+=("$#"); _UI_ARGV+=("$@"); _UI_LOGS+=("$log"); _UI_MARKS+=("$mark")
+        _spawn_to trunc "$log" "$SYSTEMD_RUN" --user --scope --slice=lume-ui.slice --collect --quiet \
+            --description="$desc" -- "${BASH:-bash}" -c ': > "$1"; shift; exec "$@"' _ "$mark" "$@"
+        _UI_PIDS+=("${SESSION_PIDS[-1]}")
+    else _spawn "$log" "$@"; fi
+}
+
+_wait_ui_scope_entered() {
+    local pid=$1 mark=$2 i
+    for (( i = 0; i < 10; i++ )); do [[ -e "$mark" ]] || ! _is_live_own_child "$pid" && return 0; sleep 0.005 || true; done
+}
+
+_watch_ui_slice_fallbacks() {
+    (( ${#_UI_PIDS[@]} == 0 )) && return 0
+    local ticks="${LUME_UI_SLICE_TICKS:-50}" i idx pid log mark off len done_flags=()
+    for (( idx = 0; idx < ${#_UI_PIDS[@]}; idx++ )); do done_flags+=(0); done
+    for (( i = 0; i <= ticks; i++ )); do
+        local pending=0
+        for (( idx = 0; idx < ${#_UI_PIDS[@]}; idx++ )); do
+            (( done_flags[idx] )) && continue
+            pid="${_UI_PIDS[idx]}"; log="${_UI_LOGS[idx]}"; mark="${_UI_MARKS[idx]}"
+            if [[ -e "$mark" ]]; then done_flags[idx]=1; continue; fi
+            if _is_live_own_child "$pid"; then
+                if (( i < ticks )); then pending=1; continue; fi
+                kill -KILL "$pid" 2>/dev/null || true; rm -f "$mark" 2>/dev/null || true
+            fi
+            wait "$pid" 2>/dev/null || true
+            if [[ ! -e "$mark" ]]; then
+                off="${_UI_ARG_OFF[idx]}"; len="${_UI_ARG_LEN[idx]}"
+                _spawn_to append "$log" "${_UI_ARGV[@]:off:len}"
+            fi
+            done_flags[idx]=1
+        done
+        (( pending == 0 )) && break
+        sleep 0.01 || true
+    done
+    rm -f "${_UI_MARKS[@]}" 2>/dev/null || true
+}
+
+# 0. Start lume-bar at the top of the inner script (it does not depend on the
+#    portal drop-in, polkit, wallpaper or idle daemon) so systemd-run --scope
+#    overlaps with the setup work below instead of adding ~15 ms to bar start.
+_BAR_UI_IDX=-1
+if command -v lume-bar >/dev/null 2>&1; then
+    _spawn_ui "$LOGDIR/bar.log" lume-bar lume-bar
+    (( ${#_UI_PIDS[@]} > 0 )) && _BAR_UI_IDX=$(( ${#_UI_PIDS[@]} - 1 ))
+fi
+
+# Write a session-only systemd drop-in so xdg-desktop-portal sees
+# XDG_CURRENT_DESKTOP=LumeOS even when a persistent ~/.config drop-in (such as
+# gr08-files-portal.conf) pins Hyprland. Replaced cleanly if a previous crash
+# left a stale file behind, and removed on exit (including SIGKILL from
+# lume-comp via a --pdeathsig=TERM guard) so Hyprland never inherits it under
+# Linger=yes.
+if [[ -n "$PORTAL_DROPIN" ]] && command -v systemctl >/dev/null 2>&1; then
+    mkdir -p "$PORTAL_DROPIN_DIR" 2>/dev/null || true
+    rm -f "$PORTAL_DROPIN" "$PORTAL_DROPIN".tmp.* 2>/dev/null || true
+    _dropin_tmp="$PORTAL_DROPIN.tmp.$$"
+    if printf '[Service]\nEnvironment=XDG_CURRENT_DESKTOP=LumeOS\n' > "$_dropin_tmp" 2>/dev/null; then
+        chmod 644 "$_dropin_tmp" 2>/dev/null || true
+        mv -f "$_dropin_tmp" "$PORTAL_DROPIN" 2>/dev/null || rm -f "$_dropin_tmp" 2>/dev/null || true
+    fi
+    if [[ -n "$SETPRIV" && -f "$PORTAL_DROPIN" ]]; then
+        "$SETPRIV" --pdeathsig=TERM -- "${BASH:-bash}" -c '
+            dropin=$1 dir=$2 setpriv_bin=$3 sp=""
+            cleanup() {
+                trap "" TERM HUP INT
+                [[ -n "$sp" ]] && kill "$sp" 2>/dev/null || true
+                if [[ -e "$dropin" || -L "$dropin" ]]; then
+                    rm -f "$dropin" "$dropin".tmp.* 2>/dev/null || true
+                    rmdir "$dir" 2>/dev/null || true
+                    if command -v systemctl >/dev/null 2>&1; then
+                        systemctl --user daemon-reload 2>/dev/null || true
+                    fi
+                fi
+                exit 0
+            }
+            trap cleanup TERM HUP INT
+            while :; do
+                "$setpriv_bin" --pdeathsig=KILL -- sleep infinity &
+                sp=$!
+                wait "$sp" 2>/dev/null || true
+            done
+        ' _ "$PORTAL_DROPIN" "$PORTAL_DROPIN_DIR" "$SETPRIV" >/dev/null 2>&1 &
+        _PORTAL_GUARD_PID=$!
+        disown "$_PORTAL_GUARD_PID" 2>/dev/null || true
+    fi
+fi
+
+# 1. Polkit authentication agent (standard Wayland/Qt — works without Hyprland)
+if [[ -n "${LUME_POLKIT_AGENT+x}" ]]; then
+    _polkit_candidates=("$LUME_POLKIT_AGENT")
+else
+    _polkit_candidates=(
+        /usr/lib/hyprpolkitagent/hyprpolkitagent
+        /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1
+        /usr/lib/polkit-kde-authentication-agent-1
+    )
+fi
+for pa in "${_polkit_candidates[@]}"; do
+    if [[ -n "$pa" && -x "$pa" ]]; then
+        _spawn "$LOGDIR/polkit.log" "$pa"
+        break
+    fi
+done
+
+# 2. Wallpaper (read persisted wallpaper from ~/.config/hypr/wallpaper.conf or ~/.config/lumeos/wallpaper)
+_wall_conf_val() {
+    local key=$1 file=$2
+    awk -v k="$key" '
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+        {
+            idx = index($0, "=")
+            if (idx == 0) next
+            lhs = substr($0, 1, idx - 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", lhs)
+            if (lhs == k) {
+                rhs = substr($0, idx + 1)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", rhs)
+                print rhs
+                exit
+            }
+        }
+    ' "$file"
+}
+WALL=""
+FIT_MODE="cover"
+WALL_CONF="$HOME/.config/hypr/wallpaper.conf"
+if [[ -f "$WALL_CONF" ]]; then
+    FIT_MODE=$(_wall_conf_val fit_mode "$WALL_CONF")
+    PER_SCHEME=$(_wall_conf_val per_scheme "$WALL_CONF")
+    if [[ "$PER_SCHEME" == "on" || "$PER_SCHEME" == "true" || "$PER_SCHEME" == "1" ]]; then
+        _scheme="$_BOOT_COLOR_SCHEME"
+        if [[ -z "$_scheme" ]]; then
+            _scheme=$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null || true)
+        fi
+        if [[ "$_scheme" == *dark* ]]; then
+            WALL=$(_wall_conf_val wallpaper_dark "$WALL_CONF")
+        else
+            WALL=$(_wall_conf_val wallpaper_light "$WALL_CONF")
+        fi
+        WALL="${WALL/#\~/$HOME}"
+    fi
+    if [[ -z "$WALL" || ! -f "$WALL" ]]; then
+        WALL=$(_wall_conf_val wallpaper "$WALL_CONF")
+        WALL="${WALL/#\~/$HOME}"
+    fi
+fi
+if [[ ( -z "$WALL" || ! -f "$WALL" ) && -f "$HOME/.config/lumeos/wallpaper" ]]; then
+    WALL=$(awk '!/^[[:space:]]*#/ && /[^[:space:]]/ { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit }' "$HOME/.config/lumeos/wallpaper")
+    WALL="${WALL/#\~/$HOME}"
+fi
+case "${FIT_MODE:-cover}" in
+    contain|fit) SWAYBG_MODE="fit" ;;
+    tile)        SWAYBG_MODE="tile" ;;
+    *)           SWAYBG_MODE="fill" ;;
+esac
+if [[ -n "$WALL" && -f "$WALL" ]]; then
+    if command -v swaybg >/dev/null 2>&1; then
+        _spawn "$LOGDIR/wallpaper.log" swaybg -c 000000 -m "$SWAYBG_MODE" -i "$WALL"
+    elif command -v cosmic-bg >/dev/null 2>&1; then
+        _spawn "$LOGDIR/wallpaper.log" cosmic-bg
+    fi
+elif command -v cosmic-bg >/dev/null 2>&1; then
+    _spawn "$LOGDIR/wallpaper.log" cosmic-bg
+fi
+
+# 3. Idle / suspend daemon (standard Wayland ext-idle-notify-v1)
+if command -v hypridle >/dev/null 2>&1; then
+    _spawn "$LOGDIR/idle.log" hypridle
+elif command -v swayidle >/dev/null 2>&1; then
+    _spawn "$LOGDIR/idle.log" swayidle -w timeout 600 'loginctl lock-session'
+fi
+
+# 4. Remaining core LumeOS daemons (isolated in lume-ui.slice, MemorySwapMax=0)
+# Wait up to 50 ms for lume-bar (started at the top) to enter lume-ui.slice
+# before spawning launcherd/launcher-ui.
+(( _BAR_UI_IDX >= 0 )) && _wait_ui_scope_entered "${_UI_PIDS[_BAR_UI_IDX]}" "${_UI_MARKS[_BAR_UI_IDX]}"
+if _launcherd_bin="$(command -v lume-launcherd 2>/dev/null)" && [[ -n "$_launcherd_bin" ]]; then
+    # lume-launcherd does not connect to Wayland, so an older binary can
+    # survive logout and hold $XDG_RUNTIME_DIR/lume-launcher.sock (causing the
+    # new binary to exit quietly). Terminate any leftover same-user
+    # lume-launcherd running a different binary (verified per-PID via
+    # /proc/<pid>/exe, never by loose process name; SIGTERM, wait up to 1 s)
+    # inside the tied child before exec'ing serve so lume-bar is never delayed.
+    _spawn_ui "$LOGDIR/launcherd.log" lume-launcherd "${BASH:-bash}" -c '
+        session_pid=$1
+        new_bin=$2
+        want_xrd="${XDG_RUNTIME_DIR:-/tmp}"
+        [[ "$want_xrd" != "/" ]] && want_xrd="${want_xrd%/}"
+
+        is_stale_launcherd() {
+            local p=$1 exe="" exe_clean="" ruid="" ppid="" state="" key val _ entry xrd=""
+            [[ "$p" == "$$" || "$p" == "$session_pid" ]] && return 1
+            {
+                while read -r key val _; do
+                    case "$key" in
+                        State:) state=$val ;;
+                        PPid:)  ppid=$val ;;
+                        Uid:)   ruid=$val ;;
+                    esac
+                done < "/proc/$p/status"
+            } 2>/dev/null
+            [[ "$ruid" == "$UID" && "$ppid" != "$session_pid" && "$state" != "Z" && -n "$state" ]] || return 1
+            exe=$(readlink "/proc/$p/exe" 2>/dev/null) || return 1
+            exe_clean=${exe% (deleted)}
+            [[ "${exe_clean##*/}" == "lume-launcherd" ]] || return 1
+            [[ "$exe" == *" (deleted)" || ! "/proc/$p/exe" -ef "$new_bin" ]] || return 1
+            if ! {
+                while IFS= read -r -d "" entry || [[ -n "$entry" ]]; do
+                    if [[ "$entry" == XDG_RUNTIME_DIR=* ]]; then
+                        xrd=${entry#XDG_RUNTIME_DIR=}
+                        break
+                    fi
+                done < "/proc/$p/environ"
+            } 2>/dev/null; then
+                return 1
+            fi
+            xrd="${xrd:-/tmp}"
+            [[ "$xrd" != "/" ]] && xrd="${xrd%/}"
+            [[ "$xrd" == "$want_xrd" ]]
+        }
+
+        stale=()
+        while read -r u path rest; do
+            [[ "$u" == "$UID" && "$rest" == *lume-launcherd* ]] || continue
+            pid=${path#/proc/}
+            pid=${pid%/exe}
+            [[ "$pid" =~ ^[0-9]+$ ]] || continue
+            if is_stale_launcherd "$pid"; then
+                stale+=("$pid")
+            fi
+        done < <(stat -c "%u %n %N" /proc/[0-9]*/exe 2>/dev/null || true)
+
+        if (( ${#stale[@]} > 0 )); then
+            kill -TERM "${stale[@]}" 2>/dev/null || true
+            for (( i = 0; i < 50; i++ )); do
+                alive=0
+                for pid in "${stale[@]}"; do
+                    if is_stale_launcherd "$pid"; then
+                        alive=1
+                        break
+                    fi
+                done
+                (( alive == 0 )) && break
+                sleep 0.02 || true
+            done
+        fi
+
+        exec "$new_bin" serve
+    ' _ "$$" "$_launcherd_bin"
+fi
+if command -v lume-launcher-ui >/dev/null 2>&1; then
+    _spawn_ui "$LOGDIR/launcher-ui.log" lume-launcher-ui lume-launcher-ui
+fi
+
+# 5. Clipboard history watchers (Super+V via cliphist)
+if command -v wl-paste >/dev/null 2>&1 && command -v cliphist >/dev/null 2>&1; then
+    _spawn "$LOGDIR/cliphist-text.log" wl-paste --type text --watch cliphist store
+    _spawn "$LOGDIR/cliphist-image.log" wl-paste --type image --watch cliphist store
+fi
+
+# Wait for the three UI daemons to finish entering lume-ui.slice before running
+# daemon-reload so systemd --user never serializes bar startup behind a reload.
+_watch_ui_slice_fallbacks
+
+# Export session env, reload units for the portal drop-in, and restart stale
+# portals in the background after the three UI daemons have entered lume-ui.slice.
+(
+    dbus-update-activation-environment --systemd \
+        WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_DESKTOP \
+        LUME_COMP_SOCK QT_QPA_PLATFORM QT_QPA_PLATFORMTHEME QT_STYLE_OVERRIDE \
+        QS_ICON_THEME XCURSOR_THEME XCURSOR_SIZE PATH 2>/dev/null || true
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user unset-environment HYPRLAND_CMD HYPRLAND_INSTANCE_SIGNATURE 2>/dev/null || true
+        systemctl --user daemon-reload 2>/dev/null || true
+        for _unit in xdg-desktop-portal-hyprland.service xdg-desktop-portal-gnome.service \
+            xdg-desktop-portal-kde.service xdg-desktop-portal-wlr.service xdg-desktop-portal-gtk.service \
+            org.freedesktop.impl.portal.desktop.cosmic.service xdg-desktop-portal-gr08-files.service; do
+            systemctl --user is-active --quiet "$_unit" 2>/dev/null && systemctl --user stop "$_unit" 2>/dev/null || true
+        done
+        systemctl --user try-restart xdg-desktop-portal.service 2>/dev/null || true
+    fi
+) >"$LOGDIR/portals.log" 2>&1 &
+
+# Keep session child alive while compositor runs
+wait
+EOF
+chmod 700 "$INNER"
+
+exec "$COMP_BIN" "$INNER"

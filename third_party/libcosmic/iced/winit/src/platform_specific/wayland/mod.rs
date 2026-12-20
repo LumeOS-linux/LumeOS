@@ -3,6 +3,7 @@ pub mod conversion;
 pub(crate) mod event_loop;
 pub(crate) mod handlers;
 pub mod keymap;
+pub(crate) mod motion;
 pub mod sctk_event;
 pub mod subsurface_widget;
 pub mod winit_window;
@@ -20,7 +21,7 @@ use iced_graphics::{Compositor, compositor};
 use iced_runtime::core::{Vector, window};
 use raw_window_handle::{DisplayHandle, HasDisplayHandle, HasWindowHandle};
 use raw_window_handle::{HasRawDisplayHandle, RawWindowHandle};
-use sctk_event::{PopupEventVariant, SctkEvent};
+use sctk_event::{LayerSurfaceEventVariant, PopupEventVariant, SctkEvent};
 use std::sync::OnceLock;
 use std::{collections::HashMap, sync::Arc};
 use subsurface_widget::{SubsurfaceInstance, SubsurfaceState};
@@ -35,10 +36,12 @@ pub(crate) enum Action {
     SetCursor(ObjectId, CursorIcon),
     SetCursorVisible(ObjectId, bool),
     RequestRedraw(ObjectId),
+    DrawNow(ObjectId),
+    GiveUp(ObjectId),
     TrackWindow(Arc<dyn winit::window::Window>, window::Id),
     ResizeWindow(window::Id),
     RemoveWindow(window::Id),
-    Dropped(SurfaceIdWrapper),
+    Dropped(ObjectId),
     SubsurfaceResize(window::Id, Size),
     SetImeAllowed(bool),
     SetImeCursorArea(i32, i32, i32, i32),
@@ -60,13 +63,17 @@ impl std::fmt::Debug for Action {
             Self::RequestRedraw(arg0) => {
                 f.debug_tuple("RequestRedraw").field(arg0).finish()
             }
+            Self::DrawNow(arg0) => {
+                f.debug_tuple("DrawNow").field(arg0).finish()
+            }
+            Self::GiveUp(arg0) => f.debug_tuple("GiveUp").field(arg0).finish(),
             Self::TrackWindow(_arg0, arg1) => {
                 f.debug_tuple("TrackWindow").field(arg1).finish()
             }
             Self::RemoveWindow(arg0) => {
                 f.debug_tuple("RemoveWindow").field(arg0).finish()
             }
-            Self::Dropped(_surface_id_wrapper) => write!(f, "Dropped"),
+            Self::Dropped(..) => write!(f, "Dropped"),
             Self::SubsurfaceResize(id, size) => f
                 .debug_tuple("SubsurfaceResize")
                 .field(id)
@@ -104,6 +111,7 @@ pub(crate) struct WaylandSpecific {
     subsurface_state: Option<SubsurfaceState>,
     surface_subsurfaces: HashMap<window::Id, Vec<SubsurfaceInstance>>,
     popup_toplevels: HashMap<ObjectId, window::Id>,
+    pub(super) motions: HashMap<window::Id, motion::Motions>,
 }
 
 impl PlatformSpecific {
@@ -208,7 +216,22 @@ impl WaylandSpecific {
             subsurface_state,
             surface_subsurfaces,
             popup_toplevels,
+            motions,
         } = self;
+
+        if let SctkEvent::PopupEvent {
+            variant: PopupEventVariant::Done { asked: false },
+            id: surface,
+            ..
+        }
+        | SctkEvent::LayerSurfaceEvent {
+            variant: LayerSurfaceEventVariant::Done { asked: false },
+            id: surface,
+        } = &e
+            && let Some(id) = surface_ids.get(&surface.id())
+        {
+            motion::window_taken(motions, id.inner(), surface);
+        }
 
         if let SctkEvent::PopupEvent {
             variant,
@@ -227,7 +250,7 @@ impl WaylandSpecific {
                         .unwrap_or(*parent_window);
                     _ = popup_toplevels.insert(id.id(), toplevel);
                 }
-                PopupEventVariant::Done => {
+                PopupEventVariant::Done { .. } => {
                     _ = popup_toplevels.remove(&id.id());
                 }
                 _ => {}

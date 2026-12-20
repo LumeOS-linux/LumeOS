@@ -69,6 +69,11 @@ impl PlatformSpecific {
         match action {
             #[cfg(wayland_platform)]
             iced_runtime::platform_specific::Action::Wayland(a) => {
+                // Here and not when the surface says it is gone: by then the
+                // next one with the same id may have asked for its entrance.
+                if let Some(id) = wayland::motion::closes(&a) {
+                    self.window_closed(id);
+                }
                 self.send_wayland(wayland::Action::Action(a));
             }
         }
@@ -85,6 +90,9 @@ impl PlatformSpecific {
     ) {
         #[cfg(wayland_platform)]
         {
+            self.wayland
+                .motions
+                .retain(|id, motions| keep(*id) || motions.outlive_window());
             self.wayland.retain_subsurfaces(keep);
         }
     }
@@ -102,51 +110,163 @@ impl PlatformSpecific {
         window: &dyn HasWindowHandle,
     ) {
         #[cfg(wayland_platform)]
-        {
-            use cctk::sctk::reexports::client::{
-                Proxy, protocol::wl_surface::WlSurface,
-            };
-            use wayland_backend::client::ObjectId;
-
-            let Some(conn) = self.wayland.conn() else {
-                log::info!("No Wayland conn");
-                return;
-            };
-
-            let Ok(raw) = window.window_handle() else {
-                log::error!("Invalid window handle {id:?}");
-                return;
-            };
-            let wl_surface = match raw.as_raw() {
-                raw_window_handle::RawWindowHandle::Wayland(
-                    wayland_window_handle,
-                ) => {
-                    let res = unsafe {
-                        ObjectId::from_ptr(
-                            WlSurface::interface(),
-                            wayland_window_handle.surface.as_ptr().cast(),
-                        )
-                    };
-                    let Ok(id) = res else {
-                        log::error!(
-                            "Could not create WlSurface Id from window"
-                        );
-                        return;
-                    };
-                    let Ok(surface) = WlSurface::from_id(&conn, id) else {
-                        log::error!("Could not create WlSurface from Id");
-                        return;
-                    };
-                    surface
-                }
-
-                _ => {
-                    log::error!("Unexpected window handle type");
-                    return;
-                }
-            };
+        if let Some(wl_surface) = self.wl_surface(id, window) {
             self.wayland.update_subsurfaces(id, &wl_surface);
         }
+    }
+
+    /// lume: sends a surface on its way. Returns `true` if it goes with the
+    /// window's next frame, which is then wanted.
+    #[cfg(wayland_platform)]
+    pub(crate) fn start_motion(
+        &mut self,
+        id: window::Id,
+        window: Option<&dyn HasWindowHandle>,
+        motion: iced_runtime::platform_specific::wayland::motion::Motion,
+        arrived: iced_futures::futures::channel::oneshot::Sender<()>,
+    ) -> bool {
+        // Nobody to ask: dropping `arrived` says so.
+        if !wayland::motion::is_supported() {
+            return false;
+        }
+
+        let surface = window.and_then(|window| self.wl_surface(id, window));
+        let motions = self.wayland.motions.entry(id).or_default();
+
+        if !motions.push(motion, arrived) {
+            return true;
+        }
+
+        if let Some(surface) = surface {
+            motions.commit_now(&surface);
+
+            if let Some(conn) = self.wayland.conn() {
+                let _ = conn.flush();
+            }
+        }
+
+        false
+    }
+
+    /// lume: the program closes a window, a popup or a layer surface.
+    #[cfg(wayland_platform)]
+    pub(crate) fn window_closed(&mut self, id: window::Id) {
+        wayland::motion::window_closed(&mut self.wayland.motions, id);
+    }
+
+    /// lume: what is to reach the compositor together with the frame about to
+    /// be committed.
+    pub(crate) fn before_frame(
+        &mut self,
+        id: window::Id,
+        window: &dyn HasWindowHandle,
+        size: crate::core::Size,
+    ) {
+        #[cfg(wayland_platform)]
+        if self.wayland.motions.contains_key(&id)
+            && let Some(surface) = self.wl_surface(id, window)
+            && let Some(motions) = self.wayland.motions.get_mut(&id)
+        {
+            motions.before_frame(&surface, size);
+        }
+    }
+
+    /// lume: commits the surface of the window as it is, with the buffer it
+    /// has: what is pending on it (a frame callback, a blur region) applies.
+    /// Returns `false` if it could not.
+    pub(crate) fn commit_unchanged(
+        &mut self,
+        id: window::Id,
+        window: &dyn HasWindowHandle,
+    ) -> bool {
+        #[cfg(wayland_platform)]
+        if let Some(wl_surface) = self.wl_surface(id, window) {
+            wl_surface.commit();
+
+            return self
+                .wayland
+                .conn()
+                .is_some_and(|conn| conn.flush().is_ok());
+        }
+
+        false
+    }
+
+    /// lume: draws the window without a frame callback, after a frame that
+    /// could not be presented. A redraw has to be requested first.
+    pub(crate) fn draw_now(
+        &mut self,
+        id: window::Id,
+        window: &dyn HasWindowHandle,
+    ) {
+        #[cfg(wayland_platform)]
+        if let Some(wl_surface) = self.wl_surface(id, window) {
+            use cctk::sctk::reexports::client::Proxy;
+
+            self.send_wayland(wayland::Action::DrawNow(wl_surface.id()));
+        }
+    }
+
+    /// lume: gives up on a window that never had a frame on screen, if it is a
+    /// layer surface that took the keyboard: nobody sees who has it.
+    pub(crate) fn give_up(
+        &mut self,
+        id: window::Id,
+        window: &dyn HasWindowHandle,
+    ) {
+        #[cfg(wayland_platform)]
+        if !wayland::commands::layer_surface::keeps_undrawn()
+            && let Some(wl_surface) = self.wl_surface(id, window)
+        {
+            use cctk::sctk::reexports::client::Proxy;
+
+            self.send_wayland(wayland::Action::GiveUp(wl_surface.id()));
+        }
+    }
+
+    #[cfg(wayland_platform)]
+    fn wl_surface(
+        &self,
+        id: window::Id,
+        window: &dyn HasWindowHandle,
+    ) -> Option<cctk::sctk::reexports::client::protocol::wl_surface::WlSurface>
+    {
+        use cctk::sctk::reexports::client::{
+            Proxy, protocol::wl_surface::WlSurface,
+        };
+        use wayland_backend::client::ObjectId;
+
+        let Some(conn) = self.wayland.conn() else {
+            log::info!("No Wayland conn");
+            return None;
+        };
+
+        let Ok(raw) = window.window_handle() else {
+            log::error!("Invalid window handle {id:?}");
+            return None;
+        };
+
+        let raw_window_handle::RawWindowHandle::Wayland(handle) = raw.as_raw()
+        else {
+            log::error!("Unexpected window handle type");
+            return None;
+        };
+
+        let Ok(object) = (unsafe {
+            ObjectId::from_ptr(
+                WlSurface::interface(),
+                handle.surface.as_ptr().cast(),
+            )
+        }) else {
+            log::error!("Could not create WlSurface Id from window");
+            return None;
+        };
+
+        WlSurface::from_id(conn, object)
+            .inspect_err(|_| {
+                log::error!("Could not create WlSurface from Id");
+            })
+            .ok()
     }
 
     pub(crate) fn create_surface(

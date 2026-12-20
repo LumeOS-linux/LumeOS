@@ -139,7 +139,7 @@ impl AppMenu {
             match action {
                 MenuAction::NewWindow => {
                     if !class.is_empty() {
-                        let _ = tokio::process::Command::new("gtk-launch").arg(&class).spawn();
+                        lume_shell_core::detached::launch("gtk-launch", [&class]);
                     }
                 }
                 MenuAction::Window(act) => {
@@ -157,6 +157,7 @@ impl Surface for AppMenu {
     const NAMESPACE: &'static str = "lume_app_menu";
     const WIDTH: f32 = CARD_W;
     const PLACEMENT: Placement = Placement::TopLeft;
+    const SERVICES: &'static [&'static str] = &[];
     const KEYBOARD: bool = true;
     const MENU: bool = true;
     const RADIUS: f32 = CARD_RADIUS;
@@ -251,19 +252,14 @@ impl Surface for AppMenu {
             }
         }
         let list = kit::plated(look, &self.plate, now, CARD_W, PAD, rows, spans, Msg::HoverRow, Msg::LeaveRows);
-        container(list).padding([PAD, 0.0]).width(Length::Fill).into()
+        lume_ui::pace::paced(container(list).padding([PAD, 0.0]).width(Length::Fill), self.plate.running(now), |_| Msg::Frame)
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
         if !open {
             return Subscription::none();
         }
-        let keys = event::listen_with(key);
-        if self.plate.running(Instant::now()) {
-            Subscription::batch([keys, window::frames().map(|_| Msg::Frame)])
-        } else {
-            keys
-        }
+        event::listen_with(key)
     }
 }
 

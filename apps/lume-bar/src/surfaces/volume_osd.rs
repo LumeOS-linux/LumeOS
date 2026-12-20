@@ -152,8 +152,12 @@ impl Osd {
         self.warm.clone()
     }
 
-    fn shown_on(&self, output: &str) -> bool {
-        self.output.as_deref() == Some(output) && self.reveal.is_some_and(|r| !r.done_closing())
+    pub(super) fn is_shown(&self) -> bool {
+        self.reveal.is_some_and(|r| !r.done_closing())
+    }
+
+    pub(super) fn shown_on(&self, output: &str) -> bool {
+        self.output.as_deref() == Some(output) && self.is_shown()
     }
 
     pub(super) fn blur_region(&self, _output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
@@ -224,12 +228,14 @@ impl Osd {
         })
     }
 
-    /// The card with what tells when it was drawn at its size.
-    pub(super) fn watch<'a, M: 'static>(&'a self, card: Element<'a, M>) -> Element<'a, M> {
-        if self.waiting.is_none() {
-            return card;
-        }
-        cosmic::iced::widget::stack([card, Element::new(Drawn(&self.drawn))]).into()
+    /// The card with what tells when it was drawn at its size, paced by its own window.
+    pub(super) fn watch<'a, M: Clone + 'static>(&'a self, card: Element<'a, M>, busy: bool, step: M) -> Element<'a, M> {
+        let content: Element<'a, M> = if self.waiting.is_none() {
+            card
+        } else {
+            cosmic::iced::widget::stack([card, Element::new(Drawn(&self.drawn))]).into()
+        };
+        lume_ui::pace::paced(content, busy, move |_| step.clone())
     }
 
 }
@@ -385,6 +391,7 @@ fn bar<'a, M: 'static>(w: f32, level: f32, track: Color, fill: Color) -> Element
 pub enum Msg {
     Hide(u64),
     Settle(u64),
+    Step,
 }
 
 /// The surfaces that already show the volume.
@@ -404,6 +411,15 @@ impl Overlay for VolumeOsd {
     const NAMESPACE: &'static str = "lume_volume_osd";
     const PIECE: Option<&'static str> = Some("osd-volume");
     const HIDE_UNDER: &'static [&'static str] = SUPPRESS;
+    const SERVICES: &'static [&'static str] = &["audio"];
+
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        changed == "audio" && self.osd.is_shown()
+    }
+
+    fn draws_on(&self, output: &str) -> bool {
+        self.osd.shown_on(output)
+    }
 
     fn outputs(&self) -> Vec<String> {
         self.osd.outputs()
@@ -460,27 +476,21 @@ impl Overlay for VolumeOsd {
         match msg {
             Msg::Hide(epoch) => return self.osd.hide(epoch, Msg::Settle),
             Msg::Settle(epoch) => self.osd.settle(epoch),
+            Msg::Step => self.osd.frame(),
         }
         Task::none()
     }
 
     fn view<'a>(&'a self, output: &str, shared: &Shared<'a>) -> Element<'a, Msg> {
+        let busy = self.osd.animating();
         let Some(opacity) = self.osd.opacity(output) else { return widget::Space::new().into() };
         let a = &shared.sv.audio;
         let level = if a.muted { 0.0 } else { a.volume };
-        self.osd.watch(card(&self.osd, &shared.look, opacity, speaker(a.volume, a.muted), level, a.muted))
-    }
-
-    fn frame(&mut self) {
-        self.osd.frame();
+        self.osd.watch(card(&self.osd, &shared.look, opacity, speaker(a.volume, a.muted), level, a.muted), busy, Msg::Step)
     }
 
     fn take_absorbed(&mut self) -> bool {
         self.osd.take_absorbed()
-    }
-
-    fn animating(&self) -> bool {
-        self.osd.animating()
     }
 }
 

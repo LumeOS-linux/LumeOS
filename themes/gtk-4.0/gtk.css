@@ -810,7 +810,10 @@ row.entry.focused {
    Medido com WAYLAND_DEBUG: get_background_effect sem nenhum set_blur_region. */
 /* 05/12, mais tarde (pedido: "o ghostty está sem blur"): o Ghostty, GTK4 também, tinha o mesmo problema, então
    o pedido vale para TODA janela GTK4, não só o Files. Onde a janela é sólida (opacidade 1.0) não aparece nada. */
-window {
+/* Scope backdrop-filter to translucent glass GTK4 windows instead of every opaque window
+   to prevent heavy GSK GPU blur invalidation stalls across all GTK4 apps on theme switches. */
+window.nautilus-window,
+window.background.csd.transparent {
   backdrop-filter: blur(12px);
 }
 

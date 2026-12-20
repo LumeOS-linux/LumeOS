@@ -6,15 +6,16 @@
 //! Idle cost is zero: no active subscriptions, no timers at rest, no continuous
 //! screencopy stream, and the capture thread is created lazily on the first
 //! dwell. A quick sweep across the bar creates neither a capture nor a surface.
-//! After a close, frame handles are dropped after `HOLD_FRAMES` (1200 ms) and
-//! the empty layer is parked at 1 x 1 after `KEEP_MAPPED` (30 s).
+//! After a close, frame handles are dropped after `HOLD_FRAMES` (4500 ms) and
+//! the empty layer is unmapped after `KEEP_MAPPED` (30 s) once no pointer
+//! button is held.
 //!
 //! The pointer: Hyprland leaves the pointer stuck (no click reaches any app,
 //! the cursor frozen) when a surface goes, or its input region shrinks, while
-//! a button is held. So once made, the layer is never destroyed, only parked,
-//! and the card's input region outlives a close until the button is up: the
-//! card's own press (`card_pressed`) and a press on the bar (`hold_input`,
-//! from `Msg::Press` to `Msg::Release`).
+//! a button is held. So while a button is held (`card_pressed` or `hold_input`,
+//! from `Msg::Press` to `Msg::Release`), the layer is only parked at 1 x 1 and
+//! its input region stays put; once released and idle past `KEEP_MAPPED`, the
+//! layer is destroyed (`alive = false`) so no swapchain stays allocated at rest.
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -33,11 +34,12 @@ use cosmic::iced::core::{
     overlay, renderer,
 };
 use cosmic::iced::platform_specific::shell::commands::layer_surface::Anchor;
+use cosmic::iced::runtime::image as image_cache;
 use cosmic::iced::widget::{column, pin, row, stack};
 use cosmic::iced::{Alignment, Border, Color};
 use cosmic::widget::{self, container, image, svg, text};
 use lume_shell_core::capture::{Capturer, Frame};
-use lume_shell_core::{hypr, shell};
+use lume_shell_core::hypr;
 use lume_ui::anim::{self, ease};
 use lume_ui::palette;
 
@@ -63,9 +65,9 @@ const WARM_PERIOD: Duration = Duration::from_millis(700);
 const HOLD_FRAMES: Duration = Duration::from_millis(4500);
 const KEEP_MAPPED: Duration = Duration::from_millis(30_000);
 /// Refresh interval while open on a visible workspace: long enough to avoid
-/// hammering Hyprland with full-monitor screencopy repaints (which stall pointer/UI).
-const PREVIEW_REFRESH: Duration = Duration::from_millis(1200);
-const PREVIEW_REFRESH_GROUP: Duration = Duration::from_millis(2000);
+/// hammering the compositor with repeated screencopy captures while hovering.
+const PREVIEW_REFRESH: Duration = Duration::from_millis(2500);
+const PREVIEW_REFRESH_GROUP: Duration = Duration::from_millis(3500);
 const RETRY_DELAY: Duration = Duration::from_millis(800);
 
 const TIP_SHOW: Duration = Duration::from_millis(280);
@@ -177,8 +179,11 @@ pub enum Msg {
     TipHide(u64),
 
     // One-shot capture results
+    CapturerReady(Option<Capturer>),
     SlotCaptured { slot: usize, capture_gen: u64, member: usize, frame: Option<Frame> },
     TipCaptured { gen_id: u64, address: String, frame: Option<Frame> },
+    /// A per-window animation step requested by `lume_ui::pace::paced`.
+    Step,
 }
 
 #[derive(Debug, Clone)]
@@ -240,6 +245,7 @@ impl Member {
 
 struct ThumbSlot {
     key: String,
+    class: String,
     app_name: String,
     icon: Option<AppIcon>,
     /// One window, or the app's group side by side.
@@ -455,6 +461,7 @@ impl SizeMorph {
 pub struct Preview {
     /// Lazily initialized capture thread: `None` = not tried yet, `Some(None)` = unavailable.
     capturer: Option<Option<Capturer>>,
+    capturer_starting: bool,
 
     // Bar screen metadata (kept synced from `shared.sv.hypr.monitors`)
     bar_output: Option<String>,
@@ -532,6 +539,7 @@ impl Default for Preview {
     fn default() -> Self {
         Self {
             capturer: None,
+            capturer_starting: false,
             bar_output: None,
             screen_w: 1920.0,
             bar_scale: 1.0,
@@ -694,8 +702,20 @@ impl Preview {
         }
     }
 
-    fn ensure_capturer(&mut self) -> Option<Capturer> {
-        self.capturer.get_or_insert_with(Capturer::new).clone()
+    fn request_capturer(&mut self) -> Result<Capturer, Task<Msg>> {
+        match &self.capturer {
+            Some(Some(c)) => Ok(c.clone()),
+            Some(None) => Err(Task::none()),
+            None => {
+                if self.capturer_starting {
+                    return Err(Task::none());
+                }
+                self.capturer_starting = true;
+                Err(cosmic::task::future(async move {
+                    Msg::CapturerReady(tokio::task::spawn_blocking(Capturer::new).await.ok().flatten())
+                }))
+            }
+        }
     }
 
     fn set_anchor(&mut self, x: f32, glide: bool, now: Instant) {
@@ -871,7 +891,15 @@ impl Preview {
             .collect();
         let capture_gen = self.next_capture_gen;
         self.next_capture_gen = self.next_capture_gen.wrapping_add(1);
-        ThumbSlot { key: p.key.clone(), app_name: desktop_name(&p.class), icon: p.icon.clone(), members, capture_gen, restarts: 0 }
+        ThumbSlot {
+            key: p.key.clone(),
+            class: p.class.clone(),
+            app_name: desktop_name(&p.class),
+            icon: p.icon.clone(),
+            members,
+            capture_gen,
+            restarts: 0,
+        }
     }
 
     /// Captures the slot's windows (`only`: those, else all), each by itself.
@@ -880,11 +908,15 @@ impl Preview {
     }
 
     fn capture_members(&mut self, slot_idx: usize, only: Option<&[usize]>) -> Task<Msg> {
-        let Some(capturer) = self.ensure_capturer() else { return Task::none() };
+        let capturer = match self.request_capturer() {
+            Ok(c) => c,
+            Err(task) => return task,
+        };
         let is_group = self.slots[slot_idx].as_ref().is_some_and(ThumbSlot::group);
         let max = self.capture_max_for(is_group);
         let Some(slot) = self.slots[slot_idx].as_mut() else { return Task::none() };
         let capture_gen = slot.capture_gen;
+        let class = slot.class.clone();
         let tasks: Vec<Task<Msg>> = slot
             .members
             .iter_mut()
@@ -893,9 +925,11 @@ impl Preview {
             .map(|(member, m)| {
                 m.capturing = true;
                 let address = m.address.clone();
+                let title = m.title.clone();
+                let class = class.clone();
                 let capturer = capturer.clone();
                 cosmic::task::future(async move {
-                    let frame = capturer.grab(&address, max).await;
+                    let frame = capturer.grab_window(&address, &class, &title, max).await;
                     Msg::SlotCaptured { slot: slot_idx, capture_gen, member, frame }
                 })
             })
@@ -1170,7 +1204,10 @@ impl Preview {
         }
 
         // Capture each mapped non-minimized window of this workspace ONCE on open.
-        let Some(capturer) = self.ensure_capturer() else { return Task::none() };
+        let capturer = match self.request_capturer() {
+            Ok(c) => c,
+            Err(task) => return task,
+        };
         let gen_id = self.tip_capture_gen;
         let scale = self.bar_scale.clamp(1.0, 2.0);
         let tasks: Vec<Task<Msg>> = cx
@@ -1182,12 +1219,14 @@ impl Preview {
             .filter(|c| c.mapped && c.workspace.id == h.ws)
             .map(|c| {
                 let addr = c.address.clone();
+                let class = c.class.clone();
+                let title = c.title.clone();
                 let w = c.size[0].max(1) as f32 * layout.sc;
                 let h = c.size[1].max(1) as f32 * layout.sc;
                 let max = ((w.max(h) * scale).ceil() as u32).clamp(64, (MAX_W * scale).round() as u32);
                 let cap = capturer.clone();
                 cosmic::task::future(async move {
-                    let frame = cap.grab(&addr, max).await;
+                    let frame = cap.grab_window(&addr, &class, &title, max).await;
                     Msg::TipCaptured { gen_id, address: addr, frame }
                 })
             })
@@ -1405,12 +1444,26 @@ impl Preview {
         let inset_x = (card_screen_x - margin_left).max(0.0);
         vec![Rectangle::new(Point::new(inset_x, 0.0), Size::new(card_w, POPUP_MARGIN + card_h))]
     }
+    fn animating_at(&self, now: Instant) -> bool {
+        let vis = self.vis_anim.is_some_and(|a| a.running(now));
+        let shown = self.win_open || self.tip_open || self.card_visible(now);
+        vis
+            || (shown
+                && (self.glide.is_some_and(|g| g.running(now))
+                    || self.size_morph.is_some_and(|m| m.running(now))
+                    || self.back_leaving(now)))
+    }
 }
 
 impl Overlay for Preview {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_ws_preview";
     const HIDE_UNDER: &'static [&'static str] = &["sound", "battery", "display"];
+    const SERVICES: &'static [&'static str] = &["hypr"];
+
+    fn view_affected_by(&self, changed: &'static str) -> bool {
+        changed == "hypr" && self.alive && !self.parked
+    }
 
     fn outputs(&self) -> Vec<String> {
         if self.alive
@@ -1442,23 +1495,10 @@ impl Overlay for Preview {
         }
         self.card_input()
     }
-    fn frame(&mut self) {
-        if self.drawn.replace(false)
-            && let Some(a) = self.vis_anim.as_mut()
-        {
-            a.start_clock(Instant::now());
-        }
-    }
 
-    fn animating(&self) -> bool {
-        let now = Instant::now();
-        let vis = self.vis_anim.is_some_and(|a| a.running(now));
-        let shown = self.win_open || self.tip_open || self.card_visible(now);
-        vis
-            || (shown
-                && (self.glide.is_some_and(|g| g.running(now))
-                    || self.size_morph.is_some_and(|m| m.running(now))
-                    || self.back_leaving(now)))
+    fn blur_region(&self, _output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
+        // Preview cards are flat and opaque; never run compositor blur on this surface.
+        Some(Vec::new())
     }
 
     fn update(&mut self, msg: Msg, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
@@ -1633,6 +1673,12 @@ impl Overlay for Preview {
             }
             Msg::Release => {
                 self.hold_input = None;
+                if self.parked {
+                    let evicted = self.unmap_if_idle_and_released();
+                    if !evicted.is_empty() {
+                        return image_cache::evict(evicted);
+                    }
+                }
                 Task::none()
             }
 
@@ -1659,6 +1705,12 @@ impl Overlay for Preview {
             Msg::CardPressed(pressed) => {
                 // Cleared only by the release, whatever closed meanwhile.
                 self.card_pressed = pressed && (self.win_open || !pressed);
+                if !self.card_pressed && self.parked {
+                    let evicted = self.unmap_if_idle_and_released();
+                    if !evicted.is_empty() {
+                        return image_cache::evict(evicted);
+                    }
+                }
                 Task::none()
             }
 
@@ -1770,9 +1822,10 @@ impl Overlay for Preview {
                 }
                 self.release_running = false;
                 if !self.win_open && !self.loading && !self.tip_open && !self.dwell_running {
-                    self.slots = [None, None];
-                    self.tip_frames.clear();
-                    self.tip_ws = None;
+                    let evicted = self.drop_frame_handles();
+                    if !evicted.is_empty() {
+                        return image_cache::evict(evicted);
+                    }
                 }
                 Task::none()
             }
@@ -1782,13 +1835,9 @@ impl Overlay for Preview {
                     return Task::none();
                 }
                 self.idle_running = false;
-                if !self.win_open && !self.loading && !self.tip_open && !self.dwell_running && !self.tip_show_running {
-                    // Parked, never destroyed (see the module's note).
-                    self.parked = true;
-                    self.vis_anim = None;
-                    self.glide = None;
-                    self.size_morph = None;
-                    self.crossfade = None;
+                let evicted = self.unmap_if_idle_and_released();
+                if !evicted.is_empty() {
+                    return image_cache::evict(evicted);
                 }
                 Task::none()
             }
@@ -1882,13 +1931,55 @@ impl Overlay for Preview {
                 Task::none()
             }
 
+            Msg::CapturerReady(cap) => {
+                self.capturer_starting = false;
+                let available = cap.is_some();
+                self.capturer = Some(cap);
+                if !available {
+                    return Task::none();
+                }
+                let mut tasks = Vec::new();
+                if self.win_open || self.loading {
+                    if self.slots[self.front].as_ref().is_some_and(|s| !s.ready() && !s.capturing()) {
+                        tasks.push(self.capture_slot(self.front));
+                    }
+                    let back = 1 - self.front;
+                    if self.slots[back].as_ref().is_some_and(|s| !s.ready() && !s.capturing()) {
+                        tasks.push(self.capture_slot(back));
+                    }
+                } else if self.tip_open
+                    && let Some(ws) = self.tip_ws
+                    && let Some(capturer) = self.capturer.as_ref().and_then(Option::as_ref).cloned()
+                {
+                    let layout = workspace_layout(&cx.shared.sv.hypr, ws, self.bar_output.as_deref());
+                    let gen_id = self.tip_capture_gen;
+                    let scale = self.bar_scale.clamp(1.0, 2.0);
+                    for c in cx.shared.sv.hypr.clients.iter().filter(|c| c.mapped && c.workspace.id == ws) {
+                        if self.tip_frames.contains_key(&c.address) {
+                            continue;
+                        }
+                        let addr = c.address.clone();
+                        let class = c.class.clone();
+                        let title = c.title.clone();
+                        let w = c.size[0].max(1) as f32 * layout.sc;
+                        let h = c.size[1].max(1) as f32 * layout.sc;
+                        let max = ((w.max(h) * scale).ceil() as u32).clamp(64, (MAX_W * scale).round() as u32);
+                        let cap = capturer.clone();
+                        tasks.push(cosmic::task::future(async move {
+                            let frame = cap.grab_window(&addr, &class, &title, max).await;
+                            Msg::TipCaptured { gen_id, address: addr, frame }
+                        }));
+                    }
+                }
+                Task::batch(tasks)
+            }
+
             Msg::SlotCaptured { slot: slot_idx, capture_gen, member, frame } => {
                 let matches = self.slots[slot_idx].as_ref().is_some_and(|s| s.capture_gen == capture_gen && member < s.members.len());
                 if !matches {
                     return Task::none();
                 }
                 let failed_refresh = frame.is_none();
-                let on_screen = slot_idx == self.front && self.win_open;
                 let live = self.win_open || self.loading;
                 if let Some(slot) = self.slots[slot_idx].as_mut() {
                     let m = &mut slot.members[member];
@@ -1906,8 +1997,9 @@ impl Overlay for Preview {
                     if slot.ready() {
                         slot.restarts = 0;
                     } else {
-                        // Some window never pictured: those again, a little later.
-                        if live && (on_screen || slot.restarts < 2) {
+                        // Retry at most twice so an uncapturable window never
+                        // spins in an infinite 800 ms retry loop while hovered.
+                        if live && slot.restarts < 2 {
                             slot.restarts = slot.restarts.saturating_add(1);
                             self.gen_retry = self.gen_retry.wrapping_add(1);
                             let retry_gen = self.gen_retry;
@@ -1952,17 +2044,27 @@ impl Overlay for Preview {
                 }
                 Task::none()
             }
+
+            Msg::Step => {
+                if self.drawn.replace(false)
+                    && let Some(a) = self.vis_anim.as_mut()
+                {
+                    a.start_clock(now);
+                }
+                Task::none()
+            }
         }
     }
 
     fn view<'a>(&'a self, _output: &str, shared: &Shared<'a>) -> Element<'a, Msg> {
         let now = Instant::now();
+        let busy = self.animating_at(now);
         let (opacity, y_offset, scale) = match self.vis_anim {
             Some(a) => a.eval(now),
             None => if self.win_open || self.tip_open { (1.0, 0.0, 1.0) } else { (0.0, 0.0, 1.0) },
         };
         if opacity <= 0.001 {
-            return widget::Space::new().into();
+            return lume_ui::pace::paced(widget::Space::new(), busy, |_| Msg::Step);
         }
 
         let card = match self.mode {
@@ -1970,7 +2072,7 @@ impl Overlay for Preview {
             ActiveMode::Workspace => self.view_workspace_card(shared, now),
         };
         let Some(card) = card else {
-            return widget::Space::new().into();
+            return lume_ui::pace::paced(widget::Space::new(), busy, |_| Msg::Step);
         };
 
         self.drawn.set(true);
@@ -1991,11 +2093,11 @@ impl Overlay for Preview {
         let wrapped: Element<'a, Msg> =
             Element::new(CardArea { content: body.into(), bridge_h: POPUP_MARGIN, interactive, spans });
 
-        container(wrapped)
+        let surface = container(wrapped)
             .padding(Padding { top: 0.0, left: inset_x, right: 0.0, bottom: 0.0 })
             .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .height(Length::Fill);
+        lume_ui::pace::paced(surface, busy, |_| Msg::Step)
     }
 }
 
@@ -2275,8 +2377,7 @@ fn pick_bar_output(monitors: &[hypr::Monitor]) -> Option<String> {
     let primary = std::env::var("LUME_BAR_OUTPUT")
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(|| shell::settings().and_then(|v| v.get("primary_display")?.as_str().map(str::to_string)))
-        .filter(|s| !s.is_empty());
+        .or_else(|| crate::settings::text("primary_display"));
     let has = |n: &str| monitors.iter().find(|m| m.name == n).map(|m| m.name.clone());
     primary
         .as_deref()
@@ -2830,6 +2931,47 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for CardArea<'_> {
     }
 }
 
+impl Preview {
+    fn drop_frame_handles(&mut self) -> Vec<image_cache::Id> {
+        let mut evicted = Vec::new();
+        for slot in self.slots.iter_mut() {
+            if let Some(s) = slot.take() {
+                for m in s.members {
+                    if let Some(f) = m.frame {
+                        evicted.push(f.handle.id());
+                    }
+                }
+            }
+        }
+        for (_, f) in self.tip_frames.drain() {
+            evicted.push(f.handle.id());
+        }
+        self.tip_ws = None;
+        evicted
+    }
+
+    /// Destroys the idle preview layer once `KEEP_MAPPED` expires and no
+    /// pointer button is held. While a button is still down, parks at 1 x 1
+    /// until `Release` / `CardPressed(false)` finishes the unmap.
+    fn unmap_if_idle_and_released(&mut self) -> Vec<image_cache::Id> {
+        if self.win_open || self.loading || self.tip_open || self.dwell_running || self.tip_show_running {
+            return Vec::new();
+        }
+        self.vis_anim = None;
+        self.glide = None;
+        self.size_morph = None;
+        self.crossfade = None;
+        if self.card_pressed || self.hold_input.is_some() {
+            self.parked = true;
+            return Vec::new();
+        }
+        self.alive = false;
+        self.parked = false;
+        self.tip_icons.clear();
+        self.drop_frame_handles()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2856,7 +2998,7 @@ mod tests {
             .enumerate()
             .map(|(i, &logical_size)| Member { address: i.to_string(), title: String::new(), logical_size, frame: None, capturing: false })
             .collect();
-        ThumbSlot { key: String::new(), app_name: String::new(), icon: None, members, capture_gen: 0, restarts: 0 }
+        ThumbSlot { key: String::new(), class: String::new(), app_name: String::new(), icon: None, members, capture_gen: 0, restarts: 0 }
     }
 
     #[test]
@@ -2887,5 +3029,34 @@ mod tests {
     fn never_drawn_it_still_ends() {
         let a = VisibilityAnim::open(0.0, true);
         assert!(!a.running(Instant::now() + CLOCK_WAIT + Duration::from_millis(ENTER_TRAVEL_MS + 10)));
+    }
+
+    #[test]
+    fn keep_mapped_unmaps_when_idle_but_waits_for_held_button_release() {
+        let mut p = Preview::default();
+        p.bar_output = Some("HDMI-A-1".into());
+        p.alive = true;
+        p.tip_icons.insert("foot".into(), AppIcon::Raster(image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255])));
+        p.tip_frames.insert(
+            "0x1".into(),
+            FrameEntry { handle: image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]), width: 1, height: 1 },
+        );
+
+        // Button held: must stay parked (alive=true) until released.
+        p.hold_input = Some(Vec::new());
+        let evicted = p.unmap_if_idle_and_released();
+        assert!(evicted.is_empty());
+        assert!(p.alive);
+        assert!(p.parked);
+        assert_eq!(p.outputs(), vec!["HDMI-A-1".to_string()]);
+
+        // Release finishes unmapping: layer destroyed, tip_icons cleared, frame evicted.
+        p.hold_input = None;
+        let evicted = p.unmap_if_idle_and_released();
+        assert!(!p.alive);
+        assert!(!p.parked);
+        assert!(p.outputs().is_empty());
+        assert!(p.tip_icons.is_empty());
+        assert_eq!(evicted.len(), 1);
     }
 }

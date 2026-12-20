@@ -1,0 +1,128 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="lume_surface_motion_v1">
+  <copyright>
+    SPDX-License-Identifier: GPL-3.0-or-later
+  </copyright>
+
+  <description summary="motion of whole surfaces, run by the compositor">
+    A client draws its surface once, at rest, and asks the compositor to take it
+    from how it looks now to how it should look: more or less opaque, bigger or
+    smaller, somewhere else. The compositor moves it on every frame of the
+    display, on the GPU, whatever the client is doing meanwhile.
+
+    The client never draws the frames in between, so opening a popover costs it
+    one frame instead of one per refresh.
+  </description>
+
+  <interface name="lume_surface_motion_manager_v1" version="1">
+    <description summary="gives surfaces a motion object"/>
+
+    <enum name="error">
+      <entry name="motion_exists" value="0"
+             summary="the surface already has a motion object"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the manager">
+        Motion objects made with it stay valid.
+      </description>
+    </request>
+
+    <request name="get_surface_motion">
+      <description summary="extend a surface with motion">
+        One object per wl_surface; a second one raises motion_exists. Once the
+        wl_surface is gone the object does nothing and can only be destroyed.
+      </description>
+      <arg name="id" type="new_id" interface="lume_surface_motion_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+
+  <interface name="lume_surface_motion_v1" version="1">
+    <description summary="how a surface is presented, and how it gets there">
+      All of this is double-buffered: it takes effect with the next
+      wl_surface.commit, together with the rest of the surface's state.
+
+      A surface starts at opacity 1, scale 1, offset 0.
+
+      Opacity, scale and offset apply to the surface, its subsurfaces and what
+      the compositor draws for them (blur, corners, shadow) as one picture. They
+      change neither the surface's size, position or input region as seen by the
+      client, nor the layout of other surfaces.
+
+      A surface at rest at opacity 0 is not drawn at all. Its frame callbacks
+      are still delivered at the pace of its output, so that the client can
+      draw what it will show next.
+    </description>
+
+    <enum name="curve">
+      <description summary="how a transition runs">
+        u is the elapsed part of the duration, 0 to 1.
+      </description>
+      <entry name="linear" value="0" summary="u"/>
+      <entry name="out_quad" value="1" summary="1 - (1 - u)^2"/>
+      <entry name="in_out_quad" value="2"
+             summary="2 u^2 in the first half, 1 - 2 (1 - u)^2 in the second"/>
+      <entry name="settle" value="3"
+             summary="1 - (1 - u)^3 (1 - 0.12 u): fast, then a calm landing"/>
+      <entry name="spring" value="4"
+             summary="critically damped spring, no overshoot: within 1 % of its
+                      target after the duration; keeps its velocity when sent
+                      elsewhere on its way"/>
+    </enum>
+
+    <enum name="error">
+      <entry name="invalid_value" value="0"
+             summary="opacity outside 0..1, scale not above 0, unknown curve"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="back to the surface as it is">
+        With the next commit the surface is shown at opacity 1, scale 1 and
+        offset 0, at once.
+      </description>
+    </request>
+
+    <request name="set_opacity">
+      <arg name="opacity" type="fixed" summary="0 (gone) to 1 (as drawn)"/>
+    </request>
+
+    <request name="set_scale">
+      <description summary="size on screen around a fixed point">
+        The point is in surface-local coordinates and need not be inside the
+        surface. A changed point applies at once; give it along with the scale.
+      </description>
+      <arg name="scale" type="fixed"/>
+      <arg name="origin_x" type="fixed"/>
+      <arg name="origin_y" type="fixed"/>
+    </request>
+
+    <request name="set_offset">
+      <arg name="x" type="fixed" summary="logical px, right"/>
+      <arg name="y" type="fixed" summary="logical px, down"/>
+    </request>
+
+    <request name="set_transition">
+      <description summary="how the values of the next commit are reached">
+        Belongs to one commit. Values committed without it, or with a duration
+        of 0, apply at once and end any transition of theirs.
+
+        The transition starts from what is on screen, even halfway through
+        another one, which it replaces. Its clock starts with the first frame
+        the compositor shows after the commit, not with the commit: a slow
+        first frame does not eat into it.
+
+        "done" is sent with this serial once every value has arrived and that
+        frame is on screen, or as soon as another commit replaces the
+        transition.
+      </description>
+      <arg name="serial" type="uint" summary="returned by done"/>
+      <arg name="duration" type="uint" summary="milliseconds"/>
+      <arg name="curve" type="uint" enum="curve"/>
+    </request>
+
+    <event name="done">
+      <arg name="serial" type="uint"/>
+    </event>
+  </interface>
+</protocol>

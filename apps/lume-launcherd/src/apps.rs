@@ -62,6 +62,9 @@ struct Cand {
     generic: String,
     comment: String,
     icon: String,
+    categories: Vec<String>,
+    wm_class: String,
+    desktop_file: String,
     name_f: String,
     generic_f: String,
     comment_f: String,
@@ -96,7 +99,13 @@ impl Cand {
                 // Everything the row paints is in the key (the icon name too: the
                 // row resolves it lazily, and a reused delegate would keep the old one).
                 "key": format!("app:{}|{}|{}|{}", self.id, self.name, sub, self.icon),
-                "name": self.name, "sub": sub, "iconName": self.icon, "id": self.id,
+                "name": self.name,
+                "sub": sub,
+                "iconName": self.icon,
+                "id": self.id,
+                "categories": self.categories,
+                "wmClass": self.wm_class,
+                "desktopFile": self.desktop_file,
             })
         };
         if let Some(f) = icon_files.get(self.icon_name()) {
@@ -175,8 +184,41 @@ fn unescape(v: &str) -> String {
     v.to_string()
 }
 
+fn current_desktops() -> Vec<String> {
+    let mut out: Vec<String> = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .split(':')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    if out.is_empty() && std::env::var_os("LUME_COMP_SOCK").is_some() {
+        out.push("LumeOS".to_string());
+    }
+    out
+}
+
+/// Freedesktop Desktop Entry Spec `OnlyShowIn` / `NotShowIn` filter.
+fn visible_in_desktops(only_show_in: &str, not_show_in: &str, desktops: &[String]) -> bool {
+    let matches_any = |list: &str| {
+        list.split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|entry| desktops.iter().any(|d| d.eq_ignore_ascii_case(entry)))
+    };
+    let has_only = only_show_in.split(';').any(|s| !s.trim().is_empty());
+    if has_only && !matches_any(only_show_in) {
+        return false;
+    }
+    if matches_any(not_show_in) {
+        return false;
+    }
+    true
+}
+
 /// The `[Desktop Entry]` group of one file, or None when it is not an app to list.
 fn parse_entry(path: &Path, id: &str, locales: &[String]) -> Option<Cand> {
+    let desktops = current_desktops();
     let text = std::fs::read_to_string(path).ok()?;
     let mut in_group = false;
     let mut plain: std::collections::HashMap<&str, &str> = Default::default();
@@ -205,7 +247,11 @@ fn parse_entry(path: &Path, id: &str, locales: &[String]) -> Option<Cand> {
     }
     let get = |k: &str| plain.get(k).copied().unwrap_or("");
     let loc = |k: &str| unescape(local.get(k).map(|(_, v)| *v).unwrap_or_else(|| get(k)));
-    if get("Type") != "Application" || get("Hidden") == "true" || get("NoDisplay") == "true" {
+    if get("Type") != "Application"
+        || get("Hidden") == "true"
+        || get("NoDisplay") == "true"
+        || !visible_in_desktops(get("OnlyShowIn"), get("NotShowIn"), &desktops)
+    {
         return None;
     }
     let name = loc("Name");
@@ -215,6 +261,14 @@ fn parse_entry(path: &Path, id: &str, locales: &[String]) -> Option<Cand> {
     let kw = loc("Keywords").split(';').filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
     let generic = loc("GenericName");
     let comment = loc("Comment");
+    let categories: Vec<String> = get("Categories")
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let wm_class = unescape(get("StartupWMClass"));
+    let desktop_file = path.to_string_lossy().into_owned();
     Some(Cand {
         ukey: id.to_string(),
         id: id.to_string(),
@@ -226,6 +280,9 @@ fn parse_entry(path: &Path, id: &str, locales: &[String]) -> Option<Cand> {
         generic,
         comment,
         icon: unescape(get("Icon")),
+        categories,
+        wm_class,
+        desktop_file,
         shell: None,
     })
 }
@@ -273,8 +330,12 @@ impl Apps {
             .collect()
     }
 
-    pub fn set_icon_files(&mut self, files: HashMap<String, String>) {
+    pub fn set_icon_files(&mut self, files: HashMap<String, String>) -> bool {
+        if self.icon_files == files {
+            return false;
+        }
         self.icon_files = files;
+        true
     }
 
     pub fn icon_file_count(&self) -> usize {
@@ -339,6 +400,9 @@ impl Apps {
                 generic: String::new(),
                 comment: sh.sub.clone(),
                 icon: String::new(),
+                categories: vec!["Settings".into()],
+                wm_class: String::new(),
+                desktop_file: String::new(),
                 name_f: fold(&sh.name),
                 generic_f: String::new(),
                 comment_f: fold(&sh.sub),
@@ -402,5 +466,22 @@ impl Apps {
         }
         scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then_with(|| by_name(&a.0, &b.0)));
         scored.into_iter().map(|(i, _)| self.cands[i].row(&self.icon_files)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visible_in_desktops_respects_not_show_in_and_only_show_in() {
+        let lume = vec!["LumeOS".to_string()];
+        let hypr = vec!["Hyprland".to_string()];
+
+        assert!(!visible_in_desktops("", "LumeOS;", &lume));
+        assert!(visible_in_desktops("", "LumeOS;", &hypr));
+        assert!(visible_in_desktops("LumeOS;GNOME;", "", &lume));
+        assert!(!visible_in_desktops("KDE;", "", &lume));
+        assert!(visible_in_desktops("", "", &lume));
     }
 }

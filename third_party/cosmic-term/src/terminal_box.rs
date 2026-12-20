@@ -284,19 +284,30 @@ where
         let width = terminal.size().cell_width;
         let mut cursor_position = Vector::<f32>::ZERO;
         let mut line_height = 0.0;
-        terminal.with_buffer(|buffer| {
-            let layout = buffer.layout_runs().nth(line as usize).unwrap();
-            for glyph in layout.glyphs {
-                cursor_position.x += glyph.w;
-                let ch_width = if glyph.w > width { 2 } else { 1 };
-                if ch_width > col {
-                    break;
+        let mut found = false;
+        if let Ok(line_idx) = usize::try_from(line) {
+            terminal.with_buffer(|buffer| {
+                if let Some(layout) = buffer.layout_runs().nth(line_idx) {
+                    for glyph in layout.glyphs {
+                        cursor_position.x += glyph.w;
+                        let ch_width = if glyph.w > width { 2 } else { 1 };
+                        if ch_width > col {
+                            break;
+                        }
+                        col -= ch_width;
+                    }
+                    cursor_position.y = layout.line_top;
+                    line_height = layout.line_height;
+                    found = true;
                 }
-                col -= ch_width;
-            }
-            cursor_position.y = layout.line_top;
-            line_height = layout.line_height;
-        });
+            });
+        }
+        if !found {
+            let size = terminal.size();
+            line_height = size.cell_height;
+            cursor_position.x = col as f32 * size.cell_width;
+            cursor_position.y = (line.max(0) as f32) * size.cell_height;
+        }
 
         InputMethod::Enabled {
             cursor: Rectangle::new(view_position + cursor_position, Size::new(1.0, line_height)),
@@ -397,7 +408,7 @@ where
         }
 
         if let Some(p) = cursor_position.position_in(layout.bounds()) {
-            let terminal = self.terminal.lock().unwrap();
+            let mut terminal = self.terminal.lock().unwrap();
             let buffer_size = terminal.with_buffer(|buffer| buffer.size());
 
             let x = p.x - self.padding.left;
@@ -413,7 +424,7 @@ where
 
                     let location = terminal
                         .viewport_to_point(TermPoint::new(row as usize, TermColumn(col as usize)));
-                    if get_hyperlink(&terminal, location).is_some() {
+                    if get_hyperlink(&mut terminal, location).is_some() {
                         return mouse::Interaction::Pointer;
                     }
                 }
@@ -945,11 +956,14 @@ where
         let is_app_cursor = terminal.term.lock().mode().contains(TermMode::APP_CURSOR);
         let is_mouse_mode = terminal.term.lock().mode().intersects(TermMode::MOUSE_MODE);
         // lume: typing shows the cursor steadily and restarts its blink.
+        // Only request a redraw immediately when the cursor was dimmed; when
+        // already fully lit, let the PTY echo request the redraw so each
+        // keystroke commits once instead of twice.
         if self.cursor_animation != CursorAnimation::Off
             && state.is_focused
             && matches!(event, Event::Keyboard(KeyEvent::KeyPressed { .. }))
+            && state.cursor_anim.key_pressed(Instant::now())
         {
-            state.cursor_anim.key_pressed(Instant::now());
             shell.request_redraw();
         }
         match event {
@@ -1010,7 +1024,8 @@ where
             }) if state.is_focused && named == modified_named => {
                 for key_bind in self.key_binds.keys() {
                     if key_bind.matches(*modifiers, &Key::Named(*named), Some(physical_key)) {
-                        shell.capture_event();
+                        // Leave Ignored so the app's shortcut listener handles it,
+                        // while typing keys sent to the PTY stay Captured.
                         return;
                     }
                 }
@@ -1125,7 +1140,7 @@ where
                             term.selection.take().is_some()
                         };
                         if had_selection {
-                            terminal.update();
+                            terminal.needs_update = true;
                         } else {
                             terminal.input_scroll(format!("{}{}", alt_prefix, "\x1B").into_bytes());
                         }
@@ -1177,19 +1192,16 @@ where
                 //Also special handle Ctrl-_ to behave like xterm
                 let alt_prefix = if modifiers.alt() { "\x1B" } else { "" };
 
-                // Keep this instead of hardcoding the space to allow for dead keys
-                let character = text
-                    .as_ref()
-                    .and_then(|c| c.chars().next())
-                    .unwrap_or_default();
-
                 if modifiers.control() {
                     // Send NUL character (\x00) for Ctrl + Space
                     terminal.input_scroll(b"\x00".to_vec());
-                } else {
-                    terminal.input_scroll(format!("{}{}", alt_prefix, character).into_bytes());
+                    shell.capture_event();
+                } else if let Some(text_str) = text.as_deref().filter(|s| !s.is_empty()) {
+                    // Use committed text (instead of hardcoding space) to support dead keys,
+                    // while skipping empty/None text so NUL bytes are never injected.
+                    terminal.input_scroll(format!("{}{}", alt_prefix, text_str).into_bytes());
+                    shell.capture_event();
                 }
-                shell.capture_event();
             }
             Event::Keyboard(KeyEvent::KeyPressed {
                 text,
@@ -1201,15 +1213,13 @@ where
             }) if state.is_focused => {
                 for key_bind in self.key_binds.keys() {
                     if key_bind.matches(*modifiers, key, Some(physical_key)) {
-                        shell.capture_event();
-
+                        // Leave Ignored so the app's shortcut listener handles it,
+                        // while typing keys sent to the PTY stay Captured.
                         return;
                     }
                 }
-                let character = text
-                    .as_ref()
-                    .and_then(|c| c.chars().next())
-                    .unwrap_or_default();
+                let text_non_empty = text.as_deref().filter(|s| !s.is_empty());
+                let character = text_non_empty.and_then(|c| c.chars().next());
                 match (
                     modifiers.logo(),
                     modifiers.control(),
@@ -1222,7 +1232,9 @@ where
                     (false, true, true, _) => {
                         // Handle ctrl-alt for non-control characters
                         // and control characters 0-32
-                        if !character.is_control() || (character as u32) < 32 {
+                        if let Some(character) = character
+                            && (!character.is_control() || (character as u32) < 32)
+                        {
                             // Handle alt for non-control characters
                             let mut buf = [0x1B, 0, 0, 0, 0];
                             let len = {
@@ -1235,7 +1247,9 @@ where
                     }
                     (false, true, _, false) => {
                         // Handle ctrl for control characters (Ctrl-A to Ctrl-Z)
-                        if character.is_control() {
+                        if let Some(character) = character
+                            && character.is_control()
+                        {
                             let mut buf = [0, 0, 0, 0];
                             let str = character.encode_utf8(&mut buf);
                             terminal.input_scroll(str.as_bytes().to_vec());
@@ -1252,7 +1266,9 @@ where
                         }
                     }
                     (false, false, true, _) => {
-                        if !character.is_control() {
+                        if let Some(character) = character
+                            && !character.is_control()
+                        {
                             // Handle alt for non-control characters
                             let mut buf = [0x1B, 0, 0, 0, 0];
                             let len = {
@@ -1265,10 +1281,10 @@ where
                     }
                     (false, false, false, _) => {
                         // Handle no modifiers for non-control characters
-                        if !character.is_control() {
-                            let mut buf = [0, 0, 0, 0];
-                            let str = character.encode_utf8(&mut buf);
-                            terminal.input_scroll(str.as_bytes().to_vec());
+                        if let Some(text_str) = text_non_empty
+                            && text_str.chars().all(|c| !c.is_control())
+                        {
+                            terminal.input_scroll(text_str.as_bytes().to_vec());
                             shell.capture_event();
                         }
                     }
@@ -1290,8 +1306,11 @@ where
                     }
                 }
                 input_method::Event::Commit(text) => {
-                    if state.is_focused {
-                        terminal.paste(text.to_string());
+                    if state.is_focused && !text.is_empty() {
+                        // Send IME-committed text directly to the PTY without
+                        // bracketed paste wrapping so interactive shells/editors
+                        // treat accented/CJK input as typed characters.
+                        terminal.input_scroll(text.as_bytes().to_vec());
                         shell.capture_event();
                     }
                 }
@@ -1437,7 +1456,7 @@ where
                                             Some(location),
                                             None,
                                         );
-                                        let link = get_hyperlink(&terminal, location);
+                                        let link = get_hyperlink(&mut terminal, location);
                                         shell.publish(on_context_menu(Some(MenuState { link })));
                                     }
                                 }
@@ -1475,7 +1494,7 @@ where
                         .viewport_to_point(TermPoint::new(row as usize, TermColumn(col as usize)));
                     if state.modifiers.control()
                         && let Some(on_open_hyperlink) = &self.on_open_hyperlink
-                        && let Some(hyperlink) = get_hyperlink(&terminal, location)
+                        && let Some(hyperlink) = get_hyperlink(&mut terminal, location)
                     {
                         shell.publish(on_open_hyperlink(hyperlink));
                         shell.capture_event();
@@ -1678,22 +1697,19 @@ where
 }
 
 fn get_hyperlink(
-    terminal: &std::sync::MutexGuard<'_, Terminal>,
+    terminal: &mut std::sync::MutexGuard<'_, Terminal>,
     location: TermPoint,
 ) -> Option<String> {
     if let Some(link) = osc8_hyperlink_at(terminal, location) {
         return Some(link.uri().to_string());
     }
-    if let Some(match_) = terminal
-        .regex_matches
+    let match_ = terminal
+        .ensure_regex_matches()
         .iter()
         .find(|bounds| bounds.contains(&location))
-    {
-        let term = terminal.term.lock();
-        Some(term.bounds_to_string(*match_.start(), *match_.end()))
-    } else {
-        None
-    }
+        .cloned()?;
+    let term = terminal.term.lock();
+    Some(term.bounds_to_string(*match_.start(), *match_.end()))
 }
 
 fn get_hyperlink_id(
@@ -1780,18 +1796,14 @@ fn update_active_regex_match(
         terminal.active_hyperlink_id = None;
         terminal.needs_update = true;
     }
-    if let Some(match_) = terminal
-        .regex_matches
+    let found_match = terminal
+        .ensure_regex_matches()
         .iter()
         .find(|bounds| bounds.contains(&location))
-    {
-        'update: {
-            if let Some(active_match) = &terminal.active_regex_match
-                && active_match == match_
-            {
-                break 'update;
-            }
-            terminal.active_regex_match = Some(match_.clone());
+        .cloned();
+    if let Some(match_) = found_match {
+        if terminal.active_regex_match.as_ref() != Some(&match_) {
+            terminal.active_regex_match = Some(match_);
             terminal.needs_update = true;
         }
     } else if terminal.active_regex_match.is_some() {

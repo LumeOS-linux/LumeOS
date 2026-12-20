@@ -1753,12 +1753,7 @@ impl Application for PlumeApp {
                 Task::none()
             }
             Msg::OpenLink(url) => {
-                let _ = Command::new("xdg-open")
-                    .arg(&url)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
+                open_external_url(&url);
                 Task::none()
             }
             Msg::DismissNotice => {
@@ -1956,6 +1951,27 @@ async fn pick_playbook_file() -> Option<String> {
         }
     }
     None
+}
+
+/// Open `url` via `xdg-open` and reap the child on a tiny background thread so
+/// the resident overlay never accumulates zombie processes.
+fn open_external_url(url: &str) {
+    match Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(err) => {
+            log::warn!("xdg-open failed: {err}");
+        }
+    }
 }
 
 /// Write `text` to the Wayland clipboard via `wl-copy` (non-blocking child process).
@@ -2209,4 +2225,105 @@ fn default_model_catalog() -> Vec<ModelOption> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use super::*;
+
+    const OPEN_LINK_HELPER: &str = "PLUME_TEST_OPEN_LINK_HELPER";
+    const OPEN_LINK_LOG: &str = "PLUME_TEST_OPEN_LINK_LOG";
+
+    fn count_zombie_children(parent_pid: u32) -> usize {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return 0;
+        };
+        let mut zombies = 0usize;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_str().is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit())) {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some((_, after)) = stat.rsplit_once(") ") else {
+                continue;
+            };
+            let mut fields = after.split_whitespace();
+            let Some(state) = fields.next() else { continue };
+            let Some(ppid) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if ppid == parent_pid && state == "Z" {
+                zombies += 1;
+            }
+        }
+        zombies
+    }
+
+    fn count_lines(path: &Path) -> usize {
+        std::fs::read_to_string(path).map_or(0, |s| s.lines().count())
+    }
+
+    /// Subprocess helper for `open_external_url_reaps_children_without_zombies`.
+    /// No-op in a normal test run.
+    #[test]
+    fn open_link_reaper_helper() {
+        if std::env::var_os(OPEN_LINK_HELPER).is_none() {
+            return;
+        }
+        let log_path = std::path::PathBuf::from(std::env::var_os(OPEN_LINK_LOG).unwrap());
+        const RUNS: usize = 10;
+        for i in 0..RUNS {
+            open_external_url(&format!("https://example.com/{i}"));
+        }
+
+        let start = Instant::now();
+        while count_lines(&log_path) < RUNS {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "fake xdg-open only logged {} of {RUNS} runs",
+                count_lines(&log_path)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let my_pid = std::process::id();
+        let reap_start = Instant::now();
+        while count_zombie_children(my_pid) > 0 && reap_start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let zombies = count_zombie_children(my_pid);
+        assert_eq!(zombies, 0, "open_external_url left {zombies} zombie children");
+    }
+
+    #[test]
+    fn open_external_url_reaps_children_without_zombies() {
+        let dir = std::env::temp_dir().join(format!("plume-open-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("runs.log");
+        let fake = dir.join("xdg-open");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\necho \"$1\" >>\"$PLUME_TEST_OPEN_LINK_LOG\"\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::open_link_reaper_helper"])
+            .env(OPEN_LINK_HELPER, "1")
+            .env(OPEN_LINK_LOG, &log_path)
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .status()
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.success(), "open_link_reaper_helper failed (zombie children left behind)");
+    }
 }

@@ -47,7 +47,7 @@ Item {
         model: sessionModel
         delegate: QtObject { property string label: model.name }
     }
-    readonly property var currentUser: users.objectAt(userIndex)
+    readonly property var currentUser: users.count > 0 ? users.objectAt(userIndex) : null
     readonly property string userLogin: currentUser ? currentUser.login : userModel.lastUser
     readonly property string displayName: {
         const r = currentUser ? currentUser.real : ""
@@ -55,7 +55,8 @@ Item {
         return n.charAt(0).toUpperCase() + n.slice(1)
     }
     readonly property string sessionLabel: {
-        const s = sessions.objectAt(sessionIndex)
+        const _c = sessions.count
+        const s = _c > 0 ? sessions.objectAt(sessionIndex) : null
         return s ? s.label : ""
     }
 

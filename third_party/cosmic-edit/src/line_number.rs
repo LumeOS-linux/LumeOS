@@ -3,6 +3,8 @@ use cosmic_text::{
 };
 use std::collections::HashMap;
 
+pub const MAX_ENTRIES: usize = 4096;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct LineNumberKey {
     pub number: usize,
@@ -21,8 +23,24 @@ impl LineNumberCache {
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.cache.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cache.is_empty()
+    }
+
     pub fn clear(&mut self) {
         self.cache.clear();
+    }
+
+    /// Clears the cache once it grows past [`MAX_ENTRIES`]; the current draw
+    /// pass repopulates only the visible line numbers.
+    pub fn clear_if_oversized(&mut self) {
+        if self.cache.len() > MAX_ENTRIES {
+            self.cache.clear();
+        }
     }
 
     pub fn get(&mut self, font_system: &mut FontSystem, key: LineNumberKey) -> &Vec<LayoutLine> {

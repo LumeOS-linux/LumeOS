@@ -445,22 +445,11 @@ pub fn probe_typer() -> bool {
     find_executable_in_paths("wtype", std::env::split_paths(&path))
 }
 
-/// Copies `text` to the Wayland clipboard via `wl-copy` stdin.
+/// Copies `text` to the Wayland clipboard in `app.slice` via `memfd_create` stdin.
 pub async fn copy_to_clipboard(text: String) {
-    let Ok(mut child) = Command::new("wl-copy")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        log::warn!("voice: failed to spawn wl-copy");
-        return;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes()).await;
-        let _ = stdin.shutdown().await;
+    if let Err(err) = crate::detached::run("wl-copy", &["--type", "text/plain;charset=utf-8"], text.as_bytes()).await {
+        log::warn!("voice: failed to spawn wl-copy: {err}");
     }
-    let _ = child.wait().await;
 }
 
 /// Waits for the overlay to unmap and types `text` into the focused window via

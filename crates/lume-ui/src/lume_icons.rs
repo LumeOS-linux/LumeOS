@@ -6,11 +6,23 @@
 //! canvas (`0 0 100 100`) with top specular sheen and a subtle 1 px machined
 //! rim, ensuring uniform visual weight across Dock, Topbar, and Spotlight.
 
-/// Returns bespoke LumeOS Squircle SVG bytes for native/core desktop classes
-/// (`lume-files`, `lume-settings`, `ghostty`, `lume-edit`, `lume-monitor`,
-/// `lume-calc`, `lume-calendar`, etc.). Returns `None` for third-party apps so
-/// callers keep their official desktop icon.
-pub fn svg_for_class(class: &str) -> Option<&'static [u8]> {
+use std::sync::LazyLock;
+
+use cosmic::iced::widget::svg;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BespokeIcon {
+    Files,
+    Settings,
+    Ghostty,
+    Editor,
+    Monitor,
+    Calc,
+    Calendar,
+    Launchpad,
+}
+
+fn classify(class: &str) -> Option<BespokeIcon> {
     let key = normalize(class);
     match key.as_str() {
         "org.lumeos.files"
@@ -23,7 +35,7 @@ pub fn svg_for_class(class: &str) -> Option<&'static [u8]> {
         | "thunar"
         | "dolphin"
         | "nemo"
-        | "finder" => Some(ICON_FILES),
+        | "finder" => Some(BespokeIcon::Files),
 
         "org.lumeos.settings"
         | "lume-settings"
@@ -31,7 +43,7 @@ pub fn svg_for_class(class: &str) -> Option<&'static [u8]> {
         | "settings"
         | "gnome-control-center"
         | "org.gnome.settings"
-        | "systemsettings" => Some(ICON_SETTINGS),
+        | "systemsettings" => Some(BespokeIcon::Settings),
 
         "com.mitchellh.ghostty"
         | "ghostty"
@@ -40,7 +52,7 @@ pub fn svg_for_class(class: &str) -> Option<&'static [u8]> {
         | "kitty"
         | "alacritty"
         | "foot"
-        | "org.wezfurlong.wezterm" => Some(ICON_GHOSTTY),
+        | "org.wezfurlong.wezterm" => Some(BespokeIcon::Ghostty),
 
         "org.lumeos.edit"
         | "lume-edit"
@@ -48,27 +60,74 @@ pub fn svg_for_class(class: &str) -> Option<&'static [u8]> {
         | "lume-notes"
         | "org.gnome.texteditor"
         | "notes"
-        | "editor" => Some(ICON_EDITOR),
+        | "editor" => Some(BespokeIcon::Editor),
 
         "org.lumeos.monitor"
         | "lume-monitor"
         | "gnome-system-monitor"
         | "org.gnome.systemmonitor"
-        | "monitor" => Some(ICON_MONITOR),
+        | "monitor" => Some(BespokeIcon::Monitor),
 
         "org.lumeos.calc"
         | "lume-calc"
         | "org.gnome.calculator"
         | "calculator"
-        | "calc" => Some(ICON_CALC),
+        | "calc" => Some(BespokeIcon::Calc),
 
         "org.lumeos.calendar"
         | "lume-calendar"
         | "org.gnome.calendar"
-        | "calendar" => Some(ICON_CALENDAR),
+        | "calendar" => Some(BespokeIcon::Calendar),
+
+        "org.lumeos.launchpad"
+        | "lume-launchpad"
+        | "lume_launchpad"
+        | "launchpad" => Some(BespokeIcon::Launchpad),
 
         _ => None,
     }
+}
+
+/// Returns bespoke LumeOS Squircle SVG bytes for native/core desktop classes
+/// (`lume-files`, `lume-settings`, `ghostty`, `lume-edit`, `lume-monitor`,
+/// `lume-calc`, `lume-calendar`, etc.). Returns `None` for third-party apps so
+/// callers keep their official desktop icon.
+pub fn svg_for_class(class: &str) -> Option<&'static [u8]> {
+    Some(match classify(class)? {
+        BespokeIcon::Files => ICON_FILES,
+        BespokeIcon::Settings => ICON_SETTINGS,
+        BespokeIcon::Ghostty => ICON_GHOSTTY,
+        BespokeIcon::Editor => ICON_EDITOR,
+        BespokeIcon::Monitor => ICON_MONITOR,
+        BespokeIcon::Calc => ICON_CALC,
+        BespokeIcon::Calendar => ICON_CALENDAR,
+        BespokeIcon::Launchpad => ICON_LAUNCHPAD,
+    })
+}
+
+static HANDLE_FILES: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_FILES));
+static HANDLE_SETTINGS: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_SETTINGS));
+static HANDLE_GHOSTTY: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_GHOSTTY));
+static HANDLE_EDITOR: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_EDITOR));
+static HANDLE_MONITOR: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_MONITOR));
+static HANDLE_CALC: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_CALC));
+static HANDLE_CALENDAR: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_CALENDAR));
+static HANDLE_LAUNCHPAD: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_LAUNCHPAD));
+
+/// Returns a process-wide cached [`svg::Handle`] for bespoke LumeOS Squircle
+/// icons so callers never re-hash SVG bytes or allocate fresh `Arc` handles in
+/// `view()`.
+pub fn svg_handle_for_class(class: &str) -> Option<svg::Handle> {
+    Some(match classify(class)? {
+        BespokeIcon::Files => HANDLE_FILES.clone(),
+        BespokeIcon::Settings => HANDLE_SETTINGS.clone(),
+        BespokeIcon::Ghostty => HANDLE_GHOSTTY.clone(),
+        BespokeIcon::Editor => HANDLE_EDITOR.clone(),
+        BespokeIcon::Monitor => HANDLE_MONITOR.clone(),
+        BespokeIcon::Calc => HANDLE_CALC.clone(),
+        BespokeIcon::Calendar => HANDLE_CALENDAR.clone(),
+        BespokeIcon::Launchpad => HANDLE_LAUNCHPAD.clone(),
+    })
 }
 
 fn normalize(raw: &str) -> String {
@@ -249,6 +308,50 @@ const ICON_CALENDAR: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBo
   <path d="M 50 1 C 86.5 1 99 13.5 99 50 C 99 86.5 86.5 99 50 99 C 13.5 99 1 86.5 1 50 C 1 13.5 13.5 1 50 1 Z" fill="none" stroke="#ffffff" stroke-opacity="0.16" stroke-width="1.4"/>
 </svg>"##;
 
+/// LumeOS Launchpad — Tahoe squircle with 3×3 vibrant rounded app tiles and
+/// machined specular sheen.
+const ICON_LAUNCHPAD: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs>
+    <clipPath id="sq"><path d="M 50 0 C 87 0 100 13 100 50 C 100 87 87 100 50 100 C 13 100 0 87 0 50 C 0 13 13 0 50 0 Z"/></clipPath>
+    <linearGradient id="bg" x1="12%" y1="4%" x2="88%" y2="96%"><stop offset="0%" stop-color="#2e3342"/><stop offset="100%" stop-color="#141720"/></linearGradient>
+    <linearGradient id="sh" x1="0%" y1="0%" x2="0%" y2="58%"><stop offset="0%" stop-color="#ffffff" stop-opacity="0.18"/><stop offset="100%" stop-color="#ffffff" stop-opacity="0"/></linearGradient>
+    <linearGradient id="t0" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#ff6b6b"/><stop offset="100%" stop-color="#ee3b54"/></linearGradient>
+    <linearGradient id="t1" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#ffb84d"/><stop offset="100%" stop-color="#f77f1e"/></linearGradient>
+    <linearGradient id="t2" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#ffe066"/><stop offset="100%" stop-color="#f5b800"/></linearGradient>
+    <linearGradient id="t3" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#4ee38b"/><stop offset="100%" stop-color="#18b865"/></linearGradient>
+    <linearGradient id="t4" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#45d9ff"/><stop offset="100%" stop-color="#0b9be8"/></linearGradient>
+    <linearGradient id="t5" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#5c9dff"/><stop offset="100%" stop-color="#2563eb"/></linearGradient>
+    <linearGradient id="t6" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#8b7dff"/><stop offset="100%" stop-color="#5b46e8"/></linearGradient>
+    <linearGradient id="t7" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#d27aff"/><stop offset="100%" stop-color="#9e3ae8"/></linearGradient>
+    <linearGradient id="t8" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#ff78b8"/><stop offset="100%" stop-color="#e63984"/></linearGradient>
+  </defs>
+  <g clip-path="url(#sq)">
+    <rect width="100" height="100" fill="url(#bg)"/>
+    <rect width="100" height="56" fill="url(#sh)"/>
+    <g opacity="0.28" fill="#000000" transform="translate(0 1.6)">
+      <rect x="19" y="19" width="17" height="17" rx="5.2"/>
+      <rect x="41.5" y="19" width="17" height="17" rx="5.2"/>
+      <rect x="64" y="19" width="17" height="17" rx="5.2"/>
+      <rect x="19" y="41.5" width="17" height="17" rx="5.2"/>
+      <rect x="41.5" y="41.5" width="17" height="17" rx="5.2"/>
+      <rect x="64" y="41.5" width="17" height="17" rx="5.2"/>
+      <rect x="19" y="64" width="17" height="17" rx="5.2"/>
+      <rect x="41.5" y="64" width="17" height="17" rx="5.2"/>
+      <rect x="64" y="64" width="17" height="17" rx="5.2"/>
+    </g>
+    <rect x="19" y="19" width="17" height="17" rx="5.2" fill="url(#t0)"/>
+    <rect x="41.5" y="19" width="17" height="17" rx="5.2" fill="url(#t1)"/>
+    <rect x="64" y="19" width="17" height="17" rx="5.2" fill="url(#t2)"/>
+    <rect x="19" y="41.5" width="17" height="17" rx="5.2" fill="url(#t3)"/>
+    <rect x="41.5" y="41.5" width="17" height="17" rx="5.2" fill="url(#t4)"/>
+    <rect x="64" y="41.5" width="17" height="17" rx="5.2" fill="url(#t5)"/>
+    <rect x="19" y="64" width="17" height="17" rx="5.2" fill="url(#t6)"/>
+    <rect x="41.5" y="64" width="17" height="17" rx="5.2" fill="url(#t7)"/>
+    <rect x="64" y="64" width="17" height="17" rx="5.2" fill="url(#t8)"/>
+  </g>
+  <path d="M 50 1 C 86.5 1 99 13.5 99 50 C 99 86.5 86.5 99 50 99 C 13.5 99 1 86.5 1 50 C 1 13.5 13.5 1 50 1 Z" fill="none" stroke="#ffffff" stroke-opacity="0.18" stroke-width="1.4"/>
+</svg>"##;
+
 /// Crops transparent icon padding and masks a straight-alpha RGBA image into
 /// the exact One UI / LumeOS superellipse squircle silhouette (matching
 /// `M 50 0 C 87 0 100 13 100 50 ...`, superellipse exponent `p = 2.754`) with
@@ -379,7 +482,17 @@ mod tests {
         assert!(svg_for_class("lume-edit.desktop").is_some());
         assert!(svg_for_class("lume-monitor").is_some());
         assert!(svg_for_class("lume-calc").is_some());
+        assert!(svg_for_class("lume-launchpad").is_some());
+        assert!(svg_for_class("org.lumeos.Launchpad").is_some());
         assert!(svg_for_class("google-chrome").is_none());
+    }
+
+    #[test]
+    fn cached_svg_handles_reuse_same_id() {
+        let a = svg_handle_for_class("org.lumeos.Files").expect("files handle");
+        let b = svg_handle_for_class("lume-files.desktop").expect("files handle alias");
+        assert_eq!(a.id(), b.id());
+        assert!(svg_handle_for_class("google-chrome").is_none());
     }
 
     #[test]

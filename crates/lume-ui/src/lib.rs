@@ -10,6 +10,7 @@ pub mod anim;
 pub mod glass;
 pub mod lights;
 pub mod lume_icons;
+pub mod pace;
 pub mod palette;
 pub mod scroll;
 pub mod symbol;
@@ -18,6 +19,8 @@ pub mod tab_motion;
 pub mod text;
 pub mod theme;
 pub mod unified;
+pub mod virtual_list;
+pub mod window_state;
 
 pub use unified::{Toolbar, unified_toolbar};
 
@@ -129,6 +132,78 @@ pub fn header_bar<'a, M: Clone + 'static>(
 ) -> Element<'a, M> {
     // 5 at the sides as above and below a 30 px button in the 40 px bar.
     bar(vec![start, center, end], on_drag, tokens::HEADER_H, tokens::header::SIDE, None)
+}
+
+/// The window's frame in a header bar, for the windows the compositor leaves
+/// to the app (`org.lumeos.*`): what [`header_bar_framed`] draws at its ends,
+/// and the numbers an app with a strip of its own (the viewer) lays out by.
+pub mod framed {
+    use crate::{lights, tokens, unified};
+    /// The strip's height: the unified toolbar's (Files' toolbar, the
+    /// viewer). The lights sit in its middle, their centre 26 from the top.
+    pub const STRIP_H: f32 = unified::STRIP_H;
+    /// The lights' left edge, from the window's edge: as the compositor's
+    /// own title bar (`BAR_OUTER_PADDING`) and Files (`LIGHTS_AT`) have it,
+    /// the first light's centre 16 from the edge, so the lights line up
+    /// with theirs when windows sit one over another.
+    pub const LEFT: f32 = 9.0;
+    /// The three lights, side by side.
+    pub const LIGHTS_W: f32 = 2.0 * lights::PITCH + lights::SIZE;
+    /// Where the first control starts, from the window's left edge: after
+    /// the lights by the unified toolbar's room after them (92 - 77 = 15).
+    pub const START_X: f32 = LEFT + LIGHTS_W + (unified::LIGHTS_W - unified::LIGHTS_END);
+    /// The lights' room in a header bar's row, its spacing after it.
+    pub const LIGHTS_SLOT: f32 = START_X - LEFT - tokens::header::SPACING;
+    /// The right end, from the window's edge: a 30 control is as far from it
+    /// as from the strip's top and bottom, plus the unified toolbar's extra.
+    pub const END: f32 = (STRIP_H - tokens::header::BUTTON) / 2.0 + tokens::unified::END_EXTRA;
+    /// How much taller than a plain [`crate::header_bar`].
+    pub const EXTRA_H: f32 = STRIP_H - tokens::HEADER_H;
+    /// The window menu's `⌄` ([`lights::window_menu_button`]) is this wide.
+    pub const WINDOW_MENU_W: f32 = 20.0;
+    /// Where `end` ends, from the window's right edge (for a popover under
+    /// its last control): before the `⌄`.
+    pub const END_X: f32 = END + WINDOW_MENU_W + tokens::header::SPACING;
+}
+
+/// [`header_bar`] with the window's frame in it: `lights` ([`lights::view`])
+/// at the left end, then `start`, `center` and `end`, and the window menu's
+/// `⌄` ([`lights::window_menu_button`]) at the right end. `framed::STRIP_H`
+/// tall. Its empty parts move the window past the drag threshold
+/// (`on_drag`) and a double-click zooms it (`on_double`), as the unified
+/// toolbar's ([`unified::strip`]).
+pub fn header_bar_framed<'a, M: Clone + 'static>(
+    lights: Element<'a, M>,
+    start: Element<'a, M>,
+    center: Element<'a, M>,
+    end: Element<'a, M>,
+    window_menu: Element<'a, M>,
+    on_drag: M,
+    on_double: M,
+) -> Element<'a, M> {
+    let lights = widget::container(lights)
+        .width(framed::LIGHTS_SLOT)
+        .align_x(Alignment::Start)
+        .align_y(Alignment::Center)
+        .into();
+    let bar = widget::container(
+        widget::row::with_children(vec![lights, start, center, end, window_menu])
+            .spacing(tokens::header::SPACING)
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
+    )
+    .padding(cosmic::iced::Padding { top: 0.0, right: framed::END, bottom: 0.0, left: framed::LEFT })
+    .width(Length::Fill)
+    .height(framed::STRIP_H)
+    .class(cosmic::style::Container::Custom(Box::new(move |theme| {
+        cosmic::iced::widget::container::Style {
+            background: Some(Background::Color(theme.cosmic().bg_color().into())),
+            text_color: Some(on_background(theme)),
+            icon_color: Some(on_background(theme)),
+            ..Default::default()
+        }
+    })));
+    unified::strip(bar, on_drag, on_double)
 }
 
 /// A lower header bar (`tokens::HEADER_COMPACT_H`) holding one `content`
@@ -1027,3 +1102,24 @@ mod saved_scale_tests {
     }
 }
 
+
+#[cfg(test)]
+mod framed_tests {
+    use super::{framed, lights, unified};
+
+    #[test]
+    fn the_lights_line_up_with_the_compositors_and_files() {
+        // lume-comp's title bar: BAR_OUTER_PADDING 9, buttons 14 (decorations.rs);
+        // Files: LIGHTS_AT 9 (places.rs). The first centre 16 from the edge.
+        assert_eq!(framed::LEFT + lights::SIZE / 2.0, 16.0);
+        // In the 52 strip they sit in its middle (the row centres them).
+        assert_eq!(framed::STRIP_H, unified::STRIP_H);
+    }
+
+    #[test]
+    fn the_first_control_keeps_the_unified_toolbars_room_after_the_lights() {
+        assert_eq!(framed::LIGHTS_W, 58.0);
+        assert_eq!(framed::START_X - (framed::LEFT + framed::LIGHTS_W), unified::LIGHTS_W - unified::LIGHTS_END);
+        assert!(framed::LIGHTS_SLOT >= framed::LIGHTS_W, "the lights overflow their slot");
+    }
+}

@@ -1,51 +1,112 @@
 #!/usr/bin/env bash
 # install-themes.sh — idempotently install LumeOS GTK, Qt, Kvantum, XSettings,
 # and environment.d theme configurations into the current user's home directory.
+#
+# By default, files are copied so release tarball installs (--from-release)
+# never leave dangling symlinks into a temporary extraction directory.
+# Pass --symlink to symlink from a local git checkout instead.
 set -euo pipefail
+
+USE_SYMLINK=0
+for arg in "$@"; do
+    case "$arg" in
+        --symlink) USE_SYMLINK=1 ;;
+        -h|--help)
+            cat <<'EOF'
+Usage: install-themes.sh [--symlink]
+
+Copies LumeOS GTK, Qt, Kvantum, XSettings, environment.d, and helper theme
+files into $HOME. Pass --symlink to create symlinks into the repository
+checkout instead (intended for local development).
+EOF
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            exit 2
+            ;;
+    esac
+done
 
 THEMES_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$THEMES_DIR/.." && pwd)"
+STAMP="$(date +%Y%m%d-%H%M%S)"
 
-link_path() {
-    local src="$1" dst="$2"
+install_path() {
+    local src="$1" dst="$2" mode="${3:-}"
     mkdir -p "$(dirname "$dst")"
+
+    if ((USE_SYMLINK)); then
+        if [[ -L "$dst" ]]; then
+            if [[ "$(readlink "$dst")" == "$src" ]]; then
+                echo "unchanged: $dst"
+                return 0
+            fi
+            rm -f "$dst"
+        elif [[ -e "$dst" ]]; then
+            mv "$dst" "${dst}.bak-${STAMP}"
+        fi
+        ln -s "$src" "$dst"
+        echo "linked: $dst -> $src"
+        return 0
+    fi
+
+    # Default copy mode: replace any prior symlink (including dangling ones)
+    # with real files so themes survive temp-directory cleanup.
     if [[ -L "$dst" ]]; then
-        if [[ "$(readlink "$dst")" == "$src" ]]; then
+        rm -f "$dst"
+    fi
+
+    if [[ -d "$src" ]]; then
+        if [[ -e "$dst" && ! -d "$dst" ]]; then
+            mv "$dst" "${dst}.bak-${STAMP}"
+        fi
+        mkdir -p "$dst"
+        cp -a "$src"/. "$dst"/
+        echo "copied: $dst"
+    else
+        if [[ -d "$dst" ]]; then
+            mv "$dst" "${dst}.bak-${STAMP}"
+        elif [[ -f "$dst" ]] && cmp -s "$src" "$dst"; then
+            if [[ -n "$mode" ]]; then
+                chmod "$mode" "$dst"
+            fi
             echo "unchanged: $dst"
             return 0
         fi
-        rm -f "$dst"
-    elif [[ -e "$dst" ]]; then
-        mv "$dst" "${dst}.bak-$(date +%Y%m%d-%H%M%S)"
+        if [[ -n "$mode" ]]; then
+            install -Dm"$mode" "$src" "$dst"
+        else
+            cp -a "$src" "$dst"
+        fi
+        echo "copied: $dst"
     fi
-    ln -s "$src" "$dst"
-    echo "linked: $dst -> $src"
 }
 
-# Link config directories (preserves symlinks on atomic renames inside them).
+# Install config directories.
 for d in gtk-4.0 gtk-3.0 xsettingsd Kvantum qt6ct; do
-    [[ -d "$THEMES_DIR/$d" ]] && link_path "$THEMES_DIR/$d" "$HOME/.config/$d"
+    [[ -d "$THEMES_DIR/$d" ]] && install_path "$THEMES_DIR/$d" "$HOME/.config/$d"
 done
 
-# Link environment.d snippets.
+# Install environment.d snippets.
 for f in "$THEMES_DIR"/environment.d/*.conf; do
-    [[ -f "$f" ]] && link_path "$f" "$HOME/.config/environment.d/$(basename "$f")"
+    [[ -f "$f" ]] && install_path "$f" "$HOME/.config/environment.d/$(basename "$f")" 644
 done
 
 # Ensure LumeOS config directory exists.
 mkdir -p "$HOME/.config/lumeos"
 
-# Link helper scripts from repo scripts/ into ~/.local/bin.
+# Install helper scripts from scripts/ into ~/.local/bin.
 for bin in toggle-theme lume-accent-sync; do
     if [[ -f "$ROOT_DIR/scripts/$bin" ]]; then
-        link_path "$ROOT_DIR/scripts/$bin" "$HOME/.local/bin/$bin"
+        install_path "$ROOT_DIR/scripts/$bin" "$HOME/.local/bin/$bin" 755
     fi
 done
 
-# Link accent-sync systemd units from repo systemd/ if present.
+# Install accent-sync systemd units from systemd/ if present.
 for unit in lume-accent-sync.service lume-accent-sync.path; do
     if [[ -f "$ROOT_DIR/systemd/$unit" ]]; then
-        link_path "$ROOT_DIR/systemd/$unit" "$HOME/.config/systemd/user/$unit"
+        install_path "$ROOT_DIR/systemd/$unit" "$HOME/.config/systemd/user/$unit" 644
     fi
 done
 

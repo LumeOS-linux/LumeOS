@@ -1,15 +1,17 @@
 //! Motion & Animations Studio (Samsung One UI Home Up–inspired live studio):
 //! - Live 60 fps GPU preview stage (`Open / Close`, `Move (Spring)`,
-//!   `Minimize (Genie)`, `Workspaces`, `Popups`) with `0.25× Slow-Mo` & Replay;
-//!   `window::frames()` runs ONLY while a playback is active (zero idle CPU).
+//!   `Minimize`, `Workspaces`, `Popups`) with `0.25× Slow-Mo` & Replay;
+//!   `lume_ui::anim::frames()` runs ONLY while a playback is active (zero idle CPU).
 //! - 5 Home Up–style preset cards (`Lume Default`, `macOS Smooth`, `Snappy`,
 //!   `Elastic`, `Reduced`) with miniature curve plots.
 //! - Global enable switch & speed multiplier (`0.50× – 1.60×`).
 //! - Interactive per-scene editor: draggable Bézier curve canvas (supports
-//!   overshoot `y ∈ [-0.25, 1.35]`), analytical spring response plot, or GPU
-//!   Genie funnel visualizer, plus a live monospace Hyprland Lua preview.
-//! - Every change persists to `settings.json`, regenerates `gui_overrides.lua`,
-//!   and applies live to Hyprland via `eval`.
+//!   overshoot `y ∈ [-0.25, 1.35]`), analytical spring response plot, or
+//!   minimize effect visualizer (`Genie`, `Scale`, `Suck`, `Slide`, `Fade`),
+//!   plus a live monospace Hyprland Lua preview when running on Hyprland.
+//! - Every change persists to `settings.json`, atomically updates
+//!   `~/.config/lumeos/motion.json` for `lume-comp`, and (on Hyprland)
+//!   regenerates `gui_overrides.lua` and applies live via `eval`.
 
 use std::f32::consts::PI;
 use std::time::{Duration, Instant};
@@ -26,15 +28,16 @@ use cosmic::iced::widget::scrollable::{Direction, Scrollbar};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{
     Alignment, Background, Border, Color, Event, Font, Length, Pixels, Point, Rectangle, Size,
-    Subscription, Task, mouse, window,
+    Subscription, Task, mouse,
 };
 use cosmic::widget::{self, container};
 
 use lume_settings_core::hypr_studio::{
-    BezierAnim, CURVE_PRESETS, FocusConfig, MotionConfig, MotionPreset, STYLES, ShortcutOverrides,
-    cubic_bezier, eval_spring, write_gui_overrides,
+    BezierAnim, CURVE_PRESETS, FocusConfig, MinimizeStyle, MotionConfig, MotionPreset, STYLES,
+    ShortcutOverrides, cubic_bezier, eval_spring, save_lume_motion_config, write_gui_overrides,
 };
 use lume_shell_core::hypr;
+use lume_shell_core::monitors::lume_wm;
 
 use super::Ctx;
 use crate::look::Look;
@@ -48,8 +51,8 @@ const PLOT_SIZE: f32 = 192.0;
 const DEBOUNCE_MS: u64 = 90;
 const LOOP_PAUSE_MS: u64 = 650;
 
-const GENIE_GRID_LABELS: &[&str] = &["12 × 12", "16 × 16", "24 × 24"];
-const GENIE_GRID_VALUES: &[u32] = &[12, 16, 24];
+const GENIE_GRID_LABELS: &[&str] = &["12 × 12", "16 × 16", "24 × 24", "32 × 32"];
+const GENIE_GRID_VALUES: &[u32] = &[12, 16, 24, 32];
 
 /// Which transition scene is previewed & edited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,11 +65,17 @@ pub enum Scene {
 }
 
 impl Scene {
-    fn tuning_heading(self) -> &'static str {
+    fn tuning_heading(self, minimize_style: MinimizeStyle) -> &'static str {
         match self {
             Scene::Open => "Open / Close Tuning (Bézier Curve)",
             Scene::Move => "Move / Retile Tuning (Spring Physics)",
-            Scene::Genie => "Minimize Tuning (GPU Genie Funnel)",
+            Scene::Genie => match minimize_style {
+                MinimizeStyle::Genie => "Minimize Tuning (Genie Effect)",
+                MinimizeStyle::Scale => "Minimize Tuning (Scale Effect)",
+                MinimizeStyle::Suck => "Minimize Tuning (Suck Effect)",
+                MinimizeStyle::Slide => "Minimize Tuning (Slide Effect)",
+                MinimizeStyle::Fade => "Minimize Tuning (Fade Effect)",
+            },
             Scene::Workspace => "Workspace Transition Tuning (Bézier Curve)",
             Scene::Popup => "Popups & Layers Tuning (Bézier Curve)",
         }
@@ -168,6 +177,7 @@ pub enum Msg {
     BezierDragEnd,
     SetSpringSettle(f32),
     SetSpringBounce(f32),
+    SetMinimizeStyle(MinimizeStyle),
     SetGenieDur(f32),
     SetGenieCurve(f32),
     SetGenieGrid(usize),
@@ -204,6 +214,7 @@ fn config_matches_preset(cfg: &MotionConfig, preset: PresetId) -> bool {
         && bezier_matches(&cfg.popup, &target.popup)
         && approx_eq(cfg.spring.settle_ms, target.spring.settle_ms, 5.0)
         && approx_eq(cfg.spring.bounce_pct, target.spring.bounce_pct, 0.3)
+        && cfg.genie.style == target.genie.style
         && cfg.genie.duration_ms == target.genie.duration_ms
         && approx_eq(cfg.genie.curve, target.genie.curve, 0.03)
 }
@@ -310,10 +321,26 @@ impl Page {
         })
     }
 
-    /// Saves to `ctx.store`, writes `gui_overrides.lua`, and evaluates live in Hyprland.
+    /// Saves to `ctx.store`, atomically updates `~/.config/lumeos/motion.json`,
+    /// and applies live to the active compositor.
     fn commit_now(&mut self, ctx: &mut Ctx) -> Task<Msg> {
         self.apply_gen = self.apply_gen.wrapping_add(1);
         self.cfg.save(&mut ctx.store);
+        if let Err(e) = save_lume_motion_config(&self.cfg) {
+            log::warn!("save_lume_motion_config failed: {e}");
+        }
+        if hypr::is_lume_comp() {
+            let enabled = self.cfg.enabled;
+            ctx.set("hypr_animations", serde_json::json!(enabled));
+            return Task::future(async move {
+                if let Err(err) =
+                    lume_wm::lume_comp::send_action(lume_wm::WmAction::SetAnimations { enabled }).await
+                {
+                    log::warn!("lume-comp set_animations: {err}");
+                }
+                Msg::Done
+            });
+        }
         let focus = FocusConfig::load(&ctx.store);
         let shortcuts = ShortcutOverrides::load(&ctx.store);
         if let Err(e) = write_gui_overrides(&self.cfg, &focus, &shortcuts) {
@@ -340,29 +367,40 @@ impl Page {
         if !self.cfg.enabled {
             return "animations disabled · instant transitions".to_string();
         }
+        let lume_comp = hypr::is_lume_comp();
         match self.scene {
             Scene::Move => {
                 let (k, c, _, _) = self.cfg.spring.solve();
+                let prefix = if lume_comp { "window move" } else { "windowsMove" };
                 format!(
-                    "windowsMove · spring(k={k}, c={c}) · {:.0} ms · {:.1}% bounce",
+                    "{prefix} · spring(k={k}, c={c}) · {:.0} ms · {:.1}% bounce",
                     self.cfg.spring.settle_ms, self.cfg.spring.bounce_pct
                 )
             }
             Scene::Genie => {
                 let eff_ms = (self.cfg.genie.duration_ms as f32 * self.cfg.global_speed).round() as u32;
-                format!(
-                    "lume_winanim · Genie {g}×{g} · {eff_ms} ms · curve {:.2}",
-                    self.cfg.genie.curve,
-                    g = self.cfg.genie.grid
-                )
+                let style = self.cfg.genie.style;
+                let prefix = if lume_comp { "minimize" } else { "lume_winanim" };
+                if style.uses_mesh() {
+                    format!(
+                        "{prefix} · {style} {g}×{g} · {eff_ms} ms · curve {:.2}",
+                        self.cfg.genie.curve,
+                        g = self.cfg.genie.grid
+                    )
+                } else {
+                    format!("{prefix} · {style} · {eff_ms} ms")
+                }
             }
             Scene::Open | Scene::Workspace | Scene::Popup => {
                 let anim = self.active_bezier();
-                let leaf = match self.scene {
-                    Scene::Open => "windowsIn",
-                    Scene::Workspace => "workspaces",
-                    Scene::Popup => "layersIn",
-                    _ => "windowsIn",
+                let leaf = match (lume_comp, self.scene) {
+                    (true, Scene::Open) => "window open",
+                    (true, Scene::Workspace) => "workspace switch",
+                    (true, Scene::Popup) => "overlay",
+                    (false, Scene::Open) => "windowsIn",
+                    (false, Scene::Workspace) => "workspaces",
+                    (false, Scene::Popup) => "layersIn",
+                    _ => "window open",
                 };
                 let eff_ms = (anim.dur_ms as f32 * self.cfg.global_speed).round() as u32;
                 format!("{leaf} · {} · {eff_ms} ms · {}", anim.style, anim.curve_name)
@@ -469,6 +507,12 @@ impl Page {
                 self.cfg.spring.bounce_pct = ((pct * 2.0).round() / 2.0).clamp(0.0, 15.0);
                 return self.schedule_commit();
             }
+            Msg::SetMinimizeStyle(style) => {
+                self.cfg.genie.style = style;
+                self.anim_dir = false;
+                self.replay();
+                return self.commit_now(ctx);
+            }
             Msg::SetGenieDur(ms) => {
                 self.cfg.genie.duration_ms = ((ms / 10.0).round() as u32 * 10).clamp(140, 460);
                 return self.schedule_commit();
@@ -517,7 +561,7 @@ impl Page {
 
     pub fn subscription(&self) -> Subscription<Msg> {
         if self.playing {
-            window::frames().map(|(_, now)| Msg::Frame(now))
+            lume_ui::anim::frames().map(Msg::Frame)
         } else {
             Subscription::none()
         }
@@ -526,14 +570,16 @@ impl Page {
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
 
-        let blocks: Vec<Element<'a, Msg>> = vec![
+        let mut blocks: Vec<Element<'a, Msg>> = vec![
             self.stage_card(look),
             self.preset_strip(look),
             self.global_card(look),
             self.tuning_section(look),
-            self.lua_disclosure_section(look),
-            widget::Space::new().height(8).into(),
         ];
+        if !hypr::is_lume_comp() {
+            blocks.push(self.lua_disclosure_section(look));
+        }
+        blocks.push(widget::Space::new().height(8).into());
 
         page(blocks)
     }
@@ -546,7 +592,7 @@ impl Page {
             &[
                 (Scene::Open, "Open / Close"),
                 (Scene::Move, "Move (Spring)"),
-                (Scene::Genie, "Minimize (Genie)"),
+                (Scene::Genie, "Minimize"),
                 (Scene::Workspace, "Workspaces"),
                 (Scene::Popup, "Popups"),
             ],
@@ -567,6 +613,7 @@ impl Page {
             bezier_style: self.active_bezier().style.clone(),
             spring_settle_ms: self.cfg.spring.settle_ms,
             spring_solve: self.cfg.spring.solve(),
+            minimize_style: self.cfg.genie.style,
             genie_curve: self.cfg.genie.curve,
             genie_grid: self.cfg.genie.grid,
         };
@@ -755,7 +802,7 @@ impl Page {
             vec![
                 switch_row(
                     "Enable compositor animations",
-                    Some("Applies live to Hyprland windows, workspaces, and shell overlays".into()),
+                    Some("Applies live to LumeOS windows, workspaces, and shell overlays".into()),
                     self.cfg.enabled,
                     Msg::SetEnabled,
                     look,
@@ -786,7 +833,7 @@ impl Page {
         let card_body = container(editor_row).padding([14, 16]).width(Length::Fill);
 
         widget::column::with_children(vec![
-            group_title(self.scene.tuning_heading(), look),
+            group_title(self.scene.tuning_heading(self.cfg.genie.style), look),
             card_flush(card_body, look),
         ])
         .spacing(6)
@@ -965,9 +1012,14 @@ impl Page {
         );
 
         let selected_style = STYLES.iter().position(|&s| s == anim.style);
+        let style_hint = if hypr::is_lume_comp() {
+            "Transition style for this window effect"
+        } else {
+            "Hyprland leaf style for this transition"
+        };
         let style_row = mini_dropdown_row(
             "Animation style",
-            "Hyprland leaf style for this transition",
+            style_hint,
             widgets::select(STYLES, selected_style, Msg::SetStyle, look),
             look,
         );
@@ -1110,6 +1162,7 @@ impl Page {
         let g = &self.cfg.genie;
 
         let plot: Element<'a, Msg> = Canvas::new(GeniePlotCanvas {
+            style: g.style,
             curve: g.curve,
             grid: g.grid,
             accent: look.accent,
@@ -1119,7 +1172,43 @@ impl Page {
         .height(Length::Fixed(PLOT_SIZE))
         .into();
 
-        let left = Self::plot_well(plot, format!("lume_winanim · grid {}×{}", g.grid, g.grid), look);
+        let plot_caption = if g.style.uses_mesh() {
+            if hypr::is_lume_comp() {
+                format!("{} · grid {}×{}", g.style, g.grid, g.grid)
+            } else {
+                format!("lume_winanim · {} {}×{}", g.style, g.grid, g.grid)
+            }
+        } else {
+            format!("{} · {} ms", g.style, g.duration_ms)
+        };
+        let left = Self::plot_well(plot, plot_caption, look);
+
+        let style_picker = widgets::segmented_control(
+            &[
+                (MinimizeStyle::Genie, "Genie"),
+                (MinimizeStyle::Scale, "Scale"),
+                (MinimizeStyle::Suck, "Suck"),
+                (MinimizeStyle::Slide, "Slide"),
+                (MinimizeStyle::Fade, "Fade"),
+            ],
+            g.style,
+            Msg::SetMinimizeStyle,
+            true,
+            look,
+        );
+        let style_row: Element<'a, Msg> = widget::column::with_children(vec![
+            widget::column::with_children(vec![
+                text::<Msg>("Minimize effect", 12.5, look.fg, Weight::Medium).into(),
+                text::<Msg>(g.style.description(), 11.0, look.fg_subtle, Weight::Normal).into(),
+            ])
+            .spacing(1)
+            .width(Length::Fill)
+            .into(),
+            style_picker,
+        ])
+        .spacing(6)
+        .width(Length::Fill)
+        .into();
 
         let dur_slider = slider(
             140.0..=460.0,
@@ -1130,39 +1219,72 @@ impl Page {
             look,
         );
         let dur_row = mini_slider_row(
-            "Genie duration",
-            "GPU FBO funnel into the Dock icon",
+            "Duration",
+            "Time to minimize into or restore from the Dock",
             format!("{} ms", g.duration_ms),
             dur_slider,
             look,
         );
 
-        let curve_slider = slider(
-            0.30..=1.30,
-            g.curve,
-            0.05,
-            Msg::SetGenieCurve,
-            Some(Msg::SliderReleased),
-            look,
-        );
-        let curve_row = mini_slider_row(
-            "Funnel curvature",
-            "S-curve pinch strength (default 0.90)",
-            format!("{:.2}", g.curve),
-            curve_slider,
-            look,
-        );
+        let mut controls: Vec<Element<'a, Msg>> = vec![style_row, dur_row];
 
-        let selected_grid = GENIE_GRID_VALUES.iter().position(|&v| v == g.grid).or(Some(1));
-        let grid_row = mini_dropdown_row(
-            "Mesh subdivision",
-            "Higher = smoother warp on 4K displays",
-            widgets::select(GENIE_GRID_LABELS, selected_grid, Msg::SetGenieGrid, look),
-            look,
-        );
+        if g.style.uses_mesh() {
+            let curve_slider = slider(
+                0.30..=1.30,
+                g.curve,
+                0.05,
+                Msg::SetGenieCurve,
+                Some(Msg::SliderReleased),
+                look,
+            );
+            let (curve_title, curve_hint) = match g.style {
+                MinimizeStyle::Suck => ("Pull curvature", "Asymmetric pull bend strength (default 0.90)"),
+                _ => ("Funnel curvature", "S-curve pinch strength (default 0.90)"),
+            };
+            let curve_row = mini_slider_row(
+                curve_title,
+                curve_hint,
+                format!("{:.2}", g.curve),
+                curve_slider,
+                look,
+            );
 
-        let right = widget::column::with_children(vec![dur_row, curve_row, grid_row])
-            .spacing(12)
+            let selected_grid = GENIE_GRID_VALUES.iter().position(|&v| v == g.grid).or(Some(1));
+            let grid_row = mini_dropdown_row(
+                "Mesh subdivision",
+                "Higher = smoother warp on 4K displays",
+                widgets::select(GENIE_GRID_LABELS, selected_grid, Msg::SetGenieGrid, look),
+                look,
+            );
+
+            controls.push(curve_row);
+            controls.push(grid_row);
+        }
+
+        let footer = widget::row::with_children(vec![
+            text::<Msg>(
+                if hypr::is_lume_comp() {
+                    "Applied live to LumeOS window minimize and restore"
+                } else {
+                    "Applied live to window minimize and restore"
+                },
+                11.0,
+                look.fg_subtle,
+                Weight::Normal,
+            )
+            .width(Length::Fill)
+            .into(),
+            small_button("Test Effect", Some(Msg::Replay), look),
+        ])
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        controls.push(widgets::fill(look.row_divider, Length::Fill, 1));
+        controls.push(footer.into());
+
+        let right = widget::column::with_children(controls)
+            .spacing(10)
             .width(Length::Fill);
 
         widget::row::with_children(vec![left, right.into()])
@@ -1338,6 +1460,7 @@ struct StageCanvas {
     bezier_style: String,
     spring_settle_ms: f32,
     spring_solve: (u32, u32, f32, f32),
+    minimize_style: MinimizeStyle,
     genie_curve: f32,
     genie_grid: u32,
 }
@@ -1655,46 +1778,163 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for StageCanvas {
                 // Dock icon #4 center
                 let dock_x = w * 0.5 + 14.0;
                 let dock_y = h - 20.0;
-                let strips = self.genie_grid.clamp(12, 32) as usize;
-                let curve = self.genie_curve.max(0.15);
 
-                let eval_edge = |u: f32| -> (f32, f32, f32) {
-                    let slide = (p * 1.35 - (1.0 - u) * 0.35).clamp(0.0, 1.0);
-                    let pinch = slide.powf(1.3 * curve);
-                    let y = win_y + u * win_h + (dock_y - (win_y + u * win_h)) * (slide * slide);
-                    let xl = win_x + (dock_x - 9.0 - win_x) * pinch;
-                    let xr = (win_x + win_w) + (dock_x + 9.0 - (win_x + win_w)) * pinch;
-                    (xl, xr, y)
-                };
+                match self.minimize_style {
+                    MinimizeStyle::Genie => {
+                        let strips = self.genie_grid.clamp(12, 32) as usize;
+                        let curve = self.genie_curve.max(0.15);
 
-                for i in 0..strips {
-                    let u0 = i as f32 / strips as f32;
-                    let u1 = (i + 1) as f32 / strips as f32;
-                    let (xl0, xr0, y0) = eval_edge(u0);
-                    let (xl1, xr1, y1) = eval_edge(u1);
-                    if (y1 - y0).abs() < 0.2 && (xr0 - xl0).abs() < 2.0 {
-                        continue;
-                    }
-                    let strip_path = Path::new(|b| {
-                        b.move_to(Point::new(xl0, y0));
-                        b.line_to(Point::new(xr0, y0));
-                        b.line_to(Point::new(xr1, y1 + 0.5));
-                        b.line_to(Point::new(xl1, y1 + 0.5));
-                        b.close();
-                    });
-                    let is_header = i * 5 < strips;
-                    let col = if is_header {
-                        if self.dark {
-                            Color::from_rgba8(54, 62, 80, 0.96)
-                        } else {
-                            Color::from_rgba8(230, 236, 246, 0.97)
+                        let eval_edge = |u: f32| -> (f32, f32, f32) {
+                            let slide = (p * 1.35 - (1.0 - u) * 0.35).clamp(0.0, 1.0);
+                            let pinch = slide.powf(1.3 * curve);
+                            let y = win_y + u * win_h + (dock_y - (win_y + u * win_h)) * (slide * slide);
+                            let xl = win_x + (dock_x - 9.0 - win_x) * pinch;
+                            let xr = (win_x + win_w) + (dock_x + 9.0 - (win_x + win_w)) * pinch;
+                            (xl, xr, y)
+                        };
+
+                        for i in 0..strips {
+                            let u0 = i as f32 / strips as f32;
+                            let u1 = (i + 1) as f32 / strips as f32;
+                            let (xl0, xr0, y0) = eval_edge(u0);
+                            let (xl1, xr1, y1) = eval_edge(u1);
+                            if (y1 - y0).abs() < 0.2 && (xr0 - xl0).abs() < 2.0 {
+                                continue;
+                            }
+                            let strip_path = Path::new(|b| {
+                                b.move_to(Point::new(xl0, y0));
+                                b.line_to(Point::new(xr0, y0));
+                                b.line_to(Point::new(xr1, y1 + 0.5));
+                                b.line_to(Point::new(xl1, y1 + 0.5));
+                                b.close();
+                            });
+                            let is_header = i * 5 < strips;
+                            let col = if is_header {
+                                if self.dark {
+                                    Color::from_rgba8(54, 62, 80, 0.96)
+                                } else {
+                                    Color::from_rgba8(230, 236, 246, 0.97)
+                                }
+                            } else if self.dark {
+                                Color::from_rgba8(30, 33, 43, 0.95)
+                            } else {
+                                Color::from_rgba8(248, 250, 253, 0.96)
+                            };
+                            frame.fill(&strip_path, col);
                         }
-                    } else if self.dark {
-                        Color::from_rgba8(30, 33, 43, 0.95)
-                    } else {
-                        Color::from_rgba8(248, 250, 253, 0.96)
-                    };
-                    frame.fill(&strip_path, col);
+                    }
+                    MinimizeStyle::Scale => {
+                        // Proportional uniform shrink + smooth glide into the Dock target.
+                        let e = p * p * (3.0 - 2.0 * p);
+                        let sc = 1.0 + (0.10 - 1.0) * e;
+                        let cur_w = win_w * sc;
+                        let cur_h = win_h * sc;
+                        let start_cx = win_x + win_w * 0.5;
+                        let start_cy = win_y + win_h * 0.5;
+                        let cx = start_cx + (dock_x - start_cx) * e;
+                        let cy = start_cy + (dock_y - start_cy) * e;
+                        let alpha = 1.0 - ((e - 0.72) / 0.28).clamp(0.0, 1.0);
+                        self.draw_window(
+                            &mut frame,
+                            cx - cur_w * 0.5,
+                            cy - cur_h * 0.5,
+                            cur_w,
+                            cur_h,
+                            alpha,
+                            "Notes — Scale",
+                            false,
+                        );
+                    }
+                    MinimizeStyle::Suck => {
+                        // Asymmetric corner-led pull straight into the Dock target.
+                        let strips = self.genie_grid.clamp(12, 32) as usize;
+                        let curve = self.genie_curve.max(0.15);
+
+                        let eval_corner = |u: f32, side: f32| -> Point {
+                            // Bottom-right (closest to Dock icon #4) leads; top-left trails.
+                            let lag = (1.0 - u) * 0.42 + (1.0 - side) * 0.28;
+                            let local = (p * 1.70 - lag).clamp(0.0, 1.0);
+                            let pull = local.powf(1.05 * curve);
+                            let ox = win_x + side * win_w;
+                            let oy = win_y + u * win_h;
+                            let tx = dock_x + (side - 0.5) * 14.0 * (1.0 - pull);
+                            let ty = dock_y;
+                            let smooth = pull * pull * (3.0 - 2.0 * pull);
+                            Point::new(ox + (tx - ox) * pull, oy + (ty - oy) * smooth)
+                        };
+
+                        for i in 0..strips {
+                            let u0 = i as f32 / strips as f32;
+                            let u1 = (i + 1) as f32 / strips as f32;
+                            let pl0 = eval_corner(u0, 0.0);
+                            let pr0 = eval_corner(u0, 1.0);
+                            let pr1 = eval_corner(u1, 1.0);
+                            let pl1 = eval_corner(u1, 0.0);
+                            if (pl1.y - pl0.y).abs() < 0.2
+                                && (pr1.y - pr0.y).abs() < 0.2
+                                && (pr0.x - pl0.x).abs() < 2.0
+                            {
+                                continue;
+                            }
+                            let strip_path = Path::new(|b| {
+                                b.move_to(pl0);
+                                b.line_to(pr0);
+                                b.line_to(Point::new(pr1.x, pr1.y + 0.5));
+                                b.line_to(Point::new(pl1.x, pl1.y + 0.5));
+                                b.close();
+                            });
+                            let is_header = i * 5 < strips;
+                            let col = if is_header {
+                                if self.dark {
+                                    Color::from_rgba8(54, 62, 80, 0.96)
+                                } else {
+                                    Color::from_rgba8(230, 236, 246, 0.97)
+                                }
+                            } else if self.dark {
+                                Color::from_rgba8(30, 33, 43, 0.95)
+                            } else {
+                                Color::from_rgba8(248, 250, 253, 0.96)
+                            };
+                            frame.fill(&strip_path, col);
+                        }
+                    }
+                    MinimizeStyle::Slide => {
+                        // Smooth vertical slide down toward the Dock target with fade.
+                        let e = p * p * (3.0 - 2.0 * p);
+                        let target_y = dock_y - win_h * 0.35;
+                        let y = win_y + (target_y - win_y) * e;
+                        let alpha = (1.0 - e).clamp(0.0, 1.0);
+                        self.draw_window(
+                            &mut frame,
+                            win_x,
+                            y,
+                            win_w,
+                            win_h,
+                            alpha,
+                            "Notes — Slide",
+                            false,
+                        );
+                    }
+                    MinimizeStyle::Fade => {
+                        // Gentle in-place shrink (1.0 -> 0.92) + smooth opacity fade.
+                        let e = p * p * (3.0 - 2.0 * p);
+                        let sc = 1.0 - 0.08 * e;
+                        let cur_w = win_w * sc;
+                        let cur_h = win_h * sc;
+                        let cx = win_x + win_w * 0.5;
+                        let cy = win_y + win_h * 0.5;
+                        let alpha = (1.0 - e).clamp(0.0, 1.0);
+                        self.draw_window(
+                            &mut frame,
+                            cx - cur_w * 0.5,
+                            cy - cur_h * 0.5,
+                            cur_w,
+                            cur_h,
+                            alpha,
+                            "Notes — Fade",
+                            false,
+                        );
+                    }
                 }
 
                 // Subtle indicator under Dock icon #4 when minimized
@@ -2042,10 +2282,11 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for SpringPlotCanvas 
 }
 
 // =============================================================================
-// Canvas 5: Genie Funnel Silhouette Visualizer (176×176 px)
+// Canvas 5: Minimize Effect Silhouette Visualizer (192×192 px)
 // =============================================================================
 
 struct GeniePlotCanvas {
+    style: MinimizeStyle,
     curve: f32,
     grid: u32,
     accent: Color,
@@ -2070,65 +2311,229 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for GeniePlotCanvas {
         let bot = h - 22.0;
         let left_top = 24.0_f32;
         let right_top = w - 24.0;
-        let half_top = (right_top - left_top) * 0.5;
-        let half_bot = 11.0_f32;
-        let pinch_span = (half_top - half_bot).max(4.0);
-        let exp = (1.4 * self.curve).max(0.2);
-
-        let edge_x = |t: f32| -> (f32, f32, f32) {
-            let pinch = (t * PI * 0.5).sin().powf(exp);
-            let y = top + t * (bot - top);
-            let xl = left_top + pinch * pinch_span;
-            let xr = right_top - pinch * pinch_span;
-            (xl, xr, y)
-        };
-
-        let steps = 40_usize;
-        let funnel = Path::new(|b| {
-            for i in 0..=steps {
-                let (xl, _, y) = edge_x(i as f32 / steps as f32);
-                if i == 0 {
-                    b.move_to(Point::new(xl, y));
-                } else {
-                    b.line_to(Point::new(xl, y));
-                }
-            }
-            for i in (0..=steps).rev() {
-                let (_, xr, y) = edge_x(i as f32 / steps as f32);
-                b.line_to(Point::new(xr, y));
-            }
-            b.close();
-        });
-
         let fill_c = Color {
             a: if self.dark { 0.22 } else { 0.14 },
             ..self.accent
         };
-        frame.fill(&funnel, fill_c);
+        let stroke_main = Stroke::default()
+            .with_color(self.accent)
+            .with_width(2.2)
+            .with_line_join(LineJoin::Round);
 
-        // Horizontal subdivision lines illustrating mesh density
-        let mesh_rows = (self.grid / 2).clamp(6, 12);
-        let mesh_c = Color { a: if self.dark { 0.22 } else { 0.18 }, ..self.accent };
-        let mesh_stroke = Stroke::default().with_color(mesh_c).with_width(0.8);
-        for i in 1..mesh_rows {
-            let (xl, xr, y) = edge_x(i as f32 / mesh_rows as f32);
-            frame.stroke(&Path::line(Point::new(xl, y), Point::new(xr, y)), mesh_stroke);
+        match self.style {
+            MinimizeStyle::Genie => {
+                let half_top = (right_top - left_top) * 0.5;
+                let half_bot = 11.0_f32;
+                let pinch_span = (half_top - half_bot).max(4.0);
+                let exp = (1.4 * self.curve).max(0.2);
+
+                let edge_x = |t: f32| -> (f32, f32, f32) {
+                    let pinch = (t * PI * 0.5).sin().powf(exp);
+                    let y = top + t * (bot - top);
+                    let xl = left_top + pinch * pinch_span;
+                    let xr = right_top - pinch * pinch_span;
+                    (xl, xr, y)
+                };
+
+                let steps = 40_usize;
+                let funnel = Path::new(|b| {
+                    for i in 0..=steps {
+                        let (xl, _, y) = edge_x(i as f32 / steps as f32);
+                        if i == 0 {
+                            b.move_to(Point::new(xl, y));
+                        } else {
+                            b.line_to(Point::new(xl, y));
+                        }
+                    }
+                    for i in (0..=steps).rev() {
+                        let (_, xr, y) = edge_x(i as f32 / steps as f32);
+                        b.line_to(Point::new(xr, y));
+                    }
+                    b.close();
+                });
+
+                frame.fill(&funnel, fill_c);
+
+                let mesh_rows = (self.grid / 2).clamp(6, 12);
+                let mesh_c = Color { a: if self.dark { 0.22 } else { 0.18 }, ..self.accent };
+                let mesh_stroke = Stroke::default().with_color(mesh_c).with_width(0.8);
+                for i in 1..mesh_rows {
+                    let (xl, xr, y) = edge_x(i as f32 / mesh_rows as f32);
+                    frame.stroke(&Path::line(Point::new(xl, y), Point::new(xr, y)), mesh_stroke);
+                }
+
+                frame.stroke(&funnel, stroke_main);
+
+                let target_w = 26.0_f32;
+                frame.fill(
+                    &rounded_rect((w - target_w) * 0.5, bot + 4.0, target_w, 8.0, 4.0),
+                    Color { a: 0.70, ..self.accent },
+                );
+            }
+            MinimizeStyle::Scale => {
+                // Proportional shrinking frames gliding toward the Dock target.
+                let full_w = right_top - left_top;
+                let full_h = 68.0_f32;
+                let cx = w * 0.5;
+                let dock_y = bot + 8.0;
+
+                // Subtle perspective guide rails from top corners to Dock target
+                let guide_c = Color { a: if self.dark { 0.24 } else { 0.20 }, ..self.accent };
+                let guide_stroke = Stroke {
+                    line_dash: LineDash { segments: &[3.0, 3.0], offset: 0 },
+                    ..Stroke::default().with_color(guide_c).with_width(1.1)
+                };
+                frame.stroke(
+                    &Path::line(Point::new(left_top, top + 6.0), Point::new(cx - 12.0, bot)),
+                    guide_stroke,
+                );
+                frame.stroke(
+                    &Path::line(Point::new(right_top, top + 6.0), Point::new(cx + 12.0, bot)),
+                    guide_stroke,
+                );
+
+                for &(step, a_mul) in &[(0.0_f32, 0.24_f32), (0.36, 0.45), (0.70, 0.78)] {
+                    let sc = 1.0 - 0.70 * step;
+                    let rw = full_w * sc;
+                    let rh = full_h * sc;
+                    let cy = (top + full_h * 0.5) + (dock_y - 16.0 - (top + full_h * 0.5)) * step;
+                    let rect = rounded_rect(cx - rw * 0.5, cy - rh * 0.5, rw, rh, 7.0 * sc + 2.0);
+                    frame.fill(&rect, Color { a: fill_c.a * a_mul * 1.4, ..self.accent });
+                    frame.stroke(
+                        &rect,
+                        Stroke::default()
+                            .with_color(Color { a: 0.35 + 0.65 * a_mul, ..self.accent })
+                            .with_width(if step > 0.6 { 2.0 } else { 1.3 }),
+                    );
+                }
+
+                let target_w = 26.0_f32;
+                frame.fill(
+                    &rounded_rect((w - target_w) * 0.5, bot + 4.0, target_w, 8.0, 4.0),
+                    Color { a: 0.70, ..self.accent },
+                );
+            }
+            MinimizeStyle::Suck => {
+                // Asymmetric corner-led pull silhouette into an off-center Dock target.
+                let target_x = w * 0.64;
+                let half_bot = 9.0_f32;
+                let exp = (1.15 * self.curve).max(0.2);
+
+                let edge_x = |t: f32| -> (f32, f32, f32) {
+                    let y = top + t * (bot - top);
+                    let pull_l = t.powf(exp * 1.35);
+                    let pull_r = (t * PI * 0.5).sin().powf((exp * 0.65).max(0.25));
+                    let xl = left_top + ((target_x - half_bot) - left_top) * pull_l;
+                    let xr = right_top + ((target_x + half_bot) - right_top) * pull_r;
+                    (xl, xr, y)
+                };
+
+                let steps = 40_usize;
+                let shape = Path::new(|b| {
+                    for i in 0..=steps {
+                        let (xl, _, y) = edge_x(i as f32 / steps as f32);
+                        if i == 0 {
+                            b.move_to(Point::new(xl, y));
+                        } else {
+                            b.line_to(Point::new(xl, y));
+                        }
+                    }
+                    for i in (0..=steps).rev() {
+                        let (_, xr, y) = edge_x(i as f32 / steps as f32);
+                        b.line_to(Point::new(xr, y));
+                    }
+                    b.close();
+                });
+
+                frame.fill(&shape, fill_c);
+
+                let mesh_rows = (self.grid / 2).clamp(6, 12);
+                let mesh_c = Color { a: if self.dark { 0.22 } else { 0.18 }, ..self.accent };
+                let mesh_stroke = Stroke::default().with_color(mesh_c).with_width(0.8);
+                for i in 1..mesh_rows {
+                    let (xl, xr, y) = edge_x(i as f32 / mesh_rows as f32);
+                    frame.stroke(&Path::line(Point::new(xl, y), Point::new(xr, y)), mesh_stroke);
+                }
+
+                frame.stroke(&shape, stroke_main);
+
+                let target_w = 24.0_f32;
+                frame.fill(
+                    &rounded_rect(target_x - target_w * 0.5, bot + 4.0, target_w, 8.0, 4.0),
+                    Color { a: 0.70, ..self.accent },
+                );
+            }
+            MinimizeStyle::Slide => {
+                // Full-width frames sliding vertically downward with stepped fade.
+                let rw = right_top - left_top - 12.0;
+                let rx = (w - rw) * 0.5;
+                let rh = 58.0_f32;
+
+                for &(offset_y, alpha) in &[(0.0_f32, 0.90_f32), (28.0, 0.50), (56.0, 0.24)] {
+                    let rect = rounded_rect(rx, top + offset_y, rw, rh, 8.0);
+                    frame.fill(&rect, Color { a: fill_c.a * alpha * 1.3, ..self.accent });
+                    frame.stroke(
+                        &rect,
+                        Stroke::default()
+                            .with_color(Color { a: alpha, ..self.accent })
+                            .with_width(if offset_y == 0.0 { 2.0 } else { 1.3 }),
+                    );
+                }
+
+                // Downward arrow indicator
+                let cx = w * 0.5;
+                let ay0 = top + 72.0;
+                let ay1 = bot - 4.0;
+                let arrow = Path::new(|b| {
+                    b.move_to(Point::new(cx, ay0));
+                    b.line_to(Point::new(cx, ay1));
+                    b.move_to(Point::new(cx - 6.0, ay1 - 7.0));
+                    b.line_to(Point::new(cx, ay1));
+                    b.line_to(Point::new(cx + 6.0, ay1 - 7.0));
+                });
+                frame.stroke(
+                    &arrow,
+                    Stroke::default()
+                        .with_color(self.accent)
+                        .with_width(2.0)
+                        .with_line_cap(LineCap::Round)
+                        .with_line_join(LineJoin::Round),
+                );
+
+                let target_w = 26.0_f32;
+                frame.fill(
+                    &rounded_rect((w - target_w) * 0.5, bot + 4.0, target_w, 8.0, 4.0),
+                    Color { a: 0.70, ..self.accent },
+                );
+            }
+            MinimizeStyle::Fade => {
+                // Concentric in-place frames (1.0 -> 0.92) illustrating soft shrink + fade.
+                let outer_w = right_top - left_top - 8.0;
+                let outer_h = 92.0_f32;
+                let cx = w * 0.5;
+                let cy = h * 0.5;
+
+                let outer = rounded_rect(cx - outer_w * 0.5, cy - outer_h * 0.5, outer_w, outer_h, 10.0);
+                let dashed = Stroke {
+                    line_dash: LineDash { segments: &[4.0, 4.0], offset: 0 },
+                    ..Stroke::default()
+                        .with_color(Color { a: 0.45, ..self.accent })
+                        .with_width(1.4)
+                };
+                frame.stroke(&outer, dashed);
+
+                let mid_w = outer_w * 0.92;
+                let mid_h = outer_h * 0.92;
+                let mid = rounded_rect(cx - mid_w * 0.5, cy - mid_h * 0.5, mid_w, mid_h, 9.0);
+                frame.fill(&mid, fill_c);
+                frame.stroke(&mid, stroke_main);
+
+                let inner_w = outer_w * 0.80;
+                let inner_h = outer_h * 0.80;
+                let inner = rounded_rect(cx - inner_w * 0.5, cy - inner_h * 0.5, inner_w, inner_h, 8.0);
+                frame.fill(&inner, Color { a: fill_c.a * 0.75, ..self.accent });
+            }
         }
-
-        frame.stroke(
-            &funnel,
-            Stroke::default()
-                .with_color(self.accent)
-                .with_width(2.2)
-                .with_line_join(LineJoin::Round),
-        );
-
-        // Dock icon target pill at funnel base
-        let target_w = 26.0_f32;
-        frame.fill(
-            &rounded_rect((w - target_w) * 0.5, bot + 4.0, target_w, 8.0, 4.0),
-            Color { a: 0.70, ..self.accent },
-        );
 
         vec![frame.into_geometry()]
     }

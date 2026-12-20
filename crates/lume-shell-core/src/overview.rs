@@ -987,6 +987,10 @@ fn lua_toggle_link(col: usize, edge: usize) -> String {
 
 /// Switches to workspace `id` (following linked columns; pointer moves along).
 pub async fn go(id: i32) {
+    if hypr::is_lume_comp() {
+        hypr::focus_workspace(id).await;
+        return;
+    }
     hypr::dispatch(&lua_go(id)).await;
 }
 
@@ -994,6 +998,10 @@ pub async fn go(id: i32) {
 /// Follow up with [`still_keyboard`] ~300 ms after the overview closes so the
 /// keyboard lands on the target workspace when no window sits under the cursor.
 pub async fn go_still(id: i32) {
+    if hypr::is_lume_comp() {
+        hypr::focus_workspace(id).await;
+        return;
+    }
     hypr::dispatch(&lua_go_still(id)).await;
 }
 
@@ -1044,6 +1052,14 @@ pub async fn go_new(st: &hypr::State, desk: &Desk, monitor: &str) -> Option<i32>
 /// (`Hypr.moveToNew`). Returns the chosen workspace number so the surface can
 /// record it in `asked`.
 pub async fn move_to_new(st: &hypr::State, desk: &Desk, address: &str, monitor: &str) -> Option<i32> {
+    if hypr::is_lume_comp() {
+        if address.is_empty() || address == "0x0" {
+            return None;
+        }
+        let (id, _) = pick_new_workspace(st, desk.limit, monitor)?;
+        move_window(address, id).await;
+        return Some(id);
+    }
     let hex = hex_address(address)?;
     let (id, is_home) = pick_new_workspace(st, desk.limit, monitor)?;
     if is_home {
@@ -1078,6 +1094,10 @@ pub async fn move_to_special(address: &str, name: &str) {
 
 /// Focuses window `address` (`Hypr.focusWindow`).
 pub async fn focus_window(address: &str) {
+    if hypr::is_lume_comp() {
+        hypr::focus_window(address).await;
+        return;
+    }
     if let Some(expr) = lua_focus_window(address) {
         hypr::dispatch(&expr).await;
     }
@@ -1086,6 +1106,10 @@ pub async fn focus_window(address: &str) {
 /// Activates window `address`, keeping an active special workspace on its
 /// monitor and raising floating windows on top (`Hypr.bringWindow`).
 pub async fn bring_window(address: &str) {
+    if hypr::is_lume_comp() {
+        hypr::focus_window(address).await;
+        return;
+    }
     if let Some(expr) = lua_bring_window(address) {
         hypr::dispatch(&expr).await;
     }
@@ -1093,6 +1117,16 @@ pub async fn bring_window(address: &str) {
 
 /// Closes window `address` (`Hypr.closeWindow`).
 pub async fn close_window(address: &str) {
+    if hypr::is_lume_comp() {
+        if let Err(err) = lume_wm::lume_comp::send_action(lume_wm::WmAction::CloseWindow {
+            id: address.to_string(),
+        })
+        .await
+        {
+            log::warn!("lume-comp close_window({address}) failed: {err}");
+        }
+        return;
+    }
     if let Some(expr) = lua_close_window(address) {
         hypr::dispatch(&expr).await;
     }
@@ -1100,6 +1134,17 @@ pub async fn close_window(address: &str) {
 
 /// Moves window `address` to workspace `ws` without following (`Hypr.moveWindow`).
 pub async fn move_window(address: &str, ws: i32) {
+    if hypr::is_lume_comp() {
+        if let Err(err) = lume_wm::lume_comp::send_action(lume_wm::WmAction::MoveWindowToWorkspace {
+            id: address.to_string(),
+            workspace: ws,
+        })
+        .await
+        {
+            log::warn!("lume-comp move_window({address}, {ws}) failed: {err}");
+        }
+        return;
+    }
     if let Some(expr) = lua_move_window(address, ws) {
         hypr::dispatch(&expr).await;
     }

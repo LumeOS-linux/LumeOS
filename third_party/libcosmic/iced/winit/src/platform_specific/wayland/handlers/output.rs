@@ -15,10 +15,9 @@ impl OutputHandler for SctkState {
         output: cctk::sctk::reexports::client::protocol::wl_output::WlOutput,
     ) {
         self.sctk_events.push(SctkEvent::NewOutput {
-            id: output.clone(),
             info: self.output_state.info(&output),
+            id: output,
         });
-        self.outputs.push(output);
     }
 
     fn update_output(

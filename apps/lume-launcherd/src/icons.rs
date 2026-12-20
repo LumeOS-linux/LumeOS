@@ -77,9 +77,61 @@ pub fn base_dirs() -> Vec<PathBuf> {
     out
 }
 
-/// The theme the shell paints with: the one it was started under.
+/// Reads the live icon theme from GSettings (`org.gnome.desktop.interface icon-theme`).
+pub fn theme_from_gsettings() -> Option<String> {
+    let out = Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "icon-theme"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .trim_matches('\'')
+        .trim_matches('"')
+        .to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The icon theme to resolve app icons against: `QS_ICON_THEME` / `LUME_ICON_THEME`
+/// if set, falling back to GTK's `settings.ini` (`gtk-icon-theme-name`), then
+/// `gsettings org.gnome.desktop.interface icon-theme`, then `"hicolor"`.
 pub fn theme_from_env() -> String {
-    std::env::var("QS_ICON_THEME").unwrap_or_default()
+    for key in ["QS_ICON_THEME", "LUME_ICON_THEME"] {
+        if let Ok(v) = std::env::var(key) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    let home = crate::util::home();
+    let cfg_home = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{home}/.config"));
+    for rel in ["gtk-3.0/settings.ini", "gtk-4.0/settings.ini"] {
+        if let Ok(text) = std::fs::read_to_string(Path::new(&cfg_home).join(rel)) {
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some((k, v)) = line.split_once('=') {
+                    if k.trim() == "gtk-icon-theme-name" {
+                        let name = v.trim().trim_matches('"').trim_matches('\'');
+                        if !name.is_empty() {
+                            return name.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(name) = theme_from_gsettings() {
+        return name;
+    }
+    "hicolor".to_string()
 }
 
 pub fn cache_dir() -> PathBuf {

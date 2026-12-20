@@ -150,16 +150,114 @@ impl SpringConfig {
     }
 }
 
+/// Window minimize animation effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MinimizeStyle {
+    #[default]
+    Genie,
+    Scale,
+    Suck,
+    Slide,
+    Fade,
+}
+
+impl MinimizeStyle {
+    pub const ALL: &'static [Self] = &[
+        Self::Genie,
+        Self::Scale,
+        Self::Suck,
+        Self::Slide,
+        Self::Fade,
+    ];
+
+    /// Canonical `snake_case` wire name written to JSON.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Genie => "genie",
+            Self::Scale => "scale",
+            Self::Suck => "suck",
+            Self::Slide => "slide",
+            Self::Fade => "fade",
+        }
+    }
+
+    /// Parses a `snake_case` wire name (case-insensitive).
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "genie" => Some(Self::Genie),
+            "scale" => Some(Self::Scale),
+            "suck" => Some(Self::Suck),
+            "slide" => Some(Self::Slide),
+            "fade" => Some(Self::Fade),
+            _ => None,
+        }
+    }
+
+    /// User-facing English label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Genie => "Genie",
+            Self::Scale => "Scale",
+            Self::Suck => "Suck",
+            Self::Slide => "Slide",
+            Self::Fade => "Fade",
+        }
+    }
+
+    /// Short user-facing description shown in Settings.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Genie => "Liquid funnel into the Dock",
+            Self::Scale => "Proportional glide into the Dock",
+            Self::Suck => "Asymmetric pull into the Dock",
+            Self::Slide => "Smooth vertical slide into the Dock",
+            Self::Fade => "Gentle in-place shrink and fade",
+        }
+    }
+
+    /// Whether this effect uses mesh warp parameters (`curve` and `grid`).
+    pub const fn uses_mesh(self) -> bool {
+        matches!(self, Self::Genie | Self::Suck)
+    }
+}
+
+impl std::fmt::Display for MinimizeStyle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+impl std::str::FromStr for MinimizeStyle {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_str_name(s).ok_or_else(|| format!("unknown minimize style: {s:?}"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenieConfig {
+    pub style: MinimizeStyle,
     pub duration_ms: u32,
     pub curve: f32,
     pub grid: u32,
 }
 
+impl Default for GenieConfig {
+    fn default() -> Self {
+        Self {
+            style: MinimizeStyle::Genie,
+            duration_ms: 260,
+            curve: 0.90,
+            grid: 16,
+        }
+    }
+}
+
 impl GenieConfig {
     fn to_json(&self) -> Value {
         json!({
+            "style": self.style.as_str(),
             "duration_ms": self.duration_ms,
             "curve": self.curve,
             "grid": self.grid,
@@ -170,6 +268,11 @@ impl GenieConfig {
         let Some(obj) = v.and_then(Value::as_object) else {
             return default;
         };
+        let style = obj
+            .get("style")
+            .and_then(Value::as_str)
+            .and_then(MinimizeStyle::from_str_name)
+            .unwrap_or(default.style);
         let duration_ms = obj
             .get("duration_ms")
             .and_then(value_u32)
@@ -179,14 +282,14 @@ impl GenieConfig {
             .get("curve")
             .and_then(Value::as_f64)
             .filter(|f| f.is_finite())
-            .map(|f| (f as f32).clamp(0.35, 1.80))
+            .map(|f| (f as f32).clamp(0.30, 1.80))
             .unwrap_or(default.curve);
         let grid = obj
             .get("grid")
             .and_then(value_u32)
             .map(|g| g.clamp(6, 32))
             .unwrap_or(default.grid);
-        Self { duration_ms, curve, grid }
+        Self { style, duration_ms, curve, grid }
     }
 }
 
@@ -225,7 +328,7 @@ impl Default for MotionConfig {
                 pts: [0.05, 0.70, 0.10, 1.00],
             },
             spring: SpringConfig { settle_ms: 180.0, bounce_pct: 4.8 },
-            genie: GenieConfig { duration_ms: 260, curve: 0.90, grid: 16 },
+            genie: GenieConfig { style: MinimizeStyle::Genie, duration_ms: 260, curve: 0.90, grid: 16 },
         }
     }
 }
@@ -256,7 +359,7 @@ impl MotionConfig {
                     pts: [0.05, 0.70, 0.10, 1.00],
                 },
                 spring: SpringConfig { settle_ms: 220.0, bounce_pct: 0.5 },
-                genie: GenieConfig { duration_ms: 310, curve: 0.95, grid: 16 },
+                genie: GenieConfig { style: MinimizeStyle::Genie, duration_ms: 310, curve: 0.95, grid: 16 },
             },
             MotionPreset::Snappy => Self {
                 enabled: true,
@@ -280,7 +383,7 @@ impl MotionConfig {
                     pts: [0.15, 0.00, 0.10, 1.00],
                 },
                 spring: SpringConfig { settle_ms: 120.0, bounce_pct: 0.0 },
-                genie: GenieConfig { duration_ms: 180, curve: 0.75, grid: 16 },
+                genie: GenieConfig { style: MinimizeStyle::Scale, duration_ms: 180, curve: 0.75, grid: 16 },
             },
             MotionPreset::Elastic => Self {
                 enabled: true,
@@ -304,7 +407,7 @@ impl MotionConfig {
                     pts: [0.45, 0.92, 0.12, 1.20],
                 },
                 spring: SpringConfig { settle_ms: 240.0, bounce_pct: 11.0 },
-                genie: GenieConfig { duration_ms: 300, curve: 1.15, grid: 16 },
+                genie: GenieConfig { style: MinimizeStyle::Genie, duration_ms: 300, curve: 1.15, grid: 16 },
             },
             MotionPreset::Reduced => Self {
                 enabled: false,
@@ -318,6 +421,15 @@ impl MotionConfig {
             return Self::default();
         };
         Self::from_map(obj)
+    }
+
+    /// Parses a `MotionConfig` from a JSON `Value`, falling back to defaults
+    /// for any missing or invalid fields.
+    pub fn from_json(v: &Value) -> Self {
+        match v.as_object() {
+            Some(obj) => Self::from_map(obj),
+            None => Self::default(),
+        }
     }
 
     fn from_map(obj: &Map<String, Value>) -> Self {
@@ -707,6 +819,14 @@ impl ShortcutOverrides {
             if !item.custom && item.keys == item.original_keys {
                 continue;
             }
+            let new_k = normalize_hypr_keys(&item.keys);
+            if new_k.is_empty() || item.action.trim().is_empty() {
+                continue;
+            }
+            let Some(target) = action_to_lua_target(&item.action) else {
+                log::warn!("hypr_studio: rejected unsafe shortcut action {:?}", item.action);
+                continue;
+            };
             if !item.custom
                 && !item.original_keys.trim().is_empty()
                 && item.original_keys != item.keys
@@ -717,11 +837,6 @@ impl ShortcutOverrides {
                     lua_string(&old_k)
                 ));
             }
-            let new_k = normalize_hypr_keys(&item.keys);
-            if new_k.is_empty() || item.action.trim().is_empty() {
-                continue;
-            }
-            let target = action_to_lua_target(&item.action);
             let desc = if item.title.trim().is_empty() { &item.action } else { &item.title };
             lines.push(format!(
                 "hl.bind({}, {}, {{ description = {} }})",
@@ -742,6 +857,35 @@ impl ShortcutOverrides {
 pub fn overrides_lua_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_default();
     PathBuf::from(home).join(".config/hypr/config/gui_overrides.lua")
+}
+
+/// Path to the live motion config file watched by `lume-comp`:
+/// `$XDG_CONFIG_HOME/lumeos/motion.json` (fallback `~/.config/lumeos/motion.json`).
+pub fn lume_motion_config_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("lumeos/motion.json");
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    PathBuf::from(home).join(".config/lumeos/motion.json")
+}
+
+/// Atomically writes `cfg` as pretty JSON to `path` (temp file + sync + rename).
+pub fn save_lume_motion_config_to(
+    path: &std::path::Path,
+    cfg: &MotionConfig,
+) -> std::io::Result<()> {
+    let mut text = serde_json::to_string_pretty(&cfg.to_json())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    text.push('\n');
+    crate::store::write_atomic(path, text.as_bytes())
+}
+
+/// Atomically writes `cfg` to `$XDG_CONFIG_HOME/lumeos/motion.json`
+/// (fallback `~/.config/lumeos/motion.json`) so `lume-comp` hot-reloads live.
+pub fn save_lume_motion_config(cfg: &MotionConfig) -> std::io::Result<()> {
+    save_lume_motion_config_to(&lume_motion_config_path(), cfg)
 }
 
 pub fn write_gui_overrides(
@@ -786,6 +930,7 @@ fn lua_string(s: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' | '\r' => out.push(' '),
+            c if c.is_control() => {}
             c => out.push(c),
         }
     }
@@ -809,20 +954,167 @@ fn normalize_hypr_keys(keys: &str) -> String {
     parts.join(" + ")
 }
 
-fn action_to_lua_target(action: &str) -> String {
-    let trimmed = action.trim();
-    match trimmed {
-        "killactive" => "hl.dsp.window.close()".to_string(),
-        "togglefloating" => "FloatToggle or hl.dsp.window.float({ action = \"toggle\" })".to_string(),
-        "fullscreen" => "hl.dsp.window.fullscreen()".to_string(),
-        "lume:minimize" => "MinimizeWindow or hl.dsp.workspace.toggle_special()".to_string(),
-        "FocusRaise.toggleHover()" | "FocusRaise.toggleHover" => {
-            "(FocusRaise and FocusRaise.toggleHover) or function() end".to_string()
+fn is_lua_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Parses a single- or double-quoted Lua string literal at the start of `input`,
+/// returning `(unescaped_value, remaining_slice)`. Rejects unescaped newlines
+/// and control characters.
+fn parse_lua_quoted_string(input: &str) -> Option<(String, &str)> {
+    let mut chars = input.char_indices();
+    let (_, quote) = chars.next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let mut value = String::new();
+    let mut escaped = false;
+    for (idx, ch) in chars {
+        if escaped {
+            match ch {
+                '\\' => value.push('\\'),
+                '"' => value.push('"'),
+                '\'' => value.push('\''),
+                't' => value.push('\t'),
+                'n' | 'r' => value.push(' '),
+                _ => return None,
+            }
+            escaped = false;
+            continue;
         }
-        "workspace +1" => "hl.dsp.focus({ workspace = \"r+1\" })".to_string(),
-        "workspace -1" => "hl.dsp.focus({ workspace = \"r-1\" })".to_string(),
-        _ if trimmed.starts_with("hl.dsp.") => trimmed.to_string(),
-        _ => format!("hl.dsp.exec_cmd({})", lua_string(trimmed)),
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == quote {
+            return Some((value, &input[idx + ch.len_utf8()..]));
+        } else if ch.is_control() {
+            return None;
+        } else {
+            value.push(ch);
+        }
+    }
+    None
+}
+
+/// Parses a single Lua literal value (string, bool, or finite number) and
+/// returns its safely canonicalized representation alongside the remaining input.
+fn parse_lua_literal(input: &str) -> Option<(String, &str)> {
+    let rest = input.trim_start();
+    if rest.starts_with('"') || rest.starts_with('\'') {
+        let (val, tail) = parse_lua_quoted_string(rest)?;
+        return Some((lua_string(&val), tail));
+    }
+    let token_end = rest
+        .find(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | '}' | ')'))
+        .unwrap_or(rest.len());
+    let token = &rest[..token_end];
+    let tail = &rest[token_end..];
+    match token {
+        "true" | "false" => Some((token.to_string(), tail)),
+        _ => {
+            if token.is_empty() {
+                return None;
+            }
+            let num_body = token.strip_prefix('-').unwrap_or(token);
+            let mut dot_seen = false;
+            let mut digit_seen = false;
+            for ch in num_body.chars() {
+                if ch.is_ascii_digit() {
+                    digit_seen = true;
+                } else if ch == '.' && !dot_seen {
+                    dot_seen = true;
+                } else {
+                    return None;
+                }
+            }
+            if !digit_seen || num_body.ends_with('.') || num_body.starts_with('.') {
+                return None;
+            }
+            Some((token.to_string(), tail))
+        }
+    }
+}
+
+/// Validates and reconstructs a safe single `hl.dsp.<path>(<literal-args>)` call.
+/// Rejects arbitrary Lua statements, comments, extra calls, operators, or
+/// unvalidated expressions so untrusted shortcut strings cannot inject Lua.
+fn parse_safe_hl_dsp(expr: &str) -> Option<String> {
+    if expr.chars().any(char::is_control) {
+        return None;
+    }
+    let after_prefix = expr.strip_prefix("hl.dsp.")?;
+    let open_paren = after_prefix.find('(')?;
+    let path_raw = after_prefix[..open_paren].trim_end();
+    if path_raw.is_empty() || !path_raw.split('.').all(is_lua_ident) {
+        return None;
+    }
+    let rest = after_prefix[open_paren + 1..].trim_start();
+    if let Some(after_close) = rest.strip_prefix(')') {
+        return after_close.trim().is_empty().then(|| format!("hl.dsp.{path_raw}()"));
+    }
+    if rest.starts_with('"') || rest.starts_with('\'') {
+        let (val, tail) = parse_lua_quoted_string(rest)?;
+        let tail = tail.trim_start();
+        let after_close = tail.strip_prefix(')')?;
+        return after_close
+            .trim()
+            .is_empty()
+            .then(|| format!("hl.dsp.{path_raw}({})", lua_string(&val)));
+    }
+    if let Some(mut cur) = rest.strip_prefix('{') {
+        let mut fields = Vec::new();
+        loop {
+            cur = cur.trim_start();
+            if let Some(after_brace) = cur.strip_prefix('}') {
+                let after_close = after_brace.trim_start().strip_prefix(')')?;
+                if !after_close.trim().is_empty() {
+                    return None;
+                }
+                return Some(if fields.is_empty() {
+                    format!("hl.dsp.{path_raw}({{}})")
+                } else {
+                    format!("hl.dsp.{path_raw}({{ {} }})", fields.join(", "))
+                });
+            }
+            let eq = cur.find('=')?;
+            let key = cur[..eq].trim();
+            if !is_lua_ident(key) {
+                return None;
+            }
+            let (val_lua, tail) = parse_lua_literal(&cur[eq + 1..])?;
+            fields.push(format!("{key} = {val_lua}"));
+            cur = tail.trim_start();
+            if let Some(next) = cur.strip_prefix(',') {
+                cur = next;
+            } else if !cur.starts_with('}') {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+fn action_to_lua_target(action: &str) -> Option<String> {
+    let trimmed = action.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed {
+        "killactive" => Some("hl.dsp.window.close()".to_string()),
+        "togglefloating" => Some("FloatToggle or hl.dsp.window.float({ action = \"toggle\" })".to_string()),
+        "fullscreen" => Some("hl.dsp.window.fullscreen()".to_string()),
+        "lume:minimize" => Some("MinimizeWindow or hl.dsp.workspace.toggle_special()".to_string()),
+        "FocusRaise.toggleHover()" | "FocusRaise.toggleHover" => {
+            Some("(FocusRaise and FocusRaise.toggleHover) or function() end".to_string())
+        }
+        "workspace +1" => Some("hl.dsp.focus({ workspace = \"r+1\" })".to_string()),
+        "workspace -1" => Some("hl.dsp.focus({ workspace = \"r-1\" })".to_string()),
+        _ if trimmed.starts_with("hl.dsp.") => parse_safe_hl_dsp(trimmed),
+        _ => Some(format!("hl.dsp.exec_cmd({})", lua_string(trimmed))),
     }
 }
 
@@ -897,6 +1189,101 @@ mod tests {
 
         let reduced = MotionConfig::from_preset(MotionPreset::Reduced);
         assert!(!reduced.enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn minimize_style_json_roundtrip_and_display() {
+        let expected = [
+            (MinimizeStyle::Genie, "genie", "Genie", true),
+            (MinimizeStyle::Scale, "scale", "Scale", false),
+            (MinimizeStyle::Suck, "suck", "Suck", true),
+            (MinimizeStyle::Slide, "slide", "Slide", false),
+            (MinimizeStyle::Fade, "fade", "Fade", false),
+        ];
+        assert_eq!(MinimizeStyle::ALL.len(), expected.len());
+        assert_eq!(MinimizeStyle::default(), MinimizeStyle::Genie);
+
+        for (style, wire, label, uses_mesh) in expected {
+            assert_eq!(style.as_str(), wire);
+            assert_eq!(style.to_string(), label);
+            assert_eq!(style.uses_mesh(), uses_mesh);
+            assert!(!style.description().is_empty());
+            assert_eq!(MinimizeStyle::from_str_name(wire), Some(style));
+            assert_eq!(wire.parse::<MinimizeStyle>().unwrap(), style);
+
+            let mut cfg = MotionConfig::default();
+            cfg.genie.style = style;
+            let val = cfg.to_json();
+            assert_eq!(val["genie"]["style"], wire);
+            let parsed = MotionConfig::from_json(&val);
+            assert_eq!(parsed.genie.style, style);
+            assert_eq!(parsed, cfg);
+        }
+    }
+
+    #[test]
+    fn genie_config_backward_compat_without_style() {
+        let legacy = json!({
+            "enabled": true,
+            "global_speed": 1.25,
+            "genie": {
+                "duration_ms": 340,
+                "curve": 0.65,
+                "grid": 24
+            }
+        });
+        let parsed = MotionConfig::from_json(&legacy);
+        assert_eq!(parsed.genie.style, MinimizeStyle::Genie);
+        assert_eq!(parsed.genie.duration_ms, 340);
+        assert!((parsed.genie.curve - 0.65).abs() < 1e-5);
+        assert_eq!(parsed.genie.grid, 24);
+
+        let unknown = json!({
+            "genie": {
+                "style": "future_warp",
+                "duration_ms": 200
+            }
+        });
+        let parsed_unknown = MotionConfig::from_json(&unknown);
+        assert_eq!(parsed_unknown.genie.style, MinimizeStyle::Genie);
+        assert_eq!(parsed_unknown.genie.duration_ms, 200);
+    }
+
+    #[test]
+    fn save_lume_motion_config_writes_valid_atomic_json() {
+        let dir = std::env::temp_dir().join(format!("lume-motion-json-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("lumeos/motion.json");
+
+        let mut cfg = MotionConfig::from_preset(MotionPreset::MacosSmooth);
+        cfg.genie.style = MinimizeStyle::Suck;
+        cfg.genie.duration_ms = 340;
+        cfg.genie.curve = 0.65;
+        cfg.genie.grid = 32;
+
+        save_lume_motion_config_to(&path, &cfg).expect("atomic write should succeed");
+
+        let raw = std::fs::read_to_string(&path).expect("motion.json should exist");
+        let parsed_val: Value = serde_json::from_str(&raw).expect("valid JSON");
+        assert_eq!(parsed_val["enabled"], true);
+        assert_eq!(parsed_val["genie"]["style"], "suck");
+        assert_eq!(parsed_val["genie"]["duration_ms"], 340);
+        assert_eq!(parsed_val["genie"]["grid"], 32);
+        assert!(parsed_val["open"]["pts"].is_array());
+        assert!(parsed_val["spring"]["settle_ms"].is_number());
+
+        let reloaded = MotionConfig::from_json(&parsed_val);
+        assert_eq!(reloaded, cfg);
+
+        // Ensure no leftover temporary files remain next to motion.json.
+        let entries: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["motion.json".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -993,5 +1380,93 @@ mod tests {
         let feval = f.lua_eval_snippet();
         assert!(!feval.contains('\n'));
         assert!(!feval.contains("--"));
+    }
+
+    #[test]
+    fn shortcuts_to_lua_rejects_and_escapes_lua_injection() {
+        let overrides = ShortcutOverrides {
+            items: vec![
+                // Valid hl.dsp.* calls must still pass through cleanly.
+                ShortcutOverride {
+                    id: "valid_table".into(),
+                    category: "windows".into(),
+                    title: "Fullscreen".into(),
+                    original_keys: String::new(),
+                    keys: "Super + D".into(),
+                    action: "hl.dsp.window.fullscreen({ mode = 1, keep = true })".into(),
+                    custom: true,
+                },
+                ShortcutOverride {
+                    id: "valid_str".into(),
+                    category: "shell".into(),
+                    title: "Notifs".into(),
+                    original_keys: String::new(),
+                    keys: "Super + N".into(),
+                    action: "hl.dsp.global(\"lume:notifcenter-toggle\")".into(),
+                    custom: true,
+                },
+                // Malicious hl.dsp.* payloads attempting statement breakout / Lua eval.
+                ShortcutOverride {
+                    id: "inject_semi".into(),
+                    category: "custom".into(),
+                    title: "Evil 1".into(),
+                    original_keys: "Super + Q".into(),
+                    keys: "Super + Z".into(),
+                    action: "hl.dsp.window.close()); os.execute(\"id\"); --".into(),
+                    custom: false,
+                },
+                ShortcutOverride {
+                    id: "inject_table_call".into(),
+                    category: "custom".into(),
+                    title: "Evil 2".into(),
+                    original_keys: String::new(),
+                    keys: "Super + Y".into(),
+                    action: "hl.dsp.focus({ workspace = os.execute(\"id\") })".into(),
+                    custom: true,
+                },
+                ShortcutOverride {
+                    id: "inject_newline".into(),
+                    category: "custom".into(),
+                    title: "Evil 3".into(),
+                    original_keys: String::new(),
+                    keys: "Super + U".into(),
+                    action: "hl.dsp.window.close()\nos.execute(\"pwn\")".into(),
+                    custom: true,
+                },
+                ShortcutOverride {
+                    id: "inject_concat".into(),
+                    category: "custom".into(),
+                    title: "Evil 4".into(),
+                    original_keys: String::new(),
+                    keys: "Super + I".into(),
+                    action: "hl.dsp.exec_cmd(\"a\" .. os.execute(\"id\"))".into(),
+                    custom: true,
+                },
+                // Untrusted custom command with quotes/newlines must be safely escaped.
+                ShortcutOverride {
+                    id: "cmd_escape".into(),
+                    category: "custom".into(),
+                    title: "Cmd \"with\"\nbreak".into(),
+                    original_keys: String::new(),
+                    keys: "Super + \"); os.execute(\"pwn".into(),
+                    action: "echo \"hello\"\nos.execute('pwn')".into(),
+                    custom: true,
+                },
+            ],
+        };
+
+        let lua = overrides.to_lua();
+        assert!(lua.contains("hl.dsp.window.fullscreen({ mode = 1, keep = true })"));
+        assert!(lua.contains("hl.dsp.global(\"lume:notifcenter-toggle\")"));
+        assert!(!lua.contains("os.execute(\"id\")"), "injected hl.dsp statements must be rejected: {lua}");
+        assert!(!lua.contains("os.execute(\"pwn\")"), "injected newline statements must be rejected: {lua}");
+        assert!(!lua.contains("hl.unbind"), "rejected override must not emit unbind: {lua}");
+        // Escaped custom command must live inside a single quoted hl.dsp.exec_cmd(...) line.
+        assert!(lua.contains(r#"hl.dsp.exec_cmd("echo \"hello\" os.execute('pwn')")"#), "got: {lua}");
+        assert!(lua.contains(r#"description = "Cmd \"with\" break""#), "got: {lua}");
+        // Every non-header line must be a single `hl.bind(...)` call.
+        for line in lua.lines().skip(1) {
+            assert!(line.starts_with("hl.bind(") && line.ends_with(')'), "unexpected line: {line}");
+        }
     }
 }

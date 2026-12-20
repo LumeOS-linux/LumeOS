@@ -1,5 +1,7 @@
 //! Display rendering results on windows.
 pub mod compositor;
+#[cfg(target_os = "linux")]
+pub mod driver;
 #[cfg(wayland_platform)]
 mod wayland;
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "redox")))]

@@ -3,11 +3,11 @@
 //! that offered avahi-discover to open a photo), shown by name and icon.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use cosmic::Element;
 use cosmic::iced::{Alignment, Length, Subscription, Task};
 use cosmic::widget::{self, icon};
-
 
 use super::Ctx;
 use crate::widgets::{label, page};
@@ -15,11 +15,10 @@ use lume_settings_core::apps::{self, DesktopEntry, MIME_TYPES};
 
 /// One type's row: its candidates by id, and their names and icons for the
 /// dropdown.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Choice {
     pub ids: Vec<String>,
     pub names: Vec<String>,
-    pub icons: Vec<String>,
     pub current: Option<usize>,
 }
 
@@ -31,15 +30,16 @@ pub struct Page {
 
 #[derive(Debug, Clone)]
 pub enum Msg {
-    Read(HashMap<&'static str, Choice>),
+    Read(HashMap<&'static str, Choice>, HashMap<&'static str, Vec<Option<PathBuf>>>),
     Set(&'static str, usize),
     Done,
 }
 
-fn read_all() -> HashMap<&'static str, Choice> {
+fn read_all() -> (HashMap<&'static str, Choice>, HashMap<&'static str, Vec<Option<PathBuf>>>) {
     let entries = apps::entries();
     let by_id: HashMap<&str, &DesktopEntry> = entries.iter().map(|e| (e.id.as_str(), e)).collect();
-    MIME_TYPES
+
+    let rows: Vec<(&'static str, Choice, Vec<String>)> = MIME_TYPES
         .iter()
         .map(|&(mime, _, _)| {
             let ids = apps::candidates_for(mime, apps::recommended_for(mime), &entries);
@@ -47,13 +47,37 @@ fn read_all() -> HashMap<&'static str, Choice> {
             let names = ids.iter().map(|id| by_id.get(id.as_str()).map_or(id.clone(), |e| e.name.clone())).collect();
             let icons = ids.iter().map(|id| by_id.get(id.as_str()).map_or(String::new(), |e| e.icon.clone())).collect();
             let current = ids.iter().position(|id| *id == default);
-            (mime, Choice { ids, names, icons, current })
+            (mime, Choice { ids, names, current }, icons)
         })
-        .collect()
+        .collect();
+
+    // Resolve each unique icon name once off the UI thread.
+    let mut icon_cache: HashMap<String, Option<PathBuf>> = HashMap::new();
+    let mut choices = HashMap::with_capacity(rows.len());
+    let mut icon_paths = HashMap::with_capacity(rows.len());
+    for (mime, choice, icons) in rows {
+        let paths = icons
+            .into_iter()
+            .map(|name| {
+                if let Some(cached) = icon_cache.get(&name) {
+                    return cached.clone();
+                }
+                let resolved = crate::icons::resolve_app_icon_path(&name);
+                icon_cache.insert(name, resolved.clone());
+                resolved
+            })
+            .collect();
+        choices.insert(mime, choice);
+        icon_paths.insert(mime, paths);
+    }
+    (choices, icon_paths)
 }
 
 fn read() -> Task<Msg> {
-    Task::future(async { Msg::Read(tokio::task::spawn_blocking(read_all).await.unwrap_or_default()) })
+    Task::future(async {
+        let (choices, paths) = tokio::task::spawn_blocking(read_all).await.unwrap_or_default();
+        Msg::Read(choices, paths)
+    })
 }
 
 impl Page {
@@ -68,9 +92,11 @@ impl Page {
 
     pub fn update(&mut self, msg: Msg, _ctx: &mut Ctx) -> Task<Msg> {
         match msg {
-            Msg::Read(choices) => {
-                self.icon_handles =
-                    choices.iter().map(|(&m, c)| (m, c.icons.iter().map(|i| crate::icons::app_icon(i)).collect())).collect();
+            Msg::Read(choices, icon_paths) => {
+                self.icon_handles = icon_paths
+                    .into_iter()
+                    .map(|(m, paths)| (m, paths.into_iter().map(crate::icons::handle_from_path).collect()))
+                    .collect();
                 self.choices = choices;
             }
             Msg::Set(mime, i) => {

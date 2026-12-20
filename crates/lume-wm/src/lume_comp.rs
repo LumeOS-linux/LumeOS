@@ -1,0 +1,696 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Client backend for `lume-comp` over `$XDG_RUNTIME_DIR/lume-comp.sock`
+//! (or `$LUME_COMP_SOCK` when overridden).
+
+use std::io::{self, BufRead as _, BufReader as StdBufReader, Write as _};
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::{broadcast, watch};
+
+use crate::protocol::{TouchGesture, WmAction, WmEvent, WmRequest, WmResponse, WmState};
+
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const RECONNECT_DELAY: Duration = Duration::from_millis(500);
+
+/// Returns the `lume-comp` IPC Unix socket path (`$LUME_COMP_SOCK` if set and
+/// non-empty, otherwise `$XDG_RUNTIME_DIR/lume-comp.sock`).
+pub fn socket_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("LUME_COMP_SOCK") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(runtime).join("lume-comp.sock")
+}
+
+/// Client handle bound to a `lume-comp` IPC socket path.
+#[derive(Debug, Clone)]
+pub struct LumeCompBackend {
+    socket: PathBuf,
+}
+
+impl Default for LumeCompBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LumeCompBackend {
+    /// Creates a backend targeting the default [`socket_path`].
+    pub fn new() -> Self {
+        Self { socket: socket_path() }
+    }
+
+    /// Creates a backend targeting an explicit Unix socket path.
+    pub fn with_socket(socket: impl Into<PathBuf>) -> Self {
+        Self { socket: socket.into() }
+    }
+
+    /// Returns the configured socket path.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket
+    }
+
+    /// Fetches a one-shot [`WmState`] snapshot asynchronously.
+    pub async fn snapshot(&self) -> io::Result<WmState> {
+        snapshot_at(&self.socket).await
+    }
+
+    /// Fetches a one-shot [`WmState`] snapshot synchronously (for non-async callers).
+    pub fn snapshot_blocking(&self) -> io::Result<WmState> {
+        snapshot_blocking_at(&self.socket)
+    }
+
+    /// Sends a [`WmAction`] asynchronously and verifies the compositor's acknowledgement.
+    pub async fn send_action(&self, action: WmAction) -> io::Result<()> {
+        send_action_at(&self.socket, action).await
+    }
+
+    /// Sends a [`WmAction`] synchronously (for non-async callers).
+    pub fn send_action_blocking(&self, action: WmAction) -> io::Result<()> {
+        send_action_blocking_at(&self.socket, action)
+    }
+
+    /// Subscribes to live [`WmState`] updates with automatic reconnection.
+    pub fn subscribe(&self) -> watch::Receiver<WmState> {
+        subscribe_at(self.socket.clone(), None)
+    }
+
+    /// Subscribes to live [`WmState`] updates and [`TouchGesture`] events with
+    /// automatic reconnection.
+    pub fn subscribe_with_gestures(&self) -> (watch::Receiver<WmState>, broadcast::Receiver<TouchGesture>) {
+        let (gtx, grx) = broadcast::channel(64);
+        let state_rx = subscribe_at(self.socket.clone(), Some(gtx));
+        (state_rx, grx)
+    }
+
+    /// Subscribes to live [`WmState`] updates and invokes `on_gesture` for every
+    /// [`TouchGesture`] received on the stream.
+    pub fn subscribe_with_callback<F>(&self, on_gesture: F) -> watch::Receiver<WmState>
+    where
+        F: Fn(TouchGesture) + Send + 'static,
+    {
+        subscribe_with_callback_at(self.socket.clone(), on_gesture)
+    }
+}
+
+/// Fetches a one-shot [`WmState`] snapshot from the default `lume-comp` socket.
+pub async fn snapshot() -> io::Result<WmState> {
+    snapshot_at(&socket_path()).await
+}
+
+/// Fetches a one-shot [`WmState`] snapshot from `path`.
+pub async fn snapshot_at(path: &Path) -> io::Result<WmState> {
+    let resp = send_request_at(path, &WmRequest::Snapshot).await?;
+    if resp.ok {
+        resp.state.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "lume-comp snapshot missing state"))
+    } else {
+        Err(io::Error::other(resp.error.unwrap_or_else(|| "lume-comp snapshot failed".into())))
+    }
+}
+
+/// Synchronous one-shot [`WmState`] snapshot from the default `lume-comp` socket.
+pub fn snapshot_blocking() -> io::Result<WmState> {
+    snapshot_blocking_at(&socket_path())
+}
+
+/// Synchronous one-shot [`WmState`] snapshot from `path`.
+pub fn snapshot_blocking_at(path: &Path) -> io::Result<WmState> {
+    let resp = send_request_blocking_at(path, &WmRequest::Snapshot)?;
+    if resp.ok {
+        resp.state.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "lume-comp snapshot missing state"))
+    } else {
+        Err(io::Error::other(resp.error.unwrap_or_else(|| "lume-comp snapshot failed".into())))
+    }
+}
+
+/// Outcome of delegating a command to `lume-comp` via `WmAction::Exec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecOutcome { Executed, NotExecuted, Uncertain }
+impl ExecOutcome {
+    pub fn handled(self) -> bool { !matches!(self, Self::NotExecuted) }
+}
+
+/// POSIX single-quote `arg` for `/bin/sh -c` (`'` -> `'\''`); `None` on NUL.
+pub fn shell_quote_arg(arg: &str) -> Option<String> {
+    if arg.bytes().any(|b| b == 0) { return None; }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for (i, part) in arg.split('\'').enumerate() {
+        if i > 0 { out.push_str("'\\''"); }
+        out.push_str(part);
+    }
+    out.push('\'');
+    Some(out)
+}
+
+/// Formats `exec 'program' 'arg'...` (or `command --` if leading `-`) for `/bin/sh -c`.
+pub fn shell_command<I, S>(program: &str, args: I) -> Option<String>
+where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
+    if program.is_empty() { return None; }
+    let mut cmd = format!("{}{}", if program.starts_with('-') { "command -- " } else { "exec " }, shell_quote_arg(program)?);
+    for arg in args { cmd.push(' '); cmd.push_str(&shell_quote_arg(arg.as_ref().to_str()?)?); }
+    Some(cmd)
+}
+
+fn read_exec_reply(stream: StdUnixStream) -> ExecOutcome {
+    let _ = stream.set_nonblocking(false); let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let mut line = String::new();
+    match StdBufReader::new(stream).read_line(&mut line) {
+        Ok(n) if n > 0 => match serde_json::from_str::<WmResponse>(line.trim()) {
+            Ok(resp) if resp.ok => ExecOutcome::Executed,
+            Ok(_) => ExecOutcome::NotExecuted,
+            Err(_) => ExecOutcome::Uncertain,
+        },
+        _ => ExecOutcome::Uncertain,
+    }
+}
+
+fn exec_payload(cmd: &str) -> Option<String> {
+    if cmd.trim().is_empty() { return None; }
+    let mut s = serde_json::to_string(&WmRequest::Action { action: WmAction::Exec { cmd: cmd.to_string() } }).ok()?;
+    s.push('\n');
+    Some(s)
+}
+
+/// Sends `WmAction::Exec { cmd }` to `path`, never logging `cmd`.
+pub fn try_exec_at(path: &Path, cmd: &str) -> ExecOutcome {
+    let Some(payload) = exec_payload(cmd) else { return ExecOutcome::NotExecuted; };
+    let Ok(mut s) = StdUnixStream::connect(path) else { return ExecOutcome::NotExecuted; };
+    let _ = s.set_write_timeout(Some(IO_TIMEOUT));
+    if s.write_all(payload.as_bytes()).is_err() || s.flush().is_err() { return ExecOutcome::NotExecuted; }
+    read_exec_reply(s)
+}
+
+/// Delegates `program` + `args` to `lume-comp` via `WmAction::Exec` when active.
+pub fn try_exec_command<I, S>(program: &str, args: I) -> ExecOutcome
+where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
+    if crate::detect_compositor() != crate::CompositorKind::LumeComp { return ExecOutcome::NotExecuted; }
+    let Some(cmd) = shell_command(program, args) else { return ExecOutcome::NotExecuted; };
+    try_exec_at(&socket_path(), &cmd)
+}
+
+/// Writes `WmAction::Exec` non-blocking right away (before UI hide) and reads reply / runs `fallback` off-thread.
+pub fn spawn_exec_command<I, S>(program: &str, args: I, fallback: impl FnOnce() + Send + 'static)
+where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
+    let sent = if crate::detect_compositor() == crate::CompositorKind::LumeComp
+        && let Some(payload) = shell_command(program, args).and_then(|c| exec_payload(&c))
+        && let Ok(mut s) = StdUnixStream::connect(socket_path())
+    {
+        let _ = s.set_nonblocking(true);
+        match s.write(payload.as_bytes()) {
+            Ok(n) if n == payload.len() => Some((s, None)),
+            Ok(n) => Some((s, Some((payload, n)))),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Some((s, Some((payload, 0)))),
+            Err(_) => None,
+        }
+    } else { None };
+    std::thread::spawn(move || {
+        let out = match sent {
+            Some((s, None)) => read_exec_reply(s),
+            Some((mut s, Some((p, off)))) => {
+                let _ = s.set_nonblocking(false); let _ = s.set_write_timeout(Some(IO_TIMEOUT));
+                if s.write_all(&p.as_bytes()[off..]).is_ok() { read_exec_reply(s) } else { ExecOutcome::NotExecuted }
+            }
+            None => ExecOutcome::NotExecuted,
+        };
+        if !out.handled() { fallback(); }
+    });
+}
+
+/// Sends a [`WmAction`] to the default `lume-comp` socket.
+pub async fn send_action(action: WmAction) -> io::Result<()> {
+    send_action_at(&socket_path(), action).await
+}
+
+/// Sends a [`WmAction`] to `path`.
+pub async fn send_action_at(path: &Path, action: WmAction) -> io::Result<()> {
+    let resp = send_request_at(path, &WmRequest::Action { action }).await?;
+    if resp.ok {
+        Ok(())
+    } else {
+        Err(io::Error::other(resp.error.unwrap_or_else(|| "lume-comp action failed".into())))
+    }
+}
+
+/// Synchronous [`WmAction`] send to the default `lume-comp` socket.
+pub fn send_action_blocking(action: WmAction) -> io::Result<()> {
+    send_action_blocking_at(&socket_path(), action)
+}
+
+/// Synchronous [`WmAction`] send to `path`.
+pub fn send_action_blocking_at(path: &Path, action: WmAction) -> io::Result<()> {
+    let resp = send_request_blocking_at(path, &WmRequest::Action { action })?;
+    if resp.ok {
+        Ok(())
+    } else {
+        Err(io::Error::other(resp.error.unwrap_or_else(|| "lume-comp action failed".into())))
+    }
+}
+
+/// Subscribes to live [`WmState`] updates from the default `lume-comp` socket,
+/// reconnecting automatically when the compositor restarts.
+pub fn subscribe() -> watch::Receiver<WmState> {
+    subscribe_at(socket_path(), None)
+}
+
+/// Subscribes to live [`WmState`] updates and [`TouchGesture`] events from the
+/// default `lume-comp` socket, reconnecting automatically.
+pub fn subscribe_with_gestures() -> (watch::Receiver<WmState>, broadcast::Receiver<TouchGesture>) {
+    let (gtx, grx) = broadcast::channel(64);
+    let state_rx = subscribe_at(socket_path(), Some(gtx));
+    (state_rx, grx)
+}
+
+/// Subscribes to live [`WmState`] updates and invokes `on_gesture` for every
+/// [`TouchGesture`] event received from the default `lume-comp` socket.
+pub fn subscribe_with_callback<F>(on_gesture: F) -> watch::Receiver<WmState>
+where
+    F: Fn(TouchGesture) + Send + 'static,
+{
+    subscribe_with_callback_at(socket_path(), on_gesture)
+}
+
+/// Subscribes to `path`, publishing [`WmState`] changes to the returned watch
+/// receiver and optional [`TouchGesture`] events to `gesture_tx`.
+pub fn subscribe_at(
+    path: PathBuf,
+    gesture_tx: Option<broadcast::Sender<TouchGesture>>,
+) -> watch::Receiver<WmState> {
+    subscribe_with_callback_at(path, move |gesture| {
+        if let Some(tx) = &gesture_tx {
+            let _ = tx.send(gesture);
+        }
+    })
+}
+
+/// Subscribes to `path`, publishing [`WmState`] changes to the returned watch
+/// receiver and passing every [`TouchGesture`] event to `on_gesture`.
+pub fn subscribe_with_callback_at<F>(path: PathBuf, on_gesture: F) -> watch::Receiver<WmState>
+where
+    F: Fn(TouchGesture) + Send + 'static,
+{
+    let (tx, rx) = watch::channel(WmState::default());
+    tokio::spawn(async move {
+        let subscribe_line = match serde_json::to_string(&WmRequest::Subscribe) {
+            Ok(mut s) => {
+                s.push('\n');
+                s
+            }
+            Err(err) => {
+                log::error!("lume-comp subscribe serialize failed: {err}");
+                return;
+            }
+        };
+
+        loop {
+            if tx.is_closed() {
+                return;
+            }
+
+            // Seed state immediately in case the subscribe stream only pushes diffs.
+            if let Ok(state) = snapshot_at(&path).await {
+                publish_if_changed(&tx, state);
+            }
+
+            let stream = match UnixStream::connect(&path).await {
+                Ok(s) => s,
+                Err(_) => {
+                    tokio::select! {
+                        _ = tx.closed() => return,
+                        _ = tokio::time::sleep(RECONNECT_DELAY) => continue,
+                    }
+                }
+            };
+
+            let (read_half, mut write_half) = stream.into_split();
+            if let Err(err) = write_half.write_all(subscribe_line.as_bytes()).await {
+                log::warn!("lume-comp subscribe write failed: {err}");
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = tokio::time::sleep(RECONNECT_DELAY) => continue,
+                }
+            }
+            let _ = write_half.flush().await;
+
+            let mut lines = BufReader::new(read_half).lines();
+            loop {
+                let next = tokio::select! {
+                    _ = tx.closed() => return,
+                    line = lines.next_line() => line,
+                };
+                match next {
+                    Ok(Some(line)) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        match serde_json::from_str::<WmEvent>(trimmed) {
+                            Ok(WmEvent::State { state }) => publish_if_changed(&tx, state),
+                            Ok(WmEvent::TouchGesture { gesture }) => on_gesture(gesture),
+                            Err(err) => {
+                                log::debug!("lume-comp ignoring unrecognized event line: {err}");
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        log::warn!("lume-comp subscribe read error: {err}");
+                        break;
+                    }
+                }
+            }
+
+            tokio::select! {
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(RECONNECT_DELAY) => {}
+            }
+        }
+    });
+    rx
+}
+
+fn publish_if_changed(tx: &watch::Sender<WmState>, state: WmState) {
+    tx.send_if_modified(|cur| {
+        if *cur == state {
+            false
+        } else {
+            *cur = state;
+            true
+        }
+    });
+}
+
+async fn send_request_at(path: &Path, req: &WmRequest) -> io::Result<WmResponse> {
+    let mut payload = serde_json::to_string(req).map_err(io::Error::other)?;
+    payload.push('\n');
+
+    tokio::time::timeout(IO_TIMEOUT, async {
+        let mut stream = UnixStream::connect(path).await?;
+        stream.write_all(payload.as_bytes()).await?;
+        stream.flush().await?;
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "lume-comp closed socket before responding",
+            ));
+        }
+        serde_json::from_str::<WmResponse>(line.trim())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid lume-comp response: {e}")))
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "lume-comp IPC request timed out"))?
+}
+
+fn send_request_blocking_at(path: &Path, req: &WmRequest) -> io::Result<WmResponse> {
+    let mut payload = serde_json::to_string(req).map_err(io::Error::other)?;
+    payload.push('\n');
+
+    let mut stream = StdUnixStream::connect(path)?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    stream.write_all(payload.as_bytes())?;
+    stream.flush()?;
+
+    let mut reader = StdBufReader::new(stream);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "lume-comp closed socket before responding",
+        ));
+    }
+    serde_json::from_str::<WmResponse>(line.trim())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid lume-comp response: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{WmOutput, WmWindow, WmWorkspace};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::UnixListener;
+
+    fn sample_state(active_ws: i32, focused_win: Option<&str>) -> WmState {
+        WmState {
+            compositor: "lume-comp".into(),
+            outputs: vec![WmOutput {
+                id: 0,
+                name: "eDP-1".into(),
+                make: "BOE".into(),
+                model: "0x095F".into(),
+                serial: "SN123".into(),
+                x: 0,
+                y: 0,
+                width: 2880,
+                height: 1800,
+                refresh_hz: 120.0,
+                scale: 2.0,
+                transform: 0,
+                focused: true,
+                active_workspace: active_ws,
+                modes: vec![],
+            }],
+            workspaces: vec![WmWorkspace {
+                id: active_ws,
+                name: active_ws.to_string(),
+                output: "eDP-1".into(),
+                active: true,
+                windows: 1,
+            }],
+            windows: vec![WmWindow {
+                id: "win-1".into(),
+                app_id: "org.lumeos.Files".into(),
+                title: "Home".into(),
+                workspace_id: active_ws,
+                output: "eDP-1".into(),
+                x: 100,
+                y: 80,
+                width: 900,
+                height: 600,
+                focused: focused_win == Some("win-1"),
+                floating: false,
+                fullscreen: false,
+                minimized: false,
+            }],
+            focused_output: "eDP-1".into(),
+            focused_window: focused_win.map(str::to_string),
+        }
+    }
+
+    fn temp_sock(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("lume-wm-test-{name}-{}-{nanos}.sock", std::process::id()))
+    }
+
+    #[tokio::test]
+    async fn mock_unix_socket_snapshot_and_action_roundtrip() {
+        let sock = temp_sock("snap-act");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let actions_seen = Arc::new(tokio::sync::Mutex::new(Vec::<WmAction>::new()));
+        let actions_srv = Arc::clone(&actions_seen);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let mut lines = BufReader::new(r).lines();
+                if let Ok(Some(line)) = lines.next_line().await {
+                    let req: WmRequest = serde_json::from_str(&line).unwrap();
+                    let resp = match req {
+                        WmRequest::Snapshot => WmResponse {
+                            ok: true,
+                            state: Some(sample_state(2, Some("win-1"))),
+                            error: None,
+                        },
+                        WmRequest::Action { action } => {
+                            let ok = !matches!(&action, WmAction::CloseWindow { id } if id == "missing");
+                            actions_srv.lock().await.push(action);
+                            if ok {
+                                WmResponse { ok: true, state: None, error: None }
+                            } else {
+                                WmResponse { ok: false, state: None, error: Some("window not found".into()) }
+                            }
+                        }
+                        WmRequest::Subscribe => WmResponse { ok: false, state: None, error: Some("unexpected".into()) },
+                    };
+                    let mut out = serde_json::to_string(&resp).unwrap();
+                    out.push('\n');
+                    w.write_all(out.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let backend = LumeCompBackend::with_socket(&sock);
+
+        // 1. Async snapshot
+        let st = backend.snapshot().await.unwrap();
+        assert_eq!(st.compositor, "lume-comp");
+        assert_eq!(st.outputs[0].name, "eDP-1");
+        assert_eq!(st.outputs[0].active_workspace, 2);
+
+        // 2. Blocking snapshot (via spawn_blocking so we don't block the tokio reactor)
+        let sock_clone = sock.clone();
+        let st_sync = tokio::task::spawn_blocking(move || snapshot_blocking_at(&sock_clone))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(st_sync, st);
+
+        // 3. Action success
+        backend.send_action(WmAction::FocusWorkspace { id: 3 }).await.unwrap();
+
+        // 4. Action error propagation
+        let err = backend
+            .send_action(WmAction::CloseWindow { id: "missing".into() })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("window not found"), "got: {err}");
+
+        srv.await.unwrap();
+        let seen = actions_seen.lock().await;
+        assert_eq!(
+            *seen,
+            vec![
+                WmAction::FocusWorkspace { id: 3 },
+                WmAction::CloseWindow { id: "missing".into() },
+            ]
+        );
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn mock_unix_socket_subscribe_streams_state_and_gestures() {
+        let sock = temp_sock("subscribe");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let subscribe_count = Arc::new(AtomicUsize::new(0));
+        let sub_srv = Arc::clone(&subscribe_count);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let sub_c = Arc::clone(&sub_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    let Ok(Some(line)) = lines.next_line().await else { return };
+                    let Ok(req) = serde_json::from_str::<WmRequest>(&line) else { return };
+                    match req {
+                        WmRequest::Snapshot => {
+                            let resp = WmResponse {
+                                ok: true,
+                                state: Some(sample_state(1, Some("win-1"))),
+                                error: None,
+                            };
+                            let mut out = serde_json::to_string(&resp).unwrap();
+                            out.push('\n');
+                            let _ = w.write_all(out.as_bytes()).await;
+                        }
+                        WmRequest::Subscribe => {
+                            sub_c.fetch_add(1, Ordering::SeqCst);
+                            let ev1 = WmEvent::State { state: sample_state(1, Some("win-1")) };
+                            let ev2 = WmEvent::TouchGesture {
+                                gesture: TouchGesture {
+                                    kind: "edge_bottom_up".into(),
+                                    output: "eDP-1".into(),
+                                    progress: 0.75,
+                                },
+                            };
+                            let ev3 = WmEvent::State { state: sample_state(4, None) };
+                            for ev in [ev1, ev2, ev3] {
+                                let mut out = serde_json::to_string(&ev).unwrap();
+                                out.push('\n');
+                                let _ = w.write_all(out.as_bytes()).await;
+                                let _ = w.flush().await;
+                                tokio::time::sleep(Duration::from_millis(15)).await;
+                            }
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                        WmRequest::Action { .. } => {}
+                    }
+                });
+            }
+        });
+
+        let backend = LumeCompBackend::with_socket(&sock);
+        let (mut state_rx, mut gesture_rx) = backend.subscribe_with_gestures();
+
+        // Wait for state with active_workspace == 4
+        let deadline = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if state_rx.borrow().outputs.first().map(|o| o.active_workspace) == Some(4) {
+                    break;
+                }
+                state_rx.changed().await.unwrap();
+            }
+        })
+        .await;
+        assert!(deadline.is_ok(), "timed out waiting for streamed WmState update");
+        assert_eq!(state_rx.borrow().focused_window, None);
+
+        let gesture = tokio::time::timeout(Duration::from_secs(2), gesture_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(gesture.kind, "edge_bottom_up");
+        assert_eq!(gesture.output, "eDP-1");
+        assert!((gesture.progress - 0.75).abs() < 1e-6);
+        assert!(subscribe_count.load(Ordering::SeqCst) >= 1);
+
+        drop(state_rx);
+        drop(gesture_rx);
+        srv.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn shell_command_roundtrips_special_chars_through_sh() {
+        let cases = ["plain", "two words", "it's 'quoted'", "$HOME $(echo nope) `id`", "line1\nline2", "café çãé — ação", ""];
+        assert!(shell_quote_arg("bad\0nul").is_none());
+        let mut argv = vec!["-c", r#"for a in "$@"; do printf '%s\0' "$a"; done"#, "_"];
+        argv.extend_from_slice(&cases);
+        let cmd = shell_command("/bin/sh", argv).unwrap();
+        let out = std::process::Command::new("/bin/sh").args(["-c", &cmd]).output().unwrap();
+        let mut got: Vec<&str> = out.stdout.split(|&b| b == 0).map(|b| std::str::from_utf8(b).unwrap()).collect();
+        assert!(out.status.success() && got.pop() == Some("") && got == cases, "{out:?}");
+    }
+
+    #[test]
+    fn try_exec_at_never_drops_or_duplicates_on_socket_errors() {
+        assert_eq!(try_exec_at(&temp_sock("missing"), "exec 'true'"), ExecOutcome::NotExecuted);
+        let sock = temp_sock("exec-cases");
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            for reply in [Some(r#"{"ok":false,"error":"spawn failed"}"#), Some(r#"{"ok":true}"#), None] {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                let _ = StdBufReader::new(s.try_clone().unwrap()).read_line(&mut line);
+                if let Some(body) = reply { let _ = writeln!(s, "{body}"); }
+            }
+        });
+        assert_eq!(try_exec_at(&sock, "exec 'true'"), ExecOutcome::NotExecuted);
+        assert_eq!(try_exec_at(&sock, "exec 'true'"), ExecOutcome::Executed);
+        assert_eq!(try_exec_at(&sock, "exec 'true'"), ExecOutcome::Uncertain);
+        srv.join().unwrap(); let _ = std::fs::remove_file(&sock);
+    }
+}

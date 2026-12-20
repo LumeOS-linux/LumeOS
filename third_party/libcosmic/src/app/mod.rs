@@ -24,7 +24,6 @@ use crate::widget::{container, id_container, menu, nav_bar, popover, space};
 use apply::Apply;
 use iced::{Length, Subscription, theme, window};
 pub use settings::Settings;
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -106,6 +105,12 @@ impl<A: crate::app::Application> BootFn<cosmic::Cosmic<A>, crate::Action<A::Mess
         let mut data = self.0.borrow_mut();
         let mut data = data.take().unwrap();
         let mut tasks = Vec::new();
+        // lume: not before the event loop is there. It loads libraries too, and
+        // they would wait for this one.
+        #[cfg(all(feature = "wgpu", target_os = "linux"))]
+        if data.core.main_window_id().is_some() {
+            iced_wgpu::window::driver::load_ahead();
+        }
         #[cfg(feature = "multi-window")]
         if data.core.main_window_id().is_some() {
             let window_task = iced_runtime::task::oneshot(|channel| {
@@ -132,12 +137,19 @@ pub fn run<App: Application>(settings: Settings, flags: App::Flags) -> iced::Res
     #[cfg(feature = "desktop")]
     image_extras::register();
 
+    // lume: see `BootData::boot`. It is here that the end of the program is waited for.
+    #[cfg(all(feature = "wgpu", target_os = "linux"))]
+    let _driver = settings
+        .load_driver_ahead
+        .then(iced_wgpu::window::driver::allow);
+
     #[cfg(all(target_env = "gnu", not(target_os = "windows")))]
     if let Some(threshold) = settings.default_mmap_threshold {
         crate::malloc::limit_mmap_threshold(threshold);
     }
 
     let (settings, (mut core, flags), window_settings) = iced_settings::<App>(settings, flags);
+    let _fonts = iced::advanced::graphics::text::FinishPreload;
     #[cfg(not(feature = "multi-window"))]
     {
         core.main_window = Some(iced::window::Id::RESERVED);
@@ -264,6 +276,7 @@ where
         Ok(())
     } else {
         let (settings, (mut core, flags), window_settings) = iced_settings::<App>(settings, flags);
+    let _fonts = iced::advanced::graphics::text::FinishPreload;
         core.single_instance = true;
 
         #[cfg(not(feature = "multi-window"))]
@@ -909,11 +922,5 @@ const EMBEDDED_FONTS: &[&[u8]] = &[
 
 #[cold]
 fn preload_fonts() {
-    let mut font_system = iced::advanced::graphics::text::font_system()
-        .write()
-        .unwrap();
-
-    EMBEDDED_FONTS
-        .iter()
-        .for_each(move |font| font_system.load_font(Cow::Borrowed(font)));
+    iced::advanced::graphics::text::preload_fonts_async(EMBEDDED_FONTS);
 }

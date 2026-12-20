@@ -696,6 +696,13 @@ pub struct Weak {
 }
 
 impl Weak {
+    /// Identifies the contents this points to. The allocation cannot be
+    /// reused while the [`Weak`] lives, and any change to an [`Editor`]
+    /// moves it to a new one.
+    pub fn key(&self) -> usize {
+        self.raw.as_ptr() as usize
+    }
+
     /// Tries to update the reference into an [`Editor`].
     pub fn upgrade(&self) -> Option<Editor> {
         self.raw.upgrade().map(Some).map(Editor)

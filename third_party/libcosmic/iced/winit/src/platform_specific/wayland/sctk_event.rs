@@ -161,6 +161,10 @@ pub enum SctkEvent {
     },
 
     SubsurfaceEvent(SubsurfaceEventVariant),
+    /// lume: the popups of a window that closes were all `Done`. It is
+    /// destroyed when the last one to hold it lets go, which is to be after
+    /// them: the protocol kills an app that leaves a popup without a parent.
+    PopupsClosed(Arc<dyn winit::window::Window>),
     NewOutput {
         id: WlOutput,
         info: Option<OutputInfo>,
@@ -263,7 +267,10 @@ pub enum PopupEventVariant {
         WlDisplay,
     ),
     /// <https://wayland.app/protocols/xdg-shell#xdg_popup:event:popup_done>
-    Done,
+    Done {
+        /// lume: the program closed this very one. If not, it does not know yet.
+        asked: bool,
+    },
     /// <https://wayland.app/protocols/xdg-shell#xdg_popup:event:configure>
     Configure(PopupConfigure, WlSurface, bool),
     /// <https://wayland.app/protocols/xdg-shell#xdg_popup:event:repositioned>
@@ -306,7 +313,10 @@ pub enum LayerSurfaceEventVariant {
         String,
     ),
     /// <https://wayland.app/protocols/wlr-layer-shell-unstable-v1#zwlr_layer_surface_v1:event:closed>
-    Done,
+    Done {
+        /// lume: the program closed this very one. If not, it does not know yet.
+        asked: bool,
+    },
     /// <https://wayland.app/protocols/wlr-layer-shell-unstable-v1#zwlr_layer_surface_v1:event:configure>
     Configure(LayerSurfaceConfigure, WlSurface, bool),
     /// Scale Factor
@@ -404,7 +414,9 @@ impl SctkEvent {
                     }
                     events.push((
                         id,
-                        iced_runtime::core::Event::Mouse(mouse::Event::CursorLeft),
+                        iced_runtime::core::Event::Mouse(
+                            mouse::Event::CursorLeft,
+                        ),
                     ));
                 }
                 PointerEventKind::Motion { .. } => {
@@ -739,8 +751,12 @@ impl SctkEvent {
                 variant,
                 id: surface,
             } => match variant {
-                LayerSurfaceEventVariant::Done => {
-                    if let Some(id) = surface_ids.remove(&surface.id()) {
+                LayerSurfaceEventVariant::Done { .. } => {
+                    if let Some(id) = surface_gone(
+                        surface_ids,
+                        &surface.id(),
+                        control_sender,
+                    ) {
                         if let Some(w) = window_manager.remove(id.inner()) {
                             clipboard.register_dnd_destination(
                                 DndSurface(Arc::new(Box::new(w.raw.clone()))),
@@ -825,6 +841,7 @@ impl SctkEvent {
                         0,
                         None,
                     );
+                    window.keeps_frames = crate::window::keeps_frames();
                     _ = surface_ids.insert(object_id, wrapper.clone());
                     let logical_size = window.logical_size();
 
@@ -848,9 +865,11 @@ impl SctkEvent {
                         surface_id,
                         window.raw.clone(),
                         window.prev_dnd_destination_rectangles_count,
+                        &mut window.autosize,
                         clipboard,
                     );
 
+                    _ = window.autosize.ask();
                     _ = ui.update(
                         &vec![iced_runtime::core::Event::PlatformSpecific(
                             iced_runtime::core::event::PlatformSpecific::Wayland(
@@ -876,14 +895,12 @@ impl SctkEvent {
                                 .ceil() as u32,
                             );
                         let physical_size = window.state.physical_size();
-                        if requested_physical_size.width != physical_size.width
-                            || requested_physical_size.height
-                                != physical_size.height
+                        if window.autosize.needs(requested_size)
+                            && (requested_physical_size.width
+                                != physical_size.width
+                                || requested_physical_size.height
+                                    != physical_size.height)
                         {
-                            // FIXME what to do when we are stuck in a configure event/resize request loop
-                            // We don't have control over how winit handles this.
-                            window.resize_enabled = true;
-
                             let s = winit::dpi::Size::Physical(
                                 requested_physical_size,
                             );
@@ -951,9 +968,14 @@ impl SctkEvent {
                 ..
             } => {
                 match variant {
-                    PopupEventVariant::Done => {
+                    PopupEventVariant::Done { .. } => {
                         if let Some(e) =
-                            surface_ids.remove(&surface.id()).map(|id| {
+                            surface_gone(
+                                surface_ids,
+                                &surface.id(),
+                                control_sender,
+                            )
+                            .map(|id| {
                                 if let Some(w) =
                                     window_manager.remove(id.inner())
                                 {
@@ -1045,6 +1067,7 @@ impl SctkEvent {
                             0,
                             None,
                         );
+                        window.keeps_frames = crate::window::keeps_frames();
                         window.state.set_ready(false);
                         let logical_size = window.logical_size();
 
@@ -1056,9 +1079,11 @@ impl SctkEvent {
                             surface_id,
                             window.raw.clone(),
                             window.prev_dnd_destination_rectangles_count,
+                            &mut window.autosize,
                             clipboard,
                         );
 
+                        _ = window.autosize.ask();
                         _ = ui.update(
                             &vec![iced_runtime::core::Event::PlatformSpecific(
                                 iced_runtime::core::event::PlatformSpecific::Wayland(
@@ -1089,15 +1114,12 @@ impl SctkEvent {
                                         as u32,
                                 );
                             let physical_size = window.state.physical_size();
-                            if requested_physical_size.width
-                                != physical_size.width
-                                || requested_physical_size.height
-                                    != physical_size.height
+                            if window.autosize.needs(requested_size)
+                                && (requested_physical_size.width
+                                    != physical_size.width
+                                    || requested_physical_size.height
+                                        != physical_size.height)
                             {
-                                // FIXME what to do when we are stuck in a configure event/resize request loop
-                                // We don't have control over how winit handles this.
-                                window.resize_enabled = true;
-
                                 let s = winit::dpi::Size::Physical(
                                     requested_physical_size,
                                 );
@@ -1183,6 +1205,13 @@ impl SctkEvent {
                     PopupEventVariant::ScaleFactorChanged(..) => {}
                 }
             }
+            // The clipboard's thread is the last to let go of a popup, so the
+            // window takes the same way, behind it.
+            SctkEvent::PopupsClosed(window) => clipboard
+                .register_dnd_destination(
+                    DndSurface(Arc::new(Box::new(window))),
+                    Vec::new(),
+                ),
             SctkEvent::NewOutput { id, info } => events.push((
                 None,
                 iced_runtime::core::Event::PlatformSpecific(
@@ -1302,6 +1331,7 @@ impl SctkEvent {
                     0,
                     None,
                 );
+                window.keeps_frames = crate::window::keeps_frames();
                 _ = surface_ids.insert(object_id, wrapper.clone());
                 let logical_size = window.logical_size();
                 let mut ui = crate::build_user_interface(
@@ -1312,9 +1342,11 @@ impl SctkEvent {
                     surface_id,
                     window.raw.clone(),
                     window.prev_dnd_destination_rectangles_count,
+                    &mut window.autosize,
                     clipboard,
                 );
 
+                _ = window.autosize.ask();
                 _ = ui.update(
                             &vec![iced_runtime::core::Event::PlatformSpecific(
                                 iced_runtime::core::event::PlatformSpecific::Wayland(
@@ -1339,14 +1371,12 @@ impl SctkEvent {
                         .ceil() as u32,
                     );
                     let physical_size = window.state.physical_size();
-                    if requested_physical_size.width != physical_size.width
-                        || requested_physical_size.height
-                            != physical_size.height
+                    if window.autosize.needs(requested_size)
+                        && (requested_physical_size.width
+                            != physical_size.width
+                            || requested_physical_size.height
+                                != physical_size.height)
                     {
-                        // FIXME what to do when we are stuck in a configure event/resize request loop
-                        // We don't have control over how winit handles this.
-                        window.resize_enabled = true;
-
                         let s =
                             winit::dpi::Size::Physical(requested_physical_size);
                         _ = window.raw.request_surface_size(s);
@@ -1414,7 +1444,9 @@ impl SctkEvent {
                 }
             }
             SctkEvent::SessionLockSurfaceDone { surface } => {
-                if let Some(id) = surface_ids.remove(&surface.id()) {
+                if let Some(id) =
+                    surface_gone(surface_ids, &surface.id(), control_sender)
+                {
                     _ = window_manager.remove(id.inner());
                 }
             }
@@ -1443,6 +1475,14 @@ impl SctkEvent {
             SctkEvent::SurfaceScaleFactorChanged(scale, _, id) => {
                 if let Some(w) = window_manager.get_mut(id) {
                     w.state.update_scale_factor(scale);
+                    // lume: winit tells its windows; layer surfaces and popups
+                    // are told here.
+                    events.push((
+                        Some(id),
+                        iced_runtime::core::Event::Window(
+                            window::Event::Rescaled(scale as f32),
+                        ),
+                    ));
                 }
             }
             SctkEvent::Subcompositor(s) => {
@@ -1639,9 +1679,11 @@ impl SctkEvent {
                         surface_id,
                         window.raw.clone(),
                         window.prev_dnd_destination_rectangles_count,
+                        &mut window.autosize,
                         clipboard,
                     );
 
+                    _ = window.autosize.ask();
                     _ = ui.update(
                             &vec![iced_runtime::core::Event::PlatformSpecific(
                                 iced_runtime::core::event::PlatformSpecific::Wayland(
@@ -1667,14 +1709,12 @@ impl SctkEvent {
                                 .ceil() as u32,
                             );
                         let physical_size = window.state.physical_size();
-                        if requested_physical_size.width != physical_size.width
-                            || requested_physical_size.height
-                                != physical_size.height
+                        if window.autosize.needs(requested_size)
+                            && (requested_physical_size.width
+                                != physical_size.width
+                                || requested_physical_size.height
+                                    != physical_size.height)
                         {
-                            // FIXME what to do when we are stuck in a configure event/resize request loop
-                            // We don't have control over how winit handles this.
-                            window.resize_enabled = true;
-
                             let s = winit::dpi::Size::Physical(
                                 requested_physical_size,
                             );
@@ -1703,9 +1743,11 @@ impl SctkEvent {
                 SubsurfaceEventVariant::Destroyed(instance) => {
                     remove_iced_subsurface(&instance.wl_surface);
 
-                    if let Some(id_wrapper) =
-                        surface_ids.remove(&instance.wl_surface.id())
-                    {
+                    if let Some(id_wrapper) = surface_gone(
+                        surface_ids,
+                        &instance.wl_surface.id(),
+                        control_sender,
+                    ) {
                         _ = user_interfaces.remove(&id_wrapper.inner());
 
                         if let Some(w) =
@@ -1800,4 +1842,72 @@ fn keysym_to_vkey_location(keysym: Keysym) -> (Key, Location) {
 
     let location = keymap::keysym_location(raw);
     (key, location)
+}
+
+/// lume: takes a surface that is gone out of the ones that are known.
+///
+/// Each of them got an accessibility adapter when it was created
+/// (`Control::InitAdapter`), and only `window::Action::Close` gave it back,
+/// which is not how these surfaces go: an app kept one for every popup it had
+/// ever opened.
+fn surface_gone<K: std::hash::Hash + Eq>(
+    surface_ids: &mut HashMap<K, SurfaceIdWrapper>,
+    surface: &K,
+    control_sender: &mut mpsc::UnboundedSender<Control>,
+) -> Option<SurfaceIdWrapper> {
+    let id = surface_ids.remove(surface)?;
+
+    #[cfg(feature = "a11y")]
+    {
+        _ = control_sender.start_send(Control::Cleanup(id.inner())).ok();
+    }
+    #[cfg(not(feature = "a11y"))]
+    let _ = control_sender;
+
+    Some(id)
+}
+
+#[cfg(all(test, feature = "a11y"))]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn a_surface_that_is_gone_gives_its_adapter_back() {
+        let (mut control_sender, mut controls) = mpsc::unbounded();
+        let mut surface_ids = HashMap::new();
+
+        let window = window::Id::unique();
+        // The windows `Runner::adapters` has one for.
+        let mut adapters = HashSet::from([window]);
+
+        for kind in [
+            SurfaceIdWrapper::Popup,
+            SurfaceIdWrapper::LayerSurface,
+            SurfaceIdWrapper::SessionLock,
+            SurfaceIdWrapper::Subsurface,
+        ] {
+            for surface in 0..1000 {
+                let id = window::Id::unique();
+                _ = adapters.insert(id);
+                _ = surface_ids.insert(surface, kind(id));
+
+                let gone = surface_gone(
+                    &mut surface_ids,
+                    &surface,
+                    &mut control_sender,
+                );
+                assert_eq!(gone.map(|gone| gone.inner()), Some(id));
+
+                while let Ok(Some(control)) = controls.try_next() {
+                    if let Control::Cleanup(id) = control {
+                        _ = adapters.remove(&id);
+                    }
+                }
+            }
+        }
+
+        assert_eq!(adapters, HashSet::from([window]));
+        assert!(surface_ids.is_empty());
+    }
 }

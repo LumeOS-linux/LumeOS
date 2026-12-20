@@ -268,20 +268,16 @@ impl Bluetooth {
             row_items.push(forget_btn.into());
         }
 
-        let hover_bg = look.card.row_hover;
         let inner = container(widget::row::with_children(row_items).spacing(4).align_y(Alignment::Center))
             .width(Length::Fill)
             .height(ROW_H)
             .padding([0, 8])
-            .align_y(Alignment::Center)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: hovered.then(|| Background::Color(hover_bg)),
-                border: Border { radius: 10.0.into(), ..Default::default() },
-                ..Default::default()
-            })));
+            .align_y(Alignment::Center);
 
+        // The veil is the row's own; the message is for the Forget button,
+        // there only under the pointer.
         container(
-            mouse_area(inner)
+            mouse_area(crate::hover::veil(inner, look.card.row_hover, 10.0))
                 .on_enter(Msg::Hover(Some(mac)))
                 .on_exit(Msg::Hover(None)),
         )
@@ -403,6 +399,7 @@ impl Surface for Bluetooth {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_bluetooth_island";
     const WIDTH: f32 = 300.0;
+    const SERVICES: &'static [&'static str] = &["bt"];
 
     fn on_warm(&mut self, _: &Shared) -> Task<Msg> {
         // One-shot initial snapshot of paired/known BlueZ devices; stream drops immediately (0% idle CPU).

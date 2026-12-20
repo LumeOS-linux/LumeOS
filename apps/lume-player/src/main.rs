@@ -136,6 +136,17 @@ pub enum Message {
     Scrolled(ScrollDelta),
     Dbus(dbus::Event),
     Close,
+    /// A press on the header's empty part: moves the window.
+    Drag,
+    /// The window's traffic lights (`lume_ui::lights`): the pointer over
+    /// them, the window's focus, a light pressed.
+    Lights(lume_ui::lights::Event),
+    /// The `⌄` at the header's right end: the compositor's window menu.
+    WindowMenu,
+    /// A double-click on the header: maximized ↔ not.
+    ToggleMaximize,
+    /// The window's state, as the compositor says it (every configure).
+    WindowMode(lume_ui::window_state::Mode),
     /// The shell's look changed (light/dark, accent): `lume_ui::theme`.
     Look(lume_ui::palette::Palette),
 }
@@ -174,6 +185,8 @@ pub struct App {
     error: Option<String>,
     /// The shell's live palette; the local colours pick by its mode.
     pub look: lume_ui::palette::Palette,
+    /// The traffic lights' state: the window's focus, the pointer on them.
+    lights: lume_ui::lights::State,
 }
 
 impl App {
@@ -222,7 +235,7 @@ impl App {
     }
 
     fn update_title(&mut self) -> Task<Message> {
-        let title = self.meta.title_or_name().unwrap_or_else(|| "Player".into());
+        let title = self.meta.window_title();
         match self.window_id() {
             Some(id) => self.set_window_title(title, id),
             None => Task::none(),
@@ -296,11 +309,14 @@ impl App {
         self.publish();
     }
 
+    /// Asks the compositor for full screen `on`. `fullscreen` follows its
+    /// answer ([`Message::WindowMode`]), as it follows Super+F and the window
+    /// menu: one request, from whatever state the window is really in.
     fn set_fullscreen(&mut self, on: bool) -> Task<Message> {
-        self.fullscreen = on;
-        self.publish();
-        let Some(id) = self.window_id() else { return Task::none() };
-        let mode = if on { window::Mode::Fullscreen } else { window::Mode::Windowed };
+        let now = lume_ui::window_state::Mode { fullscreen: self.fullscreen, maximized: false };
+        let (Some(mode), Some(id)) = (now.fullscreen_request(on), self.window_id()) else {
+            return Task::none();
+        };
         Task::batch([window::set_mode(id, mode), self.show_controls()])
     }
 
@@ -403,8 +419,8 @@ impl Application for App {
 
     fn init(mut core: Core, flags: Flags) -> (Self, Task<Message>) {
         core.window.content_container = false;
-        // No header: the compositor's title bar (hyprbars) has the title
-        // and the window controls.
+        // The header is ours (view), with the window's frame in it: the
+        // compositor leaves `org.lumeos.*` windows to the app.
         core.window.show_headerbar = false;
         let mut app = App {
             core,
@@ -431,6 +447,7 @@ impl Application for App {
             last_click: None,
             error: None,
             look: lume_ui::theme::current(),
+            lights: lume_ui::lights::State::default(),
         };
         let task = if flags.urls.is_empty() { app.update_title() } else { app.update(Message::Open(flags.urls)) };
         (app, task)
@@ -476,6 +493,8 @@ impl Application for App {
             }),
             dbus::subscription().map(Message::Dbus),
             lume_ui::theme::subscription().map(Message::Look),
+            lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
+            lume_ui::window_state::subscription().map(Message::WindowMode),
         ])
     }
 }
@@ -750,6 +769,29 @@ impl App {
             }
             Message::Dbus(event) => return self.on_dbus(event),
             Message::Look(look) => self.look = look,
+            Message::Drag => return self.core.drag(None),
+            Message::Lights(event) => match self.lights.update(event) {
+                Some(lume_ui::lights::Light::Close) => return self.handle(Message::Close),
+                Some(lume_ui::lights::Light::Minimize) => {
+                    self.lights.hovered = false;
+                    lume_ui::lights::minimize();
+                }
+                Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
+                None => {}
+            },
+            Message::WindowMenu => lume_ui::lights::window_menu(),
+            Message::ToggleMaximize => {
+                if let Some(id) = self.window_id() {
+                    return window::toggle_maximize(id);
+                }
+            }
+            Message::WindowMode(mode) => {
+                if mode.fullscreen != self.fullscreen {
+                    self.fullscreen = mode.fullscreen;
+                    self.publish();
+                    return self.show_controls();
+                }
+            }
             Message::Close => {
                 self.preview.reset();
                 self.media = None;

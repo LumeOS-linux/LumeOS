@@ -1,9 +1,10 @@
 //! Sockets: our own control socket (toggle/open/close/quit), the
 //! lume-launcherd search socket, and Hyprland's request socket.
 
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream as StdUnixStream;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use cosmic::iced::futures::{SinkExt, Stream};
@@ -21,6 +22,8 @@ pub struct BackendTx(pub UnboundedSender<String>);
 pub struct Response {
     #[serde(default)]
     pub id: u64,
+    #[serde(default)]
+    pub event: Option<String>,
     #[serde(default)]
     pub rows: Vec<Row>,
     #[serde(default)]
@@ -63,41 +66,86 @@ pub fn already_running() -> bool {
 
 /// `lume-launcher-ui toggle` and friends: one line to the daemon, or start it.
 pub fn client_command(cmd: &str) {
-    match StdUnixStream::connect(control_socket()) {
-        Ok(mut s) => {
-            let _ = s.write_all(format!("{cmd}\n").as_bytes());
+    let sock = control_socket();
+    if cmd == "toggle" || cmd == "open" {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(h) = lume_shell_core::detached::ensure_ui_daemon(
+                "lume-launcher-ui",
+                std::path::Path::new(&sock),
+                exe.as_os_str(),
+                ["--open"],
+                Some(cmd),
+                Some("open\n"),
+            )
+        {
+            let _ = h.join();
         }
-        Err(_) if cmd == "toggle" || cmd == "open" => {
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = std::process::Command::new("setsid")
-                    .arg("-f")
-                    .arg(exe)
-                    .arg("--open")
-                    .stdin(std::process::Stdio::null())
-                    .status();
-            }
-        }
-        Err(_) => {}
+        return;
     }
+    if let Ok(mut s) = StdUnixStream::connect(&sock) {
+        let _ = s.write_all(format!("{cmd}\n").as_bytes());
+        if cmd == "quit" {
+            let _ = s.shutdown(Shutdown::Write);
+            let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut buf = [0u8; 1];
+            let _ = s.read(&mut buf);
+        }
+    }
+}
+
+static CONTROL_LISTENER: OnceLock<Mutex<Option<lume_shell_core::detached::BoundControlSocket>>> =
+    OnceLock::new();
+
+/// Binds the control socket up front in `main()` (without listening yet) so a
+/// bind failure exits cleanly instead of holding the resident lock alive, while
+/// `connect()` still fails with `ECONNREFUSED` until `ipc_server` starts.
+pub fn bind_control_socket() -> std::io::Result<()> {
+    let path = control_socket();
+    let bound = lume_shell_core::detached::BoundControlSocket::bind(std::path::Path::new(&path))?;
+    let cell = CONTROL_LISTENER.get_or_init(|| Mutex::new(None));
+    *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(bound);
+    Ok(())
 }
 
 /// Control socket server: every line received becomes `Message::Ipc`.
 pub fn ipc_server() -> impl Stream<Item = Message> {
     cosmic::iced::stream::channel(16, async |mut out| {
         let path = control_socket();
-        let _ = std::fs::remove_file(&path);
-        let listener = match UnixListener::bind(&path) {
+        let prebound = CONTROL_LISTENER
+            .get()
+            .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take());
+        let listener = match prebound {
+            Some(bound) => bound.listen().and_then(UnixListener::from_std),
+            None => {
+                let _ = std::fs::remove_file(&path);
+                UnixListener::bind(&path)
+            }
+        };
+        let listener = match listener {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("[lume-launcher-ui] cannot bind {path}: {e}");
-                return;
+                eprintln!("[lume-launcher-ui] fatal: cannot bind control socket {path}: {e}");
+                std::process::exit(1);
             }
         };
         loop {
             let Ok((stream, _)) = listener.accept().await else { continue };
             let mut lines = BufReader::new(stream).lines();
+            let mut quitting = false;
             while let Ok(Some(line)) = lines.next_line().await {
+                if line.trim() == "quit" {
+                    quitting = true;
+                }
                 let _ = out.send(Message::Ipc(line)).await;
+                if quitting {
+                    break;
+                }
+            }
+            if quitting {
+                drop(listener);
+                let _ = std::fs::remove_file(&path);
+                drop(lines);
+                break;
             }
         }
     })
@@ -132,12 +180,44 @@ pub fn worker() -> impl Stream<Item = Message> {
             if w.write_all(b"{\"id\":0,\"op\":\"shell_entries\",\"entries\":[]}\n").await.is_err() {
                 continue;
             }
+            if w.write_all(b"{\"id\":0,\"op\":\"subscribe\"}\n").await.is_err() {
+                continue;
+            }
             let _ = out.send(Message::BackendConnected).await;
             loop {
                 tokio::select! {
                     req = rx.recv() => {
-                        let Some(req) = req else { return };
-                        if w.write_all(format!("{req}\n").as_bytes()).await.is_err() {
+                        let Some(first) = req else { return };
+                        // Coalesce burst typing: if newer queries are already
+                        // queued, skip superseded query lines while preserving
+                        // non-query control messages (opened, prewarm, etc.).
+                        let mut pending = Vec::new();
+                        let mut latest_query = if is_query_json(&first) {
+                            Some(first)
+                        } else {
+                            pending.push(first);
+                            None
+                        };
+                        while let Ok(next) = rx.try_recv() {
+                            if is_query_json(&next) {
+                                latest_query = Some(next);
+                            } else {
+                                pending.push(next);
+                            }
+                        }
+                        if let Some(q) = latest_query {
+                            pending.push(q);
+                        }
+                        let mut failed = false;
+                        for msg in pending {
+                            if w.write_all(msg.as_bytes()).await.is_err()
+                                || w.write_all(b"\n").await.is_err()
+                            {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        if failed {
                             break;
                         }
                     }
@@ -145,7 +225,9 @@ pub fn worker() -> impl Stream<Item = Message> {
                         match line {
                             Ok(Some(line)) => {
                                 if let Ok(resp) = serde_json::from_str::<Response>(&line) {
-                                    if resp.id != 0 {
+                                    if resp.event.as_deref() == Some("icons_changed") {
+                                        let _ = out.send(Message::IconsChanged).await;
+                                    } else if resp.id != 0 {
                                         let _ = out.send(Message::Results(Arc::new(resp))).await;
                                     }
                                 }
@@ -160,17 +242,14 @@ pub fn worker() -> impl Stream<Item = Message> {
     })
 }
 
+fn is_query_json(msg: &str) -> bool {
+    msg.contains("\"op\":\"query\"")
+}
+
 fn start_launcherd() {
     let home = std::env::var("HOME").unwrap_or_default();
     let bin = format!("{home}/.local/bin/lume-launcherd");
-    let _ = std::process::Command::new("setsid")
-        .arg("-f")
-        .arg(bin)
-        .arg("serve")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    lume_shell_core::detached::launch_in_slice(lume_shell_core::detached::UI_SLICE, &bin, ["serve"]);
 }
 
 /// One Hyprland dispatch over the request socket (no hyprctl process).

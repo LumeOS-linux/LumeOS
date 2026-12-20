@@ -1,10 +1,11 @@
 use crate::core::svg;
 use crate::core::{Color, Size};
 use crate::image::atlas::{self, Atlas};
+use crate::image::cache::{Sizes, Stamp};
 
 use resvg::tiny_skia;
 use resvg::usvg;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::fs;
 use std::panic;
 use std::sync::{Arc, LazyLock};
@@ -31,23 +32,35 @@ impl Svg {
     }
 }
 
+#[derive(Debug)]
+struct SvgEntry {
+    svg: Svg,
+    last_used: Stamp,
+}
+
+#[derive(Debug)]
+struct RasterizedEntry {
+    entry: atlas::Entry,
+    last_used: Stamp,
+}
+
 /// Caches svg vector and raster data
 #[derive(Debug, Default)]
 pub struct Cache {
-    svgs: FxHashMap<u64, Svg>,
-    rasterized: FxHashMap<(u64, u32, u32, ColorFilter), atlas::Entry>,
-    svg_hits: FxHashSet<u64>,
-    rasterized_hits: FxHashSet<(u64, u32, u32, ColorFilter)>,
-    should_trim: bool,
+    svgs: FxHashMap<u64, SvgEntry>,
+    rasterized: FxHashMap<(u64, u32, u32, ColorFilter), RasterizedEntry>,
+    sizes: Sizes<(u64, ColorFilter)>,
 }
 
 type ColorFilter = Option<[u8; 4]>;
 
 impl Cache {
     /// Load svg
-    pub fn load(&mut self, handle: &svg::Handle) -> &Svg {
+    pub fn load(&mut self, handle: &svg::Handle, now: Stamp) -> &Svg {
         if self.svgs.contains_key(&handle.id()) {
-            return self.svgs.get(&handle.id()).unwrap();
+            let entry = self.svgs.get_mut(&handle.id()).unwrap();
+            entry.last_used = now;
+            return &entry.svg;
         }
 
         let svg = match handle.data() {
@@ -70,13 +83,41 @@ impl Cache {
             }
         };
 
-        self.should_trim = true;
-
-        let _ = self.svgs.insert(handle.id(), svg);
-        self.svgs.get(&handle.id()).unwrap()
+        let _ = self.svgs.insert(
+            handle.id(),
+            SvgEntry {
+                svg,
+                last_used: now,
+            },
+        );
+        &self.svgs.get(&handle.id()).unwrap().svg
     }
 
-    /// Load svg and upload raster data
+    /// Counts an svg as drawn, without drawing it.
+    pub fn keep(
+        &mut self,
+        handle: &svg::Handle,
+        color: Option<Color>,
+        size: Size,
+        scale: f32,
+        now: Stamp,
+    ) {
+        if let Some(entry) = self.svgs.get_mut(&handle.id()) {
+            entry.last_used = now;
+        }
+
+        if let Some(entry) = self.rasterized.get_mut(&(
+            handle.id(),
+            pixels(size.width, scale),
+            pixels(size.height, scale),
+            color.map(tint),
+        )) {
+            entry.last_used = now;
+        }
+    }
+
+    /// Load svg and upload raster data. Returns whether it is of the very
+    /// size asked for, too.
     pub fn upload(
         &mut self,
         device: &wgpu::Device,
@@ -87,29 +128,52 @@ impl Cache {
         size: Size,
         scale: f32,
         atlas: &mut Atlas,
-    ) -> Option<&atlas::Entry> {
+        now: Stamp,
+        frame: u64,
+        rests: bool,
+    ) -> Option<(&atlas::Entry, bool)> {
         let id = handle.id();
 
-        let (width, height) = (
-            pixels(size.width, scale),
-            pixels(size.height, scale),
-        );
+        let (mut width, mut height) =
+            (pixels(size.width, scale), pixels(size.height, scale));
 
-        let color = color.map(Color::into_rgba8);
-        let key = (id, width, height, color);
+        let color = color.map(tint);
+        let mut exact = rests;
+
+        if !rests && width > 0 && height > 0 {
+            (width, height) =
+                match self.sizes.on_the_way((id, color), (width, height)) {
+                    Ok(size) | Err(size) => size,
+                };
+        }
+
+        let mut key = (id, width, height, color);
+
+        if rests
+            && !self.rasterized.contains_key(&key)
+            && let Some((width, height)) =
+                self.sizes.stand_in((id, color), (width, height), frame)
+        {
+            key = (id, width, height, color);
+            exact = false;
+        }
 
         // TODO: Optimize!
         // We currently rerasterize the SVG when its size changes. This is slow
         // as heck. A GPU rasterizer like `pathfinder` may perform better.
         // It would be cool to be able to smooth resize the `svg` example.
         if self.rasterized.contains_key(&key) {
-            let _ = self.svg_hits.insert(id);
-            let _ = self.rasterized_hits.insert(key);
+            if let Some(svg_entry) = self.svgs.get_mut(&id) {
+                svg_entry.last_used = now;
+            }
 
-            return self.rasterized.get(&key);
+            let entry = self.rasterized.get_mut(&key).unwrap();
+            entry.last_used = now;
+
+            return Some((&entry.entry, exact));
         }
 
-        match self.load(handle) {
+        match self.load(handle, now) {
             Svg::Loaded(tree) => {
                 if width == 0 || height == 0 {
                     return None;
@@ -161,40 +225,48 @@ impl Cache {
 
                 log::debug!("allocating {id} {width}x{height}");
 
-                let _ = self.svg_hits.insert(id);
-                let _ = self.rasterized_hits.insert(key);
-                let _ = self.rasterized.insert(key, allocation);
-                self.should_trim = true;
+                let _ = self.rasterized.insert(
+                    key,
+                    RasterizedEntry {
+                        entry: allocation,
+                        last_used: now,
+                    },
+                );
+                self.sizes.add((id, color), (width, height));
 
-                self.rasterized.get(&key)
+                self.rasterized.get(&key).map(|entry| (&entry.entry, rests))
             }
             Svg::NotFound => None,
         }
     }
 
-    /// Load svg and upload raster data
-    pub fn trim(&mut self, atlas: &mut Atlas) {
-        if !self.should_trim {
-            return;
-        }
+    /// Evict expired SVG and rasterized atlas entries
+    pub fn trim(&mut self, atlas: &mut Atlas, now: Stamp) {
+        let sizes = &mut self.sizes;
 
-        let svg_hits = &self.svg_hits;
-        let rasterized_hits = &self.rasterized_hits;
-
-        self.svgs.retain(|k, _| svg_hits.contains(k));
-        self.rasterized.retain(|k, entry| {
-            let retain = rasterized_hits.contains(k);
+        self.svgs
+            .retain(|_, entry| !entry.last_used.is_expired(now));
+        self.rasterized.retain(|(id, width, height, color), entry| {
+            let retain = !entry.last_used.is_expired(now);
 
             if !retain {
-                atlas.remove(entry);
+                atlas.remove(&entry.entry);
+                sizes.remove((*id, *color), (*width, *height));
             }
 
             retain
         });
-        self.svg_hits.clear();
-        self.rasterized_hits.clear();
-        self.should_trim = false;
+
+        sizes.sweep();
     }
+}
+
+/// lume: the color an svg is rasterized in. Its alpha never reaches the pixels
+/// (the opacity fades them, when drawn), so it must not name another raster: a
+/// fading icon was rasterized and uploaded anew on every frame of its fade.
+fn tint(color: Color) -> [u8; 4] {
+    let [r, g, b, _] = color.into_rgba8();
+    [r, g, b, u8::MAX]
 }
 
 impl std::fmt::Debug for Svg {
@@ -281,17 +353,26 @@ mod tests {
     #[test]
     fn edge_of_a_white_svg_stays_white() {
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="6.3" fill="#fff"/></svg>"##;
-        let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
+        let tree =
+            usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
         let mut img = tiny_skia::Pixmap::new(16, 16).unwrap();
-        resvg::render(&tree, tiny_skia::Transform::default(), &mut img.as_mut());
+        resvg::render(
+            &tree,
+            tiny_skia::Transform::default(),
+            &mut img.as_mut(),
+        );
         let mut rgba = img.take();
 
         let edge = rgba
             .chunks_exact(4)
             .position(|px| px[3] > 40 && px[3] < 215)
             .expect("an antialiased edge pixel");
-        let before = <[u8; 4]>::try_from(&rgba[edge * 4..edge * 4 + 4]).unwrap();
-        assert!(before[0] < 230, "resvg's pixel is premultiplied: {before:?}");
+        let before =
+            <[u8; 4]>::try_from(&rgba[edge * 4..edge * 4 + 4]).unwrap();
+        assert!(
+            before[0] < 230,
+            "resvg's pixel is premultiplied: {before:?}"
+        );
 
         unpremultiply(&mut rgba);
         let after = &rgba[edge * 4..edge * 4 + 4];

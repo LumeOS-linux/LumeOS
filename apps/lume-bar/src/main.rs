@@ -14,17 +14,22 @@
 
 mod glyphs;
 mod halo;
+mod hover;
+mod idle_pill;
+mod icon_cache;
 mod left;
 mod logging;
 mod preview_app;
 mod profile;
 mod right;
 mod services;
+mod settings;
 mod surfaces;
 mod symbols;
 mod topbar;
 mod trayglyphs;
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cosmic::app::{Core, Settings, Task};
@@ -41,8 +46,9 @@ use cosmic::iced::{
 };
 use cosmic::iced::core::widget::Id as WidgetId;
 use cosmic::widget::{self, container, svg, text};
-use cosmic::{Application, Element, executor};
-use lume_shell_core::{media, shell};
+use cosmic::{Application, Element};
+use lume_shell_core::monitors::lume_wm;
+use lume_shell_core::media;
 
 type WlOutput = cosmic::cctk::wayland_client::protocol::wl_output::WlOutput;
 
@@ -55,6 +61,12 @@ const APP_ICON: f32 = 18.0;
 const FONT_PX: f32 = 12.5;
 /// The QML shell's fallback order for the bar screen (Config.barScreens).
 const BAR_SCREENS: [&str; 2] = ["HDMI-A-1", "eDP-1"];
+/// Safety-net delay before placing the bar if preferred output / monitor list
+/// never settles during startup.
+const PICK_OUTPUT_FALLBACK: Duration = Duration::from_millis(300);
+/// Safety-net delay to start deferred background work if no RedrawRequested
+/// ever arrives for the bar window.
+const BOOT_READY_FALLBACK: Duration = Duration::from_secs(1);
 
 /// Framework7 glyphs are drawn at 90 % of the size asked, as the QML does
 /// (Theme.macIconScale): they fill more of the em than Material's.
@@ -70,6 +82,7 @@ fn main() -> cosmic::iced::Result {
         return Ok(());
     }
     logging::init();
+    configure_tokio_workers();
     if args.first().is_some_and(|a| a == "--preview") {
         let Some(flags) = preview_app::flags(&args[1..]) else {
             eprintln!("{}", preview_app::usage());
@@ -93,7 +106,7 @@ fn read_look() -> Look {
 
 /// settings.json `shell_animations` (Theme.animationsEnabled), default on.
 fn read_animations() -> bool {
-    shell::settings().and_then(|v| v.get("shell_animations")?.as_bool()).unwrap_or(true)
+    settings::flag("shell_animations", true)
 }
 
 /// The segments of the status pill (hover and clicks).
@@ -189,9 +202,14 @@ pub enum Message {
     ClockSecond,
     SettingsChanged,
     WallpaperChanged,
-    WallpaperSampled(Option<(String, u64)>, Option<bool>),
+    WallpaperSampled(Option<WallpaperKey>, Option<bool>),
     Output(Option<String>, WlOutput, bool),
     PickOutput,
+    /// First `RedrawRequested` observed on the bar's own window.
+    FirstFrame(window::Id),
+    /// Fires right after the bar's first frame commits to start deferred services,
+    /// overlays, shortcuts, watchers, and staggered app prewarms.
+    BootReady,
     /// The topbar's own messages (topbar.rs).
     Topbar(topbar::Msg),
     /// A popover segment pressed (from the topbar).
@@ -204,6 +222,8 @@ pub enum Message {
     ClosePopup,
     /// The surfaces' host (surfaces/mod.rs).
     Surfaces(surfaces::Event),
+    /// Native touchpad / touchscreen gesture streamed by `lume-comp`.
+    TouchGesture(lume_wm::TouchGesture),
     /// `--preview` with LUME_BAR_DEMO: the n-th step of the open/close cycle.
     Demo(u32),
     /// `--preview --shot`: draw it, write it, leave.
@@ -219,11 +239,7 @@ macro_rules! ctx {
             media: &$bar.media,
             island: $bar.surfaces.island.surface.pill_state(),
             island_open: $bar.surfaces.is_open("island") && $bar.surfaces.island.surface.covers_topbar(),
-            island_orb_alpha: if $bar.surfaces.is_open("island") {
-                $bar.surfaces.island.surface.orb_visibility()
-            } else {
-                1.0
-            },
+            island_morph: $bar.surfaces.is_open("island").then(|| $bar.surfaces.island.surface.morph()),
             look: $bar.effective_bar_look(),
             base_look: $bar.look,
             config: $bar.config,
@@ -257,12 +273,17 @@ struct Bar {
     now: chrono::DateTime<chrono::Local>,
     look: Look,
     config: topbar::TopbarConfig,
-    /// Cached `(wallpaper_path, mtime_secs)` last sampled for Tahoe adaptive ink.
-    wallpaper_key: Option<(String, u64)>,
-    /// True when the top 8% band of the current wallpaper is dark (white Tahoe ink).
+    /// Cached `(path, mtime, size)` last sampled for Tahoe adaptive ink.
+    wallpaper_key: Option<WallpaperKey>,
+    /// True when the top 4% band of the current wallpaper is dark (white Tahoe ink).
     wallpaper_dark_top: Option<bool>,
     /// Tracks the last `fg` built into the topbar's SVG glyphs so we rebuild on ink flip.
     last_bar_fg: Color,
+    /// True once the bar's own layer surface has seen its first `RedrawRequested`.
+    first_frame_seen: bool,
+    /// True once deferred startup work (non-first-frame services, overlays,
+    /// shortcuts, watchers, and app prewarms) has been started.
+    boot_ready: bool,
     animations: bool,
     surfaces: surfaces::Registry,
     media: media::State,
@@ -270,21 +291,35 @@ struct Bar {
 }
 
 impl Bar {
+    fn preferred_output_name() -> Option<String> {
+        // LUME_BAR_OUTPUT pins the bar to one output (tests, a second bar).
+        std::env::var("LUME_BAR_OUTPUT")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| settings::text("primary_display"))
+    }
+
     /// The output the bar belongs on: the main display, else the first of
     /// the fallback list, else any.
     fn wanted_output(&self) -> Option<&(Option<String>, WlOutput)> {
-        // LUME_BAR_OUTPUT pins the bar to one output (tests, a second bar).
-        let primary = std::env::var("LUME_BAR_OUTPUT")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| shell::settings().and_then(|v| v.get("primary_display")?.as_str().map(str::to_string)))
-            .filter(|s| !s.is_empty());
+        let primary = Self::preferred_output_name();
         let by_name = |n: &str| self.outputs.iter().find(|(name, _)| name.as_deref() == Some(n));
         primary
             .as_deref()
             .and_then(by_name)
             .or_else(|| BAR_SCREENS.iter().find_map(|n| by_name(n)))
             .or_else(|| self.outputs.first())
+    }
+
+    /// True once the currently known Wayland outputs already include the
+    /// highest-priority connected output, so `place()` can run immediately
+    /// without waiting for `PICK_OUTPUT_FALLBACK` and without flashing on a
+    /// secondary monitor before the preferred one arrives.
+    fn should_place_now(&self) -> bool {
+        let outputs: Vec<Option<&str>> = self.outputs.iter().map(|(n, _)| n.as_deref()).collect();
+        let monitors: Vec<&str> = self.sv.hypr.monitors.iter().map(|m| m.name.as_str()).collect();
+        let preferred = Self::preferred_output_name();
+        can_place_output(&outputs, &monitors, preferred.as_deref())
     }
 
     /// What the surfaces' host needs of the bar.
@@ -301,8 +336,7 @@ impl Bar {
     }
 
     /// Every monitor Hyprland reports that has an output here, in logical
-    /// px (a rotated monitor is not swapped yet: hypr::Monitor has no
-    /// transform).
+    /// px (using Hyprland's snapped 1/120 scale, rounding, and rotation swap).
     fn screens(&self) -> Vec<(surfaces::Screen, WlOutput)> {
         let bar = self.wanted_output().and_then(|(n, _)| n.clone());
         self.sv
@@ -311,21 +345,33 @@ impl Bar {
             .iter()
             .filter_map(|m| {
                 let (_, output) = self.outputs.iter().find(|(n, _)| n.as_deref() == Some(m.name.as_str()))?;
-                let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
+                let scale = lume_shell_core::monitors::snap_scale(m.scale);
                 if m.focused {
                     lume_ui::scroll::set_display_scale(scale as f32);
                 }
-                let (w, h) = ((m.width as f64 / scale) as f32, (m.height as f64 / scale) as f32);
+                let (lw, lh) = m.logical_size();
+                let on_it = bar.as_deref() == Some(m.name.as_str());
+                if on_it {
+                    lume_ui::pace::set_refresh(m.refresh as f32);
+                }
                 let screen = surfaces::Screen {
                     name: m.name.clone(),
-                    width: w,
-                    height: h,
-                    bar: bar.as_deref() == Some(m.name.as_str()),
+                    width: lw as f32,
+                    height: lh as f32,
+                    bar: on_it,
                     focused: m.focused,
                 };
                 Some((screen, output.clone()))
             })
             .collect()
+    }
+
+    /// Takes settings.json as last read (settings.rs): no disk here.
+    fn take_settings(&mut self) {
+        self.config = topbar::TopbarConfig::read();
+        self.topbar.read_settings();
+        self.animations = read_animations();
+        hover::set_animated(self.animations);
     }
 
     fn surfaces(&mut self, event: surfaces::Event) -> Task<Message> {
@@ -367,17 +413,30 @@ impl Bar {
     }
 
     /// Rebuilds the topbar's speaker/battery/CC SVG glyphs whenever the effective foreground ink changes.
-    fn sync_bar_glyphs(&mut self) {
+    fn sync_bar_glyphs(&mut self) -> bool {
         let fg = self.effective_bar_look().fg;
         if fg != self.last_bar_fg {
             self.last_bar_fg = fg;
             let c = ctx!(self);
             self.topbar.rebuild_glyphs(&c);
+            true
+        } else {
+            false
         }
     }
 
-    /// Async task to sample the top 8% band luminance of the active wallpaper once.
+    /// Whether Tahoe `Transparent` + `Auto` ink currently needs wallpaper luminance.
+    fn needs_wallpaper_sample(&self) -> bool {
+        self.config.topbar_style == topbar::TopbarStyle::Transparent
+            && self.config.topbar_tahoe_ink == topbar::TahoeInk::Auto
+    }
+
+    /// Async task to sample the top band luminance of the active wallpaper
+    /// (checking the on-disk `(path, mtime, size)` cache before decoding).
     fn sample_wallpaper(&self) -> Task<Message> {
+        if !self.needs_wallpaper_sample() {
+            return Task::none();
+        }
         let dark = self.look.dark;
         let prev = self.wallpaper_key.clone();
         cosmic::task::future(async move {
@@ -418,6 +477,56 @@ impl Bar {
         };
         let scrim_task = self.sync_scrim_surface();
         Task::batch([bar_task, scrim_task])
+    }
+
+    /// Starts everything deferred past the bar's first frame (idempotent).
+    fn finish_boot(&mut self) -> Task<Message> {
+        if self.boot_ready {
+            window::changed(None);
+            return Task::none();
+        }
+        self.boot_ready = true;
+        self.surfaces.set_overlays_ready(true);
+        let sync = self.surfaces(surfaces::Event::Sync);
+        // The surfaces made ahead, parked, so the first open is smooth too.
+        let warm = cosmic::task::future(async {
+            tokio::time::sleep(surfaces::WARM_AFTER).await;
+            Message::Surfaces(surfaces::Event::Warm)
+        });
+        // Signal lume-launcher-ui to warm up now that the bar has painted its first frame.
+        let launcher_warm = run(async {
+            notify_launcher_warm_at(&launcher_socket_path()).await;
+        });
+        // Prewarm Monitor, Launchpad and Settings only on machines with > 8 GiB RAM,
+        // staggered well after the first frame so startup has no CPU/GPU contention.
+        let high_ram = lume_shell_core::shell::roomy();
+        let monitor = if high_ram {
+            run(async {
+                tokio::time::sleep(MONITOR_PREWARM_AFTER).await;
+                topbar::monitor_launch("prewarm").await;
+            })
+        } else {
+            Task::none()
+        };
+        let launchpad = if high_ram {
+            run(async {
+                tokio::time::sleep(LAUNCHPAD_PREWARM_AFTER).await;
+                lume_shell_core::shell::prewarm_launchpad();
+            })
+        } else {
+            Task::none()
+        };
+        let settings = if high_ram {
+            run(async {
+                tokio::time::sleep(SETTINGS_PREWARM_AFTER).await;
+                lume_shell_core::shell::open_settings("prewarm");
+            })
+        } else {
+            Task::none()
+        };
+        // Only decode the wallpaper if Tahoe Transparent + Auto missed the disk cache in init().
+        let sample_wall = if self.wallpaper_key.is_none() { self.sample_wallpaper() } else { Task::none() };
+        Task::batch([sync, warm, launcher_warm, monitor, launchpad, settings, sample_wall])
     }
 
     /// Mounts or removes the extended `Layer::Bottom` wallpaper scrim (`SCRIM_H` px tall,
@@ -480,7 +589,8 @@ fn media_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
-/// A tick at every minute boundary.
+/// A tick at every minute boundary (clock only; `settings_stream` handles
+/// live settings.json updates via `AsyncFd` inotify).
 fn minute_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(1, async |mut out| {
         use chrono::Timelike;
@@ -512,23 +622,37 @@ fn clock_second_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
-/// Zero-polling inotify watcher on `~/.config/lumeos/settings.json` so
+/// Subscribes to native touchpad / touchscreen gestures streamed by `lume-comp`.
+fn touch_gesture_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
+    cosmic::iced::stream::channel(16, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let (state_rx, mut gesture_rx) = lume_wm::lume_comp::subscribe_with_gestures();
+        loop {
+            match gesture_rx.recv().await {
+                Ok(gesture) => {
+                    if out.send(Message::TouchGesture(gesture)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+        drop(state_rx);
+    })
+}
+
+/// Zero-polling async inotify watcher on `~/.config/lumeos/settings.json` so
 /// topbar & Dynamic Island settings apply live the instant they are written.
 fn settings_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(4, async |mut out| {
         use cosmic::iced::futures::SinkExt;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        std::thread::Builder::new()
-            .name("lume-bar-settings".into())
-            .spawn(move || {
-                let path = lume_settings_core::store::default_path();
-                let _ = lume_settings_core::watch::watch_file_while(&path, || !tx.is_closed(), || {
-                    let _ = tx.send(());
-                });
-            })
-            .ok();
+        let path = lume_settings_core::store::default_path();
+        tokio::spawn(lume_shell_core::file_watch::watch_to_channel("lume-bar-settings", path, tx, || ()));
         while rx.recv().await.is_some() {
             while rx.try_recv().is_ok() {}
+            let _ = tokio::task::spawn_blocking(settings::reload).await;
             if out.send(Message::SettingsChanged).await.is_err() {
                 return;
             }
@@ -536,22 +660,15 @@ fn settings_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
-/// Zero-polling inotify watcher on `~/.config/hypr/wallpaper.conf` so Tahoe
+/// Zero-polling async inotify watcher on `~/.config/hypr/wallpaper.conf` so Tahoe
 /// adaptive ink updates the instant the user switches wallpapers.
 fn wallpaper_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(4, async |mut out| {
         use cosmic::iced::futures::SinkExt;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        std::thread::Builder::new()
-            .name("lume-bar-wallpaper".into())
-            .spawn(move || {
-                let home = std::env::var("HOME").unwrap_or_default();
-                let path = std::path::PathBuf::from(home).join(".config/hypr/wallpaper.conf");
-                let _ = lume_settings_core::watch::watch_file_while(&path, || !tx.is_closed(), || {
-                    let _ = tx.send(());
-                });
-            })
-            .ok();
+        let home = std::env::var("HOME").unwrap_or_default();
+        let path = PathBuf::from(home).join(".config/hypr/wallpaper.conf");
+        tokio::spawn(lume_shell_core::file_watch::watch_to_channel("lume-bar-wallpaper", path, tx, || ()));
         while rx.recv().await.is_some() {
             while rx.try_recv().is_ok() {}
             if out.send(Message::WallpaperChanged).await.is_err() {
@@ -561,14 +678,35 @@ fn wallpaper_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
-/// Resolves the active wallpaper from `~/.config/hypr/wallpaper.conf` and samples
-/// the average perceptual luminance of its top 8% band (`None` if unchanged).
-fn sample_wallpaper_top_dark(
-    is_dark_theme: bool,
-    prev_key: Option<&(String, u64)>,
-) -> Option<(Option<(String, u64)>, Option<bool>)> {
+/// File identity for the on-disk wallpaper top-band luminance cache.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WallpaperKey {
+    path: String,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct WallpaperCacheEntry {
+    #[serde(flatten)]
+    key: WallpaperKey,
+    dark_top: bool,
+}
+
+const WALLPAPER_CACHE_CAP: usize = 16;
+
+fn wallpaper_cache_path() -> PathBuf {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"));
+    base.join("lumeos/wallpaper-top-dark.json")
+}
+
+fn resolve_active_wallpaper(is_dark_theme: bool) -> Option<String> {
     let home = std::env::var("HOME").ok()?;
-    let conf_path = std::path::PathBuf::from(home).join(".config/hypr/wallpaper.conf");
+    let conf_path = PathBuf::from(home).join(".config/hypr/wallpaper.conf");
     let raw = std::fs::read_to_string(&conf_path).ok()?;
     let mut main_wall = String::new();
     let mut light_wall = String::new();
@@ -595,26 +733,64 @@ fn sample_wallpaper_top_dark(
     } else {
         main_wall
     };
-    if chosen.is_empty() {
-        return Some((None, None));
-    }
-    let mtime = std::fs::metadata(&chosen)
-        .ok()
+    Some(chosen)
+}
+
+fn wallpaper_file_key(path: &str) -> WallpaperKey {
+    let meta = std::fs::metadata(path).ok();
+    let (mtime_secs, mtime_nanos) = meta
+        .as_ref()
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let key = (chosen.clone(), mtime);
-    if prev_key == Some(&key) {
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    let size = meta.map(|m| m.len()).unwrap_or(0);
+    WallpaperKey { path: path.to_string(), mtime_secs, mtime_nanos, size }
+}
+
+fn load_wallpaper_cache(cache_path: &Path) -> Vec<WallpaperCacheEntry> {
+    std::fs::read_to_string(cache_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn lookup_wallpaper_cache(cache_path: &Path, key: &WallpaperKey) -> Option<bool> {
+    load_wallpaper_cache(cache_path).into_iter().find(|e| e.key == *key).map(|e| e.dark_top)
+}
+
+fn save_wallpaper_cache(cache_path: &Path, entries: &[WallpaperCacheEntry]) {
+    if let Some(dir) = cache_path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let Ok(json) = serde_json::to_string(entries) else { return };
+    let tmp = cache_path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, json).is_ok() {
+        if std::fs::rename(&tmp, cache_path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Fast on-disk lookup of the cached top-band dark/light result without decoding.
+fn lookup_cached_wallpaper_top_dark(is_dark_theme: bool) -> Option<(WallpaperKey, bool)> {
+    let chosen = resolve_active_wallpaper(is_dark_theme)?;
+    if chosen.is_empty() {
         return None;
     }
-    let Ok(img) = image::open(&chosen) else {
-        return Some((Some(key), None));
-    };
+    let key = wallpaper_file_key(&chosen);
+    let dark_top = lookup_wallpaper_cache(&wallpaper_cache_path(), &key)?;
+    Some((key, dark_top))
+}
+
+fn compute_wallpaper_top_dark(path: &Path) -> Option<bool> {
+    let img = image::open(path).ok()?;
     let rgb = img.to_rgb8();
     let (w, h) = rgb.dimensions();
     if w == 0 || h == 0 {
-        return Some((Some(key), None));
+        return None;
     }
     // Sample the top 4% band (where the 32px topbar sits) focusing on the left 35% and
     // right 35% where topbar text & icons actually live (center is covered by the Island).
@@ -648,12 +824,62 @@ fn sample_wallpaper_top_dark(
         }
         y += step_y;
     }
-    let dark_top = (count > 0).then(|| (sum / count as f64) < 0.46);
+    (count > 0).then(|| (sum / count as f64) < 0.46)
+}
+
+fn sample_wallpaper_file_with(
+    cache_path: &Path,
+    chosen: &str,
+    prev_key: Option<&WallpaperKey>,
+    decode: impl FnOnce(&Path) -> Option<bool>,
+) -> Option<(Option<WallpaperKey>, Option<bool>)> {
+    if chosen.is_empty() {
+        return Some((None, None));
+    }
+    let key = wallpaper_file_key(chosen);
+    if prev_key == Some(&key) {
+        return None;
+    }
+    if let Some(dark_top) = lookup_wallpaper_cache(cache_path, &key) {
+        return Some((Some(key), Some(dark_top)));
+    }
+    let dark_top = decode(Path::new(chosen));
+    if let Some(dark) = dark_top {
+        let mut entries = load_wallpaper_cache(cache_path);
+        entries.retain(|e| e.key.path != key.path);
+        entries.insert(0, WallpaperCacheEntry { key: key.clone(), dark_top: dark });
+        entries.truncate(WALLPAPER_CACHE_CAP);
+        save_wallpaper_cache(cache_path, &entries);
+    }
     Some((Some(key), dark_top))
 }
 
+/// Resolves the active wallpaper from `~/.config/hypr/wallpaper.conf` and samples
+/// the average perceptual luminance of its top band (`None` if unchanged), using
+/// an on-disk `(path, mtime, size)` cache so startup avoids re-decoding the image.
+fn sample_wallpaper_top_dark(
+    is_dark_theme: bool,
+    prev_key: Option<&WallpaperKey>,
+) -> Option<(Option<WallpaperKey>, Option<bool>)> {
+    let chosen = resolve_active_wallpaper(is_dark_theme)?;
+    sample_wallpaper_file_with(&wallpaper_cache_path(), &chosen, prev_key, compute_wallpaper_top_dark)
+}
+
+/// Bounded worker pool for the bar's async services (avoids spawning one
+/// `tokio-rt-worker` thread per host CPU core on 16+ thread machines).
+const TOKIO_WORKERS: usize = 4;
+
+/// Sets `TOKIO_WORKER_THREADS` before any thread is spawned so `cosmic::app::run`
+/// (which creates iced's default tokio runtime directly) uses `TOKIO_WORKERS`.
+fn configure_tokio_workers() {
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        // SAFETY: invoked once at process startup while single-threaded.
+        unsafe { std::env::set_var("TOKIO_WORKER_THREADS", TOKIO_WORKERS.to_string()) };
+    }
+}
+
 impl Application for Bar {
-    type Executor = executor::Default;
+    type Executor = cosmic::executor::Default;
     type Flags = ();
     type Message = Message;
     const APP_ID: &'static str = "org.lumeos.Bar";
@@ -668,6 +894,16 @@ impl Application for Bar {
 
     fn init(core: Core, _: ()) -> (Self, Task<Message>) {
         let look = read_look();
+        let config = topbar::TopbarConfig::read();
+        let (wallpaper_key, wallpaper_dark_top) =
+            if config.topbar_style == topbar::TopbarStyle::Transparent && config.topbar_tahoe_ink == topbar::TahoeInk::Auto {
+                match lookup_cached_wallpaper_top_dark(look.dark) {
+                    Some((k, dark_top)) => (Some(k), Some(dark_top)),
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
         let mut bar = Bar {
             core,
             sv: services::Services::default(),
@@ -676,56 +912,71 @@ impl Application for Bar {
             outputs: Vec::new(),
             now: chrono::Local::now(),
             look,
-            config: topbar::TopbarConfig::read(),
-            wallpaper_key: None,
-            wallpaper_dark_top: None,
+            config,
+            wallpaper_key,
+            wallpaper_dark_top,
             last_bar_fg: look.fg,
+            first_frame_seen: false,
+            boot_ready: false,
             animations: read_animations(),
             surfaces: surfaces::Registry::default(),
             media: media::State::default(),
             topbar: topbar::Topbar::new(look),
         };
-        bar.topbar.rebuild_glyphs(&ctx!(bar));
-        // Outputs arrive as events; the bar is placed once they settled.
+        bar.surfaces.set_overlays_ready(false);
+        bar.sync_bar_glyphs();
+        hover::set_animated(bar.animations);
+        // Outputs arrive as Wayland events and trigger `place()` immediately
+        // once the preferred (or sole connected) output is known; this timer
+        // is only a fallback when compositor monitor discovery is unavailable.
         let place = cosmic::task::future(async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(PICK_OUTPUT_FALLBACK).await;
             Message::PickOutput
         });
-        // The surfaces made ahead, parked, so the first open is smooth too.
-        let warm = cosmic::task::future(async {
-            tokio::time::sleep(surfaces::WARM_AFTER).await;
-            Message::Surfaces(surfaces::Event::Warm)
+        // Everything not needed for the bar's first frame (overlays, shortcuts,
+        // background services, watchers, wallpaper decode on cache miss, and
+        // staggered prewarms) starts right after `FirstFrame` commits, with this
+        // safety-net timer in case no redraw ever arrives.
+        let boot_fallback = cosmic::task::future(async {
+            tokio::time::sleep(BOOT_READY_FALLBACK).await;
+            Message::BootReady
         });
-        // The Monitor app started hidden once, as shell.qml did: the
-        // pill's first click then only shows it.
-        let monitor = run(topbar::monitor_launch("prewarm"));
-        // The Settings app too (lume-settings prewarm: hidden, its pages
-        // built and read), a while after boot: it reads every page once and
-        // should not compete with the session coming up.
-        let settings = run(async {
-            tokio::time::sleep(SETTINGS_PREWARM_AFTER).await;
-            lume_shell_core::shell::open_settings("prewarm");
-        });
-        let sample_wall = bar.sample_wallpaper();
-        (bar, Task::batch([place, warm, monitor, settings, sample_wall]))
+        (bar, Task::batch([place, boot_fallback]))
     }
 
     fn subscription(&self) -> Subscription<Message> {
+        let detailed_load = self.topbar.load_expanded
+            || self.surfaces.is_open("notifications")
+            || self.surfaces.is_open("procs")
+            || self.surfaces.fps_active();
+        lume_shell_core::system::set_detailed_load(detailed_load);
+        static IS_LUME_COMP: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp);
+        let ready = self.boot_ready;
         Subscription::batch([
-            self.sv.subscription().map(Message::Service),
+            self.sv.subscription_for(ready).map(Message::Service),
             Subscription::run(media_stream),
-            Subscription::run(minute_stream),
-            if self.config.topbar_clock_seconds {
+            if ready { Subscription::run(minute_stream) } else { Subscription::none() },
+            if ready && self.config.topbar_clock_seconds {
                 Subscription::run(clock_second_stream)
             } else {
                 Subscription::none()
             },
-            Subscription::run(settings_stream),
-            Subscription::run(wallpaper_stream),
-            // Light/dark, accent and opacity, live: the bar, every surface and
-            // overlay repaint from `self.look`.
-            lume_ui::theme::subscription().map(Message::Look),
-            self.topbar.subscription(&ctx!(self)),
+            if ready { Subscription::run(settings_stream) } else { Subscription::none() },
+            if ready { Subscription::run(wallpaper_stream) } else { Subscription::none() },
+            if ready && *IS_LUME_COMP {
+                Subscription::run(touch_gesture_stream)
+            } else {
+                Subscription::none()
+            },
+            // Light/dark, accent and opacity, live: initial palette is already
+            // loaded in `init()`, so the live watcher waits until after the first frame.
+            if ready {
+                lume_ui::theme::subscription().map(Message::Look)
+            } else {
+                Subscription::none()
+            },
+            if ready { self.topbar.subscription(&ctx!(self)) } else { Subscription::none() },
             event::listen_with(|event, _, _| match event {
                 Event::PlatformSpecific(PlatformSpecific::Wayland(WlEvent::Output(e, output))) => match e {
                     OutputEvent::Created(info) => Some(Message::Output(info.and_then(|i| i.name), output, true)),
@@ -734,7 +985,17 @@ impl Application for Bar {
                 },
                 _ => None,
             }),
-            self.surfaces.subscription(),
+            if !self.first_frame_seen && self.surface.is_some() {
+                // `listen_with` filters out `RedrawRequested` in iced; `listen_raw`
+                // receives the broadcast right after the bar's first frame draws.
+                event::listen_raw(|event, _, id| match event {
+                    Event::Window(window::Event::RedrawRequested(_)) => Some(Message::FirstFrame(id)),
+                    _ => None,
+                })
+            } else {
+                Subscription::none()
+            },
+            self.surfaces.subscription_for(ready),
         ])
     }
 
@@ -746,49 +1007,62 @@ impl Application for Bar {
         })
     }
 
-    // The active theme is swapped right after these: re-read it a moment later.
+    // Theme updates are already driven live by `lume_ui::theme::subscription()`
+    // (`Message::Look`). Avoid firing a second racing redraw/wallpaper-sample
+    // storm from cosmic-config's uncoalesced per-key notifications.
     fn system_theme_update(&mut self, _keys: &[&'static str], _new: &cosmic::cosmic_theme::Theme) -> Task<Message> {
-        theme_soon()
+        Task::none()
     }
 
     fn system_theme_mode_update(&mut self, _keys: &[&'static str], _new: &cosmic::cosmic_theme::ThemeMode) -> Task<Message> {
-        theme_soon()
+        Task::none()
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Service(update) => {
                 use services::Update;
-                if let Update::hypr(state) = &update {
-                    self.topbar.sync_icons(state);
-                }
+                let icons = match &update {
+                    Update::hypr(state) => self.topbar.sync_icons(state),
+                    Update::tray(state) => {
+                        self.topbar.prune_tray_cache(state);
+                        Task::none()
+                    }
+                    _ => Task::none(),
+                };
                 // The battery and speaker glyphs, and the cards showing them.
                 let glyphs = matches!(update, Update::power(_) | Update::audio(_));
                 let changed = update.name();
                 self.sv.apply(update);
+                let place = if changed == "hypr" && self.surface.is_none() && self.should_place_now() {
+                    self.place()
+                } else {
+                    Task::none()
+                };
                 // The overlays watching it (the OSDs).
                 let overlays = self.surfaces(surfaces::Event::Services(changed));
                 if glyphs {
                     self.last_bar_fg = self.effective_bar_look().fg;
                     self.topbar.rebuild_glyphs(&ctx!(self));
-                    return Task::batch([self.surfaces.remeasure(), overlays]);
+                    return Task::batch([place, self.surfaces.remeasure(), overlays]);
                 }
-                self.sync_bar_glyphs();
-                return overlays;
+                if self.sync_bar_glyphs() {
+                    window::changed(self.surface.as_ref().map(|(bar, _)| *bar));
+                }
+                return Task::batch([place, overlays, icons]);
             }
             Message::Minute => {
                 self.now = chrono::Local::now();
-                self.config = topbar::TopbarConfig::read();
-                self.topbar.read_settings();
-                self.animations = read_animations();
+                let mut ids = self.surfaces.clock_windows();
+                ids.extend(self.surface.as_ref().map(|(bar, _)| *bar));
+                window::changed(ids);
             }
             Message::ClockSecond => {
                 self.now = chrono::Local::now();
+                window::changed(self.surface.as_ref().map(|(bar, _)| *bar));
             }
             Message::SettingsChanged => {
-                self.config = topbar::TopbarConfig::read();
-                self.topbar.read_settings();
-                self.animations = read_animations();
+                self.take_settings();
                 self.sync_bar_glyphs();
                 let close_if_off = if !self.config.island_enabled && self.surfaces.is_open("island") {
                     self.surfaces.close("island")
@@ -805,12 +1079,19 @@ impl Application for Bar {
                 ]);
             }
             Message::WallpaperChanged => {
+                window::changed(None);
                 return self.sample_wallpaper();
             }
             Message::WallpaperSampled(key, dark_top) => {
+                let changed = self.wallpaper_dark_top != dark_top;
                 self.wallpaper_key = key;
                 self.wallpaper_dark_top = dark_top;
-                self.sync_bar_glyphs();
+                let glyphs_changed = self.sync_bar_glyphs();
+                if changed || glyphs_changed {
+                    window::changed(self.surface.iter().chain(self.scrim_surface.iter()).map(|(id, _)| *id));
+                } else {
+                    window::changed(None);
+                }
             }
             Message::Media(s) => {
                 self.media = s;
@@ -818,11 +1099,29 @@ impl Application for Bar {
                 return self.surfaces(surfaces::Event::Services("media"));
             }
             Message::MediaCmd(c) => {
+                window::changed(None);
                 if let Some(tx) = MEDIA_TX.get() {
                     let _ = tx.send(c);
                 }
             }
-            Message::Topbar(m) => return self.topbar.update(m, &ctx!(self)),
+            Message::Topbar(m) => {
+                let task = self.topbar.update(m, &ctx!(self));
+                // What it leaves to main is done in this same update: sent
+                // back as a message, a click waited for every window's view
+                // to be built once more before its popover was even asked for.
+                return match self.topbar.forward.take() {
+                    Some(next) => {
+                        let next = self.update(next);
+                        // Whatever that was, the bar shows it too.
+                        let _ = window::take_changed();
+                        Task::batch([next, task])
+                    }
+                    None => {
+                        window::changed(self.surface.as_ref().map(|(bar, _)| *bar));
+                        task
+                    }
+                };
+            }
             Message::Output(name, output, added) => {
                 self.outputs.retain(|(_, o)| *o != output);
                 if added {
@@ -830,30 +1129,78 @@ impl Application for Bar {
                 }
                 // The overlays' layers follow the outputs.
                 let sync = self.surfaces(surfaces::Event::Sync);
-                if self.surface.is_some() {
+                if self.surface.is_some() || self.should_place_now() {
                     return self.place().chain(sync);
                 }
                 return sync;
             }
-            Message::PickOutput => return self.place(),
-            Message::Press(seg) => {
-                if seg == Seg::Search {
-                    return run(async {
-                        let home = std::env::var("HOME").unwrap_or_default();
-                        let _ = tokio::process::Command::new(format!("{home}/.local/bin/lume-launcher-ui"))
-                            .arg("toggle")
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .spawn();
-                    });
+            Message::PickOutput => {
+                if self.surface.is_some() {
+                    window::changed(None);
+                    return Task::none();
                 }
-                if let Some(name) = seg.popup() {
-                    return self.surfaces(surfaces::Event::Request(surfaces::Request::Toggle(name, Some(seg.id()))));
+                return self.place();
+            }
+            Message::FirstFrame(id) => {
+                window::changed(None);
+                if !self.first_frame_seen && self.surface.as_ref().is_some_and(|(bar, _)| *bar == id) {
+                    self.first_frame_seen = true;
+                    if !self.boot_ready {
+                        return cosmic::task::future(async {
+                            // Let the bar's initial draw/present/commit finish cleanly
+                            // before deferred overlays, shortcuts, and services start.
+                            tokio::time::sleep(Duration::from_millis(16)).await;
+                            Message::BootReady
+                        });
+                    }
                 }
             }
+            Message::BootReady => return self.finish_boot(),
+            Message::Press(seg) => {
+                let boot = if !self.boot_ready { self.finish_boot() } else { Task::none() };
+                if seg == Seg::Search {
+                    return Task::batch([
+                        boot,
+                        run(async {
+                            lume_shell_core::shell::toggle_launcher();
+                        }),
+                    ]);
+                }
+                if let Some(name) = seg.popup() {
+                    return Task::batch([
+                        boot,
+                        self.surfaces(surfaces::Event::Request(surfaces::Request::Toggle(name, Some(seg.id())))),
+                    ]);
+                }
+                return boot;
+            }
             Message::ClosePopup => return self.surfaces.close_all_smooth(&shared!(self)),
-            Message::Surfaces(event) => return self.surfaces(event),
+            Message::Surfaces(event) => {
+                let promote =
+                    !self.boot_ready && matches!(event, surfaces::Event::Ipc(..) | surfaces::Event::Request(..));
+                let boot = if promote { self.finish_boot() } else { Task::none() };
+                return Task::batch([boot, self.surfaces(event)]);
+            }
+            Message::TouchGesture(gesture) => match gesture.kind.as_str() {
+                "edge_bottom_up" => {
+                    return self.surfaces(surfaces::Event::Ipc("open".to_string(), "dock".to_string()));
+                }
+                "edge_top_right_down" => {
+                    return self.surfaces(surfaces::Event::Request(surfaces::Request::Toggle("cc", None)));
+                }
+                "edge_top_left_down" => {
+                    return self.surfaces(surfaces::Event::Request(surfaces::Request::Toggle("notifications", None)));
+                }
+                "swipe_3_up" => {
+                    return self.surfaces(surfaces::Event::Request(surfaces::Request::Toggle("overview", None)));
+                }
+                "pinch_4_in" | "pinch_4_out" => {
+                    return run(async {
+                        lume_shell_core::shell::toggle_launchpad();
+                    });
+                }
+                _ => {}
+            },
             Message::ThemeChanged => {
                 self.look = read_look();
                 self.last_bar_fg = self.effective_bar_look().fg;
@@ -870,7 +1217,9 @@ impl Application for Bar {
                 }
                 return remeasure;
             }
-            Message::Noop | Message::Demo(_) | Message::Shot => {}
+            Message::Noop | Message::Demo(_) | Message::Shot => {
+                window::changed(None);
+            }
         }
         Task::none()
     }
@@ -1035,14 +1384,14 @@ impl Application for Bar {
             }
         };
         // Clicking empty space on the topbar while any modal popup or Dynamic Island is
-        // open dismisses it immediately (buttons/pills capture clicks first).
+        // open dismisses it immediately (buttons/pills capture clicks first). The area is
+        // always there: wrapped only while open, the whole bar's widget tree was thrown
+        // away (every text shaped again, every hover lost) on each open and each close.
+        let bar = cosmic::widget::mouse_area(bar);
         if self.surfaces.any_open() {
-            cosmic::widget::mouse_area(bar)
-                .on_press(Message::ClosePopup)
-                .on_right_press(Message::ClosePopup)
-                .into()
+            bar.on_press(Message::ClosePopup).on_right_press(Message::ClosePopup).into()
         } else {
-            bar
+            bar.into()
         }
     }
 }
@@ -1121,10 +1470,52 @@ fn glyph<M>(name: &'static str, size: f32, color: Color) -> Element<'static, M> 
         .into()
 }
 
-/// Runs a service call, nothing to report back.
-/// How long after the bar starts the Settings app is prewarmed.
+/// How long after the bar's first frame the Monitor, Launchpad and Settings
+/// apps are prewarmed, staggered so startup has no CPU/GPU contention.
+const MONITOR_PREWARM_AFTER: Duration = Duration::from_secs(2);
+const LAUNCHPAD_PREWARM_AFTER: Duration = Duration::from_secs(4);
 const SETTINGS_PREWARM_AFTER: Duration = Duration::from_secs(8);
 
+/// Picks the highest-priority named output from `names` using `preferred`,
+/// then `BAR_SCREENS`, then the first named entry.
+fn pick_preferred_name<'a>(names: &[Option<&'a str>], preferred: Option<&str>) -> Option<&'a str> {
+    let find = |target: &str| names.iter().flatten().copied().find(|&n| n == target);
+    preferred
+        .and_then(find)
+        .or_else(|| BAR_SCREENS.iter().find_map(|&n| find(n)))
+        .or_else(|| names.iter().flatten().copied().next())
+}
+
+/// Decides whether the bar can be placed immediately on startup without
+/// risking a visible jump/flash onto a secondary monitor before the preferred
+/// output arrives:
+/// - Never places on an unnamed `wl_output` (waits for `InfoUpdate` with its name).
+/// - Places immediately when the explicit `preferred` output (or `BAR_SCREENS[0]`
+///   when no explicit preference exists) has arrived.
+/// - Places immediately when compositor `monitors` are known and the highest-priority
+///   connected monitor is already among `outputs` (covers single-monitor machines
+///   and setups where the preferred display is disconnected).
+/// - Otherwise waits for the preferred output, the monitor list, or the fallback timer.
+fn can_place_output(outputs: &[Option<&str>], monitors: &[&str], preferred: Option<&str>) -> bool {
+    let Some(chosen) = pick_preferred_name(outputs, preferred) else {
+        return false;
+    };
+    if preferred == Some(chosen) {
+        return true;
+    }
+    if preferred.is_none() && chosen == BAR_SCREENS[0] {
+        return true;
+    }
+    if !monitors.is_empty() {
+        let mon_opts: Vec<Option<&str>> = monitors.iter().copied().map(Some).collect();
+        if pick_preferred_name(&mon_opts, preferred) == Some(chosen) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Runs a service call, nothing to report back.
 fn run(f: impl std::future::Future<Output = ()> + Send + 'static) -> Task<Message> {
     cosmic::task::future(async move {
         f.await;
@@ -1132,9 +1523,171 @@ fn run(f: impl std::future::Future<Output = ()> + Send + 'static) -> Task<Messag
     })
 }
 
-fn theme_soon() -> Task<Message> {
-    cosmic::task::future(async {
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        Message::ThemeChanged
-    })
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_placement_is_immediate_without_flashing_on_secondary_monitor() {
+        // Unnamed output (OutputEvent::Created(None) before InfoUpdate): never place early.
+        assert!(!can_place_output(&[None], &["Virtual-1"], None));
+
+        // Explicit preferred output arrives first: immediate placement even before monitors arrive.
+        assert!(can_place_output(&[Some("DP-1")], &[], Some("DP-1")));
+
+        // Top fallback (HDMI-A-1) arrives with no explicit preference: immediate placement.
+        assert!(can_place_output(&[Some("HDMI-A-1")], &[], None));
+
+        // Multi-monitor: secondary (eDP-1) arrives before preferred (HDMI-A-1) — must wait so
+        // the bar never flashes on eDP-1 and jumps to HDMI-A-1.
+        assert!(!can_place_output(&[Some("eDP-1")], &[], None));
+        assert!(!can_place_output(&[Some("eDP-1")], &["eDP-1", "HDMI-A-1"], None));
+        assert!(!can_place_output(&[Some("eDP-1")], &["eDP-1", "DP-2"], Some("DP-2")));
+        // As soon as the preferred output arrives, place immediately once.
+        assert!(can_place_output(&[Some("eDP-1"), Some("HDMI-A-1")], &["eDP-1", "HDMI-A-1"], None));
+        assert!(can_place_output(&[Some("eDP-1"), Some("DP-2")], &["eDP-1", "DP-2"], Some("DP-2")));
+
+        // Single-monitor (VM Virtual-1 or laptop eDP-1): once monitors list confirms no
+        // higher-priority display is connected, place immediately without waiting 300 ms.
+        assert!(can_place_output(&[Some("Virtual-1")], &["Virtual-1"], None));
+        assert!(can_place_output(&[Some("eDP-1")], &["eDP-1"], None));
+
+        // Preferred display is disconnected: monitors list proves only eDP-1 exists -> immediate.
+        assert!(can_place_output(&[Some("eDP-1")], &["eDP-1"], Some("HDMI-A-1")));
+    }
+
+    #[test]
+    fn wallpaper_cache_hits_disk_and_invalidates_when_file_replaced_at_same_path() {
+        let dir = std::env::temp_dir().join(format!("lume-bar-wall-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cache = dir.join("wallpaper-top-dark.json");
+        let wall = dir.join("active.png");
+        let wall_s = wall.to_string_lossy().into_owned();
+
+        // 1. Write a dark wallpaper (black 32x32 PNG): cache miss -> decodes once -> dark_top = true.
+        image::RgbImage::from_pixel(32, 32, image::Rgb([10, 12, 16]))
+            .save_with_format(&wall, image::ImageFormat::Png)
+            .unwrap();
+        let mut decodes = 0usize;
+        let first = sample_wallpaper_file_with(&cache, &wall_s, None, |p| {
+            decodes += 1;
+            compute_wallpaper_top_dark(p)
+        });
+        let (first_key, first_dark) = first.expect("initial sample");
+        assert_eq!(first_dark, Some(true));
+        assert_eq!(decodes, 1);
+
+        // 2. Simulate a fresh bar start (prev_key = None): must hit disk cache with ZERO decodes.
+        let second = sample_wallpaper_file_with(&cache, &wall_s, None, |p| {
+            decodes += 1;
+            compute_wallpaper_top_dark(p)
+        });
+        assert_eq!(second, Some((first_key.clone(), Some(true))));
+        assert_eq!(decodes, 1, "unchanged file must hit on-disk cache without decoding");
+
+        // 3. Replace the file at the SAME path with a bright wallpaper (different size/content).
+        // Must miss the cache, re-decode, flip dark_top to false, and update the cache on disk.
+        let mut bright = image::RgbImage::from_pixel(64, 48, image::Rgb([245, 246, 250]));
+        for x in 0..64 {
+            bright.put_pixel(x, 47, image::Rgb([240, 242, (x * 3) as u8]));
+        }
+        bright.save_with_format(&wall, image::ImageFormat::Png).unwrap();
+        let third = sample_wallpaper_file_with(&cache, &wall_s, first_key.as_ref(), |p| {
+            decodes += 1;
+            compute_wallpaper_top_dark(p)
+        });
+        let (third_key, third_dark) = third.expect("replaced file must re-sample");
+        assert_ne!(third_key, first_key);
+        assert_eq!(third_dark, Some(false));
+        assert_eq!(decodes, 2, "replaced file at same path must invalidate cache and decode");
+
+        // 4. Subsequent cold read hits the updated cache entry with zero extra decodes.
+        let fourth = sample_wallpaper_file_with(&cache, &wall_s, None, |p| {
+            decodes += 1;
+            compute_wallpaper_top_dark(p)
+        });
+        assert_eq!(fourth, Some((third_key.clone(), Some(false))));
+        assert_eq!(decodes, 2);
+
+        // 5. Key equality requires BOTH mtime and size to match.
+        let k = third_key.unwrap();
+        assert_eq!(lookup_wallpaper_cache(&cache, &k), Some(false));
+        assert_eq!(
+            lookup_wallpaper_cache(&cache, &WallpaperKey { size: k.size + 1, ..k.clone() }),
+            None,
+            "size change alone must invalidate cache"
+        );
+        assert_eq!(
+            lookup_wallpaper_cache(&cache, &WallpaperKey { mtime_secs: k.mtime_secs + 1, ..k.clone() }),
+            None,
+            "mtime change alone must invalidate cache"
+        );
+        assert_eq!(
+            lookup_wallpaper_cache(&cache, &WallpaperKey { mtime_nanos: k.mtime_nanos.wrapping_add(1), ..k }),
+            None,
+            "subsec mtime change must invalidate cache"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_first_frame_services_and_prewarms_are_deferred() {
+        let (eager, deferred) = services::Services::startup_split();
+        for needed in ["hypr", "power", "audio", "net", "bt", "sys", "tray", "pieces", "notifications"] {
+            assert!(eager.contains(&needed), "{needed} must start eagerly for the bar's first frame");
+        }
+        for bg in ["caffeine", "decorations", "lidswitch", "bluelight", "dim", "focus", "backlight", "airplane", "buds", "phones", "cast", "alerts"] {
+            assert!(deferred.contains(&bg), "{bg} does not draw on the bar's first frame and must be deferred");
+        }
+        assert!(MONITOR_PREWARM_AFTER >= Duration::from_secs(2));
+        assert!(LAUNCHPAD_PREWARM_AFTER > MONITOR_PREWARM_AFTER);
+        assert!(SETTINGS_PREWARM_AFTER > LAUNCHPAD_PREWARM_AFTER);
+    }
+
+    #[test]
+    fn launcher_warm_signal_writes_warm_line_to_socket() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("lume-bar-warm-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let sock = dir.join("lume-launcher-ui.sock");
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+
+            let reader = tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = String::new();
+                stream.read_to_string(&mut buf).await.unwrap();
+                buf
+            });
+
+            notify_launcher_warm_at(&sock).await;
+            let got = tokio::time::timeout(Duration::from_secs(1), reader).await.unwrap().unwrap();
+            assert_eq!(got, "warm\n");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+}
+
+fn launcher_socket_path() -> std::path::PathBuf {
+    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    std::path::PathBuf::from(dir).join("lume-launcher-ui.sock")
+}
+
+async fn notify_launcher_warm_at(path: &std::path::Path) {
+    use tokio::io::AsyncWriteExt;
+    for attempt in 0..6 {
+        if let Ok(mut stream) = tokio::net::UnixStream::connect(path).await {
+            let _ = stream.write_all(b"warm\n").await;
+            return;
+        }
+        if attempt < 5 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
 }

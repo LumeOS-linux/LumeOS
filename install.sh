@@ -35,6 +35,7 @@ DO_PURGE=0
 BINARIES=(
   lume-bar
   lume-launcher-ui
+  lume-launchpad
   lume-launcherd
   lume-settings
   lume-monitor
@@ -49,6 +50,7 @@ BINARIES=(
 
 HELPER_SCRIPTS=(
   lume-doctor
+  lume-dpms
   pick-path.py
   setup-icons.sh
   normalize-theme-icons.py
@@ -59,11 +61,14 @@ HELPER_SCRIPTS=(
 
 PATH_BIN_SCRIPTS=(
   lume-doctor
+  lume-dpms
   toggle-theme
   lume-accent-sync
 )
 
 SYSTEMD_UNITS=(
+  lume.slice
+  lume-ui.slice
   lume-bar.service
   lume-launcherd.service
   lume-accent-sync.service
@@ -528,7 +533,7 @@ prepare_from_release() {
   fi
 
   local tarball="lumeos-x86_64-linux.tar.zst"
-  local sums="SHA256SUMS"
+  local sums="SHA256SUMS.txt"
 
   info "Fetching ${base_url}/${tarball}"
   curl -fL --retry 3 --progress-bar -o "${WORK_TMP}/${tarball}" "${base_url}/${tarball}" \
@@ -538,7 +543,7 @@ prepare_from_release() {
   curl -fsSL --retry 3 -o "${WORK_TMP}/${sums}" "${base_url}/${sums}" \
     || die "Failed to download ${sums} for checksum verification."
 
-  # Verify only the tarball entry from SHA256SUMS
+  # Verify only the tarball entry from SHA256SUMS.txt
   (
     cd "${WORK_TMP}"
     grep -E "[[:space:]](\./)?${tarball}$" "${sums}" > "${sums}.tarball" \
@@ -719,6 +724,8 @@ install_systemd_units() {
 
   if [[ "$installed" -eq 0 ]]; then
     warn "No systemd user units found in ${ASSETS_ROOT}/systemd"
+  elif has_cmd systemctl && systemctl --user show-environment >/dev/null 2>&1; then
+    systemctl --user daemon-reload 2>/dev/null || true
   fi
 }
 

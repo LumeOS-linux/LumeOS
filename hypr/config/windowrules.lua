@@ -64,7 +64,7 @@ for _, m in ipairs(floatApps) do hl.window_rule({ match = m, float = true }) end
 
 -- Float all new windows by default (Super+T toggles tiling per window) and center them.
 hl.window_rule({ name = "float-by-default", match = { class = ".*" }, float = true })
-hl.window_rule({ match = { float = true }, move = "50% 50%" })
+hl.window_rule({ name = "center-floating", match = { float = true, pin = false }, center = true })
 
 -- Common dialogs and portal pickers
 local modalMatches = {
@@ -201,4 +201,30 @@ hl.layer_rule({
     name    = "lume-plume-visible",
     match   = { namespace = "^(lume_plume_visible)$" },
     no_anim = true,
+})
+
+-- Fullscreen Launchpad grid overlay (low alpha threshold preserves translucent backdrop blur).
+hl.layer_rule({
+    name         = "lume-launchpad",
+    match        = { namespace = "^(lume_launchpad)$" },
+    blur         = true,
+    ignore_alpha = 0.05,
+    no_anim      = true,
+})
+
+-- Display identify badges and multi-monitor arrange wizard overlays.
+hl.layer_rule({
+    name         = "lume-display-identify",
+    match        = { namespace = "^(lume_display_identify)$" },
+    blur         = true,
+    ignore_alpha = 0.1,
+    no_anim      = true,
+})
+
+hl.layer_rule({
+    name         = "lume-arrange-wizard",
+    match        = { namespace = "^(lume_arrange_wizard)$" },
+    blur         = true,
+    ignore_alpha = 0.1,
+    no_anim      = true,
 })

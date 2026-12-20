@@ -369,6 +369,5 @@ pub async fn copy_address(value: String) {
     if value.is_empty() {
         return;
     }
-    // Out of the bar's cgroup, no pipe of the bar's: wl-copy outlives both.
-    crate::detached::launch("wl-copy", ["--", value.as_str()]);
+    crate::detached::copy_text(&value);
 }

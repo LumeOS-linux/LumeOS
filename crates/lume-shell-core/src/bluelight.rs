@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Night Light ("BlueLight"): mirrors `~/.config/lumeos/bluelight.json`
-//! and writes updates atomically through [`lume_settings_core::store::Store`].
-//!
-//! Writer mode: the QML shell (`BlueLight.qml`) still owns `hyprsunset` and
-//! the schedule timer (since `hyprsunset` holds an exclusive CTM lock in the
-//! compositor). This service only reads the persisted JSON state via inotify
-//! and writes back user changes while preserving unknown keys.
+//! Night Light ("BlueLight"): mirrors `~/.config/lumeos/bluelight.json`,
+//! writes updates atomically through [`lume_settings_core::store::Store`],
+//! and drives `wlsunset` / `hyprsunset` according to manual toggle and
+//! schedule windows.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use lume_settings_core::store::{self, Store};
-use lume_settings_core::watch as file_watch;
+use crate::file_watch;
 use serde_json::{Map, Number, Value};
+use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
 
 use crate::hypr::publish;
@@ -123,7 +123,180 @@ fn write_key_at(path: &Path, key: &str, value: Value) -> Result<(), store::Error
     })
 }
 
-/// Starts the `bluelight.json` watcher and publishes state on every change.
+/// Parses `"HH:MM"` (24-hour clock) into minutes since midnight (`0..1440`).
+pub fn parse_hhmm(s: &str) -> Option<u16> {
+    let trimmed = s.trim();
+    let (h_str, m_str) = trimmed.split_once(':')?;
+    if h_str.is_empty()
+        || m_str.is_empty()
+        || m_str.contains(':')
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let h: u16 = h_str.parse().ok()?;
+    let m: u16 = m_str.parse().ok()?;
+    if h >= 24 || m >= 60 {
+        return None;
+    }
+    Some(h * 60 + m)
+}
+
+/// Returns true when `now_min` (minutes since midnight, `0..1440`) falls inside
+/// `[on_time, off_time)`, supporting overnight windows such as `21:00..07:00`.
+pub fn is_in_schedule_window(now_min: u16, on_time: &str, off_time: &str) -> bool {
+    let (Some(on), Some(off)) = (parse_hhmm(on_time), parse_hhmm(off_time)) else {
+        return false;
+    };
+    if on == off {
+        return false;
+    }
+    if on < off {
+        now_min >= on && now_min < off
+    } else {
+        now_min >= on || now_min < off
+    }
+}
+
+/// Computes the target color temperature (Kelvin) for `state` at `now_min`,
+/// or `None` when Night Light should be off.
+pub fn effective_temperature(state: &State, now_min: u16) -> Option<u32> {
+    let active = state.enabled
+        || (state.schedule_enabled && is_in_schedule_window(now_min, &state.on_time, &state.off_time));
+    active.then(|| state.temp())
+}
+
+fn local_minutes_since_midnight() -> u16 {
+    // SAFETY: `libc::tm` is POD and `localtime_r` is thread-safe.
+    unsafe {
+        let secs = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&secs, &mut tm).is_null() {
+            return 0;
+        }
+        let h = tm.tm_hour.clamp(0, 23) as u16;
+        let m = tm.tm_min.clamp(0, 59) as u16;
+        h * 60 + m
+    }
+}
+
+#[derive(Debug, Clone)]
+enum SunsetBackend {
+    Wlsunset(PathBuf),
+    Hyprsunset(PathBuf),
+}
+
+fn find_in_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(bin);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn detect_backend() -> Option<SunsetBackend> {
+    if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp {
+        find_in_path("wlsunset")
+            .map(SunsetBackend::Wlsunset)
+            .or_else(|| find_in_path("hyprsunset").map(SunsetBackend::Hyprsunset))
+    } else {
+        find_in_path("hyprsunset")
+            .map(SunsetBackend::Hyprsunset)
+            .or_else(|| find_in_path("wlsunset").map(SunsetBackend::Wlsunset))
+    }
+}
+
+struct SunsetRunner {
+    applied_temp: Option<u32>,
+    child: Option<Child>,
+    warned_missing: bool,
+}
+
+impl SunsetRunner {
+    fn new() -> Self {
+        Self { applied_temp: None, child: None, warned_missing: false }
+    }
+
+    async fn stop_child(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+        }
+    }
+
+    async fn sync(&mut self, target_temp: Option<u32>) {
+        if target_temp == self.applied_temp {
+            return;
+        }
+        self.stop_child().await;
+        self.applied_temp = target_temp;
+
+        let Some(temp) = target_temp else {
+            return;
+        };
+
+        let Some(backend) = detect_backend() else {
+            if !self.warned_missing {
+                self.warned_missing = true;
+                log::warn!("bluelight: neither wlsunset nor hyprsunset found in PATH");
+            }
+            return;
+        };
+
+        let mut cmd = match &backend {
+            SunsetBackend::Wlsunset(bin) => {
+                // wlsunset requires high_temp > low_temp; temp + 1 holds a constant target.
+                let mut c = Command::new(bin);
+                c.args(["-t", &temp.to_string(), "-T", &(temp.saturating_add(1)).to_string()]);
+                c
+            }
+            SunsetBackend::Hyprsunset(bin) => {
+                let mut c = Command::new(bin);
+                c.args(["-t", &temp.to_string()]);
+                c
+            }
+        };
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        match crate::tied::spawn(cmd) {
+            Ok(child) => {
+                log::debug!("bluelight: started {:?} at {temp}K", backend);
+                self.child = Some(child);
+            }
+            Err(err) => {
+                log::warn!("bluelight: failed to spawn {:?}: {err}", backend);
+            }
+        }
+    }
+}
+
+fn make_schedule_tick(enabled: bool) -> Option<tokio::time::Interval> {
+    if !enabled {
+        return None;
+    }
+    let start = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut iv = tokio::time::interval_at(start, Duration::from_secs(60));
+    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    Some(iv)
+}
+
+async fn next_schedule_tick(iv: &mut Option<tokio::time::Interval>) {
+    match iv.as_mut() {
+        Some(interval) => {
+            interval.tick().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Starts the `bluelight.json` watcher, publishes state on every change, and
+/// drives `wlsunset`/`hyprsunset` (evaluating schedule windows every 60 s).
 ///
 /// Watches the parent directory via inotify so atomic rename writes keep
 /// firing without any polling timer.
@@ -131,35 +304,56 @@ pub fn spawn() -> watch::Receiver<State> {
     let (tx, rx) = watch::channel(State::default());
     let path = default_path();
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let watch_path = path.clone();
-    if let Err(err) = std::thread::Builder::new()
-        .name("lume-bluelight".into())
-        .spawn(move || {
-            if let Err(e) = file_watch::watch_file(&watch_path, || {
-                let _ = ev_tx.send(());
-            }) {
-                log::warn!("bluelight: watching {}: {e}", watch_path.display());
-            }
-        })
-    {
-        log::warn!("bluelight: watcher thread failed: {err}");
-    }
+    tokio::spawn(file_watch::watch_to_channel("bluelight", path.clone(), ev_tx, || ()));
 
     tokio::spawn(async move {
         let mut st = Store::open(&path);
-        if st.is_read() {
-            publish(&tx, state_from_store(&st));
-        }
-        while ev_rx.recv().await.is_some() {
-            while ev_rx.try_recv().is_ok() {}
-            if tx.is_closed() {
-                break;
+        let mut current = if st.is_read() {
+            let s = state_from_store(&st);
+            publish(&tx, s.clone());
+            s
+        } else {
+            State::default()
+        };
+
+        let mut runner = SunsetRunner::new();
+        runner.sync(effective_temperature(&current, local_minutes_since_midnight())).await;
+
+        let mut schedule_tick = make_schedule_tick(current.schedule_enabled);
+
+        loop {
+            tokio::select! {
+                _ = tx.closed() => break,
+                ev = ev_rx.recv() => {
+                    if ev.is_none() {
+                        break;
+                    }
+                    while ev_rx.try_recv().is_ok() {}
+                    if tx.is_closed() {
+                        break;
+                    }
+                    match st.reload() {
+                        Ok(()) => {
+                            let prev_sched = current.schedule_enabled;
+                            current = state_from_store(&st);
+                            if current.schedule_enabled != prev_sched {
+                                schedule_tick = make_schedule_tick(current.schedule_enabled);
+                            }
+                            publish(&tx, current.clone());
+                            runner.sync(effective_temperature(&current, local_minutes_since_midnight())).await;
+                        }
+                        Err(e) => log::warn!("bluelight: reload failed: {e}"),
+                    }
+                }
+                () = next_schedule_tick(&mut schedule_tick) => {
+                    if tx.is_closed() {
+                        break;
+                    }
+                    runner.sync(effective_temperature(&current, local_minutes_since_midnight())).await;
+                }
             }
-            match st.reload() {
-                Ok(()) => publish(&tx, state_from_store(&st)),
-                Err(e) => log::warn!("bluelight: reload failed: {e}"),
-            }
         }
+        runner.sync(None).await;
     });
     rx
 }
@@ -299,5 +493,51 @@ mod tests {
         ));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schedule_window_handles_overnight_same_day_and_invalid() {
+        // Overnight window: 21:00..07:00
+        assert!(!is_in_schedule_window(20 * 60 + 59, "21:00", "07:00"));
+        assert!(is_in_schedule_window(21 * 60, "21:00", "07:00"));
+        assert!(is_in_schedule_window(23 * 60 + 59, "21:00", "07:00"));
+        assert!(is_in_schedule_window(0, "21:00", "07:00"));
+        assert!(is_in_schedule_window(6 * 60 + 59, "21:00", "07:00"));
+        assert!(!is_in_schedule_window(7 * 60, "21:00", "07:00"));
+        assert!(!is_in_schedule_window(12 * 60, "21:00", "07:00"));
+
+        // Same-day window: 09:00..17:30
+        assert!(!is_in_schedule_window(8 * 60 + 59, "09:00", "17:30"));
+        assert!(is_in_schedule_window(9 * 60, "09:00", "17:30"));
+        assert!(is_in_schedule_window(12 * 60, "09:00", "17:30"));
+        assert!(is_in_schedule_window(17 * 60 + 29, "09:00", "17:30"));
+        assert!(!is_in_schedule_window(17 * 60 + 30, "09:00", "17:30"));
+
+        // Equal / invalid times
+        assert!(!is_in_schedule_window(21 * 60, "21:00", "21:00"));
+        assert!(!is_in_schedule_window(22 * 60, "25:00", "07:00"));
+        assert!(!is_in_schedule_window(22 * 60, "21:60", "07:00"));
+        assert!(!is_in_schedule_window(22 * 60, "invalid", "07:00"));
+
+        // Effective temperature evaluation
+        let scheduled = State {
+            enabled: false,
+            intensity: 0.5,
+            schedule_enabled: true,
+            on_time: "21:00".into(),
+            off_time: "07:00".into(),
+        };
+        assert_eq!(effective_temperature(&scheduled, 22 * 60), Some(4150));
+        assert_eq!(effective_temperature(&scheduled, 3 * 60), Some(4150));
+        assert_eq!(effective_temperature(&scheduled, 14 * 60), None);
+
+        let manual = State { enabled: true, schedule_enabled: false, ..scheduled };
+        assert_eq!(effective_temperature(&manual, 14 * 60), Some(4150));
+    }
+
+    #[tokio::test]
+    async fn schedule_timer_is_disarmed_when_schedule_disabled() {
+        assert!(make_schedule_tick(false).is_none());
+        assert!(make_schedule_tick(true).is_some());
     }
 }

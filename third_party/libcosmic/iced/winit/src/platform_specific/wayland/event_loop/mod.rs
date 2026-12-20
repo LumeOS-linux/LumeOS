@@ -24,7 +24,7 @@ use crate::{
 };
 
 use cctk::{
-    cosmic_protocols::corner_radius::v1::client::cosmic_corner_radius_manager_v1::CosmicCornerRadiusManagerV1, sctk::reexports::calloop_wayland_source::WaylandSource, toplevel_info::ToplevelInfoState
+    cosmic_protocols::corner_radius::v1::client::cosmic_corner_radius_manager_v1::CosmicCornerRadiusManagerV1, sctk::reexports::calloop_wayland_source::WaylandSource
 };
 use cctk::{
     sctk::{
@@ -44,13 +44,15 @@ use cctk::{
         shell::{WaylandSurface, wlr_layer::LayerShell, xdg::XdgShell},
         shm::Shm,
     },
-    toplevel_management::ToplevelManagerState,
 };
 use raw_window_handle::HasDisplayHandle;
+use smithay_clipboard::reader::{self, Reader};
 use state::{FrameStatus, SctkWindow, send_event};
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     fmt::Debug,
+    rc::Rc,
 };
 use log::error;
 use wayland_backend::client::Backend;
@@ -71,6 +73,58 @@ pub struct SctkEventLoop {
     pub(crate) state: SctkState,
 }
 
+/// lume: hands the clipboards what comes in for them, so that they do not wake
+/// up for all the rest.
+struct HandOver;
+
+impl calloop::EventSource for HandOver {
+    type Event = ();
+    type Metadata = ();
+    type Ret = ();
+    type Error = calloop::Error;
+
+    const NEEDS_EXTRA_LIFECYCLE_EVENTS: bool = true;
+
+    fn before_sleep(
+        &mut self,
+    ) -> calloop::Result<Option<(calloop::Readiness, calloop::Token)>> {
+        reader::hand_over();
+
+        Ok(None)
+    }
+
+    // There is nothing of its own to wait for.
+
+    fn process_events<F: FnMut((), &mut ())>(
+        &mut self,
+        _: calloop::Readiness,
+        _: calloop::Token,
+        _: F,
+    ) -> calloop::Result<calloop::PostAction> {
+        Ok(calloop::PostAction::Continue)
+    }
+
+    fn register(
+        &mut self,
+        _: &mut calloop::Poll,
+        _: &mut calloop::TokenFactory,
+    ) -> calloop::Result<()> {
+        Ok(())
+    }
+
+    fn reregister(
+        &mut self,
+        _: &mut calloop::Poll,
+        _: &mut calloop::TokenFactory,
+    ) -> calloop::Result<()> {
+        Ok(())
+    }
+
+    fn unregister(&mut self, _: &mut calloop::Poll) -> calloop::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub enum Error {
     Calloop(calloop::Error),
@@ -78,6 +132,18 @@ pub enum Error {
     NoDisplayHandle,
     NoWaylandDisplay,
 }
+
+/// lume: the display of the windows, for as long as this is held.
+///
+/// The thread of the surfaces works on the connection of winit, which closed it
+/// as soon as its loop ended, whatever that thread was doing: it destroyed what
+/// it had on a display that was already freed. Whoever ends last closes it now.
+struct KeepOpen(#[allow(dead_code)] OwnedDisplayHandle);
+
+// SAFETY: `SctkEventLoop::new` makes it of a Wayland display only. That of winit
+// holds nothing but a `wayland_client::Connection`, which is `Send` and `Sync`,
+// and the thread does nothing with it but drop it.
+unsafe impl Send for KeepOpen {}
 
 impl SctkEventLoop {
     pub(crate) fn new(
@@ -103,10 +169,21 @@ impl SctkEventLoop {
             Backend::from_foreign_display(wayland_dh.display.as_ptr().cast())
         };
         let connection = Connection::from_backend(backend);
+        let keep_open = KeepOpen(display);
+
+        // lume: before any clipboard is made.
+        let reader = Reader::new();
 
         let (action_tx, action_rx) = calloop::channel::channel();
         let res: std::thread::JoinHandle<Result<(), Error>> =
             std::thread::spawn(move || {
+                // The first of all, so that it is the last to be dropped: the
+                // rest is destroyed on the display.
+                let _keep_open = keep_open;
+                let _reader = reader;
+                let connection = connection;
+                let is_over = Rc::new(Cell::new(false));
+
                 let _display = connection.display();
                 let (globals, event_queue) =
                     registry_queue_init(&connection).map_err(Error::Global)?;
@@ -116,9 +193,11 @@ impl SctkEventLoop {
 
                 let qh = event_queue.handle();
                 let registry_state = RegistryState::new(&globals);
+                crate::platform_specific::wayland::motion::bind(&globals, &qh);
 
+                let no_more_actions = is_over.clone();
                 _ = loop_handle
-                .insert_source(action_rx, |event, _, state| {
+                .insert_source(action_rx, move |event, _, state| {
                     match event {
                         calloop::channel::Event::Msg(e) => match e {
                             crate::platform_specific::Action::Action(a) => {
@@ -153,29 +232,31 @@ impl SctkEventLoop {
                                     old.destroy();
                                 }
                                 _ = state.pending_blur.remove(&id);
-                                // TODO clean up popups matching the window.
+                                _ = state.pending_corner_radius.remove(&id);
                                 if let Some(pos) = state
                                     .windows
                                     .iter()
                                     .position(|window| id == window.id)
                                 {
+                                    let surface = state.windows[pos]
+                                        .wl_surface(&state.connection);
+                                    let had_popups =
+                                        state.close_popups(&surface);
                                     let w = state.windows.remove(pos);
-                                    for subsurface_id in state
-                                        .subsurfaces
-                                        .iter()
-                                        .enumerate()
-                                        .filter_map(|(i, s)| {
-                                            (winit::window::WindowId::from_raw(
+                                    state.frame_status.retain(|surface, _| {
+                                        winit::window::WindowId::from_raw(
+                                            surface.as_ptr() as usize,
+                                        ) != w.window.id()
+                                    });
+                                    for s in take_where(
+                                        &mut state.subsurfaces,
+                                        |s| {
+                                            winit::window::WindowId::from_raw(
                                                 s.instance.parent.id().as_ptr()
                                                     as usize,
-                                            ) == w.window.id())
-                                            .then_some(i)
-                                        })
-                                        .collect::<Vec<_>>()
-                                    {
-                                        let s = state
-                                            .subsurfaces
-                                            .remove(subsurface_id);
+                                            ) == w.window.id()
+                                        },
+                                    ) {
                                         crate::subsurface_widget::remove_iced_subsurface(
                                             &s.instance.wl_surface,
                                         );
@@ -183,7 +264,15 @@ impl SctkEventLoop {
                                             SctkEvent::SubsurfaceEvent( crate::sctk_event::SubsurfaceEventVariant::Destroyed(s.instance) )
                                         );
                                     }
+                                    if had_popups {
+                                        send_event(&state.events_sender, &state.proxy,
+                                            SctkEvent::PopupsClosed(w.window)
+                                        );
+                                    }
                                 }
+                                // After the window: a live one whose radius
+                                // goes is square in the next frame it sends.
+                                _ = state.corner_radii.remove(&id);
                             }
                             crate::platform_specific::Action::SetCursor(
                                 surface,
@@ -232,8 +321,17 @@ impl SctkEventLoop {
                                     *e = FrameStatus::Ready;
                                 }
                             }
-                            crate::platform_specific::Action::Dropped(id) => {
-                                _ = state.destroyed.remove(&id.inner());
+                            crate::platform_specific::Action::DrawNow(id) => {
+                                state::draw_now(
+                                    &mut state.frame_status,
+                                    &id,
+                                );
+                            }
+                            crate::platform_specific::Action::GiveUp(id) => {
+                                state.give_up_layer(&id);
+                            }
+                            crate::platform_specific::Action::Dropped(surface) => {
+                                state.surface_dropped(&surface);
                             }
                             crate::platform_specific::Action::SetImeAllowed(allowed) => {
                                 if let Some(text_input) = state.text_input.as_ref() {
@@ -316,6 +414,7 @@ impl SctkEventLoop {
                         },
                         calloop::channel::Event::Closed => {
                             log::info!("Calloop channel closed.");
+                            no_more_actions.set(true);
                         }
                     }
                 })
@@ -331,6 +430,12 @@ impl SctkEventLoop {
                 let _wayland_source_dispatcher = event_loop
                     .handle()
                     .register_dispatcher(wayland_dispatcher.clone())
+                    .unwrap();
+
+                // After the source above: it gets ready to read first.
+                _ = event_loop
+                    .handle()
+                    .insert_source(HandOver, |_, _, _| {})
                     .unwrap();
 
                 let (viewporter_state, fractional_scaling_manager) =
@@ -379,19 +484,16 @@ impl SctkEventLoop {
                         session_lock: None,
                         overlap_notify: OverlapNotifyV1::bind(&globals, &qh)
                             .ok(),
-                        toplevel_info: ToplevelInfoState::try_new(
-                            &registry_state,
-                            &qh,
-                        ),
+                        // lume: nobody here asks about other windows, and to
+                        // be told of them wakes every app each time any of
+                        // them changes its title, its focus or its geometry.
+                        toplevel_info: None,
                         corner_radius_manager: registry_state.bind_one::<CosmicCornerRadiusManagerV1, _, _>(
                             &qh,
                             1..=2,
                             (),
                         ).ok(),
-                        toplevel_manager: ToplevelManagerState::try_new(
-                            &registry_state,
-                            &qh,
-                        ),
+                        toplevel_manager: None,
                         inhibitor_manager: registry_state.bind_one::<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1, _, _>(
                             &qh,
                             1..=1,
@@ -409,7 +511,6 @@ impl SctkEventLoop {
                         inhibited: false,
                         _cursor_surface: None,
                         _multipool: None,
-                        outputs: Vec::new(),
                         seats: Vec::new(),
                         windows: Vec::new(),
                         blur_surfaces: HashMap::new(),
@@ -429,7 +530,6 @@ impl SctkEventLoop {
                         events_sender: winit_event_sender,
                         proxy,
                         id_map: Default::default(),
-                        to_commit: HashMap::new(),
                         destroyed: HashSet::new(),
                         pending_popup: Default::default(),
                         activation_token_ctr: 0,
@@ -504,6 +604,11 @@ impl SctkEventLoop {
 
                 log::info!("SCTK setup complete.");
                 loop {
+                    // lume: the program is ending, with no window left.
+                    if is_over.get() {
+                        return Ok(());
+                    }
+
                     match state
                         .state
                         .events_sender
@@ -577,7 +682,9 @@ impl SctkEventLoop {
                         }
                         wake_up = true;
 
-                        _ = s.frame(&state.state.queue_handle, s.clone());
+                        // lume: a frame callback is asked for with the frame
+                        // (`pre_present_notify`). One asked for here as well went out
+                        // with whatever was committed first, the frame before.
                         _ = state.state.frame_status.remove(&id);
                         _ = state.state.events_sender.unbounded_send(
                             Control::Winit(
@@ -607,5 +714,33 @@ impl SctkEventLoop {
         } else {
             Ok(action_tx)
         }
+    }
+}
+
+/// lume: takes out all that `is_taken` picks, and leaves the rest as it was.
+fn take_where<T>(
+    items: &mut Vec<T>,
+    is_taken: impl FnMut(&T) -> bool,
+) -> Vec<T> {
+    let (taken, rest) = items.drain(..).partition(is_taken);
+    *items = rest;
+    taken
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_takes_all_of_its_subsurfaces_and_no_other() {
+        // Each with the window it is in.
+        let mut subsurfaces = vec![("a", 1), ("b", 1), ("c", 2), ("d", 1)];
+
+        let gone = take_where(&mut subsurfaces, |(_, window)| *window == 1);
+        assert_eq!(gone, [("a", 1), ("b", 1), ("d", 1)]);
+        assert_eq!(subsurfaces, [("c", 2)]);
+
+        assert!(take_where(&mut subsurfaces, |(_, w)| *w == 3).is_empty());
+        assert_eq!(subsurfaces, [("c", 2)]);
     }
 }

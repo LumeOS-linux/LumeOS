@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# bench/vm-lock <command...>: run a command holding the shared lumeos-dev VM lock
+# and running bench/vm-guard.sh before and after.
+set -u
+LOCK_FILE="${LUME_VM_LOCK:-/tmp/lume-vm.lock}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+GUARD="${LUME_VM_GUARD:-$SCRIPT_DIR/vm-guard.sh}"
+LABEL="${1:-unknown}"
+
+exec 8>"$LOCK_FILE"
+flock 8
+
+if [ "${LUME_VM_SKIP_GUARD:-0}" != "1" ] && [ -x "$GUARD" ]; then
+  "$GUARD" pre "$LABEL" || exit $?
+  trap '"$GUARD" post "$LABEL" || true' EXIT
+fi
+
+"$@"
+rc=$?
+exit "$rc"

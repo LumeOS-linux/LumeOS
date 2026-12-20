@@ -32,6 +32,10 @@ pub struct Svg<H = Handle> {
 
     /// The border radius for the svg
     pub border_radius: [f32; 4],
+
+    /// lume: whether the [`Svg`] is moved to the nearest pixel and rasterized
+    /// at its very size, as it should be unless it is on its way.
+    pub snap: bool,
 }
 
 impl Svg<Handle> {
@@ -43,6 +47,7 @@ impl Svg<Handle> {
             rotation: Radians(0.0),
             opacity: 1.0,
             border_radius: [0.0; 4],
+            snap: true,
         }
     }
 

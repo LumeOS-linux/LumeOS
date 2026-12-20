@@ -30,6 +30,8 @@ const GAP: f32 = 8.0;
 const BLEED: f32 = 32.0;
 const LAYER_H: u32 = 460;
 const DEFAULT_LIFE: Duration = Duration::from_millis(7000);
+/// When a banner's exit is over, counted from its start.
+const EXIT_DONE: Duration = Duration::from_millis(anim::EXIT + 20);
 
 const BASE_CARD_H: f32 = 76.0;
 const ACTIONS_ROW_H: f32 = 36.0;
@@ -79,9 +81,14 @@ impl Overlay for IslandToasts {
     const NAMESPACE: &'static str = "lume_island_banner";
     const PIECE: Option<&'static str> = Some("notifications");
     const HIDE_UNDER: &'static [&'static str] = &["notifications", "cc", "island"];
+    const SERVICES: &'static [&'static str] = &[];
 
     fn outputs(&self) -> Vec<String> {
-        self.monitors.clone()
+        self.monitors
+            .iter()
+            .filter(|m| !self.keys_on(m).is_empty())
+            .cloned()
+            .collect()
     }
 
     fn geometry(&self, screen: &Screen) -> Geometry {
@@ -199,11 +206,16 @@ impl Overlay for IslandToasts {
 
     fn view<'a>(&'a self, output: &str, shared: &Shared<'a>) -> Element<'a, Msg> {
         let now = Instant::now();
+        let base = Duration::from_millis(anim::BASE);
+        let mut busy = false;
         let look = kit::obsidian_popup_look(&shared.look, 1.0);
         let width = shared.config.notification_width;
         let mut col: Vec<Element<'a, Msg>> = Vec::new();
         for key in self.keys_on(output) {
             let Some((banner, latest)) = self.banner_of(&key) else { continue };
+            if now.duration_since(banner.born) < base || banner.exit_at.is_some() {
+                busy = true;
+            }
             let reveal = self.reveal(banner, now);
             let h = card_height(latest);
             let card = banner_card(&look, &key, output, latest, &banner.draft, width, h);
@@ -224,31 +236,18 @@ impl Overlay for IslandToasts {
                     .into(),
             );
         }
-        container(widget::column::with_children(col).width(width))
+        let body = container(widget::column::with_children(col).width(width))
             .padding(Padding { top: TOP_GAP, right: BLEED, left: BLEED, bottom: 0.0 })
             .width(Length::Fill)
-            .align_x(Alignment::Center)
-            .into()
+            .align_x(Alignment::Center);
+        lume_ui::pace::paced(body, busy, |_| Msg::Tick)
     }
 
     fn subscription(&self) -> Subscription<Msg> {
         let state = Subscription::run(state_stream);
-        let tick = if self.banners.values().any(|b| b.exit_at.is_some()) || self.animating() {
-            cosmic::iced::time::every(Duration::from_millis(30)).map(|_| Msg::Tick)
-        } else if !self.banners.is_empty() {
-            cosmic::iced::time::every(Duration::from_millis(250)).map(|_| Msg::Tick)
-        } else {
-            Subscription::none()
-        };
+        // Per-window `lume_ui::pace::paced` draws the motion; this ends lives and exits.
+        let tick = super::toasts::wake_at(self.next_due()).map(|()| Msg::Tick);
         Subscription::batch([state, tick])
-    }
-
-    fn animating(&self) -> bool {
-        let now = Instant::now();
-        let base = Duration::from_millis(anim::BASE);
-        self.banners
-            .values()
-            .any(|b| now.duration_since(b.born) < base || b.exit_at.is_some())
     }
 }
 
@@ -561,6 +560,11 @@ fn action_btn<'a>(
 }
 
 impl IslandToasts {
+    /// The next moment `reap` has something to do (toasts.rs).
+    fn next_due(&self) -> Option<Instant> {
+        self.banners.values().filter_map(|b| b.exit_at.map(|at| at + EXIT_DONE).or(b.deadline)).min()
+    }
+
     fn banner_width(&self) -> f32 {
         if self.card_w > 0.0 {
             self.card_w
@@ -600,12 +604,16 @@ impl IslandToasts {
 
     fn sync(&mut self, now: Instant) {
         if self.disabled {
-            self.banners.clear();
+            for (key, screen) in drop_unlisted(&mut self.banners, &HashSet::new()) {
+                notifications::send(Command::HoldPopup { key, screen, held: false });
+            }
             return;
         }
         let actionable = |p: &&notifications::Popup| p.members.first().is_some_and(|n| n.is_island_actionable());
         let keys: HashSet<&str> = self.state.popups.iter().filter(actionable).map(|p| p.key.as_str()).collect();
-        self.banners.retain(|k, _| keys.contains(k.as_str()));
+        for (key, screen) in drop_unlisted(&mut self.banners, &keys) {
+            notifications::send(Command::HoldPopup { key, screen, held: false });
+        }
 
         for p in self.state.popups.iter().filter(actionable) {
             let life = p
@@ -674,11 +682,10 @@ impl IslandToasts {
         for k in expired {
             self.start_exit(&k, now);
         }
-        let done = Duration::from_millis(anim::EXIT + 20);
         let finished: Vec<String> = self
             .banners
             .iter()
-            .filter(|(_, b)| b.exit_at.is_some_and(|at| now.duration_since(at) >= done))
+            .filter(|(_, b)| b.exit_at.is_some_and(|at| now.duration_since(at) >= EXIT_DONE))
             .map(|(k, _)| k.clone())
             .collect();
         for k in finished {
@@ -738,6 +745,23 @@ fn state_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
             }
         }
     })
+}
+
+/// Removes banners absent from `keep` and returns every `(key, screen)` hold
+/// they still had outstanding so the caller can release them.
+fn drop_unlisted(banners: &mut HashMap<String, Banner>, keep: &HashSet<&str>) -> Vec<(String, String)> {
+    let mut released = Vec::new();
+    banners.retain(|k, b| {
+        if keep.contains(k.as_str()) {
+            true
+        } else {
+            for output in &b.held_sent {
+                released.push((k.clone(), output.clone()));
+            }
+            false
+        }
+    });
+    released
 }
 
 #[cfg(test)]
@@ -805,10 +829,54 @@ mod tests {
         assert!(!t.banners.contains_key("sys"));
         assert!(t.banners.contains_key("whatsapp"));
         assert!(t.banners["whatsapp"].deadline.is_some());
+        assert_eq!(t.next_due(), Some(now + DEFAULT_LIFE));
 
         // Typing a reply holds the banner open (clears deadline).
         t.banners.get_mut("whatsapp").unwrap().draft = "On my way!".into();
         t.sync(now + Duration::from_secs(1));
         assert!(t.banners["whatsapp"].deadline.is_none());
+        assert_eq!(t.next_due(), None);
+    }
+
+    #[test]
+    fn drop_unlisted_releases_holds_on_retain_and_disabled() {
+        let now = Instant::now();
+        let mut t = IslandToasts { animations: true, monitors: vec!["DP-1".into()], ..Default::default() };
+        let chat = |key: &str| Popup {
+            key: key.into(),
+            screen: "DP-1".into(),
+            members: vec![Arc::new(notif(key, vec![("inline-reply", "Reply")]))],
+            count: 1,
+            touched: 1,
+        };
+        t.state.popups = vec![chat("whatsapp"), chat("signal")];
+        t.sync(now);
+        t.banners.get_mut("whatsapp").unwrap().held_sent =
+            HashSet::from(["DP-1".to_string(), "HDMI-1".to_string()]);
+        t.banners.get_mut("signal").unwrap().held_sent = HashSet::from(["DP-1".to_string()]);
+
+        // Dropping one banner releases only its holds.
+        let keep = HashSet::from(["signal"]);
+        let mut released = drop_unlisted(&mut t.banners, &keep);
+        released.sort();
+        assert_eq!(
+            released,
+            vec![("whatsapp".to_string(), "DP-1".to_string()), ("whatsapp".to_string(), "HDMI-1".to_string())]
+        );
+        assert!(!t.banners.contains_key("whatsapp"));
+        assert!(t.banners.contains_key("signal"));
+
+        // Disabling releases all remaining holds and empties banners.
+        let released_all = drop_unlisted(&mut t.banners, &HashSet::new());
+        assert_eq!(released_all, vec![("signal".to_string(), "DP-1".to_string())]);
+        assert!(t.banners.is_empty());
+
+        // Exercise disabled sync path as well.
+        t.sync(now);
+        assert_eq!(t.banners.len(), 2);
+        t.banners.get_mut("whatsapp").unwrap().held_sent.insert("DP-1".into());
+        t.disabled = true;
+        t.sync(now);
+        assert!(t.banners.is_empty());
     }
 }

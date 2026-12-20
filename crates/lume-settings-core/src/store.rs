@@ -14,8 +14,11 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The settings file of the current user.
 pub fn default_path() -> PathBuf {
@@ -173,6 +176,7 @@ impl Store {
         if !self.read {
             return Err(Error::NotRead);
         }
+        let _lock = lock_for_write(&self.path)?;
         let mut current = match read_object(&self.path) {
             Ok(m) => m,
             // Gone since we read it (or never there, with allow_create):
@@ -195,6 +199,24 @@ impl Store {
     }
 }
 
+/// Acquires an exclusive advisory `flock` on a `.{name}.lock` sibling file so
+/// concurrent writers across threads and processes serialize their
+/// read-modify-write-rename cycle.
+fn lock_for_write(path: &Path) -> std::io::Result<std::fs::File> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("settings.json");
+    let lock_path = dir.join(format!(".{name}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    file.lock()?;
+    Ok(file)
+}
+
 fn read_object(path: &Path) -> Result<Map<String, Value>, Error> {
     let raw = std::fs::read_to_string(path)?;
     match serde_json::from_str::<Value>(&raw) {
@@ -210,7 +232,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("settings.json");
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
     let result = (|| {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
@@ -284,5 +307,41 @@ mod tests {
         assert_eq!(v["hypr_layout"]["workspaceLimit"], 8);
         assert_eq!(v["other"], true);
         assert_eq!(s.object("hypr_input").and_then(|o| o.get("kbLayout")), Some(&json!("br")));
+    }
+
+    #[test]
+    fn concurrent_write_with_preserves_all_keys() {
+        let d = tmpdir("concurrent");
+        let p = d.join("settings.json");
+        std::fs::write(&p, "{}\n").unwrap();
+
+        let threads = 8;
+        let per_thread = 25;
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let path = p.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut s = Store::open(&path);
+                for i in 0..per_thread {
+                    s.write_with(|m| {
+                        m.insert(format!("t{t}_k{i}"), json!(t * 1000 + i));
+                    })
+                    .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let obj = v.as_object().expect("settings.json must be a JSON object");
+        assert_eq!(obj.len(), threads * per_thread);
+        for t in 0..threads {
+            for i in 0..per_thread {
+                assert_eq!(obj.get(&format!("t{t}_k{i}")), Some(&json!(t * 1000 + i)));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
