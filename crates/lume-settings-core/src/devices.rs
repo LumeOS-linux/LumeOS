@@ -1230,7 +1230,7 @@ mod tests {
 
     #[test]
     fn pipe_to_command_wl_copy_does_not_wait_for_inherited_stderr_and_other_programs_keep_stderr() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::symlink;
 
         struct Cleanup {
             dir: PathBuf,
@@ -1256,19 +1256,21 @@ mod tests {
         let bg_pid_file = dir.join("daemon.pid");
         let _cleanup = Cleanup { dir: dir.clone(), bg_pid_file: bg_pid_file.clone() };
 
+        // Symlink `wl-copy` to `/bin/sh` instead of writing a freshly created
+        // executable script so parallel test forks cannot hold a write fd to
+        // the target inode and trigger Linux ETXTBSY (os error 26).
         let fake_wl_copy = dir.join("wl-copy");
+        symlink("/bin/sh", &fake_wl_copy).unwrap();
         // Emulate wl-copy: read stdin, spawn a background holder that inherits
         // stderr, and exit 0 immediately.
         let script = format!(
-            "#!/bin/sh\ncat > '{}'\nsleep 20 </dev/null >/dev/null &\necho $! > '{}'\nexit 0\n",
+            "cat > '{}'\nsleep 20 </dev/null >/dev/null &\necho $! > '{}'\nexit 0\n",
             out_file.display(),
             bg_pid_file.display(),
         );
-        std::fs::write(&fake_wl_copy, script).unwrap();
-        std::fs::set_permissions(&fake_wl_copy, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let started = Instant::now();
-        pipe_to_command(fake_wl_copy.to_str().unwrap(), &[], b"relay-token-abc")
+        pipe_to_command(fake_wl_copy.to_str().unwrap(), &["-c", &script], b"relay-token-abc")
             .expect("wl-copy mock should succeed immediately");
         assert!(
             started.elapsed() < Duration::from_secs(2),
