@@ -37,14 +37,14 @@ use cosmic::cctk::wayland_client::protocol::wl_output::WlOutput;
 use cosmic::iced::advanced::text as atext;
 use cosmic::iced::core::event::PlatformSpecific;
 use cosmic::iced::core::event::wayland::{Event as WlEvent, LayerEvent, OutputEvent};
-use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{IcedOutput, SctkLayerSurfaceSettings};
+use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{IcedMargin, IcedOutput, SctkLayerSurfaceSettings};
 use cosmic::iced::platform_specific::shell::commands::blur::blur as set_blur_region;
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface,
 };
 use cosmic::iced::widget::{pin, stack};
 use cosmic::iced::{
-    Alignment, Background, Border, Color, ContentFit, Event, Length, Limits, Padding, Point, Rectangle, Shadow, Size,
+    Alignment, Background, Border, Color, ContentFit, Event, Length, Limits, Padding, Point, Rectangle, Size,
     Subscription, Vector, event, keyboard, mouse, window,
 };
 use cosmic::widget::{self, container};
@@ -176,6 +176,26 @@ enum Row {
     Sep,
 }
 
+/// What a layer of its own shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Over {
+    Menu,
+    Gallery,
+    Notice,
+}
+
+/// A layer showing a menu, the gallery or a notice over a screen.
+struct Overlay {
+    kind: Over,
+    /// The screen's surface it is over.
+    owner: window::Id,
+    /// The card, in the screen's surface's coordinates.
+    card: Rectangle,
+    /// The layer, in the same coordinates.
+    area: Rectangle,
+    id: window::Id,
+}
+
 struct Menu {
     surface: window::Id,
     rect: Rectangle,
@@ -266,6 +286,7 @@ struct Desktop {
     system: widgets::Load,
     notice: Option<(window::Id, String, u64)>,
     notice_seq: u64,
+    overlays: Vec<Overlay>,
 }
 
 impl Application for Desktop {
@@ -307,6 +328,7 @@ impl Application for Desktop {
             system: widgets::Load::default(),
             notice: None,
             notice_seq: 0,
+            overlays: Vec::new(),
         };
         (app, Task::none())
     }
@@ -358,7 +380,7 @@ impl Application for Desktop {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.on_message(message);
-        Task::batch([task, self.sync_glass()])
+        Task::batch([task, self.sync_overlays(), self.sync_glass()])
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -366,6 +388,9 @@ impl Application for Desktop {
     }
 
     fn view_window(&self, id: window::Id) -> Element<'_, Message> {
+        if let Some(o) = self.overlays.iter().find(|o| o.id == id) {
+            return self.overlay_view(o);
+        }
         match self.screens.iter().position(|s| s.surface == Some(id)) {
             Some(i) => self.screen_view(i, id),
             None => widget::Space::new().into(),
@@ -377,6 +402,18 @@ impl Desktop {
     fn on_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Output(event, output) => self.on_output(event, output),
+            Message::LayerDone(id) if self.overlays.iter().any(|o| o.id == id) => {
+                // The compositor closed a menu's, the gallery's or a notice's
+                // layer: what it showed is closed with it.
+                if let Some(o) = self.overlays.iter().position(|o| o.id == id).map(|at| self.overlays.remove(at)) {
+                    match o.kind {
+                        Over::Menu => self.menu = None,
+                        Over::Gallery => self.gallery = None,
+                        Over::Notice => self.notice = None,
+                    }
+                }
+                Task::none()
+            }
             Message::LayerDone(id) => {
                 // The compositor closed it (its output went away): forget it and
                 // what was on it, a new one comes with the output.
@@ -781,14 +818,8 @@ impl Desktop {
             }
             mouse::Event::ButtonPressed(button) if status == event::Status::Ignored => {
                 let Some(at) = cursor_on(id) else { return Task::none() };
-                // A click on a menu's or the gallery's own card, between its
-                // buttons, does nothing; outside it, it only closes it.
-                let size = self.screens[i].size;
-                let on_menu = self.menu.as_ref().is_some_and(|m| m.surface == id && m.rect.contains(at));
-                let on_gallery = self.gallery == Some(id) && size.is_some_and(|s| gallery_rect(s).contains(at));
-                if on_menu || on_gallery {
-                    return Task::none();
-                }
+                // The menu and the gallery are layers of their own: a click on
+                // the desktop is outside them, and only closes them.
                 if self.menu.take().is_some() | self.gallery.take().is_some() {
                     return Task::none();
                 }
@@ -1121,22 +1152,108 @@ impl Desktop {
 
     /// The cards of screen `i`, where the glass goes.
     fn cards(&self, i: usize) -> Vec<Rectangle> {
-        let surface = self.screens[i].surface;
-        let mut out: Vec<Rectangle> = self.widget_rects(i).into_iter().map(|(w, rect)| self.widget_rect(w.id, rect)).collect();
-        if let Some(m) = self.menu.as_ref().filter(|m| Some(m.surface) == surface) {
-            out.push(m.rect);
+        // The menu, the gallery and a notice have glass of their own, on
+        // their own layers: only the widgets' is asked here.
+        self.widget_rects(i).into_iter().map(|(w, rect)| self.widget_rect(w.id, rect)).collect()
+    }
+
+    // --- Menu, gallery and notice: layers of their own --------------------
+
+    /// What is open over each screen, as (what, the screen's surface, the
+    /// card on it).
+    fn wanted_overlays(&self) -> Vec<(Over, window::Id, Rectangle)> {
+        let size_of = |on: window::Id| self.screen_of(on).and_then(|i| self.screens[i].size);
+        let mut out = Vec::new();
+        if let Some(m) = &self.menu {
+            out.push((Over::Menu, m.surface, m.rect));
         }
-        if let (Some(g), Some(size)) = (self.gallery, self.screens[i].size)
-            && Some(g) == surface
+        if let Some(g) = self.gallery
+            && let Some(size) = size_of(g)
         {
-            out.push(gallery_rect(size));
+            out.push((Over::Gallery, g, gallery_rect(size)));
         }
-        if let (Some((on, ..)), Some(size)) = (&self.notice, self.screens[i].size)
-            && Some(*on) == surface
+        if let Some((on, ..)) = &self.notice
+            && let Some(size) = size_of(*on)
         {
-            out.push(notice_rect(size));
+            out.push((Over::Notice, *on, notice_rect(size)));
         }
         out
+    }
+
+    /// One layer for each card open: on `Layer::Bottom`, mapped after the
+    /// screen's own surface, so above it and its icons and widgets, which
+    /// the compositor's glass then blurs (drawn on the screen's surface, the
+    /// card could only have shown them sharp through it). Sized to the card
+    /// and its shadow, in the same frame as the screen's surface (both keep
+    /// out of the space the bar takes).
+    fn sync_overlays(&mut self) -> Task<Message> {
+        let wanted = self.wanted_overlays();
+        let mut tasks = Vec::new();
+        self.overlays.retain(|o| {
+            let keep = wanted.iter().any(|(k, on, card)| *k == o.kind && *on == o.owner && *card == o.card);
+            if !keep {
+                tasks.push(destroy_layer_surface(o.id));
+            }
+            keep
+        });
+        for (kind, owner, card) in wanted {
+            if self.overlays.iter().any(|o| o.kind == kind) {
+                continue;
+            }
+            let Some(i) = self.screen_of(owner) else { continue };
+            let Some(size) = self.screens[i].size else { continue };
+            let area = overlay_area(card, size);
+            let inner = Rectangle::new(Point::new(card.x - area.x, card.y - area.y), card.size());
+            let id = window::Id::unique();
+            tasks.push(get_layer_surface(SctkLayerSurfaceSettings {
+                id,
+                layer: Layer::Bottom,
+                keyboard_interactivity: KeyboardInteractivity::None,
+                anchor: Anchor::TOP | Anchor::LEFT,
+                output: IcedOutput::Output(self.screens[i].output.clone()),
+                namespace: NAMESPACE.to_string(),
+                margin: IcedMargin { top: area.y as i32, right: 0, bottom: 0, left: area.x as i32 },
+                size: Some((Some(area.width as u32), Some(area.height as u32))),
+                exclusive_zone: 0,
+                // Only the card takes the pointer (a notice, nothing): the
+                // shadow around it is the desktop's.
+                input_zone: Some(if kind == Over::Notice { Vec::new() } else { vec![inner] }),
+                size_limits: Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0),
+                ..Default::default()
+            }));
+            // Asked before the layer exists: set when it is made, once.
+            tasks.push(set_blur_region(id, Some(vec![inner])).discard());
+            self.overlays.push(Overlay { kind, owner, card, area, id });
+        }
+        Task::batch(tasks)
+    }
+
+    fn overlay_view(&self, o: &Overlay) -> Element<'_, Message> {
+        let p = self.palette;
+        let card: Element<'_, Message> = match o.kind {
+            Over::Menu => match &self.menu {
+                Some(m) => self.menu_view(m),
+                None => widget::Space::new().into(),
+            },
+            Over::Gallery => self.gallery_view(),
+            Over::Notice => match &self.notice {
+                Some((_, text, _)) => {
+                    let r = o.card;
+                    let body = container(lume_ui::text::body(text.as_str()).class(cosmic::style::Text::Color(p.fg)))
+                        .width(r.width)
+                        .height(r.height)
+                        .padding([0.0, lume_ui::shell::card::CARD_PAD])
+                        .center_y(r.height);
+                    lume_ui::shell::card::card(body, p, r.width)
+                }
+                None => widget::Space::new().into(),
+            },
+        };
+        let at = Point::new(o.card.x - o.area.x, o.card.y - o.area.y);
+        stack![widget::Space::new().width(o.area.width).height(o.area.height), pin(card).position(at)]
+            .width(o.area.width)
+            .height(o.area.height)
+            .into()
     }
 
     fn sync_glass(&mut self) -> Task<Message> {
@@ -1167,7 +1284,7 @@ impl Desktop {
     // --- Views ----------------------------------------------------------
 
     fn screen_view(&self, i: usize, id: window::Id) -> Element<'_, Message> {
-        let Some((size, arr, placed)) = self.arrangement(i) else { return widget::Space::new().into() };
+        let Some((_, arr, placed)) = self.arrangement(i) else { return widget::Space::new().into() };
         let p = self.palette;
         let data = widgets::Data { now: self.now, system: &self.system, palette: p, pt: *PT };
         let mut layers: Vec<Element<'_, Message>> = vec![widget::Space::new().width(Length::Fill).height(Length::Fill).into()];
@@ -1207,26 +1324,6 @@ impl Desktop {
                 .position(r.position())
                 .into(),
             );
-        }
-        if let Some((on, text, _)) = &self.notice
-            && *on == id
-        {
-            let r = notice_rect(size);
-            let body = container(lume_ui::text::body(text.as_str()).class(cosmic::style::Text::Color(p.fg)))
-                .width(r.width)
-                .height(r.height)
-                .padding([0.0, lume_ui::shell::card::CARD_PAD])
-                .center_y(r.height);
-            layers.push(pin(lume_ui::shell::card::card(body, p, r.width)).position(r.position()).into());
-        }
-        if let Some(g) = self.gallery
-            && g == id
-        {
-            let r = gallery_rect(size);
-            layers.push(pin(self.gallery_view()).position(r.position()).into());
-        }
-        if let Some(m) = self.menu.as_ref().filter(|m| m.surface == id) {
-            layers.push(pin(self.menu_view(m)).position(m.rect.position()).into());
         }
         stack(layers).width(Length::Fill).height(Length::Fill).into()
     }
@@ -1306,19 +1403,13 @@ impl Desktop {
                 }
             })
             .collect();
-        let card = p.card;
-        container(widget::column::with_children(rows))
-            .padding(tm::CARD_PAD)
-            .width(m.rect.width)
-            .height(m.rect.height)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(Background::Color(card.bg)),
-                text_color: Some(p.fg),
-                border: Border { radius: tm::CARD_RADIUS.into(), width: 1.0, color: card.edge },
-                shadow: Shadow { color: card.shadow, offset: Vector::new(0.0, 10.0), blur_radius: 24.0 },
-                ..Default::default()
-            })))
-            .into()
+        // The shell's card (`lume_ui::shell::card`, whose corner is the menus'
+        // `tokens::menu::CARD_RADIUS`), with the rows inset by the menus' pad.
+        lume_ui::shell::card::card(
+            container(widget::column::with_children(rows)).padding(tm::CARD_PAD).width(m.rect.width).height(m.rect.height),
+            p,
+            m.rect.width,
+        )
     }
 
     fn gallery_view(&self) -> Element<'_, Message> {
@@ -1404,22 +1495,36 @@ fn notice_rect(screen: Size) -> Rectangle {
     Rectangle::new(Point::new(((screen.width - NOTICE.width) / 2.0).round(), MARGIN), NOTICE)
 }
 
-/// A menu row: nothing at rest, the shell's row hover under the pointer.
+/// A menu row as the shell's menus have it (the dock's, the tray's: one
+/// plate in the accent under the pointer, at once, `menu_plate::AT_ONCE`,
+/// its text in the ink over the accent); nothing at rest.
 fn row_class(p: Palette) -> cosmic::style::Button {
-    let style = move |bg: Option<Color>| {
+    let style = move |lit: bool| {
         let mut s = widget::button::Style::new();
-        s.background = bg.map(Background::Color);
+        s.background = lit.then_some(Background::Color(p.accent));
         s.border_radius = tm::HIGHLIGHT_RADIUS.into();
-        s.text_color = Some(p.fg);
-        s.icon_color = Some(p.fg);
+        let ink = if lit { p.fg_on_accent } else { p.fg };
+        s.text_color = Some(ink);
+        s.icon_color = Some(ink);
         s
     };
     cosmic::style::Button::Custom {
-        active: Box::new(move |_, _| style(None)),
-        disabled: Box::new(move |_| style(None)),
-        hovered: Box::new(move |_, _| style(Some(p.card.row_hover))),
-        pressed: Box::new(move |_, _| style(Some(p.card.row_pressed))),
+        active: Box::new(move |_, _| style(false)),
+        disabled: Box::new(move |_| style(false)),
+        hovered: Box::new(move |_, _| style(true)),
+        pressed: Box::new(move |_, _| style(true)),
     }
+}
+
+/// The layer a card is shown on: the card with room for its shadow
+/// (`tokens::card`), kept on the screen.
+fn overlay_area(card: Rectangle, screen: Size) -> Rectangle {
+    let pad = lume_ui::tokens::card::SHADOW_BLUR + lume_ui::tokens::card::SHADOW_Y;
+    let x0 = (card.x - pad).max(0.0).floor();
+    let y0 = (card.y - pad).max(0.0).floor();
+    let x1 = (card.x + card.width + pad).min(screen.width).ceil();
+    let y1 = (card.y + card.height + pad).min(screen.height).ceil();
+    Rectangle::new(Point::new(x0, y0), Size::new((x1 - x0).max(1.0), (y1 - y0).max(1.0)))
 }
 
 fn settings_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {

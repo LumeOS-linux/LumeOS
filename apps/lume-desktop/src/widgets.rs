@@ -267,19 +267,25 @@ fn grid<'a, M: Clone + 'static>(d: &Data, row_h: f32) -> Element<'a, M> {
 /// A meter: a label, its percent, and a track filled that far.
 fn meter<'a, M: Clone + 'static>(label: &str, value: u8, p: Palette) -> Element<'a, M> {
     let (track, fill) = (p.card.track, p.accent);
-    let filled = u16::from(value.clamp(1, 100));
-    let bar = widget::row::with_children(vec![
-        container(widget::Space::new())
-            .width(Length::FillPortion(filled))
-            .height(6.0)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(Background::Color(fill)),
-                border: Border { radius: 3.0.into(), ..Default::default() },
-                ..Default::default()
-            })))
-            .into(),
-        widget::Space::new().width(Length::FillPortion(101 - filled)).into(),
-    ]);
+    let (filled, empty) = fill_parts(value);
+    let mut parts: Vec<Element<'a, M>> = Vec::new();
+    if filled > 0 {
+        parts.push(
+            container(widget::Space::new())
+                .width(Length::FillPortion(filled))
+                .height(6.0)
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(Background::Color(fill)),
+                    border: Border { radius: 3.0.into(), ..Default::default() },
+                    ..Default::default()
+                })))
+                .into(),
+        );
+    }
+    if empty > 0 {
+        parts.push(widget::Space::new().width(Length::FillPortion(empty)).height(6.0).into());
+    }
+    let bar = widget::row::with_children(parts).height(6.0);
     let bar = container(bar).width(Length::Fill).class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
         background: Some(Background::Color(track)),
         border: Border { radius: 3.0.into(), ..Default::default() },
@@ -298,21 +304,37 @@ fn meter<'a, M: Clone + 'static>(label: &str, value: u8, p: Palette) -> Element<
     .into()
 }
 
+/// The filled and empty parts of a meter's track, out of 100: nothing
+/// filled at 0 %, nothing empty at 100 %.
+fn fill_parts(value: u8) -> (u16, u16) {
+    let v = u16::from(value.min(100));
+    (v, 100 - v)
+}
+
 fn system_view<'a, M: Clone + 'static>(span: Span, d: &Data) -> Element<'a, M> {
     let p = d.palette;
     let s = d.system;
-    let mut rows: Vec<Element<'a, M>> = vec![
-        ink(text::headline(Kind::System.name(d.pt).to_string()), p.fg).into(),
-        widget::Space::new().height(Length::Fill).into(),
-        meter("CPU", s.cpu, p),
-        meter(if d.pt { "Memória" } else { "Memory" }, s.mem, p),
-    ];
+    let mut meters: Vec<Element<'a, M>> = vec![meter("CPU", s.cpu, p), meter(if d.pt { "Memória" } else { "Memory" }, s.mem, p)];
     if span != Span::S
         && let Some(gpu) = s.gpu
     {
-        rows.push(meter("GPU", gpu, p));
+        meters.push(meter("GPU", gpu, p));
     }
-    widget::column::with_children(rows).spacing(8.0).into()
+    // Small: the meters one under the other. Medium is as tall and twice as
+    // wide: side by side, so a third one (the GPU) fits under the title.
+    let meters: Element<'a, M> = match span {
+        Span::S => widget::column::with_children(meters).spacing(8.0).into(),
+        _ => widget::row::with_children(meters.into_iter().map(|m| container(m).width(Length::Fill).into()).collect::<Vec<_>>())
+            .spacing(8.0)
+            .into(),
+    };
+    widget::column::with_children(vec![
+        ink(text::headline(Kind::System.name(d.pt).to_string()), p.fg).into(),
+        widget::Space::new().height(Length::Fill).into(),
+        meters,
+    ])
+    .spacing(8.0)
+    .into()
 }
 
 #[cfg(test)]
@@ -330,6 +352,14 @@ mod tests {
         let feb = month_grid(NaiveDate::from_ymd_opt(2026, 2, 1).unwrap());
         assert_eq!(feb.len(), 4);
         assert_eq!(feb[3][6], Some(28));
+    }
+
+    #[test]
+    fn a_meter_is_empty_at_zero_and_full_at_a_hundred() {
+        assert_eq!(fill_parts(0), (0, 100));
+        assert_eq!(fill_parts(37), (37, 63));
+        assert_eq!(fill_parts(100), (100, 0));
+        assert_eq!(fill_parts(250), (100, 0));
     }
 
     #[test]
