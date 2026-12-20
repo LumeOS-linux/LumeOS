@@ -628,11 +628,18 @@ impl std::fmt::Display for OperationError {
 }
 
 impl Operation {
-    /// Progress line for UI display, honoring slow/finishing phases
-    /// (`Syncing`, `RollingBack`, `Finishing` -> `"Finishing…"`).
+    /// Progress line for UI display:
+    /// - `"Finishing…"` only once the operation has entered `ControllerState::Finishing`
+    ///   (past the point of no return — never mid-copy during periodic `Syncing`).
+    /// - `"Restoring files…"` during `ControllerPhase::RollingBack`.
+    /// - Normal operation text (with percentage and source/destination names) during
+    ///   both `Transfer` and `Syncing`.
     pub fn pending_text_for(&self, ratio: f32, controller: &Controller) -> String {
-        if controller.is_slow_phase() {
+        if controller.is_finishing() {
             return "Finishing…".to_string();
+        }
+        if controller.phase() == ControllerPhase::RollingBack {
+            return "Restoring files…".to_string();
         }
         self.pending_text(ratio, controller.state())
     }

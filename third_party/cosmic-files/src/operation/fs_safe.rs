@@ -895,3 +895,183 @@ pub fn is_case_only_same_file_rename(from: &Path, to: &Path) -> bool {
         true
     }
 }
+
+/// Linux `statfs::f_type` magic values for removable, FUSE, or network
+/// filesystems that should always use chunked writeback on large copies.
+pub const NTFS3_SUPER_MAGIC: u64 = 0x7366_746e;
+pub const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+pub const CIFS_SUPER_MAGIC: u64 = 0xff53_4d42;
+pub const SMB2_SUPER_MAGIC: u64 = 0xfe53_4d42;
+pub const NFS_SUPER_MAGIC: u64 = 0x6969;
+pub const UDF_SUPER_MAGIC: u64 = 0x1501_3346;
+pub const ISOFS_SUPER_MAGIC: u64 = 0x9660;
+
+/// Returns `true` for filesystem types that are typically removable, slow,
+/// FUSE-backed, or networked and should always sync large copies in chunks.
+pub const fn is_always_chunk_fs_magic(fs_magic: u64) -> bool {
+    matches!(
+        fs_magic,
+        MSDOS_SUPER_MAGIC
+            | EXFAT_SUPER_MAGIC
+            | NTFS3_SUPER_MAGIC
+            | FUSE_SUPER_MAGIC
+            | CIFS_SUPER_MAGIC
+            | SMB2_SUPER_MAGIC
+            | NFS_SUPER_MAGIC
+            | UDF_SUPER_MAGIC
+            | ISOFS_SUPER_MAGIC
+    )
+}
+
+/// Sustained writeback throughput threshold (150 MiB/s) above which a
+/// non-removable local filesystem is classified as a fast NVMe/SSD and skips
+/// mid-copy chunk waits so 4 GB copies stay within <= 3% of baseline.
+pub const FAST_DISK_THRESHOLD_BPS: u64 = 150 * 1024 * 1024;
+
+/// Returns `true` when flushing `bytes` took `elapsed` at or above
+/// [`FAST_DISK_THRESHOLD_BPS`].
+pub const fn is_fast_chunk_sync(bytes: u64, elapsed: std::time::Duration) -> bool {
+    let nanos = elapsed.as_nanos();
+    if nanos == 0 {
+        return true;
+    }
+    (bytes as u128).saturating_mul(1_000_000_000)
+        >= (FAST_DISK_THRESHOLD_BPS as u128).saturating_mul(nanos)
+}
+
+/// Policy deciding whether large streaming copies to a destination device use
+/// 32 MiB chunked writeback or native OS writeback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevSyncPolicy {
+    /// Always use 32 MiB chunked sync (removable/USB/MMC media, FAT/exFAT/NTFS/FUSE/network FS,
+    /// or a local drive whose measured chunk writeback fell below `FAST_DISK_THRESHOLD_BPS`).
+    AlwaysChunk,
+    /// Fast non-removable local disk (`ext4`/`btrfs`/`xfs` on NVMe/SSD): skip mid-copy waits.
+    Fast,
+    /// Not yet measured: probe the first 2 chunks (~64 MiB); promote to `Fast` if sustained
+    /// writeback reaches `FAST_DISK_THRESHOLD_BPS`, otherwise lock to `AlwaysChunk`.
+    Probe,
+}
+
+/// Linux `dev_t` major/minor extraction matching `<bits/sysmacros.h>`.
+#[cfg(target_os = "linux")]
+pub const fn dev_major(dev: u64) -> u32 {
+    (((dev & 0x0000_0000_000f_ff00) >> 8) | ((dev & 0xffff_f000_0000_0000) >> 32)) as u32
+}
+
+#[cfg(target_os = "linux")]
+pub const fn dev_minor(dev: u64) -> u32 {
+    ((dev & 0x0000_0000_0000_00ff) | ((dev & 0x0000_0fff_fff0_0000) >> 12)) as u32
+}
+
+/// Returns `true` when a canonicalized `/sys/devices/...` block device path
+/// sits on a USB or MMC/SD bus (covers USB flash drives, SD cards, and external
+/// USB enclosures that report `removable == 0` in SCSI inquiry).
+pub fn is_removable_sysfs_realpath(real: &Path) -> bool {
+    real.components().any(|c| {
+        let Some(s) = c.as_os_str().to_str() else {
+            return false;
+        };
+        s.starts_with("usb") || s.starts_with("mmc")
+    })
+}
+
+/// Parses `/proc/self/mountinfo` content to find the `/dev/...` mount source
+/// backing `major:minor` (needed for anonymous superblocks such as `btrfs`
+/// where `st_dev` is `0:<minor>`).
+pub fn parse_mountinfo_device_for_dev(mountinfo: &str, major: u32, minor: u32) -> Option<String> {
+    let needle = format!("{major}:{minor}");
+    for line in mountinfo.lines() {
+        let mut fields = line.split(' ');
+        let Some(_mnt_id) = fields.next() else { continue };
+        let Some(_parent_id) = fields.next() else { continue };
+        let Some(dev) = fields.next() else { continue };
+        if dev != needle {
+            continue;
+        }
+        let mut found_sep = false;
+        for f in &mut fields {
+            if f == "-" {
+                found_sep = true;
+                break;
+            }
+        }
+        if !found_sep {
+            continue;
+        }
+        let Some(_fs_type) = fields.next() else { continue };
+        let Some(source) = fields.next() else { continue };
+        if source.starts_with("/dev/") {
+            return Some(source.replace("\\040", " "));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn sysfs_block_dir_is_removable(block_dir: &Path, depth: u8) -> bool {
+    let real = fs::canonicalize(block_dir).unwrap_or_else(|_| block_dir.to_path_buf());
+    if is_removable_sysfs_realpath(&real) {
+        return true;
+    }
+    let read_rem = |p: PathBuf| {
+        fs::read_to_string(p)
+            .ok()
+            .is_some_and(|s| s.trim() == "1")
+    };
+    if read_rem(real.join("removable"))
+        || real.parent().is_some_and(|p| read_rem(p.join("removable")))
+    {
+        return true;
+    }
+    if depth > 0
+        && let Ok(entries) = fs::read_dir(real.join("slaves"))
+    {
+        for entry in entries.flatten() {
+            if sysfs_block_dir_is_removable(&entry.path(), depth - 1) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Determines the initial chunk-sync policy for the destination file's
+/// filesystem and backing block device (called at most once per `st_dev` per
+/// copy operation).
+#[cfg(target_os = "linux")]
+pub fn initial_dev_sync_policy_for_fd(fd: std::os::unix::io::RawFd, st_dev: u64) -> DevSyncPolicy {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut stfs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(fd, &mut stfs) } == 0
+        && is_always_chunk_fs_magic(stfs.f_type as u64)
+    {
+        return DevSyncPolicy::AlwaysChunk;
+    }
+
+    let (mut maj, mut min) = (dev_major(st_dev), dev_minor(st_dev));
+    if maj == 0
+        && let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo")
+        && let Some(source) = parse_mountinfo_device_for_dev(&mountinfo, maj, min)
+        && let Ok(meta) = fs::metadata(&source)
+    {
+        let rdev = meta.rdev();
+        maj = dev_major(rdev);
+        min = dev_minor(rdev);
+    }
+
+    if maj != 0 {
+        let sys_path = PathBuf::from(format!("/sys/dev/block/{maj}:{min}"));
+        if sysfs_block_dir_is_removable(&sys_path, 4) {
+            return DevSyncPolicy::AlwaysChunk;
+        }
+    }
+
+    DevSyncPolicy::Probe
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn initial_dev_sync_policy_for_fd(_fd: i32, _st_dev: u64) -> DevSyncPolicy {
+    DevSyncPolicy::Probe
+}

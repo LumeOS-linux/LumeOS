@@ -12,7 +12,7 @@ use compio::io::{AsyncReadAt, AsyncWriteAtExt};
 use cosmic::iced::futures;
 use futures::{FutureExt, StreamExt};
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -26,6 +26,175 @@ use std::time::Instant;
 use walkdir::WalkDir;
 
 static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Default per-chunk data flush interval (32 MiB) for large streaming copies.
+/// Bounds dirty page buildup on slow removable drives so progress reflects
+/// real disk writes, cancellation reacts within a single chunk, and
+/// `CloseStallTracker` receives periodic liveness without hurting fast NVMe.
+pub const CHUNK_SYNC_BYTES: u64 = 32 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+enum ReflinkOutcome {
+    Cloned,
+    /// Filesystem/device pair does not support reflink (cache in `no_reflink_devs`).
+    UnsupportedFs,
+    /// Only this file could not be reflinked (fall back to streaming copy).
+    UnsupportedFile,
+    Err(std::io::Error),
+}
+
+#[cfg(target_os = "linux")]
+async fn try_reflink(
+    from_file: &compio::fs::File,
+    to_file: &compio::fs::File,
+) -> ReflinkOutcome {
+    use std::os::fd::{AsRawFd, BorrowedFd};
+
+    // Clone the source fd (`F_DUPFD_CLOEXEC`) into a `Send + 'static` `OwnedFd`
+    // so the blocking `FICLONE` ioctl keeps the source alive safely across threads.
+    let from_owned = match unsafe { BorrowedFd::borrow_raw(from_file.as_raw_fd()) }
+        .try_clone_to_owned()
+    {
+        Ok(fd) => fd,
+        Err(_) => return ReflinkOutcome::UnsupportedFile,
+    };
+    let op = AsyncifyFd::new(to_file.to_shared_fd(), move |dst: &std::fs::File| {
+        let src_fd = from_owned.as_raw_fd();
+        let dst_fd = dst.as_raw_fd();
+        let rc = unsafe { libc::ioctl(dst_fd, libc::FICLONE, src_fd as libc::c_int) };
+        if rc == 0 {
+            BufResult(Ok(0), ())
+        } else {
+            BufResult(Err(std::io::Error::last_os_error()), ())
+        }
+    });
+    match compio::runtime::submit(op).await.0 {
+        Ok(_) => ReflinkOutcome::Cloned,
+        Err(err) => match err.raw_os_error() {
+            Some(libc::EOPNOTSUPP | libc::EXDEV | libc::ENOTTY | libc::ENOSYS) => {
+                ReflinkOutcome::UnsupportedFs
+            }
+            Some(
+                libc::EINVAL
+                | libc::EPERM
+                | libc::EACCES
+                | libc::ETXTBSY
+                | libc::EBADF
+                | libc::EISDIR,
+            ) => ReflinkOutcome::UnsupportedFile,
+            _ => ReflinkOutcome::Err(err),
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum ChunkFlushOutcome {
+    Synced,
+    Unsupported,
+    Err(std::io::Error),
+}
+
+#[cfg(target_os = "linux")]
+async fn sync_file_range_async(
+    file: &compio::fs::File,
+    offset: u64,
+    nbytes: u64,
+    flags: libc::c_uint,
+) -> ChunkFlushOutcome {
+    use std::os::fd::AsRawFd;
+
+    let op = AsyncifyFd::new(file.to_shared_fd(), move |f: &std::fs::File| {
+        let rc = unsafe { libc::sync_file_range(f.as_raw_fd(), offset as _, nbytes as _, flags) };
+        if rc == 0 {
+            BufResult(Ok(0), ())
+        } else {
+            BufResult(Err(std::io::Error::last_os_error()), ())
+        }
+    });
+    match compio::runtime::submit(op).await.0 {
+        Ok(_) => ChunkFlushOutcome::Synced,
+        Err(err) => match err.raw_os_error() {
+            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::ESPIPE) => {
+                ChunkFlushOutcome::Unsupported
+            }
+            _ => ChunkFlushOutcome::Err(err),
+        },
+    }
+}
+
+/// Starts asynchronous kernel writeback for `range` when Linux
+/// `sync_file_range` is available. Returns `Ok(true)` if writeback was kicked
+/// asynchronously, or `Ok(false)` if the caller should fall back to
+/// `sync_data()`.
+async fn kick_chunk_writeback(
+    to_file: &compio::fs::File,
+    range: (u64, u64),
+    use_sync_file_range: &mut bool,
+) -> std::io::Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        if *use_sync_file_range {
+            match sync_file_range_async(to_file, range.0, range.1, libc::SYNC_FILE_RANGE_WRITE)
+                .await
+            {
+                ChunkFlushOutcome::Synced => return Ok(true),
+                ChunkFlushOutcome::Unsupported => {
+                    *use_sync_file_range = false;
+                    return Ok(false);
+                }
+                ChunkFlushOutcome::Err(err) => return Err(err),
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (to_file, range, use_sync_file_range);
+    Ok(false)
+}
+
+/// Waits for `range` to reach the backing block device (falling back to
+/// `sync_data()` if `sync_file_range` is unsupported), temporarily marking
+/// `ControllerPhase::Syncing` so very slow drives use the 60 s slow-phase
+/// stall ceiling while keeping the normal progress text, and bumps
+/// `Controller::activity()` when done.
+async fn wait_chunk_sync(
+    to_file: &compio::fs::File,
+    range: (u64, u64),
+    use_sync_file_range: &mut bool,
+    controller: &Controller,
+) -> std::io::Result<()> {
+    let prev_phase = controller.phase();
+    controller.set_phase(ControllerPhase::Syncing);
+    let res = {
+        #[cfg(target_os = "linux")]
+        {
+            if *use_sync_file_range {
+                let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                    | libc::SYNC_FILE_RANGE_WRITE
+                    | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+                match sync_file_range_async(to_file, range.0, range.1, flags).await {
+                    ChunkFlushOutcome::Synced => Ok(()),
+                    ChunkFlushOutcome::Unsupported => {
+                        *use_sync_file_range = false;
+                        to_file.sync_data().await
+                    }
+                    ChunkFlushOutcome::Err(err) => Err(err),
+                }
+            } else {
+                to_file.sync_data().await
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (range, use_sync_file_range);
+            to_file.sync_data().await
+        }
+    };
+    if controller.phase() == ControllerPhase::Syncing {
+        controller.set_phase(prev_phase);
+    }
+    controller.bump_activity();
+    res
+}
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
@@ -701,6 +870,16 @@ pub struct Context {
     cancel_on_flush_batch: Option<usize>,
     /// Test-only override to exercise vfat/exfat unstable-inode fallback on tmpfs/ext4.
     assume_unstable_inodes: bool,
+    /// Per-chunk data sync cadence during large-file copies (`0` disables chunked sync).
+    chunk_sync_bytes: u64,
+    /// When `true` (test-only), bypasses the fast-disk probe so chunked sync
+    /// always runs even on fast local tmpfs/NVMe test filesystems.
+    force_chunk_sync: bool,
+    /// Cached chunk-sync policy per destination `st_dev` (`AlwaysChunk`, `Fast`, or `Probe`).
+    chunk_sync_devs: HashMap<u64, fs_safe::DevSyncPolicy>,
+    /// `(from_dev, to_dev)` pairs already known not to support Linux `FICLONE`.
+    #[cfg(target_os = "linux")]
+    no_reflink_devs: HashSet<(u64, u64)>,
 }
 
 pub trait OnProgress: Fn(&Op, &Progress) + 'static {}
@@ -733,7 +912,21 @@ impl Context {
             fail_flush_on_batch: None,
             cancel_on_flush_batch: None,
             assume_unstable_inodes: false,
+            chunk_sync_bytes: CHUNK_SYNC_BYTES,
+            force_chunk_sync: false,
+            chunk_sync_devs: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            no_reflink_devs: HashSet::new(),
         }
+    }
+
+    /// Test helper: overrides the per-chunk data flush size used during `Op::copy`
+    /// and forces chunked writeback regardless of destination disk speed.
+    #[doc(hidden)]
+    pub fn chunk_sync_bytes_for_test(mut self, bytes: u64) -> Self {
+        self.chunk_sync_bytes = bytes;
+        self.force_chunk_sync = bytes > 0;
+        self
     }
 
     /// Test helper: injects an I/O error on the given 0-based `flush` call
@@ -1097,6 +1290,14 @@ impl Context {
                         continue;
                     }
                     dirty_fds.clear();
+                    if self.controller.is_cancelled() {
+                        self.op_sel.selected.clear();
+                        self.op_sel.ignored.clear();
+                        return self.rollback_on_cancel(
+                            &mut rollback_log,
+                            Some(super::ControllerState::Cancelled),
+                        );
+                    }
                     return Err(self.rollback_on_err(
                         &mut rollback_log,
                         format!(
@@ -1754,98 +1955,488 @@ impl Op {
             }
         }
 
-        // Prevent spamming the progress callbacks.
-        let mut last_progress_update = Instant::now();
-        // io_uring/IOCP requires transferring ownership of the buffer to the kernel.
-        let mut buf_in = std::mem::take(&mut ctx.buf);
-        // Track where the current read/write position is at.
-        let mut pos = 0;
+        let to_open_dev = file_entry_id(&to_file).map(|(id, _)| id.dev);
 
-        loop {
-            let BufResult(result, buf_out) = from_file.read_at(buf_in, pos).await;
-
-            let count = match result {
-                Ok(0) => {
-                    buf_in = buf_out;
-                    break;
+        // Try O(1) server/filesystem CoW reflink first (`FICLONE` on Linux,
+        // e.g. btrfs / xfs / bcachefs, including across btrfs subvolumes) so
+        // chunked writeback never degrades a reflink into a regular copy.
+        let mut reflinked = false;
+        #[cfg(target_os = "linux")]
+        {
+            let skip_gvfs = {
+                #[cfg(feature = "gvfs")]
+                {
+                    is_gvfs_fuse_path(&self.from) || is_gvfs_fuse_path(&self.to)
                 }
-                Ok(count) => count,
-                Err(why) => {
-                    ctx.buf = buf_out;
-                    _ = futures::future::join(from_file.close(), to_file.close()).await;
-                    _ = compio::fs::remove_file(&write_path).await;
+                #[cfg(not(feature = "gvfs"))]
+                {
+                    false
+                }
+            };
+            if !skip_gvfs && progress.total_bytes.is_none_or(|t| t > 0) {
+                let reflink_pair = from_pre.map(|(id, _)| id.dev).zip(to_open_dev);
+                if reflink_pair.is_none_or(|pair| !ctx.no_reflink_devs.contains(&pair)) {
+                    match try_reflink(&from_file, &to_file).await {
+                        ReflinkOutcome::Cloned => {
+                            reflinked = true;
+                            if let Some(total) = progress.total_bytes {
+                                progress.current_bytes = total;
+                            }
+                            ctx.controller.bump_activity();
+                            (ctx.on_progress)(self, &progress);
+                        }
+                        ReflinkOutcome::UnsupportedFs => {
+                            if let Some(pair) = reflink_pair {
+                                ctx.no_reflink_devs.insert(pair);
+                            }
+                        }
+                        ReflinkOutcome::UnsupportedFile => {}
+                        ReflinkOutcome::Err(why) => {
+                            _ = futures::future::join(from_file.close(), to_file.close()).await;
+                            _ = compio::fs::remove_file(&write_path).await;
+                            return Err(why).context("failed to clone file")?;
+                        }
+                    }
+                }
+            }
+        }
 
+        if reflinked {
+            if let Err(state) = ctx.controller.check().await {
+                tracing::warn!(
+                    "operation to copy from {:?} to {:?} cancelled",
+                    self.from,
+                    self.to
+                );
+                _ = futures::future::join(from_file.close(), to_file.close()).await;
+                _ = compio::fs::remove_file(&write_path).await;
+                return Err(OperationError::from_state(state, &ctx.controller).into());
+            }
+        } else {
+            // Prevent spamming the progress callbacks.
+            let mut last_progress_update = Instant::now();
+            // io_uring/IOCP requires transferring ownership of the buffer to the kernel.
+            let mut buf_in = std::mem::take(&mut ctx.buf);
+            // Track where the current read/write position is at.
+            let mut pos: u64 = 0;
+
+            let chunk_bytes = ctx.chunk_sync_bytes;
+            let mut dev_policy = if chunk_bytes == 0 {
+                fs_safe::DevSyncPolicy::Fast
+            } else if ctx.force_chunk_sync {
+                fs_safe::DevSyncPolicy::AlwaysChunk
+            } else if progress.total_bytes.is_some_and(|t| t < chunk_bytes) {
+                // Small files never hit the chunk threshold; skip mountinfo/sysfs lookup.
+                fs_safe::DevSyncPolicy::Fast
+            } else if let Some(dev) = to_open_dev {
+                if let Some(&cached) = ctx.chunk_sync_devs.get(&dev) {
+                    cached
+                } else {
+                    #[cfg(target_os = "linux")]
+                    let detected = {
+                        use std::os::fd::AsRawFd;
+                        fs_safe::initial_dev_sync_policy_for_fd(to_file.as_raw_fd(), dev)
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let detected = fs_safe::DevSyncPolicy::Probe;
+                    ctx.chunk_sync_devs.insert(dev, detected);
+                    detected
+                }
+            } else {
+                fs_safe::DevSyncPolicy::AlwaysChunk
+            };
+            let mut fast_probe_streak: u8 = 0;
+            let mut use_sync_file_range = cfg!(target_os = "linux");
+            let mut synced_bytes: u64 = 0;
+            let mut next_kick_start: u64 = 0;
+            let mut in_flight: Option<(u64, u64, Instant)> = None;
+            let mut chunked_active = false;
+
+            loop {
+                let BufResult(result, buf_out) = from_file.read_at(buf_in, pos).await;
+
+                let count = match result {
+                    Ok(0) => {
+                        buf_in = buf_out;
+                        break;
+                    }
+                    Ok(count) => count,
+                    Err(why) => {
+                        ctx.buf = buf_out;
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
+                        _ = compio::fs::remove_file(&write_path).await;
+
+                        #[cfg(feature = "gvfs")]
+                        if is_gvfs_fuse_path(&self.from) {
+                            tracing::warn!(
+                                ?why,
+                                "read failed on gvfs FUSE path {}, falling back to gio copy",
+                                self.from.display()
+                            );
+                            return self
+                                .gio_file_copy_tracked(ctx, progress, replace_existing)
+                                .await
+                                .map(|()| OpResult::continue_with(None))
+                                .map_err(Into::into);
+                        }
+
+                        tracing::error!("failed to read: {:?}", why);
+                        return Err(why).context("failed to read")?;
+                    }
+                };
+
+                let BufResult(result, buf_out_slice) =
+                    to_file.write_all_at(buf_out.slice(..count), pos).await;
+                let buf_out = buf_out_slice.into_inner();
+
+                if let Err(why) = result {
                     #[cfg(feature = "gvfs")]
-                    if is_gvfs_fuse_path(&self.from) {
-                        tracing::warn!(
-                            ?why,
-                            "read failed on gvfs FUSE path {}, falling back to gio copy",
-                            self.from.display()
-                        );
+                    if let std::io::ErrorKind::Unsupported = why.kind() {
+                        ctx.buf = buf_out;
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
+                        _ = compio::fs::remove_file(&write_path).await;
+                        // XXX: Needs updating for flushing data to disk.
                         return self
                             .gio_file_copy_tracked(ctx, progress, replace_existing)
                             .await
-                            .map(|()| OpResult::continue_with(None))
+                            .map(|_| OpResult::continue_with(None))
                             .map_err(Into::into);
                     }
 
-                    tracing::error!("failed to read: {:?}", why);
-                    return Err(why).context("failed to read")?;
-                }
-            };
-
-            let BufResult(result, buf_out_slice) =
-                to_file.write_all_at(buf_out.slice(..count), pos).await;
-            let buf_out = buf_out_slice.into_inner();
-
-            if let Err(why) = result {
-                #[cfg(feature = "gvfs")]
-                if let std::io::ErrorKind::Unsupported = why.kind() {
+                    tracing::error!("failed to write: {:?}", why);
                     ctx.buf = buf_out;
                     _ = futures::future::join(from_file.close(), to_file.close()).await;
                     _ = compio::fs::remove_file(&write_path).await;
-                    // XXX: Needs updating for flushing data to disk.
-                    return self
-                        .gio_file_copy_tracked(ctx, progress, replace_existing)
+                    return Err(why).context("failed to write")?;
+                }
+
+                pos += count as u64;
+                let honest_progress = chunk_bytes > 0
+                    && dev_policy != fs_safe::DevSyncPolicy::Fast
+                    && (progress.total_bytes.is_some_and(|t| t >= chunk_bytes) || chunked_active);
+                let reported = if honest_progress {
+                    synced_bytes.saturating_add(pos) / 2
+                } else {
+                    pos
+                };
+                progress.current_bytes = progress.current_bytes.max(reported);
+
+                // Avoid spamming progress messages too early.
+                let current = Instant::now();
+                if current.duration_since(last_progress_update).as_millis() > 49 {
+                    last_progress_update = current;
+                    (ctx.on_progress)(self, &progress);
+
+                    // Also check if the progress was cancelled.
+                    if let Err(state) = ctx.controller.check().await {
+                        ctx.buf = buf_out;
+                        tracing::warn!(
+                            "operation to copy from {:?} to {:?} cancelled",
+                            self.from,
+                            self.to
+                        );
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
+                        _ = compio::fs::remove_file(&write_path).await;
+                        return Err(OperationError::from_state(state, &ctx.controller).into());
+                    }
+                }
+
+                buf_in = buf_out;
+
+                // Double-buffered chunked writeback for large files on removable
+                // or slow drives: keeps dirty pages bounded to <= 2 chunks so
+                // progress is truthful, cancel reacts within one chunk, and
+                // `CloseStallTracker` gets periodic liveness. On fast non-removable
+                // NVMe/SSD (`Probe`), 2 consecutive chunks >= 150 MiB/s promote
+                // the device to `Fast` so 4 GB copies stay within <= 3% of baseline.
+                if chunk_bytes > 0
+                    && dev_policy != fs_safe::DevSyncPolicy::Fast
+                    && pos.saturating_sub(next_kick_start) >= chunk_bytes
+                {
+                    if let Err(state) = ctx.controller.check().await {
+                        ctx.buf = buf_in;
+                        tracing::warn!(
+                            "operation to copy from {:?} to {:?} cancelled",
+                            self.from,
+                            self.to
+                        );
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
+                        _ = compio::fs::remove_file(&write_path).await;
+                        return Err(OperationError::from_state(state, &ctx.controller).into());
+                    }
+
+                    let cur_range = (next_kick_start, pos - next_kick_start);
+
+                    // On the 2nd probe chunk, wait for the already-kicked chunk
+                    // BEFORE kicking another so a fast NVMe/btrfs drive promotes
+                    // straight to `Fast` with zero extra in-flight writeback.
+                    if dev_policy == fs_safe::DevSyncPolicy::Probe
+                        && fast_probe_streak >= 1
+                        && let Some((prev_off, prev_len, prev_kicked_at)) = in_flight.take()
+                    {
+                        if let Err(why) = wait_chunk_sync(
+                            &to_file,
+                            (prev_off, prev_len),
+                            &mut use_sync_file_range,
+                            &ctx.controller,
+                        )
                         .await
-                        .map(|_| OpResult::continue_with(None))
-                        .map_err(Into::into);
-                }
+                        {
+                            ctx.buf = buf_in;
+                            _ = futures::future::join(from_file.close(), to_file.close()).await;
+                            _ = compio::fs::remove_file(&write_path).await;
+                            return Err(why).context("failed to sync copied chunk")?;
+                        }
+                        let chunk_elapsed = prev_kicked_at.elapsed();
+                        synced_bytes = if use_sync_file_range {
+                            prev_off + prev_len
+                        } else {
+                            pos
+                        };
+                        if fs_safe::is_fast_chunk_sync(prev_len, chunk_elapsed) {
+                            dev_policy = fs_safe::DevSyncPolicy::Fast;
+                            if let Some(dev) = to_open_dev {
+                                ctx.chunk_sync_devs.insert(dev, fs_safe::DevSyncPolicy::Fast);
+                            }
+                            chunked_active = false;
+                            next_kick_start = pos;
+                            progress.current_bytes = progress.current_bytes.max(pos);
+                            last_progress_update = Instant::now();
+                            (ctx.on_progress)(self, &progress);
+                            if let Err(state) = ctx.controller.check().await {
+                                ctx.buf = buf_in;
+                                tracing::warn!(
+                                    "operation to copy from {:?} to {:?} cancelled",
+                                    self.from,
+                                    self.to
+                                );
+                                _ = futures::future::join(from_file.close(), to_file.close()).await;
+                                _ = compio::fs::remove_file(&write_path).await;
+                                return Err(
+                                    OperationError::from_state(state, &ctx.controller).into()
+                                );
+                            }
+                            continue;
+                        }
+                        // Slow disk detected on 2nd probe chunk: lock into AlwaysChunk
+                        // and kick `cur_range` below.
+                        dev_policy = fs_safe::DevSyncPolicy::AlwaysChunk;
+                        if let Some(dev) = to_open_dev {
+                            ctx.chunk_sync_devs
+                                .insert(dev, fs_safe::DevSyncPolicy::AlwaysChunk);
+                        }
+                        progress.current_bytes =
+                            progress.current_bytes.max(synced_bytes.saturating_add(pos) / 2);
+                        last_progress_update = Instant::now();
+                        (ctx.on_progress)(self, &progress);
+                        if let Err(state) = ctx.controller.check().await {
+                            ctx.buf = buf_in;
+                            tracing::warn!(
+                                "operation to copy from {:?} to {:?} cancelled",
+                                self.from,
+                                self.to
+                            );
+                            _ = futures::future::join(from_file.close(), to_file.close()).await;
+                            _ = compio::fs::remove_file(&write_path).await;
+                            return Err(OperationError::from_state(state, &ctx.controller).into());
+                        }
+                    }
 
-                tracing::error!("failed to write: {:?}", why);
-                ctx.buf = buf_out;
-                _ = futures::future::join(from_file.close(), to_file.close()).await;
-                _ = compio::fs::remove_file(&write_path).await;
-                return Err(why).context("failed to write")?;
+                    let kicked_at = Instant::now();
+                    let kicked =
+                        match kick_chunk_writeback(&to_file, cur_range, &mut use_sync_file_range)
+                            .await
+                        {
+                            Ok(kicked) => kicked,
+                            Err(why) => {
+                                ctx.buf = buf_in;
+                                _ = futures::future::join(from_file.close(), to_file.close()).await;
+                                _ = compio::fs::remove_file(&write_path).await;
+                                return Err(why).context("failed to start chunk writeback")?;
+                            }
+                        };
+
+                    chunked_active = true;
+                    next_kick_start = pos;
+
+                    if kicked {
+                        if let Some((prev_off, prev_len, prev_kicked_at)) =
+                            in_flight.replace((cur_range.0, cur_range.1, kicked_at))
+                        {
+                            if let Err(why) = wait_chunk_sync(
+                                &to_file,
+                                (prev_off, prev_len),
+                                &mut use_sync_file_range,
+                                &ctx.controller,
+                            )
+                            .await
+                            {
+                                ctx.buf = buf_in;
+                                _ = futures::future::join(from_file.close(), to_file.close()).await;
+                                _ = compio::fs::remove_file(&write_path).await;
+                                return Err(why).context("failed to sync copied chunk")?;
+                            }
+                            let chunk_elapsed = prev_kicked_at.elapsed();
+                            if use_sync_file_range {
+                                synced_bytes = prev_off + prev_len;
+                            } else {
+                                in_flight = None;
+                                synced_bytes = pos;
+                            }
+                            if dev_policy == fs_safe::DevSyncPolicy::Probe {
+                                if fs_safe::is_fast_chunk_sync(prev_len, chunk_elapsed) {
+                                    fast_probe_streak = fast_probe_streak.saturating_add(1);
+                                } else {
+                                    dev_policy = fs_safe::DevSyncPolicy::AlwaysChunk;
+                                    if let Some(dev) = to_open_dev {
+                                        ctx.chunk_sync_devs
+                                            .insert(dev, fs_safe::DevSyncPolicy::AlwaysChunk);
+                                    }
+                                }
+                            }
+                            progress.current_bytes =
+                                progress.current_bytes.max(synced_bytes.saturating_add(pos) / 2);
+                            last_progress_update = Instant::now();
+                            (ctx.on_progress)(self, &progress);
+
+                            if let Err(state) = ctx.controller.check().await {
+                                ctx.buf = buf_in;
+                                tracing::warn!(
+                                    "operation to copy from {:?} to {:?} cancelled",
+                                    self.from,
+                                    self.to
+                                );
+                                _ = futures::future::join(from_file.close(), to_file.close()).await;
+                                _ = compio::fs::remove_file(&write_path).await;
+                                return Err(
+                                    OperationError::from_state(state, &ctx.controller).into()
+                                );
+                            }
+                        }
+                    } else {
+                        in_flight = None;
+                        let t_sync = Instant::now();
+                        if let Err(why) = wait_chunk_sync(
+                            &to_file,
+                            cur_range,
+                            &mut use_sync_file_range,
+                            &ctx.controller,
+                        )
+                        .await
+                        {
+                            ctx.buf = buf_in;
+                            _ = futures::future::join(from_file.close(), to_file.close()).await;
+                            _ = compio::fs::remove_file(&write_path).await;
+                            return Err(why).context("failed to sync copied chunk")?;
+                        }
+                        let chunk_elapsed = t_sync.elapsed();
+                        synced_bytes = pos;
+                        if dev_policy == fs_safe::DevSyncPolicy::Probe {
+                            if fs_safe::is_fast_chunk_sync(cur_range.1, chunk_elapsed) {
+                                fast_probe_streak = fast_probe_streak.saturating_add(1);
+                                if fast_probe_streak >= 2 {
+                                    dev_policy = fs_safe::DevSyncPolicy::Fast;
+                                    if let Some(dev) = to_open_dev {
+                                        ctx.chunk_sync_devs
+                                            .insert(dev, fs_safe::DevSyncPolicy::Fast);
+                                    }
+                                    chunked_active = false;
+                                }
+                            } else {
+                                dev_policy = fs_safe::DevSyncPolicy::AlwaysChunk;
+                                if let Some(dev) = to_open_dev {
+                                    ctx.chunk_sync_devs
+                                        .insert(dev, fs_safe::DevSyncPolicy::AlwaysChunk);
+                                }
+                            }
+                        }
+                        progress.current_bytes =
+                            progress.current_bytes.max(synced_bytes.saturating_add(pos) / 2);
+                        last_progress_update = Instant::now();
+                        (ctx.on_progress)(self, &progress);
+
+                        if let Err(state) = ctx.controller.check().await {
+                            ctx.buf = buf_in;
+                            tracing::warn!(
+                                "operation to copy from {:?} to {:?} cancelled",
+                                self.from,
+                                self.to
+                            );
+                            _ = futures::future::join(from_file.close(), to_file.close()).await;
+                            _ = compio::fs::remove_file(&write_path).await;
+                            return Err(OperationError::from_state(state, &ctx.controller).into());
+                        }
+                    }
+                }
             }
 
-            progress.current_bytes += count as u64;
-            pos += count as u64;
+            ctx.buf = buf_in;
 
-            // Avoid spamming progress messages too early.
-            let current = Instant::now();
-            if current.duration_since(last_progress_update).as_millis() > 49 {
-                last_progress_update = current;
-                (ctx.on_progress)(self, &progress);
+            if chunked_active {
+                if let Some((prev_off, prev_len, _)) = in_flight.take() {
+                    if let Err(why) = wait_chunk_sync(
+                        &to_file,
+                        (prev_off, prev_len),
+                        &mut use_sync_file_range,
+                        &ctx.controller,
+                    )
+                    .await
+                    {
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
+                        _ = compio::fs::remove_file(&write_path).await;
+                        return Err(why).context("failed to sync copied chunk")?;
+                    }
+                    synced_bytes = if use_sync_file_range {
+                        prev_off + prev_len
+                    } else {
+                        pos
+                    };
+                    progress.current_bytes =
+                        progress.current_bytes.max(synced_bytes.saturating_add(pos) / 2);
+                    (ctx.on_progress)(self, &progress);
 
-                // Also check if the progress was cancelled.
-                if let Err(state) = ctx.controller.check().await {
-                    ctx.buf = buf_out;
-                    tracing::warn!(
-                        "operation to copy from {:?} to {:?} cancelled",
-                        self.from,
-                        self.to
-                    );
-                    _ = futures::future::join(from_file.close(), to_file.close()).await;
-                    _ = compio::fs::remove_file(&write_path).await;
-                    return Err(OperationError::from_state(state, &ctx.controller).into());
+                    if let Err(state) = ctx.controller.check().await {
+                        tracing::warn!(
+                            "operation to copy from {:?} to {:?} cancelled",
+                            self.from,
+                            self.to
+                        );
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
+                        _ = compio::fs::remove_file(&write_path).await;
+                        return Err(OperationError::from_state(state, &ctx.controller).into());
+                    }
+                }
+
+                if synced_bytes < pos {
+                    let tail = (synced_bytes, pos - synced_bytes);
+                    if let Err(why) = wait_chunk_sync(
+                        &to_file,
+                        tail,
+                        &mut use_sync_file_range,
+                        &ctx.controller,
+                    )
+                    .await
+                    {
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
+                        _ = compio::fs::remove_file(&write_path).await;
+                        return Err(why).context("failed to sync final copy chunk")?;
+                    }
+                    progress.current_bytes = progress.current_bytes.max(pos);
+                    (ctx.on_progress)(self, &progress);
+
+                    if let Err(state) = ctx.controller.check().await {
+                        tracing::warn!(
+                            "operation to copy from {:?} to {:?} cancelled",
+                            self.from,
+                            self.to
+                        );
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
+                        _ = compio::fs::remove_file(&write_path).await;
+                        return Err(OperationError::from_state(state, &ctx.controller).into());
+                    }
                 }
             }
-
-            buf_in = buf_out;
         }
-
-        ctx.buf = buf_in;
 
         // Verify source file did not change while we were reading it and record
         // its identity for source cleanup (`OpKind::Remove`). Single-link files
@@ -2032,6 +2623,7 @@ impl Op {
                 value = progress_rx.recv().fuse() => {
                     if let Some(current_bytes) = value {
                         progress.current_bytes = current_bytes as u64;
+                        ctx.controller.bump_activity();
                         let current = Instant::now();
                         if current.duration_since(last_progress_update).as_millis() > 49 {
                             last_progress_update = current;

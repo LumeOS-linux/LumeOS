@@ -3099,7 +3099,9 @@ fn round3_controller_activity_advances_in_sync_rollback_cleanup_and_permanent_de
     let root_dir = TempDir::new("r3-activity");
     let root = root_dir.path();
 
-    // 1. Slow phases report `is_slow_phase()` and `"Finishing…"`.
+    // 1. Slow phases report `is_slow_phase()` for the 60 s stall ceiling,
+    //    while keeping honest labels (`Syncing` -> normal text with percentage,
+    //    `RollingBack` -> `"Restoring files…"`, `Finishing` -> `"Finishing…"`).
     let op = Operation::Copy {
         paths: vec![root.join("a")],
         to: root.join("b"),
@@ -3108,10 +3110,16 @@ fn round3_controller_activity_advances_in_sync_rollback_cleanup_and_permanent_de
     assert!(!ctrl_p.is_slow_phase());
     ctrl_p.set_phase(ControllerPhase::Syncing);
     assert!(ctrl_p.is_slow_phase());
-    assert_eq!(op.pending_text_for(0.99, &ctrl_p), "Finishing…");
+    assert_eq!(
+        op.pending_text_for(0.40, &ctrl_p),
+        op.pending_text(0.40, ctrl_p.state())
+    );
     ctrl_p.set_phase(ControllerPhase::RollingBack);
     assert!(ctrl_p.is_slow_phase());
-    assert_eq!(op.pending_text_for(0.40, &ctrl_p), "Finishing…");
+    assert_eq!(op.pending_text_for(0.40, &ctrl_p), "Restoring files…");
+    ctrl_p.set_finishing();
+    assert!(ctrl_p.is_slow_phase());
+    assert_eq!(op.pending_text_for(0.99, &ctrl_p), "Finishing…");
 
     // 2. Rollback bumps activity on every reverted item and enters RollingBack phase.
     let src_rb = root.join("rb/src");
@@ -3683,4 +3691,307 @@ fn round4_defect5_backup_name_preserves_extension_and_own_name_check() {
     assert!(!fs_safe::is_own_backup_name(OsStr::new(&format!(
         "IMG_0228.cosmic-bak-{pid}-abc.jpg"
     ))));
+}
+
+fn leftover_temp_or_backup(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".cosmic-tmp-") || n.contains(".cosmic-bak-"))
+        .collect()
+}
+
+/// Copying a large file in chunks must:
+/// 1. Advance `Controller::activity()` on every flushed chunk (preventing false
+///    "No progress" / `Close Anyway` stalls on slow drives);
+/// 2. Emit monotonically non-decreasing progress that reflects real chunk
+///    flushing (never jumping to 100% before syncing);
+/// 3. Copy byte-identically and cleanly remove any Replace backup on completion.
+#[test]
+fn chunked_copy_syncs_in_parts_bumps_activity_and_reports_honest_progress() {
+    use std::sync::Mutex;
+
+    let root_dir = TempDir::new("chunked-copy-ok");
+    let root = root_dir.path();
+    let src_dir = root.join("src");
+    let dst_dir = root.join("dst");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    // 4 MiB deterministic payload with 256 KiB test chunks -> 16 chunks.
+    let chunk: u64 = 256 * 1024;
+    let total: usize = 4 * 1024 * 1024;
+    let payload: Vec<u8> = (0..total).map(|i| ((i.wrapping_mul(31) ^ (i >> 9)) & 0xff) as u8).collect();
+    let src_file = src_dir.join("movie.bin");
+    let dst_file = dst_dir.join("movie.bin");
+    fs::write(&src_file, &payload).unwrap();
+    fs::write(&dst_file, b"old-destination-file").unwrap();
+
+    let ctrl = Controller::default();
+    let ctrl_cb = ctrl.clone();
+    let samples: Arc<Mutex<Vec<(u64, Option<u64>, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let samples_cb = samples.clone();
+
+    let res = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl.clone())
+            .chunk_sync_bytes_for_test(chunk)
+            .on_progress(move |_op, progress| {
+                samples_cb.lock().unwrap().push((
+                    progress.current_bytes,
+                    progress.total_bytes,
+                    ctrl_cb.activity(),
+                ));
+            })
+            .on_replace(|_op, _| Box::pin(async { ReplaceResult::Replace(false) }));
+        ctx.recursive_copy_or_move(vec![(src_file.clone(), dst_file.clone())], CopyMethod::Copy)
+            .await
+    });
+    assert!(res.is_ok(), "chunked copy failed: {:?}", res.err());
+
+    assert_eq!(fs::read(&dst_file).unwrap(), payload);
+    let leftovers = leftover_temp_or_backup(&dst_dir);
+    assert!(
+        leftovers.is_empty(),
+        "leftover staging/backup after chunked copy: {leftovers:?}"
+    );
+
+    let trace = samples.lock().unwrap();
+    let byte_samples: Vec<(u64, u64)> = trace
+        .iter()
+        .filter(|(_, tot, _)| *tot == Some(total as u64))
+        .map(|(cur, _, act)| (*cur, *act))
+        .collect();
+    assert!(
+        !byte_samples.is_empty(),
+        "expected progress callbacks for the large file"
+    );
+    for w in byte_samples.windows(2) {
+        assert!(
+            w[1].0 >= w[0].0,
+            "progress moved backwards: {} -> {}",
+            w[0].0,
+            w[1].0
+        );
+        assert!(
+            w[1].1 >= w[0].1,
+            "activity moved backwards: {} -> {}",
+            w[0].1,
+            w[1].1
+        );
+    }
+    assert_eq!(
+        byte_samples.last().unwrap().0,
+        total as u64,
+        "final chunked progress must reach total_bytes"
+    );
+
+    // On a non-reflink filesystem (ext4/tmpfs), all 16 chunks run `wait_chunk_sync`,
+    // bumping activity >= 16 times. On a CoW reflink filesystem (btrfs/xfs),
+    // `FICLONE` completes in O(1) with a single instant activity bump and full bytes.
+    let total_activity = ctrl.activity();
+    if byte_samples.len() > 2 {
+        assert!(
+            total_activity >= 16,
+            "expected at least 16 chunk activity bumps for 16 chunks, got {total_activity}"
+        );
+        // Intermediate progress callbacks must exist strictly between 0 and total.
+        let mid_count = byte_samples
+            .iter()
+            .filter(|(b, _)| *b > 0 && *b < total as u64)
+            .count();
+        assert!(
+            mid_count >= 8,
+            "expected honest intermediate progress across chunks, got {mid_count} samples"
+        );
+    } else {
+        assert!(
+            total_activity >= 1,
+            "reflink fast path must still bump controller activity"
+        );
+    }
+}
+
+/// Cancelling mid-way through a chunked copy must abort promptly between chunks,
+/// remove the `.cosmic-tmp-*` staging file, and leave any replaced destination
+/// untouched with zero leftover `.cosmic-bak-*` artifacts.
+#[test]
+fn chunked_copy_cancel_mid_transfer_restores_backup_and_cleans_staging() {
+    use cosmic_files::operation::recursive::OpFlow;
+
+    let root_dir = TempDir::new("chunked-copy-cancel");
+    let root = root_dir.path();
+    let src_dir = root.join("src");
+    let dst_dir = root.join("dst");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    let chunk: u64 = 256 * 1024;
+    let total: usize = 6 * 1024 * 1024;
+    let src_file = src_dir.join("big.bin");
+    let dst_file = dst_dir.join("big.bin");
+    fs::write(&src_file, vec![0xA5u8; total]).unwrap();
+    fs::write(&dst_file, b"precious-original-data").unwrap();
+
+    let ctrl = Controller::default();
+    let ctrl_cb = ctrl.clone();
+    let max_bytes = Arc::new(AtomicU64::new(0));
+    let max_cb = max_bytes.clone();
+
+    let res = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl.clone())
+            .chunk_sync_bytes_for_test(chunk)
+            .on_progress(move |_op, progress| {
+                max_cb.fetch_max(progress.current_bytes, Ordering::SeqCst);
+                if progress.current_bytes >= 2 * chunk && progress.total_bytes == Some(total as u64) {
+                    ctrl_cb.cancel();
+                }
+            })
+            .on_replace(|_op, _| Box::pin(async { ReplaceResult::Replace(false) }));
+        ctx.recursive_copy_or_move(vec![(src_file.clone(), dst_file.clone())], CopyMethod::Copy)
+            .await
+    });
+
+    assert!(
+        res.is_err() || matches!(res, Ok(OpFlow::Cancelled)),
+        "expected cancellation error/flow"
+    );
+    assert!(
+        ctrl.is_cancelled(),
+        "mid-copy cancel must preserve ControllerState::Cancelled (not overwrite with Failed, which would block Cancel & Close)"
+    );
+    assert_eq!(
+        fs::read(&dst_file).unwrap(),
+        b"precious-original-data",
+        "original destination must remain intact after mid-copy cancellation"
+    );
+    let leftovers = leftover_temp_or_backup(&dst_dir);
+    assert!(
+        leftovers.is_empty(),
+        "leftover staging/backup after mid-copy cancel: {leftovers:?}"
+    );
+    assert_eq!(fs::metadata(&src_file).unwrap().len(), total as u64);
+}
+
+/// Edge-case file sizes around `chunk_sync_bytes` (`0`, `chunk - 1`, `chunk`,
+/// `chunk + 1`, `2 * chunk`, `2 * chunk + 13`) must copy byte-identically and
+/// preserve permissions & timestamps without off-by-one tail bugs.
+#[test]
+fn chunked_copy_zero_and_exact_chunk_boundaries() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root_dir = TempDir::new("chunked-copy-edges");
+    let root = root_dir.path();
+    let src_dir = root.join("src");
+    let dst_dir = root.join("dst");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    let chunk: usize = 256 * 1024;
+    let sizes = [0, 1, chunk - 1, chunk, chunk + 1, 2 * chunk, 2 * chunk + 13];
+    let mut pairs = Vec::new();
+    let mut expected = Vec::new();
+    for (idx, &sz) in sizes.iter().enumerate() {
+        let name = format!("case_{idx}_{sz}.bin");
+        let data: Vec<u8> = (0..sz).map(|i| ((i.wrapping_mul(17) + idx * 7) & 0xff) as u8).collect();
+        let src = src_dir.join(&name);
+        let dst = dst_dir.join(&name);
+        fs::write(&src, &data).unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o640)).unwrap();
+        pairs.push((src, dst));
+        expected.push(data);
+    }
+
+    let ctrl = Controller::default();
+    let res = run_compio(async {
+        let mut ctx = CopyContext::new(ctrl.clone()).chunk_sync_bytes_for_test(chunk as u64);
+        ctx.recursive_copy_or_move(pairs.clone(), CopyMethod::Copy).await
+    });
+    assert!(res.is_ok(), "edge-size chunked copies failed: {:?}", res.err());
+
+    for ((src, dst), want) in pairs.iter().zip(expected.iter()) {
+        assert_eq!(fs::read(dst).unwrap(), *want, "mismatch for {}", dst.display());
+        let src_meta = fs::metadata(src).unwrap();
+        let dst_meta = fs::metadata(dst).unwrap();
+        assert_eq!(dst_meta.permissions().mode() & 0o777, 0o640);
+        assert_eq!(dst_meta.modified().unwrap(), src_meta.modified().unwrap());
+    }
+    let leftovers = leftover_temp_or_backup(&dst_dir);
+    assert!(
+        leftovers.is_empty(),
+        "leftover staging/backup: {leftovers:?}"
+    );
+}
+
+/// Unit tests for the slow/removable-drive classifier (`fs_safe`) that gates
+/// chunked writeback so fast NVMe `btrfs`/`ext4` stays within <= 3% while
+/// removable USB/MMC drives, FAT/exFAT/NTFS/FUSE/network FS, and slow local
+/// drives always sync in 32 MiB chunks.
+#[test]
+fn chunk_sync_device_policy_classifies_removable_slow_and_fast_targets() {
+    use cosmic_files::operation::fs_safe;
+    use std::time::Duration;
+
+    // Removable / slow filesystem magics always chunk.
+    assert!(fs_safe::is_always_chunk_fs_magic(fs_safe::MSDOS_SUPER_MAGIC));
+    assert!(fs_safe::is_always_chunk_fs_magic(fs_safe::EXFAT_SUPER_MAGIC));
+    assert!(fs_safe::is_always_chunk_fs_magic(fs_safe::NTFS3_SUPER_MAGIC));
+    assert!(fs_safe::is_always_chunk_fs_magic(fs_safe::FUSE_SUPER_MAGIC));
+    assert!(fs_safe::is_always_chunk_fs_magic(fs_safe::CIFS_SUPER_MAGIC));
+    assert!(fs_safe::is_always_chunk_fs_magic(fs_safe::SMB2_SUPER_MAGIC));
+    assert!(fs_safe::is_always_chunk_fs_magic(fs_safe::NFS_SUPER_MAGIC));
+    // Local fast filesystems (ext4 = 0xef53, btrfs = 0x9123683e, xfs = 0x58465342) probe.
+    assert!(!fs_safe::is_always_chunk_fs_magic(0xef53));
+    assert!(!fs_safe::is_always_chunk_fs_magic(0x9123_683e));
+    assert!(!fs_safe::is_always_chunk_fs_magic(0x5846_5342));
+
+    // Throughput probe threshold (150 MiB/s for a 32 MiB chunk ≈ 213 ms).
+    let chunk = 32 * 1024 * 1024u64;
+    assert!(fs_safe::is_fast_chunk_sync(chunk, Duration::from_millis(65))); // ~492 MiB/s NVMe
+    assert!(fs_safe::is_fast_chunk_sync(chunk, Duration::from_millis(200))); // ~160 MiB/s SSD
+    assert!(!fs_safe::is_fast_chunk_sync(chunk, Duration::from_millis(320))); // ~100 MiB/s HDD
+    assert!(!fs_safe::is_fast_chunk_sync(chunk, Duration::from_millis(3200))); // ~10 MiB/s USB/throttled
+
+    // Sysfs USB / MMC path detection (catches USB enclosures even with removable == 0).
+    assert!(fs_safe::is_removable_sysfs_realpath(Path::new(
+        "/sys/devices/pci0000:00/0000:00:14.0/usb2/2-3/host4/block/sdb/sdb1"
+    )));
+    assert!(fs_safe::is_removable_sysfs_realpath(Path::new(
+        "/sys/devices/pci0000:00/mmc_host/mmc0/mmc0:aaaa/block/mmcblk0/mmcblk0p1"
+    )));
+    assert!(!fs_safe::is_removable_sysfs_realpath(Path::new(
+        "/sys/devices/pci0000:00/0000:00:02.1/0000:01:00.0/nvme/nvme1/nvme1n1/nvme1n1p2"
+    )));
+    assert!(!fs_safe::is_removable_sysfs_realpath(Path::new(
+        "/sys/devices/virtual/block/loop0"
+    )));
+
+    // `/proc/self/mountinfo` resolution for anonymous btrfs superblock `0:37`.
+    let sample_mountinfo = "\
+43 1 0:37 /@ / rw,noatime shared:1 - btrfs /dev/nvme1n1p2 rw,compress=zstd:1
+55 43 0:51 / /run/media/u/USB rw,relatime shared:2 - btrfs /dev/sdb1 rw,space_cache=v2
+";
+    assert_eq!(
+        fs_safe::parse_mountinfo_device_for_dev(sample_mountinfo, 0, 37).as_deref(),
+        Some("/dev/nvme1n1p2")
+    );
+    assert_eq!(
+        fs_safe::parse_mountinfo_device_for_dev(sample_mountinfo, 0, 51).as_deref(),
+        Some("/dev/sdb1")
+    );
+    assert_eq!(
+        fs_safe::parse_mountinfo_device_for_dev(sample_mountinfo, 0, 99),
+        None
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        // Linux makedev(259, 3) = (259 << 8) | 3 = 0x10303
+        assert_eq!(fs_safe::dev_major(0x10303), 259);
+        assert_eq!(fs_safe::dev_minor(0x10303), 3);
+        // Extended minor > 255: makedev(8, 257) = (8 << 8) | 1 | (1 << 20)
+        let dev = (8u64 << 8) | 1u64 | (1u64 << 20);
+        assert_eq!(fs_safe::dev_major(dev), 8);
+        assert_eq!(fs_safe::dev_minor(dev), 257);
+    }
 }

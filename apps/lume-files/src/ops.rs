@@ -139,13 +139,7 @@ fn is_persistent_operation_error(err: &str) -> bool {
 /// - Normal operation text (with percentage and source/destination names) during
 ///   both `Transfer` and `Syncing` (while the 60 s slow-phase stall ceiling stays active).
 pub fn pending_op_text(op: &Operation, progress: f32, controller: &Controller) -> String {
-    if controller.is_finishing() {
-        return "Finishing…".to_string();
-    }
-    if controller.phase() == cosmic_files::operation::ControllerPhase::RollingBack {
-        return "Restoring files…".to_string();
-    }
-    op.pending_text(progress, controller.state())
+    op.pending_text_for(progress, controller)
 }
 
 const CANCELLING_REFUSAL_NOTICE: &str = "Window is closing — cannot start a new operation";
