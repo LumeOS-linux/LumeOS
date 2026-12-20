@@ -11,6 +11,10 @@ pub const HINT_H: f32 = 34.0;
 pub const PAD: f32 = 16.0;
 pub const CARD_RADIUS: f32 = 28.0;
 pub const EMPTY_W: f32 = 400.0;
+/// The least card that holds the footer's hints and «Release Super to
+/// switch» on one line (measured at the usual text size: padding 2 x 20,
+/// hints ~307, release ~130, spacing).
+pub const FOOTER_MIN_W: f32 = 500.0;
 pub const EMPTY_H: f32 = 64.0;
 
 // TahoeCards grid geometry.
@@ -41,6 +45,13 @@ pub const COVER_GAP: f32 = 14.0;
 pub const COVER_PAD_X: f32 = 24.0;
 
 /// Grid geometry for `SwitcherStyle::TahoeCards`.
+/// The footer's least width, held to 90% of a narrow screen (and never under
+/// the old least card, 400): there the footer's last words end in an
+/// ellipsis.
+fn footer_min(screen_w: f32) -> f32 {
+    FOOTER_MIN_W.min(screen_w * 0.90).max(400.0)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct TahoeGeo {
     pub columns: usize,
@@ -77,7 +88,7 @@ impl TahoeGeo {
         let cell_h = thumb_h + TAHOE_FOOTER_H + TAHOE_CARD_PAD * 2.0 + 6.0;
         let grid_w = columns as f32 * cell_w + TAHOE_GAP * (columns as f32 - 1.0);
         let grid_h = rows as f32 * cell_h + TAHOE_GAP * (rows as f32 - 1.0);
-        let card_w = if count == 0 { EMPTY_W } else { (grid_w + PAD * 2.0).max(400.0) };
+        let card_w = if count == 0 { EMPTY_W } else { (grid_w + PAD * 2.0).max(footer_min(screen_w)) };
         let card_h = HEADER_H + 1.0 + if count == 0 { EMPTY_H } else { grid_h + PAD * 2.0 } + 1.0 + HINT_H + 4.0;
         Self { columns, cell_w, thumb_w, thumb_h, cell_h, grid_w, card_w, card_h }
     }
@@ -113,7 +124,8 @@ impl IconsGeo {
         let rows = count.div_ceil(columns).max(1);
         let grid_w = columns as f32 * ICON_TILE + (columns.saturating_sub(1) as f32) * ICON_GAP;
         let grid_h = rows as f32 * ICON_TILE + (rows.saturating_sub(1) as f32) * ICON_GAP;
-        let card_w = (grid_w + ICON_PAD_X * 2.0).clamp(400.0, (screen_w * 0.88).max(400.0));
+        let least = footer_min(screen_w);
+        let card_w = (grid_w + ICON_PAD_X * 2.0).clamp(least, (screen_w * 0.88).max(least));
         let card_h = ICON_PAD_TOP + grid_h + 14.0 + ICON_CAPTION_H + 1.0 + HINT_H + 6.0;
         Self { columns, card_w, card_h }
     }
@@ -190,7 +202,7 @@ impl CoverGeo {
         let card_w = if count == 0 {
             EMPTY_W
         } else if count == 1 {
-            (hero_w + COVER_PAD_X * 2.0).max(420.0)
+            (hero_w + COVER_PAD_X * 2.0).max(footer_min(screen_w))
         } else if show_outer {
             five_w.min(max_w)
         } else {
@@ -300,6 +312,22 @@ mod tests {
         assert_eq!(TahoeGeo::new(13, 1920.0, 1200.0).columns, 5);
         let e = TahoeGeo::new(0, 1920.0, 1200.0);
         assert_eq!(e.card_w, EMPTY_W);
+    }
+
+    /// Before: macOS Icons with up to 3 windows (and Tahoe and Cover with
+    /// one) made a 400 px card, and the footer's «Release Alt to switch»
+    /// broke into three lines and out of the card's bottom.
+    #[test]
+    fn a_card_holds_its_footer() {
+        for n in 1..=3 {
+            assert!(IconsGeo::new(n, 1920.0, 1080.0).card_w >= FOOTER_MIN_W, "icons, {n}");
+        }
+        assert!(TahoeGeo::new(1, 1920.0, 1080.0).card_w >= FOOTER_MIN_W);
+        assert!(CoverGeo::new(1, 1920.0, 1080.0).card_w >= FOOTER_MIN_W);
+        // Wide grids are as wide as before.
+        assert_eq!(IconsGeo::new(8, 1920.0, 1080.0).card_w, 8.0 * ICON_TILE + 7.0 * ICON_GAP + 2.0 * ICON_PAD_X);
+        // A narrow screen: held to 90% of it (the footer ends in an ellipsis).
+        assert_eq!(IconsGeo::new(2, 480.0, 640.0).card_w, 432.0);
     }
 
     /// Before: `clamp(348, max_body)` with `max_body` under 348 below a

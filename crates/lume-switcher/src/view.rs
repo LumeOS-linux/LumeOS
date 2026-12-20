@@ -239,9 +239,13 @@ impl Card<'_> {
                 keycap(look, "M"),
                 hint_lbl(look, "Minimize"),
                 widget::Space::new().width(Length::Fill).into(),
+                // One line: what does not fit ends in an ellipsis (the
+                // card is wide enough for it, `FOOTER_MIN_W`, at the
+                // usual text size).
                 text(release_text)
                     .size(lume_ui::text::px(11.0))
                     .font(cosmic::font::semibold())
+                    .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                     .class(cosmic::style::Text::Color(look.fg_subtle))
                     .into(),
             ])
@@ -255,7 +259,11 @@ impl Card<'_> {
             } else {
                 "IJKL / Arrows Navigate  ·  Enter Switch  ·  Esc Close".into()
             };
-            text(hint).size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(look.fg_subtle)).into()
+            text(hint)
+                .size(lume_ui::text::px(11.0))
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                .class(cosmic::style::Text::Color(look.fg_subtle))
+                .into()
         };
 
         container(content)
