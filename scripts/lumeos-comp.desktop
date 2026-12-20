@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=LumeOS (lume-comp)
+Comment=LumeOS native Rust Wayland desktop (zero Hyprland)
+Exec=@BINDIR@/lume-session-comp
+Type=Application
+DesktopNames=LumeOS

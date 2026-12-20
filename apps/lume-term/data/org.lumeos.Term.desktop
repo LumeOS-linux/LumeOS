@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=LumeOS Terminal
+GenericName=Terminal
+Comment=LumeOS native terminal
+Exec=lume-term
+Icon=utilities-terminal
+Terminal=false
+StartupWMClass=org.lumeos.Term
+Categories=System;TerminalEmulator;
