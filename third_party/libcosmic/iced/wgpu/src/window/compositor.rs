@@ -55,7 +55,7 @@ impl Compositor {
     ///
     /// Returns `None` if no compatible graphics adapter could be found.
     pub async fn request<W: compositor::Window + Clone>(
-        settings: Settings,
+        mut settings: Settings,
         compatible_window: Option<W>,
         shell: Shell,
     ) -> Result<Self, Error> {
@@ -201,7 +201,7 @@ impl Compositor {
         };
         log::info!("Selected: {:#?}", adapter.get_info());
 
-        let (format, alpha_mode) = compatible_surface
+        let (format, alpha_mode, present_mode) = compatible_surface
             .as_ref()
             .and_then(|surface: &wgpu::Surface<'_>| {
                 let capabilities = surface.get_capabilities(&adapter);
@@ -248,13 +248,28 @@ impl Compositor {
                     wgpu::CompositeAlphaMode::Auto
                 };
 
-                format.zip(Some(preferred_alpha))
+                let present_mode = supported_present_mode(
+                    settings.present_mode,
+                    &capabilities.present_modes,
+                );
+
+                Some((format?, preferred_alpha, present_mode))
             })
             .ok_or(Error::IncompatibleSurface)?;
 
         log::info!(
             "Selected format: {format:?} with alpha mode: {alpha_mode:?}"
         );
+
+        // lume: settled here, and not each time a surface is configured: asking
+        // what it can do is a round trip to the display server.
+        if present_mode != settings.present_mode {
+            log::warn!(
+                "No {:?} present mode here, {present_mode:?} it is",
+                settings.present_mode
+            );
+            settings.present_mode = present_mode;
+        }
 
         #[cfg(target_arch = "wasm32")]
         let limits = [wgpu::Limits::downlevel_webgl2_defaults()
@@ -325,6 +340,26 @@ impl Compositor {
         }
 
         Err(Error::RequestDeviceFailed(errors))
+    }
+}
+
+/// lume: the present mode to ask for, given the ones a surface has.
+///
+/// To configure a surface with one it does not have is fatal, and what it has
+/// depends on the backend: `Mailbox`, there in Vulkan, is not in GL. `Fifo` is
+/// the one they all have.
+fn supported_present_mode(
+    wanted: wgpu::PresentMode,
+    available: &[wgpu::PresentMode],
+) -> wgpu::PresentMode {
+    use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo};
+
+    // `wgpu` settles the automatic ones by itself.
+    if matches!(wanted, AutoVsync | AutoNoVsync) || available.contains(&wanted)
+    {
+        wanted
+    } else {
+        Fifo
     }
 }
 
@@ -545,6 +580,26 @@ impl graphics::Compositor for Compositor {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_present_mode_the_surface_has_is_asked_for() {
+        use wgpu::PresentMode::*;
+
+        let vulkan = [Immediate, Mailbox, Fifo, FifoRelaxed];
+        let gl = [Fifo];
+
+        for wanted in vulkan {
+            assert_eq!(supported_present_mode(wanted, &vulkan), wanted);
+            assert_eq!(supported_present_mode(wanted, &gl), Fifo);
+        }
+
+        for wanted in [AutoVsync, AutoNoVsync] {
+            assert_eq!(supported_present_mode(wanted, &vulkan), wanted);
+            assert_eq!(supported_present_mode(wanted, &gl), wanted);
+        }
+    }
+
     #[test]
     fn large_allocations_cannot_pin_general_blocks() {
         const EIGHT_MIB: u64 = 8 * 1024 * 1024;
