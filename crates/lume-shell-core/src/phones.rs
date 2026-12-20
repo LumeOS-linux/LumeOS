@@ -10,12 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use lume_settings_core::store;
 use serde_json::Value;
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
-use crate::shell;
+use crate::{file_watch, shell};
 
 /// Which Android device a call addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,6 +265,7 @@ impl State {
 enum DevCmd {
     SetWatching(bool),
     Refresh,
+    SettingsChanged,
     RefreshBt,
     Set(Switch, bool),
     MoveBt { mac: String, to_pc: bool },
@@ -376,11 +378,25 @@ pub fn spawn() -> watch::Receiver<State> {
         {
             tokio::spawn(device_loop(Which::Tablet, rx));
         }
+        // Watch settings.json via async inotify so configuring phone_host or
+        // tablet_host while the bar is running enables the tab and status loop
+        // immediately without polling unconfigured devices.
+        tokio::spawn(watch_settings_changes());
     }
     BUS.watch_tx.subscribe()
 }
 
-#[derive(Debug, Clone)]
+async fn watch_settings_changes() {
+    let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+    tokio::spawn(file_watch::watch_to_channel("phones", store::default_path(), tx, || ()));
+    while rx.recv().await.is_some() {
+        while rx.try_recv().is_ok() {}
+        send_cmd(Which::Phone, DevCmd::SettingsChanged);
+        send_cmd(Which::Tablet, DevCmd::SettingsChanged);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct DeviceConfig {
     host: String,
     port: i64,
@@ -784,6 +800,28 @@ fn next_status_delay(enabled: bool, watching: bool, misses: u32) -> Option<Durat
     Some(if watching { Duration::from_secs(30) } else { idle_cadence(misses) })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigTransition {
+    Unchanged,
+    Disabled,
+    StartNow,
+    KeepSchedule,
+}
+
+fn config_transition(prev: &DeviceConfig, next: &DeviceConfig, has_timer: bool) -> ConfigTransition {
+    if prev == next {
+        return ConfigTransition::Unchanged;
+    }
+    if !next.enabled() {
+        return ConfigTransition::Disabled;
+    }
+    if !prev.enabled() || !has_timer {
+        ConfigTransition::StartNow
+    } else {
+        ConfigTransition::KeepSchedule
+    }
+}
+
 async fn sleep_opt(deadline: Option<Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
@@ -963,6 +1001,32 @@ async fn device_loop(which: Which, mut cmd_rx: mpsc::UnboundedReceiver<DevCmd>) 
                         start_status(&mut cfg, &mut status_task, &mut pending_set);
                         if status_task.is_none() {
                             status_next = next_status_delay(cfg.enabled(), watching, misses).map(|d| Instant::now() + d);
+                        }
+                    }
+                    DevCmd::SettingsChanged => {
+                        let next_cfg = load_config(which);
+                        let action = config_transition(&cfg, &next_cfg, status_next.is_some());
+                        if action == ConfigTransition::Unchanged {
+                            continue;
+                        }
+                        cfg = next_cfg;
+                        sync_config_to_state(which, &cfg);
+                        match action {
+                            ConfigTransition::Unchanged => {}
+                            ConfigTransition::Disabled => {
+                                status_next = None;
+                                bt_next = None;
+                                pending_set = None;
+                            }
+                            ConfigTransition::StartNow => {
+                                misses = 0;
+                                start_status(&mut cfg, &mut status_task, &mut pending_set);
+                                if status_task.is_none() {
+                                    status_next = next_status_delay(cfg.enabled(), watching, misses)
+                                        .map(|d| Instant::now() + d);
+                                }
+                            }
+                            ConfigTransition::KeepSchedule => {}
                         }
                     }
                     DevCmd::RefreshBt => {
@@ -1171,5 +1235,29 @@ mod tests {
         assert_eq!(next_status_delay(false, true, 0), None);
         assert_eq!(next_status_delay(true, false, 0), Some(Duration::from_secs(60)));
         assert_eq!(next_status_delay(true, true, 3), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn config_transition_enables_disables_and_ignores_unrelated_writes() {
+        let mk = |host: &str| DeviceConfig {
+            host: host.into(),
+            port: 8022,
+            noun: "tablet",
+            name: String::new(),
+            taildrop: false,
+            env: Vec::new(),
+            bt_cmd: Vec::new(),
+            mirror_cmd: Vec::new(),
+        };
+        let off = mk("");
+        let on = mk("100.64.0.2");
+        let on_other = mk("100.64.0.3");
+
+        assert_eq!(config_transition(&off, &off, false), ConfigTransition::Unchanged);
+        assert_eq!(config_transition(&off, &on, false), ConfigTransition::StartNow);
+        assert_eq!(config_transition(&on, &on, true), ConfigTransition::Unchanged);
+        assert_eq!(config_transition(&on, &on_other, true), ConfigTransition::KeepSchedule);
+        assert_eq!(config_transition(&on, &on_other, false), ConfigTransition::StartNow);
+        assert_eq!(config_transition(&on, &off, true), ConfigTransition::Disabled);
     }
 }
