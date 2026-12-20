@@ -30,9 +30,10 @@ pub struct SctkWinitWindow {
 
 impl Drop for SctkWinitWindow {
     fn drop(&mut self) {
-        self.tx
-            .send(Action::Dropped(self.surface.wl_surface().id()))
-            .unwrap();
+        // Nobody is left to tell if that thread ended first.
+        _ = self
+            .tx
+            .send(Action::Dropped(self.surface.wl_surface().id()));
     }
 }
 
