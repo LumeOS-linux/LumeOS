@@ -230,6 +230,11 @@ macro_rules! pages {
             pub(crate) fn applications(&self) -> Option<&applications::Page> {
                 self.applications.as_ref()
             }
+
+            #[cfg(test)]
+            pub(crate) fn shortcuts(&self) -> Option<&shortcuts::Page> {
+                self.shortcuts.as_ref()
+            }
         }
     };
 }

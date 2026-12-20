@@ -2,6 +2,9 @@
 //! `~/.config/hypr/config/keybinds.lua` plus user `ShortcutOverrides` persisted
 //! via `lume_settings_core::hypr_studio` and applied live via Hyprland reload.
 
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use cosmic::Element;
@@ -16,8 +19,9 @@ use lume_settings_core::hypr_studio::{
 };
 use lume_settings_core::keybinds::{self, BindGroup};
 use lume_ui::symbol::{sym, symbol};
+use lume_ui::virtual_list;
 
-use super::Ctx;
+use super::{Ctx, PageScroll};
 use crate::look::{Look, mix};
 use crate::widgets::{
     self, FieldEdge, RADIUS_CTL, button_class, card_pad, group_title_owned, line_px, page, plain,
@@ -28,6 +32,16 @@ const MODAL_IN_MS: f32 = 220.0;
 const MODAL_OUT_MS: f32 = 150.0;
 const STATUS_TTL: Duration = Duration::from_secs(4);
 const MODAL_RECORD_ID: &str = "__new_shortcut_modal__";
+/// Uniform single-line shortcut row height: `padding([8, 2])` + 26 px key pill.
+const SHORTCUT_ROW_H: f32 = 42.0;
+const SHORTCUT_DIVIDER_H: f32 = 1.0;
+const SHORTCUT_PITCH: f32 = SHORTCUT_ROW_H + SHORTCUT_DIVIDER_H;
+/// Overscan margin (2 rows) before mounting/unmounting adjacent group cards.
+const GROUP_OVERSCAN: f32 = SHORTCUT_PITCH * 2.0;
+/// Top + bottom padding inside `card_pad(..., 14.0)`.
+const GROUP_CARD_CHROME_H: f32 = 28.0;
+const GROUP_TITLE_GAP: f32 = 6.0;
+const DEFAULT_VIEWPORT_H: f32 = 720.0;
 
 const ACTION_TYPE_LABELS: &[&str] = &[
     "Lume Shell Action",
@@ -125,12 +139,35 @@ struct StatusBanner {
     generation: u64,
 }
 
+#[derive(Debug, Clone)]
+struct CachedGroup {
+    title: String,
+    entries: Vec<Entry>,
+    /// True when every row is single-line (uniform `SHORTCUT_ROW_H` + 1 px divider).
+    uniform: bool,
+}
+
+fn row_has_subtitle(entry: &Entry) -> bool {
+    (entry.custom && entry.action != entry.title)
+        || (entry.modified && !entry.original_keys.is_empty())
+}
+
 pub struct Page {
     groups: Vec<BindGroup>,
     overrides: ShortcutOverrides,
     query: String,
     category: Category,
     loaded: bool,
+
+    /// Filtered & grouped entries cached on data/filter mutations (zero cloning on scroll).
+    filtered_groups: Vec<CachedGroup>,
+    custom_count: usize,
+    /// Per-group virtual list state keyed by group title.
+    group_lists: HashMap<String, virtual_list::State>,
+    /// Half-open index range of groups currently intersecting the viewport + overscan.
+    active_groups: (usize, usize),
+    /// Logical y-offset of the groups column inside `PAGE_SCROLL`.
+    groups_top: Rc<Cell<f32>>,
 
     /// Active key-recording target: either a shortcut `Entry::id` or `MODAL_RECORD_ID`.
     recording: Option<String>,
@@ -156,6 +193,8 @@ pub enum Msg {
     Read(Vec<BindGroup>),
     Query(String),
     SelectCategory(Category),
+    GroupRange(String, virtual_list::Update),
+    GroupsWindow(usize, usize, f32, f32),
     StartRecord(String),
     KeyCaptured(Key, Modifiers),
     CancelConflict,
@@ -203,34 +242,178 @@ fn reload_hypr_task() -> Task<Msg> {
 impl Page {
     pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
         let overrides = ShortcutOverrides::load(&ctx.store);
-        (
-            Page {
-                groups: Vec::new(),
-                overrides,
-                query: String::new(),
-                category: Category::All,
-                loaded: false,
-                recording: None,
-                conflict: None,
-                status: None,
-                status_gen: 0,
-                new_modal_open: false,
-                modal_born: None,
-                modal_closing: None,
-                new_name: String::new(),
-                new_action_type: 0,
-                new_target: String::new(),
-                new_keys: String::new(),
-                new_replace_id: None,
-            },
-            read_task(),
-        )
+        let mut page = Page {
+            groups: Vec::new(),
+            overrides,
+            query: String::new(),
+            category: Category::All,
+            loaded: false,
+            filtered_groups: Vec::new(),
+            custom_count: 0,
+            group_lists: HashMap::new(),
+            active_groups: (0, 0),
+            groups_top: Rc::new(Cell::new(0.0)),
+            recording: None,
+            conflict: None,
+            status: None,
+            status_gen: 0,
+            new_modal_open: false,
+            modal_born: None,
+            modal_closing: None,
+            new_name: String::new(),
+            new_action_type: 0,
+            new_target: String::new(),
+            new_keys: String::new(),
+            new_replace_id: None,
+        };
+        page.rebuild_filtered();
+        page.sync_scroll(&ctx.page_scroll, false);
+        (page, read_task())
     }
 
     /// Re-read on return in case the user edited `keybinds.lua` or settings.
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
         self.overrides = ShortcutOverrides::load(&ctx.store);
+        self.rebuild_filtered();
+        self.sync_scroll(&ctx.page_scroll, false);
         read_task()
+    }
+
+    fn rebuild_filtered(&mut self) {
+        let entries = self.all_entries();
+        self.custom_count = entries.iter().filter(|e| e.custom).count();
+        let q = self.query.trim().to_lowercase();
+        let mut grouped: Vec<CachedGroup> = Vec::new();
+        for e in entries {
+            if self.category != Category::All && e.category != self.category {
+                continue;
+            }
+            if !q.is_empty()
+                && !e.title.to_lowercase().contains(&q)
+                && !e.keys.to_lowercase().contains(&q)
+                && !e.original_keys.to_lowercase().contains(&q)
+                && !e.action.to_lowercase().contains(&q)
+                && !e.group_title.to_lowercase().contains(&q)
+            {
+                continue;
+            }
+            let single = !row_has_subtitle(&e);
+            if let Some(last) = grouped.last_mut().filter(|g| g.title == e.group_title) {
+                last.uniform &= single;
+                last.entries.push(e);
+            } else {
+                let title = e.group_title.clone();
+                grouped.push(CachedGroup { title, entries: vec![e], uniform: single });
+            }
+        }
+        for g in &grouped {
+            self.group_lists.entry(g.title.clone()).or_insert_with(|| virtual_list::State::new(16));
+        }
+        self.filtered_groups = grouped;
+    }
+
+    fn group_list_height(g: &CachedGroup) -> f32 {
+        if g.uniform {
+            virtual_list::total_height(g.entries.len(), SHORTCUT_ROW_H, SHORTCUT_DIVIDER_H, 0.0, 0.0)
+        } else {
+            // Estimate mixed group height cleanly when calculating initial window.
+            g.entries.iter().map(|e| if row_has_subtitle(e) { 49.0 } else { SHORTCUT_ROW_H }).sum::<f32>()
+                + g.entries.len().saturating_sub(1) as f32 * SHORTCUT_DIVIDER_H
+        }
+    }
+
+    fn sync_group_lists(&mut self, rel_y: f32, vh: f32) {
+        let header_h = widgets::group_title_height() + GROUP_TITLE_GAP + 14.0;
+        let mut y = 0.0_f32;
+        let (first, end) = self.active_groups;
+        for (idx, g) in self.filtered_groups.iter().enumerate() {
+            let list_h = Self::group_list_height(g);
+            let group_h = widgets::group_title_height() + GROUP_TITLE_GAP + GROUP_CARD_CHROME_H + list_h;
+            if idx >= first && idx < end && g.uniform {
+                let list_y = y + header_h;
+                let local_y = (rel_y - list_y).max(0.0);
+                if let Some(st) = self.group_lists.get_mut(&g.title) {
+                    let range = virtual_list::compute_range(
+                        g.entries.len(),
+                        SHORTCUT_ROW_H,
+                        SHORTCUT_DIVIDER_H,
+                        0.0,
+                        st.slack(),
+                        local_y,
+                        vh,
+                    );
+                    let pool_len = virtual_list::compute_pool_len(st.pool_len(), range.len(), st.slack());
+                    st.apply(virtual_list::Update { range, pool_len });
+                }
+            }
+            y += group_h + widgets::PAGE_SPACING;
+        }
+    }
+
+    fn sync_scroll(&mut self, scroll: &PageScroll, reset_lists: bool) {
+        if reset_lists {
+            for st in self.group_lists.values_mut() {
+                st.reset();
+            }
+        }
+        let n = self.filtered_groups.len();
+        if n == 0 {
+            self.active_groups = (0, 0);
+            return;
+        }
+        let (offset, raw_vh) = scroll.get();
+        let (rel_y, vh) = if raw_vh <= 0.0 {
+            for st in self.group_lists.values_mut() {
+                st.reset();
+            }
+            (0.0, DEFAULT_VIEWPORT_H)
+        } else {
+            ((offset - self.groups_top.get()).max(0.0), raw_vh)
+        };
+        let vis_top = rel_y - GROUP_OVERSCAN;
+        let vis_bot = rel_y + vh + GROUP_OVERSCAN;
+        let mut first = usize::MAX;
+        let mut end = 0usize;
+        let mut y = 0.0_f32;
+        for (idx, g) in self.filtered_groups.iter().enumerate() {
+            let group_h = widgets::group_title_height() + GROUP_TITLE_GAP + GROUP_CARD_CHROME_H + Self::group_list_height(g);
+            if y + group_h >= vis_top && y <= vis_bot {
+                first = first.min(idx);
+                end = end.max(idx + 1);
+            }
+            y += group_h + widgets::PAGE_SPACING;
+        }
+        self.active_groups = if first == usize::MAX { (0, 1.min(n)) } else { (first, end) };
+        self.sync_group_lists(rel_y, vh);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn built_row_count(&self) -> usize {
+        let (first, end) = self.active_groups;
+        self.filtered_groups
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i >= first && i < end)
+            .map(|(_, g)| {
+                if g.uniform {
+                    self.group_lists
+                        .get(&g.title)
+                        .map_or(g.entries.len(), |st| st.range(g.entries.len()).len())
+                } else {
+                    g.entries.len()
+                }
+            })
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_group_range(&self) -> (usize, usize) {
+        self.active_groups
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recording_id(&self) -> Option<&str> {
+        self.recording.as_deref()
     }
 
     pub fn left(&mut self) {
@@ -263,6 +446,8 @@ impl Page {
 
     fn persist_and_reload(&mut self, ctx: &mut Ctx, note: impl Into<String>) -> Task<Msg> {
         let _ = self.overrides.save(&mut ctx.store);
+        self.rebuild_filtered();
+        self.sync_scroll(&ctx.page_scroll, false);
         if lume_shell_core::hypr::is_lume_comp() {
             return self.set_status(note, false);
         }
@@ -432,9 +617,30 @@ impl Page {
             Msg::Read(groups) => {
                 self.groups = groups;
                 self.loaded = true;
+                self.rebuild_filtered();
+                self.sync_scroll(&ctx.page_scroll, false);
             }
-            Msg::Query(q) => self.query = q,
-            Msg::SelectCategory(cat) => self.category = cat,
+            Msg::Query(q) => {
+                self.query = q;
+                self.rebuild_filtered();
+                self.sync_scroll(&ctx.page_scroll, true);
+            }
+            Msg::SelectCategory(cat) => {
+                self.category = cat;
+                self.rebuild_filtered();
+                self.sync_scroll(&ctx.page_scroll, true);
+            }
+            Msg::GroupRange(title, update) => {
+                self.group_lists
+                    .entry(title)
+                    .or_insert_with(|| virtual_list::State::new(16))
+                    .apply(update);
+            }
+            Msg::GroupsWindow(first, end, rel_y, vh) => {
+                let n = self.filtered_groups.len();
+                self.active_groups = (first.min(n), end.min(n));
+                self.sync_group_lists(rel_y, vh);
+            }
             Msg::StartRecord(id) => {
                 self.conflict = None;
                 if self.recording.as_deref() == Some(id.as_str()) {
@@ -644,8 +850,7 @@ impl Page {
 
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
-        let entries = self.all_entries();
-        let custom_count = entries.iter().filter(|e| e.custom).count();
+        let custom_count = self.custom_count;
         let has_overrides = !self.overrides.items.is_empty();
 
         // Top toolbar: live search + `+ New Shortcut` + `Reset All` matching the sidebar squircle.
@@ -705,54 +910,84 @@ impl Page {
             blocks.push(conflict_banner(conflict, look));
         }
 
-        // Group filtered entries preserving original group order.
-        let q = self.query.trim().to_lowercase();
-        let mut grouped: Vec<(String, Vec<Entry>)> = Vec::new();
-        for e in entries {
-            if self.category != Category::All && e.category != self.category {
-                continue;
+        if !self.filtered_groups.is_empty() {
+            let (vis_first, vis_end) = self.active_groups;
+            let mut group_blocks: Vec<Element<'a, Msg>> = Vec::with_capacity(self.filtered_groups.len());
+            for (idx, g) in self.filtered_groups.iter().enumerate() {
+                let visible = idx >= vis_first && idx < vis_end;
+                let card_body: Element<'a, Msg> = if g.uniform {
+                    if visible {
+                        let title_key = g.title.clone();
+                        let state = self.group_lists.get(&g.title);
+                        let fallback_state;
+                        let st = match state {
+                            Some(s) => s,
+                            None => {
+                                fallback_state = virtual_list::State::new(16);
+                                &fallback_state
+                            }
+                        };
+                        let entries = &g.entries;
+                        let recording = self.recording.as_deref();
+                        virtual_list::virtual_list(
+                            st,
+                            entries.len(),
+                            SHORTCUT_ROW_H,
+                            move |u| Msg::GroupRange(title_key.clone(), u),
+                            |i| {
+                                let entry = &entries[i];
+                                let is_recording = recording == Some(entry.id.as_str());
+                                let row = shortcut_row(entry, is_recording, look);
+                                if i > 0 {
+                                    widgets::top_gap_divider(row, look.row_divider)
+                                } else {
+                                    row
+                                }
+                            },
+                        )
+                        .spacing(SHORTCUT_DIVIDER_H)
+                        .into()
+                    } else {
+                        let list_h = Self::group_list_height(g);
+                        widget::Space::new().width(Length::Fill).height(list_h).into()
+                    }
+                } else {
+                    let mut col = widget::column::with_capacity(g.entries.len() * 2).width(Length::Fill);
+                    for (i, entry) in g.entries.iter().enumerate() {
+                        if i > 0 {
+                            col = col.push(widgets::fill(look.row_divider, Length::Fill, 1));
+                        }
+                        let is_recording = self.recording.as_deref() == Some(entry.id.as_str());
+                        col = col.push(shortcut_row(entry, is_recording, look));
+                    }
+                    col.into()
+                };
+                group_blocks.push(
+                    widget::column::with_children(vec![
+                        group_title_owned(g.title.clone(), look),
+                        card_pad(card_body, 14.0, look),
+                    ])
+                    .spacing(GROUP_TITLE_GAP)
+                    .width(Length::Fill)
+                    .into(),
+                );
             }
-            if !q.is_empty()
-                && !e.title.to_lowercase().contains(&q)
-                && !e.keys.to_lowercase().contains(&q)
-                && !e.original_keys.to_lowercase().contains(&q)
-                && !e.action.to_lowercase().contains(&q)
-                && !e.group_title.to_lowercase().contains(&q)
-            {
-                continue;
-            }
-            if let Some(last) = grouped.last_mut().filter(|(t, _)| *t == e.group_title) {
-                last.1.push(e);
-            } else {
-                let title = e.group_title.clone();
-                grouped.push((title, vec![e]));
-            }
-        }
-
-        for (title, binds) in grouped {
-            let mut col = widget::column::with_capacity(binds.len() * 2).width(Length::Fill);
-            for (i, entry) in binds.into_iter().enumerate() {
-                if i > 0 {
-                    col = col.push(widgets::fill(look.row_divider, Length::Fill, 1));
-                }
-                let is_recording = self.recording.as_deref() == Some(entry.id.as_str());
-                col = col.push(shortcut_row(entry, is_recording, look));
-            }
-            blocks.push(
-                widget::column::with_children(vec![
-                    group_title_owned(title, look),
-                    card_pad(col, 14.0, look),
-                ])
-                .spacing(6)
+            let groups_col: Element<'a, Msg> = widget::column::with_children(group_blocks)
+                .spacing(widgets::PAGE_SPACING)
                 .width(Length::Fill)
-                .into(),
-            );
+                .into();
+            blocks.push(widgets::group_window_spy(
+                groups_col,
+                self.groups_top.clone(),
+                GROUP_OVERSCAN,
+                self.active_groups,
+                Msg::GroupsWindow,
+            ));
         }
 
         if self.loaded && self.groups.is_empty() && custom_count == 0 {
             blocks.push(empty_message("No keybinds found", look));
-        } else if blocks.len() <= 2 && self.loaded {
-            // Only toolbar (+ optional status/conflict) present -> nothing matched.
+        } else if self.filtered_groups.is_empty() && self.loaded {
             let msg = if self.category == Category::Custom && custom_count == 0 {
                 "No custom shortcuts yet — click \"+ New Shortcut\" to create one"
             } else {
@@ -945,7 +1180,7 @@ impl Page {
 
 // ─── Row & UI Helpers ────────────────────────────────────────────────────────
 
-fn shortcut_row<'a>(entry: Entry, is_recording: bool, look: &Look) -> Element<'a, Msg> {
+fn shortcut_row<'a>(entry: &Entry, is_recording: bool, look: &Look) -> Element<'a, Msg> {
     let mut left_top = widget::row::with_capacity(4)
         .spacing(6)
         .align_y(Alignment::Center)

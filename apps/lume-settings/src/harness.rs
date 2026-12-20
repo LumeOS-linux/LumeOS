@@ -1028,3 +1028,105 @@ fn applications_virtual_list_scroll_search_tab_enter_and_return() {
     let _ = b.draw();
     assert!(b.app.pages.applications().unwrap().visible_range().len() >= 10);
 }
+
+#[test]
+fn shortcuts_virtual_list_scroll_search_tab_enter_and_return() {
+    let mut b = Bench::new(Section::Shortcuts);
+    let defaults = keybinds::lume_comp_defaults();
+    let total_binds: usize = defaults.iter().map(|g| g.binds.len()).sum();
+    assert!(total_binds >= 50, "expected >= 50 default binds, got {total_binds}");
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::Read(defaults))));
+    let stats = b.draw();
+    assert!(stats.merged_visible <= 7, "Shortcuts must stay <= 7 layers, got {}", stats.merged_visible);
+
+    // 1. Only visible group(s) and visible rows are built (far fewer than all 63 binds).
+    let built0 = b.app.pages.shortcuts().unwrap().built_row_count();
+    let grp0 = b.app.pages.shortcuts().unwrap().active_group_range();
+    assert!(built0 > 0 && built0 <= 24, "expected bounded built rows on Shortcuts, got {built0} (of {total_binds})");
+    assert!(grp0.0 == 0 && grp0.1 < 5, "off-screen groups must not be mounted at y=0, got {grp0:?}");
+
+    // 2. Tab + Enter reaches and activates a virtualized shortcut row's key recorder button.
+    // Focusable order:
+    //   1: sidebar search, 2: shortcuts search, 3: + New Shortcut, 4: Reset All (disabled, skipped) / Edit Lua?
+    //   Wait: walk Tab until Enter emits Msg::StartRecord!
+    let enter = || {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Enter),
+            modified_key: Key::Named(Named::Enter),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    // Skip sidebar search (1), page search (2), + New Shortcut (3), Reset All (4),
+    // and the 6 category pills (5..10) -> focus 11 lands on the first shortcut row pill!
+    for _ in 0..11 {
+        b.focus_next();
+    }
+    let (msgs, _) = b.send(enter());
+    assert!(
+        msgs.iter().any(|m| matches!(m, Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::StartRecord(_))))),
+        "Tab x11 + Enter must trigger StartRecord on first virtualized shortcut row, got {msgs:?}"
+    );
+    assert!(b.app.pages.shortcuts().unwrap().recording_id().is_some());
+    // Cancel recording with Escape.
+    let _ = b.send(Event::Keyboard(keyboard::Event::KeyPressed {
+        key: Key::Named(Named::Escape),
+        modified_key: Key::Named(Named::Escape),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: false,
+    }));
+
+    // 3. Scroll deep down into later groups: earlier groups unmount, later groups mount, row count stays bounded.
+    b.cursor = mouse::Cursor::Available(Point::new(600.0, 420.0));
+    for _ in 0..12 {
+        let _ = b.send(Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 },
+        }));
+    }
+    b.now = Instant::now() + Duration::from_secs(2);
+    let _ = b.frame(16);
+    let _ = b.frame(16);
+    let (offset_scrolled, _) = b.app.ctx.page_scroll.get();
+    let grp_scrolled = b.app.pages.shortcuts().unwrap().active_group_range();
+    let built_scrolled = b.app.pages.shortcuts().unwrap().built_row_count();
+    assert!(offset_scrolled > 800.0, "expected Shortcuts to scroll past 800 px, got {offset_scrolled}");
+    assert!(grp_scrolled.0 >= 1, "expected group 0 to unmount after scrolling deep, got {grp_scrolled:?}");
+    assert!(built_scrolled > 0 && built_scrolled <= 36, "expected bounded built rows when scrolled, got {built_scrolled}");
+
+    // 4. Switch to Applications (tall) and return: scroll offset & active groups stay preserved on frame 0.
+    let _ = b.app.update(Message::Select(Section::Applications));
+    let _ = b.app.update(Message::Page(PageMsg::Applications(pages::applications::Msg::Read(sample_apps(80)))));
+    let _ = b.draw();
+    let _ = b.app.update(Message::Select(Section::Shortcuts));
+    let grp_returned = b.app.pages.shortcuts().unwrap().active_group_range();
+    let (offset_returned, _) = b.app.ctx.page_scroll.get();
+    assert!(
+        (offset_returned - offset_scrolled).abs() < 1.0,
+        "scroll position must survive visiting Applications and returning: before={offset_scrolled} after={offset_returned}"
+    );
+    assert_eq!(grp_returned, grp_scrolled, "active groups must stay synced immediately on return");
+
+    // 5. Switch to short page (About) and return: re-syncs to group 0 cleanly.
+    let _ = b.app.update(Message::Select(Section::About));
+    let _ = b.frame(16);
+    let _ = b.app.update(Message::Select(Section::Shortcuts));
+    assert_eq!(b.app.pages.shortcuts().unwrap().active_group_range().0, 0);
+
+    // 6. Category filter and search filter work cleanly.
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::SelectCategory(pages::shortcuts::Category::Workspaces))));
+    let _ = b.draw();
+    let ws_built = b.app.pages.shortcuts().unwrap().built_row_count();
+    assert!(ws_built > 0 && ws_built <= 24, "expected Workspaces rows built, got {ws_built}");
+
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::SelectCategory(pages::shortcuts::Category::All))));
+    let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::Query("Close".into()))));
+    let _ = b.draw();
+    let search_built = b.app.pages.shortcuts().unwrap().built_row_count();
+    assert!(search_built >= 1 && search_built <= 10, "expected matching search rows for 'Close', got {search_built}");
+}
