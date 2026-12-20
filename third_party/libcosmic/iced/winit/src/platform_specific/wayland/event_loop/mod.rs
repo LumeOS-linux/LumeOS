@@ -154,12 +154,15 @@ impl SctkEventLoop {
                                 }
                                 _ = state.pending_blur.remove(&id);
                                 _ = state.pending_corner_radius.remove(&id);
-                                // TODO clean up popups matching the window.
                                 if let Some(pos) = state
                                     .windows
                                     .iter()
                                     .position(|window| id == window.id)
                                 {
+                                    // Before the window itself is let go.
+                                    let surface = state.windows[pos]
+                                        .wl_surface(&state.connection);
+                                    state.close_popups(&surface);
                                     let w = state.windows.remove(pos);
                                     state.frame_status.retain(|surface, _| {
                                         winit::window::WindowId::from_raw(

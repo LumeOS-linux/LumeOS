@@ -80,6 +80,15 @@ impl PopupManager {
             .find_map(move |c| c.into_iter().find(|p| p.data.id == id))
     }
 
+    /// lume: the popups opened right from a surface. Each is the first of its
+    /// chain, and there may be many: a menu, next to a tooltip.
+    pub(crate) fn opened_from(&self, parent: &WlSurface) -> Vec<Id> {
+        opened_from(
+            self.popups().map(|p| (p.data.id, p.data.parent.wl_surface())),
+            parent,
+        )
+    }
+
     pub(crate) fn active_grab(&self) -> Option<&SctkPopup> {
         self.chains
             .iter()
@@ -147,6 +156,15 @@ impl PopupManager {
     }
 }
 
+fn opened_from<S: PartialEq>(
+    popups: impl Iterator<Item = (Id, S)>,
+    parent: S,
+) -> Vec<Id> {
+    popups
+        .filter_map(|(id, from)| (from == parent).then_some(id))
+        .collect()
+}
+
 #[derive(Debug)]
 pub struct SctkPopup {
     pub(crate) popup: Popup,
@@ -185,5 +203,22 @@ impl SctkPopup {
             // Set inner size without the borders.
             viewport.set_destination(w as i32, h as i32);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_popup_opened_from_a_surface_goes_with_it() {
+        let [menu, submenu, tooltip, other] =
+            std::array::from_fn(|_| Id::unique());
+        // Who was opened from whom: the surfaces are 1 and 2, the menu is 3.
+        let popups = [(menu, 1), (submenu, 3), (other, 2), (tooltip, 1)];
+
+        // The submenu is for the chain of the menu to close, before it.
+        assert_eq!(opened_from(popups.into_iter(), 1), [menu, tooltip]);
+        assert!(opened_from(popups.into_iter(), 4).is_empty());
     }
 }
