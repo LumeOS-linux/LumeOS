@@ -16,6 +16,7 @@ mod client;
 mod grid;
 mod hints;
 
+use std::collections::HashMap;
 use std::env;
 use std::time::{Duration, Instant};
 
@@ -100,7 +101,7 @@ struct LumeHintsApp {
     /// Whether `lume-hints` should toggle `org.a11y.Status.IsEnabled` on demand (`--a11y-ondemand`)
     /// instead of relying on session-wide accessibility.
     a11y_on_demand: bool,
-    a11y_rx_tx: mpsc::UnboundedSender<(u64, WmState, Option<String>, bool)>,
+    a11y_rx_tx: mpsc::UnboundedSender<(u64, WmState, HashMap<String, u32>, Option<String>, bool)>,
     a11y_events: Option<mpsc::UnboundedReceiver<Message>>,
 }
 
@@ -198,15 +199,22 @@ impl Application for LumeHintsApp {
     }
 
     fn init(core: Core, (startup, a11y_on_demand): Self::Flags) -> (Self, Task<Self::Message>) {
-        let (req_tx, mut req_rx) =
-            mpsc::unbounded_channel::<(u64, WmState, Option<String>, bool)>();
+        let (req_tx, mut req_rx) = mpsc::unbounded_channel::<(
+            u64,
+            WmState,
+            HashMap<String, u32>,
+            Option<String>,
+            bool,
+        )>();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel::<Message>();
         let a11y_worker = A11yClient::default();
 
         // Dedicated background AT-SPI worker: sleeps at 0 CPU when idle; streams each
         // window's interactive targets as soon as its D-Bus query completes.
         tokio::spawn(async move {
-            while let Some((session_id, wm, output_filter, on_demand)) = req_rx.recv().await {
+            while let Some((session_id, wm, window_pids, output_filter, on_demand)) =
+                req_rx.recv().await
+            {
                 let started = Instant::now();
                 let mut enabled_by_us = false;
                 if on_demand {
@@ -229,7 +237,13 @@ impl Application for LumeHintsApp {
                     }
                 });
                 a11y_worker
-                    .stream_visible_windows(&wm, output_filter.as_deref(), false, win_tx)
+                    .stream_visible_windows_with_pids(
+                        &wm,
+                        &window_pids,
+                        output_filter.as_deref(),
+                        false,
+                        win_tx,
+                    )
                     .await;
                 let _ = forward.await;
                 if enabled_by_us {
@@ -609,13 +623,18 @@ impl LumeHintsApp {
             self.store.set_occluders(occluders);
         }
 
-        let ssd = client::ssd_targets();
+        let scene = client::scene_snapshot();
         let out_filter = if out_name.is_empty() {
             None
         } else {
             Some(out_name.as_str())
         };
-        self.store.append_ssd_targets(&ssd, out_filter);
+        let window_pids: HashMap<String, u32> = scene
+            .windows
+            .iter()
+            .filter_map(|w| w.pid.map(|pid| (w.window_id.clone(), pid)))
+            .collect();
+        self.store.append_ssd_targets(&scene.ssd_targets, out_filter);
 
         // Kick off progressive AT-SPI scan in background (never blocks first frame!).
         self.session_id = self.session_id.wrapping_add(1);
@@ -624,6 +643,7 @@ impl LumeHintsApp {
             let _ = self.a11y_rx_tx.send((
                 self.session_id,
                 wm_state,
+                window_pids,
                 out_filter.map(str::to_string),
                 self.a11y_on_demand,
             ));
@@ -851,7 +871,13 @@ fn run_bench_a11y(on_demand: bool) {
                 std::process::exit(1);
             }
         };
-        let ssd = client::ssd_targets();
+        let scene = client::scene_snapshot();
+        let window_pids: HashMap<String, u32> = scene
+            .windows
+            .iter()
+            .filter_map(|w| w.pid.map(|pid| (w.window_id.clone(), pid)))
+            .collect();
+        let ssd_count = scene.ssd_targets.len();
         let t_ssd_ms = t_total.elapsed().as_millis() as u64;
 
         let mut enabled_by_us = false;
@@ -876,8 +902,14 @@ fn run_bench_a11y(on_demand: bool) {
         };
         let t_query = Instant::now();
         let q_handle = tokio::spawn(async move {
-            a11y.stream_visible_windows(&wm, out_filter.as_deref(), false, tx)
-                .await;
+            a11y.stream_visible_windows_with_pids(
+                &wm,
+                &window_pids,
+                out_filter.as_deref(),
+                false,
+                tx,
+            )
+            .await;
         });
 
         let mut first_batch_ms = None;
@@ -906,7 +938,7 @@ fn run_bench_a11y(on_demand: bool) {
 
         let out = serde_json::json!({
             "on_demand": on_demand,
-            "ssd_targets": ssd.len(),
+            "ssd_targets": ssd_count,
             "ssd_ms": t_ssd_ms,
             "enable_ms": enable_ms,
             "first_batch_ms": first_batch_ms,

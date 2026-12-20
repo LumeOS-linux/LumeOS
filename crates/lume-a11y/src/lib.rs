@@ -37,6 +37,7 @@ const MAX_MATCHES: i32 = 600;
 const PARALLEL_CALLS: usize = 48;
 
 // AtspiStateType bits.
+pub const STATE_ACTIVE: u32 = 1;
 pub const STATE_CHECKED: u32 = 4;
 pub const STATE_DEFUNCT: u32 = 6;
 pub const STATE_EDITABLE: u32 = 7;
@@ -182,6 +183,16 @@ pub struct ObjRef {
     pub path: String,
 }
 
+/// Enumerated top-level AT-SPI frame metadata used to match compositor windows accurately.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameInfo {
+    pub obj: ObjRef,
+    pub name: String,
+    pub pid: Option<u32>,
+    pub active: bool,
+    pub extents: Option<(i32, i32, i32, i32)>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct A11yElement {
     pub role: &'static str,
@@ -293,6 +304,26 @@ impl A11yClient {
         include_offscreen: bool,
         tx: mpsc::UnboundedSender<WindowSnapshot>,
     ) {
+        self.stream_visible_windows_with_pids(
+            wm,
+            &HashMap::new(),
+            output_filter,
+            include_offscreen,
+            tx,
+        )
+        .await;
+    }
+
+    /// Streams interactive elements using compositor-supplied per-window PIDs so windows
+    /// sharing identical titles (e.g. two terminals titled `~`) match their own AT-SPI frames.
+    pub async fn stream_visible_windows_with_pids(
+        &self,
+        wm: &WmState,
+        window_pids: &HashMap<String, u32>,
+        output_filter: Option<&str>,
+        include_offscreen: bool,
+        tx: mpsc::UnboundedSender<WindowSnapshot>,
+    ) {
         let windows = visible_windows_for_query(wm, output_filter);
         if windows.is_empty() {
             return;
@@ -319,7 +350,7 @@ impl A11yClient {
         };
 
         let frames = match list_all_frames(&conn).await {
-            Ok(f) => Arc::new(f),
+            Ok(f) => f,
             Err(err) => {
                 if let Some(first) = windows.first() {
                     let _ = tx.send(WindowSnapshot {
@@ -338,13 +369,26 @@ impl A11yClient {
             }
         };
 
-        let mut iter = windows.into_iter();
-        if let Some(first) = iter.next() {
-            let scale = output_scale(wm, &first);
-            let snap = query_window_with_frames(
+        // Deterministically assign each compositor window a unique AT-SPI frame upfront
+        // (focused window first) using PID + geometry + active state + title.
+        let mut used_frames = HashSet::new();
+        let mut paired: Vec<(WmWindow, Option<FrameInfo>, f64)> = Vec::with_capacity(windows.len());
+        for win in windows {
+            let win_pid = window_pids.get(&win.id).copied();
+            let matched = match_frame_for_window(&frames, &win, win_pid, &used_frames);
+            if let Some(ref f) = matched {
+                used_frames.insert(f.obj.clone());
+            }
+            let scale = output_scale(wm, &win);
+            paired.push((win, matched, scale));
+        }
+
+        let mut iter = paired.into_iter();
+        if let Some((first_win, first_frame, scale)) = iter.next() {
+            let snap = query_window_with_frame(
                 &conn,
-                &frames,
-                &first,
+                first_frame,
+                &first_win,
                 scale,
                 include_offscreen,
             )
@@ -354,30 +398,17 @@ impl A11yClient {
             }
         }
 
-        let rest: Vec<(WmWindow, f64)> = iter
-            .map(|w| {
-                let s = output_scale(wm, &w);
-                (w, s)
-            })
-            .collect();
-
+        let rest: Vec<(WmWindow, Option<FrameInfo>, f64)> = iter.collect();
         if rest.is_empty() {
             return;
         }
 
-        let futs = rest.into_iter().map(|(win, scale)| {
+        let futs = rest.into_iter().map(|(win, frame, scale)| {
             let conn = conn.clone();
-            let frames = Arc::clone(&frames);
             let tx = tx.clone();
             async move {
-                let snap = query_window_with_frames(
-                    &conn,
-                    &frames,
-                    &win,
-                    scale,
-                    include_offscreen,
-                )
-                .await;
+                let snap =
+                    query_window_with_frame(&conn, frame, &win, scale, include_offscreen).await;
                 let _ = tx.send(snap);
             }
         });
@@ -434,9 +465,9 @@ fn output_scale(wm: &WmState, win: &WmWindow) -> f64 {
     }
 }
 
-async fn query_window_with_frames(
+async fn query_window_with_frame(
     conn: &zbus::Connection,
-    frames: &[(ObjRef, String)],
+    frame: Option<FrameInfo>,
     win: &WmWindow,
     scale: f64,
     include_offscreen: bool,
@@ -444,7 +475,7 @@ async fn query_window_with_frames(
     let started = Instant::now();
     let res = tokio::time::timeout(
         WINDOW_TIMEOUT,
-        build_window_snapshot(conn, frames, win, scale, include_offscreen),
+        build_window_snapshot(conn, frame, win, scale, include_offscreen),
     )
     .await;
     let mut snap = match res {
@@ -478,16 +509,20 @@ async fn query_window_with_frames(
 
 async fn build_window_snapshot(
     conn: &zbus::Connection,
-    frames: &[(ObjRef, String)],
+    frame_info: Option<FrameInfo>,
     win: &WmWindow,
     scale: f64,
     include_offscreen: bool,
 ) -> Result<WindowSnapshot, String> {
-    let Some(frame) = match_frame_for_window(frames, win) else {
+    let Some(frame_info) = frame_info else {
         return Err("window has no matching AT-SPI frame".into());
     };
-    let Some(outer) = extents(conn, &frame).await else {
-        return Err("AT-SPI frame returned no extents".into());
+    let frame = frame_info.obj;
+    let outer = match frame_info.extents {
+        Some(ext) => ext,
+        None => extents(conn, &frame)
+            .await
+            .ok_or_else(|| "AT-SPI frame returned no extents".to_string())?,
     };
     let Some(mapping) = WindowMapping::derive(win, outer) else {
         return Err("AT-SPI frame geometry disagreed with compositor window".into());
@@ -565,25 +600,123 @@ pub fn filter_and_dedup_elements(
     kept
 }
 
-/// Matches a compositor window against enumerated AT-SPI frames by exact or unique substring title.
-pub fn match_frame_for_window(frames: &[(ObjRef, String)], win: &WmWindow) -> Option<ObjRef> {
+/// Matches a compositor window against enumerated AT-SPI frames.
+///
+/// When `win_pid` is known, matching is strictly restricted to frames owned by that PID so
+/// separate processes sharing an identical title (e.g. two terminals titled `~`) never steal
+/// each other's accessibility tree. Within the same PID, multiple windows are disambiguated by
+/// geometry compatibility, title, `STATE_ACTIVE`, and an already-claimed `used` set.
+pub fn match_frame_for_window(
+    frames: &[FrameInfo],
+    win: &WmWindow,
+    win_pid: Option<u32>,
+    used: &HashSet<ObjRef>,
+) -> Option<FrameInfo> {
     let wanted = win.title.trim();
+
+    let candidates: Vec<&FrameInfo> = frames
+        .iter()
+        .filter(|f| !used.contains(&f.obj))
+        .filter(|f| match win_pid {
+            Some(pid) => f.pid == Some(pid),
+            None => true,
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let geom_ok = |f: &FrameInfo| -> bool {
+        f.extents
+            .is_none_or(|ext| WindowMapping::derive(win, ext).is_some())
+    };
+    let size_diff = |f: &FrameInfo| -> i32 {
+        f.extents
+            .map_or(i32::MAX / 2, |ext| {
+                (ext.2 - win.width).abs() + (ext.3 - win.height).abs()
+            })
+    };
+
+    if win_pid.is_some() {
+        // Prefer frames whose geometry matches the compositor window; rank by title match,
+        // active-state agreement (for identical sibling windows), and closest dimensions.
+        let mut best: Option<((u8, u8, u8, i32), &FrameInfo)> = None;
+        for f in candidates {
+            let g_ok = geom_ok(f);
+            let title_rank = if !wanted.is_empty() && !f.name.is_empty() && f.name == wanted {
+                0u8
+            } else if !wanted.is_empty()
+                && f.name.len() > 3
+                && (wanted.contains(f.name.as_str()) || f.name.contains(wanted))
+            {
+                1u8
+            } else if g_ok && f.extents.is_some() {
+                2u8
+            } else {
+                continue;
+            };
+            if !g_ok {
+                continue;
+            }
+            let active_rank = if f.active == win.focused { 0u8 } else { 1u8 };
+            let key = (title_rank, active_rank, if f.extents.is_some() { 0 } else { 1 }, size_diff(f));
+            if best.is_none_or(|(best_key, _)| key < best_key) {
+                best = Some((key, f));
+            }
+        }
+        return best.map(|(_, f)| f.clone());
+    }
+
+    // Legacy fallback when no compositor PID is provided: require exact or unique substring title
+    // and prefer geometry + active-state agreement.
     if wanted.is_empty() {
         return None;
     }
-    if let Some((f, _)) = frames.iter().find(|(_, n)| !n.is_empty() && n == wanted) {
-        return Some(f.clone());
-    }
-    let mut close = frames
+    let exact: Vec<&FrameInfo> = candidates
         .iter()
-        .filter(|(_, n)| n.len() > 3 && (wanted.contains(n.as_str()) || n.contains(wanted)));
-    match (close.next(), close.next()) {
-        (Some((f, _)), None) => Some(f.clone()),
-        _ => None,
+        .copied()
+        .filter(|f| !f.name.is_empty() && f.name == wanted && geom_ok(f))
+        .collect();
+    if !exact.is_empty() {
+        return exact
+            .into_iter()
+            .min_by_key(|f| (if f.active == win.focused { 0u8 } else { 1u8 }, size_diff(f)))
+            .cloned();
     }
+    let close: Vec<&FrameInfo> = candidates
+        .iter()
+        .copied()
+        .filter(|f| {
+            f.name.len() > 3
+                && (wanted.contains(f.name.as_str()) || f.name.contains(wanted))
+                && geom_ok(f)
+        })
+        .collect();
+    if close.len() == 1 {
+        return Some(close[0].clone());
+    }
+    None
 }
 
-async fn list_all_frames(conn: &zbus::Connection) -> Result<Vec<(ObjRef, String)>, String> {
+async fn bus_unix_pid(conn: &zbus::Connection, bus_name: &str) -> Option<u32> {
+    let reply = tokio::time::timeout(
+        CALL_TIMEOUT,
+        conn.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetConnectionUnixProcessID",
+            &(bus_name,),
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    reply.body().deserialize::<u32>().ok()
+}
+
+async fn list_all_frames(conn: &zbus::Connection) -> Result<Vec<FrameInfo>, String> {
     let root = ObjRef {
         bus: REGISTRY.into(),
         path: ROOT.into(),
@@ -592,13 +725,33 @@ async fn list_all_frames(conn: &zbus::Connection) -> Result<Vec<(ObjRef, String)
     if apps.is_empty() {
         return Err("no application is exposing AT-SPI accessibility".into());
     }
-    let frames: Vec<(ObjRef, String)> = stream::iter(apps)
+    let frames: Vec<FrameInfo> = stream::iter(apps)
         .map(|app| async move {
-            let kids = children(conn, &app).await;
+            let (app_pid, kids) = tokio::join!(bus_unix_pid(conn, &app.bus), children(conn, &app));
+            let app_bus = app.bus;
             stream::iter(kids)
-                .map(|f| async move {
-                    let name = property(conn, &f, "Name").await.unwrap_or_default();
-                    (f, name.trim().to_string())
+                .map(move |f| {
+                    let app_bus = app_bus.clone();
+                    async move {
+                        let pid = if f.bus == app_bus {
+                            app_pid
+                        } else {
+                            bus_unix_pid(conn, &f.bus).await
+                        };
+                        let (name, states, ext) = tokio::join!(
+                            property(conn, &f, "Name"),
+                            read_states(conn, &f),
+                            extents(conn, &f),
+                        );
+                        let active = states.is_some_and(|s| (s >> STATE_ACTIVE) & 1 == 1);
+                        FrameInfo {
+                            obj: f,
+                            name: name.unwrap_or_default().trim().to_string(),
+                            pid,
+                            active,
+                            extents: ext,
+                        }
+                    }
                 })
                 .buffered(8)
                 .collect::<Vec<_>>()
@@ -1097,5 +1250,91 @@ mod tests {
         assert_eq!(visible.len(), 2);
         assert_eq!(visible[0].id, "w2");
         assert_eq!(visible[1].id, "w1");
+    }
+
+    #[test]
+    fn match_frame_separates_identical_titles_by_pid() {
+        let mut w1 = sample_win(0, 32, 640, 768);
+        w1.id = "term-1".into();
+        w1.app_id = "foot".into();
+        w1.title = "~".into();
+        w1.focused = true;
+
+        let mut w2 = sample_win(640, 32, 640, 768);
+        w2.id = "term-2".into();
+        w2.app_id = "foot".into();
+        w2.title = "~".into();
+        w2.focused = false;
+
+        let mut w3 = sample_win(0, 400, 640, 400);
+        w3.id = "term-no-a11y".into();
+        w3.app_id = "foot".into();
+        w3.title = "~".into();
+        w3.focused = false;
+
+        let frames = vec![
+            FrameInfo {
+                obj: ObjRef { bus: ":1.10".into(), path: "/f1".into() },
+                name: "~".into(),
+                pid: Some(1001),
+                active: true,
+                extents: Some((0, 0, 640, 736)),
+            },
+            FrameInfo {
+                obj: ObjRef { bus: ":1.20".into(), path: "/f2".into() },
+                name: "~".into(),
+                pid: Some(1002),
+                active: false,
+                extents: Some((0, 0, 640, 736)),
+            },
+        ];
+
+        let used = HashSet::new();
+        let m1 = match_frame_for_window(&frames, &w1, Some(1001), &used).unwrap();
+        assert_eq!(m1.obj.bus, ":1.10");
+
+        let m2 = match_frame_for_window(&frames, &w2, Some(1002), &used).unwrap();
+        assert_eq!(m2.obj.bus, ":1.20");
+
+        // Process without AT-SPI must NOT steal a same-titled frame from another PID.
+        assert!(match_frame_for_window(&frames, &w3, Some(1003), &used).is_none());
+    }
+
+    #[test]
+    fn match_frame_disambiguates_same_pid_by_active_state_and_used_set() {
+        let mut w_focus = sample_win(0, 32, 640, 768);
+        w_focus.id = "ff-1".into();
+        w_focus.title = "Mozilla Firefox".into();
+        w_focus.focused = true;
+
+        let mut w_other = sample_win(640, 32, 640, 768);
+        w_other.id = "ff-2".into();
+        w_other.title = "Mozilla Firefox".into();
+        w_other.focused = false;
+
+        let frames = vec![
+            FrameInfo {
+                obj: ObjRef { bus: ":1.30".into(), path: "/winA".into() },
+                name: "Mozilla Firefox".into(),
+                pid: Some(2000),
+                active: false,
+                extents: Some((0, 0, 640, 736)),
+            },
+            FrameInfo {
+                obj: ObjRef { bus: ":1.30".into(), path: "/winB".into() },
+                name: "Mozilla Firefox".into(),
+                pid: Some(2000),
+                active: true,
+                extents: Some((0, 0, 640, 736)),
+            },
+        ];
+
+        let mut used = HashSet::new();
+        let m_focus = match_frame_for_window(&frames, &w_focus, Some(2000), &used).unwrap();
+        assert_eq!(m_focus.obj.path, "/winB");
+        used.insert(m_focus.obj.clone());
+
+        let m_other = match_frame_for_window(&frames, &w_other, Some(2000), &used).unwrap();
+        assert_eq!(m_other.obj.path, "/winA");
     }
 }

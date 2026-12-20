@@ -42,6 +42,38 @@ pub struct SsdTargetInfo {
     pub height: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SceneWindowInfo {
+    pub window_id: String,
+    pub app_id: String,
+    pub output: String,
+    pub pid: Option<u32>,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub focused: bool,
+    pub fullscreen: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayerOccluderInfo {
+    pub output: String,
+    pub namespace: String,
+    pub above_fullscreen: bool,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SceneSnapshot {
+    pub ssd_targets: Vec<SsdTargetInfo>,
+    pub windows: Vec<SceneWindowInfo>,
+    pub layer_occluders: Vec<LayerOccluderInfo>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum HintsRequest {
@@ -70,6 +102,7 @@ enum HintsRequest {
         dy: f64,
     },
     SsdTargets,
+    Scene,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +112,12 @@ struct GenericResponse {
     error: Option<String>,
     #[serde(default)]
     targets: Vec<SsdTargetInfo>,
+    #[serde(default)]
+    ssd_targets: Vec<SsdTargetInfo>,
+    #[serde(default)]
+    windows: Vec<SceneWindowInfo>,
+    #[serde(default)]
+    layer_occluders: Vec<LayerOccluderInfo>,
 }
 
 fn runtime_dir() -> String {
@@ -228,6 +267,21 @@ pub fn ssd_targets() -> Vec<SsdTargetInfo> {
     send_compositor_request(&HintsRequest::SsdTargets)
         .map(|r| r.targets)
         .unwrap_or_default()
+}
+
+pub fn scene_snapshot() -> SceneSnapshot {
+    if let Ok(r) = send_compositor_request(&HintsRequest::Scene) {
+        return SceneSnapshot {
+            ssd_targets: r.ssd_targets,
+            windows: r.windows,
+            layer_occluders: r.layer_occluders,
+        };
+    }
+    SceneSnapshot {
+        ssd_targets: ssd_targets(),
+        windows: Vec::new(),
+        layer_occluders: Vec::new(),
+    }
 }
 
 pub fn wm_snapshot() -> Result<lume_wm::WmState, String> {
