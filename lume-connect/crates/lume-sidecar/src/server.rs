@@ -22,7 +22,9 @@ use tracing::{debug, info, warn};
 
 use crate::capture::{CapturedFrame, OutputCapturer};
 use crate::dmabuf;
-use crate::encoder::{EncodedUnit, IdrGate, SoftwareEncoderPref, VideoEncoder, pull_unit_from_sink};
+use crate::encoder::{
+    EncodedUnit, IdrGate, SharedFrame, SoftwareEncoderPref, VideoEncoder, pull_unit_from_sink,
+};
 use crate::ext_capture;
 use crate::ext_shm::LatestFrameSlot;
 use crate::hypr::{SidecarDisplay, bind_touch_and_stylus_to_output, dispatch_gesture, recommended_scale};
@@ -762,6 +764,9 @@ async fn handle_client(
             }
             FrameType::RequestKeyframe => {
                 idr_gate.record_request();
+                if let Some(ref slot) = shm_slot {
+                    slot.wake();
+                }
             }
             FrameType::BitrateControl => {
                 if let Ok(b) = serde_json::from_slice::<BitrateControl>(&frame.payload) {
@@ -839,6 +844,24 @@ async fn next_comp_event(
     }
 }
 
+/// Computes a strictly monotonic microsecond PTS for either a newly captured frame
+/// or an idle IDR replay of the last frame.
+fn next_monotonic_pts_us(
+    last_pushed: Option<(u64, Instant)>,
+    incoming_pts_us: Option<u64>,
+    now: Instant,
+) -> u64 {
+    match (last_pushed, incoming_pts_us) {
+        (None, Some(pts)) => pts,
+        (None, None) => 0,
+        (Some((prev_pts, _)), Some(pts)) => pts.max(prev_pts.saturating_add(1)),
+        (Some((prev_pts, prev_at)), None) => {
+            let elapsed_us = now.saturating_duration_since(prev_at).as_micros() as u64;
+            prev_pts.saturating_add(elapsed_us.max(1))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_worker(
     codec: SidecarCodec,
@@ -852,6 +875,8 @@ fn encode_worker(
     stop: Arc<AtomicBool>,
 ) {
     let mut encoder: Option<VideoEncoder> = None;
+    let mut last_frame: Option<SharedFrame> = None;
+    let mut last_pushed: Option<(u64, Instant)> = None;
     let mut pull_stop: Option<Arc<AtomicBool>> = None;
     let mut pull_join: Option<std::thread::JoinHandle<()>> = None;
     let mut push_times: Arc<StdMutex<VecDeque<(u64, Instant)>>> =
@@ -880,40 +905,91 @@ fn encode_worker(
                     fps = nfps;
                     stop_puller(&mut pull_stop, &mut pull_join);
                     encoder = None;
+                    last_frame = None;
+                    last_pushed = None;
                 }
             }
         }
 
-        let frame = match frame_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(Some(f)) => f,
-            Ok(None) => continue,
+        let wait = match (&encoder, &last_frame) {
+            (Some(_), Some(_)) => match idr_gate.time_until_ready(Instant::now()) {
+                Some(rem) => rem.min(Duration::from_millis(100)),
+                None => Duration::from_millis(100),
+            },
+            _ => Duration::from_millis(100),
+        };
+
+        let frame = match frame_rx.recv_timeout(wait) {
+            Ok(Some(f)) => Some(f),
+            Ok(None) => None,
             Err(()) => break,
         };
 
+        let Some(frame) = frame else {
+            // While idle (no new compositor damage), re-encode the last frame as an IDR
+            // keyframe when the client requests recovery so the screen never stays stuck
+            // on a dropped or corrupted picture.
+            if let (Some(enc), Some(cached)) = (&encoder, &last_frame)
+                && idr_gate.take_if_ready(Instant::now())
+            {
+                let ok = enc.force_keyframe();
+                info!(
+                    ok,
+                    encoder = %enc.encoder_name(),
+                    idr_requests = idr_gate.request_count(),
+                    idr_forced = idr_gate.forced_count(),
+                    path = "video_encoder",
+                    idle = true,
+                    "forced IDR keyframe from last frame while idle"
+                );
+                let now = Instant::now();
+                let pts_us = next_monotonic_pts_us(last_pushed, None, now);
+                {
+                    let mut q = push_times.lock().unwrap_or_else(|e| e.into_inner());
+                    if q.len() >= 32 {
+                        q.pop_front();
+                    }
+                    q.push_back((pts_us, now));
+                }
+                if let Err(e) = enc.push_shared_frame(cached, pts_us) {
+                    debug!(error = %e, "idle push_shared_frame error, rebuilding encoder");
+                    stop_puller(&mut pull_stop, &mut pull_join);
+                    encoder = None;
+                    last_frame = None;
+                    last_pushed = None;
+                } else {
+                    last_pushed = Some((pts_us, now));
+                }
+            }
+            continue;
+        };
+
+        let (shared, raw_pts_us) = SharedFrame::from_captured(frame);
         let need_new = match &encoder {
-            Some(enc) => !enc.matches_frame(&frame),
+            Some(enc) => !enc.matches_shared_frame(&shared),
             None => true,
         };
         if need_new {
             stop_puller(&mut pull_stop, &mut pull_join);
             encoder = None;
+            last_pushed = None;
             let built = match software_pref {
                 Some(pref) => VideoEncoder::new_software(
                     codec,
-                    frame.width,
-                    frame.height,
+                    shared.width,
+                    shared.height,
                     fps,
                     bitrate_kbps,
-                    frame.format.gst_format_name(),
+                    shared.gst_format_name(),
                     pref,
                 ),
                 None => VideoEncoder::new(
                     codec,
-                    frame.width,
-                    frame.height,
+                    shared.width,
+                    shared.height,
                     fps,
                     bitrate_kbps,
-                    frame.format.gst_format_name(),
+                    shared.gst_format_name(),
                 ),
             };
             match built {
@@ -921,8 +997,8 @@ fn encode_worker(
                     let enc_name = enc.encoder_name().to_string();
                     info!(
                         encoder = %enc_name,
-                        width = frame.width,
-                        height = frame.height,
+                        width = shared.width,
+                        height = shared.height,
                         "encoder pipeline active"
                     );
                     let sink = enc.appsink();
@@ -1026,21 +1102,28 @@ fn encode_worker(
                     idr_requests = idr_gate.request_count(),
                     idr_forced = idr_gate.forced_count(),
                     path = "video_encoder",
+                    idle = false,
                     "forced IDR keyframe"
                 );
             }
-            let pts_us = frame.pts_us;
+            let now = Instant::now();
+            let pts_us = next_monotonic_pts_us(last_pushed, Some(raw_pts_us), now);
             {
                 let mut q = push_times.lock().unwrap_or_else(|e| e.into_inner());
                 if q.len() >= 32 {
                     q.pop_front();
                 }
-                q.push_back((pts_us, Instant::now()));
+                q.push_back((pts_us, now));
             }
-            if let Err(e) = enc.push_frame(frame) {
-                debug!(error = %e, "push_frame error, rebuilding encoder");
+            if let Err(e) = enc.push_shared_frame(&shared, pts_us) {
+                debug!(error = %e, "push_shared_frame error, rebuilding encoder");
                 stop_puller(&mut pull_stop, &mut pull_join);
                 encoder = None;
+                last_frame = None;
+                last_pushed = None;
+            } else {
+                last_frame = Some(shared);
+                last_pushed = Some((pts_us, now));
             }
         }
     }
@@ -1114,5 +1197,29 @@ mod tests {
             parse_video_path_mode(Some("shm"), None),
             VideoPathMode::Software(SoftwareEncoderPref::Auto)
         );
+    }
+
+    #[test]
+    fn monotonic_pts_advances_on_idle_replay_and_clamps_skew() {
+        let t0 = Instant::now();
+        let p0 = next_monotonic_pts_us(None, Some(10_000), t0);
+        assert_eq!(p0, 10_000);
+
+        // Idle replay 750 ms later advances PTS by elapsed time.
+        let t1 = t0 + Duration::from_millis(750);
+        let p1 = next_monotonic_pts_us(Some((p0, t0)), None, t1);
+        assert_eq!(p1, 760_000);
+
+        // Same-instant replay still advances by at least 1 us.
+        let p2 = next_monotonic_pts_us(Some((p1, t1)), None, t1);
+        assert_eq!(p2, 760_001);
+
+        // Incoming frame slightly behind replayed PTS stays strictly monotonic.
+        let p3 = next_monotonic_pts_us(Some((p2, t1)), Some(759_500), t1);
+        assert_eq!(p3, 760_002);
+
+        // Normal incoming frame ahead of previous PTS keeps its own timestamp.
+        let p4 = next_monotonic_pts_us(Some((p3, t1)), Some(800_000), t1);
+        assert_eq!(p4, 800_000);
     }
 }

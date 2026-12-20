@@ -1039,6 +1039,7 @@ pub fn run_ext_capture_blocking(
         let full_rect = (0i32, 0i32, state.buf_width as i32, state.buf_height as i32);
         let mut slot_initialized = [false, false];
         let mut armed: usize = 0;
+        let mut last_pts_us: u64 = 0;
         let mut enc_sum_ms: f32 = 0.0;
         let mut enc_max_ms: f32 = 0.0;
         let mut enc_frames: u32 = 0;
@@ -1068,6 +1069,7 @@ pub fn run_ext_capture_blocking(
             && !state.constraints_updated
         {
             // Block in kernel poll() until compositor signals damage + ready (0.0% CPU/GPU idle!).
+            let mut idle_enc_err: Option<String> = None;
             while !stop.load(Ordering::Relaxed)
                 && !state.frame_ready
                 && state.frame_failed.is_none()
@@ -1082,13 +1084,25 @@ pub fn run_ext_capture_blocking(
                 if state.frame_ready || state.frame_failed.is_some() || state.session_stopped {
                     break;
                 }
+                let last_slot = 1 - armed;
+                let poll_wait = if slot_initialized[last_slot] {
+                    match idr_gate.time_until_ready(Instant::now()) {
+                        Some(rem) => rem.min(Duration::from_millis(50)),
+                        None => Duration::from_millis(50),
+                    }
+                } else {
+                    Duration::from_millis(50)
+                };
                 if let Some(guard) = eq.prepare_read() {
                     let fd = guard.connection_fd();
                     let mut pfd = [PollFd::new(&fd, PollFlags::IN)];
-                    let _ = poll(&mut pfd, Some(&rustix::event::Timespec {
-                        tv_sec: 0,
-                        tv_nsec: 50_000_000, // 50 ms stop/control check interval
-                    }));
+                    let _ = poll(
+                        &mut pfd,
+                        Some(&rustix::event::Timespec {
+                            tv_sec: 0,
+                            tv_nsec: poll_wait.as_nanos() as _,
+                        }),
+                    );
                     match guard.read() {
                         Ok(_) => {}
                         Err(wayland_client::backend::WaylandError::Io(io_err))
@@ -1102,9 +1116,62 @@ pub fn run_ext_capture_blocking(
                     }
                     let _ = eq.dispatch_pending(&mut state);
                 }
+
+                // While idle (no new compositor damage), re-encode the last captured DMA-BUF
+                // as an IDR keyframe if the client requested recovery and the throttle allows it.
+                if !stop.load(Ordering::Relaxed)
+                    && !state.frame_ready
+                    && state.frame_failed.is_none()
+                    && !state.session_stopped
+                    && !state.constraints_updated
+                    && slot_initialized[last_slot]
+                    && idr_gate.take_if_ready(Instant::now())
+                {
+                    let ok = encoder.force_keyframe();
+                    info!(
+                        ok,
+                        idr_requests = idr_gate.request_count(),
+                        idr_forced = idr_gate.forced_count(),
+                        path = "ext_dmabuf",
+                        idle = true,
+                        "forced IDR keyframe from last frame while idle"
+                    );
+                    let pts_us = (started.elapsed().as_micros() as u64)
+                        .max(last_pts_us.saturating_add(1));
+                    let buf = &cap_bufs[last_slot];
+                    match encoder.encode_dmabuf(
+                        buf.fd.as_raw_fd(),
+                        buf.offset as usize,
+                        buf.stride as i32,
+                        buf.size,
+                        pts_us,
+                    ) {
+                        Ok(unit) => {
+                            last_pts_us = pts_us;
+                            if au_tx.blocking_send(unit).is_err() {
+                                stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "idle DMA-BUF GStreamer IDR encode failed");
+                            idle_enc_err = Some(e);
+                            break;
+                        }
+                    }
+                }
             }
 
             active_frame.destroy();
+
+            if let Some(e) = idle_enc_err {
+                for b in &cap_bufs {
+                    b.wl_buf.destroy();
+                }
+                session.destroy();
+                source.destroy();
+                return Err(e);
+            }
 
             if stop.load(Ordering::Relaxed) || state.session_stopped || state.constraints_updated {
                 break;
@@ -1173,11 +1240,13 @@ pub fn run_ext_capture_blocking(
                     idr_requests = idr_gate.request_count(),
                     idr_forced = idr_gate.forced_count(),
                     path = "ext_dmabuf",
+                    idle = false,
                     "forced IDR keyframe"
                 );
             }
 
-            let pts_us = started.elapsed().as_micros() as u64;
+            let pts_us = (started.elapsed().as_micros() as u64)
+                .max(last_pts_us.saturating_add(1));
             let t_enc = Instant::now();
             let buf = &cap_bufs[ready_slot];
             match encoder.encode_dmabuf(
@@ -1188,6 +1257,7 @@ pub fn run_ext_capture_blocking(
                 pts_us,
             ) {
                 Ok(unit) => {
+                    last_pts_us = pts_us;
                     let enc_ms = t_enc.elapsed().as_secs_f32() * 1000.0;
                     enc_sum_ms += enc_ms;
                     if enc_ms > enc_max_ms {

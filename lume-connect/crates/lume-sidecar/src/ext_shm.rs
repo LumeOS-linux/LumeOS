@@ -207,6 +207,9 @@ impl LatestFrameSlot {
         if guard.closed {
             return Err(());
         }
+        if timeout.is_zero() {
+            return Ok(None);
+        }
         let (mut guard, _) = cv
             .wait_timeout(guard, timeout)
             .unwrap_or_else(|e| e.into_inner());
@@ -218,6 +221,14 @@ impl LatestFrameSlot {
         } else {
             Ok(None)
         }
+    }
+
+    /// Wakes a blocked consumer early without publishing a frame (e.g. when a client
+    /// requests an IDR keyframe while the screen is idle).
+    pub fn wake(&self) {
+        let (lock, cv) = &*self.inner;
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        cv.notify_one();
     }
 
     pub fn close(&self) {

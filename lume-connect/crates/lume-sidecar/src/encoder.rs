@@ -11,7 +11,7 @@
 //! - Live bitrate updates without tearing down the pipeline
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gstreamer as gst;
@@ -21,7 +21,7 @@ use gstreamer_video as gst_video;
 use lume_protocol::SidecarCodec;
 use tracing::{debug, info, warn};
 
-use crate::capture::CapturedFrame;
+use crate::capture::{CapturedFrame, PixelFormat};
 
 static GST_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
@@ -36,6 +36,48 @@ pub struct EncodedUnit {
     pub pts_us: u64,
     pub is_keyframe: bool,
     pub data: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct SharedBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+/// Vertically oriented, reference-counted raw frame shared between `encode_worker`
+/// (which keeps the last frame for idle IDR regeneration) and GStreamer's `appsrc`
+/// with zero pixel copies per frame.
+#[derive(Clone)]
+pub struct SharedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: PixelFormat,
+    data: SharedBytes,
+}
+
+impl SharedFrame {
+    pub fn from_captured(frame: CapturedFrame) -> (Self, u64) {
+        let mut raw = frame.data;
+        if frame.y_invert {
+            flip_vertical_in_place(&mut raw, frame.stride as usize, frame.height as usize);
+        }
+        let shared = Self {
+            width: frame.width,
+            height: frame.height,
+            stride: frame.stride,
+            format: frame.format,
+            data: SharedBytes(Arc::new(raw)),
+        };
+        (shared, frame.pts_us)
+    }
+
+    pub fn gst_format_name(&self) -> &'static str {
+        self.format.gst_format_name()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,18 +476,26 @@ impl VideoEncoder {
             && self.format == frame.format.gst_format_name()
     }
 
-    /// Pushes a raw captured frame into the hardware encoder.
+    pub fn matches_shared_frame(&self, frame: &SharedFrame) -> bool {
+        self.width == frame.width
+            && self.height == frame.height
+            && self.format == frame.gst_format_name()
+    }
+
+    /// Pushes a raw captured frame into the encoder.
     pub fn push_frame(&self, frame: CapturedFrame) -> Result<(), String> {
-        let mut raw = frame.data;
-        if frame.y_invert {
-            flip_vertical_in_place(&mut raw, frame.stride as usize, frame.height as usize);
-        }
-        let mut buffer = gst::Buffer::from_mut_slice(raw);
+        let (shared, pts_us) = SharedFrame::from_captured(frame);
+        self.push_shared_frame(&shared, pts_us)
+    }
+
+    /// Pushes a shared, already-oriented frame into the encoder without copying pixel data.
+    pub fn push_shared_frame(&self, frame: &SharedFrame, pts_us: u64) -> Result<(), String> {
+        let mut buffer = gst::Buffer::from_slice(frame.data.clone());
         {
             let buf_ref = buffer
                 .get_mut()
                 .ok_or_else(|| "buffer not writable".to_string())?;
-            buf_ref.set_pts(gst::ClockTime::from_useconds(frame.pts_us));
+            buf_ref.set_pts(gst::ClockTime::from_useconds(pts_us));
             buf_ref.set_duration(gst::ClockTime::from_nseconds(self.frame_duration_ns));
         }
         self.appsrc
