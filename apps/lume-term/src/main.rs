@@ -1668,14 +1668,7 @@ impl Application for App {
             })))
             .into();
 
-        if self.menu {
-            iced::widget::Stack::with_children(vec![root, self.menu_view(chrome)])
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        } else {
-            root
-        }
+        layered(root, self.menu.then(|| self.menu_view(chrome)))
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -2157,6 +2150,21 @@ fn hairline_h<'a>(color: Color) -> Element<'a, Message> {
             ..Default::default()
         })))
         .into()
+}
+
+/// `base` with `top`, when there is one, as a layer above it (the `⋯` menu
+/// over the window).
+///
+/// Always a [`Stack`](iced::widget::Stack), with a top layer or not: the
+/// widget tree keeps its shape and only gains or loses the last layer.
+/// Swapping `base` for a stack of it would shift everything under it one
+/// level in the tree, so iced would drop and rebuild the state of all of it
+/// (every terminal, label and button) each time the layer comes and goes.
+pub(crate) fn layered<'a>(base: Element<'a, Message>, top: Option<Element<'a, Message>>) -> Element<'a, Message> {
+    let mut layers = Vec::with_capacity(2);
+    layers.push(base);
+    layers.extend(top);
+    iced::widget::Stack::with_children(layers).width(Length::Fill).height(Length::Fill).into()
 }
 
 fn header_icon_btn<'a>(
