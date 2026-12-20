@@ -13,13 +13,15 @@ use zip::AesMode::Aes256;
 
 use crate::app::{ArchiveType, DialogPage, Message, REPLACE_BUTTON_ID};
 use crate::config::IconSizes;
-use crate::item::item_from_path;
+use crate::item::{get_filename_from_path, item_from_entry, item_from_path};
 use crate::spawn_detached::spawn_detached;
 use crate::trash::{Trash, TrashExt, TrashItem};
 use crate::{archive, fl};
 
-pub use self::controller::{Controller, ControllerState};
+pub use self::controller::{Controller, ControllerPhase, ControllerState};
 pub mod controller;
+
+pub mod fs_safe;
 
 pub use notifiers::*;
 mod notifiers;
@@ -30,6 +32,20 @@ pub mod reader;
 use self::recursive::{Context, Method};
 pub mod recursive;
 
+fn item_for_replace(path: PathBuf) -> Result<crate::item::Item, String> {
+    let sizes = IconSizes::default();
+    match item_from_path(path.clone(), sizes) {
+        Ok(item) => Ok(item),
+        Err(first_err) => {
+            // Fall back to `symlink_metadata` so dangling symlinks can still
+            // populate the conflict dialog instead of silently cancelling.
+            let name = get_filename_from_path(&path)?;
+            let meta = fs::symlink_metadata(&path).map_err(|_| first_err)?;
+            Ok(item_from_entry(path, name, meta, sizes))
+        }
+    }
+}
+
 async fn handle_replace(
     msg_tx: Arc<TokioMutex<Sender<Message>>>,
     file_from: PathBuf,
@@ -37,7 +53,7 @@ async fn handle_replace(
     multiple: bool,
     conflict_count: usize,
 ) -> ReplaceResult {
-    let item_from = match item_from_path(file_from, IconSizes::default()) {
+    let item_from = match item_for_replace(file_from) {
         Ok(ok) => Box::new(ok),
         Err(err) => {
             log::warn!("{err}");
@@ -45,7 +61,7 @@ async fn handle_replace(
         }
     };
 
-    let item_to = match item_from_path(file_to, IconSizes::default()) {
+    let item_to = match item_for_replace(file_to) {
         Ok(ok) => Box::new(ok),
         Err(err) => {
             log::warn!("{err}");
@@ -82,6 +98,25 @@ fn get_directory_name(file_name: &str) -> &str {
     file_name
 }
 
+/// Atomically creates a unique extraction directory under `parent`, avoiding
+/// both check-then-create races and collisions with dangling symlinks.
+fn reserve_unique_extract_dir(parent: &Path, dir_name: &str) -> io::Result<PathBuf> {
+    for n in 0usize.. {
+        let candidate_name = if n == 0 {
+            dir_name.to_string()
+        } else {
+            format!("{} ({} {})", dir_name, fl!("copy_noun"), n)
+        };
+        let candidate = parent.join(&candidate_name);
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ReplaceResult {
     Replace(bool),
@@ -112,67 +147,147 @@ async fn copy_or_move(
             to.display()
         );
 
-        // Handle duplicate file names by renaming paths
-        let from_to_pairs_iter = paths
-            .into_iter()
-            .zip(std::iter::repeat(to.as_path()))
-            .filter_map(|(from, to)| {
-                if matches!(from.parent(), Some(parent) if parent == to)
-                    && matches!(method, Method::Copy)
-                {
-                    // `from`'s parent is equal to `to` which means we're copying to the same
-                    // directory (duplicating files)
-                    let to = copy_unique_path(&from, to);
-                    Some((from, to))
-                } else if let Some(name) = from.file_name() {
-                    let to = to.join(name);
-                    Some((from, to))
-                } else {
-                    //TODO: how to handle from missing file name?
-                    None
+        // Reject copying or moving a directory into itself (directly or across
+        // symlinked paths) before touching any files.
+        for from in &paths {
+            if fs_safe::is_dir_into_self(from, &to) {
+                let verb = match method {
+                    Method::Copy => "copy",
+                    Method::Move { .. } => "move",
+                };
+                return Err(OperationError::from_err(
+                    format!(
+                        "Cannot {verb} folder {} into itself ({})",
+                        from.display(),
+                        to.display()
+                    ),
+                    &controller,
+                ));
+            }
+        }
+
+        // Build (from, dest) pairs, detecting same-directory copies across
+        // symlinked paths and skipping same-inode no-ops.
+        let mut raw_pairs: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(paths.len());
+        for from in paths {
+            if matches!(method, Method::Copy)
+                && from
+                    .parent()
+                    .is_some_and(|parent| fs_safe::same_dir_id(parent, &to))
+            {
+                // `from`'s parent resolves to `to` (even across symlinks), so
+                // duplicate with a unique name.
+                let dest = copy_unique_path(&from, &to);
+                raw_pairs.push((from, dest));
+            } else if let Some(name) = from.file_name() {
+                let dest = to.join(name);
+                if from == dest || fs_safe::is_same_entry_alias(&from, &dest) {
+                    log::info!(
+                        "skipping same-file operation {} -> {}",
+                        from.display(),
+                        dest.display()
+                    );
+                    continue;
                 }
-            });
+                raw_pairs.push((from, dest));
+            }
+        }
 
-        // Attempt quick and simple renames
-        //TODO: allow rename to be used for directories in recursive context?
-
-        let from_to_pairs: Vec<(PathBuf, PathBuf)> = if matches!(method, Method::Move { .. }) {
-            from_to_pairs_iter
-                .map(|(from, to)| async move {
-                    //TODO: show replace dialog here?
-                    if to.exists() {
-                        return Some((from, to));
+        // Attempt quick, atomic, non-overwriting renames sequentially.
+        // Running sequentially guarantees duplicate basenames in the same batch
+        // are processed one at a time (the second sees `EEXIST` and falls
+        // through to the conflict dialog), and `renameat2(RENAME_NOREPLACE)`
+        // closes the check-then-rename race against concurrent writers and
+        // dangling symlinks.
+        let mut quick_op_sel = OperationSelection::default();
+        let mut quick_moves: Vec<(PathBuf, PathBuf, Option<fs_safe::EntryId>)> = Vec::new();
+        let from_to_pairs: Vec<(PathBuf, PathBuf)> =
+            if let Method::Move { cross_device_copy } = method {
+                let mut remaining = Vec::new();
+                for (from, dest) in raw_pairs {
+                    if let Err(s) = controller.check().await {
+                        // Roll back any quick renames already completed before
+                        // this cancellation, reporting every item that fails to return.
+                        controller.set_phase(ControllerPhase::RollingBack);
+                        let mut failures = Vec::new();
+                        for (q_from, q_dest, q_id) in quick_moves.into_iter().rev() {
+                            controller.bump_activity();
+                            let moved_back = match q_id {
+                                Some(id) => fs_safe::rename_noreplace_if_entry_id(&q_dest, &q_from, id)
+                                    .unwrap_or(false),
+                                None => fs_safe::rename_noreplace(&q_dest, &q_from).is_ok(),
+                            };
+                            if !moved_back {
+                                failures.push(format!(
+                                    "{} (could not return to {})",
+                                    q_dest.display(),
+                                    q_from.display()
+                                ));
+                            }
+                        }
+                        if !failures.is_empty() {
+                            return Err(OperationError::from_err(
+                                recursive::format_rollback_failures(
+                                    "Operation cancelled, but some items could not be restored",
+                                    &failures,
+                                ),
+                                &controller,
+                            ));
+                        }
+                        return Err(OperationError::from_state(s, &controller));
                     }
 
-                    match compio::fs::rename(&from, &to).await {
-                        Ok(()) => {
-                            log::info!("renamed {} to {}", from.display(), to.display());
-                            None
+                    if from == dest || fs_safe::is_same_entry_alias(&from, &dest) {
+                        continue;
+                    }
+
+                    if cross_device_copy && fs_safe::same_device(&from, &dest) == Some(false) {
+                        remaining.push((from, dest));
+                        continue;
+                    }
+
+                    let from_c = from.clone();
+                    let dest_c = dest.clone();
+                    let rename_res = compio::runtime::spawn_blocking(move || {
+                        let src_id = fs_safe::entry_id(&from_c).map(|id| id.without_ctime());
+                        fs_safe::rename_noreplace(&from_c, &dest_c)?;
+                        Ok::<Option<fs_safe::EntryId>, std::io::Error>(src_id)
+                    })
+                    .await
+                    .map_err(wrap_compio_spawn_error)?;
+
+                    match rename_res {
+                        Ok(dest_id) => {
+                            log::info!("renamed {} to {}", from.display(), dest.display());
+                            quick_moves.push((from.clone(), dest.clone(), dest_id));
+                            quick_op_sel.ignored.push(from);
+                            quick_op_sel.selected.push(dest);
                         }
                         Err(err) => {
                             log::info!(
-                                "failed to rename {} to {}, fallback to recursive move: {}",
+                                "failed to rename {} to {} without overwrite, fallback to recursive move: {}",
                                 from.display(),
-                                to.display(),
+                                dest.display(),
                                 err
                             );
-                            Some((from, to))
+                            remaining.push((from, dest));
                         }
                     }
-                })
-                .collect::<cosmic::iced::futures::stream::FuturesOrdered<_>>()
-                .fold(Vec::new(), |mut pairs, pair| async move {
-                    if let Some(pair) = pair {
-                        pairs.push(pair);
-                    }
-                    pairs
-                })
-                .await
-        } else {
-            from_to_pairs_iter.collect()
-        };
+                }
+                remaining
+            } else {
+                raw_pairs
+            };
+
+        if from_to_pairs.is_empty() {
+            return Result::<OperationSelection, OperationError>::Ok(quick_op_sel);
+        }
 
         let mut context = Context::new(controller.clone());
+        for (from, dest, dest_id) in quick_moves {
+            context.record_created_dest(&dest);
+            context.record_quick_move(from, dest, dest_id);
+        }
 
         {
             let controller = controller.clone();
@@ -207,9 +322,14 @@ async fn copy_or_move(
             });
         }
 
-        context
+        let flow = context
             .recursive_copy_or_move(from_to_pairs, method)
             .await?;
+
+        if flow != recursive::OpFlow::Cancelled {
+            context.op_sel.ignored.extend(quick_op_sel.ignored);
+            context.op_sel.selected.extend(quick_op_sel.selected);
+        }
 
         Result::<OperationSelection, OperationError>::Ok(context.op_sel)
     })
@@ -221,17 +341,31 @@ pub const SYNC_BATCH: usize = 64;
 
 /// Sync file descriptor wrappers to disk.
 pub async fn sync_to_disk(fds: Vec<(compio::fs::File, PathBuf)>) -> Result<(), SyncError> {
+    sync_to_disk_with_controller(fds, None).await
+}
+
+pub async fn sync_to_disk_with_controller(
+    fds: Vec<(compio::fs::File, PathBuf)>,
+    controller: Option<&Controller>,
+) -> Result<(), SyncError> {
     // Sync files and dirs to disk.
     // Each future is attempted to be driven to conclusion which is why the results are collected
     // rather than using try_collect(). try_collect() short circuits.
     let errors: Vec<_> = stream::iter(fds.into_iter().map(|(fd, path)| async move {
         // See write(2) which recommends fsync before closing to ensure write errors propagate.
         if let Err(e) = fd.sync_all().await {
+            if let Some(ctrl) = controller {
+                ctrl.bump_activity();
+            }
             // Slightly ugly because borrowck wants path to be cloned.
             return Some((e, path));
         }
         // close(2) is unlikely to fail after fsync.
-        fd.close().await.err().map(|e| (e, path))
+        let res = fd.close().await.err().map(|e| (e, path));
+        if let Some(ctrl) = controller {
+            ctrl.bump_activity();
+        }
+        res
     }))
     .buffer_unordered(32)
     .filter_map(futures::future::ready)
@@ -319,10 +453,10 @@ pub fn copy_unique_path(from: &Path, to: &Path) -> PathBuf {
 
             to.push(&new_name);
 
-            if !matches!(to.try_exists(), Ok(true)) {
+            if !fs_safe::path_exists_no_follow(&to) {
                 break;
             }
-            // Continue if a copy with index exists
+            // Continue if a copy with index exists (including dangling symlinks)
             to.pop();
         }
     }
@@ -494,13 +628,26 @@ impl std::fmt::Display for OperationError {
 }
 
 impl Operation {
+    /// Progress line for UI display, honoring slow/finishing phases
+    /// (`Syncing`, `RollingBack`, `Finishing` -> `"Finishing…"`).
+    pub fn pending_text_for(&self, ratio: f32, controller: &Controller) -> String {
+        if controller.is_slow_phase() {
+            return "Finishing…".to_string();
+        }
+        self.pending_text(ratio, controller.state())
+    }
+
     pub fn pending_text(&self, ratio: f32, state: ControllerState) -> String {
+        if state == ControllerState::Finishing {
+            return "Finishing…".to_string();
+        }
         let percent = (ratio * 100.0) as i32;
         let progress = || match state {
             ControllerState::Running => fl!("progress", percent = percent),
             ControllerState::Paused => fl!("progress-paused", percent = percent),
             ControllerState::Cancelled => fl!("progress-cancelled", percent = percent),
             ControllerState::Failed => fl!("progress-failed", percent = percent),
+            ControllerState::Finishing => "Finishing…".to_string(),
         };
         match self {
             Self::Compress { paths, to, .. } => fl!(
@@ -715,149 +862,177 @@ impl Operation {
                             }
                         }
 
-                        match archive_type {
-                            ArchiveType::Tgz => {
-                                let mut archive = fs::File::create(&to)
-                                    .map(io::BufWriter::new)
-                                    .map(|w| {
+                        let staging = recursive::unique_staging_path(&to);
+                        let write_result: Result<(), OperationError> = (|| {
+                            match archive_type {
+                                ArchiveType::Tgz => {
+                                    let file = fs::OpenOptions::new()
+                                        .create_new(true)
+                                        .write(true)
+                                        .open(&staging)
+                                        .map_err(|e| OperationError::from_err(e, &controller))?;
+                                    let mut archive = tar::Builder::new(
                                         flate2::write::GzEncoder::new(
-                                            w,
+                                            io::BufWriter::new(file),
                                             flate2::Compression::default(),
-                                        )
-                                    })
-                                    .map(tar::Builder::new)
-                                    .map_err(|e| OperationError::from_err(e, &controller))?;
+                                        ),
+                                    );
 
-                                let total_paths = paths.len();
-                                for (i, path) in paths.iter().enumerate() {
-                                    futures::executor::block_on(async {
-                                        controller
-                                            .check()
-                                            .await
-                                            .map_err(|e| OperationError::from_state(e, &controller))
-                                    })?;
+                                    let total_paths = paths.len();
+                                    for (i, path) in paths.iter().enumerate() {
+                                        futures::executor::block_on(async {
+                                            controller
+                                                .check()
+                                                .await
+                                                .map_err(|e| {
+                                                    OperationError::from_state(e, &controller)
+                                                })
+                                        })?;
 
-                                    controller.set_progress((i as f32) / total_paths as f32);
+                                        controller.set_progress((i as f32) / total_paths as f32);
 
-                                    if let Some(relative_path) = path
-                                        .strip_prefix(relative_root)
-                                        .map_err(|e| OperationError::from_err(e, &controller))?
-                                        .to_str()
-                                    {
-                                        archive
-                                            .append_path_with_name(path, relative_path)
-                                            .map_err(|e| {
+                                        if let Some(relative_path) = path
+                                            .strip_prefix(relative_root)
+                                            .map_err(|e| OperationError::from_err(e, &controller))?
+                                            .to_str()
+                                        {
+                                            archive
+                                                .append_path_with_name(path, relative_path)
+                                                .map_err(|e| {
+                                                    OperationError::from_err(e, &controller)
+                                                })?;
+                                        }
+                                    }
+
+                                    archive
+                                        .finish()
+                                        .map_err(|e| OperationError::from_err(e, &controller))?;
+                                }
+                                ArchiveType::Zip => {
+                                    let file = fs::OpenOptions::new()
+                                        .create_new(true)
+                                        .write(true)
+                                        .open(&staging)
+                                        .map_err(|e| OperationError::from_err(e, &controller))?;
+                                    let mut archive = zip::ZipWriter::new(io::BufWriter::new(file));
+
+                                    let total_paths = paths.len();
+                                    let mut buffer = vec![0; 4 * 1024 * 1024];
+                                    for (i, path) in paths.iter().enumerate() {
+                                        futures::executor::block_on(async {
+                                            controller
+                                                .check()
+                                                .await
+                                                .map_err(|s| {
+                                                    OperationError::from_state(s, &controller)
+                                                })
+                                        })?;
+
+                                        controller.set_progress((i as f32) / total_paths as f32);
+
+                                        let mut zip_options =
+                                            zip::write::SimpleFileOptions::default();
+                                        if password.is_some() {
+                                            zip_options = zip_options.with_aes_encryption(
+                                                Aes256,
+                                                password.as_deref().unwrap(),
+                                            );
+                                        }
+                                        if let Some(relative_path) = path
+                                            .strip_prefix(relative_root)
+                                            .map_err(|e| OperationError::from_err(e, &controller))?
+                                            .to_str()
+                                        {
+                                            let mut file = fs::File::open(path).map_err(|e| {
                                                 OperationError::from_err(e, &controller)
                                             })?;
-                                    }
-                                }
+                                            let metadata = file.metadata().map_err(|e| {
+                                                OperationError::from_err(e, &controller)
+                                            })?;
 
-                                archive
-                                    .finish()
-                                    .map_err(|e| OperationError::from_err(e, &controller))?;
-                            }
-                            ArchiveType::Zip => {
-                                let mut archive = fs::File::create(&to)
-                                    .map(io::BufWriter::new)
-                                    .map(zip::ZipWriter::new)
-                                    .map_err(|e| OperationError::from_err(e, &controller))?;
-
-                                let total_paths = paths.len();
-                                let mut buffer = vec![0; 4 * 1024 * 1024];
-                                for (i, path) in paths.iter().enumerate() {
-                                    futures::executor::block_on(async {
-                                        controller
-                                            .check()
-                                            .await
-                                            .map_err(|s| OperationError::from_state(s, &controller))
-                                    })?;
-
-                                    controller.set_progress((i as f32) / total_paths as f32);
-
-                                    let mut zip_options = zip::write::SimpleFileOptions::default();
-                                    if password.is_some() {
-                                        zip_options = zip_options.with_aes_encryption(
-                                            Aes256,
-                                            password.as_deref().unwrap(),
-                                        );
-                                    }
-                                    if let Some(relative_path) = path
-                                        .strip_prefix(relative_root)
-                                        .map_err(|e| OperationError::from_err(e, &controller))?
-                                        .to_str()
-                                    {
-                                        let mut file = fs::File::open(path).map_err(|e| {
-                                            OperationError::from_err(e, &controller)
-                                        })?;
-                                        let metadata = file.metadata().map_err(|e| {
-                                            OperationError::from_err(e, &controller)
-                                        })?;
-
-                                        if let Ok(modified) = metadata.modified()
-                                            && let Some(last_modified) =
-                                                archive::system_time_to_zip_date_time(modified)
-                                        {
-                                            zip_options =
-                                                zip_options.last_modified_time(last_modified);
-                                        }
-
-                                        #[cfg(unix)]
-                                        {
-                                            use std::os::unix::fs::MetadataExt;
-                                            let mode = metadata.mode();
-                                            zip_options = zip_options.unix_permissions(mode);
-                                        }
-
-                                        if path.is_file() {
-                                            let total = metadata.len();
-                                            if total >= 4 * 1024 * 1024 * 1024 {
-                                                // The large file option must be enabled for files above 4 GiB
-                                                zip_options = zip_options.large_file(true);
+                                            if let Ok(modified) = metadata.modified()
+                                                && let Some(last_modified) =
+                                                    archive::system_time_to_zip_date_time(modified)
+                                            {
+                                                zip_options =
+                                                    zip_options.last_modified_time(last_modified);
                                             }
-                                            archive
-                                                .start_file(relative_path, zip_options)
-                                                .map_err(|e| {
-                                                    OperationError::from_err(e, &controller)
-                                                })?;
-                                            let mut current = 0;
-                                            loop {
-                                                futures::executor::block_on(async {
-                                                    controller.check().await.map_err(|s| {
-                                                        OperationError::from_state(s, &controller)
-                                                    })
-                                                })?;
 
-                                                let count =
-                                                    file.read(&mut buffer).map_err(|e| {
+                                            #[cfg(unix)]
+                                            {
+                                                use std::os::unix::fs::MetadataExt;
+                                                let mode = metadata.mode();
+                                                zip_options = zip_options.unix_permissions(mode);
+                                            }
+
+                                            if path.is_file() {
+                                                let total = metadata.len();
+                                                if total >= 4 * 1024 * 1024 * 1024 {
+                                                    // The large file option must be enabled for files above 4 GiB
+                                                    zip_options = zip_options.large_file(true);
+                                                }
+                                                archive
+                                                    .start_file(relative_path, zip_options)
+                                                    .map_err(|e| {
                                                         OperationError::from_err(e, &controller)
                                                     })?;
-                                                if count == 0 {
-                                                    break;
-                                                }
-                                                archive.write_all(&buffer[..count]).map_err(
-                                                    |e| OperationError::from_err(e, &controller),
-                                                )?;
-                                                current += count;
+                                                let mut current = 0;
+                                                loop {
+                                                    futures::executor::block_on(async {
+                                                        controller.check().await.map_err(|s| {
+                                                            OperationError::from_state(
+                                                                s,
+                                                                &controller,
+                                                            )
+                                                        })
+                                                    })?;
 
-                                                let file_progress = current as f32 / total as f32;
-                                                let total_progress =
-                                                    (i as f32 + file_progress) / total_paths as f32;
-                                                controller.set_progress(total_progress);
+                                                    let count =
+                                                        file.read(&mut buffer).map_err(|e| {
+                                                            OperationError::from_err(e, &controller)
+                                                        })?;
+                                                    if count == 0 {
+                                                        break;
+                                                    }
+                                                    archive
+                                                        .write_all(&buffer[..count])
+                                                        .map_err(|e| {
+                                                            OperationError::from_err(e, &controller)
+                                                        })?;
+                                                    current += count;
+
+                                                    let file_progress =
+                                                        current as f32 / total as f32;
+                                                    let total_progress = (i as f32 + file_progress)
+                                                        / total_paths as f32;
+                                                    controller.set_progress(total_progress);
+                                                }
+                                            } else {
+                                                archive
+                                                    .add_directory(relative_path, zip_options)
+                                                    .map_err(|e| {
+                                                        OperationError::from_err(e, &controller)
+                                                    })?;
                                             }
-                                        } else {
-                                            archive
-                                                .add_directory(relative_path, zip_options)
-                                                .map_err(|e| {
-                                                    OperationError::from_err(e, &controller)
-                                                })?;
                                         }
                                     }
-                                }
 
-                                archive
-                                    .finish()
-                                    .map_err(|e| OperationError::from_err(e, &controller))?;
+                                    archive
+                                        .finish()
+                                        .map_err(|e| OperationError::from_err(e, &controller))?;
+                                }
                             }
+                            Ok(())
+                        })();
+
+                        if let Err(err) = write_result {
+                            let _ = fs::remove_file(&staging);
+                            return Err(err);
+                        }
+
+                        if let Err(err) = fs_safe::rename_noreplace(&staging, &to) {
+                            let _ = fs::remove_file(&staging);
+                            return Err(OperationError::from_err(err, &controller));
                         }
 
                         Ok(op_sel)
@@ -984,18 +1159,19 @@ impl Operation {
 
                             if let Some(file_name) = path.file_name().and_then(|f| f.to_str()) {
                                 let dir_name = get_directory_name(file_name);
-                                let mut new_dir = to.join(dir_name);
-
-                                if new_dir.exists()
-                                    && let Some(new_dir_parent) = new_dir.parent()
-                                {
-                                    new_dir = copy_unique_path(&new_dir, new_dir_parent);
-                                }
+                                let new_dir = reserve_unique_extract_dir(&to, dir_name)
+                                    .map_err(|e| OperationError::from_err(e, &controller))?;
 
                                 op_sel.ignored.push(path.clone());
                                 op_sel.selected.push(new_dir.clone());
 
-                                crate::archive::extract(path, &new_dir, &password, &controller)?;
+                                if let Err(err) =
+                                    crate::archive::extract(path, &new_dir, &password, &controller)
+                                {
+                                    // Clean up the reserved directory if still empty.
+                                    let _ = fs::remove_dir(&new_dir);
+                                    return Err(err);
+                                }
                             }
                         }
 
@@ -1050,7 +1226,10 @@ impl Operation {
                         .check()
                         .await
                         .map_err(|s| OperationError::from_state(s, &controller))?;
-                    compio::fs::File::create(&path)
+                    compio::fs::OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .open(&path)
                         .await
                         .map_err(|e| OperationError::from_err(e, &controller))?;
                     Result::<_, OperationError>::Ok(OperationSelection {
@@ -1070,12 +1249,34 @@ impl Operation {
                         .map_err(|s| OperationError::from_state(s, &controller))?;
 
                     controller.set_progress((idx as f32) / (total as f32));
+                    let ctrl = controller.clone();
 
-                    tokio::task::spawn_blocking(|| {
-                        if path.is_symlink() || path.is_file() {
-                            fs::remove_file(path)
-                        } else if path.is_dir() {
-                            fs::remove_dir_all(path)
+                    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                        let meta = fs::symlink_metadata(&path)?;
+                        if meta.file_type().is_symlink() || meta.is_file() {
+                            fs::remove_file(&path)?;
+                            ctrl.bump_activity();
+                            Ok(())
+                        } else if meta.is_dir() {
+                            for entry in WalkDir::new(&path)
+                                .contents_first(true)
+                                .follow_root_links(false)
+                            {
+                                if ctrl.is_cancelled() {
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::Interrupted,
+                                        "Cancelled",
+                                    ));
+                                }
+                                let entry = entry.map_err(std::io::Error::other)?;
+                                if entry.file_type().is_dir() {
+                                    fs::remove_dir(entry.path())?;
+                                } else {
+                                    fs::remove_file(entry.path())?;
+                                }
+                                ctrl.bump_activity();
+                            }
+                            Ok(())
                         } else {
                             Err(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
@@ -1085,7 +1286,13 @@ impl Operation {
                     })
                     .await
                     .map_err(|e| OperationError::from_err(e, &controller))?
-                    .map_err(|e| OperationError::from_err(e, &controller))?;
+                    .map_err(|e| {
+                        if controller.is_cancelled() {
+                            OperationError::from_state(ControllerState::Cancelled, &controller)
+                        } else {
+                            OperationError::from_err(e, &controller)
+                        }
+                    })?;
                 }
 
                 Ok(OperationSelection::default())
@@ -1110,9 +1317,27 @@ impl Operation {
                         .check()
                         .await
                         .map_err(|s| OperationError::from_state(s, &controller))?;
-                    compio::fs::rename(&from, &to)
+                    if from != to {
+                        let from_c = from.clone();
+                        let to_c = to.clone();
+                        compio::runtime::spawn_blocking(move || {
+                            match fs_safe::rename_noreplace(&from_c, &to_c) {
+                                Ok(()) => Ok(()),
+                                Err(err)
+                                    if err.kind() == io::ErrorKind::AlreadyExists
+                                        && fs_safe::is_case_only_same_file_rename(
+                                            &from_c, &to_c,
+                                        ) =>
+                                {
+                                    fs::rename(&from_c, &to_c)
+                                }
+                                Err(err) => Err(err),
+                            }
+                        })
                         .await
+                        .map_err(wrap_compio_spawn_error)?
                         .map_err(|e| OperationError::from_err(e, &controller))?;
+                    }
                     Result::<_, OperationError>::Ok(OperationSelection {
                         ignored: vec![from],
                         selected: vec![to],
