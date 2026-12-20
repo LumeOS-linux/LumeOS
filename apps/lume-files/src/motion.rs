@@ -480,6 +480,7 @@ impl HighlightState {
         }
     }
 
+    #[cfg(test)]
     pub fn hover_alpha(&self, now: Instant) -> f32 {
         self.hover_value(now) * HOVER_ALPHA
     }

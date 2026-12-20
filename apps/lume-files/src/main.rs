@@ -77,6 +77,27 @@ use crate::viewprefs::{Column, SortBy, ViewPrefs};
 /// Two clicks on the same item this close make a double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
+/// Opt-in view rebuild counter (`LUME_FILES_PROFILE=/path`): appends one
+/// `<unix_ms> view` line per `App::view()` call; zero cost when unset.
+fn profile_mark_view() {
+    use std::io::Write as _;
+    use std::sync::{Mutex, OnceLock};
+
+    static LOG: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let Some(file) = LOG.get_or_init(|| {
+        let path = std::env::var("LUME_FILES_PROFILE").ok().filter(|p| !p.is_empty())?;
+        std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(Mutex::new)
+    }) else {
+        return;
+    };
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+    if let Ok(mut f) = file.lock() {
+        let _ = writeln!(f, "{ms:.3} view");
+    }
+}
+
 /// How `lume-files` was launched on the command line.
 enum CliMode {
     Normal {
@@ -3968,6 +3989,7 @@ impl Application for App {
     }
 
     fn view(&self) -> Element<'_, Message> {
+        profile_mark_view();
         let tab = self.tab();
         let now = Instant::now();
         let popup_open = self.popup_open();
