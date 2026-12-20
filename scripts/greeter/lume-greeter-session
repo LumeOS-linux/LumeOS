@@ -39,20 +39,28 @@ export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
 # with HOME=/, which breaks `mkdir -p "$HOME/.config/..."` under `set -e`.
 if [[ -z "${XDG_CONFIG_HOME:-}" ]]; then
     if [[ -n "${HOME:-}" && "$HOME" != "/" && -d "$HOME" && -w "$HOME" ]]; then
-        _GREETER_BASE="$HOME"
-    elif [[ -d /var/cache/lume-greeter && -w /var/cache/lume-greeter ]]; then
-        _GREETER_BASE="/var/cache/lume-greeter"
-    elif [[ -d /var/lib/lume-greeter && -w /var/lib/lume-greeter ]]; then
-        _GREETER_BASE="/var/lib/lume-greeter"
-    elif [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && -w "$XDG_RUNTIME_DIR" ]]; then
-        _GREETER_BASE="$XDG_RUNTIME_DIR/lume-greeter"
+        export XDG_CONFIG_HOME="$HOME/.config"
+        export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+        export XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
     else
-        _GREETER_BASE="/tmp/lume-greeter-${UID:-$(id -u)}"
+        if [[ -d /var/cache/lume-greeter && -w /var/cache/lume-greeter ]]; then
+            _GREETER_BASE="/var/cache/lume-greeter"
+        elif [[ -d /var/lib/lume-greeter && -w /var/lib/lume-greeter ]]; then
+            _GREETER_BASE="/var/lib/lume-greeter"
+        elif [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && ! -L "$XDG_RUNTIME_DIR" && -O "$XDG_RUNTIME_DIR" && -w "$XDG_RUNTIME_DIR" && ! -k "$XDG_RUNTIME_DIR" ]]; then
+            _GREETER_BASE="$XDG_RUNTIME_DIR/lume-greeter"
+        else
+            _GREETER_BASE="$(mktemp -d /tmp/lume-greeter.XXXXXX)"
+            if [[ ! -d "$_GREETER_BASE" || -L "$_GREETER_BASE" || ! -O "$_GREETER_BASE" ]]; then
+                echo "lume-greeter-session: refusing unsafe runtime directory: $_GREETER_BASE" >&2
+                exit 1
+            fi
+        fi
+        export HOME="$_GREETER_BASE"
+        export XDG_CONFIG_HOME="$_GREETER_BASE/config"
+        export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$_GREETER_BASE/cache}"
+        export XDG_STATE_HOME="${XDG_STATE_HOME:-$_GREETER_BASE/state}"
     fi
-    export HOME="$_GREETER_BASE"
-    export XDG_CONFIG_HOME="$_GREETER_BASE/config"
-    export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$_GREETER_BASE/cache}"
-    export XDG_STATE_HOME="${XDG_STATE_HOME:-$_GREETER_BASE/state}"
 fi
 
 # Seed saved monitor layout + cursor theme into greeter's XDG_CONFIG_HOME so
