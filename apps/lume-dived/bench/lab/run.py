@@ -184,6 +184,11 @@ def desktop(name, comp, width=1600, height=1000, fill=False, scale=1.0):
         d.mkdir(parents=True, mode=0o700)
     if (cfg := HOME / ".config/lumeos/dive.json").exists():
         shutil.copy(cfg, config / "lumeos")
+    # The Dive comes off and lume-comp refuses it unless dive.json says `"enabled": true`: the bench
+    # turns it on, as the user would in the HUD.
+    own = config / "lumeos/dive.json"
+    settings = json.loads(own.read_text() or "{}") if own.exists() else {}
+    own.write_text(json.dumps(settings | {"enabled": True}))
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "LUME_COMP_SOCK")}
     env |= {
         "XDG_RUNTIME_DIR": str(runtime), "XDG_CONFIG_HOME": str(config), "XDG_STATE_HOME": str(state),

@@ -309,13 +309,6 @@ pub async fn run_daemon() -> io::Result<()> {
     }
 
     let config = DiveConfig::load();
-    // lume-comp lets the Dive act only with this file present: the user running the daemon turned
-    // it on, and `"enabled": false` in it turns it off again.
-    if !lume_dive_core::paths::config_path().exists()
-        && let Err(err) = config.save()
-    {
-        log::warn!("cannot write dive.json, so lume-comp will refuse to let the Dive act: {err}");
-    }
     let (events_tx, _) = broadcast::channel::<DaemonEvent>(256);
     let shared = Arc::new(Mutex::new(SharedState::new(config, events_tx)));
 
@@ -576,7 +569,9 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             st.status.engine = config.engine;
             st.status.mode = config.default_mode;
             st.status.voice_reply = config.voice_reply;
-            if config.default_mode == DiveMode::Guide {
+            if config.default_mode == DiveMode::Guide || !config.enabled {
+                // What was under way loses the controls now, as with `SetMode`.
+                st.halt_motion();
                 st.lease = None;
                 st.status.lease_active = false;
             }
@@ -1785,6 +1780,10 @@ tokio::task_local! {
 /// What a task stopped by the user gets when it still tries to act.
 pub(crate) const STOPPED: &str = "refused: stopped by the user";
 
+/// What the Dive gets while the user has not turned it on (it comes off).
+pub(crate) const DIVE_OFF: &str =
+    "refused: the Dive is off; the user turns it on in the HUD settings (Control)";
+
 /// The generation of the running task, or the current one outside a task.
 pub(crate) async fn task_gen(shared: &Arc<Mutex<SharedState>>) -> u64 {
     match TASK_GEN.try_with(|g| *g) {
@@ -1816,7 +1815,7 @@ pub(crate) async fn native_input(shared: &Arc<Mutex<SharedState>>) -> bool {
     let _turn = gate.lock().await;
     let socket = {
         let st = shared.lock().await;
-        if st.lease.is_some() || !st.may_act(epoch) {
+        if st.lease.is_some() || !st.may_act(epoch) || !st.config.enabled {
             return true;
         }
         st.comp.socket_path().to_path_buf()
@@ -1839,6 +1838,9 @@ pub(crate) async fn take_lease(shared: &Arc<Mutex<SharedState>>) -> io::Result<D
     let epoch = task_gen(shared).await;
     let (held, socket) = {
         let mut st = shared.lock().await;
+        if !st.config.enabled {
+            return Err(io::Error::other(DIVE_OFF));
+        }
         if !st.may_act(epoch) {
             return Err(io::Error::other(STOPPED));
         }
@@ -2454,7 +2456,20 @@ mod tests {
         let mut st = SharedState::new(DiveConfig::default(), events_tx);
         st.comp = LumeCompBackend::with_socket(socket);
         st.status.mode = DiveMode::Act;
+        st.config.enabled = true;
         Arc::new(Mutex::new(st))
+    }
+
+    #[tokio::test]
+    async fn an_off_dive_never_asks_for_the_controls() {
+        // R2-D5: off by default; not even a lease is asked for, and no other input path is tried
+        let (sock, seen) = fake_comp("off", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.config.enabled = false;
+        let refused = dispatch_ops(&shared, &key()).await.unwrap_err();
+        assert!(refused.contains("the Dive is off"), "{refused}");
+        assert!(seen.lock().unwrap().is_empty(), "nothing reached the compositor");
+        assert!(native_input(&shared).await, "AT-SPI is not a way around it");
     }
 
     fn inputs(seen: &std::sync::Mutex<Vec<Value>>) -> usize {

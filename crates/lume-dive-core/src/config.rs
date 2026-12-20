@@ -162,9 +162,9 @@ pub struct DiveConfig {
     /// Keep those pictures next to the trace for as long as the trace is kept (14 days).
     #[serde(default = "yes")]
     pub keep_pictures: bool,
-    /// `false` turns the Dive off: `lume-comp` then refuses it any control of the desktop. Kept
-    /// when the daemon saves the file, so a save never turns it back on.
-    #[serde(default = "yes")]
+    /// The Dive may control the desktop. It comes off: only the user turns it on, in the HUD
+    /// settings ("Control"), and `lume-comp` refuses it any control unless this is `true`.
+    #[serde(default)]
     pub enabled: bool,
 }
 
@@ -251,7 +251,7 @@ impl Default for DiveConfig {
             app_aliases: default_app_aliases(),
             share_pictures: true,
             keep_pictures: true,
-            enabled: true,
+            enabled: false,
         }
     }
 }
@@ -374,13 +374,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_save_keeps_the_dive_off() {
-        // lume-comp reads `"enabled": false` from this file; saving must not drop it
-        let off: DiveConfig = serde_json::from_str(r#"{"enabled": false}"#).unwrap();
-        assert!(!off.enabled);
-        assert_eq!(serde_json::to_value(&off).unwrap()["enabled"], false);
-        let on: DiveConfig = serde_json::from_str("{}").unwrap();
-        assert!(on.enabled && DiveConfig::default().enabled);
+    fn the_dive_comes_off_and_a_save_keeps_what_the_user_chose() {
+        // R2-D5: a new account, an empty or old file, all mean off
+        assert!(!DiveConfig::default().enabled);
+        let old: DiveConfig = serde_json::from_str("{}").unwrap();
+        assert!(!old.enabled);
+        assert_eq!(serde_json::to_value(&old).unwrap()["enabled"], false);
+        let on: DiveConfig = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
+        assert_eq!(serde_json::to_value(&on).unwrap()["enabled"], true);
     }
 
     #[test]

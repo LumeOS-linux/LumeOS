@@ -200,6 +200,7 @@ enum Msg {
     ToggleVoice,
     ToggleVoiceReply,
     ToggleSharePictures,
+    ToggleEnabled,
     ToggleKeepPictures,
     ToggleStrictMcp,
     ToggleSettings,
@@ -1139,6 +1140,10 @@ impl Application for DiveApp {
                 self.status.voice_reply = next;
                 return self.push_config_update();
             }
+            Msg::ToggleEnabled => {
+                self.config.enabled = !self.config.enabled;
+                return self.push_config_update();
+            }
             Msg::ToggleSharePictures => {
                 self.config.share_pictures = !self.config.share_pictures;
                 return self.push_config_update();
@@ -1710,6 +1715,19 @@ impl DiveApp {
         .spacing(5)
         .align_y(Alignment::Center);
 
+        // Only the user turns control on: the Dive comes off, and nothing the model can call
+        // writes `enabled`.
+        let control_row = row![
+            section_label("Control"),
+            chip(
+                if self.config.enabled { "Dive may act" } else { "Off: only looks" },
+                self.config.enabled,
+                Msg::ToggleEnabled,
+            ),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center);
+
         let pictures_row = row![
             section_label("Picture"),
             chip("Let it look", self.config.share_pictures, Msg::ToggleSharePictures),
@@ -1847,6 +1865,7 @@ impl DiveApp {
             deep_row,
             voice_provider_row,
             voice_row,
+            control_row,
             pictures_row,
             tts_voice_row,
             tts_model_row,
