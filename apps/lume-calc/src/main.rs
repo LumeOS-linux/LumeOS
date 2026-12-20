@@ -38,10 +38,17 @@ use engine::{Answer, Entry, Outcome, Prefs};
 const APP_ID: &str = "org.lumeos.Calc";
 const ENTRY_ID: &str = "lume-calc-entry";
 const HISTORY_ID: &str = "lume-calc-history";
-/// GNOME Calculator's window is 360 px wide (window-size); 20 more for the
-/// window's lights at the header's left end, so Basic | Advanced still sits
-/// in the window's middle.
-const WIDTH: f32 = 380.0;
+/// GNOME Calculator's window is 360 px wide (window-size); 30 more for the
+/// window's lights at the header's left end, so Basic | Advanced keeps its
+/// room in the window's middle.
+const WIDTH: f32 = 390.0;
+/// Clear and copy, side by side at the header's right end.
+const HEADER_END_W: f32 = 2.0 * lume_ui::tokens::header::BUTTON + HEADER_END_GAP;
+const HEADER_END_GAP: f32 = 2.0;
+/// Before the modes: as much as the right end is wider than the lights'
+/// side, so the modes sit in the window's middle.
+const HEADER_BALANCE: f32 =
+    HEADER_END_W + lume_ui::framed::WINDOW_MENU_W + lume_ui::framed::END - lume_ui::framed::LEFT - lume_ui::framed::LIGHTS_SLOT;
 /// The heights with a plain 40 header, plus the framed header's extra, so
 /// the history, display and keypad keep their room.
 const HEIGHT_BASIC: f32 = 560.0 + lume_ui::framed::EXTRA_H;
@@ -217,7 +224,8 @@ enum Message {
     Lights(lume_ui::lights::Event),
     /// The `⌄` at the header's right end: the compositor's window menu.
     WindowMenu,
-    Nop,
+    /// A double-click on the header: maximized ↔ not.
+    ToggleMaximize,
 }
 
 /// What undo goes back to.
@@ -408,15 +416,16 @@ impl App {
             clear,
             lume_ui::header_button(lume_ui::icons::copy(), false, Message::Copy),
         ])
-        .spacing(2)
+        .spacing(HEADER_END_GAP)
         .align_y(Alignment::Center);
         lume_ui::header_bar_framed(
             lume_ui::lights::view(self.lights, self.look.dark, Message::Lights),
-            widget::Space::new().width(0.0).into(),
+            widget::Space::new().width(HEADER_BALANCE).into(),
             center.into(),
             end.into(),
             lume_ui::lights::window_menu_button(self.look.dark, Message::WindowMenu),
             Message::Drag,
+            Message::ToggleMaximize,
         )
     }
 
@@ -737,12 +746,19 @@ impl cosmic::Application for App {
                         return cosmic::iced::window::close(id);
                     }
                 }
-                Some(lume_ui::lights::Light::Minimize) => lume_ui::lights::minimize(),
+                Some(lume_ui::lights::Light::Minimize) => {
+                    self.lights.hovered = false;
+                    lume_ui::lights::minimize();
+                }
                 Some(lume_ui::lights::Light::Zoom) => lume_ui::lights::zoom(),
                 None => {}
             },
             Message::WindowMenu => lume_ui::lights::window_menu(),
-            Message::Nop => {}
+            Message::ToggleMaximize => {
+                if let Some(id) = self.core.main_window_id() {
+                    return cosmic::iced::window::toggle_maximize(id);
+                }
+            }
         }
         Task::none()
     }
@@ -804,16 +820,16 @@ mod tests {
     #[test]
     fn modes_fit_in_the_window_middle_between_the_lights_and_the_buttons() {
         use lume_ui::framed;
-        use lume_ui::tokens::header::{BUTTON, SPACING};
-        // Left of the modes: the lights' side, the empty start and two gaps.
-        let left = framed::LEFT + framed::LIGHTS_SLOT + SPACING + 0.0 + SPACING;
+        use lume_ui::tokens::header::SPACING;
+        // Left of the modes: the lights' side, the balance and two gaps.
+        let left = framed::LEFT + framed::LIGHTS_SLOT + SPACING + HEADER_BALANCE + SPACING;
         // Right of them: clear and copy, the `⌄` and its end, and two gaps.
-        let right = SPACING + (BUTTON + 2.0 + BUTTON) + SPACING + framed::WINDOW_MENU_W + framed::END;
+        let right = SPACING + HEADER_END_W + SPACING + framed::WINDOW_MENU_W + framed::END;
         let room = WIDTH - left - right;
-        // Basic | Advanced is about 151 wide in the body text (VM3 photo).
-        assert!(room >= 165.0, "room for the modes: {room}");
-        let off_centre = (left + room / 2.0 - WIDTH / 2.0).abs();
-        assert!(off_centre <= 6.0, "the modes sit {off_centre} off the window's middle");
+        // Basic | Advanced was 149 wide on the VM3 photo; room to spare for
+        // a wider face.
+        assert!(room >= 170.0, "room for the modes: {room}");
+        assert!((left - right).abs() < 0.5, "the modes sit {} off the window's middle", (left - right) / 2.0);
     }
 
     #[test]
