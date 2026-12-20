@@ -27,26 +27,65 @@ command -v greetd >/dev/null 2>&1 || {
     exit 1
 }
 
-LUME_COMP_SRC="${LUME_COMP_BIN:-$REAL_HOME/.local/bin/lume-comp}"
-LUME_GREETER_SRC="${LUME_GREETER_BIN:-$REAL_HOME/.local/bin/lume-greeter}"
+_resolve_src() {
+    local override="$1" name="$2" c
+    for c in "$override" "$REAL_HOME/.local/bin/$name" "/usr/local/bin/$name" "/usr/bin/$name"; do
+        if [[ -n "$c" && -x "$c" ]]; then
+            printf '%s\n' "$c"
+            return 0
+        fi
+    done
+    return 1
+}
 
-[[ -x "$LUME_COMP_SRC" ]] || { echo "Missing lume-comp binary at $LUME_COMP_SRC" >&2; exit 1; }
-[[ -x "$LUME_GREETER_SRC" ]] || { echo "Missing lume-greeter binary at $LUME_GREETER_SRC" >&2; exit 1; }
+LUME_COMP_SRC="$(_resolve_src "${LUME_COMP_BIN:-}" lume-comp)" || {
+    echo "Missing lume-comp binary (checked ~/.local/bin, /usr/local/bin, /usr/bin)" >&2
+    exit 1
+}
+LUME_GREETER_SRC="$(_resolve_src "${LUME_GREETER_BIN:-}" lume-greeter)" || {
+    echo "Missing lume-greeter binary (checked ~/.local/bin, /usr/local/bin, /usr/bin)" >&2
+    exit 1
+}
 
-# Ensure dedicated unprivileged greeter user exists (in video/input/render groups for DRM).
+# Ensure dedicated unprivileged greeter user exists (in video/input/render/seat groups for DRM).
+_groups="video,input,render"
+if getent group seat >/dev/null 2>&1; then
+    _groups="${_groups},seat"
+fi
 if ! id -u greeter >/dev/null 2>&1; then
-    useradd -M -G video,input,render -s /usr/bin/nologin greeter
+    useradd -M -G "$_groups" -s /usr/bin/nologin greeter
 else
-    usermod -a -G video,input,render greeter 2>/dev/null || true
+    usermod -a -G "$_groups" greeter 2>/dev/null || true
 fi
 
-install -d -m 0755 /etc/greetd /etc/lumeos /var/cache/lume-greeter
-chown greeter:greeter /var/cache/lume-greeter
+install -d -m 0755 /etc/greetd /etc/lumeos /usr/share/lumeos /usr/share/wayland-sessions \
+    /var/cache/lume-greeter /var/cache/lume-greeter/config /var/cache/lume-greeter/cache /var/cache/lume-greeter/state
+chown -R greeter:greeter /var/cache/lume-greeter
 
-install -m 0755 "$LUME_COMP_SRC" /usr/local/bin/lume-comp
-install -m 0755 "$LUME_GREETER_SRC" /usr/local/bin/lume-greeter
+if [[ "$LUME_COMP_SRC" != "/usr/local/bin/lume-comp" ]]; then
+    install -m 0755 "$LUME_COMP_SRC" /usr/local/bin/lume-comp
+fi
+if [[ "$LUME_GREETER_SRC" != "/usr/local/bin/lume-greeter" ]]; then
+    install -m 0755 "$LUME_GREETER_SRC" /usr/local/bin/lume-greeter
+fi
 install -m 0755 "$SCRIPT_DIR/lume-greeter-session" /usr/local/bin/lume-greeter-session
 install -m 0644 "$SCRIPT_DIR/config.toml" /etc/greetd/config.toml
+
+# Ensure the LumeOS (lume-comp) Wayland session is registered for greetd login.
+if [[ -f "$REPO_ROOT/scripts/lume-session-comp" && ! -x /usr/local/bin/lume-session-comp ]]; then
+    install -m 0755 "$REPO_ROOT/scripts/lume-session-comp" /usr/local/bin/lume-session-comp
+fi
+if [[ ! -f /usr/share/wayland-sessions/lumeos-comp.desktop ]]; then
+    cat > /usr/share/wayland-sessions/lumeos-comp.desktop <<'EOF'
+[Desktop Entry]
+Name=LumeOS (lume-comp)
+Comment=LumeOS native Rust Wayland desktop (zero Hyprland)
+Exec=/usr/local/bin/lume-session-comp
+Type=Application
+DesktopNames=LumeOS
+EOF
+    chmod 0644 /usr/share/wayland-sessions/lumeos-comp.desktop
+fi
 
 # Mirror user's saved monitor layout & wallpaper so the login screen matches desktop from frame 1.
 if [[ -f "$REAL_HOME/.config/cosmic/com.system76.CosmicComp/v1/outputs" ]]; then
@@ -57,6 +96,14 @@ WALL_PATH=""
 if [[ -f "$REAL_HOME/.config/lumeos/settings.json" ]] && command -v python3 >/dev/null 2>&1; then
     WALL_PATH="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("wallpaper","") or "")' "$REAL_HOME/.config/lumeos/settings.json" 2>/dev/null || true)"
 fi
+if [[ -z "$WALL_PATH" || ! -f "$WALL_PATH" ]]; then
+    for _wp in /usr/share/lumeos/wallpaper.jpg /usr/share/lumeos/wallpaper.png "$REPO_ROOT/assets/wallpapers/lume-default.jpg"; do
+        if [[ -f "$_wp" ]]; then
+            WALL_PATH="$_wp"
+            break
+        fi
+    done
+fi
 if [[ -n "$WALL_PATH" && -f "$WALL_PATH" ]]; then
     install -m 0644 "$WALL_PATH" /etc/lumeos/greeter-wallpaper
 fi
@@ -64,6 +111,7 @@ fi
 if systemctl is-enabled sddm.service >/dev/null 2>&1; then
     systemctl disable sddm.service
 fi
+systemctl set-default graphical.target >/dev/null 2>&1 || true
 systemctl enable greetd.service
 
 echo "Installed lume-greeter + greetd successfully."
