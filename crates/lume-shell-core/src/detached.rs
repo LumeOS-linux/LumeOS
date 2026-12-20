@@ -96,9 +96,11 @@ fn only_stdio(cmd: &mut tokio::process::Command) {
     }
 }
 
-/// Starts `program` in its own scope and returns at once: for what the bar
-/// launches and forgets (an app, `xdg-open`, a `wl-copy` that serves the
-/// clipboard). A thread waits for it; a failure goes to stderr (the journal).
+/// Starts `program` in its own transient unit and returns at once: for what
+/// the bar launches and forgets (an app, `xdg-open`, a `wl-copy` that serves
+/// the clipboard). Uses a non-blocking transient service (`--no-block`) when a
+/// user systemd is available, or `setsid -f` otherwise, so no OS thread stays
+/// parked waiting on long-lived apps.
 pub fn launch<I, S>(program: &str, args: I)
 where
     I: IntoIterator<Item = S>,
@@ -106,29 +108,106 @@ where
 {
     let program = program.to_string();
     let args: Vec<std::ffi::OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            launch_async(program, args).await;
+        });
+        return;
+    }
     let spawned = std::thread::Builder::new().name("lume-launch".into()).spawn(move || {
-        let done = if has_user_manager() {
-            let mut all: Vec<std::ffi::OsString> =
-                ["--user", "--scope", "--collect", "--quiet", "--", &program].iter().map(Into::into).collect();
-            all.extend(args.iter().cloned());
-            let done = launch_blocking("systemd-run".as_ref(), &all);
-            if scope_failed(&done) {
-                eprintln!("detached: no scope for {program}, launching it inside the bar's: {done:?}");
-                launch_blocking(program.as_ref(), &args)
-            } else {
-                done
-            }
-        } else {
-            launch_blocking(program.as_ref(), &args)
-        };
-        match done {
-            Ok(f) if f.status.success() => {}
-            other => eprintln!("detached: {program} {args:?}: {other:?}"),
-        }
+        launch_sync(&program, &args);
     });
     if let Err(err) = spawned {
         eprintln!("detached: no thread to launch with: {err}");
     }
+}
+
+fn transient_service_args(program: &str, args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    let mut all: Vec<std::ffi::OsString> = vec![
+        "--user".into(),
+        "--collect".into(),
+        "--quiet".into(),
+        "--no-block".into(),
+        "--same-dir".into(),
+    ];
+    for var in ["PATH", "WAYLAND_DISPLAY", "DISPLAY", "XDG_CURRENT_DESKTOP", "HYPRLAND_INSTANCE_SIGNATURE"] {
+        if let Some(val) = std::env::var_os(var) {
+            let mut kv = std::ffi::OsString::from("--setenv=");
+            kv.push(var);
+            kv.push("=");
+            kv.push(val);
+            all.push(kv);
+        }
+    }
+    all.push("--".into());
+    all.push(program.into());
+    all.extend(args.iter().cloned());
+    all
+}
+
+fn setsid_args(program: &str, args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    let mut all: Vec<std::ffi::OsString> = Vec::with_capacity(args.len() + 2);
+    all.push("-f".into());
+    all.push(program.into());
+    all.extend(args.iter().cloned());
+    all
+}
+
+fn launch_sync(program: &str, args: &[std::ffi::OsString]) {
+    let done = if has_user_manager() {
+        let all = transient_service_args(program, args);
+        let done = launch_blocking("systemd-run".as_ref(), &all);
+        if scope_failed(&done) {
+            eprintln!("detached: no transient unit for {program}, falling back to setsid -f: {done:?}");
+            let fallback = setsid_args(program, args);
+            launch_blocking("setsid".as_ref(), &fallback)
+        } else {
+            done
+        }
+    } else {
+        let fallback = setsid_args(program, args);
+        launch_blocking("setsid".as_ref(), &fallback)
+    };
+    match done {
+        Ok(f) if f.status.success() => {}
+        other => eprintln!("detached: {program} {args:?}: {other:?}"),
+    }
+}
+
+async fn launch_async(program: String, args: Vec<std::ffi::OsString>) {
+    let done = if has_user_manager() {
+        let all = transient_service_args(&program, &args);
+        let done = launch_command_async("systemd-run".as_ref(), &all).await;
+        if scope_failed(&done) {
+            eprintln!("detached: no transient unit for {program}, falling back to setsid -f: {done:?}");
+            let fallback = setsid_args(&program, &args);
+            launch_command_async("setsid".as_ref(), &fallback).await
+        } else {
+            done
+        }
+    } else {
+        let fallback = setsid_args(&program, &args);
+        launch_command_async("setsid".as_ref(), &fallback).await
+    };
+    match done {
+        Ok(f) if f.status.success() => {}
+        other => eprintln!("detached: {program} {args:?}: {other:?}"),
+    }
+}
+
+async fn launch_command_async(program: &std::ffi::OsStr, args: &[std::ffi::OsString]) -> io::Result<Finished> {
+    let err = anonymous()?;
+    let mut cmd = tokio::process::Command::new(program);
+    only_stdio(&mut cmd);
+    let status = cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(err.try_clone()?)
+        .process_group(0)
+        .status()
+        .await?;
+    Ok(Finished { status, stdout: String::new(), stderr: read_back(err) })
 }
 
 fn launch_blocking(program: &std::ffi::OsStr, args: &[std::ffi::OsString]) -> io::Result<Finished> {
@@ -311,5 +390,43 @@ mod tests {
         let done = run("cat", &["/proc/self/cgroup"], b"").await.unwrap();
         assert!(done.stdout.trim_end().ends_with(".scope"), "{done:?}");
         assert_ne!(done.stdout, std::fs::read_to_string("/proc/self/cgroup").unwrap());
+    }
+
+    #[test]
+    fn launch_does_not_hold_a_thread_while_child_keeps_running() {
+        let pid_file = runtime_dir().join(format!("lume-launch-nothread-{}", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        launch("sh", ["-c", "echo $$ > \"$1\"; exec sleep 10", "sh", pid_file.to_str().unwrap()]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (!pid_file.exists() || std::fs::metadata(&pid_file).is_ok_and(|m| m.len() == 0))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+        let _ = std::fs::remove_file(&pid_file);
+        assert!(!pid.trim().is_empty(), "launched child never wrote its pid");
+
+        // Give the short-lived `lume-launch` thread a moment to exit after
+        // `systemd-run --no-block` / `setsid -f` returns, while `sleep 10` is still alive.
+        let wait_exit = std::time::Instant::now() + Duration::from_secs(2);
+        let mut launch_threads_alive = 1usize;
+        while std::time::Instant::now() < wait_exit {
+            launch_threads_alive = std::fs::read_dir("/proc/self/task")
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| {
+                    std::fs::read_to_string(e.path().join("comm"))
+                        .is_ok_and(|c| c.trim() == "lume-launch")
+                })
+                .count();
+            if launch_threads_alive == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        end(&pid);
+        assert_eq!(launch_threads_alive, 0, "lume-launch thread must exit once child is handed off");
     }
 }
