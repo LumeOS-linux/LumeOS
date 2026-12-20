@@ -13,6 +13,8 @@ pub mod context_drawer;
 pub use context_drawer::{ContextDrawer, context_drawer};
 use iced::application::BootFn;
 pub mod cosmic;
+#[cfg(all(feature = "wgpu", target_os = "linux"))]
+mod driver;
 pub mod settings;
 
 pub type Task<M> = iced::Task<crate::Action<M>>;
@@ -106,6 +108,12 @@ impl<A: crate::app::Application> BootFn<cosmic::Cosmic<A>, crate::Action<A::Mess
         let mut data = self.0.borrow_mut();
         let mut data = data.take().unwrap();
         let mut tasks = Vec::new();
+        // lume: not before the event loop is there. It loads libraries too, and
+        // they would wait for this one.
+        #[cfg(all(feature = "wgpu", target_os = "linux"))]
+        if data.core.main_window_id().is_some() {
+            driver::load_ahead();
+        }
         #[cfg(feature = "multi-window")]
         if data.core.main_window_id().is_some() {
             let window_task = iced_runtime::task::oneshot(|channel| {
