@@ -34,7 +34,7 @@ use crate::protocol::{
     ResizeRequest, ServerHello, decode_key_packet, decode_pointer_packet, decode_stylus_packet,
     decode_touch_frame, read_frame, read_preamble, write_frame, write_preamble, write_video_au,
 };
-use crate::lumecomp::{CompEvent, ScreenMap};
+use crate::lumecomp::{CompEvent, CompPenMessage, ScreenMap, TouchState};
 use crate::uinput::{DeviceNames, InputInjector};
 
 #[derive(Clone)]
@@ -139,6 +139,7 @@ impl FrameSource {
 }
 
 type ActiveInputSlot = Arc<RwLock<Option<(String, mpsc::Sender<RawFrame>)>>>;
+type ActiveCancelSlot = Arc<Mutex<Option<(Arc<AtomicBool>, Arc<Notify>)>>>;
 
 /// Runs the Sidecar TCP server on `bind_addr`. Supports dual-channel sessions:
 /// - Primary socket (`channel = "video"`): 100% unidirectional Video stream PC -> Android.
@@ -149,7 +150,7 @@ pub async fn run_server(listener: TcpListener, auth: ServerAuth) -> std::io::Res
     let addr: SocketAddr = listener.local_addr()?;
     info!(%addr, "lume-sidecar server listening");
 
-    let active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+    let active_cancel: ActiveCancelSlot = Arc::new(Mutex::new(None));
     let active_input: ActiveInputSlot = Arc::new(RwLock::new(None));
 
     loop {
@@ -190,7 +191,7 @@ async fn handle_client(
     stream: TcpStream,
     peer: SocketAddr,
     auth: ServerAuth,
-    active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    active_cancel: ActiveCancelSlot,
     active_input: ActiveInputSlot,
 ) -> Result<(), String> {
     let (mut reader, mut writer) = stream.into_split();
@@ -307,14 +308,21 @@ async fn handle_client(
         return Ok(());
     }
 
-    // Cancel any previous active session cleanly before creating the virtual display.
+    // Cancel any previous active session cleanly before connecting to sidecar.sock
+    // (lume-comp accepts only one client on sidecar.sock at a time).
     let session_stop = Arc::new(AtomicBool::new(false));
+    let stop_notify = Arc::new(Notify::new());
     {
         let mut guard = active_cancel.lock().await;
-        if let Some(prev) = guard.replace(session_stop.clone()) {
-            prev.store(true, Ordering::Relaxed);
+        if let Some((prev_stop, prev_notify)) =
+            guard.replace((session_stop.clone(), stop_notify.clone()))
+        {
+            let was_stopped = prev_stop.swap(true, Ordering::Relaxed);
+            prev_notify.notify_waiters();
             drop(guard);
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            if !was_stopped {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
         }
     }
 
@@ -349,7 +357,7 @@ async fn handle_client(
         "accepted Sidecar session"
     );
 
-    let mut display = SidecarDisplay::create(
+    let mut display = match SidecarDisplay::create(
         hello.mode,
         hello.placement,
         hello.mirror_output.as_deref(),
@@ -358,33 +366,55 @@ async fn handle_client(
         req_fps,
         scale,
     )
-    .await?;
-
-    // Under lume-comp the session names the devices, and touch and pen reach its output by them.
-    let names = match &display.comp {
-        Some(comp) => DeviceNames::for_session(comp.info.id, &comp.info.touch_device, &comp.info.pen_device),
-        None => DeviceNames::default(),
-    };
-    let mut screen_map = display.comp.as_ref().map(|comp| ScreenMap::of(&comp.info));
-    let mut comp_events = display.comp_events.take();
-    let injector = match InputInjector::with_names(&names) {
-        Ok(inj) => Some(inj),
-        Err(e) => {
-            warn!(
-                error = %e,
-                "could not open /dev/uinput; streaming display in view-only mode (add user to 'uinput' or 'input' group)"
-            );
-            None
+    .await
+    {
+        Ok(d) => d,
+        Err(err) => {
+            let reject = ServerHello {
+                ok: false,
+                session_id: String::new(),
+                codec,
+                width: 0,
+                height: 0,
+                fps: 0,
+                scale: 1.0,
+                output_name: String::new(),
+                error: Some(err.clone()),
+            };
+            let _ = write_preamble(&mut writer).await;
+            if let Ok(raw) = serde_json::to_vec(&reject) {
+                let _ = write_frame(&mut writer, FrameType::ServerHello, 0, &raw).await;
+                let _ = writer.flush().await;
+            }
+            return Err(err);
         }
     };
 
-    let mut injector = injector;
+    // Under lume-comp (F16b `sidecar.sock`), touch and pen travel directly over the
+    // compositor's socket with no `/dev/uinput` needed. Keep `InputInjector` only for
+    // the non-lume-comp (Hyprland) backend.
+    let mut screen_map = display.comp.as_ref().map(|comp| ScreenMap::of(&comp.info));
+    let mut comp_events = display.comp_events.take();
+    let mut touch_state = TouchState::default();
+    let mut injector = if display.comp.is_some() {
+        None
+    } else {
+        match InputInjector::with_names(&DeviceNames::default()) {
+            Ok(inj) => Some(inj),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "could not open /dev/uinput; streaming display in view-only mode (add user to 'uinput' or 'input' group)"
+                );
+                None
+            }
+        }
+    };
+
     if let Some(inj) = injector.as_mut() {
         // Give udev/libinput a brief beat to register the new uinput devices before binding.
         tokio::time::sleep(Duration::from_millis(120)).await;
-        if display.comp.is_none() {
-            bind_touch_and_stylus_to_output(&display.output_name).await;
-        }
+        bind_touch_and_stylus_to_output(&display.output_name).await;
         if let Err(e) = inj.announce_pen() {
             warn!(error = %e, "pen proximity announce failed");
         }
@@ -560,7 +590,6 @@ async fn handle_client(
 
     // Writer task: pumps video AUs + Pongs to TCP socket.
     let writer_stop = session_stop.clone();
-    let stop_notify = Arc::new(Notify::new());
     let writer_notify = stop_notify.clone();
     let idr_writer = idr_gate.clone();
     let mut writer_task = tokio::spawn(async move {
@@ -670,20 +699,23 @@ async fn handle_client(
         let frame = tokio::select! {
             _ = stop_notify.notified() => break,
             event = next_comp_event(&mut comp_events) => match event {
-                CompEvent::Fit(info) => {
+                CompEvent::Fit(mut info) => {
                     info!(output = %info.output, fit = ?info.fit, "lume-comp Sidecar output changed");
                     screen_map = Some(ScreenMap::of(&info));
                     if let Some(comp) = display.comp.as_mut() {
+                        if info.token.is_none() {
+                            info.token = comp.token.clone();
+                        }
                         comp.info = info;
                     }
                     continue;
                 }
-                CompEvent::TargetLost(reason) | CompEvent::Ended(reason) => {
-                    info!(%reason, "lume-comp ended the Sidecar picture");
+                CompEvent::TargetLost(reason) => {
+                    info!(%reason, "lume-comp Sidecar mirrored output lost");
                     break;
                 }
                 CompEvent::Closed => {
-                    warn!("lume-comp closed the Sidecar session");
+                    warn!("lume-comp closed sidecar.sock");
                     break;
                 }
             },
@@ -700,32 +732,33 @@ async fn handle_client(
         match frame.frame_type {
             FrameType::TouchFrame => {
                 wake_tx.send_modify(|v| *v = v.wrapping_add(1));
-                if let (Some(inj), Some(mut pts)) =
-                    (injector.as_mut(), decode_touch_frame(&frame.payload))
-                    && let Err(e) = {
-                        if let Some(map) = &screen_map {
-                            for p in &mut pts {
-                                (p.x, p.y) = map.map(p.x, p.y);
-                            }
+                if let Some(pts) = decode_touch_frame(&frame.payload) {
+                    if let (Some(comp), Some(map)) = (display.comp.as_mut(), screen_map.as_ref()) {
+                        if let Some(msg) = touch_state.apply(comp.info.id, &pts, map)
+                            && let Err(e) = comp.send_touch(&msg)
+                        {
+                            warn!(error = %e, "sidecar.sock touch send failed");
                         }
-                        inj.inject_touch(&pts)
+                    } else if let Some(inj) = injector.as_mut()
+                        && let Err(e) = inj.inject_touch(&pts)
+                    {
+                        warn!(error = %e, "touch inject failed");
                     }
-                {
-                    warn!(error = %e, "touch inject failed");
                 }
             }
             FrameType::StylusEvent => {
                 wake_tx.send_modify(|v| *v = v.wrapping_add(1));
-                if let (Some(inj), Some(mut pkt)) =
-                    (injector.as_mut(), decode_stylus_packet(&frame.payload))
-                    && let Err(e) = {
-                        if let Some(map) = &screen_map {
-                            (pkt.x, pkt.y) = map.map(pkt.x, pkt.y);
+                if let Some(pkt) = decode_stylus_packet(&frame.payload) {
+                    if let (Some(comp), Some(map)) = (display.comp.as_mut(), screen_map.as_ref()) {
+                        let msg = CompPenMessage::from_stylus(comp.info.id, &pkt, map);
+                        if let Err(e) = comp.send_pen(&msg) {
+                            warn!(error = %e, "sidecar.sock pen send failed");
                         }
-                        inj.inject_stylus(&pkt)
+                    } else if let Some(inj) = injector.as_mut()
+                        && let Err(e) = inj.inject_stylus(&pkt)
+                    {
+                        warn!(error = %e, "stylus inject failed");
                     }
-                {
-                    warn!(error = %e, "stylus inject failed");
                 }
             }
             FrameType::PointerEvent => {
@@ -785,6 +818,7 @@ async fn handle_client(
                     } else {
                         if let Some(comp) = &display.comp {
                             screen_map = Some(ScreenMap::of(&comp.info));
+                            touch_state.clear();
                         }
                         let _ = ctrl_tx.send(ControlCmd::Reconfigure { fps: nfps });
                     }
