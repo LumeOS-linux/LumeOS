@@ -1927,7 +1927,7 @@ impl SctkState {
         asked: core::window::Id,
     ) -> Option<Result<(), Infallible>> {
         let Some(to_destroy) = self.popmgr.popup_id(id) else {
-            if self.pending_popup.take().is_none_or(|p_id| p_id.0.id != id) {
+            if !cancel_pending(&mut self.pending_popup, id) {
                 log::warn!(
                     "Destroyed popup does not exist. {id:?}, existing: {:?}",
                     self.popmgr.popups().map(|p| p.data.id).collect::<Vec<_>>()
@@ -2309,6 +2309,44 @@ pub(crate) fn send_event(
     proxy.wake_up();
 }
 
+/// lume: lets go of the popup that waits to be created, if it is this one.
+fn cancel_pending(
+    pending: &mut Option<(SctkPopupSettings, usize)>,
+    id: core::window::Id,
+) -> bool {
+    pending.take_if(|(popup, _)| popup.id == id).is_some()
+}
+
 delegate_noop!(SctkState: ignore WlSubsurface);
 delegate_noop!(SctkState: ignore WlRegion);
 delegate_noop!(SctkState: CosmicSessionLockLayerManagerV1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_popup_that_waits_is_cancelled() {
+        let [waiting, gone] =
+            std::array::from_fn(|_| core::window::Id::unique());
+        let mut pending = Some((
+            SctkPopupSettings {
+                parent: core::window::Id::unique(),
+                id: waiting,
+                positioner: Default::default(),
+                parent_size: None,
+                grab: true,
+                close_with_children: false,
+                input_zone: None,
+            },
+            0,
+        ));
+
+        // A menu that closed on its own, and is closed again by the program.
+        assert!(!cancel_pending(&mut pending, gone));
+        assert!(pending.is_some());
+
+        assert!(cancel_pending(&mut pending, waiting));
+        assert!(pending.is_none());
+    }
+}
