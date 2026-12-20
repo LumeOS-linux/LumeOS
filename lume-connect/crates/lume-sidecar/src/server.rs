@@ -22,7 +22,7 @@ use tracing::{debug, info, warn};
 
 use crate::capture::{CapturedFrame, OutputCapturer};
 use crate::dmabuf;
-use crate::encoder::{EncodedUnit, SoftwareEncoderPref, VideoEncoder, pull_unit_from_sink};
+use crate::encoder::{EncodedUnit, IdrGate, SoftwareEncoderPref, VideoEncoder, pull_unit_from_sink};
 use crate::ext_capture;
 use crate::ext_shm::LatestFrameSlot;
 use crate::hypr::{SidecarDisplay, bind_touch_and_stylus_to_output, dispatch_gesture, recommended_scale};
@@ -82,7 +82,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 enum ControlCmd {
-    ForceKeyframe,
     SetBitrate(u32),
     Reconfigure { fps: u32 },
 }
@@ -447,7 +446,8 @@ async fn handle_client(
     let use_ext_capture = !video_off && sw_pref.is_none() && ext_capture::is_available();
     let use_dmabuf = !video_off && sw_pref.is_none() && !use_ext_capture && dmabuf::is_available();
     let (wake_tx, _wake_rx) = watch::channel(0u64);
-    let force_keyframe_flag = Arc::new(AtomicBool::new(false));
+    let idr_gate = Arc::new(IdrGate::default());
+    let mut keep_au_tx: Option<mpsc::Sender<EncodedUnit>> = None;
     let mut capturer: Option<OutputCapturer> = None;
     let mut shm_slot: Option<LatestFrameSlot> = None;
     let mut shm_thread: Option<std::thread::JoinHandle<()>> = None;
@@ -457,9 +457,8 @@ async fn handle_client(
     if use_ext_capture {
         let out_name = display.output_name.clone();
         let stop_bg = session_stop.clone();
-        let fk_bg = force_keyframe_flag.clone();
+        let idr_bg = idr_gate.clone();
         let bitrate = hello.bitrate_kbps;
-        let tx = au_tx.clone();
         enc_thread = Some(
             std::thread::Builder::new()
                 .name("sidecar-ext-dmabuf".into())
@@ -468,8 +467,8 @@ async fn handle_client(
                         out_name,
                         codec,
                         bitrate,
-                        tx,
-                        fk_bg,
+                        au_tx,
+                        idr_bg,
                         stop_bg.clone(),
                     ) {
                         warn!(error = %e, "native ext_image_copy_capture DMA-BUF pipeline failed");
@@ -484,14 +483,13 @@ async fn handle_client(
         let wake_bg = wake_tx.clone();
         let fps = display.fps;
         let bitrate = hello.bitrate_kbps;
-        let tx = au_tx.clone();
         dmabuf_task = Some(tokio::spawn(async move {
             if let Err(e) = dmabuf::run_dmabuf_pipeline(
                 out_name,
                 codec,
                 fps,
                 bitrate,
-                tx,
+                au_tx,
                 wake_bg,
                 stop_bg.clone(),
             )
@@ -532,6 +530,7 @@ async fn handle_client(
             FrameSource::Channel(frame_rx)
         };
         let enc_stop = session_stop.clone();
+        let enc_idr = idr_gate.clone();
         let enc_fps = display.fps;
         let enc_bitrate = hello.bitrate_kbps;
         enc_thread = Some(
@@ -545,23 +544,29 @@ async fn handle_client(
                         enc_bitrate,
                         frame_source,
                         ctrl_rx,
+                        enc_idr,
                         au_tx,
                         enc_stop,
                     );
                 })
                 .map_err(|e| format!("failed spawning encode worker: {e}"))?,
         );
+    } else {
+        keep_au_tx = Some(au_tx);
     }
 
     // Writer task: pumps video AUs + Pongs to TCP socket.
     let writer_stop = session_stop.clone();
     let stop_notify = Arc::new(Notify::new());
     let writer_notify = stop_notify.clone();
-    let writer_task = tokio::spawn(async move {
+    let idr_writer = idr_gate.clone();
+    let mut writer_task = tokio::spawn(async move {
         let mut seq: u32 = 0;
         let mut win_start = std::time::Instant::now();
         let mut last_au: Option<std::time::Instant> = None;
         let mut win_frames: u32 = 0;
+        let mut win_keys: u32 = 0;
+        let mut total_keys: u32 = 0;
         let mut max_au_gap_ms: f32 = 0.0;
         let mut max_write_ms: f32 = 0.0;
         let mut pending_pong: Option<Vec<u8>> = None;
@@ -576,7 +581,10 @@ async fn handle_client(
                     // (within <=16.6 ms) so adbd's Nagle never stalls the next video frame by 40 ms!
                     pending_pong = Some(pong_payload);
                 }
-                Some(au) = au_rx.recv() => {
+                maybe_au = au_rx.recv() => {
+                    let Some(au) = maybe_au else {
+                        break;
+                    };
                     let now = std::time::Instant::now();
                     if let Some(prev) = last_au {
                         let gap = (now - prev).as_secs_f32() * 1000.0;
@@ -585,6 +593,10 @@ async fn handle_client(
                         }
                     }
                     last_au = Some(now);
+                    if au.is_keyframe {
+                        win_keys += 1;
+                        total_keys += 1;
+                    }
                     let flags = if au.is_keyframe { FLAG_VIDEO_KEYFRAME } else { 0 };
                     seq = seq.wrapping_add(1);
                     let t_w = std::time::Instant::now();
@@ -620,21 +632,31 @@ async fn handle_client(
                     if el >= 1.0 {
                         info!(
                             fps = format!("{:.1}", win_frames as f32 / el),
+                            keys = win_keys,
+                            total_keys,
                             total_aus = seq,
+                            idr_requests = idr_writer.request_count(),
+                            idr_forced = idr_writer.forced_count(),
                             host_gap_max_ms = format!("{:.1}", max_au_gap_ms),
                             write_max_ms = format!("{:.2}", max_write_ms),
                             "host stream stats"
                         );
                         win_frames = 0;
+                        win_keys = 0;
                         max_au_gap_ms = 0.0;
                         max_write_ms = 0.0;
                         win_start = std::time::Instant::now();
                     }
                 }
-                else => break,
             }
         }
-        info!(total_aus = seq, "host video writer ended");
+        info!(
+            total_aus = seq,
+            total_keys,
+            idr_requests = idr_writer.request_count(),
+            idr_forced = idr_writer.forced_count(),
+            "host video writer ended"
+        );
         writer_stop.store(true, Ordering::Relaxed);
         writer_notify.notify_waiters();
     });
@@ -739,8 +761,7 @@ async fn handle_client(
                 }
             }
             FrameType::RequestKeyframe => {
-                force_keyframe_flag.store(true, Ordering::Relaxed);
-                let _ = ctrl_tx.send(ControlCmd::ForceKeyframe);
+                idr_gate.record_request();
             }
             FrameType::BitrateControl => {
                 if let Ok(b) = serde_json::from_slice::<BitrateControl>(&frame.payload) {
@@ -799,6 +820,9 @@ async fn handle_client(
     if let Some(t) = enc_thread {
         let _ = t.join();
     }
+    drop(keep_au_tx);
+    drop(pong_tx);
+    let _ = tokio::time::timeout(Duration::from_millis(200), &mut writer_task).await;
     writer_task.abort();
     display.teardown().await;
 
@@ -823,6 +847,7 @@ fn encode_worker(
     mut bitrate_kbps: u32,
     frame_rx: FrameSource,
     ctrl_rx: std::sync::mpsc::Receiver<ControlCmd>,
+    idr_gate: Arc<IdrGate>,
     au_tx: mpsc::Sender<EncodedUnit>,
     stop: Arc<AtomicBool>,
 ) {
@@ -845,11 +870,6 @@ fn encode_worker(
     while !stop.load(Ordering::Relaxed) {
         while let Ok(cmd) = ctrl_rx.try_recv() {
             match cmd {
-                ControlCmd::ForceKeyframe => {
-                    if let Some(ref enc) = encoder {
-                        enc.force_keyframe();
-                    }
-                }
                 ControlCmd::SetBitrate(kbps) => {
                     bitrate_kbps = kbps;
                     if let Some(ref enc) = encoder {
@@ -998,6 +1018,17 @@ fn encode_worker(
         }
 
         if let Some(ref enc) = encoder {
+            if idr_gate.take_if_ready(Instant::now()) {
+                let ok = enc.force_keyframe();
+                info!(
+                    ok,
+                    encoder = %enc.encoder_name(),
+                    idr_requests = idr_gate.request_count(),
+                    idr_forced = idr_gate.forced_count(),
+                    path = "video_encoder",
+                    "forced IDR keyframe"
+                );
+            }
             let pts_us = frame.pts_us;
             {
                 let mut q = push_times.lock().unwrap_or_else(|e| e.into_inner());

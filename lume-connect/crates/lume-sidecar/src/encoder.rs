@@ -10,7 +10,9 @@
 //! - On-demand IDR keyframes via upstream `GstForceKeyUnit`
 //! - Live bitrate updates without tearing down the pipeline
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -41,6 +43,136 @@ pub enum SoftwareEncoderPref {
     Auto,
     X264,
     OpenH264,
+}
+
+/// Minimum interval between client-requested forced IDR keyframes.
+///
+/// When a slow or saturated client decoder drops frames (e.g. `SidecarDecoder`'s
+/// 35 ms input-buffer poll timeout), it can request an IDR on every frame (~20-30/s).
+/// Coalescing requests and capping forced IDRs to at most one per 500 ms (2 Hz) breaks
+/// the IDR-storm feedback loop while letting isolated drops recover immediately (0 ms
+/// on the first request) or within 500 ms on consecutive drops.
+pub const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Pure coalescing + rate-limiting state machine for client IDR requests.
+#[derive(Debug)]
+pub struct KeyframeThrottle {
+    min_interval: Duration,
+    pending: bool,
+    last_issued: Option<Instant>,
+    requests: u64,
+    issued: u64,
+}
+
+impl KeyframeThrottle {
+    pub fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            pending: false,
+            last_issued: None,
+            requests: 0,
+            issued: 0,
+        }
+    }
+
+    /// Records a client IDR request, coalescing duplicates while one is already pending
+    /// or inside the cooldown window.
+    pub fn request(&mut self) {
+        self.requests = self.requests.saturating_add(1);
+        self.pending = true;
+    }
+
+    /// Consumes a pending IDR request if the minimum spacing since the last forced IDR
+    /// has elapsed. Returns `true` when the encoder should issue an IDR now.
+    pub fn take_if_ready(&mut self, now: Instant) -> bool {
+        if !self.pending {
+            return false;
+        }
+        if let Some(last) = self.last_issued
+            && now.saturating_duration_since(last) < self.min_interval
+        {
+            return false;
+        }
+        self.pending = false;
+        self.last_issued = Some(now);
+        self.issued = self.issued.saturating_add(1);
+        true
+    }
+
+    /// Remaining cooldown before a pending request can fire, or `None` if nothing is pending.
+    pub fn time_until_ready(&self, now: Instant) -> Option<Duration> {
+        if !self.pending {
+            return None;
+        }
+        match self.last_issued {
+            Some(last) => {
+                Some(self.min_interval.saturating_sub(now.saturating_duration_since(last)))
+            }
+            None => Some(Duration::ZERO),
+        }
+    }
+
+    pub fn requests(&self) -> u64 {
+        self.requests
+    }
+
+    pub fn issued(&self) -> u64 {
+        self.issued
+    }
+}
+
+/// Thread-safe IDR request coalescer and rate limiter shared between the TCP reader,
+/// encoder paths (`ext_capture` and `encode_worker`), and stream telemetry.
+#[derive(Debug)]
+pub struct IdrGate {
+    inner: Mutex<KeyframeThrottle>,
+    requests: AtomicU64,
+    forced: AtomicU64,
+}
+
+impl IdrGate {
+    pub fn new(min_interval: Duration) -> Self {
+        Self {
+            inner: Mutex::new(KeyframeThrottle::new(min_interval)),
+            requests: AtomicU64::new(0),
+            forced: AtomicU64::new(0),
+        }
+    }
+
+    pub fn record_request(&self) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.request();
+    }
+
+    pub fn take_if_ready(&self, now: Instant) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.take_if_ready(now) {
+            self.forced.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn time_until_ready(&self, now: Instant) -> Option<Duration> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.time_until_ready(now)
+    }
+
+    pub fn request_count(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    pub fn forced_count(&self) -> u64 {
+        self.forced.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for IdrGate {
+    fn default() -> Self {
+        Self::new(KEYFRAME_MIN_INTERVAL)
+    }
 }
 
 pub struct VideoEncoder {
@@ -334,7 +466,7 @@ impl VideoEncoder {
     }
 
     /// Requests an immediate IDR keyframe from the encoder (e.g. on client recovery).
-    pub fn force_keyframe(&self) {
+    pub fn force_keyframe(&self) -> bool {
         let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
             .all_headers(true)
             .build();
@@ -342,6 +474,7 @@ impl VideoEncoder {
         // rejects upstream events as wrong-direction).
         let ok = self.appsink.send_event(ev);
         debug!(ok, "sent ForceKeyUnit upstream event");
+        ok
     }
 
     /// Updates encoder target bitrate dynamically without interrupting the stream.
@@ -565,5 +698,65 @@ mod tests {
         );
         assert_eq!(encoder_bitrate_property_value("x264enc", 8_000), 8_000);
         assert_eq!(encoder_bitrate_property_value("openh264enc", 8_000), 8_000_000);
+    }
+
+    #[test]
+    fn keyframe_throttle_coalesces_bursts_and_caps_rate() {
+        let mut th = KeyframeThrottle::new(KEYFRAME_MIN_INTERVAL);
+        let t0 = Instant::now();
+
+        assert!(!th.take_if_ready(t0));
+        assert_eq!(th.time_until_ready(t0), None);
+
+        // Multiple requests before consumption coalesce into a single immediate IDR.
+        for _ in 0..5 {
+            th.request();
+        }
+        assert_eq!(th.time_until_ready(t0), Some(Duration::ZERO));
+        assert!(th.take_if_ready(t0));
+        assert!(!th.take_if_ready(t0));
+        assert_eq!(th.requests(), 5);
+        assert_eq!(th.issued(), 1);
+
+        // Requests during the 500 ms cooldown coalesce and wait until the interval elapses.
+        th.request();
+        assert!(!th.take_if_ready(t0 + Duration::from_millis(100)));
+        th.request();
+        assert_eq!(
+            th.time_until_ready(t0 + Duration::from_millis(200)),
+            Some(Duration::from_millis(300))
+        );
+        assert!(!th.take_if_ready(t0 + Duration::from_millis(499)));
+
+        // Coalesced request fires once when the cooldown ends; no extra IDR without new request.
+        assert!(th.take_if_ready(t0 + Duration::from_millis(500)));
+        assert!(!th.take_if_ready(t0 + Duration::from_millis(501)));
+        assert_eq!(th.time_until_ready(t0 + Duration::from_millis(600)), None);
+        assert_eq!(th.requests(), 7);
+        assert_eq!(th.issued(), 2);
+
+        // Simulated 20 req/s stall for 2.0 s after cooldown: at most 4 forced IDRs.
+        let base = t0 + Duration::from_secs(2);
+        let before = th.issued();
+        for step in 0..40 {
+            let now = base + Duration::from_millis(step * 50);
+            th.request();
+            let _ = th.take_if_ready(now);
+        }
+        assert_eq!(th.issued() - before, 4);
+    }
+
+    #[test]
+    fn idr_gate_counts_requests_and_forced_idrs() {
+        let gate = IdrGate::new(KEYFRAME_MIN_INTERVAL);
+        let t0 = Instant::now();
+        gate.record_request();
+        gate.record_request();
+        assert!(gate.take_if_ready(t0));
+        gate.record_request();
+        assert!(!gate.take_if_ready(t0 + Duration::from_millis(100)));
+        assert!(gate.take_if_ready(t0 + KEYFRAME_MIN_INTERVAL));
+        assert_eq!(gate.request_count(), 3);
+        assert_eq!(gate.forced_count(), 2);
     }
 }

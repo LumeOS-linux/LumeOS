@@ -43,7 +43,7 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
 };
 
 use crate::dmabuf::is_keyframe_au;
-use crate::encoder::EncodedUnit;
+use crate::encoder::{EncodedUnit, IdrGate};
 
 const GST_FD_MEMORY_FLAG_DONT_CLOSE: u32 = 1 << 2;
 
@@ -714,13 +714,15 @@ impl GstDmabufEncoder {
         })
     }
 
-    fn force_keyframe(&self) {
-        if let Some(pad) = self.appsink.static_pad("sink") {
-            let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
-                .all_headers(true)
-                .build();
-            pad.send_event(ev);
-        }
+    fn force_keyframe(&self) -> bool {
+        let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
+            .all_headers(true)
+            .build();
+        // Send upstream through the sink element (not `pad.send_event` on a sink pad,
+        // which GStreamer rejects as wrong-direction).
+        let ok = self.appsink.send_event(ev);
+        debug!(ok, "sent ForceKeyUnit upstream event (DMA-BUF)");
+        ok
     }
 
     fn encode_dmabuf(
@@ -933,7 +935,7 @@ pub fn run_ext_capture_blocking(
     codec: SidecarCodec,
     bitrate_kbps: u32,
     au_tx: mpsc::Sender<EncodedUnit>,
-    force_keyframe: Arc<AtomicBool>,
+    idr_gate: Arc<IdrGate>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
     ensure_wayland_env();
@@ -1100,10 +1102,6 @@ pub fn run_ext_capture_blocking(
                     }
                     let _ = eq.dispatch_pending(&mut state);
                 }
-
-                if force_keyframe.swap(false, Ordering::Relaxed) {
-                    encoder.force_keyframe();
-                }
             }
 
             active_frame.destroy();
@@ -1168,8 +1166,15 @@ pub fn run_ext_capture_blocking(
                 break;
             }
 
-            if force_keyframe.swap(false, Ordering::Relaxed) {
-                encoder.force_keyframe();
+            if idr_gate.take_if_ready(Instant::now()) {
+                let ok = encoder.force_keyframe();
+                info!(
+                    ok,
+                    idr_requests = idr_gate.request_count(),
+                    idr_forced = idr_gate.forced_count(),
+                    path = "ext_dmabuf",
+                    "forced IDR keyframe"
+                );
             }
 
             let pts_us = started.elapsed().as_micros() as u64;
