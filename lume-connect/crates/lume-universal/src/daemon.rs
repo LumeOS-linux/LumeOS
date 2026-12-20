@@ -1,0 +1,660 @@
+//! The running service: compositor socket on one side, `adb` on the other.
+//!
+//! Idle cost: with no linked device on the cable it waits on `adb
+//! track-devices` and nothing else (no timer, no polling). With a device it
+//! also waits on the compositor socket; timers exist only while something is
+//! pending (coalesced motion, the placement gap, the keyboard grace period, a
+//! compositor that is not up yet).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::net::unix::OwnedWriteHalf;
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+use crate::adb::{self, HidProc, UsbDevice};
+use crate::config::{Config, DeviceLink};
+use crate::hid;
+use crate::session::{Controller, LinkParams, Out};
+use crate::wire::{self, FromComp, ToComp};
+
+/// The keyboard device stays this long after a visit: going back and forth
+/// does not recreate it, and Android's on-screen keyboard comes back after.
+pub const KEYBOARD_GRACE: Duration = Duration::from_secs(10);
+/// Lets Android open a new input device before the first report reaches it.
+const REGISTER_DELAY_MS: u32 = 150;
+const COMP_RETRY: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub comp_socket: PathBuf,
+    pub config: PathBuf,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        let rt = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        Self {
+            comp_socket: std::env::var_os("LUME_UNIVERSAL_SOCK")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| rt.join("lume-universal.sock")),
+            config: crate::config::default_path(),
+        }
+    }
+}
+
+enum Internal {
+    Size {
+        serial: String,
+        size: Option<(u32, u32)>,
+    },
+    Comp(u64, FromComp),
+    CompClosed(u64),
+}
+
+struct Dev {
+    link: u8,
+    serial: String,
+    cfg: DeviceLink,
+    ctl: Option<Controller>,
+    mouse: Option<HidProc>,
+    keyboard: Option<HidProc>,
+    keyboard_grace: Option<Instant>,
+    failed: bool,
+}
+
+struct Daemon {
+    opts: Options,
+    t0: Instant,
+    tx: mpsc::UnboundedSender<Internal>,
+    comp: Option<(u64, OwnedWriteHalf)>,
+    comp_gen: u64,
+    comp_retry: Option<Instant>,
+    comp_lost: bool,
+    devs: HashMap<String, Dev>,
+    on_cable: Vec<UsbDevice>,
+}
+
+/// Runs until the process ends.
+pub async fn run(opts: Options) -> std::io::Result<()> {
+    let (dev_tx, mut dev_rx) = mpsc::unbounded_channel();
+    adb::track_devices(dev_tx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut d = Daemon {
+        opts,
+        t0: Instant::now(),
+        tx,
+        comp: None,
+        comp_gen: 0,
+        comp_retry: None,
+        comp_lost: false,
+        devs: HashMap::new(),
+        on_cable: Vec::new(),
+    };
+    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    info!(socket = %d.opts.comp_socket.display(), config = %d.opts.config.display(), "lume-universal ready");
+    loop {
+        let deadline = d.next_deadline();
+        let sleep = async {
+            match deadline {
+                Some(t) => tokio::time::sleep_until(t.into()).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            Some(list) = dev_rx.recv() => d.devices_changed(list).await,
+            Some(ev) = rx.recv() => d.internal(ev).await,
+            _ = sleep => d.tick().await,
+            _ = hup.recv() => d.reload().await,
+        }
+        if std::mem::take(&mut d.comp_lost) {
+            d.comp_closed().await;
+        }
+    }
+}
+
+impl Daemon {
+    fn now(&self) -> Duration {
+        self.t0.elapsed()
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        let mut best = self.comp_retry;
+        let mut take = |t: Instant| {
+            best = Some(best.map_or(t, |b: Instant| b.min(t)));
+        };
+        for d in self.devs.values() {
+            if let Some(t) = d.ctl.as_ref().and_then(|c| c.deadline()) {
+                take(self.t0 + t);
+            }
+            if let Some(t) = d.keyboard_grace {
+                take(t);
+            }
+        }
+        best
+    }
+
+    async fn reload(&mut self) {
+        info!("configuration reloaded");
+        let serials: Vec<String> = self.devs.keys().cloned().collect();
+        for s in serials {
+            self.drop_dev(&s).await;
+        }
+        let list = std::mem::take(&mut self.on_cable);
+        self.devices_changed(list).await;
+    }
+
+    async fn devices_changed(&mut self, list: Vec<UsbDevice>) {
+        self.on_cable = list;
+        let cfg = Config::load(&self.opts.config).unwrap_or_else(|e| {
+            warn!(error = %e, "cannot read the configuration");
+            Config::default()
+        });
+        let wanted: HashMap<String, (u8, DeviceLink)> = cfg
+            .universal_links()
+            .filter(|(_, l)| self.on_cable.iter().any(|d| d.serial == l.serial))
+            .map(|(id, l)| (l.serial.clone(), (id, l.clone())))
+            .collect();
+        let gone: Vec<String> = self
+            .devs
+            .iter()
+            .filter(|(s, d)| wanted.get(*s).is_none_or(|(id, l)| *id != d.link || *l != d.cfg))
+            .map(|(s, _)| s.clone())
+            .collect();
+        for s in gone {
+            self.drop_dev(&s).await;
+        }
+        for (serial, (link, cfg)) in wanted {
+            if self.devs.contains_key(&serial) {
+                continue;
+            }
+            info!(%serial, link, output = %cfg.output, edge = %cfg.edge, "device on the cable");
+            self.devs.insert(
+                serial.clone(),
+                Dev {
+                    link,
+                    serial: serial.clone(),
+                    cfg,
+                    ctl: None,
+                    mouse: None,
+                    keyboard: None,
+                    keyboard_grace: None,
+                    failed: false,
+                },
+            );
+            self.query_size(&serial);
+        }
+        if !self.devs.is_empty() {
+            self.ensure_comp().await;
+        }
+    }
+
+    fn query_size(&self, serial: &str) {
+        let tx = self.tx.clone();
+        let serial = serial.to_string();
+        tokio::spawn(async move {
+            let size = adb::display_size(&serial).await;
+            let _ = tx.send(Internal::Size { serial, size });
+        });
+    }
+
+    async fn drop_dev(&mut self, serial: &str) {
+        let Some(mut d) = self.devs.remove(serial) else {
+            return;
+        };
+        info!(%serial, "device unlinked");
+        self.send_comp(ToComp::Disarm { link: d.link }).await;
+        if let Some(k) = d.keyboard.take() {
+            k.close().await;
+        }
+        if let Some(m) = d.mouse.take() {
+            m.close().await;
+        }
+    }
+
+    async fn ensure_comp(&mut self) {
+        if self.comp.is_some() {
+            return;
+        }
+        match UnixStream::connect(&self.opts.comp_socket).await {
+            Ok(stream) => {
+                self.comp_retry = None;
+                self.comp_gen += 1;
+                let gen_ = self.comp_gen;
+                let (mut r, w) = stream.into_split();
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let n = match r.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&chunk[..n]);
+                        let Ok(frames) = wire::split_frames(&mut buf) else {
+                            break;
+                        };
+                        for (k, p) in frames {
+                            if let Some(m) = FromComp::decode(k, &p) {
+                                let _ = tx.send(Internal::Comp(gen_, m));
+                            }
+                        }
+                    }
+                    let _ = tx.send(Internal::CompClosed(gen_));
+                });
+                self.comp = Some((gen_, w));
+                info!("connected to the compositor");
+                let arms: Vec<ToComp> = self.devs.values().filter_map(arm_of).collect();
+                for a in arms {
+                    self.send_comp(a).await;
+                }
+            }
+            Err(_) => {
+                self.comp_retry = Some(Instant::now() + COMP_RETRY);
+            }
+        }
+    }
+
+    async fn send_comp(&mut self, m: ToComp) {
+        let Some((_, w)) = self.comp.as_mut() else {
+            return;
+        };
+        let mut buf = Vec::with_capacity(32);
+        m.encode(&mut buf);
+        if w.write_all(&buf).await.is_err() {
+            // Handled by the main loop (comp_closed sends too: no recursion).
+            self.comp_lost = true;
+        }
+    }
+
+    async fn comp_closed(&mut self) {
+        if self.comp.take().is_none() {
+            return;
+        }
+        warn!("compositor connection lost");
+        let now = self.now();
+        let serials: Vec<String> = self.devs.keys().cloned().collect();
+        for s in serials {
+            let outs = match self.devs.get_mut(&s).and_then(|d| d.ctl.as_mut()) {
+                Some(c) => c.leave(now),
+                None => continue,
+            };
+            self.apply(&s, outs).await;
+        }
+        if !self.devs.is_empty() {
+            self.comp_retry = Some(Instant::now() + COMP_RETRY);
+        }
+    }
+
+    async fn internal(&mut self, ev: Internal) {
+        match ev {
+            Internal::Size { serial, size } => self.size_known(&serial, size).await,
+            Internal::CompClosed(g) => {
+                if self.comp.as_ref().is_some_and(|(cg, _)| *cg == g) {
+                    self.comp_closed().await;
+                }
+            }
+            Internal::Comp(g, m) => {
+                if self.comp.as_ref().is_some_and(|(cg, _)| *cg == g) {
+                    self.from_comp(m).await;
+                }
+            }
+        }
+    }
+
+    async fn size_known(&mut self, serial: &str, size: Option<(u32, u32)>) {
+        let Some(d) = self.devs.get_mut(serial) else {
+            return;
+        };
+        let Some((w, h)) = size else {
+            warn!(%serial, "screen size unknown: device not linked");
+            return;
+        };
+        if let Some(c) = d.ctl.as_mut() {
+            c.resize(w, h);
+            return;
+        }
+        let Some(edge) = d.cfg.edge() else {
+            return;
+        };
+        let mut ctl = Controller::new(LinkParams {
+            edge,
+            width: w,
+            height: h,
+            resist: d.cfg.resist as f32,
+            accel: d.cfg.accel(),
+        });
+        let mut register = hid::register_line(
+            1,
+            "Lume Universal Mouse",
+            hid::MOUSE_PRODUCT_ID,
+            hid::MOUSE_DESCRIPTOR,
+        );
+        register.push_str(&hid::delay_line(1, REGISTER_DELAY_MS));
+        match HidProc::spawn(serial, &register).await {
+            Ok(p) => d.mouse = Some(p),
+            Err(e) => {
+                warn!(%serial, error = %e, "cannot start the mouse");
+                d.failed = true;
+                return;
+            }
+        }
+        info!(%serial, w, h, "mouse ready");
+        let outs = ctl.connected(self.t0.elapsed());
+        d.ctl = Some(ctl);
+        let arm = arm_of(d);
+        self.apply(serial, outs).await;
+        if let Some(a) = arm {
+            self.send_comp(a).await;
+        }
+    }
+
+    async fn from_comp(&mut self, m: FromComp) {
+        let now = self.now();
+        let link = match &m {
+            FromComp::Enter { link, .. } | FromComp::Leave { link, .. } => Some(*link),
+            _ => None,
+        };
+        // Motion, buttons, axes and keys belong to the device being visited.
+        let serial = self
+            .devs
+            .values()
+            .find(|d| match link {
+                Some(l) => d.link == l,
+                None => d.ctl.as_ref().is_some_and(|c| c.visiting()),
+            })
+            .map(|d| d.serial.clone());
+        let Some(serial) = serial else {
+            if let FromComp::Enter { link, .. } = m {
+                // Not ours any more: hand control straight back.
+                self.send_comp(ToComp::Return { link, frac: 0.5 }).await;
+            }
+            return;
+        };
+        let Some(ctl) = self.devs.get_mut(&serial).and_then(|d| d.ctl.as_mut()) else {
+            return;
+        };
+        let outs = match m {
+            FromComp::Enter { frac, .. } => ctl.enter(frac, now),
+            FromComp::Motion { ux, uy, .. } => ctl.motion(ux, uy, now),
+            FromComp::Button { code, pressed } => ctl.button(code, pressed, now),
+            FromComp::Axis {
+                v120_x,
+                v120_y,
+                px_x,
+                px_y,
+            } => ctl.axis((v120_x, v120_y), (px_x, px_y), now),
+            FromComp::Key { code, pressed } => ctl.key(code, pressed),
+            FromComp::Leave { .. } => {
+                let outs = ctl.leave(now);
+                // The device may have rotated meanwhile.
+                self.query_size(&serial);
+                outs
+            }
+        };
+        self.apply(&serial, outs).await;
+    }
+
+    async fn tick(&mut self) {
+        let now = self.now();
+        if self.comp_retry.is_some_and(|t| Instant::now() >= t) {
+            self.comp_retry = None;
+            if !self.devs.is_empty() {
+                self.ensure_comp().await;
+            }
+        }
+        let serials: Vec<String> = self.devs.keys().cloned().collect();
+        for s in serials {
+            let Some(d) = self.devs.get_mut(&s) else {
+                continue;
+            };
+            if d.keyboard_grace.is_some_and(|t| Instant::now() >= t) {
+                d.keyboard_grace = None;
+                if let Some(k) = d.keyboard.take() {
+                    k.close().await;
+                }
+                if let Some(c) = d.ctl.as_mut() {
+                    c.keyboard_gone();
+                }
+            }
+            let outs = match d.ctl.as_mut() {
+                Some(c) if c.deadline().is_some_and(|t| t <= now) => c.tick(now),
+                _ => continue,
+            };
+            self.apply(&s, outs).await;
+        }
+    }
+
+    async fn apply(&mut self, serial: &str, outs: Vec<Out>) {
+        let mut to_comp = Vec::new();
+        let mut broken = false;
+        if let Some(d) = self.devs.get_mut(serial) {
+            for o in outs {
+                match o {
+                    Out::Mouse(r) => {
+                        if let Some(m) = d.mouse.as_mut()
+                            && m.send(&hid::report_line(1, &r.bytes())).await.is_err()
+                        {
+                            broken = true;
+                        }
+                    }
+                    Out::Keyboard(r) => {
+                        if let Some(k) = d.keyboard.as_mut()
+                            && k.send(&hid::report_line(1, &r.bytes())).await.is_err()
+                        {
+                            d.keyboard = None;
+                        }
+                    }
+                    Out::KeyboardUp => {
+                        d.keyboard_grace = None;
+                        if d.keyboard.is_none() {
+                            let mut register = hid::register_line(
+                                1,
+                                "Lume Universal Keyboard",
+                                hid::KEYBOARD_PRODUCT_ID,
+                                hid::KEYBOARD_DESCRIPTOR,
+                            );
+                            register.push_str(&hid::delay_line(1, REGISTER_DELAY_MS));
+                            match HidProc::spawn(&d.serial, &register).await {
+                                Ok(p) => d.keyboard = Some(p),
+                                Err(e) => warn!(serial = %d.serial, error = %e, "cannot start the keyboard"),
+                            }
+                        }
+                    }
+                    Out::KeyboardIdle => d.keyboard_grace = Some(Instant::now() + KEYBOARD_GRACE),
+                    Out::Return { frac } => to_comp.push(ToComp::Return { link: d.link, frac }),
+                }
+            }
+        }
+        for m in to_comp {
+            self.send_comp(m).await;
+        }
+        if broken {
+            warn!(%serial, "mouse process gone: device unlinked until it is plugged again");
+            let frac = self
+                .devs
+                .get(serial)
+                .and_then(|d| d.ctl.as_ref())
+                .filter(|c| c.visiting())
+                .map(|_| 0.5);
+            if let (Some(frac), Some(link)) = (frac, self.devs.get(serial).map(|d| d.link)) {
+                self.send_comp(ToComp::Return { link, frac }).await;
+            }
+            if let Some(d) = self.devs.get_mut(serial) {
+                d.failed = true;
+                d.ctl = None;
+                d.mouse = None;
+                d.keyboard = None;
+                d.keyboard_grace = None;
+                let link = d.link;
+                self.send_comp(ToComp::Disarm { link }).await;
+            }
+        }
+    }
+}
+
+fn arm_of(d: &Dev) -> Option<ToComp> {
+    if d.failed || d.ctl.is_none() {
+        return None;
+    }
+    Some(ToComp::Arm {
+        link: d.link,
+        edge: d.cfg.edge()?,
+        resist_px: d.cfg.resist,
+        output: d.cfg.output.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{Edge, LeaveReason};
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::net::UnixListener;
+
+    async fn read_to_comp(s: &mut UnixStream, buf: &mut Vec<u8>) -> ToComp {
+        loop {
+            let frames = wire::split_frames(buf).unwrap();
+            if let Some((k, p)) = frames.into_iter().next() {
+                return ToComp::decode(k, &p).unwrap();
+            }
+            let mut chunk = [0u8; 256];
+            let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut chunk))
+                .await
+                .expect("daemon answered")
+                .unwrap();
+            assert!(n > 0, "daemon closed the socket");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    async fn send(s: &mut UnixStream, m: FromComp) {
+        let mut b = Vec::new();
+        m.encode(&mut b);
+        s.write_all(&b).await.unwrap();
+    }
+
+    /// The whole desktop path with a fake `adb` (shell script) and a fake
+    /// compositor: arm, enter, place, type, push back, return, leave.
+    #[tokio::test]
+    async fn end_to_end_with_fake_adb_and_compositor() {
+        let dir = std::env::temp_dir().join(format!("lume-universal-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let list = "R52T device usb:1-4 product:gta7lite model:SM_T735 transport_id:3\n";
+        std::fs::write(dir.join("track"), format!("{:04x}{list}", list.len())).unwrap();
+        std::fs::write(
+            dir.join("display"),
+            "  mOverrideDisplayInfo=DisplayInfo{\"Built-in\", displayId 0, real 2560 x 1600, rotation 0}\n",
+        )
+        .unwrap();
+        let fake = dir.join("adb");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nD='{}'\ncase \"$1\" in\n  track-devices) cat \"$D/track\"; exec sleep 1000;;\n  -s) shift 2; case \"$*\" in\n    'shell dumpsys display') cat \"$D/display\";;\n    'shell -T hid -') exec cat > \"$D/hid-$$\";;\n  esac;;\nesac\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // SAFETY: the only test in this binary that touches the environment.
+        unsafe { std::env::set_var("LUME_ADB", &fake) };
+        let cfg_path = dir.join("universal.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{"devices":[{"serial":"R52T","output":"Virtual-1","edge":"right"}]}"#,
+        )
+        .unwrap();
+        let sock = dir.join("comp.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let opts = Options {
+            comp_socket: sock,
+            config: cfg_path,
+        };
+        let daemon = tokio::spawn(run(opts));
+
+        let (mut s, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("daemon connected")
+            .unwrap();
+        let mut buf = Vec::new();
+        assert_eq!(
+            read_to_comp(&mut s, &mut buf).await,
+            ToComp::Arm {
+                link: 1,
+                edge: Edge::Right,
+                resist_px: 24,
+                output: "Virtual-1".into()
+            }
+        );
+        send(&mut s, FromComp::Enter { link: 1, frac: 0.5 }).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send(&mut s, FromComp::Key { code: 30, pressed: true }).await;
+        send(&mut s, FromComp::Key { code: 30, pressed: false }).await;
+        for _ in 0..12 {
+            send(
+                &mut s,
+                FromComp::Motion {
+                    dx: -6.0,
+                    dy: 0.0,
+                    ux: -4.0,
+                    uy: 0.0,
+                    time_us: 0,
+                },
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(12)).await;
+        }
+        match read_to_comp(&mut s, &mut buf).await {
+            ToComp::Return { link: 1, frac } => assert!((frac - 0.5).abs() < 0.01, "{frac}"),
+            other => panic!("expected Return, got {other:?}"),
+        }
+        send(
+            &mut s,
+            FromComp::Leave {
+                link: 1,
+                reason: LeaveReason::Returned,
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        daemon.abort();
+
+        let mut mouse = String::new();
+        let mut keyboard = String::new();
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.file_name().unwrap().to_string_lossy().starts_with("hid-") {
+                let text = std::fs::read_to_string(&p).unwrap();
+                if text.contains("\"pid\":19533") {
+                    mouse = text;
+                } else if text.contains("\"pid\":19531") {
+                    keyboard = text;
+                }
+            }
+        }
+        let lines: Vec<&str> = mouse.lines().collect();
+        assert!(lines[0].contains("\"command\":\"register\""), "{mouse}");
+        assert!(lines[1].contains("\"command\":\"delay\""));
+        // Parked in the top-left corner, then placed 800 px down the left edge.
+        assert_eq!(lines[2], "{\"id\":1,\"command\":\"report\",\"report\":[0,1,128,1,128,0,0]}");
+        assert_eq!(lines[3], "{\"id\":1,\"command\":\"report\",\"report\":[0,0,0,32,3,0,0]}");
+        // Then leftward motion, and parked again on leave.
+        assert!(lines[4].contains("[0,252,255,0,0,0,0]"), "{}", lines[4]);
+        assert!(lines.last().unwrap().ends_with("[0,1,128,1,128,0,0]}"));
+        let k: Vec<&str> = keyboard.lines().collect();
+        assert!(k[0].contains("\"command\":\"register\""), "{keyboard}");
+        assert_eq!(k[2], "{\"id\":1,\"command\":\"report\",\"report\":[0,0,4,0,0,0,0,0]}");
+        assert_eq!(k[3], "{\"id\":1,\"command\":\"report\",\"report\":[0,0,0,0,0,0,0,0]}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
