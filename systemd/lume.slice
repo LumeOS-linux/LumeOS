@@ -4,7 +4,7 @@ Documentation=man:systemd.slice(5)
 
 [Slice]
 # Parent slice of lume-ui.slice: propagates MemoryLow down to lume-ui.slice
-# without requiring root when memory_recursiveprot is enabled (an optional
-# user@.service drop-in only reinforces the floor if session-*.scope exceeds
-# its budget).
+# without requiring root where user.slice and user-<UID>.slice already set
+# MemoryLow and memory_recursiveprot is enabled (an optional user@.service
+# drop-in only reinforces the floor if session-*.scope exceeds its budget).
 MemoryLow=768M
