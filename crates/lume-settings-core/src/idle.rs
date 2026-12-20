@@ -18,7 +18,7 @@ pub const DEFAULT_LOCK_CMD: &str = "lume-lock-session --now --detach";
 /// The shell's defaults (Idle::from_store with an empty settings.json).
 pub const DEFAULT_IDLE: Idle = Idle { lock: 5, dpms: 6, suspend_battery: 15, suspend_ac: 0 };
 
-/// An extra hypridle-style listener: commands after `timeout` seconds idle
+/// An extra listener: commands after `timeout` seconds idle
 /// and on the next activity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listener {
@@ -161,7 +161,7 @@ pub fn render(cfg: &Config) -> String {
         cfg.ignore_systemd_inhibit,
     );
     if cfg.listeners.is_empty() {
-        out += "\n# Extra listeners, like hypridle's (timeout in seconds):\n\
+        out += "\n# Extra listeners (timeout in seconds):\n\
                 # [[listener]]\n\
                 # timeout = 120\n\
                 # on_timeout = \"brightnessctl -s set 10\"\n\
