@@ -323,10 +323,51 @@ fn shape_run(
         )
     };
 
+    // Reuse cached fallback faces for BMP PUA / Plane 15 icons (Nerd Fonts,
+    // Powerline) so repeated lookups do not rescan `other_i`.
+    let mut cached_icon_fonts: Vec<fontdb::ID> = Vec::new();
+    for &i in &missing {
+        if let Some(c) = line[i..].chars().next() {
+            if crate::fallback::is_icon_pua(c) {
+                let key = crate::fallback::pua_cache_key(c, &attrs);
+                if let Some(Some(id)) = font_iter.pua_cached(key) {
+                    if !cached_icon_fonts.contains(&id) {
+                        cached_icon_fonts.push(id);
+                    }
+                }
+            }
+        }
+    }
+    let mut cached_icon_i = 0;
+
     //TODO: improve performance!
     while !missing.is_empty() {
-        let Some(font) = font_iter.next() else {
+        // Plane 16 PUA codepoints (SF Symbols) belong exclusively to the
+        // requested font and must never trigger a system-wide fallback scan.
+        // BMP/Plane-15 PUA icons already proven absent from every installed
+        // font also stop early instead of rescanning the full font database.
+        if missing.iter().all(|&i| {
+            line[i..].chars().next().is_some_and(|c| {
+                crate::fallback::is_plane16_pua(c)
+                    || (crate::fallback::is_icon_pua(c)
+                        && font_iter.pua_cached(crate::fallback::pua_cache_key(c, &attrs))
+                            == Some(None))
+            })
+        }) {
             break;
+        }
+        let font = if cached_icon_i < cached_icon_fonts.len() {
+            let id = cached_icon_fonts[cached_icon_i];
+            cached_icon_i += 1;
+            match font_iter.get_font(id) {
+                Some(f) => f,
+                None => continue,
+            }
+        } else {
+            let Some(f) = font_iter.next() else {
+                break;
+            };
+            f
         };
 
         log::trace!(
@@ -362,7 +403,13 @@ fn shape_run(
             while missing_i < missing.len() {
                 if missing[missing_i] >= start && missing[missing_i] < end {
                     // println!("No longer missing {}", missing[missing_i]);
-                    missing.remove(missing_i);
+                    let resolved_idx = missing.remove(missing_i);
+                    if let Some(c) = line[resolved_idx..].chars().next() {
+                        if crate::fallback::is_icon_pua(c) {
+                            let key = crate::fallback::pua_cache_key(c, &attrs);
+                            font_iter.pua_cache_insert_if_vacant(key, Some(font.id()));
+                        }
+                    }
                 } else {
                     missing_i += 1;
                 }
@@ -395,6 +442,19 @@ fn shape_run(
                     i += 1;
                 } else {
                     break;
+                }
+            }
+        }
+    }
+
+    // Cache negative results for BMP/Plane-15 PUA icons only when the full
+    // fallback iterator was exhausted so repeated unmapped icons never rescan.
+    if font_iter.is_exhausted() {
+        for &i in &missing {
+            if let Some(c) = line[i..].chars().next() {
+                if crate::fallback::is_icon_pua(c) {
+                    let key = crate::fallback::pua_cache_key(c, &attrs);
+                    font_iter.pua_cache_insert_if_vacant(key, None);
                 }
             }
         }
@@ -1423,35 +1483,40 @@ impl ShapeLine {
         self.spans = spans;
         self.metrics_opt = attrs_list.defaults().metrics_opt.map(Into::into);
 
-        self.ellipsis_span.get_or_insert_with(|| {
-            let attrs = if attrs_list.spans.is_empty() {
-                attrs_list.defaults()
-            } else {
-                attrs_list.get_span(0) // TODO: using the attrs from the first span for
-                                       // ellipsis even if it's at the end. Which for rich text may look weird if the first
-                                       // span has a different color or size than where ellipsizing is happening
-            };
-            let mut glyphs = shape_ellipsis(font_system, &attrs, shaping, rtl);
-            if rtl {
-                glyphs.reverse();
-            }
-            let word = ShapeWord {
-                blank: false,
-                glyphs,
-            };
-            // The level here is a placeholder; the actual level used for BiDi reordering
-            // is set on the VlRange when the ellipsis is inserted during layout.
-            let level = if rtl {
-                unicode_bidi::Level::rtl()
-            } else {
-                unicode_bidi::Level::ltr()
-            };
-            ShapeSpan {
-                level,
-                words: vec![word],
-                decoration_spans: Vec::new(),
-            }
-        });
+        // Empty lines (such as `Buffer::new`'s initial placeholder line) never
+        // ellipsize; skip shaping `U+2026` so `Buffer::new` does not eagerly
+        // open the default SansSerif font before `set_text` sets the real attrs.
+        if !self.spans.is_empty() {
+            self.ellipsis_span.get_or_insert_with(|| {
+                let attrs = if attrs_list.spans.is_empty() {
+                    attrs_list.defaults()
+                } else {
+                    attrs_list.get_span(0) // TODO: using the attrs from the first span for
+                                           // ellipsis even if it's at the end. Which for rich text may look weird if the first
+                                           // span has a different color or size than where ellipsizing is happening
+                };
+                let mut glyphs = shape_ellipsis(font_system, &attrs, shaping, rtl);
+                if rtl {
+                    glyphs.reverse();
+                }
+                let word = ShapeWord {
+                    blank: false,
+                    glyphs,
+                };
+                // The level here is a placeholder; the actual level used for BiDi reordering
+                // is set on the VlRange when the ellipsis is inserted during layout.
+                let level = if rtl {
+                    unicode_bidi::Level::rtl()
+                } else {
+                    unicode_bidi::Level::ltr()
+                };
+                ShapeSpan {
+                    level,
+                    words: vec![word],
+                    decoration_spans: Vec::new(),
+                }
+            });
+        }
 
         // Return the buffer for later reuse.
         font_system.shape_buffer.spans = cached_spans;

@@ -16,7 +16,6 @@ workspace = true
 [features]
 wayland = [
     "winit/wayland",
-    "wayland-csd-adwaita",
     "wayland-protocols",
     "raw-window-handle",
     "iced_runtime/wayland",
@@ -54,7 +53,9 @@ rustc-hash.workspace = true
 thiserror.workspace = true
 window_clipboard.workspace = true
 dnd.workspace = true
-winit.workspace = true
+# Disable winit's default features so `wayland-csd-adwaita` stays opt-in;
+# `iced_winit` explicitly forwards `x11`, `wayland`, and `wayland-dlopen`.
+winit = { git = "https://github.com/pop-os/winit.git", rev = "9567503", default-features = false }
 winit-core.workspace = true
 cursor-icon.workspace = true
 

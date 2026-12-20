@@ -8,7 +8,7 @@ use core::{mem, ops::Range};
 use fontdb::Family;
 use unicode_script::Script;
 
-use crate::{BuildHasher, Font, FontMatchKey, FontSystem, HashMap, ShapeBuffer};
+use crate::{Attrs, BuildHasher, Font, FontMatchKey, FontSystem, HashMap, ShapeBuffer};
 
 #[cfg(not(any(all(unix, not(target_os = "android")), target_os = "windows")))]
 #[path = "other.rs"]
@@ -181,6 +181,42 @@ pub struct MonospaceFallbackInfo {
     id: fontdb::ID,
 }
 
+/// Unicode Supplementary Private Use Area-B (Plane 16, `U+100000..=U+10FFFD`).
+/// Apple's SF Symbols live exclusively in Plane 16; codepoints here are
+/// font-specific and must never trigger a system-wide fallback scan across
+/// unrelated fonts. BMP PUA (`U+E000..=U+F8FF`) and Plane 15
+/// (`U+F0000..=U+FFFFD`) hold Nerd Fonts and Powerline icons and continue to
+/// resolve via fallback fonts.
+#[inline]
+pub(crate) fn is_plane16_pua(c: char) -> bool {
+    matches!(c as u32, 0x100000..=0x10FFFD)
+}
+
+/// BMP PUA (`U+E000..=U+F8FF`) and Plane 15 (`U+F0000..=U+FFFFD`), used by
+/// Nerd Fonts, Powerline and icon fonts that rely on fallback lookup.
+#[inline]
+pub(crate) fn is_icon_pua(c: char) -> bool {
+    matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD)
+}
+
+#[inline]
+pub(crate) fn pua_cache_key(c: char, attrs: &Attrs<'_>) -> (char, u16, u8, u16, bool) {
+    let style = match attrs.style {
+        fontdb::Style::Normal => 0,
+        fontdb::Style::Italic => 1,
+        fontdb::Style::Oblique => 2,
+    };
+    (
+        c,
+        attrs.weight.0,
+        style,
+        attrs.stretch.to_number(),
+        attrs.family == Family::Monospace,
+    )
+}
+
+const PUA_FALLBACK_CACHE_LIMIT: usize = 4096;
+
 #[derive(Debug)]
 pub struct FontFallbackIter<'a> {
     font_system: &'a mut FontSystem,
@@ -191,8 +227,12 @@ pub struct FontFallbackIter<'a> {
     word: &'a str,
     script_i: (usize, usize),
     common_i: usize,
+    emoji_i: usize,
+    relaxed_script_i: (usize, usize),
+    relaxed_common_i: usize,
     other_i: usize,
     end: bool,
+    yielded: bool,
     ideal_weight: fontdb::Weight,
 }
 
@@ -218,8 +258,12 @@ impl<'a> FontFallbackIter<'a> {
             word,
             script_i: (0, 0),
             common_i: 0,
+            emoji_i: 0,
+            relaxed_script_i: (0, 0),
+            relaxed_common_i: 0,
             other_i: 0,
             end: false,
+            yielded: false,
             ideal_weight,
         }
     }
@@ -240,16 +284,44 @@ impl<'a> FontFallbackIter<'a> {
                 self.face_name(self.font_match_keys[self.other_i - 1].id),
                 word
             );
-        } else if !self.scripts.is_empty() && self.common_i > 0 {
-            let family = self.font_system.fallbacks.common_fallback()[self.common_i - 1];
-            missing_warn!(
-                "Failed to find script fallback for {:?} locale '{}', used '{}': '{}'",
-                self.scripts,
-                self.font_system.locale(),
-                family,
-                word
-            );
+        } else if !self.scripts.is_empty() && (self.common_i > 0 || self.relaxed_common_i > 0) {
+            let idx = self.relaxed_common_i.max(self.common_i) - 1;
+            if let Some(family) = self.font_system.fallbacks.common_fallback().get(idx) {
+                missing_warn!(
+                    "Failed to find script fallback for {:?} locale '{}', used '{}': '{}'",
+                    self.scripts,
+                    self.font_system.locale(),
+                    family,
+                    word
+                );
+            }
         }
+    }
+
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.end
+    }
+
+    pub(crate) fn pua_cached(&self, key: (char, u16, u8, u16, bool)) -> Option<Option<fontdb::ID>> {
+        self.font_system.pua_fallback_cache.get(&key).copied()
+    }
+
+    pub(crate) fn pua_cache_insert_if_vacant(
+        &mut self,
+        key: (char, u16, u8, u16, bool),
+        val: Option<fontdb::ID>,
+    ) {
+        if self.font_system.pua_fallback_cache.len() >= PUA_FALLBACK_CACHE_LIMIT {
+            self.font_system.pua_fallback_cache.clear();
+        }
+        self.font_system
+            .pua_fallback_cache
+            .entry(key)
+            .or_insert(val);
+    }
+
+    pub(crate) fn get_font(&mut self, id: fontdb::ID) -> Option<Arc<Font>> {
+        self.font_system.get_font(id, self.ideal_weight)
     }
 
     pub fn face_name(&self, id: fontdb::ID) -> &str {
@@ -276,14 +348,38 @@ impl<'a> FontFallbackIter<'a> {
             .is_some_and(|face| face.families.iter().any(|(name, _)| name == family_name))
     }
 
-    fn default_font_match_key(&self) -> Option<&FontMatchKey> {
-        let default_family = self.default_families[self.default_i - 1];
-        let default_family_name = self.font_system.db().family_name(default_family);
-
+    /// Exact or variable weight match for `family_name` (Pass 1, identical to
+    /// stock `cosmic-text`).
+    fn match_exact_family_key(&self, family_name: &str) -> Option<&FontMatchKey> {
         self.font_match_keys
             .iter()
             .filter(|m_key| m_key.font_weight_diff == 0 || m_key.variable_weight_match)
-            .find(|m_key| self.face_contains_family(m_key.id, default_family_name))
+            .find(|m_key| self.face_contains_family(m_key.id, family_name))
+    }
+
+    /// Best match for `family_name`: exact or variable weight first, then the
+    /// closest weight with matching style (e.g. static weight-400/700 fallback
+    /// fonts such as DejaVu Sans when shaping Medium/Semibold text), then any
+    /// remaining face of that family.
+    fn match_family_key(&self, family_name: &str) -> Option<&FontMatchKey> {
+        self.match_exact_family_key(family_name)
+            .or_else(|| {
+                self.font_match_keys
+                    .iter()
+                    .filter(|m_key| m_key.font_style_diff == 0)
+                    .find(|m_key| self.face_contains_family(m_key.id, family_name))
+            })
+            .or_else(|| {
+                self.font_match_keys
+                    .iter()
+                    .find(|m_key| self.face_contains_family(m_key.id, family_name))
+            })
+    }
+
+    fn default_font_match_key(&self) -> Option<&FontMatchKey> {
+        let default_family = self.default_families[self.default_i - 1];
+        let default_family_name = self.font_system.db().family_name(default_family);
+        self.match_family_key(default_family_name)
     }
 
     fn next_item(&mut self, fallbacks: &Fallbacks) -> Option<<Self as Iterator>::Item> {
@@ -304,7 +400,11 @@ impl<'a> FontFallbackIter<'a> {
 
         'DEF_FAM: while self.default_i < self.default_families.len() {
             self.default_i += 1;
-            let is_mono = self.default_families[self.default_i - 1] == &Family::Monospace;
+            // Without `monospace_fallback`, `Font::unicode_codepoints()` is
+            // always empty, so ranking every monospace face in `db` would map
+            // every installed monospace font for zero benefit.
+            let is_mono = cfg!(feature = "monospace_fallback")
+                && self.default_families[self.default_i - 1] == &Family::Monospace;
             let default_font_match_key = self.default_font_match_key().copied();
             let word_chars_count = self.word.chars().count();
 
@@ -423,6 +523,9 @@ impl<'a> FontFallbackIter<'a> {
             }
         }
 
+        // Pass 1: exact or variable weight matches in script_fallback and
+        // common_fallback, preserving stock cosmic-text priority for exact
+        // weights (e.g. Noto Sans Mono/Symbols 500 over DejaVu Sans 400).
         while self.script_i.0 < self.scripts.len() {
             let script = self.scripts[self.script_i.0];
 
@@ -431,15 +534,13 @@ impl<'a> FontFallbackIter<'a> {
             while self.script_i.1 < script_families.len() {
                 let script_family = script_families[self.script_i.1];
                 self.script_i.1 += 1;
-                for m_key in font_match_keys_iter(false) {
-                    if self.face_contains_family(m_key.id, script_family) {
-                        if let Some(font) = self.font_system.get_font(m_key.id, self.ideal_weight) {
-                            return Some(font);
-                        }
+                if let Some(id) = self.match_exact_family_key(script_family).map(|k| k.id) {
+                    if let Some(font) = self.font_system.get_font(id, self.ideal_weight) {
+                        return Some(font);
                     }
                 }
                 log::debug!(
-                    "failed to find family '{}' for script {:?} and locale '{}'",
+                    "failed to find exact-weight family '{}' for script {:?} and locale '{}'",
                     script_family,
                     script,
                     self.font_system.locale(),
@@ -454,27 +555,102 @@ impl<'a> FontFallbackIter<'a> {
         while self.common_i < common_families.len() {
             let common_family = common_families[self.common_i];
             self.common_i += 1;
-            for m_key in font_match_keys_iter(false) {
-                if self.face_contains_family(m_key.id, common_family) {
+            if let Some(id) = self.match_exact_family_key(common_family).map(|k| k.id) {
+                if let Some(font) = self.font_system.get_font(id, self.ideal_weight) {
+                    return Some(font);
+                }
+            }
+            log::debug!("failed to find exact-weight family '{common_family}'");
+        }
+
+        // Never scan emoji or system fonts for Plane 16 PUA codepoints
+        // (SF Symbols) once a primary font has been yielded.
+        if self.yielded
+            && !self.word.is_empty()
+            && self.word.chars().all(is_plane16_pua)
+        {
+            self.end = true;
+            return None;
+        }
+
+        let forbidden_families = fallbacks.forbidden_fallback();
+
+        // Pass 2a: emoji faces (`not_emoji == false`) sort at the front of
+        // `font_match_keys` (right after index 0 if `db.query` moved a face
+        // there). Trying them before relaxed-weight named fallbacks preserves
+        // color emoji selection at weights 500/600 instead of falling back to
+        // monochrome glyphs in static weight-400/700 DejaVu Sans.
+        while self.emoji_i < self.font_match_keys.len() {
+            let m_key = self.font_match_keys[self.emoji_i];
+            self.emoji_i += 1;
+            if !m_key.not_emoji {
+                if forbidden_families
+                    .iter()
+                    .all(|family_name| !self.face_contains_family(m_key.id, family_name))
+                {
                     if let Some(font) = self.font_system.get_font(m_key.id, self.ideal_weight) {
                         return Some(font);
                     }
                 }
+            } else if self.emoji_i > 1 {
+                self.emoji_i = self.font_match_keys.len();
+                break;
             }
-            log::debug!("failed to find family '{common_family}'");
+        }
+
+        // Pass 2b: relaxed-weight matches in script_fallback and
+        // common_fallback before falling back to a full system scan.
+        while self.relaxed_script_i.0 < self.scripts.len() {
+            let script = self.scripts[self.relaxed_script_i.0];
+            let script_families = fallbacks.script_fallback(script);
+
+            while self.relaxed_script_i.1 < script_families.len() {
+                let script_family = script_families[self.relaxed_script_i.1];
+                self.relaxed_script_i.1 += 1;
+                if self.match_exact_family_key(script_family).is_none() {
+                    if let Some(m_key) = self.match_family_key(script_family) {
+                        if m_key.not_emoji {
+                            let id = m_key.id;
+                            if let Some(font) = self.font_system.get_font(id, self.ideal_weight) {
+                                return Some(font);
+                            }
+                        }
+                    }
+                }
+            }
+
+            self.relaxed_script_i.0 += 1;
+            self.relaxed_script_i.1 = 0;
+        }
+
+        while self.relaxed_common_i < common_families.len() {
+            let common_family = common_families[self.relaxed_common_i];
+            self.relaxed_common_i += 1;
+            if self.match_exact_family_key(common_family).is_none() {
+                if let Some(m_key) = self.match_family_key(common_family) {
+                    if m_key.not_emoji {
+                        let id = m_key.id;
+                        if let Some(font) = self.font_system.get_font(id, self.ideal_weight) {
+                            return Some(font);
+                        }
+                    }
+                }
+            }
         }
 
         //TODO: do we need to do this?
         //TODO: do not evaluate fonts more than once!
-        let forbidden_families = fallbacks.forbidden_fallback();
         while self.other_i < self.font_match_keys.len() {
-            let id = self.font_match_keys[self.other_i].id;
+            let m_key = self.font_match_keys[self.other_i];
             self.other_i += 1;
+            if !m_key.not_emoji {
+                continue;
+            }
             if forbidden_families
                 .iter()
-                .all(|family_name| !self.face_contains_family(id, family_name))
+                .all(|family_name| !self.face_contains_family(m_key.id, family_name))
             {
-                if let Some(font) = self.font_system.get_font(id, self.ideal_weight) {
+                if let Some(font) = self.font_system.get_font(m_key.id, self.ideal_weight) {
                     return Some(font);
                 }
             }
@@ -491,6 +667,9 @@ impl Iterator for FontFallbackIter<'_> {
         let mut fallbacks = mem::take(&mut self.font_system.fallbacks);
         let item = self.next_item(&fallbacks);
         mem::swap(&mut fallbacks, &mut self.font_system.fallbacks);
+        if item.is_some() {
+            self.yielded = true;
+        }
         item
     }
 }
