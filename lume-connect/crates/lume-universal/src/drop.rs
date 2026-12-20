@@ -32,9 +32,12 @@ use tracing::{info, warn};
 
 use crate::adb::adb;
 
-/// Package and activity of Lume Connect's drag support.
-pub const APK_PACKAGE: &str = "com.lume.connect";
-pub const APK_ACTIVITY: &str = "com.lume.connect/.universal.DragActivity";
+/// Lume Connect's drag activity, then the same in "Lume Connect (dev)" (the module
+/// alone, for testing beside an app signed with another key).
+pub const APK_ACTIVITIES: [&str; 2] = [
+    "com.lume.connect/com.lume.connect.universal.DragActivity",
+    "com.lume.connect.dev/com.lume.connect.universal.DragActivity",
+];
 /// Where files go when no app takes them.
 pub const DOWNLOADS: &str = "/sdcard/Download";
 /// A token's files stay readable this long after the drag (an app may read a
@@ -389,17 +392,23 @@ impl Bridge {
             .lock()
             .unwrap()
             .insert(serial.to_string(), device_port);
-        let cmd = format!(
-            "am start -W -f 0x10010000 -n {APK_ACTIVITY} --ei port {device_port} --es token {token}"
-        );
-        let out = Command::new(adb())
-            .args(["-s", serial, "shell", &cmd])
-            .output()
-            .await
-            .map_err(|e| e.to_string())?;
-        let text = String::from_utf8_lossy(&out.stdout).to_string()
-            + &String::from_utf8_lossy(&out.stderr);
-        Ok(am_started(&text))
+        for activity in APK_ACTIVITIES {
+            let cmd = format!(
+                "am start -W -f 0x10010000 -n {activity} --ei port {device_port} --es token {token}"
+            );
+            let out = Command::new(adb())
+                .args(["-s", serial, "shell", &cmd])
+                .output()
+                .await
+                .map_err(|e| e.to_string())?;
+            let text = String::from_utf8_lossy(&out.stdout).to_string()
+                + &String::from_utf8_lossy(&out.stderr);
+            if am_started(&text) {
+                info!(%serial, activity, "drag activity started");
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn serve(
