@@ -1,0 +1,9 @@
+[Unit]
+Description=LumeOS User Slice
+Documentation=man:systemd.slice(5)
+
+[Slice]
+# Parent slice of lume-ui.slice: propagate MemoryLow so cgroup v2 protects
+# file-backed pages (binaries, fonts, icons) of the UI daemons under pressure
+# once user@UID.service also grants >= 512M.
+MemoryLow=512M

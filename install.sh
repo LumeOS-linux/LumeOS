@@ -67,6 +67,7 @@ PATH_BIN_SCRIPTS=(
 )
 
 SYSTEMD_UNITS=(
+  lume.slice
   lume-ui.slice
   lume-bar.service
   lume-launcherd.service
