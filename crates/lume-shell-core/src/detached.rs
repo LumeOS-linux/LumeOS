@@ -138,29 +138,53 @@ fn spawn_direct_detached(program: &std::ffi::OsStr, args: &[std::ffi::OsString])
 const UI_SCOPE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(600);
 const UI_SOCKET_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const UI_HANDOFF_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+const UI_INSTANCE_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 
 enum StartLock {
     Acquired(Option<File>),
     Busy,
 }
 
-fn try_lock_ui_start(lock_path: &std::path::Path) -> StartLock {
+fn ofd_flock() -> libc::flock {
+    libc::flock {
+        l_type: libc::F_WRLCK as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0, // Required by Linux F_OFD_* locks.
+    }
+}
+
+fn try_lock_ofd(lock_path: &std::path::Path) -> StartLock {
     use std::os::unix::io::AsRawFd;
     let Ok(file) = std::fs::OpenOptions::new().create(true).read(true).write(true).open(lock_path) else {
         return StartLock::Acquired(None);
     };
-    // SAFETY: flock(2) on an open fd with LOCK_NB never blocks.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+    let fl = ofd_flock();
+    // SAFETY: valid open fd and initialized flock with l_pid = 0; F_OFD_SETLK never blocks.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &fl) } == 0 {
         StartLock::Acquired(Some(file))
-    } else if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock {
+    } else if matches!(io::Error::last_os_error().raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) {
         StartLock::Busy
     } else {
         StartLock::Acquired(None)
     }
 }
 
+/// Read-only probe via `F_OFD_GETLK`: never acquires the lock, so probing
+/// cannot race with a starting resident calling `acquire_ui_instance_lock`.
 fn is_lock_busy(lock_path: &std::path::Path) -> bool {
-    matches!(try_lock_ui_start(lock_path), StartLock::Busy)
+    use std::os::unix::io::AsRawFd;
+    let Ok(file) = File::open(lock_path) else {
+        return false;
+    };
+    let mut fl = ofd_flock();
+    // SAFETY: valid open fd and initialized flock with l_pid = 0.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_GETLK, &mut fl) } == 0 {
+        fl.l_type != libc::F_UNLCK as libc::c_short
+    } else {
+        false
+    }
 }
 
 fn ui_instance_lock_path(name: &str) -> PathBuf {
@@ -171,21 +195,27 @@ fn ui_start_lock_path(name: &str) -> PathBuf {
     runtime_dir().join(format!("lume-ui-start-{}.lock", program_basename(name)))
 }
 
-/// Exclusive resident lock held by a UI daemon (`lume-launcher-ui`,
+/// Exclusive OFD resident lock held by a UI daemon (`lume-launcher-ui`,
 /// `lume-launchpad`) for its entire lifetime. The kernel releases it
 /// automatically if the daemon exits or crashes.
 pub struct UiInstanceLock(#[allow(dead_code)] Option<File>);
 
-/// Acquires the resident lock for `name` without blocking. Returns `None` iff
-/// another live instance already holds it (even before its socket is bound).
+/// Acquires the resident lock for `name`, retrying briefly (~50 ms) if busy
+/// before concluding another live instance holds it.
 pub fn acquire_ui_instance_lock(name: &str) -> Option<UiInstanceLock> {
-    acquire_ui_instance_lock_at(&ui_instance_lock_path(name))
+    acquire_ui_instance_lock_at(&ui_instance_lock_path(name), UI_INSTANCE_RETRY)
 }
 
-fn acquire_ui_instance_lock_at(lock_path: &std::path::Path) -> Option<UiInstanceLock> {
-    match try_lock_ui_start(lock_path) {
-        StartLock::Acquired(f) => Some(UiInstanceLock(f)),
-        StartLock::Busy => None,
+fn acquire_ui_instance_lock_at(lock_path: &std::path::Path, retry: std::time::Duration) -> Option<UiInstanceLock> {
+    let deadline = std::time::Instant::now() + retry;
+    loop {
+        match try_lock_ofd(lock_path) {
+            StartLock::Acquired(f) => return Some(UiInstanceLock(f)),
+            StartLock::Busy if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            StartLock::Busy => return None,
+        }
     }
 }
 
@@ -200,7 +230,10 @@ pub fn wait_and_send_ui_socket(sock: &std::path::Path, msg: &str, timeout: std::
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if write_ui_socket(sock, msg) { return true; }
-        if std::time::Instant::now() >= deadline { return false; }
+        if std::time::Instant::now() >= deadline {
+            eprintln!("detached: timed out waiting for UI socket {}", sock.display());
+            return false;
+        }
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
 }
@@ -237,7 +270,9 @@ fn run_ui_scope_bounded(srun_bin: &std::ffi::OsStr, all: &[std::ffi::OsString], 
 /// is not ready yet:
 /// - when another instance already holds either the resident lock or the
 ///   startup lock, does NOT spawn a duplicate; if `deliver_if_starting` is
-///   `Some`, waits off-thread (up to 3 s) for `sock` and delivers the message;
+///   `Some`, waits off-thread (up to 3 s) for `sock` and delivers the message,
+///   reopening once if both locks clear while the socket stays down (e.g. tap
+///   during resident shutdown);
 /// - otherwise spawns `program` in `lume-ui.slice` (600 ms cap with kill before
 ///   fallback), holding the startup lock briefly until the new resident grabs
 ///   its own resident lock.
@@ -263,6 +298,7 @@ where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
         UI_SCOPE_TIMEOUT,
         UI_SOCKET_WAIT_TIMEOUT,
         UI_HANDOFF_TIMEOUT,
+        true,
     )
 }
 
@@ -279,6 +315,7 @@ fn ensure_ui_daemon_using(
     scope_timeout: std::time::Duration,
     sock_wait_timeout: std::time::Duration,
     handoff_timeout: std::time::Duration,
+    allow_reopen: bool,
 ) -> Option<std::thread::JoinHandle<()>> {
     match cmd_if_running {
         Some(cmd) if write_ui_socket(sock, &format!("{cmd}\n")) => return None,
@@ -289,15 +326,61 @@ fn ensure_ui_daemon_using(
     let start_guard = if already_live {
         StartLock::Busy
     } else {
-        try_lock_ui_start(start_lock_path)
+        try_lock_ofd(start_lock_path)
     };
     let lock_guard = match start_guard {
         StartLock::Acquired(f) => f,
         StartLock::Busy => {
             let msg = deliver_if_starting?.to_owned();
-            let sock = sock.to_path_buf();
+            let (sock, srun_o, prog_o, args_o, cmd_o, live_p, start_p) = (
+                sock.to_path_buf(),
+                srun.map(std::ffi::OsStr::to_owned),
+                program.to_owned(),
+                spawn_args,
+                cmd_if_running.map(str::to_owned),
+                live_lock_path.to_path_buf(),
+                start_lock_path.to_path_buf(),
+            );
             return std::thread::Builder::new().name("lume-ui-wait".into()).spawn(move || {
-                let _ = wait_and_send_ui_socket(&sock, &msg, sock_wait_timeout);
+                let deadline = std::time::Instant::now() + sock_wait_timeout;
+                loop {
+                    if write_ui_socket(&sock, &msg) {
+                        return;
+                    }
+                    // Previous resident exited (or failed before binding) while we waited:
+                    // reopen once through the same launcher path instead of dropping the tap.
+                    if allow_reopen && !is_lock_busy(&live_p) && !is_lock_busy(&start_p) {
+                        if write_ui_socket(&sock, &msg) {
+                            return;
+                        }
+                        if let Some(h) = ensure_ui_daemon_using(
+                            srun_o.as_deref(),
+                            &sock,
+                            &prog_o,
+                            args_o,
+                            cmd_o.as_deref(),
+                            Some(&msg),
+                            &live_p,
+                            &start_p,
+                            scope_timeout,
+                            sock_wait_timeout,
+                            handoff_timeout,
+                            false,
+                        ) {
+                            let _ = h.join();
+                        }
+                        return;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        eprintln!(
+                            "detached: timed out waiting for {} socket ({})",
+                            program_basename(&prog_o.to_string_lossy()),
+                            sock.display()
+                        );
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
             }).ok();
         }
     };
@@ -342,44 +425,6 @@ fn ensure_ui_daemon_using(
         Ok(h) => Some(h),
         Err(err) => { eprintln!("detached: no thread for UI scope: {err}"); spawn_direct_detached(program, &spawn_args); None }
     }
-}
-
-/// Starts a UI daemon in `lume-ui.slice` as a transient `.scope` (keeping the
-/// caller's session env and `oom_score_adj`), bounded to ~0.6 s off the caller
-/// thread with a per-daemon flock so repeated shortcuts during slow systemd
-/// never spawn two copies. On failure or timeout, kills `systemd-run` first
-/// and falls back to a direct detached spawn once.
-pub fn spawn_ui_scope<I, S>(program: &std::ffi::OsStr, args: I) -> Option<std::thread::JoinHandle<()>>
-where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
-    let prog_str = program.to_string_lossy();
-    let lock_path = ui_start_lock_path(&prog_str);
-    let live_path = ui_instance_lock_path(&prog_str);
-    let srun = has_user_manager().then_some(std::ffi::OsStr::new("systemd-run"));
-    spawn_ui_scope_using(srun, program, args.into_iter().map(|a| a.as_ref().to_owned()).collect(), &live_path, &lock_path, UI_SCOPE_TIMEOUT)
-}
-
-fn spawn_ui_scope_using(
-    srun: Option<&std::ffi::OsStr>,
-    program: &std::ffi::OsStr,
-    args: Vec<std::ffi::OsString>,
-    live_lock_path: &std::path::Path,
-    start_lock_path: &std::path::Path,
-    timeout: std::time::Duration,
-) -> Option<std::thread::JoinHandle<()>> {
-    let dummy_sock = start_lock_path.with_extension("nosock");
-    ensure_ui_daemon_using(
-        srun,
-        &dummy_sock,
-        program,
-        args,
-        None,
-        None,
-        live_lock_path,
-        start_lock_path,
-        timeout,
-        std::time::Duration::ZERO,
-        std::time::Duration::ZERO,
-    )
 }
 
 pub fn launch_in_slice<I, S>(slice: &str, program: &str, args: I)
@@ -607,13 +652,20 @@ mod tests {
         let fail_srun = write_exe("srun-fail", "#!/bin/sh\necho 'Failed to connect to user scope bus' >&2\nexit 1\n");
         let script = r#"printf 'run path=%s oom=%s tty=%s\n' "$PATH" "$(cat /proc/self/oom_score_adj)" "$(awk '{print $7}' /proc/self/stat)" >> "$1""#;
         let run_case = |srun: &PathBuf, out: &PathBuf, live: &PathBuf, lock: &PathBuf| {
-            let h = spawn_ui_scope_using(
+            let nosock = lock.with_extension("nosock");
+            let h = ensure_ui_daemon_using(
                 Some(srun.as_os_str()),
+                &nosock,
                 std::ffi::OsStr::new("/bin/sh"),
                 vec!["-c".into(), script.into(), "_".into(), out.as_os_str().to_owned()],
+                None,
+                None,
                 live,
                 lock,
                 UI_SCOPE_TIMEOUT,
+                Duration::ZERO,
+                Duration::ZERO,
+                true,
             );
             h.expect("watcher thread").join().unwrap();
             let dl = std::time::Instant::now() + Duration::from_secs(5);
@@ -640,23 +692,36 @@ mod tests {
         let hung_out = dir.join("hung.out");
         let hung_live = dir.join("hung.live");
         let hung_lock = dir.join("hung.lock");
+        let hung_sock = dir.join("hung.nosock");
         let t0 = std::time::Instant::now();
-        let h1 = spawn_ui_scope_using(
+        let h1 = ensure_ui_daemon_using(
             Some(hung_srun.as_os_str()),
+            &hung_sock,
             std::ffi::OsStr::new("/bin/sh"),
             vec!["-c".into(), script.into(), "_".into(), hung_out.as_os_str().to_owned()],
+            None,
+            None,
             &hung_live,
             &hung_lock,
             UI_SCOPE_TIMEOUT,
+            Duration::ZERO,
+            Duration::ZERO,
+            true,
         );
         // Second tap while the first holds the startup lock: skipped (returns None).
-        let h2 = spawn_ui_scope_using(
+        let h2 = ensure_ui_daemon_using(
             Some(hung_srun.as_os_str()),
+            &hung_sock,
             std::ffi::OsStr::new("/bin/sh"),
             vec!["-c".into(), script.into(), "_".into(), hung_out.as_os_str().to_owned()],
+            None,
+            None,
             &hung_live,
             &hung_lock,
             UI_SCOPE_TIMEOUT,
+            Duration::ZERO,
+            Duration::ZERO,
+            true,
         );
         assert!(h2.is_none(), "second concurrent tap must be deduped by startup lock");
         h1.expect("first watcher thread").join().unwrap();
@@ -687,8 +752,9 @@ mod tests {
         let spawn_mark = dir.join("spawned.log");
 
         // 1. Resident acquires its lifetime lock before binding its control socket.
-        let resident_guard = acquire_ui_instance_lock_at(&live).expect("first resident acquires lock");
-        assert!(acquire_ui_instance_lock_at(&live).is_none(), "second resident must see Busy");
+        let resident_guard = acquire_ui_instance_lock_at(&live, UI_INSTANCE_RETRY).expect("first resident acquires lock");
+        assert!(acquire_ui_instance_lock_at(&live, Duration::from_millis(20)).is_none(), "second resident must see Busy");
+        assert!(is_lock_busy(&live), "F_OFD_GETLK must report Busy while lock is held");
 
         // Prewarm while resident holds the lock (socket not up yet): must NOT spawn.
         let prewarm = ensure_ui_daemon_using(
@@ -703,6 +769,7 @@ mod tests {
             UI_SCOPE_TIMEOUT,
             Duration::from_millis(200),
             Duration::ZERO,
+            true,
         );
         assert!(prewarm.is_none());
 
@@ -720,6 +787,7 @@ mod tests {
             UI_SCOPE_TIMEOUT,
             Duration::from_secs(2),
             Duration::ZERO,
+            true,
         );
         std::thread::sleep(Duration::from_millis(100));
         let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
@@ -743,6 +811,7 @@ mod tests {
             UI_SCOPE_TIMEOUT,
             Duration::from_secs(2),
             Duration::ZERO,
+            true,
         );
         assert!(fast.is_none(), "fast path must deliver synchronously");
         let (mut s2, _) = listener.accept().unwrap();
@@ -766,14 +835,55 @@ mod tests {
             UI_SCOPE_TIMEOUT,
             Duration::from_millis(120),
             Duration::ZERO,
+            true,
         );
         bounded.expect("bounded waiter").join().unwrap();
         assert!(t0.elapsed() >= Duration::from_millis(100) && t0.elapsed() < Duration::from_secs(2));
         assert!(!spawn_mark.exists());
 
-        // 5. Dropping the resident lock (exit/crash) frees it immediately.
+        // 5. Tap arriving while resident is shutting down (socket gone, lock still held
+        //    briefly) must reopen ONCE as soon as the lock clears instead of timing out.
+        let reopen_wait = ensure_ui_daemon_using(
+            None,
+            &sock,
+            std::ffi::OsStr::new("/bin/sh"),
+            vec!["-c".into(), "echo reopened >> \"$1\"".into(), "_".into(), spawn_mark.as_os_str().to_owned()],
+            Some("toggle"),
+            Some("open\n"),
+            &live,
+            &start,
+            UI_SCOPE_TIMEOUT,
+            Duration::from_secs(2),
+            Duration::ZERO,
+            true,
+        );
+        std::thread::sleep(Duration::from_millis(30));
         drop(resident_guard);
-        assert!(acquire_ui_instance_lock_at(&live).is_some(), "lock must be free after resident exits");
+        reopen_wait.expect("reopen waiter").join().unwrap();
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        while !spawn_mark.exists() && std::time::Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(std::fs::read_to_string(&spawn_mark).unwrap().lines().count(), 1, "shutdown tap must reopen once");
+
+        // 6. Concurrent F_OFD_GETLK probes must NEVER cause acquire_ui_instance_lock to fail.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let live2 = live.clone();
+        let prober = std::thread::spawn(move || {
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = is_lock_busy(&live2);
+            }
+        });
+        for i in 0..300 {
+            let g = acquire_ui_instance_lock_at(&live, Duration::ZERO)
+                .unwrap_or_else(|| panic!("OFD probe interfered on acquire #{i}"));
+            assert!(is_lock_busy(&live));
+            drop(g);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        prober.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

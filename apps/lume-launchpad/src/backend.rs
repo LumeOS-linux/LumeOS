@@ -4,9 +4,10 @@
 //! - `lume-launcherd` client socket: `$XDG_RUNTIME_DIR/lume-launcher.sock`
 //! - Hyprland focused-monitor logical geometry helper via `.socket.sock`
 
-use std::io::Write;
-use std::os::unix::net::UnixStream as StdUnixStream;
-use std::sync::Arc;
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use cosmic::iced::futures::{SinkExt, Stream};
@@ -132,7 +133,27 @@ pub fn client_command(cmd: &str) {
     }
     if let Ok(mut s) = StdUnixStream::connect(&sock) {
         let _ = s.write_all(format!("{cmd}\n").as_bytes());
+        if cmd == "quit" {
+            let _ = s.shutdown(Shutdown::Write);
+            let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut buf = [0u8; 1];
+            let _ = s.read(&mut buf);
+        }
     }
+}
+
+static CONTROL_LISTENER: OnceLock<Mutex<Option<StdUnixListener>>> = OnceLock::new();
+
+/// Binds the control socket up front in `main()` so a bind failure exits
+/// cleanly instead of holding the resident lock alive without a socket.
+pub fn bind_control_socket() -> std::io::Result<()> {
+    let path = control_socket();
+    let _ = std::fs::remove_file(&path);
+    let listener = StdUnixListener::bind(&path)?;
+    listener.set_nonblocking(true)?;
+    let cell = CONTROL_LISTENER.get_or_init(|| Mutex::new(None));
+    *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(listener);
+    Ok(())
 }
 
 /// Listens on `$XDG_RUNTIME_DIR/lume-launchpad.sock` and forwards each line as
@@ -140,21 +161,43 @@ pub fn client_command(cmd: &str) {
 pub fn ipc_server() -> impl Stream<Item = Message> {
     cosmic::iced::stream::channel(16, async |mut out| {
         let path = control_socket();
-        let _ = std::fs::remove_file(&path);
-        let listener = match UnixListener::bind(&path) {
+        let prebound = CONTROL_LISTENER
+            .get()
+            .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take());
+        let listener = match prebound {
+            Some(std_l) => UnixListener::from_std(std_l),
+            None => {
+                let _ = std::fs::remove_file(&path);
+                UnixListener::bind(&path)
+            }
+        };
+        let listener = match listener {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("[lume-launchpad] cannot bind {path}: {e}");
-                return;
+                eprintln!("[lume-launchpad] fatal: cannot bind control socket {path}: {e}");
+                std::process::exit(1);
             }
         };
         loop {
             let Ok((stream, _)) = listener.accept().await else { continue };
             let mut lines = BufReader::new(stream).lines();
+            let mut quitting = false;
             while let Ok(Some(line)) = lines.next_line().await {
                 if !line.trim().is_empty() {
+                    if line.trim() == "quit" {
+                        quitting = true;
+                    }
                     let _ = out.send(Message::Ipc(line)).await;
+                    if quitting {
+                        break;
+                    }
                 }
+            }
+            if quitting {
+                drop(listener);
+                let _ = std::fs::remove_file(&path);
+                drop(lines);
+                break;
             }
         }
     })

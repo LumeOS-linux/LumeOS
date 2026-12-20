@@ -136,6 +136,10 @@ fn main() -> cosmic::iced::Result {
         }
         return Ok(());
     }
+    if let Err(e) = backend::bind_control_socket() {
+        eprintln!("[lume-launchpad] fatal: cannot bind control socket {}: {e}", backend::control_socket());
+        std::process::exit(1);
+    }
     let settings = lume_ui::settings(
         Settings::default()
             .no_main_window(true)

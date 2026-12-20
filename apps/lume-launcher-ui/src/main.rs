@@ -166,6 +166,10 @@ fn main() -> cosmic::iced::Result {
         }
         return Ok(());
     }
+    if let Err(e) = backend::bind_control_socket() {
+        eprintln!("[lume-launcher-ui] fatal: cannot bind control socket {}: {e}", backend::control_socket());
+        std::process::exit(1);
+    }
     // Disable 4x MSAA: every quad, rounded border, shadow, font glyph, and
     // pre-rasterized icon uses analytical SDF shaders or texture filtering.
     // Leaving MSAA enabled allocates ~36 MB offscreen 4x targets on HiDPI and
