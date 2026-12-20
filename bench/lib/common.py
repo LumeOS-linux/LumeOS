@@ -232,6 +232,7 @@ def run_benchmark_once(
     """Acquire VM lock, run pre/post vm-guard, upload binaries, run vm_harness.py, return JSON."""
     host_meta = collect_host_vm_meta()
     with vm_lock():
+        t_vm0 = time.monotonic()
         run_vm_guard("pre", label)
         try:
             vm = VmClient()
@@ -270,6 +271,7 @@ def run_benchmark_once(
             data["local_time"] = host_meta["host_local_time"]
             vm_meta = data.setdefault("vm_meta", {})
             vm_meta.update(host_meta)
+            data["vm_elapsed_s"] = round(time.monotonic() - t_vm0, 1)
             data["binaries"] = {
                 "bar": str(bar_bin.resolve()),
                 "comp": str(comp_bin.resolve()),

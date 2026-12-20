@@ -44,10 +44,11 @@ METRIC_RULES: list[MetricRule] = [
     MetricRule("fill_color_pixels.max_frame_px", "fill", "px", abs_floor=3000.0, rel_floor=0.20),
 ]
 
-# One-sided ~95% t-Student factors (with a conservative factor at n=2) so increasing
-# repeats (-n 3, 4, 5...) shrinks the noise margin proportionally to t / sqrt(n).
+# Two-sided 95% t-Student critical values (df = n - 1) so n=2 does not suffer
+# false positives from coincidental 2-sample variance collapse, while n=3..6
+# shrinks the noise margin sharply as t(n-1) / sqrt(n).
 T_FACTOR_BY_N = {
-    2: 3.50,
+    2: 12.71,
     3: 2.92,
     4: 2.35,
     5: 2.13,
