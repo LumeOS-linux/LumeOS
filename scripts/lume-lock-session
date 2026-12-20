@@ -1,0 +1,550 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# lume-lock-session — Wayland screen lock bridge for LumeOS.
+#
+# Modes:
+#   lume-lock-session [--now] [--detach]   Lock the session now (single-instance via flock)
+#   lume-lock-session --listen             Watch logind Lock / PrepareForSleep and trigger lock
+#   lume-lock-session --check              Print detected Wayland locker path, or exit 1
+#   lume-lock-session --dry-run [--listen] Print resolved command without executing
+#   lume-lock-session --help               Show this help
+set -euo pipefail
+
+readonly DEFAULT_BG_HEX="0f141e"
+
+MODE="now"
+DRY_RUN=0
+DETACH=0
+
+RUNTIME_DIR=""
+WALLPAPER=""
+LOCKER_KIND=""
+LOCKER_BIN=""
+LOCKER_CMD=()
+_GDBUS_MON_PID=""
+
+err() {
+    printf 'lume-lock-session: %s\n' "$*" >&2
+}
+
+usage() {
+    cat <<'EOF'
+Usage: lume-lock-session [OPTIONS]
+
+Wayland screen lock bridge for LumeOS.
+
+Options:
+  --now       Lock the session immediately (default mode)
+  --detach    Start the locker detached (used by --listen / before-sleep)
+  --listen    Listen for systemd-logind Lock and PrepareForSleep signals
+  --check     Print the detected locker executable path and exit 0, or exit 1
+  --dry-run   Print the resolved command without acquiring locks or executing
+  -h, --help  Show this help message
+
+Environment:
+  LUME_LOCKER                 Override locker binary (path or command in PATH)
+  XDG_RUNTIME_DIR             Required owned runtime directory for flock files
+  LUME_SYSTEM_WALLPAPER_DIRS  Colon-separated system wallpaper dirs
+                              (default: /usr/local/share/lumeos:/usr/share/lumeos)
+  LUME_LOCK_DETACH_WAIT       Seconds to wait after detached launch (default: 0.3)
+EOF
+}
+
+print_cmd() {
+    local first=1 arg=""
+    for arg in "$@"; do
+        if (( first )); then
+            first=0
+        else
+            printf ' '
+        fi
+        printf '%q' "$arg"
+    done
+    printf '\n'
+}
+
+resolve_self() {
+    local src="${BASH_SOURCE[0]}"
+    local resolved=""
+    if command -v readlink >/dev/null 2>&1; then
+        if resolved=$(readlink -f "$src" 2>/dev/null) && [[ -n "$resolved" ]]; then
+            printf '%s\n' "$resolved"
+            return 0
+        fi
+    fi
+    local dir=""
+    dir=$(cd "$(dirname "$src")" && pwd -P)
+    printf '%s/%s\n' "$dir" "$(basename "$src")"
+}
+
+validate_runtime_dir() {
+    local dir="${XDG_RUNTIME_DIR:-}"
+    if [[ -z "$dir" ]]; then
+        err "XDG_RUNTIME_DIR is unset or empty (refusing unsafe /tmp fallback)"
+        return 1
+    fi
+    if [[ "$dir" != /* ]]; then
+        err "XDG_RUNTIME_DIR must be an absolute path: $dir"
+        return 1
+    fi
+    while [[ "$dir" != "/" && "$dir" == */ ]]; do
+        dir="${dir%/}"
+    done
+    if [[ "$dir" == "/" || "$dir" == "/tmp" || "$dir" == "/var/tmp" ]]; then
+        err "refusing unsafe shared directory as XDG_RUNTIME_DIR: $dir"
+        return 1
+    fi
+    if [[ -L "$dir" ]]; then
+        err "XDG_RUNTIME_DIR must not be a symlink: $dir"
+        return 1
+    fi
+    if [[ ! -d "$dir" ]]; then
+        err "XDG_RUNTIME_DIR does not exist or is not a directory: $dir"
+        return 1
+    fi
+
+    local my_uid="" dir_uid="" dir_perm=""
+    my_uid=$(id -u)
+    dir_uid=$(stat -c '%u' "$dir" 2>/dev/null || true)
+    dir_perm=$(stat -c '%a' "$dir" 2>/dev/null || true)
+
+    if [[ -z "$dir_uid" || "$dir_uid" != "$my_uid" || ! -O "$dir" ]]; then
+        err "XDG_RUNTIME_DIR is not owned by uid $my_uid: $dir"
+        return 1
+    fi
+    if [[ ! -w "$dir" ]]; then
+        err "XDG_RUNTIME_DIR is not writable: $dir"
+        return 1
+    fi
+    if [[ "$dir_perm" =~ ^[0-7]+$ ]] && (( (8#${dir_perm} & 8#0002) != 0 )); then
+        err "XDG_RUNTIME_DIR must not be world-writable (mode $dir_perm): $dir"
+        return 1
+    fi
+
+    RUNTIME_DIR="$dir"
+}
+
+check_lock_file_safe() {
+    local lock_file=$1
+    if [[ -L "$lock_file" ]]; then
+        err "refusing symlink lockfile: $lock_file"
+        return 1
+    fi
+    if [[ -e "$lock_file" && ( ! -f "$lock_file" || ! -O "$lock_file" ) ]]; then
+        err "refusing unsafe lockfile: $lock_file"
+        return 1
+    fi
+}
+
+resolve_wallpaper() {
+    WALLPAPER=""
+    local cfg_file="" line="" cand=""
+    local -a user_files=()
+
+    if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
+        user_files+=("${XDG_CONFIG_HOME}/lumeos/wallpaper")
+    fi
+    if [[ -n "${HOME:-}" ]]; then
+        local home_cfg="${HOME}/.config/lumeos/wallpaper"
+        if (( ${#user_files[@]} == 0 )) || [[ "${user_files[0]}" != "$home_cfg" ]]; then
+            user_files+=("$home_cfg")
+        fi
+    fi
+
+    for cfg_file in "${user_files[@]}"; do
+        if [[ -f "$cfg_file" && -r "$cfg_file" ]]; then
+            line=$(awk '!/^[[:space:]]*#/ && /[^[:space:]]/ { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit }' "$cfg_file" 2>/dev/null || true)
+            if [[ -n "$line" ]]; then
+                if [[ -n "${HOME:-}" && "$line" == '~/'* ]]; then
+                    cand="${HOME}/${line:2}"
+                else
+                    cand="$line"
+                fi
+                if [[ -f "$cand" && -r "$cand" ]]; then
+                    WALLPAPER="$cand"
+                    return 0
+                fi
+            fi
+        fi
+    done
+
+    local sys_dirs_raw="${LUME_SYSTEM_WALLPAPER_DIRS-/usr/local/share/lumeos:/usr/share/lumeos}"
+    if [[ -z "$sys_dirs_raw" ]]; then
+        return 0
+    fi
+
+    local -a sys_dirs=()
+    IFS=':' read -r -a sys_dirs <<< "$sys_dirs_raw"
+
+    local dir="" ext="" f=""
+    for dir in "${sys_dirs[@]}"; do
+        [[ -n "$dir" && -d "$dir" ]] || continue
+        for ext in jpg jpeg png webp; do
+            f="${dir}/wallpaper.${ext}"
+            if [[ -f "$f" && -r "$f" ]]; then
+                WALLPAPER="$f"
+                return 0
+            fi
+        done
+        local -a matches=()
+        shopt -s nullglob
+        matches=("${dir}"/wallpaper.*)
+        shopt -u nullglob
+        if (( ${#matches[@]} > 0 )); then
+            while IFS= read -r f; do
+                case "${f##*.}" in
+                    bak|tmp|txt|conf|json|md|sha256|sig) continue ;;
+                esac
+                if [[ -n "$f" && -f "$f" && -r "$f" ]]; then
+                    WALLPAPER="$f"
+                    return 0
+                fi
+            done < <(LC_ALL=C printf '%s\n' "${matches[@]}" | LC_ALL=C sort)
+        fi
+    done
+
+    return 0
+}
+
+detect_locker() {
+    LOCKER_KIND=""
+    LOCKER_BIN=""
+    local cand="" resolved=""
+
+    if [[ -n "${LUME_LOCKER:-}" ]]; then
+        cand="$LUME_LOCKER"
+        if [[ "$cand" == */* ]]; then
+            if [[ -f "$cand" && -x "$cand" ]]; then
+                LOCKER_KIND="custom"
+                LOCKER_BIN="$cand"
+                return 0
+            fi
+        else
+            resolved=$(type -P "$cand" 2>/dev/null || true)
+            if [[ -n "$resolved" && -f "$resolved" && -x "$resolved" ]]; then
+                LOCKER_KIND="custom"
+                LOCKER_BIN="$resolved"
+                return 0
+            fi
+        fi
+        err "warning: LUME_LOCKER='$cand' is not executable; falling back to auto-detection"
+    fi
+
+    local name=""
+    for name in lume-lock swaylock hyprlock gtklock; do
+        resolved=$(type -P "$name" 2>/dev/null || true)
+        if [[ -n "$resolved" && -f "$resolved" && -x "$resolved" ]]; then
+            LOCKER_KIND="$name"
+            LOCKER_BIN="$resolved"
+            return 0
+        fi
+    done
+
+    err "no supported Wayland screen locker found in PATH."
+    err "Install swaylock (recommended), swaylock-effects, hyprlock, or gtklock, or set LUME_LOCKER."
+    return 1
+}
+
+probe_help() {
+    local bin=$1
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 2 "$bin" --help </dev/null 2>&1 || true
+    else
+        "$bin" --help </dev/null 2>&1 || true
+    fi
+}
+
+build_locker_cmd() {
+    LOCKER_CMD=()
+    local help_out=""
+
+    case "$LOCKER_KIND" in
+        custom|lume-lock|hyprlock)
+            LOCKER_CMD=("$LOCKER_BIN")
+            ;;
+        swaylock)
+            LOCKER_CMD=(
+                "$LOCKER_BIN"
+                --ignore-empty-password
+                --show-failed-attempts
+                -c "$DEFAULT_BG_HEX"
+                --inside-color 0f141ecc
+                --ring-color 3b4760ff
+                --key-hl-color 82dcccff
+                --bs-hl-color e06c75ff
+                --text-color e6edf7ff
+                --line-color 00000000
+                --separator-color 00000000
+            )
+            if [[ -n "$WALLPAPER" ]]; then
+                LOCKER_CMD+=(-i "$WALLPAPER" -s fill)
+            fi
+            help_out=$(probe_help "$LOCKER_BIN")
+            if [[ "$help_out" == *"--effect-blur"* ]]; then
+                LOCKER_CMD+=(--effect-blur 7x5)
+            fi
+            if [[ "$help_out" == *"--clock"* ]]; then
+                LOCKER_CMD+=(--clock)
+            fi
+            if [[ "$help_out" == *"--fade-in"* ]]; then
+                LOCKER_CMD+=(--fade-in 0.2)
+            fi
+            ;;
+        gtklock)
+            LOCKER_CMD=("$LOCKER_BIN")
+            if [[ -n "$WALLPAPER" ]]; then
+                help_out=$(probe_help "$LOCKER_BIN")
+                if [[ "$help_out" == *"--background"* ]]; then
+                    LOCKER_CMD+=(--background "$WALLPAPER")
+                fi
+            fi
+            ;;
+        *)
+            err "unsupported locker kind: $LOCKER_KIND"
+            return 1
+            ;;
+    esac
+}
+
+is_pid_running() {
+    local pid=$1 state="" key="" val="" _rest=""
+    if [[ -r "/proc/${pid}/status" ]]; then
+        while IFS=$' \t' read -r key val _rest; do
+            if [[ "$key" == "State:" ]]; then
+                state="$val"
+                break
+            fi
+        done < "/proc/${pid}/status" 2>/dev/null || return 1
+        [[ -n "$state" && "$state" != "Z" && "$state" != "X" ]]
+        return $?
+    fi
+    kill -0 "$pid" 2>/dev/null
+}
+
+run_check() {
+    detect_locker
+    printf '%s\n' "$LOCKER_BIN"
+}
+
+run_now() {
+    validate_runtime_dir
+
+    if (( DRY_RUN )); then
+        detect_locker
+        resolve_wallpaper
+        build_locker_cmd
+        print_cmd "${LOCKER_CMD[@]}"
+        return 0
+    fi
+
+    if ! command -v flock >/dev/null 2>&1; then
+        err "flock (util-linux) is required for single-instance locking"
+        return 1
+    fi
+
+    local lock_file="${RUNTIME_DIR}/lume-lock.lock"
+    check_lock_file_safe "$lock_file"
+
+    local old_umask=""
+    old_umask=$(umask)
+    umask 077
+    exec 9>"$lock_file"
+    umask "$old_umask"
+
+    if ! flock -n 9; then
+        # Another instance already holds the lock; exit cleanly without
+        # spawning a duplicate locker.
+        exit 0
+    fi
+
+    detect_locker
+    resolve_wallpaper
+    build_locker_cmd
+
+    if (( DETACH )); then
+        local locker_pid="" wait_sec="" rc=0
+        if command -v setsid >/dev/null 2>&1; then
+            setsid -w "${LOCKER_CMD[@]}" </dev/null >/dev/null 2>&1 8>&- &
+        else
+            "${LOCKER_CMD[@]}" </dev/null >/dev/null 2>&1 8>&- &
+        fi
+        locker_pid=$!
+        # Release our copy of FD 9 only after spawning so the locker keeps the
+        # flock continuously held until it exits.
+        exec 9>&-
+        wait_sec="${LUME_LOCK_DETACH_WAIT:-0.3}"
+        sleep "$wait_sec" 2>/dev/null || true
+        if ! is_pid_running "$locker_pid"; then
+            wait "$locker_pid" || rc=$?
+            exit "$rc"
+        fi
+        disown "$locker_pid" 2>/dev/null || true
+        exit 0
+    fi
+
+    # Replace this shell so the locker holds FD 9 directly for its full
+    # lifetime without leaving an idle wrapper process behind.
+    exec "${LOCKER_CMD[@]}" 8>&-
+}
+
+resolve_logind_session_path() {
+    local gdbus_bin=$1 out=""
+    if [[ -n "${XDG_SESSION_ID:-}" ]]; then
+        out=$("$gdbus_bin" call --system \
+            --dest org.freedesktop.login1 \
+            --object-path /org/freedesktop/login1 \
+            --method org.freedesktop.login1.Manager.GetSession \
+            "$XDG_SESSION_ID" 2>/dev/null || true)
+    fi
+    if [[ -z "$out" ]]; then
+        out=$("$gdbus_bin" call --system \
+            --dest org.freedesktop.login1 \
+            --object-path /org/freedesktop/login1 \
+            --method org.freedesktop.login1.Manager.GetSessionByPID \
+            "$$" 2>/dev/null || true)
+    fi
+    if [[ "$out" =~ \'(/org/freedesktop/login1/session/[^\']+)\' ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+    fi
+}
+
+cleanup_gdbus() {
+    if [[ -n "${_GDBUS_MON_PID:-}" ]]; then
+        kill "$_GDBUS_MON_PID" 2>/dev/null || true
+        wait "$_GDBUS_MON_PID" 2>/dev/null || true
+        _GDBUS_MON_PID=""
+    fi
+    exec 7<&- 2>/dev/null || true
+}
+
+run_gdbus_listener() {
+    local gdbus_bin=$1 self=$2
+    local session_path=""
+    session_path=$(resolve_logind_session_path "$gdbus_bin")
+    if [[ -z "$session_path" ]]; then
+        err "warning: could not determine active logind session path; matching any Lock signal"
+    fi
+
+    _GDBUS_MON_PID=""
+    trap 'cleanup_gdbus; exit 0' TERM INT HUP
+    trap 'cleanup_gdbus' EXIT
+
+    exec 7< <(exec "$gdbus_bin" monitor --system --dest org.freedesktop.login1 8>&-)
+    _GDBUS_MON_PID=$!
+
+    local line=""
+    while IFS= read -r line <&7; do
+        if [[ "$line" == *"org.freedesktop.login1.Session.Lock"* ]]; then
+            if [[ -z "$session_path" || "$line" == "${session_path}:"* ]]; then
+                "$self" --now --detach 8>&- || true
+            fi
+        elif [[ "$line" == *"org.freedesktop.login1.Manager.PrepareForSleep (true,"* ]]; then
+            "$self" --now --detach 8>&- || true
+        fi
+    done
+
+    cleanup_gdbus
+    trap - EXIT TERM INT HUP
+}
+
+run_listen() {
+    validate_runtime_dir
+
+    local self="" lock_cmd="" swayidle_bin="" gdbus_bin=""
+    self=$(resolve_self)
+    printf -v lock_cmd '%q --now --detach 8>&-' "$self"
+    swayidle_bin=$(type -P swayidle 2>/dev/null || true)
+    gdbus_bin=$(type -P gdbus 2>/dev/null || true)
+
+    if (( DRY_RUN )); then
+        if [[ -n "$swayidle_bin" ]]; then
+            print_cmd "$swayidle_bin" -w lock "$lock_cmd" before-sleep "$lock_cmd"
+            return 0
+        elif [[ -n "$gdbus_bin" ]]; then
+            print_cmd "$gdbus_bin" monitor --system --dest org.freedesktop.login1
+            return 0
+        else
+            err "neither swayidle nor gdbus found in PATH for --listen mode"
+            return 1
+        fi
+    fi
+
+    if ! command -v flock >/dev/null 2>&1; then
+        err "flock (util-linux) is required for --listen single-instance locking"
+        return 1
+    fi
+
+    local listen_lock="${RUNTIME_DIR}/lume-lock-listen.lock"
+    check_lock_file_safe "$listen_lock"
+
+    local old_umask=""
+    old_umask=$(umask)
+    umask 077
+    exec 8>"$listen_lock"
+    umask "$old_umask"
+
+    if ! flock -n 8; then
+        err "lock listener already running"
+        exit 0
+    fi
+
+    # Warn early without failing so the listener stays active and begins
+    # locking as soon as a supported locker is installed.
+    if ! detect_locker >/dev/null 2>&1; then
+        err "warning: no supported Wayland screen locker found yet; install swaylock, hyprlock, or gtklock"
+    fi
+
+    if [[ -n "$swayidle_bin" ]]; then
+        exec "$swayidle_bin" -w \
+            lock "$lock_cmd" \
+            before-sleep "$lock_cmd"
+    elif [[ -n "$gdbus_bin" ]]; then
+        run_gdbus_listener "$gdbus_bin" "$self"
+    else
+        err "neither swayidle nor gdbus found in PATH for --listen mode"
+        return 1
+    fi
+}
+
+parse_args() {
+    while (( $# > 0 )); do
+        case "$1" in
+            --now)
+                MODE="now"
+                ;;
+            --listen)
+                MODE="listen"
+                ;;
+            --check)
+                MODE="check"
+                ;;
+            --dry-run)
+                DRY_RUN=1
+                ;;
+            --detach)
+                DETACH=1
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                err "unknown option: $1"
+                usage >&2
+                exit 2
+                ;;
+        esac
+        shift
+    done
+}
+
+main() {
+    parse_args "$@"
+    case "$MODE" in
+        check)  run_check ;;
+        listen) run_listen ;;
+        now)    run_now ;;
+    esac
+}
+
+main "$@"
