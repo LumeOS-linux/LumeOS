@@ -5,6 +5,7 @@ After=graphical-session.target
 
 [Service]
 Type=simple
+Slice=lume-ui.slice
 ExecStart=%h/.local/bin/lume-bar
 Restart=on-failure
 RestartSec=2
