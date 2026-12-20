@@ -331,7 +331,142 @@ elif command -v swayidle >/dev/null 2>&1; then
     _spawn "$LOGDIR/idle.log" swayidle -w timeout 600 'loginctl lock-session'
 fi
 
-# 4. Core LumeOS daemons & shell
+# 4. Core LumeOS daemons & shell (isolated in lume-ui.slice)
+SYSTEMD_RUN="$(command -v systemd-run 2>/dev/null || true)"
+if [[ -z "$SYSTEMD_RUN" && -x /usr/bin/systemd-run ]]; then
+    SYSTEMD_RUN=/usr/bin/systemd-run
+fi
+_UI_PIDS=()
+_UI_LOGS=()
+_UI_ARG_OFF=()
+_UI_ARG_LEN=()
+_UI_ARGV=()
+
+_spawn_append() {
+    local log=$1
+    shift
+    if [[ -n "$SETPRIV" ]]; then
+        "$SETPRIV" --pdeathsig=KILL -- "$@" >>"$log" 2>&1 &
+    else
+        "$@" >>"$log" 2>&1 &
+    fi
+    SESSION_PIDS+=("$!")
+}
+
+# Spawn a desktop-shell UI daemon inside lume-ui.slice (MemorySwapMax=0) via
+# systemd-run --user --scope --slice=lume-ui.slice --collect. Because --scope
+# execs the target in the same process, PR_SET_PDEATHSIG=SIGKILL and PPid == $$
+# remain intact. Falls back to direct _spawn if systemd-run is unavailable,
+# fails, or hangs.
+_spawn_ui() {
+    local log=$1
+    shift
+    if [[ -n "$SYSTEMD_RUN" && -S "${XDG_RUNTIME_DIR:-}/systemd/private" ]]; then
+        local -x SYSTEMD_BUS_TIMEOUT="${LUME_UI_SLICE_BUS_TIMEOUT:-500ms}"
+        _UI_ARG_OFF+=("${#_UI_ARGV[@]}")
+        _UI_ARG_LEN+=("$#")
+        _UI_ARGV+=("$@")
+        _UI_LOGS+=("$log")
+        _spawn "$log" "$SYSTEMD_RUN" --user --scope --slice=lume-ui.slice --collect --quiet -- "$@"
+        _UI_PIDS+=("${SESSION_PIDS[-1]}")
+    else
+        _spawn "$log" "$@"
+    fi
+}
+
+_is_pending_systemd_run() {
+    local pid=$1 arg="" saw_any=0
+    _is_live_own_child "$pid" || return 1
+    {
+        while IFS= read -r -d "" arg || [[ -n "$arg" ]]; do
+            saw_any=1
+            case "$arg" in
+                "--slice=lume-ui.slice"|"$0") return 0 ;;
+            esac
+        done < "/proc/$pid/cmdline"
+    } 2>/dev/null
+    # Empty cmdline means mid-fork/mid-exit; "$0" means the forked subshell
+    # has not yet exec'd setpriv/systemd-run: keep polling.
+    (( saw_any == 0 ))
+}
+
+_wait_ui_scope_entered() {
+    local pid=$1 i
+    # Bounded wait (max 50 ms: 10 * 5 ms) so lume-bar enters lume-ui.slice
+    # without D-Bus contention, yet a hung systemd-run never holds back the
+    # other UI daemons.
+    for (( i = 0; i < 10; i++ )); do
+        _is_pending_systemd_run "$pid" || return 0
+        sleep 0.005 || true
+    done
+}
+
+_systemd_run_failed_log() {
+    local log=$1 line=""
+    {
+        while IFS= read -r line; do
+            case "$line" in
+                *"Failed to "*|*"systemd-run:"*) return 0 ;;
+            esac
+        done < "$log"
+    } 2>/dev/null
+    return 1
+}
+
+_watch_ui_slice_fallbacks() {
+    (( ${#_UI_PIDS[@]} == 0 )) && return 0
+    local ticks="${LUME_UI_SLICE_TICKS:-50}"
+    local i idx pid log rc off len
+    local done_flags=()
+    for (( idx = 0; idx < ${#_UI_PIDS[@]}; idx++ )); do
+        done_flags+=(0)
+    done
+
+    for (( i = 0; i <= ticks; i++ )); do
+        local pending=0
+        for (( idx = 0; idx < ${#_UI_PIDS[@]}; idx++ )); do
+            (( done_flags[idx] )) && continue
+            pid="${_UI_PIDS[idx]}"
+            log="${_UI_LOGS[idx]}"
+            if _is_pending_systemd_run "$pid"; then
+                if (( i == ticks )); then
+                    kill -KILL "$pid" 2>/dev/null || true
+                    wait "$pid" 2>/dev/null || true
+                    off="${_UI_ARG_OFF[idx]}"
+                    len="${_UI_ARG_LEN[idx]}"
+                    printf 'lume-session-comp: systemd-run timed out for %s, falling back to direct spawn\n' "${_UI_ARGV[off]}" >>"$log" 2>/dev/null || true
+                    _spawn_append "$log" "${_UI_ARGV[@]:off:len}"
+                    done_flags[idx]=1
+                else
+                    pending=1
+                fi
+            elif _is_live_own_child "$pid"; then
+                done_flags[idx]=1
+            else
+                rc=0
+                wait "$pid" 2>/dev/null || rc=$?
+                if _systemd_run_failed_log "$log" || { [[ ! -s "$log" ]] && (( rc != 0 )); }; then
+                    off="${_UI_ARG_OFF[idx]}"
+                    len="${_UI_ARG_LEN[idx]}"
+                    printf 'lume-session-comp: systemd-run failed (rc=%s) for %s, falling back to direct spawn\n' "$rc" "${_UI_ARGV[off]}" >>"$log" 2>/dev/null || true
+                    _spawn_append "$log" "${_UI_ARGV[@]:off:len}"
+                fi
+                done_flags[idx]=1
+            fi
+        done
+        (( pending == 0 )) && break
+        sleep 0.01 || true
+    done
+}
+
+# Start lume-bar first and wait up to 50 ms for it to enter lume-ui.slice so
+# launcherd and launcher-ui do not serialize ahead of it on systemd --user.
+if command -v lume-bar >/dev/null 2>&1; then
+    _spawn_ui "$LOGDIR/bar.log" lume-bar
+    if (( ${#_UI_PIDS[@]} > 0 )); then
+        _wait_ui_scope_entered "${_UI_PIDS[-1]}"
+    fi
+fi
 if _launcherd_bin="$(command -v lume-launcherd 2>/dev/null)" && [[ -n "$_launcherd_bin" ]]; then
     # lume-launcherd does not connect to Wayland, so an older binary can
     # survive logout and hold $XDG_RUNTIME_DIR/lume-launcher.sock (causing the
@@ -339,7 +474,7 @@ if _launcherd_bin="$(command -v lume-launcherd 2>/dev/null)" && [[ -n "$_launche
     # lume-launcherd running a different binary (verified per-PID via
     # /proc/<pid>/exe, never by loose process name; SIGTERM, wait up to 1 s)
     # inside the tied child before exec'ing serve so lume-bar is never delayed.
-    _spawn "$LOGDIR/launcherd.log" "${BASH:-bash}" -c '
+    _spawn_ui "$LOGDIR/launcherd.log" "${BASH:-bash}" -c '
         session_pid=$1
         new_bin=$2
         want_xrd="${XDG_RUNTIME_DIR:-/tmp}"
@@ -407,10 +542,7 @@ if _launcherd_bin="$(command -v lume-launcherd 2>/dev/null)" && [[ -n "$_launche
     ' _ "$$" "$_launcherd_bin"
 fi
 if command -v lume-launcher-ui >/dev/null 2>&1; then
-    _spawn "$LOGDIR/launcher-ui.log" lume-launcher-ui
-fi
-if command -v lume-bar >/dev/null 2>&1; then
-    _spawn "$LOGDIR/bar.log" lume-bar
+    _spawn_ui "$LOGDIR/launcher-ui.log" lume-launcher-ui
 fi
 
 # 5. Clipboard history watchers (Super+V via cliphist)
@@ -418,6 +550,8 @@ if command -v wl-paste >/dev/null 2>&1 && command -v cliphist >/dev/null 2>&1; t
     _spawn "$LOGDIR/cliphist-text.log" wl-paste --type text --watch cliphist store
     _spawn "$LOGDIR/cliphist-image.log" wl-paste --type image --watch cliphist store
 fi
+
+_watch_ui_slice_fallbacks
 
 # Keep session child alive while compositor runs
 wait

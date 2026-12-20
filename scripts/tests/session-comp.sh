@@ -247,9 +247,9 @@ try:
             "polkit.log",
             "wallpaper.log",
             "idle.log",
+            "bar.log",
             "launcherd.log",
             "launcher-ui.log",
-            "bar.log",
             "cliphist-text.log",
             "cliphist-image.log",
         )
@@ -851,6 +851,162 @@ while True:
     assert_all_dead(pids, "same_launcherd")
     assert is_alive(same_proc.pid), "same-binary lume-launcherd was killed on session exit"
     print("[OK] same-binary lume-launcherd kept untouched, only 1 alive")
+
+    # 9. lume-ui.slice scoping (bar first with 50 ms cap, launcherd + launcher-ui
+    #    afterward, PPid + pdeathsig preserved, failure + hang fallbacks, and real
+    #    systemd-run verification when available).
+    ui_socks = []
+
+    def ppid_of(pid: int) -> int:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("PPid:"):
+                return int(line.split()[1])
+        raise AssertionError(f"no PPid for {pid}")
+
+    def setup_ui_slice_case(name: str, srun_mode: str = "exec", real_srun: bool = False):
+        inner_u, env_u, rec_u, run_u = make_env(name, mode="stay")
+        fbin_u = work / name / "bin"
+        sd_dir = run_u / "systemd"
+        sd_dir.mkdir(exist_ok=True)
+        if real_srun:
+            real_xrd = Path(f"/run/user/{os.getuid()}")
+            (sd_dir / "private").symlink_to(real_xrd / "systemd" / "private")
+            if (real_xrd / "bus").exists():
+                (run_u / "bus").symlink_to(real_xrd / "bus")
+                env_u["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={real_xrd / 'bus'}"
+            (fbin_u / "systemd-run").symlink_to(shutil.which("systemd-run"))
+        else:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.bind(str(sd_dir / "private"))
+            ui_socks.append(s)
+            srun_bin = fbin_u / "systemd-run"
+            if srun_mode == "exec":
+                srun_bin.write_text(
+                    f"""#!/usr/bin/env bash
+flags=()
+while [[ $# -gt 0 ]]; do
+    if [[ "$1" == "--" ]]; then shift; break; fi
+    flags+=("$1")
+    shift
+done
+printf "%s -- %s %s\\n" "${{flags[*]}}" "${{1:-}}" "${{!#}}" >> "{rec_u}/srun.log"
+exec "$@"
+"""
+                )
+            elif srun_mode == "fail_msg":
+                srun_bin.write_text(
+                    f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{rec_u}/srun.log"\necho "Failed to start transient scope unit" >&2\nexit 1\n'
+                )
+            elif srun_mode == "fail_silent":
+                srun_bin.write_text(
+                    f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{rec_u}/srun.log"\nexit 1\n'
+                )
+            elif srun_mode == "hang_bar_only":
+                srun_bin.write_text(
+                    f"""#!/usr/bin/env bash
+printf "%s\\n" "$*" >> "{rec_u}/srun.log"
+while [[ $# -gt 0 ]]; do
+    if [[ "$1" == "--" ]]; then shift; break; fi
+    shift
+done
+if [[ "${{1:-}}" == "lume-bar" ]]; then
+    setpriv --pdeathsig=KILL -- sleep 30
+fi
+exec "$@"
+"""
+                )
+            srun_bin.chmod(0o755)
+        return inner_u, env_u, rec_u, run_u
+
+    # 9a. Stub systemd-run: bar first, only the 3 UI daemons scoped, PPid + SIGTERM + SIGKILL
+    for sig_name, sig in (("SIGTERM", signal.SIGTERM), ("SIGKILL", signal.SIGKILL)):
+        inner, env, rec, _ = setup_ui_slice_case(f"uislice_stub_{sig_name.lower()}", srun_mode="exec")
+        proc = subprocess.Popen([str(inner)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=reset_signals)
+        pids = wait_for_pids(rec / "pids.log", 8)
+        srun_lines = (rec / "srun.log").read_text().splitlines()
+        assert len(srun_lines) == 3, f"expected 3 systemd-run calls, got {srun_lines}"
+        assert srun_lines[0] == "--user --scope --slice=lume-ui.slice --collect --quiet -- lume-bar lume-bar", (
+            f"lume-bar must enter lume-ui.slice first, got {srun_lines}"
+        )
+        assert any("--slice=lume-ui.slice" in l and "lume-launcher-ui" in l for l in srun_lines[1:])
+        assert any("--slice=lume-ui.slice" in l and "lume-launcherd" in l for l in srun_lines[1:])
+        for p, desc in pids:
+            assert ppid_of(p) == proc.pid, f"PPid mismatch for {desc}: {ppid_of(p)} != {proc.pid}"
+        proc.send_signal(sig)
+        if sig == signal.SIGTERM:
+            _, err = proc.communicate(timeout=5)
+            assert err == "", f"unexpected stderr: {err!r}"
+        else:
+            proc.wait(timeout=5)
+        assert_all_dead(pids, f"uislice_stub_{sig_name}")
+    print("[OK] lume-ui.slice stub (SIGTERM + SIGKILL): bar first, only 3 UI daemons scoped, PPid==inner")
+
+    # 9b. Failure fallbacks (explicit error + silent exit 1)
+    for mode in ("fail_msg", "fail_silent"):
+        inner, env, rec, run = setup_ui_slice_case(f"uislice_{mode}", srun_mode=mode)
+        proc = subprocess.Popen([str(inner)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=reset_signals)
+        pids = wait_for_pids(rec / "pids.log", 8)
+        for p, desc in pids:
+            assert ppid_of(p) == proc.pid, f"fallback PPid broken for {desc}"
+        assert "falling back to direct spawn" in (run / "lume-session" / "bar.log").read_text()
+        proc.send_signal(signal.SIGKILL)
+        proc.wait(timeout=5)
+        assert_all_dead(pids, f"uislice_{mode}")
+    print("[OK] lume-ui.slice failure fallbacks (fail_msg + fail_silent): all 3 UI daemons started directly and reaped")
+
+    # 9c. Hung systemd-run on lume-bar: 50 ms cap lets launcherd + launcher-ui start
+    #     promptly, then fallback starts lume-bar directly after LUME_UI_SLICE_TICKS.
+    inner, env, rec, run = setup_ui_slice_case("uislice_hang_bar", srun_mode="hang_bar_only")
+    env["LUME_UI_SLICE_TICKS"] = "35"  # 350 ms fallback cap, clearly > 50 ms bar-wait cap
+    t0 = time.monotonic()
+    proc = subprocess.Popen([str(inner)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=reset_signals)
+    # launcherd and launcher-ui must start well before the 350 ms bar fallback triggers!
+    others_dt = None
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        pf = rec / "pids.log"
+        if pf.exists():
+            txt = pf.read_text()
+            if " lume-launcherd " in txt and " lume-launcher-ui " in txt:
+                others_dt = time.monotonic() - t0
+                break
+        time.sleep(0.01)
+    assert others_dt is not None, "launcherd and launcher-ui never started"
+    assert others_dt < 0.25, f"hung bar systemd-run held back launcherd/launcher-ui ({others_dt:.3f}s)"
+    pids = wait_for_pids(rec / "pids.log", 8, timeout=4.0)
+    assert "timed out" in (run / "lume-session" / "bar.log").read_text()
+    for p, desc in pids:
+        assert ppid_of(p) == proc.pid, f"hang fallback PPid broken for {desc}"
+    proc.send_signal(signal.SIGTERM)
+    _, err = proc.communicate(timeout=5)
+    assert err == "", f"unexpected stderr on hang fallback: {err!r}"
+    assert_all_dead(pids, "uislice_hang_bar")
+    print(f"[OK] lume-ui.slice 50ms cap + hang fallback: launcherd/launcher-ui up in {others_dt*1000:.0f}ms, hung bar fell back cleanly")
+
+    # 9d. Real systemd-run --user --scope --slice=lume-ui.slice when user manager is live
+    if Path(f"/run/user/{os.getuid()}/systemd/private").exists() and shutil.which("systemd-run"):
+        inner, env, rec, _ = setup_ui_slice_case("uislice_real", real_srun=True)
+        proc = subprocess.Popen([str(inner)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=reset_signals)
+        pids = wait_for_pids(rec / "pids.log", 8, timeout=5.0)
+        ui_names = {"lume-bar", "lume-launcherd", "lume-launcher-ui"}
+        for p, desc in pids:
+            dname = desc.split()[0]
+            assert ppid_of(p) == proc.pid, f"real systemd-run broke PPid for {dname}"
+            cg = Path(f"/proc/{p}/cgroup").read_text().strip()
+            if dname in ui_names:
+                assert "/lume-ui.slice/" in cg and cg.endswith(".scope"), f"{dname} not in lume-ui.slice: {cg}"
+            else:
+                assert "/lume-ui.slice/" not in cg, f"non-UI daemon {dname} leaked into lume-ui.slice: {cg}"
+        proc.send_signal(signal.SIGKILL)
+        proc.wait(timeout=5)
+        assert_all_dead(pids, "uislice_real_SIGKILL")
+        print("[OK] real systemd-run: bar/launcherd/launcher-ui in lume-ui.slice/*.scope, others outside, PPid==inner, SIGKILL reaped all 8")
+
+    for s in ui_socks:
+        try:
+            s.close()
+        except Exception:
+            pass
 
     print("ALL SESSION TESTS PASSED")
 finally:
