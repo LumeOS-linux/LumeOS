@@ -71,12 +71,11 @@ pub fn client_command(cmd: &str) {
         }
         Err(_) if cmd == "toggle" || cmd == "open" => {
             if let Ok(exe) = std::env::current_exe() {
-                let _ = std::process::Command::new("setsid")
-                    .arg("-f")
-                    .arg(exe)
-                    .arg("--open")
-                    .stdin(std::process::Stdio::null())
-                    .status();
+                lume_shell_core::detached::start_transient_in_slice(
+                    lume_shell_core::detached::UI_SLICE,
+                    &exe.to_string_lossy(),
+                    ["--open"],
+                );
             }
         }
         Err(_) => {}
@@ -202,15 +201,9 @@ fn is_query_json(msg: &str) -> bool {
 
 fn start_launcherd() {
     let home = std::env::var("HOME").unwrap_or_default();
-    let bin = format!("{home}/.local/bin/lume-launcherd");
-    let _ = std::process::Command::new("setsid")
-        .arg("-f")
-        .arg(bin)
-        .arg("serve")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    let local_bin = format!("{home}/.local/bin/lume-launcherd");
+    let bin = if std::path::Path::new(&local_bin).exists() { local_bin } else { "lume-launcherd".to_string() };
+    lume_shell_core::detached::launch_in_slice(lume_shell_core::detached::UI_SLICE, &bin, ["serve"]);
 }
 
 /// One Hyprland dispatch over the request socket (no hyprctl process).

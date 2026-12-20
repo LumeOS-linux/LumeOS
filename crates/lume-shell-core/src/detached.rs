@@ -20,6 +20,12 @@ use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Default slice for user applications and helper commands (normal swap).
+pub const APP_SLICE: &str = "app.slice";
+
+/// Slice for LumeOS desktop shell UI helpers (`MemorySwapMax=0`, no `MemoryMax`).
+pub const UI_SLICE: &str = "lume-ui.slice";
+
 /// How a command ended, and what it had written by then.
 #[derive(Debug)]
 pub struct Finished {
@@ -51,7 +57,7 @@ fn read_back(mut file: File) -> String {
 }
 
 /// Whether the user's systemd is there to own a scope.
-fn has_user_manager() -> bool {
+pub fn has_user_manager() -> bool {
     runtime_dir().join("systemd/private").exists()
 }
 
@@ -63,18 +69,50 @@ fn scope_failed(done: &io::Result<Finished>) -> bool {
     }
 }
 
-/// Runs `program` in its own transient scope, `input` on its stdin, and returns
-/// when IT ends, whatever it leaves running. Without a user systemd (or if the
-/// scope is refused) it runs as a plain child: the capture still works.
+fn scope_args<'a>(slice: &str, program: &'a str, args: &[&'a str]) -> Vec<String> {
+    let mut all = Vec::with_capacity(args.len() + 7);
+    all.push("--user".to_string());
+    all.push("--scope".to_string());
+    all.push(format!("--slice={slice}"));
+    all.push("--collect".to_string());
+    all.push("--quiet".to_string());
+    all.push("--".to_string());
+    all.push(program.to_string());
+    all.extend(args.iter().map(|a| (*a).to_string()));
+    all
+}
+
+fn scope_os_args(slice: &str, program: &str, args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    let mut all: Vec<std::ffi::OsString> = Vec::with_capacity(args.len() + 7);
+    all.push("--user".into());
+    all.push("--scope".into());
+    all.push(format!("--slice={slice}").into());
+    all.push("--collect".into());
+    all.push("--quiet".into());
+    all.push("--".into());
+    all.push(program.into());
+    all.extend(args.iter().cloned());
+    all
+}
+
+/// Runs `program` in a transient scope inside `APP_SLICE` (`app.slice`), with
+/// `input` on its stdin, and returns when IT ends, whatever it leaves running.
+/// Without a user systemd (or if the scope is refused) it runs as a plain child.
 pub async fn run(program: &str, args: &[&str], input: &[u8]) -> io::Result<Finished> {
+    run_in_slice(APP_SLICE, program, args, input).await
+}
+
+/// Runs `program` in a transient scope inside `slice` (e.g. `APP_SLICE` or
+/// `UI_SLICE`), with `input` on its stdin, returning when IT ends.
+pub async fn run_in_slice(slice: &str, program: &str, args: &[&str], input: &[u8]) -> io::Result<Finished> {
     if has_user_manager() {
-        let mut all = vec!["--user", "--scope", "--collect", "--quiet", "--", program];
-        all.extend_from_slice(args);
-        let done = spawn("systemd-run", &all, input).await;
+        let owned = scope_args(slice, program, args);
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let done = spawn("systemd-run", &refs, input).await;
         if !scope_failed(&done) {
             return done;
         }
-        eprintln!("detached: no scope for {program}, running it inside the bar's: {done:?}");
+        eprintln!("detached: no scope in {slice} for {program}, running it inside the caller's: {done:?}");
     }
     spawn(program, args, input).await
 }
@@ -96,24 +134,35 @@ fn only_stdio(cmd: &mut tokio::process::Command) {
     }
 }
 
-/// Starts `program` in its own scope and returns at once: for what the bar
-/// launches and forgets (an app, `xdg-open`, a `wl-copy` that serves the
-/// clipboard). A thread waits for it; a failure goes to stderr (the journal).
+/// Starts `program` in its own transient scope inside `APP_SLICE` (`app.slice`)
+/// and returns at once: for user applications, `xdg-open`, terminals, and
+/// helpers that must never inherit `lume-ui.slice`.
 pub fn launch<I, S>(program: &str, args: I)
 where
     I: IntoIterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
+    launch_in_slice(APP_SLICE, program, args);
+}
+
+/// Starts `program` in its own transient scope inside `slice` and returns at
+/// once. Use `UI_SLICE` ONLY for LumeOS desktop shell UI helpers
+/// (`lume-settings`, `lume-launchpad`, `lume-monitor`, `lume-launcher-ui`,
+/// `lume-launcherd`); user apps must use [`launch`] (`APP_SLICE`).
+pub fn launch_in_slice<I, S>(slice: &str, program: &str, args: I)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let slice = slice.to_string();
     let program = program.to_string();
     let args: Vec<std::ffi::OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
     let spawned = std::thread::Builder::new().name("lume-launch".into()).spawn(move || {
         let done = if has_user_manager() {
-            let mut all: Vec<std::ffi::OsString> =
-                ["--user", "--scope", "--collect", "--quiet", "--", &program].iter().map(Into::into).collect();
-            all.extend(args.iter().cloned());
+            let all = scope_os_args(&slice, &program, &args);
             let done = launch_blocking("systemd-run".as_ref(), &all);
             if scope_failed(&done) {
-                eprintln!("detached: no scope for {program}, launching it inside the bar's: {done:?}");
+                eprintln!("detached: no scope in {slice} for {program}, launching it inside the caller's: {done:?}");
                 launch_blocking(program.as_ref(), &args)
             } else {
                 done
@@ -129,6 +178,42 @@ where
     if let Err(err) = spawned {
         eprintln!("detached: no thread to launch with: {err}");
     }
+}
+
+/// Starts a short-lived CLI handoff (e.g. `lume-launcher-ui --open`) as a
+/// transient user service in `slice` without blocking for the target to exit,
+/// so the calling CLI process can exit right away without killing a launch
+/// thread. Falls back to `setsid -f` when systemd --user is unavailable.
+pub fn start_transient_in_slice<I, S>(slice: &str, program: &str, args: I)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+    if has_user_manager() {
+        let ok = std::process::Command::new("systemd-run")
+            .args(["--user", "--collect", "--quiet", "--no-block"])
+            .arg(format!("--slice={slice}"))
+            .arg("--")
+            .arg(program)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok {
+            return;
+        }
+    }
+    let _ = std::process::Command::new("setsid")
+        .arg("-f")
+        .arg(program)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 fn launch_blocking(program: &std::ffi::OsStr, args: &[std::ffi::OsString]) -> io::Result<Finished> {
@@ -310,6 +395,75 @@ mod tests {
         }
         let done = run("cat", &["/proc/self/cgroup"], b"").await.unwrap();
         assert!(done.stdout.trim_end().ends_with(".scope"), "{done:?}");
+        assert!(done.stdout.contains("/app.slice/"), "default run must land in app.slice: {done:?}");
+        assert!(!done.stdout.contains("/lume-ui.slice/"), "default run leaked into lume-ui.slice: {done:?}");
         assert_ne!(done.stdout, std::fs::read_to_string("/proc/self/cgroup").unwrap());
+    }
+
+    #[test]
+    fn scope_args_select_explicit_slice() {
+        let app = scope_args(APP_SLICE, "firefox", &["--new-window"]);
+        assert!(app.contains(&"--slice=app.slice".to_string()), "{app:?}");
+        assert_eq!(app.last().map(String::as_str), Some("--new-window"));
+
+        let ui = scope_os_args(UI_SLICE, "lume-settings", &["power".into()]);
+        assert!(ui.iter().any(|a| a == "--slice=lume-ui.slice"), "{ui:?}");
+        assert_eq!(ui.last().and_then(|s| s.to_str()), Some("power"));
+    }
+
+    #[tokio::test]
+    async fn launch_and_run_respect_selected_slice_and_never_inherit_ui_slice() {
+        if !has_user_manager() {
+            eprintln!("no user systemd here: nothing to check");
+            return;
+        }
+        // UI_SLICE explicitly places the child in lume-ui.slice.
+        let ui = run_in_slice(UI_SLICE, "cat", &["/proc/self/cgroup"], b"").await.unwrap();
+        assert!(ui.status.success(), "{ui:?}");
+        assert!(ui.stdout.contains("/lume-ui.slice/"), "expected lume-ui.slice: {ui:?}");
+
+        // Even when called FROM a process running inside lume-ui.slice,
+        // `detached::launch` must move the spawned user command into app.slice.
+        let exe = std::env::current_exe().unwrap();
+        let mark = runtime_dir().join(format!("lume-slice-escape-{}.cgroup", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        let status = std::process::Command::new("systemd-run")
+            .args(["--user", "--scope", "--slice=lume-ui.slice", "--collect", "--quiet"])
+            .arg(format!("--setenv=LUME_SLICE_MARK={}", mark.display()))
+            .arg("--")
+            .arg(&exe)
+            .args(["--exact", "detached::tests::launch_user_app_from_ui_slice", "--ignored", "--test-threads=1"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "helper failed: {status}");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (!mark.exists() || std::fs::metadata(&mark).is_ok_and(|m| m.len() == 0))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let child_cg = std::fs::read_to_string(&mark).unwrap_or_default();
+        let _ = std::fs::remove_file(&mark);
+        assert!(
+            child_cg.contains("/app.slice/") && !child_cg.contains("/lume-ui.slice/"),
+            "user app launched from lume-ui.slice leaked cgroup: {child_cg:?}"
+        );
+    }
+
+    /// Run inside `lume-ui.slice` by `launch_and_run_respect_selected_slice_and_never_inherit_ui_slice`.
+    #[test]
+    #[ignore]
+    fn launch_user_app_from_ui_slice() {
+        let Some(mark) = std::env::var_os("LUME_SLICE_MARK") else { return };
+        let self_cg = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        assert!(self_cg.contains("/lume-ui.slice/"), "caller not in lume-ui.slice: {self_cg}");
+        launch("sh", ["-c".as_ref(), "cat /proc/self/cgroup > \"$1\"".as_ref(), "sh".as_ref(), mark.as_os_str()]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (!std::path::Path::new(&mark).exists()
+            || std::fs::metadata(&mark).is_ok_and(|m| m.len() == 0))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

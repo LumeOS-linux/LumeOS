@@ -126,20 +126,39 @@ pub fn roomy() -> bool {
     *ROOMY
 }
 
-/// Starts the Launchpad hidden, detached. Nothing happens if it already runs.
+fn local_or_path(name: &str) -> String {
+    let installed = PathBuf::from(format!("{}/.local/bin/{name}", home()));
+    if installed.exists() {
+        installed.to_string_lossy().into_owned()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Starts the Launchpad hidden in `lume-ui.slice`. Nothing happens if it already runs.
 pub fn prewarm_launchpad() {
-    let installed = PathBuf::from(format!("{}/.local/bin/lume-launchpad", home()));
-    let bin = if installed.exists() { installed } else { PathBuf::from("lume-launchpad") };
-    crate::detached::launch(&bin.to_string_lossy(), [] as [&str; 0]);
+    let bin = local_or_path("lume-launchpad");
+    crate::detached::launch_in_slice(crate::detached::UI_SLICE, &bin, [] as [&str; 0]);
+}
+
+/// Toggles the Launchpad (starting it in `lume-ui.slice` if not yet running).
+pub fn toggle_launchpad() {
+    let bin = local_or_path("lume-launchpad");
+    crate::detached::launch_in_slice(crate::detached::UI_SLICE, &bin, ["toggle"]);
+}
+
+/// Toggles the Launcher (starting it in `lume-ui.slice` if not yet running).
+pub fn toggle_launcher() {
+    let bin = local_or_path("lume-launcher-ui");
+    crate::detached::launch_in_slice(crate::detached::UI_SLICE, &bin, ["toggle"]);
 }
 
 /// The Settings app at `section` (lume-settings [SECTION]: opens it, or
-/// raises the running one there), detached. By its full path: the graphical
-/// session's PATH has no ~/.local/bin.
+/// raises the running one there), detached in `lume-ui.slice`. By its full
+/// path: the graphical session's PATH has no ~/.local/bin.
 pub fn open_settings(section: &str) {
-    let installed = PathBuf::from(format!("{}/.local/bin/lume-settings", home()));
-    let bin = if installed.exists() { installed } else { PathBuf::from("lume-settings") };
-    crate::detached::launch(&bin.to_string_lossy(), [section]);
+    let bin = local_or_path("lume-settings");
+    crate::detached::launch_in_slice(crate::detached::UI_SLICE, &bin, [section]);
 }
 
 /// `qs ipc call <target> <function> [args]` on the QML shell, detached.

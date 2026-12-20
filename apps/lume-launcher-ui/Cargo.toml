@@ -8,6 +8,7 @@ license = "GPL-3.0-or-later"
 [dependencies]
 libcosmic.workspace = true
 lume-ui.workspace = true
+lume-shell-core = { path = "../../crates/lume-shell-core" }
 lume-wm = { path = "../../crates/lume-wm" }
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "macros", "rt"] }
 serde = { version = "1", features = ["derive"] }

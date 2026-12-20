@@ -1164,13 +1164,7 @@ impl Application for Bar {
                     return Task::batch([
                         boot,
                         run(async {
-                            let home = std::env::var("HOME").unwrap_or_default();
-                            let _ = tokio::process::Command::new(format!("{home}/.local/bin/lume-launcher-ui"))
-                                .arg("toggle")
-                                .stdin(std::process::Stdio::null())
-                                .stdout(std::process::Stdio::null())
-                                .stderr(std::process::Stdio::null())
-                                .spawn();
+                            lume_shell_core::shell::toggle_launcher();
                         }),
                     ]);
                 }
@@ -1204,22 +1198,7 @@ impl Application for Bar {
                 }
                 "pinch_4_in" | "pinch_4_out" => {
                     return run(async {
-                        let home = std::env::var("HOME").unwrap_or_default();
-                        let local = format!("{home}/.local/bin/lume-launchpad");
-                        let spawned = tokio::process::Command::new(&local)
-                            .arg("toggle")
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .spawn();
-                        if spawned.is_err() {
-                            let _ = tokio::process::Command::new("lume-launchpad")
-                                .arg("toggle")
-                                .stdin(std::process::Stdio::null())
-                                .stdout(std::process::Stdio::null())
-                                .stderr(std::process::Stdio::null())
-                                .spawn();
-                        }
+                        lume_shell_core::shell::toggle_launchpad();
                     });
                 }
                 _ => {}
