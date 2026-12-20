@@ -309,6 +309,13 @@ pub async fn run_daemon() -> io::Result<()> {
     }
 
     let config = DiveConfig::load();
+    // lume-comp lets the Dive act only with this file present: the user running the daemon turned
+    // it on, and `"enabled": false` in it turns it off again.
+    if !lume_dive_core::paths::config_path().exists()
+        && let Err(err) = config.save()
+    {
+        log::warn!("cannot write dive.json, so lume-comp will refuse to let the Dive act: {err}");
+    }
     let (events_tx, _) = broadcast::channel::<DaemonEvent>(256);
     let shared = Arc::new(Mutex::new(SharedState::new(config, events_tx)));
 
