@@ -109,13 +109,63 @@ fn write_cosmic_dark_mode(dark: bool) {
     let _ = std::fs::write(&path, if dark { "true\n" } else { "false\n" });
 }
 
-fn gsettings_get(key: &str) -> String {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InterfaceGSettings {
+    dark: bool,
+    ui_font: String,
+    mono_font: String,
+    icon_theme: String,
+    cursor_theme: String,
+    cursor_size: u32,
+}
+
+impl Default for InterfaceGSettings {
+    fn default() -> Self {
+        Self {
+            dark: false,
+            ui_font: String::new(),
+            mono_font: String::new(),
+            icon_theme: String::new(),
+            cursor_theme: String::new(),
+            cursor_size: 24,
+        }
+    }
+}
+
+fn parse_interface_gsettings(raw: &str) -> InterfaceGSettings {
+    let mut out = InterfaceGSettings::default();
+    for line in raw.lines() {
+        let Some(rest) = line.trim().strip_prefix("org.gnome.desktop.interface ") else {
+            continue;
+        };
+        let Some((key, val)) = rest.split_once(' ') else {
+            continue;
+        };
+        let val = val.trim().trim_matches('\'');
+        match key {
+            "color-scheme" => out.dark = val == "prefer-dark",
+            "font-name" => out.ui_font = family(val),
+            "monospace-font-name" => out.mono_font = family(val),
+            "icon-theme" => out.icon_theme = val.to_string(),
+            "cursor-theme" => out.cursor_theme = val.to_string(),
+            "cursor-size" => {
+                if let Ok(n) = val.strip_prefix("uint32 ").unwrap_or(val).trim().parse::<u32>() {
+                    out.cursor_size = n;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn read_interface_gsettings() -> InterfaceGSettings {
     Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", key])
+        .args(["list-recursively", "org.gnome.desktop.interface"])
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_matches('\'').to_string())
+        .map(|o| parse_interface_gsettings(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default()
 }
 
@@ -162,20 +212,34 @@ fn family(font: &str) -> String {
     }
 }
 
-/// Theme directories under the icon roots that hold `marker` (index.theme
-/// for icon themes, a cursors folder for cursor themes).
-fn themes(marker: &str) -> Vec<String> {
+/// Theme directories under the icon roots: `index.theme` marks icon themes
+/// and a `cursors` subfolder marks cursor themes. Single directory pass.
+fn scan_themes() -> (Vec<String>, Vec<String>) {
     let home = std::env::var("HOME").unwrap_or_default();
-    let mut out: Vec<String> = ["/usr/share/icons".to_string(), format!("{home}/.local/share/icons")]
-        .iter()
-        .filter_map(|root| std::fs::read_dir(root).ok())
-        .flat_map(|d| d.flatten())
-        .filter(|e| e.path().join(marker).exists())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    out.sort();
-    out.dedup();
-    out
+    let mut icons = Vec::new();
+    let mut cursors = Vec::new();
+    for root in ["/usr/share/icons".to_string(), format!("{home}/.local/share/icons")] {
+        let Ok(rd) = std::fs::read_dir(root) else { continue };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let has_icon = path.join("index.theme").exists();
+            let has_cursor = path.join("cursors").exists();
+            if has_icon || has_cursor {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if has_icon {
+                    icons.push(name.clone());
+                }
+                if has_cursor {
+                    cursors.push(name);
+                }
+            }
+        }
+    }
+    icons.sort();
+    icons.dedup();
+    cursors.sort();
+    cursors.dedup();
+    (icons, cursors)
 }
 
 fn fonts() -> Vec<String> {
@@ -193,16 +257,25 @@ fn fonts() -> Vec<String> {
 }
 
 fn read_system() -> System {
+    // Run `fc-list : family` in parallel with the single batched `gsettings
+    // list-recursively` call and the icon/cursor directory scan.
+    let (fonts, (gs, (icon_themes, cursor_themes))) = std::thread::scope(|scope| {
+        let fonts_job = scope.spawn(fonts);
+        let gs = read_interface_gsettings();
+        let themes = scan_themes();
+        let fonts = fonts_job.join().unwrap_or_default();
+        (fonts, (gs, themes))
+    });
     System {
-        dark: gsettings_get("color-scheme") == "prefer-dark",
-        fonts: fonts(),
-        icon_themes: themes("index.theme"),
-        cursor_themes: themes("cursors"),
-        ui_font: family(&gsettings_get("font-name")),
-        mono_font: family(&gsettings_get("monospace-font-name")),
-        icon_theme: gsettings_get("icon-theme"),
-        cursor_theme: gsettings_get("cursor-theme"),
-        cursor_size: gsettings_get("cursor-size").parse().unwrap_or(24),
+        dark: gs.dark,
+        fonts,
+        icon_themes,
+        cursor_themes,
+        ui_font: gs.ui_font,
+        mono_font: gs.mono_font,
+        icon_theme: gs.icon_theme,
+        cursor_theme: gs.cursor_theme,
+        cursor_size: gs.cursor_size,
     }
 }
 
@@ -872,7 +945,45 @@ fn write_cosmic_icon_theme(theme: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{px_to_pt, ron_quote, text_size_label};
+    use super::{InterfaceGSettings, parse_interface_gsettings, px_to_pt, ron_quote, text_size_label};
+
+    #[test]
+    fn parse_interface_gsettings_reads_all_fields_and_defaults() {
+        let sample = "\
+org.gnome.desktop.interface color-scheme 'prefer-dark'
+org.gnome.desktop.interface cursor-size 24
+org.gnome.desktop.interface cursor-theme 'MacTahoe-shadow'
+org.gnome.desktop.interface font-name 'SF Pro Text 9.75'
+org.gnome.desktop.interface icon-theme 'WhiteSur-yaru-dark'
+org.gnome.desktop.interface monospace-font-name 'SF Mono 10'
+org.gnome.desktop.wm.preferences theme 'ignored'
+";
+        let got = parse_interface_gsettings(sample);
+        assert_eq!(
+            got,
+            InterfaceGSettings {
+                dark: true,
+                ui_font: "SF Pro Text".into(),
+                mono_font: "SF Mono".into(),
+                icon_theme: "WhiteSur-yaru-dark".into(),
+                cursor_theme: "MacTahoe-shadow".into(),
+                cursor_size: 24,
+            }
+        );
+
+        let typed = "\
+org.gnome.desktop.interface color-scheme 'prefer-light'
+org.gnome.desktop.interface cursor-size uint32 48
+org.gnome.desktop.interface font-name 'Inter'
+";
+        let got2 = parse_interface_gsettings(typed);
+        assert!(!got2.dark);
+        assert_eq!(got2.cursor_size, 48);
+        assert_eq!(got2.ui_font, "Inter");
+
+        assert_eq!(parse_interface_gsettings(""), InterfaceGSettings::default());
+        assert_eq!(parse_interface_gsettings("").cursor_size, 24);
+    }
 
     #[test]
     fn ron_quote_escapes_quotes_and_backslashes() {
