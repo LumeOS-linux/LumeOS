@@ -153,8 +153,9 @@ follow the pointer past the edge, as on macOS:
    requires `android.permission.DUMP`: the shell user can start it, apps
    cannot). Whoever answers that start gets the token, so a package under
    that name signed by anyone else is never started. The release
-   certificate is not built in yet (`LUME_UNIVERSAL_APK_CERT` gives it);
-   without it every drop goes to Download. "Lume Connect (dev)"
+   certificate is built in (`LUME_UNIVERSAL_APK_CERT` overrides it); a Lume
+   Connect built before this module has no drag activity, and its drops go
+   to Download. "Lume Connect (dev)"
    (`com.lume.connect.dev`, the module alone, `android/universal-dev`) is
    only used on a test bench that opts in with
    `LUME_UNIVERSAL_DEV_APK=<SHA-256 of its certificate>`. The activity connects back, gets the
