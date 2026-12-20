@@ -971,7 +971,8 @@ impl App {
             },
             Message::Drag => return self.core.drag(None),
             Message::Lights(event) => match self.lights.update(event) {
-                // As the compositor's close: unsaved changes ask first.
+                // As the compositor's close and Ctrl+Q: no prompt; the session and the
+                // unsaved drafts are saved, then the app exits.
                 Some(lume_ui::lights::Light::Close) => return self.update(Message::Quit),
                 Some(lume_ui::lights::Light::Minimize) => {
                     self.lights.hovered = false;

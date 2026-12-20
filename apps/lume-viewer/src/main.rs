@@ -764,7 +764,7 @@ impl Application for App {
             Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) if status == event::Status::Ignored => {
                 Some(Message::Key(modifiers, key))
             }
-            Event::Window(window::Event::Resized(size)) => Some(Message::WindowSize(size)),
+            Event::Window(event) => window_size(&event).map(Message::WindowSize),
             _ => None,
         });
         let mut subs = vec![keys, actions::subscription(&self.actions), dbus::subscription().map(Message::Dbus),
@@ -787,6 +787,15 @@ impl Application for App {
     }
 }
 
+/// The window's size, from its first configure (`Opened`) on: a window opened
+/// narrow, as a tile, hides the zoom capsule before any resize.
+fn window_size(event: &window::Event) -> Option<Size> {
+    match *event {
+        window::Event::Opened { size, .. } | window::Event::Resized(size) => Some(size),
+        _ => None,
+    }
+}
+
 /// The stage's room in a window of `window`: all of it in full screen;
 /// else less the strip and its hairline, and the properties pane and its
 /// line when open.
@@ -804,6 +813,17 @@ fn stage_room(window: Size, fullscreen: bool, props_open: bool) -> Size {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_size_is_known_from_the_opening() {
+        let narrow = Size::new(400.0, 600.0);
+        let size = window_size(&window::Event::Opened { position: None, size: narrow });
+        assert_eq!(size, Some(narrow));
+        // A window opened as a narrow tile has no zoom capsule from the start.
+        assert!(!view::shows_zoom(size.unwrap().width));
+        assert_eq!(window_size(&window::Event::Resized(Size::new(900.0, 600.0))), Some(Size::new(900.0, 600.0)));
+        assert_eq!(window_size(&window::Event::Focused), None);
+    }
 
     #[test]
     fn the_stage_is_the_window_less_the_strip_and_the_pane() {
