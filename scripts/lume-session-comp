@@ -69,6 +69,8 @@ cat > "$INNER" <<'EOF'
 #!/usr/bin/env bash
 export PATH="$HOME/.local/bin:$PATH"
 unset HYPRLAND_CMD HYPRLAND_INSTANCE_SIGNATURE
+_BOOT_COLOR_SCHEME="${_LUME_BOOT_COLOR_SCHEME:-}"
+unset _LUME_BOOT_COLOR_SCHEME
 LOGDIR="${XDG_RUNTIME_DIR:-/tmp}/lume-session"
 mkdir -p "$LOGDIR"
 
@@ -190,6 +192,62 @@ _spawn_to() {
 
 _spawn() { _spawn_to trunc "$@"; }
 
+SYSTEMD_RUN="$(command -v systemd-run 2>/dev/null || true)"
+[[ -z "$SYSTEMD_RUN" && -x /usr/bin/systemd-run ]] && SYSTEMD_RUN=/usr/bin/systemd-run
+
+_spawn_ui() {
+    local log=$1 desc=$2; shift 2
+    if [[ -n "$SYSTEMD_RUN" && -S "${XDG_RUNTIME_DIR:-}/systemd/private" ]]; then
+        local mark="$LOGDIR/.ui-entered.$$.${#_UI_PIDS[@]}"
+        rm -f "$mark" 2>/dev/null || true
+        _UI_ARG_OFF+=("${#_UI_ARGV[@]}"); _UI_ARG_LEN+=("$#"); _UI_ARGV+=("$@"); _UI_LOGS+=("$log"); _UI_MARKS+=("$mark")
+        _spawn_to trunc "$log" "$SYSTEMD_RUN" --user --scope --slice=lume-ui.slice --collect --quiet \
+            --description="$desc" -- "${BASH:-bash}" -c ': > "$1"; shift; exec "$@"' _ "$mark" "$@"
+        _UI_PIDS+=("${SESSION_PIDS[-1]}")
+    else _spawn "$log" "$@"; fi
+}
+
+_wait_ui_scope_entered() {
+    local pid=$1 mark=$2 i
+    for (( i = 0; i < 10; i++ )); do [[ -e "$mark" ]] || ! _is_live_own_child "$pid" && return 0; sleep 0.005 || true; done
+}
+
+_watch_ui_slice_fallbacks() {
+    (( ${#_UI_PIDS[@]} == 0 )) && return 0
+    local ticks="${LUME_UI_SLICE_TICKS:-50}" i idx pid log mark off len done_flags=()
+    for (( idx = 0; idx < ${#_UI_PIDS[@]}; idx++ )); do done_flags+=(0); done
+    for (( i = 0; i <= ticks; i++ )); do
+        local pending=0
+        for (( idx = 0; idx < ${#_UI_PIDS[@]}; idx++ )); do
+            (( done_flags[idx] )) && continue
+            pid="${_UI_PIDS[idx]}"; log="${_UI_LOGS[idx]}"; mark="${_UI_MARKS[idx]}"
+            if [[ -e "$mark" ]]; then done_flags[idx]=1; continue; fi
+            if _is_live_own_child "$pid"; then
+                if (( i < ticks )); then pending=1; continue; fi
+                kill -KILL "$pid" 2>/dev/null || true; rm -f "$mark" 2>/dev/null || true
+            fi
+            wait "$pid" 2>/dev/null || true
+            if [[ ! -e "$mark" ]]; then
+                off="${_UI_ARG_OFF[idx]}"; len="${_UI_ARG_LEN[idx]}"
+                _spawn_to append "$log" "${_UI_ARGV[@]:off:len}"
+            fi
+            done_flags[idx]=1
+        done
+        (( pending == 0 )) && break
+        sleep 0.01 || true
+    done
+    rm -f "${_UI_MARKS[@]}" 2>/dev/null || true
+}
+
+# 0. Start lume-bar at the top of the inner script (it does not depend on the
+#    portal drop-in, polkit, wallpaper or idle daemon) so systemd-run --scope
+#    overlaps with the setup work below instead of adding ~15 ms to bar start.
+_BAR_UI_IDX=-1
+if command -v lume-bar >/dev/null 2>&1; then
+    _spawn_ui "$LOGDIR/bar.log" lume-bar lume-bar
+    (( ${#_UI_PIDS[@]} > 0 )) && _BAR_UI_IDX=$(( ${#_UI_PIDS[@]} - 1 ))
+fi
+
 # Write a session-only systemd drop-in so xdg-desktop-portal sees
 # XDG_CURRENT_DESKTOP=LumeOS even when a persistent ~/.config drop-in (such as
 # gr08-files-portal.conf) pins Hyprland. Replaced cleanly if a previous crash
@@ -274,7 +332,7 @@ if [[ -f "$WALL_CONF" ]]; then
     FIT_MODE=$(_wall_conf_val fit_mode "$WALL_CONF")
     PER_SCHEME=$(_wall_conf_val per_scheme "$WALL_CONF")
     if [[ "$PER_SCHEME" == "on" || "$PER_SCHEME" == "true" || "$PER_SCHEME" == "1" ]]; then
-        _scheme="${_LUME_BOOT_COLOR_SCHEME:-}"
+        _scheme="$_BOOT_COLOR_SCHEME"
         if [[ -z "$_scheme" ]]; then
             _scheme=$(gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null || true)
         fi
@@ -290,7 +348,6 @@ if [[ -f "$WALL_CONF" ]]; then
         WALL="${WALL/#\~/$HOME}"
     fi
 fi
-unset _LUME_BOOT_COLOR_SCHEME
 if [[ ( -z "$WALL" || ! -f "$WALL" ) && -f "$HOME/.config/lumeos/wallpaper" ]]; then
     WALL=$(awk '!/^[[:space:]]*#/ && /[^[:space:]]/ { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit }' "$HOME/.config/lumeos/wallpaper")
     WALL="${WALL/#\~/$HOME}"
@@ -317,59 +374,10 @@ elif command -v swayidle >/dev/null 2>&1; then
     _spawn "$LOGDIR/idle.log" swayidle -w timeout 600 'loginctl lock-session'
 fi
 
-# 4. Core LumeOS daemons & shell (isolated in lume-ui.slice, MemorySwapMax=0)
-SYSTEMD_RUN="$(command -v systemd-run 2>/dev/null || true)"
-[[ -z "$SYSTEMD_RUN" && -x /usr/bin/systemd-run ]] && SYSTEMD_RUN=/usr/bin/systemd-run
-
-_spawn_ui() {
-    local log=$1 desc=$2; shift 2
-    if [[ -n "$SYSTEMD_RUN" && -S "${XDG_RUNTIME_DIR:-}/systemd/private" ]]; then
-        local mark="$LOGDIR/.ui-entered.$$.${#_UI_PIDS[@]}"
-        rm -f "$mark" 2>/dev/null || true
-        _UI_ARG_OFF+=("${#_UI_ARGV[@]}"); _UI_ARG_LEN+=("$#"); _UI_ARGV+=("$@"); _UI_LOGS+=("$log"); _UI_MARKS+=("$mark")
-        _spawn_to trunc "$log" "$SYSTEMD_RUN" --user --scope --slice=lume-ui.slice --collect --quiet \
-            --description="$desc" -- "${BASH:-bash}" -c ': > "$1"; shift; exec "$@"' _ "$mark" "$@"
-        _UI_PIDS+=("${SESSION_PIDS[-1]}")
-    else _spawn "$log" "$@"; fi
-}
-
-_wait_ui_scope_entered() {
-    local pid=$1 mark=$2 i
-    for (( i = 0; i < 10; i++ )); do [[ -e "$mark" ]] || ! _is_live_own_child "$pid" && return 0; sleep 0.005 || true; done
-}
-
-_watch_ui_slice_fallbacks() {
-    (( ${#_UI_PIDS[@]} == 0 )) && return 0
-    local ticks="${LUME_UI_SLICE_TICKS:-50}" i idx pid log mark off len done_flags=()
-    for (( idx = 0; idx < ${#_UI_PIDS[@]}; idx++ )); do done_flags+=(0); done
-    for (( i = 0; i <= ticks; i++ )); do
-        local pending=0
-        for (( idx = 0; idx < ${#_UI_PIDS[@]}; idx++ )); do
-            (( done_flags[idx] )) && continue
-            pid="${_UI_PIDS[idx]}"; log="${_UI_LOGS[idx]}"; mark="${_UI_MARKS[idx]}"
-            if [[ -e "$mark" ]]; then done_flags[idx]=1; continue; fi
-            if _is_live_own_child "$pid"; then
-                if (( i < ticks )); then pending=1; continue; fi
-                kill -KILL "$pid" 2>/dev/null || true; rm -f "$mark" 2>/dev/null || true
-            fi
-            wait "$pid" 2>/dev/null || true
-            if [[ ! -e "$mark" ]]; then
-                off="${_UI_ARG_OFF[idx]}"; len="${_UI_ARG_LEN[idx]}"
-                _spawn_to append "$log" "${_UI_ARGV[@]:off:len}"
-            fi
-            done_flags[idx]=1
-        done
-        (( pending == 0 )) && break
-        sleep 0.01 || true
-    done
-    rm -f "${_UI_MARKS[@]}" 2>/dev/null || true
-}
-
-# Start lume-bar first (up to 50 ms wait) so it enters lume-ui.slice ahead of launcherd/launcher-ui.
-if command -v lume-bar >/dev/null 2>&1; then
-    _spawn_ui "$LOGDIR/bar.log" lume-bar lume-bar
-    (( ${#_UI_PIDS[@]} > 0 )) && _wait_ui_scope_entered "${_UI_PIDS[-1]}" "${_UI_MARKS[-1]}"
-fi
+# 4. Remaining core LumeOS daemons (isolated in lume-ui.slice, MemorySwapMax=0)
+# Wait up to 50 ms for lume-bar (started at the top) to enter lume-ui.slice
+# before spawning launcherd/launcher-ui.
+(( _BAR_UI_IDX >= 0 )) && _wait_ui_scope_entered "${_UI_PIDS[_BAR_UI_IDX]}" "${_UI_MARKS[_BAR_UI_IDX]}"
 if _launcherd_bin="$(command -v lume-launcherd 2>/dev/null)" && [[ -n "$_launcherd_bin" ]]; then
     # lume-launcherd does not connect to Wayland, so an older binary can
     # survive logout and hold $XDG_RUNTIME_DIR/lume-launcher.sock (causing the

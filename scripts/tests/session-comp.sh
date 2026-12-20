@@ -244,10 +244,10 @@ try:
     positions = [
         inner_src.index(tok)
         for tok in (
+            "bar.log",
             "polkit.log",
             "wallpaper.log",
             "idle.log",
-            "bar.log",
             "launcherd.log",
             "launcher-ui.log",
             "cliphist-text.log",
