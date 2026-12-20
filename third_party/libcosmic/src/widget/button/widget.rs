@@ -505,7 +505,17 @@ impl<'a, Message: 'a + Clone> Widget<Message, crate::Theme, crate::Renderer>
             text_color.a = alpha;
         }
 
-        draw::<_, crate::Theme>(
+        let border_on_top = matches!(self.variant, Variant::Image { .. })
+            || (styling.border_width > 0.0
+                && styling.border_color.a > 0.0
+                && !content_clears_border(
+                    content_layout,
+                    bounds,
+                    styling.border_radius,
+                    styling.border_width,
+                ));
+
+        draw_with_border_layer::<_, crate::Theme>(
             renderer,
             bounds,
             *viewport,
@@ -525,13 +535,16 @@ impl<'a, Message: 'a + Clone> Widget<Message, crate::Theme, crate::Renderer>
                     &viewport.intersection(&bounds).unwrap_or_default(),
                 );
             },
-            matches!(self.variant, Variant::Image { .. }),
+            border_on_top,
         );
 
         if let Variant::Image {
             close_icon,
             on_remove,
         } = &self.variant
+            && (self.selected
+                || (on_remove.is_some()
+                    && cursor.position().is_some_and(|p| bounds.contains(p))))
         {
             renderer.with_layer(*viewport, |renderer| {
                 let selection_background = theme.selection_background();
@@ -889,6 +902,82 @@ pub fn update<'a, Message: Clone>(
     }
 }
 
+/// Returns `true` when every leaf node in `node` lies strictly inside `bounds`
+/// inset by `border_width` (including the four rounded corner arcs), meaning no
+/// text/image/canvas content can overlap the button's border stroke.
+fn content_clears_border(
+    node: Layout<'_>,
+    bounds: Rectangle,
+    border_radius: iced_core::border::Radius,
+    border_width: f32,
+) -> bool {
+    let mut children = node.children().peekable();
+    if children.peek().is_none() {
+        return rounded_rect_contains_rect(bounds, border_radius, border_width, node.bounds());
+    }
+    children.all(|child| content_clears_border(child, bounds, border_radius, border_width))
+}
+
+fn rounded_rect_contains_rect(
+    outer: Rectangle,
+    radius: iced_core::border::Radius,
+    border_width: f32,
+    inner: Rectangle,
+) -> bool {
+    if inner.width <= 0.0 || inner.height <= 0.0 {
+        return true;
+    }
+    if inner.x < outer.x + border_width
+        || inner.y < outer.y + border_width
+        || inner.x + inner.width > outer.x + outer.width - border_width
+        || inner.y + inner.height > outer.y + outer.height - border_width
+    {
+        return false;
+    }
+
+    let max_r = outer.width.min(outer.height) * 0.5;
+    let tl = radius.top_left.min(max_r);
+    let tr = radius.top_right.min(max_r);
+    let br = radius.bottom_right.min(max_r);
+    let bl = radius.bottom_left.min(max_r);
+
+    let x0 = inner.x;
+    let y0 = inner.y;
+    let x1 = inner.x + inner.width;
+    let y1 = inner.y + inner.height;
+
+    if tl > border_width {
+        let cx = outer.x + tl;
+        let cy = outer.y + tl;
+        if x0 < cx && y0 < cy && (cx - x0).hypot(cy - y0) > tl - border_width {
+            return false;
+        }
+    }
+    if tr > border_width {
+        let cx = outer.x + outer.width - tr;
+        let cy = outer.y + tr;
+        if x1 > cx && y0 < cy && (x1 - cx).hypot(cy - y0) > tr - border_width {
+            return false;
+        }
+    }
+    if br > border_width {
+        let cx = outer.x + outer.width - br;
+        let cy = outer.y + outer.height - br;
+        if x1 > cx && y1 > cy && (x1 - cx).hypot(y1 - cy) > br - border_width {
+            return false;
+        }
+    }
+    if bl > border_width {
+        let cx = outer.x + bl;
+        let cy = outer.y + outer.height - bl;
+        if x0 < cx && y1 > cy && (cx - x0).hypot(y1 - cy) > bl - border_width {
+            return false;
+        }
+    }
+
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw<Renderer: iced_core::Renderer, Theme>(
     renderer: &mut Renderer,
@@ -896,7 +985,29 @@ pub fn draw<Renderer: iced_core::Renderer, Theme>(
     viewport_bounds: Rectangle,
     styling: &super::style::Style,
     draw_contents: impl FnOnce(&mut Renderer, &Style),
-    _is_image: bool,
+    is_image: bool,
+) where
+    Theme: super::style::Catalog,
+{
+    let has_border = styling.border_width > 0.0 && styling.border_color.a > 0.0;
+    draw_with_border_layer::<Renderer, Theme>(
+        renderer,
+        bounds,
+        viewport_bounds,
+        styling,
+        draw_contents,
+        is_image || has_border,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_with_border_layer<Renderer: iced_core::Renderer, Theme>(
+    renderer: &mut Renderer,
+    bounds: Rectangle,
+    viewport_bounds: Rectangle,
+    styling: &super::style::Style,
+    draw_contents: impl FnOnce(&mut Renderer, &Style),
+    border_on_top: bool,
 ) where
     Theme: super::style::Catalog,
 {
@@ -924,7 +1035,9 @@ pub fn draw<Renderer: iced_core::Renderer, Theme>(
         );
     }
 
-    if styling.background.is_some() || styling.border_width > 0.0 {
+    let has_border = styling.border_width > 0.0 && styling.border_color.a > 0.0;
+
+    if styling.background.is_some() || styling.overlay.is_some() || has_border {
         if styling.shadow_offset != Vector::default() {
             // TODO: Implement proper shadow support
             renderer.fill_quad(
@@ -981,26 +1094,34 @@ pub fn draw<Renderer: iced_core::Renderer, Theme>(
         // Then draw the button contents onto the background.
         draw_contents(renderer, styling);
 
-        let mut clipped_bounds = viewport_bounds.intersection(&bounds).unwrap_or_default();
-        clipped_bounds.height += styling.border_width;
-        clipped_bounds.width += 1.0;
-
-        // Finish by drawing the border above the contents.
-        renderer.with_layer(clipped_bounds, |renderer| {
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds,
-                    border: Border {
-                        width: styling.border_width,
-                        color: styling.border_color,
-                        radius: styling.border_radius,
-                    },
-                    shadow: Shadow::default(),
-                    snap: true,
+        if has_border {
+            let border_quad = renderer::Quad {
+                bounds,
+                border: Border {
+                    width: styling.border_width,
+                    color: styling.border_color,
+                    radius: styling.border_radius,
                 },
-                Color::TRANSPARENT,
-            );
-        })
+                shadow: Shadow::default(),
+                snap: true,
+            };
+
+            if border_on_top {
+                let mut clipped_bounds = viewport_bounds.intersection(&bounds).unwrap_or_default();
+                clipped_bounds.height += styling.border_width;
+                clipped_bounds.width += 1.0;
+
+                // Finish by drawing the border above the contents.
+                renderer.with_layer(clipped_bounds, |renderer| {
+                    renderer.fill_quad(border_quad, Color::TRANSPARENT);
+                });
+            } else {
+                // Content clears the rounded border strip, so paint the border
+                // quad in the current layer (same alpha blend over background
+                // and overlay quads, zero extra GPU layers).
+                renderer.fill_quad(border_quad, Color::TRANSPARENT);
+            }
+        }
     } else {
         draw_contents(renderer, styling);
     }
@@ -1073,5 +1194,111 @@ fn removal_bounds(bounds: Rectangle, offset: f32) -> Rectangle {
         y: bounds.y - 12.0 + offset,
         width: 24.0,
         height: 24.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced_core::{Size, Transformation};
+
+    #[derive(Default)]
+    struct CountingRenderer {
+        layers: usize,
+        quads: Vec<(Quad, Background)>,
+        layered_quads: usize,
+        depth: usize,
+    }
+
+    impl iced_core::Renderer for CountingRenderer {
+        fn start_layer(&mut self, _bounds: Rectangle) {
+            self.layers += 1;
+            self.depth += 1;
+        }
+        fn end_layer(&mut self) {
+            self.depth = self.depth.saturating_sub(1);
+        }
+        fn start_transformation(&mut self, _transformation: Transformation) {}
+        fn end_transformation(&mut self) {}
+        fn fill_quad(&mut self, quad: Quad, background: impl Into<Background>) {
+            if self.depth > 0 {
+                self.layered_quads += 1;
+            }
+            self.quads.push((quad, background.into()));
+        }
+        fn reset(&mut self, _new_bounds: Rectangle) {}
+        fn allocate_image(
+            &mut self,
+            _handle: &iced_core::image::Handle,
+            _callback: impl FnOnce(Result<iced_core::image::Allocation, iced_core::image::Error>)
+            + Send
+            + 'static,
+        ) {
+        }
+    }
+
+    #[test]
+    fn borderless_and_transparent_border_buttons_create_zero_layers() {
+        let bounds = Rectangle::new(Point::new(10.0, 20.0), Size::new(100.0, 30.0));
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 400.0));
+
+        // 1. Background only, border_width = 0.0 -> 0 extra layers, 1 bg quad.
+        let mut s = Style::new();
+        s.background = Some(Background::Color(Color::from_rgb(0.2, 0.2, 0.2)));
+        let mut r = CountingRenderer::default();
+        draw_with_border_layer::<_, crate::Theme>(&mut r, bounds, viewport, &s, |_, _| {}, false);
+        assert_eq!(r.layers, 0);
+        assert_eq!(r.quads.len(), 1);
+
+        // 2. Non-zero border_width with Color::TRANSPARENT -> 0 extra layers, 1 bg quad.
+        s.border_width = 1.5;
+        s.border_color = Color::TRANSPARENT;
+        let mut r = CountingRenderer::default();
+        draw_with_border_layer::<_, crate::Theme>(&mut r, bounds, viewport, &s, |_, _| {}, true);
+        assert_eq!(r.layers, 0);
+        assert_eq!(r.quads.len(), 1);
+    }
+
+    #[test]
+    fn bordered_button_skips_layer_when_content_clears_border_and_keeps_it_for_full_bleed() {
+        let bounds = Rectangle::new(Point::new(10.0, 20.0), Size::new(100.0, 28.0));
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 400.0));
+        let mut s = Style::new();
+        s.background = Some(Background::Color(Color::from_rgb(0.2, 0.2, 0.2)));
+        s.border_width = 1.0;
+        s.border_color = Color::from_rgba(1.0, 1.0, 1.0, 0.2);
+        s.border_radius = 8.0.into();
+
+        // Padded leaf text inside a container filling the button: clears the border.
+        let leaf = layout::Node::new(Size::new(76.0, 14.0)).move_to(Point::new(12.0, 7.0));
+        let container = layout::Node::with_children(bounds.size(), vec![leaf]);
+        let root = layout::Node::with_children(bounds.size(), vec![container]).move_to(bounds.position());
+        let content_layout = Layout::new(&root).children().next().unwrap();
+        assert!(content_clears_border(content_layout, bounds, s.border_radius, s.border_width));
+
+        let mut r = CountingRenderer::default();
+        draw_with_border_layer::<_, crate::Theme>(&mut r, bounds, viewport, &s, |_, _| {}, false);
+        assert_eq!(r.layers, 0);
+        assert_eq!(r.layered_quads, 0);
+        assert_eq!(r.quads.len(), 2, "expected background quad + same-layer border quad");
+        assert_eq!(r.quads[1].0.border.width, 1.0);
+
+        // Full-bleed image covering the button: touches the border -> keeps its layer.
+        let full_image = layout::Node::new(bounds.size());
+        let root_img = layout::Node::with_children(bounds.size(), vec![full_image]).move_to(bounds.position());
+        let img_layout = Layout::new(&root_img).children().next().unwrap();
+        assert!(!content_clears_border(img_layout, bounds, s.border_radius, s.border_width));
+
+        let mut r = CountingRenderer::default();
+        draw_with_border_layer::<_, crate::Theme>(&mut r, bounds, viewport, &s, |_, _| {}, true);
+        assert_eq!(r.layers, 1);
+        assert_eq!(r.layered_quads, 1);
+        assert_eq!(r.quads.len(), 2);
+
+        // Square content inset 2 px inside a large-radius corner (r=14): corner pokes into border arc.
+        let corner_hit = layout::Node::new(Size::new(96.0, 24.0)).move_to(Point::new(2.0, 2.0));
+        let root_corner = layout::Node::with_children(bounds.size(), vec![corner_hit]).move_to(bounds.position());
+        let corner_layout = Layout::new(&root_corner).children().next().unwrap();
+        assert!(!content_clears_border(corner_layout, bounds, 14.0.into(), 1.0));
     }
 }
