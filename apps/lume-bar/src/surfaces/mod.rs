@@ -1064,6 +1064,12 @@ impl Registry {
         ids
     }
 
+    /// Gates overlay layer mounting (`dock`, OSDs, etc.) so the topbar's own
+    /// first frame commits before secondary layer surfaces are created.
+    pub fn set_overlays_ready(&mut self, ready: bool) {
+        self.overlays_ready = ready;
+    }
+
     pub fn handle(&mut self, event: Event, shared: &Shared, env: Env) -> Task<Message> {
         let screens = env.screens.clone();
         let bar = env.bar_window;
@@ -1071,7 +1077,7 @@ impl Registry {
         let mut task = self.event(event, shared, env);
         // With a button down the overlays keep their layers as they are
         // (the release syncs them): see `Press`.
-        if !self.press.down {
+        if self.overlays_ready && !self.press.down {
             // Beside the task, never chained after it: an overlay's own may
             // wait (a timer, a file). Its layers waited with it, and a sync
             // could land after a newer one.
@@ -2002,7 +2008,14 @@ impl Registry {
         self.overlays.fps.overlay.is_on()
     }
 
-    pub fn subscription(&self) -> Subscription<Message> {
+    /// Startup-aware subscriptions: keeps the lightweight IPC socket open from
+    /// the start, and defers global shortcuts (extra Wayland thread), overlay
+    /// streams and global pointer hooks until `ready` (right after the bar's
+    /// first frame).
+    pub fn subscription_for(&self, ready: bool) -> Subscription<Message> {
+        if !ready {
+            return Subscription::run(ipc::stream);
+        }
         Subscription::batch([
             self.surface_subscriptions(),
             self.overlays.subscriptions(&self.pieces),
@@ -2114,6 +2127,8 @@ macro_rules! surfaces {
             /// Bumped on every placement/close so rapid sequential clicks drop
             /// stale in-flight bounds measurements.
             place_gen: u64,
+            /// Whether overlay layers may mount (deferred by Bar until after its first frame).
+            overlays_ready: bool,
         }
 
         impl Default for Registry {
@@ -2127,6 +2142,7 @@ macro_rules! surfaces {
                     press: Press::default(),
                     reach: Reach::default(),
                     place_gen: 0,
+                    overlays_ready: true,
                 }
             }
         }

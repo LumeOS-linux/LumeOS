@@ -49,6 +49,9 @@ async fn super_w_toggles_gives_back_and_survives_reloads() {
         std::env::set_var("XDG_CONFIG_HOME", t.join("home/.config"));
         std::env::set_var("XDG_RUNTIME_DIR", t.join("run"));
         std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", "sig");
+        // Ensure a running lume-comp session in the environment cannot hijack
+        // compositor detection away from the fake Hyprland sockets above.
+        std::env::remove_var("LUME_COMP_SOCK");
     }
 
     let socket2 = tokio::net::UnixListener::bind(t.join("run/hypr/sig/.socket2.sock")).unwrap();
@@ -65,7 +68,11 @@ async fn super_w_toggles_gives_back_and_survives_reloads() {
             } else {
                 "ok"
             };
-            if req.starts_with("eval") {
+            // `apply_blur` sends its own independent `eval` (e.g. `shell-only-blur`
+            // when `BLUR_LOCKED_OFF` is enabled) right after `apply`. Record only
+            // decoration `eval`s here so `count()` and `last()` track `apply`
+            // deterministically regardless of scheduler timing.
+            if req.starts_with("eval") && !req.contains("shell-only-blur") {
                 log.lock().unwrap().push(req);
             }
             let _ = s.write_all(answer.as_bytes()).await;
