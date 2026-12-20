@@ -100,4 +100,6 @@ hl.plugin.hyprbars.add_button({
 hl.window_rule({ name = "lume-files-no-bar",    match = { class = "^(org\\.lumeos\\.Files(\\.Chooser)?)$" }, ["hyprbars:no_bar"] = "1" })
 hl.window_rule({ name = "lume-settings-no-bar", match = { class = "^(org\\.lumeos\\.Settings)$" },           ["hyprbars:no_bar"] = "1" })
 hl.window_rule({ name = "lume-term-no-bar",     match = { class = "^(org\\.lumeos\\.Term)$" },               ["hyprbars:no_bar"] = "1" })
+-- These draw their frame in their own strip (lume_ui::header_bar_framed): lights and the window menu's ⌄.
+hl.window_rule({ name = "lume-framed-no-bar",   match = { class = "^(org\\.lumeos\\.(Viewer|Edit|Calc|Player|Monitor))$" }, ["hyprbars:no_bar"] = "1" })
 hl.window_rule({ name = "firefox-no-bar",       match = { class = "^(firefox)$" },                           ["hyprbars:no_bar"] = "1" })
