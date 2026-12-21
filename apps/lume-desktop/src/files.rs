@@ -46,6 +46,13 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Whether it is an app's shortcut, that can be taken off the desktop
+    /// (`shortcut`): a launcher, a regular file or a link to one, trusted
+    /// or not. Asked again of the file when it is taken off.
+    pub fn is_shortcut(&self) -> bool {
+        self.mime.essence_str() == "application/x-desktop" && launch::launcher_name(OsStr::new(&self.name))
+    }
+
     /// Whether a thumbnail may exist for it.
     pub fn wants_thumbnail(&self) -> bool {
         let kind = self.mime.type_().as_str();

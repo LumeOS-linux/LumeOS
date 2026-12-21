@@ -24,7 +24,10 @@
 //!
 //! The files are only read: they are listed, shown, selected and opened.
 //! Moving, renaming, copying and deleting come with the Files app's
-//! operations (see the F14 report), never with code of their own here.
+//! operations (see the F14 report), never with code of their own here. The
+//! one exception is an app's shortcut (`shortcut`): its menu, a drag to the
+//! target that comes up while it is dragged, or edit mode's «−» move its
+//! launcher to the trash, with an undo; the app stays installed.
 //!
 //! At rest it does nothing: the folder is watched by inotify, the clock
 //! wakes at the turn of the minute and only with a clock or a calendar on
@@ -40,6 +43,7 @@ mod files;
 mod launch;
 mod layout;
 mod prefs;
+mod shortcut;
 mod store;
 mod widgets;
 
@@ -61,7 +65,7 @@ use cosmic::iced::platform_specific::shell::commands::layer_surface::{
 };
 use cosmic::iced::widget::{pin, stack};
 use cosmic::iced::{
-    Alignment, Background, Border, Color, ContentFit, Event, Length, Limits, Padding, Point, Rectangle, Size,
+    Alignment, Background, Border, Color, ContentFit, Event, Length, Limits, Padding, Point, Rectangle, Shadow, Size,
     Subscription, Vector, event, keyboard, mouse, window,
 };
 use cosmic::widget::{self, container};
@@ -93,6 +97,31 @@ const OUTPUTS_SETTLE: Duration = Duration::from_millis(400);
 const PROBE_W: f32 = 1.0;
 /// Under the icons' names, so that they read on any wallpaper.
 const LABEL_SHADOW: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.6);
+/// An icon's picture: this far below its cell's top, in a plate this wide
+/// around it (the selection's).
+const ICON_TOP: f32 = 6.0;
+const ICON_PLATE: f32 = 4.0;
+
+/// Edit mode's «−» (iOS's): a disc on the top left corner of each shortcut's
+/// picture and each widget's card, its centre `BADGE_INSET` inside the
+/// corner, with a white dash. A click takes in `BADGE_HIT` around its centre.
+const BADGE: f32 = 22.0;
+const BADGE_INSET: f32 = 4.0;
+const BADGE_HIT: f32 = 30.0;
+const BADGE_DASH: Size = Size::new(10.0, 2.0);
+const BADGE_FILL_LIGHT: Color = Color::from_rgba(60.0 / 255.0, 60.0 / 255.0, 67.0 / 255.0, 0.78);
+const BADGE_FILL_DARK: Color = Color::from_rgba(235.0 / 255.0, 235.0 / 255.0, 245.0 / 255.0, 0.30);
+const BADGE_SHADOW: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.22);
+const BADGE_SHADOW_Y: f32 = 1.0;
+const BADGE_SHADOW_BLUR: f32 = 3.0;
+/// The target a shortcut is dragged to, to take it off: a capsule of glass,
+/// centred, this far below the top of the space the bar leaves.
+const TARGET: Size = Size::new(196.0, 44.0);
+const TARGET_TOP: f32 = 12.0;
+/// Edit mode's capsule that ends it, centred at the top; a notice then
+/// comes under it.
+const DONE: Size = Size::new(76.0, 32.0);
+const DONE_GAP: f32 = 8.0;
 
 static PT: LazyLock<bool> = LazyLock::new(|| {
     ["LC_ALL", "LC_MESSAGES", "LANG"]
@@ -181,7 +210,31 @@ enum Message {
     NoticeOver(u64),
     OutputsSettled(u64),
     NotOpened(window::Id, String, launch::Refusal),
+    /// Shortcuts taken off (or not), shown on that surface's screen.
+    Removed(window::Id, Vec<(Shortcut, Result<shortcut::Removed, shortcut::Failure>)>),
+    /// The notice's «Undo»: the shortcuts it told of come back.
+    Undo,
+    Restored(window::Id, Vec<(Undo, Result<(), shortcut::Failure>)>),
+    /// Edit mode's «OK».
+    EndEdit,
     Noop,
+}
+
+/// A shortcut to take off: its name and label, its file, and its cell on
+/// the main screen (given back to it by undo).
+#[derive(Debug, Clone)]
+struct Shortcut {
+    name: String,
+    label: String,
+    path: PathBuf,
+    cell: Option<(u16, u16)>,
+}
+
+/// A shortcut taken off, and where it is in the trash.
+#[derive(Debug, Clone)]
+struct Undo {
+    shortcut: Shortcut,
+    removed: shortcut::Removed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +245,10 @@ enum MenuAction {
     Arrange,
     Remove(u64),
     Resize(u64, Span),
+    /// The selection's shortcuts off the desktop.
+    RemoveShortcuts,
+    /// Into edit mode, or out of it.
+    Edit,
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +263,8 @@ enum Over {
     Menu,
     Gallery,
     Notice,
+    /// Edit mode's «OK».
+    Done,
 }
 
 /// A layer showing a menu, the gallery or a notice over a screen.
@@ -217,6 +276,8 @@ struct Overlay {
     card: Rectangle,
     /// The layer, in the same coordinates.
     area: Rectangle,
+    /// It takes the pointer (a notice only with an undo).
+    input: bool,
     id: window::Id,
 }
 
@@ -270,6 +331,8 @@ struct CardSurface {
     area: Rectangle,
     /// The glass region last asked for.
     glass: Option<Vec<Rectangle>>,
+    /// Where it takes the pointer: the card, and in edit mode its «−».
+    input: Vec<Rectangle>,
 }
 
 /// The surface over the whole screen that shows what is dragged.
@@ -310,6 +373,10 @@ impl Press {
 enum Hit {
     Icon(String),
     Widget(u64, Rectangle),
+    /// Edit mode's «−» on a shortcut.
+    IconBadge(String),
+    /// Edit mode's «−» on a widget.
+    WidgetBadge(u64),
     Empty,
 }
 
@@ -347,6 +414,11 @@ struct Desktop {
     catcher: Option<(window::Id, window::Id)>,
     /// Each kind's entry as last read from the file or written to it.
     published: [Option<WidgetPref>; 3],
+    /// Edit mode, and the screen's base it was asked on (where its «OK»
+    /// and the catcher are).
+    editing: Option<window::Id>,
+    /// The shortcuts the notice numbered so can bring back.
+    undo: Option<(u64, Vec<Undo>)>,
 }
 
 impl Application for Desktop {
@@ -392,6 +464,8 @@ impl Application for Desktop {
             lift: None,
             catcher: None,
             published: [None; 3],
+            editing: None,
+            undo: None,
         };
         (app, Task::none())
     }
@@ -506,6 +580,7 @@ impl Desktop {
                         Over::Menu => self.menu = None,
                         Over::Gallery => self.gallery = None,
                         Over::Notice => self.notice = None,
+                        Over::Done => self.editing = None,
                     }
                 }
                 Task::none()
@@ -576,6 +651,7 @@ impl Desktop {
                 if !config.enabled {
                     self.menu = None;
                     self.gallery = None;
+                    self.editing = None;
                     self.press = None;
                     TRACKING.store(false, Ordering::Relaxed);
                 }
@@ -602,11 +678,21 @@ impl Desktop {
                 if self.notice.as_ref().is_some_and(|(_, _, s)| *s == seq) {
                     self.notice = None;
                 }
+                if self.undo.as_ref().is_some_and(|(s, _)| *s == seq) {
+                    self.undo = None;
+                }
                 Task::none()
             }
             Message::NotOpened(on, name, why) => {
                 let text = refusal_text(why, &name);
                 self.tell(on, text)
+            }
+            Message::Removed(on, done) => self.on_removed(on, done),
+            Message::Undo => self.undo_removal(),
+            Message::Restored(on, done) => self.on_restored(on, done),
+            Message::EndEdit => {
+                self.editing = None;
+                Task::none()
             }
             Message::Noop => Task::none(),
         }
@@ -691,6 +777,9 @@ impl Desktop {
         if self.notice.as_ref().is_some_and(|(on, ..)| self.screen_of(*on).is_none()) {
             self.notice = None;
         }
+        if self.editing.is_some_and(|on| self.screen_of(on).is_none()) {
+            self.editing = None;
+        }
     }
 
     /// The width the base of screen `i` wants: its files' columns and one
@@ -730,6 +819,7 @@ impl Desktop {
             let width = self.base_width(i);
             let files = width > PROBE_W;
             let cards = if self.screens[i].usable_h.is_some() { self.wanted_cards(i) } else { Vec::new() };
+            let editing = self.editing.is_some();
             let s = &mut self.screens[i];
             match &mut s.base {
                 None => {
@@ -775,15 +865,22 @@ impl Desktop {
             });
             for (widget, rect, area) in cards {
                 let inner = Rectangle::new(Point::new(rect.x - area.x, rect.y - area.y), rect.size());
+                let input = card_input(inner, editing);
                 match s.cards.iter_mut().find(|c| c.widget == widget) {
-                    Some(c) if c.area == area => {}
+                    Some(c) if c.area == area => {
+                        if c.input != input {
+                            tasks.push(set_input_zone(c.id, Some(input.clone())));
+                            c.input = input;
+                        }
+                    }
                     Some(c) => {
                         if c.area.size() != area.size() {
                             tasks.push(set_size(c.id, Some(area.width as u32), Some(area.height as u32)));
                         }
                         tasks.push(set_margin(c.id, area.y as i32, 0, 0, area.x as i32));
-                        tasks.push(set_input_zone(c.id, Some(vec![inner])));
+                        tasks.push(set_input_zone(c.id, Some(input.clone())));
                         c.area = area;
+                        c.input = input;
                     }
                     None => {
                         let id = window::Id::unique();
@@ -799,12 +896,12 @@ impl Desktop {
                             size: Some((Some(area.width as u32), Some(area.height as u32))),
                             exclusive_zone: 0,
                             // Only the card takes the pointer: its shadow is the wallpaper's.
-                            input_zone: Some(vec![inner]),
+                            input_zone: Some(input.clone()),
                             size_limits: Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0),
                         }));
                         // The glass, asked by `sync_glass` right after this, in the
                         // same update: set when it is made.
-                        s.cards.push(CardSurface { widget, id, area, glass: None });
+                        s.cards.push(CardSurface { widget, id, area, glass: None, input });
                     }
                 }
             }
@@ -814,9 +911,10 @@ impl Desktop {
         Task::batch(tasks)
     }
 
-    /// The catcher, over the screen whose menu or gallery is open.
+    /// The catcher, over the screen whose menu or gallery is open, or that
+    /// edit mode was asked on (a click on the bare wallpaper ends it).
     fn sync_catcher(&mut self) -> Task<Message> {
-        let open = self.menu.as_ref().map(|m| m.surface).or(self.gallery);
+        let open = self.menu.as_ref().map(|m| m.surface).or(self.gallery).or(self.editing);
         let want = open.and_then(|on| self.screen_of(on)).and_then(|i| Some((self.base_id(i)?, self.screens[i].output.clone())));
         match (self.catcher, want) {
             (Some((_, owner)), Some((base, _))) if owner == base => Task::none(),
@@ -1022,6 +1120,20 @@ impl Desktop {
 
     fn hit(&self, i: usize, p: Point) -> Hit {
         let Some((_, arr, placed)) = self.arrangement(i) else { return Hit::Empty };
+        // Edit mode's «−» first: each is over its icon's or its card's corner.
+        if self.editing.is_some() {
+            for (idx, rect) in arr.widgets.iter().rev() {
+                if square(badge_center(*rect), BADGE_HIT).contains(p) {
+                    return Hit::WidgetBadge(placed[*idx].id);
+                }
+            }
+            for (idx, _, rect) in arr.icons.iter().rev() {
+                let e = &self.entries[*idx];
+                if e.is_shortcut() && square(badge_center(picture_of(*rect)), BADGE_HIT).contains(p) {
+                    return Hit::IconBadge(e.name.clone());
+                }
+            }
+        }
         for (idx, rect) in arr.widgets.iter().rev() {
             if rect.contains(p) {
                 return Hit::Widget(placed[*idx].id, *rect);
@@ -1218,10 +1330,170 @@ impl Desktop {
         self.notice_seq += 1;
         let seq = self.notice_seq;
         self.notice = Some((on, text, seq));
+        // An undo goes with the notice that offered it.
+        self.undo = None;
         cosmic::task::future(async move {
             tokio::time::sleep(NOTICE_FOR).await;
             Message::NoticeOver(seq)
         })
+    }
+
+    // --- Shortcuts off the desktop ----------------------------------------
+
+    /// The shortcuts among `names`, with their cells on the main screen.
+    fn shortcuts(&self, names: &BTreeSet<String>) -> Vec<Shortcut> {
+        let cells = self.primary().and_then(|i| self.store.monitors.get(&self.key(i)));
+        self.entries
+            .iter()
+            .filter(|e| names.contains(&e.name) && e.is_shortcut())
+            .map(|e| Shortcut {
+                name: e.name.clone(),
+                label: e.label.clone(),
+                path: e.path.clone(),
+                cell: cells.and_then(|m| m.icons.get(&e.name).copied()),
+            })
+            .collect()
+    }
+
+    /// Whether there are `names`, and all are shortcuts.
+    fn all_shortcuts(&self, names: &BTreeSet<String>) -> bool {
+        !names.is_empty() && names.iter().all(|n| self.entries.iter().any(|e| &e.name == n && e.is_shortcut()))
+    }
+
+    /// Takes the shortcuts among `names` off the desktop, off the UI thread:
+    /// each launcher goes to the trash (`shortcut`), and is looked at again
+    /// there. The app is not touched.
+    fn remove_shortcuts(&mut self, on: window::Id, names: &BTreeSet<String>) -> Task<Message> {
+        let chosen = self.shortcuts(names);
+        if chosen.is_empty() {
+            return Task::none();
+        }
+        let Some(trash) = shortcut::Trash::home() else {
+            return self.tell(on, tr("Sem Lixo: nada foi removido", "No trash: nothing was removed").to_string());
+        };
+        cosmic::task::future(async move {
+            let done = tokio::task::spawn_blocking(move || {
+                chosen
+                    .into_iter()
+                    .map(|s| {
+                        let r = trash.remove(&s.path);
+                        (s, r)
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+            Message::Removed(on, done)
+        })
+    }
+
+    /// The shortcuts taken off leave the desktop at once (the folder's
+    /// watch says so a moment later), and their cells with them; a notice
+    /// offers to undo it.
+    fn on_removed(&mut self, on: window::Id, done: Vec<(Shortcut, Result<shortcut::Removed, shortcut::Failure>)>) -> Task<Message> {
+        let mut undo = Vec::new();
+        let mut failed = None;
+        for (s, r) in done {
+            match r {
+                Ok(removed) => undo.push(Undo { shortcut: s, removed }),
+                Err(why) => {
+                    failed.get_or_insert((s.label, why));
+                }
+            }
+        }
+        if !undo.is_empty() {
+            let gone: HashSet<String> = undo.iter().map(|u| u.shortcut.name.clone()).collect();
+            self.entries.retain(|e| !gone.contains(&e.name));
+            self.selected.retain(|n| !gone.contains(n));
+            if let Some(i) = self.primary() {
+                let m = self.mon(i);
+                let before = m.icons.len();
+                m.icons.retain(|n, _| !gone.contains(n));
+                if m.icons.len() != before {
+                    self.store.save();
+                }
+            }
+        }
+        let text = match (undo.len(), failed) {
+            (0, None) => return Task::none(),
+            (0, Some((label, why))) => shortcut_failure(why, &label),
+            (1, None) => format!("{} “{}”", tr("Atalho removido:", "Shortcut removed:"), undo[0].shortcut.label),
+            (n, None) => format!("{n} {}", tr("atalhos removidos", "shortcuts removed")),
+            (n, Some((label, why))) => format!("{n} {}; {}", tr("removidos", "removed"), shortcut_failure(why, &label)),
+        };
+        let task = self.tell(on, text);
+        if !undo.is_empty() {
+            self.undo = Some((self.notice_seq, undo));
+        }
+        task
+    }
+
+    /// The notice's «Undo»: what it told of comes back from the trash, each
+    /// to its name (never over a file that took it) and its cell (when no
+    /// other icon took it).
+    fn undo_removal(&mut self) -> Task<Message> {
+        let seq = self.notice.as_ref().map(|(_, _, s)| *s);
+        if seq.is_none() || self.undo.as_ref().map(|(s, _)| *s) != seq {
+            return Task::none();
+        }
+        let (Some((on, ..)), Some((_, undo))) = (self.notice.take(), self.undo.take()) else { return Task::none() };
+        let Some(trash) = shortcut::Trash::home() else { return Task::none() };
+        cosmic::task::future(async move {
+            let done = tokio::task::spawn_blocking(move || {
+                undo.into_iter()
+                    .map(|u| {
+                        let r = trash.restore(&u.removed);
+                        (u, r)
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+            Message::Restored(on, done)
+        })
+    }
+
+    fn on_restored(&mut self, on: window::Id, done: Vec<(Undo, Result<(), shortcut::Failure>)>) -> Task<Message> {
+        let mut failed = None;
+        let mut back = Vec::new();
+        for (u, r) in done {
+            match r {
+                Ok(()) => back.push(u.shortcut),
+                Err(why) => {
+                    failed.get_or_insert((u.shortcut.label, why));
+                }
+            }
+        }
+        if !back.is_empty()
+            && let Some(i) = self.primary()
+        {
+            let m = self.mon(i);
+            let mut changed = false;
+            for s in &back {
+                if let Some(cell) = s.cell
+                    && !m.icons.iter().any(|(n, c)| *c == cell && *n != s.name)
+                {
+                    changed |= m.icons.insert(s.name.clone(), cell) != Some(cell);
+                }
+            }
+            if changed {
+                self.store.save();
+            }
+        }
+        match failed {
+            Some((label, why)) => {
+                let text = shortcut_failure(why, &label);
+                self.tell(on, text)
+            }
+            None => Task::none(),
+        }
+    }
+
+    /// Edit mode's «−» of a widget: as its menu's «Remove widget».
+    fn remove_widget(&mut self, i: usize, id: u64) {
+        self.mon(i).widgets.retain(|w| w.id != id);
+        self.keep_cells();
+        self.store.save();
     }
 
     // --- Pointer and keys ----------------------------------------------
@@ -1252,10 +1524,7 @@ impl Desktop {
                     _ => Task::none(),
                 }
             }
-            mouse::Event::ButtonReleased(mouse::Button::Left) => {
-                self.release();
-                Task::none()
-            }
+            mouse::Event::ButtonReleased(mouse::Button::Left) => self.release(),
             _ => Task::none(),
         }
     }
@@ -1263,9 +1532,21 @@ impl Desktop {
     fn left_press(&mut self, i: usize, id: window::Id, at: Point) -> Task<Message> {
         let (ctrl, shift) = (modifiers().control(), modifiers().shift());
         let grab = match self.hit(i, at) {
+            Hit::IconBadge(name) => return self.remove_shortcuts(id, &BTreeSet::from([name])),
+            Hit::WidgetBadge(wid) => {
+                self.remove_widget(i, wid);
+                return Task::none();
+            }
+            // In edit mode, a click on nothing ends it.
+            Hit::Empty if self.editing.is_some() && !ctrl && !shift => {
+                self.editing = None;
+                self.selected.clear();
+                return Task::none();
+            }
             Hit::Icon(name) => {
                 let again = self.last_click.take().is_some_and(|(n, t)| n == name && t.elapsed() < DOUBLE_CLICK);
-                if again && !ctrl && !shift {
+                // In edit mode nothing opens by a click: only a drag or the «−».
+                if again && !ctrl && !shift && self.editing.is_none() {
                     return self.open_selected(id);
                 }
                 // Only a plain click starts a double click: a Ctrl or Shift click
@@ -1321,13 +1602,19 @@ impl Desktop {
         }
     }
 
-    fn release(&mut self) {
+    fn release(&mut self) -> Task<Message> {
         TRACKING.store(false, Ordering::Relaxed);
-        let Some(press) = self.press.take() else { return };
-        let Some(i) = self.screen_of(press.surface) else { return };
+        let on_target = self.on_target();
+        let Some(press) = self.press.take() else { return Task::none() };
+        let Some(i) = self.screen_of(press.surface) else { return Task::none() };
         if press.moved {
             // A drag is not the first click of a double click.
             self.last_click = None;
+        }
+        // Dropped on the target: taken off, not moved.
+        if on_target {
+            let names = self.selected.clone();
+            return self.remove_shortcuts(press.surface, &names);
         }
         match &press.grab {
             Grab::Icon(name) if !press.moved => {
@@ -1340,6 +1627,21 @@ impl Desktop {
             Grab::Widget { id, start } if press.moved => self.drop_widget(i, *id, *start, press.by()),
             _ => {}
         }
+        Task::none()
+    }
+
+    /// While shortcuts, and only shortcuts, are dragged: the target that
+    /// takes them off, on the screen they are dragged on.
+    fn target(&self) -> Option<(usize, Rectangle)> {
+        let press = self.press.as_ref().filter(|p| p.moved && matches!(p.grab, Grab::Icon(_)))?;
+        let i = self.screen_of(press.surface)?;
+        let size = self.size(i)?;
+        self.all_shortcuts(&self.selected).then(|| (i, target_rect(size)))
+    }
+
+    /// The pointer is on the target.
+    fn on_target(&self) -> bool {
+        self.target().zip(self.press.as_ref()).is_some_and(|((_, r), p)| r.contains(p.now))
     }
 
     /// The selection moved by whole cells; whoever was in a cell it lands
@@ -1393,18 +1695,30 @@ impl Desktop {
     }
 
     fn right_press(&mut self, i: usize, at: Point) {
+        let edit = Row::Item(
+            if self.editing.is_some() { tr("Concluir a edição", "Done editing") } else { tr("Editar a Mesa", "Edit desktop") }.into(),
+            MenuAction::Edit,
+        );
         let rows = match self.hit(i, at) {
-            Hit::Icon(name) => {
+            Hit::Icon(name) | Hit::IconBadge(name) => {
                 if !self.selected.contains(&name) {
                     self.selected = BTreeSet::from([name]);
                 }
-                vec![
-                    Row::Item(tr("Abrir", "Open").into(), MenuAction::Open),
-                    Row::Sep,
-                    Row::Item(tr("Abrir a pasta no Arquivos", "Open the folder in Files").into(), MenuAction::OpenFolder),
-                ]
+                let mut rows = vec![Row::Item(tr("Abrir", "Open").into(), MenuAction::Open)];
+                // Only when all the selection is shortcuts: never a file with them.
+                if self.all_shortcuts(&self.selected) {
+                    let label = if self.selected.len() == 1 {
+                        tr("Remover atalho", "Remove shortcut")
+                    } else {
+                        tr("Remover atalhos", "Remove shortcuts")
+                    };
+                    rows.push(Row::Item(label.into(), MenuAction::RemoveShortcuts));
+                }
+                rows.push(Row::Sep);
+                rows.push(Row::Item(tr("Abrir a pasta no Arquivos", "Open the folder in Files").into(), MenuAction::OpenFolder));
+                rows
             }
-            Hit::Widget(wid, _) => {
+            Hit::Widget(wid, _) | Hit::WidgetBadge(wid) => {
                 let Some(w) = self.placed(i, wid) else { return };
                 let mut rows: Vec<Row> = w
                     .kind
@@ -1416,6 +1730,8 @@ impl Desktop {
                 rows.push(Row::Sep);
                 rows.push(Row::Item(tr("Adicionar widget…", "Add widget…").into(), MenuAction::AddWidget));
                 rows.push(Row::Item(tr("Remover widget", "Remove widget").into(), MenuAction::Remove(wid)));
+                rows.push(Row::Sep);
+                rows.push(edit);
                 rows
             }
             Hit::Empty => {
@@ -1425,6 +1741,11 @@ impl Desktop {
                 }
                 if self.files_on(i) {
                     rows.push(Row::Item(tr("Organizar ícones", "Clean up icons").into(), MenuAction::Arrange));
+                }
+                if !rows.is_empty() {
+                    rows.push(edit);
+                }
+                if self.files_on(i) {
                     rows.push(Row::Sep);
                     rows.push(Row::Item(tr("Abrir a pasta no Arquivos", "Open the folder in Files").into(), MenuAction::OpenFolder));
                 }
@@ -1460,10 +1781,13 @@ impl Desktop {
                 self.keep_cells();
                 self.store.save();
             }
-            MenuAction::Remove(id) => {
-                self.mon(i).widgets.retain(|w| w.id != id);
-                self.keep_cells();
-                self.store.save();
+            MenuAction::Remove(id) => self.remove_widget(i, id),
+            MenuAction::RemoveShortcuts => {
+                let names = self.selected.clone();
+                return self.remove_shortcuts(menu.surface, &names);
+            }
+            MenuAction::Edit => {
+                self.editing = if self.editing.is_some() { None } else { self.base_id(i) };
             }
             MenuAction::Resize(id, span) => {
                 if !self.resize_widget(i, id, span) {
@@ -1546,7 +1870,7 @@ impl Desktop {
         }
         match key {
             keyboard::Key::Named(Named::Escape) => {
-                if self.menu.take().is_none() && self.gallery.take().is_none() {
+                if self.menu.take().is_none() && self.gallery.take().is_none() && self.editing.take().is_none() {
                     self.selected.clear();
                 }
                 Task::none()
@@ -1621,22 +1945,28 @@ impl Desktop {
     // --- Menu, gallery and notice: layers of their own --------------------
 
     /// What is open over each screen, as (what, the screen's surface, the
-    /// card on it).
-    fn wanted_overlays(&self) -> Vec<(Over, window::Id, Rectangle)> {
+    /// card on it, whether it takes the pointer).
+    fn wanted_overlays(&self) -> Vec<(Over, window::Id, Rectangle, bool)> {
         let size_of = |on: window::Id| self.screen_of(on).and_then(|i| self.size(i));
         let mut out = Vec::new();
         if let Some(m) = &self.menu {
-            out.push((Over::Menu, m.surface, m.rect));
+            out.push((Over::Menu, m.surface, m.rect, true));
         }
         if let Some(g) = self.gallery
             && let Some(size) = size_of(g)
         {
-            out.push((Over::Gallery, g, gallery_rect(size)));
+            out.push((Over::Gallery, g, gallery_rect(size), true));
         }
-        if let Some((on, ..)) = &self.notice
+        // Edit mode's «OK», out of the way of the target while it is up.
+        let done = self.editing.filter(|_| self.target().is_none()).and_then(|on| Some((on, size_of(on)?)));
+        if let Some((on, size)) = done {
+            out.push((Over::Done, on, done_rect(size), true));
+        }
+        if let Some((on, _, seq)) = &self.notice
             && let Some(size) = size_of(*on)
         {
-            out.push((Over::Notice, *on, notice_rect(size)));
+            let undo = self.undo.as_ref().is_some_and(|(s, _)| s == seq);
+            out.push((Over::Notice, *on, notice_rect(size, self.editing.is_some()), undo));
         }
         out
     }
@@ -1651,13 +1981,13 @@ impl Desktop {
         let wanted = self.wanted_overlays();
         let mut tasks = Vec::new();
         self.overlays.retain(|o| {
-            let keep = wanted.iter().any(|(k, on, card)| *k == o.kind && *on == o.owner && *card == o.card);
+            let keep = wanted.iter().any(|(k, on, card, input)| *k == o.kind && *on == o.owner && *card == o.card && *input == o.input);
             if !keep {
                 tasks.push(destroy_layer_surface(o.id));
             }
             keep
         });
-        for (kind, owner, card) in wanted {
+        for (kind, owner, card, input) in wanted {
             if self.overlays.iter().any(|o| o.kind == kind) {
                 continue;
             }
@@ -1676,15 +2006,15 @@ impl Desktop {
                 margin: IcedMargin { top: area.y as i32, right: 0, bottom: 0, left: area.x as i32 },
                 size: Some((Some(area.width as u32), Some(area.height as u32))),
                 exclusive_zone: 0,
-                // Only the card takes the pointer (a notice, nothing): the
-                // shadow around it is the desktop's.
-                input_zone: Some(if kind == Over::Notice { Vec::new() } else { vec![inner] }),
+                // Only the card takes the pointer (a notice, only with an
+                // undo): the shadow around it is the desktop's.
+                input_zone: Some(if input { vec![inner] } else { Vec::new() }),
                 size_limits: Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0),
                 ..Default::default()
             }));
             // Asked before the layer exists: set when it is made, once.
             tasks.push(set_blur_region(id, Some(vec![inner])).discard());
-            self.overlays.push(Overlay { kind, owner, card, area, id });
+            self.overlays.push(Overlay { kind, owner, card, area, input, id });
         }
         Task::batch(tasks)
     }
@@ -1700,7 +2030,18 @@ impl Desktop {
             Over::Notice => match &self.notice {
                 Some((_, text, _)) => {
                     let r = o.card;
-                    let body = container(lume_ui::text::body(text.as_str()).class(cosmic::style::Text::Color(p.fg)))
+                    let mut row: Vec<Element<'_, Message>> =
+                        vec![lume_ui::text::body(text.as_str()).width(Length::Fill).class(cosmic::style::Text::Color(p.fg)).into()];
+                    if o.input {
+                        row.push(
+                            widget::button::custom(lume_ui::text::emphasized(tr("Desfazer", "Undo"), lume_ui::text::Style::Body))
+                                .padding([4.0, 10.0])
+                                .class(lume_ui::flat_class(0.08, 8.0))
+                                .on_press(Message::Undo)
+                                .into(),
+                        );
+                    }
+                    let body = container(widget::row::with_children(row).spacing(8.0).align_y(Alignment::Center))
                         .width(r.width)
                         .height(r.height)
                         .padding([0.0, lume_ui::shell::card::CARD_PAD])
@@ -1709,6 +2050,7 @@ impl Desktop {
                 }
                 None => widget::Space::new().into(),
             },
+            Over::Done => self.done_view(),
         };
         let at = Point::new(o.card.x - o.area.x, o.card.y - o.area.y);
         stack![widget::Space::new().width(o.area.width).height(o.area.height), pin(card).position(at)]
@@ -1737,11 +2079,12 @@ impl Desktop {
                 }
             }
         }
-        let lift_glass = match (self.dragged_widget(), self.press.as_ref().and_then(|p| self.screen_of(p.surface))) {
+        let mut lift_glass = match (self.dragged_widget(), self.press.as_ref().and_then(|p| self.screen_of(p.surface))) {
             (Some(id), Some(i)) => self.widget_rects(i).iter().find(|(w, _)| w.id == id).map(|(_, r)| vec![self.widget_rect(id, *r)]),
             _ => None,
         }
         .unwrap_or_default();
+        lift_glass.extend(self.target().map(|(_, r)| r));
         if let Some(l) = self.lift.as_mut()
             && l.glass.as_ref() != Some(&lift_glass)
         {
@@ -1790,7 +2133,13 @@ impl Desktop {
                 // On the lift once it is up; here, as far as here goes, until then.
                 Some(_) if selected && self.lifted() => {}
                 Some(by) if selected => lifted.push(pin(self.icon_view(e, true)).position(at + by).into()),
-                _ => layers.push(pin(self.icon_view(e, selected)).position(at).into()),
+                _ => {
+                    layers.push(pin(self.icon_view(e, selected)).position(at).into());
+                    if self.editing.is_some() && e.is_shortcut() {
+                        let badge = square(badge_center(picture_of(*rect)), BADGE);
+                        layers.push(pin(self.badge()).position(badge.position() - origin).into());
+                    }
+                }
             }
         }
         layers.extend(lifted);
@@ -1825,10 +2174,13 @@ impl Desktop {
         }
         let data = widgets::Data { now: self.now, system: &self.system, palette: self.palette, pt: *PT };
         let at = Point::new(rect.x - c.area.x, rect.y - c.area.y);
-        stack![widget::Space::new().width(c.area.width).height(c.area.height), pin(widgets::view(w.kind, w.span, &data)).position(at)]
-            .width(c.area.width)
-            .height(c.area.height)
-            .into()
+        let mut layers: Vec<Element<'a, Message>> =
+            vec![widget::Space::new().width(c.area.width).height(c.area.height).into(), pin(widgets::view(w.kind, w.span, &data)).position(at).into()];
+        if self.editing.is_some() {
+            let badge = square(badge_center(Rectangle::new(at, rect.size())), BADGE);
+            layers.push(pin(self.badge()).position(badge.position()).into());
+        }
+        stack(layers).width(c.area.width).height(c.area.height).into()
     }
 
     /// The lift: what is dragged, where it is going, over the whole screen.
@@ -1837,6 +2189,10 @@ impl Desktop {
         let Some(i) = self.press.as_ref().and_then(|p| self.screen_of(p.surface)) else {
             return widget::Space::new().into();
         };
+        // Under what is dragged, so that it shows over it.
+        if let Some((_, r)) = self.target() {
+            layers.push(pin(self.target_view(self.on_target())).position(r.position()).into());
+        }
         if let Some(id) = self.dragged_widget()
             && let Some((w, rect)) = self.widget_rects(i).into_iter().find(|(w, _)| w.id == id)
         {
@@ -1865,7 +2221,7 @@ impl Desktop {
             None => widget::icon(e.icon.clone()).size(files::ICON).into(),
         };
         let plate_fill = selected.then_some(p.accent_soft);
-        let picture = container(picture).padding(4.0).class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+        let picture = container(picture).padding(ICON_PLATE).class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: plate_fill.map(Background::Color),
             border: Border { radius: 8.0.into(), ..Default::default() },
             ..Default::default()
@@ -1896,7 +2252,64 @@ impl Desktop {
             .align_x(Alignment::Center)
             .width(CELL.width)
             .height(CELL.height)
-            .padding(Padding { top: 6.0, ..Padding::ZERO })
+            .padding(Padding { top: ICON_TOP, ..Padding::ZERO })
+            .into()
+    }
+
+    /// Edit mode's «−»: a disc of dark glass with a white dash (light), or
+    /// of light glass (dark), and a soft shadow.
+    fn badge(&self) -> Element<'_, Message> {
+        let fill = if self.palette.dark { BADGE_FILL_DARK } else { BADGE_FILL_LIGHT };
+        let dash = container(widget::Space::new()).width(BADGE_DASH.width).height(BADGE_DASH.height).class(cosmic::style::Container::Custom(
+            Box::new(|_| container::Style {
+                background: Some(Background::Color(Color::WHITE)),
+                border: Border { radius: (BADGE_DASH.height / 2.0).into(), ..Default::default() },
+                ..Default::default()
+            }),
+        ));
+        container(dash)
+            .width(BADGE)
+            .height(BADGE)
+            .center_x(BADGE)
+            .center_y(BADGE)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(Background::Color(fill)),
+                border: Border { radius: (BADGE / 2.0).into(), ..Default::default() },
+                shadow: Shadow { color: BADGE_SHADOW, offset: Vector::new(0.0, BADGE_SHADOW_Y), blur_radius: BADGE_SHADOW_BLUR },
+                ..Default::default()
+            })))
+            .into()
+    }
+
+    /// The target shortcuts are dragged to, to take them off: the shell's
+    /// glass, in red with the pointer on it.
+    fn target_view(&self, lit: bool) -> Element<'_, Message> {
+        let p = self.palette;
+        let many = self.selected.len() > 1;
+        let label = if many { tr("Remover atalhos", "Remove shortcuts") } else { tr("Remover atalho", "Remove shortcut") };
+        let ink = if lit { Color::WHITE } else { p.fg };
+        let row = widget::row::with_children(vec![
+            lume_ui::symbol::symbol(lume_ui::symbol::sym::TRASH, 15.0, lume_ui::text::Style::Body.emphasized_weight())
+                .class(cosmic::style::Text::Color(ink))
+                .into(),
+            lume_ui::text::emphasized(label, lume_ui::text::Style::Body).class(cosmic::style::Text::Color(ink)).into(),
+        ])
+        .spacing(8.0)
+        .align_y(Alignment::Center);
+        let fill = if lit { Color { a: 0.92, ..p.danger } } else { p.card.bg };
+        let edge = if lit { Color { a: 0.0, ..p.danger } } else { p.card.edge };
+        let shadow = p.card.shadow;
+        container(row)
+            .width(TARGET.width)
+            .height(TARGET.height)
+            .center_x(TARGET.width)
+            .center_y(TARGET.height)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(Background::Color(fill)),
+                border: Border { radius: (TARGET.height / 2.0).into(), width: lume_ui::tokens::card::EDGE_W, color: edge },
+                shadow: Shadow { color: shadow, offset: Vector::new(0.0, 4.0), blur_radius: 16.0 },
+                ..Default::default()
+            })))
             .into()
     }
 
@@ -1938,6 +2351,37 @@ impl Desktop {
             p,
             m.rect.width,
         )
+    }
+
+    /// Edit mode's «OK»: a capsule of the shell's glass, its text in the
+    /// accent.
+    fn done_view(&self) -> Element<'_, Message> {
+        let p = self.palette;
+        let style = move |lit: bool| {
+            let mut s = widget::button::Style::new();
+            s.background = Some(Background::Color(if lit { lume_ui::palette::over(p.card.bg, p.fg, 0.08) } else { p.card.bg }));
+            s.border_radius = (DONE.height / 2.0).into();
+            s.border_width = lume_ui::tokens::card::EDGE_W;
+            s.border_color = p.card.edge;
+            s.text_color = Some(p.accent);
+            s
+        };
+        widget::button::custom(
+            container(lume_ui::text::emphasized("OK", lume_ui::text::Style::Body))
+                .width(DONE.width)
+                .height(DONE.height)
+                .center_x(DONE.width)
+                .center_y(DONE.height),
+        )
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| style(false)),
+            disabled: Box::new(move |_| style(false)),
+            hovered: Box::new(move |_, _| style(true)),
+            pressed: Box::new(move |_, _| style(true)),
+        })
+        .on_press(Message::EndEdit)
+        .into()
     }
 
     fn gallery_view(&self) -> Element<'_, Message> {
@@ -2006,6 +2450,20 @@ fn open_task(on: window::Id, name: String, path: PathBuf) -> Task<Message> {
     })
 }
 
+/// What a notice says when a shortcut was not taken off or put back.
+fn shortcut_failure(why: shortcut::Failure, name: &str) -> String {
+    use shortcut::Failure as F;
+    let (pt, en) = match why {
+        F::NotShortcut => ("Não é mais um atalho, ficou na Mesa:", "No longer a shortcut, left on the desktop:"),
+        F::Gone => ("Não existe mais:", "No longer there:"),
+        F::OtherDisk => ("Em outro disco, sem Lixo para ele:", "On another disk, with no trash for it:"),
+        F::Taken => ("Não voltou, o nome já está na Mesa:", "Not put back, its name is taken:"),
+        F::NotInTrash => ("Não está mais no Lixo:", "No longer in the trash:"),
+        F::Failed => ("Não foi possível mover:", "Could not be moved:"),
+    };
+    format!("{} “{}”", tr(pt, en), name)
+}
+
 /// What a notice says when nothing was opened.
 fn refusal_text(why: launch::Refusal, name: &str) -> String {
     use launch::Refusal as R;
@@ -2036,8 +2494,47 @@ fn gallery_rect(screen: Size) -> Rectangle {
     )
 }
 
-fn notice_rect(screen: Size) -> Rectangle {
-    Rectangle::new(Point::new(((screen.width - NOTICE.width) / 2.0).round(), MARGIN), NOTICE)
+/// The notice, at the top; in edit mode, under its «OK».
+fn notice_rect(screen: Size, editing: bool) -> Rectangle {
+    let top = if editing { MARGIN + DONE.height + DONE_GAP } else { MARGIN };
+    Rectangle::new(Point::new(((screen.width - NOTICE.width) / 2.0).round(), top), NOTICE)
+}
+
+fn done_rect(screen: Size) -> Rectangle {
+    Rectangle::new(Point::new(((screen.width - DONE.width) / 2.0).round(), MARGIN), DONE)
+}
+
+fn target_rect(screen: Size) -> Rectangle {
+    Rectangle::new(Point::new(((screen.width - TARGET.width) / 2.0).round(), TARGET_TOP), TARGET)
+}
+
+/// Where a shortcut's picture is in its cell (`icon_view`): centred,
+/// `ICON_TOP` down and inside its `ICON_PLATE`.
+fn picture_of(cell: Rectangle) -> Rectangle {
+    let px = f32::from(files::ICON);
+    Rectangle::new(Point::new(cell.x + ((cell.width - px) / 2.0).round(), cell.y + ICON_TOP + ICON_PLATE), Size::new(px, px))
+}
+
+/// Edit mode's «−» of what is drawn in `r`: on its top left corner.
+fn badge_center(r: Rectangle) -> Point {
+    Point::new(r.x + BADGE_INSET, r.y + BADGE_INSET)
+}
+
+fn square(center: Point, side: f32) -> Rectangle {
+    Rectangle::new(Point::new(center.x - side / 2.0, center.y - side / 2.0), Size::new(side, side))
+}
+
+/// Where a widget's surface takes the pointer: its card (`inner`, in the
+/// surface's coordinates) and, in edit mode, its «−».
+fn card_input(inner: Rectangle, editing: bool) -> Vec<Rectangle> {
+    let mut zone = vec![inner];
+    if editing {
+        let hit = square(badge_center(inner), BADGE_HIT);
+        // A surface's input zone starts at its corner.
+        let (x, y) = (hit.x.max(0.0), hit.y.max(0.0));
+        zone.push(Rectangle::new(Point::new(x, y), Size::new(hit.x + hit.width - x, hit.y + hit.height - y)));
+    }
+    zone
 }
 
 /// A menu row as the shell's menus have it (the dock's, the tray's: one
@@ -2184,6 +2681,36 @@ fn system_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
 mod tests {
     use super::*;
     use cosmic::iced::futures::StreamExt;
+
+    #[test]
+    fn edit_mode_s_minus_sits_on_the_corner_and_takes_the_pointer_there() {
+        // A shortcut's picture: 64 px, centred in its 100 px cell, 6 + 4 down.
+        let cell = Rectangle::new(Point::new(1000.0, 16.0), CELL);
+        let pic = picture_of(cell);
+        assert_eq!(pic, Rectangle::new(Point::new(1018.0, 26.0), Size::new(64.0, 64.0)));
+        assert_eq!(badge_center(pic), Point::new(1022.0, 30.0));
+        assert_eq!(square(badge_center(pic), BADGE), Rectangle::new(Point::new(1011.0, 19.0), Size::new(BADGE, BADGE)));
+        // A card's surface takes the pointer on the card, and in edit mode
+        // also around its «−», never before the surface's corner.
+        let inner = Rectangle::new(Point::new(16.0, 41.0), Size::new(160.0, 160.0));
+        assert_eq!(card_input(inner, false), vec![inner]);
+        let zone = card_input(inner, true);
+        assert_eq!(zone.len(), 2);
+        assert_eq!(zone[1], Rectangle::new(Point::new(5.0, 30.0), Size::new(BADGE_HIT, BADGE_HIT)));
+        let edge = Rectangle::new(Point::new(0.0, 0.0), Size::new(160.0, 160.0));
+        assert_eq!(card_input(edge, true)[1], Rectangle::new(Point::ORIGIN, Size::new(19.0, 19.0)));
+    }
+
+    #[test]
+    fn the_target_ok_and_notice_do_not_overlap() {
+        let screen = Size::new(1280.0, 762.0);
+        let (done, target) = (done_rect(screen), target_rect(screen));
+        assert_eq!(target.center_x(), screen.width / 2.0);
+        assert_eq!(target.y, TARGET_TOP);
+        assert_eq!(done.center_x(), screen.width / 2.0);
+        assert_eq!(notice_rect(screen, false).y, MARGIN);
+        assert!(!layout::overlaps(done, notice_rect(screen, true)));
+    }
 
     #[test]
     fn the_calendar_waits_for_midnight() {
