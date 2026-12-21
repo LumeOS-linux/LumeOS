@@ -428,13 +428,24 @@ fn dissolve_ms(name: &str, placement: Placement, modal: bool, menu: bool) -> Opt
     }
 }
 
-/// A bar applet's card (Bluetooth, network, sound…): from one to the next,
-/// with one open, the card goes over ([`applet_morph`]).
+/// The bar's applets: the cards its status pills open (`Seg::opening` in
+/// main.rs). From one to the next, with one open, the card goes over
+/// ([`applet_morph`]); nothing else does (the overview, the Notification
+/// Center, the workspace list…).
+pub const APPLETS: &[&str] =
+    &["bluetooth", "wifi", "sound", "clipsync", "display", "battery", "uplink", "vpn", "fan", "devices", "cc"];
+
 fn is_applet(name: &str, placement: Placement, modal: bool, menu: bool) -> bool {
-    name != "island"
+    APPLETS.contains(&name)
         && modal
         && !menu
         && matches!(placement, Placement::UnderPill | Placement::TopRight | Placement::TopLeft | Placement::TopCenter)
+}
+
+/// Whether the card's window is on `output`: one card goes over to another
+/// only on the same screen.
+fn on_output(host: &Host, output: &str) -> bool {
+    host.window.as_ref().is_some_and(|(_, on)| on == output)
 }
 
 /// Whether lume-comp runs the surfaces' motions (tests say so for it).
@@ -1671,7 +1682,9 @@ impl Registry {
                 s.host_mut().reveal = None;
                 let going =
                     s.host().popover_anim.as_ref().filter(|a| a.by_compositor).map(|a| (a.close_gen, a.is_closing()));
-                let over = morph.is_some() && is_applet(s.name(), s.placement(), true, s.menu());
+                let over = morph.is_some()
+                    && is_applet(s.name(), s.placement(), true, s.menu())
+                    && on_output(s.host(), &output_name);
                 // It stays as it is until the new one is on screen: taken
                 // away now, the desktop showed between the two.
                 if was_open && let Some((close_gen, false)) = going {
@@ -1912,6 +1925,7 @@ impl Registry {
         {
             return None;
         }
+        let output = slot.host().window.as_ref()?.1.clone();
         let going = slot.host().popover_anim.as_ref().filter(|a| a.by_compositor && a.is_closing())?;
         let (fade_in, fade_out) = (going.fade_in, going.fade_out);
         let screen = slot.host().screen.clone()?;
@@ -1921,7 +1935,11 @@ impl Registry {
             self.slots().into_iter().filter(|s| s.modal() && s.name() != name && s.host().is_open()).collect();
         if !feel.morphs()
             || open.is_empty()
-            || !open.iter().all(|s| is_applet(s.name(), s.placement(), true, s.menu()) && s.host().card_at.is_some())
+            || !open.iter().all(|s| {
+                is_applet(s.name(), s.placement(), true, s.menu())
+                    && s.host().card_at.is_some()
+                    && on_output(s.host(), &output)
+            })
         {
             return None;
         }
@@ -3132,6 +3150,21 @@ mod popover_tests {
         assert!(reg.bluetooth.host.waits, "it goes when Sound shows");
         assert!(reg.sound.host.track.is_some_and(|t| t.unseen()));
         (reg, bt, snd, swap)
+    }
+
+    /// R-F36 #3: a card on another screen is not gone over from: the new one
+    /// opens as it did, and the old one goes when it shows.
+    #[test]
+    fn no_card_goes_over_from_another_screen() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        TEST_MOVES.set(Some(true));
+        let mut reg = Registry::default();
+        let _ = asked(reg.open("bluetooth", None, None, false, &b.shared(), b.env()));
+        reg.bluetooth.host.window.as_mut().unwrap().1 = "HDMI-1".into();
+        let _ = asked(reg.open("sound", None, None, false, &b.shared(), b.env()));
+        assert!(!reg.bluetooth.host.waits && reg.sound.host.track.is_none());
+        TEST_MOVES.set(None);
     }
 
     /// R-F36 #5: turned back halfway out, a card is seen from where it was,

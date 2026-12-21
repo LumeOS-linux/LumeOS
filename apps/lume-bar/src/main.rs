@@ -141,22 +141,23 @@ impl Seg {
     /// The applet pill that opens `name`: `lume-bar msg press <name>` is a
     /// click on it (the card opens under it, from another one if open).
     fn opening(name: &str) -> Option<Seg> {
-        [
-            Seg::Bluetooth,
-            Seg::Wifi,
-            Seg::Sound,
-            Seg::Clipsync,
-            Seg::Brightness,
-            Seg::Battery,
-            Seg::Uplink,
-            Seg::Vpn,
-            Seg::Fan,
-            Seg::Devices,
-            Seg::ControlCenter,
-        ]
-        .into_iter()
-        .find(|seg| seg.popup() == Some(name))
+        Seg::APPLETS.into_iter().find(|seg| seg.popup() == Some(name))
     }
+
+    /// The pills that open an applet's card, as `surfaces::APPLETS` lists them.
+    const APPLETS: [Seg; 11] = [
+        Seg::Bluetooth,
+        Seg::Wifi,
+        Seg::Sound,
+        Seg::Clipsync,
+        Seg::Brightness,
+        Seg::Battery,
+        Seg::Uplink,
+        Seg::Vpn,
+        Seg::Fan,
+        Seg::Devices,
+        Seg::ControlCenter,
+    ];
 
     /// The surface a segment opens under itself.
     pub fn popup(self) -> Option<&'static str> {
@@ -1568,6 +1569,23 @@ fn run(f: impl std::future::Future<Output = ()> + Send + 'static) -> Task<Messag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R-F36 #3: the applets whose cards go over to one another are the bar's
+    /// pills' cards, each opened by its pill; nothing else.
+    #[test]
+    fn the_applets_are_the_pills_cards() {
+        let mut names: Vec<&str> = Seg::APPLETS.iter().filter_map(|s| s.popup()).collect();
+        names.sort_unstable();
+        let mut listed = surfaces::APPLETS.to_vec();
+        listed.sort_unstable();
+        assert_eq!(names, listed);
+        for name in surfaces::APPLETS {
+            assert!(Seg::opening(name).is_some(), "{name}");
+        }
+        for name in ["overview", "notifications", "ws_list", "procs", "island", "system_menu"] {
+            assert!(Seg::opening(name).is_none() && !surfaces::APPLETS.contains(&name), "{name}");
+        }
+    }
 
     #[test]
     fn startup_placement_is_immediate_without_flashing_on_secondary_monitor() {
