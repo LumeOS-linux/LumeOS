@@ -1291,7 +1291,9 @@ impl ControlCenter {
                 cc_slider(
                     look,
                     level,
-                    kit::icon("light_mode", 14.0, look.fg),
+                    // On the glass both suns are the right one's size (as both
+                    // speakers below): [icon] [track] [icon] alike.
+                    kit::icon("light_mode", if look.glass.is_some() { 19.0 } else { 14.0 }, look.fg),
                     kit::icon("light_mode", 19.0, look.fg),
                     None,
                     Msg::BrightnessDrag,
@@ -1345,7 +1347,7 @@ impl ControlCenter {
                 cc_slider(
                     look,
                     level,
-                    kit::icon(left_name, 14.0, look.fg),
+                    kit::icon(left_name, if glass { 18.0 } else { 14.0 }, look.fg),
                     out_btn.into(),
                     Some(Msg::Mute),
                     Msg::VolumeDrag,
