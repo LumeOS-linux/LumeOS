@@ -272,7 +272,8 @@ fn download_dir_in(text: &str, home: &Path) -> Option<PathBuf> {
 }
 
 /// Moves the inbox's files into `dest` under names not taken there (never
-/// overwriting); the inbox goes. The names they got.
+/// overwriting). The names they got; the inbox goes only once every file
+/// is in `dest` (a file that could not be moved stays where it was).
 pub fn move_to(inbox: &Inbox, dest: &Path) -> Vec<String> {
     let _ = std::fs::create_dir_all(dest);
     let mut taken: HashSet<String> = std::fs::read_dir(dest)
@@ -286,34 +287,41 @@ pub fn move_to(inbox: &Inbox, dest: &Path) -> Vec<String> {
     for name in &inbox.names {
         let from = inbox.dir.join(name);
         let mut ok = None;
-        for _ in 0..8 {
+        // Another filesystem (no hard link across): copied into a new file.
+        let mut copy = false;
+        for _ in 0..16 {
             let n = unique_name(&taken, name);
             taken.insert(n.to_lowercase());
             let to = dest.join(&n);
-            // A hard link never replaces: a name taken meanwhile is skipped.
-            match std::fs::hard_link(&from, &to) {
+            // Neither ever replaces: a name taken meanwhile is skipped.
+            let r = if copy {
+                copy_new(&from, &to)
+            } else {
+                std::fs::hard_link(&from, &to)
+            };
+            match r {
                 Ok(()) => {
                     ok = Some(n);
                     break;
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(_) => {
-                    // Another filesystem: copied into a new file.
-                    if copy_new(&from, &to).is_ok() {
-                        ok = Some(n);
-                    }
-                    break;
-                }
+                Err(e) if !copy && e.kind() != io::ErrorKind::NotFound => copy = true,
+                Err(_) => break,
             }
         }
         if let Some(n) = ok {
+            let _ = std::fs::remove_file(&from);
             moved.push(n);
         }
     }
-    inbox.remove();
+    if moved.len() == inbox.names.len() {
+        inbox.remove();
+    }
     moved
 }
 
+/// Copies `from` into a new file `to` (never an existing one, never through
+/// a link); a failed copy leaves nothing behind.
 fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
     let mut src = std::fs::OpenOptions::new()
         .read(true)
@@ -322,10 +330,10 @@ fn copy_new(from: &Path, to: &Path) -> io::Result<()> {
     let mut dst = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o644)
+        .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(to)?;
-    if let Err(e) = io::copy(&mut src, &mut dst) {
+    if let Err(e) = io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
         let _ = std::fs::remove_file(to);
         return Err(e);
     }
@@ -396,7 +404,7 @@ mod tests {
         assert_eq!(inbox.dir.parent(), Some(base.as_path()));
         assert_eq!(
             inbox.names,
-            ["_.._.bashrc", "_etc_passwd", "a.txt", "A (1).TXT", "arquivo"]
+            ["_.._.bashrc", "_etc_passwd", "a.txt", "A (1).TXT", "file"]
         );
         for (i, n) in inbox.names.iter().enumerate() {
             assert!(!n.contains('/') && !n.starts_with('.'));
@@ -484,6 +492,33 @@ mod tests {
         assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"old");
         assert_eq!(std::fs::read(dest.join("a (1).txt")).unwrap(), b"new");
         assert!(!inbox.dir.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_moved_stays_in_the_inbox() {
+        let base = tmp("keep");
+        let dest = base.join("Downloads");
+        std::fs::create_dir(&dest).unwrap();
+        let inbox = Inbox::create(&base, &[offered("a", 1), offered("b", 1)]).unwrap();
+        {
+            use std::io::Write;
+            inbox.create_file(0).unwrap().write_all(b"a").unwrap();
+        }
+        // "b" never came: nothing to move, and the inbox stays.
+        let moved = move_to(&inbox, &dest);
+        assert_eq!(moved, ["a"]);
+        assert!(inbox.dir.exists());
+        assert_eq!(std::fs::read(dest.join("a")).unwrap(), b"a");
+        assert!(!inbox.dir.join("a").exists());
+        // A copy never replaces what is there.
+        std::fs::write(dest.join("x"), b"old").unwrap();
+        let src = base.join("src-x");
+        std::fs::write(&src, b"new").unwrap();
+        assert!(copy_new(&src, &dest.join("x")).is_err());
+        assert_eq!(std::fs::read(dest.join("x")).unwrap(), b"old");
+        copy_new(&src, &dest.join("y")).unwrap();
+        assert_eq!(std::fs::read(dest.join("y")).unwrap(), b"new");
         let _ = std::fs::remove_dir_all(&base);
     }
 
