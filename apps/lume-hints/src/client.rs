@@ -109,6 +109,7 @@ enum HintsRequest {
     },
     SsdTargets,
     Scene,
+    FreeMode,
 }
 
 #[derive(Debug, Deserialize)]
@@ -262,6 +263,12 @@ fn send_compositor_request(req: &HintsRequest) -> Result<GenericResponse, String
     } else {
         Err(resp.error.unwrap_or_else(|| "compositor rejected request".into()))
     }
+}
+
+/// Leaves the labels or the grid for free mode: the compositor closes the overlay and takes the
+/// keyboard (IJKL move the pointer).
+pub fn free_mode() -> Result<(), String> {
+    send_compositor_request(&HintsRequest::FreeMode).map(|_| ())
 }
 
 pub fn pointer_move(x: f64, y: f64) -> Result<(), String> {
