@@ -6,39 +6,32 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothProfile
 import android.content.AttributionSource
 import android.content.ClipData
-import android.content.ClipDescription
 import android.net.Uri
 import android.os.Binder
-import android.os.IBinder
 import android.os.Looper
-import android.os.Parcel
 import android.os.ParcelFileDescriptor
-import android.os.PersistableBundle
 import android.os.Process
+import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.InputStreamReader
-import java.lang.reflect.InvocationHandler
 import java.lang.reflect.Method
-import java.lang.reflect.Proxy
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 import kotlin.system.exitProcess
 
 /**
- * Single warm uid=2000 daemon running inside Shizuku (`.daemon(true)`).
+ * Single warm daemon running inside Shizuku (`.daemon(true)`): uid 2000, or root when
+ * Shizuku was started with root (the clipboard then goes through [ClipHelperMain]).
  * Replaces `rish`, `/data/local/tmp/clipsync/clipd.jar`, `BtCtl`, and SSH phone-status polling.
  */
 class LumeShellService : ILumeShellService.Stub() {
 
     private val clipExecutor = Executors.newSingleThreadExecutor()
     private val btLock = Any()
-
-    @Volatile
-    private var clipboardProxy: Any? = null
 
     @Volatile
     private var clipCallback: ILumeClipboardCallback? = null
@@ -63,6 +56,7 @@ class LumeShellService : ILumeShellService.Stub() {
 
     override fun destroy() {
         clipCallback = null
+        clipHelper?.destroy()
         clipExecutor.shutdownNow()
         exitProcess(0)
     }
@@ -83,20 +77,42 @@ class LumeShellService : ILumeShellService.Stub() {
     }
 
     // -------------------------------------------------------------------------
-    // Native IClipboard via com.android.shell (READ_CLIPBOARD_IN_BACKGROUND)
+    // Clipboard as com.android.shell (READ_CLIPBOARD_IN_BACKGROUND)
     // -------------------------------------------------------------------------
+
+    private val clipboard = ShellClipboard(SHELL_PKG)
+
+    /** The uid 2000 reader, when this service runs as root (see [ClipReader]). */
+    @Volatile
+    private var clipHelper: java.lang.Process? = null
+    @Volatile
+    private var clipHelperIn: java.io.Writer? = null
+    private var helperBackoffMs = 2_000L
 
     @Synchronized
     override fun startClipboardMonitor(callback: ILumeClipboardCallback?): Boolean {
         clipCallback = callback
         if (clipListenerRegistered) return true
         return try {
-            ensureClipboardService()
-            readClipText()?.let { lastClipHash = shaHex(it.toByteArray(StandardCharsets.UTF_8)) }
-            registerPrimaryClipListener()
+            when (val reader = clipReader()) {
+                ClipReader.InProcess -> {
+                    clipboard.get()?.let { cd ->
+                        cd.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.let {
+                            lastClipHash = shaHex(it.toByteArray(StandardCharsets.UTF_8))
+                        }
+                    }
+                    clipboard.listen { clipExecutor.execute { onLocalClip { clipboard.get() } } }
+                }
+                is ClipReader.Helper -> startClipHelper(reader.command)
+                is ClipReader.None -> {
+                    Log.w(TAG, "clipboard monitor off: ${reader.why}")
+                    return false
+                }
+            }
             clipListenerRegistered = true
             true
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            Log.w(TAG, "clipboard monitor failed: $t")
             false
         }
     }
@@ -107,16 +123,23 @@ class LumeShellService : ILumeShellService.Stub() {
 
     override fun setClipboardText(text: String, secret: Boolean): Boolean {
         return try {
-            ensureClipboardService()
             val hash = shaHex(text.toByteArray(StandardCharsets.UTF_8))
             lastClipHash = hash
-            val cd = ClipData.newPlainText(APP_LABEL, text)
-            if (secret) {
-                val ex = PersistableBundle()
-                ex.putBoolean("android.content.extra.IS_SENSITIVE", true)
-                cd.description.extras = ex
+            val helper = clipHelperIn
+            if (helper != null && runCatching {
+                    synchronized(helper) {
+                        helper.write(
+                            JSONObject().put("t", "set").put("label", APP_LABEL)
+                                .put("text", text).put("secret", secret).toString() + "\n"
+                        )
+                        helper.flush()
+                    }
+                }.isSuccess
+            ) {
+                return true
             }
-            callClipboardFlex("setPrimaryClip", cd)
+            // Writing is allowed from uid 2000 and from root alike.
+            clipboard.set(ClipHelperMain.textClip(APP_LABEL, text, secret))
             true
         } catch (_: Throwable) {
             false
@@ -131,132 +154,82 @@ class LumeShellService : ILumeShellService.Stub() {
         }
     }
 
-    private fun ensureClipboardService() {
-        if (clipboardProxy != null) return
-        val sm = Class.forName("android.os.ServiceManager")
-        val binder = sm.getMethod("getService", String::class.java).invoke(null, "clipboard") as IBinder
-        val stub = Class.forName("android.content.IClipboard\$Stub")
-        clipboardProxy = stub.getMethod("asInterface", IBinder::class.java).invoke(null, binder)
+    private fun clipReader(): ClipReader {
+        val uid = Process.myUid()
+        if (uid != ShellClipboard.ROOT_UID) return ClipReader.plan(uid, null, null)
+        val su = ClipReader.findSu { java.io.File(it).exists() }
+        val pkg = runCatching { java.io.File("/proc/self/cmdline").readText() }.getOrNull()
+            ?.let { ClipReader.packageOf(it) }
+        val apk = pkg?.let { ClipReader.apkOf(exec("pm path $it")) }
+        return ClipReader.plan(uid, su, apk)
     }
 
-    private fun registerPrimaryClipListener() {
-        val desc = "android.content.IOnPrimaryClipChangedListener"
-        val binder = object : Binder() {
-            override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
-                if (code == FIRST_CALL_TRANSACTION) {
-                    clipExecutor.execute { onLocalClipChanged() }
-                    return true
-                }
-                return super.onTransact(code, data, reply, flags)
+    /** Starts the uid 2000 reader; it is started again if it ends while a callback wants clips. */
+    private fun startClipHelper(command: List<String>) {
+        val p = ProcessBuilder(command).start()
+        clipHelper = p
+        clipHelperIn = java.io.OutputStreamWriter(p.outputStream, Charsets.UTF_8)
+        val started = System.currentTimeMillis()
+        Thread({
+            runCatching {
+                p.errorStream.bufferedReader().forEachLine { Log.w(TAG, "clip helper: $it") }
             }
-        }
-        binder.attachInterface(null, desc)
-        val listenerClass = Class.forName(desc)
-        val listener = Proxy.newProxyInstance(
-            listenerClass.classLoader,
-            arrayOf(listenerClass),
-            InvocationHandler { proxy, method, args ->
-                when (method.name) {
-                    "asBinder" -> binder
-                    "dispatchPrimaryClipChanged" -> {
-                        clipExecutor.execute { onLocalClipChanged() }
-                        null
+        }, "lume-clip-helper-err").start()
+        Thread(run@{
+            runCatching {
+                p.inputStream.bufferedReader(Charsets.UTF_8).forEachLine { line ->
+                    val msg = runCatching { JSONObject(line) }.getOrNull() ?: return@forEachLine
+                    when (msg.optString("t")) {
+                        "ready" -> Log.i(TAG, "clipboard read at uid 2000 by the helper")
+                        "clip" -> clipExecutor.execute { onLocalClip(msg) }
                     }
-                    "hashCode" -> System.identityHashCode(proxy)
-                    "equals" -> proxy === args?.firstOrNull()
-                    "toString" -> "lume-clip-listener"
-                    else -> null
                 }
             }
-        )
-        callClipboardFlex("addPrimaryClipChangedListener", listener)
+            val code = runCatching { p.waitFor() }.getOrDefault(-1)
+            if (clipHelper !== p) return@run
+            clipHelper = null
+            clipHelperIn = null
+            if (System.currentTimeMillis() - started > 60_000L) helperBackoffMs = 2_000L
+            Log.w(TAG, "clip helper ended ($code); again in ${helperBackoffMs} ms")
+            val wait = helperBackoffMs
+            helperBackoffMs = (helperBackoffMs * 2).coerceAtMost(60_000L)
+            Thread.sleep(wait)
+            if (clipCallback != null) runCatching { startClipHelper(command) }
+                .onFailure { Log.w(TAG, "clip helper: cannot start again: $it") }
+        }, "lume-clip-helper").start()
     }
 
-    private fun onLocalClipChanged() {
-        val cb = clipCallback ?: return
+    /** A change read in this process (uid 2000 only). */
+    private fun onLocalClip(read: () -> ClipData?) {
         try {
-            val cd = callClipboardFlex("getPrimaryClip", null) as? ClipData ?: return
-            if (cd.itemCount == 0) return
-            val label = cd.description?.label?.toString()
-            if (label == APP_LABEL) return
-
-            val item = cd.getItemAt(0)
-            val imgMime = findImageMime(cd)
-            if (item.uri != null && imgMime != null) {
-                cb.onLocalImageClip(item.uri.toString(), imgMime)
-                return
-            }
-
-            val text = item.text?.toString() ?: return
-            if (text.isEmpty() || text.length > MAX_CLIP_CHARS) return
-            val hash = shaHex(text.toByteArray(StandardCharsets.UTF_8))
-            if (hash == lastClipHash) return
-            lastClipHash = hash
-
-            val secret = cd.description?.extras?.getBoolean("android.content.extra.IS_SENSITIVE") == true
-            cb.onLocalTextClip(text, hash, secret)
+            val cd = read() ?: return
+            onLocalClip(ClipHelperMain.describe(cd) ?: return)
         } catch (_: Throwable) {
             // Ignore transient binder/clip errors
         }
     }
 
-    private fun readClipText(): String? {
-        return try {
-            val cd = callClipboardFlex("getPrimaryClip", null) as? ClipData ?: return null
-            if (cd.itemCount == 0) null else cd.getItemAt(0).text?.toString()
+    /** A change, as [ClipHelperMain.describe] puts it: sent to the app unless it is ours. */
+    private fun onLocalClip(msg: JSONObject) {
+        val cb = clipCallback ?: return
+        try {
+            if (msg.optString("label") == APP_LABEL) return
+            val uri = msg.optString("uri", "")
+            val mime = msg.optString("mime", "")
+            if (uri.isNotEmpty() && mime.isNotEmpty()) {
+                cb.onLocalImageClip(uri, mime)
+                return
+            }
+            if (!msg.has("text")) return
+            val text = msg.optString("text", "")
+            if (text.isEmpty() || text.length > MAX_CLIP_CHARS) return
+            val hash = shaHex(text.toByteArray(StandardCharsets.UTF_8))
+            if (hash == lastClipHash) return
+            lastClipHash = hash
+            cb.onLocalTextClip(text, hash, msg.optBoolean("secret"))
         } catch (_: Throwable) {
-            null
+            // The app went away: it attaches again.
         }
-    }
-
-    private fun findImageMime(cd: ClipData): String? {
-        val d: ClipDescription = cd.description ?: return null
-        for (i in 0 until d.mimeTypeCount) {
-            val mt = d.getMimeType(i)
-            if (mt != null && mt.startsWith("image/")) return mt
-        }
-        return null
-    }
-
-    private fun callClipboardFlex(name: String, main: Any?): Any? {
-        val service = clipboardProxy ?: throw IllegalStateException("IClipboard not initialized")
-        val methods = service.javaClass.methods
-            .filter { it.name == name }
-            .sortedByDescending { it.parameterCount }
-        var lastError: Throwable? = null
-        for (m in methods) {
-            val ps = m.parameterTypes
-            val args = arrayOfNulls<Any>(ps.size)
-            var pkgDone = false
-            var mainDone = false
-            var ok = true
-            for (i in ps.indices) {
-                val p = ps[i]
-                when {
-                    p == String::class.java -> {
-                        args[i] = if (pkgDone) null else SHELL_PKG
-                        pkgDone = true
-                    }
-                    p == Int::class.javaPrimitiveType -> args[i] = 0
-                    p == Boolean::class.javaPrimitiveType -> args[i] = false
-                    !mainDone && main != null && p.isInstance(main) -> {
-                        args[i] = main
-                        mainDone = true
-                    }
-                    else -> {
-                        ok = false
-                        break
-                    }
-                }
-            }
-            if (!ok || (main != null && !mainDone)) continue
-            try {
-                return m.invoke(service, *args)
-            } catch (t: Throwable) {
-                lastError = t
-            }
-        }
-        throw lastError ?: NoSuchMethodException(name)
     }
 
     private fun readUriProvider(uriStr: String): ByteArray {
@@ -681,7 +654,8 @@ class LumeShellService : ILumeShellService.Stub() {
     }
 
     companion object {
-        private const val SHELL_PKG = "com.android.shell"
+        private const val TAG = "LumeShell"
+        private const val SHELL_PKG = ShellClipboard.SHELL_PKG
         private const val APP_LABEL = "lume-connect"
         private const val MAX_CLIP_CHARS = 1_000_000
         private const val MAX_IMAGE_BYTES = 10 * 1024 * 1024

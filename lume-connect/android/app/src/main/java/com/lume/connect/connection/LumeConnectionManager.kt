@@ -476,7 +476,10 @@ class LumeConnectionManager(
             val text = m.optString("text", "")
             val secret = m.optBoolean("secret", false)
             if (text.isNotEmpty()) {
-                shizuku.setClipboardText(text, secret)
+                // Shizuku first (its monitor knows the clip is ours); without it (not running,
+                // as after a reboot) the app writes it itself: writing needs no focus.
+                val viaShizuku = shizuku.setClipboardText(text, secret).getOrDefault(false)
+                if (!viaShizuku && !setOwnTextClip(text, secret)) return
                 appendClipLog("in", from, if (secret) "••••••••" else text.take(80), secret)
             }
         } else if (kind == "image") {
@@ -487,6 +490,18 @@ class LumeConnectionManager(
             }
         }
     }
+
+    private fun setOwnTextClip(text: String, secret: Boolean): Boolean = runCatching {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        // The label the Shizuku monitor takes as ours: it does not send it back.
+        val cd = ClipData.newPlainText("lume-connect", text)
+        if (secret) {
+            cd.description.extras = android.os.PersistableBundle().apply {
+                putBoolean("android.content.extra.IS_SENSITIVE", true)
+            }
+        }
+        cm.setPrimaryClip(cd)
+    }.onFailure { Log.w("LumeConnection", "cannot set the clip: $it") }.isSuccess
 
     private fun applyReceivedImageClipboard(from: String, mime: String, b64: String) {
         runCatching {
