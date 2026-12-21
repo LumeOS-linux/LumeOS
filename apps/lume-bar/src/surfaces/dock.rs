@@ -714,10 +714,11 @@ impl Dock {
 
     /// The plate's glass, exactly: the Dock is clearer than the rest of the
     /// shell (lume-comp's OWN_OPACITY), so its glass is the region it asks
-    /// for, not its drawing. Only at the widths the plate settles at, at rest
-    /// and under the pointer, and the one at rest while it goes from one to
-    /// the other: the region changes twice in a hover, never per frame. The
-    /// slide is the compositor's and moves it along with the layer.
+    /// for, not its drawing, and lume-comp does not cut it to the drawing.
+    /// It follows the plate frame by frame while the plate grows or shrinks
+    /// under the pointer, and is still once the plate settles: the region
+    /// changes only while the plate moves. The slide is the compositor's and
+    /// moves it along with the layer.
     fn glass_region(&self, up: &Up) -> Vec<Rectangle> {
         let (x, width, depth, card) = self.glass_parts(up);
         let mut rects =
@@ -729,12 +730,16 @@ impl Dock {
     }
 
     /// What [`Dock::glass_region`] is made of: the plate's `(x, width, depth)`
-    /// where it settles (at rest while it changes), and the menu or a still
-    /// peek card with its corners. The peek card glides between icons and
-    /// fades: it gets its glass when it stops. Nothing allocated but for a peek.
+    /// as it is drawn now, and the menu or a still peek card with its corners.
+    /// The plate's glass is never the rest one while it grows, nor the hover
+    /// one while it shrinks: either way its ends went without glass for the
+    /// quarter of a second the spring takes, and what was behind showed sharp
+    /// there (the owner, 21/12). A glass as wide as the hover one all along
+    /// would show outside the plate, as lume-comp does not cut it to the
+    /// drawing. The peek card glides between icons and fades: it gets its
+    /// glass when it stops. Nothing allocated but for a peek.
     fn glass_parts(&self, up: &Up) -> (f32, f32, f32, Option<(Rectangle, f32)>) {
-        let to = self.on_to(up);
-        let on = if (up.on - to).abs() < 0.002 { to } else { 0.0 };
+        let on = up.on;
         let (x, width, depth) = core::plate_span(
             &self.groups(),
             self.axis_len(&up.output),
@@ -3746,11 +3751,11 @@ mod tests {
         assert_eq!(out.get_pixel(20, 20)[3], 255);
     }
 
-    /// The glass is the plate's rounded region, and changes only where the
-    /// plate settles: the rest one while the plate grows to its hover width,
-    /// the hover one there, wherever the pointer goes along it.
+    /// The glass is the plate's rounded region as it is drawn: it grows and
+    /// shrinks with the plate, frame by frame, and is the same one wherever
+    /// the pointer goes along the settled plate.
     #[test]
-    fn the_glass_changes_only_where_the_plate_settles() {
+    fn the_glass_follows_the_plate_and_is_still_where_it_settles() {
         let dock = Dock {
             apps: (0..8)
                 .map(|i| App {
@@ -3782,10 +3787,26 @@ mod tests {
         for px in [520.0, 600.0, 680.0] {
             up.pointer = Some(Point::new(px, 1000.0));
             up.glass = dock.glass_to(&up);
-            for on in [0.0, 0.3, 0.9, 0.99] {
+            up.on = 0.0;
+            assert_eq!(dock.glass_region(&up), rest, "not grown yet");
+            assert_eq!(dock.glass_key(Some(&up)), rest_key, "not grown yet: nothing sent");
+            let mut last = w;
+            for on in [0.3, 0.9, 0.99] {
                 up.on = on;
-                assert_eq!(dock.glass_region(&up), rest, "growing, on {on}");
-                assert_eq!(dock.glass_key(Some(&up)), rest_key, "growing, on {on}: nothing sent");
+                let now = dock.glass_region(&up);
+                let (x, width, depth) = core::plate_span(
+                    &dock.groups(),
+                    dock.axis_len(&up.output),
+                    dock.icon_size(),
+                    dock.magnify_scale(),
+                    dock.pixels(&up.output),
+                    on,
+                );
+                let drawn = dock.layout(&up.output, Some((up.on, &up.glass)));
+                assert_eq!((x, width, depth), (drawn.x, drawn.width, drawn.depth), "the plate drawn, on {on}");
+                assert_eq!(now, super::super::overlay::snug_blur_rects(dock.glass_plate_rect(&up.output, x, width, depth), radius_for(depth)));
+                assert!(ends(&now).1 > last, "growing with the plate, on {on}");
+                last = ends(&now).1;
             }
             up.on = 1.0;
             let now = dock.glass_region(&up);
@@ -3799,12 +3820,17 @@ mod tests {
         up.glass = dock.glass_to(&up);
         assert_eq!(key(&up), settled, "the pointer along the plate: the same key, the region not built again");
 
-        // Out: the rest one at once, while the plate shrinks back.
+        // Out: it shrinks back with the plate.
         up.pointer = None;
-        for on in [0.99, 0.5, 0.01, 0.0] {
+        let mut last = ends(&hover).1;
+        for on in [0.99, 0.5, 0.01] {
             up.on = on;
-            assert_eq!(dock.glass_region(&up), rest, "shrinking, on {on}");
+            let now = ends(&dock.glass_region(&up)).1;
+            assert!(now <= last && now >= w, "shrinking with the plate, on {on}");
+            last = now;
         }
+        up.on = 0.0;
+        assert_eq!(dock.glass_region(&up), rest, "back at rest");
         assert_ne!(key(&up), settled);
         assert_eq!(key(&up), rest_key, "back at rest: the rest key");
 
