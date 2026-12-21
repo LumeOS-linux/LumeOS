@@ -445,14 +445,15 @@ fn build_menu_card<'a>(
     config: &shortcuts::ShortcutsConfig,
     theme: AppTheme,
     accent: Color,
-    chrome: lume::TermChrome,
     pane_count: usize,
     is_maximized: bool,
     zoom_pct: i32,
     focused_item: Option<MenuItem>,
     card: MenuCard,
 ) -> Element<'a, Message> {
-    let is_dark = chrome.is_dark;
+    // The card's polarity, and so its ink's: the terminal's theme, or the
+    // shell's on the popups' material (`MenuCard::dark`).
+    let is_dark = card.dark;
     let fg = if is_dark {
         Color::from_rgba(1.0, 1.0, 1.0, 0.92)
     } else {
@@ -537,7 +538,7 @@ fn build_menu_card<'a>(
     ]);
 
     let content = widget::column::with_children(items).spacing(1);
-    let MenuCard { bg, border: border_col, shadow: shadow_col } = card;
+    let MenuCard { bg, border: border_col, shadow: shadow_col, .. } = card;
 
     widget::container(content)
         .width(Length::Fixed(MENU_W))
@@ -557,12 +558,14 @@ fn build_menu_card<'a>(
         .into()
 }
 
-/// The menu card's fill, hairline and shadow colours.
+/// The menu card's fill, hairline and shadow colours, and whether it is a
+/// dark card (light ink on it).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MenuCard {
     pub(crate) bg: Color,
     pub(crate) border: Color,
     pub(crate) shadow: Color,
+    pub(crate) dark: bool,
 }
 
 /// The menu's card. lume-comp's glass is behind the popup: as transparent as
@@ -571,9 +574,12 @@ pub(crate) struct MenuCard {
 /// lume-comp tints every popup of a LumeOS app for the material's card, so
 /// the card is that one (`PopupSurface::under_material`: gray 246, or 34 in
 /// the dark theme, as opaque as Popup transparency) and its shadow stays
-/// under what lume-comp would take for a card. Without it, as it was.
-pub(crate) fn menu_card(chrome: &lume::TermChrome, alpha: f32, popup_opacity: Option<f32>) -> MenuCard {
-    let is_dark = chrome.is_dark;
+/// under what lume-comp would take for a card. Its polarity is then the
+/// shell's (`shell_dark`), not the terminal's: lume-comp tints an app's
+/// xdg_popup in the shell's tone (3m1 of R-F70). Without it, as it was, in
+/// the terminal's theme.
+pub(crate) fn menu_card(chrome: &lume::TermChrome, alpha: f32, popup_opacity: Option<f32>, shell_dark: bool) -> MenuCard {
+    let is_dark = if popup_opacity.is_some() { shell_dark } else { chrome.is_dark };
     let border = if is_dark {
         Color::from_rgba(1.0, 1.0, 1.0, 0.14)
     } else {
@@ -584,9 +590,9 @@ pub(crate) fn menu_card(chrome: &lume::TermChrome, alpha: f32, popup_opacity: Op
         Some(op) => {
             let surface = lume_ui::palette::PopupSurface::new(is_dark, 1.0, true).under_material(Some(op));
             let ceiling = lume_ui::palette::popup_shadow_ceiling(op);
-            MenuCard { bg: surface.bg, border, shadow: Color { a: shadow.a.min(ceiling), ..shadow } }
+            MenuCard { bg: surface.bg, border, shadow: Color { a: shadow.a.min(ceiling), ..shadow }, dark: is_dark }
         }
-        None => MenuCard { bg: Color { a: alpha, ..chrome.popover_bg }, border, shadow },
+        None => MenuCard { bg: Color { a: alpha, ..chrome.popover_bg }, border, shadow, dark: is_dark },
     }
 }
 
@@ -804,14 +810,15 @@ impl App {
             &config,
             self.config.app_theme,
             self.look.accent,
-            chrome,
             pane_count,
             self.pane_model.panes.maximized().is_some(),
             self.zoom_percent(),
             focused_item,
             // The shell's menus' opacity and the popups' material, kept live by
             // `lume_ui::theme::subscription`.
-            menu_card(&chrome, self.look.card.bg.a, self.look.popup_opacity),
+            // `look.dark` is the shell's theme (lume_ui::theme), the tone
+            // lume-comp tints this popup in.
+            menu_card(&chrome, self.look.card.bg.a, self.look.popup_opacity, self.look.dark),
         );
 
         // When `lume_surface_motion_v1` is available, the card stays static at
@@ -1323,16 +1330,37 @@ mod tests {
         for (dark, bg, fg) in [(false, Color::WHITE, Color::BLACK), (true, Color::BLACK, Color::WHITE)] {
             let chrome = lume::TermChrome::from_surface(bg, fg, 1.0, Color::from_rgb(0.0, 0.5, 1.0));
             assert_eq!(chrome.is_dark, dark);
-            let on = menu_card(&chrome, 0.9, Some(0.335));
+            let on = menu_card(&chrome, 0.9, Some(0.335), dark);
             let surface = lume_ui::palette::PopupSurface::new(dark, 1.0, true).under_material(Some(0.335));
             assert_eq!(on.bg, surface.bg);
             let grey = if dark { 34.0 } else { 246.0 } / 255.0;
             assert_eq!(on.bg, Color::from_rgba(grey, grey, grey, 0.335));
             assert!(on.shadow.a <= lume_ui::palette::popup_shadow_ceiling(0.335));
-            let off = menu_card(&chrome, 0.9, None);
+            let off = menu_card(&chrome, 0.9, None, dark);
             assert_eq!(off.bg, Color { a: 0.9, ..chrome.popover_bg });
             assert_eq!(off.shadow.a, if dark { 0.52 } else { 0.18 });
         }
+    }
+
+    /// 3m1 of R-F70: on the material the card (and its ink) has the shell's
+    /// polarity, the tone lume-comp tints the popup in, whatever the
+    /// terminal's theme; without it, the terminal's, as it was.
+    #[test]
+    fn on_the_material_the_menu_card_follows_the_shell() {
+        let accent = Color::from_rgb(0.0, 0.5, 1.0);
+        let dark_term = lume::TermChrome::from_surface(Color::BLACK, Color::WHITE, 1.0, accent);
+        let light_term = lume::TermChrome::from_surface(Color::WHITE, Color::BLACK, 1.0, accent);
+        let grey = |g: f32| Color::from_rgba(g / 255.0, g / 255.0, g / 255.0, 0.335);
+        // A dark terminal under a light shell: the light glass, dark ink.
+        let card = menu_card(&dark_term, 0.9, Some(0.335), false);
+        assert_eq!((card.bg, card.dark), (grey(246.0), false));
+        // A light terminal under a dark shell: the dark glass, light ink.
+        let card = menu_card(&light_term, 0.9, Some(0.335), true);
+        assert_eq!((card.bg, card.dark), (grey(34.0), true));
+        // Without the material, the terminal's theme whatever the shell's.
+        assert!(menu_card(&dark_term, 0.9, None, false).dark);
+        assert!(!menu_card(&light_term, 0.9, None, true).dark);
+        assert_eq!(menu_card(&dark_term, 0.9, None, false), menu_card(&dark_term, 0.9, None, true));
     }
 
     /// A widget whose tree state is a number: it survives a diff only if
@@ -1521,7 +1549,7 @@ mod tests {
         let chrome = lume::TermChrome::from_surface(Color::BLACK, Color::WHITE, 1.0, Color::from_rgb(0.0, 0.5, 1.0));
 
         for pane_count in [1, 2] {
-            let mut card = build_menu_card(&config, AppTheme::Dark, chrome.accent, chrome, pane_count, false, 100, None, menu_card(&chrome, 1.0, None));
+            let mut card = build_menu_card(&config, AppTheme::Dark, chrome.accent, pane_count, false, 100, None, menu_card(&chrome, 1.0, None, chrome.is_dark));
             let mut tree = Tree::new(card.as_widget());
             let limits = layout::Limits::new(Size::ZERO, Size::new(MENU_W, 800.0));
             let node = card.as_widget_mut().layout(&mut tree, &renderer, &limits);
