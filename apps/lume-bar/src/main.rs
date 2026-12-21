@@ -252,9 +252,9 @@ pub enum Message {
     Surfaces(surfaces::Event),
     /// Native touchpad / touchscreen gesture streamed by `lume-comp`.
     TouchGesture(lume_wm::TouchGesture),
-    /// lume-comp's tone for a surface of the popups' material (`popup_tone`):
-    /// its namespace, and whether it goes to the dark glass.
-    PopupTone(String, bool),
+    /// What lume-comp says of the popups' material (F70): whether it has it,
+    /// and each surface's tone (`popup_tone`).
+    ToneNews(lume_wm::ToneNews),
     /// `--preview` with LUME_BAR_DEMO: the n-th step of the open/close cycle.
     Demo(u32),
     /// `--preview --shot`: draw it, write it, leave.
@@ -698,14 +698,15 @@ fn touch_gesture_stream() -> impl cosmic::iced::futures::Stream<Item = Message> 
     })
 }
 
-/// lume-comp's tone of each surface of the popups' material (F70): all of
-/// them as the bar connects, then each one as it changes (`popup_tone`).
+/// lume-comp's word on the popups' material (F70): whether it has it and
+/// every surface's tone as the bar connects, then each tone as it changes
+/// (`popup_tone`).
 fn popup_tone_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(16, async |mut out| {
         use cosmic::iced::futures::SinkExt;
-        let mut tones = lume_wm::lume_comp::subscribe_popup_tones();
-        while let Some(tone) = tones.recv().await {
-            if out.send(Message::PopupTone(tone.namespace, tone.dark)).await.is_err() {
+        let mut news = lume_wm::lume_comp::subscribe_popup_tones();
+        while let Some(news) = news.recv().await {
+            if out.send(Message::ToneNews(news)).await.is_err() {
                 return;
             }
         }
@@ -961,15 +962,6 @@ impl Application for Bar {
     }
 
     fn init(core: Core, _: ()) -> (Self, Task<Message>) {
-        // The popups' material (F70) is on by default: the approved opacity is
-        // written once where settings.json has none yet (a new account, or one
-        // from before it), before the first palette is read.
-        {
-            use lume_shell_core::popup_glass::{TRANSPARENCY_DEFAULT, TRANSPARENCY_KEY, seed};
-            if seed(&lume_settings_core::store::default_path()) {
-                log::info!("lume-bar: popup material on ({TRANSPARENCY_KEY} = {TRANSPARENCY_DEFAULT})");
-            }
-        }
         let look = read_look();
         let config = topbar::TopbarConfig::read();
         let (wallpaper_key, wallpaper_dark_top) =
@@ -1316,14 +1308,31 @@ impl Application for Bar {
                 let toned = matches!(event, surfaces::Event::ToneFrame | surfaces::Event::Ipc(..));
                 let boot = if promote { self.finish_boot() } else { Task::none() };
                 let task = self.surfaces(event);
+                // A popup that closed opens again in the shell's tone, as lume-comp's.
+                self.surfaces.forget_closed_tones();
                 if toned {
                     self.sync_bar_glyphs();
                 }
                 return Task::batch([boot, task]);
             }
-            Message::PopupTone(namespace, dark) => {
-                surfaces::tone::set(&namespace, dark);
+            Message::ToneNews(lume_wm::ToneNews::Tone(tone)) => {
+                surfaces::tone::set(&tone.namespace, tone.dark, std::time::Duration::from_millis(tone.fade_ms));
                 self.sync_bar_glyphs();
+            }
+            Message::ToneNews(lume_wm::ToneNews::Material(has)) => {
+                // lume-comp came or went: it tells every tone again.
+                surfaces::tone::forget_all();
+                surfaces::tone::confirm(has);
+                // The material is on by default (F70), only where lume-comp has
+                // it (B3 of R-F70): the approved opacity is written once where
+                // settings.json has none yet; never under another compositor.
+                if has {
+                    use lume_shell_core::popup_glass::{TRANSPARENCY_DEFAULT, TRANSPARENCY_KEY, seed};
+                    if seed(&lume_settings_core::store::default_path()) {
+                        log::info!("lume-bar: popup material on ({TRANSPARENCY_KEY} = {TRANSPARENCY_DEFAULT})");
+                    }
+                }
+                return self.update(Message::Look(read_look()));
             }
             Message::TouchGesture(gesture) => match gesture.kind.as_str() {
                 "edge_bottom_up" => {

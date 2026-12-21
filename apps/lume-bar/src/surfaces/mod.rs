@@ -988,6 +988,8 @@ trait AnySlot {
     fn modal(&self) -> bool;
     fn menu(&self) -> bool;
     fn piece(&self) -> Option<&'static str>;
+    /// Its layer's namespace.
+    fn namespace(&self) -> &'static str;
     fn services(&self) -> &'static [&'static str];
     fn layer(&self, id: window::Id, output: WlOutput, open_at: Option<(f32, f32, f32, (u32, u32))>) -> SctkLayerSurfaceSettings;
     fn mirror_layer(&self, id: window::Id, output: WlOutput, open_at: (f32, f32, f32, (u32, u32))) -> SctkLayerSurfaceSettings;
@@ -1048,6 +1050,9 @@ impl<S: Surface> AnySlot for Slot<S> {
     }
     fn piece(&self) -> Option<&'static str> {
         S::PIECE
+    }
+    fn namespace(&self) -> &'static str {
+        S::NAMESPACE
     }
     fn services(&self) -> &'static [&'static str] {
         S::SERVICES
@@ -1197,6 +1202,26 @@ impl Registry {
     }
 
     /// Whether `name` is open (or opening).
+    /// The tones of the surfaces whose layers are gone (closed) are forgotten:
+    /// they open again in the shell's tone, as lume-comp's glass does
+    /// (`BlurState::unmapped`), until it measures them again. An overlay
+    /// parked hidden keeps its layer, and its tone with it, as lume-comp.
+    pub fn forget_closed_tones(&self) {
+        let mut open: Vec<&'static str> = Vec::new();
+        let mut closed: Vec<&'static str> = Vec::new();
+        for s in self.slots() {
+            if s.host().window_ids().is_empty() { closed.push(s.namespace()) } else { open.push(s.namespace()) }
+        }
+        for o in self.overlays.slots() {
+            if o.windows().is_empty() { closed.push(o.namespace()) } else { open.push(o.namespace()) }
+        }
+        for namespace in closed {
+            if !open.contains(&namespace) {
+                tone::forget(namespace);
+            }
+        }
+    }
+
     pub fn is_open(&self, name: &str) -> bool {
         self.slot(name).is_some_and(|s| s.host().is_open())
     }
@@ -1386,7 +1411,7 @@ impl Registry {
                     // A popup's tone by hand (`lume-bar msg tone-dark lume_wifi_island`),
                     // by the same one way in lume-comp's measured tone is to use (`tone`).
                     ("tone-dark" | "tone-light", _) => {
-                        tone::set(&name, verb == "tone-dark");
+                        tone::set(&name, verb == "tone-dark", lume_ui::palette::TONE_TURN);
                         return Task::none();
                     }
                     _ => {

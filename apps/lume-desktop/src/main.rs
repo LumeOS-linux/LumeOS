@@ -233,9 +233,9 @@ enum Message {
     Batteries(widgets::Batteries),
     SettingsChanged,
     Palette(Palette),
-    /// lume-comp's tone for the widgets (`popup_tone` of `lume_desktop_widget`):
-    /// whether they go to the dark glass of the popups' material.
-    PopupTone(String, bool),
+    /// What lume-comp says of the popups' material (F70): whether it has it,
+    /// and the widgets' tone (`popup_tone` of `lume_desktop_widget`).
+    ToneNews(lume_wm::ToneNews),
     /// A frame while the widgets turn from one tone to the other.
     ToneFrame,
     Menu(MenuAction),
@@ -747,9 +747,16 @@ impl Desktop {
             }
             // Every widget shares the namespace, so one tone for them all (the
             // last lume-comp told; it measures each surface on its own).
-            Message::PopupTone(namespace, dark) => {
-                lume_ui::tone::set(&namespace, dark);
+            Message::ToneNews(lume_wm::ToneNews::Tone(tone)) => {
+                lume_ui::tone::set(&tone.namespace, tone.dark, Duration::from_millis(tone.fade_ms));
                 Task::none()
+            }
+            // The material only where lume-comp has it (B3 of R-F70): told, the
+            // palette is read again; lume-comp tells every tone again too.
+            Message::ToneNews(lume_wm::ToneNews::Material(has)) => {
+                lume_ui::tone::forget_all();
+                lume_ui::tone::confirm(has);
+                self.update(Message::Palette(lume_ui::theme::current()))
             }
             Message::ToneFrame => Task::none(),
             Message::Menu(action) => self.on_menu(action),
@@ -897,6 +904,11 @@ impl Desktop {
     /// while it is off, none. Asked again after every message: what is
     /// already right is left alone.
     fn sync_surfaces(&mut self) -> Task<Message> {
+        // No widget surface left: the next ones open in the shell's tone, as
+        // lume-comp's glass, until it measures them.
+        if self.screens.iter().all(|s| s.cards.is_empty()) && !self.lift.as_ref().is_some_and(|l| l.widget) {
+            lume_ui::tone::forget(WIDGET_NAMESPACE);
+        }
         let mut tasks = Vec::new();
         for i in 0..self.screens.len() {
             let want = self.config.enabled && self.screens[i].connector.is_some() && self.screens[i].logical.is_some();
@@ -2728,12 +2740,12 @@ static IS_LUME_COMP: std::sync::LazyLock<bool> =
 fn popup_tone_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(8, async |mut out| {
         use cosmic::iced::futures::SinkExt;
-        let mut tones = lume_wm::lume_comp::subscribe_popup_tones();
-        while let Some(tone) = tones.recv().await {
-            if tone.namespace != WIDGET_NAMESPACE {
+        let mut news = lume_wm::lume_comp::subscribe_popup_tones();
+        while let Some(news) = news.recv().await {
+            if matches!(&news, lume_wm::ToneNews::Tone(tone) if tone.namespace != WIDGET_NAMESPACE) {
                 continue;
             }
-            if out.send(Message::PopupTone(tone.namespace, tone.dark)).await.is_err() {
+            if out.send(Message::ToneNews(news)).await.is_err() {
                 return;
             }
         }

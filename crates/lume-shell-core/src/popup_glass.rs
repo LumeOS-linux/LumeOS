@@ -6,7 +6,8 @@
 //!
 //! The material is on by default: [`seed`] writes the approved opacity once
 //! the key is missing (a new account, or one from before F70), when the bar
-//! starts. Without the key lume-comp and the bar both keep the old opaque
+//! hears the running lume-comp has the material (its `popup_tones` answers
+//! `ok`); never under an older lume-comp or another compositor. Without the key lume-comp and the bar both keep the old opaque
 //! popups, so the seed is what turns it on; Settings never removes the key,
 //! it only changes it (a card fully opaque is the way back to opaque).
 

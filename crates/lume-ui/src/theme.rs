@@ -13,7 +13,8 @@
 //!   else the COSMIC theme's;
 //! - the shell opacity knob: settings.json `shell_opacity`;
 //! - the popups' material (F70): settings.json `popup_transparency`, with
-//!   `blur_enabled` (without blur lume-comp has no glass for it).
+//!   `blur_enabled` (without blur lume-comp has no glass for it), and only
+//!   when the running lume-comp has it (`tone::material_confirmed`).
 //!
 //! Live by inotify on the two folders (a write replaces the file), on a
 //! thread asleep at rest: no polling.
@@ -111,7 +112,10 @@ pub fn read() -> Inputs {
     let shell_opacity =
         settings.as_ref().and_then(|v| v.get("shell_opacity")?.as_f64()).map_or(1.0, |o| o.clamp(0.5, 1.0) as f32);
     let blur_enabled = settings.as_ref().and_then(|v| v.get("blur_enabled")?.as_bool()).unwrap_or(false);
-    let popup_opacity = crate::palette::popup_opacity_of(settings.as_ref()).filter(|_| blur_enabled);
+    // Only where lume-comp says it has the material (B3 of R-F70): an older
+    // one would take the clear card for a shadow and leave it without glass.
+    let popup_opacity = crate::palette::popup_opacity_of(settings.as_ref())
+        .filter(|_| blur_enabled && crate::tone::material_confirmed());
     Inputs { dark: is_dark(), accent, shell_opacity, blur_enabled, popup_opacity }
 }
 
