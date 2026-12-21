@@ -38,6 +38,8 @@ use cosmic::{Application, Element, executor};
 use backend::{BackendTx, Response, Row};
 use lume_ui::palette::FrameColors;
 
+/// lume-comp closes this namespace on a press outside of it (`lume::dismiss`):
+/// renaming it breaks clicking outside.
 const NAMESPACE: &str = "lume_launcher_rs";
 
 // Exact Raycast macOS Tahoe geometry (measured 1:1 from Raycast v2 / macOS Tahoe):
@@ -2798,7 +2800,10 @@ impl Launcher {
         // NEVER a full-screen 4K wgpu scrim, because iced_winit redraws every
         // open window on every update(). Clicking outside dismisses via
         // LayerEvent::Unfocused / WindowEvent::Unfocused (and clicking the
-        // card's bleed margin dismisses via Message::Dismiss).
+        // card's bleed margin dismisses via Message::Dismiss). Under lume-comp
+        // a click, touch or pen tip anywhere outside the card, on any output,
+        // takes the keyboard from this namespace and is not passed on (its
+        // `lume::dismiss`), from the moment the surface is mapped: no scrim.
         let big = Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0);
         let id = window::Id::unique();
         self.window = Some(id);
