@@ -815,7 +815,8 @@ fn gone_after(
 }
 
 /// A card replaced by another goes towards `to`, where that one rests, and
-/// is taken away once there.
+/// is taken away once there. One never seen (replaced before its first frame)
+/// goes at once, unseen: sent on a way, it showed whole for a frame.
 fn exit_towards(
     host: &mut Host,
     name: &'static str,
@@ -830,6 +831,10 @@ fn exit_towards(
     host.waits = false;
     let out = Duration::from_millis(feel.out_ms.max(1));
     let exit = match (host.track, host.card_at) {
+        (Some(track), _) if track.unseen() => {
+            host.track = None;
+            Motion::to(GONE)
+        }
         (track, Some(rest)) => {
             let from = track.map_or(rest, |t| t.seen(now));
             host.track = Some(applet_morph::Track::exit(rest, from, to, now, feel));
@@ -1862,8 +1867,42 @@ impl Registry {
     }
 
     /// Closes `name`: a popover dissolves where it is, any other surface is
-    /// unmapped at once.
+    /// unmapped at once. A modal one takes along the cards still waiting for
+    /// a successor to show (R-F36: closed before its first frame, the
+    /// successor never set them off, and they stayed whole, taking clicks,
+    /// till their time ran out).
     pub fn close(&mut self, name: &str) -> Task<Message> {
+        let along = if self.slot(name).is_some_and(|s| s.modal()) { self.waiting_away() } else { Task::none() };
+        Task::batch([along, self.close_one(name)])
+    }
+
+    /// The cards waiting for a successor go, fading where they are.
+    fn waiting_away(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for s in self.slots_mut() {
+            let name = s.name();
+            let host = s.host_mut();
+            if !std::mem::take(&mut host.waits) {
+                continue;
+            }
+            let Some(anim) = host.popover_anim.as_ref().filter(|a| a.by_compositor && a.is_closing()) else { continue };
+            let out = Duration::from_millis(anim.fade_out.max(1));
+            let going = vec![(name, anim.close_gen)];
+            let exit = if host.track.is_some_and(|t| t.unseen()) {
+                Motion::to(GONE)
+            } else {
+                Motion::to(GONE).over(out, Curve::InOutQuad)
+            };
+            host.track = None;
+            let mut windows = host.window_ids().into_iter().map(|id| motion::surface_motion(id, exit));
+            let first = windows.next().unwrap_or_else(cosmic::iced::Task::none);
+            tasks.push(gone_after(first, out + EXIT_GRACE, going));
+            tasks.extend(windows.map(|w| w.discard()));
+        }
+        Task::batch(tasks)
+    }
+
+    fn close_one(&mut self, name: &str) -> Task<Message> {
         let Some(s) = self.slot_mut(name) else { return Task::none() };
         if s.host().reveal.is_none() {
             return Task::none();
@@ -1878,7 +1917,10 @@ impl Registry {
             let out = Duration::from_millis(anim.fade_out);
             let going = vec![(name, anim.close_gen)];
             let gone = if anim.by_compositor {
-                let exit = Motion::to(GONE).over(out, Curve::InOutQuad);
+                // Not on screen yet (a card coming out of another): it goes
+                // unseen, at once; on a way, its first frame showed whole.
+                let unseen = s.host().track.is_some_and(|t| t.unseen());
+                let exit = if unseen { Motion::to(GONE) } else { Motion::to(GONE).over(out, Curve::InOutQuad) };
                 let mut windows = s.host().window_ids().into_iter().map(|id| motion::surface_motion(id, exit));
                 let first = windows.next().unwrap_or_else(cosmic::iced::Task::none);
                 Task::batch([gone_after(first, out + EXIT_GRACE, going), Task::batch(windows.map(|w| w.discard()))])
@@ -3167,6 +3209,47 @@ mod popover_tests {
         assert!(reg.bluetooth.host.waits, "it goes when Sound shows");
         assert!(reg.sound.host.track.is_some_and(|t| t.unseen()));
         (reg, bt, snd, swap)
+    }
+
+    fn gone_at_once(m: &Motion) -> bool {
+        m.to.opacity == Some(0.0) && m.duration.is_zero()
+    }
+
+    fn fading(m: &Motion) -> bool {
+        m.to.opacity == Some(0.0) && !m.duration.is_zero()
+    }
+
+    /// R-F36 #2: closed before the new card's first frame, the one it
+    /// replaced stayed whole, taking clicks, until its time ran out (~1 s).
+    /// It goes with the close; the new one goes unseen (on a way, its first
+    /// frame showed whole).
+    #[test]
+    fn closed_before_the_first_frame_nothing_stays_behind() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let (mut reg, bt, snd, _) = bluetooth_then_sound(&b);
+        let close = asked(reg.close_all_smooth(&b.shared()));
+        assert!(!reg.bluetooth.host.waits);
+        assert!(close.motions.iter().any(|(id, m)| *id == bt && fading(m)), "{:?}", close.motions);
+        assert!(close.motions.iter().any(|(id, m)| *id == snd && gone_at_once(m)), "{:?}", close.motions);
+        // Also when Sound alone is closed (its pill pressed again, `close sound`).
+        let (mut reg, bt, _, _) = bluetooth_then_sound(&b);
+        let close = asked(reg.close("sound"));
+        assert!(close.motions.iter().any(|(id, m)| *id == bt && fading(m)), "{:?}", close.motions);
+        TEST_MOVES.set(None);
+    }
+
+    /// R-F36 #2: back to Bluetooth before Sound's first frame, Sound goes
+    /// unseen instead of showing whole for a frame on its way.
+    #[test]
+    fn back_before_the_first_frame_the_unseen_card_goes_unseen() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let (mut reg, bt, snd, _) = bluetooth_then_sound(&b);
+        let back = asked(reg.open("bluetooth", None, None, false, &b.shared(), b.env()));
+        assert!(reg.is_open("bluetooth") && reg.bluetooth.host.id() == Some(bt), "it turns around, not made again");
+        assert!(back.motions.iter().any(|(id, m)| *id == snd && gone_at_once(m)), "{:?}", back.motions);
+        TEST_MOVES.set(None);
     }
 
     /// R-F36 #3: a card on another screen is not gone over from: the new one
