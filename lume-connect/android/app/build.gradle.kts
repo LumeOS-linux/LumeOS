@@ -11,6 +11,9 @@ val appVersionCode = (findProperty("lume.versionCode") as String?)?.toInt() ?: 1
 val appVersionName = (findProperty("lume.versionName") as String?) ?: "0.1.0-dev"
 val appIdSuffix = (findProperty("lume.appIdSuffix") as String?) ?: ""
 val signingFile = (findProperty("lume.signing") as String?)?.let { file(it) }
+// -Plume.unsigned=true: release SEM assinatura nenhuma (nem a de debug), para ser assinado depois
+// fora do build, onde a chave release mora.
+val unsignedRelease = (findProperty("lume.unsigned") as String?) == "true"
 
 android {
     namespace = "com.lume.connect"
@@ -43,8 +46,8 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.findByName("release")
-                ?: signingConfigs.getByName("debug")
+            signingConfig = if (unsignedRelease) null
+                else signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
