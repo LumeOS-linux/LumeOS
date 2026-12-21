@@ -60,7 +60,16 @@ impl LayerShellHandler for SctkState {
             LogicalSize::new(configure.new_size.0, configure.new_size.1);
         drop(common);
         let wl_surface = layer.surface.wl_surface().clone();
-        receive_frame(&mut self.frame_status, &wl_surface);
+        // lume: a configure that only says yes to the size a resize already
+        // drew waits for the frame callback like any redraw. Drawn at once it
+        // was a second frame right after the first, and presenting it held the
+        // whole program up to a refresh (the dock coming up, R-F57).
+        // A callback that never comes ends the wait anyway (BOUNDED_WAIT).
+        if confirms_drawn(first, &mut layer.drawn_ahead, configure.new_size) {
+            self.wait_bounded(&wl_surface);
+        } else {
+            receive_frame(&mut self.frame_status, &wl_surface);
+        }
         self.request_redraw(&wl_surface);
 
         self.sctk_events.push(SctkEvent::LayerSurfaceEvent {
@@ -108,4 +117,50 @@ pub enum LayerSurfaceRequest {
 
     /// Window should be closed.
     Close,
+}
+
+/// lume: whether a configure of `size` only confirms the size a resize drew
+/// ahead of it (`Action::Size`). The first configure never does. One that
+/// says otherwise leaves what was drawn ahead waiting for its own.
+pub(crate) fn confirms_drawn(
+    first: bool,
+    drawn_ahead: &mut Option<(u32, u32)>,
+    size: (u32, u32),
+) -> bool {
+    if first || *drawn_ahead != Some(size) {
+        return false;
+    }
+    *drawn_ahead = None;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::confirms_drawn;
+
+    #[test]
+    fn a_configure_of_the_size_already_drawn_waits_for_the_frame_callback() {
+        let mut ahead = Some((1280, 473));
+        assert!(confirms_drawn(false, &mut ahead, (1280, 473)));
+        assert_eq!(ahead, None);
+        // Once only: the next one of that size is a configure of its own.
+        assert!(!confirms_drawn(false, &mut ahead, (1280, 473)));
+    }
+
+    #[test]
+    fn a_configure_that_says_otherwise_draws_at_once() {
+        let mut ahead = Some((1280, 473));
+        assert!(!confirms_drawn(false, &mut ahead, (1280, 4)));
+        // What was drawn ahead still waits for its own configure.
+        assert_eq!(ahead, Some((1280, 473)));
+        assert!(confirms_drawn(false, &mut ahead, (1280, 473)));
+    }
+
+    #[test]
+    fn the_first_configure_always_draws() {
+        let mut ahead = Some((1280, 4));
+        assert!(!confirms_drawn(true, &mut ahead, (1280, 4)));
+        let mut none = None;
+        assert!(!confirms_drawn(false, &mut none, (1280, 4)));
+    }
 }

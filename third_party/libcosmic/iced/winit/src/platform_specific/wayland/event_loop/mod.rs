@@ -523,6 +523,8 @@ impl SctkEventLoop {
                         kbd_leave_to_own_popup: HashSet::new(),
                         sctk_events: Vec::new(),
                         frame_status: HashMap::new(),
+                        bounded_waits: HashMap::new(),
+                        bounded_seq: 0,
                         cursor_requests: HashMap::new(),
                         fractional_scaling_manager,
                         viewporter_state,
@@ -686,6 +688,8 @@ impl SctkEventLoop {
                         // (`pre_present_notify`). One asked for here as well went out
                         // with whatever was committed first, the frame before.
                         _ = state.state.frame_status.remove(&id);
+                        // lume: a frame is drawn: no configure's wait is left.
+                        _ = state.state.bounded_waits.remove(&id);
                         _ = state.state.events_sender.unbounded_send(
                             Control::Winit(
                                 winit::window::WindowId::from_raw(
