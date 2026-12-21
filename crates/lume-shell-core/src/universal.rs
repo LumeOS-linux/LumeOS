@@ -16,8 +16,9 @@ use crate::hypr::Monitor;
 
 /// Shortest stretch, in % of the edge (as in `lume-universal`).
 pub const MIN_SPAN_PCT: f64 = 5.0;
-/// Two monitors closer than this (logical px) touch.
-const TOUCH_TOL: f32 = 2.0;
+/// Two monitors closer than this (logical px) touch: the same seam
+/// tolerance as the compositor's edge barrier (`SEAM_TOLERANCE`).
+const TOUCH_TOL: f32 = 16.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -352,6 +353,35 @@ pub fn free_parts(cfg: &Config, monitors: &[Monitor], output: &str, edge: Edge, 
     free
 }
 
+/// `(a, b)` (0..1) as the % the file keeps (tenths of a percent), rounded
+/// inward so it stays inside the free part of `free` that holds it, and at
+/// least [`MIN_SPAN_PCT`] long within it. `None`: no free part holds it, or
+/// none long enough once on the grid.
+pub fn stretch_pct(free: &[(f64, f64)], (a, b): (f64, f64)) -> Option<(f64, f64)> {
+    const EPS: f64 = 1e-6;
+    let up = |v: f64| (v * 1000.0 - EPS).ceil() as i64;
+    let down = |v: f64| (v * 1000.0 + EPS).floor() as i64;
+    let &(f0, f1) = free.iter().find(|&&(f0, f1)| a >= f0 - EPS && b <= f1 + EPS)?;
+    let (f0, f1) = (up(f0), down(f1));
+    let (mut s, mut e) = (up(a).max(f0), down(b).min(f1));
+    let pct = |t: i64| t as f64 / 10.0;
+    let long = |s: i64, e: i64| e > s && pct(e) - pct(s) >= MIN_SPAN_PCT;
+    // A tenth more where the float difference of the two ends falls short.
+    for _ in 0..2 {
+        if long(s, e) {
+            break;
+        }
+        let want = (MIN_SPAN_PCT * 10.0).round() as i64 + i64::from(e - s >= 50);
+        if s + want <= f1 {
+            e = s + want;
+        } else {
+            s = (f1 - want).max(f0);
+            e = f1;
+        }
+    }
+    long(s, e).then(|| (pct(s), pct(e)))
+}
+
 /// Puts a stretch `len` long (0..1) centred near `want` inside the free room
 /// that is closest to it. `None`: no room that long on that edge.
 pub fn place(free: &[(f64, f64)], want: f64, len: f64) -> Option<(f64, f64)> {
@@ -487,6 +517,41 @@ mod tests {
         let free = free_parts(&cfg, &ms, "HDMI-A-1", Edge::Bottom, "S22");
         assert_eq!(free.len(), 1);
         assert!((free[0].0 - 0.75).abs() < 1e-6 && free[0].1 == 1.0, "{free:?}");
+    }
+
+    #[test]
+    fn stretches_go_on_the_grid_inside_the_free_room() {
+        let ms = gr08();
+        let cfg = Config::default();
+        // Left of HDMI-A-1 is free from 1240/1440 = 0.8611.. on.
+        let free = free_parts(&cfg, &ms, "HDMI-A-1", Edge::Left, "S22");
+        let (a, b) = stretch_pct(&free, (free[0].0, 1.0)).unwrap();
+        assert_eq!((a, b), (86.2, 100.0));
+        let dev = Device::new("S22", "S22", "HDMI-A-1", Edge::Left, a, b);
+        assert_eq!(check(&cfg, &dev, &ms), Ok(()));
+        // Rounded inward, never past the free room.
+        assert_eq!(stretch_pct(&[(0.25, 0.75)], (0.2504, 0.7496)), Some((25.1, 74.9)));
+        assert_eq!(stretch_pct(&[(0.25, 0.75)], (0.25, 0.75)), Some((25.0, 75.0)));
+        // Not inside any free part.
+        assert_eq!(stretch_pct(&[(0.25, 0.75)], (0.2, 0.5)), None);
+        // Every minimum stretch on the grid passes the minimum.
+        for t in 0..=950 {
+            let free = [(f64::from(t) / 1000.0, 1.0)];
+            let got = stretch_pct(&free, (f64::from(t) / 1000.0, f64::from(t + 50) / 1000.0)).unwrap();
+            let dev = Device::new("X", "", "HDMI-A-1", Edge::Right, got.0, got.1);
+            assert!(dev.stretch().is_some(), "{got:?}");
+        }
+        // A free part too short once on the grid.
+        assert_eq!(stretch_pct(&[(0.1001, 0.1499)], (0.1001, 0.1499)), None);
+    }
+
+    #[test]
+    fn a_gap_under_the_seam_tolerance_still_touches() {
+        let out = Rect { x: 0.0, y: 0.0, w: 1000.0, h: 1000.0 };
+        let near = Rect { x: 1010.0, y: 0.0, w: 500.0, h: 500.0 };
+        let far = Rect { x: 1020.0, y: 0.0, w: 500.0, h: 500.0 };
+        assert_eq!(shared_parts(out, Edge::Right, &[near]), vec![(0.0, 0.5)]);
+        assert_eq!(shared_parts(out, Edge::Right, &[far]), vec![]);
     }
 
     #[test]
