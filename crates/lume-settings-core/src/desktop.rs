@@ -179,6 +179,21 @@ pub fn pref_of(prefs: Option<&Map<String, Value>>, kind: WidgetKind) -> Option<W
     prefs?.get(kind.key()).and_then(|v| WidgetPref::from_value(kind, v))
 }
 
+/// Puts each entry into its field of `desktop_widget_prefs` in the
+/// settings object, keeping the other fields (an object made anew if the
+/// key holds something else).
+pub fn put_prefs(settings: &mut Map<String, Value>, prefs: &[(WidgetKind, WidgetPref)]) {
+    let entry = settings.entry(WIDGET_PREFS).or_insert_with(|| Value::Object(Map::new()));
+    if !entry.is_object() {
+        *entry = Value::Object(Map::new());
+    }
+    if let Value::Object(obj) = entry {
+        for (kind, pref) in prefs {
+            obj.insert(kind.key().to_string(), pref.to_value());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,6 +225,25 @@ mod tests {
         assert_eq!(widget_pref(&m, WidgetKind::System), None);
         assert_eq!(widget_pref(&m, WidgetKind::Calendar), Some(WidgetPref::absent(WidgetKind::Calendar)));
         assert_eq!(widget_pref(&Map::new(), WidgetKind::Clock), None);
+    }
+
+    #[test]
+    fn prefs_are_put_together_keeping_the_rest() {
+        let mut m = Map::new();
+        m.insert("dock_size".into(), json!(48));
+        m.insert(WIDGET_PREFS.into(), json!({"calendar": {"shown": true, "size": "L", "corner": "top_right"}, "future": 1}));
+        let clock = WidgetPref { shown: false, size: WidgetSize::Small, corner: WidgetCorner::BottomLeft };
+        let system = WidgetPref::absent(WidgetKind::System);
+        put_prefs(&mut m, &[(WidgetKind::Clock, clock), (WidgetKind::System, system)]);
+        assert_eq!(m["dock_size"], json!(48));
+        assert_eq!(m[WIDGET_PREFS]["future"], json!(1));
+        assert_eq!(widget_pref(&m, WidgetKind::Clock), Some(clock));
+        assert_eq!(widget_pref(&m, WidgetKind::System), Some(system));
+        assert_eq!(widget_pref(&m, WidgetKind::Calendar).map(|p| p.size), Some(WidgetSize::Large));
+        // Something else under the key: an object again.
+        m.insert(WIDGET_PREFS.into(), json!("oops"));
+        put_prefs(&mut m, &[(WidgetKind::Clock, clock)]);
+        assert_eq!(widget_pref(&m, WidgetKind::Clock), Some(clock));
     }
 
     #[test]

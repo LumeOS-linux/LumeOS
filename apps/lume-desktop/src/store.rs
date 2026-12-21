@@ -3,6 +3,10 @@
 //! icons were put. `$XDG_STATE_HOME/lumeos/desktop.json`, written whole to a
 //! temporary file and renamed over the old one.
 //!
+//! A file that is there but cannot be read (or is not what it should be)
+//! is never written over: the session goes on with nothing kept, and
+//! nothing is saved until the desktop starts again with a file it can read.
+//!
 //! A monitor is known by its make and model, so that its things come back
 //! when it is turned off and on, or plugged into another port; its
 //! connector only tells two of the same apart.
@@ -22,6 +26,9 @@ pub struct Store {
     pub monitors: BTreeMap<String, Monitor>,
     /// The next widget's id.
     pub next_id: u64,
+    /// The file was there and could not be read: it is not written over.
+    #[serde(skip)]
+    pub unreadable: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -105,20 +112,47 @@ pub fn path() -> PathBuf {
 
 impl Store {
     pub fn load() -> Store {
-        std::fs::read_to_string(path())
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).map_err(|e| log::warn!("desktop.json: {e}")).ok())
-            .unwrap_or_default()
+        Store::load_from(&path())
     }
 
-    pub fn save(&self) {
-        if let Err(e) = self.write() {
-            log::warn!("saving {}: {e}", path().display());
+    /// No file: nothing kept yet. A file that cannot be read: nothing kept,
+    /// and it is left as it is (`unreadable`).
+    fn load_from(path: &std::path::Path) -> Store {
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Store::default(),
+            Err(e) => {
+                log::warn!("{}: {e}; it will not be written over", path.display());
+                return Store { unreadable: true, ..Store::default() };
+            }
+        };
+        match serde_json::from_str(&raw) {
+            Ok(store) => store,
+            Err(e) => {
+                log::warn!("{}: {e}; it will not be written over", path.display());
+                Store { unreadable: true, ..Store::default() }
+            }
         }
     }
 
-    fn write(&self) -> std::io::Result<()> {
-        let path = path();
+    pub fn save(&self) {
+        self.save_to(&path());
+    }
+
+    fn save_to(&self, path: &std::path::Path) {
+        if self.unreadable {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::warn!("{} could not be read: nothing is saved this session", path.display());
+            }
+            return;
+        }
+        if let Err(e) = self.write(path) {
+            log::warn!("saving {}: {e}", path.display());
+        }
+    }
+
+    fn write(&self, path: &std::path::Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -131,7 +165,7 @@ impl Store {
             let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             f.write_all(raw.as_bytes())?;
             f.sync_all()?;
-            std::fs::rename(&tmp, &path)
+            std::fs::rename(&tmp, path)
         })();
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -200,5 +234,30 @@ mod tests {
         assert!(!serde_json::from_str::<Store>(old).unwrap().monitors["a"].widgets[0].hidden);
         // Shown ones are written as before.
         assert!(!raw.contains("\"hidden\":false"));
+    }
+
+    #[test]
+    fn a_file_it_cannot_read_is_never_written_over() {
+        let dir = std::env::temp_dir().join(format!("lume-desktop-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("desktop.json");
+        // None yet: nothing kept, and it is written.
+        let mut s = Store::load_from(&file);
+        assert!(!s.unreadable);
+        s.monitor("a").icons.insert("x".into(), (0, 0));
+        s.save_to(&file);
+        assert_eq!(Store::load_from(&file), s);
+        // Broken (half written by something else, say): left as it is.
+        std::fs::write(&file, "{\"monitors\": {\"a\": ").unwrap();
+        let mut s = Store::load_from(&file);
+        assert!(s.unreadable && s.monitors.is_empty());
+        s.monitor("b").icons.insert("y".into(), (1, 1));
+        s.save_to(&file);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"monitors\": {\"a\": ");
+        // Not JSON of a store at all: the same.
+        std::fs::write(&file, "[1, 2]").unwrap();
+        assert!(Store::load_from(&file).unreadable);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

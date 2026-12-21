@@ -429,7 +429,13 @@ impl Application for Desktop {
             lume_ui::theme::subscription().map(Message::Palette),
             Subscription::run(settings_stream),
             if on && self.config.files { Subscription::run(folder_stream) } else { Subscription::none() },
-            if shown(Kind::Clock) || shown(Kind::Calendar) { Subscription::run(minute_stream) } else { Subscription::none() },
+            if shown(Kind::Clock) {
+                Subscription::run(minute_stream)
+            } else if shown(Kind::Calendar) {
+                Subscription::run(day_stream)
+            } else {
+                Subscription::none()
+            },
             if shown(Kind::System) { Subscription::run(system_stream) } else { Subscription::none() },
         ])
     }
@@ -443,9 +449,26 @@ impl Application for Desktop {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        // A tick of a widget's content changes only the surfaces that show
+        // it (the views of all of them are built again, and each committed,
+        // after a message that does not say which).
+        let ticks = match &message {
+            Message::Minute => Some(&[Kind::Clock, Kind::Calendar][..]),
+            Message::System(_) => Some(&[Kind::System][..]),
+            _ => None,
+        };
+        let before = ticks.map(|_| self.surfaces_seen());
         let task = self.on_message(message);
         let prefs = self.sync_prefs();
-        Task::batch([task, prefs, self.sync_surfaces(), self.sync_overlays(), self.sync_glass()])
+        let tasks = Task::batch([task, prefs, self.sync_surfaces(), self.sync_overlays(), self.sync_glass()]);
+        if let (Some(kinds), Some(before)) = (ticks, before) {
+            if self.surfaces_seen() == before {
+                window::changed(self.surfaces_showing(kinds));
+            } else {
+                window::all_changed();
+            }
+        }
+        tasks
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -1018,10 +1041,17 @@ impl Desktop {
     /// desktop last read or wrote there) is done, as far as it can be; what
     /// the desktop then has is written back when the file says otherwise.
     /// Waits for the screens and the main one's size (before them, nothing
-    /// can be placed, nor said to be shown), and for the widgets to be on
-    /// (Settings asks nothing of them while they are off).
+    /// can be placed, nor said to be shown), and for the desktop and its
+    /// widgets to be on (Settings asks nothing of them while they are off).
+    /// With a `desktop.json` it could not read, nothing is done or written:
+    /// the places it keeps are not known, so neither is what is shown.
     fn sync_prefs(&mut self) -> Task<Message> {
-        if !self.config.widgets || !self.outputs_settled || self.primary().and_then(|i| self.size(i)).is_none() {
+        if !self.config.enabled
+            || !self.config.widgets
+            || self.store.unreadable
+            || !self.outputs_settled
+            || self.primary().and_then(|i| self.size(i)).is_none()
+        {
             return Task::none();
         }
         let mut writes = Vec::new();
@@ -1064,7 +1094,17 @@ impl Desktop {
     /// Does what Settings asked of `kind`: hidden (kept, with their places),
     /// shown again (or a new one in the asked corner of the main screen,
     /// when there is none), another size, another corner.
+    /// `desktop.json` is written only when something changed.
     fn apply_pref(&mut self, kind: Kind, want: WidgetPref) {
+        let before = self.store.clone();
+        self.place_pref(kind, want);
+        self.keep_cells();
+        if self.store != before {
+            self.store.save();
+        }
+    }
+
+    fn place_pref(&mut self, kind: Kind, want: WidgetPref) {
         let screens = self.connected();
         let set_hidden = |store: &mut Store, hidden: bool| {
             for m in store.monitors.values_mut() {
@@ -1075,8 +1115,6 @@ impl Desktop {
         };
         if !want.shown {
             set_hidden(&mut self.store, true);
-            self.keep_cells();
-            self.store.save();
             return;
         }
         let corner = prefs::corner(want.corner);
@@ -1120,8 +1158,6 @@ impl Desktop {
                 }
             }
         }
-        self.keep_cells();
-        self.store.save();
     }
 
     // --- Files ----------------------------------------------------------
@@ -1542,6 +1578,39 @@ impl Desktop {
     }
 
     /// The widget being dragged, if one is.
+    /// Every surface, with what decides how it is laid out.
+    fn surfaces_seen(&self) -> Vec<(window::Id, Option<Rectangle>)> {
+        let mut seen = Vec::new();
+        for s in &self.screens {
+            seen.extend(s.base.as_ref().map(|b| (b.id, Some(Rectangle::new(Point::ORIGIN, Size::new(b.width, s.usable_h.unwrap_or(0.0)))))));
+            seen.extend(s.cards.iter().map(|c| (c.id, Some(c.area))));
+        }
+        seen.extend(self.lift.as_ref().map(|l| (l.id, None)));
+        seen.extend(self.overlays.iter().map(|o| (o.id, Some(o.area))));
+        seen
+    }
+
+    /// The surfaces that show a widget of one of `kinds`: its card, or the
+    /// lift while it is dragged.
+    fn surfaces_showing(&self, kinds: &[Kind]) -> Vec<window::Id> {
+        let mut ids = Vec::new();
+        for (i, s) in self.screens.iter().enumerate() {
+            for c in &s.cards {
+                if self.placed(i, c.widget).is_some_and(|w| kinds.contains(&w.kind)) {
+                    ids.push(c.id);
+                }
+            }
+        }
+        if let Some(lift) = &self.lift
+            && let Some(id) = self.dragged_widget()
+            && let Some(i) = self.screen_of(lift.owner)
+            && self.placed(i, id).is_some_and(|w| kinds.contains(&w.kind))
+        {
+            ids.push(lift.id);
+        }
+        ids
+    }
+
     fn dragged_widget(&self) -> Option<u64> {
         match &self.press {
             Some(Press { grab: Grab::Widget { id, .. }, moved: true, .. }) => Some(*id),
@@ -1909,17 +1978,16 @@ impl Desktop {
     }
 }
 
-/// Writes widget entries to settings.json off the UI thread, each into its
-/// own field of `desktop_widget_prefs` (`Store` keeps the rest, and never
-/// writes a file it could not read).
+/// Writes widget entries to settings.json off the UI thread, all in one
+/// write (one lock, one rename), each into its own field of
+/// `desktop_widget_prefs`. `Store` re-reads first, keeps the rest, and
+/// never writes a file it could not read.
 fn write_prefs(writes: Vec<(WidgetKind, WidgetPref)>) -> Task<Message> {
     cosmic::task::future(async move {
         let _ = tokio::task::spawn_blocking(move || {
             let mut store = lume_settings_core::store::Store::open(lume_settings_core::store::default_path());
-            for (kind, pref) in writes {
-                if let Err(e) = store.set_in_object(dk::WIDGET_PREFS, kind.key(), pref.to_value()) {
-                    log::warn!("settings.json {}.{}: {e}", dk::WIDGET_PREFS, kind.key());
-                }
+            if let Err(e) = store.write_with(|m| dk::put_prefs(m, &writes)) {
+                log::warn!("settings.json {}: {e}", dk::WIDGET_PREFS);
             }
         })
         .await;
@@ -2058,6 +2126,37 @@ fn minute_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
+/// A tick at every turn of the day, for a calendar with no clock beside it
+/// (the clock's ticks serve both when it is shown). It looks at least every
+/// hour, as a sleep does not count the time the machine was suspended, and
+/// says something only when the date is another.
+fn day_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
+    cosmic::iced::stream::channel(1, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        loop {
+            if out.send(Message::Minute).await.is_err() {
+                return;
+            }
+            let day = chrono::Local::now().date_naive();
+            while chrono::Local::now().date_naive() == day {
+                let left = until_tomorrow(chrono::Local::now()).min(Duration::from_secs(3600));
+                tokio::time::sleep(left + Duration::from_millis(20)).await;
+            }
+        }
+    })
+}
+
+/// From `now` to the next local midnight (at least a second; an hour when
+/// the clock skips midnight).
+fn until_tomorrow(now: chrono::DateTime<chrono::Local>) -> Duration {
+    let next = now
+        .date_naive()
+        .succ_opt()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .and_then(|t| t.and_local_timezone(chrono::Local).earliest());
+    next.and_then(|t| (t - now).to_std().ok()).unwrap_or(Duration::from_secs(3600)).max(Duration::from_secs(1))
+}
+
 /// The bar's load sampler, live while a system widget is shown on a
 /// connected screen. A sample is a message only when a number shown changes.
 fn system_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
@@ -2085,6 +2184,16 @@ fn system_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
 mod tests {
     use super::*;
     use cosmic::iced::futures::StreamExt;
+
+    #[test]
+    fn the_calendar_waits_for_midnight() {
+        use chrono::TimeZone;
+        let at = |h, m, s| chrono::Local.with_ymd_and_hms(2026, 6, 10, h, m, s).earliest().unwrap();
+        assert_eq!(until_tomorrow(at(23, 59, 0)), Duration::from_secs(60));
+        assert_eq!(until_tomorrow(at(12, 0, 0)), Duration::from_secs(12 * 3600));
+        // Never less than a second, so no loop spins.
+        assert!(until_tomorrow(at(23, 59, 59)) >= Duration::from_secs(1));
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn turning_the_files_off_lets_go_of_the_watch() {
