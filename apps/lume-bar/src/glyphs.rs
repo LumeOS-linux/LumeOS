@@ -233,3 +233,44 @@ pub fn wifi(signal: u8, ink: Color) -> svg::Handle {
     );
     svg::Handle::from_memory(svg.into_bytes())
 }
+
+/// Which way a name bubble's arrow points: at the icon under it
+/// (`Down`, a Dock at the bottom) or beside it (`Left`, `Right`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Toward {
+    Down,
+    Left,
+    Right,
+}
+
+/// The arrow of a name bubble, `long` px across its base and `deep` px to its
+/// tip, filled like the bubble and edged on its two slanted sides only: the
+/// base lies over the bubble's own edge and hides it there.
+pub fn bubble_arrow(to: Toward, long: f32, deep: f32, fill: Color, edge: Color) -> svg::Handle {
+    let (f, e) = (hex(fill), hex(edge));
+    let (fa, ea) = (fill.a, edge.a);
+    let (w, h, area, sides) = match to {
+        Toward::Down => (
+            long,
+            deep,
+            format!("M0 0 L{long} 0 L{} {deep} Z", long / 2.0),
+            format!("M0.5 0 L{} {} L{} 0", long / 2.0, deep - 0.5, long - 0.5),
+        ),
+        Toward::Left => (
+            deep,
+            long,
+            format!("M{deep} 0 L{deep} {long} L0 {} Z", long / 2.0),
+            format!("M{deep} 0.5 L0.5 {} L{deep} {}", long / 2.0, long - 0.5),
+        ),
+        Toward::Right => (
+            deep,
+            long,
+            format!("M0 0 L0 {long} L{deep} {} Z", long / 2.0),
+            format!("M0 0.5 L{} {} L0 {}", deep - 0.5, long / 2.0, long - 0.5),
+        ),
+    };
+    let body = format!(
+        r#"<path d="{area}" fill="{f}" fill-opacity="{fa}"/><path d="{sides}" fill="none" stroke="{e}" stroke-opacity="{ea}" stroke-width="1" stroke-linejoin="round"/>"#
+    );
+    handle(body, w, h)
+}

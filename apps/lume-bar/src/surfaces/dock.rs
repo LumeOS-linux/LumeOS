@@ -47,7 +47,7 @@ use lume_ui::shell::menu_plate::MenuPlate;
 use resvg::{tiny_skia, usvg};
 
 use super::{Geometry, Overlay, OverlayCx, Screen, Shared, kit, run};
-use crate::Look;
+use crate::{Look, glyphs};
 use crate::symbols;
 
 /// The strip that wakes the dock, on the screen's very edge (4 logical px so
@@ -64,6 +64,12 @@ const DOT: f32 = 4.0;
 const DOT_GAP: f32 = 3.0;
 const MAX_DOTS: usize = 4;
 const PLATE_RADIUS: f32 = 20.0;
+/// The name bubble over a hovered icon: its height, its air off the icon at
+/// its fullest, and its arrow (across the base, to the tip).
+const TIP_H: f32 = 26.0;
+const TIP_AIR: f32 = 18.0;
+const ARROW_LONG: f32 = 14.0;
+const ARROW_DEEP: f32 = 7.0;
 /// The plate floats this far off the edge.
 const BOTTOM: f32 = 8.0;
 const MENU_W: f32 = 240.0;
@@ -2285,35 +2291,73 @@ impl Dock {
                 widget::motion(card_el).opacity(t).offset(anim_off).scale(scale).into();
             layers.push(pin(animated).x(card.x).y(card.y).into());
         } else if let Some(i) = hovered.filter(|_| up.drag.is_none() && !up.hiding) {
+            // The app's name in a bubble with an arrow at the icon, TIP_AIR off
+            // the icon at its fullest under the glass, so it never moves away
+            // from the dock while the glass works: only along it, with the icon.
             let (bg, edge) = (Color { a: 1.0, ..look.card.bg }, look.card.edge);
             let name = container(
                 lume_ui::text::callout(self.apps[i].name.clone())
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg)),
             )
-            .padding([4, 10])
+            .padding([0, 10])
+            .height(TIP_H)
+            .align_y(Alignment::Center)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                 background: Some(bg.into()),
                 border: Border { radius: 9.0.into(), width: 1.0, color: edge },
                 ..Default::default()
             })));
+            let arrow = |to: glyphs::Toward| {
+                let (w, h) = match to {
+                    glyphs::Toward::Down => (ARROW_LONG, ARROW_DEEP),
+                    glyphs::Toward::Left | glyphs::Toward::Right => (ARROW_DEEP, ARROW_LONG),
+                };
+                svg(glyphs::bubble_arrow(to, ARROW_LONG, ARROW_DEEP, bg, edge)).width(w).height(h)
+            };
+            // The bubble sets the size; the arrow lies 1 px over its edge.
+            let bubble = |to: glyphs::Toward| -> Element<'a, Msg> {
+                let room = ARROW_DEEP - 1.0;
+                match to {
+                    glyphs::Toward::Down => stack![
+                        cosmic::iced::widget::column![name, widget::Space::new().height(room)].align_x(Alignment::Center),
+                        container(arrow(to)).width(Length::Fill).height(Length::Fill).align_x(Alignment::Center).align_y(Alignment::End),
+                    ]
+                    .into(),
+                    glyphs::Toward::Left => stack![
+                        cosmic::iced::widget::row![widget::Space::new().width(room), name].align_y(Alignment::Center),
+                        container(arrow(to)).width(Length::Fill).height(Length::Fill).align_x(Alignment::Start).align_y(Alignment::Center),
+                    ]
+                    .into(),
+                    glyphs::Toward::Right => stack![
+                        cosmic::iced::widget::row![name, widget::Space::new().width(room)].align_y(Alignment::Center),
+                        container(arrow(to)).width(Length::Fill).height(Length::Fill).align_x(Alignment::End).align_y(Alignment::Center),
+                    ]
+                    .into(),
+                }
+            };
             let slot = l.slots[i];
             let centre = slot.x + slot.size / 2.0;
+            let fullest = self.icon_size() * (1.0 + self.magnify_scale());
+            let side_h = TIP_H.max(ARROW_LONG);
             match pos {
                 core::DockPosition::Bottom => {
-                    layers.push(over_bottom(name.into(), centre, 320.0, self.icon_size() * self.magnify_scale() + 4.0));
+                    // The fullest icon's top is DOT_ROOM + fullest over the plate's
+                    // bottom, so the bubble's bottom is TIP_AIR above that.
+                    let gap = DOT_ROOM + fullest + TIP_AIR - plate_h;
+                    layers.push(over_bottom(bubble(glyphs::Toward::Down), centre, 320.0, gap));
                 }
                 core::DockPosition::Left => {
-                    let tip_x = (BOTTOM + DOT_ROOM + slot.size + 10.0).round();
-                    let tip_y = (centre - 16.0).clamp(8.0, (screen_h - 40.0).max(8.0)).round();
-                    layers.push(pin(container(name).height(32.0).align_y(Alignment::Center)).x(tip_x).y(tip_y).into());
+                    let tip_x = (BOTTOM + DOT_ROOM + fullest + TIP_AIR).round();
+                    let tip_y = (centre - side_h / 2.0).clamp(8.0, (screen_h - side_h - 8.0).max(8.0)).round();
+                    layers.push(pin(bubble(glyphs::Toward::Left)).x(tip_x).y(tip_y).into());
                 }
                 core::DockPosition::Right => {
-                    let tip_w = (layer_w - BOTTOM - DOT_ROOM - slot.size - 10.0 - 8.0).clamp(80.0, 320.0);
-                    let tip_x = (layer_w - BOTTOM - DOT_ROOM - slot.size - 10.0 - tip_w).max(8.0).round();
-                    let tip_y = (centre - 16.0).clamp(8.0, (screen_h - 40.0).max(8.0)).round();
+                    let tip_w = (layer_w - BOTTOM - DOT_ROOM - fullest - TIP_AIR - 8.0).clamp(80.0, 320.0);
+                    let tip_x = (layer_w - BOTTOM - DOT_ROOM - fullest - TIP_AIR - tip_w).max(8.0).round();
+                    let tip_y = (centre - side_h / 2.0).clamp(8.0, (screen_h - side_h - 8.0).max(8.0)).round();
                     layers.push(
-                        pin(container(name).width(tip_w).align_x(Alignment::End).height(32.0).align_y(Alignment::Center))
+                        pin(container(bubble(glyphs::Toward::Right)).width(tip_w).align_x(Alignment::End))
                             .x(tip_x)
                             .y(tip_y)
                             .into(),
