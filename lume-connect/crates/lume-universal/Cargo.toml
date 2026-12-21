@@ -9,12 +9,18 @@ description = "Universal Control for Lume Connect: the desktop mouse and keyboar
 name = "lume-universal"
 path = "src/bin/lume-universal.rs"
 
+[[bin]]
+name = "lume-universal-bt-probe"
+path = "src/bin/lume-universal-bt-probe.rs"
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+futures-util.workspace = true
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 sha2.workspace = true
 libc = "0.2"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
