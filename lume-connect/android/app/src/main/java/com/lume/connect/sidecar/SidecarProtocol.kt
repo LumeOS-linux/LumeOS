@@ -5,7 +5,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.EOFException
 import java.io.IOException
+import java.net.Socket
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -112,14 +115,24 @@ object SidecarProtocol {
 
     fun readPreamble(input: DataInputStream) {
         val buf = ByteArray(5)
-        input.readFully(buf)
+        try {
+            input.readFully(buf)
+        } catch (e: EOFException) {
+            // A lume-sidecar of protocol 1 reads our preamble, refuses version 2 and closes
+            // without a byte.
+            throw IOException(
+                "O host fechou a conexão no handshake: se o lume-sidecar for antigo (protocolo 1), atualize o lume-sidecar",
+                e
+            )
+        }
         for (i in 0 until 4) {
             if (buf[i] != MAGIC[i]) throw IOException("Invalid LMSC stream magic")
         }
-        if (buf[4] != VERSION) {
+        val version = buf[4].toInt() and 0xff
+        if (version != VERSION.toInt()) {
             throw IOException(
-                if (buf[4] < VERSION) "Host com o protocolo ${buf[4]} do Sidecar: atualize o lume-sidecar"
-                else "Unsupported LMSC version ${buf[4]}"
+                if (version == 1) "Host com o protocolo 1 do Sidecar: atualize o lume-sidecar"
+                else "Unsupported LMSC version $version"
             )
         }
     }
@@ -232,6 +245,33 @@ object SidecarProtocol {
      * `token` before anything else goes on; the token itself is never sent. Throws when the host
      * refuses, can't prove it, or speaks another protocol.
      */
+    /** How long the whole handshake may take on a socket (see [handshakeOn]). */
+    const val HANDSHAKE_TIMEOUT_MS = 10_000
+
+    /**
+     * [handshake] on [sock] with a read timeout for the handshake only: a listener that takes the
+     * connection and sends nothing cannot hold the app. The stream after it has none again, since a
+     * still screen sends no frame for minutes.
+     */
+    fun handshakeOn(
+        sock: Socket,
+        input: DataInputStream,
+        output: DataOutputStream,
+        token: String,
+        hello: JSONObject,
+        channel: String,
+        timeoutMs: Int = HANDSHAKE_TIMEOUT_MS
+    ): ServerHello {
+        sock.soTimeout = timeoutMs
+        val reply = try {
+            handshake(input, output, token, hello, channel)
+        } catch (e: SocketTimeoutException) {
+            throw IOException("O host não respondeu ao handshake em ${timeoutMs / 1000.0} s", e)
+        }
+        sock.soTimeout = 0
+        return reply
+    }
+
     fun handshake(
         input: DataInputStream,
         output: DataOutputStream,

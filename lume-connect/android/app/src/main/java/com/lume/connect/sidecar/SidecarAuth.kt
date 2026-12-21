@@ -2,6 +2,7 @@ package com.lume.connect.sidecar
 
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.Locale
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -52,6 +53,6 @@ object SidecarAuth {
     fun serverProved(token: String, serverNonce: String, clientNonce: String, channel: String, proof: String): Boolean =
         MessageDigest.isEqual(
             serverMac(token, serverNonce, clientNonce, channel).toByteArray(Charsets.US_ASCII),
-            proof.lowercase().toByteArray(Charsets.US_ASCII)
+            proof.lowercase(Locale.ROOT).toByteArray(Charsets.US_ASCII)
         )
 }

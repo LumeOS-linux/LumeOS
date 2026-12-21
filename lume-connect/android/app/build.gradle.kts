@@ -11,8 +11,8 @@ val appVersionCode = (findProperty("lume.versionCode") as String?)?.toInt() ?: 1
 val appVersionName = (findProperty("lume.versionName") as String?) ?: "0.1.0-dev"
 val appIdSuffix = (findProperty("lume.appIdSuffix") as String?) ?: ""
 val signingFile = (findProperty("lume.signing") as String?)?.let { file(it) }
-// -Plume.unsigned=true: release SEM assinatura nenhuma (nem a de debug), para ser assinado depois
-// fora do build, onde a chave release mora.
+// -Plume.unsigned=true: a release with no signature at all (not even the debug one), to be
+// signed later outside the build, where the release key lives.
 val unsignedRelease = (findProperty("lume.unsigned") as String?) == "true"
 
 android {
@@ -94,4 +94,6 @@ dependencies {
     implementation("dev.rikka.shizuku:provider:13.1.5")
 
     testImplementation("junit:junit:4.13.2")
+    // org.json in android.jar is a stub on the JVM: the handshake tests need the real one.
+    testImplementation("org.json:json:20240303")
 }

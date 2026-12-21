@@ -13,6 +13,8 @@ serde_json.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 rustls = { version = "0.23", features = ["ring"] }
+# Already in the tree through rustls: the MAC comparison in constant time.
+subtle = "2.6"
 futures-util.workspace = true
 base64.workspace = true
 clap.workspace = true
@@ -36,3 +38,7 @@ gstreamer-video = "0.23"
 [[bin]]
 name = "lume-sidecar"
 path = "src/bin/lume-sidecar.rs"
+
+[dev-dependencies]
+# Paused time for the handshake time-limit tests.
+tokio = { workspace = true, features = ["test-util"] }

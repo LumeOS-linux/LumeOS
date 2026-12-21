@@ -190,7 +190,7 @@ class SidecarClient(
                 preferredCodecs = params.preferredCodecs
             )
             // The host proves it knows the token before anything else; the token is never sent.
-            val serverHello = SidecarProtocol.handshake(input, output, params.token, hello, "video")
+            val serverHello = SidecarProtocol.handshakeOn(sock, input, output, params.token, hello, "video")
             if (!serverHello.ok) {
                 throw IllegalStateException(serverHello.error ?: "Host recusou a sessão")
             }
@@ -359,7 +359,7 @@ class SidecarClient(
                 channel = "input",
                 sessionId = sessionId
             )
-            val sh = SidecarProtocol.handshake(inp, out, params.token, hello, "input")
+            val sh = SidecarProtocol.handshakeOn(s, inp, out, params.token, hello, "input")
             if (!sh.ok) {
                 Log.w(TAG, "Input channel rejected: ${sh.error}")
                 return

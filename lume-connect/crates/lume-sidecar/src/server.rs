@@ -107,8 +107,9 @@ async fn send_json<W: AsyncWrite + Unpin, T: serde::Serialize>(
     w.flush().await
 }
 
-/// How long a client has for its `ClientHello` after the challenge.
-const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the whole handshake may take: preambles, challenge, `ClientHello` and proof. A
+/// connection that sends nothing, or reads nothing, lets go of its task and descriptor by then.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Protocol 2 up to an authenticated `ClientHello` (see [`crate::auth`]): the server's preamble
 /// and challenge, the client's proof, and the server's own proof. An app of protocol 1 is told to
@@ -118,11 +119,30 @@ pub async fn handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     writer: &mut W,
     auth: &ServerAuth,
 ) -> Result<ClientHello, String> {
+    handshake_within(HANDSHAKE_TIMEOUT, reader, writer, auth).await
+}
+
+async fn handshake_within<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    limit: Duration,
+    reader: &mut R,
+    writer: &mut W,
+    auth: &ServerAuth,
+) -> Result<ClientHello, String> {
+    tokio::time::timeout(limit, handshake_steps(reader, writer, auth))
+        .await
+        .map_err(|_| format!("handshake not done in {} s", limit.as_secs_f32()))?
+}
+
+async fn handshake_steps<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    auth: &ServerAuth,
+) -> Result<ClientHello, String> {
     let version = read_preamble_version(reader)
         .await
         .map_err(|e| format!("preamble failed: {e}"))?;
     if version != STREAM_VERSION {
-        if version < STREAM_VERSION {
+        if version == 1 {
             // In the old framing, so the old app shows it.
             let mut old = Vec::from(&STREAM_MAGIC[..]);
             old.push(version);
@@ -143,16 +163,22 @@ pub async fn handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     send_json(writer, FrameType::AuthChallenge, &AuthChallenge { nonce: server_nonce.clone() })
         .await
         .map_err(|e| format!("write AuthChallenge failed: {e}"))?;
-    let hello_frame = tokio::time::timeout(HELLO_TIMEOUT, read_frame(reader))
+    let hello_frame = read_frame(reader)
         .await
-        .map_err(|_| "no ClientHello in time".to_string())?
         .map_err(|e| format!("failed reading ClientHello: {e}"))?;
     if hello_frame.frame_type != FrameType::ClientHello {
         return Err(format!("expected ClientHello, got {:?}", hello_frame.frame_type));
     }
     let hello: ClientHello = serde_json::from_slice(&hello_frame.payload)
         .map_err(|e| format!("invalid ClientHello JSON: {e}"))?;
-    let channel = hello.channel.as_deref().unwrap_or("video");
+    let channel = match hello.channel.as_deref() {
+        None | Some("video") => "video",
+        Some("input") => "input",
+        Some(other) => {
+            let _ = send_json(writer, FrameType::ServerHello, &refusal(String::new(), "unknown channel")).await;
+            return Err(format!("unknown channel {other:?}"));
+        }
+    };
     let proof = match &hello.auth {
         Some(client) => auth.verify(&server_nonce, client, channel).await,
         None => None,
@@ -168,14 +194,8 @@ pub async fn handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    use subtle::ConstantTimeEq;
+    a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
 enum ControlCmd {
@@ -1347,7 +1367,16 @@ mod tests {
 
         /// Runs the server's side on one end of a pipe; the test is the client on the other.
         fn serve(auth: ServerAuth) -> (DuplexStream, tokio::task::JoinHandle<Result<ClientHello, String>>) {
-            let (client, server) = tokio::io::duplex(64 * 1024);
+            serve_through(auth, 64 * 1024)
+        }
+
+        /// [`serve`] over a pipe that holds only `bytes` (a client that does not read stalls the
+        /// server's writes).
+        fn serve_through(
+            auth: ServerAuth,
+            bytes: usize,
+        ) -> (DuplexStream, tokio::task::JoinHandle<Result<ClientHello, String>>) {
+            let (client, server) = tokio::io::duplex(bytes);
             let task = tokio::spawn(async move {
                 let (mut r, mut w) = tokio::io::split(server);
                 handshake(&mut r, &mut w, &auth).await
@@ -1376,6 +1405,60 @@ mod tests {
         async fn send_hello(c: &mut DuplexStream, payload: &[u8]) {
             write_frame(c, FrameType::ClientHello, 0, payload).await.unwrap();
             c.flush().await.unwrap();
+        }
+
+        /// Waits for the server's side, at most a minute of (paused) test time.
+        async fn outcome(task: tokio::task::JoinHandle<Result<ClientHello, String>>) -> Result<ClientHello, String> {
+            tokio::time::timeout(Duration::from_secs(60), task)
+                .await
+                .expect("the handshake hung: no time limit")
+                .unwrap()
+        }
+
+        /// R2-M1: a connection that takes the socket and sends nothing lets go of its task (and
+        /// descriptor) when the handshake time is up.
+        #[tokio::test(start_paused = true)]
+        async fn a_client_that_sends_nothing_lets_go_in_time() {
+            let (c, task) = serve(ServerAuth::new(Some(TOKEN.into())));
+            let err = outcome(task).await.unwrap_err();
+            assert!(err.contains("not done"), "{err}");
+            drop(c);
+        }
+
+        /// R2-M1: the time limit covers the server's writes too: a client that sends its preamble
+        /// and never reads stalls the challenge, and still lets go in time.
+        #[tokio::test(start_paused = true)]
+        async fn a_client_that_never_reads_lets_go_in_time() {
+            let (mut c, task) = serve_through(ServerAuth::new(Some(TOKEN.into())), 8);
+            c.write_all(b"LMSC\x02").await.unwrap();
+            let err = outcome(task).await.unwrap_err();
+            assert!(err.contains("not done"), "{err}");
+        }
+
+        /// R2-B1: only protocol 1 gets the "update Lume Connect" refusal; any other version gets
+        /// nothing back.
+        #[tokio::test]
+        async fn a_version_other_than_1_and_2_gets_no_reply() {
+            let (mut c, task) = serve(ServerAuth::new(Some(TOKEN.into())));
+            c.write_all(b"LMSC\x00").await.unwrap();
+            assert!(outcome(task).await.is_err());
+            let mut rest = Vec::new();
+            c.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty(), "replied {rest:?}");
+        }
+
+        /// R2-B1: the channel is "video" or "input"; any other is refused, even with a valid MAC.
+        #[tokio::test]
+        async fn an_unknown_channel_is_refused_even_with_a_valid_mac() {
+            let (mut c, task) = serve(ServerAuth::new(Some(TOKEN.into())));
+            let sn = challenged(&mut c).await;
+            let cn = crate::auth::new_nonce().unwrap();
+            let mac = crate::auth::client_mac(TOKEN, &sn, &cn, "audio");
+            send_hello(&mut c, &hello_json(Some((&cn, &mac)), "audio")).await;
+            let f = read_frame(&mut c).await.unwrap();
+            assert_eq!(f.frame_type, FrameType::ServerHello, "no AuthProof for an unknown channel");
+            assert!(!serde_json::from_slice::<ServerHello>(&f.payload).unwrap().ok);
+            assert!(outcome(task).await.is_err());
         }
 
         /// A1: an app of protocol 1 sends the token in the clear right after its preamble. It is
