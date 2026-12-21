@@ -51,7 +51,7 @@
              mutual challenge-response, SidecarAuth). -->
         <activity
             android:name=".sidecar.SidecarActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection"
             android:exported="true"
             android:permission="android.permission.DUMP"
             android:launchMode="singleTop"

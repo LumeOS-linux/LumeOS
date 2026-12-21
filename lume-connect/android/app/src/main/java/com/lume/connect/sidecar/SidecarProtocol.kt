@@ -473,6 +473,15 @@ object EvdevKey {
     const val KEY_PAGEDOWN = 109
     const val KEY_DELETE = 111
     const val KEY_LEFTMETA = 125
+    const val KEY_RIGHTCTRL = 97
+    const val KEY_RIGHTALT = 100
+    const val KEY_RIGHTMETA = 126
+    const val KEY_COMPOSE = 127
+    const val KEY_INSERT = 110
+    const val KEY_SYSRQ = 99
+    const val KEY_SCROLLLOCK = 70
+    const val KEY_PAUSE = 119
+    const val KEY_NUMLOCK = 69
 
     fun fromAndroidKeyCode(keyCode: Int): Int? = when (keyCode) {
         KeyEvent.KEYCODE_ESCAPE -> KEY_ESC
@@ -503,7 +512,8 @@ object EvdevKey {
         KeyEvent.KEYCODE_LEFT_BRACKET -> KEY_LEFTBRACE
         KeyEvent.KEYCODE_RIGHT_BRACKET -> KEY_RIGHTBRACE
         KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> KEY_ENTER
-        KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT -> KEY_LEFTCTRL
+        KeyEvent.KEYCODE_CTRL_LEFT -> KEY_LEFTCTRL
+        KeyEvent.KEYCODE_CTRL_RIGHT -> KEY_RIGHTCTRL
         KeyEvent.KEYCODE_A -> KEY_A
         KeyEvent.KEYCODE_S -> KEY_S
         KeyEvent.KEYCODE_D -> KEY_D
@@ -529,7 +539,9 @@ object EvdevKey {
         KeyEvent.KEYCODE_COMMA -> KEY_COMMA
         KeyEvent.KEYCODE_PERIOD -> KEY_DOT
         KeyEvent.KEYCODE_SLASH -> KEY_SLASH
-        KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT -> KEY_LEFTALT
+        KeyEvent.KEYCODE_ALT_LEFT -> KEY_LEFTALT
+        // AltGr on ABNT2/ISO layouts: the right Alt is its own key.
+        KeyEvent.KEYCODE_ALT_RIGHT -> KEY_RIGHTALT
         KeyEvent.KEYCODE_SPACE -> KEY_SPACE
         KeyEvent.KEYCODE_CAPS_LOCK -> KEY_CAPSLOCK
         KeyEvent.KEYCODE_F1 -> KEY_F1
@@ -553,7 +565,14 @@ object EvdevKey {
         KeyEvent.KEYCODE_DPAD_DOWN -> KEY_DOWN
         KeyEvent.KEYCODE_PAGE_DOWN -> KEY_PAGEDOWN
         KeyEvent.KEYCODE_FORWARD_DEL -> KEY_DELETE
-        KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT -> KEY_LEFTMETA
+        KeyEvent.KEYCODE_META_LEFT -> KEY_LEFTMETA
+        KeyEvent.KEYCODE_META_RIGHT -> KEY_RIGHTMETA
+        KeyEvent.KEYCODE_MENU -> KEY_COMPOSE
+        KeyEvent.KEYCODE_INSERT -> KEY_INSERT
+        KeyEvent.KEYCODE_SYSRQ -> KEY_SYSRQ
+        KeyEvent.KEYCODE_SCROLL_LOCK -> KEY_SCROLLLOCK
+        KeyEvent.KEYCODE_BREAK -> KEY_PAUSE
+        KeyEvent.KEYCODE_NUM_LOCK -> KEY_NUMLOCK
         else -> null
     }
 }
