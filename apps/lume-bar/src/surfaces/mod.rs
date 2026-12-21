@@ -454,6 +454,15 @@ fn on_output(host: &Host, output: &str) -> bool {
     host.window.as_ref().is_some_and(|(_, on)| on == output)
 }
 
+/// A card on its way out gives the keys back at once: what is typed is for
+/// what is under it, or for the card replacing it.
+fn keys_off(s: &mut dyn AnySlot) -> Option<Task<Message>> {
+    let takes = s.host().keyboard_on || !matches!(s.keyboard(), KeyboardInteractivity::None);
+    s.host_mut().keyboard_on = false;
+    let id = s.host().id().filter(|_| takes)?;
+    Some(set_keyboard_interactivity(id, KeyboardInteractivity::None))
+}
+
 /// Whether lume-comp runs the surfaces' motions (tests say so for it).
 fn compositor_moves() -> bool {
     #[cfg(test)]
@@ -722,6 +731,10 @@ struct Host {
     track: Option<applet_morph::Track>,
     /// Replaced by a card not on screen yet: it goes when that one shows.
     waits: bool,
+    /// It takes the keys now: for its whole open time (`Surface::KEYBOARD`),
+    /// or while it asks (`Cx::keyboard`: the Wi-Fi password, the Control
+    /// Centre's views). What gives them back when it goes reads this.
+    keyboard_on: bool,
     /// The card's dissolve; still there after `reveal` while it goes.
     popover_anim: Option<std::rc::Rc<PopoverAnim>>,
     popover_gen: u64,
@@ -1421,17 +1434,18 @@ impl Registry {
                 let measure = if fx.remeasure { self.measure_soon(name) } else { Task::none() };
                 // OnDemand, never Exclusive (Exclusive grabs the pointer in
                 // Hyprland). Closing parks it with None anyway.
-                let keyboard = match (fx.keyboard, self.slot(name)) {
+                let keyboard = match (fx.keyboard, self.slot_mut(name)) {
                     (Some(on), Some(slot)) if slot.host().is_open() && !fx.close => match slot.host().id() {
-                        Some(id) => set_keyboard_interactivity(
-                            id,
+                        Some(id) => {
                             // Its own mode when it has one for its whole
                             // open time (OnDemand, Exclusive).
-                            match slot.keyboard() {
+                            let mode = match slot.keyboard() {
                                 KeyboardInteractivity::None if on => KeyboardInteractivity::OnDemand,
                                 own => own,
-                            },
-                        ),
+                            };
+                            slot.host_mut().keyboard_on = !matches!(mode, KeyboardInteractivity::None);
+                            set_keyboard_interactivity(id, mode)
+                        }
                         None => Task::none(),
                     },
                     _ => Task::none(),
@@ -1543,6 +1557,7 @@ impl Registry {
                         host.popover_anim = None;
                         host.waits = false;
                         host.track = None;
+                        host.keyboard_on = false;
                     }
                     self.unmap_when_up(name)
                 } else {
@@ -1723,12 +1738,9 @@ impl Registry {
                     replaced.push((s.name(), close_gen));
                     keys.extend(no_input(s.host()));
                     // It stays on screen a frame more, but what is typed is
-                    // for the new one already (as `close` does).
-                    if let Some(id) = s.host().id()
-                        && !matches!(s.keyboard(), KeyboardInteractivity::None)
-                    {
-                        keys.push(set_keyboard_interactivity(id, KeyboardInteractivity::None));
-                    }
+                    // for the new one already (as `close` does), its own
+                    // keys or the ones it asked for (the Wi-Fi password).
+                    keys.extend(keys_off(s));
                     continue;
                 }
                 if let Some((close_gen, true)) = going {
@@ -1818,7 +1830,9 @@ impl Registry {
             Placement::TopCenter | Placement::TopEdge => Some(w / 2.0),
             _ => Some(seg.map_or(w / 2.0, |s| s.center_x() - card_x).clamp(0.0, w)),
         };
+        let own_keys = !matches!(slot.keyboard(), KeyboardInteractivity::None);
         let host = slot.host_mut();
+        host.keyboard_on = own_keys;
         host.inset = inset;
         host.origin = origin;
         host.pivot = Point::new(inset + w / 2.0, TOP_PAD);
@@ -1939,12 +1953,7 @@ impl Registry {
                 gone_after(drawn, out + EXIT_GRACE, going)
             };
             // What is typed from now on is for the window underneath.
-            let keys = match s.host().id() {
-                Some(id) if !matches!(s.keyboard(), KeyboardInteractivity::None) => {
-                    set_keyboard_interactivity(id, KeyboardInteractivity::None)
-                }
-                _ => Task::none(),
-            };
+            let keys = keys_off(s).unwrap_or_else(Task::none);
             // Nor what is clicked: fading, or never seen, it is still over
             // there in the Overlay layer (R-F36).
             let clicks = Task::batch(no_input(s.host()));
@@ -2030,6 +2039,8 @@ impl Registry {
         if let Some(id) = host.id() {
             tasks.push(set_keyboard_interactivity(id, slot.keyboard()));
         }
+        let own = !matches!(slot.keyboard(), KeyboardInteractivity::None);
+        slot.host_mut().keyboard_on = own;
         tasks.push(slot.opened(shared, &screen));
         for s in self.slots_mut() {
             if s.name() == name || !s.modal() {
@@ -2042,11 +2053,7 @@ impl Registry {
                     anim.start_close(now);
                 }
                 // What is typed is for the one coming back already.
-                if let Some(id) = s.host().id()
-                    && !matches!(s.keyboard(), KeyboardInteractivity::None)
-                {
-                    tasks.push(set_keyboard_interactivity(id, KeyboardInteractivity::None));
-                }
+                tasks.extend(keys_off(s));
                 tasks.extend(no_input(s.host()));
                 s.host_mut().waits = true;
             }
@@ -2113,6 +2120,8 @@ impl Registry {
         if let Some(id) = host.id() {
             tasks.push(set_keyboard_interactivity(id, slot.keyboard()));
         }
+        let own = !matches!(slot.keyboard(), KeyboardInteractivity::None);
+        slot.host_mut().keyboard_on = own;
         tasks.push(slot.opened(shared, &screen));
         tasks.push(self.scrims_back());
         tasks.push(self.measure_soon(name));
@@ -3183,6 +3192,8 @@ mod popover_tests {
     struct Asked {
         motions: Vec<(window::Id, Motion)>,
         zones: Vec<(window::Id, Option<Vec<Rectangle>>)>,
+        /// Keyboard modes given (window, taking keys).
+        keys: Vec<(window::Id, bool)>,
         _kept: Vec<cosmic::iced::runtime::Action<cosmic::Action<Message>>>,
     }
 
@@ -3203,6 +3214,9 @@ mod popover_tests {
                 RtAction::PlatformSpecific(ps::Action::Wayland(ps::wayland::Action::LayerSurface(
                     layer_surface::Action::InputZone { id, zone },
                 ))) => out.zones.push((*id, zone.clone())),
+                RtAction::PlatformSpecific(ps::Action::Wayland(ps::wayland::Action::LayerSurface(
+                    layer_surface::Action::KeyboardInteractivity { id, keyboard_interactivity },
+                ))) => out.keys.push((*id, !matches!(keyboard_interactivity, KeyboardInteractivity::None))),
                 _ => {}
             }
             out._kept.push(action);
@@ -3285,6 +3299,36 @@ mod popover_tests {
         let (mut reg, _, snd, _) = bluetooth_then_sound(&b);
         let close = asked(reg.close("sound"));
         assert!(close.zones.contains(&(snd, Some(Vec::new()))), "unseen: {:?}", close.zones);
+        TEST_MOVES.set(None);
+    }
+
+    /// R-F36 3ª volta: a card that asked for the keys while open (Wi-Fi's
+    /// password; its own mode is None) gives them back when it is replaced,
+    /// turned back from or closed.
+    #[test]
+    fn a_card_that_asked_for_the_keys_gives_them_back() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        TEST_MOVES.set(Some(true));
+        let mut reg = Registry::default();
+        let _ = asked(reg.open("wifi", None, None, false, &b.shared(), b.env()));
+        let wifi = reg.wifi.host.id().unwrap();
+        assert!(!reg.wifi.host.keyboard_on, "its own mode is None");
+        // As `Cx::keyboard(true)` leaves it (the password prompt).
+        reg.wifi.host.keyboard_on = true;
+        let swap = asked(reg.open("sound", None, None, false, &b.shared(), b.env()));
+        assert!(swap.keys.contains(&(wifi, false)), "replaced: {:?}", swap.keys);
+        assert!(!reg.wifi.host.keyboard_on);
+        // Back to it, then away again with the keys asked for once more.
+        let gen_id = reg.sound.host.popover_gen;
+        let _ = asked(reg.morph_off("sound", gen_id));
+        let snd = reg.sound.host.id().unwrap();
+        reg.sound.host.keyboard_on = true;
+        let back = asked(reg.open("wifi", None, None, false, &b.shared(), b.env()));
+        assert!(back.keys.contains(&(snd, false)), "turned back from: {:?}", back.keys);
+        reg.wifi.host.keyboard_on = true;
+        let close = asked(reg.close("wifi"));
+        assert!(close.keys.contains(&(wifi, false)), "closed: {:?}", close.keys);
         TEST_MOVES.set(None);
     }
 
