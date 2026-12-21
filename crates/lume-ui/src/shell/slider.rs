@@ -134,8 +134,12 @@ pub mod tahoe {
     /// The widget's height: the knob and its shadow.
     pub const HEIGHT: f32 = t::TAHOE_HEIGHT;
     /// On a popup of the popups' material (F70): a capsule this tall, concave,
-    /// filled in white up to the value (the approved preview's `.trilho`).
-    pub const GLASS_H: f32 = 24.0;
+    /// filled in white up to the value (the approved preview's `.trilho`),
+    /// drawn across the middle of [`GLASS_TOUCH_H`].
+    pub const GLASS_H: f32 = 12.0;
+    /// The slider's height there, where it takes the pointer: twice the
+    /// capsule's, so it is as easy to catch as when it was drawn this tall.
+    pub const GLASS_TOUCH_H: f32 = 24.0;
 
     /// A Tahoe slider over `range` (drag or press anywhere on it).
     pub fn slider<'a, M: Clone + 'a>(
@@ -218,7 +222,7 @@ pub mod tahoe {
         }
 
         fn height(&self) -> f32 {
-            if self.thick() { GLASS_H } else { HEIGHT }
+            if self.thick() { GLASS_TOUCH_H } else { HEIGHT }
         }
 
         /// How many steps, when there are few enough to dot.
@@ -235,6 +239,16 @@ pub mod tahoe {
     fn snap(v: f32, a: f32, b: f32, step: f32) -> f32 {
         let v = if step > 0.0 { a + ((v - a) / step).round() * step } else { v };
         v.clamp(a.min(b), a.max(b))
+    }
+
+    /// On the material: the track across the middle of `bounds` (the
+    /// slider's, as tall as it takes the pointer) and its white fill up to a
+    /// fraction `t`, whose end is the knob: [`GLASS_H`] tall, at least as wide.
+    fn glass_rects(bounds: Rectangle, t: f32) -> (Rectangle, Rectangle) {
+        let track = Rectangle { y: bounds.center_y() - GLASS_H / 2.0, height: GLASS_H, ..bounds };
+        let end = track.x + GLASS_H + (track.width - GLASS_H).max(0.0) * t.clamp(0.0, 1.0);
+        let filled = Rectangle { width: (end - track.x).max(GLASS_H).min(track.width), ..track };
+        (track, filled)
     }
 
     /// Where the knob sits for a fraction `t` of the range.
@@ -366,9 +380,8 @@ pub mod tahoe {
                     }
                     r
                 };
-                crate::relief::draw(renderer, b, GLASS_H / 2.0, &dim(g.track), scale);
-                let end = b.x + GLASS_H + (b.width - GLASS_H).max(0.0) * self.fraction();
-                let filled = Rectangle { width: (end - b.x).max(GLASS_H).min(b.width), ..b };
+                let (track, filled) = glass_rects(b, self.fraction());
+                crate::relief::draw(renderer, track, GLASS_H / 2.0, &dim(g.track), scale);
                 crate::relief::draw(renderer, filled, GLASS_H / 2.0, &dim(g.fill), scale);
                 return;
             }
@@ -465,11 +478,43 @@ pub mod tahoe {
             let mut p = pal().with_popup_material(Some(0.335)).popup_look(0.0);
             let s = slider(0.0..=1.0, 0.0, |v| v, p);
             assert!(s.thick());
-            assert_eq!(s.height(), GLASS_H);
-            let b = Rectangle { x: 0.0, y: 0.0, width: 224.0, height: GLASS_H };
-            assert!((s.value_at(b, GLASS_H / 2.0 + 100.0) - 0.5).abs() < 1e-6);
+            let b = Rectangle { x: 0.0, y: 0.0, width: 224.0, height: GLASS_TOUCH_H };
+            assert!((s.value_at(b, GLASS_H / 2.0 + (224.0 - GLASS_H) / 2.0) - 0.5).abs() < 1e-6);
             p.glass = None;
             assert!(!slider(0.0..=1.0, 0.0, |v| v, p).thick());
+        }
+
+        #[test]
+        fn on_the_glass_it_is_drawn_12_tall_and_caught_24_tall() {
+            let p = pal().with_popup_material(Some(0.335)).popup_look(0.0);
+            let s = slider(0.0..=1.0, 0.0, |v| v, p);
+            assert_eq!((GLASS_H, GLASS_TOUCH_H), (12.0, 24.0));
+            // It takes the pointer 24 tall...
+            assert_eq!(s.height(), GLASS_TOUCH_H);
+            assert_eq!(s.size().height, Length::Fixed(24.0));
+            // ...and is drawn 12 tall across its middle.
+            let b = Rectangle { x: 10.0, y: 40.0, width: 224.0, height: GLASS_TOUCH_H };
+            for t in [0.0, 0.5, 1.0] {
+                let (track, filled) = glass_rects(b, t);
+                assert_eq!((track.x, track.y, track.width, track.height), (10.0, 46.0, 224.0, 12.0));
+                assert_eq!((filled.x, filled.y, filled.height), (10.0, 46.0, 12.0));
+                assert_eq!(track.center_y(), b.center_y());
+                // The fill's end is the knob: its round end's centre is
+                // where the value is, at the cursor.
+                let knob = filled.x + filled.width - GLASS_H / 2.0;
+                assert!((s.value_at(b, knob) - t).abs() < 1e-6, "{t}");
+            }
+            // At the ends, the knob is a whole capsule of 12, inside the track.
+            assert_eq!(glass_rects(b, 0.0).1.width, GLASS_H);
+            assert_eq!(glass_rects(b, 1.0).1.width, b.width);
+            assert_eq!(s.value_at(b, b.x), 0.0);
+            assert_eq!(s.value_at(b, b.x + b.width), 1.0);
+            assert_eq!(s.value_at(b, b.x + GLASS_H / 2.0), 0.0);
+            assert_eq!(s.value_at(b, b.x + b.width - GLASS_H / 2.0), 1.0);
+            // Without the material, as before.
+            let mut off = p;
+            off.glass = None;
+            assert_eq!(slider(0.0..=1.0, 0.0, |v| v, off).height(), HEIGHT);
         }
 
         #[test]

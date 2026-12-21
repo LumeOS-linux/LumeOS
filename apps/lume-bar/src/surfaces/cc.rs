@@ -1291,7 +1291,9 @@ impl ControlCenter {
                 cc_slider(
                     look,
                     level,
-                    kit::icon("light_mode", 14.0, look.fg),
+                    // On the glass both suns are the right one's size (as both
+                    // speakers below): [icon] [track] [icon] alike.
+                    kit::icon("light_mode", if look.glass.is_some() { 19.0 } else { 14.0 }, look.fg),
                     kit::icon("light_mode", 19.0, look.fg),
                     None,
                     Msg::BrightnessDrag,
@@ -1345,7 +1347,7 @@ impl ControlCenter {
                 cc_slider(
                     look,
                     level,
-                    kit::icon(left_name, 14.0, look.fg),
+                    kit::icon(left_name, if glass { 18.0 } else { 14.0 }, look.fg),
                     out_btn.into(),
                     Some(Msg::Mute),
                     Msg::VolumeDrag,
@@ -2207,17 +2209,13 @@ fn cc_slider<'a>(
         .step(0.01_f32)
         .on_release(on_release);
     if look.glass.is_some() {
-        // The approved preview's thick slider: the small icon inside the
-        // track's start (its click still mutes), the big one loose at the end.
-        let h = shell_slider::tahoe::GLASS_H;
-        let track = stack![
-            container(s).width(Length::Fill),
-            pin(container(left).width(h).height(h).center_x(h).center_y(h)).x(0.0).y(0.0),
-        ]
-        .width(Length::Fill);
-        return widget::row::with_children(vec![track.into(), container(right_icon).width(24).center_x(24).into()])
+        // The approved preview's slider: [icon] [track] [icon], both icons
+        // off the track in slots alike, centred on it; the left one's click
+        // still mutes. Only the track takes the drag, 24 tall.
+        let slot = |icon: Element<'a, Msg>| -> Element<'a, Msg> { container(icon).width(24).center_x(24).into() };
+        return widget::row::with_children(vec![slot(left), container(s).width(Length::Fill).into(), slot(right_icon)])
             .spacing(10)
-            .height(h)
+            .height(shell_slider::tahoe::GLASS_TOUCH_H)
             .align_y(Alignment::Center)
             .into();
     }

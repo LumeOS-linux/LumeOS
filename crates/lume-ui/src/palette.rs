@@ -662,13 +662,14 @@ impl PopupGlass {
                 wire: Color::TRANSPARENT,
                 shadows: [shadow(0.6667, 1.5, black(0.10)), none],
             },
-            // Concave: shaded along the top, a light pixel along the bottom.
+            // Concave: shaded along the top, a faint light pixel along the
+            // bottom (0.22: at 0.35 it read as a line of its own).
             track: Relief {
                 fill: [black(0.14), black(0.10), black(0.10)],
                 mid: 0.35,
                 ring: Color::TRANSPARENT,
                 top: black(0.10),
-                bottom: white(0.35),
+                bottom: white(0.22),
                 wire: Color::TRANSPARENT,
                 shadows: [none, none],
             },
@@ -713,7 +714,7 @@ impl PopupGlass {
                 mid: 0.35,
                 ring: Color::TRANSPARENT,
                 top: black(0.30),
-                bottom: white(0.10),
+                bottom: white(0.07),
                 wire: Color::TRANSPARENT,
                 shadows: [none, none],
             },
@@ -879,6 +880,16 @@ mod popup_material {
         assert_eq!(g.bubble.fill[2], Color { a: 0.09, ..Color::WHITE });
         // The CSS's 0.30 wire is too dark for lume-comp: it stays a shadow.
         assert!(g.wire.a < 0.228);
+    }
+
+    #[test]
+    fn the_tracks_bottom_light_is_faint() {
+        let (l, d) = (PopupGlass::new(0.335, 0.0), PopupGlass::new(0.335, 1.0));
+        assert_eq!(l.track.bottom, Color { a: 0.22, ..Color::WHITE });
+        assert_eq!(d.track.bottom, Color { a: 0.07, ..Color::WHITE });
+        // The rest of the track as it was.
+        assert_eq!(l.track.top, Color { a: 0.10, ..Color::BLACK });
+        assert_eq!(d.track.top, Color { a: 0.30, ..Color::BLACK });
     }
 
     #[test]
