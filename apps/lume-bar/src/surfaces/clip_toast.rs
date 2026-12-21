@@ -47,6 +47,8 @@ const TRAVEL: f32 = 6.0;
 const BLEED: f32 = 32.0;
 const BLEED_BELOW: f32 = 36.0;
 const PAD_LEFT: f32 = 9.0;
+/// The pill's corners: half its height.
+const PILL_RADIUS: f32 = 18.0;
 const PAD_RIGHT: f32 = 13.0;
 const ICON: f32 = 20.0;
 const SPACING: f32 = 8.0;
@@ -630,8 +632,10 @@ impl Overlay for ClipToast {
         };
         let now = Instant::now();
         let busy = motion.running_at(now);
-        let dark_look = kit::obsidian_popup_look(&shared.look, 1.0);
-        let card = pill(&dark_look, content.card(), self.thumb.as_ref().map(|(_, h)| h), self.spin);
+        // On the popups' material (F70) the toast is of its glass, at its
+        // tone; off it, the island's obsidian.
+        let look = if shared.look.glass.is_some() { shared.look } else { kit::obsidian_popup_look(&shared.look, 1.0) };
+        let card = pill(&look, content.card(), self.thumb.as_ref().map(|(_, h)| h), self.spin);
         let card = widget::motion(card)
             .opacity(motion.opacity_at(now))
             .scale(motion.scale_at(now))
@@ -687,6 +691,10 @@ fn pill<'a>(look: &Look, card: Card, thumb: Option<&image::Handle>, spin: u8) ->
                 }),
             ));
             cosmic::iced::widget::stack(vec![picture.into(), frame.into()]).into()
+        }
+        None if look.glass.is_some() => {
+            let glyph = container(kit::icon(card.glyph, 11.0, look.fg_on_accent)).center_x(20).center_y(20);
+            container(kit::disc(look, 10.0, Some(look.accent), glyph)).center_x(ICON).center_y(ICON).into()
         }
         None => {
             let accent = look.accent;
@@ -746,13 +754,16 @@ fn pill<'a>(look: &Look, card: Card, thumb: Option<&image::Handle>, spin: u8) ->
         strip(),
     ])
     .height(CARD_H);
+    if look.glass.is_some() {
+        return kit::card_frame(Length::Shrink, PILL_RADIUS, look, body.into());
+    }
     let shell_bg = Color::from_rgb(0.020, 0.024, 0.035);
     let shell_edge = Color::from_rgba(1.0, 1.0, 1.0, 0.045);
     let shell_shadow = Color::from_rgba(0.0, 0.0, 0.0, 0.46);
     container(body)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(shell_bg.into()),
-            border: Border { radius: 18.0.into(), width: 0.5, color: shell_edge },
+            border: Border { radius: PILL_RADIUS.into(), width: 0.5, color: shell_edge },
             shadow: Shadow { color: shell_shadow, offset: Vector::new(0.0, 8.0), blur_radius: 20.0 },
             ..Default::default()
         })))
