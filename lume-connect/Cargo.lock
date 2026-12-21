@@ -1048,6 +1048,7 @@ dependencies = [
  "lume-desktop",
  "lume-protocol",
  "memmap2",
+ "ring",
  "rustix 1.1.6",
  "rustls",
  "serde",

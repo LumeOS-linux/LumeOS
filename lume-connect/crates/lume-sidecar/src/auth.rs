@@ -13,8 +13,8 @@
 //! nonce> <channel>"`, in lowercase hex. The app has the same strings (`SidecarAuth.kt`), checked
 //! against the same vector in both test suites.
 //!
-//! The stream after the handshake is not encrypted: over USB it stays on the cable, over
-//! Tailscale it is inside WireGuard; on a plain LAN, someone in the middle could still see it.
+//! From protocol 3 on, the stream after the handshake is sealed with keys drawn from it (`crypt`):
+//! the MAC strings above did not change, only what comes after the proof.
 
 use std::io::Read;
 

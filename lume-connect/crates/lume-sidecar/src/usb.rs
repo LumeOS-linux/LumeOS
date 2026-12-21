@@ -1,4 +1,5 @@
-//! USB Sidecar (`adb reverse`) helper and host IP discovery (LAN + Tailscale).
+//! USB Sidecar (`adb reverse`) helper and host IP discovery (LAN + Tailscale), and what is told
+//! to the paired devices so they find the host without typing an address (F49).
 
 use std::process::Stdio;
 use tokio::process::Command;
@@ -136,4 +137,63 @@ pub async fn discover_host_ips(include_loopback: bool) -> Vec<String> {
 
     ips.dedup();
     ips
+}
+
+/// Topic of the Lume Connect bus that tells the paired devices where the Sidecar listens.
+pub const HOSTS_TOPIC: &str = "sidecar_hosts";
+
+/// The addresses to tell for a listener on `bind`: all the discovered ones when it listens on
+/// every interface, only its own when it listens on one, none when it listens only on loopback
+/// (USB through `adb reverse`, which the app tries first anyway).
+pub fn announced_ips(bind: std::net::IpAddr, discovered: &[String]) -> Vec<String> {
+    if bind.is_loopback() {
+        Vec::new()
+    } else if bind.is_unspecified() {
+        discovered
+            .iter()
+            .filter(|ip| ip.parse::<std::net::IpAddr>().is_ok_and(|a| !a.is_loopback()))
+            .cloned()
+            .collect()
+    } else {
+        vec![bind.to_string()]
+    }
+}
+
+/// The payload of [`HOSTS_TOPIC`]: LAN first, then Tailscale, and the port. `protocol` lets an app
+/// that speaks another version of the Sidecar say so before connecting.
+pub fn hosts_payload(ips: &[String], port: u16) -> serde_json::Value {
+    serde_json::json!({
+        "host_ips": ips,
+        "port": port,
+        "protocol": crate::protocol::STREAM_VERSION,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_announced_follows_the_bind() {
+        let found = vec!["192.168.0.10".to_string(), "100.85.1.2".to_string()];
+        assert!(announced_ips("127.0.0.1".parse().unwrap(), &found).is_empty());
+        assert_eq!(announced_ips("0.0.0.0".parse().unwrap(), &found), found);
+        assert_eq!(
+            announced_ips("100.85.1.2".parse().unwrap(), &found),
+            vec!["100.85.1.2".to_string()]
+        );
+        let with_loop = vec!["127.0.0.1".to_string(), "192.168.0.10".to_string()];
+        assert_eq!(
+            announced_ips("0.0.0.0".parse().unwrap(), &with_loop),
+            vec!["192.168.0.10".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_payload_carries_ips_port_and_protocol() {
+        let p = hosts_payload(&["192.168.0.10".into()], 4785);
+        assert_eq!(p["host_ips"][0], "192.168.0.10");
+        assert_eq!(p["port"], 4785);
+        assert_eq!(p["protocol"], 3);
+    }
 }

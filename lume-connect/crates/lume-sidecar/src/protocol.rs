@@ -1,4 +1,4 @@
-//! Binary wire protocol for Lume Sidecar (`LMSC` v1).
+//! Binary wire protocol for Lume Sidecar (`LMSC` v3).
 //!
 //! Designed for sub-frame overhead on 60–120 Hz video access units and high-rate
 //! multitouch / stylus events over `TCP_NODELAY` (LAN, Tailscale, or USB `adb reverse`).
@@ -8,15 +8,18 @@
 //! - `len` (`u32`, 4 bytes, capped at [`MAX_FRAME_BYTES`])
 //! - `flags` (`u32`, 4 bytes)
 //! - `payload` (`len` bytes)
+//!
+//! From protocol 3 on, these frames go in the clear only up to the server's `AuthProof`; after it,
+//! each one is sealed in a record of its own (`crypt`).
 
 use lume_protocol::{SidecarCodec, SidecarMode, SidecarPlacement};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const STREAM_MAGIC: &[u8; 4] = b"LMSC";
-/// 2: mutual challenge-response before anything else (`auth`); 1 sent the token in the clear,
-/// and is refused.
-pub const STREAM_VERSION: u8 = 2;
+/// 3: the handshake of 2 (mutual challenge-response, `auth`), then everything sealed (`crypt`).
+/// 2 left the stream in the clear and 1 sent the token in the clear: both are refused.
+pub const STREAM_VERSION: u8 = 3;
 pub const HEADER_LEN: usize = 9;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_TOUCH_POINTS: usize = 10;
