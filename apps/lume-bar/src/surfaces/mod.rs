@@ -1542,13 +1542,20 @@ impl Registry {
         let modal = slot.modal();
         let dissolve = dissolve_ms(name, slot.placement(), modal, slot.menu());
         let mut tasks: Vec<Task<Message>> = Vec::new();
+        // What the ones it replaces do as they close runs beside its layer,
+        // never before it: the Notification Center's frees its caches 180 s
+        // later, and chained first it held the new layer back that long. Closed
+        // meanwhile, the new popover was destroyed before it was made, and its
+        // layer came up later with nobody to own it: invisible, taking every
+        // click over its 300 px (F48).
+        let mut closing: Vec<Task<Message>> = Vec::new();
         let mut parked = Vec::new();
         let mut replaced = Vec::new();
         for s in self.slots_mut() {
             if modal && s.modal() && s.name() != name && (s.host().reveal.is_some() || s.host().popover_anim.is_some()) {
                 let was_open = s.host().is_open();
                 if was_open {
-                    tasks.push(s.closing());
+                    closing.push(s.closing());
                 }
                 s.host_mut().reveal = None;
                 // It stays as it is until the new one is on screen: taken
@@ -1668,6 +1675,7 @@ impl Registry {
         let measure = if name == "island" { Task::none() } else { self.measure_soon(name) };
         motions.push(chain(tasks).chain(measure));
         motions.push(opened);
+        motions.extend(closing);
         Task::batch(motions)
     }
 
@@ -2707,6 +2715,57 @@ mod popover_tests {
         // An unmounted overlay is not woken needlessly.
         reg.overlays.island_toasts.windows.clear();
         assert!(!reg.close_reach("island").contains(&"island_toasts"));
+    }
+
+    /// F48: with the Notification Center open, the battery's layer is asked
+    /// for at once. The Center's closing task (its caches freed 180 s later)
+    /// came first in the same chain: the layer waited for it, and a popover
+    /// closed meanwhile came up minutes later owned by nobody, invisible and
+    /// taking every click over it.
+    #[test]
+    fn a_popover_that_replaces_another_is_made_at_once() {
+        use cosmic::cctk::wayland_client::{Connection, Proxy};
+        use cosmic::iced::futures::StreamExt;
+        use cosmic::iced::runtime::platform_specific::{self as ps, wayland::layer_surface};
+        use cosmic::iced::runtime::{Action as RtAction, task::into_stream};
+
+        let (sock, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(sock).unwrap();
+        let output = WlOutput::inert(conn.backend().downgrade());
+        let screen = Screen { name: "DP-1".into(), width: 2560.0, height: 1440.0, bar: true, focused: true };
+        let env = || Env {
+            bar: Some(("DP-1".into(), output.clone())),
+            bar_window: None,
+            focused: Some(("DP-1".into(), output.clone())),
+            panel: WidgetId::unique(),
+            screens: vec![(screen.clone(), output.clone())],
+        };
+        let (sv, media) = (Services::default(), core_media::State::default());
+        let shared = Shared { look: Look::current(), animations: true, config: Default::default(), sv: &sv, media: &media };
+        // `open` makes its timers right away: they need the runtime around.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let _runtime = rt.enter();
+        let mut reg = Registry::default();
+        let _ = reg.open("notifications", None, None, false, &shared, env());
+        assert!(reg.is_open("notifications"));
+        let task = reg.open("battery", None, None, false, &shared, env());
+        assert!(reg.is_open("battery") && !reg.is_open("notifications"));
+
+        let made = rt.block_on(async move {
+            let mut made = Vec::new();
+            let Some(mut actions) = into_stream(task) else { return made };
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+            while let Ok(Some(action)) = tokio::time::timeout_at(deadline, actions.next()).await {
+                if let RtAction::PlatformSpecific(ps::Action::Wayland(ps::wayland::Action::LayerSurface(
+                    layer_surface::Action::LayerSurface { builder },
+                ))) = action
+                {
+                    made.push(builder.namespace.clone());
+                }
+            }
+            made
+        });
+        assert!(made.iter().any(|n| n == "lume_battery_popover"), "layers asked for in 300 ms: {made:?}");
     }
 
     #[test]
