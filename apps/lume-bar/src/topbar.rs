@@ -440,6 +440,10 @@ impl Default for TopbarConfig {
 impl TopbarConfig {
     pub fn read() -> Self {
         let v = crate::settings::current();
+        Self::from_json(&v)
+    }
+
+    pub fn from_json(v: &serde_json::Value) -> Self {
         if v.is_null() {
             return Self::default();
         }
@@ -462,6 +466,7 @@ impl TopbarConfig {
             .map(|n| n.min(4) as u8)
             .unwrap_or(if island_dual_orb { 4 } else { 0 });
         let island_auto_hide_idle = flag("island_auto_hide_idle", island_style == IslandStyle::Hidden);
+        let clock = lume_settings_core::datetime::ClockFormat::from_json(v);
         Self {
             topbar_style: v
                 .get("topbar_style")
@@ -480,8 +485,8 @@ impl TopbarConfig {
             island_ambient: flag("island_ambient", true),
             island_auto_hide_idle,
             island_max_orbs,
-            island_orbs: OrbLayout::parse(&v),
-            island_modules: IslandModules::parse(&v),
+            island_orbs: OrbLayout::parse(v),
+            island_modules: IslandModules::parse(v),
             topbar_tahoe_ink: v
                 .get("topbar_tahoe_ink")
                 .and_then(|x| x.as_str())
@@ -498,22 +503,10 @@ impl TopbarConfig {
             topbar_show_app: flag("topbar_show_app", true),
             topbar_show_tray: flag("topbar_show_tray", true),
             topbar_battery_pct: flag("topbar_battery_pct", true),
-            topbar_clock_24h: flag(
-                lume_settings_core::datetime::KEY_FORMAT_24H,
-                lume_settings_core::datetime::DEFAULT_FORMAT_24H,
-            ),
-            topbar_clock_date: flag(
-                lume_settings_core::datetime::KEY_SHOW_DATE,
-                lume_settings_core::datetime::DEFAULT_SHOW_DATE,
-            ),
-            topbar_clock_weekday: flag(
-                lume_settings_core::datetime::KEY_SHOW_WEEKDAY,
-                lume_settings_core::datetime::DEFAULT_SHOW_WEEKDAY,
-            ),
-            topbar_clock_seconds: flag(
-                lume_settings_core::datetime::KEY_SHOW_SECONDS,
-                lume_settings_core::datetime::DEFAULT_SHOW_SECONDS,
-            ),
+            topbar_clock_24h: clock.format_24h,
+            topbar_clock_date: clock.show_date,
+            topbar_clock_weekday: clock.show_weekday,
+            topbar_clock_seconds: clock.show_seconds,
             notification_width: notifications::clamp_card_width(num(
                 notifications::CARD_WIDTH_KEY,
                 notifications::CARD_WIDTH_DEFAULT,

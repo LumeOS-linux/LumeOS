@@ -794,6 +794,18 @@ pub(crate) fn format_clock<Tz: chrono::TimeZone>(
     (date_prefix, time_str)
 }
 
+/// Worst-case width sample for the current time format so proportional digits
+/// (e.g. SF Pro Text Semibold: `8` is the widest digit, `AM` is wider than `PM`)
+/// never jitter the clock pill's left edge on second/minute ticks.
+pub(crate) fn clock_time_sizer(format_24h: bool, show_seconds: bool) -> &'static str {
+    match (format_24h, show_seconds) {
+        (true, false) => "88:88",
+        (true, true) => "88:88:88",
+        (false, false) => "88:88 AM",
+        (false, true) => "88:88:88 AM",
+    }
+}
+
 impl Topbar {
     /// Far-right LumeOS clock + notifications button (matches docs/topbar-tahoe.html `.clock-btn`):
     /// `sex, 11 dez · 22:11 [3]`, clicking opens Notifications (`Seg::Bell`).
@@ -807,6 +819,7 @@ impl Topbar {
             s.config.topbar_clock_weekday,
             *IS_PT_LOCALE,
         );
+        let time_sizer = clock_time_sizer(s.config.topbar_clock_24h, s.config.topbar_clock_seconds);
         let dot_color = Color { a: 0.45, ..look.fg };
         let mut parts: Vec<Element<'a, Msg>> = Vec::new();
         if let Some(date_str) = date_prefix {
@@ -825,13 +838,22 @@ impl Topbar {
                     .into(),
             );
         }
+        let sizer_el = text(time_sizer)
+            .size(lume_ui::text::px(crate::FONT_PX))
+            .font(cosmic::font::semibold())
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .class(cosmic::style::Text::Color(look.fg));
+        let shown_el = text(time_str)
+            .size(lume_ui::text::px(crate::FONT_PX))
+            .font(cosmic::font::semibold())
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .class(cosmic::style::Text::Color(look.fg));
         parts.push(
-            text(time_str)
-                .size(lume_ui::text::px(crate::FONT_PX))
-                .font(cosmic::font::semibold())
-                .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                .class(cosmic::style::Text::Color(look.fg))
-                .into(),
+            stack![
+                widget::motion(sizer_el).opacity(0.0),
+                container(shown_el).width(Length::Fill).align_x(Alignment::End),
+            ]
+            .into(),
         );
         let unread = s.sv.notifications.list.len();
         if s.sv.notifications.dnd {
@@ -1258,5 +1280,57 @@ mod tests {
             format_clock(&midnight, true, true, false, false, true),
             (None, "00:15:03".into())
         );
+
+        // Fixed-width worst-case sizers (A2)
+        assert_eq!(clock_time_sizer(true, false), "88:88");
+        assert_eq!(clock_time_sizer(true, true), "88:88:88");
+        assert_eq!(clock_time_sizer(false, false), "88:88 AM");
+        assert_eq!(clock_time_sizer(false, true), "88:88:88 AM");
+    }
+
+    #[test]
+    fn bar_and_settings_resolve_missing_clock_keys_identically() {
+        use lume_settings_core::{datetime::ClockFormat, store::Store};
+
+        let dir = std::env::temp_dir().join(format!("lume-bar-clock-a1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A1: store missing all 4 keys (even if gsettings has clock-show-weekday=false / 12h)
+        // must produce the exact same ClockFormat in Settings and TopbarConfig.
+        let empty = dir.join("empty.json");
+        std::fs::write(&empty, "{}").unwrap();
+        let st_empty = Store::open(&empty);
+        let cfg_empty = crate::topbar::TopbarConfig::from_json(&serde_json::json!({}));
+        let dt_empty = ClockFormat::from_store(&st_empty);
+        assert_eq!(
+            ClockFormat {
+                format_24h: cfg_empty.topbar_clock_24h,
+                show_seconds: cfg_empty.topbar_clock_seconds,
+                show_date: cfg_empty.topbar_clock_date,
+                show_weekday: cfg_empty.topbar_clock_weekday,
+            },
+            dt_empty
+        );
+        assert_eq!(dt_empty, ClockFormat::default());
+
+        // A3: topbar_clock_date=false with topbar_clock_weekday absent keeps weekday off in both.
+        let date_off = dir.join("date-off.json");
+        std::fs::write(&date_off, r#"{"topbar_clock_date":false}"#).unwrap();
+        let st_off = Store::open(&date_off);
+        let cfg_off = crate::topbar::TopbarConfig::from_json(&serde_json::json!({"topbar_clock_date": false}));
+        let dt_off = ClockFormat::from_store(&st_off);
+        assert_eq!(
+            ClockFormat {
+                format_24h: cfg_off.topbar_clock_24h,
+                show_seconds: cfg_off.topbar_clock_seconds,
+                show_date: cfg_off.topbar_clock_date,
+                show_weekday: cfg_off.topbar_clock_weekday,
+            },
+            dt_off
+        );
+        assert!(!dt_off.show_date && !dt_off.show_weekday);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
