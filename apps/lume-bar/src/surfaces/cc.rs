@@ -2209,7 +2209,7 @@ fn cc_slider<'a>(
     if look.glass.is_some() {
         // The approved preview's thick slider: the small icon inside the
         // track's start (its click still mutes), the big one loose at the end.
-        let h = shell_slider::tahoe::GLASS_H;
+        let h = shell_slider::tahoe::GLASS_TOUCH_H;
         let track = stack![
             container(s).width(Length::Fill),
             pin(container(left).width(h).height(h).center_x(h).center_y(h)).x(0.0).y(0.0),
