@@ -1,0 +1,9 @@
+#%PAM-1.0
+# LumeOS screen locker (lume-lock): the password of the user who owns the
+# session, through login's stack. lume-lock checks the account as well
+# (pam_acct_mgmt: expired or locked accounts do not unlock), so the file
+# needs an account line: without one PAM falls back to /etc/pam.d/other,
+# which denies, and the right password would never unlock.
+# Without this file lume-lock uses login directly.
+auth    include login
+account include login

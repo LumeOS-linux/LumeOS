@@ -7,7 +7,7 @@
 //! - logind `Inhibit("idle:handle-lid-switch")`: logind's IdleAction and the
 //!   lid. `sleep` stays out on purpose: the power menu's Suspend must work.
 //!   Held as the fd logind hands back; closing it lets go.
-//! - `org.freedesktop.ScreenSaver.Inhibit` on the session bus, which hypridle
+//! - `org.freedesktop.ScreenSaver.Inhibit` on the session bus, which lume-idle
 //!   owns: no idle lock, DPMS off or suspend (the QML used zwp_idle_inhibit on
 //!   the topbar for this; the D-Bus lock needs no surface).
 //!
@@ -184,7 +184,7 @@ impl Locks {
 
 /// Holds the locks while `active` is on; lets go when it turns off or the
 /// service ends. Watches `NameOwnerChanged` for `org.freedesktop.ScreenSaver`
-/// while active so a delayed or restarted `hypridle` is inhibited without timers.
+/// while active so a delayed or restarted `lume-idle` is inhibited without timers.
 async fn hold_while_active(active: watch::Receiver<bool>) {
     hold_while_active_with(active, || async {
         let system = zbus::Connection::system().await.inspect_err(|e| log::warn!("caffeine: system bus: {e}")).ok();
@@ -436,7 +436,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         assert_eq!(seen1.lock().unwrap().screensaver.len(), 1, "must not inhibit same owner twice");
 
-        // 2. Owner drops and a new owner takes the name (restarted hypridle) -> exactly 1 Inhibit on new owner.
+        // 2. Owner drops and a new owner takes the name (restarted lume-idle) -> exactly 1 Inhibit on new owner.
         drop(ss1);
         tokio::time::sleep(std::time::Duration::from_millis(40)).await;
         let seen2 = Arc::new(Mutex::new(Seen::default()));

@@ -26,7 +26,6 @@ const PAM_AUTHTOK_EXPIRED: c_int = 27;
 const PAM_MODULE_UNKNOWN: c_int = 28;
 
 // Linux-PAM flags & conversation message styles
-const PAM_SILENT: c_int = 0x8000;
 const PAM_PROMPT_ECHO_OFF: c_int = 1;
 const PAM_PROMPT_ECHO_ON: c_int = 2;
 const PAM_ERROR_MSG: c_int = 3;
@@ -62,7 +61,9 @@ struct PamConv {
     appdata_ptr: *mut c_void,
 }
 
-#[link(name = "pam")]
+// The runtime soname, verbatim: links where only libpam.so.0 is installed
+// (no -dev package with the libpam.so symlink, like the build machines).
+#[link(name = "libpam.so.0", kind = "dylib", modifiers = "+verbatim")]
 unsafe extern "C" {
     fn pam_start(
         service_name: *const c_char,
@@ -122,7 +123,18 @@ impl Drop for SecretBuffer {
     }
 }
 
-/// PAM conversation callback feeding the user's password to echo-off/on prompts.
+/// What the conversation callback works with: the password, and the texts
+/// the modules show (`PAM_ERROR_MSG` / `PAM_TEXT_INFO`, like pam_faillock's
+/// "The account is locked due to 3 failed logins.").
+struct Conversation {
+    secret: SecretBuffer,
+    messages: Vec<String>,
+}
+
+/// PAM conversation callback: the password goes only to echo-off prompts;
+/// an echo-on prompt (a user name, a one-time code) is something this
+/// screen cannot answer, so the conversation fails instead of leaking the
+/// password into it. Error and info texts are kept for the screen.
 unsafe extern "C" fn pam_conv_callback(
     num_msg: c_int,
     msg: *const *const PamMessage,
@@ -134,7 +146,7 @@ unsafe extern "C" fn pam_conv_callback(
     }
 
     let count = num_msg as usize;
-    let secret = unsafe { &*(appdata_ptr as *const SecretBuffer) };
+    let conv = unsafe { &mut *(appdata_ptr as *mut Conversation) };
 
     let responses = unsafe { libc::calloc(count, std::mem::size_of::<PamResponse>()) } as *mut PamResponse;
     if responses.is_null() {
@@ -149,8 +161,8 @@ unsafe extern "C" fn pam_conv_callback(
         }
         let style = unsafe { (*message_ptr).msg_style };
         match style {
-            PAM_PROMPT_ECHO_OFF | PAM_PROMPT_ECHO_ON => {
-                let copy = unsafe { secret.alloc_c_copy() };
+            PAM_PROMPT_ECHO_OFF => {
+                let copy = unsafe { conv.secret.alloc_c_copy() };
                 if copy.is_null() {
                     unsafe { free_responses(responses, i) };
                     return PAM_BUF_ERR;
@@ -161,6 +173,13 @@ unsafe extern "C" fn pam_conv_callback(
                 }
             }
             PAM_ERROR_MSG | PAM_TEXT_INFO => {
+                let text = unsafe { (*message_ptr).msg };
+                if !text.is_null() {
+                    let text = unsafe { CStr::from_ptr(text) }.to_string_lossy().trim().to_string();
+                    if !text.is_empty() {
+                        conv.messages.push(text);
+                    }
+                }
                 unsafe {
                     (*responses.add(i)).resp = ptr::null_mut();
                     (*responses.add(i)).resp_retcode = 0;
@@ -179,11 +198,27 @@ unsafe extern "C" fn pam_conv_callback(
     PAM_SUCCESS
 }
 
+/// Zeroes a NUL-terminated C string in place (a password copy) before it
+/// goes back to the allocator.
+unsafe fn scrub_c_string(s: *mut c_char) {
+    if s.is_null() {
+        return;
+    }
+    let len = unsafe { libc::strlen(s) };
+    for k in 0..len {
+        unsafe { ptr::write_volatile(s.add(k), 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
 unsafe fn free_responses(responses: *mut PamResponse, allocated: usize) {
     for j in 0..allocated {
         let ptr_resp = unsafe { (*responses.add(j)).resp };
         if !ptr_resp.is_null() {
-            unsafe { libc::free(ptr_resp as *mut c_void) };
+            unsafe {
+                scrub_c_string(ptr_resp);
+                libc::free(ptr_resp as *mut c_void);
+            }
         }
     }
     unsafe { libc::free(responses as *mut c_void) };
@@ -255,7 +290,7 @@ pub fn authenticate_with_services(
         return Err("Username cannot be empty".to_string());
     }
     let c_user = CString::new(username).map_err(|_| "Username contains an invalid NUL byte".to_string())?;
-    let secret = SecretBuffer::new(password)?;
+    let mut conversation = Conversation { secret: SecretBuffer::new(password)?, messages: Vec::new() };
 
     let mut last_err = "No PAM service available".to_string();
 
@@ -264,9 +299,10 @@ pub fn authenticate_with_services(
             continue;
         };
 
+        conversation.messages.clear();
         let conv = PamConv {
             conv: Some(pam_conv_callback),
-            appdata_ptr: (&secret as *const SecretBuffer) as *mut c_void,
+            appdata_ptr: (&mut conversation as *mut Conversation) as *mut c_void,
         };
 
         let mut pamh: *mut PamHandle = ptr::null_mut();
@@ -284,22 +320,17 @@ pub fn authenticate_with_services(
             return Err(last_err);
         }
 
-        let auth_rc = unsafe { pam_authenticate(pamh, PAM_SILENT) };
-        let final_rc = if auth_rc == PAM_SUCCESS {
-            let acct_rc = unsafe { pam_acct_mgmt(pamh, PAM_SILENT) };
-            // Allow PAM_NEW_AUTHTOK_REQD / PAM_IGNORE on unlock if password itself verified,
-            // while still failing on expired/denied accounts.
-            if acct_rc == PAM_SUCCESS {
-                PAM_SUCCESS
-            } else {
-                acct_rc
-            }
-        } else {
-            auth_rc
-        };
+        // Not PAM_SILENT: the modules' messages (pam_faillock's lockout
+        // notice) reach the conversation and then the screen.
+        let auth_rc = unsafe { pam_authenticate(pamh, 0) };
+        // The account must be valid too (expired, locked, denied): only
+        // PAM_SUCCESS from both unlocks.
+        let final_rc = if auth_rc == PAM_SUCCESS { unsafe { pam_acct_mgmt(pamh, 0) } } else { auth_rc };
 
         let err_text = if final_rc == PAM_SUCCESS {
             None
+        } else if !conversation.messages.is_empty() {
+            Some(conversation.messages.join(" "))
         } else {
             Some(humanize_pam_error(pamh, final_rc))
         };
@@ -385,9 +416,48 @@ mod tests {
         assert!(err.contains("empty"));
     }
 
+    fn conversation(pw: &str) -> Conversation {
+        Conversation { secret: SecretBuffer::new(pw).unwrap(), messages: Vec::new() }
+    }
+
+    #[test]
+    fn echo_on_prompts_never_get_the_password() {
+        let mut conv = conversation("hunter2");
+        let m = PamMessage { msg_style: PAM_PROMPT_ECHO_ON, msg: c"Login:".as_ptr() };
+        let msgs: [*const PamMessage; 1] = [&m];
+        let mut resp_ptr: *mut PamResponse = ptr::null_mut();
+        let rc = unsafe { pam_conv_callback(1, msgs.as_ptr(), &mut resp_ptr, (&mut conv as *mut Conversation) as *mut c_void) };
+        assert_eq!(rc, PAM_CONV_ERR);
+        assert!(resp_ptr.is_null());
+    }
+
+    #[test]
+    fn module_messages_are_kept_for_the_screen() {
+        let mut conv = conversation("hunter2");
+        let m1 = PamMessage { msg_style: PAM_ERROR_MSG, msg: c"The account is locked due to 3 failed logins.".as_ptr() };
+        let m2 = PamMessage { msg_style: PAM_TEXT_INFO, msg: c"(10 minutes left to unlock)".as_ptr() };
+        let msgs: [*const PamMessage; 2] = [&m1, &m2];
+        let mut resp_ptr: *mut PamResponse = ptr::null_mut();
+        let rc = unsafe { pam_conv_callback(2, msgs.as_ptr(), &mut resp_ptr, (&mut conv as *mut Conversation) as *mut c_void) };
+        assert_eq!(rc, PAM_SUCCESS);
+        assert_eq!(conv.messages, ["The account is locked due to 3 failed logins.", "(10 minutes left to unlock)"]);
+        unsafe { free_responses(resp_ptr, 2) };
+    }
+
+    #[test]
+    fn response_copies_are_zeroed_before_free() {
+        let secret = SecretBuffer::new("hunter2").unwrap();
+        unsafe {
+            let p = secret.alloc_c_copy();
+            scrub_c_string(p);
+            assert!((0..7).all(|k| *p.add(k) == 0));
+            libc::free(p as *mut c_void);
+        }
+    }
+
     #[test]
     fn conv_callback_handles_prompt_and_info_messages() {
-        let secret = SecretBuffer::new("hunter2").unwrap();
+        let mut conv = conversation("hunter2");
         let m1 = PamMessage {
             msg_style: PAM_TEXT_INFO,
             msg: c"Banner".as_ptr(),
@@ -404,10 +474,11 @@ mod tests {
                 2,
                 msgs.as_ptr(),
                 &mut resp_ptr,
-                (&secret as *const SecretBuffer) as *mut c_void,
+                (&mut conv as *mut Conversation) as *mut c_void,
             )
         };
         assert_eq!(rc, PAM_SUCCESS);
+        assert_eq!(conv.messages, ["Banner"]);
         assert!(!resp_ptr.is_null());
 
         unsafe {

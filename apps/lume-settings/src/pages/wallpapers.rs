@@ -4,7 +4,7 @@
 //! on `lume-comp`, `hyprpaper` IPC on Hyprland), and a thumbnail grid decoded
 //! off the UI thread.
 //!
-//! This page watches `~/.config/hypr/wallpaper.conf` while on screen so
+//! This page watches `~/.config/lumeos/wallpaper.conf` while on screen so
 //! external changes (e.g. from `lume-files` or theme sync) appear live
 //! without polling.
 
