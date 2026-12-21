@@ -34,6 +34,14 @@
             android:noHistory="true"
             android:taskAffinity="${applicationId}.universal.catch" />
 
+        <!-- The same catcher, as lume-universal starts it now (`am broadcast`, shell only as
+             above): no activity, so the task in front and its gesture are left alone. The
+             activity above stays for an older lume-universal. -->
+        <receiver
+            android:name=".CatchReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+
         <!-- Gets a drop the catcher took and sends its files to the computer. Not
              exported: only the catcher starts it, with the drop's event. -->
         <activity
