@@ -228,17 +228,23 @@ class SuaveMola extends Mola2{
  * ease-out cubic). When the speed is more than the curve can start with, T shortens
  * (T = 3Δ/v), as Chromium's UpdateTarget does (min(T, 2.5Δ/v)).                        */
 function hermite(s){ return {y:u=>s*u+(3-2*s)*u*u+(s-2)*u*u*u, slope:u=>s+2*(3-2*s)*u+3*(s-2)*u*u}; }
+/* A frame drawn now is seen on the next refresh: Suave B shows where its curve is then, so the
+ * first frame after a detent already moves (the engine's LEAD, iced_widget::scroll_motion). */
+const LEAD = 16.667;
 class SuaveCurva extends CurveBase{
   go(to,now){
-    const [cur,v]=this.now(now); const D=to-cur;
+    let [cur,v]=this.now(now);
+    const live=this.a && now-this.a.start < this.a.dur;   // a curve that ended is rest, even before its frame
+    if(live && v*(to-cur)<0){ cur=this.off; v=0; }        // turning back: from a stop where it shows
+    const D=to-cur;
     if(Math.abs(D)<0.5){ this.off=to; this.a=null; return; }
     let T=this.p.T, s=3;
-    const live=this.a && now-this.a.start < this.a.dur;   // a curve that ended is rest, even before its frame
     if(live && v*D>0){ s=v*(T/1000)/D; if(s>3){ T=3*Math.abs(D)/Math.abs(v)*1000; s=3; } }
     else if(live) s=0;            // turning back: from a stop
     else s=this.p.s0;             // from rest
-    this.off=cur; this.a={from:cur,to,start:now,dur:Math.max(T,1000/120),bz:hermite(s)};
+    this.a={from:cur,to,start:now,dur:Math.max(T,1000/120),bz:hermite(s)};
   }
+  frame(now,max){ return super.frame(this.a&&!this.mom&&!this.back? now+LEAD : now, max); }
 }
 
 /* Suave C · impulse and friction: a detent adds speed (Δ/τf) instead of a destination;

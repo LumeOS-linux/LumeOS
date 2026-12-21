@@ -124,6 +124,36 @@ fn from_rest_it_starts_at_once_and_ends_at_rest() {
 }
 
 #[test]
+fn the_first_frame_after_a_notch_already_moves() {
+    // Drawn at once after the notch, seen a refresh later: an ease-out cubic
+    // at 16.667 of 200 ms is 23 % of the way.
+    let feel = Feel { accel: false, ..Feel::DEFAULT };
+    let base = Instant::now();
+    let mut g = Glide::default();
+    let _ = g.wheel_with(1.0, base, 0.0, 1e5, &feel);
+    let p = g.frame(ms(base, 0.3), 1e5).unwrap();
+    let u = (0.3 + 16.667) / 200.0;
+    let want = 40.0 * (1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u));
+    assert!((f64::from(p) - want).abs() < 0.05, "{p} vs {want}");
+}
+
+#[test]
+fn turning_back_starts_where_it_shows() {
+    let feel = Feel { accel: false, ..Feel::DEFAULT };
+    let base = Instant::now();
+    let mut g = Glide::default();
+    let _ = g.wheel_with(3.0, base, 0.0, 1e5, &feel);
+    let mut shown = 0.0;
+    for k in 0..4 {
+        shown = g.frame(ms(base, 16.667 * f64::from(k)), 1e5).unwrap();
+    }
+    let _ = g.wheel_with(-1.0, ms(base, 60.0), shown, 1e5, &feel);
+    let next = g.frame(ms(base, 66.668), 1e5).unwrap();
+    assert!(next <= shown + 1e-3, "jumped on from {shown} to {next}");
+    assert!(shown - next < 5.0, "jumped back from {shown} to {next}");
+}
+
+#[test]
 fn at_rest_it_asks_for_nothing() {
     let base = Instant::now();
     let mut g = Glide::default();

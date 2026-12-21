@@ -316,11 +316,17 @@ impl Glide {
     }
 
     fn go_with(&mut self, to: f32, now: Instant, at: f32, feel: &Feel) -> bool {
-        let (cur, v) = self.curve.map_or((at, 0.0), |c| {
+        let (mut cur, mut v) = self.curve.map_or((at, 0.0), |c| {
             let (p, v, _) = c.at(now);
             (p, v)
         });
         let live = self.curve.is_some_and(|c| c.live(now));
+        if live && v * (to - cur) < 0.0 {
+            // Turning back: from a stop where it shows (the frames run a
+            // refresh ahead of the curve's clock), so it never jumps on first.
+            cur = at;
+            v = 0.0;
+        }
         let d = to - cur;
         if d.abs() < STILL {
             // There on the next frame, with nothing to animate.
@@ -351,10 +357,13 @@ impl Glide {
     }
 
     /// The position for the frame drawn at `now`, kept within `0..=max`;
-    /// `None` at rest (nothing to draw, nothing to ask for).
+    /// `None` at rest (nothing to draw, nothing to ask for). A frame drawn
+    /// now is seen on the next refresh, so it shows where the curve is
+    /// then, a refresh period ahead: the first frame after a notch already
+    /// moves (`LEAD` in docs/estudio/variantes.js).
     pub fn frame(&mut self, now: Instant, max: f32) -> Option<f32> {
         let curve = self.curve?;
-        let t = self.grid.at(now);
+        let t = self.grid.at(now) + period();
         let (p, _, done) = curve.at(t);
         if done {
             self.curve = None;
