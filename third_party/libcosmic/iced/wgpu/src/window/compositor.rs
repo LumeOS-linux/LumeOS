@@ -388,6 +388,13 @@ pub async fn new<W: compositor::Window + Clone>(
     Compositor::request(settings, Some(compatible_window), shell).await
 }
 
+fn waits_for_gpu() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("LUME_FRAME_LOG_GPU").is_ok_and(|v| v == "1")
+    });
+    *ON
+}
+
 /// Presents the given primitives with the given [`Compositor`].
 pub fn present(
     renderer: &mut Renderer,
@@ -421,12 +428,22 @@ pub fn present(
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
 
-            let _submission = renderer.present(
+            let submission = renderer.present(
                 Some(background_color),
                 frame.texture.format(),
                 view,
                 viewport,
             );
+
+            // lume: to measure, `LUME_FRAME_LOG_GPU=1` waits for the GPU
+            // before presenting, so that the frame log tells what the GPU
+            // spent on it too. It costs the overlap of the CPU and the GPU.
+            if waits_for_gpu() {
+                let _ = renderer.engine.device.poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: None,
+                });
+            }
 
             // Present the frame
             on_pre_present();
