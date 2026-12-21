@@ -931,6 +931,12 @@ impl Application for Bar {
     }
 
     fn init(core: Core, _: ()) -> (Self, Task<Message>) {
+        // The popups' material (F70) is on by default: the approved opacity is
+        // written once where settings.json has none yet (a new account, or one
+        // from before it), before the first palette is read.
+        if lume_shell_core::popup_glass::seed(&lume_settings_core::store::default_path()) {
+            log::info!("lume-bar: popup material on ({} = {})", lume_shell_core::popup_glass::TRANSPARENCY_KEY, lume_shell_core::popup_glass::TRANSPARENCY_DEFAULT);
+        }
         let look = read_look();
         let config = topbar::TopbarConfig::read();
         let (wallpaper_key, wallpaper_dark_top) =

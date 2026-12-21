@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The tone of each popup of the popups' material (F70): light (black text on
+//! a 246 card) or dark (white text on a 34 card), and the 150 ms turn between
+//! them. The one place a popup's tone changes is [`set`]; every surface and
+//! overlay of the material draws with [`look_for`].
+//!
+//! Until told otherwise a popup has the shell's tone (light, unless the shell
+//! is dark).
+//!
+//! TODO(F70, automatic tone): lume-comp is to measure the luminance behind
+//! each popup and send its tone over its IPC (an event naming the layer's
+//! namespace and whether it is dark; the contract is not in lume-comp's
+//! `lume/ipc.rs` yet, branch feat/popups-vidro at 04f599ff). Once it is, the
+//! bar's lume-comp event stream calls `tone::set(namespace, dark)` for it and
+//! nothing else changes: the turn, the redraws and the palettes are here.
+
+use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
+
+use lume_ui::palette::{TONE_TURN, is_popup_namespace};
+
+use crate::Look;
+
+/// A popup's tone, and its way from the last one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Turn {
+    from: f32,
+    to: f32,
+    at: Instant,
+}
+
+impl Turn {
+    /// 0 light, 1 dark, at `now`.
+    fn at(&self, now: Instant) -> f32 {
+        let t = (now.saturating_duration_since(self.at).as_secs_f32() / TONE_TURN.as_secs_f32()).clamp(0.0, 1.0);
+        // Ease in and out.
+        let t = t * t * (3.0 - 2.0 * t);
+        self.from + (self.to - self.from) * t
+    }
+
+    fn turning(&self, now: Instant) -> bool {
+        self.from != self.to && now.saturating_duration_since(self.at) < TONE_TURN
+    }
+}
+
+/// The tones told, by namespace.
+#[derive(Debug, Default)]
+struct Tones(BTreeMap<String, Turn>);
+
+impl Tones {
+    fn set(&mut self, namespace: &str, dark: bool, now: Instant) -> bool {
+        let to = if dark { 1.0 } else { 0.0 };
+        match self.0.get_mut(namespace) {
+            Some(turn) if turn.to == to => false,
+            Some(turn) => {
+                *turn = Turn { from: turn.at(now), to, at: now };
+                true
+            }
+            None => {
+                // The first word: from the shell's tone is unknown here, so
+                // it turns from the other one only if it was told before.
+                self.0.insert(namespace.to_string(), Turn { from: to, to, at: now });
+                true
+            }
+        }
+    }
+
+    fn tone(&self, namespace: &str, now: Instant) -> Option<f32> {
+        self.0.get(namespace).map(|turn| turn.at(now))
+    }
+
+    fn turning(&self, now: Instant) -> bool {
+        self.0.values().any(|turn| turn.turning(now))
+    }
+}
+
+static TONES: Mutex<Tones> = Mutex::new(Tones(BTreeMap::new()));
+
+fn tones() -> std::sync::MutexGuard<'static, Tones> {
+    TONES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sets the tone of the popup of `namespace` (dark or light): it turns to it
+/// in 150 ms. Whether that changed anything. The one way in.
+pub fn set(namespace: &str, dark: bool) -> bool {
+    tones().set(namespace, dark, Instant::now())
+}
+
+/// Whether a popup is turning now: the bar redraws every frame meanwhile.
+pub fn turning() -> bool {
+    tones().turning(Instant::now())
+}
+
+/// The look a surface of `namespace` draws with: of the popups' material,
+/// at its tone, if it is a popup and the material is on; None otherwise (it
+/// draws with `base`).
+pub fn look_for(namespace: &str, base: &Look) -> Option<Look> {
+    if base.popup_opacity.is_none() || !is_popup_namespace(namespace) {
+        return None;
+    }
+    let tone = tones().tone(namespace, Instant::now()).unwrap_or_else(|| base.popup_tone());
+    Some(base.popup_look(tone))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::iced::Color;
+
+    #[test]
+    fn a_popup_turns_in_150_ms() {
+        let t0 = Instant::now();
+        let mut tones = Tones::default();
+        assert_eq!(tones.tone("lume_wifi_island", t0), None);
+        assert!(tones.set("lume_wifi_island", false, t0));
+        assert!(!tones.set("lume_wifi_island", false, t0), "the same tone: nothing");
+        assert_eq!(tones.tone("lume_wifi_island", t0), Some(0.0));
+        assert!(!tones.turning(t0));
+        assert!(tones.set("lume_wifi_island", true, t0));
+        assert!(tones.turning(t0));
+        let half = tones.tone("lume_wifi_island", t0 + TONE_TURN / 2).unwrap();
+        assert!((half - 0.5).abs() < 1e-3, "{half}");
+        assert_eq!(tones.tone("lume_wifi_island", t0 + TONE_TURN), Some(1.0));
+        assert!(!tones.turning(t0 + TONE_TURN));
+        // Back halfway through: from where it is.
+        tones.set("lume_wifi_island", false, t0 + TONE_TURN * 2);
+        tones.set("lume_wifi_island", true, t0 + TONE_TURN * 2 + TONE_TURN / 2);
+        let from = tones.tone("lume_wifi_island", t0 + TONE_TURN * 2 + TONE_TURN / 2).unwrap();
+        assert!((from - 0.5).abs() < 1e-3, "{from}");
+    }
+
+    #[test]
+    fn only_popups_of_the_material_get_its_look() {
+        let accent = Color::from_rgb8(0x3E, 0x86, 0xBE);
+        let off = lume_ui::palette::Palette::new_with_blur(false, accent, 1.0, true);
+        assert!(look_for("lume_control_centre", &off).is_none(), "material off");
+        let on = off.with_popup_material(Some(0.335));
+        let look = look_for("lume_control_centre", &on).expect("a popup");
+        assert!(look.glass.is_some() && !look.dark, "the shell's tone, light");
+        assert!(look_for("lume_dock", &on).is_none());
+        assert!(look_for("lume_island", &on).is_none());
+    }
+}

@@ -51,6 +51,7 @@ pub mod power;
 pub mod procmon;
 pub mod shell;
 pub mod pieces;
+pub mod popup_glass;
 pub mod shortcuts;
 pub mod shot;
 pub mod switcher;

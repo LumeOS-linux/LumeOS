@@ -20,6 +20,8 @@ Every writer in LumeOS reads `settings.json` before writing, preserves unknown k
 | `blur_enabled` | `boolean` | `true` | Enable compositor backdrop blur on shell glass surfaces |
 | `blur_windows` | `boolean` | `false` | Extend translucent backdrop blur to supported application windows |
 | `blur_intensity` | `integer` (`1`–`10`) | `5` | Blur strength level |
+| `popup_transparency` | `number` (`0.2`–`1.0`) | `0.335` (written by `lume-bar` when missing) | Opacity of the popups' cards (Control Center, popovers, notifications, OSDs, menus) on the popups' glass material; Settings shows it as a transparency. Without the key the material is off and popups are opaque |
+| `popup_blur_strength` | `integer` (`1`–`10`) | `3` | Blur strength behind the popups' glass (read by `lume-comp`) |
 | `shell_animations` | `boolean` | `true` | Toggle bar, Control Center, launcher, and popover motion transitions |
 | `theme_toggle_cmd` | `string[]` | `["toggle-theme"]` | Command executed when toggling Light/Dark mode from Control Center |
 | `dock_enabled` | `boolean` | `true` | Show or hide the bottom Dock |

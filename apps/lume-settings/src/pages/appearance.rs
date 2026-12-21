@@ -18,7 +18,7 @@ use super::Ctx;
 use crate::color_picker::{PickerMsg, PickerState};
 use crate::look::{Look, parse_hex};
 use crate::widgets::{FONT_ROW, FONT_SUB, RADIUS_TOOLBAR, SLIDER_COMPACT_W, card, page, row, slider, switch_row};
-use lume_shell_core::{dock, hypr};
+use lume_shell_core::{dock, hypr, popup_glass};
 use lume_shell_core::monitors::lume_wm;
 
 /// The accent swatches (the QML's list, in its order).
@@ -57,6 +57,9 @@ pub struct Page {
     /// The Dock's exception to Shell transparency and its blur, while dragged.
     dock_transparency: Option<f32>,
     dock_blur: Option<f32>,
+    /// The popups' material (F70), the same way, while dragged.
+    popup_transparency: Option<f32>,
+    popup_blur: Option<f32>,
     cursor_sizes: Vec<String>,
     picker: Option<PickerState>,
 }
@@ -80,6 +83,10 @@ pub enum Msg {
     DockTransparencyDone,
     DockBlur(f32),
     DockBlurDone,
+    PopupTransparency(f32),
+    PopupTransparencyDone,
+    PopupBlur(f32),
+    PopupBlurDone,
     UiFont(usize),
     MonoFont(usize),
     TextSize(f32),
@@ -357,6 +364,41 @@ impl Page {
         changed
     }
 
+    /// Writes the Popup transparency slider let go (a transparency, in %) as the cards' opacity,
+    /// at least popup_glass::TRANSPARENCY_MIN, if it changed (or the key was not there yet).
+    /// Whether it wrote.
+    fn write_popup_transparency(&mut self, ctx: &mut Ctx) -> bool {
+        let Some(v) = self.popup_transparency.take() else { return false };
+        let opacity = ((1.0 - f64::from(v) / 100.0).clamp(f64::from(popup_glass::TRANSPARENCY_MIN), 1.0) * 100.0)
+            .round()
+            / 100.0;
+        let now = popup_glass::PopupGlassConfig::from_store(&ctx.store).transparency;
+        let changed = now.is_none_or(|now| (opacity - f64::from(now)).abs() > 0.001);
+        if changed {
+            ctx.set(popup_glass::TRANSPARENCY_KEY, json!(opacity));
+        }
+        changed
+    }
+
+    /// Writes the Popup blur slider let go (1 to popup_glass::BLUR_STRENGTH_MAX), if it changed.
+    /// Whether it wrote.
+    fn write_popup_blur(&mut self, ctx: &mut Ctx) -> bool {
+        let Some(v) = self.popup_blur.take() else { return false };
+        let level = v.round().clamp(1.0, f32::from(popup_glass::BLUR_STRENGTH_MAX)) as i64;
+        let changed = level != i64::from(popup_glass::PopupGlassConfig::from_store(&ctx.store).blur_strength);
+        if changed {
+            ctx.set(popup_glass::BLUR_KEY, json!(level));
+        }
+        changed
+    }
+
+    /// lume-comp reads the popups' keys from settings.json at most four times a second, while
+    /// drawing: told now (the same SetBlur the Dock's use), an open popup shows them at once.
+    fn tell_comp(ctx: &Ctx) -> Task<Msg> {
+        let enabled = ctx.store.bool("blur_enabled", hypr::is_lume_comp());
+        send_lume_action(lume_wm::WmAction::SetBlur { enabled })
+    }
+
     pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
         let page = Page {
             sys: System { dark: ctx.look.dark, cursor_size: 24, ..Default::default() },
@@ -365,6 +407,8 @@ impl Page {
             blur_level: None,
             dock_transparency: None,
             dock_blur: None,
+            popup_transparency: None,
+            popup_blur: None,
             cursor_sizes: CURSOR_SIZES.iter().map(u32::to_string).collect(),
             picker: None,
         };
@@ -476,6 +520,26 @@ impl Page {
                     // drawing: told now (the same SetBlur), the Dock shows it at once.
                     let enabled = ctx.store.bool("blur_enabled", hypr::is_lume_comp());
                     return send_lume_action(lume_wm::WmAction::SetBlur { enabled });
+                }
+            }
+            Msg::PopupTransparency(v) => {
+                if !BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp() {
+                    self.popup_transparency = Some(v);
+                }
+            }
+            Msg::PopupTransparencyDone => {
+                if (!BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp()) && self.write_popup_transparency(ctx) {
+                    return Self::tell_comp(ctx);
+                }
+            }
+            Msg::PopupBlur(v) => {
+                if !BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp() {
+                    self.popup_blur = Some(v);
+                }
+            }
+            Msg::PopupBlurDone => {
+                if (!BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp()) && self.write_popup_blur(ctx) {
+                    return Self::tell_comp(ctx);
                 }
             }
             Msg::BlurLevelDone => {
@@ -704,6 +768,45 @@ impl Page {
                     Some("How much the Dock frosts what is behind it"),
                     format!("{}%", dock_blur.round() * 10.0),
                     slider(1.0..=f32::from(dock::BLUR_STRENGTH_MAX), dock_blur, 1.0, Msg::DockBlur, Some(Msg::DockBlurDone), look),
+                    look,
+                ));
+            }
+            // The popups' material (F70): the Control Center, the bar's popovers, the
+            // notifications, the OSDs and the menus, as clear as the Dock, on a tint
+            // lume-comp keeps readable whatever is behind.
+            let popup_cfg = popup_glass::PopupGlassConfig::from_store(store);
+            let popup_transparency = self
+                .popup_transparency
+                .unwrap_or(((1.0 - popup_cfg.transparency_or_default()) * 100.0).round());
+            let popup_max = ((1.0 - popup_glass::TRANSPARENCY_MIN) * 100.0).round();
+            rows.push(slider_row(
+                "Popup transparency",
+                Some("Control Center, popovers, notifications, OSDs and menus"),
+                format!("{}%", popup_transparency.round()),
+                slider(
+                    0.0..=popup_max,
+                    popup_transparency,
+                    1.0,
+                    Msg::PopupTransparency,
+                    Some(Msg::PopupTransparencyDone),
+                    look,
+                ),
+                look,
+            ));
+            if blur {
+                let popup_blur = self.popup_blur.unwrap_or(f32::from(popup_cfg.blur_strength));
+                rows.push(slider_row(
+                    "Popup blur",
+                    Some("How much the popups frost what is behind them"),
+                    format!("{}%", popup_blur.round() * 10.0),
+                    slider(
+                        1.0..=f32::from(popup_glass::BLUR_STRENGTH_MAX),
+                        popup_blur,
+                        1.0,
+                        Msg::PopupBlur,
+                        Some(Msg::PopupBlurDone),
+                        look,
+                    ),
                     look,
                 ));
             }
@@ -1029,7 +1132,7 @@ mod tests {
     use super::{InterfaceGSettings, parse_interface_gsettings, px_to_pt, ron_quote, text_size_label};
 
     mod dock_exception {
-        use super::super::{Ctx, Page, dock};
+        use super::super::{Ctx, Page, dock, popup_glass};
         use crate::look::Look;
         use cosmic::iced::Color;
         use lume_settings_core::store::Store;
@@ -1088,6 +1191,55 @@ mod tests {
             assert_eq!(ctx.store.i64("dock_blur_strength", 0), 1);
             assert!(page.dock_blur.is_none(), "taken once written");
             std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        /// Popup transparency (a transparency, in %) is written as the cards' OPACITY, the
+        /// convention of `dock_transparency` and what lume-comp reads, never under the floor;
+        /// written even at the default when the key was missing (that turns the material on).
+        #[test]
+        fn the_popup_transparency_is_written_as_an_opacity_with_its_floor() {
+            let (mut page, mut ctx, dir) = page_and_ctx("{}");
+            assert!(!page.write_popup_transparency(&mut ctx), "nothing let go, nothing written");
+            page.popup_transparency = Some(67.0);
+            assert!(page.write_popup_transparency(&mut ctx), "no key yet: written");
+            assert_eq!(ctx.store.f64("popup_transparency", 0.0), 0.33);
+            page.popup_transparency = Some(67.0);
+            assert!(!page.write_popup_transparency(&mut ctx), "the same: not written again");
+            page.popup_transparency = Some(100.0);
+            assert!(page.write_popup_transparency(&mut ctx));
+            assert_eq!(ctx.store.f64("popup_transparency", 0.0), (f64::from(popup_glass::TRANSPARENCY_MIN) * 100.0).round() / 100.0);
+            page.popup_transparency = Some(0.0);
+            assert!(page.write_popup_transparency(&mut ctx));
+            assert_eq!(ctx.store.f64("popup_transparency", 0.0), 1.0);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn the_popup_blur_is_written_in_its_steps() {
+            let (mut page, mut ctx, dir) = page_and_ctx("{}");
+            page.popup_blur = Some(f32::from(popup_glass::BLUR_STRENGTH_DEFAULT));
+            assert!(!page.write_popup_blur(&mut ctx), "the default: nothing to write");
+            page.popup_blur = Some(5.4);
+            assert!(page.write_popup_blur(&mut ctx));
+            assert_eq!(ctx.store.i64("popup_blur_strength", 0), 5);
+            page.popup_blur = Some(99.0);
+            assert!(page.write_popup_blur(&mut ctx));
+            assert_eq!(ctx.store.i64("popup_blur_strength", 0), i64::from(popup_glass::BLUR_STRENGTH_MAX));
+            assert!(page.popup_blur.is_none(), "taken once written");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        /// The keys, their default and floor are the same in lume-shell-core (Settings, the
+        /// seed) and lume-ui (the bar's palette), and lume-comp's.
+        #[test]
+        fn the_popup_keys_agree_with_the_palette() {
+            use lume_ui::palette as p;
+            assert_eq!(popup_glass::TRANSPARENCY_KEY, p::POPUP_TRANSPARENCY_KEY);
+            assert_eq!(popup_glass::BLUR_KEY, p::POPUP_BLUR_KEY);
+            assert_eq!(popup_glass::TRANSPARENCY_DEFAULT, p::POPUP_OPACITY_DEFAULT);
+            assert_eq!(popup_glass::TRANSPARENCY_MIN, p::POPUP_OPACITY_MIN);
+            assert_eq!(popup_glass::BLUR_STRENGTH_DEFAULT, p::POPUP_BLUR_DEFAULT);
+            assert_eq!(popup_glass::BLUR_STRENGTH_MAX, p::POPUP_BLUR_MAX);
         }
     }
 

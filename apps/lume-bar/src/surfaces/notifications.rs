@@ -388,7 +388,7 @@ impl Surface for NotificationCenter {
         let t = Tokens::new(look);
         let state = &shared.sv.notifications;
 
-        let card_shadow = Shadow { color: look.card.shadow, offset: Vector::new(0.0, 6.0), blur_radius: 16.0 };
+        let card_shadow = nc_shadow(look);
 
         // Clean macOS Tahoe Notification Center header: title left, Focus + Clear-all controls right.
         let ctrl_bg = if look.dark {
@@ -402,6 +402,13 @@ impl Surface for NotificationCenter {
             Color::from_rgba(1.0, 1.0, 1.0, 0.92)
         };
         let ctrl_fg = if look.dark { Color::from_rgb8(0xEC, 0xEF, 0xF5) } else { Color::from_rgb8(0x2B, 0x30, 0x38) };
+        // On the popups' material «Foco» and «×» are little glasses of their own
+        // (the approved preview): the card under them is the plate, a veil the hover.
+        let glass = look.glass;
+        let (ctrl_bg, ctrl_hover, ctrl_fg) = match glass {
+            Some(g) => (Color::TRANSPARENT, g.hover, g.fg),
+            None => (ctrl_bg, ctrl_hover, ctrl_fg),
+        };
         let focus_active_bg = Color::from_rgb8(0x5E, 0x5C, 0xE6);
         let focus_bg = if state.dnd { focus_active_bg } else { ctrl_bg };
         let focus_hov = if state.dnd { Color::from_rgb8(0x6D, 0x6B, 0xF0) } else { ctrl_hover };
@@ -432,8 +439,9 @@ impl Surface for NotificationCenter {
             pressed: Box::new(move |_, _| nc_ctrl_style(focus_hov, focus_fg)),
         })
         .on_press(Msg::Dnd(None));
+        let focus_btn: Element<'a, Msg> = pill::glass_card(look, focus_btn, 12.0).unwrap_or_else(|| focus_btn.into());
 
-        let mut right_ctrls: Vec<Element<'a, Msg>> = vec![focus_btn.into()];
+        let mut right_ctrls: Vec<Element<'a, Msg>> = vec![focus_btn];
         if !state.list.is_empty() {
             let clear_btn = widget::button::custom(container(pill::glyph("xmark", 10.5, ctrl_fg)).center(24))
                 .padding(0)
@@ -446,16 +454,34 @@ impl Surface for NotificationCenter {
                     pressed: Box::new(move |_, _| nc_ctrl_style(ctrl_hover, ctrl_fg)),
                 })
                 .on_press(Msg::ClearAll);
-            right_ctrls.push(clear_btn.into());
+            right_ctrls.push(pill::glass_card(look, clear_btn, 12.0).unwrap_or_else(|| clear_btn.into()));
         }
 
+        // The title: white on the wallpaper; on the popups' material, in a capsule
+        // of the same glass (30 tall, round, 15 px bold), so that it reads on
+        // any wallpaper (no colour reaches 4.5:1 on all of it, the preview's 5th
+        // round). No halo, no shadow on the text.
+        let title: Element<'a, Msg> = match glass {
+            Some(g) => {
+                let label = text("Notification Center")
+                    .size(lume_ui::text::px(15.0))
+                    .font(cosmic::font::bold())
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .class(cosmic::style::Text::Color(g.fg));
+                let capsule = container(label).height(30.0).padding([0.0, 13.0]).align_y(Alignment::Center);
+                container(pill::glass_card(look, capsule, 15.0).unwrap_or_else(|| widget::Space::new().into()))
+                    .width(Length::Fill)
+                    .into()
+            }
+            None => ui_text::emphasized("Notification Center", TextStyle::Title2)
+                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                .class(cosmic::style::Text::Color(Color::WHITE))
+                .width(Length::Fill)
+                .into(),
+        };
         let header = container(
             widget::row::with_children(vec![
-                ui_text::emphasized("Notification Center", TextStyle::Title2)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(Color::WHITE))
-                    .width(Length::Fill)
-                    .into(),
+                title,
                 widget::row::with_children(right_ctrls).spacing(6).align_y(Alignment::Center).into(),
             ])
             .height(HEADER_H)
@@ -477,10 +503,10 @@ impl Surface for NotificationCenter {
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center),
                     look.card.bg,
-                    pill::RADIUS,
+                    pill::radius(look),
                     look.card.frame,
                     card_shadow,
-                ))
+                ).and_shadow(look.glass.map_or(Shadow::default(), |g| g.contact[1])))
                 .padding(Padding { left: CLOSE_OVERHANG, ..Padding::ZERO })
                 .width(Length::Fill)
                 .into(),
@@ -884,7 +910,7 @@ impl NotificationCenter {
             week_rows.push(widget::row::with_children(row_els).width(Length::Fill).into());
         }
 
-        let card_shadow = Shadow { color: look.card.shadow, offset: Vector::new(0.0, 6.0), blur_radius: 16.0 };
+        let card_shadow = nc_shadow(look);
 
         lume_ui::frame::framed(
             container(
@@ -897,11 +923,22 @@ impl NotificationCenter {
             .width(Length::Fill)
             .padding([14, 15]),
             look.card.bg,
-            22.0,
+            if look.glass.is_some() { pill::GLASS_RADIUS } else { 22.0 },
             look.card.frame,
             card_shadow,
         )
+        .and_shadow(look.glass.map_or(Shadow::default(), |g| g.contact[1]))
         .into()
+    }
+}
+
+/// The shadow of the Notification Center's cards: on the popups' material,
+/// the first of its two contact shadows (light enough to stay a shadow for
+/// lume-comp).
+fn nc_shadow(look: &crate::Look) -> Shadow {
+    match look.glass {
+        Some(g) => g.contact[0],
+        None => Shadow { color: look.card.shadow, offset: Vector::new(0.0, 6.0), blur_radius: 16.0 },
     }
 }
 
@@ -929,14 +966,19 @@ fn live_glance_widget<'a>(shared: &Shared<'a>) -> Element<'a, Msg> {
         "Offline".to_string()
     };
 
-    let white = Color::WHITE;
-    let soft = Color::from_rgba(1.0, 1.0, 1.0, 0.78);
-    let div_col = Color::from_rgba(1.0, 1.0, 1.0, 0.18);
+    // On the popups' material the card is glass like the others (no longer an
+    // opaque deep blue), with the same hierarchy: the hour in 42 light.
+    let glass = shared.look.glass;
+    let (white, soft, div_col) = match glass {
+        Some(g) => (g.fg, g.fg_subtle, g.divider),
+        None => (Color::WHITE, Color::from_rgba(1.0, 1.0, 1.0, 0.78), Color::from_rgba(1.0, 1.0, 1.0, 0.18)),
+    };
+    let hour_size = if glass.is_some() { 42.0 } else { 34.0 };
 
     let top = widget::row::with_children(vec![
         widget::column::with_children(vec![
             text(weekday).size(lume_ui::text::px(13.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(white)).into(),
-            text(time_str).size(lume_ui::text::px(34.0)).font(cosmic::font::light()).class(cosmic::style::Text::Color(white)).into(),
+            text(time_str).size(lume_ui::text::px(hour_size)).font(cosmic::font::light()).class(cosmic::style::Text::Color(white)).into(),
         ])
         .spacing(0)
         .width(Length::Fill)
@@ -990,22 +1032,18 @@ fn live_glance_widget<'a>(shared: &Shared<'a>) -> Element<'a, Msg> {
         })));
 
     let bg = Color::from_rgba(24.0 / 255.0, 62.0 / 255.0, 124.0 / 255.0, shared.look.card.bg.a);
-    let shadow = Shadow { color: shared.look.card.shadow, offset: Vector::new(0.0, 6.0), blur_radius: 16.0 };
-
-    lume_ui::frame::framed(
-        container(
-            widget::column::with_children(vec![top.into(), sep.into(), strip.into()])
-                .spacing(10)
-                .width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .padding(Padding { top: 14.0, right: 16.0, bottom: 13.0, left: 16.0 }),
-        bg,
-        22.0,
-        FrameColors::new(shared.look.dark, bg),
-        shadow,
+    let shadow = nc_shadow(&shared.look);
+    let content = container(
+        widget::column::with_children(vec![top.into(), sep.into(), strip.into()])
+            .spacing(10)
+            .width(Length::Fill),
     )
-    .into()
+    .width(Length::Fill)
+    .padding(Padding { top: 14.0, right: 16.0, bottom: 13.0, left: 16.0 });
+    if glass.is_some() {
+        return pill::glass_card(&shared.look, content, pill::GLASS_RADIUS).unwrap_or_else(|| widget::Space::new().into());
+    }
+    lume_ui::frame::framed(content, bg, 22.0, FrameColors::new(shared.look.dark, bg), shadow).into()
 }
 
 fn nc_ctrl_style(bg: Color, fg: Color) -> widget::button::Style {

@@ -43,6 +43,21 @@ pub const FOOTER_H: f32 = 36.0;
 /// button (`20×20` at `-6, -6`) renders cleanly without clipping.
 pub const CLOSE_OVERHANG: f32 = 6.0;
 pub const RADIUS: f32 = 16.0;
+/// The cards' corners on the popups' material (F70, the approved preview).
+pub const GLASS_RADIUS: f32 = 24.0;
+
+/// A card's corners: [`GLASS_RADIUS`] on the popups' material, else [`RADIUS`].
+pub fn radius(look: &Look) -> f32 {
+    if look.glass.is_some() { GLASS_RADIUS } else { RADIUS }
+}
+
+/// `content` as a card of the popups' glass (`look.glass`): the material's
+/// card at Popup transparency, its rim and wire, its two contact shadows.
+/// None without the material.
+pub fn glass_card<'a, M: 'a>(look: &Look, content: impl Into<Element<'a, M>>, radius: f32) -> Option<Element<'a, M>> {
+    let g = look.glass?;
+    Some(lume_ui::frame::framed(content, g.card, radius, look.card.frame, g.contact[0]).and_shadow(g.contact[1]).into())
+}
 
 pub const ICON_SIZE: f32 = 34.0;
 const ICON_INNER: f32 = 18.0;
@@ -409,14 +424,21 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     };
 
     let panel = veil.map_or(bg, |v| over(bg, v));
-    let card: Element<'a, M> = lume_ui::frame::framed(
-        container(card_body).width(Length::Fill),
-        panel,
-        RADIUS,
-        FrameColors::new(look.dark, panel),
-        shadow,
-    )
-    .into();
+    let card: Element<'a, M> = match look.glass {
+        // On the glass: the material's frame and contact shadows; the veil
+        // keeps the card's opacity (lume-comp reads it).
+        Some(g) => lume_ui::frame::framed(container(card_body).width(Length::Fill), panel, GLASS_RADIUS, look.card.frame, g.contact[0])
+            .and_shadow(g.contact[1])
+            .into(),
+        None => lume_ui::frame::framed(
+            container(card_body).width(Length::Fill),
+            panel,
+            RADIUS,
+            FrameColors::new(look.dark, panel),
+            shadow,
+        )
+        .into(),
+    };
 
     let press_msg = if slot_count {
         m.slot.unwrap_or(m.activate)
@@ -461,6 +483,7 @@ fn is_destructive_action(key: &str, label: &str) -> bool {
 }
 
 fn footer_band<'a, M: 'static>(btns: Vec<Element<'a, M>>, card_bg: Color, look: &Look) -> Element<'a, M> {
+    let corner = radius(look) - 1.0;
     let veil = if look.dark {
         Color::from_rgba(1.0, 1.0, 1.0, 0.025)
     } else {
@@ -498,8 +521,8 @@ fn footer_band<'a, M: 'static>(btns: Vec<Element<'a, M>>, card_bg: Color, look: 
             radius: cosmic::iced::border::Radius {
                 top_left: 0.0,
                 top_right: 0.0,
-                bottom_right: RADIUS - 1.0,
-                bottom_left: RADIUS - 1.0,
+                bottom_right: corner,
+                bottom_left: corner,
             },
             ..Default::default()
         },
@@ -634,10 +657,14 @@ fn floating_close_button<M: Clone + 'static>(look: &Look, msg: M) -> Element<'st
     } else {
         Color::from_rgb8(0x4B, 0x52, 0x5E)
     };
-    let shadow = Shadow {
-        color: Color::from_rgba(0.0, 0.0, 0.0, if look.dark { 0.45 } else { 0.22 }),
-        offset: Vector::new(0.0, 2.0),
-        blur_radius: 6.0,
+    let shadow = match look.glass {
+        // Over the glass's edge: never dark enough for lume-comp to take it for card.
+        Some(g) => g.contact[0],
+        None => Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, if look.dark { 0.45 } else { 0.22 }),
+            offset: Vector::new(0.0, 2.0),
+            blur_radius: 6.0,
+        },
     };
     let btn_style = move |bg: Color| cosmic::widget::button::Style {
         background: Some(Background::Color(bg)),
@@ -702,17 +729,20 @@ pub fn with_deck<'a, M: 'a>(
             container(widget::Space::new().width(Length::Fill).height(card_inner_h)).width(Length::Fill),
             color,
             radius,
-            FrameColors::new(look.dark, color),
+            if look.glass.is_some() { look.card.frame } else { FrameColors::new(look.dark, color) },
             Shadow::default(),
         )
         .into()
     };
-    let color1 = Color { a: (t.peek.a * 0.90).clamp(0.45, 0.96), ..t.peek };
+    // On the glass the blades are the material's card, as opaque as it.
+    let glass_card = look.glass.map(|g| g.card);
+    let corner = radius(look);
+    let color1 = glass_card.unwrap_or(Color { a: (t.peek.a * 0.90).clamp(0.45, 0.96), ..t.peek });
     let mut layers: Vec<Element<'a, M>> = Vec::with_capacity(3);
     if count >= 3 {
-        let color2 = Color { a: (t.peek.a * 0.72).clamp(0.32, 0.85), ..t.peek };
+        let color2 = glass_card.unwrap_or(Color { a: (t.peek.a * 0.72).clamp(0.32, 0.85), ..t.peek });
         layers.push(
-            container(blade(color2, RADIUS - 2.0))
+            container(blade(color2, corner - 2.0))
                 .padding(Padding {
                     top: CLOSE_OVERHANG + PEEK_H2 * f,
                     left: CLOSE_OVERHANG + PEEK_INSET2,
@@ -724,7 +754,7 @@ pub fn with_deck<'a, M: 'a>(
         );
     }
     layers.push(
-        container(blade(color1, RADIUS - 1.0))
+        container(blade(color1, corner - 1.0))
             .padding(Padding {
                 top: CLOSE_OVERHANG + PEEK_H * f,
                 left: CLOSE_OVERHANG + PEEK_INSET,

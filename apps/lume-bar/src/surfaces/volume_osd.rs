@@ -305,6 +305,9 @@ pub(super) fn card<'a, M: 'static>(
     level: f32,
     muted: bool,
 ) -> Element<'a, M> {
+    if let Some(g) = fallback_look.glass {
+        return glass_card(osd, fallback_look, g, opacity, symbol, level, muted);
+    }
     let look = super::kit::obsidian_popup_look(&osd.look.unwrap_or(*fallback_look), 1.0);
     let shell_bg = Color::from_rgb(0.020, 0.024, 0.035);
     let shell_edge = Color::from_rgba(1.0, 1.0, 1.0, 0.045);
@@ -359,6 +362,64 @@ pub(super) fn card<'a, M: 'static>(
         .opacity(opacity)
         .scale(sc)
         .offset(Vector::new(0.0, dy));
+    container(capsule)
+        .padding(Padding { top: GAP, right: BLEED, bottom: 0.0, left: BLEED })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .into()
+}
+
+/// The OSD on the popups' material (F70, the approved preview's `.osd`): a
+/// capsule of the glass 42 tall, the symbol in a round well with its relief,
+/// a 6 px track a little concave with its white fill, the value in 12
+/// semibold. The look is the overlay's own (`tone::look_for`), at its tone.
+fn glass_card<'a, M: 'static>(
+    osd: &Osd,
+    look: &Look,
+    g: lume_ui::palette::PopupGlass,
+    opacity: f32,
+    symbol: char,
+    level: f32,
+    muted: bool,
+) -> Element<'a, M> {
+    const WELL: f32 = 26.0;
+    const TRACK: f32 = 6.0;
+    let font = cosmic::iced::Font { family: cosmic::iced::font::Family::Name("SF Pro Text"), ..Default::default() };
+    let glyph = container(text(symbol.to_string()).size(SYMBOL_SIZE).font(font).class(cosmic::style::Text::Color(g.fg)))
+        .width(WELL)
+        .height(WELL)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center);
+    let glyph = lume_ui::relief::relief(glyph, g.disc, WELL / 2.0);
+    let pct = (level.clamp(0.0, 1.0) * 100.0).round() as i32;
+    let val_txt = if muted { "Mute".to_string() } else { format!("{pct}%") };
+    let val = container(
+        text(val_txt).size(lume_ui::text::px(12.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(g.fg)),
+    )
+    .width(VAL_W - 8.0)
+    .align_x(Alignment::End);
+    let (pad_l, pad_r, gap) = (8.0, 12.0, 10.0);
+    let bar_w = (CARD_W - pad_l - pad_r - WELL - (VAL_W - 8.0) - 2.0 * gap).max(60.0);
+    let level = level.clamp(0.0, 1.0);
+    let mut rail = lume_ui::palette::Relief { fill: [g.track.fill[0], g.track.fill[1], g.track.fill[1]], ..g.track };
+    rail.bottom = Color::TRANSPARENT;
+    let track: Element<'a, M> = lume_ui::relief::relief(widget::Space::new().width(bar_w).height(TRACK), rail, TRACK / 2.0).into();
+    let mut layers = vec![track];
+    if level > 0.0 && !muted {
+        let fill = lume_ui::relief::relief(widget::Space::new().width((bar_w * level).max(TRACK)).height(TRACK), g.fill, TRACK / 2.0);
+        layers.push(fill.into());
+    }
+    let bar: Element<'a, M> = cosmic::iced::widget::stack(layers).width(bar_w).into();
+    let row = widget::row::with_children(vec![glyph.into(), bar, val.into()]).spacing(gap).align_y(Alignment::Center);
+    let content = container(row)
+        .width(CARD_W)
+        .height(CARD_H)
+        .padding(Padding { top: 0.0, bottom: 0.0, left: pad_l, right: pad_r })
+        .align_y(Alignment::Center);
+    let capsule = lume_ui::frame::framed(content, g.card, CARD_H / 2.0, look.card.frame, g.contact[0]).and_shadow(g.contact[1]);
+    let (dy, sc) = osd.motion_offset_scale(opacity);
+    let capsule = widget::motion(capsule).opacity(opacity).scale(sc).offset(Vector::new(0.0, dy));
     container(capsule)
         .padding(Padding { top: GAP, right: BLEED, bottom: 0.0, left: BLEED })
         .width(Length::Fill)
