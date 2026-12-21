@@ -649,11 +649,15 @@ impl Dock {
         self.apps.iter().filter(|a| a.pinned).count()
     }
 
+    /// The icons in their groups, a separator between two: the pinned apps,
+    /// the others, the places (Downloads, Trash).
+    fn groups(&self) -> [usize; 3] {
+        groups_of(&self.apps)
+    }
+
     fn layout(&self, output: &str, glass: Option<(f32, &[f32])>) -> Layout {
-        let pinned = self.pinned();
-        core::layout_with(
-            pinned,
-            self.apps.len() - pinned,
+        core::layout_groups(
+            &self.groups(),
             self.axis_len(output),
             self.icon_size(),
             self.magnify_scale(),
@@ -701,14 +705,12 @@ impl Dock {
 
     /// Where the glass is heading, icon by icon.
     fn glass_to(&self, up: &Up) -> Vec<f32> {
-        let pinned = self.pinned();
         if !self.glass_on() {
             return vec![0.0; self.apps.len()];
         }
         match up.pointer.filter(|_| up.magnify) {
-            Some(p) => core::glass(
-                pinned,
-                self.apps.len() - pinned,
+            Some(p) => core::glass_groups(
+                &self.groups(),
                 self.axis_len(&up.output),
                 self.icon_size(),
                 self.axis_coord(&up.output, p),
@@ -743,6 +745,7 @@ impl Dock {
         if self.cfg.show_launchpad {
             apps.insert(0, core::launchpad_app());
         }
+        apps.extend(core::places(core::trash_full()));
         self.apps = apps;
     }
 
@@ -789,16 +792,15 @@ impl Dock {
             return;
         }
         let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") else { return };
-        let pinned = self.apps.iter().filter(|a| a.pinned).count();
+        let groups = self.groups();
         let edge_off = BOTTOM + DOT_ROOM + self.icon_size() * 0.5;
         let mut buf = String::new();
         for m in &st.monitors {
             let (mw, mh) = m.logical_size();
             let pos = core::dock_position_for(&self.cfg, &st.monitors, &m.name);
             let axis = if pos.is_vertical() { mh } else { mw };
-            let layout = core::layout_with(
-                pinned,
-                self.apps.len().saturating_sub(pinned),
+            let layout = core::layout_groups(
+                &groups,
                 axis,
                 self.icon_size(),
                 self.magnify_scale(),
@@ -1812,7 +1814,7 @@ impl Overlay for Dock {
             }
             Msg::Pin(key) => {
                 self.close_menu();
-                if key == core::LAUNCHPAD_KEY {
+                if key == core::LAUNCHPAD_KEY || core::is_place(&key) {
                     return Task::none();
                 }
                 let mut keys = self.favorites.clone();
@@ -2161,7 +2163,7 @@ impl Dock {
             .y(plate_y)
             .into(),
         );
-        if let Some(sep) = l.separator {
+        for &sep in &l.separators {
             match pos {
                 core::DockPosition::Bottom => {
                     layers.push(fill(sep, plate_top + 12.0, 1.0, plate_h - 24.0, 0.0, look.divider));
@@ -2816,6 +2818,13 @@ pub(crate) fn draw_icon(path: &Path, px: u32) -> Option<image::Handle> {
 }
 
 /// Exact rendered height of `menu(app, ..)` for vertical clamping in sidebar mode.
+/// [`Dock::groups`] of a row of apps: the places come last.
+fn groups_of(apps: &[App]) -> [usize; 3] {
+    let places = apps.iter().filter(|a| core::is_place(&a.key)).count();
+    let pinned = apps.iter().filter(|a| a.pinned).count();
+    [pinned, apps.len() - pinned - places, places]
+}
+
 fn menu_height(app: &App) -> f32 {
     let mut h = app.windows.len().min(MENU_WINDOWS) as f32 * MENU_ROW_H;
     let (shown, gone) = (app.shown().count(), app.minimized().count());
@@ -2829,7 +2838,7 @@ fn menu_height(app: &App) -> f32 {
         }
         h += kit::MENU_SEP_H;
     }
-    h += 2.0 * MENU_ROW_H;
+    h += if core::is_place(&app.key) { 1.0 } else { 2.0 } * MENU_ROW_H;
     if app.running() {
         h += kit::MENU_SEP_H + MENU_ROW_H;
     }
@@ -2882,7 +2891,9 @@ fn menu<'a>(app: &App, look: &Look, plate: &MenuPlate) -> Element<'a, Msg> {
         items.push(None);
     }
     items.push(row(if app.running() { "New Window" } else { "Open" }, false, Msg::New(key())));
-    items.push(row(if app.pinned { "Unpin from Dock" } else { "Pin to Dock" }, false, Msg::Pin(key())));
+    if !core::is_place(&app.key) {
+        items.push(row(if app.pinned { "Unpin from Dock" } else { "Pin to Dock" }, false, Msg::Pin(key())));
+    }
     if app.running() {
         items.push(None);
         items.push(row(if app.windows.len() > 1 { "Close All Windows" } else { "Close Window" }, false, Msg::Close(key())));

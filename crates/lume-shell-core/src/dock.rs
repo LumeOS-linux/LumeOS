@@ -5,7 +5,7 @@
 //! pointer's magnifying glass. No drawing and no timers: the surface asks
 //! for all of it while the dock is on screen.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lume_settings_core::store::{self, Store};
@@ -735,6 +735,70 @@ pub fn launchpad_app() -> App {
     }
 }
 
+/// The places at the dock's end, after a separator (the owner's macOS
+/// reference, 21/12): the downloads folder and the trash, opened in
+/// lume-files. Their class is the themed icon they are drawn with.
+pub const DOWNLOADS_KEY: &str = "org.lumeos.dock.downloads";
+pub const TRASH_KEY: &str = "org.lumeos.dock.trash";
+
+pub fn is_place(key: &str) -> bool {
+    key == DOWNLOADS_KEY || key == TRASH_KEY
+}
+
+/// Downloads and the trash (its icon full when it has something).
+pub fn places(trash_full: bool) -> Vec<App> {
+    let place = |key: &str, icon: &str, name: &str| App {
+        key: key.into(),
+        class: icon.into(),
+        name: name.into(),
+        entry: None,
+        windows: Vec::new(),
+        pinned: false,
+    };
+    vec![
+        place(DOWNLOADS_KEY, "folder-download", "Downloads"),
+        place(TRASH_KEY, if trash_full { "user-trash-full" } else { "user-trash" }, "Trash"),
+    ]
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+}
+
+fn xdg(var: &str, under_home: &str) -> PathBuf {
+    std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home_dir().join(under_home))
+}
+
+/// Whether the user's trash has anything in it.
+pub fn trash_full() -> bool {
+    xdg("XDG_DATA_HOME", ".local/share").join("Trash/files").read_dir().is_ok_and(|mut d| d.next().is_some())
+}
+
+/// The downloads folder (`XDG_DOWNLOAD_DIR` in user-dirs.dirs, else ~/Downloads).
+pub fn downloads_dir() -> PathBuf {
+    let dirs = std::fs::read_to_string(xdg("XDG_CONFIG_HOME", ".config").join("user-dirs.dirs")).unwrap_or_default();
+    downloads_in(&dirs, &home_dir())
+}
+
+fn downloads_in(user_dirs: &str, home: &Path) -> PathBuf {
+    user_dirs
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("XDG_DOWNLOAD_DIR="))
+        .map(|v| v.trim().trim_matches('"'))
+        .filter(|v| !v.is_empty())
+        .map(|v| match v.strip_prefix("$HOME") {
+            Some(rest) => home.join(rest.trim_start_matches('/')),
+            None => PathBuf::from(v),
+        })
+        .find(|p| p.is_absolute() && p != home)
+        .unwrap_or_else(|| home.join("Downloads"))
+}
+
+/// A word for `sh -c`, as it is.
+fn sh_word(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// Starts the app (again: a new window, for the apps that open one). Through
 /// Hyprland: a child of the bar's would end with the bar's service.
 pub async fn launch(app: &App) {
@@ -743,6 +807,8 @@ pub async fn launch(app: &App) {
         return;
     }
     let command = match &app.entry {
+        _ if app.key == DOWNLOADS_KEY => format!("lume-files {}", sh_word(&downloads_dir().to_string_lossy())),
+        _ if app.key == TRASH_KEY => "lume-files trash:///".to_string(),
         Some(e) => clean_exec(&e.exec),
         None => app.key.clone(),
     };
@@ -818,13 +884,19 @@ pub struct Layout {
     /// An icon's size away from the pointer.
     pub icon: f32,
     pub slots: Vec<Slot>,
-    /// The separator's line, between the pinned and the others.
-    pub separator: Option<f32>,
+    /// The separators' lines, one between two groups of icons (the pinned
+    /// apps, the others, the places).
+    pub separators: Vec<f32>,
 }
 
 /// How open the magnifying glass is over each icon (0 to 1), the pointer at `x`.
 pub fn glass(pinned: usize, others: usize, room: f32, icon: f32, x: f32) -> Vec<f32> {
-    glass_over(&layout(pinned, others, room, icon, None), x)
+    glass_groups(&[pinned, others], room, icon, x)
+}
+
+/// [`glass`] over icons in groups ([`layout_groups`]).
+pub fn glass_groups(groups: &[usize], room: f32, icon: f32, x: f32) -> Vec<f32> {
+    glass_over(&layout_groups(groups, room, icon, MAGNIFY, 1.0, None), x)
 }
 
 /// [`glass`] over the icons of a flat layout.
@@ -870,12 +942,34 @@ pub fn layout_with(
     px: f32,
     glass: Option<(f32, &[f32])>,
 ) -> Layout {
-    let n = pinned + others;
+    layout_groups(&[pinned, others], room, icon, magnify, px, glass)
+}
+
+/// [`layout_with`] for icons in groups, in order, with a separator between
+/// two groups that have icons: the pinned apps, the others, the places.
+pub fn layout_groups(
+    groups: &[usize],
+    room: f32,
+    icon: f32,
+    magnify: f32,
+    px: f32,
+    glass: Option<(f32, &[f32])>,
+) -> Layout {
+    let n: usize = groups.iter().sum();
     if n == 0 {
         return Layout::default();
     }
-    let split = pinned > 0 && others > 0;
-    let fixed = PAD_X * 2.0 + GAP * (n - 1) as f32 + if split { SEPARATOR } else { 0.0 };
+    // The icons a separator comes before.
+    let mut breaks: Vec<usize> = Vec::new();
+    let mut seen = 0;
+    for &g in groups.iter().filter(|&&g| g > 0) {
+        if seen > 0 {
+            breaks.push(seen);
+        }
+        seen += g;
+    }
+    let seps = breaks.len() as f32;
+    let fixed = PAD_X * 2.0 + GAP * (n - 1) as f32 + SEPARATOR * seps;
     // Too many apps for the screen: smaller icons.
     let icon = icon.min(((room - 32.0 - fixed) / n as f32).floor()).max(16.0);
     let magnify = magnify.max(0.0);
@@ -884,7 +978,7 @@ pub fn layout_with(
     let left = whole((room - width) / 2.0);
 
     let base = |i: usize| {
-        whole(left + PAD_X + i as f32 * (icon + GAP) + if split && i >= pinned { SEPARATOR } else { 0.0 })
+        whole(left + PAD_X + i as f32 * (icon + GAP) + SEPARATOR * breaks.iter().filter(|&&b| b <= i).count() as f32)
     };
     let rest: Vec<f32> = (0..n).map(|i| base(i) + icon / 2.0).collect();
     let (on, open) = glass.unwrap_or((0.0, &[]));
@@ -901,7 +995,7 @@ pub fn layout_with(
         (0..n).map(|i| icon * magnify * open.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0)).collect();
     // All the room there is to grow into, the plate as it is now.
     let slack = (GAP - GAP_MIN) * (n - 1) as f32
-        + if split { SEPARATOR - SEPARATOR_MIN } else { 0.0 }
+        + (SEPARATOR - SEPARATOR_MIN) * seps
         + (PAD_X - PAD_MIN) * 2.0
         + wider;
     let total: f32 = grow.iter().sum();
@@ -909,18 +1003,21 @@ pub fn layout_with(
     let fit = if total > slack { slack / total } else { 1.0 };
     let sizes: Vec<f32> = grow.iter().map(|g| icon + g * fit).collect();
     let gaps: Vec<f32> =
-        (1..n).map(|i| GAP_MIN + if split && i == pinned { SEPARATOR_MIN } else { 0.0 }).collect();
+        (1..n).map(|i| GAP_MIN + if breaks.contains(&i) { SEPARATOR_MIN } else { 0.0 }).collect();
     let (x, width) = (left - wider / 2.0, width + wider);
     let centres = spread(&rest, &sizes, &gaps, (x + PAD_MIN, x + width - PAD_MIN));
     let slots: Vec<Slot> = centres.iter().zip(&sizes).map(|(c, s)| Slot { x: c - s / 2.0, size: *s }).collect();
-    // The separator's line keeps to the middle of the room between its icons.
-    let separator = split.then(|| {
-        let (a, b) = (pinned - 1, pinned);
-        let now = (slots[a].x + slots[a].size + slots[b].x) / 2.0;
-        let then = (base(a) + icon + base(b)) / 2.0;
-        whole(base(b) - (GAP + SEPARATOR) / 2.0) + now - then
-    });
-    Layout { x, width, icon, slots, separator }
+    // A separator's line keeps to the middle of the room between its icons.
+    let separators = breaks
+        .iter()
+        .map(|&b| {
+            let a = b - 1;
+            let now = (slots[a].x + slots[a].size + slots[b].x) / 2.0;
+            let then = (base(a) + icon + base(b)) / 2.0;
+            whole(base(b) - (GAP + SEPARATOR) / 2.0) + now - then
+        })
+        .collect();
+    Layout { x, width, icon, slots, separators }
 }
 
 /// How much wider the plate is with the pointer on the dock: what the glass
@@ -1202,9 +1299,9 @@ mod tests {
         let l = layout(2, 3, 1000.0, 48.0, None);
         assert!((l.x + l.width / 2.0 - 500.0).abs() <= 0.5);
         assert!(l.slots.iter().all(|s| s.size == 48.0));
-        let sep = l.separator.expect("pinned and others");
+        let sep = *l.separators.first().expect("pinned and others");
         assert!(sep > l.slots[1].x + 48.0 && sep < l.slots[2].x);
-        assert_eq!(layout(0, 3, 1000.0, 48.0, None).separator, None);
+        assert!(layout(0, 3, 1000.0, 48.0, None).separators.is_empty());
         assert!(layout(0, 30, 1000.0, 48.0, None).width <= 1000.0);
     }
 
@@ -1218,7 +1315,7 @@ mod tests {
                 // Wider with the pointer on it, its left edge still on a whole pixel.
                 let on = layout_with(3, 4, room, 47.0, MAGNIFY, px, Some((1.0, &open)));
                 assert!((on.x * px - (on.x * px).round()).abs() < 1e-2, "{} at {px}", on.x);
-                let edges = l.slots.iter().map(|s| s.x).chain([l.x]).chain(l.separator);
+                let edges = l.slots.iter().map(|s| s.x).chain([l.x]).chain(l.separators.iter().copied());
                 for x in edges {
                     assert!((x * px - (x * px).round()).abs() < 1e-2, "{x} at {px}");
                 }
@@ -1446,7 +1543,7 @@ mod tests {
             assert_eq!(flat.at(s.x - GAP / 2.0 + 0.01), Some(k));
             assert_eq!(flat.at(s.x + s.size + GAP / 2.0 - 0.01), Some(k));
         }
-        assert_eq!(flat.at(flat.separator.expect("pinned and others")), None);
+        assert_eq!(flat.at(flat.separators[0]), None);
     }
 
     /// The room under the pointer is what the glass grows at most (the same
@@ -1479,5 +1576,51 @@ mod tests {
             assert!(l.x >= 0.0 && l.x + l.width <= room, "{n} in {room}: {} + {}", l.x, l.width);
             assert!(l.slots.windows(2).all(|w| w[1].x >= w[0].x + w[0].size + GAP_MIN - 0.01));
         }
+    }
+
+    /// The places come last, after a separator of their own: the pinned
+    /// apps, the others, the places, a separator between two groups that
+    /// have icons, each line in the middle of its room; the glass and the
+    /// one hover width hold over all of them.
+    #[test]
+    fn the_places_come_after_a_separator_of_their_own() {
+        let three = layout_groups(&[5, 2, 2], 1920.0, 38.0, 0.35, 1.0, None);
+        assert_eq!(three.slots.len(), 9);
+        assert_eq!(three.separators.len(), 2);
+        for (&sep, b) in three.separators.iter().zip([5, 7]) {
+            let (a, b) = (&three.slots[b - 1], &three.slots[b]);
+            assert!((sep - (a.x + a.size + b.x) / 2.0).abs() < 0.51, "{sep}");
+            assert!((b.x - (a.x + a.size) - (GAP + SEPARATOR)).abs() < 0.01);
+        }
+        // No others: one separator, before the places. No places: as before.
+        assert_eq!(layout_groups(&[5, 0, 2], 1920.0, 38.0, 0.35, 1.0, None).separators.len(), 1);
+        assert_eq!(layout_groups(&[5, 2, 0], 1920.0, 38.0, 0.35, 1.0, None), layout_with(5, 2, 1920.0, 38.0, 0.35, 1.0, None));
+        let wider = hover_room(9, 38.0, 0.35, 1.0);
+        let (first, last) = (three.slots[0].x, three.slots[8].x + 38.0);
+        let mut x = first - 20.0;
+        while x <= last + 20.0 {
+            let open = glass_groups(&[5, 2, 2], 1920.0, 38.0, x);
+            let l = layout_groups(&[5, 2, 2], 1920.0, 38.0, 0.35, 1.0, Some((1.0, &open)));
+            assert_eq!((l.x, l.width), (three.x - wider / 2.0, three.width + wider), "pointer at {x}");
+            assert!(l.slots.windows(2).all(|w| w[1].x >= w[0].x + w[0].size + GAP_MIN - 0.01));
+            assert!(l.separators.iter().zip([5, 7]).all(|(&s, b)| s > l.slots[b - 1].x + l.slots[b - 1].size && s < l.slots[b].x));
+            x += 3.0;
+        }
+    }
+
+    #[test]
+    fn downloads_is_the_user_dirs_one_or_home_downloads() {
+        let home = Path::new("/home/u");
+        assert_eq!(downloads_in("XDG_DOWNLOAD_DIR=\"$HOME/Baixados\"\n", home), home.join("Baixados"));
+        assert_eq!(downloads_in("# x\nXDG_DOWNLOAD_DIR=\"/data/dl\"", home), PathBuf::from("/data/dl"));
+        // Unset, the home itself (xdg-user-dirs turns one off so) or nothing: ~/Downloads.
+        for dirs in ["", "XDG_DOWNLOAD_DIR=\"$HOME/\"", "XDG_DESKTOP_DIR=\"$HOME/Desktop\""] {
+            assert_eq!(downloads_in(dirs, home), home.join("Downloads"), "{dirs}");
+        }
+        let places = places(true);
+        assert_eq!(places.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Downloads", "Trash"]);
+        assert!(places.iter().all(|a| is_place(&a.key) && !a.pinned && a.windows.is_empty()));
+        assert_eq!(places[1].class, "user-trash-full");
+        assert_eq!(sh_word("/a b/it's"), "'/a b/it'\\''s'");
     }
 }
