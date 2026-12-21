@@ -233,6 +233,11 @@ macro_rules! pages {
             }
 
             #[cfg(test)]
+            pub(crate) fn displays(&self) -> Option<&displays::Page> {
+                self.displays.as_ref()
+            }
+
+            #[cfg(test)]
             pub(crate) fn applications(&self) -> Option<&applications::Page> {
                 self.applications.as_ref()
             }
