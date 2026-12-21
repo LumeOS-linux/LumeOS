@@ -1,5 +1,10 @@
 //! `~/.config/lume-connect/universal.json`: which device sits beyond which
-//! edge of which output. Settings > Displays will write the same file.
+//! edges of which outputs. Settings > Displays writes the same file
+//! (`lume_shell_core::universal` keeps the same rules).
+//!
+//! A device has `links`, each a stretch of an edge of an output. The older
+//! file had one, in the device's own `output`, `edge`, `start` and `end`: it
+//! reads as that single link (and with `links` those fields are ignored).
 
 use std::path::{Path, PathBuf};
 
@@ -33,9 +38,12 @@ pub struct DeviceLink {
     pub name: String,
     #[serde(default)]
     pub mode: Mode,
-    /// Desktop output the device sits next to (`DP-1`, `eDP-1`...).
+    /// The older single link: desktop output the device sits next to
+    /// (`DP-1`, `eDP-1`...), and side of it (`left`, `right`, `top`,
+    /// `bottom`). Ignored when `links` is set.
+    #[serde(default)]
     pub output: String,
-    /// Side of that output: `left`, `right`, `top`, `bottom`.
+    #[serde(default)]
     pub edge: String,
     /// Px of push past an edge that take a drag of files across (both
     /// ways, at once). Hand motion: raw px, before any acceleration.
@@ -59,7 +67,38 @@ pub struct DeviceLink {
     pub start: f64,
     #[serde(default = "hundred", skip_serializing_if = "is_hundred")]
     pub end: f64,
+    /// Every stretch of every edge the device sits beyond.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<Vec<EdgeLink>>,
+    /// The pairing id (`device_id` of a Sidecar hello): how a Sidecar
+    /// session of this device is told apart from another's, whatever way it
+    /// came (cable or Wi-Fi).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    /// What Settings keeps here (`ui`, anything newer), untouched.
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
 }
+
+/// One stretch of one edge of one output that the device sits beyond.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EdgeLink {
+    pub output: String,
+    pub edge: String,
+    #[serde(default = "zero", skip_serializing_if = "is_zero")]
+    pub start: f64,
+    #[serde(default = "hundred", skip_serializing_if = "is_hundred")]
+    pub end: f64,
+    /// Px that take a drag across here (unset: the device's `resist`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resist: Option<u16>,
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Links that cross, of all the devices together: the compositor's ids are
+/// 1..=16.
+pub const MAX_LINKS: usize = 16;
 
 fn zero() -> f64 {
     0.0
@@ -125,7 +164,18 @@ fn is_default_push_gap_ms(v: &u16) -> bool {
     *v == DEFAULT_PUSH_GAP_MS
 }
 
-impl DeviceLink {
+impl EdgeLink {
+    pub fn new(output: &str, edge: Edge, start: f64, end: f64) -> Self {
+        Self {
+            output: output.into(),
+            edge: edge.name().into(),
+            start,
+            end,
+            resist: None,
+            rest: serde_json::Map::new(),
+        }
+    }
+
     pub fn edge(&self) -> Option<Edge> {
         Edge::parse(&self.edge)
     }
@@ -145,7 +195,7 @@ impl DeviceLink {
     }
 
     /// Whether this link and `other` both claim some part of the same edge.
-    fn overlaps(&self, other: &DeviceLink) -> bool {
+    fn overlaps(&self, other: &EdgeLink) -> bool {
         let (Some(a), Some(b)) = (self.span(), other.span()) else {
             return false;
         };
@@ -154,10 +204,60 @@ impl DeviceLink {
             && a.start < b.end
             && b.start < a.end
     }
+}
+
+impl DeviceLink {
+    /// A device beyond one stretch of one edge (the older form).
+    pub fn new(serial: &str, output: &str, edge: Edge) -> Self {
+        Self {
+            serial: serial.into(),
+            name: String::new(),
+            mode: Mode::Universal,
+            output: output.into(),
+            edge: edge.name().into(),
+            resist: default_resist(),
+            push_px: DEFAULT_PUSH_PX,
+            push_ms: DEFAULT_PUSH_MS,
+            push_gap_ms: DEFAULT_PUSH_GAP_MS,
+            pointer_speed: None,
+            start: 0.0,
+            end: 100.0,
+            links: None,
+            peer: None,
+            rest: serde_json::Map::new(),
+        }
+    }
+
+    /// Its links: `links`, or the older single one (none when that has no
+    /// output and no edge).
+    pub fn links(&self) -> Vec<EdgeLink> {
+        match &self.links {
+            Some(l) => l.clone(),
+            None if self.output.is_empty() && self.edge.is_empty() => Vec::new(),
+            None => vec![EdgeLink {
+                output: self.output.clone(),
+                edge: self.edge.clone(),
+                start: self.start,
+                end: self.end,
+                resist: None,
+                rest: serde_json::Map::new(),
+            }],
+        }
+    }
+
+    /// The pairing id, if the file knows it.
+    pub fn peer(&self) -> Option<&str> {
+        self.peer.as_deref().filter(|p| !p.is_empty())
+    }
 
     /// Px that take a drag across, within the compositor's limits.
     pub fn resist_px(&self) -> u16 {
         self.resist.clamp(MIN_RESIST, MAX_RESIST)
+    }
+
+    /// The same through `link` (its own `resist`, if set).
+    pub fn resist_px_on(&self, link: &EdgeLink) -> u16 {
+        link.resist.unwrap_or(self.resist).clamp(MIN_RESIST, MAX_RESIST)
     }
 
     /// The deliberate push, within the compositor's limits: (px, ms, gap ms).
@@ -222,25 +322,35 @@ impl Config {
         std::fs::rename(tmp, path)
     }
 
-    /// Devices driven by this daemon, with their link id (1-based, stable while
-    /// the file does not change). A link whose stretch is invalid, or which
-    /// overlaps an earlier one on the same edge, is left out: two devices
-    /// behind the same point would fight for the pointer.
-    pub fn universal_links(&self) -> Vec<(u8, &DeviceLink)> {
-        let mut out: Vec<(u8, &DeviceLink)> = Vec::new();
-        for (i, d) in self.devices.iter().enumerate().take(250) {
-            if d.mode != Mode::Universal || d.edge().is_none() {
+    /// The links this daemon drives, each with its id (1-based, in file
+    /// order, stable while the file does not change) and its device. A link
+    /// whose stretch is invalid, which overlaps an earlier one (of any
+    /// device) on the same edge, or past the [`MAX_LINKS`]th, is left out:
+    /// two devices behind the same point would fight for the pointer.
+    pub fn universal_links(&self) -> Vec<(u8, &DeviceLink, EdgeLink)> {
+        let mut out: Vec<(u8, &DeviceLink, EdgeLink)> = Vec::new();
+        for d in self.devices.iter().take(250) {
+            if d.mode != Mode::Universal {
                 continue;
             }
-            if d.span().is_none() {
-                tracing::warn!(serial = %d.serial, start = d.start, end = d.end, "bad stretch of edge: device left out");
-                continue;
+            for l in d.links() {
+                if l.edge().is_none() {
+                    continue;
+                }
+                if l.span().is_none() {
+                    tracing::warn!(serial = %d.serial, output = %l.output, start = l.start, end = l.end, "bad stretch of edge: link left out");
+                    continue;
+                }
+                if let Some((_, o, _)) = out.iter().find(|(_, _, o)| o.overlaps(&l)) {
+                    tracing::warn!(serial = %d.serial, other = %o.serial, output = %l.output, "stretch overlaps another link: left out");
+                    continue;
+                }
+                if out.len() >= MAX_LINKS {
+                    tracing::warn!(serial = %d.serial, output = %l.output, "more than {MAX_LINKS} links: left out");
+                    continue;
+                }
+                out.push((out.len() as u8 + 1, d, l));
             }
-            if let Some((_, o)) = out.iter().find(|(_, o)| o.overlaps(d)) {
-                tracing::warn!(serial = %d.serial, other = %o.serial, "stretch overlaps another device: left out");
-                continue;
-            }
-            out.push((i as u8 + 1, d));
         }
         out
     }
@@ -261,9 +371,9 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        let links: Vec<_> = cfg.universal_links().into_iter().map(|(i, d)| (i, d.serial.as_str())).collect();
-        assert_eq!(links, vec![(1, "R52T"), (4, "P")]);
-        assert_eq!(cfg.devices[0].span(), Some(Span::FULL));
+        let links: Vec<_> = cfg.universal_links().into_iter().map(|(i, d, _)| (i, d.serial.as_str())).collect();
+        assert_eq!(links, vec![(1, "R52T"), (2, "P")]);
+        assert_eq!(cfg.devices[0].links()[0].span(), Some(Span::FULL));
         assert_eq!(cfg.devices[0].resist, 24);
         // F61: a file without them gets the deliberate push.
         assert_eq!(cfg.devices[0].push(), (120, 150, 200));
@@ -281,18 +391,9 @@ mod tests {
         let path = dir.join("universal.json");
         let cfg = Config {
             devices: vec![DeviceLink {
-                serial: "R52T".into(),
                 name: "Tab S7 FE".into(),
-                mode: Mode::Universal,
-                output: "DP-1".into(),
-                edge: "right".into(),
                 resist: 30,
-                push_px: 120,
-                push_ms: 150,
-                push_gap_ms: 200,
-                pointer_speed: None,
-                start: 0.0,
-                end: 100.0,
+                ..DeviceLink::new("R52T", "DP-1", Edge::Right)
             }],
         };
         cfg.save(&path).unwrap();
@@ -319,10 +420,10 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        let links: Vec<_> = cfg.universal_links().into_iter().map(|(i, d)| (i, d.serial.as_str())).collect();
-        assert_eq!(links, vec![(1, "TAB"), (2, "S22"), (7, "OK")]);
+        let links: Vec<_> = cfg.universal_links().into_iter().map(|(i, d, _)| (i, d.serial.as_str())).collect();
+        assert_eq!(links, vec![(1, "TAB"), (2, "S22"), (3, "OK")]);
         assert_eq!(
-            cfg.devices[1].span(),
+            cfg.devices[1].links()[0].span(),
             Some(Span {
                 start: 6000,
                 end: 10_000
@@ -331,7 +432,7 @@ mod tests {
         // A device turned off claims nothing.
         let mut cfg = cfg;
         cfg.devices[0].mode = Mode::Off;
-        let links: Vec<_> = cfg.universal_links().into_iter().map(|(_, d)| d.serial.as_str()).collect();
+        let links: Vec<_> = cfg.universal_links().into_iter().map(|(_, d, _)| d.serial.as_str()).collect();
         // BAD1 still overlaps S22.
         assert_eq!(links, vec!["S22", "OK"]);
     }
@@ -356,5 +457,70 @@ mod push_tests {
         // Set ones are written back.
         let raw = serde_json::to_string(&cfg).unwrap();
         assert!(raw.contains("\"push_px\":200") && raw.contains("\"push_gap_ms\":150"), "{raw}");
+    }
+}
+
+#[cfg(test)]
+mod links_tests {
+    use super::*;
+
+    /// The Gabriel's picture: the Tab below eDP-1 and left of DP-2; the
+    /// Galaxy right of DP-2 and below HDMI-A-1.
+    const TWO_BY_TWO: &str = r#"{"devices":[
+        {"serial":"TAB","name":"Tab-S7-Lite","peer":"tab","ui":{"color":3},"output":"stale","edge":"top",
+         "links":[{"output":"eDP-1","edge":"bottom"},{"output":"DP-2","edge":"left","resist":40}]},
+        {"serial":"S22","links":[{"output":"DP-2","edge":"right"},{"output":"HDMI-A-1","edge":"bottom","start":80}]}
+    ],"future":true}"#;
+
+    #[test]
+    fn a_device_has_several_links_and_each_gets_an_id() {
+        let cfg: Config = serde_json::from_str(TWO_BY_TWO).unwrap();
+        let got: Vec<_> = cfg
+            .universal_links()
+            .into_iter()
+            .map(|(id, d, l)| (id, d.serial.clone(), l.output.clone(), l.edge().unwrap()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, "TAB".to_string(), "eDP-1".to_string(), Edge::Bottom),
+                (2, "TAB".to_string(), "DP-2".to_string(), Edge::Left),
+                (3, "S22".to_string(), "DP-2".to_string(), Edge::Right),
+                (4, "S22".to_string(), "HDMI-A-1".to_string(), Edge::Bottom),
+            ]
+        );
+        let tab = &cfg.devices[0];
+        assert_eq!(tab.peer(), Some("tab"));
+        assert_eq!(cfg.devices[1].peer(), None);
+        let l = tab.links();
+        assert_eq!((tab.resist_px_on(&l[0]), tab.resist_px_on(&l[1])), (24, 40));
+        // What this side does not know is written back untouched.
+        let back = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(back["devices"][0]["ui"], serde_json::json!({"color": 3}));
+        assert_eq!(back["devices"][0]["links"][1]["resist"], serde_json::json!(40));
+        assert_eq!(serde_json::from_value::<Config>(back).unwrap(), cfg);
+    }
+
+    #[test]
+    fn links_of_different_devices_never_share_a_stretch() {
+        let mut cfg: Config = serde_json::from_str(TWO_BY_TWO).unwrap();
+        // The Galaxy's third link on the Tab's stretch below eDP-1: left out.
+        cfg.devices[1].links.as_mut().unwrap().push(EdgeLink::new("eDP-1", Edge::Bottom, 40.0, 60.0));
+        // A stretch of the Tab's own that overlaps another of its: left out.
+        cfg.devices[0].links.as_mut().unwrap().push(EdgeLink::new("DP-2", Edge::Left, 90.0, 100.0));
+        let ids: Vec<_> = cfg.universal_links().into_iter().map(|(id, d, l)| format!("{id} {} {} {}", d.serial, l.output, l.edge)).collect();
+        assert_eq!(ids, ["1 TAB eDP-1 bottom", "2 TAB DP-2 left", "3 S22 DP-2 right", "4 S22 HDMI-A-1 bottom"]);
+    }
+
+    #[test]
+    fn at_most_sixteen_links() {
+        let mut d = DeviceLink::new("A", "", Edge::Left);
+        d.output.clear();
+        d.edge.clear();
+        assert!(d.links().is_empty());
+        d.links = Some((0..20).map(|i| EdgeLink::new("DP-1", Edge::Left, f64::from(i) * 5.0, f64::from(i) * 5.0 + 5.0)).collect());
+        let cfg = Config { devices: vec![d] };
+        let ids: Vec<u8> = cfg.universal_links().into_iter().map(|(id, _, _)| id).collect();
+        assert_eq!(ids, (1..=16).collect::<Vec<u8>>());
     }
 }

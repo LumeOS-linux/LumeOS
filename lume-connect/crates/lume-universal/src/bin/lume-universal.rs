@@ -130,15 +130,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             start,
             end,
         } => {
-            if Edge::parse(&edge).is_none() {
+            let Some(side) = Edge::parse(&edge) else {
                 return Err(format!("edge must be left, right, top or bottom, not {edge:?}").into());
-            }
+            };
+            let mut cfg = Config::load(&opts.config)?;
+            // One link, in place of whatever the device had; what Settings
+            // keeps for it (`peer`, `ui`...) stays.
+            let old = cfg.devices.iter().find(|d| d.serial == serial);
             let link = DeviceLink {
-                serial,
                 name,
-                mode: Mode::Universal,
-                output,
-                edge,
                 resist,
                 push_px,
                 push_ms,
@@ -146,19 +146,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pointer_speed,
                 start,
                 end,
+                peer: old.and_then(|d| d.peer.clone()),
+                rest: old.map(|d| d.rest.clone()).unwrap_or_default(),
+                ..DeviceLink::new(&serial, &output, side)
             };
-            if link.span().is_none() {
+            if link.links()[0].span().is_none() {
                 return Err("the stretch must lie in 0..=100 and be at least 5 % long".into());
             }
-            let mut cfg = Config::load(&opts.config)?;
-            // In place: the position in the file is the link id of the others.
+            // In place: the order in the file gives the link ids.
             match cfg.devices.iter_mut().find(|d| d.serial == link.serial) {
                 Some(d) => *d = link,
                 None => cfg.devices.push(link),
             }
-            let linked: Vec<&str> = cfg.universal_links().iter().map(|(_, l)| l.serial.as_str()).collect();
+            let linked: Vec<&str> = cfg.universal_links().iter().map(|(_, d, _)| d.serial.as_str()).collect();
             for d in &cfg.devices {
-                if d.mode == Mode::Universal && d.edge().is_some() && !linked.contains(&d.serial.as_str()) {
+                if d.mode == Mode::Universal && !d.links().is_empty() && !linked.contains(&d.serial.as_str()) {
                     eprintln!("warning: {} overlaps another device on that edge and stays unlinked", d.serial);
                 }
             }

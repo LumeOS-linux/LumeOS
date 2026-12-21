@@ -18,7 +18,7 @@ use tracing::{info, warn};
 
 use crate::adb::{self, HidProc, UsbDevice};
 use crate::bring::Inbox;
-use crate::config::{Config, DeviceLink};
+use crate::config::{Config, DeviceLink, EdgeLink};
 use crate::drop::{self as dropping, ApkEvent, Bridge, Cmd, FileMeta};
 use crate::hid;
 use crate::session::{Controller, LinkParams, Out};
@@ -229,7 +229,8 @@ impl ApkLink {
 }
 
 struct Dev {
-    link: u8,
+    /// Its links (compositor id, stretch of an edge): one or more.
+    links: Vec<(u8, EdgeLink)>,
     serial: String,
     cfg: DeviceLink,
     ctl: Option<Controller>,
@@ -381,48 +382,58 @@ impl Daemon {
             warn!(error = %e, "cannot read the configuration");
             Config::default()
         });
-        let wanted: HashMap<String, (u8, DeviceLink)> = cfg
-            .universal_links()
-            .into_iter()
-            .filter(|(_, l)| self.on_cable.iter().any(|d| d.serial == l.serial))
-            .map(|(id, l)| (l.serial.clone(), (id, l.clone())))
-            .collect();
+        let mut wanted: HashMap<String, (DeviceLink, Vec<(u8, EdgeLink)>)> = HashMap::new();
+        for (id, d, l) in cfg.universal_links() {
+            if self.on_cable.iter().any(|c| c.serial == d.serial) {
+                wanted.entry(d.serial.clone()).or_insert_with(|| (d.clone(), Vec::new())).1.push((id, l));
+            }
+        }
         let gone: Vec<String> = self
             .devs
             .iter()
-            .filter(|(s, d)| {
-                wanted
-                    .get(*s)
-                    .is_none_or(|(id, l)| *id != d.link || !same_session(l, &d.cfg))
-            })
+            .filter(|(s, d)| wanted.get(*s).is_none_or(|(l, _)| !same_session(l, &d.cfg)))
             .map(|(s, _)| s.clone())
             .collect();
         for s in gone {
             self.drop_dev(&s).await;
         }
-        // Slid along its edge (Settings > Displays): the device keeps its
-        // session, the compositor only gets the new stretch.
+        // Moved, given or relieved of a link (Settings > Displays): the
+        // device keeps its session, the compositor only gets the new links.
         let mut rearm = Vec::new();
-        for (serial, (_, l)) in &wanted {
+        for (serial, (l, links)) in &wanted {
             if let Some(d) = self.devs.get_mut(serial)
-                && d.cfg != *l
+                && (d.cfg != *l || d.links != *links)
             {
+                for (id, _) in &d.links {
+                    if !links.iter().any(|(n, _)| n == id) {
+                        rearm.push(ToComp::Disarm { link: *id });
+                    }
+                }
                 d.cfg = l.clone();
+                d.links = links.clone();
+                let sides = sides_of(&d.links);
+                if let Some(c) = d.ctl.as_mut() {
+                    c.set_links(sides.clone());
+                }
+                if let Some(s) = d.starting.as_mut() {
+                    s.ctl.set_links(sides);
+                }
                 rearm.extend(arm_of(d));
             }
         }
         for m in rearm {
             self.send_comp(m).await;
         }
-        for (serial, (link, cfg)) in wanted {
+        for (serial, (cfg, links)) in wanted {
             if self.devs.contains_key(&serial) {
                 continue;
             }
-            info!(%serial, link, output = %cfg.output, edge = %cfg.edge, "device on the cable");
+            let at: Vec<String> = links.iter().map(|(id, l)| format!("{id}:{}/{}", l.output, l.edge)).collect();
+            info!(%serial, links = ?at, "device on the cable");
             self.devs.insert(
                 serial.clone(),
                 Dev {
-                    link,
+                    links,
                     serial: serial.clone(),
                     cfg,
                     ctl: None,
@@ -469,7 +480,9 @@ impl Daemon {
             return;
         };
         info!(%serial, "device unlinked");
-        self.send_comp(ToComp::Disarm { link: d.link }).await;
+        for (link, _) in &d.links {
+            self.send_comp(ToComp::Disarm { link: *link }).await;
+        }
         if let Some(c) = d.catch.take() {
             c.close(self.bridge.as_ref());
         }
@@ -662,7 +675,8 @@ impl Daemon {
         if !apk || d.catch.is_some() || d.no_overlay.is_some_and(|t| Instant::now() < t) {
             return;
         }
-        let Some(facing) = d.cfg.edge().map(|e| e.facing()) else {
+        // On the side of the link in use (the one the pointer came in by).
+        let Some(facing) = d.ctl.as_ref().map(|c| c.link().1.facing()) else {
             return;
         };
         if self.bridge.is_none() {
@@ -1002,11 +1016,12 @@ impl Daemon {
         if d.failed {
             return;
         }
-        let Some(edge) = d.cfg.edge() else {
+        let links = sides_of(&d.links);
+        if links.is_empty() {
             return;
-        };
+        }
         let ctl = Controller::new(LinkParams {
-            edge,
+            links,
             width: w,
             height: h,
             resist: d.cfg.resist_px() as f32,
@@ -1106,7 +1121,7 @@ impl Daemon {
             .devs
             .values()
             .find(|d| match link {
-                Some(l) => d.link == l,
+                Some(l) => d.links.iter().any(|(id, _)| *id == l),
                 None => d.ctl.as_ref().is_some_and(|c| c.visiting()),
             })
             .map(|d| d.serial.clone());
@@ -1121,8 +1136,8 @@ impl Daemon {
             return;
         };
         let outs = match m {
-            FromComp::Enter { frac, .. } => {
-                let outs = ctl.enter(frac, now);
+            FromComp::Enter { link, frac } => {
+                let outs = ctl.enter(link, frac, now);
                 self.carry_reset(&serial);
                 self.catch_down(&serial);
                 // The device may have rotated since the last visit: if so the
@@ -1280,8 +1295,8 @@ impl Daemon {
                         }
                     }
                     Out::KeyboardIdle => d.keyboard_grace = Some(Instant::now() + KEYBOARD_GRACE),
-                    Out::Return { frac } => {
-                        to_comp.push(ToComp::Return { link: d.link, frac });
+                    Out::Return { link: back, frac } => {
+                        to_comp.push(ToComp::Return { link: back, frac });
                         // Right after: a compositor that does not know it
                         // has already taken the pointer back.
                         if let Some((button, link)) = bring.take() {
@@ -1301,7 +1316,7 @@ impl Daemon {
                                 },
                             );
                             to_comp.push(ToComp::Bring {
-                                link: d.link,
+                                link: back,
                                 id,
                                 button,
                             });
@@ -1382,14 +1397,14 @@ impl Daemon {
         }
         if broken {
             warn!(%serial, "mouse process gone: device unlinked until it is plugged again");
-            let frac = self
+            let back = self
                 .devs
                 .get(serial)
                 .and_then(|d| d.ctl.as_ref())
                 .filter(|c| c.visiting())
-                .map(|_| 0.5);
-            if let (Some(frac), Some(link)) = (frac, self.devs.get(serial).map(|d| d.link)) {
-                self.send_comp(ToComp::Return { link, frac }).await;
+                .map(|c| c.link().0);
+            if let Some(link) = back {
+                self.send_comp(ToComp::Return { link, frac: 0.5 }).await;
             }
             if let Some(d) = self.devs.get_mut(serial) {
                 d.failed = true;
@@ -1397,8 +1412,10 @@ impl Daemon {
                 d.mouse = None;
                 d.keyboard = None;
                 d.keyboard_grace = None;
-                let link = d.link;
-                self.send_comp(ToComp::Disarm { link }).await;
+                let links: Vec<u8> = d.links.iter().map(|(id, _)| *id).collect();
+                for link in links {
+                    self.send_comp(ToComp::Disarm { link }).await;
+                }
             }
         }
     }
@@ -1432,15 +1449,24 @@ fn notify_saved(names: &[String]) {
     notify(&text);
 }
 
-/// Whether a device moved from `old` to `new` keeps its running session: only
-/// the stretch of the edge differs, which the device side never sees (it gets
-/// fractions of the stretch).
+/// Whether a device changed from `old` to `new` keeps its running session:
+/// only where it sits differs (its links), which the session follows.
 fn same_session(new: &DeviceLink, old: &DeviceLink) -> bool {
     DeviceLink {
+        output: old.output.clone(),
+        edge: old.edge.clone(),
         start: old.start,
         end: old.end,
+        links: old.links.clone(),
+        peer: old.peer.clone(),
+        rest: old.rest.clone(),
         ..new.clone()
     } == *old
+}
+
+/// The links as the session sees them: id and desktop edge.
+fn sides_of(links: &[(u8, EdgeLink)]) -> Vec<(u8, wire::Edge)> {
+    links.iter().filter_map(|(id, l)| Some((*id, l.edge()?))).collect()
 }
 
 /// What the compositor needs to cross into `d`: the edge, then the push.
@@ -1450,25 +1476,27 @@ fn arm_of(d: &Dev) -> Vec<ToComp> {
     if d.failed || d.ctl.is_none() {
         return Vec::new();
     }
-    let (Some(edge), Some(span)) = (d.cfg.edge(), d.cfg.span()) else {
-        return Vec::new();
-    };
     let (px, min_ms, gap_ms) = d.cfg.push();
-    vec![
-        ToComp::Arm {
-            link: d.link,
+    let mut out = Vec::new();
+    for (link, l) in &d.links {
+        let (Some(edge), Some(span)) = (l.edge(), l.span()) else {
+            continue;
+        };
+        out.push(ToComp::Arm {
+            link: *link,
             edge,
             resist_px: px,
-            output: d.cfg.output.clone(),
+            output: l.output.clone(),
             span,
-        },
-        ToComp::PushRule {
-            link: d.link,
+        });
+        out.push(ToComp::PushRule {
+            link: *link,
             min_ms,
             gap_ms,
-            drag_px: d.cfg.resist_px(),
-        },
-    ]
+            drag_px: d.cfg.resist_px_on(l),
+        });
+    }
+    out
 }
 
 #[cfg(test)]
