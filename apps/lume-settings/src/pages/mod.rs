@@ -81,6 +81,9 @@ impl Ctx {
 /// The Window Switcher page's live preview (the bar's switcher, in miniature).
 pub mod switcher_preview;
 
+/// Keyboard pointer speeds (`tuning.toml`), shown on the Mouse page.
+pub mod free_pointer;
+
 macro_rules! pages {
     ($($variant:ident => $module:ident),* $(,)?) => {
         $(pub mod $module;)*
