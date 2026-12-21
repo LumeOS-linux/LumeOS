@@ -91,14 +91,44 @@ impl LeaveReason {
     }
 }
 
+/// Stretch of an edge, in 1/10000 of its length from its top or left end.
+/// The whole edge goes on the wire as the original `Arm` frame, which every
+/// compositor knows; a part of it needs `ArmSpan`, which an older compositor
+/// skips (that device then never arms: nothing crosses where it should not).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub start: u16,
+    pub end: u16,
+}
+
+pub const SPAN_ONE: u16 = 10_000;
+
+impl Span {
+    pub const FULL: Self = Self {
+        start: 0,
+        end: SPAN_ONE,
+    };
+
+    pub fn is_full(self) -> bool {
+        self == Self::FULL
+    }
+
+    /// `start < end <= 10000`, as the compositor demands.
+    pub fn valid(self) -> bool {
+        self.start < self.end && self.end <= SPAN_ONE
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToComp {
-    /// Pushing past `edge` of `output` by `resist_px` hands control to `link`.
+    /// Pushing past `edge` of `output` by `resist_px` hands control to `link`,
+    /// only within `span` of that edge (see [`Span`]).
     Arm {
         link: u8,
         edge: Edge,
         resist_px: u16,
         output: String,
+        span: Span,
     },
     Disarm {
         link: u8,
@@ -145,6 +175,7 @@ pub enum FromComp {
 const K_ARM: u8 = 0x01;
 const K_DISARM: u8 = 0x02;
 const K_RETURN: u8 = 0x03;
+const K_ARM_SPAN: u8 = 0x04;
 const K_ENTER: u8 = 0x81;
 const K_MOTION: u8 = 0x82;
 const K_BUTTON: u8 = 0x83;
@@ -174,12 +205,20 @@ impl ToComp {
                 edge,
                 resist_px,
                 output,
+                span,
             } => {
                 let name = &output.as_bytes()[..output.len().min(500)];
                 let mut p = vec![*link, *edge as u8];
                 p.extend_from_slice(&resist_px.to_le_bytes());
-                p.extend_from_slice(name);
-                frame(out, K_ARM, &p);
+                if span.is_full() {
+                    p.extend_from_slice(name);
+                    frame(out, K_ARM, &p);
+                } else {
+                    p.extend_from_slice(&span.start.to_le_bytes());
+                    p.extend_from_slice(&span.end.to_le_bytes());
+                    p.extend_from_slice(name);
+                    frame(out, K_ARM_SPAN, &p);
+                }
             }
             Self::Disarm { link } => frame(out, K_DISARM, &[*link]),
             Self::Return { link, frac } => {
@@ -333,6 +372,17 @@ impl ToComp {
                 edge: Edge::from_u8(*p.get(1)?)?,
                 resist_px: u16::from_le_bytes(p.get(2..4)?.try_into().ok()?),
                 output: String::from_utf8(p.get(4..)?.to_vec()).ok()?,
+                span: Span::FULL,
+            },
+            K_ARM_SPAN => Self::Arm {
+                link: *p.first()?,
+                edge: Edge::from_u8(*p.get(1)?)?,
+                resist_px: u16::from_le_bytes(p.get(2..4)?.try_into().ok()?),
+                span: Span {
+                    start: u16::from_le_bytes(p.get(4..6)?.try_into().ok()?),
+                    end: u16::from_le_bytes(p.get(6..8)?.try_into().ok()?),
+                },
+                output: String::from_utf8(p.get(8..)?.to_vec()).ok()?,
             },
             K_DISARM => Self::Disarm { link: *p.first()? },
             K_RETURN => Self::Return {
@@ -368,9 +418,24 @@ mod tests {
                 link: 1,
                 edge: Edge::Right,
                 resist_px: 24,
-                output: "DP-1".into()
+                output: "DP-1".into(),
+                span: Span::FULL,
             }),
             [9, 0, 0x01, 1, 1, 24, 0, b'D', b'P', b'-', b'1']
+        );
+        // Lower half of the right edge (5000..10000 = 0x1388..0x2710).
+        assert_eq!(
+            enc_to(&ToComp::Arm {
+                link: 2,
+                edge: Edge::Right,
+                resist_px: 24,
+                output: "DP-1".into(),
+                span: Span {
+                    start: 5000,
+                    end: 10_000
+                },
+            }),
+            [13, 0, 0x04, 2, 1, 24, 0, 0x88, 0x13, 0x10, 0x27, b'D', b'P', b'-', b'1']
         );
         assert_eq!(enc_to(&ToComp::Disarm { link: 1 }), [2, 0, 0x02, 1]);
         assert_eq!(
@@ -427,6 +492,17 @@ mod tests {
                 edge: Edge::Bottom,
                 resist_px: 40,
                 output: "eDP-1".into(),
+                span: Span::FULL,
+            },
+            ToComp::Arm {
+                link: 4,
+                edge: Edge::Top,
+                resist_px: 40,
+                output: "HDMI-A-1".into(),
+                span: Span {
+                    start: 0,
+                    end: 2500,
+                },
             },
             ToComp::Disarm { link: 3 },
             ToComp::Return {

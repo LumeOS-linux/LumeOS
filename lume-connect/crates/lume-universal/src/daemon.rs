@@ -227,7 +227,7 @@ struct Daemon {
 /// configuration it only waits for SIGHUP (nothing else runs, adb included).
 pub async fn run(opts: Options) -> std::io::Result<()> {
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    while !Config::load(&opts.config).is_ok_and(|c| c.universal_links().next().is_some()) {
+    while !Config::load(&opts.config).is_ok_and(|c| !c.universal_links().is_empty()) {
         info!(config = %opts.config.display(), "no device linked: waiting for SIGHUP");
         hup.recv().await;
     }
@@ -297,10 +297,17 @@ impl Daemon {
         best
     }
 
+    /// Only what changed is redone: moving one device in Settings must not
+    /// tear down the others. A device that failed gets a fresh try.
     async fn reload(&mut self) {
         info!("configuration reloaded");
-        let serials: Vec<String> = self.devs.keys().cloned().collect();
-        for s in serials {
+        let failed: Vec<String> = self
+            .devs
+            .iter()
+            .filter(|(_, d)| d.failed)
+            .map(|(s, _)| s.clone())
+            .collect();
+        for s in failed {
             self.drop_dev(&s).await;
         }
         let list = std::mem::take(&mut self.on_cable);
@@ -315,17 +322,36 @@ impl Daemon {
         });
         let wanted: HashMap<String, (u8, DeviceLink)> = cfg
             .universal_links()
+            .into_iter()
             .filter(|(_, l)| self.on_cable.iter().any(|d| d.serial == l.serial))
             .map(|(id, l)| (l.serial.clone(), (id, l.clone())))
             .collect();
         let gone: Vec<String> = self
             .devs
             .iter()
-            .filter(|(s, d)| wanted.get(*s).is_none_or(|(id, l)| *id != d.link || *l != d.cfg))
+            .filter(|(s, d)| {
+                wanted
+                    .get(*s)
+                    .is_none_or(|(id, l)| *id != d.link || !same_session(l, &d.cfg))
+            })
             .map(|(s, _)| s.clone())
             .collect();
         for s in gone {
             self.drop_dev(&s).await;
+        }
+        // Slid along its edge (Settings > Displays): the device keeps its
+        // session, the compositor only gets the new stretch.
+        let mut rearm = Vec::new();
+        for (serial, (_, l)) in &wanted {
+            if let Some(d) = self.devs.get_mut(serial)
+                && d.cfg != *l
+            {
+                d.cfg = l.clone();
+                rearm.extend(arm_of(d));
+            }
+        }
+        for m in rearm {
+            self.send_comp(m).await;
         }
         for (serial, (link, cfg)) in wanted {
             if self.devs.contains_key(&serial) {
@@ -996,6 +1022,17 @@ impl Daemon {
     }
 }
 
+/// Whether a device moved from `old` to `new` keeps its running session: only
+/// the stretch of the edge differs, which the device side never sees (it gets
+/// fractions of the stretch).
+fn same_session(new: &DeviceLink, old: &DeviceLink) -> bool {
+    DeviceLink {
+        start: old.start,
+        end: old.end,
+        ..new.clone()
+    } == *old
+}
+
 fn arm_of(d: &Dev) -> Option<ToComp> {
     if d.failed || d.ctl.is_none() {
         return None;
@@ -1005,6 +1042,7 @@ fn arm_of(d: &Dev) -> Option<ToComp> {
         edge: d.cfg.edge()?,
         resist_px: d.cfg.resist.clamp(crate::config::MIN_RESIST, crate::config::MAX_RESIST),
         output: d.cfg.output.clone(),
+        span: d.cfg.span()?,
     })
 }
 
@@ -1017,8 +1055,17 @@ mod tests {
 
     async fn read_to_comp(s: &mut UnixStream, buf: &mut Vec<u8>) -> ToComp {
         loop {
-            let frames = wire::split_frames(buf).unwrap();
-            if let Some((k, p)) = frames.into_iter().next() {
+            let mut frames = wire::split_frames(buf).unwrap().into_iter();
+            if let Some((k, p)) = frames.next() {
+                // Frames that came in the same read wait for the next call.
+                let mut rest = Vec::new();
+                for (k, p) in frames {
+                    rest.extend_from_slice(&((p.len() + 1) as u16).to_le_bytes());
+                    rest.push(k);
+                    rest.extend_from_slice(&p);
+                }
+                rest.append(buf);
+                *buf = rest;
                 return ToComp::decode(k, &p).unwrap();
             }
             let mut chunk = [0u8; 256];
@@ -1127,7 +1174,7 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
         let opts = Options {
             comp_socket: sock,
-            config: cfg_path,
+            config: cfg_path.clone(),
             // The fake compositor is this test binary.
             comp_exes: vec![std::env::current_exe().unwrap()],
         };
@@ -1144,7 +1191,8 @@ mod tests {
                 link: 1,
                 edge: Edge::Right,
                 resist_px: 24,
-                output: "Virtual-1".into()
+                output: "Virtual-1".into(),
+                span: crate::wire::Span::FULL,
             }
         );
         send(&mut s, FromComp::Enter { link: 1, frac: 0.5 }).await;
@@ -1177,6 +1225,25 @@ mod tests {
             },
         )
         .await;
+        // Slid down the edge in Settings: the same session, a new stretch.
+        std::fs::write(
+            &cfg_path,
+            r#"{"devices":[{"serial":"R52T","output":"Virtual-1","edge":"right","start":50},{"serial":"DEAD","output":"Virtual-1","edge":"left"}]}"#,
+        )
+        .unwrap();
+        // SAFETY: plain libc call; `run` handles SIGHUP.
+        unsafe { libc::raise(libc::SIGHUP) };
+        loop {
+            match read_to_comp(&mut s, &mut buf).await {
+                ToComp::Arm { link: 1, span, .. } => {
+                    assert_eq!(span, crate::wire::Span { start: 5000, end: 10_000 });
+                    break;
+                }
+                // DEAD (failed) gets a fresh try, and fails again.
+                ToComp::Disarm { link: 2 } => {}
+                other => panic!("expected the stretch re-armed, got {other:?}"),
+            }
+        }
         tokio::time::sleep(Duration::from_millis(150)).await;
         daemon.abort();
 
