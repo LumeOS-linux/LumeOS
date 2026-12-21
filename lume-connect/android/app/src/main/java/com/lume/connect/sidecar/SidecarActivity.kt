@@ -62,6 +62,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
@@ -72,6 +73,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -105,6 +109,11 @@ class SidecarActivity : ComponentActivity() {
     private lateinit var inputController: SidecarInputController
     private var connectParams: SidecarConnectParams? = null
     private var videoContainerView: SidecarSurfaceView? = null
+    /** Whether the desktop is shown: before, and after it fails, a pen hovers the app's screen. */
+    @Volatile
+    private var streamConnected = false
+    /** Where the app's own controls are over the desktop, in window pixels. */
+    private val penHoverBlockers = HashMap<String, android.graphics.Rect>()
     private var casRenderer: SidecarCasRenderer? = null
     private var directDisplaySurface: Surface? = null
     private var lastViewportW: Int = 1
@@ -251,7 +260,11 @@ class SidecarActivity : ComponentActivity() {
                 pinSkipped = pinSkipped,
                 pinHintSeen = { hintSeen("pin_hint_seen") },
                 onRawKeyboard = { toggleRawKeyboard() },
-                lockHintSeen = { lockHintSeen() }
+                lockHintSeen = { lockHintSeen() },
+                onConnectedChanged = { connected -> streamConnected = connected },
+                onHoverBlocker = { key, rect ->
+                    if (rect == null) penHoverBlockers.remove(key) else penHoverBlockers[key] = rect
+                }
             )
         }
     }
@@ -304,10 +317,6 @@ class SidecarActivity : ComponentActivity() {
         if (locked.value) SamsungSystemKeys.request(this, true)
     }
 
-    override fun onStop() {
-        if (locked.value) SamsungSystemKeys.request(this, false)
-        super.onStop()
-    }
 
     /**
      * Turns "Prender no Sidecar" on or off. Off by the user only through the held lock button; off
@@ -431,9 +440,48 @@ class SidecarActivity : ComponentActivity() {
         return seen
     }
 
+    /**
+     * The pen hovering is taken here, before the views: Compose doesn't reliably hand hover to an
+     * Android view inside it, and a pen whose hover never arrives shows up on the desktop only
+     * when it touches, then stays near forever. Touches go the usual way, to the view.
+     */
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        val view = videoContainerView
+        if (view != null && ::inputController.isInitialized && inputController.isStylusHover(ev)) {
+            val x = ev.x.toInt()
+            val y = ev.y.toInt()
+            if (!streamConnected || penHoverBlockers.values.any { it.contains(x, y) }) {
+                // Over the sidebar, the keyboard bar or the screen of a failed connection the pen
+                // hovers the app, not the desktop: there it went away.
+                inputController.penLeft()
+                return super.dispatchGenericMotionEvent(ev)
+            }
+            val at = IntArray(2)
+            view.getLocationInWindow(at)
+            val local = MotionEvent.obtain(ev)
+            local.offsetLocation(-at[0].toFloat(), -at[1].toFloat())
+            try {
+                inputController.onHoverEvent(local)
+            } finally {
+                local.recycle()
+            }
+            return true
+        }
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    override fun onStop() {
+        // Home, recents, the screen off: the pen doesn't stay near on the desktop meanwhile,
+        // and Samsung gets its system keys back until the Sidecar is in front again.
+        if (::inputController.isInitialized) inputController.release()
+        if (locked.value) SamsungSystemKeys.request(this, false)
+        super.onStop()
+    }
+
     override fun onDestroy() {
         // Leaving for good (not a recreation): let go first, so no pin outlives the Sidecar unasked.
         if (isFinishing) letGo("finishing")
+        if (::inputController.isInitialized) inputController.release()
         client?.close()
         client = null
         casRenderer?.stop()
@@ -655,6 +703,21 @@ private class SidecarSurfaceView(
     }
 }
 
+/**
+ * A control of the app over the desktop: a pen hovering it hovers the app, not the desktop (see
+ * `SidecarActivity.dispatchGenericMotionEvent`). Reports where it is, and that it went.
+ */
+private fun Modifier.penHoverBlocker(
+    key: String,
+    report: (String, android.graphics.Rect?) -> Unit
+): Modifier = composed {
+    DisposableEffect(key) { onDispose { report(key, null) } }
+    onGloballyPositioned { coords ->
+        val b = coords.boundsInWindow()
+        report(key, android.graphics.Rect(b.left.toInt(), b.top.toInt(), b.right.toInt(), b.bottom.toInt()))
+    }
+}
+
 @Composable
 private fun SidecarScreen(
     client: SidecarClient,
@@ -673,7 +736,9 @@ private fun SidecarScreen(
     leftPinned: MutableState<Boolean>,
     pinHintSeen: () -> Boolean,
     onRawKeyboard: () -> Boolean,
-    lockHintSeen: () -> Boolean
+    lockHintSeen: () -> Boolean,
+    onConnectedChanged: (Boolean) -> Unit,
+    onHoverBlocker: (String, android.graphics.Rect?) -> Unit
 ) {
     val stats by client.stats.collectAsState()
     val isLocked by locked
@@ -681,6 +746,7 @@ private fun SidecarScreen(
     var rawKeyboard by remember { mutableStateOf(false) }
     var lockHint by remember { mutableStateOf(false) }
     var pinHint by remember { mutableStateOf(false) }
+    LaunchedEffect(stats.connected) { onConnectedChanged(stats.connected) }
     val isLeftPinned by leftPinned
     LaunchedEffect(isLocked) {
         // However it was let go (held, closed, PC gone), the locked-only bits go with it.
@@ -835,6 +901,7 @@ private fun SidecarScreen(
                     .clip(CircleShape)
                     .background(Color.White.copy(alpha = 0.28f))
                     .border(0.5.dp, Color.White.copy(alpha = 0.45f), CircleShape)
+                    .penHoverBlocker("handle", onHoverBlocker)
                     .clickable { sidebarOpen = true }
             )
         }
@@ -850,6 +917,7 @@ private fun SidecarScreen(
         ) {
             Column(
                 modifier = Modifier
+                    .penHoverBlocker("sidebar", onHoverBlocker)
                     .width(66.dp)
                     .clip(RoundedCornerShape(22.dp))
                     .background(Color(0xDD111419))
@@ -966,6 +1034,7 @@ private fun SidecarScreen(
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
+                    .penHoverBlocker("keyboard", onHoverBlocker)
                     .fillMaxWidth()
                     .background(Color(0xEB101318))
                     .border(0.6.dp, Color.White.copy(alpha = 0.14f))
@@ -1015,7 +1084,8 @@ private fun SidecarScreen(
                 pinned = isPinned,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(top = 10.dp, end = 12.dp),
+                    .padding(top = 10.dp, end = 12.dp)
+                    .penHoverBlocker("lock", onHoverBlocker),
                 onLetGo = {
                     rawKeyboard = false
                     lockHint = false
