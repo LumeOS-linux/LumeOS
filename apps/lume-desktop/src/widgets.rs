@@ -282,19 +282,21 @@ pub const MARGIN: f32 = glass::MARGIN as f32;
 /// every side. (The desktop draws its cards with [`lifted`].)
 #[allow(dead_code)]
 pub fn view<'a, M: Clone + 'static>(kind: Kind, span: Span, d: &Data) -> Element<'a, M> {
-    lifted(kind, span, d, 0.0)
+    lifted(kind, span, d, None)
 }
 
 /// [`view`], picked up `lift` of the way (0 at rest, 1 up): the deeper
-/// shadow of [`glass::lift_shadow`] that much opaque under it.
-pub fn lifted<'a, M: Clone + 'static>(kind: Kind, span: Span, d: &Data, lift: f32) -> Element<'a, M> {
+/// shadow of [`glass::lift_shadow`] that much opaque under it. A card that
+/// can be picked up has it even at 0, unseen: so it is drawn already when
+/// the card rises, not in that first frame.
+pub fn lifted<'a, M: Clone + 'static>(kind: Kind, span: Span, d: &Data, lift: Option<f32>) -> Element<'a, M> {
     let size = span.size();
     let material = d.material();
     let card = card(f64::from(size.width), f64::from(size.height), d.palette.dark, material);
     let (base, pieces) = content(kind, span, d, material);
     let (vw, vh) = (size.width + 2.0 * MARGIN, size.height + 2.0 * MARGIN);
     let mut layers: Vec<Element<'a, M>> = Vec::with_capacity(3 + pieces.len());
-    if lift > 0.0 {
+    if let Some(lift) = lift {
         let dark = material.map_or(d.palette.dark, |m| m.dark());
         let look = if material.is_some() { &glass::M } else { &glass::A };
         let key = (size.width as u32, size.height as u32, dark, look.material);
@@ -305,7 +307,7 @@ pub fn lifted<'a, M: Clone + 'static>(kind: Kind, span: Span, d: &Data, lift: f3
                 })
                 .clone()
         });
-        layers.push(widget::svg(shadow).width(vw).height(vh).opacity(lift.min(1.0)).into());
+        layers.push(widget::svg(shadow).width(vw).height(vh).opacity(lift.clamp(0.0, 1.0)).into());
     }
     layers.push(widget::svg(card).width(vw).height(vh).into());
     layers.push(widget::svg(base).width(vw).height(vh).into());

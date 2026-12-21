@@ -2686,7 +2686,7 @@ impl Desktop {
         let lift = c.lift.map_or(0.0, |l| l.amount(now));
         let mut layers: Vec<Element<'a, Message>> = vec![
             widget::Space::new().width(c.area.width).height(c.area.height).into(),
-            pin(widgets::lifted(w.kind, w.span, &data, lift)).position(at - shadow).into(),
+            pin(widgets::lifted(w.kind, w.span, &data, Some(lift))).position(at - shadow).into(),
         ];
         if self.editing.is_some() {
             let badge = square(badge_center(Rectangle::new(at, rect.size())), BADGE);
