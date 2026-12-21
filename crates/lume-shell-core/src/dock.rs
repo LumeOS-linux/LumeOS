@@ -308,7 +308,24 @@ pub struct DockConfig {
     pub edge_barrier: EdgeBarrier,
     /// Show the built-in Launchpad (all-apps horizontal grid) icon in the Dock.
     pub show_launchpad: bool,
+    /// How opaque the plate is: the Dock's exception to Shell transparency
+    /// (Settings > Window Decorations), clearer than the rest of the shell,
+    /// as the owner's macOS reference (21/12).
+    pub transparency: f32,
+    /// How strong the glass behind the plate is, in the compositor's steps:
+    /// weaker than the shell's, as that reference.
+    pub blur_strength: u8,
 }
+
+/// The plate's opacity unless Settings says otherwise: the owner's macOS
+/// reference, measured (21/12).
+pub const TRANSPARENCY_DEFAULT: f32 = 0.335;
+/// The clearest the plate gets: below this the icons float on nothing.
+pub const TRANSPARENCY_MIN: f32 = 0.2;
+/// The glass behind the plate unless Settings says otherwise (sigma 6.8 in
+/// lume-comp), and the range Settings offers.
+pub const BLUR_STRENGTH_DEFAULT: u8 = 2;
+pub const BLUR_STRENGTH_MAX: u8 = 10;
 
 impl Default for DockConfig {
     fn default() -> Self {
@@ -334,6 +351,8 @@ impl Default for DockConfig {
             edge_dwell_ms: 80,
             edge_barrier: EdgeBarrier::Soft,
             show_launchpad: true,
+            transparency: TRANSPARENCY_DEFAULT,
+            blur_strength: BLUR_STRENGTH_DEFAULT,
         }
     }
 }
@@ -379,6 +398,8 @@ impl DockConfig {
             edge_dwell_ms: (s.f64("dock_edge_dwell_ms", f64::from(d.edge_dwell_ms)) as u32).clamp(30, 260),
             edge_barrier: EdgeBarrier::from_key(s.str("dock_edge_barrier", d.edge_barrier.as_key())),
             show_launchpad: s.bool("dock_show_launchpad", d.show_launchpad),
+            transparency: (s.f64("dock_transparency", f64::from(d.transparency)) as f32).clamp(TRANSPARENCY_MIN, 1.0),
+            blur_strength: s.i64("dock_blur_strength", i64::from(d.blur_strength)).clamp(1, i64::from(BLUR_STRENGTH_MAX)) as u8,
         }
     }
 }
@@ -850,10 +871,12 @@ fn save_favorites_at(path: &Path, keys: &[String]) -> Result<(), store::Error> {
 
 // ---- where the icons sit ----
 
-pub const GAP: f32 = 8.0;
+pub const GAP: f32 = 13.0;
 pub const PAD_X: f32 = 12.0;
-/// The room the separator takes, its line in the middle.
-pub const SEPARATOR: f32 = 17.0;
+/// The room the separator takes, its line in the middle. With GAP, a third
+/// of an icon between two and three quarters across a separator: the owner's
+/// macOS reference (21/12).
+pub const SEPARATOR: f32 = 15.0;
 // The owner's pick, "macOS" in docs/laboratorio-de-animacoes.html.
 /// How far the magnifying glass reaches on each side, from the pointer to an
 /// icon's centre, in icons (one and a gap): the owner's macOS reference,

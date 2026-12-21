@@ -18,7 +18,7 @@ use super::Ctx;
 use crate::color_picker::{PickerMsg, PickerState};
 use crate::look::{Look, parse_hex};
 use crate::widgets::{FONT_ROW, FONT_SUB, RADIUS_TOOLBAR, SLIDER_COMPACT_W, card, page, row, slider, switch_row};
-use lume_shell_core::hypr;
+use lume_shell_core::{dock, hypr};
 use lume_shell_core::monitors::lume_wm;
 
 /// The accent swatches (the QML's list, in its order).
@@ -54,6 +54,9 @@ pub struct Page {
     /// The transparency slider while dragged (written on release).
     transparency: Option<f32>,
     blur_level: Option<f32>,
+    /// The Dock's exception to Shell transparency and its blur, while dragged.
+    dock_transparency: Option<f32>,
+    dock_blur: Option<f32>,
     cursor_sizes: Vec<String>,
     picker: Option<PickerState>,
 }
@@ -73,6 +76,10 @@ pub enum Msg {
     BlurWindows(bool),
     BlurLevel(f32),
     BlurLevelDone,
+    DockTransparency(f32),
+    DockTransparencyDone,
+    DockBlur(f32),
+    DockBlurDone,
     UiFont(usize),
     MonoFont(usize),
     TextSize(f32),
@@ -330,6 +337,8 @@ impl Page {
             hex: ctx.store.str("accent", "").to_string(),
             transparency: None,
             blur_level: None,
+            dock_transparency: None,
+            dock_blur: None,
             cursor_sizes: CURSOR_SIZES.iter().map(u32::to_string).collect(),
             picker: None,
         };
@@ -418,6 +427,24 @@ impl Page {
             Msg::BlurLevel(v) => {
                 if !BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp() {
                     self.blur_level = Some(v);
+                }
+            }
+            Msg::DockTransparency(v) => self.dock_transparency = Some(v),
+            Msg::DockTransparencyDone => {
+                if let Some(v) = self.dock_transparency.take() {
+                    let opacity = ((1.0 - f64::from(v) / 100.0).clamp(f64::from(dock::TRANSPARENCY_MIN), 1.0) * 100.0).round() / 100.0;
+                    if (opacity - ctx.store.f64("dock_transparency", f64::from(dock::TRANSPARENCY_DEFAULT))).abs() > 0.001 {
+                        ctx.set("dock_transparency", json!(opacity));
+                    }
+                }
+            }
+            Msg::DockBlur(v) => self.dock_blur = Some(v),
+            Msg::DockBlurDone => {
+                if let Some(v) = self.dock_blur.take() {
+                    let level = v.round().clamp(1.0, f32::from(dock::BLUR_STRENGTH_MAX)) as i64;
+                    if level != ctx.store.i64("dock_blur_strength", i64::from(dock::BLUR_STRENGTH_DEFAULT)) {
+                        ctx.set("dock_blur_strength", json!(level));
+                    }
                 }
             }
             Msg::BlurLevelDone => {
@@ -620,9 +647,32 @@ impl Page {
             } else {
                 rows.push(slider_row(
                     "Shell transparency",
-                    Some("Topbar, pills, popups, control center, launcher and dock"),
+                    Some("Topbar, pills, popups, control center and launcher"),
                     format!("{}%", transparency.round()),
                     slider(0.0..=50.0, transparency, 1.0, Msg::Transparency, Some(Msg::TransparencyDone), look),
+                    look,
+                ));
+            }
+            // The Dock's exception: clearer than the rest of the shell, with a
+            // lighter frost, as the owner's macOS reference (21/12).
+            let dock_cfg = dock::DockConfig::from_store(store);
+            let dock_transparency =
+                self.dock_transparency.unwrap_or(((1.0 - dock_cfg.transparency) * 100.0).round());
+            let dock_max = ((1.0 - dock::TRANSPARENCY_MIN) * 100.0).round();
+            rows.push(slider_row(
+                "Dock transparency",
+                Some("The Dock's own, apart from the rest of the shell"),
+                format!("{}%", dock_transparency.round()),
+                slider(0.0..=dock_max, dock_transparency, 1.0, Msg::DockTransparency, Some(Msg::DockTransparencyDone), look),
+                look,
+            ));
+            if blur {
+                let dock_blur = self.dock_blur.unwrap_or(f32::from(dock_cfg.blur_strength));
+                rows.push(slider_row(
+                    "Dock blur",
+                    Some("How much the Dock frosts what is behind it"),
+                    format!("{}%", dock_blur.round() * 10.0),
+                    slider(1.0..=f32::from(dock::BLUR_STRENGTH_MAX), dock_blur, 1.0, Msg::DockBlur, Some(Msg::DockBlurDone), look),
                     look,
                 ));
             }
