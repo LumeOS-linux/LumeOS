@@ -13,7 +13,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::protocol::{
     DiveAbortReason, DiveInputOp, DiveLeaseSnapshot, DiveMode, TouchGesture, WmAction, WmEvent,
-    WmRequest, WmResponse, WmState,
+    WmLayerGeometry, WmRequest, WmResponse, WmState,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -449,7 +449,108 @@ async fn send_request_at(path: &Path, req: &WmRequest) -> io::Result<WmResponse>
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "lume-comp IPC request timed out"))?
 }
 
+/// Reply to [`WmRequest::LayerGeometry`].
+#[derive(Debug, serde::Deserialize)]
+struct LayerGeometryReply {
+    ok: bool,
+    #[serde(default)]
+    layer: Option<WmLayerGeometry>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Where the layer surface of `namespace` is, from the default `lume-comp` socket.
+pub fn layer_geometry_blocking(namespace: &str) -> io::Result<WmLayerGeometry> {
+    layer_geometry_blocking_at(&socket_path(), namespace)
+}
+
+/// Where the layer surface of `namespace` is, from `path`.
+pub fn layer_geometry_blocking_at(path: &Path, namespace: &str) -> io::Result<WmLayerGeometry> {
+    let line = request_line_blocking_at(path, &WmRequest::LayerGeometry { namespace: namespace.to_string() })?;
+    layer_geometry_from(&line)
+}
+
+/// Where the layer surface of `namespace` is, from the default `lume-comp` socket (async).
+pub async fn layer_geometry(namespace: &str) -> io::Result<WmLayerGeometry> {
+    Connection::open().await?.layer_geometry(namespace).await
+}
+
+fn layer_geometry_from(line: &str) -> io::Result<WmLayerGeometry> {
+    let reply: LayerGeometryReply = serde_json::from_str(line.trim())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid lume-comp response: {e}")))?;
+    match (reply.ok, reply.layer) {
+        (true, Some(layer)) => Ok(layer),
+        (_, _) => Err(io::Error::other(reply.error.unwrap_or_else(|| "lume-comp layer_geometry failed".into()))),
+    }
+}
+
+/// A connection to `lume-comp` kept open, one request after the other. What is asked on it that
+/// lasts (a layer surface kept out of captures) lasts as long as it is open.
+pub struct Connection {
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: tokio::net::unix::OwnedWriteHalf,
+}
+
+impl Connection {
+    /// Opens one to the default `lume-comp` socket.
+    pub async fn open() -> io::Result<Self> {
+        Self::open_at(&socket_path()).await
+    }
+
+    pub async fn open_at(path: &Path) -> io::Result<Self> {
+        let stream = tokio::time::timeout(IO_TIMEOUT, UnixStream::connect(path))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "lume-comp did not answer"))??;
+        let (reader, writer) = stream.into_split();
+        Ok(Connection { reader: BufReader::new(reader), writer })
+    }
+
+    async fn request_line(&mut self, req: &WmRequest) -> io::Result<String> {
+        let mut payload = serde_json::to_string(req).map_err(io::Error::other)?;
+        payload.push('\n');
+        tokio::time::timeout(IO_TIMEOUT, async {
+            self.writer.write_all(payload.as_bytes()).await?;
+            let mut line = String::new();
+            if self.reader.read_line(&mut line).await? == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "lume-comp closed socket before responding",
+                ));
+            }
+            Ok(line)
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "lume-comp IPC request timed out"))?
+    }
+
+    /// Sends a [`WmAction`] and checks the acknowledgement.
+    pub async fn send_action(&mut self, action: WmAction) -> io::Result<()> {
+        let line = self.request_line(&WmRequest::Action { action }).await?;
+        let resp: WmResponse = serde_json::from_str(line.trim())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid lume-comp response: {e}")))?;
+        if resp.ok {
+            Ok(())
+        } else {
+            Err(io::Error::other(resp.error.unwrap_or_else(|| "lume-comp action failed".into())))
+        }
+    }
+
+    /// Where this process's layer surface of `namespace` is.
+    pub async fn layer_geometry(&mut self, namespace: &str) -> io::Result<WmLayerGeometry> {
+        let line = self
+            .request_line(&WmRequest::LayerGeometry { namespace: namespace.to_string() })
+            .await?;
+        layer_geometry_from(&line)
+    }
+}
+
 fn send_request_blocking_at(path: &Path, req: &WmRequest) -> io::Result<WmResponse> {
+    let line = request_line_blocking_at(path, req)?;
+    serde_json::from_str::<WmResponse>(line.trim())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid lume-comp response: {e}")))
+}
+
+fn request_line_blocking_at(path: &Path, req: &WmRequest) -> io::Result<String> {
     let mut payload = serde_json::to_string(req).map_err(io::Error::other)?;
     payload.push('\n');
 
@@ -468,8 +569,7 @@ fn send_request_blocking_at(path: &Path, req: &WmRequest) -> io::Result<WmRespon
             "lume-comp closed socket before responding",
         ));
     }
-    serde_json::from_str::<WmResponse>(line.trim())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid lume-comp response: {e}")))
+    Ok(line)
 }
 
 /// Live compositor event relevant to Lume Dive.
@@ -743,6 +843,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_connection_asks_one_thing_after_the_other_on_the_same_socket() {
+        let sock = temp_sock("conn");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            // One connection only: everything has to come on it.
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut lines = BufReader::new(r).lines();
+            let mut seen = Vec::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: WmRequest = serde_json::from_str(&line).unwrap();
+                let reply = match &req {
+                    WmRequest::LayerGeometry { namespace } => format!(
+                        r#"{{"ok":true,"layer":{{"namespace":"{namespace}","output":"V-2","x":164,"y":202,"width":900,"height":824,"scale":1.5}}}}"#
+                    ),
+                    WmRequest::Action { action: WmAction::SetLayerCaptureHidden { hidden: false, .. } } => {
+                        r#"{"ok":false,"error":"refused: test"}"#.to_string()
+                    }
+                    _ => r#"{"ok":true}"#.to_string(),
+                };
+                seen.push(req);
+                w.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+            seen
+        });
+
+        let mut conn = Connection::open_at(&sock).await.unwrap();
+        conn.send_action(WmAction::SetLayerCaptureHidden { namespace: "lume_plume".into(), hidden: true })
+            .await
+            .unwrap();
+        let geo = conn.layer_geometry("lume_plume").await.unwrap();
+        assert_eq!((geo.output.as_str(), geo.x, geo.y, geo.scale), ("V-2", 164, 202, 1.5));
+        let refused = conn
+            .send_action(WmAction::SetLayerCaptureHidden { namespace: "lume_plume".into(), hidden: false })
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("refused"));
+        drop(conn);
+        assert_eq!(srv.await.unwrap().len(), 3);
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
     async fn mock_unix_socket_snapshot_and_action_roundtrip() {
         let sock = temp_sock("snap-act");
         let _ = std::fs::remove_file(&sock);
@@ -777,7 +921,8 @@ mod tests {
                         WmRequest::Subscribe
                         | WmRequest::DiveAcquire { .. }
                         | WmRequest::DiveRelease { .. }
-                        | WmRequest::DiveInput { .. } => {
+                        | WmRequest::DiveInput { .. }
+                        | WmRequest::LayerGeometry { .. } => {
                             WmResponse { ok: false, state: None, lease_id: None, error: Some("unexpected".into()) }
                         }
                     };
@@ -879,7 +1024,8 @@ mod tests {
                         WmRequest::Action { .. }
                         | WmRequest::DiveAcquire { .. }
                         | WmRequest::DiveRelease { .. }
-                        | WmRequest::DiveInput { .. } => {}
+                        | WmRequest::DiveInput { .. }
+                        | WmRequest::LayerGeometry { .. } => {}
                     }
                 });
             }
