@@ -2260,16 +2260,26 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for Arrange {
         let hand = self.hand.0.borrow().clone();
         let size = bounds.size();
         // Smooth edges: the whole scene (both passes) as one image, on the
-        // Under canvas; the Over one only takes the events.
-        if art::raster_available() {
+        // Under canvas; the Over one only takes the events. Dragged, as paths.
+        let moving = match &hand.held {
+            Some(Held::Device { moved, .. } | Held::Link { moved, .. }) => *moved,
+            Some(Held::End { .. } | Held::Pull { .. }) => true,
+            None => false,
+        };
+        if moving {
+            state.raster.forget();
+        } else if art::raster_available(renderer) {
             if self.pass == Pass::Over {
                 return Vec::new();
             }
             let key = (Arrange { pass: Pass::Under, ..self.clone() }, hand.clone());
-            return vec![state.raster.draw(renderer, size, key, |frame, pass| match pass {
+            let image = state.raster.draw(renderer, size, key, |frame, pass| match pass {
                 Pass::Under => self.paint_under(frame, size, hand.held.as_ref()),
                 Pass::Over => self.paint(frame, size, hand.held.as_ref(), &hand.pick),
-            })];
+            });
+            if let Some(image) = image {
+                return vec![image];
+            }
         }
         let key = (self.clone(), hand.clone());
         vec![

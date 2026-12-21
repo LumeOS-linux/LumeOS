@@ -480,7 +480,10 @@ impl App {
         self.lights = lume_ui::lights::State::default();
         self.set_status();
         profile::flush();
-        Task::batch([popup_close, window::close(id)])
+        // The Displays pictures and their renderer go, while the window is
+        // still there to reach the GPU cache.
+        let pictures = iced::runtime::image::evict(pages::displays::art::release_all());
+        Task::batch([popup_close, pictures.chain(window::close(id))])
     }
 
     /// Goes to `section`, recording history unless moving along it.
@@ -502,10 +505,15 @@ impl App {
             self.forward.clear();
         }
         self.pages.left(self.section);
+        // Out of Displays: its pictures and their renderer go.
+        let pictures = match self.section {
+            Section::Displays => iced::runtime::image::evict(pages::displays::art::release_all()),
+            _ => Task::none(),
+        };
         // The Mac swaps panes at once, without a slide.
         self.section = section;
         self.set_status();
-        Task::batch([popup_close, self.show_page()])
+        Task::batch([popup_close, pictures, self.show_page()])
     }
 
     fn dismiss_modal(&mut self) -> Task<Message> {
@@ -1169,6 +1177,10 @@ impl Application for App {
                 }
                 let task = self.pages.update(m, &mut self.ctx).map(|m| cosmic::Action::App(Message::Page(m)));
                 let blur_task = self.sync_sidebar_blur();
+                // A Displays picture drawn anew, or dragged (drawn as paths):
+                // the image let go of leaves the GPU now, not a minute of
+                // frames later.
+                let task = Task::batch([task, iced::runtime::image::evict(pages::displays::art::stale_images())]);
                 return match self.ctx.goto.take() {
                     Some(s) => Task::batch([task, blur_task, self.go(s, true)]),
                     None => Task::batch([task, blur_task]),
@@ -1256,6 +1268,7 @@ impl Application for App {
             }
             Message::Scale(scale) => {
                 lume_ui::scroll::set_display_scale(scale);
+                return iced::runtime::image::evict(pages::displays::art::stale_images());
             }
             Message::Frame => {
                 if self.select_flush > 0 {
