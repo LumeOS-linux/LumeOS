@@ -102,12 +102,6 @@ pub fn fit(rect: Rectangle, screen: Size) -> Rectangle {
     Rectangle::new(Point::new(rect.x.clamp(MARGIN, max_x), rect.y.clamp(MARGIN, max_y)), rect.size())
 }
 
-/// `rect`'s position snapped to the grid, counted from the margin.
-pub fn snap(rect: Rectangle) -> Rectangle {
-    let s = |v: f32| MARGIN + ((v - MARGIN) / GRID).round() * GRID;
-    Rectangle::new(Point::new(s(rect.x), s(rect.y)), rect.size())
-}
-
 /// Whether two rectangles share some area (touching edges do not).
 pub fn overlaps(a: Rectangle, b: Rectangle) -> bool {
     a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
@@ -504,9 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn snapping_and_drags_count_from_the_margin() {
-        let r = snap(Rectangle::new(Point::new(MARGIN + 14.0, MARGIN + 16.0), Size::new(10.0, 10.0)));
-        assert_eq!((r.x, r.y), (MARGIN + 10.0, MARGIN + 20.0));
+    fn drags_count_whole_cells() {
         assert_eq!(cell_delta(Vector::new(-CELL.width * 1.4, CELL.height * 2.6)), (1, 3));
         assert_eq!(band(Point::new(5.0, 9.0), Point::new(1.0, 2.0)), Rectangle::new(Point::new(1.0, 2.0), Size::new(4.0, 7.0)));
     }

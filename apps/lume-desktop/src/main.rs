@@ -437,6 +437,10 @@ struct WidgetDrag {
     start: Rectangle,
     /// Where it lands if let go now, and where the others go for that.
     landing: Rectangle,
+    /// The place on the grid under it at the last move.
+    want: Option<Rectangle>,
+    /// The others, where they were when it was picked up.
+    rest: Vec<(u64, Rectangle)>,
     room: Vec<(u64, Rectangle)>,
 }
 
@@ -549,6 +553,8 @@ struct Desktop {
     outline: Option<Outline>,
     /// Numbers the motions asked of the compositor.
     motions: u64,
+    /// The message handled only moved surfaces of a widget's drag.
+    only_motion: bool,
 }
 
 impl Application for Desktop {
@@ -602,6 +608,7 @@ impl Application for Desktop {
             moving: None,
             outline: None,
             motions: 0,
+            only_motion: false,
         };
         (app, Task::none())
     }
@@ -684,6 +691,11 @@ impl Application for Desktop {
         };
         let before = ticks.map(|_| self.surfaces_seen());
         let task = self.on_message(message);
+        // A move of a widget dragged changes nothing but where lume-comp
+        // shows surfaces: what follows has nothing to do.
+        if std::mem::take(&mut self.only_motion) {
+            return task;
+        }
         let prefs = self.sync_prefs();
         let tasks = Task::batch([task, prefs, self.sync_drag(), self.sync_surfaces(), self.sync_overlays(), self.sync_glass()]);
         if let (Some(kinds), Some(before)) = (ticks, before) {
@@ -1831,6 +1843,7 @@ impl Desktop {
         if !press.moved {
             // Nothing shown changes yet.
             window::changed([]);
+            self.only_motion = true;
             return Task::none();
         }
         if let Grab::Widget { id: widget, start } = press.grab {
@@ -1888,6 +1901,7 @@ impl Desktop {
         } else {
             // A move changes no view: only where the compositor shows things.
             window::changed([]);
+            self.only_motion = true;
         }
         // On the screen, all of it.
         let x = (start.x + by.x).clamp(0.0, (size.width - start.width).max(0.0));
@@ -1901,15 +1915,19 @@ impl Desktop {
                 tasks.push(motion::surface_motion(c.id, Motion::to(Look::new().offset(offset))).discard());
             }
         }
-        let others: Vec<(u64, Rectangle)> = self.widget_rects(i).into_iter().filter(|(w, _)| w.id != id).map(|(w, r)| (w.id, r)).collect();
-        let rects: Vec<Rectangle> = others.iter().map(|(_, r)| *r).collect();
-        let landing = layout::landing(seen, size, &rects, widgets::PITCH, widgets::GAP);
-        let (landing, room) = match layout::make_room(landing, &others, size, widgets::GAP) {
-            Some(room) => (landing, room),
-            // No room there: it would go back.
-            None => (start, others),
-        };
         let Some(m) = self.moving.as_mut() else { return Task::batch(tasks) };
+        let rects: Vec<Rectangle> = m.rest.iter().map(|(_, r)| *r).collect();
+        let want = layout::landing(seen, size, &rects, widgets::PITCH, widgets::GAP);
+        // The same place as at the last move: nothing else changes.
+        if m.want == Some(want) {
+            return Task::batch(tasks);
+        }
+        m.want = Some(want);
+        let (landing, room) = match layout::make_room(want, &m.rest, size, widgets::GAP) {
+            Some(room) => (want, room),
+            // No room there: it would go back.
+            None => (start, m.rest.clone()),
+        };
         let (was_landing, was_room) = (m.landing, std::mem::replace(&mut m.room, room.clone()));
         m.landing = landing;
         if landing != was_landing
@@ -1943,7 +1961,7 @@ impl Desktop {
     /// larger and with a deeper shadow, and the outline comes where it was.
     fn pick_up(&mut self, i: usize, id: u64, start: Rectangle) -> Task<Message> {
         let room: Vec<(u64, Rectangle)> = self.widget_rects(i).into_iter().filter(|(w, _)| w.id != id).map(|(w, r)| (w.id, r)).collect();
-        self.moving = Some(WidgetDrag { id, screen: i, start, landing: start, room });
+        self.moving = Some(WidgetDrag { id, screen: i, start, landing: start, want: None, rest: room.clone(), room });
         let mut tasks = Vec::new();
         let now = Instant::now();
         if let Some(c) = self.card_of(i, id) {
