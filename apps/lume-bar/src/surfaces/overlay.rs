@@ -415,6 +415,40 @@ pub(super) fn rounded_blur_rects(rect: Rectangle, radius: f32) -> Vec<Rectangle>
     out
 }
 
+/// The glass of a card as clear as the Dock's plate, right up to its rounded
+/// edge: a row of one pixel for every pixel of the corners, as wide as the
+/// edge is across its middle, and the straight part in one. What is behind
+/// shows sharp through such a card wherever its glass stops short, so it does
+/// not stop short: it ends within half a pixel of the edge, under the card's
+/// rim ([`rounded_blur_rects`] stays a pixel and a half and a step of 2 in, for
+/// cards opaque enough to hide that).
+pub(super) fn snug_blur_rects(rect: Rectangle, radius: f32) -> Vec<Rectangle> {
+    let (x0, y0) = (rect.x.round(), rect.y.round());
+    let (w, h) = ((rect.x + rect.width).round() - x0, (rect.y + rect.height).round() - y0);
+    if w < 1.0 || h < 1.0 {
+        return Vec::new();
+    }
+    let r = radius.round().clamp(0.0, (w / 2.0).min(h / 2.0).floor());
+    let mut out = Vec::with_capacity(2 * r as usize + 1);
+    let row = |j: f32| {
+        // Across the middle of the row, j rows in from the top or the bottom.
+        let dy = r - (j + 0.5);
+        (r - (r * r - dy * dy).max(0.0).sqrt()).round()
+    };
+    for j in 0..r as usize {
+        let dx = row(j as f32);
+        out.push(Rectangle::new(Point::new(x0 + dx, y0 + j as f32), Size::new(w - 2.0 * dx, 1.0)));
+    }
+    if h > 2.0 * r {
+        out.push(Rectangle::new(Point::new(x0, y0 + r), Size::new(w, h - 2.0 * r)));
+    }
+    for j in (0..r as usize).rev() {
+        let dx = row(j as f32);
+        out.push(Rectangle::new(Point::new(x0 + dx, y0 + h - 1.0 - j as f32), Size::new(w - 2.0 * dx, 1.0)));
+    }
+    out
+}
+
 /// Lifts an overlay's task into the bar's.
 pub(super) fn lift<M: Send + 'static>(task: Task<M>, wrap: fn(M) -> super::OverlayMsg) -> Task<Message> {
     task.map(move |a| a.map(move |m| Message::Surfaces(Event::Overlay(wrap(m)))))

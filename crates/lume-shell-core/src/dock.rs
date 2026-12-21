@@ -883,8 +883,18 @@ pub const SEPARATOR: f32 = 15.0;
 /// 21/12, where the icons one, two and three away from the one under the
 /// pointer grow 0.89, 0.5 and about 0.06 of what it grows.
 const REACH: f32 = 3.75;
-/// How much the icon under the pointer grows.
-pub const MAGNIFY: f32 = 0.7;
+/// How much the icon under the pointer grows: a little, to 1.25 of itself (the owner, 21/12:
+/// "o aumento é pequeno").
+pub const MAGNIFY: f32 = 0.25;
+/// The plate's depth at rest is an icon and the room above it ...
+pub const PLATE_PAD_TOP: f32 = 12.0;
+/// ... and below it, for the running dots: the owner's macOS reference (21/12).
+pub const PLATE_DOT_ROOM: f32 = 12.0;
+
+/// The plate's depth at rest for icons of `icon`.
+pub fn plate_depth(icon: f32) -> f32 {
+    PLATE_PAD_TOP + icon + PLATE_DOT_ROOM
+}
 /// The narrowest the glass makes a gap between two icons, ...
 const GAP_MIN: f32 = 2.0;
 /// ... the room across the separator (its line in the middle), ...
@@ -904,6 +914,11 @@ pub struct Layout {
     /// The plate's left edge and width.
     pub x: f32,
     pub width: f32,
+    /// The plate's depth from the screen's edge (its height at the bottom):
+    /// [`plate_depth`] at rest, as much deeper as it is wider under the
+    /// pointer (the owner, 21/12: it grows "na vertical e horizontal na mesma
+    /// proporção"), from the edge it sits on.
+    pub depth: f32,
     /// An icon's size away from the pointer.
     pub icon: f32,
     pub slots: Vec<Slot>,
@@ -936,11 +951,14 @@ fn glass_over(flat: &Layout, x: f32) -> Vec<f32> {
 /// pointer is on the dock (0 to 1, on its way in or out) and how open the
 /// magnifying glass is over each icon ([`glass`], or on its way there).
 ///
-/// The plate has two widths (the owner, 21/12: "the first hover widens it,
-/// then it does not change until the hover goes"; his macOS reference: wider,
-/// as tall): at rest, and with the pointer on the dock, wider about its centre
-/// by what the glass grows at most along the middle of the dock
-/// ([`hover_room`]). Coming and going it passes from one to the other; while
+/// The plate has two sizes (the owner, 21/12: "the first hover widens it,
+/// then it does not change until the hover goes"): at rest, and with the
+/// pointer on the dock, larger about its centre and from the edge it sits on,
+/// as much deeper as it is wider (the owner, later on 21/12: "aumenta na
+/// vertical e horizontal na mesma proporção"), enough for the largest icon to
+/// keep the room above it ([`PLATE_PAD_TOP`]) and for what the glass grows at
+/// most along the middle of the dock ([`hover_room`]), whichever is more
+/// ([`Layout::depth`]). Coming and going it passes from one to the other; while
 /// the pointer is on the dock it does not change at all, wherever the pointer
 /// is, the ends too. Only the icons fit
 /// themselves in it: they grow upwards from where they rest, and where two
@@ -994,6 +1012,7 @@ pub fn layout_groups(
     let seps = breaks.len() as f32;
     let fixed = PAD_X * 2.0 + GAP * (n - 1) as f32 + SEPARATOR * seps;
     // Too many apps for the screen: smaller icons.
+    let rest_depth = plate_depth(icon);
     let icon = icon.min(((room - 32.0 - fixed) / n as f32).floor()).max(16.0);
     let magnify = magnify.max(0.0);
     let whole = |x: f32| (x * px).round() / px;
@@ -1008,12 +1027,10 @@ pub fn layout_groups(
     // Never wider than the room, in whole pixels on each side (a full dock:
     // the icons have the less to grow into).
     let on = on.clamp(0.0, 1.0);
-    let wider = if on > 0.0 {
-        let free = ((room - width).max(0.0) * px / 2.0).floor() * 2.0 / px;
-        hover_room(n, icon, magnify, px).min(free) * on
-    } else {
-        0.0
-    };
+    let wider = if on > 0.0 { hover_wider(n, width, room, icon, rest_depth, magnify, px) * on } else { 0.0 };
+    // As much deeper as it is wider: the icons grow inside it.
+    let depth = rest_depth * (width + wider) / width;
+    let tallest = depth - PLATE_PAD_TOP - PLATE_DOT_ROOM;
     let grow: Vec<f32> =
         (0..n).map(|i| icon * magnify * open.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0)).collect();
     // All the room there is to grow into, the plate as it is now.
@@ -1024,7 +1041,7 @@ pub fn layout_groups(
     let total: f32 = grow.iter().sum();
     // More than that (only half way in or out): every icon a little less.
     let fit = if total > slack { slack / total } else { 1.0 };
-    let sizes: Vec<f32> = grow.iter().map(|g| icon + g * fit).collect();
+    let sizes: Vec<f32> = grow.iter().map(|g| (icon + g * fit).min(tallest.max(icon))).collect();
     let gaps: Vec<f32> =
         (1..n).map(|i| GAP_MIN + if breaks.contains(&i) { SEPARATOR_MIN } else { 0.0 }).collect();
     let (x, width) = (left - wider / 2.0, width + wider);
@@ -1040,31 +1057,43 @@ pub fn layout_groups(
             whole(base(b) - (GAP + SEPARATOR) / 2.0) + now - then
         })
         .collect();
-    Layout { x, width, icon, slots, separators }
+    Layout { x, width, depth, icon, slots, separators }
 }
 
-/// Where the plate of [`layout_groups`] is, `(x, width)`, without laying
-/// out its icons: the glass moves none of it, only `on` does. Nothing
+/// Where the plate of [`layout_groups`] is, `(x, width, depth)`, without
+/// laying out its icons: the glass moves none of it, only `on` does. Nothing
 /// allocated, for what is asked on every frame under the pointer.
-pub fn plate_span(groups: &[usize], room: f32, icon: f32, magnify: f32, px: f32, on: f32) -> (f32, f32) {
+pub fn plate_span(groups: &[usize], room: f32, icon: f32, magnify: f32, px: f32, on: f32) -> (f32, f32, f32) {
     let n: usize = groups.iter().sum();
     if n == 0 {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     }
     let seps = groups.iter().filter(|&&g| g > 0).count().saturating_sub(1) as f32;
     let fixed = PAD_X * 2.0 + GAP * (n - 1) as f32 + SEPARATOR * seps;
+    let rest_depth = plate_depth(icon);
     let icon = icon.min(((room - 32.0 - fixed) / n as f32).floor()).max(16.0);
     let whole = |x: f32| (x * px).round() / px;
     let width = fixed + icon * n as f32;
     let left = whole((room - width) / 2.0);
     let on = on.clamp(0.0, 1.0);
-    let wider = if on > 0.0 {
-        let free = ((room - width).max(0.0) * px / 2.0).floor() * 2.0 / px;
-        hover_room(n, icon, magnify.max(0.0), px).min(free) * on
-    } else {
-        0.0
-    };
-    (left - wider / 2.0, width + wider)
+    let wider =
+        if on > 0.0 { hover_wider(n, width, room, icon, rest_depth, magnify.max(0.0), px) * on } else { 0.0 };
+    (left - wider / 2.0, width + wider, rest_depth * (width + wider) / width)
+}
+
+/// How much wider the plate of `width` (at rest, `rest_depth` deep) is with
+/// the pointer on the dock, in whole pixels on each side: in proportion with
+/// its depth, as deep as the largest icon and the room above and below it
+/// need, or wider if what the glass grows along the middle of the dock
+/// ([`hover_room`]) needs more. Never wider than `room`.
+fn hover_wider(n: usize, width: f32, room: f32, icon: f32, rest_depth: f32, magnify: f32, px: f32) -> f32 {
+    if magnify <= 0.0 || width <= 0.0 {
+        return 0.0;
+    }
+    let deeper = (plate_depth(icon * (1.0 + magnify)) / rest_depth - 1.0).max(0.0);
+    let wanted = (width * deeper * px / 2.0).ceil() * 2.0 / px;
+    let free = ((room - width).max(0.0) * px / 2.0).floor() * 2.0 / px;
+    wanted.max(hover_room(n, icon, magnify, px)).min(free)
 }
 
 /// How much wider the plate is with the pointer on the dock: what the glass
@@ -1179,13 +1208,61 @@ mod tests {
                     for x in [0.25, 0.5, 0.9] {
                         let open = glass_groups(&groups, room, 38.0, room * x);
                         let l = layout_groups(&groups, room, 38.0, 0.35, px, Some((on, &open)));
-                        let (sx, sw) = plate_span(&groups, room, 38.0, 0.35, px, on);
-                        assert!((l.x - sx).abs() < 1e-3 && (l.width - sw).abs() < 1e-3, "{groups:?} {room} {px} {on}");
+                        let (sx, sw, sd) = plate_span(&groups, room, 38.0, 0.35, px, on);
+                        assert!(
+                            (l.x - sx).abs() < 1e-3 && (l.width - sw).abs() < 1e-3 && (l.depth - sd).abs() < 1e-3,
+                            "{groups:?} {room} {px} {on}"
+                        );
                     }
                 }
             }
         }
-        assert_eq!(plate_span(&[0, 0, 0], 1280.0, 38.0, 0.35, 1.0, 1.0), (0.0, 0.0));
+        assert_eq!(plate_span(&[0, 0, 0], 1280.0, 38.0, 0.35, 1.0, 1.0), (0.0, 0.0, 0.0));
+    }
+
+    /// Under the pointer the plate grows as much in depth as in width, from
+    /// its rest size (the owner, 21/12: "na vertical e horizontal na mesma
+    /// proporção"), and every icon, its largest too, keeps the room above it
+    /// inside the plate, on the way in and out as well. The icon under the
+    /// pointer grows a little: to 1.25 of itself by default.
+    #[test]
+    fn the_plate_grows_as_much_deep_as_wide_and_the_icons_stay_inside() {
+        assert_eq!(MAGNIFY, 0.25);
+        assert_eq!(DockConfig::default().magnify_scale, MAGNIFY);
+        for groups in [[10, 2, 2], [3, 0, 0], [5, 1, 2], [30, 10, 2]] {
+            for (room, px) in [(2560.0, 1.5), (1280.0, 1.0), (1707.0, 1.125)] {
+                for icon in [38.0, 48.0] {
+                    for magnify in [MAGNIFY, 0.35, 0.7] {
+                        let rest = layout_groups(&groups, room, icon, magnify, px, None);
+                        assert_eq!(rest.depth, plate_depth(icon), "at rest, as deep as ever");
+                        for on in [0.1, 0.5, 1.0] {
+                            for x in [0.2, 0.5, 0.71] {
+                                // The glass opens along with `on` (the same curve, from the same start).
+                                let open: Vec<f32> =
+                                    glass_groups(&groups, room, rest.icon, room * x).iter().map(|o| o * on).collect();
+                                let l = layout_groups(&groups, room, icon, magnify, px, Some((on, &open)));
+                                let (wide, deep) = (l.width / rest.width, l.depth / rest.depth);
+                                assert!((wide - deep).abs() < 1e-4, "{groups:?} {room} {on}: {wide} wide, {deep} deep");
+                                let tallest = l.slots.iter().map(|s| s.size).fold(0.0, f32::max);
+                                assert!(
+                                    PLATE_DOT_ROOM + tallest <= l.depth - PLATE_PAD_TOP + 1e-3,
+                                    "{groups:?} {room} {icon} {magnify} {on} {x}: an icon of {tallest} in {}",
+                                    l.depth
+                                );
+                            }
+                        }
+                        // Where the dock has room, the largest icon grows all it is allowed to.
+                        let open = glass_groups(&groups, room, rest.icon, room * 0.5);
+                        let full = layout_groups(&groups, room, icon, magnify, px, Some((1.0, &open)));
+                        if full.width < room - 64.0 {
+                            let tallest = full.slots.iter().map(|s| s.size).fold(0.0, f32::max);
+                            assert!(tallest > rest.icon * (1.0 + magnify) * 0.9, "{groups:?} {room} {icon} {magnify}");
+                            assert!(full.depth > rest.depth, "deeper under the pointer");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn config_of(json: &str) -> DockConfig {
@@ -1460,7 +1537,8 @@ mod tests {
             for (pinned, others) in [(7, 6), (10, 0), (3, 1), (1, 0)] {
                 for px in [1.0, 1.5] {
                     let flat = layout_with(pinned, others, 1920.0, icon, magnify, px, None);
-                    let wider = hover_room(pinned + others, icon, magnify, px);
+                    let wider =
+                        hover_wider(pinned + others, flat.width, 1920.0, icon, plate_depth(icon), magnify, px);
                     let hover = (flat.x - wider / 2.0, flat.width + wider);
                     let (first, last) = (flat.slots[0].x, flat.slots[pinned + others - 1].x + icon);
                     let mut x = first - 60.0;
@@ -1694,7 +1772,7 @@ mod tests {
         // No others: one separator, before the places. No places: as before.
         assert_eq!(layout_groups(&[5, 0, 2], 1920.0, 38.0, 0.35, 1.0, None).separators.len(), 1);
         assert_eq!(layout_groups(&[5, 2, 0], 1920.0, 38.0, 0.35, 1.0, None), layout_with(5, 2, 1920.0, 38.0, 0.35, 1.0, None));
-        let wider = hover_room(9, 38.0, 0.35, 1.0);
+        let wider = hover_wider(9, three.width, 1920.0, 38.0, plate_depth(38.0), 0.35, 1.0);
         let (first, last) = (three.slots[0].x, three.slots[8].x + 38.0);
         let mut x = first - 20.0;
         while x <= last + 20.0 {
