@@ -21,9 +21,6 @@ use lume_shell_core::launchpad::GridMetrics;
 use crate::motion::{FrameClock, Level, critically_damped};
 use crate::tile::{faded, mix};
 
-/// Spring natural frequency (rad/s) for page snap transitions. Critically
-/// damped: the page arrives once, with no overshoot.
-pub const SPRING_OMEGA: f32 = 21.0;
 /// Touchpad pixel-scroll idle timeout (ms) before snapping to nearest page.
 pub const SWIPE_IDLE_MS: u64 = 85;
 /// Mouse wheel / tilt-wheel detent debounce (ms).
@@ -330,7 +327,7 @@ impl PagerState {
         }
 
         let dt = self.clock.step(now);
-        let (x, v) = critically_damped(self.offset - target, self.velocity, SPRING_OMEGA, dt);
+        let (x, v) = critically_damped(self.offset - target, self.velocity, crate::feel::now().page_omega, dt);
         self.offset = target + x;
         self.velocity = v;
 
@@ -490,7 +487,7 @@ fn landing_velocity(x: f32, v: f32) -> f32 {
     if v * x >= 0.0 {
         return 0.0;
     }
-    let most = SPRING_OMEGA * x.abs();
+    let most = crate::feel::now().page_omega * x.abs();
     v.clamp(-most, most)
 }
 
