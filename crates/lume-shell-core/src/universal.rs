@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `~/.config/lume-connect/universal.json` as the shell sees it: which Android
-//! device sits beyond which stretch of which edge (Universal Control, run by
-//! `lumed`). Settings > Displays arranges it; the Dock leaves the devices'
-//! stretches alone. The rules mirror `lume-universal`'s `config.rs`: a
-//! stretch is `start..end` in % of the edge from its top (left and right
-//! edges) or left end (top and bottom), at least [`MIN_SPAN_PCT`] long, and a
-//! device overlapping an earlier one on the same edge is left out.
+//! device sits beyond which stretches of which edges (Universal Control, run
+//! by `lumed`). Settings > Displays arranges it; the Dock leaves the devices'
+//! stretches alone. The rules mirror `lume-universal`'s `config.rs`: a device
+//! has `links`, each a stretch `start..end` in % of an edge from its top
+//! (left and right edges) or left end (top and bottom), at least
+//! [`MIN_SPAN_PCT`] long; a link overlapping an earlier one (of any device)
+//! on the same edge is left out, and at most [`MAX_LINKS`] cross in all.
+//!
+//! The older file had one link per device, in the device's own `output`,
+//! `edge`, `start` and `end`: it is read as that one link, and the first link
+//! is still written there too while a `lumed` that knows no `links` may read
+//! the file.
 
 use std::path::{Path, PathBuf};
 
@@ -16,6 +22,9 @@ use crate::hypr::Monitor;
 
 /// Shortest stretch, in % of the edge (as in `lume-universal`).
 pub const MIN_SPAN_PCT: f64 = 5.0;
+/// Links that cross, of all the devices together: the compositor's barrier
+/// ids are 1..=16.
+pub const MAX_LINKS: usize = 16;
 /// Two monitors closer than this (logical px) touch: the same seam
 /// tolerance as the compositor's edge barrier (`SEAM_TOLERANCE`).
 const TOUCH_TOL: f32 = 16.0;
@@ -81,15 +90,10 @@ fn is_hundred(v: &f64) -> bool {
     *v == 100.0
 }
 
-/// One device. Fields this side does not know (`resist`, `pointer_speed`,
-/// anything newer) ride along untouched in `rest`.
+/// One stretch of one edge of one output that a device sits beyond. Fields
+/// this side does not know (`resist`, anything newer) ride along in `rest`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Device {
-    pub serial: String,
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub mode: Mode,
+pub struct Link {
     pub output: String,
     pub edge: String,
     #[serde(default = "zero", skip_serializing_if = "is_zero")]
@@ -100,12 +104,9 @@ pub struct Device {
     pub rest: Map<String, Value>,
 }
 
-impl Device {
-    pub fn new(serial: &str, name: &str, output: &str, edge: Edge, start: f64, end: f64) -> Self {
+impl Link {
+    pub fn new(output: &str, edge: Edge, start: f64, end: f64) -> Self {
         Self {
-            serial: serial.into(),
-            name: name.into(),
-            mode: Mode::Universal,
             output: output.into(),
             edge: edge.name().into(),
             start,
@@ -125,11 +126,131 @@ impl Device {
             .then_some((a / 100.0, b / 100.0))
     }
 
-    fn overlaps(&self, other: &Device) -> bool {
+    /// Both well formed, on the same edge of the same output, and sharing
+    /// part of it (touching ends do not overlap).
+    pub fn overlaps(&self, other: &Link) -> bool {
         let (Some((a0, a1)), Some((b0, b1))) = (self.stretch(), other.stretch()) else {
             return false;
         };
-        self.output == other.output && self.edge() == other.edge() && a0 < b1 && b0 < a1
+        self.output == other.output && self.edge() == other.edge() && self.edge().is_some() && a0 < b1 && b0 < a1
+    }
+
+    /// Well formed: a known edge and a stretch `lume-universal` takes.
+    pub fn valid(&self) -> bool {
+        self.edge().is_some() && self.stretch().is_some()
+    }
+}
+
+/// One device. Fields this side does not know (`resist`, `pointer_speed`,
+/// `peer`, `ui`, anything newer) ride along untouched in `rest`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(from = "RawDevice", into = "RawDevice")]
+pub struct Device {
+    pub serial: String,
+    pub name: String,
+    pub mode: Mode,
+    pub links: Vec<Link>,
+    pub rest: Map<String, Value>,
+}
+
+/// A device as the file has it: `links`, or the older single link in the
+/// device's own fields (ignored when `links` is there).
+#[derive(Clone, Serialize, Deserialize)]
+struct RawDevice {
+    serial: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    mode: Mode,
+    #[serde(default)]
+    output: String,
+    #[serde(default)]
+    edge: String,
+    #[serde(default = "zero", skip_serializing_if = "is_zero")]
+    start: f64,
+    #[serde(default = "hundred", skip_serializing_if = "is_hundred")]
+    end: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    links: Option<Vec<Link>>,
+    #[serde(flatten)]
+    rest: Map<String, Value>,
+}
+
+impl From<RawDevice> for Device {
+    fn from(r: RawDevice) -> Self {
+        let links = match r.links {
+            Some(links) => links,
+            None if r.output.is_empty() && r.edge.is_empty() => Vec::new(),
+            None => vec![Link {
+                output: r.output,
+                edge: r.edge,
+                start: r.start,
+                end: r.end,
+                rest: Map::new(),
+            }],
+        };
+        Self {
+            serial: r.serial,
+            name: r.name,
+            mode: r.mode,
+            links,
+            rest: r.rest,
+        }
+    }
+}
+
+impl From<Device> for RawDevice {
+    /// The first link mirrored in the device's own fields, for a `lumed`
+    /// that knows no `links` (none: an empty edge it skips).
+    fn from(d: Device) -> Self {
+        let (output, edge, start, end) = match d.links.first() {
+            Some(l) => (l.output.clone(), l.edge.clone(), l.start, l.end),
+            None => (String::new(), String::new(), 0.0, 100.0),
+        };
+        Self {
+            serial: d.serial,
+            name: d.name,
+            mode: d.mode,
+            output,
+            edge,
+            start,
+            end,
+            links: Some(d.links),
+            rest: d.rest,
+        }
+    }
+}
+
+impl Device {
+    /// A device with one link.
+    pub fn new(serial: &str, name: &str, output: &str, edge: Edge, start: f64, end: f64) -> Self {
+        Self {
+            serial: serial.into(),
+            name: name.into(),
+            mode: Mode::Universal,
+            links: vec![Link::new(output, edge, start, end)],
+            rest: Map::new(),
+        }
+    }
+
+    /// The pairing id (`device_id` of the Sidecar hello) this device answers
+    /// to, when the file knows it: how `lumed` tells it is in a Sidecar
+    /// session, whichever way (cable or Wi-Fi) that came.
+    pub fn peer(&self) -> Option<&str> {
+        self.rest.get("peer").and_then(Value::as_str).filter(|p| !p.is_empty())
+    }
+
+    /// Puts link `i` at a stretch (a new link when `i` is past the last).
+    pub fn place(&mut self, i: usize, output: &str, edge: Edge, start: f64, end: f64) {
+        match self.links.get_mut(i) {
+            Some(l) => {
+                l.output = output.into();
+                l.edge = edge.name().into();
+                l.start = start;
+                l.end = end;
+            }
+            None => self.links.push(Link::new(output, edge, start, end)),
+        }
     }
 }
 
@@ -182,18 +303,24 @@ impl Config {
         std::fs::rename(tmp, path)
     }
 
-    /// The devices that cross, as `lume-universal` takes them (first come on
-    /// an edge wins an overlap).
-    pub fn crossing(&self) -> Vec<&Device> {
-        let mut out: Vec<&Device> = Vec::new();
+    /// The links that cross, with their devices, as `lume-universal` takes
+    /// them: in file order, a link overlapping an earlier one (of any
+    /// device) is left out, and so is any past the [`MAX_LINKS`]th.
+    pub fn crossing(&self) -> Vec<(&Device, &Link)> {
+        let mut out: Vec<(&Device, &Link)> = Vec::new();
         for d in self.devices.iter().take(250) {
-            if d.mode != Mode::Universal || d.edge().is_none() || d.stretch().is_none() {
+            if d.mode != Mode::Universal {
                 continue;
             }
-            if out.iter().any(|o| o.overlaps(d)) {
-                continue;
+            for l in &d.links {
+                if out.len() >= MAX_LINKS {
+                    return out;
+                }
+                if !l.valid() || out.iter().any(|(_, o)| o.overlaps(l)) {
+                    continue;
+                }
+                out.push((d, l));
             }
-            out.push(d);
         }
         out
     }
@@ -202,8 +329,8 @@ impl Config {
     pub fn stretches_on(&self, output: &str, edge: Edge) -> Vec<(f64, f64)> {
         self.crossing()
             .into_iter()
-            .filter(|d| d.output == output && d.edge() == Some(edge))
-            .filter_map(Device::stretch)
+            .filter(|(_, l)| l.output == output && l.edge() == Some(edge))
+            .filter_map(|(_, l)| l.stretch())
             .collect()
     }
 }
@@ -291,18 +418,25 @@ pub enum Refusal {
     Taken(String),
     /// No such monitor in the layout.
     NoOutput,
+    /// Already [`MAX_LINKS`] links cross, of all the devices together.
+    TooMany,
 }
 
-/// Checks `dev` against the layout and the other devices of `cfg` (itself
-/// excluded by serial). Settings never writes a refused arrangement.
-pub fn check(cfg: &Config, dev: &Device, monitors: &[Monitor]) -> Result<(), Refusal> {
-    let Some((a, b)) = dev.stretch() else {
+/// Checks link `idx` of `dev` against the layout, the links of the other
+/// devices of `cfg` (`dev` itself is found by serial and left out of them)
+/// and `dev`'s own other links ([`Refusal::Taken`] with `dev`'s serial).
+/// Settings never writes a refused arrangement.
+pub fn check_link(cfg: &Config, dev: &Device, idx: usize, monitors: &[Monitor]) -> Result<(), Refusal> {
+    let Some(link) = dev.links.get(idx) else {
         return Err(Refusal::BadStretch);
     };
-    let Some(edge) = dev.edge() else {
+    let Some((a, b)) = link.stretch() else {
         return Err(Refusal::BadStretch);
     };
-    let Some(m) = monitors.iter().find(|m| m.name == dev.output) else {
+    let Some(edge) = link.edge() else {
+        return Err(Refusal::BadStretch);
+    };
+    let Some(m) = monitors.iter().find(|m| m.name == link.output) else {
         return Err(Refusal::NoOutput);
     };
     let others: Vec<Rect> = monitors.iter().filter(|o| o.name != m.name).map(Rect::of).collect();
@@ -312,31 +446,55 @@ pub fn check(cfg: &Config, dev: &Device, monitors: &[Monitor]) -> Result<(), Ref
     {
         return Err(Refusal::SharedEdge);
     }
-    if dev.mode == Mode::Universal
-        && let Some(o) = cfg.devices.iter().find(|o| {
-            o.serial != dev.serial && o.mode == Mode::Universal && o.overlaps(dev)
-        })
-    {
+    if dev.mode != Mode::Universal {
+        return Ok(());
+    }
+    let rivals = cfg.devices.iter().filter(|o| o.serial != dev.serial && o.mode == Mode::Universal);
+    if let Some(o) = rivals.clone().find(|o| o.links.iter().any(|l| l.overlaps(link))) {
         return Err(Refusal::Taken(o.serial.clone()));
+    }
+    if dev.links.iter().enumerate().any(|(j, l)| j != idx && l.overlaps(link)) {
+        return Err(Refusal::Taken(dev.serial.clone()));
+    }
+    let before = rivals.flat_map(|o| &o.links).filter(|l| l.valid()).count()
+        + dev.links.iter().take(idx).filter(|l| l.valid()).count();
+    if before >= MAX_LINKS {
+        return Err(Refusal::TooMany);
     }
     Ok(())
 }
 
-/// Free room (0..1) on `edge` of `output` for a device: neither shared with
-/// another monitor nor taken by another device (`except` is the one moving).
-pub fn free_parts(cfg: &Config, monitors: &[Monitor], output: &str, edge: Edge, except: &str) -> Vec<(f64, f64)> {
+/// Every link of `dev`, as [`check_link`] (the first refusal).
+pub fn check(cfg: &Config, dev: &Device, monitors: &[Monitor]) -> Result<(), Refusal> {
+    (0..dev.links.len()).try_for_each(|i| check_link(cfg, dev, i, monitors))
+}
+
+/// Free room (0..1) on `edge` of `output` for a link: neither shared with
+/// another monitor nor taken by a link of a device. The device `except` is
+/// the one moving: none of its links counts (`except_link` `None`), or all
+/// but its link `except_link`.
+pub fn free_parts(
+    cfg: &Config,
+    monitors: &[Monitor],
+    output: &str,
+    edge: Edge,
+    except: &str,
+    except_link: Option<usize>,
+) -> Vec<(f64, f64)> {
     let Some(m) = monitors.iter().find(|m| m.name == output) else {
         return Vec::new();
     };
     let others: Vec<Rect> = monitors.iter().filter(|o| o.name != m.name).map(Rect::of).collect();
     let mut blocked = shared_parts(Rect::of(m), edge, &others);
-    blocked.extend(
-        cfg.devices
-            .iter()
-            .filter(|d| d.serial != except && d.mode == Mode::Universal && d.output == output)
-            .filter(|d| d.edge() == Some(edge))
-            .filter_map(Device::stretch),
-    );
+    for d in cfg.devices.iter().filter(|d| d.mode == Mode::Universal) {
+        for (j, l) in d.links.iter().enumerate() {
+            let moving = d.serial == except && except_link.is_none_or(|i| i == j);
+            if moving || l.output != output || l.edge() != Some(edge) {
+                continue;
+            }
+            blocked.extend(l.stretch());
+        }
+    }
     blocked.sort_by(|p, q| p.0.total_cmp(&q.0));
     let mut free = Vec::new();
     let mut at = 0.0;
@@ -423,6 +581,81 @@ pub fn reload_lumed() -> bool {
     any
 }
 
+/// Where `lumed` tells what Universal Control is doing with each device:
+/// `$XDG_RUNTIME_DIR/lume-universal/state.json`, rewritten whole (temporary
+/// file and rename) on every change and removed when it stops.
+pub fn state_path() -> PathBuf {
+    let run = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        // SAFETY: getuid(2) cannot fail.
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })));
+    run.join("lume-universal/state.json")
+}
+
+/// What Universal Control does with one device right now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UniState {
+    /// Linked: the pointer crosses to it.
+    Active,
+    /// Known but not linked now (not on the cable, no link that crosses).
+    #[default]
+    Idle,
+    /// In a Sidecar session (Extend or Mirror): no crossing, no drag bridge
+    /// until it ends. `detail` says which session and over what.
+    PausedSidecar,
+    /// Turned off in the file.
+    Off,
+    /// It failed to link; `detail` says why.
+    Error,
+    /// A state newer than this side.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DevState {
+    #[serde(default)]
+    pub serial: String,
+    #[serde(default)]
+    pub state: UniState,
+    /// `usb` (the only one so far).
+    #[serde(default)]
+    pub link: String,
+    /// When it came to this state, RFC 3339 in UTC.
+    #[serde(default)]
+    pub since: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// The whole state file. Unknown fields are ignored, missing ones default.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct State {
+    #[serde(default)]
+    pub v: u32,
+    #[serde(default)]
+    pub devices: Vec<DevState>,
+}
+
+impl State {
+    /// Missing or unreadable (no `lumed`, or one too old to write it): no
+    /// device.
+    pub fn read() -> Self {
+        Self::load(&state_path()).unwrap_or_default()
+    }
+
+    pub fn load(path: &Path) -> std::io::Result<Self> {
+        let raw = std::fs::read_to_string(path)?;
+        serde_json::from_str(&raw).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    pub fn of(&self, serial: &str) -> Option<&DevState> {
+        self.devices.iter().find(|d| d.serial == serial)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,10 +685,16 @@ mod tests {
     fn the_current_file_reads_and_writes_back_unchanged() {
         let raw = r#"{"devices":[{"serial":"RX2W4026KVH","name":"Tab","mode":"universal","output":"HDMI-A-1","edge":"right","resist":24}]}"#;
         let cfg: Config = serde_json::from_str(raw).unwrap();
-        assert_eq!(cfg.devices[0].stretch(), Some((0.0, 1.0)));
+        assert_eq!(cfg.devices[0].links.len(), 1);
+        assert_eq!(cfg.devices[0].links[0].stretch(), Some((0.0, 1.0)));
         assert_eq!(cfg.devices[0].rest.get("resist"), Some(&serde_json::json!(24)));
+        // Written back as it was, plus the same link in `links`.
         let back: Value = serde_json::to_value(&cfg).unwrap();
-        assert_eq!(back, serde_json::from_str::<Value>(raw).unwrap());
+        let mut want = serde_json::from_str::<Value>(raw).unwrap();
+        want["devices"][0]["links"] = serde_json::json!([{"output": "HDMI-A-1", "edge": "right"}]);
+        assert_eq!(back, want);
+        let again: Config = serde_json::from_value(back).unwrap();
+        assert_eq!(again, cfg);
     }
 
     #[test]
@@ -505,16 +744,16 @@ mod tests {
         let ms = gr08();
         let mut cfg = Config::default();
         cfg.devices.push(Device::new("TAB", "Tab", "HDMI-A-1", Edge::Right, 0.0, 60.0));
-        let free = free_parts(&cfg, &ms, "HDMI-A-1", Edge::Right, "S22");
+        let free = free_parts(&cfg, &ms, "HDMI-A-1", Edge::Right, "S22", None);
         assert_eq!(free, vec![(0.6, 1.0)]);
         // The tablet itself may use the whole edge.
-        assert_eq!(free_parts(&cfg, &ms, "HDMI-A-1", Edge::Right, "TAB"), vec![(0.0, 1.0)]);
+        assert_eq!(free_parts(&cfg, &ms, "HDMI-A-1", Edge::Right, "TAB", None), vec![(0.0, 1.0)]);
         // Wanted at the top, pushed down into the free room.
         let p = place(&free, 0.1, 0.3).unwrap();
         assert!((p.0 - 0.6).abs() < 1e-9 && (p.1 - 0.9).abs() < 1e-9, "{p:?}");
         assert_eq!(place(&free, 0.5, 0.5), None);
         // Bottom of HDMI-A-1: only past DP-2 (x 3840..4480 = 0.75..1).
-        let free = free_parts(&cfg, &ms, "HDMI-A-1", Edge::Bottom, "S22");
+        let free = free_parts(&cfg, &ms, "HDMI-A-1", Edge::Bottom, "S22", None);
         assert_eq!(free.len(), 1);
         assert!((free[0].0 - 0.75).abs() < 1e-6 && free[0].1 == 1.0, "{free:?}");
     }
@@ -524,7 +763,7 @@ mod tests {
         let ms = gr08();
         let cfg = Config::default();
         // Left of HDMI-A-1 is free from 1240/1440 = 0.8611.. on.
-        let free = free_parts(&cfg, &ms, "HDMI-A-1", Edge::Left, "S22");
+        let free = free_parts(&cfg, &ms, "HDMI-A-1", Edge::Left, "S22", None);
         let (a, b) = stretch_pct(&free, (free[0].0, 1.0)).unwrap();
         assert_eq!((a, b), (86.2, 100.0));
         let dev = Device::new("S22", "S22", "HDMI-A-1", Edge::Left, a, b);
@@ -539,7 +778,7 @@ mod tests {
             let free = [(f64::from(t) / 1000.0, 1.0)];
             let got = stretch_pct(&free, (f64::from(t) / 1000.0, f64::from(t + 50) / 1000.0)).unwrap();
             let dev = Device::new("X", "", "HDMI-A-1", Edge::Right, got.0, got.1);
-            assert!(dev.stretch().is_some(), "{got:?}");
+            assert!(dev.links[0].stretch().is_some(), "{got:?}");
         }
         // A free part too short once on the grid.
         assert_eq!(stretch_pct(&[(0.1001, 0.1499)], (0.1001, 0.1499)), None);
@@ -560,9 +799,126 @@ mod tests {
         cfg.devices.push(Device::new("A", "", "DP-1", Edge::Right, 0.0, 60.0));
         cfg.devices.push(Device::new("B", "", "DP-1", Edge::Right, 50.0, 100.0));
         cfg.devices.push(Device::new("C", "", "DP-1", Edge::Bottom, 0.0, 100.0));
-        let names: Vec<_> = cfg.crossing().iter().map(|d| d.serial.as_str()).collect();
+        let names: Vec<_> = cfg.crossing().iter().map(|(d, _)| d.serial.as_str()).collect();
         assert_eq!(names, ["A", "C"]);
         assert_eq!(cfg.stretches_on("DP-1", Edge::Right), vec![(0.0, 0.6)]);
         assert_eq!(cfg.stretches_on("DP-1", Edge::Bottom), vec![(0.0, 1.0)]);
+    }
+
+    #[test]
+    fn links_are_read_and_the_first_is_mirrored_for_an_older_lumed() {
+        let raw = r#"{"devices":[{"serial":"T","name":"Tab-S7-Lite","peer":"tab","ui":{"x":3},
+            "output":"stale","edge":"top",
+            "links":[{"output":"eDP-1","edge":"bottom","start":10,"end":60,"resist":30},
+                     {"output":"DP-2","edge":"left"}]}],"future":1}"#;
+        let cfg: Config = serde_json::from_str(raw).unwrap();
+        let d = &cfg.devices[0];
+        // With `links`, the device's own fields are ignored.
+        assert_eq!(d.links.len(), 2);
+        assert_eq!((d.links[0].output.as_str(), d.links[0].edge()), ("eDP-1", Some(Edge::Bottom)));
+        assert_eq!(d.links[0].rest.get("resist"), Some(&serde_json::json!(30)));
+        assert_eq!(d.links[1].stretch(), Some((0.0, 1.0)));
+        assert_eq!(d.peer(), Some("tab"));
+        let back = serde_json::to_value(&cfg).unwrap();
+        let dev = &back["devices"][0];
+        assert_eq!((&dev["output"], &dev["edge"], &dev["start"], &dev["end"]), (&serde_json::json!("eDP-1"), &serde_json::json!("bottom"), &serde_json::json!(10.0), &serde_json::json!(60.0)));
+        assert_eq!(dev["ui"], serde_json::json!({"x": 3}));
+        assert_eq!(dev["links"][0]["resist"], serde_json::json!(30));
+        assert_eq!(back["future"], serde_json::json!(1));
+        assert_eq!(serde_json::from_value::<Config>(back).unwrap(), cfg);
+        // No link at all: an empty edge an older `lumed` skips, read back as none.
+        let none = Device { links: Vec::new(), ..cfg.devices[0].clone() };
+        let v = serde_json::to_value(&none).unwrap();
+        assert_eq!((&v["output"], &v["edge"], &v["links"]), (&serde_json::json!(""), &serde_json::json!(""), &serde_json::json!([])));
+        assert_eq!(serde_json::from_value::<Device>(v).unwrap(), none);
+        let legacy_empty: Device = serde_json::from_str(r#"{"serial":"X","output":"","edge":""}"#).unwrap();
+        assert!(legacy_empty.links.is_empty());
+        assert_eq!(Device::new("X", "", "DP-1", Edge::Left, 0.0, 100.0).peer(), None);
+    }
+
+    /// The Tab below eDP-1 and left of DP-2; a Galaxy right of DP-2 and
+    /// below HDMI-A-1 (the Gabriel's picture).
+    fn two_devices_two_links_each() -> Config {
+        let mut tab = Device::new("TAB", "Tab-S7-Lite", "eDP-1", Edge::Bottom, 0.0, 100.0);
+        tab.place(1, "DP-2", Edge::Left, 0.0, 100.0);
+        let mut galaxy = Device::new("S22", "Galaxy", "DP-2", Edge::Right, 0.0, 100.0);
+        galaxy.place(1, "HDMI-A-1", Edge::Bottom, 80.0, 100.0);
+        Config { devices: vec![tab, galaxy], ..Config::default() }
+    }
+
+    #[test]
+    fn a_device_may_sit_beyond_several_edges() {
+        let ms = gr08();
+        let cfg = two_devices_two_links_each();
+        for d in &cfg.devices {
+            assert_eq!(check(&cfg, d, &ms), Ok(()), "{}", d.serial);
+        }
+        let all: Vec<_> = cfg.crossing().iter().map(|(d, l)| (d.serial.as_str(), l.output.as_str())).collect();
+        assert_eq!(all, [("TAB", "eDP-1"), ("TAB", "DP-2"), ("S22", "DP-2"), ("S22", "HDMI-A-1")]);
+        assert_eq!(cfg.stretches_on("DP-2", Edge::Left), vec![(0.0, 1.0)]);
+        assert_eq!(cfg.stretches_on("DP-2", Edge::Right), vec![(0.0, 1.0)]);
+        // A link of another device on the same stretch: taken.
+        let mut s22 = cfg.devices[1].clone();
+        s22.place(2, "eDP-1", Edge::Bottom, 50.0, 70.0);
+        assert_eq!(check_link(&cfg, &s22, 2, &ms), Err(Refusal::Taken("TAB".into())));
+        // Two links of one device on the same stretch: taken by itself.
+        let mut tab = cfg.devices[0].clone();
+        tab.place(2, "eDP-1", Edge::Bottom, 40.0, 50.0);
+        assert_eq!(check_link(&cfg, &tab, 2, &ms), Err(Refusal::Taken("TAB".into())));
+        // The later of two overlapping links is left out.
+        let mut loose = cfg.clone();
+        loose.devices[0].place(2, "DP-2", Edge::Right, 50.0, 100.0);
+        let kept: Vec<_> = loose.crossing().iter().map(|(d, l)| (d.serial.as_str(), l.output.as_str(), l.edge.as_str())).map(|(s, o, e)| format!("{s} {o} {e}")).collect();
+        assert_eq!(kept, ["TAB eDP-1 bottom", "TAB DP-2 left", "TAB DP-2 right", "S22 HDMI-A-1 bottom"]);
+    }
+
+    #[test]
+    fn at_most_sixteen_links_cross() {
+        let ms = vec![mon("DP-1", 0, 0, 1920, 1080, 1.0)];
+        let mut d = Device::new("A", "", "DP-1", Edge::Left, 0.0, 5.0);
+        for i in 1..17 {
+            let at = f64::from(i) * 5.0;
+            d.place(i as usize, "DP-1", Edge::Left, at, at + 5.0);
+        }
+        assert_eq!(d.links.len(), 17);
+        let cfg = Config { devices: vec![d.clone()], ..Config::default() };
+        assert_eq!(cfg.crossing().len(), MAX_LINKS);
+        assert_eq!(check_link(&cfg, &d, 15, &ms), Ok(()));
+        assert_eq!(check_link(&cfg, &d, 16, &ms), Err(Refusal::TooMany));
+        // Off claims nothing, so no limit.
+        let off = Device { mode: Mode::Off, ..d };
+        assert_eq!(check(&cfg, &off, &ms), Ok(()));
+    }
+
+    #[test]
+    fn free_room_leaves_out_only_the_link_that_moves() {
+        let ms = gr08();
+        let mut cfg = Config::default();
+        let mut tab = Device::new("TAB", "Tab", "HDMI-A-1", Edge::Right, 0.0, 40.0);
+        tab.place(1, "HDMI-A-1", Edge::Right, 60.0, 100.0);
+        cfg.devices.push(tab);
+        // Another device: both links block.
+        assert_eq!(free_parts(&cfg, &ms, "HDMI-A-1", Edge::Right, "S22", None), vec![(0.4, 0.6)]);
+        // The whole device moving: nothing of it blocks.
+        assert_eq!(free_parts(&cfg, &ms, "HDMI-A-1", Edge::Right, "TAB", None), vec![(0.0, 1.0)]);
+        // Its link 1 moving: link 0 still blocks.
+        assert_eq!(free_parts(&cfg, &ms, "HDMI-A-1", Edge::Right, "TAB", Some(1)), vec![(0.4, 1.0)]);
+        assert_eq!(free_parts(&cfg, &ms, "HDMI-A-1", Edge::Right, "TAB", Some(0)), vec![(0.0, 0.6)]);
+    }
+
+    #[test]
+    fn the_state_file_tolerates_what_it_does_not_know() {
+        let raw = r#"{"v":1,"devices":[
+            {"serial":"RX2W4026KVH","state":"paused_sidecar","link":"usb","since":"2026-12-21T15:00:00Z","detail":"extend over usb","pid":7},
+            {"serial":"B","state":"dancing"},
+            {"state":"active"}],"extra":true}"#;
+        let st: State = serde_json::from_str(raw).unwrap();
+        assert_eq!(st.v, 1);
+        let tab = st.of("RX2W4026KVH").unwrap();
+        assert_eq!((tab.state, tab.link.as_str(), tab.detail.as_str()), (UniState::PausedSidecar, "usb", "extend over usb"));
+        assert_eq!(st.of("B").unwrap().state, UniState::Unknown);
+        assert_eq!(st.devices[2].serial, "");
+        assert_eq!(serde_json::from_str::<State>("{}").unwrap(), State::default());
+        assert!(state_path().ends_with("lume-universal/state.json"));
     }
 }
