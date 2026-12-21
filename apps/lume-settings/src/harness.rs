@@ -1409,14 +1409,17 @@ fn displays_f66_snapshot() {
         .collect();
     let wall = lume_settings_core::wallpapers::decode_fitted(std::path::Path::new(&format!("{out}/wall.png")), 960, 960).map(|t| pages::displays::art::Wall::new(t.width, t.height, t.rgba));
     let d = |m: pages::displays::Msg| Message::Page(PageMsg::Displays(m));
-    for dark in [false, true] {
-        for scale in [1.0f32, 1.125, 1.5] {
+    // Portuguese as the preview; then English (the gr08's) once, at 1×.
+    let runs = [(false, 1.0f32, 1), (false, 1.125, 1), (false, 1.5, 1), (true, 1.0, 1), (true, 1.125, 1), (true, 1.5, 1), (false, 1.0, 2), (true, 1.0, 2)];
+    for (dark, scale, lang) in runs {
+        crate::lang::FORCE.store(lang, std::sync::atomic::Ordering::Relaxed);
+        {
             let mut b = Bench::with_look(Section::Displays, dark);
             b.size = Size::new(1100.0, 1120.0);
             let _ = b.app.ctx.store.set("primary_display", serde_json::json!("HDMI-A-1"));
             let _ = b.app.update(d(pages::displays::Msg::Read(mons.clone(), Some(gr08.clone()))));
             let _ = b.app.update(d(pages::displays::Msg::Wall("wall.png".into(), wall.clone())));
-            let tag = format!("{}-{scale}", if dark { "escuro" } else { "claro" });
+            let tag = format!("{}{}-{scale}", if dark { "escuro" } else { "claro" }, if lang == 2 { "_en" } else { "" });
             let shot = |b: &mut Bench, tab: &str| {
                 b.scale = scale;
                 let _ = b.draw();
@@ -1468,4 +1471,5 @@ fn displays_f66_snapshot() {
             shot(&mut b, "mon_espelho");
         }
     }
+    crate::lang::FORCE.store(0, std::sync::atomic::Ordering::Relaxed);
 }
