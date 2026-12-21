@@ -935,6 +935,29 @@ pub fn decode_thumbnail(path: &Path, width: u32, height: u32) -> Option<Thumbnai
     decode_cropped(path, width, height)
 }
 
+/// Decodes `path` scaled down to fit in `width x height`, keeping its own
+/// proportion (for a caller that crops it itself), preferring the
+/// freedesktop `x-large` cached PNG as [`decode_thumbnail`] does.
+pub fn decode_fitted(path: &Path, width: u32, height: u32) -> Option<Thumbnail> {
+    let fit = |source: &Path| {
+        let img = ImageReader::open(source).ok()?.with_guessed_format().ok()?.decode().ok()?;
+        let scaled = if img.width() > width || img.height() > height { img.resize(width, height, FilterType::Triangle) } else { img };
+        let scaled = scaled.into_rgba8();
+        let (w, h) = scaled.dimensions();
+        Some(Thumbnail { width: w, height: h, rgba: scaled.into_raw() })
+    };
+    let home = home_dir();
+    if !home.is_empty() {
+        let cached = freedesktop_thumb_path(path, &home);
+        if cached.is_file()
+            && let Some(thumb) = fit(&cached)
+        {
+            return Some(thumb);
+        }
+    }
+    fit(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
