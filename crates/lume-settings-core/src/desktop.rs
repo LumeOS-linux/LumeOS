@@ -26,10 +26,11 @@ pub enum WidgetKind {
     Clock,
     Calendar,
     System,
+    Battery,
 }
 
 impl WidgetKind {
-    pub const ALL: [WidgetKind; 3] = [WidgetKind::Clock, WidgetKind::Calendar, WidgetKind::System];
+    pub const ALL: [WidgetKind; 4] = [WidgetKind::Clock, WidgetKind::Calendar, WidgetKind::System, WidgetKind::Battery];
 
     /// The key in `desktop_widget_prefs` (the same names as `desktop.json`).
     pub fn key(self) -> &'static str {
@@ -37,6 +38,7 @@ impl WidgetKind {
             WidgetKind::Clock => "clock",
             WidgetKind::Calendar => "calendar",
             WidgetKind::System => "system",
+            WidgetKind::Battery => "battery",
         }
     }
 
@@ -47,7 +49,7 @@ impl WidgetKind {
     /// The sizes a widget of this kind comes in.
     pub fn sizes(self) -> &'static [WidgetSize] {
         match self {
-            WidgetKind::Clock | WidgetKind::System => &[WidgetSize::Small, WidgetSize::Medium],
+            WidgetKind::Clock | WidgetKind::System | WidgetKind::Battery => &[WidgetSize::Small, WidgetSize::Medium],
             WidgetKind::Calendar => &[WidgetSize::Small, WidgetSize::Medium, WidgetSize::Large],
         }
     }
@@ -56,7 +58,7 @@ impl WidgetKind {
     pub fn default_size(self) -> WidgetSize {
         match self {
             WidgetKind::Clock | WidgetKind::Calendar => WidgetSize::Medium,
-            WidgetKind::System => WidgetSize::Small,
+            WidgetKind::System | WidgetKind::Battery => WidgetSize::Small,
         }
     }
 }

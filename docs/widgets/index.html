@@ -1,0 +1,1064 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>F64 · Widgets da Mesa no estilo Tahoe</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root {
+  --ui-bg: #f2f2f5; --ui-fg: #1d1d1f; --ui-fg2: #6e6e73; --ui-line: rgba(0,0,0,.1);
+  --ui-acc: #3E86BE;
+  font-family: "SF Pro Text", system-ui, sans-serif; font-size: 13px; color: var(--ui-fg);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--ui-bg); }
+body { display: flex; flex-direction: column; overflow: hidden; }
+button { font: inherit; }
+
+/* ---------- page chrome (not part of the proposal) ---------- */
+#top { display: flex; align-items: center; gap: 14px; padding: 10px 16px; border-bottom: 1px solid var(--ui-line); background: #fbfbfd; flex-wrap: wrap; }
+#top h1 { font: 600 14px "SF Pro Text"; margin: 0 8px 0 0; white-space: nowrap; }
+.seg { display: inline-flex; background: rgba(0,0,0,.06); border-radius: 9px; padding: 2px; }
+.seg button { border: 0; background: transparent; padding: 5px 11px; border-radius: 7px; cursor: pointer; color: var(--ui-fg); white-space: nowrap; }
+.seg button.on { background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.14), 0 0 0 .5px rgba(0,0,0,.06); font-weight: 600; }
+#top .pair { display: inline-flex; align-items: center; gap: 6px; }
+#top .lbl { font-size: 12px; color: var(--ui-fg2); white-space: nowrap; }
+.tog { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; white-space: nowrap; }
+.tog input { accent-color: var(--ui-acc); }
+.sp { flex: 1; }
+#main { flex: 1; display: flex; min-height: 0; }
+#view { flex: 1; overflow: auto; position: relative; padding: 18px; }
+#panel { width: 330px; border-left: 1px solid var(--ui-line); background: #fbfbfd; overflow: auto; padding: 14px 16px 30px; }
+#panel h2 { font: 600 13px "SF Pro Text"; margin: 4px 0 2px; }
+#panel p.hint { color: var(--ui-fg2); margin: 2px 0 12px; line-height: 1.4; font-size: 12px; }
+.prm { display: grid; grid-template-columns: 1fr 66px; gap: 2px 8px; align-items: center; margin: 0 0 9px; }
+.prm label { grid-column: 1 / 3; font-size: 12px; color: var(--ui-fg2); display: flex; justify-content: space-between; }
+.prm input[type=range] { width: 100%; accent-color: var(--ui-acc); }
+.prm input[type=number] { width: 66px; font: 12px "SF Mono", monospace; padding: 2px 4px; border: 1px solid var(--ui-line); border-radius: 5px; }
+#json { width: 100%; height: 150px; font: 11px/1.35 "SF Mono", monospace; border: 1px solid var(--ui-line); border-radius: 6px; padding: 6px; resize: vertical; }
+.pbtn { border: 1px solid var(--ui-line); background: #fff; border-radius: 6px; padding: 4px 10px; cursor: pointer; margin: 6px 6px 0 0; }
+.note { font-size: 12px; color: var(--ui-fg2); line-height: 1.45; }
+.note b { color: var(--ui-fg); }
+.warn { color: #b25000; }
+
+/* side by side */
+#grid { display: grid; grid-template-columns: repeat(2, max-content); gap: 22px 22px; }
+.tile { cursor: pointer; }
+.tile .cap { display: flex; align-items: baseline; gap: 8px; margin: 0 0 7px 2px; }
+.tile .cap b { font: 600 14px "SF Pro Text"; }
+.tile .cap span { color: var(--ui-fg2); font-size: 12px; }
+.tile.sel .frame { box-shadow: 0 0 0 3px var(--ui-acc); }
+.frame { position: relative; overflow: hidden; border-radius: 10px; box-shadow: 0 0 0 1px rgba(0,0,0,.12); }
+
+/* ---------- the screen (logical px of Gabriel's 4K @ 1.5) ---------- */
+.screen { position: absolute; left: 0; top: 0; width: 2560px; height: 1440px; transform-origin: 0 0; overflow: hidden; user-select: none; }
+.wall { position: absolute; inset: 0; background: url(wall.jpg) center / cover no-repeat; }
+.dark .wall { background-image: url(wall-dark.jpg); }
+.topbar { position: absolute; left: 5px; right: 5px; top: 5px; height: 28px; border-radius: 15px; background: rgba(246,248,252,.62); backdrop-filter: blur(20px) saturate(1.6);
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,.55), 0 4px 14px rgba(0,0,0,.08); display: flex; align-items: center; padding: 0 14px; font: 500 13px "SF Pro Text"; color: #1d1d1f; gap: 18px; }
+.dark .topbar { background: rgba(30,30,34,.55); color: #f5f5f7; box-shadow: inset 0 0 0 1px rgba(255,255,255,.12); }
+.work { position: absolute; left: 0; top: 38px; right: 0; bottom: 0; }
+
+/* widget card */
+.w { position: absolute; }
+.w .shadow { position: absolute; inset: 0; pointer-events: none; }
+.w .shadow > div { position: absolute; inset: 0; }
+.w .glass { position: absolute; inset: 0; }
+.w .dimv { position: absolute; inset: 0; pointer-events: none; }
+.w .rim { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
+.w .ct { position: absolute; inset: 0; overflow: hidden; }
+.w, .w * { transition: opacity .22s ease, filter .22s ease; }
+.desk.dim .w .glass { opacity: var(--dimA, .4); }
+.desk.dim .w .rim { opacity: calc(var(--dimA, .4) + .1); }
+.desk.dim .w .ct, .desk.dim .w .svgc { filter: grayscale(1); opacity: .62; }
+
+.t { font-family: "SF Pro Text"; white-space: nowrap; }
+.d { font-family: "SF Pro Display"; white-space: nowrap; }
+.r { font-family: "SF Pro Rounded", "SF Pro Display"; white-space: nowrap; }
+.num { font-variant-numeric: tabular-nums; }
+.caps { text-transform: uppercase; letter-spacing: .04em; }
+.ell { overflow: hidden; text-overflow: ellipsis; }
+
+/* desktop icons */
+.ic { position: absolute; width: 100px; height: 110px; display: flex; flex-direction: column; align-items: center; padding-top: 6px; }
+.ic .pl { width: 72px; height: 72px; padding: 4px; border-radius: 8px; position: relative; }
+.ic .pl img { width: 64px; height: 64px; display: block; pointer-events: none; }
+.ic .lb { width: 90px; margin-top: 2px; text-align: center; font: 12px/15px "SF Pro Text"; color: #fff; text-shadow: 0 1px 0 rgba(0,0,0,.55), 0 0 3px rgba(0,0,0,.35);
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
+.ic.sel .pl { background: rgba(62,134,190,.28); }
+.ic.sel .lb { background: var(--ui-acc); border-radius: 5px; text-shadow: none; padding: 0 4px; }
+
+/* edit mode */
+.minus { position: absolute; width: 22px; height: 22px; border-radius: 50%; display: none; cursor: pointer; z-index: 5;
+  background: rgba(60,60,67,.78); box-shadow: 0 1px 3px rgba(0,0,0,.25), inset 0 0 0 .5px rgba(255,255,255,.35); backdrop-filter: blur(8px); }
+.minus::after { content: ""; position: absolute; left: 6px; top: 10px; width: 10px; height: 2px; border-radius: 1px; background: #fff; }
+.dark .minus { background: rgba(235,235,245,.30); }
+.desk.edit .minus { display: block; }
+.sizes { position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%); display: none; gap: 2px; padding: 3px; border-radius: 13px; z-index: 6;
+  background: rgba(255,255,255,.72); backdrop-filter: blur(14px) saturate(1.6); box-shadow: 0 2px 10px rgba(0,0,0,.16), inset 0 0 0 .5px rgba(255,255,255,.8); }
+.sizes button { border: 0; background: transparent; font: 600 11px "SF Pro Text"; color: #1d1d1f; padding: 3px 8px; border-radius: 10px; cursor: pointer; }
+.sizes button.on { background: var(--ui-acc); color: #fff; }
+.desk.edit .w:hover .sizes { display: flex; }
+.capsules { position: absolute; top: 52px; left: 50%; transform: translateX(-50%); display: none; gap: 10px; z-index: 20; }
+.desk.edit .capsules { display: flex; }
+.capsule { height: 36px; padding: 0 18px; border-radius: 18px; border: 0; cursor: pointer; font: 600 13px "SF Pro Text"; color: #1d1d1f; display: inline-flex; align-items: center; gap: 7px;
+  background: rgba(255,255,255,.62); backdrop-filter: blur(18px) saturate(1.7); box-shadow: 0 6px 20px rgba(0,0,0,.14), inset 0 0 0 1px rgba(255,255,255,.7); }
+.capsule.ok { background: var(--ui-acc); color: #fff; box-shadow: 0 6px 20px rgba(0,0,0,.18), inset 0 0 0 1px rgba(255,255,255,.25); }
+.drop { position: absolute; top: 50px; left: 50%; transform: translateX(-50%); height: 44px; padding: 0 22px; border-radius: 22px; display: none; align-items: center; gap: 9px; z-index: 21;
+  font: 600 14px "SF Pro Text"; color: #1d1d1f; background: rgba(255,255,255,.62); backdrop-filter: blur(18px) saturate(1.7);
+  box-shadow: 0 8px 24px rgba(0,0,0,.16), inset 0 0 0 1px rgba(255,255,255,.7); transition: background .12s, color .12s; }
+.drop.show { display: flex; }
+.drop.hot { background: rgba(255,59,48,.88); color: #fff; }
+.menu { position: absolute; z-index: 40; min-width: 210px; padding: 6px; border-radius: 14px; background: rgba(246,248,252,.78); backdrop-filter: blur(24px) saturate(1.8);
+  box-shadow: 0 12px 34px rgba(0,0,0,.2), inset 0 0 0 1px rgba(255,255,255,.7); font: 13px "SF Pro Text"; color: #1d1d1f; }
+.dark .menu { background: rgba(40,40,44,.78); color: #f5f5f7; box-shadow: 0 12px 34px rgba(0,0,0,.4), inset 0 0 0 1px rgba(255,255,255,.12); }
+.menu div.it { padding: 5px 10px; border-radius: 8px; cursor: pointer; white-space: nowrap; }
+.menu div.it:hover { background: var(--ui-acc); color: #fff; }
+.menu div.it.red { color: #ff3b30; } .menu div.it.red:hover { color: #fff; background: #ff3b30; }
+.menu hr { border: 0; height: 1px; background: rgba(0,0,0,.1); margin: 5px 8px; }
+.toast { position: absolute; z-index: 45; left: 50%; top: 52px; transform: translateX(-50%); height: 40px; border-radius: 20px; padding: 0 8px 0 18px; display: flex; align-items: center; gap: 14px;
+  background: rgba(246,248,252,.8); backdrop-filter: blur(22px) saturate(1.8); box-shadow: 0 10px 30px rgba(0,0,0,.18), inset 0 0 0 1px rgba(255,255,255,.7); font: 13px "SF Pro Text"; color: #1d1d1f; }
+.toast button { border: 0; background: rgba(0,0,0,.06); border-radius: 14px; height: 28px; padding: 0 12px; font: 600 13px "SF Pro Text"; color: var(--ui-acc); cursor: pointer; }
+.gallery { position: absolute; z-index: 42; left: 50%; top: 50%; transform: translate(-50%,-50%); width: 560px; padding: 18px; border-radius: 26px;
+  background: rgba(246,248,252,.8); backdrop-filter: blur(30px) saturate(1.8); box-shadow: 0 20px 60px rgba(0,0,0,.25), inset 0 0 0 1px rgba(255,255,255,.7); font: 13px "SF Pro Text"; color: #1d1d1f; }
+.gallery h3 { font: 700 17px "SF Pro Display"; margin: 0 0 12px; }
+.gallery .row { display: flex; align-items: center; gap: 10px; padding: 8px 4px; border-top: 1px solid rgba(0,0,0,.07); }
+.gallery .row b { flex: 1; font-weight: 600; }
+.gallery .row button { border: 0; border-radius: 12px; padding: 4px 12px; background: rgba(0,0,0,.06); cursor: pointer; font: 600 12px "SF Pro Text"; }
+.gallery .row button:hover { background: var(--ui-acc); color: #fff; }
+.win { position: absolute; left: 760px; top: 250px; width: 1180px; height: 720px; border-radius: 16px; background: #fbfbfd; box-shadow: 0 24px 70px rgba(0,0,0,.35), 0 0 0 1px rgba(0,0,0,.12); display: none; overflow: hidden; z-index: 30; }
+.dark .win { background: #232327; }
+.win .tb { height: 52px; border-bottom: 1px solid rgba(0,0,0,.08); display: flex; align-items: center; gap: 8px; padding: 0 18px; }
+.win .tb i { width: 12px; height: 12px; border-radius: 50%; display: inline-block; }
+.win .side { position: absolute; left: 8px; top: 60px; bottom: 8px; width: 200px; border-radius: 12px; background: rgba(0,0,0,.04); }
+.desk.withwin .win { display: block; }
+</style>
+</head>
+<body>
+<div id="top">
+  <h1>F64 · Widgets da Mesa · estilo Tahoe</h1>
+  <div class="seg" id="segView"><button data-v="grid">Lado a lado</button><button data-v="desk">Mesa inteira</button></div>
+  <div class="seg" id="segVar"></div>
+  <label class="tog"><input type="checkbox" id="tDark">Escuro</label>
+  <label class="tog"><input type="checkbox" id="tWin">Janela aberta</label>
+  <div class="seg" id="segDim" title="Tahoe: Ajustes › Mesa e Dock › Esmaecer widgets na mesa"><button data-v="auto">Esmaecer: auto</button><button data-v="always">sempre</button><button data-v="never">nunca</button></div>
+  <label class="tog"><input type="checkbox" id="tEdit">Editar a Mesa</label>
+  <label class="tog"><input type="checkbox" id="tRefr" checked>Refração (maquete)</label>
+  <span class="pair"><span class="lbl" title="LC_MESSAGES: rótulos, menus e avisos">Textos</span><div class="seg" id="segLang"><button data-v="pt">pt-BR</button><button data-v="en">en</button></div></span>
+  <span class="pair"><span class="lbl" title="LC_TIME: dias, meses e datas (a regra da barra)">Datas</span><div class="seg" id="segTlang"><button data-v="pt">pt-BR</button><button data-v="en">en</button></div></span>
+  <span class="sp"></span>
+  <div class="seg" id="segZoom" style="display:none"><button data-v="fit">Caber</button><button data-v="1">1:1</button></div>
+</div>
+<div id="main">
+  <div id="view"></div>
+  <aside id="panel"></aside>
+</div>
+<svg width="0" height="0" style="position:absolute"><defs id="defs"></defs></svg>
+<script src="glass-a.js"></script>
+
+<script>
+'use strict';
+// ======================================================================
+//  Model
+// ======================================================================
+const Q = new URLSearchParams(location.search);
+const CAP = Q.has('cap');
+
+const VARIANTS = {
+  hoje: { name: 'Hoje', sub: 'o código da main (lume-desktop), como no print' },
+  A: { name: 'A · Vidro', sub: 'Liquid Glass claro, cor cheia' },
+  B: { name: 'B · Clear', sub: 'vidro transparente, tinta branca que se adapta ao fundo' },
+  C: { name: 'C · Tinted', sub: 'vidro tingido com a cor de destaque, conteúdo monocromático' },
+};
+
+// The numbers each proposal starts from (editable in the panel).
+const BASE = {
+  radius: 26, smooth: 0.6, pad: 16, s: 170, gap: 20,
+  tint: 0.30, blur: 28, sat: 1.8, rim: 0.9, refr: 10,
+  shY: 10, shBlur: 30, shA: 0.16,
+  clockPx: 54, clockW: 600, dayPx: 42, dayW: 500, capPx: 11, bodyPx: 12, ring: 7, dimA: 0.4,
+};
+const DEFAULTS = {
+  A: { ...BASE },
+  B: { ...BASE, tint: 0.06, blur: 20, sat: 1.4, rim: 1.0, refr: 14, shA: 0.10, dimA: 0.3 },
+  C: { ...BASE, tint: 0.46, blur: 26, sat: 1.6, rim: 0.7, refr: 8, shA: 0.18, hue: '#3E86BE' },
+};
+const PDEF = [
+  ['Forma e grade'],
+  ['radius', 'Raio do canto', 0, 44, 1, 'px'],
+  ['smooth', 'Suavização do canto (0 = círculo, 0,6 = squircle)', 0, 1, 0.05, ''],
+  ['pad', 'Margem interna', 8, 24, 1, 'px'],
+  ['s', 'Lado do widget P (célula da grade)', 140, 200, 2, 'px'],
+  ['gap', 'Vão entre widgets', 8, 32, 2, 'px'],
+  ['Vidro'],
+  ['tint', 'Tinta do vidro (opacidade)', 0, 0.9, 0.01, ''],
+  ['hue', 'Cor da tinta (Tinted; o padrão é o destaque do sistema)'],
+  ['blur', 'Desfoque do fundo (no LumeOS: o do compositor)', 0, 60, 1, 'px'],
+  ['sat', 'Saturação do fundo', 0.5, 2.5, 0.05, '×'],
+  ['rim', 'Realce da borda (specular)', 0, 1, 0.05, ''],
+  ['refr', 'Refração da borda (maquete)', 0, 40, 1, 'px'],
+  ['shY', 'Sombra: deslocamento', 0, 30, 1, 'px'],
+  ['shBlur', 'Sombra: desfoque', 0, 60, 1, 'px'],
+  ['shA', 'Sombra: opacidade', 0, 0.5, 0.01, ''],
+  ['dimA', 'Esmaecido (janela aberta): opacidade do vidro', 0, 1, 0.05, ''],
+  ['Tipografia (SF Pro)'],
+  ['clockPx', 'Relógio: hora', 32, 80, 1, 'px'],
+  ['clockW', 'Relógio: peso', 300, 800, 100, ''],
+  ['dayPx', 'Calendário: dia', 28, 64, 1, 'px'],
+  ['dayW', 'Calendário: peso do dia', 300, 800, 100, ''],
+  ['capPx', 'Rótulos em caixa-alta', 9, 14, 0.5, 'px'],
+  ['bodyPx', 'Texto', 10, 15, 0.5, 'px'],
+  ['ring', 'Anéis: espessura', 3, 12, 0.5, 'px'],
+];
+
+const S = {
+  view: Q.get('view') || 'grid',
+  variant: Q.get('v') || 'A',
+  dark: Q.has('dark'),
+  win: Q.has('win'),
+  dim: Q.get('dim') || 'auto',
+  edit: Q.has('edit'),
+  refr: !Q.has('norefr'),
+  // The gr08: LC_MESSAGES in English (the Gabriel's «tudo em inglês», 21/12), LC_TIME pt_BR.
+  lang: Q.get('lang') || 'en',
+  tlang: Q.get('tlang') || 'pt',
+  zoom: Q.get('zoom') || 'fit',
+  params: loadParams(),
+  layout: null,
+  removedIcons: [],
+  now: Q.get('t') ? new Date(Q.get('t')) : new Date(),
+  load: { cpu: 41, mem: 49, gpu: 12, hist: [] },
+};
+function loadParams() {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem('f64-params') || '{}'); } catch (e) {}
+  const out = {};
+  for (const k of ['A', 'B', 'C']) out[k] = { ...DEFAULTS[k], ...(saved[k] || {}) };
+  if (Q.get('p')) { try { Object.assign(out[S_variantFromQuery()], JSON.parse(Q.get('p'))); } catch (e) {} }
+  return out;
+}
+function S_variantFromQuery() { return Q.get('v') && Q.get('v') !== 'hoje' ? Q.get('v') : 'A'; }
+function saveParams() { if (!CAP) localStorage.setItem('f64-params', JSON.stringify(S.params)); }
+
+// Load history: a gentle walk around what the bar showed in the print (41 % / 49 %).
+(function seed() {
+  let c = 38; for (let i = 0; i < 60; i++) { c = Math.max(8, Math.min(88, c + (Math.sin(i * 1.7) * 9 + Math.cos(i * .61) * 6))); S.load.hist.push(Math.round(c)); }
+  S.load.hist[59] = S.load.cpu;
+  if (Q.get('load')) { const [c1, m1, g1] = Q.get('load').split(',').map(Number); Object.assign(S.load, { cpu: c1, mem: m1, gpu: g1 }); }
+})();
+
+// Upower on the gr08 at 09:20 of 21/12 (laptop, mouse, keyboard).
+const BATT = [
+  { kind: 'laptop', name: { pt: 'Notebook', en: 'Laptop' }, pct: 96, charging: true },
+  { kind: 'mouse', name: { pt: 'Mouse', en: 'Mouse' }, model: 'MX Anywhere 3S', pct: 100 },
+  { kind: 'keyboard', name: { pt: 'Teclado', en: 'Keyboard' }, model: 'Keyboard K380', pct: 65 },
+];
+// Example events (there is no calendar source on the gr08 yet: see the report).
+const EVENTS = [
+  { t: '10:30', end: '11:00', title: { pt: 'Daily VFR', en: 'VFR daily' }, color: '#FF9500' },
+  { t: '14:00', end: '15:00', title: { pt: 'Revisão dos widgets', en: 'Widgets review' }, color: '#34C759' },
+  { t: '18:30', end: '19:00', title: { pt: 'Academia', en: 'Gym' }, color: '#AF52DE' },
+];
+
+const ICONS = [
+  { id: 'eaeecaojfilnnoejdokceoiokejbfkal', name: 'omni desktop', img: 'icons/eaeecaojfilnnoejdokceoiokejbfkal.png' },
+  { id: 'dlgohinmglaoopaiplliaecdpmnepmga', name: 'Todoist', img: 'icons/dlgohinmglaoopaiplliaecdpmnepmga.png' },
+  { id: 'pommaclcbfghclhalboakcipcmmndhcj', name: 'Google Chat', img: 'icons/pommaclcbfghclhalboakcipcmmndhcj.png' },
+  { id: 'cfcdaahdjeiionoajljgglgncophdgek', name: 'pyxis-vps | Syncthing', img: 'icons/cfcdaahdjeiionoajljgglgncophdgek.png' },
+  { id: 'mfinobjnbcnohnemakjeccbjljpebmlm', name: 'gr08 | Syncthing', img: 'icons/mfinobjnbcnohnemakjeccbjljpebmlm.png' },
+  { id: 'steam', name: 'Steam', img: 'icons/steam.svg' },
+  { id: 'cs2', name: 'Counter-Strike 2', img: 'icons/cs2.svg' },
+];
+
+const SPANS = { clock: ['S', 'M'], calendar: ['S', 'M', 'L'], system: ['S', 'M'], battery: ['S', 'M'] };
+const KIND_NAME = { clock: { pt: 'Relógio', en: 'Clock' }, calendar: { pt: 'Calendário', en: 'Calendar' }, system: { pt: 'Sistema', en: 'System' }, battery: { pt: 'Baterias', en: 'Batteries' } };
+const SPAN_NAME = { S: { pt: 'P', en: 'S' }, M: { pt: 'M', en: 'M' }, L: { pt: 'G', en: 'L' } };
+
+function defaultLayout() {
+  return {
+    widgets: [
+      { id: 1, kind: 'clock', span: 'M', gx: 0, gy: 0 },
+      { id: 2, kind: 'calendar', span: 'M', gx: 0, gy: 1 },
+      { id: 3, kind: 'system', span: 'S', gx: 0, gy: 2 },
+      { id: 4, kind: 'battery', span: 'S', gx: 1, gy: 2 },
+    ],
+    // Free-placed widgets (after a drag) keep px instead of grid cells.
+    icons: ICONS.map((ic, i) => ({ ...ic, col: 0, row: i })),
+  };
+}
+S.layout = defaultLayout();
+
+// The sizes: a grid of S cells, M = two cells wide, L = 2 × 2 (macOS's proportions).
+function spanSize(span, p) {
+  const s = p.s, g = p.gap;
+  return { S: [s, s], M: [2 * s + g, s], L: [2 * s + g, 2 * s + g] }[span];
+}
+function widgetRect(w, p) {
+  const [ww, hh] = spanSize(w.span, p);
+  if (w.px != null) return { x: w.px, y: w.py, w: ww, h: hh };
+  return { x: 16 + w.gx * (p.s + p.gap), y: 16 + w.gy * (p.s + p.gap), w: ww, h: hh };
+}
+
+// ======================================================================
+//  Text
+// ======================================================================
+const L10N = {
+  pt: { wd: ['domingo', 'segunda-feira', 'terça-feira', 'quarta-feira', 'quinta-feira', 'sexta-feira', 'sábado'],
+        wdS: ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sáb'],
+        mo: ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'],
+        moS: ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'],
+        ini: ['D', 'S', 'T', 'Q', 'Q', 'S', 'S'],
+        long: (d) => `${d.getDate()} de ${L10N.pt.mo[d.getMonth()]}`,
+        noEv: 'Sem eventos hoje', mem: 'Memória', sys: 'Sistema', bat: 'Baterias', charging: 'Carregando', onBat: 'Na bateria', more: (n) => `mais ${n}`,
+        cpuHist: 'CPU · 2 min' },
+  en: { wd: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
+        wdS: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'],
+        mo: ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'],
+        moS: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'],
+        ini: ['S', 'M', 'T', 'W', 'T', 'F', 'S'],
+        long: (d) => `${L10N.en.mo[d.getMonth()]} ${d.getDate()}`,
+        noEv: 'No events today', mem: 'Memory', sys: 'System', bat: 'Batteries', charging: 'Charging', onBat: 'On battery', more: (n) => `${n} more`,
+        cpuHist: 'CPU · 2 min' },
+};
+const two = (n) => String(n).padStart(2, '0');
+function monthGrid(d) {
+  const first = new Date(d.getFullYear(), d.getMonth(), 1);
+  const days = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+  const off = first.getDay();
+  const weeks = []; let wk = Array(7).fill(null);
+  for (let i = 0; i < off + days; i++) {
+    if (i >= off) wk[i % 7] = i - off + 1;
+    if (i % 7 === 6) { weeks.push(wk); wk = Array(7).fill(null); }
+  }
+  if (wk.some((x) => x)) weeks.push(wk);
+  return weeks;
+}
+
+// ======================================================================
+//  Squircle: Figma's corner smoothing (the same path the Rust card draws)
+// ======================================================================
+function squircle(w, h, r, smooth, inset = 0) {
+  const W = w - 2 * inset, H = h - 2 * inset;
+  r = Math.max(0, Math.min(r - inset, W / 2, H / 2));
+  if (r === 0) return `M${inset},${inset}h${W}v${H}h${-W}z`;
+  const budget = Math.min(W, H) / 2;
+  let sm = smooth, p = (1 + sm) * r;
+  if (p > budget) { sm = Math.max(0, budget / r - 1); p = Math.min(p, budget); }
+  const rad = (deg) => deg * Math.PI / 180;
+  const arcMeasure = 90 * (1 - sm);
+  const arc = Math.sin(rad(arcMeasure / 2)) * r * Math.SQRT2;
+  const alpha = (90 - arcMeasure) / 2;
+  const p3p4 = r * Math.tan(rad(alpha / 2));
+  const beta = 45 * sm;
+  const c = p3p4 * Math.cos(rad(beta));
+  const d = c * Math.tan(rad(beta));
+  const b = (p - arc - c - d) / 3;
+  const a = 2 * b;
+  const f = (n) => +n.toFixed(3);
+  const [A, B, C, D, ARC, R] = [a, b, c, d, arc, r].map(f);
+  const ab = f(a + b), abc = f(a + b + c), bc = f(b + c);
+  const x0 = inset, y0 = inset;
+  return [
+    `M${f(x0 + W - p)},${y0}`,
+    `c${A},0 ${ab},0 ${abc},${D}`, `a${R},${R} 0 0 1 ${ARC},${ARC}`, `c${D},${C} ${D},${bc} ${D},${abc}`,
+    `L${x0 + W},${f(y0 + H - p)}`,
+    `c0,${A} 0,${ab} ${-D},${abc}`, `a${R},${R} 0 0 1 ${-ARC},${ARC}`, `c${-C},${D} ${-bc},${D} ${-abc},${D}`,
+    `L${f(x0 + p)},${y0 + H}`,
+    `c${-A},0 ${-ab},0 ${-abc},${-D}`, `a${R},${R} 0 0 1 ${-ARC},${-ARC}`, `c${-D},${-C} ${-D},${-bc} ${-D},${-abc}`,
+    `L${x0},${f(y0 + p)}`,
+    `c0,${-A} 0,${-ab} ${D},${-abc}`, `a${R},${R} 0 0 1 ${ARC},${-ARC}`, `c${C},${-D} ${bc},${-D} ${abc},${-D}`,
+    'Z',
+  ].join(' ');
+}
+
+// ======================================================================
+//  Refraction map (a mock: lume-comp has no refraction yet)
+// ======================================================================
+const refrCache = new Map();
+function refrFilter(w, h, r, px) {
+  const key = `${w}x${h}r${r}p${px}`;
+  if (refrCache.has(key)) return refrCache.get(key);
+  const id = 'rf' + refrCache.size;
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+  const g = cv.getContext('2d'); const im = g.createImageData(w, h);
+  const band = Math.max(6, Math.min(22, r * 0.75));
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    // Signed distance to a rounded rectangle, and its inward normal.
+    const qx = Math.abs(x + .5 - w / 2) - (w / 2 - r), qy = Math.abs(y + .5 - h / 2) - (h / 2 - r);
+    const ox = Math.max(qx, 0), oy = Math.max(qy, 0);
+    const out = Math.hypot(ox, oy) + Math.min(Math.max(qx, qy), 0) - r; // <0 inside
+    const dist = -out;
+    let nx = 0, ny = 0;
+    if (qx > 0 && qy > 0) { const l = Math.hypot(ox, oy) || 1; nx = ox / l; ny = oy / l; }
+    else if (qx > qy) nx = 1; else ny = 1;
+    nx *= Math.sign(x + .5 - w / 2); ny *= Math.sign(y + .5 - h / 2);
+    const m = dist < band ? Math.pow(1 - Math.max(0, dist) / band, 2.2) : 0;
+    const i = (y * w + x) * 4;
+    im.data[i] = 128 - 127 * nx * m; im.data[i + 1] = 128 - 127 * ny * m; im.data[i + 2] = 128; im.data[i + 3] = 255;
+  }
+  g.putImageData(im, 0, 0);
+  const url = cv.toDataURL();
+  const NS = 'http://www.w3.org/2000/svg';
+  const f = document.createElementNS(NS, 'filter');
+  f.setAttribute('id', id); f.setAttribute('x', 0); f.setAttribute('y', 0); f.setAttribute('width', w); f.setAttribute('height', h);
+  f.setAttribute('filterUnits', 'userSpaceOnUse'); f.setAttribute('primitiveUnits', 'userSpaceOnUse'); f.setAttribute('color-interpolation-filters', 'sRGB');
+  f.innerHTML = `<feImage href="${url}" x="0" y="0" width="${w}" height="${h}" result="map" preserveAspectRatio="none"/>` +
+    `<feDisplacementMap in="SourceGraphic" in2="map" scale="${px}" xChannelSelector="R" yChannelSelector="G"/>`;
+  document.getElementById('defs').appendChild(f);
+  refrCache.set(key, id);
+  return id;
+}
+
+// ======================================================================
+//  Wallpaper luminance (Clear's ink adapts to what is behind the widget)
+// ======================================================================
+const LUM = { light: null, dark: null };
+function loadLum(which, src) {
+  const img = new Image(); img.src = src;
+  img.onload = () => {
+    const cv = document.createElement('canvas'); cv.width = 256; cv.height = 144;
+    const g = cv.getContext('2d');
+    const sc = Math.max(256 / img.width, 144 / img.height);
+    const w = img.width * sc, h = img.height * sc;
+    g.drawImage(img, (256 - w) / 2, (144 - h) / 2, w, h);
+    LUM[which] = g.getImageData(0, 0, 256, 144).data;
+    render();
+  };
+}
+function lumAt(x, y, w, h, dark) {
+  const d = LUM[dark ? 'dark' : 'light']; if (!d) return 0.5;
+  const k = 256 / 2560; let sum = 0, n = 0;
+  for (let yy = Math.floor((y + 38) * k); yy < Math.ceil((y + 38 + h) * k); yy++)
+    for (let xx = Math.floor(x * k); xx < Math.ceil((x + w) * k); xx++) {
+      const i = (Math.min(143, yy) * 256 + Math.min(255, xx)) * 4;
+      sum += (0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]) / 255; n++;
+    }
+  return n ? sum / n : 0.5;
+}
+
+// ======================================================================
+//  Ink: what each proposal paints with
+// ======================================================================
+const ACCENT = [0x3E, 0x86, 0xBE];
+function inkOf(v, dark, lum, p) {
+  const rgba = (c, a) => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+  if (v === 'A') return dark
+    ? { glass: `linear-gradient(165deg, rgba(58,58,64,${p.tint + .10}), rgba(28,28,32,${p.tint + .02}))`, fg: '#F5F5F7', fg2: 'rgba(235,235,245,.62)', fg3: 'rgba(235,235,245,.3)',
+        red: '#FF453A', acc: '#5AA2DA', track: 'rgba(255,255,255,.14)', ring: ['#5AA2DA', '#BF5AF2', '#FF9F0A'], bat: '#30D158', today: '#FF453A', todayFg: '#fff', shadowText: 'none', dim: 0 }
+    : { glass: `linear-gradient(165deg, rgba(255,255,255,${p.tint + .14}), rgba(255,255,255,${p.tint}) 45%, rgba(255,255,255,${Math.max(0, p.tint - .05)}))`, fg: '#1D1D1F', fg2: 'rgba(60,60,67,.66)', fg3: 'rgba(60,60,67,.34)',
+        red: '#FF3B30', acc: rgba(ACCENT, 1), track: 'rgba(0,0,0,.08)', ring: [rgba(ACCENT, 1), '#AF52DE', '#FF9500'], bat: '#34C759', today: '#FF3B30', todayFg: '#fff', shadowText: 'none', dim: 0 };
+  if (v === 'B') {
+    // Clear: white ink; a bright background darkens the glass just enough to keep it legible.
+    const dim = Math.max(0, Math.min(0.30, (lum - 0.42) * 0.55)) + (dark ? 0.04 : 0);
+    return { glass: `linear-gradient(165deg, rgba(255,255,255,${p.tint + .10}), rgba(255,255,255,${p.tint}) 50%, rgba(255,255,255,${p.tint * .6}))`, dim,
+      fg: '#FFFFFF', fg2: 'rgba(255,255,255,.74)', fg3: 'rgba(255,255,255,.42)', red: '#FFFFFF', acc: '#FFFFFF', track: 'rgba(255,255,255,.24)',
+      ring: ['#fff', '#fff', '#fff'], bat: '#fff', today: 'rgba(255,255,255,.95)', todayFg: '#1d1d1f', shadowText: '0 1px 2px rgba(0,0,0,.22)' };
+  }
+  // Tinted: the accent's hue through the glass, content white.
+  const hx = (p.hue || '#3E86BE').replace('#', ''); const base = [0, 2, 4].map((i) => parseInt(hx.slice(i, i + 2), 16));
+  const deep = dark ? base.map((c) => c * .45 | 0) : base;
+  return { glass: `linear-gradient(165deg, ${rgba(deep.map((c) => Math.min(255, c + 30)), p.tint + .08)}, ${rgba(deep, p.tint)} 55%, ${rgba(deep.map((c) => c * .8 | 0), p.tint + .06)})`, dim: 0,
+    fg: '#FFFFFF', fg2: 'rgba(255,255,255,.76)', fg3: 'rgba(255,255,255,.44)', red: '#CFE6FA', acc: '#CFE6FA', track: 'rgba(255,255,255,.24)',
+    ring: ['#fff', '#CFE6FA', '#9CCBF0'], bat: '#fff', today: '#fff', todayFg: rgba(deep, 1), shadowText: '0 1px 1.5px rgba(0,0,0,.18)' };
+}
+
+// ======================================================================
+//  Glyphs
+// ======================================================================
+const GLYPH = {
+  laptop: (c) => `<svg width="22" height="16" viewBox="0 0 22 16"><rect x="3" y="1.2" width="16" height="10.6" rx="1.8" fill="none" stroke="${c}" stroke-width="1.8"/><path d="M1 14h20" stroke="${c}" stroke-width="2" stroke-linecap="round"/></svg>`,
+  mouse: (c) => `<svg width="14" height="20" viewBox="0 0 14 20"><rect x="1.2" y="1.2" width="11.6" height="17.6" rx="5.8" fill="none" stroke="${c}" stroke-width="1.8"/><path d="M7 4.5v3.5" stroke="${c}" stroke-width="1.8" stroke-linecap="round"/></svg>`,
+  keyboard: (c) => `<svg width="22" height="14" viewBox="0 0 22 14"><rect x="1" y="1" width="20" height="12" rx="2.4" fill="none" stroke="${c}" stroke-width="1.7"/><path d="M5 5h.01M8.5 5h.01M12 5h.01M15.5 5h.01M7 9.2h8" stroke="${c}" stroke-width="1.8" stroke-linecap="round"/></svg>`,
+  bolt: (c) => `<svg width="8" height="12" viewBox="0 0 8 12"><path d="M4.8 0 0.6 6.6h3l-.8 5.4 4.6-7H4.2z" fill="${c}"/></svg>`,
+};
+
+// ======================================================================
+//  Tahoe widgets (A, B, C)
+// ======================================================================
+function txt(cls, size, weight, color, extra = '') {
+  return `class="${cls}" style="font-size:${size}px;font-weight:${weight};color:${color};${extra}"`;
+}
+function ringSvg(d, stroke, pct, color, track, label, labelColor, labelSize) {
+  const r = (d - stroke) / 2, C = 2 * Math.PI * r, len = C * Math.max(0, Math.min(100, pct)) / 100;
+  return `<svg width="${d}" height="${d}" viewBox="0 0 ${d} ${d}" style="display:block">
+    <circle cx="${d / 2}" cy="${d / 2}" r="${r}" fill="none" stroke="${track}" stroke-width="${stroke}"/>
+    <circle cx="${d / 2}" cy="${d / 2}" r="${r}" fill="none" stroke="${color}" stroke-width="${stroke}" stroke-linecap="round"
+      stroke-dasharray="${len} ${C}" transform="rotate(-90 ${d / 2} ${d / 2})"/>
+    ${label ? `<foreignObject x="0" y="0" width="${d}" height="${d}"><div style="width:${d}px;height:${d}px;display:flex;align-items:center;justify-content:center;font:600 ${labelSize}px 'SF Pro Rounded';color:${labelColor};font-variant-numeric:tabular-nums">${label}</div></foreignObject>` : ''}
+  </svg>`;
+}
+
+function dial(d, now, ink, l, small) {
+  const c = d / 2; let s = `<svg width="${d}" height="${d}" viewBox="0 0 ${d} ${d}" style="display:block">`;
+  for (let i = 0; i < 60; i++) {
+    const a = i * Math.PI / 30, hour = i % 5 === 0;
+    const r1 = c - 3, r2 = c - (hour ? 9 : 6);
+    s += `<line x1="${c + r1 * Math.sin(a)}" y1="${c - r1 * Math.cos(a)}" x2="${c + r2 * Math.sin(a)}" y2="${c - r2 * Math.cos(a)}" stroke="${hour ? ink.fg2 : ink.fg3}" stroke-width="${hour ? 1.6 : .9}" stroke-linecap="round"/>`;
+  }
+  const nsz = Math.round(d * 0.1), nr = c - 12 - nsz * 0.78;
+  for (let h = 1; h <= 12; h++) {
+    const a = h * Math.PI / 6;
+    s += `<text x="${c + nr * Math.sin(a)}" y="${c - nr * Math.cos(a)}" text-anchor="middle" dominant-baseline="central" font-family="SF Pro Rounded" font-weight="600" font-size="${nsz}" fill="${ink.fg}" style="font-variant-numeric:tabular-nums">${h}</text>`;
+  }
+  if (small) s += `<text x="${c}" y="${c - d * 0.2}" text-anchor="middle" dominant-baseline="central" font-family="SF Pro Text" font-weight="600" font-size="${Math.round(d * .07)}" fill="${ink.fg2}" letter-spacing=".04em">${L10N[l].wdS[now.getDay()].toUpperCase()} ${now.getDate()}</text>`;
+  const hA = ((now.getHours() % 12) + now.getMinutes() / 60) * Math.PI / 6, mA = now.getMinutes() * Math.PI / 30;
+  const hand = (ang, len, w, col) => `<line x1="${c - 7 * Math.sin(ang)}" y1="${c + 7 * Math.cos(ang)}" x2="${c + len * Math.sin(ang)}" y2="${c - len * Math.cos(ang)}" stroke="${col}" stroke-width="${w}" stroke-linecap="round"/>`;
+  s += hand(hA, c * 0.5, 4.6, ink.fg) + hand(mA, c * 0.74, 3.2, ink.fg);
+  s += `<circle cx="${c}" cy="${c}" r="4" fill="${ink.fg}"/><circle cx="${c}" cy="${c}" r="1.6" fill="${ink.red === '#FFFFFF' ? '#1d1d1f' : ink.red}"/>`;
+  return s + '</svg>';
+}
+
+function tahoeContent(kind, span, w, h, p, ink, l) {
+  const T = L10N[l], now = S.now, pad = p.pad, iw = w - 2 * pad, ih = h - 2 * pad;
+  const ts = ink.shadowText !== 'none' ? `text-shadow:${ink.shadowText};` : '';
+  const box = (inner) => `<div style="position:absolute;left:${pad}px;top:${pad}px;width:${iw}px;height:${ih}px;${ts}">${inner}</div>`;
+  const time = `${two(now.getHours())}:${two(now.getMinutes())}`;
+  const cap = (t, color) => `<div ${txt('t caps', p.capPx, 600, color, `line-height:${Math.round(p.capPx * 1.25)}px`)}>${t}</div>`;
+
+  if (kind === 'clock') {
+    if (span === 'S') return box(`<div style="display:flex;align-items:center;justify-content:center;height:100%">${dial(Math.min(iw, ih), now, ink, l, true)}</div>`);
+    const dd = ih;
+    return box(`<div style="display:flex;align-items:center;height:100%;gap:${pad + 2}px">
+      ${dial(dd, now, ink, l, false)}
+      <div style="display:flex;flex-direction:column;justify-content:center;min-width:0">
+        <div ${txt('d num', p.clockPx, p.clockW, ink.fg, `line-height:${Math.round(p.clockPx * 1.0)}px;letter-spacing:-.01em;margin-left:-2px`)}>${time}</div>
+        <div ${txt('t', p.bodyPx + 3, 600, ink.fg, 'line-height:20px;margin-top:8px')}>${T.wd[now.getDay()]}</div>
+        <div ${txt('t', p.bodyPx + 1, 500, ink.fg2, 'line-height:17px')}>${T.long(now)}</div>
+      </div></div>`);
+  }
+
+  if (kind === 'calendar') {
+    const weekday = cap(T.wd[now.getDay()].split('-')[0], ink.red);
+    const day = `<div ${txt('d num', p.dayPx, p.dayW, ink.fg, `line-height:${Math.round(p.dayPx * 1.02)}px;margin:2px 0 0 -1px;letter-spacing:-.01em`)}>${now.getDate()}</div>`;
+    const evList = (n, compact) => {
+      const ev = EVENTS.slice(0, n);
+      if (!ev.length) return `<div ${txt('t', p.bodyPx, 500, ink.fg2)}>${T.noEv}</div>`;
+      return ev.map((e) => `<div style="display:flex;gap:7px;margin-top:${compact ? 5 : 7}px;min-width:0">
+          <div style="width:3px;border-radius:1.5px;background:${v_isMono(ink) ? ink.fg : e.color};flex:none"></div>
+          <div style="min-width:0"><div ${txt('t ell', p.bodyPx, 600, ink.fg, `line-height:${p.bodyPx + 3}px`)}>${e.title[l]}</div>
+          <div ${txt('t num', p.bodyPx - 1, 500, ink.fg2, `line-height:${p.bodyPx + 2}px`)}>${e.t}–${e.end}</div></div></div>`).join('')
+        + (EVENTS.length > n && !compact ? `<div ${txt('t', p.bodyPx - 1, 500, ink.fg3, 'margin-top:5px')}>${T.more(EVENTS.length - n)}</div>` : '');
+    };
+    const grid = (gw, gh, numPx, monthTitle) => {
+      const weeks = monthGrid(now), today = now.getDate();
+      const head = monthTitle ? Math.round(p.capPx * 1.25) + 2 : 0;
+      const rowH = (gh - head - 14) / weeks.length, cw = gw / 7, dot = Math.min(rowH, cw) - 1;
+      let s = monthTitle ? `<div style="height:${head}px">${cap(T.mo[now.getMonth()], ink.red)}</div>` : '';
+      s += `<div style="display:grid;grid-template-columns:repeat(7,${cw}px);height:14px;align-items:center">${T.ini.map((c, i) => `<div ${txt('t', p.capPx - 1.5, 600, i === 0 || i === 6 ? ink.fg3 : ink.fg2, 'text-align:center')}>${c}</div>`).join('')}</div>`;
+      for (const wk of weeks) {
+        s += `<div style="display:grid;grid-template-columns:repeat(7,${cw}px);height:${rowH}px;align-items:center">`;
+        wk.forEach((n, i) => {
+          if (!n) { s += '<div></div>'; return; }
+          if (n === today) s += `<div style="display:flex;justify-content:center"><div style="width:${dot}px;height:${dot}px;border-radius:50%;background:${ink.today};display:flex;align-items:center;justify-content:center;${ink.fg === '#FFFFFF' ? 'text-shadow:none' : ''}"><span ${txt('t num', numPx, 700, ink.todayFg)}>${n}</span></div></div>`;
+          else s += `<div ${txt('t num', numPx, 500, i === 0 || i === 6 ? ink.fg2 : ink.fg, 'text-align:center')}>${n}</div>`;
+        });
+        s += '</div>';
+      }
+      return s;
+    };
+    if (span === 'S') return box(`<div style="display:flex;flex-direction:column;height:100%">${weekday}${day}<div style="flex:1"></div>${evList(1, true)}</div>`);
+    if (span === 'M') {
+      const lw = Math.floor((iw - pad) * 0.47), gw = iw - pad - lw;
+      return box(`<div style="display:flex;gap:${pad}px;height:100%">
+        <div style="width:${lw}px;display:flex;flex-direction:column;min-width:0">${weekday}${day}<div style="flex:1"></div>${evList(2, true)}</div>
+        <div style="width:${gw}px">${grid(gw, ih, p.bodyPx - 1, true)}</div></div>`);
+    }
+    // L: today and the month on top, the day's events under it.
+    const gh = Math.round(ih * 0.56);
+    return box(`<div style="display:flex;justify-content:space-between;align-items:flex-end;height:${Math.round(p.capPx * 1.25) + 24}px">
+        <div>${cap(T.wd[now.getDay()].split('-')[0], ink.red)}<div ${txt('d', 20, 700, ink.fg, 'line-height:24px')}>${T.long(now)}</div></div>
+      </div>
+      <div style="margin-top:8px">${grid(iw, gh, p.bodyPx, false)}</div>
+      <div style="height:1px;background:${ink.track};margin:8px 0 2px"></div>
+      ${evList(3, false)}`);
+  }
+
+  if (kind === 'system') {
+    const L = S.load, d = span === 'S' ? 66 : 64, st = p.ring;
+    const items = [['CPU', L.cpu, ink.ring[0]], [T.mem, L.mem, ink.ring[1]]];
+    if (span !== 'S' && L.gpu != null) items.push(['GPU', L.gpu, ink.ring[2]]);
+    const rings = items.map(([lb, v, c]) => `<div style="display:flex;flex-direction:column;align-items:center;gap:6px">
+        ${ringSvg(d, st, v, c, ink.track, `${v}<span style="font-size:.62em;font-weight:600;margin-left:1px">%</span>`, ink.fg, 16)}
+        <div ${txt('t', p.bodyPx - 1, 600, ink.fg2)}>${lb}</div></div>`).join('');
+    const head = `<div style="display:flex;align-items:center;gap:6px">${cap(T.sys, ink.fg2)}</div>`;
+    if (span === 'S') return box(`<div style="display:flex;flex-direction:column;height:100%">${head}<div style="flex:1"></div><div style="display:flex;justify-content:space-between">${rings}</div></div>`);
+    // M: rings, and the last two minutes of CPU.
+    const rw = items.length * d + (items.length - 1) * 14, sw = iw - rw - pad, sh = d + 4;
+    const hist = L.hist, max = 100;
+    const pts = hist.map((v, i) => [i * sw / (hist.length - 1), sh - v / max * (sh - 4) - 2]);
+    const line = pts.map((q, i) => (i ? 'L' : 'M') + q[0].toFixed(1) + ',' + q[1].toFixed(1)).join('');
+    const gid = 'g' + Math.random().toString(36).slice(2, 7);
+    return box(`<div style="display:flex;flex-direction:column;height:100%">${head}<div style="flex:1"></div>
+      <div style="display:flex;align-items:flex-end;gap:${pad}px">
+        <div style="display:flex;gap:14px">${rings}</div>
+        <div style="flex:1;min-width:0;display:flex;flex-direction:column;align-items:stretch">
+          <svg width="${sw}" height="${sh}" style="display:block;overflow:visible">
+            <defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${ink.ring[0]}" stop-opacity=".35"/><stop offset="1" stop-color="${ink.ring[0]}" stop-opacity="0"/></linearGradient></defs>
+            <path d="${line}L${sw},${sh}L0,${sh}Z" fill="url(#${gid})"/>
+            <path d="${line}" fill="none" stroke="${ink.ring[0]}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+          </svg>
+          <div ${txt('t', p.bodyPx - 1, 600, ink.fg2, 'margin-top:6px')}>${T.cpuHist}</div>
+        </div></div></div>`);
+  }
+
+  if (kind === 'battery') {
+    const col = (b) => (b.pct <= 20 ? (ink.fg === '#FFFFFF' ? '#fff' : '#FF3B30') : ink.bat);
+    const head = cap(T.bat, ink.fg2);
+    if (span === 'S') {
+      const main = BATT[0];
+      const rows = BATT.slice(1).map((b) => `<div style="display:flex;align-items:center;gap:8px;height:20px">
+          <div style="width:22px;display:flex;justify-content:center">${GLYPH[b.kind](ink.fg2)}</div>
+          <div ${txt('t ell', p.bodyPx, 500, ink.fg, 'flex:1;min-width:0')}>${b.name[l]}</div>
+          <div ${txt('r num', p.bodyPx, 600, ink.fg)}>${b.pct}%</div></div>`).join('');
+      return box(`<div style="display:flex;flex-direction:column;height:100%">${head}<div style="flex:1"></div>
+        <div style="display:flex;align-items:center;gap:12px">
+          <div style="position:relative">${ringSvg(52, p.ring, main.pct, col(main), ink.track, '', '', 0)}
+            <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center">${GLYPH.laptop(ink.fg)}</div></div>
+          <div><div ${txt('r num', 26, 600, ink.fg, 'line-height:28px')}>${main.pct}<span style="font-size:15px">%</span></div>
+            <div style="display:flex;align-items:center;gap:4px">${main.charging ? GLYPH.bolt(ink.fg2) : ''}<span ${txt('t', p.bodyPx - 1, 500, ink.fg2)}>${main.charging ? T.charging : T.onBat}</span></div></div>
+        </div><div style="margin-top:8px">${rows}</div></div>`);
+    }
+    const d = 64;
+    const rings = BATT.map((b) => `<div style="display:flex;flex-direction:column;align-items:center;gap:6px;width:${d + 20}px">
+        <div style="position:relative">${ringSvg(d, p.ring, b.pct, col(b), ink.track, '', '', 0)}
+          <div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center">${GLYPH[b.kind](ink.fg)}</div></div>
+        <div ${txt('r num', p.bodyPx + 1, 600, ink.fg)}>${b.pct}%</div></div>`).join('');
+    return box(`<div style="display:flex;flex-direction:column;height:100%">${head}<div style="flex:1"></div><div style="display:flex;justify-content:space-around">${rings}</div></div>`);
+  }
+  return '';
+}
+// What the widgets show, as lume-desktop hands it to the SVG (glass-a.js).
+function widgetData(l) {
+  const n = S.now;
+  return { y: n.getFullYear(), mo: n.getMonth(), day: n.getDate(), wd: n.getDay(), h: n.getHours(), mi: n.getMinutes(),
+    cpu: S.load.cpu, mem: S.load.mem, gpu: S.load.gpu, hist: S.load.hist, histMin: 2,
+    // &nobat: a machine without batteries (as the VMs).
+    laptop: Q.has('nobat') ? null : { pct: BATT[0].pct, charging: !!BATT[0].charging, full: false },
+    devices: Q.has('nobat') ? [] : BATT.slice(1).map((b) => ({ kind: b.kind, pct: b.pct, name: b.model })),
+    events: Q.has('noev') ? [] : EVENTS.map((e) => ({ t: e.t, end: e.end, title: e.title[l], color: e.color })) };
+}
+function v_isMono(ink) { return ink.red === '#FFFFFF' || ink.red === '#CFE6FA'; }
+
+// ======================================================================
+//  "Hoje": what lume-desktop draws now (widgets.rs + shell::card)
+// ======================================================================
+function hojeContent(kind, span, w, h, dark, l) {
+  const fg = dark ? '#F5F7FC' : '#1D1D1F', sub = dark ? '#98A0B0' : '#636770', red = '#FF3B30', acc = '#3E86BE';
+  const T = L10N[l], now = S.now, pad = 14, iw = w - 28, ih = h - 28;
+  const box = (inner) => `<div style="position:absolute;left:${pad}px;top:${pad}px;width:${iw}px;height:${ih}px">${inner}</div>`;
+  const wd = l === 'pt' ? T.wd[now.getDay()] : T.wd[now.getDay()];
+  const long = T.long(now);
+  // The numerals: LargeTitle emphasized (Bold) resized, but the line keeps LargeTitle's 32 px.
+  const numeral = (s, px) => `<div class="d num" style="font-size:${px}px;font-weight:700;color:${fg};line-height:32px;height:32px">${s}</div>`;
+  if (kind === 'clock') {
+    const time = `${two(now.getHours())}:${two(now.getMinutes())}`;
+    if (span === 'S') return box(`<div style="display:flex;flex-direction:column;height:100%"><div class="t" style="font-size:11px;color:${sub};line-height:14px">${wd}</div><div style="flex:1"></div>${numeral(time, 44)}<div class="t" style="font-size:12px;color:${sub};line-height:15px">${long}</div></div>`);
+    return box(`<div style="display:flex;align-items:center;height:100%">${numeral(time, 64)}<div style="flex:1"></div>
+      <div style="text-align:right"><div class="t" style="font-size:13px;font-weight:600;color:${fg};line-height:16px">${wd}</div><div class="t" style="font-size:12px;color:${sub};line-height:15px">${long}</div></div></div>`);
+  }
+  if (kind === 'calendar') {
+    const today = `<div style="display:flex;flex-direction:column;height:100%;width:${span === 'S' ? iw : 110}px">
+      <div class="t" style="font-size:10px;font-weight:500;color:${red};line-height:13px">${wd.toUpperCase()}</div>${numeral(now.getDate(), 52)}
+      <div style="flex:1"></div><div class="t" style="font-size:12px;color:${sub};line-height:15px">${T.mo[now.getMonth()]}</div></div>`;
+    const grid = (gw, rowH) => {
+      const cw = gw / 7, mark = Math.min(rowH, 22);
+      let s = `<div style="display:grid;grid-template-columns:repeat(7,${cw}px);height:${rowH}px;align-items:center">${T.ini.map((c) => `<div class="t" style="font-size:10px;color:${sub};text-align:center">${c}</div>`).join('')}</div>`;
+      for (const wk of monthGrid(now)) {
+        s += `<div style="display:grid;grid-template-columns:repeat(7,${cw}px);height:${rowH}px;align-items:center">`;
+        for (const n of wk) {
+          if (!n) s += '<div></div>';
+          else if (n === now.getDate()) s += `<div style="display:flex;justify-content:center"><div style="width:${mark}px;height:${mark}px;border-radius:11px;background:${acc};display:flex;align-items:center;justify-content:center"><span class="t" style="font-size:10px;font-weight:500;color:#fff">${n}</span></div></div>`;
+          else s += `<div class="t" style="font-size:10px;color:${fg};text-align:center">${n}</div>`;
+        }
+        s += '</div>';
+      }
+      return s;
+    };
+    if (span === 'S') return box(today);
+    if (span === 'M') return box(`<div style="display:flex;gap:8px;height:100%">${today}<div style="flex:1">${grid(iw - 118, 18)}</div></div>`);
+    return box(`<div class="t" style="font-size:13px;font-weight:600;color:${red};line-height:16px">${T.mo[now.getMonth()]} ${now.getFullYear()}</div><div style="height:8px"></div>${grid(iw, 38)}`);
+  }
+  if (kind === 'system' || kind === 'battery') {
+    const meter = (lb, v) => `<div style="display:flex;flex-direction:column;gap:4px"><div style="display:flex"><span class="t" style="font-size:12px;color:${fg};line-height:15px">${lb}</span><span style="flex:1"></span><span class="t" style="font-size:12px;color:${sub};line-height:15px">${v}%</span></div>
+      <div style="height:6px;border-radius:3px;background:${dark ? 'rgba(255,255,255,.16)' : 'rgba(0,0,0,.12)'}"><div style="height:6px;width:${v}%;border-radius:3px;background:${acc}"></div></div></div>`;
+    const ms = [meter('CPU', S.load.cpu), meter(l === 'pt' ? 'Memória' : 'Memory', S.load.mem)];
+    if (span !== 'S') ms.push(meter('GPU', S.load.gpu));
+    const meters = span === 'S' ? `<div style="display:flex;flex-direction:column;gap:8px">${ms.join('')}</div>` : `<div style="display:flex;gap:8px">${ms.map((m) => `<div style="flex:1">${m}</div>`).join('')}</div>`;
+    return box(`<div style="display:flex;flex-direction:column;height:100%;gap:8px"><div class="t" style="font-size:13px;font-weight:600;color:${fg};line-height:16px">${l === 'pt' ? 'Sistema' : 'System'}</div><div style="flex:1"></div>${meters}</div>`);
+  }
+  return '';
+}
+
+// ======================================================================
+//  One card
+// ======================================================================
+function cardEl(w, rect, v, p, dark, l) {
+  const el = document.createElement('div');
+  el.className = 'w'; el.dataset.id = w.id;
+  el.style.cssText = `left:${rect.x}px;top:${rect.y}px;width:${rect.w}px;height:${rect.h}px`;
+  if (v === 'A') {
+    const M = GlassA.MARGIN;
+    const svg = GlassA.widget(w.kind, rect.w, rect.h, p, widgetData(l), dark, { words: l, dates: S.tlang });
+    const path = GlassA.squircle(rect.w, rect.h, p.radius, p.smooth, 0);
+    const maskUrl = `url('data:image/svg+xml;utf8,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${rect.w}" height="${rect.h}"><path d="${path}" fill="black"/></svg>`).replace(/'/g, '%27')}')`;
+    // The lens after the blur: with url() first, Chrome blurs far less (F65 saw the backdrop sharp).
+    const lensF = S.refr && p.refr > 0 ? ` url(#${refrFilter(rect.w, rect.h, p.radius, p.refr)})` : '';
+    const bf = `blur(${p.blur}px)${lensF} saturate(${p.sat})`;
+    el.style.setProperty('--dimA', p.dimA);
+    el.innerHTML = `<div class="glass" style="-webkit-mask:${maskUrl} 0 0/100% 100% no-repeat;mask:${maskUrl} 0 0/100% 100% no-repeat;backdrop-filter:${bf}"></div>`
+      + `<img class="svgc" alt="" draggable="false" style="position:absolute;left:${-M}px;top:${-M}px;width:${rect.w + 2 * M}px;height:${rect.h + 2 * M}px;pointer-events:none" src="data:image/svg+xml;utf8,${encodeURIComponent(svg)}">`;
+  } else if (v === 'hoje') {
+    const bg = dark ? 'rgba(30,32,38,.83)' : 'rgba(246,248,252,.83)', edge = dark ? 'rgba(255,255,255,.12)' : 'rgba(255,255,255,.72)';
+    el.innerHTML = `<div class="glass" style="border-radius:18px;background:${bg};backdrop-filter:blur(18px);box-shadow:0 11px 30px ${dark ? 'rgba(0,0,0,.34)' : 'rgba(13,20,36,.24)'}, inset 0 0 0 1px ${edge}"></div>
+      <div class="ct" style="border-radius:18px">${hojeContent(w.kind, w.span, rect.w, rect.h, dark, l)}</div>`;
+  } else {
+    const lum = lumAt(rect.x, rect.y, rect.w, rect.h, dark);
+    const ink = inkOf(v, dark, lum, p);
+    const path = squircle(rect.w, rect.h, p.radius, p.smooth);
+    const clip = `clip-path:path('${path}')`;
+    // Chrome does not clip a backdrop-filter by clip-path: the glass takes a mask of the same path.
+    const maskUrl = `url('data:image/svg+xml;utf8,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${rect.w}" height="${rect.h}"><path d="${path}" fill="black"/></svg>`).replace(/'/g, '%27')}')`;
+    const mask = `-webkit-mask:${maskUrl} 0 0/100% 100% no-repeat;mask:${maskUrl} 0 0/100% 100% no-repeat`;
+    // The lens after the blur: with url() first, Chrome blurs far less (F65 saw the backdrop sharp).
+    const lensF = S.refr && p.refr > 0 ? ` url(#${refrFilter(rect.w, rect.h, p.radius, p.refr)})` : '';
+    const bf = `blur(${p.blur}px)${lensF} saturate(${p.sat})`;
+    const shadowA = dark ? Math.min(0.6, p.shA * 2.2) : p.shA;
+    const rimHi = (dark ? 0.55 : 1) * p.rim, rimLo = (dark ? 0.22 : 0.45) * p.rim;
+    const gid = 'rim' + w.id + v;
+    el.style.setProperty('--dimA', p.dimA);
+    el.innerHTML = `
+      <div class="shadow" style="filter:blur(${p.shBlur / 2}px);transform:translateY(${p.shY}px)"><div style="${clip};background:rgba(0,0,0,${shadowA})"></div></div>
+      <div class="shadow" style="filter:blur(1px)"><div style="${clip};background:rgba(0,0,0,${dark ? .25 : .06})"></div></div>
+      <div class="glass" style="${mask};backdrop-filter:${bf};-webkit-backdrop-filter:${bf};background:${ink.glass}"></div>
+      ${ink.dim ? `<div class="dimv" style="${clip};background:rgba(0,0,0,${ink.dim.toFixed(3)})"></div>` : ''}
+      <svg class="rim" width="${rect.w}" height="${rect.h}">
+        <defs><linearGradient id="${gid}" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="${rect.w}" y2="${rect.h}">
+          <stop offset="0" stop-color="#fff" stop-opacity="${rimHi.toFixed(3)}"/><stop offset=".32" stop-color="#fff" stop-opacity="${(rimLo * .35).toFixed(3)}"/>
+          <stop offset=".68" stop-color="#fff" stop-opacity="${(rimLo * .3).toFixed(3)}"/><stop offset="1" stop-color="#fff" stop-opacity="${(rimHi * .75).toFixed(3)}"/></linearGradient></defs>
+        <path d="${squircle(rect.w, rect.h, p.radius, p.smooth, 0.5)}" fill="none" stroke="url(#${gid})" stroke-width="1"/>
+        <path d="${squircle(rect.w, rect.h, p.radius, p.smooth, 1.5)}" fill="none" stroke="#fff" stroke-opacity="${(0.12 * p.rim).toFixed(3)}" stroke-width="1"/>
+      </svg>
+      <div class="ct" style="${clip}">${tahoeContent(w.kind, w.span, rect.w, rect.h, p, ink, l)}</div>`;
+  }
+  // Edit mode: the minus and the sizes.
+  const minus = document.createElement('div'); minus.className = 'minus'; minus.style.left = '-7px'; minus.style.top = '-7px';
+  minus.title = l === 'pt' ? 'Remover widget' : 'Remove widget';
+  minus.addEventListener('pointerdown', (e) => { e.stopPropagation(); removeWidget(w.id); });
+  el.appendChild(minus);
+  const sz = document.createElement('div'); sz.className = 'sizes';
+  for (const sp of SPANS[w.kind]) {
+    const b = document.createElement('button'); b.textContent = SPAN_NAME[sp][l]; if (sp === w.span) b.className = 'on';
+    b.addEventListener('pointerdown', (e) => { e.stopPropagation(); resizeWidget(w.id, sp); });
+    sz.appendChild(b);
+  }
+  el.appendChild(sz);
+  return el;
+}
+
+// ======================================================================
+//  The screen
+// ======================================================================
+const HOJE_LAYOUT = [
+  { id: 11, kind: 'clock', span: 'M', px: 16, py: 16 },
+  { id: 12, kind: 'calendar', span: 'M', px: 16, py: 187 },
+  { id: 13, kind: 'system', span: 'S', px: 16, py: 377 },
+];
+function hojeRect(w) { const sz = { S: [160, 160], M: [340, 160], L: [340, 340] }[w.span]; return { x: w.px, y: w.py, w: sz[0], h: sz[1] }; }
+
+function iconXY(ic) { return { x: 2560 - 16 - 100 * (ic.col + 1), y: 16 + ic.row * 110 }; }
+
+function buildScreen(v, interactive) {
+  const dark = S.dark, l = v === 'hoje' && S.lang === 'pt' ? 'en' : S.lang; // "hoje" shows what the gr08 shows now (LANG=en_GB)
+  const scr = document.createElement('div');
+  scr.className = 'screen desk' + (dark ? ' dark' : '') + (S.edit && interactive ? ' edit' : '') + (S.win ? ' withwin' : '') +
+    ((S.dim === 'always' || (S.dim === 'auto' && S.win)) ? ' dim' : '');
+  scr.innerHTML = `<div class="wall"></div>
+    <div class="topbar"><b style="font-weight:700">LumeOS</b><span>Arquivos</span><span class="sp"></span><span class="num">${(S.tlang === 'pt' ? L10N.pt.wdS : L10N.en.wdS)[S.now.getDay()]}, ${S.now.getDate()} ${(S.tlang === 'pt' ? L10N.pt.moS : L10N.en.moS)[S.now.getMonth()]} · ${two(S.now.getHours())}:${two(S.now.getMinutes())}</span></div>
+    <div class="work"></div>`;
+  const work = scr.querySelector('.work');
+  const p = v === 'hoje' ? null : S.params[v];
+  const widgets = v === 'hoje' ? HOJE_LAYOUT : S.layout.widgets;
+  for (const w of widgets) work.appendChild(cardEl(w, v === 'hoje' ? hojeRect(w) : widgetRect(w, p), v, p, dark, l));
+  for (const ic of S.layout.icons) {
+    const { x, y } = iconXY(ic);
+    const d = document.createElement('div'); d.className = 'ic'; d.dataset.icon = ic.id; d.style.left = x + 'px'; d.style.top = y + 'px';
+    d.innerHTML = `<div class="pl"><img src="${ic.img}" alt=""><div class="minus" style="left:-7px;top:-7px" title="${S.lang === 'pt' ? 'Remover atalho' : 'Remove shortcut'}"></div></div><div class="lb">${ic.name}</div>`;
+    d.querySelector('.minus').addEventListener('pointerdown', (e) => { e.stopPropagation(); removeIcon(ic.id); });
+    work.appendChild(d);
+  }
+  const win = document.createElement('div'); win.className = 'win';
+  win.innerHTML = `<div class="tb"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i><span style="margin-left:14px;font:600 13px 'SF Pro Text';color:${dark ? '#f5f5f7' : '#1d1d1f'}">${S.lang === 'pt' ? 'Arquivos' : 'Files'}</span></div><div class="side"></div>`;
+  work.appendChild(win);
+  if (interactive) {
+    work.insertAdjacentHTML('beforeend', `<div class="capsules"><button class="capsule" data-act="gallery">＋ ${S.lang === 'pt' ? 'Widgets' : 'Widgets'}</button><button class="capsule ok" data-act="ok">OK</button></div>
+      <div class="drop"><svg width="16" height="18" viewBox="0 0 16 18"><path d="M1.5 4h13M6 1.5h4M3.2 4l.9 11.6c.1 1 .9 1.6 1.8 1.6h4.2c.9 0 1.7-.6 1.8-1.6L12.8 4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg><span>${S.lang === 'pt' ? 'Remover atalho' : 'Remove shortcut'}</span></div>`);
+    wire(scr, work, v);
+  }
+  return scr;
+}
+
+// ======================================================================
+//  Editing the desktop (only in "Mesa inteira")
+// ======================================================================
+let scale = 1, menuEl = null, toastEl = null, toastTimer = 0;
+function closeMenu() { if (menuEl) { menuEl.remove(); menuEl = null; } }
+function toLocal(scr, e) { const r = scr.getBoundingClientRect(); return { x: (e.clientX - r.left) / scale, y: (e.clientY - r.top) / scale - 38 }; }
+
+function wire(scr, work, v) {
+  const P = () => (v === 'hoje' ? null : S.params[v]);
+  scr.addEventListener('contextmenu', (e) => e.preventDefault());
+  work.querySelector('[data-act=ok]').onclick = () => { S.edit = false; syncTop(); render(); };
+  work.querySelector('[data-act=gallery]').onclick = () => openGallery(work);
+  const drop = work.querySelector('.drop');
+  let drag = null;
+  scr.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('.menu,.gallery,.toast,.capsules,.sizes')) return;
+    closeMenu(); const gal = work.querySelector('.gallery'); if (gal) gal.remove();
+    const at = toLocal(scr, e);
+    const wEl = e.target.closest('.w'), iEl = e.target.closest('.ic');
+    if (e.button === 2) { openMenu(work, at, wEl, iEl, v); return; }
+    if (v === 'hoje') return;
+    if (wEl) {
+      const w = S.layout.widgets.find((x) => x.id == wEl.dataset.id); const r = widgetRect(w, P());
+      drag = { kind: 'w', el: wEl, w, start: at, orig: r, moved: false };
+    } else if (iEl) {
+      const ic = S.layout.icons.find((x) => x.id === iEl.dataset.icon); const xy = iconXY(ic);
+      work.querySelectorAll('.ic.sel').forEach((n) => n.classList.remove('sel')); iEl.classList.add('sel');
+      drag = { kind: 'i', el: iEl, ic, start: at, orig: xy, moved: false };
+    } else {
+      work.querySelectorAll('.ic.sel').forEach((n) => n.classList.remove('sel'));
+      if (S.edit) { S.edit = false; syncTop(); render(); }
+      return;
+    }
+    scr.setPointerCapture(e.pointerId);
+  });
+  scr.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const at = toLocal(scr, e), dx = at.x - drag.start.x, dy = at.y - drag.start.y;
+    if (!drag.moved && Math.hypot(dx, dy) < 4) return;
+    drag.moved = true;
+    drag.el.style.zIndex = 25; drag.el.style.left = drag.orig.x + dx + 'px'; drag.el.style.top = drag.orig.y + dy + 'px';
+    if (drag.kind === 'i') {
+      drop.classList.add('show'); work.querySelector('.capsules').style.visibility = 'hidden';
+      const r = drop.getBoundingClientRect(); drag.hot = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top - 8 && e.clientY <= r.bottom + 8;
+      drop.classList.toggle('hot', drag.hot);
+    }
+  });
+  scr.addEventListener('pointerup', (e) => {
+    if (!drag) return;
+    const d = drag; drag = null;
+    if (!d.moved) return;
+    const at = toLocal(scr, e), dx = at.x - d.start.x, dy = at.y - d.start.y;
+    if (d.kind === 'w') {
+      const snap = (n) => 16 + Math.round((n - 16) / 10) * 10;
+      d.w.px = Math.max(16, snap(d.orig.x + dx)); d.w.py = Math.max(16, snap(d.orig.y + dy)); delete d.w.gx; delete d.w.gy;
+    } else if (d.hot) {
+      removeIcon(d.ic.id); return;
+    } else {
+      const col = Math.max(0, Math.round((2560 - 16 - 100 - (d.orig.x + dx)) / 100)), row = Math.max(0, Math.round((d.orig.y + dy - 16) / 110));
+      const taken = S.layout.icons.find((o) => o !== d.ic && o.col === col && o.row === row);
+      if (taken) { taken.col = d.ic.col; taken.row = d.ic.row; }
+      d.ic.col = col; d.ic.row = row;
+    }
+    render();
+  });
+}
+
+function openMenu(work, at, wEl, iEl, v) {
+  const l = S.lang, pt = l === 'pt';
+  const items = [];
+  if (iEl) {
+    const ic = S.layout.icons.find((x) => x.id === iEl.dataset.icon);
+    items.push([pt ? 'Abrir' : 'Open', null], ['-'], [pt ? 'Remover atalho' : 'Remove shortcut', () => removeIcon(ic.id), 'red'], ['-'], [pt ? 'Editar a Mesa' : 'Edit Desktop', enterEdit]);
+  } else if (wEl && v !== 'hoje') {
+    const w = S.layout.widgets.find((x) => x.id == wEl.dataset.id);
+    for (const sp of SPANS[w.kind]) items.push([`${sp === w.span ? '✓ ' : '\u2003'}${{ S: pt ? 'Pequeno' : 'Small', M: pt ? 'Médio' : 'Medium', L: pt ? 'Grande' : 'Large' }[sp]}`, () => resizeWidget(w.id, sp)]);
+    items.push(['-'], [pt ? 'Editar a Mesa' : 'Edit Desktop', enterEdit], [pt ? 'Adicionar widget…' : 'Add widget…', () => openGallery(work)], ['-'], [pt ? 'Remover widget' : 'Remove widget', () => removeWidget(w.id), 'red']);
+  } else {
+    items.push([pt ? 'Editar a Mesa' : 'Edit Desktop', enterEdit], [pt ? 'Adicionar widget…' : 'Add widget…', () => openGallery(work)], [pt ? 'Organizar ícones' : 'Clean up icons', null], ['-'], [pt ? 'Abrir a pasta no Arquivos' : 'Open the folder in Files', null]);
+  }
+  menuEl = document.createElement('div'); menuEl.className = 'menu';
+  menuEl.style.left = at.x + 'px'; menuEl.style.top = at.y + 'px';
+  for (const [t, fn, cls] of items) {
+    if (t === '-') { menuEl.appendChild(document.createElement('hr')); continue; }
+    const it = document.createElement('div'); it.className = 'it' + (cls ? ' ' + cls : ''); it.textContent = t;
+    it.addEventListener('pointerdown', (e) => { e.stopPropagation(); closeMenu(); if (fn) fn(); });
+    menuEl.appendChild(it);
+  }
+  work.appendChild(menuEl);
+}
+function enterEdit() { S.edit = true; syncTop(); render(); }
+function openGallery(work) {
+  const pt = S.lang === 'pt';
+  const g = document.createElement('div'); g.className = 'gallery';
+  g.innerHTML = `<h3>${pt ? 'Adicionar widget' : 'Add widget'}</h3>` + Object.keys(SPANS).map((k) =>
+    `<div class="row"><b>${KIND_NAME[k][S.lang]}</b>${SPANS[k].map((sp) => `<button data-k="${k}" data-s="${sp}">${{ S: pt ? 'Pequeno' : 'Small', M: pt ? 'Médio' : 'Medium', L: pt ? 'Grande' : 'Large' }[sp]}</button>`).join('')}</div>`).join('');
+  g.addEventListener('pointerdown', (e) => { e.stopPropagation(); const b = e.target.closest('button'); if (b) { addWidget(b.dataset.k, b.dataset.s); } });
+  work.appendChild(g);
+}
+function freeSpot(span) {
+  const p = S.params[S.variant === 'hoje' ? 'A' : S.variant]; const [w, h] = spanSize(span, p);
+  const rects = S.layout.widgets.map((x) => widgetRect(x, p));
+  for (let y = 16; y < 1300 - h; y += 10) for (let x = 16; x < 1600 - w; x += 10) {
+    if (rects.every((r) => x + w + p.gap <= r.x || r.x + r.w + p.gap <= x || y + h + p.gap <= r.y || r.y + r.h + p.gap <= y)) return { px: x, py: y };
+  }
+  return { px: 16, py: 16 };
+}
+function addWidget(kind, span) { const id = Date.now() % 1e9; S.layout.widgets.push({ id, kind, span, ...freeSpot(span) }); render(); }
+function removeWidget(id) {
+  const i = S.layout.widgets.findIndex((x) => x.id == id); if (i < 0) return;
+  const [w] = S.layout.widgets.splice(i, 1);
+  fadeOut(`.w[data-id="${id}"]`, () => { render(); toast(S.lang === 'pt' ? `Widget ${KIND_NAME[w.kind].pt} removido` : `${KIND_NAME[w.kind].en} widget removed`, () => { S.layout.widgets.splice(i, 0, w); render(); }); });
+}
+function resizeWidget(id, span) {
+  const w = S.layout.widgets.find((x) => x.id == id); if (!w) return;
+  const p = S.params[S.variant === 'hoje' ? 'A' : S.variant]; const r = widgetRect(w, p);
+  w.span = span; w.px = r.x; w.py = r.y; delete w.gx; delete w.gy; render();
+}
+function removeIcon(id) {
+  const i = S.layout.icons.findIndex((x) => x.id === id); if (i < 0) return;
+  const [ic] = S.layout.icons.splice(i, 1);
+  fadeOut(`.ic[data-icon="${id}"]`, () => {
+    render();
+    toast(S.lang === 'pt' ? `«${ic.name}» saiu da Mesa. O app continua instalado.` : `“${ic.name}” left the desktop. The app is still installed.`, () => { S.layout.icons.splice(i, 0, ic); render(); });
+  });
+}
+function fadeOut(sel, then) {
+  const el = document.querySelector('#view ' + sel);
+  if (!el) { then(); return; }
+  el.style.transition = 'opacity .18s ease, transform .18s ease'; el.style.opacity = 0; el.style.transform = 'scale(.97)';
+  setTimeout(then, 190);
+}
+function toast(text, undo) {
+  clearTimeout(toastTimer);
+  const work = document.querySelector('#view .work'); if (!work) return;
+  if (toastEl) toastEl.remove();
+  toastEl = document.createElement('div'); toastEl.className = 'toast';
+  toastEl.innerHTML = `<span>${text}</span><button>${S.lang === 'pt' ? 'Desfazer' : 'Undo'}</button>`;
+  toastEl.querySelector('button').addEventListener('pointerdown', (e) => { e.stopPropagation(); toastEl.remove(); toastEl = null; undo(); });
+  work.appendChild(toastEl);
+  if (S.edit) work.querySelector('.capsules').style.top = '104px';
+  toastTimer = setTimeout(() => { if (toastEl) { toastEl.remove(); toastEl = null; } }, 6000);
+}
+
+// ======================================================================
+//  Page
+// ======================================================================
+const view = document.getElementById('view');
+function render() {
+  closeMenu(); toastEl = null;
+  view.innerHTML = '';
+  if (CAP) { renderCap(); return; }
+  if (S.view === 'grid') {
+    const g = document.createElement('div'); g.id = 'grid';
+    const avail = view.clientWidth - 36 - 22;
+    const cropW = 790, cropH = 640, sc = Math.min(1, avail / 2 / cropW);
+    for (const k of Object.keys(VARIANTS)) {
+      const t = document.createElement('div'); t.className = 'tile' + (k === S.variant ? ' sel' : '');
+      t.innerHTML = `<div class="cap"><b>${VARIANTS[k].name}</b><span>${VARIANTS[k].sub}</span></div>`;
+      const fr = document.createElement('div'); fr.className = 'frame'; fr.style.width = cropW * sc + 'px'; fr.style.height = cropH * sc + 'px';
+      const scr = buildScreen(k, false); scr.style.transform = `scale(${sc}) translateY(-6px)`;
+      fr.appendChild(scr); t.appendChild(fr);
+      t.onclick = () => { S.variant = k; syncTop(); render(); renderPanel(); };
+      t.ondblclick = () => { S.variant = k; S.view = 'desk'; syncTop(); render(); renderPanel(); };
+      g.appendChild(t);
+    }
+    view.appendChild(g);
+  } else {
+    const fr = document.createElement('div'); fr.className = 'frame';
+    const avail = view.clientWidth - 36;
+    scale = S.zoom === '1' ? 1 : Math.min(1, avail / 2560);
+    fr.style.width = 2560 * scale + 'px'; fr.style.height = 1440 * scale + 'px';
+    const scr = buildScreen(S.variant, true); scr.style.transform = `scale(${scale})`;
+    fr.appendChild(scr); view.appendChild(fr);
+  }
+}
+function renderCap() {
+  if (Q.get('w')) {
+    // ?cap&w=clock&s=M[&dark][&lang=en][&t=...][&load=..][&noev][&bg=808080][&rim=0][&nobat][&lang=en|pt][&tlang=pt|en]: the widget's SVG alone, at 1:1, on a flat colour.
+    document.getElementById('top').style.display = 'none'; document.getElementById('panel').style.display = 'none';
+    document.body.style.background = '#' + (Q.get('bg') || '808080'); view.style.padding = 0; view.style.overflow = 'hidden';
+    // &rim=0: without the light on the edge, as lume-desktop draws it (the compositor's, F65).
+    const p = { ...S.params.A, ...(Q.has('rim') ? { rim: +Q.get('rim') } : {}) }, [ww, hh] = spanSize(Q.get('s') || 'M', p);
+    const img = new Image(); img.id = 'cap';
+    img.src = 'data:image/svg+xml;utf8,' + encodeURIComponent(GlassA.widget(Q.get('w'), ww, hh, p, widgetData(S.lang), S.dark, { words: S.lang, dates: S.tlang }));
+    img.style.cssText = 'position:absolute;left:0;top:0';
+    view.appendChild(img);
+    return;
+  }
+  // ?cap&v=A&w=clock&s=M : one widget alone, at 1:1, over its own patch of wallpaper (for the image comparison).
+  document.getElementById('top').style.display = 'none'; document.getElementById('panel').style.display = 'none';
+  view.style.padding = 0;
+  const scr = buildScreen(S.variant, false);
+  view.appendChild(scr);
+}
+
+// Top controls
+function seg(id, cur, set) {
+  const el = document.getElementById(id);
+  el.querySelectorAll('button').forEach((b) => { b.classList.toggle('on', b.dataset.v === cur); b.onclick = () => { set(b.dataset.v); syncTop(); render(); renderPanel(); }; });
+}
+function syncTop() {
+  const sv = document.getElementById('segVar');
+  if (!sv.children.length) sv.innerHTML = Object.keys(VARIANTS).map((k) => `<button data-v="${k}">${VARIANTS[k].name}</button>`).join('');
+  seg('segVar', S.variant, (x) => (S.variant = x));
+  seg('segView', S.view, (x) => (S.view = x));
+  seg('segDim', S.dim, (x) => (S.dim = x));
+  seg('segLang', S.lang, (x) => (S.lang = x));
+  seg('segTlang', S.tlang, (x) => (S.tlang = x));
+  seg('segZoom', S.zoom, (x) => (S.zoom = x));
+  document.getElementById('segZoom').style.display = S.view === 'desk' ? '' : 'none';
+  const b = (id, k) => { const el = document.getElementById(id); el.checked = S[k]; el.onchange = () => { S[k] = el.checked; if (k === 'edit' && S.edit) S.view = 'desk'; syncTop(); render(); }; };
+  b('tDark', 'dark'); b('tWin', 'win'); b('tEdit', 'edit'); b('tRefr', 'refr');
+}
+
+function renderPanel() {
+  const pn = document.getElementById('panel');
+  const v = S.variant;
+  if (v === 'hoje') {
+    pn.innerHTML = `<h2>Hoje (main)</h2><p class="hint">Fixo: é o que o <code>lume-desktop</code> desenha agora (widgets.rs + shell::card). Nada aqui se ajusta.</p>
+      <div class="note">
+      <b>Card:</b> raio 18 circular, margem 14, borda 1 px branca 72 %, sombra 0/11/30 rgba(13,20,36,.24), tinta rgba(246,248,252,.83).<br>
+      <b>Tamanhos:</b> P 160×160, M 340×160, G 340×340, grade de 10, vão de 20.<br>
+      <b>Por que o «MONDAY» encosta no «21»:</b> o numeral usa o LargeTitle (26 px, entrelinha 32) com o tamanho trocado para 52/64 px, mas a entrelinha continua 32 px. O algarismo sai da própria linha e sobe sobre o rótulo.<br>
+      <b>Por que está em inglês:</b> o <code>lume-desktop</code> decide o idioma por LC_ALL → LC_MESSAGES → LANG, e no gr08 LANG=en_GB. A barra usa LC_TIME=pt_BR («seg, 21 dez»). A proposta: datas pelo LC_TIME, como a barra.<br>
+      <b>Buraco no System:</b> título no topo e um <code>Space::Fill</code> empurra as barras para o fundo.<br>
+      <b>Posições:</b> como no print (canto superior esquerdo).</div>`;
+    return;
+  }
+  const p = S.params[v];
+  let h = `<h2>${VARIANTS[v].name}</h2><p class="hint">${VARIANTS[v].sub}. Os números valem só para esta proposta e ficam salvos neste navegador. O que for aprovado vira o JSON abaixo.</p>`;
+  for (const d of PDEF) {
+    if (d.length === 1) { h += `<h2 style="margin-top:16px">${d[0]}</h2>`; continue; }
+    const [k, label, min, max, step, unit] = d;
+    if (k === 'hue') { if (v === 'C') h += `<div class="prm"><label>${label}<span></span></label><input type="color" value="${p.hue}" data-k="hue" style="width:100%;height:28px"><span></span></div>`; continue; }
+    h += `<div class="prm"><label>${label}<span>${unit}</span></label><input type="range" min="${min}" max="${max}" step="${step}" value="${p[k]}" data-k="${k}"><input type="number" min="${min}" max="${max}" step="${step}" value="${p[k]}" data-k="${k}"></div>`;
+  }
+  h += `<h2 style="margin-top:16px">JSON desta proposta</h2><textarea id="json" spellcheck="false"></textarea>
+    <button class="pbtn" id="bReset">Restaurar ${VARIANTS[v].name}</button><button class="pbtn" id="bCopy">Copiar</button>
+    <h2 style="margin-top:18px">Notas</h2>
+    <div class="note"><b>Medidas do Tahoe:</b> margem 16 pt (HIG), grade P/M/G com M = 2 P + vão e G = 2 × 2. Canto contínuo (squircle) com suavização de 0,6.<br>
+    <b>Vidro:</b> no LumeOS, o desfoque é o do compositor (o vidro segue o alfa do cartão, então o squircle sai de verdade). Aqui é <code>backdrop-filter</code>. <span class="warn">A refração da borda ainda não existe no lume-comp: é maquete, e a chave «Refração» mostra o card sem ela.</span><br>
+    <b>Esmaecer:</b> como no Tahoe (Ajustes › Mesa e Dock), com janela aberta os widgets ficam translúcidos e sem cor.<br>
+    <b>Dados:</b> a hora é a real. CPU, memória e GPU vêm do mesmo amostrador da barra (aqui, valores do print). Baterias: o upower do gr08 (notebook, MX Anywhere 3S, K380). <span class="warn">Os eventos são exemplo: o gr08 ainda não tem uma agenda local.</span></div>`;
+  pn.innerHTML = h;
+  const sync = () => { document.getElementById('json').value = JSON.stringify(S.params[v], null, 1); };
+  pn.querySelectorAll('input[data-k]').forEach((inp) => inp.addEventListener('input', () => {
+    const k = inp.dataset.k, val = k === 'hue' ? inp.value : parseFloat(inp.value); if (k !== 'hue' && Number.isNaN(val)) return;
+    S.params[v][k] = val; pn.querySelectorAll(`input[data-k="${k}"]`).forEach((o) => { if (o !== inp) o.value = val; });
+    saveParams(); sync(); render();
+  }));
+  document.getElementById('json').addEventListener('change', (e) => { try { Object.assign(S.params[v], JSON.parse(e.target.value)); saveParams(); renderPanel(); render(); } catch (x) {} });
+  document.getElementById('bReset').onclick = () => { S.params[v] = { ...DEFAULTS[v] }; saveParams(); renderPanel(); render(); };
+  document.getElementById('bCopy').onclick = () => navigator.clipboard && navigator.clipboard.writeText(document.getElementById('json').value);
+  sync();
+}
+
+loadLum('light', 'wall.jpg'); loadLum('dark', 'wall-dark.jpg');
+syncTop(); renderPanel(); render();
+window.addEventListener('resize', () => render());
+// The clock moves at the turn of the minute, as the widget does.
+if (!Q.get('t')) (function tick() { const n = new Date(); setTimeout(() => { S.now = new Date(); if (!document.querySelector('#view .menu, #view .gallery') && !document.querySelector('.desk .w[style*="z-index: 25"]')) render(); tick(); }, (60 - n.getSeconds()) * 1000 - n.getMilliseconds() + 30); })();
+</script>
+</body>
+</html>

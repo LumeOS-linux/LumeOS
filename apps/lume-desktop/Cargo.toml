@@ -16,7 +16,11 @@ tokio = { version = "1", features = ["time", "sync", "rt", "macros", "net"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 log.workspace = true
 env_logger = "0.11"
-rustix = { version = "1", features = ["fs", "event", "process"] }
+rustix = { version = "1", features = ["fs", "event", "process", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 open = "5"
+
+[dev-dependencies]
+# The widgets drawn as iced draws them (its resvg, with text), without SF Pro.
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
