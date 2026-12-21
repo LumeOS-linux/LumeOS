@@ -383,16 +383,20 @@ pub enum WmAction {
         outputs: Vec<String>,
     },
     /// Has `lume-comp` move the client's own layer surface of `namespace` with the pointer,
-    /// from output to output, while the button that went down on it is held. Refused
-    /// (`refused: ...`) when no button is held on that surface. `keep` is the part of the surface
+    /// from output to output, while the button that went down on it is held. Only for the
+    /// Plume (`lume_plume`, asked over a connection of the `plume` executable that owns it);
+    /// refused (`refused: ...`) otherwise, under the session lock, or when no button is held on
+    /// that surface. `keep` is the part of the surface
     /// (surface coordinates) that stays on an output; the whole surface when absent.
     MoveLayer {
         namespace: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keep: Option<WmLayerKeep>,
     },
-    /// Leaves the layer surfaces of `namespace` out of every screen capture (screenshots,
-    /// screencasts), or puts them back. They stay on the screen.
+    /// Leaves the asker's layer surfaces of `namespace` out of every screen capture (screenshots,
+    /// screencasts, the Sidecar), or puts them back. They stay on the screen. Only for the Plume
+    /// (`lume_plume`, from the `plume` executable), for as long as the connection it was asked
+    /// on stays open; never under the session lock.
     SetLayerCaptureHidden { namespace: String, hidden: bool },
 }
 

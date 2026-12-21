@@ -685,10 +685,20 @@ impl PlumeApp {
     /// Asks `lume-comp` where it put the overlay (answered with [`Msg::PositionSynced`]).
     fn fetch_position(&self, recenter: bool) -> Task<Msg> {
         let link = self.comp_link.clone();
+        let stealth = self.stealth;
         cosmic::task::future(async move {
             let mut link = link.lock().await;
             let geometry = match link.as_mut() {
-                Some(conn) => conn.layer_geometry(NAMESPACE).await,
+                Some(conn) => match conn.layer_geometry(NAMESPACE).await {
+                    // Lost: the stealth asked for on it went with it. A new one, with stealth
+                    // asked for again, takes its place.
+                    Err(err) if err.kind() != std::io::ErrorKind::Other => {
+                        log::warn!("lume-comp connection lost: {err}");
+                        *link = None;
+                        relink(&mut link, stealth).await
+                    }
+                    res => res,
+                },
                 None => lume_wm::lume_comp::layer_geometry(NAMESPACE).await,
             };
             Msg::PositionSynced {
@@ -2240,6 +2250,27 @@ async fn apply_stealth(
         }
         CompositorKind::Unknown => Err("no known compositor to ask".to_string()),
     }
+}
+
+/// Opens the connection to lume-comp again after it was lost, asks again for the stealth that
+/// went with it, and reads the Plume's place on it.
+async fn relink(
+    link: &mut Option<lume_wm::lume_comp::Connection>,
+    stealth: bool,
+) -> std::io::Result<lume_wm::WmLayerGeometry> {
+    let mut conn = lume_wm::lume_comp::Connection::open().await?;
+    if stealth {
+        let hide = lume_wm::WmAction::SetLayerCaptureHidden {
+            namespace: NAMESPACE.to_string(),
+            hidden: true,
+        };
+        if let Err(err) = conn.send_action(hide).await {
+            log::warn!("lume-comp: stealth not asked for again: {err}");
+        }
+    }
+    let geometry = conn.layer_geometry(NAMESPACE).await;
+    *link = Some(conn);
+    geometry
 }
 
 /// Toggles Hyprland's `no_screen_share` layer rule for `lume_plume` in-place via Lua IPC
