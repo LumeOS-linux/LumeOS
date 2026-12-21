@@ -690,7 +690,8 @@ async fn roundtrip_persistent(
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToneNews {
     /// Whether the running `lume-comp` has the material: its `popup_tones` answered `ok` (an
-    /// older one refuses the request), or it went away. Told again only when it changes.
+    /// older one refuses the request), or it went away. Told on every connection, the same or
+    /// not: what the client knew of the tones is to be forgotten then.
     Material(bool),
     /// A surface's tone. Those of `popup_tones` (where every surface is now) come with no fade.
     Tone(PopupTone),
@@ -718,9 +719,12 @@ pub fn subscribe_popup_tones_at(path: PathBuf) -> tokio::sync::mpsc::UnboundedRe
             Ok(s) => s + "\n",
             Err(_) => return,
         };
+        // Told on every connection made, the same or not (2m2 of R-F70: a lume-comp that went
+        // and came back between two tries is a new one, whose tones all come again); while it
+        // cannot be reached, once.
         let mut told: Option<bool> = None;
-        let mut tell = move |tx: &tokio::sync::mpsc::UnboundedSender<ToneNews>, has: bool| {
-            if told == Some(has) {
+        let mut tell = move |tx: &tokio::sync::mpsc::UnboundedSender<ToneNews>, has: bool, connected: bool| {
+            if !connected && told == Some(has) {
                 return true;
             }
             told = Some(has);
@@ -735,7 +739,7 @@ pub fn subscribe_popup_tones_at(path: PathBuf) -> tokio::sync::mpsc::UnboundedRe
                 Ok(s) => s,
                 Err(_) => {
                     // No lume-comp (yet): no material.
-                    if !tell(&tx, false) {
+                    if !tell(&tx, false, false) {
                         return;
                     }
                     tokio::select! {
@@ -754,7 +758,7 @@ pub fn subscribe_popup_tones_at(path: PathBuf) -> tokio::sync::mpsc::UnboundedRe
             let _ = write_half.flush().await;
             match popup_tones_at(&path).await {
                 Ok(tones) => {
-                    if !tell(&tx, true) {
+                    if !tell(&tx, true, true) {
                         return;
                     }
                     for mut tone in tones {
@@ -767,7 +771,7 @@ pub fn subscribe_popup_tones_at(path: PathBuf) -> tokio::sync::mpsc::UnboundedRe
                 // An older lume-comp: no material, the popups as before.
                 Err(err) => {
                     log::debug!("lume-comp popup_tones: {err}");
-                    if !tell(&tx, false) {
+                    if !tell(&tx, false, true) {
                         return;
                     }
                 }
@@ -1151,6 +1155,54 @@ mod tests {
         assert_eq!((first.namespace.as_str(), first.dark, first.luma, first.fade_ms), ("lume_bar", true, None, 0));
         let ToneNews::Tone(second) = next_news(&mut rx).await else { panic!("a tone") };
         assert_eq!((second.namespace.as_str(), second.dark, second.fade_ms), ("lume_desktop_widget", true, 150));
+        drop(rx);
+        srv.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    /// 2m2 of R-F70: a `lume-comp` that goes and comes back at once (no connect ever fails) is
+    /// told again, the same `Material(true)`, so that the client forgets the tones it had.
+    #[tokio::test]
+    async fn a_lume_comp_that_comes_back_is_told_again() {
+        let sock = temp_sock("back");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let subscribed = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&subscribed);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    let Ok(Some(line)) = lines.next_line().await else { return };
+                    if line.contains("popup_tones") {
+                        let n = seen.load(Ordering::SeqCst);
+                        let reply = format!(
+                            r#"{{"ok":true,"tones":[{{"namespace":"lume_bar","dark":{},"target":0.0,"luma":null,"fade_ms":150}}]}}"#,
+                            n > 1
+                        );
+                        let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
+                    } else if line.contains("subscribe") {
+                        // The first subscriber's stream ends at once (lume-comp went), and it
+                        // is there again for the next one (it came back).
+                        if seen.fetch_add(1, Ordering::SeqCst) > 0 {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                    }
+                });
+            }
+        });
+        let mut rx = subscribe_popup_tones_at(sock.clone());
+        assert_eq!(next_news(&mut rx).await, ToneNews::Material(true));
+        let ToneNews::Tone(first) = next_news(&mut rx).await else { panic!("a tone") };
+        assert_eq!(first.namespace, "lume_bar");
+        // Back: told again, the same, before the tones of the new one.
+        assert_eq!(next_news(&mut rx).await, ToneNews::Material(true));
+        let ToneNews::Tone(again) = next_news(&mut rx).await else { panic!("a tone") };
+        assert_eq!((again.namespace.as_str(), again.fade_ms), ("lume_bar", 0));
+        assert!(subscribed.load(Ordering::SeqCst) >= 2);
         drop(rx);
         srv.abort();
         let _ = std::fs::remove_file(&sock);
