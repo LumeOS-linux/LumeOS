@@ -3605,6 +3605,14 @@ async fn focused_monitor_metrics_async() -> Option<(f64, f32)> {
 mod tests {
     use super::*;
 
+    /// Gives the wheel back the real clock when the test ends, pass or fail.
+    struct TestClock;
+    impl Drop for TestClock {
+        fn drop(&mut self) {
+            cosmic::iced::widget::scroll_motion::set_test_clock(None);
+        }
+    }
+
     #[test]
     fn open_anim_disabled_is_immediately_settled() {
         let anim = OpenAnim::new(false);
@@ -3925,6 +3933,7 @@ mod tests {
 
     #[test]
     fn wheel_scroll_glides_and_settles_without_messages_or_view_rebuilds() {
+        let _clock = TestClock;
         use cosmic::iced::core::{clipboard, renderer::Style, window::RedrawRequest};
         use cosmic::iced::runtime::user_interface::{Cache, State, UserInterface};
 
@@ -3996,6 +4005,7 @@ mod tests {
 
     #[test]
     fn long_wheel_scroll_refills_window_rarely_and_clicks_scrolled_row() {
+        let _clock = TestClock;
         use cosmic::iced::core::{clipboard, renderer::Style, window::RedrawRequest};
         use cosmic::iced::runtime::user_interface::{Cache, State, UserInterface};
 
@@ -4101,6 +4111,7 @@ mod tests {
 
     #[test]
     fn strong_multi_notch_wheel_burst_never_shows_empty_row() {
+        let _clock = TestClock;
         use cosmic::iced::core::{clipboard, renderer::Style, window::RedrawRequest};
         use cosmic::iced::runtime::user_interface::{Cache, State, UserInterface};
 

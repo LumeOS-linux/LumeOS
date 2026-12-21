@@ -799,18 +799,23 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
         if let Event::Keyboard(cosmic::iced::keyboard::Event::ModifiersChanged(m)) = event {
             state.alt = m.alt();
         }
-        let lets_go = matches!(
+        // Let go: the button or the finger. The pointer leaving the window
+        // is not, while the thumb is still held (the drag goes on).
+        let released = matches!(
             event,
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left) | mouse::Event::CursorLeft)
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
                 | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. })
         );
+        let left = matches!(event, Event::Mouse(mouse::Event::CursorLeft));
+        let lets_go = released || left;
         if lets_go || matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::ButtonPressed(_))) {
             // Held, it stays grown; let go, it is the pointer that says.
-            let held = !lets_go && state.interaction.scrollbar_grabbed().is_some();
+            let held = !released && state.interaction.scrollbar_grabbed().is_some();
             let over = !self.locked
                 && (held
-                    || ScrollbarGeometry::new(state.current_offset(max_offset), bounds, content_bounds, 0.0)
-                        .is_some_and(|sb| sb.is_mouse_over(cursor)));
+                    || (!left
+                        && ScrollbarGeometry::new(state.current_offset(max_offset), bounds, content_bounds, 0.0)
+                            .is_some_and(|sb| sb.is_mouse_over(cursor))));
             let now = Instant::now();
             if state.bar_grow.set(over, now) {
                 if !self.animations {
