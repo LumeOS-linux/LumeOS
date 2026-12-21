@@ -143,6 +143,14 @@ pub enum Action {
         /// input zone
         zone: Option<Vec<Rectangle>>,
     },
+    /// Where the layer surface is opaque (`wl_surface.set_opaque_region`):
+    /// the compositor need not draw what is under it there.
+    OpaqueZone {
+        /// id of the layer surface
+        id: Id,
+        /// opaque zone, `None` for none
+        zone: Option<Vec<Rectangle>>,
+    },
     /// layer of the layer surface
     Layer {
         /// id of the layer surface
@@ -208,6 +216,11 @@ impl fmt::Debug for Action {
             Action::InputZone { id, zone } => write!(
                 f,
                 "Action::LayerSurfaceAction::InputZone {{ id: {:#?}, zone: {:?} }}",
+                id, zone
+            ),
+            Action::OpaqueZone { id, zone } => write!(
+                f,
+                "Action::LayerSurfaceAction::OpaqueZone {{ id: {:#?}, zone: {:?} }}",
                 id, zone
             ),
             Action::Layer { id, layer } => write!(

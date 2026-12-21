@@ -71,7 +71,7 @@ use wayland_protocols_hyprland::toplevel_export::v1::client::hyprland_toplevel_e
     unused_variables,
     clippy::all
 )]
-mod ext_protocol {
+pub(crate) mod ext_protocol {
     use wayland_client;
     use wayland_client::protocol::*;
 

@@ -17,7 +17,7 @@ use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{IcedMargi
 use cosmic::iced::platform_specific::shell::commands::blur::blur as set_blur_region;
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_anchor, set_input_zone,
-    set_keyboard_interactivity, set_margin, set_size,
+    set_keyboard_interactivity, set_margin, set_opaque_zone, set_size,
 };
 use cosmic::iced::{Limits, Point, Rectangle, Size, Subscription, window};
 
@@ -88,6 +88,12 @@ pub trait Overlay: Default + 'static {
         None
     }
     /// Keyboard interactivity of its layer on `output` (None by default).
+    /// Whether its layer on `output` is opaque edge to edge: the compositor
+    /// then draws nothing of what is under it (a full-screen layer redrawn
+    /// every frame would have the whole display under it composed again).
+    fn opaque(&self, _output: &str) -> bool {
+        false
+    }
     fn keyboard(&self, _output: &str) -> KeyboardInteractivity {
         KeyboardInteractivity::None
     }
@@ -140,6 +146,7 @@ pub(super) struct OWin {
     input: Vec<Rectangle>,
     blur: Option<Vec<Rectangle>>,
     keyboard: KeyboardInteractivity,
+    opaque: bool,
     pub(super) hidden: bool,
 }
 
@@ -153,6 +160,7 @@ impl OWin {
             input: Vec::new(),
             blur: None,
             keyboard: KeyboardInteractivity::None,
+            opaque: false,
             hidden,
         }
     }
@@ -232,6 +240,11 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                 other => other,
             };
             let keyboard = if hidden { KeyboardInteractivity::None } else { self.overlay.keyboard(name) };
+            let opaque = !hidden && self.overlay.opaque(name);
+            let whole = || {
+                let (w, h) = geometry.size;
+                Some(vec![Rectangle::new(Point::ORIGIN, Size::new(w as f32, h as f32))])
+            };
             match self.windows.iter_mut().find(|w| w.output == *name) {
                 Some(w) => {
                     if w.geometry != geometry {
@@ -252,6 +265,10 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                     if w.keyboard != keyboard {
                         tasks.push(set_keyboard_interactivity(w.id, keyboard));
                         w.keyboard = keyboard;
+                    }
+                    if w.opaque != opaque {
+                        tasks.push(set_opaque_zone(w.id, if opaque { whole() } else { None }));
+                        w.opaque = opaque;
                     }
                     if w.hidden != hidden {
                         w.hidden = hidden;
@@ -283,7 +300,10 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                     if blur.is_some() {
                         tasks.push(set_blur_region(id, blur.clone()).discard());
                     }
-                    self.windows.push(OWin { id, output: name.clone(), geometry, input, blur, keyboard, hidden });
+                    if opaque {
+                        tasks.push(set_opaque_zone(id, whole()));
+                    }
+                    self.windows.push(OWin { id, output: name.clone(), geometry, input, blur, keyboard, opaque, hidden });
                 }
             }
         }

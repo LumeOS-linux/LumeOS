@@ -35,6 +35,7 @@ use cosmic::iced::{Alignment, Background, Border, Color, Length};
 use cosmic::widget;
 
 pub mod tokens;
+pub mod tuning;
 
 fn on_background(theme: &cosmic::Theme) -> Color {
     theme.cosmic().on_bg_color().into()
