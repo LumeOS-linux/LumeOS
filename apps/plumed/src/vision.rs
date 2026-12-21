@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Active window / screen capture encoded as compact JPEG (max 1280px, quality 80).
+//!
+//! The focused window and output come from the compositor of the session: `lume-comp` over
+//! `lume-comp.sock` (`lume_wm`), or `hyprctl` on Hyprland.
 
 use std::io::Cursor;
 use std::process::Stdio;
@@ -11,6 +14,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::{DynamicImage, RgbaImage};
 use lume_shell_core::capture::Capturer;
+use lume_wm::CompositorKind;
 use serde_json::Value;
 use tokio::process::Command;
 
@@ -22,19 +26,96 @@ const JPEG_QUALITY: u8 = 80;
 ///
 /// Returns `(mime_type, base64_jpeg)` where `mime_type` is always `"image/jpeg"`.
 pub async fn capture_active_screen(capturer: Option<&Capturer>) -> Result<(String, String), String> {
-    if let Some(addr) = query_active_window_address().await
+    let compositor = lume_wm::detect_compositor();
+    // One snapshot of lume-comp for both the window and, without one, the output.
+    let snapshot = match compositor {
+        CompositorKind::LumeComp => lume_comp_snapshot().await,
+        _ => None,
+    };
+    if let Some(win) = query_active_window(compositor, snapshot.as_ref()).await
         && let Some(cap) = capturer
-        && let Some(frame) = cap.grab(&addr, MAX_DIMENSION).await
+        && let Some(frame) = cap.grab_window(&win.id, &win.app_id, &win.title, MAX_DIMENSION).await
     {
         match encode_rgba_to_jpeg_base64(frame.width, frame.height, &frame.rgba) {
-            Ok(b64) => return Ok(("image/jpeg".to_string(), b64)),
+            Ok(b64) => {
+                log::info!(
+                    "vision: captured window {} ({}x{})",
+                    win.app_id,
+                    frame.width,
+                    frame.height
+                );
+                return Ok(("image/jpeg".to_string(), b64));
+            }
             Err(err) => {
                 log::warn!("vision: RGBA JPEG encode failed ({err}); falling back to grim");
             }
         }
     }
 
-    capture_via_grim().await
+    capture_via_grim(compositor, snapshot.as_ref()).await
+}
+
+async fn lume_comp_snapshot() -> Option<lume_wm::WmState> {
+    tokio::time::timeout(Duration::from_secs(1), lume_wm::lume_comp::snapshot())
+        .await
+        .ok()?
+        .ok()
+}
+
+/// The focused window, as the capturer finds it: an id (`lume-comp` window id or Hyprland's
+/// address), and its app id and title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveWindow {
+    id: String,
+    app_id: String,
+    title: String,
+}
+
+async fn query_active_window(
+    compositor: CompositorKind,
+    snapshot: Option<&lume_wm::WmState>,
+) -> Option<ActiveWindow> {
+    match compositor {
+        CompositorKind::LumeComp => active_window_of(snapshot?),
+        CompositorKind::Hyprland => query_hyprland_active_window_address().await.map(|id| ActiveWindow {
+            id,
+            app_id: String::new(),
+            title: String::new(),
+        }),
+        CompositorKind::Unknown => None,
+    }
+}
+
+fn active_window_of(state: &lume_wm::WmState) -> Option<ActiveWindow> {
+    let win = state
+        .windows
+        .iter()
+        .find(|w| state.focused_window.as_deref() == Some(w.id.as_str()))
+        .or_else(|| state.windows.iter().find(|w| w.focused))?;
+    if win.minimized || win.id.trim().is_empty() {
+        return None;
+    }
+    Some(ActiveWindow {
+        id: win.id.clone(),
+        app_id: win.app_id.clone(),
+        title: win.title.clone(),
+    })
+}
+
+async fn query_focused_monitor(
+    compositor: CompositorKind,
+    snapshot: Option<&lume_wm::WmState>,
+) -> Option<String> {
+    match compositor {
+        CompositorKind::LumeComp => {
+            snapshot?
+                .focused_output_ref()
+                .map(|o| o.name.clone())
+                .filter(|name| !name.is_empty())
+        }
+        CompositorKind::Hyprland => query_hyprland_focused_monitor().await,
+        CompositorKind::Unknown => None,
+    }
 }
 
 async fn run_cmd_output(
@@ -56,7 +137,7 @@ async fn run_cmd_output(
     .ok()
 }
 
-async fn query_active_window_address() -> Option<String> {
+async fn query_hyprland_active_window_address() -> Option<String> {
     let out = run_cmd_output("hyprctl", &["activewindow", "-j"], Duration::from_secs(1)).await?;
     if !out.status.success() {
         return None;
@@ -69,7 +150,7 @@ async fn query_active_window_address() -> Option<String> {
     Some(addr.to_string())
 }
 
-async fn query_focused_monitor() -> Option<String> {
+async fn query_hyprland_focused_monitor() -> Option<String> {
     let out = run_cmd_output("hyprctl", &["monitors", "-j"], Duration::from_secs(1)).await?;
     if !out.status.success() {
         return None;
@@ -91,8 +172,12 @@ async fn run_grim(args: &[&str]) -> Option<Vec<u8>> {
     (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
 }
 
-async fn capture_via_grim() -> Result<(String, String), String> {
-    let focused = query_focused_monitor().await;
+async fn capture_via_grim(
+    compositor: CompositorKind,
+    snapshot: Option<&lume_wm::WmState>,
+) -> Result<(String, String), String> {
+    let focused = query_focused_monitor(compositor, snapshot).await;
+    log::info!("vision: grim on output {}", focused.as_deref().unwrap_or("(all)"));
 
     let raw_bytes = if let Some(ref mon) = focused {
         match run_grim(&["-o", mon, "-t", "jpeg", "-q", "80", "-"]).await {
@@ -109,7 +194,7 @@ async fn capture_via_grim() -> Result<(String, String), String> {
             Some(b) => b,
             None => run_grim(&["-t", "png", "-"])
                 .await
-                .ok_or_else(|| "Failed to capture screen via Hyprland capture or grim".to_string())?,
+                .ok_or_else(|| "Failed to capture screen via window capture or grim".to_string())?,
         },
     };
 
@@ -150,6 +235,31 @@ fn encode_dynamic_to_jpeg_base64(img: DynamicImage, max_dim: u32) -> Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_active_window_is_the_focused_one_of_lume_comp() {
+        let win = |id: &str, focused: bool, minimized: bool| lume_wm::WmWindow {
+            id: id.into(),
+            app_id: format!("app.{id}"),
+            title: format!("title {id}"),
+            focused,
+            minimized,
+            ..Default::default()
+        };
+        let mut state = lume_wm::WmState {
+            windows: vec![win("a", false, false), win("b", true, false)],
+            focused_window: Some("a".into()),
+            ..Default::default()
+        };
+        let got = active_window_of(&state).unwrap();
+        assert_eq!((got.id.as_str(), got.app_id.as_str(), got.title.as_str()), ("a", "app.a", "title a"));
+        state.focused_window = None;
+        assert_eq!(active_window_of(&state).unwrap().id, "b");
+        state.windows[1].minimized = true;
+        assert_eq!(active_window_of(&state), None);
+        state.windows.clear();
+        assert_eq!(active_window_of(&state), None);
+    }
 
     #[test]
     fn encodes_rgba_frame_to_valid_jpeg_base64() {
