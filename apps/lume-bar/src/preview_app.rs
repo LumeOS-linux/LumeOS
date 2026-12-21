@@ -121,6 +121,7 @@ impl Preview {
             media: &self.media,
             island: self.surfaces.island.surface.pill_state(),
             island_open: false,
+            applet_open: false,
             island_morph: None,
             look: self.look,
             base_look: self.look,

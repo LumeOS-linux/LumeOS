@@ -30,8 +30,11 @@ pub struct Feel {
     pub scale: f32,
     /// How opaque the new card is as it comes out of the old one.
     pub from_opacity: f32,
-    /// With one open, the pointer over another applet opens its card.
+    /// With one open, the pointer over another applet opens its card…
     pub hover_switch: bool,
+    /// …once it has rested there this long (passing over on its way to
+    /// something else opens nothing).
+    pub hover_ms: u64,
 }
 
 impl Default for Feel {
@@ -45,6 +48,7 @@ impl Default for Feel {
             scale: 1.0,
             from_opacity: 0.0,
             hover_switch: true,
+            hover_ms: 90,
         }
     }
 }
@@ -86,6 +90,9 @@ impl Feel {
         feel.from_opacity = table.f32("from_opacity", feel.from_opacity).clamp(0.0, 1.0);
         if let Some(on) = table.get("hover_switch").and_then(|v| v.as_bool()) {
             feel.hover_switch = on;
+        }
+        if let Some(v) = table.num("hover_ms") {
+            feel.hover_ms = v.clamp(0.0, 1000.0) as u64;
         }
         feel
     }
@@ -326,6 +333,7 @@ mod tests {
         let f = feel("[applets]\nin_ms = 20\nout_ms = 0\nin_curve = \"settle\"\nslide = 3\nscale = 0.5\nhover_switch = false\n");
         assert_eq!(f.in_ms, lume_ui::anim::FLOOR_MS, "never under the floor");
         assert_eq!((f.out_ms, f.in_curve, f.slide, f.scale, f.hover_switch), (0, Curve::Settle, 1.0, 0.5, false));
+        assert_eq!(feel("[applets]\nhover_ms = 5000\n").hover_ms, 1000);
         assert!(!feel("[applets]\nin_ms = 0\n").morphs());
         // Half the scale: half the difference of their widths.
         let m = hidden(CLIP, Point::ORIGIN, BT, &f);
