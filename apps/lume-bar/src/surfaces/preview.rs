@@ -468,6 +468,9 @@ pub struct Preview {
     screen_w: f32,
     bar_scale: f32,
     animations: bool,
+    /// The popups' material is on (F70): the card is of its glass, and
+    /// lume-comp is left to put the glass behind it.
+    glass: bool,
 
     // Layer lifecycle
     alive: bool,
@@ -544,6 +547,7 @@ impl Default for Preview {
             screen_w: 1920.0,
             bar_scale: 1.0,
             animations: true,
+            glass: false,
             alive: false,
             mode: ActiveMode::Window,
             pointed: None,
@@ -684,6 +688,7 @@ impl Preview {
     /// Syncs bar monitor name, logical width, scale, and animations setting.
     fn sync_env(&mut self, shared: &Shared<'_>) {
         self.animations = shared.animations;
+        self.glass = super::tone::look_for(<Self as Overlay>::NAMESPACE, &shared.look).is_some();
         let monitors = &shared.sv.hypr.monitors;
         if monitors.is_empty() {
             return;
@@ -1497,8 +1502,10 @@ impl Overlay for Preview {
     }
 
     fn blur_region(&self, _output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
-        // Preview cards are flat and opaque; never run compositor blur on this surface.
-        Some(Vec::new())
+        // Off the popups' material the cards are flat and opaque: no
+        // compositor blur on this surface. On it, lume-comp puts its glass
+        // behind the card (`lume::glass::POPUPS`).
+        (!self.glass).then(Vec::new)
     }
 
     fn update(&mut self, msg: Msg, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
@@ -2104,13 +2111,23 @@ impl Overlay for Preview {
 // ---------------------------------------------------------------------------
 // Visual building blocks ("ONE LOOK" card shared by both modes)
 
+/// The card's colours: (card, the plate behind the picture, a picture's
+/// stand-in tile, the card's edge).
+///
+/// Off the popups' material, flat and opaque (no blur, no transparency). On
+/// it (`look` from `Palette::popup_look`) the card and the plate are the
+/// material's glass and its bubble, at Popup transparency; the pictures and
+/// their stand-in tiles stay opaque.
 fn card_colors(look: &Look, hovered: bool) -> (Color, Color, Color, Color) {
-    // Flat and opaque (no blur, no transparency).
-    let card_bg = Color { a: 1.0, ..look.card.bg };
-    let plate_bg = palette::over(card_bg, look.fg, if look.dark { 0.07 } else { 0.05 });
-    let tile_bg = palette::over(card_bg, look.fg, if look.dark { 0.13 } else { 0.09 });
+    let opaque = Color { a: 1.0, ..look.card.bg };
+    let tile_bg = palette::over(opaque, look.fg, if look.dark { 0.13 } else { 0.09 });
+    if look.glass.is_some() {
+        let border_color = if hovered { look.accent } else { look.card.frame.inner };
+        return (look.card.bg, look.plate, tile_bg, border_color);
+    }
+    let plate_bg = palette::over(opaque, look.fg, if look.dark { 0.07 } else { 0.05 });
     let border_color = if hovered { look.accent } else { Color { a: 1.0, ..look.card.edge } };
-    (card_bg, plate_bg, tile_bg, border_color)
+    (opaque, plate_bg, tile_bg, border_color)
 }
 
 fn build_card_shell<'a>(
@@ -2122,8 +2139,15 @@ fn build_card_shell<'a>(
     border_color: Color,
     look: &Look,
 ) -> Element<'a, Msg> {
-    let shadow = Shadow { color: look.card.shadow, offset: Vector::new(0.0, 8.0), blur_radius: 26.0 };
     let pic_row = container(picture).padding(Padding { top: 0.0, left: PAD, right: PAD, bottom: PAD });
+    if let Some(g) = look.glass {
+        // The material's card (as `kit::card_frame`): its rim lit in the
+        // accent under the pointer, its two short contact shadows.
+        let colors = palette::FrameColors { outer: g.wire, inner: border_color };
+        let content = container(column![header, pic_row]).width(card_w).height(card_h).clip(true);
+        return lume_ui::frame::framed(content, card_bg, CARD_RADIUS, colors, g.contact[0]).and_shadow(g.contact[1]).into();
+    }
+    let shadow = Shadow { color: look.card.shadow, offset: Vector::new(0.0, 8.0), blur_radius: 26.0 };
     container(column![header, pic_row])
         .width(card_w)
         .height(card_h)
@@ -2299,7 +2323,7 @@ fn thumb_picture<'a>(
 }
 
 fn picture_hairline<'a>(w: f32, h: f32, look: &Look) -> Element<'a, Msg> {
-    let edge = Color { a: 1.0, ..look.card.edge };
+    let edge = if look.glass.is_some() { look.card.divider } else { Color { a: 1.0, ..look.card.edge } };
     container(widget::Space::new())
         .width(w)
         .height(h)
