@@ -1,11 +1,11 @@
 //! Keyboard pointer (free mode of lume-hints, Super+Alt+H): speeds in
-//! `~/.config/lumeos/tuning.toml`, section `[hints.free]`.
+//! `$XDG_CONFIG_HOME/lumeos/tuning.toml` (the file of `lume_ui::tuning`), section `[hints.free]`.
 //!
 //! The compositor reads the file again on the next key press after it changes, so nothing has to
-//! be told. Only the keys of that section are touched; the rest of the file stays as it was.
+//! be told. Only the keys of that section that changed are touched; the rest of the file stays as
+//! it was, a value written by hand beyond what the sliders reach included.
 
 use std::fs;
-use std::path::PathBuf;
 
 pub const SECTION: &str = "hints.free";
 
@@ -35,10 +35,11 @@ impl Default for FreeTuning {
     }
 }
 
-fn path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
-    Some(PathBuf::from(home).join(".config/lumeos/tuning.toml"))
-}
+/// What the sliders reach; a value outside is shown at the nearest end.
+pub const SPEED: (f64, f64) = (200.0, 4000.0);
+pub const SLOW: (f64, f64) = (0.05, 0.5);
+pub const MULTIPLIER: (f64, f64) = (1.2, 4.0);
+pub const RAMP_MS: (f64, f64) = (0.0, 1000.0);
 
 fn section_name(line: &str) -> Option<&str> {
     let t = line.split('#').next().unwrap_or("").trim();
@@ -67,20 +68,20 @@ impl FreeTuning {
             if !value.is_finite() {
                 continue;
             }
-            match key.trim() {
-                "speed" => tuning.speed = value,
-                "slow" => tuning.slow = value,
-                "multiplier" => tuning.multiplier = value,
-                "ramp_ms" => tuning.ramp_ms = value,
-                _ => {}
-            }
+            let (slot, (min, max)) = match key.trim() {
+                "speed" => (&mut tuning.speed, SPEED),
+                "slow" => (&mut tuning.slow, SLOW),
+                "multiplier" => (&mut tuning.multiplier, MULTIPLIER),
+                "ramp_ms" => (&mut tuning.ramp_ms, RAMP_MS),
+                _ => continue,
+            };
+            *slot = value.clamp(min, max);
         }
         tuning
     }
 
     pub fn load() -> Self {
-        path()
-            .and_then(|p| fs::read_to_string(p).ok())
+        fs::read_to_string(lume_ui::tuning::path())
             .map(|raw| FreeTuning::parse(&raw))
             .unwrap_or_default()
     }
@@ -94,19 +95,23 @@ impl FreeTuning {
         ]
     }
 
-    /// `raw` with our keys of `[hints.free]` set, everything else kept.
+    /// `raw` with our keys of `[hints.free]` set, everything else kept. A key already there that
+    /// reads as the value we have (a value beyond the sliders' reach reads as their end) is left
+    /// as it is written.
     pub fn apply_to(&self, raw: &str) -> String {
         let entries = self.entries();
+        let current = FreeTuning::parse(raw).entries();
         let mut written = [false; 4];
         let mut out: Vec<String> = Vec::new();
         let mut inside = false;
         let mut seen_section = false;
         let flush = |out: &mut Vec<String>, written: &mut [bool; 4]| {
-            // Missing keys go right after the last line of the section.
-            let at = out.iter().rposition(|l| !l.trim().is_empty()).map_or(out.len(), |i| i + 1);
+            // Missing keys go right after the last line of the section, in order.
+            let mut at = out.iter().rposition(|l| !l.trim().is_empty()).map_or(out.len(), |i| i + 1);
             for (i, (key, value)) in entries.iter().enumerate() {
                 if !written[i] {
-                    out.insert(at + i, format!("{key} = {value}"));
+                    out.insert(at, format!("{key} = {value}"));
+                    at += 1;
                     written[i] = true;
                 }
             }
@@ -124,9 +129,13 @@ impl FreeTuning {
             if inside {
                 let key = line.split('#').next().unwrap_or("").split_once('=').map(|(k, _)| k.trim());
                 if let Some(i) = key.and_then(|k| entries.iter().position(|(name, _)| *name == k)) {
+                    written[i] = true;
+                    if entries[i].1 == current[i].1 {
+                        out.push(line.to_string());
+                        continue;
+                    }
                     let comment = line.find('#').map(|c| format!("  {}", &line[c..])).unwrap_or_default();
                     out.push(format!("{} = {}{}", entries[i].0, entries[i].1, comment));
-                    written[i] = true;
                     continue;
                 }
             }
@@ -151,9 +160,7 @@ impl FreeTuning {
 
     /// Writes the file whole (temporary file, then rename), so the compositor never reads half of it.
     pub fn save(&self) -> std::io::Result<()> {
-        let Some(path) = path() else {
-            return Ok(());
-        };
+        let path = lume_ui::tuning::path();
         let raw = fs::read_to_string(&path).unwrap_or_default();
         let text = self.apply_to(&raw);
         if text == raw {
@@ -208,6 +215,38 @@ mod tests {
         assert_eq!(
             text,
             "[motion]\nspeed = 3\n\n[hints.free]\nspeed = 1000\nslow = 0.15\nmultiplier = 2.0\nramp_ms = 300\n"
+        );
+    }
+
+    #[test]
+    fn a_partial_section_at_the_end_gets_the_rest_in_order() {
+        // No blank line after, nothing after: the keys that are missing follow, in order.
+        let t = FreeTuning {
+            speed: 900.0,
+            ..FreeTuning::default()
+        };
+        let text = t.apply_to("[hints.free]\nspeed = 900");
+        assert_eq!(text, "[hints.free]\nspeed = 900\nslow = 0.15\nmultiplier = 2.0\nramp_ms = 300\n");
+        // Only the last key missing, a blank line and another section after.
+        let raw = "[hints.free]\nspeed = 900\nslow = 0.15\nmultiplier = 2.0\n\n[other]\nx = 1\n";
+        let text = t.apply_to(raw);
+        assert_eq!(
+            text,
+            "[hints.free]\nspeed = 900\nslow = 0.15\nmultiplier = 2.0\nramp_ms = 300\n\n[other]\nx = 1\n"
+        );
+    }
+
+    #[test]
+    fn values_beyond_the_sliders_show_at_their_end_and_stay_in_the_file() {
+        let raw = "[hints.free]\nspeed = 6000\nslow = 0.01\nmultiplier = 2.0\nramp_ms = 300\n";
+        let t = FreeTuning::parse(raw);
+        assert_eq!(t.speed, SPEED.1);
+        assert_eq!(t.slow, SLOW.0);
+        // Moving another slider leaves them as written.
+        let moved = FreeTuning { multiplier: 3.0, ..t };
+        assert_eq!(
+            moved.apply_to(raw),
+            "[hints.free]\nspeed = 6000\nslow = 0.01\nmultiplier = 3.0\nramp_ms = 300\n"
         );
     }
 }

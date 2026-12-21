@@ -16,7 +16,8 @@ use lume_ui::palette::Palette;
 
 /// Layer-shell namespace; `lume_` gives it the compositor's real glass.
 pub const NAMESPACE: &str = "lume_hints_free";
-pub const SURFACE_W: u32 = 320;
+/// Wide enough for the longest text (every button held): the glass follows the card, not this.
+pub const SURFACE_W: u32 = 480;
 pub const SURFACE_H: u32 = 40;
 /// Same height as the HUD of the labels and the grid: above the dock.
 pub const BOTTOM_MARGIN: i32 = 82;
@@ -86,6 +87,16 @@ pub fn status_text(band: &str, buttons: &[String]) -> String {
     text
 }
 
+const BADGE_W: f32 = 46.0;
+/// A little more than the widest average glyph of the 12 px text: the card holds the text with
+/// room to spare rather than clip it.
+const CHAR_W: f32 = 7.2;
+
+/// Width of the card for `text`.
+pub fn card_width(text: &str) -> f32 {
+    8.0 + BADGE_W + 10.0 + CHAR_W * text.chars().count() as f32 + 14.0
+}
+
 pub struct FreeIndicator<'a> {
     pub palette: Palette,
     pub band: &'a str,
@@ -124,11 +135,9 @@ impl<Msg> canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for FreeIndicato
         let size = bounds.size();
         let text = status_text(self.band, self.buttons);
 
-        let badge_w = 46.0;
+        let badge_w = BADGE_W;
         let badge_h = 20.0;
-        // Rough width of the text; the capsule only has to hold it.
-        let text_w = 6.6 * text.chars().count() as f32;
-        let card_w = (8.0 + badge_w + 10.0 + text_w + 14.0).min(size.width - 4.0);
+        let card_w = card_width(&text).min(size.width - 4.0);
         let cx = (size.width - card_w) * 0.5;
         let cy = (size.height - CARD_H) * 0.5;
 
@@ -199,5 +208,15 @@ mod tests {
         assert_eq!(status_text("normal", &[]), "Normal");
         assert_eq!(status_text("slow", &[]), "Slow");
         assert_eq!(status_text("fastest", &["left".into()]), "Fastest · holding Left");
+    }
+
+    #[test]
+    fn the_longest_text_fits_on_the_surface() {
+        let all: Vec<String> = ["left", "right", "middle", "back", "forward"]
+            .iter()
+            .map(|b| b.to_string())
+            .collect();
+        let text = status_text("fastest", &all);
+        assert!(card_width(&text) <= SURFACE_W as f32 - 4.0, "{text}");
     }
 }
