@@ -30,7 +30,7 @@ use rustix::event::{PollFd, PollFlags, poll};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use wayland_client::protocol::{wl_buffer, wl_output, wl_registry};
-use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::ext::image_capture_source::v1::client::{
     ext_image_capture_source_v1, ext_output_image_capture_source_manager_v1,
 };
@@ -74,9 +74,18 @@ pub(crate) fn ensure_wayland_env() {
     }
 }
 
+/// The only encoder elements this zero-copy path drives: `vapostproc` hands them VAMemory.
+pub(crate) fn dmabuf_encoder_factory(codec: SidecarCodec) -> &'static str {
+    match codec {
+        SidecarCodec::H264 => "vah264enc",
+        SidecarCodec::Hevc => "vah265enc",
+    }
+}
+
 /// Checks whether the running Wayland compositor exposes `ext_image_copy_capture_manager_v1`
-/// + `zwp_linux_dmabuf_v1` and `/dev/dri/renderD128` + GStreamer `vah264enc` are present.
-pub fn is_available() -> bool {
+/// + `zwp_linux_dmabuf_v1`, and `/dev/dri/renderD128` + GStreamer `vapostproc` + the `va`
+/// encoder for exactly `codec` are present (the codec the session already agreed on).
+pub fn is_available(codec: SidecarCodec) -> bool {
     if !std::path::Path::new("/dev/dri/renderD128").exists() {
         return false;
     }
@@ -84,7 +93,7 @@ pub fn is_available() -> bool {
         return false;
     }
     if gst::ElementFactory::find("vapostproc").is_none()
-        || gst::ElementFactory::find("vah264enc").is_none()
+        || gst::ElementFactory::find(dmabuf_encoder_factory(codec)).is_none()
     {
         return false;
     }
@@ -246,7 +255,8 @@ fn choose_dmabuf_format(formats: &[(u32, Vec<u64>)]) -> Option<FormatChoice> {
 
 #[derive(Default)]
 struct CaptureState {
-    outputs: Vec<(wl_output::WlOutput, Option<String>)>,
+    /// (registry global name, proxy, wl_output name)
+    outputs: Vec<(u32, wl_output::WlOutput, Option<String>)>,
     dmabuf: Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
     source_mgr: Option<ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1>,
     copy_mgr: Option<ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1>,
@@ -287,9 +297,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for CaptureState {
                         name,
                         version.min(4),
                         qh,
-                        state.outputs.len(),
+                        name,
                     );
-                    state.outputs.push((out, None));
+                    state.outputs.push((name, out, None));
                 }
                 "zwp_linux_dmabuf_v1" => {
                     let dm = registry.bind::<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, _, _>(
@@ -318,24 +328,48 @@ impl Dispatch<wl_registry::WlRegistry, ()> for CaptureState {
                 }
                 _ => {}
             }
+        } else if let wl_registry::Event::GlobalRemove { name } = event
+            && let Some(pos) = state.outputs.iter().position(|(n, _, _)| *n == name)
+        {
+            // A virtual output that went away (resize recreates it): drop our proxy for it.
+            let (_, out, _) = state.outputs.remove(pos);
+            if out.version() >= 3 {
+                out.release();
+            }
         }
     }
 }
 
-impl Dispatch<wl_output::WlOutput, usize> for CaptureState {
+impl Dispatch<wl_output::WlOutput, u32> for CaptureState {
     fn event(
         state: &mut Self,
         _: &wl_output::WlOutput,
         event: wl_output::Event,
-        idx: &usize,
+        global: &u32,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_output::Event::Name { name } = event
-            && let Some(entry) = state.outputs.get_mut(*idx)
+            && let Some(entry) = state.outputs.iter_mut().find(|(n, _, _)| n == global)
         {
-            entry.1 = Some(name);
+            entry.2 = Some(name);
         }
+    }
+}
+
+impl CaptureState {
+    /// Forgets everything tied to one capture session, keeping the bound globals.
+    fn reset_session(&mut self) {
+        self.buf_width = 0;
+        self.buf_height = 0;
+        self.dmabuf_formats.clear();
+        self.constraints_done = false;
+        self.constraints_updated = false;
+        self.session_stopped = false;
+        self.frame_ready = false;
+        self.frame_failed = None;
+        self.frame_pts_ns = None;
+        self.frame_damage.clear();
     }
 }
 
@@ -536,10 +570,7 @@ impl GstDmabufEncoder {
             SidecarCodec::H264 => base_qp,
         };
 
-        let enc_factory = match codec {
-            SidecarCodec::H264 => "vah264enc",
-            SidecarCodec::Hevc => "vah265enc",
-        };
+        let enc_factory = dmabuf_encoder_factory(codec);
         let pipeline = gst::Pipeline::new();
         let appsrc = gst_app::AppSrc::builder()
             .name("sidecar-dmabuf-src")
@@ -815,14 +846,22 @@ struct GbmCaptureBuffer {
     size: usize,
 }
 
-fn allocate_gbm_buffer(
+/// A GBM buffer ready for `encode_dmabuf`, before any Wayland object is made for it.
+struct GbmBo {
+    bo: BufferObject<()>,
+    fd: OwnedFd,
+    stride: u32,
+    offset: u32,
+    modifier: u64,
+    size: usize,
+}
+
+fn create_bo(
     gbm: &GbmDevice<std::fs::File>,
-    dmabuf: &zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
-    qh: &QueueHandle<CaptureState>,
     width: u32,
     height: u32,
     fmt: FormatChoice,
-) -> Result<GbmCaptureBuffer, String> {
+) -> Result<GbmBo, String> {
     let bo = if fmt.modifier == 0 {
         gbm.create_buffer_object_with_modifiers::<()>(
             width,
@@ -849,32 +888,47 @@ fn allocate_gbm_buffer(
     }
     .map_err(|e| format!("GBM buffer allocation ({width}x{height}) failed: {e}"))?;
 
+    // The packed RGB formats here have one plane; a modifier that adds planes (AMD DCC
+    // metadata, for one) cannot be described to `vapostproc` with a one-plane VideoMeta.
+    let plane_count = bo.plane_count();
+    if plane_count != 1 {
+        return Err(format!(
+            "GBM buffer with modifier 0x{:x} has {plane_count} planes; only single-plane buffers are supported",
+            u64::from(bo.modifier())
+        ));
+    }
     let fd = bo
         .fd()
         .map_err(|e| format!("GBM buffer fd export failed: {e}"))?;
     let stride = bo.stride();
     let offset = bo.offset(0);
     let modifier = u64::from(bo.modifier());
-    let size = (stride as usize) * (height as usize);
+    // A tiled BO is padded past `stride * height`: ask the kernel for the real dma-buf size.
+    let size = dmabuf_size(&fd)
+        .filter(|&s| s >= offset as usize + stride as usize * height as usize)
+        .ok_or_else(|| format!("GBM buffer ({width}x{height}) has no usable dma-buf size"))?;
+    Ok(GbmBo { bo, fd, stride, offset, modifier, size })
+}
+
+fn allocate_gbm_buffer(
+    gbm: &GbmDevice<std::fs::File>,
+    dmabuf: &zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+    qh: &QueueHandle<CaptureState>,
+    width: u32,
+    height: u32,
+    fmt: FormatChoice,
+) -> Result<GbmCaptureBuffer, String> {
+    let GbmBo { bo, fd, stride, offset, modifier, size } = create_bo(gbm, width, height, fmt)?;
 
     let params = dmabuf.create_params(qh, ());
-    let plane_count = bo.plane_count().max(1);
-    for plane in 0..plane_count {
-        let p_fd = if plane == 0 {
-            None
-        } else {
-            bo.fd_for_plane(plane as i32).ok()
-        };
-        let borrowed = p_fd.as_ref().map(|f| f.as_fd()).unwrap_or_else(|| fd.as_fd());
-        params.add(
-            borrowed,
-            plane,
-            bo.offset(plane as i32),
-            bo.stride_for_plane(plane as i32),
-            (modifier >> 32) as u32,
-            (modifier & 0xffff_ffff) as u32,
-        );
-    }
+    params.add(
+        fd.as_fd(),
+        0,
+        offset,
+        stride,
+        (modifier >> 32) as u32,
+        (modifier & 0xffff_ffff) as u32,
+    );
     let wl_buf = params.create_immed(
         width as i32,
         height as i32,
@@ -883,6 +937,8 @@ fn allocate_gbm_buffer(
         qh,
         (),
     );
+    // The params object is single-use; the wl_buffer lives on without it.
+    params.destroy();
 
     debug!(
         width,
@@ -890,7 +946,8 @@ fn allocate_gbm_buffer(
         stride,
         offset,
         modifier = format!("0x{modifier:x}"),
-        "allocated persistent linear GBM DMA-BUF capture buffer"
+        size,
+        "allocated persistent GBM DMA-BUF capture buffer"
     );
 
     Ok(GbmCaptureBuffer {
@@ -901,6 +958,131 @@ fn allocate_gbm_buffer(
         offset,
         size,
     })
+}
+
+/// What one headless run of the zero-copy encoder did (see [`headless_probe`]).
+#[derive(Debug)]
+pub struct ProbeReport {
+    pub vapostproc_formats: Vec<(String, u64)>,
+    pub format: &'static str,
+    pub modifier: u64,
+    pub stride: u32,
+    pub offset: u32,
+    pub size: usize,
+    pub linear_size: usize,
+    pub filled: bool,
+    pub encoder: &'static str,
+    pub units: u32,
+    pub keyframes: u32,
+    pub bytes: usize,
+}
+
+/// Runs this module's own GBM + `vapostproc` + `va*enc` code with no compositor: the buffers
+/// get the format and modifier a compositor offering what `vapostproc` takes would agree on,
+/// are filled with a picture, and are encoded `frames` times. Every encoded unit goes to `out`.
+/// For proving the zero-copy path on real hardware without a screen.
+pub fn headless_probe(
+    codec: SidecarCodec,
+    width: u32,
+    height: u32,
+    frames: u32,
+    out: &mut dyn std::io::Write,
+) -> Result<ProbeReport, String> {
+    gst::init().map_err(|e| format!("gst::init failed: {e}"))?;
+    let va = query_vapostproc_dmabuf_formats();
+    let mut offered: Vec<(u32, Vec<u64>)> = Vec::new();
+    for (fourcc, code) in [
+        ("XR24", DrmFourcc::Xrgb8888),
+        ("AR24", DrmFourcc::Argb8888),
+        ("XB24", DrmFourcc::Xbgr8888),
+        ("AB24", DrmFourcc::Abgr8888),
+    ] {
+        let mods: Vec<u64> = va.iter().filter(|(f, _)| f == fourcc).map(|(_, m)| *m).collect();
+        if !mods.is_empty() {
+            offered.push((code as u32, mods));
+        }
+    }
+    let fmt = choose_dmabuf_format(&offered)
+        .ok_or_else(|| format!("no DMA-BUF format vapostproc takes: {va:?}"))?;
+    let render = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/dri/renderD128")
+        .map_err(|e| format!("failed to open /dev/dri/renderD128: {e}"))?;
+    let gbm = GbmDevice::new(render).map_err(|e| format!("gbm::Device::new failed: {e}"))?;
+    let mut bufs = [
+        create_bo(&gbm, width, height, fmt)?,
+        create_bo(&gbm, width, height, fmt)?,
+    ];
+    let mut filled = true;
+    for (i, b) in bufs.iter_mut().enumerate() {
+        filled &= fill_test_picture(&mut b.bo, width, height, i as u32).is_ok();
+    }
+    let encoder = GstDmabufEncoder::new(codec, width, height, 12_000, fmt)?;
+    let mut report = ProbeReport {
+        vapostproc_formats: va,
+        format: fmt.drm_fourcc_str,
+        modifier: bufs[0].modifier,
+        stride: bufs[0].stride,
+        offset: bufs[0].offset,
+        size: bufs[0].size,
+        linear_size: bufs[0].stride as usize * height as usize,
+        filled,
+        encoder: dmabuf_encoder_factory(codec),
+        units: 0,
+        keyframes: 0,
+        bytes: 0,
+    };
+    for n in 0..frames {
+        let b = &bufs[(n % 2) as usize];
+        let unit = encoder.encode_dmabuf(
+            b.fd.as_raw_fd(),
+            b.offset as usize,
+            b.stride as i32,
+            b.size,
+            u64::from(n) * 16_667,
+        )?;
+        report.units += 1;
+        report.keyframes += u32::from(unit.is_keyframe);
+        report.bytes += unit.data.len();
+        out.write_all(&unit.data)
+            .map_err(|e| format!("writing the encoded unit failed: {e}"))?;
+    }
+    drop(encoder);
+    drop(bufs);
+    Ok(report)
+}
+
+/// Colour bars that move with `phase`, written through a GBM mapping (which detiles).
+fn fill_test_picture(bo: &mut BufferObject<()>, width: u32, height: u32, phase: u32) -> Result<(), String> {
+    const BARS: [u32; 8] = [
+        0xffff_ffff, 0xffff_ff00, 0xff00_ffff, 0xff00_ff00, 0xffff_00ff, 0xffff_0000, 0xff00_00ff, 0xff00_0000,
+    ];
+    bo.map_mut(0, 0, width, height, |m| {
+        let stride = m.stride() as usize;
+        let buf = m.buffer_mut();
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let bar = ((x * 8 / width as usize) + phase as usize) % 8;
+                let px = if y < height as usize / 8 { 0xff80_8080 } else { BARS[bar] };
+                let at = y * stride + x * 4;
+                if let Some(dst) = buf.get_mut(at..at + 4) {
+                    dst.copy_from_slice(&px.to_le_bytes());
+                }
+            }
+        }
+    })
+    .map_err(|e| format!("GBM map failed: {e}"))
+}
+
+/// Size of a dma-buf as the kernel sees it (`lseek(fd, 0, SEEK_END)`), padding included.
+fn dmabuf_size(fd: &OwnedFd) -> Option<usize> {
+    // SAFETY: plain syscall on a descriptor we own; seeking a dma-buf does not move any data.
+    let end = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END) };
+    unsafe {
+        libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET);
+    }
+    (end > 0).then_some(end as usize)
 }
 
 /// Clamps a compositor damage rectangle strictly inside `[0..max_w, 0..max_h]`
@@ -954,36 +1136,40 @@ pub fn run_ext_capture_blocking(
     // A virtual output made for this session may reach this connection a moment after it exists.
     let mut missing_output = 0u32;
 
+    // One queue, one registry and one bind per global for the whole session: a resize only
+    // rebuilds the capture session and its buffers, so nothing piles up on the connection.
+    let mut eq = conn.new_event_queue::<CaptureState>();
+    let qh = eq.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+    let mut state = CaptureState::default();
+    eq.roundtrip(&mut state)
+        .map_err(|e| format!("Wayland initial roundtrip failed: {e}"))?;
+
+    let dmabuf = state
+        .dmabuf
+        .clone()
+        .ok_or_else(|| "compositor missing zwp_linux_dmabuf_v1".to_string())?;
+    let source_mgr = state
+        .source_mgr
+        .clone()
+        .ok_or_else(|| "compositor missing ext_output_image_capture_source_manager_v1".to_string())?;
+    let copy_mgr = state
+        .copy_mgr
+        .clone()
+        .ok_or_else(|| "compositor missing ext_image_copy_capture_manager_v1".to_string())?;
+
     // Outer loop cleanly rebuilds the session on output resize / constraint updates.
     while !stop.load(Ordering::Relaxed) {
-        let mut eq = conn.new_event_queue::<CaptureState>();
-        let qh = eq.handle();
-        let _registry = conn.display().get_registry(&qh, ());
-
-        let mut state = CaptureState::default();
+        state.reset_session();
+        // Picks up outputs that appeared or went away (and their names) since the last session.
         eq.roundtrip(&mut state)
-            .map_err(|e| format!("Wayland initial roundtrip failed: {e}"))?;
-        eq.roundtrip(&mut state)
-            .map_err(|e| format!("Wayland output-name roundtrip failed: {e}"))?;
-
-        let dmabuf = state
-            .dmabuf
-            .clone()
-            .ok_or_else(|| "compositor missing zwp_linux_dmabuf_v1".to_string())?;
-        let source_mgr = state
-            .source_mgr
-            .clone()
-            .ok_or_else(|| "compositor missing ext_output_image_capture_source_manager_v1".to_string())?;
-        let copy_mgr = state
-            .copy_mgr
-            .clone()
-            .ok_or_else(|| "compositor missing ext_image_copy_capture_manager_v1".to_string())?;
+            .map_err(|e| format!("Wayland output roundtrip failed: {e}"))?;
 
         let Some(target_output) = state
             .outputs
             .iter()
-            .find(|(_, name)| name.as_deref() == Some(output_name.as_str()))
-            .map(|(o, _)| o.clone())
+            .find(|(_, _, name)| name.as_deref() == Some(output_name.as_str()))
+            .map(|(_, o, _)| o.clone())
         else {
             missing_output += 1;
             if missing_output > 20 {
@@ -1308,24 +1494,51 @@ pub fn run_ext_capture_blocking(
             }
         }
 
+        // The inner loop can leave with a frame still armed (stop, stopped session or new
+        // constraints after the next capture was queued). Destroying an already destroyed
+        // proxy is a no-op in wayland-client, so this covers every way out.
+        active_frame.destroy();
         for b in &cap_bufs {
             b.wl_buf.destroy();
         }
         session.destroy();
         source.destroy();
         let _ = conn.flush();
+        drop(encoder);
+        drop(cap_bufs);
 
         if !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(60));
         }
     }
 
+    for (_, out, _) in state.outputs.drain(..) {
+        if out.version() >= 3 {
+            out.release();
+        }
+    }
+    if dmabuf.version() >= 3 {
+        dmabuf.destroy();
+    }
+    source_mgr.destroy();
+    copy_mgr.destroy();
+    let _ = conn.flush();
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_zero_copy_encoder_is_the_first_gpu_choice_for_each_codec() {
+        for codec in [SidecarCodec::Hevc, SidecarCodec::H264] {
+            assert_eq!(
+                crate::encoder::hardware_candidates(codec)[0],
+                dmabuf_encoder_factory(codec)
+            );
+        }
+    }
 
     #[test]
     fn clamps_overhanging_and_negative_damage_rects() {
