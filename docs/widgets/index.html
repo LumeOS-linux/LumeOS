@@ -627,8 +627,9 @@ function widgetData(l) {
   const n = S.now;
   return { y: n.getFullYear(), mo: n.getMonth(), day: n.getDate(), wd: n.getDay(), h: n.getHours(), mi: n.getMinutes(),
     cpu: S.load.cpu, mem: S.load.mem, gpu: S.load.gpu, hist: S.load.hist, histMin: 2,
-    laptop: { pct: BATT[0].pct, charging: !!BATT[0].charging, full: false },
-    devices: BATT.slice(1).map((b) => ({ kind: b.kind, pct: b.pct })),
+    // &nobat: a machine without batteries (as the VMs).
+    laptop: Q.has('nobat') ? null : { pct: BATT[0].pct, charging: !!BATT[0].charging, full: false },
+    devices: Q.has('nobat') ? [] : BATT.slice(1).map((b) => ({ kind: b.kind, pct: b.pct })),
     events: Q.has('noev') ? [] : EVENTS.map((e) => ({ t: e.t, end: e.end, title: e.title[l], color: e.color })) };
 }
 function v_isMono(ink) { return ink.red === '#FFFFFF' || ink.red === '#CFE6FA'; }
@@ -967,7 +968,7 @@ function render() {
 }
 function renderCap() {
   if (Q.get('w')) {
-    // ?cap&w=clock&s=M[&dark][&lang=en][&t=...][&load=..][&noev][&bg=808080][&rim=0]: the widget's SVG alone, at 1:1, on a flat colour.
+    // ?cap&w=clock&s=M[&dark][&lang=en][&t=...][&load=..][&noev][&bg=808080][&rim=0][&nobat]: the widget's SVG alone, at 1:1, on a flat colour.
     document.getElementById('top').style.display = 'none'; document.getElementById('panel').style.display = 'none';
     document.body.style.background = '#' + (Q.get('bg') || '808080'); view.style.padding = 0; view.style.overflow = 'hidden';
     // &rim=0: without the light on the edge, as lume-desktop draws it (the compositor's, F65).

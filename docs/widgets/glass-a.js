@@ -110,7 +110,7 @@
     const k = ink(dark), T = L10N[lang], pad = p.pad, iw = w - 2 * pad, ih = h - 2 * pad, bot = pad + ih;
     const W = w + 2 * MARGIN, H = h + 2 * MARGIN;
     const capLh = Math.round(p.capPx * 1.25), ls = n2(p.capPx * 0.04);
-    const cap = (x, top, s, c, anchor) => text(x, top, capLh, p.capPx, 600, TEXT, c, esc(s), anchor, ` letter-spacing="${ls}"`);
+    const cap = (x, top, s, c, anchor) => text(x, top, capLh, p.capPx, 600, TEXT, c, esc(s), anchor, ` letter-spacing="${ls}" style="font-feature-settings:'calt' 1"`);
     let defs = '', body = '';
 
     // --- the card
@@ -184,7 +184,7 @@
       }
       if (small) {
         const sz = Math.round(D * 0.07);
-        s += `<text x="${n2(cx)}" y="${n2(centre(cy - D * 0.2, sz))}" font-family="${TEXT}" font-size="${sz}" font-weight="600" ${fill(k.fg2)} text-anchor="middle" letter-spacing="${n2(sz * 0.04)}">${T.wdS[d.wd]} ${d.day}</text>`;
+        s += `<text x="${n2(cx)}" y="${n2(centre(cy - D * 0.2, sz))}" font-family="${TEXT}" font-size="${sz}" font-weight="600" ${fill(k.fg2)} text-anchor="middle" letter-spacing="${n2(sz * 0.04)}" style="font-feature-settings:'calt' 1">${T.wdS[d.wd]} ${d.day}</text>`;
       }
       const hand = (an, ln, wd) => `<line x1="${n2(cx - 7 * Math.sin(an))}" y1="${n2(cy + 7 * Math.cos(an))}" x2="${n2(cx + ln * Math.sin(an))}" y2="${n2(cy - ln * Math.cos(an))}" ${stroke(k.fg)} stroke-width="${wd}" stroke-linecap="round"/>`;
       s += hand(((d.h % 12) + d.mi / 60) * Math.PI / 6, c * 0.5, 4.6) + hand(d.mi * Math.PI / 30, c * 0.74, 3.2);
@@ -201,14 +201,14 @@
       else {
         const D = ih; s += dial(pad, pad, D, false);
         const tl = Math.round(p.clockPx), total = tl + 8 + 20 + 17, top = pad + (ih - total) / 2, x = pad + D + pad + 2;
-        s += text(x - 2, top, tl, p.clockPx, p.clockW, DISPLAY, k.fg, `${two(d.h)}:${two(d.mi)}`, null, ` letter-spacing="${n2(-p.clockPx * 0.01)}"`);
+        s += text(x - 2, top, tl, p.clockPx, p.clockW, DISPLAY, k.fg, `${two(d.h)}:${two(d.mi)}`, null, ` letter-spacing="${n2(-p.clockPx * 0.01)}" style="font-feature-settings:'calt' 1"`);
         s += text(x, top + tl + 8, 20, p.bodyPx + 3, 600, TEXT, k.fg, esc(T.wd[d.wd]));
         s += text(x, top + tl + 28, 17, p.bodyPx + 1, 500, TEXT, k.fg2, esc(T.long(d.day, T.mo[d.mo])));
       }
     } else if (kind === 'calendar') {
       const dayLh = Math.round(p.dayPx * 1.02);
       const today = (x) => cap(x, pad, upper(first(T.wd[d.wd])), k.red)
-        + text(x - 1, pad + capLh + 2, dayLh, p.dayPx, p.dayW, DISPLAY, k.fg, String(d.day), null, ` letter-spacing="${n2(-p.dayPx * 0.01)}"`);
+        + text(x - 1, pad + capLh + 2, dayLh, p.dayPx, p.dayW, DISPLAY, k.fg, String(d.day), null, ` letter-spacing="${n2(-p.dayPx * 0.01)}" style="font-feature-settings:'calt' 1"`);
       if (w === h && w < 2 * p.s) {
         s += today(pad) + events(pad, iw, 1, true);
       } else if (h < 2 * p.s) {

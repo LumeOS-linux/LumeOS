@@ -527,7 +527,7 @@ pub fn content(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, pt
     let (iw, ih) = (w - 2.0 * pad, h - 2.0 * pad);
     let bot = pad + ih;
     let cap_lh = (p.cap_px * 1.25 + 0.5).floor();
-    let ls = format!(" letter-spacing=\"{}\"", n2(p.cap_px * 0.04));
+    let ls = format!(" letter-spacing=\"{}\" style=\"font-feature-settings:'calt' 1\"", n2(p.cap_px * 0.04));
     let cap = |x: f64, top: f64, s: &str, c: Ink, anchor: &str| text(x, top, cap_lh, p.cap_px, 600, TEXT, c, &esc(s), anchor, &ls);
     let mut defs = String::new();
     let mut s = String::new();
@@ -567,7 +567,7 @@ pub fn content(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, pt
                 let total = tl + 8.0 + 20.0 + 17.0;
                 let top = pad + (ih - total) / 2.0;
                 let x = pad + dd + pad + 2.0;
-                let tracking = format!(" letter-spacing=\"{}\"", n2(-p.clock_px * 0.01));
+                let tracking = format!(" letter-spacing=\"{}\" style=\"font-feature-settings:'calt' 1\"", n2(-p.clock_px * 0.01));
                 s += &text(x - 2.0, top, tl, p.clock_px, p.clock_w, DISPLAY, k.fg, &format!("{:02}:{:02}", d.hour, d.minute), "", &tracking);
                 s += &text(x, top + tl + 8.0, 20.0, p.body_px + 3.0, 600, TEXT, k.fg, &esc(t.wd[d.weekday as usize]), "", "");
                 s += &text(x, top + tl + 28.0, 17.0, p.body_px + 1.0, 500, TEXT, k.fg2, &esc(&t.long(d.day, d.month0 as usize)), "", "");
@@ -576,7 +576,7 @@ pub fn content(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, pt
         What::Calendar => {
             let day_lh = (p.day_px * 1.02 + 0.5).floor();
             let weekday = t.wd[d.weekday as usize].split('-').next().unwrap_or_default().to_uppercase();
-            let tracking = format!(" letter-spacing=\"{}\"", n2(-p.day_px * 0.01));
+            let tracking = format!(" letter-spacing=\"{}\" style=\"font-feature-settings:'calt' 1\"", n2(-p.day_px * 0.01));
             let today = |x: f64| {
                 cap(x, pad, &weekday, k.red, "")
                     + &text(x - 1.0, pad + cap_lh + 2.0, day_lh, p.day_px, p.day_w, DISPLAY, k.fg, &d.day.to_string(), "", &tracking)
@@ -790,7 +790,7 @@ fn dial(k: &Inks, t: &Words, d: &Shown, x: f64, y: f64, dd: f64, small: bool) ->
         let sz = (dd * 0.07 + 0.5).floor();
         let _ = write!(
             s,
-            "<text x=\"{}\" y=\"{}\" font-family=\"{TEXT}\" font-size=\"{sz}\" font-weight=\"600\" {} text-anchor=\"middle\" letter-spacing=\"{}\">{} {}</text>",
+            "<text x=\"{}\" y=\"{}\" font-family=\"{TEXT}\" font-size=\"{sz}\" font-weight=\"600\" {} text-anchor=\"middle\" letter-spacing=\"{}\" style=\"font-feature-settings:'calt' 1\">{} {}</text>",
             n2(cx),
             n2(centre(cy - dd * 0.2, sz)),
             fill(k.fg2),
