@@ -18,7 +18,8 @@ import kotlin.system.exitProcess
  * It also runs as is from `adb shell`, which is uid 2000.
  *
  * JSON lines. Out: `{"t":"ready"}`, then one `{"t":"clip", "label", "text"?, "uri"?, "mime"?,
- * "secret"}` per change of the primary clip. In: `{"t":"set", "text", "secret", "label"}`.
+ * "secret"}` per change of the primary clip. In: `{"t":"set", "text", "secret", "label"}`, and
+ * `{"t":"get"}` (answered with the clip now, or `{"t":"empty"}`).
  * It ends when its input closes (the parent went away).
  */
 object ClipHelperMain {
@@ -40,11 +41,19 @@ object ClipHelperMain {
         while (true) {
             val line = input.readLine() ?: break
             val msg = runCatching { JSONObject(line) }.getOrNull() ?: continue
-            if (msg.optString("t") == "set") {
-                runCatching { cb.set(textClip(msg.optString("label"), msg.optString("text"), msg.optBoolean("secret"))) }
+            when (msg.optString("t")) {
+                "set" -> runCatching { cb.set(textClip(msg.optString("label"), msg.optString("text"), msg.optBoolean("secret"))) }
                     .onFailure { System.err.println("clip helper: set failed: $it") }
+                // The clip now (a check from adb shell): `clip`, or `empty`.
+                "get" -> reader.execute {
+                    val o = runCatching { cb.get() }.getOrNull()?.let(::describe)
+                    emit(o ?: JSONObject().put("t", "empty"))
+                }
             }
         }
+        // What was asked before the input closed is answered first.
+        reader.shutdown()
+        reader.awaitTermination(3, java.util.concurrent.TimeUnit.SECONDS)
         exitProcess(0)
     }
 
