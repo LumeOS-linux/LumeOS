@@ -6,9 +6,12 @@ use lume_protocol::{LocalRequest, SidecarCodec, SidecarMode};
 use lume_sidecar::DEFAULT_SIDECAR_PORT;
 use lume_sidecar::mirror::{MirrorConfig, run_android_mirror};
 use lume_sidecar::server::{ServerAuth, run_server};
-use lume_sidecar::usb::{discover_host_ips, remove_adb_reverse, setup_adb_reverse};
+use lume_sidecar::usb::{
+    HOSTS_TOPIC, announced_ips, discover_host_ips, hosts_payload, remove_adb_reverse,
+    setup_adb_reverse,
+};
 use tokio::net::TcpListener;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 #[derive(Parser, Debug)]
@@ -233,6 +236,7 @@ async fn main() {
         let host_ips = discover_host_ips(usb_ready).await;
         let sock = cli
             .socket
+            .clone()
             .unwrap_or_else(|| default_runtime_dir().join("lume-connect.sock"));
 
         let req = LocalRequest::SidecarOffer {
@@ -272,6 +276,14 @@ async fn main() {
         });
     }
 
+    if let Ok(addr) = listener.local_addr() {
+        let sock = cli
+            .socket
+            .clone()
+            .unwrap_or_else(|| default_runtime_dir().join("lume-connect.sock"));
+        tokio::spawn(announce_hosts(sock, addr.ip(), port));
+    }
+
     let server_res = tokio::select! {
         r = run_server(listener, auth) => r,
         _ = tokio::signal::ctrl_c() => {
@@ -287,6 +299,41 @@ async fn main() {
     if let Err(e) = server_res {
         eprintln!("lume-sidecar exited with error: {e}");
         std::process::exit(1);
+    }
+}
+
+/// Tells the paired devices, through lumed and the Lume Connect bus, where this Sidecar listens:
+/// when the addresses change (Wi-Fi swapped, Tailscale up) and once a minute (an app that came
+/// online in between, or a lumed that restarted). An unreachable lumed is not an error: USB, and
+/// the paired host, still work.
+async fn announce_hosts(sock: PathBuf, bind: std::net::IpAddr, port: u16) {
+    const CHECK: std::time::Duration = std::time::Duration::from_secs(5);
+    const AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+    let mut last: Option<(Vec<String>, std::time::Instant)> = None;
+    loop {
+        let ips = announced_ips(bind, &discover_host_ips(false).await);
+        let due = match &last {
+            None => true,
+            Some((prev, at)) => prev != &ips || at.elapsed() >= AGAIN,
+        };
+        if due && !ips.is_empty() {
+            let req = LocalRequest::BusPublish {
+                topic: HOSTS_TOPIC.into(),
+                payload: hosts_payload(&ips, port),
+                to: None,
+            };
+            match send_local_request(&sock, &req).await {
+                Ok(resp) if resp.ok => {
+                    if last.as_ref().is_none_or(|(prev, _)| prev != &ips) {
+                        info!(?ips, port, "told the paired devices where the Sidecar listens");
+                    }
+                    last = Some((ips, std::time::Instant::now()));
+                }
+                Ok(resp) => debug!(error = ?resp.error, "lumed did not pass the Sidecar addresses on"),
+                Err(e) => debug!(error = %e, "lumed not reachable for the Sidecar addresses"),
+            }
+        }
+        tokio::time::sleep(CHECK).await;
     }
 }
 
