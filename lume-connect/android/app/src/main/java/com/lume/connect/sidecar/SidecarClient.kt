@@ -303,7 +303,10 @@ class SidecarClient(
             // Video socket stays 100% unidirectional (zero adbd Nagle turnaround while touching/drawing!).
             inputChannelJob = if (serverHello.sessionId.isNotBlank()) {
                 scope.launch {
-                    runDedicatedInputChannel(hostUsed, serverHello.sessionId, sessionOver)
+                    runDedicatedInputChannel(hostUsed, serverHello.sessionId, sessionOver) {
+                        // The link went quiet: end this connection so a new one is made.
+                        runCatching { sock.close() }
+                    }
                 }
             } else {
                 // Legacy single-socket fallback
@@ -464,7 +467,18 @@ class SidecarClient(
         }
     }
 
-    private suspend fun runDedicatedInputChannel(host: String, sessionId: String, sessionOver: AtomicBoolean) {
+    /**
+     * The input channel. It also watches the link: the host answers every Ping, so when no Pong
+     * came for [PONG_DEADLINE_MS] the path is gone without a word (Wi-Fi swapped, a route that
+     * died), and [onLinkLost] ends the connection; [runSession] then makes a new one. The video
+     * socket alone can't tell: a still screen sends nothing for minutes.
+     */
+    private suspend fun runDedicatedInputChannel(
+        host: String,
+        sessionId: String,
+        sessionOver: AtomicBoolean,
+        onLinkLost: () -> Unit
+    ) {
         try {
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
             val s = Socket()
@@ -499,6 +513,7 @@ class SidecarClient(
                 return
             }
             Log.i(TAG, "Dedicated Input/Control TCP channel attached ($host:${params.port}), sealed")
+            val lastPongNs = java.util.concurrent.atomic.AtomicLong(System.nanoTime())
 
             // Dedicated URGENT_DISPLAY Pong reader thread (zero Dispatchers.IO wakeup jitter).
             val pongThread = Thread({
@@ -507,6 +522,7 @@ class SidecarClient(
                     while (!closed.get() && !sessionOver.get()) {
                         val f = secured.reader.readFrame(inp)
                         if (f.type == SidecarProtocol.TYPE_PONG && f.payload.size >= 8) {
+                            lastPongNs.set(System.nanoTime())
                             val sentUs = ByteBuffer.wrap(f.payload, 0, 8).order(ByteOrder.BIG_ENDIAN).long
                             val nowUs = System.nanoTime() / 1_000L
                             val rtt = ((nowUs - sentUs) / 1000f).coerceIn(0f, 999f)
@@ -525,8 +541,15 @@ class SidecarClient(
             val pingJob = scope.launch {
                 delay(300)
                 while (isActive && !closed.get() && !sessionOver.get()) {
+                    val quietMs = (System.nanoTime() - lastPongNs.get()) / 1_000_000
+                    if (quietMs >= PONG_DEADLINE_MS) {
+                        Log.w(TAG, "No Pong for $quietMs ms on $host: the link is gone, connecting again")
+                        runCatching { s.close() }
+                        onLinkLost()
+                        break
+                    }
                     enqueue(SidecarProtocol.TYPE_PING, SidecarProtocol.encodePing(System.nanoTime() / 1_000L))
-                    delay(2_000)
+                    delay(PING_EVERY_MS)
                 }
             }
 
@@ -571,6 +594,9 @@ class SidecarClient(
         /** How long the first connection keeps trying. */
         const val FIRST_CONNECT_FOR_MS = 15_000L
         private val RETRY_DELAYS_MS = longArrayOf(250, 500, 1_000, 2_000)
+        private const val PING_EVERY_MS = 1_000L
+        /** No Pong for this long and the link is taken for gone. */
+        const val PONG_DEADLINE_MS = 5_000L
         /** After a worse host answered, how long a better one still trying gets. */
         const val DIAL_GRACE_MS = 250L
         private const val DIAL_LIMIT_MS = 3_000L
