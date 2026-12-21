@@ -689,6 +689,12 @@ impl NotificationCenter {
             Color::from_rgba(1.0, 1.0, 1.0, 0.92)
         };
         let ctrl_fg = if look.dark { Color::from_rgb8(0xEC, 0xEF, 0xF5) } else { Color::from_rgb8(0x2B, 0x30, 0x38) };
+        // On the popups' material, little glasses of their own like the
+        // header's «Foco» and «×»: the card under them is the plate.
+        let (ctrl_bg, ctrl_hover, ctrl_fg) = match look.glass {
+            Some(g) => (Color::TRANSPARENT, g.hover, g.fg),
+            None => (ctrl_bg, ctrl_hover, ctrl_fg),
+        };
 
         let less_btn = widget::button::custom(
             container(
@@ -715,6 +721,7 @@ impl NotificationCenter {
             pressed: Box::new(move |_, _| nc_ctrl_style(ctrl_hover, ctrl_fg)),
         })
         .on_press(Msg::ToggleGroup(g.key.clone()));
+        let less_btn: Element<'a, Msg> = pill::glass_card(look, less_btn, 12.0);
 
         let clear_btn = widget::button::custom(container(pill::glyph("xmark", 10.5, ctrl_fg)).center(24))
             .padding(0)
@@ -727,6 +734,7 @@ impl NotificationCenter {
                 pressed: Box::new(move |_, _| nc_ctrl_style(ctrl_hover, ctrl_fg)),
             })
             .on_press(Msg::DismissGroup(g.key.clone()));
+        let clear_btn: Element<'a, Msg> = pill::glass_card(look, clear_btn, 12.0);
 
         container(
             widget::row::with_children(vec![
@@ -735,7 +743,7 @@ impl NotificationCenter {
                     .class(cosmic::style::Text::Color(Color::WHITE))
                     .width(Length::Fill)
                     .into(),
-                widget::row::with_children(vec![less_btn.into(), clear_btn.into()])
+                widget::row::with_children(vec![less_btn, clear_btn])
                     .spacing(6)
                     .align_y(Alignment::Center)
                     .into(),
@@ -774,8 +782,16 @@ impl NotificationCenter {
         };
         let edge = look.card.edge;
         let fg = look.fg;
+        // On the popups' material, bubbles of the same glass (`kit::bubble`):
+        // the relief is the plate, a veil the hover.
+        let glass = look.glass;
+        let (nav_bg, nav_hov, edge) = match glass {
+            Some(g) => (Color::TRANSPARENT, g.hover, Color::TRANSPARENT),
+            None => (nav_bg, nav_hov, edge),
+        };
+        let look_c = *look;
 
-        let nav_btn = |content: Element<'a, Msg>, msg: Msg| -> Element<'a, Msg> {
+        let nav_btn = move |content: Element<'a, Msg>, msg: Msg| -> Element<'a, Msg> {
             let style = move |bg: Color| widget::button::Style {
                 background: Some(Background::Color(bg)),
                 border_radius: 7.0.into(),
@@ -785,7 +801,7 @@ impl NotificationCenter {
                 icon_color: Some(fg),
                 ..Default::default()
             };
-            widget::button::custom(container(content).height(22).padding([0, 7]).align_y(Alignment::Center))
+            let button = widget::button::custom(container(content).height(22).padding([0, 7]).align_y(Alignment::Center))
                 .padding(0)
                 .class(cosmic::style::Button::Custom {
                     active: Box::new(move |_, _| style(nav_bg)),
@@ -793,8 +809,8 @@ impl NotificationCenter {
                     hovered: Box::new(move |_, _| style(nav_hov)),
                     pressed: Box::new(move |_, _| style(nav_hov)),
                 })
-                .on_press(msg)
-                .into()
+                .on_press(msg);
+            kit::bubble(&look_c, 7.0, button)
         };
 
         let head = widget::row::with_children(vec![

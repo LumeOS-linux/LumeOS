@@ -367,9 +367,8 @@ mod tests {
         assert!(CONTENT.with_borrow(|m| m.len()) <= 2);
     }
 
-    /// F70: with Popup transparency the widgets are of the popups' material,
-    /// at the tone lume-comp tells for `lume_desktop_widget` (all of them);
-    /// without it, proposal A as it was.
+    /// F70: with Popup transparency (and a lume-comp that has it) the widgets
+    /// are of the popups' material, at their tone; without it, proposal A.
     #[test]
     fn the_widgets_take_the_material_and_its_tone() {
         let (b, hist, load) = (Batteries::default(), [], Load::default());
@@ -380,15 +379,15 @@ mod tests {
         assert_eq!((m.grey, m.alpha, m.dark()), (246, 335, false));
         let light = card(170.0, 170.0, false, Some(m));
         assert_eq!(card(170.0, 170.0, false, Some(m)).id(), light.id(), "the same card while the tone stays");
-        // The ink of the light glass, then of the dark one once lume-comp says so.
+        // The ink of the light glass, then of the dark one: here the shell's
+        // dark tone, which a widget has until lume-comp measures it (no
+        // process-wide tone touched).
         let (base, _) = content(Kind::Clock, Span::S, &d, Some(m));
-        lume_ui::tone::set(lume_ui::palette::WIDGET_NAMESPACE, true);
-        std::thread::sleep(lume_ui::palette::TONE_TURN + std::time::Duration::from_millis(20));
+        d.palette = Palette::new(true, cosmic::iced::Color::from_rgb(0.24, 0.53, 0.75), 0.83).with_popup_material(Some(0.335));
         let dm = d.material().expect("the material");
         assert_eq!((dm.grey, dm.alpha, dm.dark()), (34, 335, true));
-        assert_ne!(card(170.0, 170.0, false, Some(dm)).id(), light.id());
+        assert_ne!(card(170.0, 170.0, true, Some(dm)).id(), light.id());
         assert_ne!(content(Kind::Clock, Span::S, &d, Some(dm)).0.id(), base.id());
-        lume_ui::tone::set(lume_ui::palette::WIDGET_NAMESPACE, false);
     }
 
     #[test]

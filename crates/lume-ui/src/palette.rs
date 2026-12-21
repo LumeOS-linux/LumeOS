@@ -122,6 +122,8 @@ pub struct PopupSurface {
     pub bg: Color,
     pub edge: Color,
     pub shadow: Color,
+    /// Made for the dark theme.
+    pub dark: bool,
 }
 
 /// Unified popup alpha from `shell_opacity` (`0.5..=1.0`) and `blur_enabled`.
@@ -146,6 +148,7 @@ impl PopupSurface {
                 bg: Color::from_rgba(0.086, 0.094, 0.118, a),
                 edge: Color::from_rgba(1.0, 1.0, 1.0, 0.095),
                 shadow: Color::from_rgba(0.0, 0.0, 0.0, 0.34),
+                dark,
             }
         } else {
             Self {
@@ -154,6 +157,7 @@ impl PopupSurface {
                 // seated over the soft cool ambient shadow.
                 edge: Color::from_rgba(1.0, 1.0, 1.0, if blur_enabled { 0.72 } else { 0.85 }),
                 shadow: Color::from_rgba(0.05, 0.08, 0.14, 0.24),
+                dark,
             }
         }
     }
@@ -164,10 +168,15 @@ impl PopupSurface {
     }
 
     /// The menus of the shell's applications are of the popups' material in
-    /// lume-comp once it is on (their card stays as opaque as it was): their
-    /// shadow then stays under what lume-comp would take for a card.
+    /// lume-comp once it is on (m2 of R-F70): lume-comp's glass under them is
+    /// worked out for a card of the material's gray (246, or 34 in the dark
+    /// theme: their tone is the theme's) as opaque as Popup transparency, so
+    /// their card is that one, and their shadow stays under what lume-comp
+    /// would take for a card.
     pub fn under_material(mut self, popup_opacity: Option<f32>) -> Self {
         if let Some(op) = popup_opacity {
+            let grey = if self.dark { 34.0 / 255.0 } else { 246.0 / 255.0 };
+            self.bg = Color::from_rgba(grey, grey, grey, op);
             self.shadow.a = self.shadow.a.min(popup_shadow_ceiling(op));
         }
         self
@@ -915,5 +924,19 @@ mod popup_material {
         assert!(s.shadow.a < 0.228);
         let s = PopupSurface::new(true, 1.0, true).under_material(None);
         assert_eq!(s.shadow.a, 0.34);
+        assert_eq!(s, PopupSurface::new(true, 1.0, true), "without the material, as before");
+    }
+
+    /// m2 of R-F70: the card of an app's menu is the one lume-comp works its
+    /// glass out for, the material's gray as opaque as Popup transparency,
+    /// whatever the shell opacity.
+    #[test]
+    fn app_menus_draw_the_card_lume_comp_counts_on() {
+        for shell in [0.5, 0.8, 1.0] {
+            let light = PopupSurface::new(false, shell, true).under_material(Some(0.335));
+            assert_eq!(light.bg, Color::from_rgba(246.0 / 255.0, 246.0 / 255.0, 246.0 / 255.0, 0.335));
+            let dark = PopupSurface::new(true, shell, true).under_material(Some(0.335));
+            assert_eq!(dark.bg, Color::from_rgba(34.0 / 255.0, 34.0 / 255.0, 34.0 / 255.0, 0.335));
+        }
     }
 }

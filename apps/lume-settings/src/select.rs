@@ -255,11 +255,13 @@ pub fn popup_view<'a, M: Clone + 'static>(
     look: &Look,
     shell_opacity: f32,
     blur_enabled: bool,
+    popup_opacity: Option<f32>,
     on_hover: impl Fn(Option<usize>) -> M + 'a,
     on_pick: impl Fn(usize) -> M + 'a,
 ) -> Element<'a, M> {
     let dark = look.dark;
-    let surface = lume_ui::palette::PopupSurface::new(dark, shell_opacity, blur_enabled);
+    // On the popups' material (F70), the card lume-comp works its glass out for.
+    let surface = lume_ui::palette::PopupSurface::new(dark, shell_opacity, blur_enabled).under_material(popup_opacity);
     let menu_bg = surface.bg;
     let menu_edge = if dark {
         Color::from_rgba(1.0, 1.0, 1.0, 0.16)
