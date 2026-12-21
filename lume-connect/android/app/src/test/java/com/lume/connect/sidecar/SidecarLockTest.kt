@@ -35,7 +35,8 @@ class SidecarLockTest {
     @Test
     fun locked_volume_media_and_power_stay_with_android() {
         for (k in intArrayOf(KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_POWER,
-                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)) {
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_STOP, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
+                KeyEvent.KEYCODE_MEDIA_REWIND, KeyEvent.KEYCODE_HEADSETHOOK, KeyEvent.KEYCODE_MUTE)) {
             assertEquals("key $k", SidecarLock.Route.System, SidecarLock.route(k, true))
         }
     }
@@ -88,5 +89,26 @@ class SidecarLockTest {
         assertFalse("on", SidecarLock.mayPin("1"))
         assertFalse("unset: Android then locks if the lock screen is secure", SidecarLock.mayPin(null))
         assertFalse("anything else", SidecarLock.mayPin(""))
+    }
+
+    @Test
+    fun letting_go_ends_the_pin_only_if_the_setting_is_off_right_now() {
+        // R-F25f 1: read at the moment of letting go, so a change while open never locks the tablet.
+        assertEquals(SidecarLock.Unpin.END, SidecarLock.unpin(pinnedNow = true, exitLockedNow = "0"))
+        assertEquals("0 then 1 while pinned", SidecarLock.Unpin.LEAVE, SidecarLock.unpin(true, "1"))
+        assertEquals("0 then cleared while pinned", SidecarLock.Unpin.LEAVE, SidecarLock.unpin(true, null))
+        assertEquals(SidecarLock.Unpin.LEAVE, SidecarLock.unpin(true, ""))
+        assertEquals("no pin, whatever the setting", SidecarLock.Unpin.NONE, SidecarLock.unpin(false, "1"))
+        assertEquals(SidecarLock.Unpin.NONE, SidecarLock.unpin(false, "0"))
+    }
+
+    @Test
+    fun a_new_screen_keeps_the_lock_or_adopts_a_pinned_task() {
+        // R-F25f 3: recreated, it is as it was; with nothing saved, a pinned task gets the lock button.
+        assertTrue("recreated locked", SidecarLock.lockedOnCreate(saved = true, pinnedNow = false))
+        assertTrue("recreated locked and pinned", SidecarLock.lockedOnCreate(true, true))
+        assertFalse("recreated after letting go, pin left on", SidecarLock.lockedOnCreate(false, true))
+        assertTrue("opened over a pinned task", SidecarLock.lockedOnCreate(null, true))
+        assertFalse("opened normally", SidecarLock.lockedOnCreate(null, false))
     }
 }

@@ -39,6 +39,43 @@ object SidecarLock {
      */
     fun mayPin(exitLocked: String?): Boolean = exitLocked?.trim() == "0"
 
+    /** Shown when letting go leaves Android's pin on (see [unpin]). */
+    const val UNPIN_HINT =
+        "Solto: as teclas e as bordas voltaram ao Android. A tela continua fixada; para desafixar, " +
+            "use o gesto do Android (deslize para cima e segure)."
+
+    /** What letting go does with Android's screen pin. */
+    enum class Unpin {
+        /** There is no pin: nothing to do. */
+        NONE,
+
+        /** End the pin: `lock_to_app_exit_locked` is off right now, so Android will not lock the tablet. */
+        END,
+
+        /**
+         * Leave the pin on: ending it now would make Android lock the tablet (the setting was turned
+         * on, or cleared, since the pin began). The user unpins with Android's own gesture, and the
+         * lock is then Android's, by the user's choice, never the app's.
+         */
+        LEAVE,
+    }
+
+    /**
+     * Read at the moment of letting go, never remembered from when the pin began: the setting can
+     * change while the Sidecar is open, and Android reads it when the pin ends.
+     */
+    fun unpin(pinnedNow: Boolean, exitLockedNow: String?): Unpin = when {
+        !pinnedNow -> Unpin.NONE
+        mayPin(exitLockedNow) -> Unpin.END
+        else -> Unpin.LEAVE
+    }
+
+    /**
+     * Whether a new Sidecar screen starts locked: as it was, across a recreation ([saved]); or, with
+     * nothing saved, locked whenever the task is pinned, so the lock button is there to let go.
+     */
+    fun lockedOnCreate(saved: Boolean?, pinnedNow: Boolean): Boolean = saved ?: pinnedNow
+
     sealed interface Route {
         /** To the PC as this evdev key. */
         data class ToPc(val evdev: Int) : Route
@@ -63,6 +100,11 @@ object SidecarLock {
         KeyEvent.KEYCODE_MEDIA_PAUSE,
         KeyEvent.KEYCODE_MEDIA_NEXT,
         KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+        KeyEvent.KEYCODE_MEDIA_STOP,
+        KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
+        KeyEvent.KEYCODE_MEDIA_REWIND,
+        KeyEvent.KEYCODE_HEADSETHOOK,
+        KeyEvent.KEYCODE_MUTE,
         KeyEvent.KEYCODE_BRIGHTNESS_UP,
         KeyEvent.KEYCODE_BRIGHTNESS_DOWN,
     )

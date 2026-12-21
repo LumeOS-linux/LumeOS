@@ -82,6 +82,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -117,6 +118,8 @@ class SidecarActivity : ComponentActivity() {
     private val pinned = mutableStateOf(false)
     /** Locked but not pinned because Android would lock the tablet at the end (see [SidecarLock.mayPin]). */
     private val pinSkipped = mutableStateOf(false)
+    /** Let go, but Android's pin was left on (see [SidecarLock.unpin]): the hint says how to unpin. */
+    private val leftPinned = mutableStateOf(false)
     private val lockBack = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() {
             Log.i(LOCK_TAG, "back swallowed: the Sidecar is locked")
@@ -139,6 +142,7 @@ class SidecarActivity : ComponentActivity() {
         }
         connectParams = params
         onBackPressedDispatcher.addCallback(this, lockBack)
+        restoreLock(savedInstanceState)
         val sidecarClient = SidecarClient(params)
         client = sidecarClient
 
@@ -149,11 +153,21 @@ class SidecarActivity : ComponentActivity() {
             sendGesture = { sidecarClient.sendGesture(it) }
         )
 
+        // The PC gone, the tablet is Android's again: nobody is left locked over a dead session.
+        lifecycleScope.launch {
+            var wasConnected = false
+            sidecarClient.stats.collect { st ->
+                if (wasConnected && !st.connected) letGo("connection lost")
+                wasConnected = st.connected
+            }
+        }
+
         // Close cleanly if desktop sends `sidecar_stop`.
         val app = application as? LumeApp
         if (app != null) {
             lifecycleScope.launch {
                 app.connectionManager.sidecarStopEvents.collectLatest {
+                    letGo("sidecar_stop")
                     finish()
                 }
             }
@@ -220,6 +234,7 @@ class SidecarActivity : ComponentActivity() {
                     sidecarClient.requestResize(w, h)
                 },
                 onDisconnect = {
+                    letGo("closed")
                     sidecarClient.close()
                     casRenderer?.stop()
                     casRenderer = null
@@ -227,13 +242,15 @@ class SidecarActivity : ComponentActivity() {
                 },
                 onRegisterSurfaceView = { view ->
                     videoContainerView = view
+                    view.setEdgesLocked(locked.value)
                 },
                 locked = locked,
                 pinned = pinned,
-                onLock = { setLocked(it) },
+                onLock = { setLocked(it, if (it) "Prender" else "held") },
+                leftPinned = leftPinned,
                 pinSkipped = pinSkipped,
                 pinHintSeen = { hintSeen("pin_hint_seen") },
-                onRawKeyboard = { show -> showRawKeyboard(show) },
+                onRawKeyboard = { toggleRawKeyboard() },
                 lockHintSeen = { lockHintSeen() }
             )
         }
@@ -292,13 +309,17 @@ class SidecarActivity : ComponentActivity() {
         super.onStop()
     }
 
-    /** Turns "Prender no Sidecar" on or off (off only through the held lock button). */
-    private fun setLocked(on: Boolean) {
+    /**
+     * Turns "Prender no Sidecar" on or off. Off by the user only through the held lock button; off
+     * by the app when the session ends ([letGo]), so nobody is left locked without a lock button.
+     */
+    private fun setLocked(on: Boolean, why: String) {
         if (locked.value == on) return
         locked.value = on
         lockBack.isEnabled = on
         videoContainerView?.setEdgesLocked(on)
         if (on) {
+            leftPinned.value = false
             val exitLocked = readExitLocked()
             if (SidecarLock.mayPin(exitLocked)) {
                 pinSkipped.value = false
@@ -308,14 +329,25 @@ class SidecarActivity : ComponentActivity() {
                 pinSkipped.value = true
                 Log.i(LOCK_TAG, "locked without pinning: lock_to_app_exit_locked=${exitLocked ?: "unset/unreadable"}")
             }
-            Log.i(LOCK_TAG, "Samsung key methods: ${SamsungSystemKeys.describe()}")
+            SamsungSystemKeys.describeOnce()?.let { Log.i(LOCK_TAG, "Samsung key methods: $it") }
             SamsungSystemKeys.request(this, true)
         } else {
-            // Only a pin of ours, and it was made only where ending it does not lock the tablet.
-            if (!pinSkipped.value && isLockTaskOn()) runCatching { stopLockTask() }
+            // The setting is read now, not remembered: Android reads it when the pin ends.
+            val exitLocked = readExitLocked()
+            when (SidecarLock.unpin(isLockTaskOn(), exitLocked)) {
+                SidecarLock.Unpin.NONE -> Unit
+                SidecarLock.Unpin.END -> runCatching { stopLockTask() }
+                    .onFailure { Log.i(LOCK_TAG, "stopLockTask failed: $it") }
+                SidecarLock.Unpin.LEAVE -> {
+                    // Ending the pin would make Android lock the tablet: the app never does that.
+                    leftPinned.value = true
+                    Log.i(LOCK_TAG, "let go, pin left on: lock_to_app_exit_locked=${exitLocked ?: "unset/unreadable"}")
+                    Toast.makeText(this, SidecarLock.UNPIN_HINT, Toast.LENGTH_LONG).show()
+                }
+            }
             SamsungSystemKeys.request(this, false)
             showRawKeyboard(false)
-            Log.i(LOCK_TAG, "unlocked")
+            Log.i(LOCK_TAG, "unlocked ($why)")
         }
         refreshPinned()
         lifecycleScope.launch {
@@ -323,6 +355,29 @@ class SidecarActivity : ComponentActivity() {
             delay(1500)
             refreshPinned()
         }
+    }
+
+    /** Lets go when the session ends while locked (closed, PC gone, `sidecar_stop`, finishing). */
+    private fun letGo(why: String) {
+        if (locked.value) setLocked(false, why)
+    }
+
+    /** A recreated screen keeps its lock; a screen opened over a pinned task adopts it (see [SidecarLock.lockedOnCreate]). */
+    private fun restoreLock(saved: Bundle?) {
+        val wasLocked = saved?.takeIf { it.containsKey(STATE_LOCKED) }?.getBoolean(STATE_LOCKED)
+        val pinnedNow = isLockTaskOn()
+        pinned.value = pinnedNow
+        if (!SidecarLock.lockedOnCreate(wasLocked, pinnedNow)) return
+        locked.value = true
+        lockBack.isEnabled = true
+        pinSkipped.value = saved?.getBoolean(STATE_PIN_SKIPPED) ?: false
+        Log.i(LOCK_TAG, "created locked (saved=$wasLocked, pinned=$pinnedNow)")
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_LOCKED, locked.value)
+        outState.putBoolean(STATE_PIN_SKIPPED, pinSkipped.value)
     }
 
     private fun startPin() {
@@ -343,6 +398,14 @@ class SidecarActivity : ComponentActivity() {
         val now = isLockTaskOn()
         if (pinned.value != now) Log.i(LOCK_TAG, "pinned=$now")
         pinned.value = now
+    }
+
+    /** Opens the Android keyboard straight to the PC, or closes it if it is up; returns whether it is up now. */
+    private fun toggleRawKeyboard(): Boolean {
+        // Asked of the window, not remembered: the keyboard may have closed itself.
+        val up = ViewCompat.getRootWindowInsets(window.decorView)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+        showRawKeyboard(!up)
+        return !up
     }
 
     private fun showRawKeyboard(show: Boolean) {
@@ -369,6 +432,8 @@ class SidecarActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        // Leaving for good (not a recreation): let go first, so no pin outlives the Sidecar unasked.
+        if (isFinishing) letGo("finishing")
         client?.close()
         client = null
         casRenderer?.stop()
@@ -443,6 +508,8 @@ class SidecarActivity : ComponentActivity() {
 
     companion object {
         private const val LOCK_TAG = "SidecarLock"
+        private const val STATE_LOCKED = "sidecar_locked"
+        private const val STATE_PIN_SKIPPED = "sidecar_pin_skipped"
         const val EXTRA_HOST_IPS = "host_ips"
         const val EXTRA_PORT = "port"
         const val EXTRA_TOKEN = "token"
@@ -603,8 +670,9 @@ private fun SidecarScreen(
     pinned: MutableState<Boolean>,
     onLock: (Boolean) -> Unit,
     pinSkipped: MutableState<Boolean>,
+    leftPinned: MutableState<Boolean>,
     pinHintSeen: () -> Boolean,
-    onRawKeyboard: (Boolean) -> Unit,
+    onRawKeyboard: () -> Boolean,
     lockHintSeen: () -> Boolean
 ) {
     val stats by client.stats.collectAsState()
@@ -613,6 +681,15 @@ private fun SidecarScreen(
     var rawKeyboard by remember { mutableStateOf(false) }
     var lockHint by remember { mutableStateOf(false) }
     var pinHint by remember { mutableStateOf(false) }
+    val isLeftPinned by leftPinned
+    LaunchedEffect(isLocked) {
+        // However it was let go (held, closed, PC gone), the locked-only bits go with it.
+        if (!isLocked) {
+            rawKeyboard = false
+            lockHint = false
+            pinHint = false
+        }
+    }
     var sidebarOpen by remember { mutableStateOf(false) }
     var showHud by remember { mutableStateOf(true) }
     var casLevel by remember { mutableStateOf(0) } // 0=Direct HWC (lowest latency), 1=CAS Med, 2=CAS Hi
@@ -815,6 +892,9 @@ private fun SidecarScreen(
                     active = isLocked
                 ) {
                     if (!isLocked) {
+                        // The old text bar types into Android: closed, the keys go to the PC.
+                        showKeyboardBar = false
+                        textDraft = ""
                         onLock(true)
                         // The screen is the PC's now: the side edges too.
                         sidebarOpen = false
@@ -849,8 +929,7 @@ private fun SidecarScreen(
                 SidebarIconButton(Icons.Outlined.Keyboard, "Tecl", showKeyboardBar || rawKeyboard) {
                     if (isLocked) {
                         // Locked, the Android keyboard types straight into the PC.
-                        rawKeyboard = !rawKeyboard
-                        onRawKeyboard(rawKeyboard)
+                        rawKeyboard = onRawKeyboard()
                     } else {
                         showKeyboardBar = !showKeyboardBar
                     }
@@ -942,6 +1021,24 @@ private fun SidecarScreen(
                     lockHint = false
                     onLock(false)
                 }
+            )
+        }
+        if (!isLocked && isLeftPinned) {
+            LaunchedEffect(Unit) {
+                delay(10_000)
+                leftPinned.value = false
+            }
+            Text(
+                SidecarLock.UNPIN_HINT,
+                color = Color.White,
+                fontSize = 13.sp,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 44.dp, start = 80.dp, end = 80.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xE6202634))
+                    .border(0.6.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
             )
         }
         if (isLocked && pinHint && !lockHint) {

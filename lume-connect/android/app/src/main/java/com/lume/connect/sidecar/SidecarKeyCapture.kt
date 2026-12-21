@@ -31,21 +31,30 @@ object SamsungSystemKeys {
         KeyEvent.KEYCODE_F4, // Alt+F4
     )
 
-    /** Asks for ([on]) or gives back the keys; returns what One UI answered, for the log. */
+    /** Asks for ([on]) or gives back the keys; returns what One UI answered, for the log. Never throws. */
     fun request(activity: Activity, on: Boolean): String {
+        val out = runCatching { ask(activity.componentName, on) }
+            .getOrElse { "failed: ${cause(it)}" }
+        Log.i(TAG, "Samsung system keys ${if (on) "asked" else "given back"}: $out")
+        return out
+    }
+
+    private fun ask(name: ComponentName, on: Boolean): String {
         val cls = runCatching { Class.forName(CLASS) }.getOrNull()
             ?: return "no $CLASS (not Samsung One UI)"
         val wm = runCatching { cls.getMethod("getInstance").invoke(null) }.getOrElse {
-            return "no SemWindowManager.getInstance: ${it.javaClass.simpleName}"
-        }
-        val name: ComponentName = activity.componentName
+            return "no SemWindowManager.getInstance: ${cause(it)}"
+        } ?: return "SemWindowManager.getInstance returned null"
+        val bool = java.lang.Boolean.TYPE
+        val int = Integer.TYPE
         val out = StringBuilder()
-        val meta = cls.methods.firstOrNull { it.name == "requestMetaKeyEvent" && it.parameterTypes.size == 2 }
+        // Exact signatures only: another overload with the same name and arity is not called.
+        val meta = runCatching { cls.getMethod("requestMetaKeyEvent", ComponentName::class.java, bool) }.getOrNull()
         out.append(
             if (meta == null) "requestMetaKeyEvent: absent"
             else "requestMetaKeyEvent=" + runCatching { meta.invoke(wm, name, on) }.fold({ "$it" }, { "error ${cause(it)}" })
         )
-        val sys = cls.methods.firstOrNull { it.name == "requestSystemKeyEvent" && it.parameterTypes.size == 3 }
+        val sys = runCatching { cls.getMethod("requestSystemKeyEvent", int, ComponentName::class.java, bool) }.getOrNull()
         if (sys == null) {
             out.append("; requestSystemKeyEvent: absent")
         } else {
@@ -54,9 +63,13 @@ object SamsungSystemKeys {
             }
             out.append("; requestSystemKeyEvent=").append(answers.joinToString(","))
         }
-        Log.i(TAG, "Samsung system keys ${if (on) "asked" else "given back"}: $out")
         return out.toString()
     }
+
+    private var described = false
+
+    /** [describe], the first time only (it goes to the log once per process). */
+    fun describeOnce(): String? = if (described) null else { described = true; describe() }
 
     /** The key methods this One UI has, for the report (what is there to ask for). */
     fun describe(): String = runCatching {
