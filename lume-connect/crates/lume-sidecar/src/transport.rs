@@ -133,17 +133,17 @@ mod tests {
     #[test]
     fn the_choice_of_each_device_is_kept_with_the_rest_of_the_file() {
         let old = "{\"width\": 1920, \"height\": 1200}";
-        let new = with_choice(old, "tablet", at(Transport::Usb, 5)).unwrap();
+        let new = with_choice(old, "tab", at(Transport::Usb, 5)).unwrap();
         let v: serde_json::Value = serde_json::from_str(&new).unwrap();
         assert_eq!(v["width"], 1920);
-        assert_eq!(v["transport"]["tablet"]["transport"], "usb");
-        assert_eq!(kept_choice(&new, "tablet"), Some(at(Transport::Usb, 5)));
-        assert_eq!(kept_choice(&new, "phone"), None);
-        let both = with_choice(&new, "phone", at(Transport::Wifi, 6)).unwrap();
-        assert_eq!(kept_choice(&both, "tablet"), Some(at(Transport::Usb, 5)));
-        assert_eq!(kept_choice(&both, "phone"), Some(at(Transport::Wifi, 6)));
-        assert_eq!(with_choice("[1]", "tablet", at(Transport::Usb, 1)), None);
-        assert!(with_choice("", "tablet", at(Transport::Auto, 1)).is_some());
+        assert_eq!(v["transport"]["tab"]["transport"], "usb");
+        assert_eq!(kept_choice(&new, "tab"), Some(at(Transport::Usb, 5)));
+        assert_eq!(kept_choice(&new, "s22"), None);
+        let both = with_choice(&new, "s22", at(Transport::Wifi, 6)).unwrap();
+        assert_eq!(kept_choice(&both, "tab"), Some(at(Transport::Usb, 5)));
+        assert_eq!(kept_choice(&both, "s22"), Some(at(Transport::Wifi, 6)));
+        assert_eq!(with_choice("[1]", "tab", at(Transport::Usb, 1)), None);
+        assert!(with_choice("", "tab", at(Transport::Auto, 1)).is_some());
         // A hello without a choice (an app of before) reads as none.
         let hello: Option<TransportChoice> = serde_json::from_str("null").unwrap();
         assert_eq!(hello, None);
@@ -151,5 +151,20 @@ mod tests {
             serde_json::from_str::<TransportChoice>("{\"transport\": \"wifi\"}").unwrap(),
             at(Transport::Wifi, 0)
         );
+    }
+
+    #[test]
+    fn the_settings_and_the_hello_meet_under_the_paired_device_id() {
+        // The Settings write under the pairing's device_id (lume-devices.json, "tab" on the gr08),
+        // and the app's Sidecar hello carries that same id (both come from its LumeSettings).
+        let file = "{\"width\": 1920, \"transport\": {\"tab\": {\"transport\": \"wifi\", \"changed_at_ms\": 9}}}";
+        let hello: crate::protocol::ClientHello = serde_json::from_str(
+            "{\"device_id\": \"tab\", \"device_name\": \"Tab-S7-Lite\", \"width\": 1920, \"height\": 1200, \"fps\": 60}",
+        )
+        .unwrap();
+        assert_eq!(kept_choice(file, &hello.device_id), Some(at(Transport::Wifi, 9)));
+        assert_eq!(settle(kept_choice(file, &hello.device_id), hello.transport), Some(at(Transport::Wifi, 9)));
+        assert_eq!(kept_choice(file, "tablet"), None);
+        assert_eq!(kept_choice(file, "s22"), None);
     }
 }

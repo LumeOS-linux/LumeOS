@@ -91,6 +91,7 @@ import com.lume.connect.health.HealthCheckItem
 import com.lume.connect.service.LumeForegroundService
 import com.lume.connect.shizuku.ShizukuStatus
 import com.lume.connect.sidecar.SidecarActivity
+import com.lume.connect.sidecar.SidecarTransport
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -420,6 +421,7 @@ private fun ConnectTab(app: LumeApp, p: LumePalette, title: String, subtitle: St
     var headsetMsg by remember { mutableStateOf<String?>(null) }
     var sidecarMode by remember { mutableStateOf("extend") }
     var sidecarPlacement by remember { mutableStateOf("right") }
+    var sidecarTransport by remember { mutableStateOf(SidecarTransport.load(context).choice) }
 
     LazyColumn(
         contentPadding = PaddingValues(top = 46.dp, bottom = 112.dp, start = 16.dp, end = 16.dp),
@@ -523,6 +525,18 @@ private fun ConnectTab(app: LumeApp, p: LumePalette, title: String, subtitle: St
                         onSelect = { sidecarPlacement = it }
                     )
                 }
+                Spacer(Modifier.height(8.dp))
+                // Cable only, Wi-Fi only or whichever answers; also set from the desktop's Settings.
+                SoberSegmentedControl(
+                    p = p,
+                    options = SidecarTransport.Choice.entries.map { it.key to it.label },
+                    selectedKey = sidecarTransport.key,
+                    onSelect = { key ->
+                        SidecarTransport.Choice.of(key)?.let {
+                            sidecarTransport = SidecarTransport.choose(context, it).choice
+                        }
+                    }
+                )
                 Spacer(Modifier.height(10.dp))
                 Box(
                     modifier = Modifier
