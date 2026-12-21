@@ -126,23 +126,40 @@ fn lerp(a: Rectangle, b: Rectangle, k: f32) -> Rectangle {
     Rectangle { x: at(a.x, b.x), y: at(a.y, b.y), width: at(a.width, b.width), height: at(a.height, b.height) }
 }
 
-/// A card's way in, kept to tell where it is seen while on it.
+/// A card's way, kept to tell where it is seen while on it: as the compositor
+/// runs it, `from` to `to` along `curve` (from rest; a Spring sent elsewhere
+/// keeps its speed, which this leaves out).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Track {
-    /// Where it came out from, on screen.
     from: Rectangle,
+    to: Rectangle,
     /// When it was asked for.
     asked: Instant,
-    /// None until its first frame is on screen: till then it is unseen, where
-    /// it came out from.
+    /// None until it sets off (an entrance: its first frame on screen); till
+    /// then it is seen at `from`.
     start: Option<Instant>,
     secs: f32,
     curve: Curve,
 }
 
 impl Track {
-    pub fn new(from: Rectangle, asked: Instant, feel: &Feel) -> Self {
-        Self { from, asked, start: None, secs: feel.in_ms as f32 / 1000.0, curve: feel.in_curve }
+    /// On its way from `from` to `to` in `ms`, not set off yet.
+    pub fn new(from: Rectangle, to: Rectangle, asked: Instant, ms: u64, curve: Curve) -> Self {
+        Self { from, to, asked, start: None, secs: ms as f32 / 1000.0, curve }
+    }
+
+    /// The way in of the card that rests at `rest`, out of `old` (where that
+    /// one is seen): from where [`hidden`] puts it.
+    pub fn entrance(rest: Rectangle, old: Rectangle, asked: Instant, feel: &Feel) -> Self {
+        Self::new(seen_at(rest, old, feel), rest, asked, feel.in_ms, feel.in_curve)
+    }
+
+    /// The way out of the card that rests at `rest` and is seen at `from`,
+    /// towards `new`, set off at `now` ([`exit`]).
+    pub fn exit(rest: Rectangle, from: Rectangle, new: Rectangle, now: Instant, feel: &Feel) -> Self {
+        let mut track = Self::new(from, seen_at(rest, new, feel), now, feel.out_ms, feel.out_curve);
+        track.start = Some(now);
+        track
     }
 
     /// It set off; how long after it was asked for.
@@ -151,14 +168,19 @@ impl Track {
         now.saturating_duration_since(self.asked)
     }
 
-    /// Where the card that rests at `rest` is seen at `now`.
-    pub fn seen(&self, rest: Rectangle, now: Instant) -> Rectangle {
+    /// Not on screen yet: an entrance whose first frame has not come.
+    pub fn unseen(&self) -> bool {
+        self.start.is_none()
+    }
+
+    /// Where the card is seen at `now`.
+    pub fn seen(&self, now: Instant) -> Rectangle {
         let Some(start) = self.start else { return self.from };
         if self.secs <= 0.0 {
-            return rest;
+            return self.to;
         }
         let u = now.saturating_duration_since(start).as_secs_f32() / self.secs;
-        lerp(self.from, rest, progress(self.curve, u))
+        lerp(self.from, self.to, progress(self.curve, u))
     }
 }
 
@@ -167,15 +189,28 @@ fn top(card: Rectangle) -> Point {
     Point::new(card.x + card.width / 2.0, card.y)
 }
 
-/// How a card that rests at `rest` looks as if it were at `at`: moved and
-/// scaled about its top centre (`origin`, in its surface), as much as `feel`
-/// says.
-fn look_at(rest: Rectangle, origin: Point, at: Rectangle, feel: &Feel) -> Look {
+/// How far and how much a card that rests at `rest` is moved and scaled
+/// about its top centre to look as if it were at `at`, as much as `feel` says.
+fn towards(rest: Rectangle, at: Rectangle, feel: &Feel) -> (Vector, f32) {
     let (a, b) = (top(rest), top(at));
     let offset = Vector::new((b.x - a.x) * feel.slide, (b.y - a.y) * feel.slide);
     let ratio = if rest.width > 1.0 { at.width / rest.width } else { 1.0 };
-    let scale = 1.0 + (ratio.clamp(0.5, 2.0) - 1.0) * feel.scale;
+    (offset, 1.0 + (ratio.clamp(0.5, 2.0) - 1.0) * feel.scale)
+}
+
+/// [`towards`] as the compositor is told it: about `origin`, the card's top
+/// centre in its surface.
+fn look_at(rest: Rectangle, origin: Point, at: Rectangle, feel: &Feel) -> Look {
+    let (offset, scale) = towards(rest, at, feel);
     Look::new().offset(offset).scale(scale, origin)
+}
+
+/// Where the card that rests at `rest` is seen with [`look_at`] `at`.
+fn seen_at(rest: Rectangle, at: Rectangle, feel: &Feel) -> Rectangle {
+    let (offset, scale) = towards(rest, at, feel);
+    let (w, h) = (rest.width * scale, rest.height * scale);
+    let centre = top(rest).x + offset.x;
+    Rectangle { x: centre - w / 2.0, y: rest.y + offset.y, width: w, height: h }
 }
 
 /// A card at rest: `pivot` is its top centre in its own surface.
@@ -238,14 +273,41 @@ mod tests {
     #[test]
     fn on_its_way_it_is_seen_between_the_two() {
         let t0 = Instant::now();
-        let mut track = Track::new(BT, t0, &Feel::default());
-        assert_eq!(track.seen(CLIP, t0 + Duration::from_millis(80)), BT, "not set off yet");
+        let mut track = Track::entrance(CLIP, BT, t0, &Feel::default());
+        // Where the old card is, as wide as it (its height in proportion).
+        let at = Rectangle { height: CLIP.height * 0.8, ..BT };
+        assert_eq!(track.seen(t0 + Duration::from_millis(80)), at, "not set off yet");
+        assert!(track.unseen());
         track.start(t0);
-        assert_eq!(track.seen(CLIP, t0), BT);
-        let mid = track.seen(CLIP, t0 + Duration::from_millis(80));
+        assert_eq!(track.seen(t0), at);
+        let mid = track.seen(t0 + Duration::from_millis(80));
         assert!(mid.x > BT.x && mid.x < CLIP.x && mid.width > BT.width && mid.width < CLIP.width, "{mid:?}");
-        let end = track.seen(CLIP, t0 + Duration::from_millis(600));
+        let end = track.seen(t0 + Duration::from_millis(600));
         assert!((end.x - CLIP.x).abs() < 0.01 && (end.width - CLIP.width).abs() < 0.01);
+    }
+
+    /// R-F36 #5: with part of the way and part of the width (preset 3),
+    /// the track starts where `hidden` shows the card, not on the old one.
+    #[test]
+    fn the_track_starts_where_the_card_is_shown() {
+        let f = feel("[applets]\nslide = 0.5\nscale = 0.5\n");
+        let t0 = Instant::now();
+        let origin = Point::new(232.0, 8.0);
+        let shown = hidden(CLIP, origin, BT, &f).to;
+        let track = Track::entrance(CLIP, BT, t0, &f);
+        let from = track.seen(t0);
+        let (offset, (scale, _)) = (shown.offset.unwrap(), shown.scale.unwrap());
+        assert!((from.width - CLIP.width * scale).abs() < 1e-3, "{from:?}");
+        let centre = from.x + from.width / 2.0;
+        assert!((centre - (CLIP.x + CLIP.width / 2.0 + offset.x)).abs() < 1e-3, "{from:?} {offset:?}");
+        // Halfway between the two top centres, not on the old one's.
+        assert!((centre - (1460.0 + 1580.0) / 2.0).abs() < 1e-3, "{centre}");
+        // A way out goes from where it is seen to where `exit` sends it.
+        let x = Track::exit(BT, BT, CLIP, t0, &f);
+        let gone = x.seen(t0 + Duration::from_secs(1));
+        let to = exit(BT, origin, CLIP, &f).to;
+        assert!((gone.x + gone.width / 2.0 - (1460.0 + to.offset.unwrap().x)).abs() < 1e-3, "{gone:?}");
+        assert!((gone.width - BT.width * to.scale.unwrap().0).abs() < 1e-3);
     }
 
     #[test]
