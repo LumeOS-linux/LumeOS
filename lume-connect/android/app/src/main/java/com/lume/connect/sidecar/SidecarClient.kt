@@ -23,7 +23,10 @@ import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 data class SidecarStats(
     val connected: Boolean = false,
@@ -150,31 +153,90 @@ class SidecarClient(
         }
     }
 
+    /** How one connection ended, and whether making it again can help. */
+    private class Ended(val reason: String?, val retry: Boolean, val wasConnected: Boolean)
+
+    /**
+     * Connects and keeps the session: when the stream drops (Wi-Fi swapped, the PC slept, a Tailscale
+     * route changed) it connects again on its own, with a new handshake and new keys, for up to
+     * [RECONNECT_FOR_MS] (only [FIRST_CONNECT_FOR_MS] if it never got in). A host that refuses or
+     * can't prove the token is not tried again.
+     */
     private suspend fun runSession() {
-        val (sock, hostUsed) = connectFirstAvailable() ?: run {
-            _stats.value = _stats.value.copy(
-                connected = false,
-                statusText = "Host indisponível",
-                error = "Não foi possível conectar em ${params.hostIps.joinToString()} :${params.port}"
-            )
-            return
+        var downSince = System.nanoTime()
+        var everConnected = false
+        var attempt = 0
+        try {
+            while (!closed.get()) {
+                val ended = runOnce(attempt)
+                if (closed.get()) break
+                if (ended.wasConnected) {
+                    everConnected = true
+                    downSince = System.nanoTime()
+                    attempt = 0
+                }
+                val limitMs = if (everConnected) RECONNECT_FOR_MS else FIRST_CONNECT_FOR_MS
+                val downMs = (System.nanoTime() - downSince) / 1_000_000
+                if (!ended.retry || downMs >= limitMs) {
+                    _stats.value = _stats.value.copy(
+                        connected = false,
+                        statusText = if (ended.retry) "Host indisponível" else "Desconectado",
+                        error = ended.reason
+                    )
+                    break
+                }
+                attempt++
+                _stats.value = _stats.value.copy(
+                    connected = false,
+                    statusText = "Reconectando...",
+                    error = ended.reason
+                )
+                delay(RETRY_DELAYS_MS[minOf(attempt - 1, RETRY_DELAYS_MS.size - 1)])
+            }
+        } finally {
+            close()
         }
+    }
+
+    /**
+     * The hosts to try now, best first: USB, then what the desktop announced last (LAN before
+     * Tailscale, [SidecarHosts]) when it is on the same port, then the ones this session started
+     * with. The handshake makes any wrong one harmless: it has to prove the token.
+     */
+    private fun candidates(attempt: Int): List<String> {
+        val start = params.hostIps.map { it.trim() }.filter { it.isNotEmpty() }
+        if (attempt == 0) return start.distinct()
+        val announced = SidecarHosts.current()?.takeIf { it.port == params.port }?.hosts.orEmpty()
+        val usb = start.filter { it == SidecarTargets.USB_HOST }
+        return (usb + announced + start).distinct()
+    }
+
+    private fun transportOf(host: String) = when {
+        host == SidecarTargets.USB_HOST -> "USB"
+        SidecarHosts.isTailscale(host) -> "Tailscale"
+        else -> "LAN"
+    }
+
+    private fun runOnce(attempt: Int): Ended {
+        val hosts = candidates(attempt)
+        val (sock, hostUsed) = connectFirstAvailable(hosts, params.port)
+            ?: return Ended("Não foi possível conectar em ${hosts.joinToString()} :${params.port}", retry = true, wasConnected = false)
         socket = sock
-        val transportLabel = when {
-            hostUsed == "127.0.0.1" -> "USB"
-            hostUsed.startsWith("100.") -> "Tailscale"
-            else -> "LAN"
-        }
+        sendQueue.clear()
+        val transportLabel = transportOf(hostUsed)
         _stats.value = _stats.value.copy(
             hostUsed = hostUsed,
             transportLabel = transportLabel,
             statusText = "Autenticando ($transportLabel)..."
         )
-
+        val sessionOver = AtomicBoolean(false)
+        var dec: SidecarDecoder? = null
+        var inputChannelJob: kotlinx.coroutines.Job? = null
+        var connected = false
         try {
             // Boost reader priority to match audio/video realtime scheduling on Android.
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
-            val input = DataInputStream(sock.getInputStream())
+            val input = DataInputStream(BufferedInputStream(sock.getInputStream(), 256 * 1024))
             val output = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 16 * 1024))
 
             val hello = SidecarProtocol.buildClientHelloJson(
@@ -189,14 +251,20 @@ class SidecarClient(
                 placement = params.placement,
                 preferredCodecs = params.preferredCodecs
             )
-            // The host proves it knows the token before anything else; the token is never sent.
-            val serverHello = SidecarProtocol.handshakeOn(sock, input, output, params.token, hello, "video")
+            // The host proves it knows the token before anything else; the token is never sent, and
+            // all that follows is sealed with keys of this connection.
+            val secured = try {
+                SidecarProtocol.handshakeOn(sock, input, output, params.token, hello, "video")
+            } catch (e: IllegalStateException) {
+                return Ended(e.message, retry = false, wasConnected = false)
+            }
+            val serverHello = secured.hello
             if (!serverHello.ok) {
-                throw IllegalStateException(serverHello.error ?: "Host recusou a sessão")
+                return Ended(serverHello.error ?: "Host recusou a sessão", retry = false, wasConnected = false)
             }
 
             val targetSurface = surface ?: throw IllegalStateException("Surface indisponível")
-            val dec = SidecarDecoder(
+            val d = SidecarDecoder(
                 codecName = serverHello.codec,
                 width = serverHello.width,
                 height = serverHello.height,
@@ -211,8 +279,10 @@ class SidecarClient(
                 },
                 onNeedKeyframe = { requestKeyframe() }
             )
-            dec.start()
-            decoder = dec
+            d.start()
+            dec = d
+            decoder = d
+            connected = true
 
             _stats.value = _stats.value.copy(
                 connected = true,
@@ -223,23 +293,24 @@ class SidecarClient(
                 targetFps = serverHello.fps,
                 error = null
             )
+            Log.i(TAG, "Sidecar connected over $transportLabel ($hostUsed:${params.port}), sealed stream, attempt $attempt")
 
             // Open a dedicated secondary TCP socket for Input + Control + Ping so the primary
             // Video socket stays 100% unidirectional (zero adbd Nagle turnaround while touching/drawing!).
-            val inputChannelJob = if (serverHello.sessionId.isNotBlank()) {
+            inputChannelJob = if (serverHello.sessionId.isNotBlank()) {
                 scope.launch {
-                    runDedicatedInputChannel(hostUsed, serverHello.sessionId)
+                    runDedicatedInputChannel(hostUsed, serverHello.sessionId, sessionOver)
                 }
             } else {
                 // Legacy single-socket fallback
                 scope.launch {
-                    while (isActive && !closed.get()) {
-                        val item = sendQueue.take()
-                        SidecarProtocol.writeFrame(output, item.first, 0, item.second)
+                    while (isActive && !sessionOver.get()) {
+                        val item = sendQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                        secured.sealer.write(output, item.first, 0, item.second)
                         var drained = 0
                         while (drained < 16) {
                             val next = sendQueue.poll() ?: break
-                            SidecarProtocol.writeFrame(output, next.first, 0, next.second)
+                            secured.sealer.write(output, next.first, 0, next.second)
                             drained++
                         }
                         output.flush()
@@ -250,36 +321,51 @@ class SidecarClient(
             // Inbound reader loop on a dedicated URGENT_DISPLAY OS thread (never migrates across
             // coroutine pool threads, 100% unidirectional video, zero-GC reusable frame buffer).
             val readerErr = java.util.concurrent.atomic.AtomicReference<Exception?>(null)
+            val frameReader = secured.reader
             val videoThread = Thread({
                 runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
-                val frameReader = SidecarProtocol.ReusableFrameReader()
+                var winStart = System.nanoTime()
+                var winFrames = 0
+                var openMax = 0L
+                var openSum = 0L
                 try {
-                    while (!closed.get()) {
+                    while (!closed.get() && !sessionOver.get()) {
                         frameReader.readNext(input)
                         val fLen = frameReader.length
                         val fBuf = frameReader.buffer
+                        val o = frameReader.offset
                         when (frameReader.type) {
                             SidecarProtocol.TYPE_VIDEO_AU -> {
                                 if (fLen > 12) {
-                                    val ptsUs =
-                                        ((fBuf[0].toLong() and 0xff) shl 56) or
-                                            ((fBuf[1].toLong() and 0xff) shl 48) or
-                                            ((fBuf[2].toLong() and 0xff) shl 40) or
-                                            ((fBuf[3].toLong() and 0xff) shl 32) or
-                                            ((fBuf[4].toLong() and 0xff) shl 24) or
-                                            ((fBuf[5].toLong() and 0xff) shl 16) or
-                                            ((fBuf[6].toLong() and 0xff) shl 8) or
-                                            (fBuf[7].toLong() and 0xff)
+                                    val ptsUs = ByteBuffer.wrap(fBuf, o, 8).order(ByteOrder.BIG_ENDIAN).long
                                     val isKey = (frameReader.flags and SidecarProtocol.FLAG_VIDEO_KEYFRAME) != 0
-                                    dec.submitAccessUnit(fBuf, 12, fLen - 12, ptsUs, isKey)
+                                    d.submitAccessUnit(fBuf, o + 12, fLen - 12, ptsUs, isKey)
+                                }
+                                winFrames++
+                                openSum += frameReader.openNanos
+                                if (frameReader.openNanos > openMax) openMax = frameReader.openNanos
+                                val el = System.nanoTime() - winStart
+                                if (el >= 1_000_000_000L) {
+                                    Log.i(
+                                        TAG,
+                                        String.format(
+                                            java.util.Locale.ROOT,
+                                            "rx fps=%.1f open_max_ms=%.3f open_avg_us=%.1f via=%s",
+                                            winFrames * 1e9 / el, openMax / 1e6, openSum / 1e3 / winFrames, transportLabel
+                                        )
+                                    )
+                                    winStart = System.nanoTime()
+                                    winFrames = 0
+                                    openMax = 0
+                                    openSum = 0
                                 }
                             }
                             SidecarProtocol.TYPE_PONG -> {
                                 if (fLen >= 8) {
-                                    val sentUs = ByteBuffer.wrap(fBuf, 0, 8).order(ByteOrder.BIG_ENDIAN).long
+                                    val sentUs = ByteBuffer.wrap(fBuf, o, 8).order(ByteOrder.BIG_ENDIAN).long
                                     val nowUs = System.nanoTime() / 1_000L
                                     val rtt = ((nowUs - sentUs) / 1000f).coerceIn(0f, 999f)
-                                    Log.i(TAG, String.format("rtt=%.2fms", rtt))
+                                    Log.i(TAG, String.format(java.util.Locale.ROOT, "rtt=%.2fms", rtt))
                                     _stats.value = _stats.value.copy(rttMs = rtt)
                                 }
                             }
@@ -294,44 +380,87 @@ class SidecarClient(
                 start()
             }
             videoThread.join()
-            readerErr.get()?.let { throw it }
-
-            inputChannelJob.cancel()
+            val err = readerErr.get()
+            if (err != null && !closed.get()) {
+                Log.w(TAG, "Sidecar stream ended: ${err.message}")
+                // A record that does not open is someone in the middle, not a flaky link.
+                val tampered = err.cause is javax.crypto.AEADBadTagException
+                return Ended(err.message, retry = !tampered, wasConnected = true)
+            }
+            return Ended(null, retry = !closed.get(), wasConnected = true)
         } catch (e: Exception) {
-            if (!closed.get()) {
-                Log.w(TAG, "Sidecar session ended: ${e.message}")
-                _stats.value = _stats.value.copy(
-                    connected = false,
-                    statusText = "Desconectado",
-                    error = e.message
-                )
-            }
+            if (!closed.get()) Log.w(TAG, "Sidecar session ended: ${e.message}")
+            return Ended(e.message, retry = !closed.get(), wasConnected = connected)
         } finally {
-            close()
+            sessionOver.set(true)
+            inputChannelJob?.cancel()
+            dec?.stop()
+            if (decoder === dec) decoder = null
+            runCatching { inputSocket?.close() }
+            inputSocket = null
+            runCatching { sock.close() }
+            if (socket === sock) socket = null
         }
     }
 
-    private fun connectFirstAvailable(): Pair<Socket, String>? {
-        val candidates = params.hostIps.distinct().filter { it.isNotBlank() }
-        for (host in candidates) {
-            if (closed.get()) return null
-            _stats.value = _stats.value.copy(statusText = "Tentando $host:${params.port}...")
-            try {
-                val s = Socket()
-                s.tcpNoDelay = true
-                s.receiveBufferSize = 1024 * 1024
-                runCatching { s.trafficClass = 0x10 } // IPTOS_LOWDELAY
-                val timeoutMs = if (host == "127.0.0.1") 600 else 2500
-                s.connect(InetSocketAddress(host, params.port), timeoutMs)
-                return s to host
-            } catch (e: Exception) {
-                Log.d(TAG, "Candidate $host:${params.port} unreachable: ${e.message}")
+    /**
+     * Dials every host at once and keeps the best that answers: the first in [hosts] order, or,
+     * when a better one is still trying, whichever answered once [DIAL_GRACE_MS] went by. A dead
+     * LAN address no longer costs its whole timeout before Tailscale gets a turn.
+     */
+    private fun connectFirstAvailable(hosts: List<String>, port: Int): Pair<Socket, String>? {
+        val n = hosts.size
+        if (n == 0 || closed.get()) return null
+        _stats.value = _stats.value.copy(statusText = "Tentando ${hosts.joinToString()} :$port...")
+        val lock = ReentrantLock()
+        val changed = lock.newCondition()
+        val sockets = arrayOfNulls<Socket>(n)
+        val done = BooleanArray(n)
+        var picked = false
+        for ((i, host) in hosts.withIndex()) {
+            Thread({
+                val s = try {
+                    Socket().apply {
+                        tcpNoDelay = true
+                        receiveBufferSize = 1024 * 1024
+                        runCatching { trafficClass = 0x10 } // IPTOS_LOWDELAY
+                        connect(InetSocketAddress(host, port), if (host == SidecarTargets.USB_HOST) 600 else 2500)
+                    }
+                } catch (e: Exception) {
+                    Log.d(TAG, "Candidate $host:$port unreachable: ${e.message}")
+                    null
+                }
+                lock.withLock {
+                    if (picked) runCatching { s?.close() } else sockets[i] = s
+                    done[i] = true
+                    changed.signalAll()
+                }
+            }, "sidecar-dial-$i").apply { isDaemon = true; start() }
+        }
+        val t0 = System.nanoTime()
+        var firstOkAt = 0L
+        lock.withLock {
+            while (true) {
+                val now = System.nanoTime()
+                val best = (0 until n).firstOrNull { sockets[it] != null }
+                if (best != null) {
+                    if ((0 until best).all { done[it] }) break
+                    if (firstOkAt == 0L) firstOkAt = now
+                    if (now - firstOkAt >= DIAL_GRACE_MS * 1_000_000L) break
+                } else if (done.all { it }) {
+                    break
+                }
+                if (closed.get() || now - t0 >= DIAL_LIMIT_MS * 1_000_000L) break
+                changed.await(50, TimeUnit.MILLISECONDS)
             }
+            picked = true
+            val best = (0 until n).firstOrNull { sockets[it] != null }
+            for (i in 0 until n) if (i != best) runCatching { sockets[i]?.close() }
+            return best?.let { sockets[it]!! to hosts[it] }
         }
-        return null
     }
 
-    private suspend fun runDedicatedInputChannel(host: String, sessionId: String) {
+    private suspend fun runDedicatedInputChannel(host: String, sessionId: String, sessionOver: AtomicBoolean) {
         try {
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
             val s = Socket()
@@ -359,24 +488,25 @@ class SidecarClient(
                 channel = "input",
                 sessionId = sessionId
             )
-            val sh = SidecarProtocol.handshakeOn(s, inp, out, params.token, hello, "input")
+            val secured = SidecarProtocol.handshakeOn(s, inp, out, params.token, hello, "input")
+            val sh = secured.hello
             if (!sh.ok) {
                 Log.w(TAG, "Input channel rejected: ${sh.error}")
                 return
             }
-            Log.i(TAG, "Dedicated Input/Control TCP channel attached ($host:${params.port})")
+            Log.i(TAG, "Dedicated Input/Control TCP channel attached ($host:${params.port}), sealed")
 
             // Dedicated URGENT_DISPLAY Pong reader thread (zero Dispatchers.IO wakeup jitter).
             val pongThread = Thread({
                 runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
                 try {
-                    while (!closed.get()) {
-                        val f = SidecarProtocol.readFrame(inp)
+                    while (!closed.get() && !sessionOver.get()) {
+                        val f = secured.reader.readFrame(inp)
                         if (f.type == SidecarProtocol.TYPE_PONG && f.payload.size >= 8) {
                             val sentUs = ByteBuffer.wrap(f.payload, 0, 8).order(ByteOrder.BIG_ENDIAN).long
                             val nowUs = System.nanoTime() / 1_000L
                             val rtt = ((nowUs - sentUs) / 1000f).coerceIn(0f, 999f)
-                            Log.i(TAG, String.format("input_rtt=%.2fms", rtt))
+                            Log.i(TAG, String.format(java.util.Locale.ROOT, "input_rtt=%.2fms", rtt))
                             _stats.value = _stats.value.copy(rttMs = rtt)
                         }
                     }
@@ -390,23 +520,22 @@ class SidecarClient(
             // Live 2-second RTT probe safely isolated on the Input socket.
             val pingJob = scope.launch {
                 delay(300)
-                while (isActive && !closed.get()) {
+                while (isActive && !closed.get() && !sessionOver.get()) {
                     enqueue(SidecarProtocol.TYPE_PING, SidecarProtocol.encodePing(System.nanoTime() / 1_000L))
                     delay(2_000)
                 }
             }
 
-            // Coalesce queued packets into a single unbuffered socket.write() syscall.
+            // Coalesce queued packets (each sealed in its own record) into a single socket.write().
             val batchBuf = java.io.ByteArrayOutputStream(512)
-            val batchDos = DataOutputStream(batchBuf)
-            while (!closed.get()) {
-                val item = sendQueue.take()
+            while (!closed.get() && !sessionOver.get()) {
+                val item = sendQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
                 batchBuf.reset()
-                SidecarProtocol.writeFrame(batchDos, item.first, 0, item.second)
+                secured.sealer.write(batchBuf, item.first, 0, item.second)
                 var drained = 0
                 while (drained < 16) {
                     val next = sendQueue.poll() ?: break
-                    SidecarProtocol.writeFrame(batchDos, next.first, 0, next.second)
+                    secured.sealer.write(batchBuf, next.first, 0, next.second)
                     drained++
                 }
                 rawOut.write(batchBuf.toByteArray())
@@ -433,5 +562,13 @@ class SidecarClient(
 
     companion object {
         private const val TAG = "SidecarClient"
+        /** How long a session that was up keeps trying to come back. */
+        const val RECONNECT_FOR_MS = 60_000L
+        /** How long the first connection keeps trying. */
+        const val FIRST_CONNECT_FOR_MS = 15_000L
+        private val RETRY_DELAYS_MS = longArrayOf(250, 500, 1_000, 2_000)
+        /** After a worse host answered, how long a better one still trying gets. */
+        const val DIAL_GRACE_MS = 250L
+        private const val DIAL_LIMIT_MS = 3_000L
     }
 }
