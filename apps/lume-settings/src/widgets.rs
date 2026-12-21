@@ -1142,6 +1142,19 @@ pub fn segmented_control<'a, T: Copy + PartialEq + 'static, M: Clone + 'static>(
     full_width: bool,
     look: &Look,
 ) -> Element<'a, M> {
+    segmented_control_enabled(options, active, on_select, full_width, true, look)
+}
+
+/// [`segmented_control`] that may be off (`enabled == false`): shown dimmed,
+/// nothing reacts.
+pub fn segmented_control_enabled<'a, T: Copy + PartialEq + 'static, M: Clone + 'static>(
+    options: &[(T, &'static str)],
+    active: T,
+    on_select: impl Fn(T) -> M + Copy + 'static,
+    full_width: bool,
+    enabled: bool,
+    look: &Look,
+) -> Element<'a, M> {
     const TRACK_PAD: f32 = 3.0;
     const PILL_H: f32 = TOOLBAR_H - 2.0 * TRACK_PAD;
 
@@ -1150,8 +1163,9 @@ pub fn segmented_control<'a, T: Copy + PartialEq + 'static, M: Clone + 'static>(
     let pill_edge = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.12) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.08) };
     let hover_bg = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.06) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.045) };
     let pressed_bg = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.10) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.08) };
-    let fg_active = look.fg;
-    let fg_inactive = look.fg_subtle;
+    let dim = |c: Color| if enabled { c } else { Color { a: c.a * 0.45, ..c } };
+    let fg_active = dim(look.fg);
+    let fg_inactive = dim(look.fg_subtle);
 
     let items: Vec<Element<'a, M>> = options
         .iter()
@@ -1212,7 +1226,7 @@ pub fn segmented_control<'a, T: Copy + PartialEq + 'static, M: Clone + 'static>(
                         }
                     }),
                 })
-                .on_press(on_select(val));
+                .on_press_maybe(enabled.then(|| on_select(val)));
             if full_width {
                 btn = btn.width(Length::FillPortion(1));
             }

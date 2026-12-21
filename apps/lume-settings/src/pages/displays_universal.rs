@@ -46,6 +46,7 @@ use lume_shell_core::universal::{
 };
 
 use super::art::{self, Cap, Face, Glyph, Kind, Palette, Pass, Wall};
+use super::sidecar::{self, Transport};
 use crate::demo::Drawn;
 use crate::lang::{pt, tr};
 use crate::look::Look;
@@ -121,6 +122,8 @@ pub enum Msg {
     Undo,
     UndoGone(u64),
     Enabled(String, bool),
+    /// How a paired device (its pairing id) comes in as a Sidecar display.
+    Transport(String, Transport),
 }
 
 /// What the page says about a device's state.
@@ -273,6 +276,26 @@ pub struct Devices {
     undo_gen: u64,
     /// What the pointer holds and what is selected, shared by both canvases.
     hand: Shared,
+    /// The Sidecar's way in per pairing id (`sidecar.json`); `None`: no
+    /// such file, the Sidecar is off and the choice can't be made.
+    sidecar: Option<std::collections::HashMap<String, Transport>>,
+}
+
+/// `id` for as long as the program runs, kept once per distinct id (there
+/// is one per paired device): a `Copy` callback can carry it.
+fn intern(id: &str) -> &'static str {
+    use std::sync::{Mutex, OnceLock};
+    static IDS: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut ids = IDS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(&s) = ids.get(id) {
+        return s;
+    }
+    let s: &'static str = Box::leak(id.to_string().into_boxed_str());
+    ids.insert(s);
+    s
 }
 
 /// A device's name in a message: its serial when it has none.
@@ -515,6 +538,7 @@ impl Devices {
             undo: None,
             undo_gen: 0,
             hand: Shared::default(),
+            sidecar: sidecar::read(),
         };
         d.reload();
         d
@@ -884,6 +908,33 @@ impl Devices {
                 self.scanning = false;
                 self.usb = usb;
                 self.peers = peers;
+                self.sidecar = sidecar::read();
+            }
+            Msg::Transport(id, t) => {
+                match sidecar::write(&id, t) {
+                    Ok(Ok(())) => self.note = None,
+                    Ok(Err(sidecar::NotWritten::Off)) => {
+                        self.note = Some((
+                            true,
+                            tr("O Sidecar está desligado.", "The Sidecar is off.").into(),
+                        ))
+                    }
+                    Ok(Err(sidecar::NotWritten::NotAnObject)) => {
+                        self.note = Some((
+                            true,
+                            tr(
+                                "O sidecar.json não é um objeto JSON: nada foi gravado.",
+                                "sidecar.json is not a JSON object: nothing was written.",
+                            )
+                            .into(),
+                        ))
+                    }
+                    Err(e) => {
+                        log::warn!("sidecar.json: {e}");
+                        self.note = Some((true, format!("sidecar.json: {e}")));
+                    }
+                }
+                self.sidecar = sidecar::read();
             }
             Msg::Rescan => return self.scan(),
             Msg::Tick => {
@@ -1071,6 +1122,7 @@ impl Devices {
         ])
         .spacing(2);
 
+        let sidecar = self.sidecar_group(&tiles, look);
         let mut rows: Vec<Element<'a, Msg>> = Vec::new();
         for t in tiles {
             let st = t.status();
@@ -1163,7 +1215,61 @@ impl Devices {
         ])
         .align_y(Alignment::Center)
         .into();
-        vec![Element::from(top).map(wrap), actions.map(wrap)]
+        let mut out = vec![Element::from(top).map(wrap), actions.map(wrap)];
+        if let Some(s) = sidecar {
+            out.push(s.map(wrap));
+        }
+        out
+    }
+
+    /// «Sidecar Connection»: per paired device, cable, Wi-Fi or whichever
+    /// answers. Off (dimmed, with why) while there is no `sidecar.json`.
+    fn sidecar_group<'a>(&self, tiles: &[Tile], look: &Look) -> Option<Element<'a, Msg>> {
+        let on = self.sidecar.is_some();
+        let mut seen = HashSet::new();
+        let rows: Vec<Element<'a, Msg>> = tiles
+            .iter()
+            .filter_map(|t| Some((t.peer.as_deref().filter(|p| !p.is_empty())?, t)))
+            .filter(|(id, _)| seen.insert(*id))
+            .map(|(id, t)| {
+                // The control wants a `Copy` callback: the id as a `&'static str`.
+                let id = intern(id);
+                let now = self
+                    .sidecar
+                    .as_ref()
+                    .and_then(|c| c.get(id).copied())
+                    .unwrap_or(Transport::Auto);
+                let sub = if on {
+                    tr(
+                        "Como ele se conecta quando é usado como tela",
+                        "How it connects when used as a display",
+                    )
+                } else {
+                    tr("Ligue o Sidecar antes", "Turn on Sidecar first")
+                };
+                let pick = widgets::segmented_control_enabled(
+                    &[
+                        (Transport::Auto, tr("Automático", "Automatic")),
+                        (Transport::Usb, tr("Cabo (USB)", "Cable (USB)")),
+                        (Transport::Wifi, "Wi-Fi"),
+                    ],
+                    now,
+                    move |v| Msg::Transport(id.to_string(), v),
+                    false,
+                    on,
+                    look,
+                );
+                row(t.name.clone(), Some(sub.into()), pick, look)
+            })
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        Some(widgets::group(
+            tr("Conexão do Sidecar", "Sidecar Connection"),
+            card(rows, look),
+            look,
+        ))
     }
 }
 
