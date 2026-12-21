@@ -111,7 +111,7 @@ try:
     # dbus-update-activation-environment, systemctl, wl-paste, cliphist, etc.
     sys_bin = work / "sysbin"
     sys_bin.mkdir()
-    for tool in ("bash", "env", "mkdir", "awk", "sleep", "setpriv", "tr", "chmod", "cat", "touch", "rm", "mv", "rmdir", "readlink", "stat"):
+    for tool in ("bash", "env", "mkdir", "awk", "sleep", "setpriv", "tr", "chmod", "cat", "touch", "rm", "mv", "cp", "rmdir", "readlink", "stat"):
         p = shutil.which(tool)
         assert p, f"missing required tool: {tool}"
         (sys_bin / tool).symlink_to(p)
@@ -166,7 +166,7 @@ try:
 
         make_daemon("fake-polkit")
         make_daemon("swaybg")
-        make_daemon("hypridle")
+        make_daemon("lume-idle")
         make_daemon("lume-launcherd")
         make_daemon("lume-launcher-ui")
         bar_extra = ""
@@ -1200,6 +1200,56 @@ printf "%s\\n" "$1"
         "loginctl lock-session",
     ], f"unexpected swayidle fallback argv: {argv_fallback}"
     print("[OK] swayidle wires lock + before-sleep to lume-lock-session --now --detach when present and preserves fallback when absent")
+
+    # 11e. lume-idle wins over swayidle, hypridle is never started; the old
+    #      ~/.config/hypr/wallpaper.conf is copied to ~/.config/lumeos once and
+    #      the session reads the new one from then on.
+    li_home = work / "lume_idle" / "home"
+    li_run = run_work / "lume_idle"
+    li_bin = work / "lume_idle" / "bin"
+    li_rec = work / "lume_idle" / "rec"
+    for d in (li_home / ".config" / "hypr", li_run, li_bin, li_rec):
+        d.mkdir(parents=True)
+    (li_home / "old.jpg").write_bytes(b"fake")
+    (li_home / "new.jpg").write_bytes(b"fake")
+    (li_home / ".config" / "hypr" / "wallpaper.conf").write_text("wallpaper = ~/old.jpg\nfit_mode = contain\n")
+    for name, body in (
+        ("gsettings", "exit 0"),
+        ("lume-comp", 'printf "%s\\n" "$1"'),
+        ("lume-idle", f'printf "lume-idle %s\\n" "$*" >> "{li_rec}/idle"; exit 0'),
+        ("swayidle", f'printf "swayidle\\n" >> "{li_rec}/idle"; exit 0'),
+        ("hypridle", f'printf "hypridle\\n" >> "{li_rec}/idle"; exit 0'),
+        ("swaybg", f'printf "%s\\n" "$@" > "{li_rec}/swaybg"; exit 0'),
+    ):
+        (li_bin / name).write_text(f"#!/usr/bin/env bash\n{body}\n")
+        (li_bin / name).chmod(0o755)
+    li_env = {
+        "HOME": str(li_home),
+        "XDG_RUNTIME_DIR": str(li_run),
+        "PATH": f"{li_bin}:{sys_bin}",
+        "LUME_FIRSTBOOT_SETUP": "",
+        "LUME_POLKIT_AGENT": "",
+    }
+    r = subprocess.run([str(script)], env=li_env, capture_output=True, text=True, check=True)
+    li_inner = Path(r.stdout.strip())
+    subprocess.run([str(li_inner)], env=li_env, capture_output=True, text=True, timeout=5, check=True, preexec_fn=reset_signals)
+    assert (li_rec / "idle").read_text().splitlines() == ["lume-idle "], (li_rec / "idle").read_text()
+    new_conf = li_home / ".config" / "lumeos" / "wallpaper.conf"
+    assert new_conf.read_text() == "wallpaper = ~/old.jpg\nfit_mode = contain\n"
+    swaybg_argv = (li_rec / "swaybg").read_text().splitlines()
+    assert swaybg_argv[-1] == str(li_home / "old.jpg") and "fit" in swaybg_argv, swaybg_argv
+    # From now on the new file rules; the old one is left as it was.
+    new_conf.write_text("wallpaper = ~/new.jpg\n")
+    subprocess.run([str(li_inner)], env=li_env, capture_output=True, text=True, timeout=5, check=True, preexec_fn=reset_signals)
+    assert (li_rec / "swaybg").read_text().splitlines()[-1] == str(li_home / "new.jpg")
+    assert (li_home / ".config" / "hypr" / "wallpaper.conf").read_text().startswith("wallpaper = ~/old.jpg")
+    # Without lume-idle and swayidle, hypridle is still never started.
+    (li_bin / "lume-idle").unlink()
+    (li_bin / "swayidle").unlink()
+    (li_rec / "idle").unlink()
+    subprocess.run([str(li_inner)], env=li_env, capture_output=True, text=True, timeout=5, check=True, preexec_fn=reset_signals)
+    assert not (li_rec / "idle").exists(), (li_rec / "idle").read_text()
+    print("[OK] lume-idle preferred over swayidle; hypridle never started; wallpaper.conf migrated to ~/.config/lumeos once")
 
     # 11d. LUMEOS_SCRIPTS_DIR fallback to /usr/local/share/lumeos/scripts when ~/.local scripts absent
     sd_home = work / "scripts_dir" / "home"

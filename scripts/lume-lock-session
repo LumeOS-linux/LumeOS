@@ -385,7 +385,7 @@ detect_lockers() {
 
     if (( ${#CAND_BINS[@]} == 0 )); then
         err "no supported Wayland screen locker found in PATH."
-        err "Install swaylock (recommended), hyprlock, or gtklock, or set LUME_LOCKER."
+        err "Install lume-lock (LumeOS), swaylock, hyprlock, or gtklock, or set LUME_LOCKER."
         return 1
     fi
     return 0
@@ -412,7 +412,12 @@ build_locker_cmd() {
             LOCKER_STRATEGY="wayland-debug"
             ;;
         lume-lock)
+            # LumeOS's own locker: opaque wallpaper + tinted pills, no blur
+            # effects to strip. It decodes the image off its UI thread.
             LOCKER_CMD=("$bin")
+            if [[ -n "$WALLPAPER" ]]; then
+                LOCKER_CMD+=(--wallpaper "$WALLPAPER")
+            fi
             help_out=$(probe_help "$bin")
             if [[ "$help_out" == *"--ready-fd"* ]]; then
                 LOCKER_STRATEGY="ready-fd"
@@ -1295,7 +1300,7 @@ run_now() {
     fi
 
     if ! detect_lockers; then
-        log_and_notify_failure "no supported Wayland screen locker found in PATH (install swaylock)"
+        log_and_notify_failure "no supported Wayland screen locker found in PATH (install lume-lock or swaylock)"
         return 1
     fi
     resolve_wallpaper
@@ -1455,7 +1460,7 @@ run_listen() {
     fi
 
     if ! detect_lockers >/dev/null 2>&1; then
-        err "warning: no supported Wayland screen locker found yet; install swaylock, hyprlock, or gtklock"
+        err "warning: no supported Wayland screen locker found yet; install lume-lock, swaylock, hyprlock, or gtklock"
     fi
 
     if [[ -n "$swayidle_bin" ]]; then

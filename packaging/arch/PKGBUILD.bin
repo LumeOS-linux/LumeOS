@@ -39,7 +39,7 @@ depends=(
 optdepends=(
   'hyprpaper: wallpaper management for the Hyprland preset'
   'hyprlock: lock screen integration'
-  'hypridle: automatic idle lock and suspend'
+  'hypridle: idle daemon for the Hyprland preset (LumeOS ships lume-idle)'
   'brightnessctl: laptop display backlight controls'
   'playerctl: MPRIS media player controls'
   'ttf-material-symbols-variable: shell icon glyphs'
@@ -69,6 +69,8 @@ _binaries=(
   lume-viewer
   lume-calc
   lume-cosmic-theme
+  lume-lock
+  lume-idle
 )
 
 package() {
@@ -91,6 +93,14 @@ package() {
       install -Dm755 "bin/$bin" "$pkgdir/usr/bin/$bin"
     elif [[ -f "$bin" ]]; then
       install -Dm755 "$bin" "$pkgdir/usr/bin/$bin"
+    fi
+  done
+
+  # PAM service of the screen locker (when the release tarball has it)
+  for f in share/pam/lume-lock packaging/pam/lume-lock; do
+    if [[ -f "$f" ]]; then
+      install -Dm644 "$f" "$pkgdir/etc/pam.d/lume-lock"
+      break
     fi
   done
 

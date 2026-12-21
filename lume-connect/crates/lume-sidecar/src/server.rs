@@ -35,7 +35,10 @@ use crate::protocol::{
     decode_key_packet, decode_pointer_packet, decode_stylus_packet, decode_touch_frame,
     read_frame, read_preamble_version, write_frame, write_preamble, write_video_au,
 };
-use crate::lumecomp::{CompEvent, CompPenMessage, ScreenMap, TouchState};
+use crate::lumecomp::{
+    CompEvent, CompKeyMessage, CompPenMessage, MAX_TEXT_COMMIT, PointerState, ScreenMap, TouchState,
+    text_commit_too_long,
+};
 use crate::uinput::{DeviceNames, InputInjector};
 
 #[derive(Clone)]
@@ -450,6 +453,7 @@ async fn handle_client(
     let mut screen_map = display.comp.as_ref().map(|comp| ScreenMap::of(&comp.info));
     let mut comp_events = display.comp_events.take();
     let mut touch_state = TouchState::default();
+    let mut pointer_state = PointerState::default();
     let mut injector = if display.comp.is_some() {
         None
     } else {
@@ -814,20 +818,34 @@ async fn handle_client(
             }
             FrameType::PointerEvent => {
                 wake_tx.send_modify(|v| *v = v.wrapping_add(1));
-                if let (Some(inj), Some(pkt)) =
-                    (injector.as_mut(), decode_pointer_packet(&frame.payload))
-                    && let Err(e) = inj.inject_pointer(&pkt)
-                {
-                    warn!(error = %e, "pointer inject failed");
+                if let Some(pkt) = decode_pointer_packet(&frame.payload) {
+                    if let (Some(comp), Some(map)) = (display.comp.as_mut(), screen_map.as_ref()) {
+                        if let Some(msg) = pointer_state.apply(comp.info.id, &pkt, map)
+                            && let Err(e) = comp.send_pointer(&msg)
+                        {
+                            warn!(error = %e, "sidecar.sock pointer send failed");
+                        }
+                    } else if let Some(inj) = injector.as_mut()
+                        && let Err(e) = inj.inject_pointer(&pkt)
+                    {
+                        warn!(error = %e, "pointer inject failed");
+                    }
                 }
             }
             FrameType::KeyEvent => {
                 wake_tx.send_modify(|v| *v = v.wrapping_add(1));
-                if let (Some(inj), Some(pkt)) =
-                    (injector.as_mut(), decode_key_packet(&frame.payload))
-                    && let Err(e) = inj.inject_key(&pkt)
-                {
-                    warn!(error = %e, "key inject failed");
+                if let Some(pkt) = decode_key_packet(&frame.payload) {
+                    if let Some(comp) = display.comp.as_mut() {
+                        if let Some(msg) = CompKeyMessage::from_key(comp.info.id, &pkt)
+                            && let Err(e) = comp.send_key(&msg)
+                        {
+                            warn!(error = %e, "sidecar.sock key send failed");
+                        }
+                    } else if let Some(inj) = injector.as_mut()
+                        && let Err(e) = inj.inject_key(&pkt)
+                    {
+                        warn!(error = %e, "key inject failed");
+                    }
                 }
             }
             FrameType::TextCommit => {
@@ -835,7 +853,16 @@ async fn handle_client(
                 if let Ok(text) = String::from_utf8(frame.payload)
                     && !text.is_empty()
                 {
-                    commit_utf8_text(&text, injector.as_mut()).await;
+                    if text_commit_too_long(&text) {
+                        warn!(max = MAX_TEXT_COMMIT, "text from the tablet too long: not typed");
+                    } else if let Some(comp) = display.comp.as_mut() {
+                        // lume-comp types it into the focused app; the clipboard is left alone.
+                        if let Err(e) = comp.send_text(&text) {
+                            warn!(error = %e, "sidecar.sock text send failed");
+                        }
+                    } else {
+                        commit_utf8_text(&text, injector.as_mut()).await;
+                    }
                 }
             }
             FrameType::GestureAction => {
@@ -864,14 +891,21 @@ async fn handle_client(
                     let nh = r.height.clamp(480, 3840) & !1;
                     let nfps = r.fps.unwrap_or(display.fps).clamp(24, 120);
                     let nscale = r.scale.unwrap_or(display.scale).clamp(0.5, 3.0);
-                    if let Err(e) = display.reconfigure(nw, nh, nfps, nscale).await {
-                        warn!(error = %e, "failed to resize virtual display");
-                    } else {
-                        if let Some(comp) = &display.comp {
+                    let result = display.reconfigure(nw, nh, nfps, nscale).await;
+                    if let Some(comp) = &display.comp {
+                        // lume-comp let go of what was down as soon as it got the `mode`, whether
+                        // the change took or not (`sidecar::change_mode`): both start from nothing.
+                        touch_state.clear();
+                        pointer_state.clear();
+                        if result.is_ok() {
                             screen_map = Some(ScreenMap::of(&comp.info));
-                            touch_state.clear();
                         }
-                        let _ = ctrl_tx.send(ControlCmd::Reconfigure { fps: nfps });
+                    }
+                    match result {
+                        Err(e) => warn!(error = %e, "failed to resize virtual display"),
+                        Ok(()) => {
+                            let _ = ctrl_tx.send(ControlCmd::Reconfigure { fps: nfps });
+                        }
                     }
                 }
             }
@@ -882,6 +916,12 @@ async fn handle_client(
                 // Lightweight Delayed-ACK breaker from client; no response needed.
             }
             _ => {}
+        }
+        // A write was cut, or a request got no reply: lume-comp ends the session, no need to
+        // wait for `Closed` behind the frames still queued.
+        if display.comp.as_ref().is_some_and(|c| c.is_broken()) {
+            warn!("sidecar.sock closed; the Sidecar session ends");
+            break;
         }
     }
 

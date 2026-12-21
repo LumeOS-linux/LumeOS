@@ -22,7 +22,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use crate::protocol::{StylusAction, StylusPacket, TouchAction, TouchPoint};
+use crate::protocol::{
+    KeyPacket, PointerKind, PointerPacket, StylusAction, StylusPacket, TouchAction, TouchPoint,
+};
 
 /// How long a request may wait for its reply.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -38,6 +40,16 @@ pub const MAX_PIXELS: u64 = 3840 * 2400;
 pub const MIN_REFRESH_MHZ: u32 = 10_000;
 pub const MAX_REFRESH_MHZ: u32 = 240_000;
 pub const MIN_SCALE: f64 = 0.5;
+/// `key`: evdev codes 1..=KEY_MAX.
+pub const MAX_KEY: u16 = 0x2ff;
+/// `pointer`: a motion or scroll of one line, in pixels, at most this.
+pub const MAX_DELTA: f64 = 10_000.0;
+/// `text`: characters of one line.
+pub const MAX_TEXT: usize = 1000;
+/// The most characters one `TextCommit` of the app may bring: what an IME commits, or a paste of
+/// a few paragraphs. A frame may be 16 MiB; split, that would be thousands of `text` lines, each a
+/// keymap lume-comp builds on its main thread. Longer is dropped whole, with a warning.
+pub const MAX_TEXT_COMMIT: usize = 4 * MAX_TEXT;
 pub const MAX_SCALE: f64 = 4.0;
 
 /// Resolves `$XDG_RUNTIME_DIR/lume-sidecar/sidecar.sock`.
@@ -136,6 +148,11 @@ pub struct SessionInfo {
     pub output_height: i32,
     #[serde(default)]
     pub lost: Option<String>,
+    /// The input lines the compositor takes (`touch`, `pen`, `key`, `pointer`, `text`). Empty
+    /// from a compositor before F25d, which drops the client for a line it doesn't know: then
+    /// keyboard, mouse and text of the tablet are not sent.
+    #[serde(default)]
+    pub input: Vec<String>,
 }
 
 /// A line the compositor sends about the session on its own.
@@ -323,6 +340,153 @@ pub enum CompPenMessage {
     },
 }
 
+/// A `key` line: an evdev key of the device's keyboard going down or up.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct CompKeyMessage {
+    pub op: &'static str,
+    pub id: u32,
+    pub key: u16,
+    pub down: bool,
+}
+
+impl CompKeyMessage {
+    /// `None` for a code `lume-comp` would refuse (and drop the client for).
+    pub fn from_key(session_id: u32, pkt: &KeyPacket) -> Option<Self> {
+        (1..=MAX_KEY).contains(&pkt.keycode).then_some(Self {
+            op: "key",
+            id: session_id,
+            key: pkt.keycode,
+            down: pkt.pressed,
+        })
+    }
+}
+
+/// A `pointer` line: the device's mouse or trackpad. Fields left out don't change.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct CompPointerMessage {
+    pub op: &'static str,
+    pub id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dx: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dy: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buttons: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scroll_x: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scroll_y: Option<f64>,
+}
+
+/// The buttons the device's mouse holds, so each `pointer` line carries all of them (`lume-comp`
+/// compares with the last line; a lost one doesn't leave a button down).
+#[derive(Debug, Default)]
+pub struct PointerState {
+    buttons: u32,
+}
+
+impl PointerState {
+    pub fn clear(&mut self) {
+        self.buttons = 0;
+    }
+
+    /// The `pointer` line for a client `PointerPacket`, `None` if it changes nothing.
+    pub fn apply(
+        &mut self,
+        session_id: u32,
+        pkt: &PointerPacket,
+        map: &ScreenMap,
+    ) -> Option<CompPointerMessage> {
+        let mut msg = CompPointerMessage {
+            op: "pointer",
+            id: session_id,
+            dx: None,
+            dy: None,
+            x: None,
+            y: None,
+            buttons: None,
+            scroll_x: None,
+            scroll_y: None,
+        };
+        let delta = |v: f64| v.clamp(-MAX_DELTA, MAX_DELTA);
+        match pkt.kind {
+            PointerKind::RelMove => {
+                if pkt.x == 0 && pkt.y == 0 {
+                    return None;
+                }
+                msg.dx = Some(delta(f64::from(pkt.x)));
+                msg.dy = Some(delta(f64::from(pkt.y)));
+            }
+            PointerKind::AbsMove => {
+                // Normalized 0..=65535 over the picture, as touch (the app sends it as an i16).
+                let (x, y) = map.map_to_pixels(pkt.x as u16, pkt.y as u16);
+                msg.x = Some(x);
+                msg.y = Some(y);
+            }
+            PointerKind::ButtonDown | PointerKind::ButtonUp => {
+                // 1 left, 2 right, 3 middle, 4 back, 5 forward: bits 0..=4.
+                if !(1..=5).contains(&pkt.button) {
+                    return None;
+                }
+                let bit = 1u32 << (pkt.button - 1);
+                let buttons = if pkt.kind == PointerKind::ButtonDown {
+                    self.buttons | bit
+                } else {
+                    self.buttons & !bit
+                };
+                if buttons == self.buttons {
+                    return None;
+                }
+                self.buttons = buttons;
+                msg.buttons = Some(buttons);
+            }
+            PointerKind::Scroll => {
+                // The app sends hi-res wheel units (120 a notch, positive up and right, as
+                // REL_WHEEL_HI_RES); lume-comp wants pixels of a trackpad (positive down and
+                // right), 15 to a notch as libinput's.
+                if pkt.scroll_x == 0 && pkt.scroll_y == 0 {
+                    return None;
+                }
+                let px = |v: i16| delta(f64::from(v) * 15.0 / 120.0);
+                msg.scroll_x = (pkt.scroll_x != 0).then(|| px(pkt.scroll_x));
+                msg.scroll_y = (pkt.scroll_y != 0).then(|| -px(pkt.scroll_y));
+            }
+        }
+        Some(msg)
+    }
+}
+
+/// A `text` line: text typed on the device (its on-screen keyboard).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CompTextMessage {
+    pub op: &'static str,
+    pub id: u32,
+    pub text: String,
+}
+
+impl CompTextMessage {
+    /// The `text` lines for `text`: at most [`MAX_TEXT`] characters each, without NULs (which
+    /// lume-comp refuses). None at all for more than [`MAX_TEXT_COMMIT`] characters.
+    pub fn split(session_id: u32, text: &str) -> Vec<Self> {
+        if text_commit_too_long(text) {
+            return Vec::new();
+        }
+        let chars: Vec<char> = text.chars().filter(|&c| c != '\0').collect();
+        chars
+            .chunks(MAX_TEXT)
+            .map(|chunk| Self {
+                op: "text",
+                id: session_id,
+                text: chunk.iter().collect(),
+            })
+            .collect()
+    }
+}
+
 impl CompPenMessage {
     /// Converts a client `StylusPacket` into a range-checked `sidecar.sock` `pen` message.
     pub fn from_stylus(session_id: u32, pkt: &StylusPacket, map: &ScreenMap) -> Self {
@@ -381,6 +545,11 @@ fn connect_error(sock: &Path, err: io::Error, config_path: Option<&Path>) -> Str
     format!("failed connecting to {}: {err}", sock.display())
 }
 
+/// More than [`MAX_TEXT_COMMIT`] characters: not typed, by lume-comp or by uinput.
+pub fn text_commit_too_long(text: &str) -> bool {
+    text.chars().nth(MAX_TEXT_COMMIT).is_some()
+}
+
 /// A session of `lume-comp` over `sidecar.sock`, alive while this lives.
 pub struct CompSession {
     stream: UnixStream,
@@ -388,6 +557,13 @@ pub struct CompSession {
     pub info: SessionInfo,
     /// Resume token returned once by `start` and retained across `mode` / `fit`.
     pub token: Option<String>,
+    /// A write failed: part of a line may be on the socket, and the next line would join it into
+    /// one lume-comp can't parse. The connection was shut down; nothing more is written.
+    broken: bool,
+    /// Said once that the compositor takes no keyboard, mouse or text.
+    told_old: bool,
+    /// How long a request waits for its reply ([`REPLY_TIMEOUT`]; shorter in tests).
+    reply_timeout: Duration,
 }
 
 impl CompSession {
@@ -440,6 +616,9 @@ impl CompSession {
             replies,
             info: placeholder_info(),
             token: None,
+            broken: false,
+            told_old: false,
+            reply_timeout: REPLY_TIMEOUT,
         };
         let mut req = serde_json::to_value(request).map_err(|e| e.to_string())?;
         req["op"] = "start".into();
@@ -465,22 +644,87 @@ impl CompSession {
         Ok(())
     }
 
+    /// The connection was shut down after a failed write or a request without a reply: the
+    /// session is over.
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
+
+    /// Writes one line, whole or not at all: after a failed write (the timeout may cut it in the
+    /// middle) the connection is shut down, so lume-comp ends the session cleanly instead of
+    /// reading half a line glued to the next one, and the reader sees `Closed`.
+    fn write_line(&mut self, what: &str, mut line: String) -> Result<(), String> {
+        if self.broken {
+            return Err(format!("sidecar.sock is closed; {what} not sent"));
+        }
+        line.push('\n');
+        self.stream.write_all(line.as_bytes()).map_err(|e| {
+            self.broken = true;
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+            format!("failed writing {what} to sidecar.sock (connection closed): {e}")
+        })
+    }
+
+    fn send<T: Serialize>(&mut self, what: &str, msg: &T) -> Result<(), String> {
+        let line = serde_json::to_string(msg).map_err(|e| e.to_string())?;
+        self.write_line(what, line)
+    }
+
     /// Sends a full-state `touch` line (fire-and-forget; no reply).
     pub fn send_touch(&mut self, msg: &CompTouchMessage) -> Result<(), String> {
-        let mut line = serde_json::to_string(msg).map_err(|e| e.to_string())?;
-        line.push('\n');
-        self.stream
-            .write_all(line.as_bytes())
-            .map_err(|e| format!("failed writing touch to sidecar.sock: {e}"))
+        self.send("touch", msg)
     }
 
     /// Sends a full-state `pen` line (fire-and-forget; no reply).
     pub fn send_pen(&mut self, msg: &CompPenMessage) -> Result<(), String> {
-        let mut line = serde_json::to_string(msg).map_err(|e| e.to_string())?;
-        line.push('\n');
-        self.stream
-            .write_all(line.as_bytes())
-            .map_err(|e| format!("failed writing pen to sidecar.sock: {e}"))
+        self.send("pen", msg)
+    }
+
+    /// Whether the compositor takes `op` lines for this session (see [`SessionInfo::input`]).
+    /// Without it nothing is sent, and the first time a warning says why.
+    fn takes(&mut self, op: &str) -> bool {
+        if self.info.input.iter().any(|i| i == op) {
+            return true;
+        }
+        if !self.told_old {
+            self.told_old = true;
+            warn!(
+                op,
+                "this lume-comp takes no keyboard, mouse or text from the tablet (before F25d): not sent"
+            );
+        }
+        false
+    }
+
+    /// Sends a `key` line (fire-and-forget; no reply).
+    pub fn send_key(&mut self, msg: &CompKeyMessage) -> Result<(), String> {
+        if !self.takes("key") {
+            return Ok(());
+        }
+        self.send("key", msg)
+    }
+
+    /// Sends a `pointer` line (fire-and-forget; no reply).
+    pub fn send_pointer(&mut self, msg: &CompPointerMessage) -> Result<(), String> {
+        if !self.takes("pointer") {
+            return Ok(());
+        }
+        self.send("pointer", msg)
+    }
+
+    /// Sends the `text` lines of `text` (fire-and-forget; no reply).
+    pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        if !self.takes("text") {
+            return Ok(());
+        }
+        if text_commit_too_long(text) {
+            warn!(max = MAX_TEXT_COMMIT, "text from the tablet too long: not typed");
+            return Ok(());
+        }
+        for msg in CompTextMessage::split(self.info.id, text) {
+            self.send("text", &msg)?;
+        }
+        Ok(())
     }
 
     /// Queries the active sessions owned by this connection.
@@ -494,12 +738,10 @@ impl CompSession {
     }
 
     fn request(&mut self, req: &serde_json::Value) -> Result<serde_json::Value, String> {
-        let mut line = req.to_string();
-        line.push('\n');
-        self.stream
-            .write_all(line.as_bytes())
-            .map_err(|e| format!("failed writing to sidecar.sock: {e}"))?;
-        let reply = match self.replies.recv_timeout(REPLY_TIMEOUT) {
+        // A reply that came after its request gave up would be taken for this one's.
+        while self.replies.try_recv().is_ok() {}
+        self.write_line("a request", req.to_string())?;
+        let reply = match self.replies.recv_timeout(self.reply_timeout) {
             Ok(reply) => reply,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(
@@ -508,7 +750,13 @@ impl CompSession {
                 );
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err("lume-comp did not answer on sidecar.sock".to_string());
+                // Its reply may still come, and would be taken for the next request's: lines have
+                // no ids. The connection is not used again (lume-comp ends the session).
+                self.broken = true;
+                let _ = self.stream.shutdown(std::net::Shutdown::Both);
+                return Err(
+                    "lume-comp did not answer on sidecar.sock (connection closed)".to_string()
+                );
             }
         };
         if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
@@ -563,6 +811,7 @@ fn placeholder_info() -> SessionInfo {
         output_width: 0,
         output_height: 0,
         lost: None,
+        input: Vec::new(),
     }
 }
 
@@ -572,8 +821,8 @@ mod tests {
     use crate::protocol::StylusTool;
     use std::os::unix::net::UnixListener;
 
-    const START_SESSION: &str = r#"{"id":3,"token":"secret-tok","mode":"mirror","output":"HDMI-A-1","virtual_output":false,"width":2560,"height":1600,"fit":{"x":0.0,"y":80.0,"w":2560.0,"h":1440.0},"output_width":3840,"output_height":2160}"#;
-    const MODE_SESSION: &str = r#"{"id":3,"mode":"extend","output":"SIDECAR-3","virtual_output":true,"width":1600,"height":2560,"fit":{"x":0.0,"y":0.0,"w":1600.0,"h":2560.0},"output_width":1600,"output_height":2560}"#;
+    const START_SESSION: &str = r#"{"id":3,"token":"secret-tok","mode":"mirror","output":"HDMI-A-1","virtual_output":false,"width":2560,"height":1600,"fit":{"x":0.0,"y":80.0,"w":2560.0,"h":1440.0},"output_width":3840,"output_height":2160,"input":["touch","pen","key","pointer","text"]}"#;
+    const MODE_SESSION: &str = r#"{"id":3,"mode":"extend","output":"SIDECAR-3","virtual_output":true,"width":1600,"height":2560,"fit":{"x":0.0,"y":0.0,"w":1600.0,"h":2560.0},"output_width":1600,"output_height":2560,"input":["touch","pen","key","pointer","text"]}"#;
 
     #[test]
     fn screen_map_converts_normalized_coords_into_device_pixels() {
@@ -767,7 +1016,7 @@ mod tests {
                     "status" => {
                         writeln!(out, r#"{{"ok":true,"sessions":[{MODE_SESSION}]}}"#).unwrap();
                     }
-                    "touch" | "pen" => {
+                    "touch" | "pen" | "key" | "pointer" | "text" => {
                         // Fire-and-forget: no reply sent.
                     }
                     "stop" => {
@@ -839,6 +1088,28 @@ mod tests {
                 near: false,
             })
             .unwrap();
+        // Keyboard, mouse and text of the tablet (F1): lines of their own, no reply either.
+        let key = KeyPacket {
+            keycode: 30,
+            pressed: true,
+            modifiers: 0,
+        };
+        session
+            .send_key(&CompKeyMessage::from_key(session.info.id, &key).unwrap())
+            .unwrap();
+        let mut ps = PointerState::default();
+        let click = PointerPacket {
+            kind: PointerKind::ButtonDown,
+            button: 1,
+            x: 0,
+            y: 0,
+            scroll_x: 0,
+            scroll_y: 0,
+        };
+        session
+            .send_pointer(&ps.apply(session.info.id, &click, &map).unwrap())
+            .unwrap();
+        session.send_text("ação").unwrap();
 
         let sessions = session.status().unwrap();
         assert_eq!(sessions.len(), 1);
@@ -850,13 +1121,353 @@ mod tests {
             .iter()
             .map(|r| r["op"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(ops, ["start", "mode", "touch", "pen", "status", "stop"]);
+        assert_eq!(
+            ops,
+            ["start", "mode", "touch", "pen", "key", "pointer", "text", "status", "stop"]
+        );
         assert_eq!(seen[1]["side"], "below");
+        assert_eq!(seen[4], serde_json::json!({"op":"key","id":3,"key":30,"down":true}));
+        assert_eq!(seen[5], serde_json::json!({"op":"pointer","id":3,"buttons":1}));
+        assert_eq!(seen[6], serde_json::json!({"op":"text","id":3,"text":"ação"}));
         assert_eq!(
             rx.blocking_recv(),
             Some(CompEvent::TargetLost("output_disabled".into()))
         );
         assert_eq!(rx.blocking_recv(), Some(CompEvent::Closed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn packet(kind: PointerKind, button: u8, x: i16, y: i16, sx: i16, sy: i16) -> PointerPacket {
+        PointerPacket {
+            kind,
+            button,
+            x,
+            y,
+            scroll_x: sx,
+            scroll_y: sy,
+        }
+    }
+
+    #[test]
+    fn pointer_packets_become_full_state_lines_in_range() {
+        let info: SessionInfo = serde_json::from_str(START_SESSION).unwrap();
+        let map = ScreenMap::of(&info);
+        let mut ps = PointerState::default();
+        let json = |m: Option<CompPointerMessage>| serde_json::to_value(m.unwrap()).unwrap();
+
+        // Relative motion, clamped to what lume-comp takes; no motion is no line.
+        assert_eq!(
+            json(ps.apply(3, &packet(PointerKind::RelMove, 0, 5, -7, 0, 0), &map)),
+            serde_json::json!({"op":"pointer","id":3,"dx":5.0,"dy":-7.0})
+        );
+        assert!(ps.apply(3, &packet(PointerKind::RelMove, 0, 0, 0, 0, 0), &map).is_none());
+        let far = ps.apply(3, &packet(PointerKind::RelMove, 0, i16::MAX, i16::MIN, 0, 0), &map);
+        assert_eq!(far.unwrap().dx, Some(MAX_DELTA));
+
+        // Absolute: normalized over the picture (fit y 80..1520 of 1600), sent as an i16.
+        let mid = 32768u16 as i16;
+        let abs = ps.apply(3, &packet(PointerKind::AbsMove, 0, mid, 0, 0, 0), &map).unwrap();
+        assert!((abs.x.unwrap() - 1280.0).abs() < 0.1);
+        assert_eq!(abs.y, Some(80.0));
+        let end = ps.apply(3, &packet(PointerKind::AbsMove, 0, -1, -1, 0, 0), &map).unwrap();
+        assert_eq!((end.x, end.y), (Some(2560.0), Some(1520.0)));
+
+        // Buttons: the whole state each time; a repeat or an unknown button is no line.
+        let down = |b| packet(PointerKind::ButtonDown, b, 0, 0, 0, 0);
+        let up = |b| packet(PointerKind::ButtonUp, b, 0, 0, 0, 0);
+        assert_eq!(ps.apply(3, &down(1), &map).unwrap().buttons, Some(1));
+        assert_eq!(ps.apply(3, &down(2), &map).unwrap().buttons, Some(3));
+        assert!(ps.apply(3, &down(2), &map).is_none());
+        assert!(ps.apply(3, &down(6), &map).is_none());
+        assert_eq!(ps.apply(3, &up(1), &map).unwrap().buttons, Some(2));
+        ps.clear();
+        assert_eq!(ps.apply(3, &down(3), &map).unwrap().buttons, Some(4));
+
+        // Scroll: hi-res wheel units (positive up) into trackpad pixels (positive down).
+        assert_eq!(
+            json(ps.apply(3, &packet(PointerKind::Scroll, 0, 0, 0, 0, 240), &map)),
+            serde_json::json!({"op":"pointer","id":3,"scroll_y":-30.0})
+        );
+        assert_eq!(
+            json(ps.apply(3, &packet(PointerKind::Scroll, 0, 0, 0, -120, 0), &map)),
+            serde_json::json!({"op":"pointer","id":3,"scroll_x":-15.0})
+        );
+        assert!(ps.apply(3, &packet(PointerKind::Scroll, 0, 0, 0, 0, 0), &map).is_none());
+    }
+
+    #[test]
+    fn keys_and_text_stay_inside_what_lume_comp_takes() {
+        let key = |keycode| KeyPacket {
+            keycode,
+            pressed: false,
+            modifiers: 0,
+        };
+        assert!(CompKeyMessage::from_key(1, &key(0)).is_none());
+        assert!(CompKeyMessage::from_key(1, &key(MAX_KEY + 1)).is_none());
+        assert_eq!(CompKeyMessage::from_key(1, &key(MAX_KEY)).unwrap().key, MAX_KEY);
+
+        assert!(CompTextMessage::split(1, "").is_empty());
+        let long: String = "é".repeat(MAX_TEXT * 2 + 1);
+        let parts = CompTextMessage::split(1, &long);
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|p| p.text.chars().count() <= MAX_TEXT));
+        assert_eq!(parts.iter().map(|p| p.text.as_str()).collect::<String>(), long);
+        assert_eq!(CompTextMessage::split(1, "a\0b")[0].text, "ab");
+    }
+
+    /// One `TextCommit` is at most [`MAX_TEXT_COMMIT`] characters: a frame of 16 MiB is not
+    /// thousands of `text` lines (each a keymap lume-comp builds on its main thread).
+    #[test]
+    fn a_huge_text_commit_is_not_typed() {
+        let most: String = "é".repeat(MAX_TEXT_COMMIT);
+        assert!(!text_commit_too_long(&most));
+        assert_eq!(CompTextMessage::split(1, &most).len(), MAX_TEXT_COMMIT / MAX_TEXT);
+        let more = format!("{most}x");
+        assert!(text_commit_too_long(&more));
+        assert!(CompTextMessage::split(1, &more).is_empty());
+        let frame_sized = "x".repeat(16 * 1024 * 1024);
+        assert!(CompTextMessage::split(1, &frame_sized).is_empty());
+    }
+
+    /// A request that got no reply in time closes the connection: its reply may still come,
+    /// and would be taken for the next request's (lines have no ids).
+    #[test]
+    fn a_request_without_a_reply_closes_the_connection() {
+        let dir = std::env::temp_dir().join(format!("lume-sidecar-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("sidecar.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut out = stream.try_clone().unwrap();
+            let mut statuses = 0;
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                match req["op"].as_str().unwrap() {
+                    "start" => writeln!(out, r#"{{"ok":true,"session":{START_SESSION}}}"#).unwrap(),
+                    "status" => {
+                        statuses += 1;
+                        if statuses == 1 {
+                            // Too late for the first one, in time to be taken for a second one.
+                            std::thread::sleep(Duration::from_millis(400));
+                            let _ = writeln!(out, r#"{{"ok":false,"error":"stale"}}"#);
+                        } else {
+                            let _ = writeln!(out, r#"{{"ok":true,"sessions":[{MODE_SESSION}]}}"#);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            statuses
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let req = StartRequest {
+            mode: CompMode::Mirror,
+            width: 2560,
+            height: 1600,
+            refresh_mhz: None,
+            scale: None,
+            name: None,
+            side: None,
+            target: Some("HDMI-A-1".into()),
+            resume: None,
+        };
+        let mut session = CompSession::start_with_config(&sock, None, &req, tx).unwrap();
+        session.reply_timeout = Duration::from_millis(200);
+        let first = session.status().unwrap_err();
+        assert!(first.contains("did not answer"), "{first}");
+        assert!(session.is_broken());
+        // Not sent: nothing can be mixed up any more.
+        let second = session.status().unwrap_err();
+        assert!(second.contains("closed"), "{second}");
+        drop(session);
+        assert_eq!(server.join().unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F4: a write cut by the timeout must never be followed by another line on the same
+    /// connection (lume-comp would read the halves as one bad line and drop every session).
+    #[test]
+    fn a_failed_write_closes_the_connection_instead_of_gluing_lines() {
+        let dir = std::env::temp_dir().join(format!("lume-sidecar-f4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("sidecar.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut out = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            writeln!(out, r#"{{"ok":true,"session":{START_SESSION}}}"#).unwrap();
+            // A stalled compositor: reads nothing until the client gave up.
+            go_rx.recv().unwrap();
+            let mut rest = Vec::new();
+            std::io::Read::read_to_end(&mut reader, &mut rest).unwrap();
+            rest
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let req = StartRequest {
+            mode: CompMode::Mirror,
+            width: 2560,
+            height: 1600,
+            refresh_mhz: None,
+            scale: None,
+            name: None,
+            side: None,
+            target: Some("HDMI-A-1".into()),
+            resume: None,
+        };
+        let mut session = CompSession::start_with_config(&sock, None, &req, tx).unwrap();
+        let big = "x".repeat(MAX_TEXT);
+        let mut failed = None;
+        for _ in 0..10_000 {
+            if let Err(e) = session.send_text(&big) {
+                failed = Some(e);
+                break;
+            }
+        }
+        let failed = failed.expect("the socket buffer never filled");
+        assert!(failed.contains("connection closed"), "{failed}");
+        // Nothing more goes out, and it says why.
+        let next = session.send_key(&CompKeyMessage {
+            op: "key",
+            id: 3,
+            key: 30,
+            down: true,
+        });
+        assert!(next.unwrap_err().contains("closed"));
+        assert!(session.status().is_err());
+        go_tx.send(()).unwrap();
+        let rest = server.join().unwrap();
+        // The compositor sees the connection end (EOF), never a line after the cut one.
+        let text = String::from_utf8_lossy(&rest);
+        let complete = text.matches('\n').count();
+        assert!(!text.contains("\"op\":\"key\""));
+        assert!(!text.contains("\"op\":\"status\""));
+        assert!(complete >= 1);
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_late_reply_is_not_taken_for_the_next_request() {
+        let dir = std::env::temp_dir().join(format!("lume-sidecar-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("sidecar.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut out = stream.try_clone().unwrap();
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                match req["op"].as_str().unwrap() {
+                    "start" => {
+                        writeln!(out, r#"{{"ok":true,"session":{START_SESSION}}}"#).unwrap();
+                        // A reply nobody is waiting for any more (its request timed out).
+                        writeln!(out, r#"{{"ok":false,"error":"stale"}}"#).unwrap();
+                    }
+                    "status" => {
+                        writeln!(out, r#"{{"ok":true,"sessions":[{MODE_SESSION}]}}"#).unwrap()
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let req = StartRequest {
+            mode: CompMode::Mirror,
+            width: 2560,
+            height: 1600,
+            refresh_mhz: None,
+            scale: None,
+            name: None,
+            side: None,
+            target: Some("HDMI-A-1".into()),
+            resume: None,
+        };
+        let mut session = CompSession::start_with_config(&sock, None, &req, tx).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(session.status().unwrap().len(), 1);
+        drop(session);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A compositor before F25d says nothing about `input`: keys, mouse and text are not sent
+    /// (it would drop the client, with its sessions, for a line it doesn't know).
+    #[test]
+    fn an_older_compositor_gets_no_keyboard_mouse_or_text() {
+        let dir = std::env::temp_dir().join(format!("lume-sidecar-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("sidecar.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let old = START_SESSION.replace(r#","input":["touch","pen","key","pointer","text"]"#, "");
+        assert!(!old.contains("input"));
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut out = stream.try_clone().unwrap();
+            let mut ops = Vec::new();
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let op = req["op"].as_str().unwrap().to_string();
+                if op == "start" {
+                    writeln!(out, r#"{{"ok":true,"session":{old}}}"#).unwrap();
+                }
+                ops.push(op);
+            }
+            ops
+        });
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let req = StartRequest {
+            mode: CompMode::Mirror,
+            width: 2560,
+            height: 1600,
+            refresh_mhz: None,
+            scale: None,
+            name: None,
+            side: None,
+            target: Some("HDMI-A-1".into()),
+            resume: None,
+        };
+        let mut session = CompSession::start_with_config(&sock, None, &req, tx).unwrap();
+        assert!(session.info.input.is_empty());
+        let key = CompKeyMessage {
+            op: "key",
+            id: 3,
+            key: 30,
+            down: true,
+        };
+        session.send_key(&key).unwrap();
+        session.send_text("a").unwrap();
+        let map = ScreenMap::of(&session.info);
+        let click = PointerPacket {
+            kind: PointerKind::ButtonDown,
+            button: 1,
+            x: 0,
+            y: 0,
+            scroll_x: 0,
+            scroll_y: 0,
+        };
+        let msg = PointerState::default().apply(3, &click, &map).unwrap();
+        session.send_pointer(&msg).unwrap();
+        session
+            .send_pen(&CompPenMessage::Leave {
+                op: "pen",
+                id: 3,
+                near: false,
+            })
+            .unwrap();
+        drop(session);
+        assert_eq!(server.join().unwrap(), ["start", "pen"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

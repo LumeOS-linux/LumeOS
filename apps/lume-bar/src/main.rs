@@ -660,14 +660,13 @@ fn settings_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
-/// Zero-polling async inotify watcher on `~/.config/hypr/wallpaper.conf` so Tahoe
+/// Zero-polling async inotify watcher on `~/.config/lumeos/wallpaper.conf` so Tahoe
 /// adaptive ink updates the instant the user switches wallpapers.
 fn wallpaper_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(4, async |mut out| {
         use cosmic::iced::futures::SinkExt;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let home = std::env::var("HOME").unwrap_or_default();
-        let path = PathBuf::from(home).join(".config/hypr/wallpaper.conf");
+        let path = lume_settings_core::wallpapers::state_path();
         tokio::spawn(lume_shell_core::file_watch::watch_to_channel("lume-bar-wallpaper", path, tx, || ()));
         while rx.recv().await.is_some() {
             while rx.try_recv().is_ok() {}
@@ -705,8 +704,7 @@ fn wallpaper_cache_path() -> PathBuf {
 }
 
 fn resolve_active_wallpaper(is_dark_theme: bool) -> Option<String> {
-    let home = std::env::var("HOME").ok()?;
-    let conf_path = PathBuf::from(home).join(".config/hypr/wallpaper.conf");
+    let conf_path = lume_settings_core::wallpapers::state_path();
     let raw = std::fs::read_to_string(&conf_path).ok()?;
     let mut main_wall = String::new();
     let mut light_wall = String::new();
@@ -854,7 +852,7 @@ fn sample_wallpaper_file_with(
     Some((Some(key), dark_top))
 }
 
-/// Resolves the active wallpaper from `~/.config/hypr/wallpaper.conf` and samples
+/// Resolves the active wallpaper from `~/.config/lumeos/wallpaper.conf` and samples
 /// the average perceptual luminance of its top band (`None` if unchanged), using
 /// an on-disk `(path, mtime, size)` cache so startup avoids re-decoding the image.
 fn sample_wallpaper_top_dark(

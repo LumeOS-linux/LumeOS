@@ -423,10 +423,11 @@ fi
 if [[ -n "${LUME_POLKIT_AGENT+x}" ]]; then
     _polkit_candidates=("$LUME_POLKIT_AGENT")
 else
+    # hyprpolkitagent only as the last resort: it belongs to Hyprland.
     _polkit_candidates=(
-        /usr/lib/hyprpolkitagent/hyprpolkitagent
         /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1
         /usr/lib/polkit-kde-authentication-agent-1
+        /usr/lib/hyprpolkitagent/hyprpolkitagent
     )
 fi
 for pa in "${_polkit_candidates[@]}"; do
@@ -436,7 +437,8 @@ for pa in "${_polkit_candidates[@]}"; do
     fi
 done
 
-# 2. Wallpaper (read persisted wallpaper from ~/.config/hypr/wallpaper.conf or ~/.config/lumeos/wallpaper)
+# 2. Wallpaper (read persisted wallpaper from ~/.config/lumeos/wallpaper.conf or ~/.config/lumeos/wallpaper;
+#    the old ~/.config/hypr/wallpaper.conf is copied over once, then left alone)
 _wall_conf_val() {
     local key=$1 file=$2
     awk -v k="$key" '
@@ -457,7 +459,17 @@ _wall_conf_val() {
 }
 WALL=""
 FIT_MODE="cover"
-WALL_CONF="$HOME/.config/hypr/wallpaper.conf"
+WALL_CONF="$HOME/.config/lumeos/wallpaper.conf"
+_LEGACY_WALL_CONF="$HOME/.config/hypr/wallpaper.conf"
+if [[ ! -e "$WALL_CONF" && ! -L "$WALL_CONF" && -f "$_LEGACY_WALL_CONF" ]]; then
+    mkdir -p "$HOME/.config/lumeos" 2>/dev/null || true
+    _wall_tmp="$WALL_CONF.migrate.$$"
+    if cp -- "$_LEGACY_WALL_CONF" "$_wall_tmp" 2>/dev/null; then
+        mv -n -- "$_wall_tmp" "$WALL_CONF" 2>/dev/null || true
+    fi
+    rm -f -- "$_wall_tmp" 2>/dev/null || true
+fi
+[[ -f "$WALL_CONF" ]] || WALL_CONF="$_LEGACY_WALL_CONF"
 if [[ -f "$WALL_CONF" ]]; then
     FIT_MODE=$(_wall_conf_val fit_mode "$WALL_CONF")
     PER_SCHEME=$(_wall_conf_val per_scheme "$WALL_CONF")
@@ -512,9 +524,12 @@ elif command -v cosmic-bg >/dev/null 2>&1; then
     _spawn "$LOGDIR/wallpaper.log" cosmic-bg
 fi
 
-# 3. Idle / suspend daemon (standard Wayland ext-idle-notify-v1)
-if command -v hypridle >/dev/null 2>&1; then
-    _spawn "$LOGDIR/idle.log" hypridle
+# 3. Idle / suspend daemon (standard Wayland ext-idle-notify-v1): LumeOS's own
+#    lume-idle (timeouts from ~/.config/lumeos/idle.toml, ScreenSaver inhibits,
+#    logind Lock / PrepareForSleep), swayidle only when lume-idle is missing.
+#    hypridle belongs to the Hyprland preset and is never started here.
+if command -v lume-idle >/dev/null 2>&1; then
+    _spawn "$LOGDIR/idle.log" lume-idle
 elif command -v swayidle >/dev/null 2>&1; then
     _lock_cmd=""
     if [[ -n "${LUME_LOCK_SESSION+x}" ]]; then

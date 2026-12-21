@@ -319,8 +319,9 @@ impl KeyboardHandler for SctkState {
         _serial: u32,
         modifiers: cctk::sctk::seat::keyboard::Modifiers,
         _raw_modifiers: RawModifiers,
-        _layout: u32,
+        layout: u32,
     ) {
+        crate::platform_specific::wayland::keyboard_layout::set_active(layout);
         let (is_active, my_seat) =
             match self.seats.iter_mut().enumerate().find_map(|(i, s)| {
                 if s.kbd.as_ref() == Some(keyboard) {
@@ -380,6 +381,16 @@ impl KeyboardHandler for SctkState {
                 }
             }
         }
+    }
+
+    fn update_keymap(
+        &mut self,
+        _conn: &cctk::sctk::reexports::client::Connection,
+        _qh: &cctk::sctk::reexports::client::QueueHandle<Self>,
+        _keyboard: &cctk::sctk::reexports::client::protocol::wl_keyboard::WlKeyboard,
+        keymap: cctk::sctk::seat::keyboard::Keymap<'_>,
+    ) {
+        crate::platform_specific::wayland::keyboard_layout::set_keymap(keymap.as_string());
     }
 
     fn repeat_key(

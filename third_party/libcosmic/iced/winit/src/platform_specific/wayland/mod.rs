@@ -2,6 +2,7 @@ pub mod commands;
 pub mod conversion;
 pub(crate) mod event_loop;
 pub(crate) mod handlers;
+pub mod keyboard_layout;
 pub mod keymap;
 pub(crate) mod motion;
 pub mod sctk_event;

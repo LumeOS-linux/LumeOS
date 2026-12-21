@@ -23,6 +23,7 @@ install=lumeos-desktop.install
 backup=(
   'etc/xdg/xdg-desktop-portal/lumeos-portals.conf'
   'etc/xdg/lumeos-mimeapps.list'
+  'etc/pam.d/lume-lock'
 )
 depends=(
   # Compositor & Wayland session runtime
@@ -38,6 +39,8 @@ depends=(
   'pam'
   'polkit-gnome'
   'swaybg'
+  # lume-lock / lume-idle are LumeOS's own; swaylock and swayidle stay as
+  # the fallbacks lume-lock-session and lume-session-comp turn to.
   'swayidle'
   'swaylock'
   'systemd'
@@ -132,9 +135,11 @@ _required_binaries=(
   lume-files
   lume-greeter
   lume-hints
+  lume-idle
   lume-launcher-ui
   lume-launcherd
   lume-launchpad
+  lume-lock
   lume-monitor
   lume-player
   lume-settings
@@ -256,6 +261,12 @@ package() {
   for b in "${_required_binaries[@]}"; do
     install -Dm755 "${srcdir}/target/release/${b}" "${bindir}/${b}"
   done
+
+  # PAM service of the screen locker (lume-lock falls back to swaylock's,
+  # then login's, when this file is missing).
+  if [[ -f packaging/pam/lume-lock ]]; then
+    install -Dm644 packaging/pam/lume-lock "${pkgdir}/etc/pam.d/lume-lock"
+  fi
 
   # 2. Helper scripts under /usr/share/lumeos/scripts and launchers under /usr/bin
   shopt -s nullglob
