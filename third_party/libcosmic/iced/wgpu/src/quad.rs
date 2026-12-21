@@ -306,6 +306,32 @@ impl Batch {
         }
     }
 
+    /// lume: counts the quads and what they cover, shadows included (see
+    /// [`crate::prof`]).
+    pub fn tally(
+        &self,
+        clip: Rectangle,
+        scale: f32,
+        solid: &mut crate::prof::Tally,
+        gradient: &mut crate::prof::Tally,
+    ) {
+        let covered = |q: &Quad| {
+            let blur = q.shadow_blur_radius;
+            Rectangle {
+                x: q.position[0] + q.shadow_offset[0].min(0.0) - blur,
+                y: q.position[1] + q.shadow_offset[1].min(0.0) - blur,
+                width: q.size[0] + q.shadow_offset[0].abs() + 2.0 * blur,
+                height: q.size[1] + q.shadow_offset[1].abs() + 2.0 * blur,
+            }
+        };
+        for s in &self.solids {
+            solid.add(covered(&s.quad), clip, scale);
+        }
+        for g in &self.gradients {
+            gradient.add(covered(&g.quad), clip, scale);
+        }
+    }
+
     pub fn clear(&mut self) {
         self.solids.clear();
         self.gradients.clear();

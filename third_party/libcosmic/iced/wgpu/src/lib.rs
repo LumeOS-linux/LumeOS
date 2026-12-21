@@ -33,6 +33,7 @@ pub mod geometry;
 mod buffer;
 mod color;
 mod engine;
+mod prof;
 mod frame;
 mod quad;
 mod text;
@@ -555,6 +556,13 @@ impl Renderer {
 
         let scale = Transformation::scale(scale_factor as f32);
 
+        let prof_on = prof::on();
+        let skip = *prof::SKIP;
+        let mut prof_frame = prof::Frame {
+            passes: 1,
+            ..prof::Frame::default()
+        };
+
         for layer in self.layers.iter() {
             let Some(physical_bounds) = physical_bounds
                 .intersection(&(layer.bounds * scale_factor as f32))
@@ -566,7 +574,38 @@ impl Renderer {
                 continue;
             };
 
-            if !layer.quads.is_empty() {
+            if prof_on {
+                let s = scale_factor as f32;
+                let clip = layer.bounds;
+                prof_frame.layers += 1;
+                layer.quads.tally(
+                    clip,
+                    s,
+                    &mut prof_frame.solid,
+                    &mut prof_frame.gradient,
+                );
+                text::tally(&layer.text, clip, s, &mut prof_frame.text);
+                #[cfg(any(feature = "svg", feature = "image"))]
+                for image in &layer.images {
+                    prof_frame.image.add(image.bounds(), clip, s);
+                }
+                for instance in &layer.primitives {
+                    prof_frame.shader.add(instance.bounds, clip, s);
+                }
+                if !layer.triangles.is_empty() {
+                    // With MSAA a mesh layer clears, resolves and blits a
+                    // target the size of the window.
+                    prof_frame.mesh.count += 1;
+                    prof_frame.mesh.pixels += if self.engine.triangle_pipeline.has_msaa() {
+                        f64::from(viewport.physical_width())
+                            * f64::from(viewport.physical_height())
+                    } else {
+                        f64::from(physical_bounds.width * physical_bounds.height)
+                    };
+                }
+            }
+
+            if !layer.quads.is_empty() && !skip.quad {
                 let render_span = debug::render(debug::Primitive::Quad);
                 self.quad.render(
                     &self.engine.quad_pipeline,
@@ -580,8 +619,9 @@ impl Renderer {
                 quad_layer += 1;
             }
 
-            if !layer.triangles.is_empty() {
+            if !layer.triangles.is_empty() && !skip.mesh {
                 let _ = ManuallyDrop::into_inner(render_pass);
+                prof_frame.passes += 2;
 
                 let render_span = debug::render(debug::Primitive::Triangle);
                 mesh_layer += self.triangle.render(
@@ -617,7 +657,7 @@ impl Renderer {
                 ));
             }
 
-            if !layer.primitives.is_empty() {
+            if !layer.primitives.is_empty() && !skip.shader {
                 let render_span = debug::render(debug::Primitive::Shader);
 
                 let primitive_storage = self
@@ -679,6 +719,7 @@ impl Renderer {
 
                 if !need_render.is_empty() {
                     let _ = ManuallyDrop::into_inner(render_pass);
+                    prof_frame.passes += 1 + need_render.len();
 
                     for (instance, clip_bounds) in need_render {
                         instance.primitive.render(
@@ -715,7 +756,7 @@ impl Renderer {
             }
 
             #[cfg(any(feature = "svg", feature = "image"))]
-            if !layer.images.is_empty() {
+            if !layer.images.is_empty() && !skip.image {
                 let render_span = debug::render(debug::Primitive::Image);
                 self.image.render(
                     &self.engine.image_pipeline,
@@ -728,7 +769,7 @@ impl Renderer {
                 image_layer += 1;
             }
 
-            if !layer.text.is_empty() {
+            if !layer.text.is_empty() && !skip.text {
                 let render_span = debug::render(debug::Primitive::Text);
                 text_layer += self.text.render(
                     &self.engine.text_pipeline,
@@ -743,6 +784,10 @@ impl Renderer {
         }
 
         let _ = ManuallyDrop::into_inner(render_pass);
+
+        if prof_on {
+            prof_frame.send(viewport.physical_width(), viewport.physical_height());
+        }
 
         debug::layers_rendered(|| {
             self.layers
