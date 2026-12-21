@@ -5,6 +5,7 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.util.Base64
+import android.util.Log
 import androidx.core.content.FileProvider
 import com.lume.connect.shizuku.ILumeClipboardCallback
 import com.lume.connect.shizuku.ShizukuManager
@@ -404,7 +405,10 @@ class LumeConnectionManager(
                 val payload = m.opt("payload")?.toString().orEmpty()
                 if (topic == SidecarHosts.TOPIC) {
                     // Where the desktop's Sidecar listens (F49): no address to type for Wi-Fi.
-                    SidecarHosts.parse(payload, from)?.let { SidecarHosts.accept(context, it) }
+                    SidecarHosts.parse(payload, from)?.let {
+                        SidecarHosts.accept(context, it)
+                        Log.i("LumeConnection", "Sidecar of $from listens on ${it.hosts.joinToString()} :${it.port}")
+                    }
                 }
                 _busEvents.tryEmit(IncomingBusEvent(from, topic, payload))
             }
