@@ -37,6 +37,8 @@ depends=(
   'libxkbcommon'
   'mesa'
   'pam'
+  # lume-polkit-agent is the password prompt; polkit-gnome the fallback
+  # lume-session-comp starts when it cannot register.
   'polkit-gnome'
   'swaybg'
   # lume-lock / lume-idle are LumeOS's own; swaylock and swayidle stay as
@@ -142,6 +144,7 @@ _required_binaries=(
   lume-lock
   lume-monitor
   lume-player
+  lume-polkit-agent
   lume-settings
   lume-term
   lume-viewer
