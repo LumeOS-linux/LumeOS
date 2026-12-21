@@ -74,6 +74,14 @@ impl Logind {
             .ok()
     }
 
+    /// The session's LockedHint: the compositor sets it once a lock client
+    /// has the screen locked.
+    pub async fn locked_hint(&self) -> bool {
+        let Some(path) = self.session_path().await else { return false };
+        let Ok(p) = zbus::Proxy::new(&self.conn, DEST, path, SESSION).await else { return false };
+        p.get_property::<bool>("LockedHint").await.unwrap_or(false)
+    }
+
     /// Someone holds a logind lock on "idle" (systemd-inhibit --what=idle).
     pub async fn idle_blocked(&self) -> bool {
         let Ok(mgr) = self.manager().await else { return false };

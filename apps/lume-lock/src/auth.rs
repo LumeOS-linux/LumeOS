@@ -4,13 +4,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 
+use zeroize::Zeroizing;
+
 use crate::{pam, wallpaper};
 
 /// PAM services in order. `lume-lock` is installed by the package
-/// (`auth include login`, like swaylock's); without it the lock falls back
-/// to swaylock's file and then to `login` itself, so a missing file never
-/// leaves the session impossible to unlock.
-pub const PAM_SERVICES: &[&str] = &["lume-lock", "swaylock", "login"];
+/// (`auth` and `account` from login); without it the lock uses `login`
+/// itself, so a missing file never leaves the session impossible to unlock.
+/// Not swaylock's file: it has no `account` line (swaylock never checks the
+/// account), and lume-lock does, so through it the right password would be
+/// refused by /etc/pam.d/other.
+pub const PAM_SERVICES: &[&str] = &["lume-lock", "login"];
 
 /// The services to try, given what `/etc/pam.d` has.
 pub fn services_in(pam_dir: &Path) -> Vec<String> {
@@ -19,7 +23,8 @@ pub fn services_in(pam_dir: &Path) -> Vec<String> {
 
 /// Checks the password on a blocking worker: PAM's fail delay (2 s and
 /// more after a wrong password) never stops the screen from drawing.
-pub async fn authenticate(username: String, password: String) -> Result<(), String> {
+/// The password is wiped when the worker is done with it.
+pub async fn authenticate(username: String, password: Zeroizing<String>) -> Result<(), String> {
     static WARN: Once = Once::new();
     let services = services_in(Path::new("/etc/pam.d"));
     if services.first().map(String::as_str) != Some("lume-lock") {
@@ -88,8 +93,9 @@ mod tests {
         let d = tmp("pam");
         std::fs::write(d.join("login"), "auth include system-local-login\n").unwrap();
         assert_eq!(services_in(&d), vec!["login".to_string()]);
+        // swaylock's file has no account stack: never used.
         std::fs::write(d.join("swaylock"), "auth include login\n").unwrap();
-        assert_eq!(services_in(&d), vec!["swaylock".to_string(), "login".to_string()]);
+        assert_eq!(services_in(&d), vec!["login".to_string()]);
         std::fs::write(d.join("lume-lock"), "auth include login\n").unwrap();
         assert_eq!(services_in(&d)[0], "lume-lock");
         let empty = tmp("pam-empty");
@@ -100,7 +106,12 @@ mod tests {
     #[test]
     fn packaged_pam_file_matches_the_service_name() {
         let f = include_str!("../../../packaging/pam/lume-lock");
-        assert!(f.contains("auth") && f.contains("include") && f.contains("login"));
+        let rules: Vec<Vec<&str>> =
+            f.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(|l| l.split_whitespace().collect()).collect();
+        // pam_acct_mgmt runs after the password: without an account rule
+        // PAM uses /etc/pam.d/other (pam_deny) and nothing ever unlocks.
+        assert!(rules.contains(&vec!["auth", "include", "login"]), "{rules:?}");
+        assert!(rules.contains(&vec!["account", "include", "login"]), "{rules:?}");
     }
 
     #[test]

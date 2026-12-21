@@ -1223,8 +1223,9 @@ printf "%s\\n" "$1"
     # Without lume-idle and swayidle, hypridle is still never started.
     (li_bin / "lume-idle").unlink()
     (li_bin / "swayidle").unlink()
+    (li_rec / "idle").unlink()
     subprocess.run([str(li_inner)], env=li_env, capture_output=True, text=True, timeout=5, check=True, preexec_fn=reset_signals)
-    assert (li_rec / "idle").read_text().splitlines() == ["lume-idle "], (li_rec / "idle").read_text()
+    assert not (li_rec / "idle").exists(), (li_rec / "idle").read_text()
     print("[OK] lume-idle preferred over swayidle; hypridle never started; wallpaper.conf migrated to ~/.config/lumeos once")
 
     # 11d. LUMEOS_SCRIPTS_DIR fallback to /usr/local/share/lumeos/scripts when ~/.local scripts absent

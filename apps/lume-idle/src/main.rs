@@ -111,17 +111,36 @@ pub fn source_in(dir: &Path) -> Source {
     if lume_settings_core::power::battery_dir().is_some() { Source::Battery } else { Source::Ac }
 }
 
-fn shell(cmd: &str) -> Option<Child> {
-    if cmd.trim().is_empty() {
+/// Characters that make a command shell syntax (pipes, lists,
+/// redirections, quotes, expansions, globs, `VAR=value`, `~`, comments).
+const SHELL_SYNTAX: &[char] = &[
+    '|', '&', ';', '<', '>', '(', ')', '$', '`', '\\', '"', '\'', '*', '?', '[', ']', '{', '}', '~', '#', '=', '%', '!', '\n',
+];
+
+/// How a command of idle.toml runs. A plain `program arg arg` runs as argv,
+/// with no shell in between; only a command written in shell syntax goes
+/// through `sh -c` (it is the user's own file, and that is what they wrote).
+fn command(cmd: &str) -> Option<Command> {
+    let cmd = cmd.trim();
+    if cmd.is_empty() {
         return None;
     }
-    Command::new("sh")
-        .arg("-c")
-        .arg(cmd)
-        .stdin(std::process::Stdio::null())
-        .spawn()
-        .inspect_err(|e| eprintln!("lume-idle: {cmd}: {e}"))
-        .ok()
+    let mut c = if cmd.contains(SHELL_SYNTAX) {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(cmd);
+        c
+    } else {
+        let mut words = cmd.split_whitespace();
+        let mut c = Command::new(words.next()?);
+        c.args(words);
+        c
+    };
+    c.stdin(std::process::Stdio::null());
+    Some(c)
+}
+
+fn shell(cmd: &str) -> Option<Child> {
+    command(cmd)?.spawn().inspect_err(|e| eprintln!("lume-idle: {cmd}: {e}")).ok()
 }
 
 /// Runs `cmd` and reaps it in the background.
@@ -146,6 +165,12 @@ struct Daemon {
     screens_off: bool,
     lock_child: Option<Child>,
     sleep_delay: Option<zbus::zvariant::OwnedFd>,
+    /// A timeout fired while a logind "idle" lock was held: its notification
+    /// stays idle until input, so it is re-armed once the lock goes.
+    skipped_for_logind: bool,
+    /// Between PrepareForSleep(true) and (false): the sleep delay lock was
+    /// let go on purpose, and logind refuses a new one until wake-up.
+    sleeping: bool,
 }
 
 impl Daemon {
@@ -215,7 +240,8 @@ impl Daemon {
             && let Some(l) = &self.logind
             && l.idle_blocked().await
         {
-            eprintln!("lume-idle: a logind idle lock is held; skipping {:?}", slot.kind);
+            eprintln!("lume-idle: a logind idle lock is held; skipping {:?} (re-armed when it goes)", slot.kind);
+            self.skipped_for_logind = true;
             return;
         }
         match slot.kind {
@@ -248,11 +274,27 @@ impl Daemon {
         self.screens(true);
     }
 
+    /// Periodic chores: re-arm after a logind idle lock went away, and
+    /// retry the sleep delay lock if taking it failed.
+    async fn tick(&mut self) {
+        let Some(l) = self.logind.clone() else { return };
+        if self.skipped_for_logind && !l.idle_blocked().await {
+            eprintln!("lume-idle: the logind idle lock went away: timeouts re-armed");
+            self.skipped_for_logind = false;
+            self.arm();
+        }
+        if self.sleep_delay.is_none() && !self.sleeping {
+            self.sleep_delay = l.sleep_delay().await;
+        }
+    }
+
     async fn before_sleep(&mut self) {
         eprintln!("lume-idle: going to sleep: locking first");
+        self.sleeping = true;
+        let deadline = tokio::time::Instant::now() + BEFORE_SLEEP_MAX;
         let cmd = self.cfg.before_sleep_cmd.clone();
         if let Some(mut child) = shell(&cmd) {
-            match tokio::time::timeout(BEFORE_SLEEP_MAX, child.wait()).await {
+            match tokio::time::timeout_at(deadline, child.wait()).await {
                 Ok(Ok(st)) if !st.success() => eprintln!("lume-idle: before_sleep_cmd exited {st}"),
                 Ok(_) => {}
                 Err(_) => {
@@ -263,12 +305,32 @@ impl Daemon {
                 }
             }
         }
+        // A lock command may return before the screen is locked
+        // (`loginctl lock-session` only asks, and the Lock it sends is ours
+        // to answer, which this loop would hold up): when the session is
+        // not locked yet, lume-idle runs its own lock command, and sleep
+        // waits for the session's LockedHint, up to the same cap.
+        if cmd.contains("lock")
+            && let Some(l) = self.logind.clone()
+        {
+            if !l.locked_hint().await {
+                self.lock();
+            }
+            while !l.locked_hint().await {
+                if tokio::time::Instant::now() >= deadline {
+                    eprintln!("lume-idle: the session is still not locked after {BEFORE_SLEEP_MAX:?}; letting sleep go on");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
         // Sleep may go on now.
         self.sleep_delay = None;
     }
 
     async fn after_sleep(&mut self) {
         eprintln!("lume-idle: woke up");
+        self.sleeping = false;
         self.screens_off = true;
         self.screens(true);
         fire(&self.cfg.after_sleep_cmd.clone());
@@ -371,7 +433,11 @@ async fn main() {
         screens_off: false,
         lock_child: None,
         sleep_delay,
+        skipped_for_logind: false,
+        sleeping: false,
     };
+    let mut chores = tokio::time::interval(Duration::from_secs(5));
+    chores.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     d.set_config(cfg);
     let settings = store::default_path();
     d.set_always_active(always_active(&settings)).await;
@@ -442,6 +508,7 @@ async fn main() {
                 }
                 d.set_always_active(always_active(&settings)).await;
             }
+            _ = chores.tick(), if d.skipped_for_logind || (d.sleep_delay.is_none() && d.logind.is_some() && !d.sleeping) => d.tick().await,
             _ = term.recv() => break,
             _ = int.recv() => break,
         }
@@ -459,6 +526,21 @@ mod tests {
 
     fn cfg(lock: i64, dpms: i64, bat: i64, ac: i64) -> Config {
         Config { idle: Idle { lock, dpms, suspend_battery: bat, suspend_ac: ac }, ..Config::default() }
+    }
+
+    #[test]
+    fn plain_commands_run_without_a_shell() {
+        let c = command("lume-lock-session --now --detach").unwrap();
+        assert_eq!(c.as_std().get_program(), "lume-lock-session");
+        assert_eq!(c.as_std().get_args().collect::<Vec<_>>(), ["--now", "--detach"]);
+        let c = command("  brightnessctl -s set 10 ").unwrap();
+        assert_eq!(c.as_std().get_program(), "brightnessctl");
+        // Shell syntax is the user's choice: it goes through sh.
+        for cmd in ["pidof x || lock", "notify-send 'a b'", "echo $HOME", "FOO=1 cmd", "cmd > /tmp/f"] {
+            let c = command(cmd).unwrap();
+            assert_eq!(c.as_std().get_program(), "sh", "{cmd}");
+        }
+        assert!(command("   ").is_none());
     }
 
     #[test]

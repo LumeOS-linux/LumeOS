@@ -34,6 +34,7 @@ mod wallpaper;
 
 mod auth;
 mod cli;
+mod layout;
 mod ready;
 mod style;
 
@@ -59,6 +60,7 @@ use cosmic::iced::widget::{column, row, stack};
 use cosmic::iced::{self, Alignment, ContentFit, Event, Length, Padding, Subscription, keyboard, mouse, window};
 use cosmic::widget::{self, container, image, svg, text};
 use cosmic::{Application, Element, executor};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::cli::Flags;
 use crate::power::SystemStatus;
@@ -70,6 +72,9 @@ const APP_ID: &str = "dev.lumeos.Lock";
 /// Process exit code once the event loop ends: 0 = unlocked (or the
 /// compositor ended the lock), 1 = the lock was never granted.
 static EXIT_CODE: AtomicI32 = AtomicI32::new(1);
+/// How long the compositor has to confirm the lock before lume-lock gives
+/// up (a compositor without ext-session-lock-v1 never answers).
+const LOCK_CONFIRM_MAX: Duration = Duration::from_secs(10);
 
 static PASSWORD_INPUT_ID: LazyLock<widget::Id> = LazyLock::new(widget::Id::unique);
 
@@ -130,11 +135,31 @@ impl ClockSnapshot {
     }
 }
 
+/// What the password field holds after a keystroke: wiped when dropped, and
+/// never printed (Message is Debug).
+#[derive(Clone)]
+struct Typed(Zeroizing<String>);
+
+impl std::fmt::Debug for Typed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Typed(..)")
+    }
+}
+
+/// Clears the password and overwrites its bytes (String::clear keeps them).
+fn wipe_password(password: &mut Zeroizing<String>) {
+    password.zeroize();
+}
+
 #[derive(Debug, Clone)]
 enum Message {
     ClockTick,
     SpinnerTick,
-    PasswordChanged(String),
+    PasswordChanged(Typed),
+    /// Pasting (Ctrl+V, Shift+Insert, a drop) into the password: ignored.
+    PasteRefused,
+    /// No `locked` from the compositor in time (no ext-session-lock-v1).
+    LockTimeout,
     Submit,
     AuthFinished(Result<(), String>),
     CapsLock(bool),
@@ -171,7 +196,9 @@ struct LockApp {
     avatar: Option<image::Handle>,
     wallpaper: Option<image::Handle>,
 
-    password: String,
+    password: Zeroizing<String>,
+    /// The active keyboard layout ("BR"), when the keymap says.
+    layout: Option<String>,
     authenticating: bool,
     spinner_phase: u8,
     error_message: Option<String>,
@@ -207,6 +234,11 @@ impl LockApp {
         }
     }
 
+    fn refresh_layout(&mut self) {
+        let (keymap, group) = cosmic::iced::platform_specific::shell::wayland::keyboard_layout::current();
+        self.layout = layout::label(&keymap, group);
+    }
+
     fn switch_active_surface(&mut self, target: window::Id) -> Task<Message> {
         if self.active_surface == Some(target) || !self.surface_to_output.contains_key(&target) {
             return Task::none();
@@ -222,6 +254,8 @@ impl LockApp {
             return Task::none();
         }
         let username = self.user.username.clone();
+        // Moved to the PAM worker, which wipes it when done; the field is
+        // left empty.
         let password = std::mem::take(&mut self.password);
         self.error_message = None;
         self.authenticating = true;
@@ -385,7 +419,7 @@ impl LockApp {
 
         let busy = self.authenticating || self.unlocking;
         let placeholder = if busy { "Verifying…" } else { "Enter Password" };
-        let mut input = widget::TextInput::new(placeholder, &self.password)
+        let mut input = widget::TextInput::new(placeholder, self.password.as_str())
             .id(PASSWORD_INPUT_ID.clone())
             .password()
             .width(Length::Fill)
@@ -393,7 +427,16 @@ impl LockApp {
             .padding([8, 12])
             .style(frosted_input_style());
         if !busy {
-            input = input.on_input(Message::PasswordChanged).on_submit(|_| Message::Submit);
+            // No paste into the password of a locked session: on_paste
+            // takes over Ctrl+V / Shift+Insert / drops, and its message
+            // leaves the field as it was.
+            input = input
+                .on_input(|v| Message::PasswordChanged(Typed(Zeroizing::new(v))))
+                .on_paste(|mut v| {
+                    v.zeroize();
+                    Message::PasteRefused
+                })
+                .on_submit(|_| Message::Submit);
         }
 
         let submit_control: Element<'_, Message> = if busy {
@@ -432,8 +475,17 @@ impl LockApp {
             widget::Space::new().width(0).height(0).into()
         };
 
+        let layout_tag: Element<'_, Message> = match &self.layout {
+            Some(l) => container(text(l.as_str()).size(11.0).font(semibold_font()).class(white_text(0.7)))
+                .height(28)
+                .padding([0, 2])
+                .align_y(Vertical::Center)
+                .into(),
+            None => widget::Space::new().width(0).height(0).into(),
+        };
+
         let has_error = self.error_message.is_some();
-        let password_pill = container(row![input, caps, submit_control].spacing(4).align_y(Alignment::Center))
+        let password_pill = container(row![input, layout_tag, caps, submit_control].spacing(4).align_y(Alignment::Center))
             .width(272)
             .height(40)
             .padding(Padding { top: 0.0, right: 6.0, bottom: 0.0, left: 8.0 })
@@ -497,7 +549,8 @@ impl Application for LockApp {
             user,
             avatar: None,
             wallpaper: None,
-            password: String::new(),
+            password: Zeroizing::new(String::new()),
+            layout: None,
             authenticating: false,
             spinner_phase: 0,
             error_message: None,
@@ -509,7 +562,8 @@ impl Application for LockApp {
         // Lock first: images decode on a worker while the lock is taken, so
         // a suspend never waits on a wallpaper decode.
         let images = app.load_images(flags.wallpaper);
-        (app, Task::batch([request_session_lock(), images]))
+        let timeout = Task::perform(tokio::time::sleep(LOCK_CONFIRM_MAX), |_| cosmic::Action::App(Message::LockTimeout));
+        (app, Task::batch([request_session_lock(), images, timeout]))
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
@@ -554,6 +608,7 @@ impl Application for LockApp {
                 if now != self.clock {
                     self.clock = now;
                 }
+                self.refresh_layout();
                 self.status_poll_counter = self.status_poll_counter.wrapping_add(1);
                 if self.status_poll_counter.is_multiple_of(30) {
                     self.system_status = SystemStatus::read();
@@ -564,17 +619,27 @@ impl Application for LockApp {
                 self.spinner_phase = self.spinner_phase.wrapping_add(1);
                 Task::none()
             }
-            Message::PasswordChanged(val) => {
+            Message::PasswordChanged(Typed(val)) => {
+                // The old value is wiped as it is dropped.
                 self.password = val;
                 self.error_message = None;
                 Task::none()
             }
+            Message::PasteRefused => Task::none(),
+            Message::LockTimeout => {
+                if self.locked {
+                    return Task::none();
+                }
+                eprintln!("lume-lock: the compositor never confirmed the lock (no ext-session-lock-v1?)");
+                self.exit_with(1)
+            }
             Message::CapsLock(on) => {
                 self.caps_lock = on;
+                self.refresh_layout();
                 Task::none()
             }
             Message::ClearInput => {
-                self.password.clear();
+                wipe_password(&mut self.password);
                 self.error_message = None;
                 widget::text_input::focus(PASSWORD_INPUT_ID.clone())
             }
@@ -594,7 +659,7 @@ impl Application for LockApp {
             Message::AuthFinished(Err(err)) => {
                 eprintln!("lume-lock: authentication failed: {err}");
                 self.authenticating = false;
-                self.password.clear();
+                wipe_password(&mut self.password);
                 self.error_message = Some(err);
                 widget::text_input::focus(PASSWORD_INPUT_ID.clone())
             }
@@ -679,5 +744,27 @@ impl Application for LockApp {
 
     fn view_window(&self, id: window::Id) -> Element<'_, Self::Message> {
         self.render_monitor_view(self.active_surface == Some(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearing_the_password_overwrites_its_bytes() {
+        let mut pw = Zeroizing::new(String::with_capacity(32));
+        pw.push_str("hunter2");
+        let at = pw.as_ptr();
+        wipe_password(&mut pw);
+        assert!(pw.is_empty());
+        // Same allocation (capacity kept): the bytes are zero, not just cut off.
+        assert!(unsafe { std::slice::from_raw_parts(at, 7) }.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn typed_password_is_never_printed() {
+        let m = Message::PasswordChanged(Typed(Zeroizing::new("hunter2".into())));
+        assert!(!format!("{m:?}").contains("hunter2"));
     }
 }

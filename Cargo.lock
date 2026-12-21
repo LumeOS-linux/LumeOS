@@ -5779,6 +5779,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "zbus 5.19.0",
+ "zeroize",
 ]
 
 [[package]]

@@ -321,7 +321,10 @@ pub fn from_hypridle(conf: &str, store_idle: Option<Idle>) -> Config {
         }
         match k.as_str() {
             "lock_cmd" if !is_hypr_lock(v) && !v.is_empty() => cfg.lock_cmd = v.clone(),
-            "before_sleep_cmd" if !v.contains("hypr") && !v.contains("lock.sh") && !v.is_empty() => {
+            // `loginctl lock-session` only asks for a lock and returns at
+            // once: kept, sleep could start before the screen is locked.
+            // Any old lock command becomes lume-idle's own lock.
+            "before_sleep_cmd" if !is_hypr_lock(v) && !v.contains("hypr") && !v.is_empty() => {
                 cfg.before_sleep_cmd = v.clone()
             }
             "after_sleep_cmd" if !v.contains("dpms on") && !v.contains("hyprctl") => cfg.after_sleep_cmd = v.clone(),
@@ -359,8 +362,14 @@ pub fn load_or_create(store_idle: Option<Idle>) -> (Result<Config, String>, Orig
 }
 
 pub fn load_or_create_at(path: &Path, legacy: &Path, store_idle: Option<Idle>) -> (Result<Config, String>, Origin) {
-    if let Ok(s) = std::fs::read_to_string(path) {
-        return (parse(&s), Origin::File);
+    match std::fs::read_to_string(path) {
+        Ok(s) => return (parse(&s), Origin::File),
+        // There but unreadable (permissions, a dangling link): never
+        // overwritten with a fresh one.
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound || path.is_symlink() => {
+            return (Err(format!("{}: {e}", path.display())), Origin::File);
+        }
+        Err(_) => {}
     }
     let (cfg, origin) = match std::fs::read_to_string(legacy) {
         Ok(conf) => (from_hypridle(&conf, store_idle), Origin::MigratedHypridle),
@@ -434,6 +443,33 @@ listener {
         // settings.json wins for the timeouts when it has them.
         let s = Idle { lock: 10, dpms: 0, suspend_battery: 30, suspend_ac: 60 };
         assert_eq!(from_hypridle(LEGACY, Some(s)).idle, s);
+    }
+
+    #[test]
+    fn an_unreadable_idle_toml_is_not_overwritten() {
+        let d = std::env::temp_dir().join(format!("lume-idle-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // A directory where the file should be: reading fails, not NotFound.
+        let path = d.join("idle.toml");
+        std::fs::create_dir_all(&path).unwrap();
+        let (cfg, origin) = load_or_create_at(&path, &d.join("none.conf"), None);
+        assert!(cfg.is_err() && origin == Origin::File);
+        assert!(path.is_dir());
+        // A dangling link is left alone too.
+        let link = d.join("link.toml");
+        std::os::unix::fs::symlink(d.join("gone"), &link).unwrap();
+        assert!(load_or_create_at(&link, &d.join("none.conf"), None).0.is_err());
+        assert!(!d.join("gone").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn lock_session_before_sleep_becomes_a_real_lock() {
+        let cfg = from_hypridle("general {\n    before_sleep_cmd = loginctl lock-session  # lock before suspend\n}\n", None);
+        assert_eq!(cfg.before_sleep_cmd, DEFAULT_LOCK_CMD);
+        let cfg = from_hypridle("general {\n    before_sleep_cmd = loginctl lock-session\n    lock_cmd = mylock\n}\n", None);
+        assert_eq!(cfg.before_sleep_cmd, "mylock");
     }
 
     #[test]

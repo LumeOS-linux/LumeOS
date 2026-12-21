@@ -170,9 +170,24 @@ impl Idle {
     }
 }
 
-/// Whether lume-idle runs.
+/// The pids of this user's processes named `name` (by /proc/*/comm).
+fn own_processes(name: &str) -> Vec<i32> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { libc::getuid() };
+    let Ok(rd) = std::fs::read_dir("/proc") else { return Vec::new() };
+    rd.flatten()
+        .filter_map(|e| {
+            let pid = e.file_name().to_string_lossy().parse::<i32>().ok()?;
+            let ours = std::fs::metadata(e.path()).is_ok_and(|m| m.uid() == uid);
+            let named = std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == name);
+            (ours && named).then_some(pid)
+        })
+        .collect()
+}
+
+/// Whether this user's lume-idle runs (another user's does not count).
 pub fn lume_idle_running() -> bool {
-    process_running("lume-idle")
+    !own_processes("lume-idle").is_empty()
 }
 
 /// The timeouts in `idle.toml` (created on first use, like lume-idle does).
@@ -196,22 +211,27 @@ pub fn sync_idle(idle: Idle) -> std::io::Result<()> {
 /// SIGHUP to this user's lume-idle: it rereads `idle.toml` and
 /// `always_active` (it also watches both files; this is the explicit nudge).
 pub fn reload_lume_idle() {
-    use std::os::unix::fs::MetadataExt;
-    let uid = unsafe { libc::getuid() };
-    let Ok(rd) = std::fs::read_dir("/proc") else { return };
-    for e in rd.flatten() {
-        let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else { continue };
-        let is_ours = std::fs::metadata(e.path()).is_ok_and(|m| m.uid() == uid);
-        let is_idle = std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == "lume-idle");
-        if is_ours && is_idle {
-            unsafe { libc::kill(pid, libc::SIGHUP) };
-        }
+    for pid in own_processes("lume-idle") {
+        unsafe { libc::kill(pid, libc::SIGHUP) };
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_processes_are_only_this_users() {
+        // This test process: ours, by its comm name.
+        let comm = std::fs::read_to_string("/proc/self/comm").unwrap();
+        let me = std::process::id() as i32;
+        assert!(own_processes(comm.trim()).contains(&me));
+        // pid 1 runs as root: never listed for an unprivileged user.
+        if unsafe { libc::getuid() } != 0 {
+            let init = std::fs::read_to_string("/proc/1/comm").unwrap_or_default();
+            assert!(!own_processes(init.trim()).contains(&1));
+        }
+    }
 
     #[test]
     fn battery_from_sysfs() {

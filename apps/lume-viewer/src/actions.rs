@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Actions on the current image: copy to the clipboard, set as wallpaper
-//! (via the shell's `wallpaper.sh save`), move to the trash (with an Undo
+//! (`lume_settings_core::wallpapers::save_wallpaper`), move to the trash (with an Undo
 //! toast), and the single-slot toast overlay.
 
 use std::collections::HashSet;
