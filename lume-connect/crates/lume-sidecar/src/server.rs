@@ -23,8 +23,8 @@ use tracing::{debug, info, warn};
 use crate::capture::{CapturedFrame, OutputCapturer};
 use crate::dmabuf;
 use crate::encoder::{
-    EncodedUnit, IDLE_IDR_MIN_QUIET, IdrGate, SharedFrame, SoftwareEncoderPref, VideoEncoder,
-    idle_idr_wait, pull_unit_from_sink,
+    EncodedUnit, IDLE_IDR_MIN_QUIET, IdrGate, NO_GPU_ENCODER, SharedFrame, SoftwareEncoderPref,
+    VideoEncoder, idle_idr_wait, pull_unit_from_sink,
 };
 use crate::ext_capture;
 use crate::ext_shm::LatestFrameSlot;
@@ -417,9 +417,34 @@ async fn handle_client(
         VideoPathMode::Software(pref) => {
             VideoEncoder::pick_software_codec(&hello.preferred_codecs, pref)
         }
-        VideoPathMode::Normal | VideoPathMode::Off => {
-            VideoEncoder::pick_codec(&hello.preferred_codecs)
+        VideoPathMode::Off => {
+            VideoEncoder::pick_codec(&hello.preferred_codecs).unwrap_or(SidecarCodec::H264)
         }
+        // Video only on the GPU: without a GPU encoder, a clear refusal on the tablet and the PC
+        // instead of a CPU encoder that cannot hold the frame rate.
+        VideoPathMode::Normal => match VideoEncoder::pick_codec(&hello.preferred_codecs) {
+            Some(c) => c,
+            None => {
+                warn!(%peer, "{NO_GPU_ENCODER}");
+                tell_pc("Sidecar não abriu", NO_GPU_ENCODER);
+                let reject = ServerHello {
+                    ok: false,
+                    session_id: String::new(),
+                    codec: SidecarCodec::H264,
+                    width: 0,
+                    height: 0,
+                    fps: 0,
+                    scale: 1.0,
+                    output_name: String::new(),
+                    error: Some(NO_GPU_ENCODER.to_string()),
+                };
+                if let Ok(raw) = serde_json::to_vec(&reject) {
+                    let _ = write_frame(&mut writer, FrameType::ServerHello, 0, &raw).await;
+                    let _ = writer.flush().await;
+                }
+                return Err(NO_GPU_ENCODER.to_string());
+            }
+        },
     };
 
     info!(
@@ -544,15 +569,29 @@ async fn handle_client(
         VideoPathMode::Software(pref) => Some(pref),
         _ => None,
     };
-    let video_shm = sw_pref.is_some() && display.comp.is_some();
+    let under_lume_comp = display.comp.is_some();
     if video_off {
         warn!("LUME_SIDECAR_VIDEO=off: no video for this session");
     }
     if let Some(pref) = sw_pref {
-        warn!(?pref, shm = video_shm, "software video encoding active (LUME_SIDECAR_SWENC / LUME_SIDECAR_VIDEO=shm)");
+        warn!(?pref, shm = under_lume_comp, "software video encoding active (LUME_SIDECAR_SWENC / LUME_SIDECAR_VIDEO=shm)");
     }
-    let use_ext_capture = !video_off && sw_pref.is_none() && ext_capture::is_available();
-    let use_dmabuf = !video_off && sw_pref.is_none() && !use_ext_capture && dmabuf::is_available();
+    let use_ext_capture = !video_off && sw_pref.is_none() && ext_capture::is_available(codec);
+    // wf-recorder speaks `zwlr_screencopy`, which lume-comp does not have.
+    let use_dmabuf = !video_off
+        && sw_pref.is_none()
+        && !use_ext_capture
+        && !under_lume_comp
+        && dmabuf::is_available();
+    // Under lume-comp the frames come through `ext_image_copy_capture` in shared memory
+    // whenever the zero-copy path is out (software test mode, or no `va` element for `codec`).
+    let video_shm = under_lume_comp && !use_ext_capture;
+    if under_lume_comp && !use_ext_capture && !video_off && sw_pref.is_none() {
+        warn!(
+            ?codec,
+            "zero-copy capture unavailable for this codec; frames go through shared memory to the GPU encoder"
+        );
+    }
     let (wake_tx, _wake_rx) = watch::channel(0u64);
     let idr_gate = Arc::new(IdrGate::default());
     let mut keep_au_tx: Option<mpsc::Sender<EncodedUnit>> = None;
@@ -580,6 +619,7 @@ async fn handle_client(
                         stop_bg.clone(),
                     ) {
                         warn!(error = %e, "native ext_image_copy_capture DMA-BUF pipeline failed");
+                        tell_pc("Sidecar sem vídeo", &format!("A captura e codificação na placa falhou: {e}"));
                         stop_bg.store(true, Ordering::Relaxed);
                     }
                 })
@@ -604,6 +644,7 @@ async fn handle_client(
             .await
             {
                 warn!(error = %e, "DMA-BUF capture pipeline failed");
+                tell_pc("Sidecar sem vídeo", &format!("A captura e codificação na placa falhou: {e}"));
                 stop_bg.store(true, Ordering::Relaxed);
             }
         }));
@@ -910,7 +951,12 @@ async fn handle_client(
                     let nw = r.width.clamp(480, 3840) & !1;
                     let nh = r.height.clamp(480, 3840) & !1;
                     let nfps = r.fps.unwrap_or(display.fps).clamp(24, 120);
-                    let nscale = r.scale.unwrap_or(display.scale).clamp(0.5, 3.0);
+                    // No scale asked: the one for the new size (2 at 2560x1600, 1.5 at 1920x1200),
+                    // so the desktop keeps the same area and only gets sharper.
+                    let nscale = r
+                        .scale
+                        .filter(|s| *s >= 0.5 && *s <= 3.0)
+                        .unwrap_or_else(|| recommended_scale(nw, nh, 0));
                     let result = display.reconfigure(nw, nh, nfps, nscale).await;
                     if let Some(comp) = &display.comp {
                         // lume-comp let go of what was down as soon as it got the `mode`, whether
@@ -925,6 +971,8 @@ async fn handle_client(
                         Err(e) => warn!(error = %e, "failed to resize virtual display"),
                         Ok(()) => {
                             let _ = ctrl_tx.send(ControlCmd::Reconfigure { fps: nfps });
+                            // File work off the async thread: the session loop never waits on disk.
+                            tokio::task::spawn_blocking(move || remember_size(nw, nh, nscale));
                         }
                     }
                 }
@@ -1021,6 +1069,19 @@ fn next_monotonic_pts_us(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Rebuilds after a refused frame are fine once in a while; this many in a row means the
+/// encoder will not take frames at all.
+const MAX_PUSH_FAILURES: u32 = 5;
+
+fn give_up_encoding(err: &str, stop: &AtomicBool) {
+    warn!(error = %err, failures = MAX_PUSH_FAILURES, "encoder keeps refusing frames; ending the session");
+    tell_pc(
+        "Sidecar sem vídeo",
+        &format!("A placa recusou {MAX_PUSH_FAILURES} quadros seguidos: {err}"),
+    );
+    stop.store(true, Ordering::Relaxed);
+}
+
 fn encode_worker(
     codec: SidecarCodec,
     software_pref: Option<SoftwareEncoderPref>,
@@ -1040,6 +1101,8 @@ fn encode_worker(
     let mut pull_join: Option<std::thread::JoinHandle<()>> = None;
     let mut push_times: Arc<StdMutex<VecDeque<(u64, Instant)>>> =
         Arc::new(StdMutex::new(VecDeque::with_capacity(16)));
+    // Frames the encoder refused in a row; past the limit the session ends with the reason.
+    let mut push_failures: u32 = 0;
 
     let stop_puller = |pstop: &mut Option<Arc<AtomicBool>>,
                        pjoin: &mut Option<std::thread::JoinHandle<()>>| {
@@ -1133,7 +1196,13 @@ fn encode_worker(
                     last_frame = None;
                     last_pushed = None;
                     last_real_frame_at = None;
+                    push_failures += 1;
+                    if push_failures >= MAX_PUSH_FAILURES {
+                        give_up_encoding(&e, &stop);
+                        break;
+                    }
                 } else {
+                    push_failures = 0;
                     last_pushed = Some((pts_us, now));
                 }
             }
@@ -1147,7 +1216,7 @@ fn encode_worker(
         };
         if need_new {
             stop_puller(&mut pull_stop, &mut pull_join);
-            encoder = None;
+            drop(encoder.take());
             last_pushed = None;
             let built = match software_pref {
                 Some(pref) => VideoEncoder::new_software(
@@ -1254,9 +1323,11 @@ fn encode_worker(
                     encoder = Some(enc);
                 }
                 Err(e) => {
+                    // No CPU fallback: the session ends with the reason instead of retrying forever.
                     warn!(error = %e, "failed to create VideoEncoder");
-                    std::thread::sleep(Duration::from_millis(250));
-                    continue;
+                    tell_pc("Sidecar sem vídeo", &e);
+                    stop.store(true, Ordering::Relaxed);
+                    break;
                 }
             }
         }
@@ -1290,7 +1361,13 @@ fn encode_worker(
                 last_frame = None;
                 last_pushed = None;
                 last_real_frame_at = None;
+                push_failures += 1;
+                if push_failures >= MAX_PUSH_FAILURES {
+                    give_up_encoding(&e, &stop);
+                    break;
+                }
             } else {
+                push_failures = 0;
                 last_frame = Some(shared);
                 last_pushed = Some((pts_us, now));
                 last_real_frame_at = Some(now);
@@ -1340,6 +1417,121 @@ async fn commit_utf8_text(text: &str, injector: Option<&mut InputInjector>) {
             modifiers: 0,
         });
     }
+}
+
+/// A desktop notification on the PC (best effort, never blocks the session): the tablet gets the
+/// same reason through `ServerHello.error` or the end of the session.
+fn tell_pc(summary: &str, body: &str) {
+    let (summary, body) = (summary.to_string(), body.to_string());
+    let _ = std::thread::Builder::new().name("sidecar-notify".into()).spawn(move || {
+        let _ = std::process::Command::new("notify-send")
+            .args(["-a", "Lume Sidecar", "-u", "critical", &summary, &body])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    });
+}
+
+/// The size chosen on the tablet, kept in `sidecar.json` for the next session (the launcher
+/// script reads `width`/`height` from it). Only an existing file is touched: its existence is
+/// the Sidecar opt-in, never created here.
+fn remember_size(width: u32, height: u32, scale: f32) {
+    let Some(path) = crate::lumecomp::sidecar_config_path() else { return };
+    match keep_size_in(&path, width, height, scale) {
+        Ok(KeptSize::Written) => debug!(path = %path.display(), width, height, scale, "Sidecar size kept"),
+        Ok(KeptSize::NoOptIn) => {}
+        Ok(KeptSize::NotAnObject) => {
+            warn!(path = %path.display(), "sidecar.json is not a JSON object: size not kept")
+        }
+        Err(e) => {
+            warn!(path = %path.display(), error = %e, "could not keep the Sidecar size in sidecar.json")
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum KeptSize {
+    Written,
+    /// The file is not there (or was swapped while writing): the opt-in is someone else's call.
+    NoOptIn,
+    NotAnObject,
+}
+
+/// Writes the size into `path` only if it is still the same opt-in file: same mode as before,
+/// a temporary name nobody else uses, data on disk before the rename, and no rename at all if
+/// the file went away (or was replaced) meanwhile, so turning the Sidecar off is never undone.
+fn keep_size_in(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> std::io::Result<KeptSize> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(KeptSize::NoOptIn),
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    let mut old = String::new();
+    file.read_to_string(&mut old)?;
+    let Some(new) = with_size(&old, width, height, scale) else {
+        return Ok(KeptSize::NotAnObject);
+    };
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("json.{}.{nanos}.tmp", std::process::id()));
+    let mode = meta.permissions().mode() & 0o777;
+    let written = (|| {
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)?;
+        // `mode` above passes through the umask; set it exactly.
+        out.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        out.write_all(new.as_bytes())?;
+        out.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let same_file = std::fs::metadata(path)
+        .map(|now| now.ino() == meta.ino() && now.dev() == meta.dev())
+        .unwrap_or(false);
+    if !same_file {
+        let _ = std::fs::remove_file(&tmp);
+        return Ok(KeptSize::NoOptIn);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(KeptSize::Written)
+}
+
+/// `sidecar.json` with `width`, `height` and `scale` set and every other key kept; `None` when
+/// the file is not a JSON object (it is then left alone). Empty counts as `{}`.
+fn with_size(old: &str, width: u32, height: u32, scale: f32) -> Option<String> {
+    let mut obj = if old.trim().is_empty() {
+        serde_json::Map::new()
+    } else {
+        match serde_json::from_str::<serde_json::Value>(old).ok()? {
+            serde_json::Value::Object(m) => m,
+            _ => return None,
+        }
+    };
+    obj.insert("width".into(), width.into());
+    obj.insert("height".into(), height.into());
+    obj.insert("scale".into(), serde_json::json!((scale * 100.0).round() / 100.0));
+    serde_json::to_string_pretty(&serde_json::Value::Object(obj)).ok().map(|s| s + "\n")
 }
 
 #[cfg(test)]
@@ -1614,5 +1806,51 @@ mod tests {
         assert_eq!(match_pushed_pts(&mut q, 400), Some(t4));
         assert!(q.is_empty());
         assert_eq!(match_pushed_pts(&mut q, 500), None);
+    }
+
+    #[test]
+    fn the_chosen_size_is_kept_without_losing_the_rest_of_sidecar_json() {
+        let new = with_size("{}", 1920, 1200, 1.5).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&new).unwrap();
+        assert_eq!(v["width"], 1920);
+        assert_eq!(v["height"], 1200);
+        assert_eq!(v["scale"], 1.5);
+        let kept = with_size(r#"{"other": true, "width": 1280}"#, 2560, 1600, 2.0).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&kept).unwrap();
+        assert_eq!(v["other"], true);
+        assert_eq!(v["width"], 2560);
+        assert_eq!(v["scale"], 2.0);
+        assert!(with_size("", 1280, 800, 1.0).is_some(), "an empty opt-in file is {{}}");
+        assert_eq!(with_size("[1, 2]", 1280, 800, 1.0), None, "not an object: left alone");
+        assert_eq!(with_size("{not json", 1280, 800, 1.0), None);
+    }
+
+    #[test]
+    fn keeping_the_size_keeps_the_mode_and_never_creates_the_opt_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lume-sidecar-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sidecar.json");
+
+        assert_eq!(keep_size_in(&path, 1920, 1200, 1.5).unwrap(), KeptSize::NoOptIn);
+        assert!(!path.exists(), "no opt-in file must ever be created");
+
+        std::fs::write(&path, r#"{"other": 7}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(keep_size_in(&path, 1920, 1200, 1.5).unwrap(), KeptSize::Written);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!((v["other"].as_i64(), v["width"].as_i64()), (Some(7), Some(1920)));
+
+        std::fs::write(&path, "[1]").unwrap();
+        assert_eq!(keep_size_in(&path, 1280, 800, 1.0).unwrap(), KeptSize::NotAnObject);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[1]");
+
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 1, "no temporary file left behind: {left:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

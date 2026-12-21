@@ -1,8 +1,13 @@
 //! Low-latency hardware-accelerated H.265 / H.264 encoder powered by GStreamer.
 //!
-//! Automatically selects the best available hardware encoder on the host:
-//! - HEVC: `vah265enc` (AMD/Intel VA-API) -> `nvh265enc` -> `x265enc`
-//! - H.264: `vah264enc` (AMD/Intel VA-API) -> `nvh264enc` -> `x264enc`
+//! Selects the best available GPU encoder on the host, and only a GPU one:
+//! - HEVC: `vah265enc` (AMD/Intel VA-API) -> `vaapih265enc` -> `nvh265enc`
+//! - H.264: `vah264enc` (AMD/Intel VA-API) -> `vaapih264enc` -> `nvh264enc`
+//!
+//! There is no automatic CPU fallback: CPU video does not hold 60 fps at tablet sizes and takes
+//! cores from the desktop. Without a GPU encoder the session is refused with [`NO_GPU_ENCODER`].
+//! The software encoders (`x264enc`, `openh264enc`) are only for the bench, behind
+//! `LUME_SIDECAR_SWENC=1` / `LUME_SIDECAR_VIDEO=shm` (a VM with no GPU).
 //!
 //! Configured strictly for real-time Sidecar streaming:
 //! - Zero B-frames (`b-frames=0`) for minimal reordering latency
@@ -257,14 +262,11 @@ pub struct VideoEncoder {
 
 impl VideoEncoder {
     /// Checks which codec is best supported on this host given client preferences.
-    pub fn pick_codec(preferred: &[SidecarCodec]) -> SidecarCodec {
+    /// The first codec the client accepts that a GPU encoder here can make; `None` when the
+    /// host has no GPU encoder for any of them (the session is then refused, see [`NO_GPU_ENCODER`]).
+    pub fn pick_codec(preferred: &[SidecarCodec]) -> Option<SidecarCodec> {
         let _ = ensure_gst_init();
-        for &c in preferred {
-            if find_encoder_factory(c).is_some() {
-                return c;
-            }
-        }
-        SidecarCodec::H264
+        pick_hardware_codec(preferred, |c| find_encoder_factory(c).is_some())
     }
 
     /// Selects a codec for the explicit software-encoding proof path (`LUME_SIDECAR_SWENC=1` /
@@ -597,12 +599,33 @@ fn find_software_encoder_factory(codec: SidecarCodec, pref: SoftwareEncoderPref)
     None
 }
 
+/// Why a session is refused when the host has no GPU encoder: shown on the tablet and the PC.
+pub const NO_GPU_ENCODER: &str = "Este PC não tem codificador de vídeo na placa (VA-API: vah265enc/vah264enc). \
+O Sidecar não codifica vídeo na CPU. Instale o plugin VA do GStreamer (gst-plugins-bad, elemento \
+«va») e o driver VA da placa (mesa-va-drivers / libva-mesa-driver).";
+
+/// GPU encoders only, best first. CPU encoders are never here (see the module docs).
+pub fn hardware_candidates(codec: SidecarCodec) -> &'static [&'static str] {
+    match codec {
+        SidecarCodec::Hevc => &["vah265enc", "vaapih265enc", "nvh265enc"],
+        SidecarCodec::H264 => &["vah264enc", "vaapih264enc", "nvh264enc"],
+    }
+}
+
+/// [`VideoEncoder::pick_codec`] without GStreamer: `has` says whether a GPU encoder exists for a
+/// codec. An empty preference list means the client takes either (HEVC first: smaller at the
+/// same quality, and faster on the AMD encoders measured).
+pub fn pick_hardware_codec(
+    preferred: &[SidecarCodec],
+    has: impl Fn(SidecarCodec) -> bool,
+) -> Option<SidecarCodec> {
+    let any = [SidecarCodec::Hevc, SidecarCodec::H264];
+    let list: &[SidecarCodec] = if preferred.is_empty() { &any } else { preferred };
+    list.iter().copied().find(|&c| has(c))
+}
+
 fn find_encoder_factory(codec: SidecarCodec) -> Option<String> {
-    let candidates: &[&str] = match codec {
-        SidecarCodec::Hevc => &["vah265enc", "vaapih265enc", "nvh265enc", "x265enc"],
-        SidecarCodec::H264 => &["vah264enc", "vaapih264enc", "nvh264enc", "x264enc", "openh264enc"],
-    };
-    for &name in candidates {
+    for &name in hardware_candidates(codec) {
         if gst::ElementFactory::find(name).is_some() {
             return Some(name.to_string());
         }
@@ -612,7 +635,7 @@ fn find_encoder_factory(codec: SidecarCodec) -> Option<String> {
 
 fn select_chain(codec: SidecarCodec) -> Result<(String, &'static str, &'static str), String> {
     let enc = find_encoder_factory(codec)
-        .ok_or_else(|| format!("no GStreamer encoder found for codec {codec:?}"))?;
+        .ok_or_else(|| format!("no GPU encoder for {codec:?}: {NO_GPU_ENCODER}"))?;
     match codec {
         SidecarCodec::Hevc => Ok((enc, "h265parse", "video/x-h265")),
         SidecarCodec::H264 => Ok((enc, "h264parse", "video/x-h264")),
@@ -771,9 +794,12 @@ mod tests {
     }
 
     #[test]
-    fn host_has_at_least_one_h264_or_hevc_encoder() {
-        let chosen = VideoEncoder::pick_codec(&[SidecarCodec::Hevc, SidecarCodec::H264]);
-        assert!(matches!(chosen, SidecarCodec::Hevc | SidecarCodec::H264));
+    fn a_picked_codec_always_has_a_gpu_encoder_here() {
+        // Hosts without a GPU (the bench VMs) pick nothing; with one, the pick is real.
+        if let Some(c) = VideoEncoder::pick_codec(&[SidecarCodec::Hevc, SidecarCodec::H264]) {
+            let enc = find_encoder_factory(c).expect("picked without an encoder");
+            assert!(hardware_candidates(c).contains(&enc.as_str()));
+        }
     }
 
     #[test]
@@ -936,5 +962,35 @@ mod tests {
             .set_pts(gst::ClockTime::from_useconds(77_000));
         let sample3 = gst::Sample::builder().buffer(&buf3).build();
         assert_eq!(sample_pts_us(&sample3, sample3.buffer().unwrap()), 77_000);
+    }
+
+    #[test]
+    fn the_cpu_encoders_are_never_a_normal_choice() {
+        for codec in [SidecarCodec::Hevc, SidecarCodec::H264] {
+            for name in hardware_candidates(codec) {
+                assert!(
+                    !["x264enc", "x265enc", "openh264enc"].contains(name),
+                    "{name} is a CPU encoder in the GPU list for {codec:?}"
+                );
+            }
+        }
+        assert_eq!(hardware_candidates(SidecarCodec::Hevc)[0], "vah265enc");
+        assert_eq!(hardware_candidates(SidecarCodec::H264)[0], "vah264enc");
+    }
+
+    #[test]
+    fn without_a_gpu_encoder_there_is_no_codec_to_pick() {
+        let both = [SidecarCodec::Hevc, SidecarCodec::H264];
+        assert_eq!(pick_hardware_codec(&both, |_| false), None);
+        assert_eq!(pick_hardware_codec(&both, |_| true), Some(SidecarCodec::Hevc));
+        // Only H.264 on the GPU: the client's second choice, never a CPU HEVC.
+        assert_eq!(
+            pick_hardware_codec(&both, |c| c == SidecarCodec::H264),
+            Some(SidecarCodec::H264)
+        );
+        // A client that takes only HEVC, on a GPU with only H.264: refused, not downgraded.
+        assert_eq!(pick_hardware_codec(&[SidecarCodec::Hevc], |c| c == SidecarCodec::H264), None);
+        // No preference: HEVC first.
+        assert_eq!(pick_hardware_codec(&[], |_| true), Some(SidecarCodec::Hevc));
     }
 }

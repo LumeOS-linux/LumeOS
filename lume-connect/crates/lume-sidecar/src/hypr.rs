@@ -133,12 +133,15 @@ pub fn quantize_scale(scale: f32) -> f32 {
 
 /// Computes a sensible Hyprland logical scale from the streamed virtual resolution
 /// so desktop text and UI stay readable without over-zooming downscaled streams.
+///
+/// A tablet keeps the desktop area of 1280x800 whatever the stream size: 2 at its native
+/// 2560x1600, 1.5 at 1920x1200, 1 at 1280x800. A bigger stream is only sharper, never smaller.
 pub fn recommended_scale(width: u32, height: u32, _dpi: u32) -> f32 {
     let short_side = width.min(height);
     let raw = if short_side >= 1500 {
-        1.5
+        2.0
     } else if short_side >= 1100 {
-        1.25
+        1.5
     } else if short_side >= 850 {
         1.25
     } else {
@@ -830,8 +833,9 @@ mod tests {
 
     #[test]
     fn recommended_scale_matches_device_classes() {
-        assert_eq!(recommended_scale(2560, 1600, 266), 1.5);
-        assert_eq!(recommended_scale(1920, 1200, 200), 1.25);
+        // F25g: the same desktop area as 1280x800, sharper.
+        assert_eq!(recommended_scale(2560, 1600, 266), 2.0);
+        assert_eq!(recommended_scale(1920, 1200, 200), 1.5);
         assert_eq!(recommended_scale(1920, 896, 425), 1.25);
         assert_eq!(recommended_scale(1280, 800, 160), 1.0);
     }

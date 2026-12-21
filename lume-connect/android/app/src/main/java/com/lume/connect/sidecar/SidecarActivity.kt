@@ -119,6 +119,8 @@ class SidecarActivity : ComponentActivity() {
     private var lastViewportW: Int = 1
     private var lastViewportH: Int = 1
     private var lastVideoW: Int = 1920
+    /** The size choice the stream is at now (from the intent or the button), for the sidebar. */
+    private var streamLongEdge: Int = SidecarResolution.DEFAULT_LONG_EDGE
     private var lastVideoH: Int = 1200
 
     /** "Prender no Sidecar" (see [SidecarLock]). */
@@ -150,6 +152,7 @@ class SidecarActivity : ComponentActivity() {
             }
         }
         connectParams = params
+        streamLongEdge = SidecarResolution.longEdgeOf(params.width, params.height, physLongEdge())
         onBackPressedDispatcher.addCallback(this, lockBack)
         restoreLock(savedInstanceState)
         val sidecarClient = SidecarClient(params)
@@ -238,9 +241,16 @@ class SidecarActivity : ComponentActivity() {
                         cas.requestRedraw()
                     }
                 },
-                onSyncSize = {
-                    val (w, h) = computeStreamResolution(maxLongEdge = 1920)
+                resolutionLabel = SidecarResolution.label(streamLongEdge),
+                onCycleResolution = {
+                    // The next size, live: the PC resizes the screen and keeps the desktop area
+                    // (its scale follows the size) and remembers it in sidecar.json.
+                    val next = SidecarResolution.next(streamLongEdge)
+                    streamLongEdge = next
+                    getSharedPreferences(RES_PREFS, MODE_PRIVATE).edit().putInt(RES_LONG_EDGE, next).apply()
+                    val (w, h) = computeStreamResolution(next)
                     sidecarClient.requestResize(w, h)
+                    SidecarResolution.label(next)
                 },
                 onDisconnect = {
                     letGo("closed")
@@ -497,24 +507,34 @@ class SidecarActivity : ComponentActivity() {
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
     }
 
-    private fun computeStreamResolution(maxLongEdge: Int = 1920): Pair<Int, Int> {
-        // Use true full physical display bounds (never clipped by status/nav bar insets),
-        // always oriented in landscape to match `sensorLandscape`, and 16px-aligned for hardware VA-API/MediaCodec.
+    /** The stream size for [longEdge] (0 = native) on this panel (see [SidecarResolution.size]). */
+    private fun computeStreamResolution(longEdge: Int): Pair<Int, Int> {
+        // True full physical display bounds (never clipped by status/nav bar insets), in landscape
+        // to match `sensorLandscape`.
         val bounds = windowManager.maximumWindowMetrics.bounds
-        val physLong = maxOf(bounds.width(), bounds.height()).coerceAtLeast(640)
-        val physShort = minOf(bounds.width(), bounds.height()).coerceAtLeast(480)
-        val scale = if (physLong > maxLongEdge) maxLongEdge.toFloat() / physLong.toFloat() else 1f
-        val w = (((physLong * scale).toInt() + 8) and 15.inv()).coerceAtLeast(640)
-        val h = (((physShort * scale).toInt() + 8) and 15.inv()).coerceAtLeast(480)
-        return w to h
+        return SidecarResolution.size(
+            maxOf(bounds.width(), bounds.height()),
+            minOf(bounds.width(), bounds.height()),
+            longEdge
+        )
     }
+
+    private fun physLongEdge(): Int {
+        val bounds = windowManager.maximumWindowMetrics.bounds
+        return maxOf(bounds.width(), bounds.height())
+    }
+
+    /** The size the user picked last on this tablet; 1920 on the long edge until then. */
+    private fun chosenLongEdge(): Int =
+        getSharedPreferences(RES_PREFS, MODE_PRIVATE).getInt(RES_LONG_EDGE, SidecarResolution.DEFAULT_LONG_EDGE)
 
     /** The session to open, or why not (see [SidecarTargets.plan]). */
     private fun extractParams(intent: Intent): Any {
         val app = application as LumeApp
         val cfg = app.settings.load()
         val dm = resources.displayMetrics
-        val (defaultW, defaultH) = computeStreamResolution(maxLongEdge = 1920)
+        // Without a size in the intent, the one picked last on this tablet.
+        val (defaultW, defaultH) = computeStreamResolution(chosenLongEdge())
         val defaultFps = 60
 
         val asked = intent.getStringArrayListExtra(EXTRA_HOST_IPS)
@@ -558,6 +578,8 @@ class SidecarActivity : ComponentActivity() {
         private const val LOCK_TAG = "SidecarLock"
         private const val STATE_LOCKED = "sidecar_locked"
         private const val STATE_PIN_SKIPPED = "sidecar_pin_skipped"
+        private const val RES_PREFS = "sidecar_resolution"
+        private const val RES_LONG_EDGE = "long_edge"
         const val EXTRA_HOST_IPS = "host_ips"
         const val EXTRA_PORT = "port"
         const val EXTRA_TOKEN = "token"
@@ -726,7 +748,8 @@ private fun SidecarScreen(
     onViewportChanged: (Int, Int) -> Unit,
     onVideoSizeChanged: (Int, Int) -> Unit,
     onToggleCas: (Int) -> Unit,
-    onSyncSize: () -> Unit,
+    resolutionLabel: String,
+    onCycleResolution: () -> String,
     onDisconnect: () -> Unit,
     onRegisterSurfaceView: (SidecarSurfaceView) -> Unit,
     locked: MutableState<Boolean>,
@@ -1002,8 +1025,10 @@ private fun SidecarScreen(
                         showKeyboardBar = !showKeyboardBar
                     }
                 }
-                SidebarIconButton(Icons.Outlined.AspectRatio, "Fit", false) {
-                    onSyncSize()
+                // The stream size: native, 1920 or 1280 on the long edge (sharper, same desktop area).
+                var resLabel by remember { mutableStateOf(resolutionLabel) }
+                SidebarTextButton(resLabel, false) {
+                    resLabel = onCycleResolution()
                 }
                 val casLabel = when (casLevel) {
                     1 -> "CAS M"

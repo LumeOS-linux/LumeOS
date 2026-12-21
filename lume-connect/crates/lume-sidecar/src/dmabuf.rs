@@ -20,6 +20,9 @@ use tracing::{debug, info, warn};
 use crate::encoder::EncodedUnit;
 use crate::hypr::hypr_signature;
 
+/// How many wf-recorder runs in a row may end without a byte before the session gives up.
+const MAX_EMPTY_WF_RECORDER_RUNS: u32 = 3;
+
 /// Returns true if `wf-recorder` and a VA-API render node exist on this host.
 pub fn is_available() -> bool {
     let has_dri = std::path::Path::new("/dev/dri/renderD128").exists();
@@ -284,6 +287,9 @@ pub async fn run_dmabuf_pipeline(
 
     let mut wake_rx = wake_tx.subscribe();
 
+    // wf-recorder needs `zwlr_screencopy`; where it is missing (lume-comp) every spawn ends at
+    // once without a byte. Give up after a few such runs instead of respawning forever.
+    let mut empty_runs: u32 = 0;
     while !stop.load(Ordering::Relaxed) {
         let mut cmd = Command::new("wf-recorder");
         if let Some(wd) = resolve_wayland_display() {
@@ -331,6 +337,7 @@ pub async fn run_dmabuf_pipeline(
 
         let mut acc: Vec<u8> = Vec::with_capacity(256 * 1024);
         let mut idle_streak: u32 = 0;
+        let mut got_bytes = false;
 
         while !stop.load(Ordering::Relaxed) {
             // If the screen has been 100% static for ~0.75 s (45 consecutive tiny skip frames),
@@ -377,6 +384,7 @@ pub async fn run_dmabuf_pipeline(
                     break;
                 }
                 Ok(Ok(n)) => {
+                    got_bytes = true;
                     acc.extend_from_slice(&tmp[..n]);
                     // 1. Emit any complete AUs delimited by a following AUD.
                     while let Some(next_aud) = find_aud(codec, &acc, 6) {
@@ -456,6 +464,17 @@ pub async fn run_dmabuf_pipeline(
         }
         let _ = child.kill().await;
         let _ = child.wait().await;
+        if got_bytes {
+            empty_runs = 0;
+        } else if !stop.load(Ordering::Relaxed) {
+            empty_runs += 1;
+            if empty_runs >= MAX_EMPTY_WF_RECORDER_RUNS {
+                hypr_watcher.abort();
+                return Err(format!(
+                    "wf-recorder ended {empty_runs} times without any video (compositor without zwlr_screencopy?)"
+                ));
+            }
+        }
         if !stop.load(Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
