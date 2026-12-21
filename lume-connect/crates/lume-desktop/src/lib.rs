@@ -878,8 +878,18 @@ async fn run_relay_uplink(url: String, state: DaemonState) {
                                         rp.insert(p.device_id.clone(), p);
                                     }
                                 }
+                                // Back on the relay: every device there is new to us, and hears
+                                // where the Sidecar listens now rather than in a minute.
+                                let androids: Vec<String> = rp
+                                    .values()
+                                    .filter(|p| p.role == DeviceRole::Android)
+                                    .map(|p| p.device_id.clone())
+                                    .collect();
                                 drop(rp);
                                 state.persist_state_file().await;
+                                for device in androids {
+                                    state.tell_sidecar_hosts(&device).await;
+                                }
                             }
                             Ok(msg) => state.handle_incoming_message(msg).await,
                             Err(e) => warn!(error = %e, "invalid json from relay"),
