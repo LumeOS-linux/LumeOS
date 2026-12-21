@@ -4,19 +4,23 @@
 //!
 //! ```toml
 //! [launchpad.open]     # the compositor bringing it in
-//! time = 0.30          # seconds until it is within 1 % of rest
-//! curve = "spring"     # spring | settle | out_quad | in_out_quad | linear
-//! zoom = 0.05          # how much bigger it starts, around the center
+//! time = 0.36          # seconds until it is at rest (a spring: within 1 % of it)
+//! curve = "settle"     # spring | settle | out_quad | in_out_quad | linear
+//! zoom = 0.025         # how much bigger it starts, around the center
 //! [launchpad.close]    # and taking it out
 //! time = 0.22
-//! curve = "spring"
-//! zoom = 0.05
+//! curve = "settle"
+//! zoom = 0.025
 //! [launchpad.page]     # a page sliding into place
-//! time = 0.32
+//! time = 0.38
 //! [launchpad.folder]   # a folder growing out of its tile, and back
-//! open = 0.29
-//! close = 0.25
+//! open = 0.34
+//! close = 0.27
 //! ```
+//!
+//! Those are also the code's own numbers: the "Macia" look Gabriel chose on
+//! 21/12 (F60). Before it, springs of 301 and 221 ms with a zoom of 5 %, pages
+//! at 316 ms and folders at 289 and 246 ms.
 //!
 //! None of them overshoots, and none takes less than the motion floor.
 
@@ -61,17 +65,13 @@ pub struct Feel {
 
 impl Default for Feel {
     fn default() -> Self {
-        let travel = |omega: f32| Travel {
-            time: Duration::from_millis((SETTLED * 1000.0 / omega) as u64),
-            curve: Curve::Spring,
-            zoom: 0.05,
-        };
+        let travel = |ms: u64| Travel { time: Duration::from_millis(ms), curve: Curve::Settle, zoom: 0.025 };
         Feel {
-            open: travel(22.0),
-            close: travel(30.0),
-            page_omega: 21.0,
-            folder_open_omega: 23.0,
-            folder_close_omega: 27.0,
+            open: travel(360),
+            close: travel(220),
+            page_omega: SETTLED / 0.38,
+            folder_open_omega: SETTLED / 0.34,
+            folder_close_omega: SETTLED / 0.27,
         }
     }
 }
@@ -141,12 +141,40 @@ mod tests {
     }
 
     #[test]
-    fn without_the_file_it_moves_as_it_always_did() {
+    fn without_the_file_it_moves_as_chosen() {
         let feel = feel("[island]\nstretch = 2\n");
         assert_eq!(feel, Feel::default());
-        assert_eq!(feel.open.time, Duration::from_millis(301));
-        assert_eq!(feel.close.time, Duration::from_millis(221));
-        assert!((feel.open.omega() - 22.0).abs() < 0.1);
+        // «B · Macia» (F60): settle, 2.5 % of zoom, a little longer.
+        for (travel, ms) in [(feel.open, 360), (feel.close, 220)] {
+            assert_eq!(travel.time, Duration::from_millis(ms));
+            assert_eq!(travel.curve, Curve::Settle);
+            assert_eq!(travel.zoom, 0.025);
+        }
+        for (omega, seconds) in [(feel.page_omega, 0.38), (feel.folder_open_omega, 0.34), (feel.folder_close_omega, 0.27)] {
+            assert!((SETTLED / omega - seconds).abs() < 1e-4, "{omega}");
+        }
+    }
+
+    #[test]
+    fn the_file_of_the_choice_is_the_default() {
+        // What the page of the proposal (http://127.0.0.1:4792/) prints for B.
+        let written = feel(
+            "[launchpad.open]\ntime = 0.36\ncurve = \"settle\"\nzoom = 0.025\n\
+             [launchpad.close]\ntime = 0.22\ncurve = \"settle\"\nzoom = 0.025\n\
+             [launchpad.page]\ntime = 0.38\n[launchpad.folder]\nopen = 0.34\nclose = 0.27\n",
+        );
+        let default = Feel::default();
+        for (a, b) in [(written.open, default.open), (written.close, default.close)] {
+            assert!(a.time.abs_diff(b.time) < Duration::from_micros(50), "{a:?} {b:?}");
+            assert_eq!((a.curve, a.zoom), (b.curve, b.zoom));
+        }
+        for (a, b) in [
+            (written.page_omega, default.page_omega),
+            (written.folder_open_omega, default.folder_open_omega),
+            (written.folder_close_omega, default.folder_close_omega),
+        ] {
+            assert!((a - b).abs() < 1e-3, "{a} {b}");
+        }
     }
 
     #[test]
@@ -159,12 +187,12 @@ mod tests {
         assert_eq!(feel.open.time, Duration::from_secs_f32(0.4));
         assert_eq!(feel.open.curve, Curve::Settle);
         assert_eq!(feel.open.zoom, 0.02);
-        // Never under the motion floor, and an unknown curve leaves the spring.
+        // Never under the motion floor, and an unknown curve leaves the default one.
         assert_eq!(feel.close.time, Duration::from_secs_f32(FLOOR));
-        assert_eq!(feel.close.curve, Curve::Spring);
-        assert_eq!(feel.close.zoom, 0.05);
+        assert_eq!(feel.close.curve, Feel::default().close.curve);
+        assert_eq!(feel.close.zoom, Feel::default().close.zoom);
         assert!((feel.page_omega - SETTLED / 0.5).abs() < 1e-3);
         assert!((feel.folder_open_omega - 20.0).abs() < 1e-3);
-        assert_eq!(feel.folder_close_omega, 27.0);
+        assert_eq!(feel.folder_close_omega, Feel::default().folder_close_omega);
     }
 }
