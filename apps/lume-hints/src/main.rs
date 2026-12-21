@@ -1031,6 +1031,7 @@ fn run_bench_a11y(on_demand: bool) {
                 "build_ms": snap.build_ms,
                 "media_ms": (snap.media_ms * 100.0).round() / 100.0,
                 "media_found": snap.media_count,
+                "media_gave_up": snap.media_gave_up,
                 "roles": roles,
                 "note": snap.note,
                 "dump": dump,

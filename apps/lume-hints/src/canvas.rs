@@ -891,6 +891,26 @@ mod tests {
     }
 
     #[test]
+    fn big_target_pill_steps_aside_from_a_child_in_its_top_left_corner() {
+        use lume_a11y::Rect;
+
+        let mk = |code: [char; 2], x: f64, y: f64, w: f64, h: f64| HintTarget {
+            code,
+            rect: Rect { x, y, w, h },
+            focused_window: true,
+            source: TargetSource::A11y,
+            kind: "link".to_string(),
+        };
+        // An image link with a small "live" button in its top-left corner.
+        let targets = vec![mk(['a', 'a'], 200.0, 300.0, 400.0, 225.0), mk(['a', 's'], 204.0, 304.0, 44.0, 22.0)];
+        let placed = layout_hint_pills(&targets, 0.0, 0.0, Size::new(1280.0, 900.0), None);
+        let big = placed.iter().find(|p| p.target_index == 0).unwrap();
+        let b = BoxF { x: big.x, y: big.y, w: big.w, h: big.h };
+        assert!(b.overlap_area(&BoxF { x: 204.0, y: 304.0, w: 44.0, h: 22.0 }) == 0.0, "{big:?}");
+        assert!(b.overlap_area(&BoxF { x: 200.0, y: 300.0, w: 400.0, h: 225.0 }) > 0.0, "{big:?}");
+    }
+
+    #[test]
     fn layout_pills_never_overlap_or_cover_ssd_and_dense_clusters() {
         use lume_a11y::Rect;
 

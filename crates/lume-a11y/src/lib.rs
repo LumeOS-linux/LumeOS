@@ -225,6 +225,8 @@ pub struct WindowSnapshot {
     pub media_ms: f64,
     /// Media targets added by [`media_slots`] (before deduplication).
     pub media_count: usize,
+    /// [`media_slots`] ran out of time or calls and kept only what it had found.
+    pub media_gave_up: bool,
 }
 
 /// Long-lived AT-SPI client shared across progressive queries.
@@ -350,6 +352,7 @@ impl A11yClient {
                         build_ms: 0,
                         media_ms: 0.0,
                         media_count: 0,
+                        media_gave_up: false,
                     });
                 }
                 return;
@@ -372,6 +375,7 @@ impl A11yClient {
                         build_ms: 0,
                         media_ms: 0.0,
                         media_count: 0,
+                        media_gave_up: false,
                     });
                 }
                 return;
@@ -501,6 +505,7 @@ async fn query_window_with_frame(
             build_ms: 0,
             media_ms: 0.0,
             media_count: 0,
+            media_gave_up: false,
         },
         Err(_) => WindowSnapshot {
             window_id: win.id.clone(),
@@ -514,6 +519,7 @@ async fn query_window_with_frame(
             build_ms: 0,
             media_ms: 0.0,
             media_count: 0,
+            media_gave_up: false,
         },
     };
     snap.build_ms = started.elapsed().as_millis() as u64;
@@ -530,6 +536,7 @@ async fn build_window_snapshot(
     let Some(frame_info) = frame_info else {
         return Err("window has no matching AT-SPI frame".into());
     };
+    let started = Instant::now();
     let frame = frame_info.obj;
     let outer = match frame_info.extents {
         Some(ext) => ext,
@@ -548,24 +555,30 @@ async fn build_window_snapshot(
         1.0
     };
 
-    let found = find_interactive(conn, &frame, outer, page_scale).await;
-    let read: Vec<(A11yElement, f64)> = stream::iter(found)
+    let (found, pages) = find_interactive(conn, &frame, outer, page_scale).await;
+    let read: Vec<(A11yElement, Option<f64>)> = stream::iter(found)
         .map(|(obj, page)| async move {
-            let unit = page.unwrap_or(1.0);
             read_element(conn, obj, page, mapping, win)
                 .await
-                .map(|el| (el, unit))
+                .map(|el| (el, page))
         })
         .buffer_unordered(PARALLEL_CALLS)
         .filter_map(|opt| async move { opt })
         .collect()
         .await;
 
+    // The media search gets what is left of the window's time, never more than its own budget:
+    // when it runs out it gives up and the normal targets go out as they are.
     let media_started = Instant::now();
-    let media = if media_slots_enabled() {
-        media_slots(conn, &read, mapping, win).await
+    let left = WINDOW_TIMEOUT.saturating_sub(started.elapsed() + MEDIA_RESERVE);
+    let budget = left.min(media_budget());
+    let (media, media_gave_up) = if !media_slots_enabled() || budget.is_zero() {
+        (Vec::new(), !budget.is_zero() && media_slots_enabled())
     } else {
-        Vec::new()
+        match tokio::time::timeout(budget, media_slots(conn, &read, mapping, win, &pages)).await {
+            Ok((media, complete)) => (media, !complete),
+            Err(_) => (Vec::new(), true),
+        }
     };
     let media_ms = media_started.elapsed().as_secs_f64() * 1000.0;
     let media_count = media.len();
@@ -584,6 +597,7 @@ async fn build_window_snapshot(
         build_ms: 0,
         media_ms,
         media_count,
+        media_gave_up,
     })
 }
 
@@ -637,7 +651,7 @@ const MEDIA_MIN_W: f64 = 64.0;
 const MEDIA_MIN_H: f64 = 36.0;
 /// Only text-like links (a title, a channel name) start the search.
 const MEDIA_LINK_MAX_H: f64 = 96.0;
-const MEDIA_MAX_LINKS: usize = 64;
+const MEDIA_MAX_LINKS: usize = 48;
 const MEDIA_CLIMB: usize = 6;
 /// An empty part of a card must look like media: no strip of padding, no column of text.
 const REGION_MIN_W: f64 = 96.0;
@@ -647,6 +661,40 @@ const REGION_ASPECT: std::ops::RangeInclusive<f64> = 0.4..=3.0;
 const MEDIA_MAX_CHILDREN: usize = 24;
 /// A container covering more of the window than this is a page region, not a card.
 const MEDIA_MAX_CARD_FRACTION: f64 = 0.5;
+/// A card holds a few links (title, channel, avatar); a menu, a list or a nav holds many.
+const MEDIA_CARD_MAX_LINKS: usize = 8;
+/// The card's title: a link with a real name right under or beside the media.
+const MEDIA_TITLE_GAP: f64 = 40.0;
+const MEDIA_TITLE_MIN_CHARS: usize = 8;
+/// Time and D-Bus calls the search may spend per window; past either it gives up and keeps
+/// what it has, and the window's normal targets are never held back by it.
+const MEDIA_BUDGET: Duration = Duration::from_millis(80);
+const MEDIA_RESERVE: Duration = Duration::from_millis(150);
+const MEDIA_MAX_CALLS: usize = 800;
+const MEDIA_PARALLEL: usize = 16;
+
+/// `LUME_HINTS_MEDIA_TRACE=1` prints why each opened card gave no media (stderr).
+fn media_trace(what: &str, card: &Rect) {
+    if std::env::var_os("LUME_HINTS_MEDIA_TRACE").is_some() {
+        eprintln!("media: {what} card=({:.0},{:.0} {:.0}x{:.0})", card.x, card.y, card.w, card.h);
+    }
+}
+
+/// `LUME_HINTS_MEDIA_BUDGET_MS` and `LUME_HINTS_MEDIA_MAX_CALLS` lower the budget to see the
+/// search give up (measurements); they never raise it.
+fn media_budget() -> Duration {
+    env_cap("LUME_HINTS_MEDIA_BUDGET_MS", MEDIA_BUDGET.as_millis() as usize)
+        .map_or(MEDIA_BUDGET, |ms| Duration::from_millis(ms as u64))
+}
+
+fn media_max_calls() -> usize {
+    env_cap("LUME_HINTS_MEDIA_MAX_CALLS", MEDIA_MAX_CALLS).unwrap_or(MEDIA_MAX_CALLS)
+}
+
+fn env_cap(name: &str, max: usize) -> Option<usize> {
+    let v: usize = std::env::var(name).ok()?.parse().ok()?;
+    Some(v.min(max))
+}
 
 /// `LUME_HINTS_NO_MEDIA=1` turns [`media_slots`] off (A/B measurements).
 fn media_slots_enabled() -> bool {
@@ -655,6 +703,17 @@ fn media_slots_enabled() -> bool {
 
 fn reading_order(r: &Rect) -> (i64, i64) {
     ((r.y / 14.0) as i64, r.x as i64)
+}
+
+fn overlaps(a: &Rect, b: &Rect) -> bool {
+    a.intersect(b).is_some()
+}
+
+fn inside(inner: &Rect, outer: &Rect) -> bool {
+    inner.x >= outer.x - 1.0
+        && inner.y >= outer.y - 1.0
+        && inner.x + inner.w <= outer.x + outer.w + 1.0
+        && inner.y + inner.h <= outer.y + outer.h + 1.0
 }
 
 /// Whether `media` sits wholly above `link` (sharing columns) or wholly to its left (sharing rows).
@@ -668,153 +727,68 @@ pub fn media_beside_link(media: &Rect, link: &Rect) -> bool {
     above || left
 }
 
-/// A child box of a card that may be its hidden media: large, beside one of the card's links,
-/// and holding no target that was already found.
-pub fn media_candidate(rect: &Rect, links: &[Rect], centers: &[(f64, f64)]) -> bool {
+/// A box of a card that may be its hidden media: large, beside one of the card's links, and with
+/// a big part that no target found so far touches (a click must not land on another control).
+pub fn media_candidate(rect: &Rect, links: &[Rect], targets: &[Rect]) -> bool {
     rect.w >= MEDIA_MIN_W
         && rect.h >= MEDIA_MIN_H
         && links.iter().any(|l| media_beside_link(rect, l))
-        && !centers.iter().any(|&(cx, cy)| rect.contains(cx, cy))
+        && clear_of_targets(*rect, targets).is_some()
 }
 
-/// Card media hidden from assistive tech.
-///
-/// Video and article cards often mark the big thumbnail link `aria-hidden` because the title
-/// link beside it goes to the same place (YouTube's `a#thumbnail`). The browser then drops the
-/// link, its image and every badge inside it from the tree, and only an empty box is left where
-/// the thumbnail is drawn. Starting from the visible text links, this climbs to the first
-/// container that also holds a large empty box wholly above or to the left of the link (or, when
-/// the hidden link was the card's direct child, an empty media-shaped part of the card itself)
-/// and offers it as a target: a click on its center lands on the hidden link.
-///
-/// Cost: one `Parent` and one `GetExtents` per distinct ancestor (siblings share them), plus
-/// `GetChildren` and a few reads for the containers that stick out above or left of a link.
-async fn media_slots(
-    conn: &zbus::Connection,
-    read: &[(A11yElement, f64)],
-    mapping: WindowMapping,
-    win: &WmWindow,
-) -> Vec<A11yElement> {
-    let content = mapping.content;
-    let max_card = content.area() * MEDIA_MAX_CARD_FRACTION;
-    let centers: Vec<(f64, f64)> = read
-        .iter()
-        .filter(|(e, _)| !e.offscreen)
-        .map(|(e, _)| e.rect.center())
-        .collect();
-    let mut links: Vec<usize> = read
-        .iter()
-        .enumerate()
-        .filter(|(_, (e, _))| e.role == "link" && !e.offscreen && e.rect.h <= MEDIA_LINK_MAX_H)
-        .map(|(i, _)| i)
-        .collect();
-    links.sort_by_key(|&i| reading_order(&read[i].0.rect));
-    links.truncate(MEDIA_MAX_LINKS);
+/// The link of a card, seen by [`accept_media`].
+#[derive(Debug, Clone)]
+pub struct CardLink {
+    pub rect: Rect,
+    pub name: String,
+}
 
-    // One round trip per level: each ancestor's box and its own parent are asked together.
-    let first: Vec<(usize, Option<ObjRef>)> = stream::iter(links)
-        .map(|i| async move { (i, parent(conn, &read[i].0.obj).await) })
-        .buffer_unordered(PARALLEL_CALLS)
-        .collect()
-        .await;
-    let mut climbing: Vec<(usize, ObjRef)> =
-        first.into_iter().filter_map(|(i, p)| Some((i, p?))).collect();
-    let mut examined: HashSet<ObjRef> = HashSet::new();
-    let mut taken: HashSet<ObjRef> = HashSet::new();
-    let mut out = Vec::new();
-    let centers = &centers;
-    for _ in 0..MEDIA_CLIMB {
-        if climbing.is_empty() {
-            break;
-        }
-        let mut by_ancestor: HashMap<ObjRef, Vec<usize>> = HashMap::new();
-        for (i, a) in climbing.drain(..) {
-            by_ancestor.entry(a).or_default().push(i);
-        }
-        // A container a link already reached: that link climbs (or stopped) for both.
-        by_ancestor.retain(|a, _| examined.insert(a.clone()));
-        let boxes: Vec<(ObjRef, Vec<usize>, Rect, Option<ObjRef>)> = stream::iter(by_ancestor)
-            .map(|(a, ls)| async move {
-                let unit = read[ls[0]].1;
-                let (area, up) = tokio::join!(extents(conn, &a), parent(conn, &a));
-                Some((a, ls, mapping.to_global(area?, unit), up))
-            })
-            .buffer_unordered(PARALLEL_CALLS)
-            .filter_map(|x| async move { x })
-            .collect()
-            .await;
-
-        let mut open = Vec::new();
-        for (a, ls, card, up) in boxes {
-            if card.area() > max_card {
-                continue;
-            }
-            let sticks_out = ls.iter().any(|&i| {
-                let l = read[i].0.rect;
-                l.y - card.y >= MEDIA_MIN_H || l.x - card.x >= MEDIA_MIN_W
-            });
-            if sticks_out {
-                open.push((a, card, ls, up));
-            } else if let Some(up) = up {
-                climbing.extend(ls.into_iter().map(|i| (i, up.clone())));
-            }
-        }
-        let opened: Vec<(Vec<usize>, Option<ObjRef>, Option<(ObjRef, Rect)>)> = stream::iter(open)
-            .map(|(a, card, ls, up)| async move {
-                let unit = read[ls[0]].1;
-                let rects: Vec<Rect> = ls.iter().map(|&i| read[i].0.rect).collect();
-                let slot = media_in(conn, (&a, card), &rects, centers, mapping, unit).await;
-                (ls, up, slot)
-            })
-            .buffer_unordered(PARALLEL_CALLS)
-            .collect()
-            .await;
-        for (ls, up, slot) in opened {
-            match slot {
-                Some((obj, rect)) => {
-                    if !taken.insert(obj.clone()) {
-                        continue;
-                    }
-                    let (cx, cy) = rect.center();
-                    out.push(A11yElement {
-                        role: "media",
-                        name: media_name(&rect, read),
-                        rect,
-                        window_id: win.id.clone(),
-                        app_id: win.app_id.clone(),
-                        output: win.output.clone(),
-                        focused_window: win.focused,
-                        editable: false,
-                        offscreen: !content.contains(cx, cy),
-                        states: 1 << STATE_SHOWING | 1 << STATE_VISIBLE,
-                        obj,
-                    });
-                }
-                None => {
-                    if let Some(up) = up {
-                        climbing.extend(ls.into_iter().map(|i| (i, up.clone())));
-                    }
-                }
-            }
-        }
+/// Final check of a media box before it becomes a target, and the part of it that is clicked:
+/// - the card's title (a named link) sits right under or beside it, as in every video/article
+///   card, so a decorative image or a padded box next to some random link does not qualify;
+/// - only its part inside the window's content counts (a thumbnail scrolled half under the
+///   toolbar gets its pill and click on the visible half), and that part must still be big;
+/// - no target found so far touches the part that is kept ([`clear_of_targets`]), so the click
+///   lands on nothing else.
+pub fn accept_media(
+    media: &Rect,
+    card_links: &[CardLink],
+    targets: &[Rect],
+    content: &Rect,
+) -> Option<Rect> {
+    let titled = card_links.iter().any(|l| {
+        let gap = (l.rect.y - (media.y + media.h)).max(l.rect.x - (media.x + media.w));
+        l.name.chars().count() >= MEDIA_TITLE_MIN_CHARS
+            && media_beside_link(media, &l.rect)
+            && gap <= MEDIA_TITLE_GAP
+    });
+    if !titled {
+        return None;
     }
-    out
+    let shown = media.intersect(content)?;
+    clear_of_targets(shown, targets)
 }
 
-/// Names hidden media after the card's title: the longest-named link right beside it (the avatar
-/// and channel links are beside it too, with shorter names).
-fn media_name(media: &Rect, read: &[(A11yElement, f64)]) -> String {
-    read.iter()
-        .map(|(e, _)| e)
-        .filter(|e| e.role == "link" && media_beside_link(media, &e.rect))
-        .filter(|e| {
-            let gap_below = e.rect.y - (media.y + media.h);
-            let gap_right = e.rect.x - (media.x + media.w);
-            gap_below.max(gap_right) <= MEDIA_MIN_H
-        })
-        .max_by_key(|e| e.name.chars().count())
-        .map(|e| e.name.clone())
-        .unwrap_or_default()
+/// The largest part of `media` that no target touches, cutting along the side of each target
+/// that loses the least, as long as it stays big enough to be media. A corner button or the
+/// edge of a sticky header is cut away; a target over the middle leaves nothing usable.
+pub fn clear_of_targets(media: Rect, targets: &[Rect]) -> Option<Rect> {
+    let big = |r: &Rect| r.w >= MEDIA_MIN_W && r.h >= MEDIA_MIN_H;
+    let mut r = media;
+    for _ in 0..8 {
+        let Some(t) = targets.iter().find(|t| overlaps(&r, t)) else {
+            return big(&r).then_some(r);
+        };
+        let (right, bottom) = (r.x + r.w, r.y + r.h);
+        let cuts = [
+            Rect { x: r.x, y: t.y + t.h, w: r.w, h: bottom - (t.y + t.h) },
+            Rect { x: r.x, y: r.y, w: r.w, h: t.y - r.y },
+            Rect { x: t.x + t.w, y: r.y, w: right - (t.x + t.w), h: r.h },
+            Rect { x: r.x, y: r.y, w: t.x - r.x, h: r.h },
+        ];
+        r = cuts.into_iter().filter(&big).max_by(|a, b| a.area().total_cmp(&b.area()))?;
+    }
+    None
 }
 
 /// The part of a card left of, or above, everything the card exposes, when it has the shape of
@@ -826,7 +800,7 @@ pub fn empty_media_region(
     card: &Rect,
     kids: &[Rect],
     links: &[Rect],
-    centers: &[(f64, f64)],
+    targets: &[Rect],
 ) -> Option<Rect> {
     let kids: Vec<&Rect> = kids.iter().filter(|k| k.w >= 1.0 && k.h >= 1.0).collect();
     let top = kids.iter().map(|k| k.y).reduce(f64::min)?;
@@ -838,44 +812,260 @@ pub fn empty_media_region(
         r.w >= REGION_MIN_W
             && r.h >= REGION_MIN_H
             && REGION_ASPECT.contains(&aspect)
-            && media_candidate(r, links, centers)
+            && media_candidate(r, links, targets)
     })
 }
 
-/// The hidden media of one card container, if it has one (see [`media_slots`]): an empty child
-/// box first, else the empty part of the card itself ([`empty_media_region`]).
-async fn media_in(
+/// Text that belongs to an object itself, beyond the placeholders of its child objects.
+pub fn text_is_own(text: &str) -> bool {
+    const EMBEDDED_OBJECT: char = '\u{fffc}';
+    text.chars().any(|c| c != EMBEDDED_OBJECT && !c.is_whitespace())
+}
+
+/// Card media hidden from assistive tech, in web pages only.
+///
+/// Video and article cards often mark the big thumbnail link `aria-hidden` because the title
+/// link beside it goes to the same place (YouTube's `a#thumbnail`). The browser then drops the
+/// link, its image and every badge inside it from the tree, and only an empty box is left where
+/// the thumbnail is drawn. Starting from the visible text links of the page, this climbs to the
+/// first container that also holds a large empty box wholly above or to the left of the link
+/// (or, when the hidden link was the card's direct child, an empty media-shaped part of the card
+/// itself) and offers it as a target: a click on its center lands on the hidden link. The
+/// hidden link's address cannot be read over AT-SPI, so "same destination" stands on the card's
+/// shape instead: a few links and a named title right beside the media ([`accept_media`]).
+/// Whether the page listens for clicks there is not visible over AT-SPI either: Chromium names
+/// the actions of every object "doDefault" and "showContextMenu", with empty descriptions.
+///
+/// Native apps never take part (their links have no page). Cost: one round trip per level for
+/// the ancestors (siblings share them) plus the containers that stick out above or left of a
+/// link, capped by [`MEDIA_MAX_CALLS`]; the caller also caps the time. Returns the targets and
+/// whether the search finished within the call cap.
+async fn media_slots(
     conn: &zbus::Connection,
-    card: (&ObjRef, Rect),
-    links: &[Rect],
-    centers: &[(f64, f64)],
+    read: &[(A11yElement, Option<f64>)],
     mapping: WindowMapping,
-    unit: f64,
-) -> Option<(ObjRef, Rect)> {
-    let (card, card_rect) = card;
-    let kids = children(conn, card).await;
-    if kids.len() > MEDIA_MAX_CHILDREN {
-        return None;
+    win: &WmWindow,
+    pages: &[Found],
+) -> (Vec<A11yElement>, bool) {
+    let content = mapping.content;
+    let max_card = content.area() * MEDIA_MAX_CARD_FRACTION;
+    let web_links: Vec<usize> = read
+        .iter()
+        .enumerate()
+        .filter(|(_, (e, page))| page.is_some() && e.role == "link" && !e.offscreen)
+        .map(|(i, _)| i)
+        .collect();
+    if web_links.is_empty() {
+        return (Vec::new(), true);
     }
-    let boxes: Vec<(ObjRef, Rect)> = join_all(kids.into_iter().map(|kid| async move {
-        let area = extents(conn, &kid).await?;
-        Some((kid, mapping.to_global(area, unit)))
+    let targets: Vec<Rect> = read
+        .iter()
+        .filter(|(e, _)| !e.offscreen)
+        .map(|(e, _)| e.rect)
+        .collect();
+    // The pages on screen: a box is clicked only on the part its page shows (the browser's own
+    // toolbar is window content too, and a thumbnail scrolled up sits behind it).
+    // The pages come from the collection itself (no second search of the tree).
+    let viewports: Vec<Rect> = join_all(pages.iter().take(8).map(|(page, unit)| async move {
+        let area = extents(conn, page).await?;
+        mapping.to_global(area, unit.unwrap_or(1.0)).intersect(&content)
     }))
     .await
     .into_iter()
     .flatten()
     .collect();
-    let checked = join_all(
-        boxes
-            .iter()
-            .filter(|(_, rect)| media_candidate(rect, links, centers))
-            .map(|(kid, rect)| async move {
-                let (role, count) = tokio::join!(read_role(conn, kid), child_count(conn, kid));
-                let empty_box = role.is_some_and(|r| MEDIA_BOX_ROLES.contains(&r)) && count == Some(0);
-                empty_box.then(|| (kid.clone(), *rect))
-            }),
-    )
-    .await;
+    let mut links: Vec<usize> = web_links
+        .iter()
+        .copied()
+        .filter(|&i| read[i].0.rect.h <= MEDIA_LINK_MAX_H)
+        .collect();
+    links.sort_by_key(|&i| reading_order(&read[i].0.rect));
+    links.truncate(MEDIA_MAX_LINKS);
+    let unit_of = |i: usize| read[i].1.unwrap_or(1.0);
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let max_calls = media_max_calls();
+    let spend = |n: usize| calls.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n;
+
+    // One round trip per level: each ancestor's box and its own parent are asked together.
+    spend(links.len());
+    let first: Vec<(usize, Option<ObjRef>)> = stream::iter(links)
+        .map(|i| async move { (i, parent(conn, &read[i].0.obj).await) })
+        .buffer_unordered(MEDIA_PARALLEL)
+        .collect()
+        .await;
+    let mut climbing: Vec<(usize, ObjRef)> =
+        first.into_iter().filter_map(|(i, p)| Some((i, p?))).collect();
+    let mut examined: HashSet<ObjRef> = HashSet::new();
+    let mut taken: HashSet<ObjRef> = HashSet::new();
+    let mut out = Vec::new();
+    let targets = &targets;
+    let viewports = &viewports;
+    let spend = &spend;
+    for _ in 0..MEDIA_CLIMB {
+        if climbing.is_empty() {
+            break;
+        }
+        let mut by_ancestor: HashMap<ObjRef, usize> = HashMap::new();
+        for (i, a) in climbing.drain(..) {
+            by_ancestor.entry(a).or_insert(i);
+        }
+        // A container is judged with every link inside it, whichever link reached it first, so
+        // a later (deeper) link of the same card would get the same answer and the same parent.
+        by_ancestor.retain(|a, _| examined.insert(a.clone()));
+        if spend(2 * by_ancestor.len()) > max_calls {
+            return (out, false);
+        }
+        let boxes: Vec<(ObjRef, usize, Rect, Option<ObjRef>)> = stream::iter(by_ancestor)
+            .map(|(a, i)| async move {
+                let (area, up) = tokio::join!(extents(conn, &a), parent(conn, &a));
+                Some((a, i, mapping.to_global(area?, unit_of(i)), up))
+            })
+            .buffer_unordered(MEDIA_PARALLEL)
+            .filter_map(|x| async move { x })
+            .collect()
+            .await;
+
+        let mut open = Vec::new();
+        for (a, i, card, up) in boxes {
+            if card.area() > max_card {
+                continue;
+            }
+            let card_links: Vec<CardLink> = web_links
+                .iter()
+                .map(|&j| &read[j].0)
+                .filter(|e| inside(&e.rect, &card))
+                .map(|e| CardLink { rect: e.rect, name: e.name.clone() })
+                .collect();
+            // A list, a menu or a nav: anything above it is bigger still.
+            if card_links.len() > MEDIA_CARD_MAX_LINKS {
+                continue;
+            }
+            let sticks_out = card_links.iter().any(|l| {
+                l.rect.h <= MEDIA_LINK_MAX_H
+                    && (l.rect.y - card.y >= MEDIA_MIN_H || l.rect.x - card.x >= MEDIA_MIN_W)
+            });
+            if sticks_out {
+                open.push((a, i, card, card_links, up));
+            } else if let Some(up) = up {
+                climbing.push((i, up));
+            }
+        }
+        let opened: Vec<_> = stream::iter(open)
+            .map(|(a, i, card, card_links, up)| async move {
+                let rects: Vec<Rect> = card_links.iter().map(|l| l.rect).collect();
+                let found =
+                    media_in(conn, (&a, card), &rects, targets, mapping, unit_of(i), spend).await;
+                // The innermost page showing the card's links.
+                let viewport = viewports
+                    .iter()
+                    .filter(|v| card_links.iter().any(|l| v.contains(l.rect.center().0, l.rect.center().1)))
+                    .min_by(|a, b| a.area().total_cmp(&b.area()));
+                let slot = found.and_then(|(obj, rect)| {
+                    let shown = viewport.and_then(|v| accept_media(&rect, &card_links, targets, v));
+                    if shown.is_none() {
+                        media_trace("refused by accept_media", &rect);
+                    }
+                    shown.map(|shown| (obj, shown, rect))
+                });
+                (i, card_links, up, slot)
+            })
+            .buffer_unordered(MEDIA_PARALLEL)
+            .collect()
+            .await;
+        for (i, card_links, up, slot) in opened {
+            match slot {
+                Some((obj, shown, whole)) => {
+                    if !taken.insert(obj.clone()) {
+                        continue;
+                    }
+                    let (cx, cy) = shown.center();
+                    out.push(A11yElement {
+                        role: "media",
+                        name: media_name(&whole, &card_links),
+                        rect: shown,
+                        window_id: win.id.clone(),
+                        app_id: win.app_id.clone(),
+                        output: win.output.clone(),
+                        focused_window: win.focused,
+                        editable: false,
+                        offscreen: !content.contains(cx, cy),
+                        states: 1 << STATE_SHOWING | 1 << STATE_VISIBLE,
+                        obj,
+                    });
+                }
+                // The link that reached the card climbs for all of them (they share the parent).
+                None => {
+                    if let Some(up) = up {
+                        climbing.push((i, up));
+                    }
+                }
+            }
+        }
+        if calls.load(std::sync::atomic::Ordering::Relaxed) > max_calls {
+            return (out, false);
+        }
+    }
+    (out, true)
+}
+
+/// Names hidden media after the card's title: the longest-named link right beside it (the avatar
+/// and channel links are beside it too, with shorter names).
+fn media_name(media: &Rect, links: &[CardLink]) -> String {
+    links
+        .iter()
+        .filter(|l| media_beside_link(media, &l.rect))
+        .filter(|l| {
+            let gap = (l.rect.y - (media.y + media.h)).max(l.rect.x - (media.x + media.w));
+            gap <= MEDIA_TITLE_GAP
+        })
+        .max_by_key(|l| l.name.chars().count())
+        .map(|l| l.name.clone())
+        .unwrap_or_default()
+}
+
+/// The hidden media of one card container, if it has one (see [`media_slots`]): an empty child
+/// box first, else the empty part of the card itself ([`empty_media_region`]). Fails closed: a
+/// child whose box or text cannot be read means no media.
+async fn media_in(
+    conn: &zbus::Connection,
+    card: (&ObjRef, Rect),
+    links: &[Rect],
+    targets: &[Rect],
+    mapping: WindowMapping,
+    unit: f64,
+    spend: &impl Fn(usize) -> usize,
+) -> Option<(ObjRef, Rect)> {
+    let (card, card_rect) = card;
+    spend(1);
+    let kids = children(conn, card).await;
+    if kids.is_empty() || kids.len() > MEDIA_MAX_CHILDREN {
+        media_trace(&format!("{} children", kids.len()), &card_rect);
+        return None;
+    }
+    spend(kids.len());
+    let boxes: Vec<(ObjRef, Option<Rect>)> = stream::iter(kids)
+        .map(|kid| async move {
+            let rect = extents(conn, &kid).await.map(|a| mapping.to_global(a, unit));
+            (kid, rect)
+        })
+        .buffer_unordered(MEDIA_PARALLEL)
+        .collect()
+        .await;
+    let candidates: Vec<(ObjRef, Rect)> = boxes
+        .iter()
+        .filter_map(|(kid, rect)| Some((kid.clone(), (*rect)?)))
+        .filter(|(_, rect)| media_candidate(rect, links, targets))
+        .collect();
+    spend(2 * candidates.len());
+    let checked: Vec<Option<(ObjRef, Rect)>> = stream::iter(candidates)
+        .map(|(kid, rect)| async move {
+            let (role, count) = tokio::join!(read_role(conn, &kid), child_count(conn, &kid));
+            let empty_box = role.is_some_and(|r| MEDIA_BOX_ROLES.contains(&r)) && count == Some(0);
+            empty_box.then_some((kid, rect))
+        })
+        .buffer_unordered(MEDIA_PARALLEL)
+        .collect()
+        .await;
     if let Some(found) = checked
         .into_iter()
         .flatten()
@@ -883,22 +1073,26 @@ async fn media_in(
     {
         return Some(found);
     }
-    let rects: Vec<Rect> = boxes.iter().map(|(_, r)| *r).collect();
-    let region = empty_media_region(&card_rect, &rects, links, centers)?;
-    // A paragraph whose link sits a few lines down also leaves an "empty" part: its text.
-    (!has_own_text(conn, card).await).then(|| (card.clone(), region))
-}
-
-/// Whether the object has text of its own (not only the placeholders of its child objects).
-async fn has_own_text(conn: &zbus::Connection, obj: &ObjRef) -> bool {
-    const EMBEDDED_OBJECT: char = '\u{fffc}';
-    let Some(reply) = call(conn, obj, TEXT, "GetText", &(0i32, -1i32)).await else {
-        return false;
+    // The card's empty part is measured against everything the card exposes: one child whose
+    // box could not be read and that part may not be empty at all.
+    let Some(rects) = boxes.iter().map(|(_, r)| *r).collect::<Option<Vec<Rect>>>() else {
+        media_trace("a child without a box", &card_rect);
+        return None;
     };
-    reply
-        .body()
-        .deserialize::<String>()
-        .is_ok_and(|t| t.chars().any(|c| c != EMBEDDED_OBJECT && !c.is_whitespace()))
+    let Some(region) = empty_media_region(&card_rect, &rects, links, targets) else {
+        media_trace(&format!("no empty region beside {} children", rects.len()), &card_rect);
+        return None;
+    };
+    // A paragraph whose link sits a few lines down also leaves an "empty" part: its text.
+    spend(1);
+    let text: Option<String> = call(conn, card, TEXT, "GetText", &(0i32, -1i32))
+        .await
+        .and_then(|t| t.body().deserialize().ok());
+    let ok = text.as_deref().is_some_and(|t| !text_is_own(t));
+    if !ok {
+        media_trace(&format!("own text {:?}", text.as_deref().map(text_is_own)), &card_rect);
+    }
+    ok.then(|| (card.clone(), region))
 }
 
 /// Matches a compositor window against enumerated AT-SPI frames.
@@ -1242,15 +1436,17 @@ fn interactive_roles() -> impl Iterator<Item = u32> {
     INTERACTIVE_ROLES.iter().map(|(role, _)| *role)
 }
 
+/// Interactive objects of a window, and the pages (documents) found on the way.
 async fn find_interactive(
     conn: &zbus::Connection,
     frame: &ObjRef,
     outer: (i32, i32, i32, i32),
     page_scale: f64,
-) -> Vec<Found> {
+) -> (Vec<Found>, Vec<Found>) {
     let Some(chrome) = matches(conn, frame, interactive_roles(), STATE_SHOWING).await else {
-        return walk(conn, frame, outer, page_scale).await;
+        return (walk(conn, frame, outer, page_scale).await, Vec::new());
     };
+    let mut all_pages: Vec<Found> = Vec::new();
     let chrome = chrome.into_iter().map(|obj| (obj, None));
     let mut inside: Vec<Found> = Vec::new();
     let mut pending: Vec<Found> = vec![(frame.clone(), None)];
@@ -1271,6 +1467,7 @@ async fn find_interactive(
         if pages.is_empty() {
             break;
         }
+        all_pages.extend(pages.iter().cloned());
         let found = join_all(pages.iter().cloned().map(|page| controls_in(conn, page))).await;
         inside.extend(found.into_iter().flatten());
         pending = pages;
@@ -1282,9 +1479,9 @@ async fn find_interactive(
         .filter(|(obj, _)| unique.insert(obj.clone()))
         .collect();
     if out.is_empty() {
-        walk(conn, frame, outer, page_scale).await
+        (walk(conn, frame, outer, page_scale).await, Vec::new())
     } else {
-        out
+        (out, all_pages)
     }
 }
 
@@ -1512,79 +1709,36 @@ mod tests {
         assert_eq!(kept[1].name, "Cancel");
     }
 
+    fn r(x: f64, y: f64, w: f64, h: f64) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    fn link(rect: Rect, name: &str) -> CardLink {
+        CardLink { rect, name: name.into() }
+    }
+
     #[test]
     fn media_beside_its_card_links_is_a_candidate() {
-        let r = |x: f64, y: f64, w: f64, h: f64| Rect { x, y, w, h };
         // YouTube home grid (Gabriel's screenshot): thumbnail above the title and channel links.
         let thumb = r(221.0, 315.0, 565.0, 317.0);
         let title = r(285.0, 650.0, 445.0, 64.0);
         let channel = r(285.0, 720.0, 50.0, 22.0);
-        let menu = (771.0, 670.0);
-        assert!(media_candidate(&thumb, &[title, channel], &[title.center(), menu]));
+        let menu = r(756.0, 655.0, 30.0, 30.0);
+        assert!(media_candidate(&thumb, &[title, channel], &[title, channel, menu]));
         // Search list: thumbnail to the left of the title.
         let thumb = r(448.0, 705.0, 500.0, 281.0);
         let title = r(964.0, 705.0, 600.0, 26.0);
-        assert!(media_candidate(&thumb, &[title], &[title.center()]));
-    }
-
-    #[test]
-    fn media_is_named_after_the_card_title() {
-        let el = |name: &str, x: f64, y: f64, w: f64, h: f64| {
-            let e = A11yElement {
-                role: "link",
-                name: name.into(),
-                rect: Rect { x, y, w, h },
-                window_id: "w".into(),
-                app_id: "chrome".into(),
-                output: "DP-1".into(),
-                focused_window: true,
-                editable: false,
-                offscreen: false,
-                states: 0,
-                obj: ObjRef { bus: ":1.1".into(), path: format!("/{name}") },
-            };
-            (e, 1.0)
-        };
-        let thumb = Rect { x: 96.0, y: 325.0, w: 500.0, h: 281.0 };
-        let read = vec![
-            el("Go to channel NEJM Group", 612.0, 381.0, 32.0, 26.0),
-            el("What Is AlphaFold? | NEJM 5 minutes, 15 seconds", 612.0, 325.0, 216.0, 26.0),
-            el("A much longer link far away in the next row of results", 612.0, 900.0, 400.0, 26.0),
-        ];
-        assert_eq!(media_name(&thumb, &read), "What Is AlphaFold? | NEJM 5 minutes, 15 seconds");
-    }
-
-    #[test]
-    fn empty_media_region_covers_a_lockup_thumbnail_but_not_padding_or_text() {
-        let r = |x: f64, y: f64, w: f64, h: f64| Rect { x, y, w, h };
-        // yt-lockup-view-model in the grid: the card exposes only its metadata below the thumbnail.
-        let card = r(123.0, 470.0, 348.0, 300.0);
-        let meta = r(123.0, 708.0, 348.0, 62.0);
-        let title = r(123.0, 708.0, 348.0, 45.0);
-        let more = (459.0, 720.0);
-        let got = empty_media_region(&card, &[meta], &[title], &[title.center(), more]).unwrap();
-        assert_eq!(got, r(123.0, 470.0, 348.0, 238.0));
-        // Search list: thumbnail to the left of the text column.
-        let card = r(96.0, 325.0, 1200.0, 281.0);
-        let text = r(612.0, 325.0, 684.0, 120.0);
-        let title = r(612.0, 325.0, 216.0, 26.0);
-        let got = empty_media_region(&card, &[text], &[title], &[title.center()]).unwrap();
-        assert_eq!(got, r(96.0, 325.0, 516.0, 281.0));
-        // A strip of top padding is not media.
-        let card = r(0.0, 0.0, 1200.0, 120.0);
-        let link = r(20.0, 48.0, 200.0, 24.0);
-        assert!(empty_media_region(&card, &[link], &[link], &[link.center()]).is_none());
-        // Nothing exposed at all: no region to measure against.
-        assert!(empty_media_region(&card, &[], &[link], &[]).is_none());
+        assert!(media_candidate(&thumb, &[title], &[title]));
     }
 
     #[test]
     fn media_candidate_rejects_targets_small_boxes_and_boxes_below() {
-        let r = |x: f64, y: f64, w: f64, h: f64| Rect { x, y, w, h };
         let title = r(285.0, 650.0, 445.0, 64.0);
         let thumb = r(221.0, 315.0, 565.0, 317.0);
-        // A box that already holds a target (a visible image link) is not hidden media.
-        assert!(!media_candidate(&thumb, &[title], &[(500.0, 470.0)]));
+        // A box covered by a target (a visible image link) is not hidden media: a click on it
+        // would land on that target.
+        assert!(!media_candidate(&thumb, &[title], &[thumb]));
+        assert!(!media_candidate(&thumb, &[title], &[r(200.0, 300.0, 600.0, 300.0)]));
         // Too small to be a thumbnail (an avatar).
         assert!(!media_candidate(&r(221.0, 650.0, 40.0, 40.0), &[title], &[]));
         // Below or to the right of the link: not this card's media.
@@ -1592,6 +1746,94 @@ mod tests {
         assert!(!media_candidate(&r(800.0, 600.0, 300.0, 200.0), &[title], &[]));
         // Above but in another column.
         assert!(!media_candidate(&r(810.0, 315.0, 565.0, 317.0), &[title], &[]));
+    }
+
+    #[test]
+    fn accept_media_wants_a_title_right_beside_it() {
+        let content = r(0.0, 100.0, 1280.0, 800.0);
+        let thumb = r(221.0, 315.0, 565.0, 317.0);
+        let title = link(r(285.0, 650.0, 445.0, 64.0), "xQc Lets Chat Decide What Goes Wrong");
+        assert_eq!(accept_media(&thumb, std::slice::from_ref(&title), &[], &content), Some(thumb));
+        // A decorative image above a short link ("More", "Next") is not a card.
+        let more = link(r(285.0, 650.0, 60.0, 20.0), "More");
+        assert_eq!(accept_media(&thumb, &[more], &[], &content), None);
+        // A named link far below the image is not its title.
+        let far = link(r(285.0, 760.0, 445.0, 24.0), "A long link far below the picture");
+        assert_eq!(accept_media(&thumb, &[far], &[], &content), None);
+        // A sticky header over the top of the image: only the part below it is kept.
+        let header = r(0.0, 300.0, 1280.0, 56.0);
+        assert_eq!(accept_media(&thumb, std::slice::from_ref(&title), &[header], &content), Some(r(221.0, 356.0, 565.0, 276.0)));
+        // A target over the middle of the image leaves no big part to click.
+        let banner = r(150.0, 340.0, 700.0, 270.0);
+        assert_eq!(accept_media(&thumb, &[title], &[banner], &content), None);
+    }
+
+    #[test]
+    fn clear_of_targets_cuts_away_corner_buttons() {
+        let thumb = r(123.0, 470.0, 348.0, 238.0);
+        // The card's menu button reaching 6 px into the bottom-right corner.
+        let menu = r(431.0, 702.0, 40.0, 40.0);
+        assert_eq!(clear_of_targets(thumb, &[menu]), Some(r(123.0, 470.0, 348.0, 232.0)));
+        // Nothing touches it: kept whole.
+        assert_eq!(clear_of_targets(thumb, &[r(0.0, 0.0, 50.0, 50.0)]), Some(thumb));
+    }
+
+    #[test]
+    fn accept_media_keeps_only_the_visible_part_of_a_scrolled_thumbnail() {
+        let content = r(0.0, 221.0, 1280.0, 700.0);
+        let title = link(r(123.0, 424.0, 348.0, 23.0), "Stealth planes are actually insane");
+        // Half under the browser's toolbar: pill and click go to the visible half.
+        let thumb = r(123.0, 140.0, 348.0, 272.0);
+        assert_eq!(accept_media(&thumb, std::slice::from_ref(&title), &[], &content), Some(r(123.0, 221.0, 348.0, 191.0)));
+        // Almost all under it: not worth a target.
+        let thumb = r(123.0, -40.0, 348.0, 288.0);
+        let low = link(r(123.0, 260.0, 348.0, 23.0), "Stealth planes are actually insane");
+        assert_eq!(accept_media(&thumb, &[low], &[], &content), None);
+    }
+
+    #[test]
+    fn empty_media_region_covers_a_lockup_thumbnail_but_not_padding_or_text() {
+        // yt-lockup-view-model in the grid: the card exposes only its metadata below the thumbnail.
+        let card = r(123.0, 470.0, 348.0, 300.0);
+        let meta = r(123.0, 708.0, 348.0, 62.0);
+        let title = r(123.0, 708.0, 348.0, 45.0);
+        let more = r(447.0, 708.0, 24.0, 24.0);
+        let got = empty_media_region(&card, &[meta], &[title], &[title, more]).unwrap();
+        assert_eq!(got, r(123.0, 470.0, 348.0, 238.0));
+        // Search list: thumbnail to the left of the text column.
+        let card = r(96.0, 325.0, 1200.0, 281.0);
+        let text = r(612.0, 325.0, 684.0, 120.0);
+        let title = r(612.0, 325.0, 216.0, 26.0);
+        let got = empty_media_region(&card, &[text], &[title], &[title]).unwrap();
+        assert_eq!(got, r(96.0, 325.0, 516.0, 281.0));
+        // A strip of top padding is not media.
+        let card = r(0.0, 0.0, 1200.0, 120.0);
+        let link = r(20.0, 48.0, 200.0, 24.0);
+        assert!(empty_media_region(&card, &[link], &[link], &[link]).is_none());
+        // Tall enough but far too wide for media (a banner row above a link): aspect 10.
+        let card = r(0.0, 0.0, 1000.0, 130.0);
+        let link = r(20.0, 100.0, 200.0, 24.0);
+        assert!(empty_media_region(&card, &[link], &[link], &[link]).is_none());
+        // Nothing exposed at all: no region to measure against.
+        assert!(empty_media_region(&card, &[], &[link], &[]).is_none());
+    }
+
+    #[test]
+    fn own_text_ignores_child_placeholders() {
+        assert!(!text_is_own(""));
+        assert!(!text_is_own("\u{fffc}\u{fffc} \n\u{fffc}"));
+        assert!(text_is_own("\u{fffc} Leia mais sobre o assunto \u{fffc}"));
+    }
+
+    #[test]
+    fn media_is_named_after_the_card_title() {
+        let thumb = r(96.0, 325.0, 500.0, 281.0);
+        let links = vec![
+            link(r(612.0, 381.0, 32.0, 26.0), "Go to channel NEJM Group"),
+            link(r(612.0, 325.0, 216.0, 26.0), "What Is AlphaFold? | NEJM 5 minutes, 15 seconds"),
+            link(r(612.0, 900.0, 400.0, 26.0), "A much longer link far away in the next row of results"),
+        ];
+        assert_eq!(media_name(&thumb, &links), "What Is AlphaFold? | NEJM 5 minutes, 15 seconds");
     }
 
     #[test]
