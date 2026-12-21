@@ -17,6 +17,7 @@
 pub mod ipc;
 pub mod kit;
 pub mod overlay;
+mod applet_morph;
 
 #[allow(unused_imports)]
 pub use overlay::{Geometry, Overlay, OverlayCx, Screen};
@@ -318,6 +319,9 @@ pub enum Event {
     PressTimeout(u64),
     /// A popover's GPU close glide finished (matched by its close generation).
     PopoverClosed(&'static str, u64),
+    /// An applet's card that came out of another one has its first frame on
+    /// screen (its opening's generation): both set off.
+    Morphed(&'static str, u64),
     Overlay(OverlayMsg),
     /// The outputs changed: the overlays' layers follow.
     Sync,
@@ -422,6 +426,15 @@ fn dissolve_ms(name: &str, placement: Placement, modal: bool, menu: bool) -> Opt
         Placement::Spotlight => Some((anim::POPUP_IN, anim::POPUP_OUT)),
         Placement::Center | Placement::TopEdge => None,
     }
+}
+
+/// A bar applet's card (Bluetooth, network, sound…): from one to the next,
+/// with one open, the card goes over ([`applet_morph`]).
+fn is_applet(name: &str, placement: Placement, modal: bool, menu: bool) -> bool {
+    name != "island"
+        && modal
+        && !menu
+        && matches!(placement, Placement::UnderPill | Placement::TopRight | Placement::TopLeft | Placement::TopCenter)
 }
 
 /// A popover's dissolve.
@@ -662,6 +675,15 @@ struct Host {
     origin: Option<f32>,
     /// The card's height as last measured (0 until then).
     card_h: f32,
+    /// An applet's card where it rests, on screen: another one comes out of
+    /// it, or goes towards it ([`applet_morph`]).
+    card_at: Option<Rectangle>,
+    /// The card's top centre in its surface, what it is scaled about.
+    pivot: Point,
+    /// Its way out of the card it replaced, while on it.
+    track: Option<applet_morph::Track>,
+    /// Replaced by a card not on screen yet: it goes when that one shows.
+    waits: bool,
     /// The card's dissolve; still there after `reveal` while it goes.
     popover_anim: Option<std::rc::Rc<PopoverAnim>>,
     popover_gen: u64,
@@ -759,6 +781,21 @@ fn gone_after(
         end.then(move |()| closed(&going)),
         cosmic::iced::Task::future(tokio::time::sleep(limit)).then(move |()| closed(&late)),
     ])
+}
+
+/// A card replaced by another goes towards `to`, where that one rests, and
+/// is taken away once there.
+fn exit_towards(host: &Host, name: &'static str, to: Rectangle, feel: &applet_morph::Feel) -> Task<Message> {
+    let Some(anim) = host.popover_anim.as_ref().filter(|a| a.by_compositor && a.is_closing()) else {
+        return Task::none();
+    };
+    let out = Duration::from_millis(feel.out_ms.max(1));
+    let exit = host
+        .card_at
+        .map_or(Motion::to(GONE).over(out, feel.out_curve), |rest| applet_morph::exit(rest, host.pivot, to, feel));
+    let mut windows = host.window_ids().into_iter().map(|id| motion::surface_motion(id, exit));
+    let first = windows.next().unwrap_or_else(cosmic::iced::Task::none);
+    Task::batch([gone_after(first, out + EXIT_GRACE, vec![(name, anim.close_gen)]), Task::batch(windows.map(|w| w.discard()))])
 }
 
 fn chain(tasks: Vec<Task<Message>>) -> Task<Message> {
@@ -1365,7 +1402,11 @@ impl Registry {
                 self.reach = Reach::Only(vec![name]);
                 let Some(slot) = self.slot_mut(name) else { return Task::none() };
                 if let Some(b) = bounds {
-                    slot.host_mut().card_h = b.height;
+                    let host = slot.host_mut();
+                    host.card_h = b.height;
+                    if let Some(at) = host.card_at.as_mut() {
+                        at.height = b.height;
+                    }
                 }
                 match (slot.host().id(), bounds) {
                     (Some(window), Some(b)) if slot.host().is_open() => {
@@ -1423,6 +1464,10 @@ impl Registry {
             Event::PressTimeout(_) => {
                 self.reach = Reach::Nothing;
                 Task::none()
+            }
+            Event::Morphed(name, gen_id) => {
+                self.reach = Reach::Nothing;
+                self.morph_off(name, gen_id)
             }
             Event::PopoverClosed(name, gen_id) => {
                 let finish = self
@@ -1536,6 +1581,9 @@ impl Registry {
         if let Some(back) = self.turn_back(name, shared) {
             return back;
         }
+        if let Some(back) = self.swap_back(name, shared) {
+            return back;
+        }
         let Some(slot) = self.slot(name) else { return Task::none() };
         // A pill's card opens on the bar's screen; anything else on the
         // focused monitor (or primary/all per `Surface::monitor`), unless it
@@ -1565,6 +1613,12 @@ impl Registry {
 
         let modal = slot.modal();
         let dissolve = dissolve_ms(name, slot.placement(), modal, slot.menu());
+        let applet = is_applet(name, slot.placement(), modal, slot.menu());
+        // From one applet's card to another's, with one open: it goes over.
+        let morph = (applet && shared.animations && motion::is_supported())
+            .then(applet_morph::Feel::now)
+            .filter(applet_morph::Feel::morphs);
+        let now = Instant::now();
         // What makes and measures its layers and scrims is chained, so only
         // what answers at once may go in `tasks`: anything that waits (a
         // motion, a timer) goes beside it, in `motions`. Chained first, the
@@ -1576,6 +1630,8 @@ impl Registry {
         let mut keys: Vec<Task<Message>> = Vec::new();
         let mut parked = Vec::new();
         let mut replaced = Vec::new();
+        // Where the open card is seen: the new one comes out of it.
+        let mut from = None;
         for s in self.slots_mut() {
             if modal && s.modal() && s.name() != name && (s.host().reveal.is_some() || s.host().popover_anim.is_some()) {
                 let was_open = s.host().is_open();
@@ -1583,13 +1639,21 @@ impl Registry {
                     s.closing();
                 }
                 s.host_mut().reveal = None;
+                let going =
+                    s.host().popover_anim.as_ref().filter(|a| a.by_compositor).map(|a| (a.close_gen, a.is_closing()));
+                let over = morph.is_some() && is_applet(s.name(), s.placement(), true, s.menu());
                 // It stays as it is until the new one is on screen: taken
                 // away now, the desktop showed between the two.
-                if was_open
-                    && let Some(anim) = s.host().popover_anim.as_ref().filter(|a| a.by_compositor && !a.is_closing())
-                {
-                    anim.start_close(Instant::now());
-                    replaced.push((s.name(), anim.close_gen));
+                if was_open && let Some((close_gen, false)) = going {
+                    if let Some(anim) = s.host().popover_anim.as_ref() {
+                        anim.start_close(now);
+                    }
+                    if over && let Some(rest) = s.host().card_at {
+                        let seen = s.host().track.map_or(rest, |t| t.seen(rest, now));
+                        from.get_or_insert(seen);
+                        s.host_mut().waits = true;
+                    }
+                    replaced.push((s.name(), close_gen));
                     // It stays on screen a frame more, but what is typed is
                     // for the new one already (as `close` does).
                     if let Some(id) = s.host().id()
@@ -1598,6 +1662,18 @@ impl Registry {
                         keys.push(set_keyboard_interactivity(id, KeyboardInteractivity::None));
                     }
                     continue;
+                }
+                if let Some((close_gen, true)) = going {
+                    // Still waiting for the one that replaced it: it waits
+                    // for this one instead.
+                    if s.host().waits {
+                        replaced.push((s.name(), close_gen));
+                        continue;
+                    }
+                    // On its way out towards another card: it gets there.
+                    if over {
+                        continue;
+                    }
                 }
                 s.host_mut().popover_anim = None;
                 parked.push(s.name());
@@ -1675,6 +1751,12 @@ impl Registry {
         let host = slot.host_mut();
         host.inset = inset;
         host.origin = origin;
+        host.pivot = Point::new(inset + w / 2.0, TOP_PAD);
+        let card_h = if host.card_h > 0.0 { host.card_h } else { (sh as f32 - TOP_PAD - BLEED).max(1.0) };
+        let rest = Rectangle { x: card_x, y: top + TOP_PAD, width: w, height: card_h };
+        host.card_at = applet.then_some(rest);
+        host.track = None;
+        host.waits = false;
         host.popover_gen = host.popover_gen.wrapping_add(1);
         let gen_id = host.popover_gen;
         let by_compositor = motion::is_supported();
@@ -1687,7 +1769,19 @@ impl Registry {
         host.reveal_open(false, false, true);
         let windows = host.window_ids();
         let mut motions = Vec::new();
-        if by_compositor && fade_in > 0 {
+        if let Some((feel, old)) = morph.filter(|_| by_compositor).zip(from) {
+            // Unseen where the old card is until its first frame is on
+            // screen; then both set off (`Event::Morphed`).
+            host.track = Some(applet_morph::Track::new(old, now, &feel));
+            log::debug!("{name}: out of the card at {old:?}, to {rest:?}");
+            let hidden = applet_morph::hidden(rest, host.pivot, old, &feel);
+            motions.push(motion::surface_motion(id, hidden).then(move |()| {
+                Task::done(cosmic::Action::App(Message::Surfaces(Event::Morphed(name, gen_id))))
+            }));
+            // Should it never show, the old ones go anyway.
+            let out = Duration::from_millis(feel.out_ms);
+            motions.push(gone_after(cosmic::iced::Task::none(), REPLACED_MAX + out + EXIT_GRACE, replaced));
+        } else if by_compositor && fade_in > 0 {
             let entrance =
                 Motion::to(SHOWN).from(GONE).over(Duration::from_millis(fade_in), Curve::Settle).with_frame();
             motions.extend(windows.iter().map(|id| motion::surface_motion(*id, entrance).discard()));
@@ -1753,6 +1847,108 @@ impl Registry {
 
     /// Turns a popover on its way out around, from what is on screen. None
     /// when it is not going, or belongs somewhere else now.
+    /// The card that came out of another one is on screen: it goes to its
+    /// place, and those it replaced go towards it.
+    fn morph_off(&mut self, name: &'static str, gen_id: u64) -> Task<Message> {
+        let now = Instant::now();
+        let feel = applet_morph::Feel::now();
+        let Some(slot) = self.slot_mut(name) else { return Task::none() };
+        let host = slot.host_mut();
+        if host.popover_gen != gen_id || !host.is_open() {
+            return Task::none();
+        }
+        let (Some(rest), Some(id)) = (host.card_at, host.id()) else { return Task::none() };
+        if let Some(track) = host.track.as_mut() {
+            let waited = track.start(now);
+            log::debug!("{name}: on screen {:.1} ms after it was asked for; both set off", waited.as_secs_f32() * 1000.0);
+        }
+        let mut tasks = vec![motion::surface_motion(id, applet_morph::entrance(host.pivot, &feel)).discard()];
+        for s in self.slots_mut() {
+            if std::mem::take(&mut s.host_mut().waits) {
+                tasks.push(exit_towards(s.host(), s.name(), rest, &feel));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    /// Back to an applet's card on its way out, with the one that took its
+    /// place open: it turns around from where it is seen, and that one goes
+    /// towards it.
+    fn swap_back(&mut self, name: &'static str, shared: &Shared) -> Option<Task<Message>> {
+        let slot = self.slot(name)?;
+        if !shared.animations
+            || !motion::is_supported()
+            || !is_applet(name, slot.placement(), slot.modal(), slot.menu())
+            || slot.host().card_at.is_none()
+        {
+            return None;
+        }
+        let going = slot.host().popover_anim.as_ref().filter(|a| a.by_compositor && a.is_closing())?;
+        let (fade_in, fade_out) = (going.fade_in, going.fade_out);
+        let screen = slot.host().screen.clone()?;
+        let feel = applet_morph::Feel::now();
+        // Only another applet's card in its place.
+        let open: Vec<&dyn AnySlot> =
+            self.slots().into_iter().filter(|s| s.modal() && s.name() != name && s.host().is_open()).collect();
+        if !feel.morphs()
+            || open.is_empty()
+            || !open.iter().all(|s| is_applet(s.name(), s.placement(), true, s.menu()) && s.host().card_at.is_some())
+        {
+            return None;
+        }
+        let now = Instant::now();
+        let slot = self.slot_mut(name)?;
+        let host = slot.host_mut();
+        let rest = host.card_at?;
+        host.waits = false;
+        host.track = None;
+        host.popover_gen = host.popover_gen.wrapping_add(1);
+        host.popover_anim = Some(PopoverAnim::open(true, fade_in, fade_out, host.popover_gen));
+        host.reveal_open(false, false, true);
+        let back = applet_morph::entrance(host.pivot, &feel);
+        let mut tasks: Vec<_> =
+            host.window_ids().into_iter().map(|id| motion::surface_motion(id, back).discard()).collect();
+        if let Some(id) = host.id() {
+            tasks.push(set_keyboard_interactivity(id, slot.keyboard()));
+        }
+        tasks.push(slot.opened(shared, &screen));
+        for s in self.slots_mut() {
+            if s.name() == name || !s.modal() {
+                continue;
+            }
+            if s.host().is_open() {
+                s.closing();
+                s.host_mut().reveal = None;
+                if let Some(anim) = s.host().popover_anim.as_ref() {
+                    anim.start_close(now);
+                }
+                // What is typed is for the one coming back already.
+                if let Some(id) = s.host().id()
+                    && !matches!(s.keyboard(), KeyboardInteractivity::None)
+                {
+                    tasks.push(set_keyboard_interactivity(id, KeyboardInteractivity::None));
+                }
+                s.host_mut().waits = true;
+            }
+            if std::mem::take(&mut s.host_mut().waits) {
+                tasks.push(exit_towards(s.host(), s.name(), rest, &feel));
+            }
+        }
+        tasks.push(self.measure_soon(name));
+        Some(Task::batch(tasks))
+    }
+
+    /// With an applet's card open, the pointer over another applet's pill
+    /// opens its card (`hover_switch` in `[applets]`).
+    pub fn hover_switch(&self, name: &str) -> bool {
+        let applet = |s: &dyn AnySlot| is_applet(s.name(), s.placement(), s.modal(), s.menu());
+        let Some(slot) = self.slot(name) else { return false };
+        applet(slot)
+            && !slot.host().is_open()
+            && self.slots().into_iter().any(|s| s.name() != name && s.host().is_open() && applet(s))
+            && applet_morph::Feel::now().hover_switch
+    }
+
     fn turn_back(&mut self, name: &'static str, shared: &Shared) -> Option<Task<Message>> {
         // Another one took its place: it has to go first.
         if self.slots().iter().any(|s| s.modal() && s.host().is_open()) {
@@ -1770,7 +1966,9 @@ impl Registry {
         host.popover_gen = host.popover_gen.wrapping_add(1);
         host.popover_anim = Some(PopoverAnim::open(true, fade_in, fade_out, host.popover_gen));
         host.reveal_open(false, false, true);
-        let back = Motion::to(SHOWN).over(Duration::from_millis(fade_in), Curve::Settle);
+        // Sent away towards another card, it comes back from there too.
+        let look = if host.card_at.is_some() { applet_morph::rest(host.pivot) } else { SHOWN };
+        let back = Motion::to(look).over(Duration::from_millis(fade_in), Curve::Settle);
         let mut tasks: Vec<_> =
             host.window_ids().into_iter().map(|id| motion::surface_motion(id, back).discard()).collect();
         if let Some(id) = host.id() {

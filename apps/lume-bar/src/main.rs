@@ -138,6 +138,26 @@ pub enum Seg {
 }
 
 impl Seg {
+    /// The applet pill that opens `name`: `lume-bar msg press <name>` is a
+    /// click on it (the card opens under it, from another one if open).
+    fn opening(name: &str) -> Option<Seg> {
+        [
+            Seg::Bluetooth,
+            Seg::Wifi,
+            Seg::Sound,
+            Seg::Clipsync,
+            Seg::Brightness,
+            Seg::Battery,
+            Seg::Uplink,
+            Seg::Vpn,
+            Seg::Fan,
+            Seg::Devices,
+            Seg::ControlCenter,
+        ]
+        .into_iter()
+        .find(|seg| seg.popup() == Some(name))
+    }
+
     /// The surface a segment opens under itself.
     pub fn popup(self) -> Option<&'static str> {
         match self {
@@ -1109,7 +1129,21 @@ impl Application for Bar {
                 }
             }
             Message::Topbar(m) => {
+                // With an applet's card open, the pointer over another
+                // applet's pill opens its card instead.
+                let switch = match &m {
+                    topbar::Msg::Hover(Some(seg)) => {
+                        seg.popup().filter(|name| self.surfaces.hover_switch(name)).map(|name| (name, seg.id()))
+                    }
+                    _ => None,
+                };
                 let task = self.topbar.update(m, &ctx!(self));
+                if let Some((name, id)) = switch
+                    && self.topbar.forward.is_none()
+                {
+                    let open = surfaces::Request::Open(name, Some(id));
+                    self.topbar.forward = Some(Message::Surfaces(surfaces::Event::Request(open)));
+                }
                 // What it leaves to main is done in this same update: sent
                 // back as a message, a click waited for every window's view
                 // to be built once more before its popover was even asked for.
@@ -1179,6 +1213,10 @@ impl Application for Bar {
                 return boot;
             }
             Message::ClosePopup => return self.surfaces.close_all_smooth(&shared!(self)),
+            Message::Surfaces(surfaces::Event::Ipc(verb, name)) if verb == "press" && Seg::opening(&name).is_some() => {
+                let seg = Seg::opening(&name).expect("checked by the guard");
+                return self.update(Message::Press(seg));
+            }
             Message::Surfaces(event) => {
                 let promote =
                     !self.boot_ready && matches!(event, surfaces::Event::Ipc(..) | surfaces::Event::Request(..));

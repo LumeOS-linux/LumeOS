@@ -1,6 +1,7 @@
 //! Requests to open a surface from outside the bar: a Unix socket at
 //! `$XDG_RUNTIME_DIR/lume-bar.sock`, one request per line, `<verb> <name>`
-//! (verbs: toggle, open, close, close-all). Hyprland binds and scripts use
+//! (verbs: toggle, open, close, close-all; `press <applet>` is a click on
+//! its pill). Hyprland binds and scripts use
 //! `lume-bar msg toggle sound`, which writes the line and returns.
 //!
 //! `<name>` is the whole rest of the line, so a surface's own verb may take
