@@ -192,6 +192,22 @@ fn frames_land_on_the_refresh_grid() {
 }
 
 #[test]
+fn two_frames_in_one_refresh_stand_for_it_once() {
+    let base = Instant::now();
+    let near = |a: Instant, b: Instant| a.max(b).duration_since(a.min(b)) < Duration::from_micros(1);
+    let mut g = FrameGrid::default();
+    let t0 = g.at(base);
+    // Drawn 9 ms later (it rounds up to the next refresh): it is.
+    let t1 = g.at(ms(base, 9.0));
+    assert!(near(t1, ms(base, 16.667)));
+    // 5 ms after that, the same refresh: the same moment, not one more.
+    assert_eq!(g.at(ms(base, 14.0)), t1);
+    // Then late: as many refreshes as it was late, from the anchor.
+    assert!(near(g.at(ms(base, 43.0)), ms(base, 50.001)));
+    assert!(t0 < t1);
+}
+
+#[test]
 fn quick_notches_go_further_slow_ones_do_not() {
     let feel = Feel::DEFAULT;
     let base = Instant::now();

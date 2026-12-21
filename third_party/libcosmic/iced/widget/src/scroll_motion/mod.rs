@@ -257,20 +257,33 @@ impl Accel {
 pub struct FrameGrid {
     anchor: Option<Instant>,
     last: Option<Instant>,
+    /// When the frame that last moved on to a new refresh was drawn.
+    stepped: Option<Instant>,
 }
 
 impl FrameGrid {
-    /// The moment `now` stands for.
+    /// The moment `now` stands for. A frame drawn less than half a refresh
+    /// after the one that moved on is seen on the same refresh (at most one
+    /// of them is): it stands for the same moment.
     pub fn at(&mut self, now: Instant) -> Instant {
         let Some(anchor) = self.anchor else {
             self.anchor = Some(now);
             self.last = Some(now);
+            self.stepped = Some(now);
             return now;
         };
         let p = period().as_secs_f64();
+        if let (Some(last), Some(stepped)) = (self.last, self.stepped)
+            && now.saturating_duration_since(stepped).as_secs_f64() < p / 2.0
+        {
+            return last;
+        }
         let n = (now.saturating_duration_since(anchor).as_secs_f64() / p).round();
         let t = anchor + Duration::from_secs_f64(n * p);
         let t = self.last.map_or(t, |last| t.max(last));
+        if self.last != Some(t) {
+            self.stepped = Some(now);
+        }
         self.last = Some(t);
         t
     }
