@@ -32,6 +32,9 @@ out.push(run('5 degraus lentos', [0, 1, 2, 3, 4].map(k => [5.2 + 220 * k, 1]), 1
 out.push(run('giro rapido em pedacos', Array.from({ length: 40 }, (_, k) => [3 + 9.5 * k, 0.2667]), 100000));
 out.push(run('volta no meio', [[4, 1], [4.5, 1], [90, -1]], 100000));
 out.push(run('bate na borda', Array.from({ length: 12 }, (_, k) => [2 + 30 * k, 1]), 300));
+out.push(run('inverte no caminho', [[4, 3], [60, -2]], 100000));
+out.push(run('encurta logo depois', [[4, 5], [10, -3.5]], 100000));
+out.push(run('inverte para tras do que mostra', [[0.2, 3], [5, -2.5]], 100000));
 let txt = `# docs/estudio/variantes.js SuaveCurva, ${JSON.stringify(P)}\n# S <max> <name> | E <ms> <lines> | F <ms> <offset>\n`;
 for (const s of out) {
   txt += `S ${s.max} ${s.name}\n`;

@@ -105,20 +105,47 @@ pub fn feel() -> Feel {
 /// Sets them (`lume_ui` does, from `tuning.toml`, read again when it
 /// changes). Out of range values are brought back in.
 pub fn set_feel(feel: Feel) {
-    let sane = Feel {
-        notch: feel.notch.clamp(1.0, 1000.0),
-        duration: feel.duration.clamp(0.016, 2.0),
-        start_slope: feel.start_slope.clamp(0.0, 3.0),
-        accel: feel.accel,
-        accel_ref: feel.accel_ref.clamp(0.1, 1000.0),
-        accel_max: feel.accel_max.clamp(1.0, 50.0),
-        accel_window: feel.accel_window.clamp(0.016, 1.0),
-        track_click: feel.track_click,
-        bar_hover_grow: feel.bar_hover_grow.clamp(1.0, 4.0),
-    };
+    let sane = feel.clamped();
     if let Ok(mut f) = FEEL.write() {
         *f = sane;
     }
+}
+
+impl Feel {
+    /// Every number brought within its range; one that is not a number
+    /// (NaN, infinite) is the default's.
+    pub fn clamped(self) -> Feel {
+        let d = Feel::DEFAULT;
+        let fit = |v: f32, def: f32, lo: f32, hi: f32| if v.is_finite() { v.clamp(lo, hi) } else { def };
+        Feel {
+            notch: fit(self.notch, d.notch, 1.0, 1000.0),
+            duration: fit(self.duration, d.duration, 0.016, 2.0),
+            start_slope: fit(self.start_slope, d.start_slope, 0.0, 3.0),
+            accel: self.accel,
+            accel_ref: fit(self.accel_ref, d.accel_ref, 0.1, 1000.0),
+            accel_max: fit(self.accel_max, d.accel_max, 1.0, 50.0),
+            accel_window: fit(self.accel_window, d.accel_window, 0.016, 1.0),
+            track_click: self.track_click,
+            bar_hover_grow: fit(self.bar_hover_grow, d.bar_hover_grow, 1.0, 4.0),
+        }
+    }
+}
+
+std::thread_local! {
+    static TEST_CLOCK: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// When a wheel event came: now, or a test's clock ([`set_test_clock`]).
+/// Every user of the motion stamps its wheel events with it.
+pub fn event_now() -> Instant {
+    TEST_CLOCK.with(std::cell::Cell::get).unwrap_or_else(Instant::now)
+}
+
+/// Sets this thread's clock for wheel events (`None`: the real one), so a
+/// test's notches come when it says, as its frames do.
+#[doc(hidden)]
+pub fn set_test_clock(at: Option<Instant>) {
+    TEST_CLOCK.with(|c| c.set(at));
 }
 
 /// The display's refresh period, in microseconds (60 Hz until told).
@@ -137,8 +164,9 @@ fn period() -> Duration {
 
 /// A curve from rest starts at least this long (one refresh of 120 Hz).
 const MIN_CURVE: f32 = 1.0 / 120.0;
-/// Under this, a move is not animated: it is there on the next frame.
-const STILL: f32 = 0.5;
+/// Under this, there is nothing to move. A high resolution wheel's tiny
+/// piece (a third of a pixel) still glides: it adds to where it goes.
+const STILL: f32 = 1e-3;
 
 /// One curve: `from` → `to` in `dur` seconds from `start`, starting at slope
 /// `s` (the speed in units of the curve: `v·dur / (to − from)`).
@@ -252,13 +280,20 @@ impl Accel {
 /// Puts a motion's frames on the display's refresh grid: the first frame
 /// of a motion is its anchor, every later one counts whole refreshes from
 /// it (never back). A frame drawn twice within one refresh shows one
-/// position; a late one moves on by as many refreshes as it was late.
+/// position; a late one moves on by as many refreshes as it was late. On a
+/// display faster than the refresh it was told ([`set_refresh`]: 60 Hz until
+/// then), frames come quicker than half of it, again and again: then each
+/// stands for its own moment.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FrameGrid {
     anchor: Option<Instant>,
     last: Option<Instant>,
     /// When the frame that last moved on to a new refresh was drawn.
     stepped: Option<Instant>,
+    /// The frame before, and how many quick ones came in a row.
+    prev: Option<Instant>,
+    quick: u8,
+    quick_dt: Duration,
 }
 
 impl FrameGrid {
@@ -266,13 +301,32 @@ impl FrameGrid {
     /// after the one that moved on is seen on the same refresh (at most one
     /// of them is): it stands for the same moment.
     pub fn at(&mut self, now: Instant) -> Instant {
+        let p = period();
+        if let Some(prev) = self.prev {
+            let dt = now.saturating_duration_since(prev);
+            if dt > Duration::from_millis(2) && dt.as_secs_f64() < p.as_secs_f64() * 0.6 {
+                self.quick = self.quick.saturating_add(1);
+                self.quick_dt = dt;
+            } else if dt.as_secs_f64() >= p.as_secs_f64() * 0.6 {
+                self.quick = 0;
+            }
+        }
+        self.prev = Some(now);
+        if self.quick >= 2 {
+            // A faster display: its own frames are the grid.
+            let t = self.last.map_or(now, |last| now.max(last));
+            self.anchor = Some(t);
+            self.last = Some(t);
+            self.stepped = Some(now);
+            return t;
+        }
         let Some(anchor) = self.anchor else {
             self.anchor = Some(now);
             self.last = Some(now);
             self.stepped = Some(now);
             return now;
         };
-        let p = period().as_secs_f64();
+        let p = p.as_secs_f64();
         if let (Some(last), Some(stepped)) = (self.last, self.stepped)
             && now.saturating_duration_since(stepped).as_secs_f64() < p / 2.0
         {
@@ -288,6 +342,13 @@ impl FrameGrid {
         t
     }
 
+    /// When the frame drawn at `now` is seen: its moment on the grid, one
+    /// refresh later (on a faster display, one of its own frames later).
+    pub fn seen(&mut self, now: Instant) -> Instant {
+        let t = self.at(now);
+        t + if self.quick >= 2 { self.quick_dt } else { period() }
+    }
+
     /// The next frame starts a motion.
     pub fn reset(&mut self) {
         *self = Self::default();
@@ -295,11 +356,18 @@ impl FrameGrid {
 }
 
 /// One axis of a scrollable, moved by the wheel.
+///
+/// One clock: a frame shows the curve where it will be when seen
+/// ([`FrameGrid::seen`]), and a notch on the way takes the curve from the
+/// last frame shown (its position and speed there), so what is on screen
+/// never jumps, back or on, whatever the notch does.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Glide {
     curve: Option<Curve>,
     accel: Accel,
     grid: FrameGrid,
+    /// The moment the last frame of this curve showed.
+    shown: Option<Instant>,
 }
 
 impl Glide {
@@ -315,36 +383,44 @@ impl Glide {
         if lines == 0.0 {
             return false;
         }
+        let max = max.max(0.0);
         let m = self.accel.mult(lines, now, feel);
-        let base = self.curve.map_or(at, |c| c.to);
-        let to = (base + lines * feel.notch * m).clamp(0.0, max.max(0.0));
-        self.go_with(to, now, at, feel)
+        let base = self.curve.map_or(at, |c| c.to).clamp(0.0, max);
+        let to = (base + lines * feel.notch * m).clamp(0.0, max);
+        self.go_with(to, now, at, max, feel)
     }
 
-    /// Glides to `to` (a page, a destination of its own) from `at`. Whether
-    /// it will move.
-    pub fn go(&mut self, to: f32, now: Instant, at: f32) -> bool {
+    /// Glides to `to` (a page, a destination of its own) from `at`, within
+    /// `0..=max`. Whether it will move.
+    pub fn go(&mut self, to: f32, now: Instant, at: f32, max: f32) -> bool {
         let feel = feel();
-        self.go_with(to, now, at, &feel)
+        self.go_with(to, now, at, max.max(0.0), &feel)
     }
 
-    fn go_with(&mut self, to: f32, now: Instant, at: f32, feel: &Feel) -> bool {
-        let (mut cur, mut v) = self.curve.map_or((at, 0.0), |c| {
-            let (p, v, _) = c.at(now);
-            (p, v)
-        });
-        let live = self.curve.is_some_and(|c| c.live(now));
-        if live && v * (to - cur) < 0.0 {
-            // Turning back: from a stop where it shows (the frames run a
-            // refresh ahead of the curve's clock), so it never jumps on first.
-            cur = at;
-            v = 0.0;
-        }
+    fn go_with(&mut self, to: f32, now: Instant, at: f32, max: f32, feel: &Feel) -> bool {
+        let to = to.clamp(0.0, max);
+        // The curve's clock: the moment on screen, once a frame showed it
+        // (and frames still come: a stale one is not what shows).
+        let reference = match (self.curve, self.shown) {
+            (Some(_), Some(shown)) if now < shown + 2 * period() => shown,
+            _ => now,
+        };
+        let live = self.curve.is_some_and(|c| c.live(reference));
+        let (cur, v) = match self.curve {
+            Some(c) if live => {
+                let (p, v, _) = c.at(reference);
+                // Moved by a shrinking content: from where it shows.
+                if (0.0..=max).contains(&p) { (p, v) } else { (at, 0.0) }
+            }
+            // A curve that ended is rest: from where it shows.
+            _ => (at, 0.0),
+        };
         let d = to - cur;
         if d.abs() < STILL {
-            // There on the next frame, with nothing to animate.
+            // There already, or on the next frame with nothing to animate.
             let moves = (to - at).abs() > f32::EPSILON;
             self.curve = moves.then_some(Curve { from: to, to, start: now, dur: 0.0, s: 0.0 });
+            self.shown = None;
             return moves;
         }
         let mut dur = feel.duration;
@@ -357,32 +433,39 @@ impl Glide {
                 s
             }
         } else if live {
-            // Turning back: from a stop.
+            // Turning back: from a stop, where it shows.
             0.0
         } else {
             feel.start_slope
         };
-        if !live {
+        let start = if live {
+            reference
+        } else {
             self.grid.reset();
-        }
-        self.curve = Some(Curve { from: cur, to, start: now, dur: dur.max(MIN_CURVE), s });
+            self.shown = None;
+            now
+        };
+        self.curve = Some(Curve { from: cur, to, start, dur: dur.max(MIN_CURVE), s });
         true
     }
 
     /// The position for the frame drawn at `now`, kept within `0..=max`;
     /// `None` at rest (nothing to draw, nothing to ask for). A frame drawn
     /// now is seen on the next refresh, so it shows where the curve is
-    /// then, a refresh period ahead: the first frame after a notch already
-    /// moves (`LEAD` in docs/estudio/variantes.js).
+    /// then: the first frame after a notch already moves (`LEAD` in
+    /// docs/estudio/variantes.js). Past an end the content shrank to, it
+    /// stops there.
     pub fn frame(&mut self, now: Instant, max: f32) -> Option<f32> {
         let curve = self.curve?;
-        let t = self.grid.at(now) + period();
+        let max = max.max(0.0);
+        let t = self.grid.seen(now).max(curve.start);
         let (p, _, done) = curve.at(t);
-        if done {
-            self.curve = None;
-            self.grid.reset();
+        if done || !(0.0..=max).contains(&p) {
+            self.stop();
+        } else {
+            self.shown = Some(t);
         }
-        Some(p.clamp(0.0, max.max(0.0)))
+        Some(p.clamp(0.0, max))
     }
 
     /// Whether it still has frames to draw.
@@ -399,6 +482,7 @@ impl Glide {
     /// it): the next frame shows whatever the content's offset is.
     pub fn stop(&mut self) {
         self.curve = None;
+        self.shown = None;
         self.grid.reset();
     }
 

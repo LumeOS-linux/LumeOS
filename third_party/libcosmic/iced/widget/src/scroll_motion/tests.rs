@@ -58,7 +58,7 @@ fn run(s: &Scenario, feel: &Feel) -> Vec<(f64, f32, f32)> {
 fn it_moves_as_the_page_the_owner_picked() {
     let feel = Feel::DEFAULT;
     let scenarios = reference();
-    assert_eq!(scenarios.len(), 6);
+    assert_eq!(scenarios.len(), 9);
     for s in &scenarios {
         for (t, rust, js) in run(s, &feel) {
             assert!(
@@ -84,7 +84,7 @@ fn its_numbers_are_the_pages() {
 
 #[test]
 fn it_never_passes_where_it_goes_nor_turns_back_on_its_own() {
-    for s in reference().iter().filter(|s| s.name != "volta no meio") {
+    for s in reference().iter().filter(|s| s.name != "volta no meio" && !s.name.starts_with("inverte")) {
         let shown = run(s, &Feel::DEFAULT);
         let end = shown.last().unwrap().1;
         for w in shown.windows(2) {
@@ -139,18 +139,104 @@ fn the_first_frame_after_a_notch_already_moves() {
 
 #[test]
 fn turning_back_starts_where_it_shows() {
+    // Three notches on, frames showing it, then two back to behind what
+    // shows: it stops where it shows and goes back, never on first, never
+    // past where it goes back to, and no bounce.
     let feel = Feel { accel: false, ..Feel::DEFAULT };
     let base = Instant::now();
     let mut g = Glide::default();
     let _ = g.wheel_with(3.0, base, 0.0, 1e5, &feel);
     let mut shown = 0.0;
     for k in 0..4 {
-        shown = g.frame(ms(base, 16.667 * f64::from(k)), 1e5).unwrap();
+        shown = g.frame(ms(base, 0.5 + 16.667 * f64::from(k)), 1e5).unwrap();
     }
-    let _ = g.wheel_with(-1.0, ms(base, 60.0), shown, 1e5, &feel);
-    let next = g.frame(ms(base, 66.668), 1e5).unwrap();
-    assert!(next <= shown + 1e-3, "jumped on from {shown} to {next}");
-    assert!(shown - next < 5.0, "jumped back from {shown} to {next}");
+    assert!(shown > 80.0, "{shown}");
+    let _ = g.wheel_with(-2.0, ms(base, 52.0), shown, 1e5, &feel);
+    assert_eq!(g.curve.unwrap().s, 0.0, "the turn back did not start from a stop");
+    assert_eq!(g.curve.unwrap().from, shown);
+    let mut last = shown;
+    let mut t = 0.5 + 16.667 * 4.0;
+    while let Some(p) = g.frame(ms(base, t), 1e5) {
+        assert!(p <= last + 1e-3, "went on from {last} to {p} at {t} ms");
+        assert!(p >= 40.0 - 1e-3, "past 40 at {t} ms: {p}");
+        last = p;
+        t += 16.667;
+    }
+    assert_eq!(last, 40.0);
+}
+
+#[test]
+fn a_shorter_destination_never_steps_back() {
+    // The review's case: five notches, one frame, then 3.5 back (to 60,
+    // ahead of what shows): on to 60, never back.
+    let feel = Feel { accel: false, ..Feel::DEFAULT };
+    let base = Instant::now();
+    let mut g = Glide::default();
+    let _ = g.wheel_with(5.0, base, 0.0, 1e5, &feel);
+    let shown = g.frame(ms(base, 0.5), 1e5).unwrap();
+    let _ = g.wheel_with(-3.5, ms(base, 5.0), shown, 1e5, &feel);
+    let mut last = shown;
+    for t in [6.0, 17.17, 33.8, 50.5, 67.2, 84.0, 100.0, 120.0] {
+        let Some(p) = g.frame(ms(base, t), 1e5) else { break };
+        assert!(p >= last - 1e-3, "stepped back from {last} to {p} at {t} ms");
+        assert!(p <= 60.0 + 1e-3, "past 60 at {t} ms: {p}");
+        last = p;
+    }
+}
+
+#[test]
+fn a_shrinking_content_ends_the_glide_and_keeps_the_notches() {
+    let feel = Feel { accel: false, ..Feel::DEFAULT };
+    let base = Instant::now();
+    let mut g = Glide::default();
+    let _ = g.wheel_with(10.0, base, 0.0, 1000.0, &feel);
+    let mut at = 0.0;
+    for k in 0..6 {
+        at = g.frame(ms(base, 16.667 * f64::from(k)), 1000.0).unwrap();
+    }
+    // The content shrinks to 200: the frame stops there, and the glide too.
+    assert!(at > 200.0);
+    assert_eq!(g.frame(ms(base, 116.7), 200.0), Some(200.0));
+    assert!(!g.is_active());
+    // A notch up then goes up from 200, not lost in the old 400.
+    assert!(g.wheel_with(-1.0, ms(base, 120.0), 200.0, 200.0, &feel));
+    assert_eq!(g.destination(), Some(160.0));
+    // A curve that ended past the new end: from where it shows, no ghost.
+    let mut g = Glide::default();
+    let _ = g.wheel_with(10.0, base, 0.0, 1000.0, &feel);
+    let _ = g.frame(ms(base, 16.667), 1000.0);
+    assert!(g.wheel_with(-1.0, ms(base, 400.0), 200.0, 200.0, &feel));
+    assert_eq!(g.curve.unwrap().from, 200.0);
+    assert_eq!(g.destination(), Some(160.0));
+}
+
+#[test]
+fn a_faster_display_is_not_held_to_60_hz() {
+    // 120 Hz, never told: every frame moves on.
+    let feel = Feel { accel: false, ..Feel::DEFAULT };
+    let base = Instant::now();
+    let mut g = Glide::default();
+    let _ = g.wheel_with(5.0, base, 0.0, 1e5, &feel);
+    let mut last = -1.0;
+    for k in 0..20 {
+        let p = g.frame(ms(base, 0.5 + 8.333 * f64::from(k)), 1e5).unwrap();
+        if k >= 3 {
+            assert!(p > last, "frame {k} held at {p}");
+        }
+        last = p;
+    }
+}
+
+#[test]
+fn a_tiny_piece_of_a_notch_still_glides() {
+    // A third of a pixel (1/120 of a notch at 40 px): it adds to where it
+    // goes and glides, it does not jump.
+    let feel = Feel { accel: false, ..Feel::DEFAULT };
+    let base = Instant::now();
+    let mut g = Glide::default();
+    assert!(g.wheel_with(1.0 / 120.0, base, 0.0, 1e5, &feel));
+    let c = g.curve.unwrap();
+    assert!(c.dur > 0.1, "{}", c.dur);
 }
 
 #[test]
@@ -243,9 +329,10 @@ fn it_stops_at_the_ends() {
 
 #[test]
 fn feel_out_of_range_is_brought_back() {
-    let keep = feel();
-    set_feel(Feel { notch: -5.0, duration: 0.0, start_slope: 9.0, accel_max: 0.0, ..Feel::DEFAULT });
-    let f = feel();
+    // Without touching the suite's own (tests run side by side).
+    let f = Feel { notch: -5.0, duration: 0.0, start_slope: 9.0, accel_max: 0.0, accel_ref: f32::NAN, ..Feel::DEFAULT }
+        .clamped();
     assert_eq!((f.notch, f.duration, f.start_slope, f.accel_max), (1.0, 0.016, 3.0, 1.0));
-    set_feel(keep);
+    assert_eq!(f.accel_ref, Feel::DEFAULT.accel_ref);
+    assert_eq!(Feel { duration: f32::INFINITY, ..Feel::DEFAULT }.clamped().duration, Feel::DEFAULT.duration);
 }

@@ -40,7 +40,7 @@ class CurveBase{
   wheel(lines,now,max){
     this.mom=null; this.back=null; this.over=0;
     const m=this.acc.mult(lines,now);
-    const base=this.a?this.a.to:this.off;
+    const base=clamp(this.a?this.a.to:this.off,0,max);
     this.go(clamp(base+lines*this.p.notch*m,0,max),now,max);
   }
   pixels(px,now,max){
@@ -229,22 +229,35 @@ class SuaveMola extends Mola2{
  * (T = 3Δ/v), as Chromium's UpdateTarget does (min(T, 2.5Δ/v)).                        */
 function hermite(s){ return {y:u=>s*u+(3-2*s)*u*u+(s-2)*u*u*u, slope:u=>s+2*(3-2*s)*u+3*(s-2)*u*u}; }
 /* A frame drawn now is seen on the next refresh: Suave B shows where its curve is then, so the
- * first frame after a detent already moves (the engine's LEAD, iced_widget::scroll_motion). */
+ * first frame after a detent already moves (the engine's LEAD, iced_widget::scroll_motion).
+ * One clock: a detent on the way takes the curve from the last frame shown (its position and
+ * speed there), so what is on screen never jumps, back or on, whatever the detent does.     */
 const LEAD = 16.667;
 class SuaveCurva extends CurveBase{
-  go(to,now){
-    let [cur,v]=this.now(now);
-    const live=this.a && now-this.a.start < this.a.dur;   // a curve that ended is rest, even before its frame
-    if(live && v*(to-cur)<0){ cur=this.off; v=0; }        // turning back: from a stop where it shows
+  go(to,now,max){
+    to=clamp(to,0,max);
+    const ref=(this.a && this.shownT!=null && now<this.shownT+2*LEAD)? this.shownT : now;   // the moment on screen, while frames come
+    const live=!!this.a && ref-this.a.start < this.a.dur;          // a curve that ended is rest
+    let cur=this.off, v=0;
+    if(live){ const [p,pv]=curveAt(this.a,ref); if(p>=0 && p<=max){ cur=p; v=pv; } }
     const D=to-cur;
-    if(Math.abs(D)<0.5){ this.off=to; this.a=null; return; }
-    let T=this.p.T, s=3;
+    if(Math.abs(D)<1e-3){ this.shownT=null; this.a=Math.abs(to-this.off)>0? {from:to,to,start:now,dur:1e-6,bz:hermite(0)} : null; return; }
+    let T=this.p.T, s;
     if(live && v*D>0){ s=v*(T/1000)/D; if(s>3){ T=3*Math.abs(D)/Math.abs(v)*1000; s=3; } }
-    else if(live) s=0;            // turning back: from a stop
-    else s=this.p.s0;             // from rest
-    this.a={from:cur,to,start:now,dur:Math.max(T,1000/120),bz:hermite(s)};
+    else if(live) s=0;            // turning back: from a stop, where it shows
+    else { s=this.p.s0; this.shownT=null; }
+    this.a={from:cur,to,start:live?ref:now,dur:Math.max(T,1000/120),bz:hermite(s)};
   }
-  frame(now,max){ return super.frame(this.a&&!this.mom&&!this.back? now+LEAD : now, max); }
+  frame(now,max){
+    if(this.mom||this.back||!this.a) return super.frame(now,max);
+    const t=Math.max(now+LEAD,this.a.start);
+    const [p,,done]=curveAt(this.a,t);
+    this.off=clamp(p,0,max);
+    if(done || p<0 || p>max){ this.a=null; this.shownT=null; return false; }
+    this.shownT=t; return true;
+  }
+  stop(){ super.stop(); this.shownT=null; }
+  pixels(px,now,max){ this.shownT=null; super.pixels(px,now,max); }
 }
 
 /* Suave C · impulse and friction: a detent adds speed (Δ/τf) instead of a destination;
