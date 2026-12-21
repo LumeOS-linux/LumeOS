@@ -26,6 +26,7 @@ mod loupe;
 mod toolbar;
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -493,6 +494,11 @@ pub struct Selector {
     motion: Motion,
     /// The session being frozen is a demo (`shot-ui demo`).
     demo_next: bool,
+    /// Where the pointer went since the last frame, on which output (see
+    /// [`SelectorSurface::flush`]). One for all the layers: the pointer is on
+    /// one output at a time, and a key that only the keyboard's layer hears
+    /// has to act where the pointer is, even on another output.
+    moved: Rc<RefCell<Option<(String, Point)>>>,
 }
 
 impl Default for Selector {
@@ -507,6 +513,7 @@ impl Default for Selector {
             session: None,
             motion: Motion::default(),
             demo_next: false,
+            moved: Rc::default(),
         }
     }
 }
@@ -645,6 +652,8 @@ impl Selector {
         }
     }
     fn open(&mut self, action: Action, cx: &OverlayCx<'_, '_>) -> Task<Msg> {
+        // A move of the last session is not one of this one.
+        self.moved.borrow_mut().take();
         // A new shot right during the last one's flash finishes closing first.
         let prev_evict = if self.session.as_ref().is_some_and(|s| s.closing.is_some()) {
             self.finish_close()
@@ -722,6 +731,7 @@ impl Selector {
     fn cancel(&mut self) -> Task<Msg> {
         self.starting = false;
         self.demo_next = false;
+        self.moved.borrow_mut().take();
         self.serial = self.serial.wrapping_add(1);
         notifications::send(notifications::Command::HoldShotToasts(false));
         let Some(s) = self.session.take() else { return Task::none() };
@@ -738,6 +748,7 @@ impl Selector {
     }
 
     fn finish_close(&mut self) -> Task<Msg> {
+        self.moved.borrow_mut().take();
         let Some(s) = self.session.take() else { return Task::none() };
         shot::trace::mark("closed", s.serial);
         let ids: Vec<image_cache::Id> = s.frames.iter().map(|f| f.handle.id()).collect();
@@ -950,6 +961,8 @@ impl Overlay for Selector {
         match msg {
             Msg::Open(action) => {
                 shot::trace::mark("open", format_args!("{action:?}"));
+                // A real Print is never the demo, whatever happened to the last one.
+                self.demo_next = false;
                 return self.open(action, cx);
             }
             Msg::Demo => {
@@ -995,6 +1008,8 @@ impl Overlay for Selector {
                     return Task::none();
                 }
                 self.starting = false;
+                // Taken here, so a freeze that fails does not leave it for the next Print.
+                let demo = std::mem::take(&mut self.demo_next);
                 shot::trace::mark("frozen", res.is_ok());
                 match res {
                     Err(err) => {
@@ -1078,7 +1093,7 @@ impl Overlay for Selector {
                             closing: None,
                             opened: now,
                             motion: if animations { self.motion } else { Motion { open_ms: 0, close_fade: 0.0, flash_ms: 0, ..self.motion } },
-                            demo: std::mem::take(&mut self.demo_next),
+                            demo,
                             last_activity: now,
                             guide_collapsed: false,
                             guide_epoch: 0,
@@ -1566,6 +1581,7 @@ impl Overlay for Selector {
             flash,
             shown,
             accent: look.accent,
+            moved: self.moved.clone(),
         });
 
         // Fixed stack slots so toggling chips/guide/loupe never shifts the toolbar's
@@ -2149,24 +2165,24 @@ struct SelectorSurface {
     /// close fades of `Motion`).
     shown: f32,
     accent: Color,
+    /// [`Selector::moved`].
+    moved: Rc<RefCell<Option<(String, Point)>>>,
 }
 
 #[derive(Default)]
 struct SurfaceState {
     last_pos: Option<Point>,
-    /// Where the pointer went since the last frame. A mouse reports several
-    /// times a refresh: the selector hears of the last place once a frame,
-    /// at its start, and that frame shows it (and before a press or a
-    /// release, which act there).
-    pending: Option<Point>,
     left_down: bool,
     right_down: bool,
 }
 
-impl SurfaceState {
-    fn flush(&mut self, output: &str, shell: &mut Shell<'_, Msg>) {
-        if let Some(p) = self.pending.take() {
-            shell.publish(Msg::PointerMove { output: output.to_string(), pos: p });
+impl SelectorSurface {
+    /// A mouse reports several times a refresh: the selector hears of the
+    /// last place once a frame, at its start, and that frame shows it (and
+    /// before a press, a release or a key, which act there).
+    fn flush(&self, shell: &mut Shell<'_, Msg>) {
+        if let Some((output, pos)) = self.moved.borrow_mut().take() {
+            shell.publish(Msg::PointerMove { output, pos });
         }
     }
 }
@@ -2206,12 +2222,12 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
         let bounds = layout.bounds();
 
         if let Event::Window(window::Event::RedrawRequested(_)) = event {
-            state.flush(&self.output, shell);
+            self.flush(shell);
             return;
         }
         if matches!(event, Event::Keyboard(_)) {
-            // A key acts where the pointer is now.
-            state.flush(&self.output, shell);
+            // A key acts where the pointer is now, on whichever output.
+            self.flush(shell);
             return;
         }
         let Event::Mouse(ev) = event else { return };
@@ -2219,7 +2235,7 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
             mouse::Event::CursorEntered => {
                 if let Some(p) = cursor.position_in(bounds) {
                     state.last_pos = Some(p);
-                    state.pending = None;
+                    *self.moved.borrow_mut() = None;
                     shell.publish(Msg::PointerMove { output: self.output.clone(), pos: p });
                 }
             }
@@ -2227,14 +2243,19 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
                 let p = Point::new(position.x - bounds.x, position.y - bounds.y);
                 if state.left_down || state.right_down || bounds.contains(position) {
                     state.last_pos = Some(p);
-                    if state.pending.replace(p).is_none() {
+                    let before = self.moved.borrow_mut().replace((self.output.clone(), p));
+                    // This layer's next frame applies it, unless one is already due for it.
+                    if before.is_none_or(|(output, _)| output != self.output) {
                         shell.request_redraw();
                     }
                 }
             }
             mouse::Event::CursorLeft => {
                 if !state.left_down && !state.right_down {
-                    state.pending = None;
+                    let mut moved = self.moved.borrow_mut();
+                    if moved.as_ref().is_some_and(|(output, _)| *output == self.output) {
+                        *moved = None;
+                    }
                     shell.publish(Msg::PointerLeave(self.output.clone()));
                 }
             }
@@ -2244,7 +2265,7 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
                     return;
                 }
                 if let Some(p) = cursor.position_in(bounds) {
-                    state.flush(&self.output, shell);
+                    self.flush(shell);
                     let right = button == mouse::Button::Right;
                     if right {
                         state.right_down = true;
@@ -2260,7 +2281,7 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
                 let right = button == mouse::Button::Right;
                 let down = if right { state.right_down } else { state.left_down };
                 if down {
-                    state.flush(&self.output, shell);
+                    self.flush(shell);
                     state.left_down = false;
                     state.right_down = false;
                     let p = cursor
@@ -2491,6 +2512,18 @@ mod tests {
     fn loupe_capture_center_clamps_and_scales() {
         assert_eq!(loupe::capture_center(Point::new(10.6, 20.4), 2.0, 3840, 2160), (21, 40));
         assert_eq!(loupe::capture_center(Point::new(-5.0, 5000.0), 2.0, 3840, 2160), (0, 2159));
+    }
+
+    #[test]
+    fn a_move_never_outlives_its_session() {
+        let mut selector = Selector::default();
+        let pending = || Some(("DP-1".to_string(), Point::new(10.0, 10.0)));
+        *selector.moved.borrow_mut() = pending();
+        let _ = selector.cancel();
+        assert!(selector.moved.borrow().is_none());
+        *selector.moved.borrow_mut() = pending();
+        let _ = selector.finish_close();
+        assert!(selector.moved.borrow().is_none());
     }
 
     #[test]
