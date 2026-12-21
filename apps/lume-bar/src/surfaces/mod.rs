@@ -1338,7 +1338,15 @@ impl Registry {
                     _ => Task::none(),
                 };
                 let open = if fx.open && !fx.close {
-                    self.request(Request::Open(name, None), shared.config.island_enabled, env)
+                    let already = self.is_open(name);
+                    let open = self.request(Request::Open(name, None), shared.config.island_enabled, env);
+                    // Open already, what changed in it is drawn now (the open
+                    // request reaches nothing): it waited for the next
+                    // measure, 40 ms (the island's `tab` from outside).
+                    if already {
+                        self.reach = Reach::Only(vec![name]);
+                    }
+                    open
                 } else {
                     Task::none()
                 };
