@@ -47,7 +47,7 @@ details.params summary{cursor:pointer;padding:8px 13px;color:var(--ink2);font-si
 .foot{display:flex;gap:8px;padding:0 13px 12px}
 
 /* ── a slice of the Settings window: 1 CSS px = 1 logical px ── */
-.win{position:relative;height:520px;background:var(--win);overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
+.win{position:relative;height:520px;background:var(--win);overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none;contain:layout paint;overscroll-behavior:contain}
 .win .content{position:absolute;left:0;right:0;top:0;will-change:transform;padding:62px 22px 32px 18px}
 .win .fade{position:absolute;left:0;right:0;top:0;height:84px;pointer-events:none;
   background:linear-gradient(var(--win) 0%,var(--win) 38%,rgba(30,31,36,.85) 55%,rgba(30,31,36,0) 100%)}
@@ -70,7 +70,7 @@ details.params summary{cursor:pointer;padding:8px 13px;color:var(--ink2);font-si
 /* overlay scrollbar drawn by the engine */
 .sb{position:absolute;top:0;right:0;width:16px;bottom:0;pointer-events:none}
 .sb .track{position:absolute;right:0;top:0;bottom:0;background:rgba(255,255,255,0);border-left:1px solid rgba(255,255,255,0)}
-.sb .knob{position:absolute;right:3px;width:4px;border-radius:999px;background:#eef1f7;opacity:0;transition:width 250ms ease-in-out,right 250ms ease-in-out}
+.sb .knob{position:absolute;right:3px;top:0;width:4px;will-change:transform,opacity;border-radius:999px;background:#eef1f7;opacity:0;transition:width 250ms ease-in-out,right 250ms ease-in-out}
 .sb .track{transition:width 250ms ease-in-out,background 250ms ease-in-out}
 .sb.hoje .knob,.sb.hoje .track{transition:none}
 
@@ -85,7 +85,7 @@ pre.toml{margin:0 13px 10px;background:#0b0c10;border:1px solid var(--line);bord
   <p>Cada quadro é um pedaço da janela das Settings com o seu próprio motor de rolagem. <b>Ponha o ponteiro em cima de um deles e role com o seu mouse</b>; depois compare com os vizinhos. O gráfico de baixo mostra a <b>velocidade</b> do conteúdo quadro a quadro: o serrote (sobe de repente, cai, sobe de novo) é o «tranco» que se sente; a curva lisa é o que se procura. Os números de cada um são editáveis e valem na hora. «Hoje» refaz o código atual (<code>lume_ui::shell::fast_wheel</code> e o <code>Scrollable::lume_fast_wheel</code> do iced) linha por linha.</p>
 </header>
 <div class="bar-ctl">
-  <span class="lbl">robô na seção 1 (todos ao mesmo tempo)</span>
+  <span class="lbl">robô na seção 1 (os quatro ao mesmo tempo)</span>
   <button class="btn" data-robo="g2">seu 1 degrau</button>
   <button class="btn" data-robo="g0">seu giro rápido</button>
   <button class="btn" data-robo="g3">seu giro longo</button>
@@ -98,8 +98,9 @@ pre.toml{margin:0 13px 10px;background:#0b0c10;border:1px solid var(--line);bord
 
 <section class="sec" id="sec-wheel">
   <h2>1 · Roda do mouse</h2>
-  <p>O seu mouse é um <b>Logitech MX Anywhere 3S</b> (Bluetooth): a roda MagSpeed tem degraus e solta sozinha em giro livre quando você gira rápido (SmartShift). Lido do <code>/dev/input</code> sem tocar na sessão: cada degrau vem em <b>15 pedacinhos de alta resolução</b> (8/120), em lotes a cada ~10 ms pelo Bluetooth, de tamanho irregular (16 a 144). Os cinco motores recebem exatamente os mesmos eventos. Os botões «seu …» repetem gestos reais seus, gravados hoje.</p>
-  <div class="warnbox" style="margin:0 0 10px">Achado do estudo: <b>o macOS nativo não anima a roda de degrau</b>. O AppKit põe o passo inteiro no quadro seguinte, e o Safari também. O que dá a sensação de Mac é a <b>aceleração</b>: devagar, rola pouco e com precisão; girando rápido, vai longe. Animação de roda no Mac é coisa do Chromium (com a opção ligada) e do Firefox. Por isso há três «macOS» aqui: B é o fiel, e C e D são o Mac com animação.</div>
+  <p>O seu mouse é um <b>Logitech MX Anywhere 3S</b> (Bluetooth): a roda MagSpeed tem degraus e solta sozinha em giro livre quando você gira rápido (SmartShift). Lido do <code>/dev/input</code> sem tocar na sessão: cada degrau vem em <b>15 pedacinhos de alta resolução</b> (8/120), em lotes a cada ~10 ms pelo Bluetooth, de tamanho irregular (16 a 144). Os quatro motores recebem exatamente os mesmos eventos. Os botões «seu …» repetem gestos reais seus, gravados hoje.</p>
+  <div class="warnbox" style="margin:0 0 10px;border-color:rgba(120,200,140,.35);background:rgba(120,200,140,.07);color:#a9e2b6">21/12: o macOS não agradou («não está smooth»). Aqui ficam o de hoje e três <b>suaves de verdade</b>: em todos, cada giro desliza contínuo, giros seguidos viram um movimento só (o destino acumula, a curva não recomeça), a velocidade nunca salta e nada passa do ponto. As variantes Mac seguem só no estudo.</div>
+  <div class="warnbox" style="margin:0 0 10px;display:none">Achado do estudo: <b>o macOS nativo não anima a roda de degrau</b>. O AppKit põe o passo inteiro no quadro seguinte, e o Safari também. O que dá a sensação de Mac é a <b>aceleração</b>: devagar, rola pouco e com precisão; girando rápido, vai longe. Animação de roda no Mac é coisa do Chromium (com a opção ligada) e do Firefox. Por isso há três «macOS» aqui: B é o fiel, e C e D são o Mac com animação.</div>
   <div class="grid" id="g-wheel"></div>
 </section>
 
@@ -164,7 +165,7 @@ function pageHTML(){
 }
 
 // ───────────────────────── input: what the browser hands us ─────────────────────────
-let lastRawAt=0;
+let lastRawAt=0, rawText=null; const rawEl=()=>document.getElementById("raw");
 /** A wheel event, as iced gets it from Wayland: lines (value120/120) for a wheel,
  *  logical pixels for a touchpad. Positive = towards the end of the page. */
 function classify(e,devMode){
@@ -179,7 +180,7 @@ function classify(e,devMode){
     px = e.deltaMode===1 ? e.deltaY*16 : e.deltaY;
   }
   const now=performance.now();
-  document.getElementById("raw").textContent =
+  rawText =
     `último evento: ${kind==="wheel"?"roda":"trackpad"} · deltaY ${e.deltaY.toFixed(2)} (modo ${e.deltaMode}) · wheelDeltaY ${isNaN(w)?"—":-w} → `+
     (kind==="wheel"?`${lines.toFixed(3)} linha(s)`:`${px.toFixed(1)} px`)+` · ${lastRawAt?Math.round(now-lastRawAt)+" ms do anterior":""}`;
   lastRawAt=now;
@@ -349,7 +350,9 @@ function makePane(gridId, cfg){
   }
   const toml=()=>{ card.querySelector("pre.toml").textContent = cfg.toml ? cfg.toml(pane.p,pane.bar) : ""; };
   toml();
-  const max=()=>Math.max(0,content.scrollHeight-win.clientHeight);
+  pane.H=win.clientHeight; pane.C=content.scrollHeight;
+  new ResizeObserver(()=>{ pane.H=win.clientHeight; pane.C=content.scrollHeight; pane.kh=null; }).observe(content);
+  const max=()=>Math.max(0,pane.C-pane.H);
   pane.max=max;
   win.addEventListener("wheel",e=>{
     e.preventDefault();
@@ -381,7 +384,7 @@ function makePane(gridId, cfg){
   return pane;
 }
 function geom(pane){
-  const H=pane.win.clientHeight, C=pane.content.scrollHeight, M=Math.max(0,C-H); if(M<=0) return null;
+  const H=pane.H, C=pane.C, M=Math.max(0,C-H); if(M<=0) return null;
   const pad=pane.bar.pad, th=H-2*pad, kh=clamp(th*H/C,pane.bar.minKnob,th), travel=th-kh;
   return {pad,th,kh,ky:pad+(pane.eng.off/M)*travel,travel,M};
 }
@@ -392,7 +395,7 @@ function dragTo(pane,y){
   render(pane, performance.now()); // same frame: no lag behind the pointer
 }
 function pagePane(pane,dir){
-  const H=pane.win.clientHeight, b=pane.bar, M=pane.max();
+  const H=pane.H, b=pane.bar, M=pane.max();
   const step=Math.max(H*b.pageFrac, H-b.pageOverlap);
   const from=pane.eng.off, to=clamp(from+dir*step,0,M);
   if(b.pageDur<=0){ pane.eng.off=to; }
@@ -410,7 +413,7 @@ function feed(pane,ev){
 }
 function render(pane,now){
   const off=pane.eng.off+(pane.eng.edge?pane.eng.edge():0), s=devicePixelRatio||1, snapped=Math.round(off*s)/s;
-  pane.content.style.transform=`translate3d(0,${-snapped}px,0)`;
+  if(pane.shown!==snapped){ pane.shown=snapped; pane.content.style.transform=`translate3d(0,${-snapped}px,0)`; }
   // bar
   const g=geom(pane), b=pane.bar;
   let a=0;
@@ -420,18 +423,23 @@ function render(pane,now){
     else { const e=now-pane.shownAt; a = e<b.hold?1: e<b.hold+b.fade? 1-((e-b.hold)/b.fade)*((e-b.hold)/b.fade)*(b.fadeQuad?1:0)-(b.fadeQuad?0:(e-b.hold)/b.fade) : 0; a=clamp(a,0,1);}
     const big = b.grow && (pane.barHover||pane.grab||pane.hold);
     const w = big? b.wHover : b.w;
-    pane.knob.style.width=w+"px"; pane.knob.style.right=(big?b.marginHover:b.margin)+"px";
-    pane.knob.style.top=g.ky+"px"; pane.knob.style.height=g.kh+"px";
+    if(pane.kw!==w){ pane.kw=w; pane.knob.style.width=w+"px"; pane.knob.style.right=(big?b.marginHover:b.margin)+"px"; }
+    if(pane.kh!==g.kh){ pane.kh=g.kh; pane.knob.style.height=g.kh+"px"; }
+    pane.knob.style.transform=`translate3d(0,${g.ky.toFixed(2)}px,0)`;
     const alpha = (pane.grab||pane.hold)? b.aDrag : pane.barHover? b.aHover : pane.hover? b.aIn : b.aRest;
-    pane.knob.style.opacity=(a*alpha).toFixed(3);
-    pane.track.style.width = (b.track && big ? (w+2*(big?b.marginHover:b.margin)) : 0) + "px";
-    pane.track.style.background = b.track && big ? `rgba(255,255,255,${0.06*a})` : "transparent";
-    pane.track.style.borderLeft = b.track && big ? `1px solid rgba(255,255,255,${0.08*a})` : "none";
+    const op=(a*alpha).toFixed(3); if(pane.kop!==op){ pane.kop=op; pane.knob.style.opacity=op; }
+    const tk=(b.track&&big)?1:0; if(pane.tk!==tk){ pane.tk=tk;
+      pane.track.style.width = tk ? (w+2*b.marginHover)+"px" : "0px";
+      pane.track.style.background = tk ? "rgba(255,255,255,.06)" : "transparent";
+      pane.track.style.borderLeft = tk ? "1px solid rgba(255,255,255,.08)" : "none"; }
   }
 }
 // graph: velocity per frame, last 1.6 s
 function graph(pane,now){
-  const c=pane.canvas, x=c.getContext("2d"), W=c.width, H=c.height, span=1600;
+  const span=1600;
+  if(pane.eng.busy()||pane.grab||pane.pageAnim) pane.movedAt=now;
+  if(pane.movedAt==null || now-pane.movedAt>span+200){ return; }
+  const c=pane.canvas, x=c.getContext("2d"), W=c.width, H=c.height;
   x.clearRect(0,0,W,H);
   const h=pane.hist; while(h.length && now-h[0][0]>span+100) h.shift();
   while(pane.events.length && now-pane.events[0]>span) pane.events.shift();
@@ -444,6 +452,7 @@ function graph(pane,now){
   x.fillStyle="rgba(238,241,247,.45)"; x.font="20px ui-monospace,monospace"; x.fillText(`${Math.round(vmax)} px/s`,8,22);
 }
 function tick(now){
+  if(rawText!==null){ rawEl().textContent=rawText; rawText=null; }
   for(const p of panes){
     const M=p.max();
     if(p.pageAnim){ const a=p.pageAnim, u=clamp((now-a.start)/a.dur,0,1); p.eng.off=a.from+(a.to-a.from)*a.c.y(u); if(u>=1) p.pageAnim=null; }
@@ -496,8 +505,8 @@ window.VARIANTS = {
     toml:()=>"# é o código de hoje: sem chave"},
 };
 </script>
-<script src="gestos.js"></script>
-<script src="variantes.js"></script>
+<script src="gestos.js?v=4"></script>
+<script src="variantes.js?v=4"></script>
 <script>
 "use strict";
 const V=window.VARIANTS;

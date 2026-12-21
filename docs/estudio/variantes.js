@@ -211,3 +211,75 @@ window.VARIANTS.padHoje={...window.VARIANTS.hoje, tag:"A"};
 window.ORDER_WHEEL=["hoje","appkit","chromium","firefox","mola"];
 window.ORDER_POINTER=["ptrHoje","ptrMac","ptrSpot"];
 window.ORDER_PAD=["padHoje","padMac","padIos"];
+
+/* ───────── Suave A/B/C (21/12, after the owner: «smooth scrolling that is smooth») ─────────
+ * All three: the destination of a burst adds up (never restarts), the speed never jumps,
+ * nothing passes the destination, and the position is stepped once per frame (rAF).      */
+
+/* Suave A · a soft spring: critically damped, chasing the accumulated destination.
+ * T = time for a lone detent to settle (99 %): ω = 6.64 / T.                            */
+class SuaveMola extends Mola2{
+  frame(now,max){ this.p.omega = 6.64/(this.p.T/1000); return super.frame(now,max); }
+}
+
+/* Suave B · «Chrome smooth scrolling» without the slow start: every detent re-aims a
+ * curve of fixed length T that starts at the speed already there and eases out
+ * (cubic Hermite: p(u) = s·u + (3−2s)·u² + (s−2)·u³, s = v·T/Δ; from rest s = 3, an
+ * ease-out cubic). When the speed is more than the curve can start with, T shortens
+ * (T = 3Δ/v), as Chromium's UpdateTarget does (min(T, 2.5Δ/v)).                        */
+function hermite(s){ return {y:u=>s*u+(3-2*s)*u*u+(s-2)*u*u*u, slope:u=>s+2*(3-2*s)*u+3*(s-2)*u*u}; }
+class SuaveCurva extends CurveBase{
+  go(to,now){
+    const [cur,v]=this.now(now); const D=to-cur;
+    if(Math.abs(D)<0.5){ this.off=to; this.a=null; return; }
+    let T=this.p.T, s=3;
+    if(this.a && v*D>0){ s=v*(T/1000)/D; if(s>3){ T=3*Math.abs(D)/Math.abs(v)*1000; s=3; } }
+    else if(this.a) s=0;          // turning back: from a stop
+    else s=this.p.s0;             // from rest
+    this.off=cur; this.a={from:cur,to,start:now,dur:Math.max(T,1000/120),bz:hermite(s)};
+  }
+}
+
+/* Suave C · impulse and friction: a detent adds speed (Δ/τf) instead of a destination;
+ * the speed fades with τf, and what is shown follows it with a short lag τr, so it
+ * starts soft and the total travel is exactly the detents'. Bursts merge by speed.     */
+class SuaveImpulso extends CurveBase{
+  constructor(p){ super(p); this.vin=0; this.v=0; this.t=null; }
+  wheel(lines,now,max){
+    this.mom=null; const m=this.acc.mult(lines,now);
+    const D=lines*this.p.notch*m;
+    if(this.vin*D<0){ this.vin=0; this.v=0; }     // the other way: stop first
+    this.vin += D/(this.p.tf/1000);
+  }
+  frame(now,max){
+    if(this.mom||this.back) return super.frame(now,max);
+    if(this.t==null) this.t=now;
+    let dt=Math.min(50,Math.max(0,now-this.t)); this.t=now;
+    const tf=this.p.tf, tr=this.p.tr;
+    while(dt>0){ const h=Math.min(1,dt); dt-=h;
+      this.vin*=Math.exp(-h/tf); this.v+=(this.vin-this.v)*(1-Math.exp(-h/tr)); this.off+=this.v*h/1000; }
+    if(this.off<0||this.off>max){ this.off=clamp(this.off,0,max); this.vin=0; this.v=0; }
+    if(Math.abs(this.v)<4 && Math.abs(this.vin)<4){ this.vin=0; this.v=0; this.t=null; return false; }
+    return true;
+  }
+  pixels(px,now,max){ this.vin=0; this.v=0; super.pixels(px,now,max); }
+  stop(){ super.stop(); this.vin=0; this.v=0; this.t=null; }
+  busy(){ return Math.abs(this.v)>=4 || Math.abs(this.vin)>=4 || super.busy(); }
+}
+
+const ACC_S = {accOn:true,accRef:10,accMax:5,accWin:150};
+Object.assign(window.VARIANTS,{
+  suaveA:{tag:"Suave A",name:"mola macia",Model:SuaveMola,p:{notch:40,T:300,omega:22,...ACC_S,...PAD},
+    spec:[["grp","Degrau"],["notch","px por degrau",1],["T","um giro assenta em (ms)",10],...ACC_SPEC],bar:{...BAR_MAC},barSpec:BAR_SPEC,
+    desc:"A mola (E) mais macia: o conteúdo persegue o destino acumulado com uma mola sem quique. Um degrau solto assenta em ~300 ms; girando, os degraus viram um movimento só.",
+    toml:(p,b)=>tomlOf("spring",p,b,`settle_ms = ${p.T}\n`)},
+  suaveB:{tag:"Suave B",name:"Chrome sem o começo lento",Model:SuaveCurva,p:{notch:40,T:200,s0:3,...ACC_S,...PAD},
+    spec:[["grp","Degrau"],["notch","px por degrau",1],["T","duração por giro (ms)",10],["s0","arranque (3 = sai rápido, 1,5 = mais suave)",0.25],...ACC_SPEC],bar:{...BAR_MAC},barSpec:BAR_SPEC,
+    desc:"Como o smooth scrolling do Chrome: cada giro é uma curva de 200 ms. Aqui ela começa já andando (sem o ease-in) e termina devagar; um giro no meio do caminho continua da velocidade em que está.",
+    toml:(p,b)=>tomlOf("curve",p,b,`duration_ms = ${p.T}\nstart_slope = ${p.s0}\n`)},
+  suaveC:{tag:"Suave C",name:"impulso e atrito",Model:SuaveImpulso,p:{notch:40,tf:110,tr:28,...ACC_S,...PAD},
+    spec:[["grp","Degrau"],["notch","px por degrau",1],["tf","atrito: τ do deslize (ms)",5],["tr","arranque: τ (ms)",2],...ACC_SPEC],bar:{...BAR_MAC},barSpec:BAR_SPEC,
+    desc:"Cada giro empurra o conteúdo (dá velocidade) e o atrito freia; giros seguidos somam velocidade, como uma rodinha que embala. O arranque é amaciado; a distância total é exatamente a dos degraus.",
+    toml:(p,b)=>tomlOf("impulse",p,b,`friction_ms = ${p.tf}\nrise_ms = ${p.tr}\n`)},
+});
+window.ORDER_WHEEL=["hoje","suaveA","suaveB","suaveC"];
