@@ -468,6 +468,13 @@ thread_local! {
     static TEST_MOVES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Takes clicks off a card on its way out: the motion moves its picture, not
+/// its input region, and over its old place it took the clicks meant for the
+/// card replacing it, or for what is under it (R-F36).
+fn no_input(host: &Host) -> Vec<Task<Message>> {
+    host.window_ids().into_iter().map(|id| set_input_zone(id, Some(Vec::new()))).collect()
+}
+
 /// A popover's dissolve.
 ///
 /// `lume-comp` runs it on the whole surface, its glass included: the popover
@@ -1714,6 +1721,7 @@ impl Registry {
                         s.host_mut().waits = true;
                     }
                     replaced.push((s.name(), close_gen));
+                    keys.extend(no_input(s.host()));
                     // It stays on screen a frame more, but what is typed is
                     // for the new one already (as `close` does).
                     if let Some(id) = s.host().id()
@@ -2034,6 +2042,7 @@ impl Registry {
                 {
                     tasks.push(set_keyboard_interactivity(id, KeyboardInteractivity::None));
                 }
+                tasks.extend(no_input(s.host()));
                 s.host_mut().waits = true;
             }
             if s.host().waits {
@@ -3249,6 +3258,23 @@ mod popover_tests {
         let back = asked(reg.open("bluetooth", None, None, false, &b.shared(), b.env()));
         assert!(reg.is_open("bluetooth") && reg.bluetooth.host.id() == Some(bt), "it turns around, not made again");
         assert!(back.motions.iter().any(|(id, m)| *id == snd && gone_at_once(m)), "{:?}", back.motions);
+        TEST_MOVES.set(None);
+    }
+
+    /// R-F36 #4: a card on its way out takes no clicks (the motion moves its
+    /// picture, not its input region), when replaced and when turned back
+    /// from.
+    #[test]
+    fn a_card_on_its_way_out_takes_no_clicks() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let (mut reg, bt, snd, swap) = bluetooth_then_sound(&b);
+        assert!(swap.zones.contains(&(bt, Some(Vec::new()))), "{:?}", swap.zones);
+        let gen_id = reg.sound.host.popover_gen;
+        let _ = asked(reg.morph_off("sound", gen_id));
+        let back = asked(reg.open("bluetooth", None, None, false, &b.shared(), b.env()));
+        assert!(back.zones.contains(&(snd, Some(Vec::new()))), "{:?}", back.zones);
+        assert!(!reg.sound.host.waits);
         TEST_MOVES.set(None);
     }
 
