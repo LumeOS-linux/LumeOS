@@ -15,6 +15,11 @@
 //! as macOS switches. libcosmic's own presets (`widget::text::body`,
 //! `caption`, `heading`, `title1..4`) are not used: their 14/12/20 px times
 //! the 13/14 text scale gave 11.14 and 18.57.
+//!
+//! LumeOS's own styles sit between macOS's, at the half pixels its chrome
+//! was drawn at (the Viewer's toolbar, inspector, menu and toast): their
+//! leading is libcosmic's 1.4 em in whole pixels, so a text moved onto them
+//! keeps its size, its weight and, within half a pixel, its line.
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -72,6 +77,26 @@ pub enum Style {
     Footnote,
     /// 10/13, Regular; emphasized Medium.
     Caption,
+    /// LumeOS: 14.5/20, Regular; emphasized Semibold (an inspector's title,
+    /// an empty state's title).
+    PaneTitle,
+    /// LumeOS: 13.5/19, Regular; emphasized Semibold (a window's title in a
+    /// compact toolbar).
+    ToolbarTitle,
+    /// LumeOS: 13/18, Medium; emphasized Semibold (a menu's row, a toast).
+    Row,
+    /// LumeOS: 12.5/18, Regular; emphasized Semibold (a value, a button's
+    /// label, a hint).
+    Control,
+    /// LumeOS: 12/17, Medium; emphasized Semibold (a readout in a capsule,
+    /// as the zoom's percent).
+    Readout,
+    /// LumeOS: 11.5/16, Regular; emphasized Medium (a shortcut, a counter
+    /// badge).
+    Compact,
+    /// LumeOS: 10.5/15, Regular; emphasized Semibold (a group's uppercase
+    /// title).
+    GroupTitle,
 }
 
 impl Style {
@@ -88,6 +113,17 @@ impl Style {
         Style::Caption,
     ];
 
+    /// LumeOS's own, between macOS's.
+    pub const LUME: [Style; 7] = [
+        Style::PaneTitle,
+        Style::ToolbarTitle,
+        Style::Row,
+        Style::Control,
+        Style::Readout,
+        Style::Compact,
+        Style::GroupTitle,
+    ];
+
     /// (size, line height, weight, emphasized weight) at scale 1.
     const fn spec(self) -> (f32, f32, Weight, Weight) {
         match self {
@@ -101,6 +137,13 @@ impl Style {
             Style::Subheadline => (11.0, 14.0, Weight::Normal, Weight::Semibold),
             Style::Footnote => (10.0, 13.0, Weight::Normal, Weight::Semibold),
             Style::Caption => (10.0, 13.0, Weight::Normal, Weight::Medium),
+            Style::PaneTitle => (14.5, 20.0, Weight::Normal, Weight::Semibold),
+            Style::ToolbarTitle => (13.5, 19.0, Weight::Normal, Weight::Semibold),
+            Style::Row => (13.0, 18.0, Weight::Medium, Weight::Semibold),
+            Style::Control => (12.5, 18.0, Weight::Normal, Weight::Semibold),
+            Style::Readout => (12.0, 17.0, Weight::Medium, Weight::Semibold),
+            Style::Compact => (11.5, 16.0, Weight::Normal, Weight::Medium),
+            Style::GroupTitle => (10.5, 15.0, Weight::Normal, Weight::Semibold),
         }
     }
 
@@ -260,6 +303,33 @@ mod tests {
         assert_eq!(weight_num(Style::Title3.emphasized_weight()), 600);
         assert_eq!(weight_num(Style::Title1.emphasized_weight()), 700);
         assert_eq!(weight_num(Style::Subheadline.emphasized_weight()), 600);
+    }
+
+    #[test]
+    fn lume_s_styles_keep_libcosmic_s_line() {
+        // What the Viewer drew by hand: size, weight and libcosmic's 1.4 em.
+        let got: Vec<(f32, u16, u16)> = Style::LUME
+            .iter()
+            .map(|s| (s.spec().0, weight_num(s.weight()), weight_num(s.emphasized_weight())))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (14.5, 400, 600),
+                (13.5, 400, 600),
+                (13.0, 500, 600),
+                (12.5, 400, 600),
+                (12.0, 500, 600),
+                (11.5, 400, 500),
+                (10.5, 400, 600),
+            ]
+        );
+        for s in Style::LUME {
+            assert!(!s.display(), "{s:?}");
+            assert_eq!(s.line_height().fract(), 0.0, "{s:?}");
+            assert!((s.line_height() - s.size() * 1.4).abs() <= 0.5, "{s:?}");
+            assert!(!Style::ALL.contains(&s), "{s:?}");
+        }
     }
 
     #[test]

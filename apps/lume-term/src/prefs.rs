@@ -348,7 +348,8 @@ impl App {
                 lume_ui::symbol::symbol(
                     lume_ui::symbol::sym::XMARK,
                     lume_ui::tokens::lights::GLYPH,
-                    cosmic::iced::font::Weight::Bold,
+                    // Bold, as `lume_ui::lights`' own glyphs.
+                    lume_ui::text::Style::Headline.emphasized_weight(),
                 )
                 .class(cosmic::style::Text::Color(Color::from_rgb8(0x4A, 0x12, 0x10)))
                 .into()
