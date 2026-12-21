@@ -5857,6 +5857,7 @@ dependencies = [
 name = "lume-shell-core"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "futures-util",
  "libc",
  "log",
@@ -5910,6 +5911,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde_json",
  "tokio",
+ "toml 0.8.23",
 ]
 
 [[package]]
