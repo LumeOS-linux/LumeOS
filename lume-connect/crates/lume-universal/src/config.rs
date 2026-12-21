@@ -4,7 +4,9 @@
 //!
 //! A device has `links`, each a stretch of an edge of an output. The older
 //! file had one, in the device's own `output`, `edge`, `start` and `end`: it
-//! reads as that single link (and with `links` those fields are ignored).
+//! reads as that single link. With `links` those fields mirror the first
+//! link; when they differ, a Settings that knows no `links` moved the device
+//! and they win over the first link.
 
 use std::path::{Path, PathBuf};
 
@@ -17,6 +19,9 @@ use crate::wire::{Edge, SPAN_ONE, Span};
 pub struct Config {
     #[serde(default)]
     pub devices: Vec<DeviceLink>,
+    /// What else the file has (newer Settings), kept when the CLI saves.
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
 }
 
 /// How a device is used when it is plugged in. Sidecar (the device as a
@@ -229,10 +234,27 @@ impl DeviceLink {
     }
 
     /// Its links: `links`, or the older single one (none when that has no
-    /// output and no edge).
+    /// output and no edge). With `links`, the device's own fields are the
+    /// first link as last written; when they differ, a Settings that knows
+    /// no `links` moved the device there, and that wins.
     pub fn links(&self) -> Vec<EdgeLink> {
         match &self.links {
-            Some(l) => l.clone(),
+            Some(l) => {
+                let mut l = l.clone();
+                if let Some(first) = l.first_mut()
+                    && !(self.output.is_empty() && self.edge.is_empty())
+                    && (first.output != self.output
+                        || first.edge != self.edge
+                        || first.start != self.start
+                        || first.end != self.end)
+                {
+                    first.output = self.output.clone();
+                    first.edge = self.edge.clone();
+                    first.start = self.start;
+                    first.end = self.end;
+                }
+                l
+            }
             None if self.output.is_empty() && self.edge.is_empty() => Vec::new(),
             None => vec![EdgeLink {
                 output: self.output.clone(),
@@ -325,8 +347,11 @@ impl Config {
     /// The links this daemon drives, each with its id (1-based, in file
     /// order, stable while the file does not change) and its device. A link
     /// whose stretch is invalid, which overlaps an earlier one (of any
-    /// device) on the same edge, or past the [`MAX_LINKS`]th, is left out:
-    /// two devices behind the same point would fight for the pointer.
+    /// device) on the same edge, past the [`MAX_LINKS`]th, or on the same
+    /// side as an earlier one of its device (an edge of the same name: the
+    /// same side of the device faces both, and a push past it could go
+    /// back through either) is left out: two devices behind the same point
+    /// would fight for the pointer.
     pub fn universal_links(&self) -> Vec<(u8, &DeviceLink, EdgeLink)> {
         let mut out: Vec<(u8, &DeviceLink, EdgeLink)> = Vec::new();
         for d in self.devices.iter().take(250) {
@@ -343,6 +368,10 @@ impl Config {
                 }
                 if let Some((_, o, _)) = out.iter().find(|(_, _, o)| o.overlaps(&l)) {
                     tracing::warn!(serial = %d.serial, other = %o.serial, output = %l.output, "stretch overlaps another link: left out");
+                    continue;
+                }
+                if out.iter().any(|(_, o, ol)| o.serial == d.serial && ol.edge() == l.edge()) {
+                    tracing::warn!(serial = %d.serial, output = %l.output, edge = %l.edge, "a second link on the same side of the device: left out");
                     continue;
                 }
                 if out.len() >= MAX_LINKS {
@@ -395,6 +424,7 @@ mod tests {
                 resist: 30,
                 ..DeviceLink::new("R52T", "DP-1", Edge::Right)
             }],
+            ..Config::default()
         };
         cfg.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), cfg);
@@ -467,7 +497,7 @@ mod links_tests {
     /// The Gabriel's picture: the Tab below eDP-1 and left of DP-2; the
     /// Galaxy right of DP-2 and below HDMI-A-1.
     const TWO_BY_TWO: &str = r#"{"devices":[
-        {"serial":"TAB","name":"Tab-S7-Lite","peer":"tab","ui":{"color":3},"output":"stale","edge":"top",
+        {"serial":"TAB","name":"Tab-S7-Lite","peer":"tab","ui":{"color":3},"output":"eDP-1","edge":"bottom",
          "links":[{"output":"eDP-1","edge":"bottom"},{"output":"DP-2","edge":"left","resist":40}]},
         {"serial":"S22","links":[{"output":"DP-2","edge":"right"},{"output":"HDMI-A-1","edge":"bottom","start":80}]}
     ],"future":true}"#;
@@ -498,7 +528,44 @@ mod links_tests {
         let back = serde_json::to_value(&cfg).unwrap();
         assert_eq!(back["devices"][0]["ui"], serde_json::json!({"color": 3}));
         assert_eq!(back["devices"][0]["links"][1]["resist"], serde_json::json!(40));
+        assert_eq!(back["future"], serde_json::json!(true));
         assert_eq!(serde_json::from_value::<Config>(back).unwrap(), cfg);
+    }
+
+    // R-F61 M2: a Settings that knows no `links` moves the device in its own
+    // fields and leaves `links` as it was: the move wins over the first link.
+    #[test]
+    fn a_move_by_an_older_settings_wins_over_the_first_link() {
+        let mut cfg: Config = serde_json::from_str(TWO_BY_TWO).unwrap();
+        let tab = &mut cfg.devices[0];
+        tab.output = "HDMI-A-1".into();
+        tab.edge = "top".into();
+        tab.start = 10.0;
+        let l = tab.links();
+        assert_eq!((l[0].output.as_str(), l[0].edge.as_str(), l[0].start, l[0].end), ("HDMI-A-1", "top", 10.0, 100.0));
+        assert_eq!(l[1].output, "DP-2", "the other links stay");
+        // Fields that match the first link (as a newer Settings writes
+        // them), or none at all: `links` as they are.
+        let cfg: Config = serde_json::from_str(TWO_BY_TWO).unwrap();
+        assert_eq!(cfg.devices[0].links()[0].output, "eDP-1");
+        assert_eq!(cfg.devices[1].links()[0].output, "DP-2");
+    }
+
+    // R-F61: one side of a device faces one link. A second on an edge of the
+    // same name (another output's left edge, another stretch of the same)
+    // is left out: a push past that side could go back through either.
+    #[test]
+    fn a_second_link_on_the_same_side_of_a_device_is_left_out() {
+        let mut cfg: Config = serde_json::from_str(TWO_BY_TWO).unwrap();
+        cfg.devices[0].links.as_mut().unwrap().push(EdgeLink::new("HDMI-A-1", Edge::Left, 0.0, 50.0));
+        cfg.devices[0].links.as_mut().unwrap().push(EdgeLink::new("eDP-1", Edge::Bottom, 0.0, 10.0));
+        // Another device may be there.
+        cfg.devices[1].links.as_mut().unwrap().push(EdgeLink::new("HDMI-A-1", Edge::Left, 60.0, 100.0));
+        let ids: Vec<_> = cfg.universal_links().into_iter().map(|(id, d, l)| format!("{id} {} {} {}", d.serial, l.output, l.edge)).collect();
+        assert_eq!(
+            ids,
+            ["1 TAB eDP-1 bottom", "2 TAB DP-2 left", "3 S22 DP-2 right", "4 S22 HDMI-A-1 bottom", "5 S22 HDMI-A-1 left"]
+        );
     }
 
     #[test]
@@ -518,8 +585,22 @@ mod links_tests {
         d.output.clear();
         d.edge.clear();
         assert!(d.links().is_empty());
-        d.links = Some((0..20).map(|i| EdgeLink::new("DP-1", Edge::Left, f64::from(i) * 5.0, f64::from(i) * 5.0 + 5.0)).collect());
-        let cfg = Config { devices: vec![d] };
+        // Five devices, one on each side of their own output: 20 links.
+        let devices = (0..5)
+            .map(|i| DeviceLink {
+                serial: format!("D{i}"),
+                links: Some(
+                    [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom]
+                        .map(|e| EdgeLink::new(&format!("DP-{i}"), e, 0.0, 100.0))
+                        .to_vec(),
+                ),
+                ..d.clone()
+            })
+            .collect();
+        let cfg = Config {
+            devices,
+            ..Config::default()
+        };
         let ids: Vec<u8> = cfg.universal_links().into_iter().map(|(id, _, _)| id).collect();
         assert_eq!(ids, (1..=16).collect::<Vec<u8>>());
     }

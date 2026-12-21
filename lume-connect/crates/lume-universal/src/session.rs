@@ -115,17 +115,31 @@ impl Default for PushRule {
     }
 }
 
+/// One link of the device: its compositor id, the edge of the desktop
+/// output it is on, and the raw px of push past the device's side facing
+/// it that take a drag back (no wait).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Side {
+    pub link: u8,
+    pub edge: Edge,
+    pub resist: f32,
+}
+
+impl Side {
+    pub fn new(link: u8, edge: Edge, resist: f32) -> Self {
+        Self { link, edge, resist }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LinkParams {
-    /// The links (compositor id, edge of the desktop output) the device
-    /// sits beyond. Each faces a side of the device: the pointer goes back
-    /// through the link of the side it is pushed past, and stays on the
-    /// device at a side with none.
-    pub links: Vec<(u8, Edge)>,
+    /// The links the device sits beyond, each facing another side of the
+    /// device (the configuration leaves out a second one on the same side):
+    /// the pointer goes back through the link of the side it is pushed
+    /// past, and stays on the device at a side with none.
+    pub links: Vec<Side>,
     pub width: u32,
     pub height: u32,
-    /// Raw px of push past the device edge that take a drag back (no wait).
-    pub resist: f32,
     /// What takes the bare pointer back.
     pub push: PushRule,
     pub accel: AccelParams,
@@ -246,7 +260,17 @@ impl Controller {
 
     /// The link in use: (compositor id, edge of the desktop output).
     pub fn link(&self) -> (u8, Edge) {
-        self.p.links.get(self.cur).or(self.p.links.first()).copied().unwrap_or((0, Edge::Right))
+        let s = self.side();
+        (s.link, s.edge)
+    }
+
+    fn side(&self) -> Side {
+        self.p
+            .links
+            .get(self.cur)
+            .or(self.p.links.first())
+            .copied()
+            .unwrap_or(Side::new(0, Edge::Right, crate::config::MIN_RESIST as f32))
     }
 
     fn facing(&self) -> Edge {
@@ -260,9 +284,9 @@ impl Controller {
 
     /// The links changed (Settings): the one in use stays if it is still
     /// there, under its id.
-    pub fn set_links(&mut self, links: Vec<(u8, Edge)>) {
+    pub fn set_links(&mut self, links: Vec<Side>) {
         let id = self.link().0;
-        self.cur = links.iter().position(|(l, _)| *l == id).unwrap_or(0);
+        self.cur = links.iter().position(|s| s.link == id).unwrap_or(0);
         self.p.links = links;
     }
 
@@ -348,7 +372,7 @@ impl Controller {
             return out;
         }
         self.visiting = true;
-        if let Some(i) = self.p.links.iter().position(|(l, _)| *l == link) {
+        if let Some(i) = self.p.links.iter().position(|s| s.link == link) {
             self.cur = i;
         }
         self.entered = link;
@@ -387,7 +411,18 @@ impl Controller {
         if self.hold.is_some_and(|h| now < h) {
             return Vec::new();
         }
-        self.hold = None;
+        if self.hold.take().is_some() && self.carry.is_none() && !self.bringing() {
+            // What came while the check settled is the rest of the motion
+            // that brought the pointer to the edge (a flick dies out there):
+            // toward the edge it is no push (R-F61 B4). A drag keeps it: it
+            // crosses at once.
+            match self.facing() {
+                Edge::Left => self.acc.0 = self.acc.0.max(0.0),
+                Edge::Right => self.acc.0 = self.acc.0.min(0.0),
+                Edge::Top => self.acc.1 = self.acc.1.max(0.0),
+                Edge::Bottom => self.acc.1 = self.acc.1.min(0.0),
+            }
+        }
         // Truncated, the remainder carries: nothing below a whole px is sent.
         let dx = self.acc.0.trunc().clamp(-32767.0, 32767.0) as i16;
         let dy = self.acc.1.trunc().clamp(-32767.0, 32767.0) as i16;
@@ -396,25 +431,28 @@ impl Controller {
         }
         self.acc.0 -= dx as f32;
         self.acc.1 -= dy as f32;
-        let on_edge: Vec<bool> = self.p.links.iter().map(|(_, e)| self.est.on_edge(e.facing())).collect();
+        // Per side, indexed by `Edge as usize` (no allocation per report).
+        let on_edge = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom].map(|e| self.est.on_edge(e));
         let over = self.est.apply(now, dx as i32, dy as i32);
         let mut out = vec![self.mouse(now, dx, dy, 0, 0)];
         // Past a side of another link (not of the one in use): that one is
         // in use from now on, checked and pushed afresh. A side with no link
         // keeps the pointer: Android stops it there.
         if over.past(self.facing()) <= 0.0
-            && let Some(i) = self
-                .p
-                .links
-                .iter()
-                .position(|(_, e)| over.past(e.facing()) > 0.0)
+            && let Some(i) = self.p.links.iter().position(|s| over.past(s.edge.facing()) > 0.0)
         {
             self.cur = i;
             self.clear_push();
             self.checked = false;
+            // A drag held on the device went to another side: its catcher
+            // goes there too, and says again when the drag is over it.
+            if self.grab.signaled && self.buttons != 0 {
+                self.grab.over = false;
+                out.push(Out::Grabbing);
+            }
         }
         let facing = self.facing();
-        let was_on_edge = on_edge.get(self.cur).copied().unwrap_or(false);
+        let was_on_edge = on_edge[facing as usize];
         // Raw px of this report toward the facing edge (negative: away).
         let toward = match facing {
             Edge::Left => -dx,
@@ -470,7 +508,7 @@ impl Controller {
         let drag = self.carry.is_some() || bring;
         let go = if drag {
             self.pressure += raw;
-            self.pressure >= self.p.resist
+            self.pressure >= self.side().resist
         } else {
             let rule = self.p.push;
             if self.push_last.is_none_or(|l| now.saturating_sub(l) > rule.gap) {
@@ -779,10 +817,9 @@ mod tests {
 
     fn tablet_right_of_desktop() -> Controller {
         Controller::new(LinkParams {
-            links: vec![(1, Edge::Right)],
+            links: vec![Side::new(1, Edge::Right, 24.0)],
             width: 2560,
             height: 1600,
-            resist: 24.0,
             push: PushRule::default(),
             accel: AccelParams::default(),
         })
@@ -934,13 +971,15 @@ mod tests {
         let out = c.motion(-8.0, 0.0, ms(at + 10));
         assert!(mice(&out).is_empty() && !out.iter().any(is_return), "{out:?}");
         assert_eq!(c.deadline(), Some(ms(at) + QUIET_GAP));
-        // After the pause: one report at the plain gain, still no return.
+        // After the pause: what was held toward the edge is no push and
+        // would move nothing (the slam put the pointer on the edge): dropped
+        // (R-F61 B4). Still no return.
         let out = c.tick(ms(at) + QUIET_GAP);
-        let m = mice(&out);
-        assert_eq!(m.len(), 1);
-        assert_eq!(m[0].dx, -8);
-        assert!(!out.iter().any(is_return));
+        assert!(mice(&out).is_empty() && !out.iter().any(is_return), "{out:?}");
         assert_eq!(c.estimate().0, 0.0);
+        // Away from the edge it goes out as it came (Android's plain gain).
+        let out = c.motion(8.0, 0.0, ms(at) + QUIET_GAP + ms(8));
+        assert_eq!(mice(&out).iter().map(|m| m.dx).collect::<Vec<_>>(), [8]);
     }
 
     #[test]
@@ -1157,10 +1196,9 @@ mod tests {
             (Edge::Bottom, (-32767, -32767), (1280, 0)),
         ] {
             let mut c = Controller::new(LinkParams {
-                links: vec![(1, edge)],
+                links: vec![Side::new(1, edge, 24.0)],
                 width: 2560,
                 height: 1600,
-                resist: 24.0,
                 push: PushRule::default(),
                 accel: AccelParams::default(),
             });
@@ -1358,6 +1396,98 @@ mod tests {
         assert!(at - 200 <= 8 + 55 + 8, "{} ms", at - 200);
     }
 
+    // R-F61 B4: the rest of a flick, held while the check settled, is no
+    // push: dumped after the quiet gap, it plus a light touch 150 ms later
+    // took control back.
+    #[test]
+    fn the_rest_of_a_flick_held_by_the_check_is_no_push() {
+        let mut c = tablet_right_of_desktop();
+        c.connected(ms(0));
+        entered(&mut c, 0.5, 100);
+        // On the edge: the flick's first report checks it, the rest (120 raw
+        // px) comes during the quiet gap.
+        let mut t = 200;
+        let mut out = c.motion(-20.0, 0.0, ms(t));
+        assert!(mice(&out).iter().any(|m| m.dx == -32767), "checked");
+        for _ in 0..6 {
+            t += 8;
+            out.extend(c.motion(-20.0, 0.0, ms(t)));
+        }
+        let until = t + 60;
+        assert!(!settle(&mut c, &mut t, until));
+        // A light touch of the edge 160 ms later.
+        t += 160;
+        out.extend(c.motion(-20.0, 0.0, ms(t)));
+        assert!(!out.iter().any(is_return), "the flick's rest counted as push");
+        let until = t + 300;
+        assert!(!settle(&mut c, &mut t, until));
+        // A real push still returns.
+        let (_, back) = push_left(&mut c, &mut t, -6.0, 8, 400);
+        assert!(back.is_some());
+    }
+
+    // R-F61 (several areas): the push that takes a drag back is the one of
+    // the link it goes through.
+    #[test]
+    fn a_drag_goes_back_at_the_resist_of_its_link() {
+        let back_after = |link: u8, d: (f32, f32)| {
+            let mut c = Controller::new(LinkParams {
+                links: vec![Side::new(1, Edge::Bottom, 24.0), Side::new(2, Edge::Left, 200.0)],
+                width: 2560,
+                height: 1600,
+                push: PushRule::default(),
+                accel: AccelParams::default(),
+            });
+            c.connected(ms(0));
+            c.enter(link, 0.5, ms(100));
+            c.tick(ms(100) + PLACE_GAP);
+            c.carry(BTN_LEFT);
+            c.carry_press(ms(160));
+            let mut t = 200;
+            let got = push(&mut c, &mut t, d, 100).expect("returned");
+            assert_eq!(got.0, link);
+            t - 200
+        };
+        // Up through link 1 (24 px): right after the check's quiet gap.
+        let short = back_after(1, (0.0, -8.0));
+        assert!(short <= 8 + 55 + 8, "{short} ms");
+        // Right through link 2 (200 px): 200 px of hand at 1 px/ms.
+        let long = back_after(2, (8.0, 0.0));
+        assert!(long >= 150, "{long} ms");
+    }
+
+    // R-F61 (several areas): a drag on the device that goes over to the side
+    // of another link has its catcher moved there.
+    #[test]
+    fn a_drag_that_changes_side_asks_for_its_catcher_again() {
+        let mut c = tab_below_and_left();
+        c.connected(ms(0));
+        // In through link 1 near the right end of the device's top side.
+        c.enter(1, 0.95, ms(100));
+        c.tick(ms(100) + PLACE_GAP);
+        c.button(BTN_LEFT, true, ms(160));
+        let mut t = 200;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            t += 8;
+            seen.extend(c.motion(0.0, -8.0, ms(t)));
+        }
+        assert_eq!(seen.iter().filter(|o| **o == Out::Grabbing).count(), 1);
+        c.bring_over(true);
+        // Over to the right side, link 2's: asked for again, and the word
+        // of the old catcher no longer counts.
+        for _ in 0..30 {
+            t += 8;
+            seen.extend(c.motion(20.0, 0.0, ms(t)));
+            seen.extend(c.tick(ms(t)));
+        }
+        assert_eq!(seen.iter().filter(|o| **o == Out::Grabbing).count(), 2, "{seen:?}");
+        assert!(!seen.iter().any(is_return), "brought by the old catcher's word");
+        c.bring_over(true);
+        let back = push(&mut c, &mut t, (8.0, 0.0), 40);
+        assert_eq!(back.map(|b| b.0), Some(2));
+    }
+
     #[test]
     fn a_keyboard_that_went_away_is_asked_for_again() {
         let mut c = tablet_right_of_desktop();
@@ -1375,10 +1505,9 @@ mod tests {
     /// edge, the device's right side).
     fn tab_below_and_left() -> Controller {
         Controller::new(LinkParams {
-            links: vec![(1, Edge::Bottom), (2, Edge::Left)],
+            links: vec![Side::new(1, Edge::Bottom, 24.0), Side::new(2, Edge::Left, 24.0)],
             width: 2560,
             height: 1600,
-            resist: 24.0,
             push: PushRule::default(),
             accel: AccelParams::default(),
         })
@@ -1473,9 +1602,9 @@ mod tests {
     fn the_link_in_use_stays_when_the_links_change() {
         let mut c = tab_below_and_left();
         c.enter(2, 0.5, ms(100));
-        c.set_links(vec![(5, Edge::Top), (2, Edge::Left)]);
+        c.set_links(vec![Side::new(5, Edge::Top, 24.0), Side::new(2, Edge::Left, 24.0)]);
         assert_eq!(c.link(), (2, Edge::Left));
-        c.set_links(vec![(7, Edge::Right)]);
+        c.set_links(vec![Side::new(7, Edge::Right, 24.0)]);
         assert_eq!(c.link(), (7, Edge::Right));
     }
 }

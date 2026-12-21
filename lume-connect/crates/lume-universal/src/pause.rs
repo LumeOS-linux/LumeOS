@@ -91,13 +91,24 @@ pub struct Ident {
     pub name: String,
     /// The name Android gives it, if read.
     pub android_name: Option<String>,
+    /// Its model as `adb devices -l` says it (`SM_T735`), while on the
+    /// cable: the Sidecar app's default name is the model (`SM-T735`).
+    pub model: Option<String>,
     /// It has `adb reverse` to the Sidecar's port (it is on the cable).
     pub reversed: bool,
 }
 
+/// Case, spaces, `_` and `-` aside: adb writes the model `SM_T735`,
+/// Android `SM-T735`; a name may be typed `Tab S7` or `tab-s7`.
 fn same_name(a: &str, b: &str) -> bool {
-    let (a, b) = (a.trim(), b.trim());
-    !a.is_empty() && a.to_lowercase() == b.to_lowercase()
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let a = norm(a);
+    !a.is_empty() && a == norm(b)
 }
 
 /// Which devices each session pauses: serial → what to show (`extend over
@@ -109,7 +120,8 @@ pub fn paused(devices: &[Ident], sessions: &[Session]) -> BTreeMap<String, Strin
         let by_name = |d: &Ident| {
             d.peer.is_none()
                 && (same_name(&d.name, &s.device_name)
-                    || d.android_name.as_deref().is_some_and(|n| same_name(n, &s.device_name)))
+                    || d.android_name.as_deref().is_some_and(|n| same_name(n, &s.device_name))
+                    || d.model.as_deref().is_some_and(|m| same_name(m, &s.device_name)))
         };
         let mut hits: Vec<&Ident> = devices.iter().filter(|d| by_id(d)).collect();
         if hits.is_empty() {
@@ -130,13 +142,13 @@ pub fn paused(devices: &[Ident], sessions: &[Session]) -> BTreeMap<String, Strin
     out
 }
 
-/// Whether some session has no device by `peer` or by the configured name:
+/// Whether some session has no device by what is known without asking
+/// `adb` now (`peer`, the configured name, the model, a name read before):
 /// then what `adb` tells (Android's name, the reverse) is worth reading.
 pub fn needs_adb(devices: &[Ident], sessions: &[Session]) -> bool {
     let plain: Vec<Ident> = devices
         .iter()
         .map(|d| Ident {
-            android_name: None,
             reversed: false,
             ..d.clone()
         })
@@ -295,6 +307,9 @@ mod tests {
         };
         let p = paused(&[tab.clone(), s22.clone()], &[session("x", "Gabriel's S22", "extend", "wifi")]);
         assert_eq!(p.keys().collect::<Vec<_>>(), ["R5CT"]);
+        // Spaces, `_` and `-` aside.
+        let p = paused(&[tab.clone(), s22.clone()], &[session("x", "gabriel's_s-22", "extend", "wifi")]);
+        assert_eq!(p.keys().collect::<Vec<_>>(), ["R5CT"]);
         // No session: nothing paused.
         assert!(paused(&[tab, s22], &[]).is_empty());
     }
@@ -318,6 +333,27 @@ mod tests {
         let named = ident("N", None, "Tab-S7-Lite");
         assert!(!needs_adb(std::slice::from_ref(&named), &[session("x", "tab-s7-lite", "extend", "usb")]));
         assert!(needs_adb(&[named], &[usb]));
+    }
+
+    // R-F61 S2: Gabriel's setup. The Tab and the S22 both on the cable,
+    // neither paired by id, both with the reverse; the app's name is
+    // Android's model (`SM-T735`), adb's `model:` is `SM_T735`.
+    #[test]
+    fn two_devices_on_the_cable_are_told_apart_by_their_model() {
+        let on_cable = |serial: &str, model: &str| Ident {
+            reversed: true,
+            model: Some(model.into()),
+            ..ident(serial, None, "")
+        };
+        let devs = [on_cable("RX2W4026KVH", "SM_T735"), on_cable("R5CT", "SM_S901E")];
+        let p = paused(&devs, &[session("tablet", "SM-T735", "extend", "usb")]);
+        assert_eq!(p.keys().collect::<Vec<_>>(), ["RX2W4026KVH"]);
+        // Over Wi-Fi too: the model is known from the cable, no adb.
+        let p = paused(&devs, &[session("phone", "SM-S901E", "mirror", "wifi")]);
+        assert_eq!(p.keys().collect::<Vec<_>>(), ["R5CT"]);
+        assert!(!needs_adb(&devs, &[session("tablet", "SM-T735", "extend", "usb")]));
+        // A renamed app: Android's name, or the reverse when only one has it.
+        assert!(needs_adb(&devs, &[session("tablet", "Sala", "extend", "usb")]));
     }
 
     #[test]
