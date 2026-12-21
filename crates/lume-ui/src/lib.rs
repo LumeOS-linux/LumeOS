@@ -20,6 +20,7 @@ pub mod shell;
 pub mod tab_motion;
 pub mod text;
 pub mod theme;
+pub mod tone;
 pub mod unified;
 pub mod virtual_list;
 pub mod window_state;

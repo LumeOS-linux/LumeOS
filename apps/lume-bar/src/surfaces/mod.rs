@@ -17,7 +17,7 @@
 pub mod ipc;
 pub mod kit;
 pub mod overlay;
-pub mod tone;
+pub use lume_ui::tone;
 mod applet_morph;
 
 #[allow(unused_imports)]

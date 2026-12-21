@@ -407,9 +407,11 @@ pub fn popup_shadow_ceiling(opacity: f32) -> f32 {
 
 /// The bar's surfaces whose card is of the popups' material: lume-comp's
 /// `glass::is_popup` (its `POPUPS`, the ends of `POPUP_ENDINGS`, never one of
-/// `WITHOUT`), so that the bar draws the card lume-comp expects.
+/// `WITHOUT`), so that the bar draws the card lume-comp expects. The top bar
+/// itself (`lume_bar`) is one too, as lume-comp has it since 21/12.
 pub fn is_popup_namespace(namespace: &str) -> bool {
     const POPUPS: &[&str] = &[
+        "lume_bar",
         "lume_control_centre",
         "lume_tray_flyout",
         "lume_tray_quit",
@@ -441,6 +443,17 @@ pub fn is_popup_namespace(namespace: &str) -> bool {
         && !namespace.ends_with("_warm")
         && !WITHOUT.contains(&namespace)
         && (POPUPS.contains(&namespace) || ENDINGS.iter().any(|end| namespace.ends_with(end)))
+}
+
+/// The desktop's widgets (lume-desktop): a lens of lume-comp (F65) that it
+/// tints like the popups, with a tone of its own, though they are no popup
+/// (lume-comp does not tell their card from a shadow by its alpha).
+pub const WIDGET_NAMESPACE: &str = "lume_desktop_widget";
+
+/// The layer surfaces lume-comp tints like the popups and tells a tone
+/// (`popup_tone` of its IPC): the popups and the desktop's widgets.
+pub fn is_tinted_namespace(namespace: &str) -> bool {
+    namespace == WIDGET_NAMESPACE || is_popup_namespace(namespace)
 }
 
 /// `a` to `b` by `t`, every channel (straight alpha).
@@ -872,6 +885,7 @@ mod popup_material {
     #[test]
     fn the_popups_are_lume_comps() {
         for ns in [
+            "lume_bar",
             "lume_control_centre",
             "lume_wifi_island",
             "lume_bluetooth_island",
@@ -888,9 +902,11 @@ mod popup_material {
         ] {
             assert!(is_popup_namespace(ns), "{ns}");
         }
-        for ns in ["lume_island", "lume_dock", "lume_bar", "lume_clip_toast", "lume_switcher", "lume_overview", "x_menu"] {
+        for ns in ["lume_island", "lume_dock", "lume_clip_toast", "lume_switcher", "lume_overview", "x_menu", WIDGET_NAMESPACE] {
             assert!(!is_popup_namespace(ns), "{ns}");
         }
+        assert!(is_tinted_namespace(WIDGET_NAMESPACE) && is_tinted_namespace("lume_bar"));
+        assert!(!is_tinted_namespace("lume_dock") && !is_tinted_namespace("lume_desktop"));
     }
 
     #[test]

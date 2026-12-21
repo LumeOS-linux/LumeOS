@@ -74,6 +74,7 @@ use cosmic::iced::{
 use cosmic::widget::{self, container};
 use cosmic::{Application, Element, executor};
 use lume_settings_core::desktop::{self as dk, WidgetKind, WidgetPref};
+use lume_shell_core::monitors::lume_wm;
 use lume_shell_core::system;
 use lume_ui::palette::Palette;
 use lume_ui::tokens::menu as tm;
@@ -86,13 +87,14 @@ use widgets::{Kind, Span};
 const NAMESPACE: &str = "lume_desktop";
 /// Each widget's own surface: the compositor gives it the glass of what it
 /// draws (a continuous corner, a light tint), so it is told apart.
-const WIDGET_NAMESPACE: &str = "lume_desktop_widget";
+const WIDGET_NAMESPACE: &str = lume_ui::palette::WIDGET_NAMESPACE;
 
 /// What the compositor's lens is told of a widget's surface (F65): its
 /// glass is the region's one rectangle with these corners, not the card's
 /// alpha (a tint of 30 % would get none), and it draws the light on the edge.
-fn lens(id: window::Id) -> Task<Message> {
-    let r = glass::A.radius as u32;
+/// On the popups' material (F70) the card's corners are 24, and the lens's.
+fn lens(id: window::Id, material: bool) -> Task<Message> {
+    let r = if material { glass::M.radius } else { glass::A.radius } as u32;
     corner_radius(id, Some(CornerRadius { top_left: r, top_right: r, bottom_left: r, bottom_right: r })).discard()
 }
 /// How long the system widget's CPU history reaches back, and its steps (the
@@ -231,6 +233,11 @@ enum Message {
     Batteries(widgets::Batteries),
     SettingsChanged,
     Palette(Palette),
+    /// lume-comp's tone for the widgets (`popup_tone` of `lume_desktop_widget`):
+    /// whether they go to the dark glass of the popups' material.
+    PopupTone(String, bool),
+    /// A frame while the widgets turn from one tone to the other.
+    ToneFrame,
     Menu(MenuAction),
     Add(Kind, Span),
     CloseGallery,
@@ -540,6 +547,17 @@ impl Application for Desktop {
             }),
             lume_ui::theme::subscription().map(Message::Palette),
             Subscription::run(settings_stream),
+            if on && self.config.widgets && *IS_LUME_COMP {
+                Subscription::run(popup_tone_stream)
+            } else {
+                Subscription::none()
+            },
+            // The widgets turning to another tone draw every frame of its 150 ms.
+            if lume_ui::tone::turning() {
+                cosmic::iced::window::frames().map(|_| Message::ToneFrame)
+            } else {
+                Subscription::none()
+            },
             if on && self.config.files { Subscription::run(folder_stream) } else { Subscription::none() },
             if shown(Kind::Clock) {
                 Subscription::run(minute_stream)
@@ -716,9 +734,24 @@ impl Desktop {
                 if config.enabled && config.files && !(was.enabled && was.files) { self.rescan() } else { Task::none() }
             }
             Message::Palette(palette) => {
+                // The popups' material on or off (F70): the lenses take its corners.
+                let material = palette.popup_opacity.is_some();
+                let turned = material != self.palette.popup_opacity.is_some();
                 self.palette = palette;
+                if !turned {
+                    return Task::none();
+                }
+                let mut ids: Vec<window::Id> = self.screens.iter().flat_map(|s| s.cards.iter().map(|c| c.id)).collect();
+                ids.extend(self.lift.as_ref().filter(|l| l.widget).map(|l| l.id));
+                Task::batch(ids.into_iter().map(|id| lens(id, material)))
+            }
+            // Every widget shares the namespace, so one tone for them all (the
+            // last lume-comp told; it measures each surface on its own).
+            Message::PopupTone(namespace, dark) => {
+                lume_ui::tone::set(&namespace, dark);
                 Task::none()
             }
+            Message::ToneFrame => Task::none(),
             Message::Menu(action) => self.on_menu(action),
             Message::Add(kind, span) => {
                 let Some((id, i)) = self.gallery.take().and_then(|id| Some((id, self.screen_of(id)?))) else { return Task::none() };
@@ -957,7 +990,7 @@ impl Desktop {
                             input_zone: Some(input.clone()),
                             size_limits: Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0),
                         }));
-                        tasks.push(lens(id));
+                        tasks.push(lens(id, self.palette.popup_opacity.is_some()));
                         // The glass, asked by `sync_glass` right after this, in the
                         // same update: set when it is made.
                         s.cards.push(CardSurface { widget, id, area, glass: None, input });
@@ -1036,7 +1069,7 @@ impl Desktop {
                     }));
                     tasks.push(set_blur_region(id, Some(Vec::new())).discard());
                     if widget {
-                        tasks.push(lens(id));
+                        tasks.push(lens(id, self.palette.popup_opacity.is_some()));
                     }
                     self.lift = Some(Lift { id, owner, ready: false, glass: Some(Vec::new()), widget });
                 }
@@ -2684,6 +2717,27 @@ fn overlay_area(card: Rectangle, screen: Size) -> Rectangle {
     let x1 = (card.x + card.width + pad).min(screen.width).ceil();
     let y1 = (card.y + card.height + pad).min(screen.height).ceil();
     Rectangle::new(Point::new(x0, y0), Size::new((x1 - x0).max(1.0), (y1 - y0).max(1.0)))
+}
+
+/// Whether the session's compositor is lume-comp, which tells the tones.
+static IS_LUME_COMP: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp);
+
+/// lume-comp's tone of the widgets (F70): as the desktop connects, then as it
+/// changes. Only `lume_desktop_widget`'s are this process's.
+fn popup_tone_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
+    cosmic::iced::stream::channel(8, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let mut tones = lume_wm::lume_comp::subscribe_popup_tones();
+        while let Some(tone) = tones.recv().await {
+            if tone.namespace != WIDGET_NAMESPACE {
+                continue;
+            }
+            if out.send(Message::PopupTone(tone.namespace, tone.dark)).await.is_err() {
+                return;
+            }
+        }
+    })
 }
 
 fn settings_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
