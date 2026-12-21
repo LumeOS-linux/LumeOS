@@ -635,15 +635,27 @@ pub struct DevState {
 pub struct State {
     #[serde(default)]
     pub v: u32,
+    /// The `lumed` that wrote it: a file it left behind tells nothing.
+    #[serde(default)]
+    pub pid: u32,
     #[serde(default)]
     pub devices: Vec<DevState>,
 }
 
 impl State {
-    /// Missing or unreadable (no `lumed`, or one too old to write it): no
-    /// device.
+    /// Missing, unreadable or left by a `lumed` that is gone (or one too old
+    /// to write it): no device.
     pub fn read() -> Self {
-        Self::load(&state_path()).unwrap_or_default()
+        Self::load(&state_path())
+            .ok()
+            .filter(State::current)
+            .unwrap_or_default()
+    }
+
+    /// Its writer still runs.
+    pub fn current(&self) -> bool {
+        // SAFETY: kill(2) with signal 0 only checks the pid.
+        self.pid != 0 && i32::try_from(self.pid).is_ok_and(|p| unsafe { libc::kill(p, 0) } == 0)
     }
 
     pub fn load(path: &Path) -> std::io::Result<Self> {
@@ -919,6 +931,10 @@ mod tests {
         assert_eq!(st.of("B").unwrap().state, UniState::Unknown);
         assert_eq!(st.devices[2].serial, "");
         assert_eq!(serde_json::from_str::<State>("{}").unwrap(), State::default());
+        // Only while its `lumed` runs.
+        assert!(!st.current());
+        assert!(State { pid: std::process::id(), ..st.clone() }.current());
+        assert!(!State { pid: u32::MAX, ..st }.current());
         assert!(state_path().ends_with("lume-universal/state.json"));
     }
 }
