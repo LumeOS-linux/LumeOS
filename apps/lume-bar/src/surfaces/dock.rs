@@ -386,7 +386,21 @@ impl Dock {
     }
 
     fn should_autohide(&self, st: &hypr::State, output: &str) -> bool {
-        core::should_autohide(&self.cfg, st, output)
+        core::should_autohide_over(&self.cfg, st, output, self.plate_rect(output))
+    }
+
+    /// Where the plate is at rest on `output`, in its logical px (x, y,
+    /// width, height): what a window has to keep off for the Dock to stay.
+    /// With no apps yet, the whole edge.
+    fn plate_rect(&self, output: &str) -> [f32; 4] {
+        let l = self.layout(output, None);
+        let (start, len) = if l.width > 0.0 { (l.x, l.width) } else { (0.0, self.axis_len(output)) };
+        let depth = BOTTOM + self.plate_h();
+        match self.position(output) {
+            core::DockPosition::Bottom => [start, self.height(output) - depth, len, depth],
+            core::DockPosition::Left => [0.0, start, depth, len],
+            core::DockPosition::Right => [self.width(output) - depth, start, depth, len],
+        }
     }
 
     /// Reconciles Dock visibility whenever Hyprland state or Dock config changes.
@@ -397,7 +411,8 @@ impl Dock {
             self.auto_hiding = false;
             return Task::none();
         }
-        let focus_hide = core::should_autohide(&self.cfg, st, &self.focused);
+        let focus_hide = self.should_autohide(st, &self.focused);
+        let hide_on_up = self.up.as_ref().is_some_and(|u| self.should_autohide(st, &u.output));
         if let Some(up) = self.up.as_mut() {
             if !focus_hide && !self.focused.is_empty() {
                 up.linger = None;
@@ -409,7 +424,6 @@ impl Dock {
                 }
                 return Task::none();
             }
-            let hide_on_up = core::should_autohide(&self.cfg, st, &up.output);
             let can_hide =
                 hide_on_up && !prev && !up.hiding && up.pointer.is_none() && up.menu.is_none() && up.press.is_none();
             self.auto_hiding = hide_on_up;
@@ -1476,6 +1490,7 @@ impl Overlay for Dock {
                 }
                 let wait = self.wait();
                 let pwait = self.wait();
+                let hides = self.should_autohide(&cx.shared.sv.hypr, &output);
                 let mut tasks: Vec<Task<Msg>> = Vec::new();
                 if let Some(up) = self.up.as_mut().filter(|u| u.output == output && !u.hiding) {
                     // A press that leaves is no click and no drop.
@@ -1492,7 +1507,7 @@ impl Overlay for Dock {
                         up.peek_linger = Some(pwait);
                         tasks.push(after(PEEK_LINGER, Msg::PeekLinger(pwait)));
                     }
-                    if core::should_autohide(&self.cfg, &cx.shared.sv.hypr, &output) {
+                    if hides {
                         up.linger = Some(wait);
                         let linger = if up.menu.is_some() { MENU_LINGER } else { LINGER };
                         tasks.push(after(linger, Msg::Linger(wait)));
