@@ -63,7 +63,8 @@ const DOT_ROOM: f32 = 10.0;
 const DOT: f32 = 4.0;
 const DOT_GAP: f32 = 3.0;
 const MAX_DOTS: usize = 4;
-const PLATE_RADIUS: f32 = 20.0;
+/// The plate's corner radius, of its height (style A, the owner's pick).
+const PLATE_ROUND: f32 = 0.42;
 /// The name bubble over a hovered icon: its height, its air off the icon at
 /// its fullest, and its arrow (across the base, to the tip).
 const TIP_H: f32 = 26.0;
@@ -449,6 +450,11 @@ impl Dock {
 
     fn plate_h(&self) -> f32 {
         PAD_TOP + self.icon_size() + DOT_ROOM
+    }
+
+    /// The plate's corners: well rounded, 0.42 of its height (style A).
+    fn plate_radius(&self) -> f32 {
+        (PLATE_ROUND * self.plate_h()).round()
     }
 
     fn thumb_h(&self) -> f32 {
@@ -1371,7 +1377,7 @@ impl Overlay for Dock {
                 )
             }
         };
-        let mut rects = super::overlay::rounded_blur_rects(plate, PLATE_RADIUS);
+        let mut rects = super::overlay::rounded_blur_rects(plate, self.plate_radius());
         // Drop the peek card's blur region while dismissing, fading in, or
         // gliding horizontally between icons so we never spam 60Hz Wayland blur
         // region updates or leave a ghost blur box behind a disappearing card.
@@ -2142,19 +2148,32 @@ impl Dock {
         let plate_left_right = layer_w - BOTTOM - plate_h;
         let mut layers: Vec<Element<'a, Msg>> = Vec::new();
 
-        let (bg, edge, shadow) = (look.panel, look.card.edge, look.card.shadow);
-        let (plate_w, plate_h_dim, plate_x, plate_y, shadow_off) = match pos {
-            core::DockPosition::Bottom => (l.width, plate_h, l.x, plate_top, Vector::new(0.0, 4.0)),
-            core::DockPosition::Left => (plate_h, l.width, BOTTOM, l.x, Vector::new(4.0, 0.0)),
-            core::DockPosition::Right => (plate_h, l.width, plate_left_right, l.x, Vector::new(-4.0, 0.0)),
+        // The plate (style A, the owner's pick, 21/12): the panel's colour
+        // and alpha, which come from Shell transparency alone, lighter on the
+        // side away from the edge within that alpha, a thin light rim, a
+        // highlight along that side and a wide soft shadow. No alpha of its own.
+        let m = Material::of(look);
+        let radius = self.plate_radius();
+        let (plate_w, plate_h_dim, plate_x, plate_y, shadow_off, light_from) = match pos {
+            core::DockPosition::Bottom => (l.width, plate_h, l.x, plate_top, Vector::new(0.0, 10.0), std::f32::consts::PI),
+            core::DockPosition::Left => (plate_h, l.width, BOTTOM, l.x, Vector::new(10.0, 0.0), 1.5 * std::f32::consts::PI),
+            core::DockPosition::Right => {
+                (plate_h, l.width, plate_left_right, l.x, Vector::new(-10.0, 0.0), 0.5 * std::f32::consts::PI)
+            }
         };
+        let plate_fill = cosmic::iced::Background::Gradient(cosmic::iced::Gradient::Linear(
+            cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(light_from))
+                .add_stop(0.0, m.lit)
+                .add_stop(0.45, m.panel)
+                .add_stop(1.0, m.deep),
+        ));
         layers.push(
             pin(
                 container(widget::Space::new().width(plate_w).height(plate_h_dim)).class(
                     cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                        background: Some(bg.into()),
-                        border: Border { radius: PLATE_RADIUS.into(), width: 1.0, color: edge },
-                        shadow: Shadow { color: shadow, offset: shadow_off, blur_radius: 16.0 },
+                        background: Some(plate_fill),
+                        border: Border { radius: radius.into(), width: 1.0, color: m.rim },
+                        shadow: Shadow { color: m.shadow, offset: shadow_off, blur_radius: 30.0 },
                         ..Default::default()
                     })),
                 ),
@@ -2163,6 +2182,13 @@ impl Dock {
             .y(plate_y)
             .into(),
         );
+        // The highlight: one pixel inside the rim, between the corners.
+        let along = (l.width - 2.0 * radius).max(0.0);
+        layers.push(match pos {
+            core::DockPosition::Bottom => fill(l.x + radius, plate_top + 1.0, along, 1.0, 0.0, m.highlight),
+            core::DockPosition::Left => fill(BOTTOM + plate_h - 2.0, l.x + radius, 1.0, along, 0.0, m.highlight),
+            core::DockPosition::Right => fill(plate_left_right + 1.0, l.x + radius, 1.0, along, 0.0, m.highlight),
+        });
         for &sep in &l.separators {
             match pos {
                 core::DockPosition::Bottom => {
@@ -2825,6 +2851,47 @@ fn groups_of(apps: &[App]) -> [usize; 3] {
     [pinned, apps.len() - pinned - places, places]
 }
 
+/// The plate's material (style A) over the shell's look: every colour has
+/// the panel's alpha or is a hairline over it, none an alpha of its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Material {
+    /// The panel at the middle, lighter on the side away from the edge, a
+    /// little deeper at the edge.
+    panel: Color,
+    lit: Color,
+    deep: Color,
+    rim: Color,
+    highlight: Color,
+    shadow: Color,
+}
+
+impl Material {
+    fn of(look: &Look) -> Material {
+        use lume_ui::palette::over;
+        let panel = look.panel;
+        let white = |a: f32| Color { a, ..Color::WHITE };
+        if look.dark {
+            Material {
+                panel,
+                lit: over(panel, Color::WHITE, 0.12),
+                deep: over(panel, Color::BLACK, 0.10),
+                rim: white(0.18),
+                highlight: white(0.22),
+                shadow: Color { a: 0.30, ..Color::BLACK },
+            }
+        } else {
+            Material {
+                panel,
+                lit: over(panel, Color::WHITE, 0.60),
+                deep: over(panel, Color::BLACK, 0.03),
+                rim: white(0.60),
+                highlight: white(0.80),
+                shadow: Color { a: 0.16, ..Color::BLACK },
+            }
+        }
+    }
+}
+
 fn menu_height(app: &App) -> f32 {
     let mut h = app.windows.len().min(MENU_WINDOWS) as f32 * MENU_ROW_H;
     let (shown, gone) = (app.shown().count(), app.minimized().count());
@@ -3462,5 +3529,36 @@ mod tests {
         assert_ne!(dock.thumb_evict_gen, prev_gen);
         let _ = dock.evict_expired_thumbs();
         assert!(dock.thumbs.is_empty(), "all expired thumbnails must clear while dock stays visible");
+    }
+
+    /// Style A changes the plate's material, never its transparency: every
+    /// fill has the panel's alpha, which is Shell transparency's (the owner's
+    /// rule: no alpha of an app's own).
+    #[test]
+    fn the_plate_has_the_shells_alpha_and_none_of_its_own() {
+        for dark in [false, true] {
+            for shell in [0.5, 0.7, 0.83, 1.0] {
+                let look = Look::new(dark, Color::from_rgb(0.24, 0.52, 0.75), shell);
+                let m = Material::of(&look);
+                assert_eq!(m.panel, look.panel);
+                assert_eq!((m.lit.a, m.deep.a), (look.panel.a, look.panel.a), "dark {dark}, shell {shell}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_places_are_a_group_of_their_own() {
+        let app = |key: &str, pinned: bool| App {
+            key: key.into(),
+            class: key.into(),
+            name: key.into(),
+            entry: None,
+            windows: Vec::new(),
+            pinned,
+        };
+        let mut apps = vec![core::launchpad_app(), app("firefox", true), app("foot", false)];
+        apps.extend(core::places(false));
+        assert_eq!(groups_of(&apps), [2, 1, 2]);
+        assert_eq!(groups_of(&apps[..2]), [2, 0, 0]);
     }
 }
