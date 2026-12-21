@@ -289,7 +289,8 @@ impl Motions {
     }
 
     /// Something is to go with the next frame.
-    pub(crate) fn is_due(&self) -> bool {
+    #[cfg(test)]
+    fn is_due(&self) -> bool {
         !self.queued.is_empty() || self.material_is_due()
     }
 
