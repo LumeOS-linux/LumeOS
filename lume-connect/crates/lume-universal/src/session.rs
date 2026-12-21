@@ -25,6 +25,14 @@
 //!   ([`Out::Drop`]). Going back to the desktop with the button still held
 //!   first has the device end its drag ([`Out::CancelCarry`]), then the button
 //!   comes up there and the desktop drag goes on.
+//! - **Bring**: the other way. A button held on the device and moved
+//!   ([`GRAB_MOVE`]) may be an Android drag: the caller is told
+//!   ([`Out::Grabbing`]) and puts a catcher on the facing edge. Once that
+//!   catcher says the drag is over it ([`Controller::bring_over`]), pushing past
+//!   the edge returns even with the button held: the catcher is asked to take
+//!   the drop ([`Out::Bring`]), the button comes up on the device (the drop),
+//!   and control returns with the button still down on the desktop, which
+//!   drags the files there.
 
 use std::time::Duration;
 
@@ -42,6 +50,8 @@ pub const PLACE_GAP: Duration = Duration::from_millis(45);
 pub const PX_PER_DETENT: f32 = 20.0;
 /// Far larger than any screen, still a valid 16-bit report.
 const SLAM: i16 = -32767;
+/// Px moved with a button held before it counts as a drag on the device.
+pub const GRAB_MOVE: f32 = 16.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Out {
@@ -60,6 +70,16 @@ pub enum Out {
     /// The device must end its drag of the carried files now: the button is
     /// about to come up there and would drop them under the pointer.
     CancelCarry,
+    /// A button held on the device moved: maybe an Android drag. Its catcher
+    /// goes on the facing edge.
+    Grabbing,
+    /// The buttons of that drag came up on the device (no bring): the catcher
+    /// goes.
+    GrabOver,
+    /// The drag over the catcher goes to the desktop, held by `button` (evdev
+    /// code): the catcher must take the drop before the next report, which
+    /// releases the button on the device. A [`Out::Return`] follows.
+    Bring { button: u32 },
 }
 
 #[derive(Debug, Clone)]
@@ -96,6 +116,24 @@ pub struct Controller {
     /// Buttons and wheel steps that came before the placement.
     deferred: Vec<Deferred>,
     carry: Option<Carry>,
+    grab: Grab,
+}
+
+/// A press held on the device, which may be an Android drag.
+#[derive(Debug, Default, Clone, Copy)]
+struct Grab {
+    /// Px moved since the press.
+    moved: f32,
+    /// [`Out::Grabbing`] went out for it.
+    signaled: bool,
+    /// Its catcher says the drag is over it: it may go to the desktop.
+    over: bool,
+}
+
+/// evdev code of a HID button bit (the lowest one set).
+fn code_of(buttons: u8) -> Option<u32> {
+    let i = buttons.trailing_zeros() as usize;
+    crate::hid::MOUSE_BUTTONS.get(i).copied()
 }
 
 /// A desktop drag that came along with the pointer.
@@ -137,6 +175,7 @@ impl Controller {
             returned: false,
             deferred: Vec::new(),
             carry: None,
+            grab: Grab::default(),
         }
     }
 
@@ -245,6 +284,7 @@ impl Controller {
         self.wheel = (0.0, 0.0);
         self.deferred.clear();
         self.carry = None;
+        self.grab = Grab::default();
         // Parked again whatever happened to the pointer since the last visit.
         out.push(self.slam(now));
         let len = self.est.len_along(self.facing());
@@ -301,9 +341,12 @@ impl Controller {
             }
         }
         // The button of a carried drag does not hold the pointer here: going
-        // back takes the drag back to the desktop.
+        // back takes the drag back to the desktop. Nor does one dragging over
+        // the catcher: going back brings that drag.
         let carried = self.carry.filter(|c| c.on_device).map_or(0, |c| c.bit);
-        if self.pressure >= self.p.resist && self.buttons & !carried == 0 && !self.returned {
+        let bring = self.bringing();
+        let free = carried | if bring { self.buttons } else { 0 };
+        if self.pressure >= self.p.resist && self.buttons & !free == 0 && !self.returned {
             if !self.checked {
                 // First make sure the pointer really is on the edge: a drifted
                 // estimate must not hand control back from mid-screen.
@@ -322,12 +365,32 @@ impl Controller {
                     out.push(Out::CancelCarry);
                     out.extend(self.set_button(c.bit, false, now));
                 }
+                if bring && let Some(button) = code_of(self.buttons) {
+                    out.push(Out::Bring { button });
+                    // Every button comes up here: the drop on the catcher.
+                    self.buttons = 0;
+                    out.push(self.mouse(now, 0, 0, 0, 0));
+                    self.grab = Grab::default();
+                }
                 out.push(Out::Return {
                     frac: self.est.frac_along(facing),
                 });
             }
         }
         out
+    }
+
+    /// A drag held on the device is over its catcher, with nothing carried.
+    fn bringing(&self) -> bool {
+        self.grab.over && self.buttons != 0 && self.carry.is_none()
+    }
+
+    /// The catcher says whether the device's drag is over it. Only for a
+    /// drag it was put up for ([`Out::Grabbing`]) and still held.
+    pub fn bring_over(&mut self, over: bool) {
+        if self.grab.signaled && self.buttons != 0 {
+            self.grab.over = over;
+        }
     }
 
     /// Sends what waited for its time: the placement, or coalesced motion.
@@ -360,9 +423,11 @@ impl Controller {
         for d in std::mem::take(&mut self.deferred) {
             match d {
                 Deferred::Button(bit, pressed) => {
+                    let before = self.buttons;
                     if let Some(o) = self.set_button(bit, pressed, now) {
                         out.push(o);
                     }
+                    self.grab_buttons(before, &mut out);
                 }
                 Deferred::Wheel(wheel, pan) => out.push(self.mouse(now, 0, 0, wheel, pan)),
             }
@@ -380,6 +445,19 @@ impl Controller {
         (before != self.buttons).then(|| self.mouse(now, 0, 0, 0, 0))
     }
 
+    /// The buttons changed on the device: a new press starts a possible
+    /// drag; the last release ends it.
+    fn grab_buttons(&mut self, before: u8, out: &mut Vec<Out>) {
+        if before == 0 && self.buttons != 0 {
+            self.grab = Grab::default();
+        } else if before != 0 && self.buttons == 0 {
+            if self.grab.signaled {
+                out.push(Out::GrabOver);
+            }
+            self.grab = Grab::default();
+        }
+    }
+
     /// Raw (unaccelerated) desktop motion: Android applies its own curve, as
     /// for a mouse plugged into it.
     pub fn motion(&mut self, ux: f32, uy: f32, now: Duration) -> Vec<Out> {
@@ -388,7 +466,16 @@ impl Controller {
         }
         self.acc.0 += ux;
         self.acc.1 += uy;
-        self.tick(now)
+        let mut out = Vec::new();
+        if self.buttons != 0 && self.carry.is_none() && !self.grab.signaled {
+            self.grab.moved += ux.abs() + uy.abs();
+            if self.grab.moved >= GRAB_MOVE {
+                self.grab.signaled = true;
+                out.push(Out::Grabbing);
+            }
+        }
+        out.extend(self.tick(now));
+        out
     }
 
     /// Before the placement nothing may click or scroll: it would land where
@@ -425,7 +512,13 @@ impl Controller {
         }
         // Pending motion goes out first, whatever the coalescing gap says.
         let mut out = self.flush_motion(now);
+        if self.returned {
+            // Brought to the desktop meanwhile: not the device's any more.
+            return out;
+        }
+        let before = self.buttons;
         out.extend(self.set_button(bit, pressed, now));
+        self.grab_buttons(before, &mut out);
         out
     }
 
@@ -508,6 +601,7 @@ impl Controller {
             return out;
         }
         self.visiting = false;
+        self.grab = Grab::default();
         if self.carry.take().is_some_and(|c| c.on_device) {
             out.push(Out::CancelCarry);
         }
@@ -780,13 +874,70 @@ mod tests {
             seen.extend(c.motion(-8.0, 0.0, ms(t)));
             t += 16;
         }
-        let at = |pred: &dyn Fn(&Out) -> bool| seen.iter().position(|o| pred(o)).unwrap();
+        let at = |pred: &dyn Fn(&Out) -> bool| seen.iter().position(pred).unwrap();
         let cancel = at(&|o| *o == Out::CancelCarry);
         let up = at(&|o| matches!(o, Out::Mouse(m) if m.buttons == 0));
         let ret = at(&is_return);
         assert!(cancel < up && up < ret, "{seen:?}");
         // The desktop's release that follows is not a drop any more.
         assert!(!c.button(BTN_LEFT, false, ms(t)).iter().any(|o| matches!(o, Out::Drop { .. })));
+    }
+
+    #[test]
+    fn a_drag_over_the_catcher_comes_to_the_desktop_with_its_button() {
+        let mut c = tablet_right_of_desktop();
+        c.connected(ms(0));
+        entered(&mut c, 0.5, 100);
+        c.button(BTN_LEFT, true, ms(150));
+        // A drag on the device, toward the desktop: the catcher is asked for once.
+        let mut seen = Vec::new();
+        let mut t = 200;
+        for _ in 0..20 {
+            seen.extend(c.motion(-8.0, 0.0, ms(t)));
+            t += 16;
+        }
+        assert_eq!(seen.iter().filter(|o| **o == Out::Grabbing).count(), 1);
+        // Not over the catcher yet: the held button keeps the pointer here.
+        assert!(!seen.iter().any(is_return));
+        c.bring_over(true);
+        let mut seen = Vec::new();
+        for _ in 0..12 {
+            seen.extend(c.motion(-8.0, 0.0, ms(t)));
+            t += 16;
+        }
+        let at = |pred: &dyn Fn(&Out) -> bool| seen.iter().position(pred);
+        let bring = at(&|o| *o == Out::Bring { button: BTN_LEFT }).expect("bring");
+        let up = at(&|o| matches!(o, Out::Mouse(m) if m.buttons == 0)).unwrap();
+        let ret = at(&is_return).unwrap();
+        assert!(bring < up && up < ret, "{seen:?}");
+        // The desktop's release that follows is not the device's.
+        assert!(mice(&c.button(BTN_LEFT, false, ms(t))).is_empty());
+        assert!(!seen.contains(&Out::GrabOver));
+    }
+
+    #[test]
+    fn a_drag_let_go_on_the_device_takes_its_catcher_away() {
+        let mut c = tablet_right_of_desktop();
+        c.connected(ms(0));
+        entered(&mut c, 0.5, 100);
+        // A click is no drag: no catcher.
+        let mut out = c.button(BTN_LEFT, true, ms(150));
+        out.extend(c.motion(2.0, 1.0, ms(160)));
+        out.extend(c.button(BTN_LEFT, false, ms(170)));
+        assert!(!out.iter().any(|o| matches!(o, Out::Grabbing | Out::GrabOver)));
+        c.button(BTN_LEFT, true, ms(200));
+        assert!(c.motion(20.0, 0.0, ms(210)).contains(&Out::Grabbing));
+        // The catcher's word about a drag no longer held changes nothing.
+        let up = c.button(BTN_LEFT, false, ms(230));
+        assert_eq!(up.last(), Some(&Out::GrabOver));
+        c.bring_over(true);
+        let mut t = 250;
+        let mut back = Vec::new();
+        for _ in 0..8 {
+            back.extend(c.motion(-8.0, 0.0, ms(t)));
+            t += 16;
+        }
+        assert!(!back.iter().any(|o| matches!(o, Out::Bring { .. })));
     }
 
     #[test]

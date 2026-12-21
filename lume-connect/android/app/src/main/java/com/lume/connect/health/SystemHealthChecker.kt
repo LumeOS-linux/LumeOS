@@ -114,6 +114,20 @@ class SystemHealthChecker(
             state = if (clipOk) CheckState.OK else CheckState.WARN
         )
 
+        // 6b. Dragging from the device to the computer (Universal Control): the user's to allow.
+        val overlay = com.lume.connect.universal.DragToComputer.allowed(context)
+        items += HealthCheckItem(
+            id = "overlay",
+            title = context.getString(com.lume.connect.universal.R.string.universal_overlay_title),
+            detail = context.getString(
+                if (overlay) com.lume.connect.universal.R.string.universal_overlay_on
+                else com.lume.connect.universal.R.string.universal_overlay_off_detail
+            ),
+            state = if (overlay) CheckState.OK else CheckState.WARN,
+            actionLabel = if (overlay) null
+            else context.getString(com.lume.connect.universal.R.string.universal_overlay_allow)
+        )
+
         // 7. Desktop / Relay WebSocket link
         val connState = connection.connectionState.value
         items += HealthCheckItem(

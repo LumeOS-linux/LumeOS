@@ -17,11 +17,12 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::adb::{self, HidProc, UsbDevice};
+use crate::bring::Inbox;
 use crate::config::{Config, DeviceLink};
 use crate::drop::{self as dropping, ApkEvent, Bridge, Cmd, FileMeta};
 use crate::hid;
 use crate::session::{Controller, LinkParams, Out};
-use crate::wire::{self, FromComp, ToComp};
+use crate::wire::{self, BringOutcome, FromComp, LeaveReason, ToComp};
 
 /// The keyboard device stays this long after a visit: going back and forth
 /// does not recreate it, and Android's on-screen keyboard comes back after.
@@ -43,6 +44,15 @@ const INTERNAL_QUEUE: usize = 1024;
 const CANCEL_WAIT: Duration = Duration::from_millis(400);
 /// Most files carried in one drag (the compositor sends at most as many).
 const MAX_CARRY: usize = 512;
+/// The catcher has this long to say it takes the drop before the button
+/// comes up on the device anyway (then nothing is brought).
+const TAKE_WAIT: Duration = Duration::from_millis(400);
+/// A device whose app may not show the catcher (the user has not allowed
+/// "display over other apps") is not asked again sooner than this.
+const NO_OVERLAY_RETRY: Duration = Duration::from_secs(600);
+/// Files brought from the device that no drop answered for this long after
+/// they were complete go to Downloads (a compositor that ignores `Bring`).
+const BRING_UNCLAIMED: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -114,6 +124,43 @@ enum Internal {
         token: String,
         result: Result<bool, String>,
     },
+    /// The same for the catcher of a drag on the device.
+    CatchLaunched {
+        serial: String,
+        token: String,
+        result: Result<bool, String>,
+    },
+    /// Files of bring `id` were moved to Downloads.
+    Saved { id: u32, names: Vec<String> },
+}
+
+/// The catcher on the device's facing edge, while a drag may be held there.
+struct CatchLink {
+    token: String,
+    cmds: mpsc::UnboundedSender<Cmd>,
+}
+
+impl CatchLink {
+    fn close(self, bridge: Option<&Bridge>) {
+        let _ = self.cmds.send(Cmd::Close);
+        if let Some(b) = bridge {
+            b.revoke(&self.token);
+        }
+    }
+}
+
+/// Files dragged on the device, on their way to a desktop drop.
+struct Bring {
+    serial: String,
+    token: String,
+    /// Kept so the catcher stays until its files are in; closed at the end.
+    link: Option<CatchLink>,
+    inbox: Option<std::sync::Arc<Inbox>>,
+    /// Every file is in the inbox (since then).
+    complete: Option<Instant>,
+    failed: bool,
+    /// The compositor's word on the desktop drag.
+    ended: Option<BringOutcome>,
 }
 
 /// The device app's side of a carried drag.
@@ -200,6 +247,11 @@ struct Dev {
     /// The carried files, until they are dropped.
     carry_files: Vec<FileMeta>,
     apk: Option<ApkLink>,
+    catch: Option<CatchLink>,
+    /// The app said it may not show the catcher: not asked until then.
+    no_overlay: Option<Instant>,
+    /// The desktop was told so once.
+    no_overlay_told: bool,
 }
 
 struct Starting {
@@ -221,13 +273,15 @@ struct Daemon {
     /// Started at the first carried drag.
     bridge: Option<Bridge>,
     apk_tx: mpsc::Sender<(String, String, ApkEvent)>,
+    brings: HashMap<u32, Bring>,
+    next_bring: u32,
 }
 
 /// Runs until the process ends. Until a device is linked in the
 /// configuration it only waits for SIGHUP (nothing else runs, adb included).
 pub async fn run(opts: Options) -> std::io::Result<()> {
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    while !Config::load(&opts.config).is_ok_and(|c| c.universal_links().next().is_some()) {
+    while !Config::load(&opts.config).is_ok_and(|c| !c.universal_links().is_empty()) {
         info!(config = %opts.config.display(), "no device linked: waiting for SIGHUP");
         hup.recv().await;
     }
@@ -247,6 +301,8 @@ pub async fn run(opts: Options) -> std::io::Result<()> {
         on_cable: Vec::new(),
         bridge: None,
         apk_tx,
+        brings: HashMap::new(),
+        next_bring: 0,
     };
     info!(socket = %d.opts.comp_socket.display(), config = %d.opts.config.display(), "lume-universal ready");
     loop {
@@ -294,13 +350,25 @@ impl Daemon {
                 take(*t);
             }
         }
+        for b in self.brings.values() {
+            if let (Some(t), None) = (b.complete, b.ended) {
+                take(t + BRING_UNCLAIMED);
+            }
+        }
         best
     }
 
+    /// Only what changed is redone: moving one device in Settings must not
+    /// tear down the others. A device that failed gets a fresh try.
     async fn reload(&mut self) {
         info!("configuration reloaded");
-        let serials: Vec<String> = self.devs.keys().cloned().collect();
-        for s in serials {
+        let failed: Vec<String> = self
+            .devs
+            .iter()
+            .filter(|(_, d)| d.failed)
+            .map(|(s, _)| s.clone())
+            .collect();
+        for s in failed {
             self.drop_dev(&s).await;
         }
         let list = std::mem::take(&mut self.on_cable);
@@ -315,17 +383,36 @@ impl Daemon {
         });
         let wanted: HashMap<String, (u8, DeviceLink)> = cfg
             .universal_links()
+            .into_iter()
             .filter(|(_, l)| self.on_cable.iter().any(|d| d.serial == l.serial))
             .map(|(id, l)| (l.serial.clone(), (id, l.clone())))
             .collect();
         let gone: Vec<String> = self
             .devs
             .iter()
-            .filter(|(s, d)| wanted.get(*s).is_none_or(|(id, l)| *id != d.link || *l != d.cfg))
+            .filter(|(s, d)| {
+                wanted
+                    .get(*s)
+                    .is_none_or(|(id, l)| *id != d.link || !same_session(l, &d.cfg))
+            })
             .map(|(s, _)| s.clone())
             .collect();
         for s in gone {
             self.drop_dev(&s).await;
+        }
+        // Slid along its edge (Settings > Displays): the device keeps its
+        // session, the compositor only gets the new stretch.
+        let mut rearm = Vec::new();
+        for (serial, (_, l)) in &wanted {
+            if let Some(d) = self.devs.get_mut(serial)
+                && d.cfg != *l
+            {
+                d.cfg = l.clone();
+                rearm.extend(arm_of(d));
+            }
+        }
+        for m in rearm {
+            self.send_comp(m).await;
         }
         for (serial, (link, cfg)) in wanted {
             if self.devs.contains_key(&serial) {
@@ -349,6 +436,9 @@ impl Daemon {
                     carry_paths: Vec::new(),
                     carry_files: Vec::new(),
                     apk: None,
+                    catch: None,
+                    no_overlay: None,
+                    no_overlay_told: false,
                 },
             );
             self.query_size(&serial, true);
@@ -380,6 +470,9 @@ impl Daemon {
         };
         info!(%serial, "device unlinked");
         self.send_comp(ToComp::Disarm { link: d.link }).await;
+        if let Some(c) = d.catch.take() {
+            c.close(self.bridge.as_ref());
+        }
         if let Some(b) = &self.bridge {
             b.forget_device(serial);
         }
@@ -471,6 +564,12 @@ impl Daemon {
             return;
         }
         warn!("compositor connection lost");
+        // No app can get their list now (the compositor fails the reads
+        // waiting for it): kept in Downloads once complete.
+        let ids: Vec<u32> = self.brings.keys().copied().collect();
+        for id in ids {
+            self.bring_ended(id, BringOutcome::Nobody);
+        }
         let now = self.now();
         let serials: Vec<String> = self.devs.keys().cloned().collect();
         for s in serials {
@@ -529,7 +628,190 @@ impl Daemon {
                     }
                 }
             }
+            Internal::CatchLaunched {
+                serial,
+                token,
+                result,
+            } => {
+                let Some(d) = self.devs.get_mut(&serial) else {
+                    return;
+                };
+                if d.catch.as_ref().is_none_or(|c| c.token != token) {
+                    return;
+                }
+                if !matches!(result, Ok(true)) {
+                    info!(%serial, ?result, "no catcher on the device: its drags stay there");
+                    if let Some(c) = d.catch.take() {
+                        c.close(self.bridge.as_ref());
+                    }
+                }
+            }
+            Internal::Saved { id, names } => {
+                info!(id, ?names, "files from the device saved in Downloads");
+                notify_saved(&names);
+            }
         }
+    }
+
+    /// A drag held on the device: its catcher goes up on the facing edge.
+    async fn catch_up(&mut self, serial: &str) {
+        let apk = std::env::var("LUME_UNIVERSAL_APK").map_or(true, |v| v != "0");
+        let Some(d) = self.devs.get(serial) else {
+            return;
+        };
+        if !apk || d.catch.is_some() || d.no_overlay.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        let Some(facing) = d.cfg.edge().map(|e| e.facing()) else {
+            return;
+        };
+        if self.bridge.is_none() {
+            match Bridge::start(self.apk_tx.clone()).await {
+                Ok(b) => self.bridge = Some(b),
+                Err(e) => {
+                    warn!(error = %e, "drag bridge not available");
+                    return;
+                }
+            }
+        }
+        let Some(bridge) = self.bridge.clone() else {
+            return;
+        };
+        let Ok((token, cmds)) = bridge.open_catch(serial) else {
+            return;
+        };
+        if let Some(d) = self.devs.get_mut(serial) {
+            d.catch = Some(CatchLink {
+                token: token.clone(),
+                cmds,
+            });
+        }
+        let (tx, serial) = (self.tx.clone(), serial.to_string());
+        tokio::spawn(async move {
+            let result = bridge.launch_catch(&serial, &token, facing).await;
+            let _ = tx
+                .send(Internal::CatchLaunched {
+                    serial,
+                    token,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    fn catch_down(&mut self, serial: &str) {
+        if let Some(c) = self.devs.get_mut(serial).and_then(|d| d.catch.take()) {
+            c.close(self.bridge.as_ref());
+        }
+    }
+
+    /// Events of a bring's catch session.
+    async fn bring_event(&mut self, id: u32, ev: ApkEvent) {
+        let Some(b) = self.brings.get_mut(&id) else {
+            return;
+        };
+        match ev {
+            ApkEvent::Offered(inbox) => {
+                info!(serial = %b.serial, id, files = inbox.names.len(), "files coming from the device");
+                b.inbox = Some(inbox);
+            }
+            ApkEvent::Complete => {
+                b.complete = Some(Instant::now());
+                let dir = b.inbox.as_ref().map(|i| i.dir.to_string_lossy().into_owned());
+                if let Some(l) = b.link.take() {
+                    l.close(self.bridge.as_ref());
+                }
+                match (b.ended, dir) {
+                    (Some(o), _) if o != BringOutcome::Taken => self.bring_ended(id, o),
+                    (_, Some(dir)) if dir.len() <= wire::MAX_BRING_DIR => {
+                        info!(id, "files from the device complete");
+                        self.send_comp(ToComp::BringReady { id, dir }).await;
+                        if self.brings.get(&id).is_some_and(|b| b.ended == Some(BringOutcome::Taken)) {
+                            self.brings.remove(&id);
+                        }
+                    }
+                    _ => {
+                        self.send_comp(ToComp::BringFailed { id }).await;
+                        self.bring_ended(id, BringOutcome::Nobody);
+                    }
+                }
+            }
+            ApkEvent::Failed(why) => self.bring_failed(id, &why).await,
+            ApkEvent::Gone => self.bring_failed(id, "the app went away").await,
+            _ => {}
+        }
+    }
+
+    /// The files of bring `id` will not come (once complete, nothing changes).
+    async fn bring_failed(&mut self, id: u32, why: &str) {
+        let Some(b) = self.brings.get_mut(&id) else {
+            return;
+        };
+        if b.complete.is_some() || b.failed {
+            return;
+        }
+        warn!(serial = %b.serial, id, why, "files from the device did not come");
+        b.failed = true;
+        if let Some(i) = b.inbox.take() {
+            i.remove();
+        }
+        if let Some(l) = b.link.take() {
+            l.close(self.bridge.as_ref());
+        }
+        let ended = b.ended.is_some();
+        self.send_comp(ToComp::BringFailed { id }).await;
+        if ended {
+            self.brings.remove(&id);
+        }
+    }
+
+    /// The desktop drag of bring `id` is over. Files nobody took go to
+    /// Downloads once they are complete; a cancelled drag (a lock, a prompt)
+    /// drops them now, and stops what is still coming.
+    fn bring_ended(&mut self, id: u32, outcome: BringOutcome) {
+        let Some(b) = self.brings.get_mut(&id) else {
+            return;
+        };
+        b.ended = Some(outcome);
+        if outcome == BringOutcome::Cancelled {
+            let b = self.brings.remove(&id).expect("just seen");
+            info!(serial = %b.serial, id, "files from the device dropped (drag cancelled)");
+            if let Some(l) = b.link {
+                l.close(self.bridge.as_ref());
+            } else if let Some(br) = &self.bridge {
+                br.revoke(&b.token);
+            }
+            if let Some(i) = b.inbox {
+                i.remove();
+            }
+            return;
+        }
+        if b.failed {
+            self.brings.remove(&id);
+            return;
+        }
+        if b.complete.is_none() {
+            // Decided when they are.
+            return;
+        }
+        let b = self.brings.remove(&id).expect("just seen");
+        if outcome == BringOutcome::Taken {
+            return;
+        }
+        let Some(inbox) = b.inbox else {
+            return;
+        };
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let names = tokio::task::spawn_blocking(move || {
+                crate::bring::downloads_dir()
+                    .map(|dest| crate::bring::move_to(&inbox, &dest))
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(Internal::Saved { id, names }).await;
+        });
     }
 
     /// The pointer carried a desktop drag: describe the files, hold the
@@ -614,9 +896,39 @@ impl Daemon {
 
     async fn apk_event(&mut self, serial: &str, token: &str, ev: ApkEvent) {
         let now = self.now();
+        let bring = self.brings.iter().find(|(_, b)| b.token == token).map(|(id, _)| *id);
+        if let Some(id) = bring {
+            self.bring_event(id, ev).await;
+            return;
+        }
         let Some(d) = self.devs.get_mut(serial) else {
             return;
         };
+        if d.catch.as_ref().is_some_and(|c| c.token == token) {
+            match ev {
+                ApkEvent::Over(over) => {
+                    if let Some(c) = d.ctl.as_mut() {
+                        c.bring_over(over);
+                    }
+                }
+                ApkEvent::Failed(why) => {
+                    warn!(%serial, why, "the catcher failed");
+                    if why.contains("overlay") {
+                        // The user's to allow, in Lume Connect: dragging to the
+                        // desktop stays off meanwhile, said once here.
+                        d.no_overlay = Some(Instant::now() + NO_OVERLAY_RETRY);
+                        if !std::mem::replace(&mut d.no_overlay_told, true) {
+                            let name = if d.cfg.name.is_empty() { serial.to_string() } else { d.cfg.name.clone() };
+                            notify_no_overlay(&name);
+                        }
+                    }
+                    self.catch_down(serial);
+                }
+                ApkEvent::Gone => d.catch = None,
+                _ => {}
+            }
+            return;
+        }
         let Some(a) = d.apk.as_mut().filter(|a| a.token == token) else {
             return;
         };
@@ -661,6 +973,8 @@ impl Daemon {
                     save_in_download(serial, files);
                 }
             }
+            // Only catch sessions say these.
+            ApkEvent::Over(_) | ApkEvent::Offered(_) | ApkEvent::Complete => {}
         }
     }
 
@@ -748,12 +1062,35 @@ impl Daemon {
         }
     }
 
+    #[allow(clippy::wrong_self_convention)] // "from the compositor", not a conversion
     async fn from_comp(&mut self, m: FromComp) {
         let now = self.now();
         let link = match &m {
             FromComp::Enter { link, .. } | FromComp::Leave { link, .. } => Some(*link),
             _ => None,
         };
+        if let FromComp::BringEnd { id, outcome } = m {
+            info!(id, ?outcome, "desktop drag of files from the device over");
+            self.bring_ended(id, outcome);
+            return;
+        }
+        // The session locked: no drag from the device goes on under it, and
+        // nothing of it lands anywhere (the compositor cancels its side too).
+        if let FromComp::Leave {
+            reason: LeaveReason::Locked,
+            ..
+        } = m
+        {
+            let open: Vec<u32> = self
+                .brings
+                .iter()
+                .filter(|(_, b)| b.ended.is_none())
+                .map(|(id, _)| *id)
+                .collect();
+            for id in open {
+                self.bring_ended(id, BringOutcome::Cancelled);
+            }
+        }
         // The carried list belongs to the device being visited.
         if let FromComp::Carry { path } = m {
             if let Some(d) = self.devs.values_mut().find(|d| d.ctl.as_ref().is_some_and(|c| c.visiting()))
@@ -786,6 +1123,7 @@ impl Daemon {
             FromComp::Enter { frac, .. } => {
                 let outs = ctl.enter(frac, now);
                 self.carry_reset(&serial);
+                self.catch_down(&serial);
                 // The device may have rotated since the last visit: if so the
                 // pointer is placed again when the answer comes.
                 self.query_size(&serial, false);
@@ -807,13 +1145,14 @@ impl Daemon {
                 // Its drag is cancelled first (in apply), then forgotten.
                 self.apply(&serial, outs).await;
                 self.carry_reset(&serial);
+                self.catch_down(&serial);
                 return;
             }
             FromComp::CarryEnd { button, .. } => {
                 self.carry_end(&serial, button).await;
                 return;
             }
-            FromComp::Carry { .. } => return,
+            FromComp::Carry { .. } | FromComp::BringEnd { .. } => return,
         };
         self.apply(&serial, outs).await;
     }
@@ -825,6 +1164,16 @@ impl Daemon {
             if !self.devs.is_empty() {
                 self.ensure_comp().await;
             }
+        }
+        // Files from the device nobody answered for: Downloads.
+        let unclaimed: Vec<u32> = self
+            .brings
+            .iter()
+            .filter(|(_, b)| b.ended.is_none() && b.complete.is_some_and(|t| t.elapsed() >= BRING_UNCLAIMED))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in unclaimed {
+            self.bring_ended(id, BringOutcome::Nobody);
         }
         // The app never said whether it drags: the drop goes to Download.
         for d in self.devs.values_mut() {
@@ -874,6 +1223,9 @@ impl Daemon {
     async fn apply(&mut self, serial: &str, outs: Vec<Out>) {
         let mut to_comp = Vec::new();
         let mut broken = false;
+        let (mut catch_up, mut catch_down) = (false, false);
+        // The catcher took the drop: it goes with the pointer.
+        let mut bring: Option<(u32, CatchLink)> = None;
         if let Some(d) = self.devs.get_mut(serial) {
             for o in outs {
                 match o {
@@ -927,7 +1279,56 @@ impl Daemon {
                         }
                     }
                     Out::KeyboardIdle => d.keyboard_grace = Some(Instant::now() + KEYBOARD_GRACE),
-                    Out::Return { frac } => to_comp.push(ToComp::Return { link: d.link, frac }),
+                    Out::Return { frac } => {
+                        to_comp.push(ToComp::Return { link: d.link, frac });
+                        // Right after: a compositor that does not know it
+                        // has already taken the pointer back.
+                        if let Some((button, link)) = bring.take() {
+                            self.next_bring = self.next_bring.wrapping_add(1).max(1);
+                            let id = self.next_bring;
+                            info!(serial = %d.serial, id, "a drag on the device goes to the desktop");
+                            self.brings.insert(
+                                id,
+                                Bring {
+                                    serial: d.serial.clone(),
+                                    token: link.token.clone(),
+                                    link: Some(link),
+                                    inbox: None,
+                                    complete: None,
+                                    failed: false,
+                                    ended: None,
+                                },
+                            );
+                            to_comp.push(ToComp::Bring {
+                                link: d.link,
+                                id,
+                                button,
+                            });
+                        }
+                    }
+                    Out::Grabbing => catch_up = true,
+                    Out::GrabOver => catch_down = true,
+                    Out::Bring { button } => {
+                        // The release that follows is the drop: the catcher
+                        // must know it is to take it before it comes.
+                        let taken = match d.catch.as_ref() {
+                            Some(c) => {
+                                let (done, wait) = tokio::sync::oneshot::channel();
+                                c.cmds.send(Cmd::Take(done)).is_ok()
+                                    && matches!(tokio::time::timeout(TAKE_WAIT, wait).await, Ok(Ok(())))
+                            }
+                            None => false,
+                        };
+                        match d.catch.take() {
+                            Some(c) if taken => bring = Some((button, c)),
+                            other => {
+                                warn!(serial = %d.serial, "the catcher did not take the drop in time");
+                                if let Some(c) = other {
+                                    c.close(self.bridge.as_ref());
+                                }
+                            }
+                        }
+                    }
                     Out::CancelCarry => {
                         // The button comes up right after this: the device must
                         // have ended its drag (or never start it), or the files
@@ -972,6 +1373,12 @@ impl Daemon {
         for m in to_comp {
             self.send_comp(m).await;
         }
+        if catch_up {
+            self.catch_up(serial).await;
+        }
+        if catch_down {
+            self.catch_down(serial);
+        }
         if broken {
             warn!(%serial, "mouse process gone: device unlinked until it is plugged again");
             let frac = self
@@ -996,6 +1403,45 @@ impl Daemon {
     }
 }
 
+/// Dragging from `device` to the desktop is off until the user allows it.
+fn notify_no_overlay(device: &str) {
+    notify(&format!(
+        "Dragging from {device} to the computer is off: in Lume Connect on {device}, allow \"Display over other apps\" (Health tab)."
+    ));
+}
+
+fn notify(text: &str) {
+    let _ = std::process::Command::new("notify-send")
+        .args(["-a", "Lume Connect", "-i", "phone", "Lume Connect", text])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|mut c| std::thread::spawn(move || c.wait()));
+}
+
+/// A desktop notification for files from the device put in Downloads. No
+/// file name: a notification may show over a locked screen.
+fn notify_saved(names: &[String]) {
+    let text = match names.len() {
+        0 => return,
+        1 => "A file from the device was saved in Downloads".to_string(),
+        n => format!("{n} files from the device were saved in Downloads"),
+    };
+    notify(&text);
+}
+
+/// Whether a device moved from `old` to `new` keeps its running session: only
+/// the stretch of the edge differs, which the device side never sees (it gets
+/// fractions of the stretch).
+fn same_session(new: &DeviceLink, old: &DeviceLink) -> bool {
+    DeviceLink {
+        start: old.start,
+        end: old.end,
+        ..new.clone()
+    } == *old
+}
+
 fn arm_of(d: &Dev) -> Option<ToComp> {
     if d.failed || d.ctl.is_none() {
         return None;
@@ -1005,6 +1451,7 @@ fn arm_of(d: &Dev) -> Option<ToComp> {
         edge: d.cfg.edge()?,
         resist_px: d.cfg.resist.clamp(crate::config::MIN_RESIST, crate::config::MAX_RESIST),
         output: d.cfg.output.clone(),
+        span: d.cfg.span()?,
     })
 }
 
@@ -1017,8 +1464,17 @@ mod tests {
 
     async fn read_to_comp(s: &mut UnixStream, buf: &mut Vec<u8>) -> ToComp {
         loop {
-            let frames = wire::split_frames(buf).unwrap();
-            if let Some((k, p)) = frames.into_iter().next() {
+            let mut frames = wire::split_frames(buf).unwrap().into_iter();
+            if let Some((k, p)) = frames.next() {
+                // Frames that came in the same read wait for the next call.
+                let mut rest = Vec::new();
+                for (k, p) in frames {
+                    rest.extend_from_slice(&((p.len() + 1) as u16).to_le_bytes());
+                    rest.push(k);
+                    rest.extend_from_slice(&p);
+                }
+                rest.append(buf);
+                *buf = rest;
                 return ToComp::decode(k, &p).unwrap();
             }
             let mut chunk = [0u8; 256];
@@ -1127,7 +1583,7 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
         let opts = Options {
             comp_socket: sock,
-            config: cfg_path,
+            config: cfg_path.clone(),
             // The fake compositor is this test binary.
             comp_exes: vec![std::env::current_exe().unwrap()],
         };
@@ -1144,7 +1600,8 @@ mod tests {
                 link: 1,
                 edge: Edge::Right,
                 resist_px: 24,
-                output: "Virtual-1".into()
+                output: "Virtual-1".into(),
+                span: crate::wire::Span::FULL,
             }
         );
         send(&mut s, FromComp::Enter { link: 1, frac: 0.5 }).await;
@@ -1177,6 +1634,25 @@ mod tests {
             },
         )
         .await;
+        // Slid down the edge in Settings: the same session, a new stretch.
+        std::fs::write(
+            &cfg_path,
+            r#"{"devices":[{"serial":"R52T","output":"Virtual-1","edge":"right","start":50},{"serial":"DEAD","output":"Virtual-1","edge":"left"}]}"#,
+        )
+        .unwrap();
+        // SAFETY: plain libc call; `run` handles SIGHUP.
+        unsafe { libc::raise(libc::SIGHUP) };
+        loop {
+            match read_to_comp(&mut s, &mut buf).await {
+                ToComp::Arm { link: 1, span, .. } => {
+                    assert_eq!(span, crate::wire::Span { start: 5000, end: 10_000 });
+                    break;
+                }
+                // DEAD (failed) gets a fresh try, and fails again.
+                ToComp::Disarm { link: 2 } => {}
+                other => panic!("expected the stretch re-armed, got {other:?}"),
+            }
+        }
         tokio::time::sleep(Duration::from_millis(150)).await;
         daemon.abort();
 

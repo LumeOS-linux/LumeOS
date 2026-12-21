@@ -59,6 +59,7 @@ pub mod tailscale;
 pub mod tied;
 pub mod tray;
 pub mod uplink;
+pub mod universal;
 pub mod vpn;
 pub mod voice;
 pub mod winmenu;

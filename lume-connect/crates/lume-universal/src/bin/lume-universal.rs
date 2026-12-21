@@ -34,6 +34,11 @@ enum Cmd {
         pointer_speed: Option<i32>,
         #[arg(long, default_value = "")]
         name: String,
+        /// Stretch of the edge that crosses, in % from its top or left end
+        #[arg(long, default_value_t = 0.0)]
+        start: f64,
+        #[arg(long, default_value_t = 100.0)]
+        end: f64,
     },
     /// Stop using a device.
     Unlink { serial: String },
@@ -109,13 +114,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             resist,
             pointer_speed,
             name,
+            start,
+            end,
         } => {
             if Edge::parse(&edge).is_none() {
                 return Err(format!("edge must be left, right, top or bottom, not {edge:?}").into());
             }
-            let mut cfg = Config::load(&opts.config)?;
-            cfg.devices.retain(|d| d.serial != serial);
-            cfg.devices.push(DeviceLink {
+            let link = DeviceLink {
                 serial,
                 name,
                 mode: Mode::Universal,
@@ -123,7 +128,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 edge,
                 resist,
                 pointer_speed,
-            });
+                start,
+                end,
+            };
+            if link.span().is_none() {
+                return Err("the stretch must lie in 0..=100 and be at least 5 % long".into());
+            }
+            let mut cfg = Config::load(&opts.config)?;
+            // In place: the position in the file is the link id of the others.
+            match cfg.devices.iter_mut().find(|d| d.serial == link.serial) {
+                Some(d) => *d = link,
+                None => cfg.devices.push(link),
+            }
+            let linked: Vec<&str> = cfg.universal_links().iter().map(|(_, l)| l.serial.as_str()).collect();
+            for d in &cfg.devices {
+                if d.mode == Mode::Universal && d.edge().is_some() && !linked.contains(&d.serial.as_str()) {
+                    eprintln!("warning: {} overlaps another device on that edge and stays unlinked", d.serial);
+                }
+            }
             cfg.save(&opts.config)?;
             println!("saved {}; {}", opts.config.display(), reload_running());
         }

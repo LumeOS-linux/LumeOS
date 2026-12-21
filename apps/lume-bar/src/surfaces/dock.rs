@@ -190,6 +190,8 @@ pub enum Msg {
     Fresh(Vec<hypr::Client>),
     /// Live Dock configuration updated from `settings.json`.
     ConfigChanged(core::DockConfig),
+    /// `universal.json` changed (Settings > Displays arranged the devices).
+    UniversalChanged(lume_shell_core::universal::Config),
 }
 
 /// A value on its way: from, to, since when, for how long.
@@ -311,6 +313,9 @@ pub struct Dock {
     hypr_monitors: Vec<hypr::Monitor>,
     /// Currently focused output name as reported by Hyprland.
     focused_output: Option<String>,
+    /// Android devices beyond the screen edges (Universal Control): their
+    /// stretches of the Dock's edge cross to the device, the Dock keeps the rest.
+    universal: lume_shell_core::universal::Config,
     /// Each monitor's width and height, as the host last gave them.
     widths: RefCell<HashMap<String, f32>>,
     heights: RefCell<HashMap<String, f32>>,
@@ -1286,17 +1291,16 @@ impl Overlay for Dock {
     fn input(&self, output: &str) -> Vec<Rectangle> {
         let Some(up) = self.up.as_ref().filter(|u| u.output == output) else {
             return match self.position(output) {
-                core::DockPosition::Bottom => {
-                    let w = self.width(output);
-                    core::dock_trigger_spans(&self.cfg, &self.hypr_monitors, output, w)
-                        .into_iter()
-                        .map(|(x0, x1)| Rectangle::new(Point::new(x0, 0.0), Size::new(x1 - x0, STRIP)))
-                        .collect()
-                }
-                core::DockPosition::Left | core::DockPosition::Right => {
-                    let h = self.height(output);
-                    vec![Rectangle::new(Point::ORIGIN, Size::new(STRIP, h))]
-                }
+                core::DockPosition::Bottom => self
+                    .edge_spans(output)
+                    .into_iter()
+                    .map(|(x0, x1)| Rectangle::new(Point::new(x0, 0.0), Size::new(x1 - x0, STRIP)))
+                    .collect(),
+                core::DockPosition::Left | core::DockPosition::Right => self
+                    .edge_spans(output)
+                    .into_iter()
+                    .map(|(y0, y1)| Rectangle::new(Point::new(0.0, y0), Size::new(STRIP, y1 - y0)))
+                    .collect(),
             };
         };
         self.zones(up)
@@ -1398,7 +1402,10 @@ impl Overlay for Dock {
     }
 
     fn subscription(&self) -> cosmic::iced::Subscription<Msg> {
-        cosmic::iced::Subscription::run(config_stream)
+        cosmic::iced::Subscription::batch([
+            cosmic::iced::Subscription::run(config_stream),
+            cosmic::iced::Subscription::run(universal_stream),
+        ])
     }
 
     fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {
@@ -1797,6 +1804,9 @@ impl Overlay for Dock {
                     }
                 });
             }
+            Msg::UniversalChanged(cfg) => {
+                self.universal = cfg;
+            }
             Msg::ConfigChanged(cfg) => {
                 let prev_up_pos = self.up.as_ref().map(|u| self.position(&u.output));
                 let prev = std::mem::replace(&mut self.cfg, cfg);
@@ -1953,6 +1963,32 @@ impl Dock {
         }
     }
 
+    /// Spans (px along the Dock's edge) that wake the Dock: the split-edge
+    /// zones, minus the stretches where an Android device takes the pointer
+    /// (pushing there crosses to the device, it must not raise the Dock).
+    fn edge_spans(&self, output: &str) -> Vec<(f32, f32)> {
+        use lume_shell_core::universal::{Edge, subtract};
+        let (edge, len, spans) = match self.position(output) {
+            core::DockPosition::Bottom => {
+                let w = self.width(output);
+                (Edge::Bottom, w, core::dock_trigger_spans(&self.cfg, &self.hypr_monitors, output, w))
+            }
+            core::DockPosition::Left => {
+                let h = self.height(output);
+                (Edge::Left, h, vec![(0.0, h)])
+            }
+            core::DockPosition::Right => {
+                let h = self.height(output);
+                (Edge::Right, h, vec![(0.0, h)])
+            }
+        };
+        let holes = self.universal.stretches_on(output, edge);
+        if holes.is_empty() {
+            return spans;
+        }
+        subtract(&spans, &holes, len)
+    }
+
     /// The parts of the layer that take the pointer with the dock up.
     fn zones(&self, up: &Up) -> Vec<Rectangle> {
         let output = up.output.as_str();
@@ -1963,7 +1999,8 @@ impl Dock {
             core::DockPosition::Bottom => {
                 let w = self.width(output);
                 let layer_h = self.layer_h();
-                let edge_spans: Vec<Rectangle> = core::dock_trigger_spans(&self.cfg, &self.hypr_monitors, output, w)
+                let edge_spans: Vec<Rectangle> = self
+                    .edge_spans(output)
                     .into_iter()
                     .map(|(x0, x1)| Rectangle::new(Point::new(x0, layer_h - STRIP), Size::new(x1 - x0, STRIP)))
                     .collect();
@@ -1994,9 +2031,13 @@ impl Dock {
             core::DockPosition::Left => {
                 let layer_w = self.sidebar_layer_w(output);
                 let h = self.height(output);
-                let edge = Rectangle::new(Point::ORIGIN, Size::new(STRIP, h));
+                let edge: Vec<Rectangle> = self
+                    .edge_spans(output)
+                    .into_iter()
+                    .map(|(y0, y1)| Rectangle::new(Point::new(0.0, y0), Size::new(STRIP, y1 - y0)))
+                    .collect();
                 if up.hiding {
-                    return vec![edge];
+                    return edge;
                 }
                 if up.menu.is_some() {
                     return vec![Rectangle::new(Point::ORIGIN, Size::new(layer_w, h))];
@@ -2004,10 +2045,8 @@ impl Dock {
                 let right = BOTTOM + self.plate_h() + room;
                 let y0 = (l.x - 2.0 * room).max(0.0);
                 let y1 = (l.x + l.width + 2.0 * room).min(h);
-                let mut zones = vec![
-                    Rectangle::new(Point::new(0.0, y0), Size::new(right, (y1 - y0).max(1.0))),
-                    edge,
-                ];
+                let mut zones = vec![Rectangle::new(Point::new(0.0, y0), Size::new(right, (y1 - y0).max(1.0)))];
+                zones.extend(edge);
                 if let Some((_, _, _, card)) = self.peek(up) {
                     let bridge_x = right.min(card.x);
                     let bridge_w = (card.x + card.width - bridge_x).max(card.width);
@@ -2018,9 +2057,13 @@ impl Dock {
             core::DockPosition::Right => {
                 let layer_w = self.sidebar_layer_w(output);
                 let h = self.height(output);
-                let edge = Rectangle::new(Point::new(layer_w - STRIP, 0.0), Size::new(STRIP, h));
+                let edge: Vec<Rectangle> = self
+                    .edge_spans(output)
+                    .into_iter()
+                    .map(|(y0, y1)| Rectangle::new(Point::new(layer_w - STRIP, y0), Size::new(STRIP, y1 - y0)))
+                    .collect();
                 if up.hiding {
-                    return vec![edge];
+                    return edge;
                 }
                 if up.menu.is_some() {
                     return vec![Rectangle::new(Point::ORIGIN, Size::new(layer_w, h))];
@@ -2028,10 +2071,11 @@ impl Dock {
                 let left = (layer_w - BOTTOM - self.plate_h() - room).max(0.0);
                 let y0 = (l.x - 2.0 * room).max(0.0);
                 let y1 = (l.x + l.width + 2.0 * room).min(h);
-                let mut zones = vec![
-                    Rectangle::new(Point::new(left, y0), Size::new(layer_w - left, (y1 - y0).max(1.0))),
-                    edge,
-                ];
+                let mut zones = vec![Rectangle::new(
+                    Point::new(left, y0),
+                    Size::new(layer_w - left, (y1 - y0).max(1.0)),
+                )];
+                zones.extend(edge);
                 if let Some((_, _, _, card)) = self.peek(up) {
                     let bridge_right = (card.x + card.width).max(left);
                     zones.push(Rectangle::new(
@@ -2887,6 +2931,35 @@ fn config_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
     })
 }
 
+/// Watches `~/.config/lume-connect/universal.json` (Universal Control) so a
+/// device placed on the Dock's edge takes its stretch away from the Dock live.
+fn universal_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
+    use lume_shell_core::universal;
+    cosmic::iced::stream::channel(4, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let mut last = universal::Config::read();
+        if out.send(Msg::UniversalChanged(last.clone())).await.is_err() {
+            return;
+        }
+        let path = universal::default_path();
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        tokio::spawn(lume_shell_core::file_watch::watch_to_channel("lume-dock-universal", path, tx, || ()));
+        while rx.recv().await.is_some() {
+            while rx.try_recv().is_ok() {}
+            let now = universal::Config::read();
+            if now != last {
+                last = now.clone();
+                if out.send(Msg::UniversalChanged(now)).await.is_err() {
+                    return;
+                }
+            }
+        }
+    })
+}
+
 /// Bottom-edge auto-hide sensor widget: catches `CursorEntered`, `CursorMoved`,
 /// and touch press directly on the `lume_dock` strip without `mouse_area`'s
 /// strict `is_over(bounds)` edge-pixel check (which drops hits on `y == STRIP`
@@ -2990,6 +3063,36 @@ impl Dock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pushing on a device's stretch of the Dock's edge crosses to the device:
+    /// the hidden Dock's wake strip leaves it out and keeps the rest.
+    #[test]
+    fn the_dock_does_not_wake_on_a_device_stretch() {
+        let mut dock = Dock::default();
+        dock.hypr_monitors = vec![hypr::Monitor {
+            name: "DP-1".into(),
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            ..Default::default()
+        }];
+        let spans = |dock: &Dock| -> Vec<(f32, f32)> { dock.input("DP-1").iter().map(|r| (r.x, r.x + r.width)).collect() };
+        assert_eq!(spans(&dock), vec![(0.0, 1920.0)]);
+        let cfg = |raw: &str| serde_json::from_str::<lume_shell_core::universal::Config>(raw).unwrap();
+        dock.universal = cfg(r#"{"devices":[{"serial":"S22","output":"DP-1","edge":"bottom","end":40}]}"#);
+        assert_eq!(spans(&dock), vec![(768.0, 1920.0)]);
+        dock.universal = cfg(r#"{"devices":[{"serial":"TAB","output":"DP-1","edge":"bottom","start":25,"end":75}]}"#);
+        assert_eq!(spans(&dock), vec![(0.0, 480.0), (1440.0, 1920.0)]);
+        // Another edge, another display, or a device turned off: the whole edge is the Dock's.
+        for raw in [
+            r#"{"devices":[{"serial":"S22","output":"DP-1","edge":"right","end":40}]}"#,
+            r#"{"devices":[{"serial":"S22","output":"HDMI-A-1","edge":"bottom","end":40}]}"#,
+            r#"{"devices":[{"serial":"S22","output":"DP-1","edge":"bottom","end":40,"mode":"off"}]}"#,
+        ] {
+            dock.universal = cfg(raw);
+            assert_eq!(spans(&dock), vec![(0.0, 1920.0)], "{raw}");
+        }
+    }
 
     #[test]
     fn glass_span_holds_the_plate_and_rarely_changes() {

@@ -7,6 +7,12 @@
 //! both sides test against the golden vectors at the bottom of this file.
 //!
 //! Daemon → compositor: [`ToComp`]. Compositor → daemon: [`FromComp`].
+//!
+//! Files dragged on the device come to the desktop with the pointer: the
+//! daemon sends `Return` and then [`ToComp::Bring`] in the same write. A
+//! compositor that does not know `Bring` skips it and only takes the pointer
+//! back (nothing is dragged); one that does starts a desktop drag held by the
+//! button still down, whose data waits for [`ToComp::BringReady`].
 
 /// Edge of a desktop output, as the side the device sits on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -91,14 +97,44 @@ impl LeaveReason {
     }
 }
 
+/// Stretch of an edge, in 1/10000 of its length from its top or left end.
+/// The whole edge goes on the wire as the original `Arm` frame, which every
+/// compositor knows; a part of it needs `ArmSpan`, which an older compositor
+/// skips (that device then never arms: nothing crosses where it should not).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub start: u16,
+    pub end: u16,
+}
+
+pub const SPAN_ONE: u16 = 10_000;
+
+impl Span {
+    pub const FULL: Self = Self {
+        start: 0,
+        end: SPAN_ONE,
+    };
+
+    pub fn is_full(self) -> bool {
+        self == Self::FULL
+    }
+
+    /// `start < end <= 10000`, as the compositor demands.
+    pub fn valid(self) -> bool {
+        self.start < self.end && self.end <= SPAN_ONE
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToComp {
-    /// Pushing past `edge` of `output` by `resist_px` hands control to `link`.
+    /// Pushing past `edge` of `output` by `resist_px` hands control to `link`,
+    /// only within `span` of that edge (see [`Span`]).
     Arm {
         link: u8,
         edge: Edge,
         resist_px: u16,
         output: String,
+        span: Span,
     },
     Disarm {
         link: u8,
@@ -107,6 +143,25 @@ pub enum ToComp {
     Return {
         link: u8,
         frac: f32,
+    },
+    /// Right after `Return`: the pointer brings files dragged on the device,
+    /// held by `button` (evdev code). The compositor starts a desktop drag of
+    /// them (`text/uri-list`) if that button is still down, and answers
+    /// [`FromComp::BringEnd`] for `id` in any case.
+    Bring {
+        link: u8,
+        id: u32,
+        button: u32,
+    },
+    /// The files of `id` are complete, each a plain file directly in `dir`
+    /// (private to the user): a drop may have them now.
+    BringReady {
+        id: u32,
+        dir: String,
+    },
+    /// The files of `id` will not come: a drop gets nothing.
+    BringFailed {
+        id: u32,
     },
 }
 
@@ -140,11 +195,40 @@ pub enum FromComp {
     Carry { path: String },
     /// The carried list is complete; releasing `button` drops it on the device.
     CarryEnd { button: u32, count: u16 },
+    /// The desktop drag of [`ToComp::Bring`] `id` is over.
+    BringEnd { id: u32, outcome: BringOutcome },
+}
+
+/// How a desktop drag of files from the device ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BringOutcome {
+    /// Dropped where no app took it: the files are kept (Downloads).
+    Nobody = 0,
+    /// A desktop app took the drop (it has the files, or will once ready).
+    Taken = 1,
+    /// Never started or cancelled (the session locked, a prompt took the
+    /// input, the button was already up): the files are dropped.
+    Cancelled = 2,
+}
+
+impl BringOutcome {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => Self::Nobody,
+            1 => Self::Taken,
+            2 => Self::Cancelled,
+            _ => return None,
+        })
+    }
 }
 
 const K_ARM: u8 = 0x01;
 const K_DISARM: u8 = 0x02;
 const K_RETURN: u8 = 0x03;
+const K_ARM_SPAN: u8 = 0x04;
+const K_BRING: u8 = 0x05;
+const K_BRING_READY: u8 = 0x06;
+const K_BRING_FAILED: u8 = 0x07;
 const K_ENTER: u8 = 0x81;
 const K_MOTION: u8 = 0x82;
 const K_BUTTON: u8 = 0x83;
@@ -153,11 +237,15 @@ const K_KEY: u8 = 0x85;
 const K_LEAVE: u8 = 0x86;
 const K_CARRY: u8 = 0x87;
 const K_CARRY_END: u8 = 0x88;
+const K_BRING_END: u8 = 0x89;
 
 /// Largest frame accepted: a carried path (Linux `PATH_MAX`) plus the header.
 /// The compositor takes at most 512 from us (an output name is our only
 /// variable part).
 pub const MAX_FRAME: usize = 4352;
+/// Longest directory sent with [`ToComp::BringReady`] (the compositor takes
+/// frames of at most 512 bytes).
+pub const MAX_BRING_DIR: usize = 400;
 
 fn frame(out: &mut Vec<u8>, kind: u8, payload: &[u8]) {
     let len = (payload.len() + 1) as u16;
@@ -174,12 +262,20 @@ impl ToComp {
                 edge,
                 resist_px,
                 output,
+                span,
             } => {
                 let name = &output.as_bytes()[..output.len().min(500)];
                 let mut p = vec![*link, *edge as u8];
                 p.extend_from_slice(&resist_px.to_le_bytes());
-                p.extend_from_slice(name);
-                frame(out, K_ARM, &p);
+                if span.is_full() {
+                    p.extend_from_slice(name);
+                    frame(out, K_ARM, &p);
+                } else {
+                    p.extend_from_slice(&span.start.to_le_bytes());
+                    p.extend_from_slice(&span.end.to_le_bytes());
+                    p.extend_from_slice(name);
+                    frame(out, K_ARM_SPAN, &p);
+                }
             }
             Self::Disarm { link } => frame(out, K_DISARM, &[*link]),
             Self::Return { link, frac } => {
@@ -187,6 +283,18 @@ impl ToComp {
                 p.extend_from_slice(&frac.to_le_bytes());
                 frame(out, K_RETURN, &p);
             }
+            Self::Bring { link, id, button } => {
+                let mut p = vec![*link];
+                p.extend_from_slice(&id.to_le_bytes());
+                p.extend_from_slice(&button.to_le_bytes());
+                frame(out, K_BRING, &p);
+            }
+            Self::BringReady { id, dir } => {
+                let mut p = id.to_le_bytes().to_vec();
+                p.extend_from_slice(&dir.as_bytes()[..dir.len().min(MAX_BRING_DIR)]);
+                frame(out, K_BRING_READY, &p);
+            }
+            Self::BringFailed { id } => frame(out, K_BRING_FAILED, &id.to_le_bytes()),
         }
     }
 }
@@ -241,6 +349,11 @@ impl FromComp {
                 let mut p = button.to_le_bytes().to_vec();
                 p.extend_from_slice(&count.to_le_bytes());
                 frame(out, K_CARRY_END, &p);
+            }
+            Self::BringEnd { id, outcome } => {
+                let mut p = id.to_le_bytes().to_vec();
+                p.push(*outcome as u8);
+                frame(out, K_BRING_END, &p);
             }
         }
     }
@@ -320,6 +433,10 @@ impl FromComp {
                 button: u32_at(p, 0)?,
                 count: u16::from_le_bytes(p.get(4..6)?.try_into().ok()?),
             },
+            K_BRING_END => Self::BringEnd {
+                id: u32_at(p, 0)?,
+                outcome: BringOutcome::from_u8(*p.get(4)?)?,
+            },
             _ => return None,
         })
     }
@@ -333,12 +450,33 @@ impl ToComp {
                 edge: Edge::from_u8(*p.get(1)?)?,
                 resist_px: u16::from_le_bytes(p.get(2..4)?.try_into().ok()?),
                 output: String::from_utf8(p.get(4..)?.to_vec()).ok()?,
+                span: Span::FULL,
+            },
+            K_ARM_SPAN => Self::Arm {
+                link: *p.first()?,
+                edge: Edge::from_u8(*p.get(1)?)?,
+                resist_px: u16::from_le_bytes(p.get(2..4)?.try_into().ok()?),
+                span: Span {
+                    start: u16::from_le_bytes(p.get(4..6)?.try_into().ok()?),
+                    end: u16::from_le_bytes(p.get(6..8)?.try_into().ok()?),
+                },
+                output: String::from_utf8(p.get(8..)?.to_vec()).ok()?,
             },
             K_DISARM => Self::Disarm { link: *p.first()? },
             K_RETURN => Self::Return {
                 link: *p.first()?,
                 frac: f32_at(p, 1)?,
             },
+            K_BRING => Self::Bring {
+                link: *p.first()?,
+                id: u32_at(p, 1)?,
+                button: u32_at(p, 5)?,
+            },
+            K_BRING_READY => Self::BringReady {
+                id: u32_at(p, 0)?,
+                dir: String::from_utf8(p.get(4..)?.to_vec()).ok()?,
+            },
+            K_BRING_FAILED => Self::BringFailed { id: u32_at(p, 0)? },
             _ => return None,
         })
     }
@@ -368,15 +506,62 @@ mod tests {
                 link: 1,
                 edge: Edge::Right,
                 resist_px: 24,
-                output: "DP-1".into()
+                output: "DP-1".into(),
+                span: Span::FULL,
             }),
             [9, 0, 0x01, 1, 1, 24, 0, b'D', b'P', b'-', b'1']
+        );
+        // Lower half of the right edge (5000..10000 = 0x1388..0x2710).
+        assert_eq!(
+            enc_to(&ToComp::Arm {
+                link: 2,
+                edge: Edge::Right,
+                resist_px: 24,
+                output: "DP-1".into(),
+                span: Span {
+                    start: 5000,
+                    end: 10_000
+                },
+            }),
+            [13, 0, 0x04, 2, 1, 24, 0, 0x88, 0x13, 0x10, 0x27, b'D', b'P', b'-', b'1']
         );
         assert_eq!(enc_to(&ToComp::Disarm { link: 1 }), [2, 0, 0x02, 1]);
         assert_eq!(
             enc_to(&ToComp::Return { link: 1, frac: 0.5 }),
             [6, 0, 0x03, 1, 0, 0, 0, 0x3f]
         );
+        assert_eq!(
+            enc_to(&ToComp::Bring {
+                link: 1,
+                id: 7,
+                button: 0x110
+            }),
+            [10, 0, 0x05, 1, 7, 0, 0, 0, 0x10, 0x01, 0, 0]
+        );
+        assert_eq!(
+            enc_to(&ToComp::BringReady {
+                id: 7,
+                dir: "/d".into()
+            }),
+            [7, 0, 0x06, 7, 0, 0, 0, b'/', b'd']
+        );
+        assert_eq!(enc_to(&ToComp::BringFailed { id: 7 }), [5, 0, 0x07, 7, 0, 0, 0]);
+        assert_eq!(
+            enc_from(&FromComp::BringEnd {
+                id: 7,
+                outcome: BringOutcome::Taken
+            }),
+            [6, 0, 0x89, 7, 0, 0, 0, 1]
+        );
+        assert_eq!(
+            enc_from(&FromComp::BringEnd {
+                id: 7,
+                outcome: BringOutcome::Cancelled
+            }),
+            [6, 0, 0x89, 7, 0, 0, 0, 2]
+        );
+        // An outcome nobody knows is no outcome: the frame is skipped.
+        assert_eq!(FromComp::decode(0x89, &[7, 0, 0, 0, 3]), None);
         assert_eq!(
             enc_from(&FromComp::Enter { link: 1, frac: 0.25 }),
             [6, 0, 0x81, 1, 0, 0, 0x80, 0x3e]
@@ -427,12 +612,33 @@ mod tests {
                 edge: Edge::Bottom,
                 resist_px: 40,
                 output: "eDP-1".into(),
+                span: Span::FULL,
+            },
+            ToComp::Arm {
+                link: 4,
+                edge: Edge::Top,
+                resist_px: 40,
+                output: "HDMI-A-1".into(),
+                span: Span {
+                    start: 0,
+                    end: 2500,
+                },
             },
             ToComp::Disarm { link: 3 },
             ToComp::Return {
                 link: 3,
                 frac: 0.75,
             },
+            ToComp::Bring {
+                link: 3,
+                id: 0xdead_beef,
+                button: 0x111,
+            },
+            ToComp::BringReady {
+                id: 1,
+                dir: "/home/u/.cache/lume-universal/from-device/ab".into(),
+            },
+            ToComp::BringFailed { id: 2 },
         ];
         let from = vec![
             FromComp::Enter { link: 3, frac: 0.1 },
@@ -467,6 +673,10 @@ mod tests {
             FromComp::CarryEnd {
                 button: 0x110,
                 count: 1,
+            },
+            FromComp::BringEnd {
+                id: 9,
+                outcome: BringOutcome::Nobody,
             },
         ];
         let mut buf = Vec::new();

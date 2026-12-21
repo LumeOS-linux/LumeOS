@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::pointer::AccelParams;
-use crate::wire::Edge;
+use crate::wire::{Edge, SPAN_ONE, Span};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Config {
@@ -43,7 +43,33 @@ pub struct DeviceLink {
     /// Android "pointer speed" setting, -7..=7. Unset: read from the device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pointer_speed: Option<i32>,
+    /// Stretch of the edge that crosses, in % of its length from its top
+    /// (left and right edges) or left end (top and bottom). Unset: all of it.
+    #[serde(default = "zero", skip_serializing_if = "is_zero")]
+    pub start: f64,
+    #[serde(default = "hundred", skip_serializing_if = "is_hundred")]
+    pub end: f64,
 }
+
+fn zero() -> f64 {
+    0.0
+}
+
+fn hundred() -> f64 {
+    100.0
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+fn is_hundred(v: &f64) -> bool {
+    *v == 100.0
+}
+
+/// Shortest stretch, in % of the edge: below it the device is a target a
+/// pointer cannot find.
+pub const MIN_SPAN_PCT: f64 = 5.0;
 
 /// Below this a brush of the edge would take the pointer; above it, nobody
 /// gets across. The compositor refuses anything outside.
@@ -57,6 +83,31 @@ fn default_resist() -> u16 {
 impl DeviceLink {
     pub fn edge(&self) -> Option<Edge> {
         Edge::parse(&self.edge)
+    }
+
+    /// The stretch on the wire, `None` when it makes no sense (reversed,
+    /// shorter than [`MIN_SPAN_PCT`], outside 0..=100, NaN).
+    pub fn span(&self) -> Option<Span> {
+        let (a, b) = (self.start, self.end);
+        if !(a.is_finite() && b.is_finite() && 0.0 <= a && b <= 100.0 && b - a >= MIN_SPAN_PCT) {
+            return None;
+        }
+        let at = |v: f64| ((v / 100.0) * SPAN_ONE as f64).round() as u16;
+        Some(Span {
+            start: at(a),
+            end: at(b),
+        })
+    }
+
+    /// Whether this link and `other` both claim some part of the same edge.
+    fn overlaps(&self, other: &DeviceLink) -> bool {
+        let (Some(a), Some(b)) = (self.span(), other.span()) else {
+            return false;
+        };
+        self.output == other.output
+            && self.edge() == other.edge()
+            && a.start < b.end
+            && b.start < a.end
     }
 
     /// The configured speed wins over the one read from the device.
@@ -104,14 +155,26 @@ impl Config {
     }
 
     /// Devices driven by this daemon, with their link id (1-based, stable while
-    /// the file does not change).
-    pub fn universal_links(&self) -> impl Iterator<Item = (u8, &DeviceLink)> {
-        self.devices
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| d.mode == Mode::Universal && d.edge().is_some())
-            .take(250)
-            .map(|(i, d)| (i as u8 + 1, d))
+    /// the file does not change). A link whose stretch is invalid, or which
+    /// overlaps an earlier one on the same edge, is left out: two devices
+    /// behind the same point would fight for the pointer.
+    pub fn universal_links(&self) -> Vec<(u8, &DeviceLink)> {
+        let mut out: Vec<(u8, &DeviceLink)> = Vec::new();
+        for (i, d) in self.devices.iter().enumerate().take(250) {
+            if d.mode != Mode::Universal || d.edge().is_none() {
+                continue;
+            }
+            if d.span().is_none() {
+                tracing::warn!(serial = %d.serial, start = d.start, end = d.end, "bad stretch of edge: device left out");
+                continue;
+            }
+            if let Some((_, o)) = out.iter().find(|(_, o)| o.overlaps(d)) {
+                tracing::warn!(serial = %d.serial, other = %o.serial, "stretch overlaps another device: left out");
+                continue;
+            }
+            out.push((i as u8 + 1, d));
+        }
+        out
     }
 }
 
@@ -130,8 +193,9 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        let links: Vec<_> = cfg.universal_links().map(|(i, d)| (i, d.serial.as_str())).collect();
+        let links: Vec<_> = cfg.universal_links().into_iter().map(|(i, d)| (i, d.serial.as_str())).collect();
         assert_eq!(links, vec![(1, "R52T"), (4, "P")]);
+        assert_eq!(cfg.devices[0].span(), Some(Span::FULL));
         assert_eq!(cfg.devices[0].resist, 24);
         assert_eq!(cfg.devices[0].accel(None).scale, 1.0);
         assert_eq!(cfg.devices[3].accel(None).scale, 2.0);
@@ -153,11 +217,47 @@ mod tests {
                 edge: "right".into(),
                 resist: 30,
                 pointer_speed: None,
+                start: 0.0,
+                end: 100.0,
             }],
         };
         cfg.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), cfg);
+        // The whole edge writes nothing new: the file stays as it was.
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("start") && !raw.contains("end"), "{raw}");
         assert_eq!(Config::load(&dir.join("none.json")).unwrap(), Config::default());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stretches_split_an_edge_and_never_overlap() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"devices":[
+                {"serial":"TAB","output":"HDMI-A-1","edge":"right","start":0,"end":60},
+                {"serial":"S22","output":"HDMI-A-1","edge":"right","start":60,"end":100},
+                {"serial":"BAD1","output":"HDMI-A-1","edge":"right","start":50,"end":70},
+                {"serial":"BAD2","output":"HDMI-A-1","edge":"left","start":70,"end":20},
+                {"serial":"BAD3","output":"HDMI-A-1","edge":"left","start":10,"end":12},
+                {"serial":"BAD4","output":"HDMI-A-1","edge":"left","start":-5,"end":50},
+                {"serial":"OK","output":"eDP-1","edge":"right","start":50,"end":70}
+            ]}"#,
+        )
+        .unwrap();
+        let links: Vec<_> = cfg.universal_links().into_iter().map(|(i, d)| (i, d.serial.as_str())).collect();
+        assert_eq!(links, vec![(1, "TAB"), (2, "S22"), (7, "OK")]);
+        assert_eq!(
+            cfg.devices[1].span(),
+            Some(Span {
+                start: 6000,
+                end: 10_000
+            })
+        );
+        // A device turned off claims nothing.
+        let mut cfg = cfg;
+        cfg.devices[0].mode = Mode::Off;
+        let links: Vec<_> = cfg.universal_links().into_iter().map(|(_, d)| d.serial.as_str()).collect();
+        // BAD1 still overlaps S22.
+        assert_eq!(links, vec!["S22", "OK"]);
     }
 }
