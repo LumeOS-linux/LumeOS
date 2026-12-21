@@ -3725,17 +3725,19 @@ mod tests {
     /// the hover one there, wherever the pointer goes along it.
     #[test]
     fn the_glass_changes_only_where_the_plate_settles() {
-        let mut dock = Dock::default();
-        dock.apps = (0..8)
-            .map(|i| App {
-                key: format!("app{i}"),
-                class: format!("app{i}"),
-                name: format!("app{i}"),
-                entry: None,
-                windows: Vec::new(),
-                pinned: true,
-            })
-            .collect();
+        let dock = Dock {
+            apps: (0..8)
+                .map(|i| App {
+                    key: format!("app{i}"),
+                    class: format!("app{i}"),
+                    name: format!("app{i}"),
+                    entry: None,
+                    windows: Vec::new(),
+                    pinned: true,
+                })
+                .collect(),
+            ..Default::default()
+        };
         let mut up = Up::new("DP-1".into(), Glide::still(1.0));
         let rest = dock.glass_region(&up);
         let rest_key = dock.glass_key(Some(&up));
