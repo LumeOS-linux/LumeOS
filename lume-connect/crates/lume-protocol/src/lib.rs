@@ -4,6 +4,10 @@ use sha2::{Digest, Sha256};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_CLIP_CHARS: usize = 1_000_000;
+/// Bus topic on which the desktop tells its paired devices where its Sidecar listens
+/// (`{"host_ips": [..], "port": .., "protocol": ..}`); lumed hands the last one to every device
+/// that comes online.
+pub const SIDECAR_HOSTS_TOPIC: &str = "sidecar_hosts";
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
