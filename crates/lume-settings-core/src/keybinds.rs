@@ -47,8 +47,8 @@ pub fn lume_comp_defaults() -> Vec<BindGroup> {
                 bind("Super + Alt + J / L", "Previous / next tab in stack", false),
                 bind("Super + I / J / K / L", "Focus window (up / left / down / right)", false),
                 bind("Super + Shift + I / J / K / L", "Move window (up / left / down / right), past the edge to the next display", true),
-                bind("Super + O / P", "Resize window vertically (- / +)", true),
-                bind("Super + Shift + O / P", "Resize window horizontally (- / +)", true),
+                bind("Super + - / +", "Resize window height (shrink / grow)", true),
+                bind("Super + Shift + - / +", "Resize window width (shrink / grow)", true),
                 bind("Alt + Space", "Open window actions menu", false),
                 bind("Alt + Tab", "Focus next window", false),
                 bind("Alt + Shift + Tab", "Focus previous window", false),
@@ -61,7 +61,11 @@ pub fn lume_comp_defaults() -> Vec<BindGroup> {
                 bind("Super + 1..9", "Switch to workspace", false),
                 bind("Super + Shift + 1..9", "Move window to workspace (follow)", false),
                 bind("Super + Alt + 1..9", "Move window to workspace (stay)", false),
-                bind("Super + Ctrl + Left / Right", "Switch to previous / next workspace", false),
+                bind(
+                    "Super + Ctrl + Left / Right",
+                    "Switch to previous / next workspace (also Up / Down with a vertical layout; around with wraparound along the layout)",
+                    false,
+                ),
                 bind("Super + Ctrl + Shift + Left / Right", "Move window to previous / next workspace", false),
                 bind("Super + Tab", "Toggle Desktop Overview", false),
             ],
@@ -582,5 +586,16 @@ hl.bind("SUPER + J", CustomFn, { description = "desc first", repeating = true })
         let keys_of = |action: &str| binds.iter().find(|b| b.action == action).map(|b| b.keys.as_str());
         assert_eq!(keys_of("Toggle maximize"), Some("Super + R"));
         assert!(binds.iter().all(|b| b.keys != "Super + D"));
+    }
+
+    #[test]
+    fn lume_comp_resizes_on_plus_and_minus() {
+        // lume-comp's match_key: Super + -/+ for the height, with Shift for the width; O and P are free.
+        let binds: Vec<Bind> = lume_comp_defaults().into_iter().flat_map(|g| g.binds).collect();
+        let keys_of = |action: &str| binds.iter().find(|b| b.action == action).map(|b| b.keys.as_str());
+        assert_eq!(keys_of("Resize window height (shrink / grow)"), Some("Super + - / +"));
+        assert_eq!(keys_of("Resize window width (shrink / grow)"), Some("Super + Shift + - / +"));
+        assert!(binds.iter().filter(|b| b.keys.contains("- / +")).all(|b| b.repeating));
+        assert!(binds.iter().all(|b| !b.keys.contains("O / P")));
     }
 }
