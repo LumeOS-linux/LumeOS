@@ -967,10 +967,11 @@ function render() {
 }
 function renderCap() {
   if (Q.get('w')) {
-    // ?cap&w=clock&s=M[&dark][&lang=en][&t=...][&load=..][&noev][&bg=808080]: the widget's SVG alone, at 1:1, on a flat colour.
+    // ?cap&w=clock&s=M[&dark][&lang=en][&t=...][&load=..][&noev][&bg=808080][&rim=0]: the widget's SVG alone, at 1:1, on a flat colour.
     document.getElementById('top').style.display = 'none'; document.getElementById('panel').style.display = 'none';
     document.body.style.background = '#' + (Q.get('bg') || '808080'); view.style.padding = 0; view.style.overflow = 'hidden';
-    const p = S.params.A, [ww, hh] = spanSize(Q.get('s') || 'M', p);
+    // &rim=0: without the light on the edge, as lume-desktop draws it (the compositor's, F65).
+    const p = { ...S.params.A, ...(Q.has('rim') ? { rim: +Q.get('rim') } : {}) }, [ww, hh] = spanSize(Q.get('s') || 'M', p);
     const img = new Image(); img.id = 'cap';
     img.src = 'data:image/svg+xml;utf8,' + encodeURIComponent(GlassA.widget(Q.get('w'), ww, hh, p, widgetData(S.lang), S.dark, S.lang));
     img.style.cssText = 'position:absolute;left:0;top:0';

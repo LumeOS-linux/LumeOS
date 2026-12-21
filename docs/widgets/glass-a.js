@@ -27,31 +27,25 @@
   const fill = (c) => `fill="${c.hex}"${c.a < 1 ? ` fill-opacity="${n2(c.a)}"` : ''}`;
   const stroke = (c) => `stroke="${c.hex}"${c.a < 1 ? ` stroke-opacity="${n2(c.a)}"` : ''}`;
 
-  // Figma's corner smoothing: the continuous corner of macOS and iOS.
+  // The card's outline: a superellipse at each corner, the one the compositor cuts its glass with
+  // (`Lens::corner` in lume-comp, F65), in 24 straight pieces per corner (the same path as the Rust).
+  const SEGMENTS = 24;
   function squircle(w, h, r, smooth, inset) {
-    const W = w - 2 * inset, H = h - 2 * inset;
-    r = Math.max(0, Math.min(r - inset, W / 2, H / 2));
-    if (r === 0) return `M${n2(inset)},${n2(inset)}h${n2(W)}v${n2(H)}h${n2(-W)}z`;
-    const budget = Math.min(W, H) / 2;
-    let sm = smooth, p = (1 + sm) * r;
-    if (p > budget) { sm = Math.max(0, budget / r - 1); p = budget; }
-    const rad = (d) => d * Math.PI / 180;
-    const arcMeasure = 90 * (1 - sm);
-    const arc = Math.sin(rad(arcMeasure / 2)) * r * Math.SQRT2;
-    const alpha = (90 - arcMeasure) / 2;
-    const p3p4 = r * Math.tan(rad(alpha / 2));
-    const beta = 45 * sm;
-    const c = p3p4 * Math.cos(rad(beta));
-    const d = c * Math.tan(rad(beta));
-    const b = (p - arc - c - d) / 3;
-    const a = 2 * b;
-    const [A, B, Cc, D, ARC, R, AB, ABC, BC] = [a, b, c, d, arc, r, a + b, a + b + c, b + c].map(n2);
-    const mA = n2(-a), mAB = n2(-(a + b)), mABC = n2(-(a + b + c)), mBC = n2(-(b + c)), mC = n2(-c), mD = n2(-d), mARC = n2(-arc);
-    const x0 = inset, y0 = inset;
-    return `M${n2(x0 + W - p)},${n2(y0)}c${A},0 ${AB},0 ${ABC},${D}a${R},${R} 0 0 1 ${ARC},${ARC}c${D},${Cc} ${D},${BC} ${D},${ABC}`
-      + `L${n2(x0 + W)},${n2(y0 + H - p)}c0,${A} 0,${AB} ${mD},${ABC}a${R},${R} 0 0 1 ${mARC},${ARC}c${mC},${D} ${mBC},${D} ${mABC},${D}`
-      + `L${n2(x0 + p)},${n2(y0 + H)}c${mA},0 ${mAB},0 ${mABC},${mD}a${R},${R} 0 0 1 ${mARC},${mARC}c${mD},${mC} ${mD},${mBC} ${mD},${mABC}`
-      + `L${n2(x0)},${n2(y0 + p)}c0,${mA} 0,${mAB} ${D},${mABC}a${R},${R} 0 0 1 ${ARC},${mARC}c${Cc},${mD} ${BC},${mD} ${ABC},${mD}Z`;
+    const W = w - 2 * inset, H = h - 2 * inset, half = Math.min(W, H) / 2;
+    r = Math.min(Math.max(r - inset, 0), Math.max(half, 0));
+    const reach = Math.min(r * (1 + smooth), half);
+    if (r <= 0 || reach <= 0) return `M${n2(inset)},${n2(inset)}h${n2(W)}v${n2(H)}h${n2(-W)}z`;
+    const middle = (1 - Math.SQRT1_2) * r / reach, e = 2 * -Math.log2(1 - middle);
+    const x0 = inset, y0 = inset, x1 = inset + W, y1 = inset + H;
+    let d = '';
+    for (const [sx, sy, up] of [[1, 1, true], [-1, 1, false], [-1, -1, true], [1, -1, false]]) {
+      for (let i = 0; i <= SEGMENTS; i++) {
+        const a = (up ? i : SEGMENTS - i) / SEGMENTS * Math.PI / 2;
+        const qx = reach * (1 - Math.pow(Math.max(0, Math.cos(a)), e)), qy = reach * (1 - Math.pow(Math.max(0, Math.sin(a)), e));
+        d += `${d ? 'L' : 'M'}${n2(sx > 0 ? x0 + qx : x1 - qx)},${n2(sy > 0 ? y0 + qy : y1 - qy)}`;
+      }
+    }
+    return d + 'Z';
   }
 
   // One line of text, its box `top` and `lh` high, as CSS lays it.
@@ -131,8 +125,9 @@
       + `<stop offset="0.68" stop-color="#ffffff" stop-opacity="${n2(k.rimLo * p.rim * 0.3)}"/><stop offset="1" stop-color="#ffffff" stop-opacity="${n2(k.rimHi * p.rim * 0.75)}"/></linearGradient>`;
     body += `<path d="${P}" fill="#000000" fill-opacity="${n2(Math.min(0.6, p.shA * k.shadowK))}" transform="translate(0 ${n2(p.shY)})" filter="url(#s)"/>`
       + `<path d="${P}" fill="#000000" fill-opacity="${n2(k.edge)}" filter="url(#e)"/>`
-      + `<path d="${P}" fill="url(#g)"/>`
-      + `<path d="${squircle(w, h, p.radius, p.smooth, 0.5)}" fill="none" stroke="url(#r)" stroke-width="1"/>`
+      + `<path d="${P}" fill="url(#g)"/>`;
+    // The light on the edge (in LumeOS the compositor's, with its lens: there `rim` is 0).
+    if (p.rim > 0) body += `<path d="${squircle(w, h, p.radius, p.smooth, 0.5)}" fill="none" stroke="url(#r)" stroke-width="1"/>`
       + `<path d="${squircle(w, h, p.radius, p.smooth, 1.5)}" fill="none" stroke="#ffffff" stroke-opacity="${n2(0.12 * p.rim)}" stroke-width="1"/>`;
 
     // A title that may not fit fades out over its last 14 px.

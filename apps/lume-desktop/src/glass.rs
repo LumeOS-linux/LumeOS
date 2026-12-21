@@ -46,7 +46,9 @@ pub struct Params {
     pub ring: f64,
 }
 
-/// Proposal A as the Gabriel approved it (21/12).
+/// Proposal A as the Gabriel approved it (21/12). The light on its edge
+/// (0.9 in the HTML) is the compositor's, with the lens of the
+/// `lume_desktop_widget` surfaces (F65): drawn here too, it would double.
 pub const A: Params = Params {
     radius: 26.0,
     smooth: 0.6,
@@ -54,7 +56,7 @@ pub const A: Params = Params {
     s: 170.0,
     gap: 20.0,
     tint: 0.30,
-    rim: 0.9,
+    rim: 0.0,
     sh_y: 10.0,
     sh_blur: 30.0,
     sh_a: 0.16,
@@ -162,47 +164,46 @@ fn inks(dark: bool) -> Inks {
     }
 }
 
-/// Figma's corner smoothing: the continuous corner of macOS and iOS, as a path.
+/// The card's outline: a superellipse at each corner, the one the compositor
+/// cuts its glass with (`Lens::corner` in lume-comp, F65): it starts
+/// `(1 + smooth) * r` in from each side (at most half the shorter one), with
+/// the exponent that puts its middle where a circular corner's is. Drawn as
+/// 24 straight pieces per corner: under a twentieth of a pixel off.
 pub fn squircle(w: f64, h: f64, r: f64, smooth: f64, inset: f64) -> String {
     let (ww, hh) = (w - 2.0 * inset, h - 2.0 * inset);
-    let r = (r - inset).min(ww / 2.0).min(hh / 2.0).max(0.0);
-    if r == 0.0 {
+    let half = ww.min(hh) / 2.0;
+    let r = (r - inset).clamp(0.0, half.max(0.0));
+    let reach = (r * (1.0 + smooth)).min(half);
+    if r <= 0.0 || reach <= 0.0 {
         return format!("M{},{}h{}v{}h{}z", n2(inset), n2(inset), n2(ww), n2(hh), n2(-ww));
     }
-    let budget = ww.min(hh) / 2.0;
-    let (mut sm, mut p) = (smooth, (1.0 + smooth) * r);
-    if p > budget {
-        sm = (budget / r - 1.0).max(0.0);
-        p = budget;
+    let middle = (1.0 - std::f64::consts::FRAC_1_SQRT_2) * r / reach;
+    let e = 2.0 * -(1.0 - middle).log2();
+    let (x0, y0, x1, y1) = (inset, inset, inset + ww, inset + hh);
+    // From the side (t = 0) to the top or bottom (t = 1), as far in as `reach`.
+    let q = |t: f64| {
+        let a = t * std::f64::consts::FRAC_PI_2;
+        (reach * (1.0 - a.cos().max(0.0).powf(e)), reach * (1.0 - a.sin().max(0.0).powf(e)))
+    };
+    let mut d = String::new();
+    let mut pt = |x: f64, y: f64| {
+        d.push(if d.is_empty() { 'M' } else { 'L' });
+        d.push_str(&format!("{},{}", n2(x), n2(y)));
+    };
+    for (sx, sy, up) in [(1.0, 1.0, true), (-1.0, 1.0, false), (-1.0, -1.0, true), (1.0, -1.0, false)] {
+        for i in 0..=SEGMENTS {
+            let t = if up { i } else { SEGMENTS - i } as f64 / SEGMENTS as f64;
+            let (qx, qy) = q(t);
+            let x = if sx > 0.0 { x0 + qx } else { x1 - qx };
+            let y = if sy > 0.0 { y0 + qy } else { y1 - qy };
+            pt(x, y);
+        }
     }
-    let rad = |d: f64| d.to_radians();
-    let arc_measure = 90.0 * (1.0 - sm);
-    let arc = rad(arc_measure / 2.0).sin() * r * std::f64::consts::SQRT_2;
-    let alpha = (90.0 - arc_measure) / 2.0;
-    let p3p4 = r * rad(alpha / 2.0).tan();
-    let beta = 45.0 * sm;
-    let cc = p3p4 * rad(beta).cos();
-    let d = cc * rad(beta).tan();
-    let b = (p - arc - cc - d) / 3.0;
-    let a = 2.0 * b;
-    let [sa, sc, sd, sarc, sr, sab, sabc, sbc] = [a, cc, d, arc, r, a + b, a + b + cc, b + cc].map(n2);
-    let [ma, mab, mabc, mbc, mc, md, marc] = [-a, -(a + b), -(a + b + cc), -(b + cc), -cc, -d, -arc].map(n2);
-    let (x0, y0) = (inset, inset);
-    format!(
-        "M{},{}c{sa},0 {sab},0 {sabc},{sd}a{sr},{sr} 0 0 1 {sarc},{sarc}c{sd},{sc} {sd},{sbc} {sd},{sabc}\
-         L{},{}c0,{sa} 0,{sab} {md},{sabc}a{sr},{sr} 0 0 1 {marc},{sarc}c{mc},{sd} {mbc},{sd} {mabc},{sd}\
-         L{},{}c{ma},0 {mab},0 {mabc},{md}a{sr},{sr} 0 0 1 {marc},{marc}c{md},{mc} {md},{mbc} {md},{mabc}\
-         L{},{}c0,{ma} 0,{mab} {sd},{mabc}a{sr},{sr} 0 0 1 {sarc},{marc}c{sc},{md} {sbc},{md} {sabc},{md}Z",
-        n2(x0 + ww - p),
-        n2(y0),
-        n2(x0 + ww),
-        n2(y0 + hh - p),
-        n2(x0 + p),
-        n2(y0 + hh),
-        n2(x0),
-        n2(y0 + p),
-    )
+    d.push('Z');
+    d
 }
+
+const SEGMENTS: u32 = 24;
 
 /// One line of text, its box `top` and `lh` high.
 #[allow(clippy::too_many_arguments)]
@@ -491,16 +492,23 @@ pub fn card(w: f64, h: f64, p: &Params, dark: bool) -> String {
     let body = format!(
         "<path d=\"{path}\" fill=\"#000000\" fill-opacity=\"{}\" transform=\"translate(0 {})\" filter=\"url(#s)\"/>\
          <path d=\"{path}\" fill=\"#000000\" fill-opacity=\"{}\" filter=\"url(#e)\"/>\
-         <path d=\"{path}\" fill=\"url(#g)\"/>\
-         <path d=\"{}\" fill=\"none\" stroke=\"url(#r)\" stroke-width=\"1\"/>\
-         <path d=\"{}\" fill=\"none\" stroke=\"#ffffff\" stroke-opacity=\"{}\" stroke-width=\"1\"/>",
+         <path d=\"{path}\" fill=\"url(#g)\"/>",
         n2((p.sh_a * k.shadow_k).min(0.6)),
         n2(p.sh_y),
         n2(k.edge),
-        squircle(w, h, p.radius, p.smooth, 0.5),
-        squircle(w, h, p.radius, p.smooth, 1.5),
-        n2(0.12 * p.rim),
     );
+    // The light on the edge, unless the compositor draws it (`rim` 0).
+    let body = if p.rim > 0.0 {
+        format!(
+            "{body}<path d=\"{}\" fill=\"none\" stroke=\"url(#r)\" stroke-width=\"1\"/>\
+             <path d=\"{}\" fill=\"none\" stroke=\"#ffffff\" stroke-opacity=\"{}\" stroke-width=\"1\"/>",
+            squircle(w, h, p.radius, p.smooth, 0.5),
+            squircle(w, h, p.radius, p.smooth, 1.5),
+            n2(0.12 * p.rim),
+        )
+    } else {
+        body
+    };
     document(ww, hh, &defs, &body)
 }
 
@@ -833,9 +841,13 @@ mod tests {
     #[test]
     fn the_corner_is_continuous_and_closes() {
         let p = squircle(170.0, 170.0, 26.0, 0.6, 0.0);
-        assert!(p.starts_with("M128.4,0c"), "{p}");
+        // From the left side, `(1 + 0.6) * 26` down, to the top as far in.
+        assert!(p.starts_with("M0,41.6L"), "{p}");
+        assert!(p.contains("L41.6,0L"), "{p}");
+        // Its middle where a circular corner's is, as in the HTML (glass-a.js).
+        assert!(p.contains("L7.62,7.62L") && p.contains("L162.38,7.62L"), "{p}");
         assert!(p.ends_with('Z'));
-        assert_eq!(p.matches('a').count(), 4);
+        assert_eq!(p.matches('L').count(), 4 * 25 - 1);
         // No room for the whole smoothing: still a closed shape.
         assert!(squircle(30.0, 30.0, 26.0, 0.6, 0.0).ends_with('Z'));
         assert!(squircle(10.0, 10.0, 0.0, 0.6, 0.0).ends_with('z'));

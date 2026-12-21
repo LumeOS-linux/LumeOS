@@ -60,7 +60,9 @@ use cosmic::iced::advanced::text as atext;
 use cosmic::iced::core::event::PlatformSpecific;
 use cosmic::iced::core::event::wayland::{Event as WlEvent, LayerEvent, OutputEvent};
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{IcedMargin, IcedOutput, SctkLayerSurfaceSettings};
+use cosmic::iced::platform_specific::runtime::wayland::CornerRadius;
 use cosmic::iced::platform_specific::shell::commands::blur::blur as set_blur_region;
+use cosmic::iced::platform_specific::shell::commands::corner_radius::corner_radius;
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_input_zone, set_margin, set_size,
 };
@@ -85,6 +87,14 @@ const NAMESPACE: &str = "lume_desktop";
 /// Each widget's own surface: the compositor gives it the glass of what it
 /// draws (a continuous corner, a light tint), so it is told apart.
 const WIDGET_NAMESPACE: &str = "lume_desktop_widget";
+
+/// What the compositor's lens is told of a widget's surface (F65): its
+/// glass is the region's one rectangle with these corners, not the card's
+/// alpha (a tint of 30 % would get none), and it draws the light on the edge.
+fn lens(id: window::Id) -> Task<Message> {
+    let r = glass::A.radius as u32;
+    corner_radius(id, Some(CornerRadius { top_left: r, top_right: r, bottom_left: r, bottom_right: r })).discard()
+}
 /// How long the system widget's CPU history reaches back, and its steps (the
 /// sampler's detailed pace).
 const HISTORY: Duration = Duration::from_secs(120);
@@ -362,6 +372,8 @@ struct Lift {
     /// longer drawn where it was.
     ready: bool,
     glass: Option<Vec<Rectangle>>,
+    /// It carries a widget: it is made a widget's surface, with the lens.
+    widget: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -933,6 +945,7 @@ impl Desktop {
                             input_zone: Some(input.clone()),
                             size_limits: Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0),
                         }));
+                        tasks.push(lens(id));
                         // The glass, asked by `sync_glass` right after this, in the
                         // same update: set when it is made.
                         s.cards.push(CardSurface { widget, id, area, glass: None, input });
@@ -984,14 +997,14 @@ impl Desktop {
             .press
             .as_ref()
             .filter(|p| p.moved && matches!(p.grab, Grab::Icon(_) | Grab::Widget { .. }))
-            .and_then(|p| self.screen_of(p.surface))
-            .and_then(|i| Some((self.screens[i].base.as_ref()?.id, self.screens[i].output.clone())));
+            .and_then(|p| Some((self.screen_of(p.surface)?, matches!(p.grab, Grab::Widget { .. }))))
+            .and_then(|(i, widget)| Some((self.screens[i].base.as_ref()?.id, self.screens[i].output.clone(), widget)));
         match (&self.lift, dragging) {
-            (Some(l), Some((owner, _))) if l.owner == owner => Task::none(),
+            (Some(l), Some((owner, _, widget))) if l.owner == owner && l.widget == widget => Task::none(),
             (lift, dragging) => {
                 let mut tasks: Vec<Task<Message>> = lift.iter().map(|l| destroy_layer_surface(l.id)).collect();
                 self.lift = None;
-                if let Some((owner, output)) = dragging {
+                if let Some((owner, output, widget)) = dragging {
                     let id = window::Id::unique();
                     tasks.push(get_layer_surface(SctkLayerSurfaceSettings {
                         id,
@@ -999,7 +1012,9 @@ impl Desktop {
                         keyboard_interactivity: KeyboardInteractivity::None,
                         anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
                         output: IcedOutput::Output(output),
-                        namespace: NAMESPACE.to_string(),
+                        // A widget dragged keeps its lens; the icons' lift shows the
+                        // target, whose glass follows its alpha.
+                        namespace: if widget { WIDGET_NAMESPACE } else { NAMESPACE }.to_string(),
                         size: Some((None, None)),
                         exclusive_zone: 0,
                         // The pointer stays with the surface pressed on.
@@ -1008,7 +1023,10 @@ impl Desktop {
                         ..Default::default()
                     }));
                     tasks.push(set_blur_region(id, Some(Vec::new())).discard());
-                    self.lift = Some(Lift { id, owner, ready: false, glass: Some(Vec::new()) });
+                    if widget {
+                        tasks.push(lens(id));
+                    }
+                    self.lift = Some(Lift { id, owner, ready: false, glass: Some(Vec::new()), widget });
                 }
                 Task::batch(tasks)
             }
