@@ -544,7 +544,8 @@ class SidecarActivity : ComponentActivity() {
             storedToken = cfg.token,
             askedHosts = asked,
             askedPort = askedPort,
-            pairedUrl = cfg.tailscaleWsUrl
+            pairedUrl = cfg.tailscaleWsUrl,
+            announced = SidecarHosts.load(this)
         )
         val go = when (plan) {
             is SidecarTargets.Plan.Go -> plan
