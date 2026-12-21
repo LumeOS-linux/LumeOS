@@ -305,6 +305,18 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for HoverGate<'_, M> {
         }
     }
 
+    fn drag_destinations(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        dnd_rectangles: &mut cosmic::iced::advanced::clipboard::DndDestinationRectangles,
+    ) {
+        if let Some(child_tree) = tree.children.first() {
+            self.content.as_widget().drag_destinations(child_tree, layout, renderer, dnd_rectangles);
+        }
+    }
+
     fn update(
         &mut self,
         tree: &mut Tree,
