@@ -284,6 +284,20 @@ fn shown(d: &Device) -> &str {
     }
 }
 
+/// An area `now` with one end (`a`: the start) dragged to `v`, kept inside
+/// `room` and at least `MIN_SPAN_PCT` long. Not `clamp`: at the shortest
+/// length `now.1 - min` can land a hair under `room.0` (floating point, or the
+/// 1e-6 slack that finds the room) and `clamp` panics when min > max; the
+/// room's edge wins then.
+fn stretch(now: (f64, f64), room: (f64, f64), v: f64, a: bool) -> (f64, f64) {
+    let min = MIN_SPAN_PCT / 100.0;
+    if a {
+        (v.min(now.1 - min).max(room.0), now.1)
+    } else {
+        (now.0, v.max(now.0 + min).min(room.1))
+    }
+}
+
 fn same_name(a: &str, b: &str) -> bool {
     let n = |s: &str| s.trim().to_lowercase().replace(['_', ' '], "-");
     !a.trim().is_empty() && n(a) == n(b)
@@ -590,16 +604,27 @@ impl Devices {
     pub fn tiles(&self) -> Vec<Tile> {
         let mut tiles = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
-        let by_id = |id: &str| self.peers.iter().find(|p| !id.is_empty() && p.id == id);
-        let by_name = |names: &[&str]| {
+        // A peer written in the file belongs to that device alone: never
+        // matched by name to another (an offline peer must not take an online
+        // one of the same name). `claimed`: peers a tile already has, so two
+        // devices of the same name never get (and write) the same one.
+        let reserved: HashSet<&str> = self.cfg.devices.iter().filter_map(|d| d.peer()).collect();
+        let mut claimed: HashSet<&str> = HashSet::new();
+        let by_id = |id: &str, claimed: &HashSet<&str>| {
             self.peers
                 .iter()
-                .find(|p| names.iter().any(|n| same_name(&p.name, n)))
+                .find(|p| !id.is_empty() && p.id == id && !claimed.contains(p.id.as_str()))
+        };
+        let by_name = |names: &[&str], claimed: &HashSet<&str>| {
+            self.peers.iter().find(|p| {
+                !reserved.contains(p.id.as_str())
+                    && !claimed.contains(p.id.as_str())
+                    && names.iter().any(|n| same_name(&p.name, n))
+            })
         };
         let state_of = |serial: &str| self.state.devices.iter().find(|s| s.serial == serial);
         for d in &self.cfg.devices {
-            // Sidecar (the device as a screen) is lume-sidecar's.
-            if d.mode == Mode::Sidecar || !seen.insert(d.serial.as_str()) {
+            if !seen.insert(d.serial.as_str()) {
                 continue;
             }
             let usb = self.usb.iter().find(|u| u.serial == d.serial);
@@ -607,7 +632,18 @@ impl Devices {
             if let Some(u) = usb {
                 names.extend([u.name.as_str(), u.model.as_str()]);
             }
-            let peer = d.peer().and_then(by_id).or_else(|| by_name(&names));
+            let peer = match d.peer() {
+                Some(id) => by_id(id, &claimed),
+                None => by_name(&names, &claimed),
+            };
+            if let Some(p) = peer {
+                claimed.insert(p.id.as_str());
+            }
+            // Sidecar (the device as a screen) is lume-sidecar's: no tile, but
+            // its serial and peer are taken, so it shows nowhere else.
+            if d.mode == Mode::Sidecar {
+                continue;
+            }
             let name = peer
                 .map(|p| p.name.clone())
                 .or_else(|| (!d.name.is_empty()).then(|| d.name.clone()))
@@ -638,7 +674,10 @@ impl Devices {
             if !seen.insert(u.serial.as_str()) {
                 continue;
             }
-            let peer = by_name(&[u.name.as_str(), u.model.as_str()]);
+            let peer = by_name(&[u.name.as_str(), u.model.as_str()], &claimed);
+            if let Some(p) = peer {
+                claimed.insert(p.id.as_str());
+            }
             let name = peer
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| u.name.clone());
@@ -659,12 +698,8 @@ impl Devices {
             });
         }
         for p in &self.peers {
-            // Already a tile: by the pairing's id first, the name last.
-            if tiles
-                .iter()
-                .any(|t| t.peer.as_deref() == Some(p.id.as_str()) && !p.id.is_empty())
-                || tiles.iter().any(|t| same_name(&t.name, &p.name))
-            {
+            // Already a tile's (or a device's in Sidecar): by the pairing's id.
+            if claimed.contains(p.id.as_str()) {
                 continue;
             }
             let panel = panel_of("", p.tablet);
@@ -1842,12 +1877,7 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for Arrange {
                             .find(|&(f0, f1)| f0 <= s + 1e-6 && f1 >= e - 1e-6)
                             .unwrap_or((s, e));
                         let v = along(r, edge, p).clamp(0.0, 1.0);
-                        let min = MIN_SPAN_PCT / 100.0;
-                        if *a {
-                            now.0 = v.clamp(room.0, now.1 - min);
-                        } else {
-                            now.1 = v.clamp(now.0 + min, room.1);
-                        }
+                        *now = stretch(*now, room, v, *a);
                     }
                     Held::Pull {
                         serial, at, target, ..
@@ -2731,5 +2761,131 @@ mod tests {
             tiles[1].links,
             [("HDMI-A-1".to_string(), Edge::Right, 0.0, 0.6)]
         );
+    }
+
+    /// Stretching an area at its shortest, against the edge of its room:
+    /// in f64 `0.15 - 0.05` lands under `0.1` and `0.1 + 0.05` over `0.15`,
+    /// which `clamp` turned into a panic (min > max). Both ends, and the
+    /// 1e-6 slack the room is found with.
+    #[test]
+    fn an_area_at_its_shortest_stretches_without_a_panic() {
+        let min = MIN_SPAN_PCT / 100.0;
+        assert!(0.15_f64 - min < 0.1 && 0.1_f64 + min > 0.15);
+        let at = (0.1, 0.15);
+        assert_eq!(stretch(at, at, 0.12, true), at);
+        assert_eq!(stretch(at, at, 0.0, true), at);
+        assert_eq!(stretch(at, at, 0.12, false), at);
+        assert_eq!(stretch(at, at, 1.0, false), at);
+        let slack = (0.1 + 5e-7, 0.15 - 5e-7);
+        assert_eq!(stretch(at, slack, 0.0, true).0, slack.0);
+        assert_eq!(stretch(at, slack, 1.0, false).1, slack.1);
+        // With room, it still stretches and stops at MIN_SPAN_PCT.
+        assert_eq!(stretch((0.3, 0.5), (0.0, 1.0), 0.1, true), (0.1, 0.5));
+        let (a, b) = stretch((0.3, 0.5), (0.0, 1.0), 0.49, true);
+        assert!((b - a - min).abs() < 1e-9);
+        assert_eq!(stretch((0.3, 0.5), (0.0, 0.8), 0.95, false), (0.3, 0.8));
+    }
+
+    fn peer(id: &str, name: &str, tablet: bool) -> Peer {
+        Peer {
+            id: id.into(),
+            name: name.into(),
+            tablet,
+        }
+    }
+
+    fn summary(d: &Devices) -> Vec<(String, Option<String>, Option<String>, bool)> {
+        d.tiles()
+            .into_iter()
+            .map(|t| (t.name, t.serial, t.peer, t.paired))
+            .collect()
+    }
+
+    /// A device whose written peer is offline keeps it: another peer online
+    /// with the same name is not taken, and shows as its own tile.
+    #[test]
+    fn a_written_peer_offline_does_not_take_another_of_the_same_name() {
+        let mut d = Devices::new();
+        d.cfg = serde_json::from_str(
+            r#"{"devices":[{"serial":"OLD","name":"Galaxy S22 Ultra","peer":"s22-old","links":[{"output":"eDP-1","edge":"left"}]}]}"#,
+        )
+        .unwrap();
+        d.peers = vec![peer("s22-new", "Galaxy S22 Ultra", false)];
+        let s = |n: &str| Some(n.to_string());
+        assert_eq!(
+            summary(&d),
+            [
+                ("Galaxy S22 Ultra".into(), s("OLD"), s("s22-old"), false),
+                ("Galaxy S22 Ultra".into(), None, s("s22-new"), true),
+            ]
+        );
+        // Online again: by its id.
+        d.peers.push(peer("s22-old", "Galaxy S22 Ultra", false));
+        assert_eq!(
+            summary(&d),
+            [
+                ("Galaxy S22 Ultra".into(), s("OLD"), s("s22-old"), true),
+                ("Galaxy S22 Ultra".into(), None, s("s22-new"), true),
+            ]
+        );
+    }
+
+    /// Two devices of the same name and no peer written: the peer goes to one
+    /// of them only (it is the one written to the file).
+    #[test]
+    fn two_devices_of_one_name_never_share_a_peer() {
+        let mut d = Devices::new();
+        d.cfg = serde_json::from_str(
+            r#"{"devices":[{"serial":"A","name":"Pixel","links":[{"output":"eDP-1","edge":"left"}]},
+                           {"serial":"B","name":"Pixel","links":[{"output":"eDP-1","edge":"right"}]}]}"#,
+        )
+        .unwrap();
+        d.usb = vec![Usb {
+            serial: "C".into(),
+            model: "Pixel".into(),
+            name: "Pixel".into(),
+            panel: None,
+        }];
+        d.peers = vec![peer("px", "Pixel", false)];
+        let s = |n: &str| Some(n.to_string());
+        assert_eq!(
+            summary(&d),
+            [
+                ("Pixel".into(), s("A"), s("px"), true),
+                ("Pixel".into(), s("B"), None, false),
+                ("Pixel".into(), s("C"), None, false),
+            ]
+        );
+    }
+
+    /// A device in Sidecar is lume-sidecar's: on the cable and paired, it
+    /// still makes no tile (it is not offered in the tray, where a drag would
+    /// write it back as Universal Control), with its peer written or not.
+    #[test]
+    fn a_device_in_sidecar_shows_nowhere_even_on_the_cable_and_paired() {
+        for file in [
+            r#"{"devices":[{"serial":"SIDE","name":"Tab-S7-Lite","peer":"tab","output":"HDMI-A-1","edge":"left","mode":"sidecar"}]}"#,
+            r#"{"devices":[{"serial":"SIDE","name":"Tab-S7-Lite","output":"HDMI-A-1","edge":"left","mode":"sidecar"}]}"#,
+        ] {
+            let mut d = Devices::new();
+            d.cfg = serde_json::from_str(file).unwrap();
+            d.usb = vec![Usb {
+                serial: "SIDE".into(),
+                model: "SM T735".into(),
+                name: "Tab-S7-Lite".into(),
+                panel: Some((1600, 2560)),
+            }];
+            d.peers = vec![
+                peer("tab", "Tab-S7-Lite", true),
+                peer("s22", "Galaxy S22 Ultra", false),
+            ];
+            let s = |n: &str| Some(n.to_string());
+            assert_eq!(
+                summary(&d),
+                [("Galaxy S22 Ultra".into(), None, s("s22"), true)],
+                "{file}"
+            );
+            assert_eq!(d.cfg.devices[0].mode, Mode::Sidecar);
+        }
     }
 }
