@@ -55,7 +55,7 @@ use cctk::{
         error::GlobalError,
         output::OutputState,
         reexports::{
-            calloop::{LoopHandle, timer::TimeoutAction},
+            calloop::{LoopHandle, RegistrationToken, timer::TimeoutAction},
             client::{
                 Connection, Proxy, QueueHandle, delegate_noop,
                 protocol::{
@@ -200,6 +200,9 @@ pub struct SctkLayerSurface {
     pub(crate) margin: IcedMargin,
     pub(crate) exclusive_zone: i32,
     pub(crate) last_configure: Option<LayerSurfaceConfigure>,
+    /// lume: the size a resize (`Action::Size`) had drawn before the
+    /// compositor's configure for it came.
+    pub(crate) drawn_ahead: Option<(u32, u32)>,
     pub(crate) _pending_requests:
         Vec<platform_specific::wayland::layer_surface::Action>,
     pub(crate) wp_fractional_scale: Option<SurfaceFractionalScale>,
@@ -458,6 +461,14 @@ pub struct SctkState {
     /// event loop and forwarded downstream afterwards.
     pub(crate) sctk_events: Vec<SctkEvent>,
     pub(crate) frame_status: HashMap<ObjectId, FrameStatus>,
+    /// lume: the redraws waiting for the frame callback of the frame under
+    /// way, for [`BOUNDED_WAIT`] at most (see [`SctkState::wait_bounded`]),
+    /// each with its token, until that callback comes or a frame is drawn.
+    pub(crate) bounded_waits: HashMap<ObjectId, u64>,
+    pub(crate) bounded_seq: u64,
+    /// lume: the timer of each of those waits, taken off the loop when the
+    /// wait ends before it ([`SctkState::end_bounded_wait`]).
+    pub(crate) bounded_timers: HashMap<ObjectId, RegistrationToken>,
 
     /// Send events to winit
     pub(crate) events_sender: mpsc::UnboundedSender<Control>,
@@ -585,6 +596,67 @@ pub(crate) fn receive_frame(
     }
 }
 
+/// lume: how long a redraw that used to be drawn at once (a resize, a
+/// configure) waits for the frame callback of the frame under way before it
+/// is drawn anyway: about a frame and a half at 60 Hz. The callback of a frame
+/// that is shown comes well before; one that does not come (a surface the
+/// compositor does not show) cannot keep it waiting for ever.
+pub(crate) const BOUNDED_WAIT: Duration = Duration::from_millis(25);
+
+/// lume: a bounded wait (`token`, see [`SctkState::wait_bounded`]) is over,
+/// with no frame drawn and no callback come meanwhile: it ends as the callback
+/// would have ([`receive_frame`]). A redraw waiting is drawn now; one asked
+/// for later draws at once, not waiting for a callback that may never come
+/// (the frame under way had none in the map yet: R-F57, review 1.1). A frame
+/// drawn or a callback come meanwhile ended that wait; a later redraw waits
+/// for its own callback, never cut short by this.
+pub(crate) fn bounded_wait_over(
+    bounded_waits: &mut HashMap<ObjectId, u64>,
+    frame_status: &mut HashMap<ObjectId, FrameStatus>,
+    surface: &ObjectId,
+    token: u64,
+) -> bool {
+    if bounded_waits.get(surface) != Some(&token) {
+        return false;
+    }
+    _ = bounded_waits.remove(surface);
+    let e = frame_status
+        .entry(surface.clone())
+        .or_insert(FrameStatus::Received);
+    let waiting = matches!(e, FrameStatus::RequestedRedraw);
+    if waiting {
+        *e = FrameStatus::Ready;
+    }
+    waiting
+}
+
+/// A redraw is asked for: drawn at once if the last frame's callback came,
+/// else when it comes.
+pub(crate) fn redraw_asked(
+    frame_status: &mut HashMap<ObjectId, FrameStatus>,
+    surface: ObjectId,
+) {
+    let e = frame_status
+        .entry(surface)
+        .or_insert(FrameStatus::RequestedRedraw);
+    if matches!(e, FrameStatus::Received) {
+        *e = FrameStatus::Ready;
+    }
+}
+
+/// lume: no frame of `surface` is under way: its last one's callback came
+/// (or it was let draw already). A frame drawn takes it out of the map until
+/// its callback; a redraw asked for meanwhile waits there for it.
+pub(crate) fn at_rest(
+    frame_status: &HashMap<ObjectId, FrameStatus>,
+    surface: &ObjectId,
+) -> bool {
+    matches!(
+        frame_status.get(surface),
+        Some(FrameStatus::Received | FrameStatus::Ready)
+    )
+}
+
 /// lume: as if the frame callback had come, for who waits for one.
 pub(crate) fn draw_now(
     frame_status: &mut HashMap<ObjectId, FrameStatus>,
@@ -607,14 +679,62 @@ impl SctkState {
         amend(self.cursor_requests.entry(surface).or_default());
     }
 
-    pub fn request_redraw(&mut self, surface: &WlSurface) {
-        let e = self
-            .frame_status
-            .entry(surface.id())
-            .or_insert(FrameStatus::RequestedRedraw);
-        if matches!(e, FrameStatus::Received) {
-            *e = FrameStatus::Ready;
+    /// lume: the next redraw of `surface` waits for the frame callback of the
+    /// frame under way, for [`BOUNDED_WAIT`] at most.
+    pub(crate) fn wait_bounded(&mut self, surface: &WlSurface) {
+        let id = surface.id();
+        self.end_bounded_wait(&id);
+        self.bounded_seq += 1;
+        let token = self.bounded_seq;
+        let timer =
+            cctk::sctk::reexports::calloop::timer::Timer::from_duration(
+                BOUNDED_WAIT,
+            );
+        let key = id.clone();
+        match self.loop_handle.insert_source(timer, move |_, _, state| {
+            _ = state.bounded_timers.remove(&key);
+            _ = bounded_wait_over(
+                &mut state.bounded_waits,
+                &mut state.frame_status,
+                &key,
+                token,
+            );
+            TimeoutAction::Drop
+        }) {
+            Ok(timer) => {
+                _ = self.bounded_waits.insert(id.clone(), token);
+                _ = self.bounded_timers.insert(id, timer);
+            }
+            // No timer, no wait: drawn as if the callback had come.
+            Err(_) => receive_frame(&mut self.frame_status, surface),
         }
+    }
+
+    /// lume: the wait of `surface` for its frame callback, if any, is over (the
+    /// callback came, a frame was drawn, the surface is gone): its timer is
+    /// taken off the loop.
+    pub(crate) fn end_bounded_wait(&mut self, surface: &ObjectId) {
+        _ = self.bounded_waits.remove(surface);
+        if let Some(timer) = self.bounded_timers.remove(surface) {
+            self.loop_handle.remove(timer);
+        }
+    }
+
+    /// lume: `surface` has something to show at once (a new size). At rest
+    /// (its last frame's callback came) it is drawn now; with a frame under
+    /// way it waits for that frame's callback, for [`BOUNDED_WAIT`] at most.
+    /// Drawn now in both cases, it was a second frame in one refresh, whose
+    /// present held the whole program up to the next one (R-F57).
+    pub(crate) fn draw_soon(&mut self, surface: &WlSurface) {
+        if at_rest(&self.frame_status, &surface.id()) {
+            receive_frame(&mut self.frame_status, surface);
+        } else {
+            self.wait_bounded(surface);
+        }
+    }
+
+    pub fn request_redraw(&mut self, surface: &WlSurface) {
+        redraw_asked(&mut self.frame_status, surface.id());
     }
 
     pub fn scale_factor_changed(
@@ -1130,6 +1250,7 @@ impl SctkState {
             margin,
             exclusive_zone,
             last_configure: None,
+            drawn_ahead: None,
             _pending_requests: Vec::new(),
             wp_fractional_scale: wp_fractional_scale
                 .map(SurfaceFractionalScale::from),
@@ -1216,15 +1337,25 @@ impl SctkState {
                             width,
                             height,
                         } => {
+                            let mut resized = None;
                             if let Some(layer_surface) = self.layer_surfaces.iter_mut().find(|l| l.id == id) {
                                 layer_surface.set_size(width, height);
-                                let wl_surface = layer_surface.surface.wl_surface();
-                                receive_frame(&mut self.frame_status, &wl_surface);
+                                let wl_surface = layer_surface.surface.wl_surface().clone();
                                 if let Some(mut prev_configure) = layer_surface.last_configure.clone() {
-                                    prev_configure.new_size = (width.unwrap_or(prev_configure.new_size.0), height.unwrap_or(prev_configure.new_size.1));
+                                    let old_size = prev_configure.new_size;
+                                    prev_configure.new_size = (width.unwrap_or(old_size.0), height.unwrap_or(old_size.1));
+                                    // lume: only a new size is drawn ahead of its configure; the
+                                    // same one (a margin or an anchor changed) has none to wait for.
+                                    layer_surface.drawn_ahead = (prev_configure.new_size != old_size).then_some(prev_configure.new_size);
                                     _ = send_event(&self.events_sender, &self.proxy,
                                         SctkEvent::LayerSurfaceEvent { variant: LayerSurfaceEventVariant::Configure(prev_configure, wl_surface.clone(), false), id: wl_surface.clone()});
                                 }
+                                resized = Some(wl_surface);
+                            }
+                            // lume: the new size is drawn as soon as a frame may be: now
+                            // at rest, else at the callback of the frame under way.
+                            if let Some(wl_surface) = resized {
+                                self.draw_soon(&wl_surface);
                             }
                         },
                         platform_specific::wayland::layer_surface::Action::Destroy(id) => {
@@ -1979,6 +2110,7 @@ impl SctkState {
         let surface = surface.id();
         _ = self.kbd_leave_to_own_popup.remove(&surface);
         _ = self.frame_status.remove(&surface);
+        self.end_bounded_wait(&surface);
         if self.id_map.remove(&surface).is_some() {
             _ = self.destroyed.insert(surface);
         }
@@ -2478,6 +2610,76 @@ mod tests {
             attempt: 0,
             parent,
         }
+    }
+
+    #[test]
+    fn only_a_surface_with_no_frame_under_way_is_at_rest() {
+        let surface = ObjectId::null();
+        let mut frame_status = HashMap::new();
+        // A frame was drawn: it is out of the map until its callback.
+        assert!(!at_rest(&frame_status, &surface));
+        // A redraw asked for meanwhile waits for that callback.
+        _ = frame_status.insert(surface.clone(), FrameStatus::RequestedRedraw);
+        assert!(!at_rest(&frame_status, &surface));
+        // The callback came: free to draw.
+        _ = frame_status.insert(surface.clone(), FrameStatus::Received);
+        assert!(at_rest(&frame_status, &surface));
+        _ = frame_status.insert(surface.clone(), FrameStatus::Ready);
+        assert!(at_rest(&frame_status, &surface));
+    }
+
+    #[test]
+    fn a_confirmed_configure_never_waits_for_ever() {
+        let surface = ObjectId::null();
+        let (mut waits, mut frame_status) = (HashMap::new(), HashMap::new());
+        // The configure confirmed the size drawn, its redraw waits for the
+        // frame callback, which never comes: at the end of the wait it draws.
+        _ = waits.insert(surface.clone(), 1);
+        _ = frame_status.insert(surface.clone(), FrameStatus::RequestedRedraw);
+        assert!(bounded_wait_over(&mut waits, &mut frame_status, &surface, 1));
+        assert!(matches!(frame_status.get(&surface), Some(FrameStatus::Ready)));
+        assert!(waits.is_empty());
+    }
+
+    #[test]
+    fn a_wait_over_before_the_redraw_is_asked_for_does_not_lock_it() {
+        // R-F57, review 1.1: a resize while a frame is under way (the surface
+        // is out of the map) waits; the redraw the program asks for comes after
+        // the wait is over, and the callback never comes (a surface not shown).
+        let surface = ObjectId::null();
+        let (mut waits, mut frame_status) = (HashMap::new(), HashMap::new());
+        _ = waits.insert(surface.clone(), 1);
+        assert!(!bounded_wait_over(&mut waits, &mut frame_status, &surface, 1));
+        assert!(waits.is_empty());
+        // The wait over counts as the callback come...
+        assert!(matches!(frame_status.get(&surface), Some(FrameStatus::Received)));
+        // ...so the redraw asked for later is drawn at once.
+        redraw_asked(&mut frame_status, surface.clone());
+        assert!(matches!(frame_status.get(&surface), Some(FrameStatus::Ready)));
+    }
+
+    #[test]
+    fn a_confirmed_wait_never_cuts_short_a_later_one() {
+        let surface = ObjectId::null();
+        let (mut waits, mut frame_status) = (HashMap::new(), HashMap::new());
+        // The callback came and a frame was drawn: that ended the wait. The
+        // next redraw waits for the callback of that frame.
+        _ = waits.insert(surface.clone(), 1);
+        _ = waits.remove(&surface);
+        _ = frame_status.insert(surface.clone(), FrameStatus::RequestedRedraw);
+        assert!(!bounded_wait_over(&mut waits, &mut frame_status, &surface, 1));
+        assert!(matches!(
+            frame_status.get(&surface),
+            Some(FrameStatus::RequestedRedraw)
+        ));
+        // A newer configure has a wait of its own: the older one's end is not it.
+        _ = waits.insert(surface.clone(), 2);
+        assert!(!bounded_wait_over(&mut waits, &mut frame_status, &surface, 1));
+        assert!(matches!(
+            frame_status.get(&surface),
+            Some(FrameStatus::RequestedRedraw)
+        ));
+        assert_eq!(waits.get(&surface), Some(&2));
     }
 
     #[test]

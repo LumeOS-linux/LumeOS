@@ -596,6 +596,40 @@ pub fn should_autohide(cfg: &DockConfig, st: &hypr::State, output: &str) -> bool
     cfg.autohide_tiled_rule.matches(tiled, total)
 }
 
+/// [`should_autohide`], and in the "only when windows are tiled" mode also
+/// when a window is in the Dock's way (`dock`: its plate on `output`, x, y,
+/// width, height in the output's logical px): one maximized or full screen,
+/// a tile reaching the edge, a floating one over the plate. The Dock gets out
+/// of its way, and comes back when it is gone (Gabriel, 21/12: "quando eu
+/// tenho uma tela maximizada assim a dock deve minimizar").
+pub fn should_autohide_over(cfg: &DockConfig, st: &hypr::State, output: &str, dock: [f32; 4]) -> bool {
+    should_autohide(cfg, st, output) || (cfg.autohide && cfg.autohide_tiled_only && window_over(st, output, dock))
+}
+
+/// Whether a window shown on `output` (on that monitor, its active desktop,
+/// not minimized) overlaps `rect` (x, y, width, height in the output's logical
+/// px). Windows come in the layout's logical px, the monitor's origin
+/// included. Each monitor numbers its own desktops from 1: a window of another
+/// monitor is not in the way, whatever its desktop's number or its box (R-F57,
+/// review 3.2: two monitors mirrored, or one reaching over the other's edge).
+pub fn window_over(st: &hypr::State, output: &str, rect: [f32; 4]) -> bool {
+    let Some(m) = st.monitors.iter().find(|m| m.name == output) else { return false };
+    let ws = m.active_workspace.id;
+    if ws <= 0 || rect[2] <= 0.0 || rect[3] <= 0.0 {
+        return false;
+    }
+    let [rx, ry, rw, rh] = rect;
+    st.clients.iter().any(|c| {
+        if !c.mapped || c.hidden || minimized(c) || c.monitor != m.id || c.workspace.id != ws {
+            return false;
+        }
+        let x = (c.at[0] - m.x) as f32;
+        let y = (c.at[1] - m.y) as f32;
+        let (w, h) = (c.size[0] as f32, c.size[1] as f32);
+        w > 0.0 && h > 0.0 && x < rx + rw && x + w > rx && y < ry + rh && y + h > ry
+    })
+}
+
 /// What a click on an app does.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Click {
@@ -962,6 +996,111 @@ pub fn moved(keys: &[String], from: usize, to: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 1920 x 1200 display at (1920, 0), its desktop 2, the Dock's plate at
+    /// the bottom middle.
+    fn dodge_state(windows: &[(i32, i32, i32, i32, i32, bool)]) -> hypr::State {
+        let monitor = hypr::Monitor {
+            id: 2,
+            name: "DP-2".into(),
+            x: 1920,
+            width: 1920,
+            height: 1200,
+            scale: 1.0,
+            active_workspace: hypr::WorkspaceRef { id: 2, name: "2".into() },
+            ..Default::default()
+        };
+        let clients = windows
+            .iter()
+            .enumerate()
+            .map(|(i, &(x, y, w, h, ws, floating))| Client {
+                address: format!("0x{i}"),
+                class: "firefox".into(),
+                mapped: true,
+                at: [x, y],
+                size: [w, h],
+                floating,
+                monitor: 2,
+                workspace: hypr::WorkspaceRef { id: ws, name: ws.to_string() },
+                ..Default::default()
+            })
+            .collect();
+        hypr::State { monitors: vec![monitor], clients, ..Default::default() }
+    }
+
+    const PLATE: [f32; 4] = [700.0, 1136.0, 520.0, 64.0];
+
+    #[test]
+    fn the_dock_gets_out_of_the_way_of_a_window_over_it() {
+        let cfg = DockConfig { autohide: true, autohide_tiled_only: true, ..DockConfig::default() };
+        let over = |w: &[(i32, i32, i32, i32, i32, bool)]| should_autohide_over(&cfg, &dodge_state(w), "DP-2", PLATE);
+        // Maximized (floating, so the tiled rule alone kept the Dock over it).
+        assert!(over(&[(1920, 32, 1920, 1168, 2, true)]));
+        // Full screen.
+        assert!(over(&[(1920, 0, 1920, 1200, 2, true)]));
+        // A tile reaching the bottom edge, gaps and all.
+        assert!(over(&[(2928, 40, 904, 1152, 2, false)]));
+        // A small window up the screen, one on another desktop, one minimized: the Dock stays.
+        assert!(!over(&[(2200, 100, 600, 400, 2, true)]));
+        assert!(!over(&[(1920, 32, 1920, 1168, 3, true)]));
+        let mut min = dodge_state(&[(1920, 32, 1920, 1168, 2, true)]);
+        min.clients[0].workspace.name = "special:min2".into();
+        min.clients[0].workspace.id = 0;
+        assert!(!should_autohide_over(&cfg, &min, "DP-2", PLATE));
+        // Just above the plate: not in its way.
+        assert!(!over(&[(1920, 32, 1920, 1100, 2, true)]));
+        // Beside the plate, down to the edge: not in its way either.
+        assert!(!over(&[(1920, 32, 600, 1168, 2, true)]));
+    }
+
+    #[test]
+    fn the_dock_stays_when_it_does_not_hide_or_always_hides() {
+        let maximized = dodge_state(&[(1920, 32, 1920, 1168, 2, true)]);
+        let none = dodge_state(&[]);
+        // Auto-hide off: the Dock is always there.
+        let off = DockConfig { autohide: false, autohide_tiled_only: true, ..DockConfig::default() };
+        assert!(!should_autohide_over(&off, &maximized, "DP-2", PLATE));
+        // Plain auto-hide: hidden with or without windows.
+        let always = DockConfig { autohide: true, autohide_tiled_only: false, ..DockConfig::default() };
+        assert!(should_autohide_over(&always, &none, "DP-2", PLATE));
+    }
+
+    #[test]
+    fn a_window_of_another_monitor_is_not_in_the_way() {
+        // Two monitors, each with its own desktop 1 and 2: DP-1 at the left on
+        // desktop 1, empty; DP-2 on desktop 2, its desktop 1 hidden with a
+        // window in it, and one maximized on its active desktop.
+        let mut st = dodge_state(&[(1920, 32, 1920, 1168, 2, true)]);
+        st.monitors.push(hypr::Monitor {
+            id: 1,
+            name: "DP-1".into(),
+            width: 1920,
+            height: 1200,
+            scale: 1.0,
+            active_workspace: hypr::WorkspaceRef { id: 1, name: "1".into() },
+            ..Default::default()
+        });
+        let left = [700.0, 1136.0, 520.0, 64.0];
+        // DP-2's window on its active desktop is in DP-2's way only.
+        assert!(window_over(&st, "DP-2", PLATE));
+        assert!(!window_over(&st, "DP-1", left));
+        // A window on DP-2's hidden desktop 1, over DP-1's plate (mirrored, or
+        // reaching over the edge): DP-1's desktop is also 1, but it is not there.
+        let mut hidden = st.clients[0].clone();
+        hidden.address = "0xhidden".into();
+        hidden.at = [0, 32];
+        hidden.workspace = hypr::WorkspaceRef { id: 1, name: "1".into() };
+        st.clients.push(hidden);
+        assert!(!window_over(&st, "DP-1", left));
+        // DP-1's own window is.
+        let mut own = st.clients[0].clone();
+        own.address = "0xown".into();
+        own.at = [0, 32];
+        own.monitor = 1;
+        own.workspace = hypr::WorkspaceRef { id: 1, name: "1".into() };
+        st.clients.push(own);
+        assert!(window_over(&st, "DP-1", left));
+    }
 
     fn win(address: &str, class: &str, focus: i32) -> Client {
         Client { address: address.into(), class: class.into(), mapped: true, focus_history_id: focus, ..Default::default() }

@@ -384,7 +384,21 @@ impl Dock {
     }
 
     fn should_autohide(&self, st: &hypr::State, output: &str) -> bool {
-        core::should_autohide(&self.cfg, st, output)
+        core::should_autohide_over(&self.cfg, st, output, self.plate_rect(output))
+    }
+
+    /// Where the plate is at rest on `output`, in its logical px (x, y,
+    /// width, height): what a window has to keep off for the Dock to stay.
+    /// With no apps yet, the whole edge.
+    fn plate_rect(&self, output: &str) -> [f32; 4] {
+        let l = self.layout(output, None);
+        let (start, len) = if l.width > 0.0 { (l.x, l.width) } else { (0.0, self.axis_len(output)) };
+        let depth = BOTTOM + self.plate_h();
+        match self.position(output) {
+            core::DockPosition::Bottom => [start, self.height(output) - depth, len, depth],
+            core::DockPosition::Left => [0.0, start, depth, len],
+            core::DockPosition::Right => [self.width(output) - depth, start, depth, len],
+        }
     }
 
     /// Reconciles Dock visibility whenever Hyprland state or Dock config changes.
@@ -395,7 +409,8 @@ impl Dock {
             self.auto_hiding = false;
             return Task::none();
         }
-        let focus_hide = core::should_autohide(&self.cfg, st, &self.focused);
+        let focus_hide = self.should_autohide(st, &self.focused);
+        let hide_on_up = self.up.as_ref().is_some_and(|u| self.should_autohide(st, &u.output));
         if let Some(up) = self.up.as_mut() {
             if !focus_hide && !self.focused.is_empty() {
                 up.linger = None;
@@ -407,7 +422,6 @@ impl Dock {
                 }
                 return Task::none();
             }
-            let hide_on_up = core::should_autohide(&self.cfg, st, &up.output);
             let can_hide =
                 hide_on_up && !prev && !up.hiding && up.pointer.is_none() && up.menu.is_none() && up.press.is_none();
             self.auto_hiding = hide_on_up;
@@ -758,6 +772,10 @@ impl Dock {
     /// to `$XDG_RUNTIME_DIR/lume-dock-targets.tsv` so `lume-winanim`'s Genie minimize
     /// funnels each window directly into its own icon on the Dock.
     fn publish_dock_targets(&mut self, st: &hypr::State) {
+        // Tests never write the live file Genie minimize aims with.
+        if cfg!(test) {
+            return;
+        }
         let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") else { return };
         let pinned = self.apps.iter().filter(|a| a.pinned).count();
         let edge_off = BOTTOM + DOT_ROOM + self.icon_size() * 0.5;
@@ -1368,8 +1386,6 @@ impl Overlay for Dock {
         {
             Self::reset_up_transient(up);
         }
-        let vis_task = self.sync_autohide(cx);
-        let barrier_task = self.sync_edge_barrier();
         // Keep `lume-dock-targets.tsv` fresh even while auto-hidden so Genie minimize
         // always aims at each running app's exact Dock icon X/Y.
         let dragging = self.up.as_ref().is_some_and(|u| u.press.is_some());
@@ -1394,6 +1410,10 @@ impl Overlay for Dock {
         } else {
             (Task::none(), Task::none())
         };
+        // The apps first: whether a window is in the way is asked of the plate
+        // they make (R-F57, review 3.3), not of the one before them.
+        let vis_task = self.sync_autohide(cx);
+        let barrier_task = self.sync_edge_barrier();
         Task::batch([vis_task, barrier_task, evict_task, icons_task])
     }
 
@@ -1472,6 +1492,7 @@ impl Overlay for Dock {
                 }
                 let wait = self.wait();
                 let pwait = self.wait();
+                let hides = self.should_autohide(&cx.shared.sv.hypr, &output);
                 let mut tasks: Vec<Task<Msg>> = Vec::new();
                 if let Some(up) = self.up.as_mut().filter(|u| u.output == output && !u.hiding) {
                     // A press that leaves is no click and no drop.
@@ -1488,7 +1509,7 @@ impl Overlay for Dock {
                         up.peek_linger = Some(pwait);
                         tasks.push(after(PEEK_LINGER, Msg::PeekLinger(pwait)));
                     }
-                    if core::should_autohide(&self.cfg, &cx.shared.sv.hypr, &output) {
+                    if hides {
                         up.linger = Some(wait);
                         let linger = if up.menu.is_some() { MENU_LINGER } else { LINGER };
                         tasks.push(after(linger, Msg::Linger(wait)));
@@ -1907,12 +1928,13 @@ impl Overlay for Dock {
             .on_right_press(Msg::Menu);
         let out_frame = output.to_string();
         let out_move = output.to_string();
-        paced_with_pointer(
+        let paced = paced_with_pointer(
             area,
             self.busy(up),
             move |_, p| Msg::Step(out_frame.clone(), p),
             move |p| Msg::Move(out_move.clone(), p),
-        )
+        );
+        Element::new(LeaveWatch { content: paced, output: output.to_string() })
     }
 }
 
@@ -3040,6 +3062,121 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for DockEdgeWake<'_> {
     }
 }
 
+/// The dock up: the pointer leaving its layer is a leave, whether or not its
+/// `mouse_area` knew the pointer was there. That one is new when the dock
+/// comes up, and hovered only by a motion over it: the pointer resting on the
+/// edge that called the dock, then gone in one jump (a tablet, a barrier
+/// holding it), left no leave and no Check under lume-comp, and the dock stayed
+/// up (R-F57). The area's own exit stays: it also tells of a press dragged off
+/// the layer; when it tells of this one, it is the only leave.
+struct LeaveWatch<'a> {
+    content: Element<'a, Msg>,
+    output: String,
+}
+
+impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for LeaveWatch<'_> {
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: WidgetLayout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    ) {
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: WidgetLayout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Msg>,
+        viewport: &Rectangle,
+    ) {
+        // The area's own exit, when it knew the pointer was there, is the leave;
+        // this one only when it did not (one leave, not two: R-F57, review 2.3).
+        let mut messages = Vec::new();
+        let mut inner = Shell::new(&mut messages);
+        self.content
+            .as_widget_mut()
+            .update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, &mut inner, viewport);
+        let told = std::cell::Cell::new(false);
+        shell.merge(inner, |m| {
+            if matches!(&m, Msg::Leave(o) if *o == self.output) {
+                told.set(true);
+            }
+            m
+        });
+        if is_leave(event) && !told.get() {
+            shell.publish(Msg::Leave(self.output.clone()));
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: WidgetLayout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: WidgetLayout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: WidgetLayout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<cosmic::iced::advanced::overlay::Element<'b, Msg, cosmic::Theme, cosmic::Renderer>> {
+        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+}
+
+/// The pointer left the layer. A finger lost is not one: a second touch
+/// cancelled on a tablet would end the drag of the first (R-F57, review 2.2).
+fn is_leave(event: &Event) -> bool {
+    matches!(event, Event::Mouse(mouse::Event::CursorLeft))
+}
+
 /// The span of a plate in steps, so that it rarely changes while the plate grows.
 fn glass_span(start: f32, len: f32) -> (f32, f32) {
     const STEP: f32 = 64.0;
@@ -3134,6 +3271,88 @@ mod tests {
             dock.universal = cfg(raw);
             assert_eq!(spans(&dock), vec![(0.0, 1920.0)], "{raw}");
         }
+    }
+
+    /// The dock came up under a pointer resting on the edge: no motion
+    /// reached its new view, and then the pointer is gone in one jump. That is
+    /// a leave (R-F57: it was none, and the dock stayed up under lume-comp).
+    #[test]
+    fn a_pointer_gone_without_moving_over_the_dock_is_a_leave() {
+        use cosmic::iced::advanced::clipboard::Null;
+        use cosmic::iced::core::renderer::Headless;
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+        let dock = Dock::up_for_test(&["DP-1"]);
+        let (sv, media) = (crate::services::Services::default(), lume_shell_core::media::State::default());
+        let shared = Shared { look: Look::current(), animations: true, config: Default::default(), sv: &sv, media: &media };
+        let leaves = |events: &[Event], cursor: mouse::Cursor, renderer: &mut cosmic::Renderer| {
+            let mut ui = UserInterface::build(dock.view("DP-1", &shared), Size::new(1280.0, 473.0), Cache::default(), renderer);
+            let mut messages = Vec::new();
+            let _ = ui.update(events, cursor, renderer, &mut Null, &mut messages);
+            messages.iter().filter(|m| matches!(m, Msg::Leave(o) if o == "DP-1")).count()
+        };
+        assert_eq!(leaves(&[Event::Mouse(mouse::Event::CursorLeft)], mouse::Cursor::Unavailable, &mut renderer), 1);
+        // Moved over it first, then gone: one leave, the area's (not two).
+        let over = Point::new(640.0, 460.0);
+        let events = [Event::Mouse(mouse::Event::CursorMoved { position: over }), Event::Mouse(mouse::Event::CursorLeft)];
+        assert_eq!(leaves(&events, mouse::Cursor::Unavailable, &mut renderer), 1);
+        // A finger lost (a second touch cancelled on a tablet) is no leave.
+        let lost = [Event::Touch(touch::Event::FingerLost { id: touch::Finger(1), position: over })];
+        assert_eq!(leaves(&lost, mouse::Cursor::Available(over), &mut renderer), 0);
+        // Moving over it is no leave.
+        let events = [Event::Mouse(mouse::Event::CursorMoved { position: over })];
+        assert_eq!(leaves(&events, mouse::Cursor::Available(over), &mut renderer), 0);
+    }
+
+    /// A new state is asked about with the plate it makes: the dock up with no
+    /// apps yet (the first state), a floating window down in the corner, off
+    /// the plate the running app makes. Asked with the apps before it, the
+    /// plate was the whole edge and the dock hid (R-F57, review 3.3).
+    #[test]
+    fn the_dock_asks_about_the_way_with_the_plate_of_the_new_state() {
+        let mut dock = Dock::up_for_test(&["DP-1"]);
+        dock.cfg = core::DockConfig { enabled: true, autohide: true, autohide_tiled_only: true, ..Default::default() };
+        dock.focused = "DP-1".into();
+        let mut sv = crate::services::Services::default();
+        sv.hypr = hypr::State {
+            monitors: vec![hypr::Monitor {
+                id: 1,
+                name: "DP-1".into(),
+                width: 1920,
+                height: 1200,
+                scale: 1.0,
+                focused: true,
+                active_workspace: hypr::WorkspaceRef { id: 1, name: "1".into() },
+                ..Default::default()
+            }],
+            clients: vec![hypr::Client {
+                address: "0x1".into(),
+                class: "firefox".into(),
+                mapped: true,
+                floating: true,
+                at: [0, 1000],
+                size: [400, 200],
+                monitor: 1,
+                workspace: hypr::WorkspaceRef { id: 1, name: "1".into() },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let media = lume_shell_core::media::State::default();
+        let shared = Shared { look: Look::current(), animations: true, config: Default::default(), sv: &sv, media: &media };
+        let mut cx = OverlayCx { shared: &shared, open: Vec::new() };
+        let _ = dock.on_services("hypr", &mut cx);
+        assert!(!dock.apps.is_empty());
+        assert!(dock.up.as_ref().is_some_and(|u| !u.hiding), "a window off the plate hid the dock");
+        // Over the plate it is in the way.
+        let plate = dock.plate_rect("DP-1");
+        sv.hypr.clients[0].at = [plate[0] as i32, 1000];
+        let shared = Shared { look: Look::current(), animations: true, config: Default::default(), sv: &sv, media: &media };
+        let mut cx = OverlayCx { shared: &shared, open: Vec::new() };
+        let _ = dock.on_services("hypr", &mut cx);
+        assert!(dock.up.as_ref().is_some_and(|u| u.hiding));
     }
 
     #[test]
