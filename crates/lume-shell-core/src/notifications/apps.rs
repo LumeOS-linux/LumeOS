@@ -82,6 +82,11 @@ impl Index {
         Index { entries, web_apps }
     }
 
+    /// Every entry, in priority order.
+    pub fn entries(&self) -> &[Arc<Entry>] {
+        &self.entries
+    }
+
     /// Exact id first, then case-insensitive id.
     pub fn by_id(&self, id: &str) -> Option<Arc<Entry>> {
         if id.is_empty() {
