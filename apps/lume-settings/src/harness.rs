@@ -1015,12 +1015,17 @@ fn applications_virtual_list_scroll_search_tab_enter_and_return() {
 
     // 3. Scroll far down: visible window advances cleanly while staying bounded.
     b.cursor = mouse::Cursor::Available(Point::new(600.0, 420.0));
-    for _ in 0..8 {
+    // Notches 200 ms apart: the wheel's acceleration stays at 1x (3 lines = 120 px each).
+    let t0 = Instant::now();
+    for k in 0..8 {
+        cosmic::iced::widget::scroll_motion::set_test_clock(Some(t0 + Duration::from_millis(200 * k)));
         let _ = b.send(Event::Mouse(mouse::Event::WheelScrolled {
             delta: mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 },
         }));
     }
-    b.now = Instant::now() + Duration::from_secs(2);
+    cosmic::iced::widget::scroll_motion::set_test_clock(None);
+    // Well after the last notch's glide, on the notches' clock.
+    b.now = t0 + Duration::from_secs(4);
     let _ = b.frame(16);
     let _ = b.frame(16);
     let (offset_scrolled, _) = b.app.ctx.page_scroll.get();
@@ -1117,12 +1122,17 @@ fn shortcuts_virtual_list_scroll_search_tab_enter_and_return() {
 
     // 3. Scroll deep down into later groups: earlier groups unmount, later groups mount, row count stays bounded.
     b.cursor = mouse::Cursor::Available(Point::new(600.0, 420.0));
-    for _ in 0..12 {
+    // Notches 200 ms apart: the wheel's acceleration stays at 1x (3 lines = 120 px each).
+    let t0 = Instant::now();
+    for k in 0..12 {
+        cosmic::iced::widget::scroll_motion::set_test_clock(Some(t0 + Duration::from_millis(200 * k)));
         let _ = b.send(Event::Mouse(mouse::Event::WheelScrolled {
             delta: mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 },
         }));
     }
-    b.now = Instant::now() + Duration::from_secs(2);
+    cosmic::iced::widget::scroll_motion::set_test_clock(None);
+    // Well after the last notch's glide, on the notches' clock.
+    b.now = t0 + Duration::from_secs(4);
     let _ = b.frame(16);
     let _ = b.frame(16);
     let (offset_scrolled, _) = b.app.ctx.page_scroll.get();
@@ -1196,12 +1206,17 @@ fn shortcuts_duplicate_non_adjacent_groups_settle_and_keep_all_rows() {
     let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::Read(tall))));
     let _ = b.draw();
     b.cursor = mouse::Cursor::Available(Point::new(600.0, 420.0));
-    for _ in 0..10 {
+    // Notches 50 ms apart (20 a second): the wheel's acceleration makes them 2x, ~760 px.
+    let t0 = Instant::now();
+    for k in 0..10 {
+        cosmic::iced::widget::scroll_motion::set_test_clock(Some(t0 + Duration::from_millis(50 * k)));
         let _ = b.send(Event::Mouse(mouse::Event::WheelScrolled {
             delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
         }));
     }
-    b.now = Instant::now() + Duration::from_secs(2);
+    cosmic::iced::widget::scroll_motion::set_test_clock(None);
+    // Well after the last notch's glide, on the notches' clock.
+    b.now = t0 + Duration::from_secs(4);
     // Allow layout + virtual lists to settle after the scroll stops.
     let _ = b.frame(16);
     let _ = b.frame(16);
