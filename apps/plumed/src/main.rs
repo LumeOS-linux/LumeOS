@@ -3,7 +3,7 @@
 //!
 //! Serves JSON-lines IPC on `$XDG_RUNTIME_DIR/plumed.sock` for multiple concurrent
 //! UI/CLI clients, orchestrating dual PipeWire capture, cloud STT streaming,
-//! Hyprland/grim screen vision, multimodal streaming LLMs, prompt queueing,
+//! window/grim screen vision, multimodal streaming LLMs, prompt queueing,
 //! composer voice dictation, and Markdown session export.
 
 mod audio;
@@ -263,9 +263,9 @@ impl DaemonState {
         let playbooks = load_startup_playbooks(&config.playbook_paths);
         let capturer = Capturer::new();
         if capturer.is_some() {
-            log::info!("Hyprland toplevel-export capturer ready");
+            log::info!("window capturer ready (ext-image-copy-capture or hyprland-toplevel-export)");
         } else {
-            log::info!("Hyprland toplevel-export unavailable; vision will use grim fallback");
+            log::info!("window capture unavailable; vision will use grim fallback");
         }
 
         let is_listening = Arc::new(AtomicBool::new(false));
@@ -1963,9 +1963,45 @@ async fn handle_client(
     let _ = writer.await;
 }
 
+async fn vision_test(out: &str) -> i32 {
+    use base64::Engine as _;
+    let capturer = Capturer::new();
+    match vision::capture_active_screen(capturer.as_ref()).await {
+        Ok((mime, b64)) => match base64::engine::general_purpose::STANDARD.decode(b64) {
+            Ok(bytes) => match std::fs::write(out, &bytes) {
+                Ok(()) => {
+                    println!("{mime} {} bytes -> {out}", bytes.len());
+                    0
+                }
+                Err(err) => {
+                    eprintln!("write {out}: {err}");
+                    1
+                }
+            },
+            Err(err) => {
+                eprintln!("bad base64: {err}");
+                1
+            }
+        },
+        Err(err) => {
+            eprintln!("capture failed: {err}");
+            1
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    // `plumed vision-test <out.jpg>`: one screen capture as the LLM would get it, then exit.
+    if std::env::args().nth(1).as_deref() == Some("vision-test") {
+        let Some(out) = std::env::args().nth(2) else {
+            eprintln!("usage: plumed vision-test <out.jpg>");
+            std::process::exit(2);
+        };
+        std::process::exit(vision_test(&out).await);
+    }
 
     let sock_path = paths::daemon_socket_path();
     if let Some(parent) = sock_path.parent()

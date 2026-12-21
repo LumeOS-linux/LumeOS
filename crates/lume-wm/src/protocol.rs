@@ -16,6 +16,8 @@ pub enum WmRequest {
     Snapshot,
     Subscribe,
     Action { action: WmAction },
+    /// Where the layer surface of `namespace` is: `{"ok":true,"layer":<WmLayerGeometry>}`.
+    LayerGeometry { namespace: String },
     DiveAcquire {
         mode: DiveMode,
         #[serde(default)]
@@ -380,6 +382,61 @@ pub enum WmAction {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         outputs: Vec<String>,
     },
+    /// Has `lume-comp` move the client's own layer surface of `namespace` with the pointer,
+    /// from output to output, while the button that went down on it is held. Only for the
+    /// Plume (`lume_plume`, asked over a connection of the `plume` executable that owns it);
+    /// refused (`refused: ...`) otherwise, under the session lock, or when no button is held on
+    /// that surface. `keep` is the part of the surface
+    /// (surface coordinates) that stays on an output; the whole surface when absent.
+    MoveLayer {
+        namespace: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep: Option<WmLayerKeep>,
+    },
+    /// Leaves the asker's layer surfaces of `namespace` out of every screen capture (screenshots,
+    /// screencasts, the Sidecar), or puts them back. They stay on the screen. Only for the Plume
+    /// (`lume_plume`, from the `plume` executable), for as long as the connection it was asked
+    /// on stays open; never under the session lock.
+    SetLayerCaptureHidden { namespace: String, hidden: bool },
+}
+
+/// Part of a layer surface that has to stay on an output while `lume-comp` moves it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WmLayerKeep {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Where a layer surface is, answered to [`WmRequest::LayerGeometry`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WmLayerGeometry {
+    #[serde(default)]
+    pub namespace: String,
+    /// Name of the output that shows it.
+    #[serde(default)]
+    pub output: String,
+    /// Place and size on that output, logical pixels of the output.
+    #[serde(default)]
+    pub x: i32,
+    #[serde(default)]
+    pub y: i32,
+    #[serde(default)]
+    pub width: i32,
+    #[serde(default)]
+    pub height: i32,
+    /// The output in the global logical space.
+    #[serde(default)]
+    pub output_x: i32,
+    #[serde(default)]
+    pub output_y: i32,
+    #[serde(default)]
+    pub output_width: i32,
+    #[serde(default)]
+    pub output_height: i32,
+    #[serde(default)]
+    pub scale: f64,
 }
 
 /// Touchpad / touchscreen gesture event streamed by `lume-comp`.
@@ -632,5 +689,38 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[test]
+    fn layer_requests_match_the_wire_of_lume_comp() {
+        let mv = WmRequest::Action {
+            action: WmAction::MoveLayer {
+                namespace: "lume_plume".into(),
+                keep: Some(WmLayerKeep { x: 211, y: 10, width: 478, height: 40 }),
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&mv).unwrap(),
+            r#"{"op":"action","action":{"type":"move_layer","namespace":"lume_plume","keep":{"x":211,"y":10,"width":478,"height":40}}}"#
+        );
+        let bare = WmAction::MoveLayer { namespace: "lume_plume".into(), keep: None };
+        assert_eq!(
+            serde_json::to_string(&bare).unwrap(),
+            r#"{"type":"move_layer","namespace":"lume_plume"}"#
+        );
+        let hide = WmAction::SetLayerCaptureHidden { namespace: "lume_plume".into(), hidden: true };
+        assert_eq!(
+            serde_json::to_string(&hide).unwrap(),
+            r#"{"type":"set_layer_capture_hidden","namespace":"lume_plume","hidden":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&WmRequest::LayerGeometry { namespace: "lume_plume".into() }).unwrap(),
+            r#"{"op":"layer_geometry","namespace":"lume_plume"}"#
+        );
+        let geo: WmLayerGeometry = serde_json::from_str(
+            r#"{"namespace":"lume_plume","output":"Virtual-2","x":100,"y":42,"width":900,"height":824,"output_x":2560,"output_y":0,"output_width":1920,"output_height":1200,"scale":1.0}"#,
+        )
+        .unwrap();
+        assert_eq!((geo.output.as_str(), geo.x, geo.output_x, geo.output_width), ("Virtual-2", 100, 2560, 1920));
     }
 }

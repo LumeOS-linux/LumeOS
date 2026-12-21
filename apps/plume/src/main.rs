@@ -48,6 +48,7 @@ use cosmic::iced::{Color, Event, Limits, Point, Rectangle, Size, Subscription, e
 use cosmic::widget::{self, text_editor};
 use cosmic::{Application, Element, executor};
 use lume_ui::palette::Palette;
+use lume_wm::CompositorKind;
 use motion::{MotionKind, MotionTrack, OpacityTrack};
 use plume_core::{
     AudioDevice, AudioTarget, ChatTurn, ClientCommand, DaemonSnapshot, DictationPhase,
@@ -236,7 +237,14 @@ pub enum Msg {
     CardCloseFinished,
     PopoverCloseFinished,
     DetectCloseFinished,
-    StealthSynced,
+    StealthSynced(Result<(), String>),
+    /// `lume-comp` answered the `move_layer` of drag number `.0`.
+    DragGrabbed(u64, Result<(), String>),
+    /// Where `lume-comp` says the overlay is; `recenter` puts it in the middle of that output.
+    PositionSynced {
+        geometry: Result<lume_wm::WmLayerGeometry, String>,
+        recenter: bool,
+    },
     WindowFocused(bool),
     PointerEntered,
     PointerLeft,
@@ -255,10 +263,13 @@ pub struct PlumeApp {
     /// Keeps the Insights card mounted during its smooth GPU collapse animation.
     pub card_rendered: bool,
     pub ghost: bool,
-    /// `true` = hidden from screen sharing & screenshots (`no_screen_share = true`),
-    /// `false` = visible to screenshots/capture for dev (`no_screen_share = false`).
-    /// Toggled in-place via Hyprland Lua IPC (`hyprctl eval`) with zero surface recreation.
+    /// `true` = hidden from screen sharing & screenshots, `false` = visible to screenshots/capture
+    /// for dev. Toggled in-place with zero surface recreation: `lume-comp` leaves the
+    /// `lume_plume` layer out of captures (`set_layer_capture_hidden`); on Hyprland it is the
+    /// `no_screen_share` layer rule (`hyprctl eval`).
     pub stealth: bool,
+    /// Compositor of the session: how the overlay is moved, kept out of captures and sized.
+    compositor: CompositorKind,
     pub active_tab: CardTab,
     pub open_popover: Option<ActivePopover>,
     /// Keeps the active popover mounted during its smooth GPU exit animation.
@@ -318,14 +329,20 @@ pub struct PlumeApp {
     pos_center_x: Option<i32>,
     /// Top margin in logical px.
     pos_top: i32,
-    /// Active monitor logical `(width, height)` queried from Hyprland.
+    /// Logical `(width, height)` of the output that shows the overlay.
     monitor_size: (i32, i32),
-    /// True while user is dragging the 6-dot grip.
+    /// True while user is dragging the 6-dot grip. On `lume-comp` the compositor moves the
+    /// layer itself (`move_layer`), at the pace of the screen and from output to output.
     pub dragging: bool,
+    /// Number of the current drag, so that a late answer about an earlier one changes nothing.
+    drag_gen: u64,
+    /// Connection to `lume-comp` kept open while the overlay runs: the overlay stays out of
+    /// captures only as long as the connection that asked for it is open.
+    comp_link: Arc<tokio::sync::Mutex<Option<lume_wm::lume_comp::Connection>>>,
+    /// Last pointer position on the surface (surface-local logical px).
     last_cursor: Point,
-    /// `(start_global_x, start_global_y, start_center_x, start_top)` in global screen px
-    /// queried directly from Hyprland's IPC socket — completely eliminates surface-local
-    /// coordinate feedback oscillation during fast drags.
+    /// Hyprland only: `(start_global_x, start_global_y, start_center_x, start_top)` in global
+    /// screen px from Hyprland's `cursorpos`.
     drag_anchor: Option<(i32, i32, i32, i32)>,
     last_committed_margin: Option<(i32, i32)>,
     last_drag_commit: Option<Instant>,
@@ -333,8 +350,9 @@ pub struct PlumeApp {
     pub card_w: f32,
     pub card_h: f32,
     pub resizing: bool,
-    /// `(start_global_x, start_global_y, start_w, start_h)` in global screen px.
-    resize_anchor: Option<(i32, i32, f32, f32)>,
+    /// `(start_x, start_y, start_w, start_h)`, pointer in surface-local logical px: the surface
+    /// stays put while the card grows inside it, so its own coordinates are steady.
+    resize_anchor: Option<(f32, f32, f32, f32)>,
     last_resize_sync: Option<Instant>,
     /// Text font scale multiplier (`0.85..=1.45`, default `1.0`).
     pub font_scale: f32,
@@ -526,12 +544,24 @@ impl PlumeApp {
         prefs.save();
     }
 
+    /// What is drawn on the surface now (pill, card, banner), in surface coordinates.
+    fn visible_rect(&self) -> Rectangle {
+        let l = self.layout();
+        [l.card_rect, l.detect_rect]
+            .into_iter()
+            .flatten()
+            .fold(l.pill_rect, |all, rect| all.union(&rect))
+    }
+
     fn current_margins(&mut self, sw: u32) -> (i32, i32) {
         let (mon_w, mon_h) = self.monitor_size;
         let half = (sw as i32) / 2;
         let center_x = *self.pos_center_x.get_or_insert(mon_w / 2);
-        let min_left = -(views::BLEED_X as i32) + 6;
-        let max_left = (mon_w - sw as i32 + views::BLEED_X as i32 - 6).max(min_left);
+        // What is drawn stays on the output; the transparent rest of the surface may go past it.
+        let seen = self.visible_rect();
+        let (seen_x, seen_w) = (seen.x.round() as i32, seen.width.round() as i32);
+        let min_left = 6 - seen_x;
+        let max_left = (mon_w - seen_x - seen_w - 6).max(min_left);
         let left = (center_x - half).clamp(min_left, max_left);
         let top = self.pos_top.clamp(4, (mon_h - 68).max(4));
         self.pos_center_x = Some(left + half);
@@ -554,7 +584,7 @@ impl PlumeApp {
             return self.sync_surface_props(id);
         }
 
-        self.monitor_size = query_active_monitor_logical_size();
+        self.monitor_size = query_active_monitor_logical_size(self.compositor);
         let id = window::Id::unique();
         self.surface = Some(id);
         self.overlay_anim.arm_first_frame();
@@ -592,16 +622,13 @@ impl PlumeApp {
             ..Default::default()
         });
 
-        let stealth = self.stealth;
+        let (compositor, stealth, link) = (self.compositor, self.stealth, self.comp_link.clone());
         let sync_stealth = cosmic::task::future(async move {
-            apply_hyprland_stealth(stealth).await;
-            Msg::StealthSynced
+            Msg::StealthSynced(apply_stealth(compositor, stealth, &link).await)
         });
 
-        let mut task = Task::batch([
-            create.chain(set_blur_region(id, blur).discard()),
-            sync_stealth,
-        ]);
+        // Out of captures before the first frame: the surface is asked for once that is answered.
+        let mut task = sync_stealth.chain(create.chain(set_blur_region(id, blur).discard()));
         if self.expanded && !self.ghost && self.keyboard_armed {
             task = task.chain(widget::text_input::focus(self.input_id.clone()));
         }
@@ -642,16 +669,42 @@ impl PlumeApp {
             .chain(set_blur_region(id, Some(Vec::new())).discard())
     }
 
-    /// Toggles `no_screen_share` in-place via Hyprland 0.57+ Lua IPC (`hyprctl eval`)
-    /// without destroying or recreating the Wayland layer surface — zero flicker.
+    /// Keeps the overlay out of screen captures, or lets it in, without destroying or
+    /// recreating the Wayland layer surface — zero flicker.
     fn apply_stealth_change(&mut self, enabled: bool) -> Task<Msg> {
         if self.stealth == enabled {
             return Task::none();
         }
         self.stealth = enabled;
+        let (compositor, link) = (self.compositor, self.comp_link.clone());
         cosmic::task::future(async move {
-            apply_hyprland_stealth(enabled).await;
-            Msg::StealthSynced
+            Msg::StealthSynced(apply_stealth(compositor, enabled, &link).await)
+        })
+    }
+
+    /// Asks `lume-comp` where it put the overlay (answered with [`Msg::PositionSynced`]).
+    fn fetch_position(&self, recenter: bool) -> Task<Msg> {
+        let link = self.comp_link.clone();
+        let stealth = self.stealth;
+        cosmic::task::future(async move {
+            let mut link = link.lock().await;
+            let geometry = match link.as_mut() {
+                Some(conn) => match conn.layer_geometry(NAMESPACE).await {
+                    // Lost: the stealth asked for on it went with it. A new one, with stealth
+                    // asked for again, takes its place.
+                    Err(err) if err.kind() != std::io::ErrorKind::Other => {
+                        log::warn!("lume-comp connection lost: {err}");
+                        *link = None;
+                        relink(&mut link, stealth).await
+                    }
+                    res => res,
+                },
+                None => lume_wm::lume_comp::layer_geometry(NAMESPACE).await,
+            };
+            Msg::PositionSynced {
+                geometry: geometry.map_err(|err| err.to_string()),
+                recenter,
+            }
         })
     }
 
@@ -973,6 +1026,7 @@ impl Application for PlumeApp {
         let animated = lume_ui::anim::shell_animations();
         let start_expanded = matches!(boot_mode, BootMode::Expanded);
         let ui_prefs = UiPrefs::load(palette.card.bg.a);
+        let compositor = lume_wm::detect_compositor();
         let mut app = Self {
             core,
             palette,
@@ -983,6 +1037,7 @@ impl Application for PlumeApp {
             card_rendered: start_expanded,
             ghost: false,
             stealth: !matches!(boot_mode, BootMode::CompactPillVisible),
+            compositor,
             active_tab: CardTab::Insights,
             open_popover: None,
             popover_rendered: None,
@@ -1037,8 +1092,10 @@ impl Application for PlumeApp {
             ghost_opacity: OpacityTrack::new(1.0, animated, 0.16),
             pos_center_x: None,
             pos_top: TOP_MARGIN,
-            monitor_size: query_active_monitor_logical_size(),
+            monitor_size: query_active_monitor_logical_size(compositor),
             dragging: false,
+            drag_gen: 0,
+            comp_link: Arc::new(tokio::sync::Mutex::new(None)),
             last_cursor: Point::ORIGIN,
             drag_anchor: None,
             last_committed_margin: None,
@@ -1464,14 +1521,77 @@ impl Application for PlumeApp {
                 Task::none()
             }
             Msg::DragStart => {
-                if !self.ghost {
-                    self.dragging = true;
-                    let cur_center = *self.pos_center_x.get_or_insert(self.monitor_size.0 / 2);
-                    let cur_top = self.pos_top;
-                    self.drag_anchor = query_hyprland_cursor_pos()
-                        .map(|(gx, gy)| (gx, gy, cur_center, cur_top));
-                    self.last_committed_margin = None;
-                    self.last_drag_commit = None;
+                if self.ghost {
+                    return Task::none();
+                }
+                self.dragging = true;
+                self.drag_gen = self.drag_gen.wrapping_add(1);
+                match self.compositor {
+                    CompositorKind::LumeComp => {
+                        log::info!("drag: asking lume-comp to move the overlay");
+                        // The compositor moves the layer while the button is held: no position
+                        // goes back and forth, and it may take it onto another output.
+                        let seen = self.visible_rect();
+                        let keep = lume_wm::WmLayerKeep {
+                            x: seen.x.round() as i32,
+                            y: seen.y.round() as i32,
+                            width: seen.width.round() as i32,
+                            height: seen.height.round() as i32,
+                        };
+                        let generation = self.drag_gen;
+                        return cosmic::task::future(async move {
+                            let res = lume_wm::lume_comp::send_action(lume_wm::WmAction::MoveLayer {
+                                namespace: NAMESPACE.to_string(),
+                                keep: Some(keep),
+                            })
+                            .await
+                            .map_err(|err| err.to_string());
+                            Msg::DragGrabbed(generation, res)
+                        });
+                    }
+                    CompositorKind::Hyprland => {
+                        let cur_center = *self.pos_center_x.get_or_insert(self.monitor_size.0 / 2);
+                        let cur_top = self.pos_top;
+                        self.drag_anchor = query_hyprland_cursor_pos()
+                            .map(|(gx, gy)| (gx, gy, cur_center, cur_top));
+                        self.last_committed_margin = None;
+                        self.last_drag_commit = None;
+                    }
+                    CompositorKind::Unknown => {
+                        self.dragging = false;
+                        log::warn!("no known compositor: the overlay cannot be moved");
+                    }
+                }
+                Task::none()
+            }
+            Msg::DragGrabbed(generation, res) => {
+                if let Err(err) = res {
+                    // Refused when the button was already up again: a click, not a drag.
+                    log::debug!("lume-comp did not move the overlay: {err}");
+                    if generation == self.drag_gen {
+                        self.dragging = false;
+                    }
+                }
+                Task::none()
+            }
+            Msg::PositionSynced { geometry, recenter } => {
+                match geometry {
+                    Ok(geo) => {
+                        let (sw, _) = self.current_surface_size();
+                        self.monitor_size = (geo.output_width.max(320), geo.output_height.max(240));
+                        self.pos_center_x = Some(geo.x + sw as i32 / 2);
+                        self.pos_top = geo.y;
+                    }
+                    Err(err) => log::warn!("lume-comp layer_geometry failed: {err}"),
+                }
+                if recenter {
+                    self.pos_center_x = Some(self.monitor_size.0 / 2);
+                    self.pos_top = TOP_MARGIN;
+                    if let Some(id) = self.surface {
+                        let (sw, _) = self.current_surface_size();
+                        let (left, top) = self.current_margins(sw);
+                        return set_margin(id, top, 0, 0, left);
+                    }
                 }
                 Task::none()
             }
@@ -1479,7 +1599,11 @@ impl Application for PlumeApp {
                 self.dragging = false;
                 self.drag_anchor = None;
                 self.last_committed_margin = None;
-                self.monitor_size = query_active_monitor_logical_size();
+                if self.compositor == CompositorKind::LumeComp {
+                    // Back to the middle of the output it is on, which the compositor knows.
+                    return self.fetch_position(true);
+                }
+                self.monitor_size = query_active_monitor_logical_size(self.compositor);
                 self.pos_center_x = Some(self.monitor_size.0 / 2);
                 self.pos_top = TOP_MARGIN;
                 if let Some(id) = self.surface {
@@ -1493,8 +1617,7 @@ impl Application for PlumeApp {
                 if !self.ghost && self.expanded {
                     self.resizing = true;
                     let (cw, ch) = (self.card_w, self.card_h);
-                    self.resize_anchor =
-                        query_hyprland_cursor_pos().map(|(gx, gy)| (gx, gy, cw, ch));
+                    self.resize_anchor = Some((self.last_cursor.x, self.last_cursor.y, cw, ch));
                     self.last_resize_sync = None;
                 }
                 Task::none()
@@ -1562,14 +1685,11 @@ impl Application for PlumeApp {
             Msg::CursorMoved(pos) => {
                 self.last_cursor = pos;
                 if self.resizing {
-                    let Some((gx, gy)) = query_hyprland_cursor_pos() else {
-                        return Task::none();
-                    };
-                    let (start_gx, start_gy, start_w, start_h) = *self
+                    let (start_x, start_y, start_w, start_h) = *self
                         .resize_anchor
-                        .get_or_insert((gx, gy, self.card_w, self.card_h));
-                    let dx = (gx - start_gx) as f32;
-                    let dy = (gy - start_gy) as f32;
+                        .get_or_insert((pos.x, pos.y, self.card_w, self.card_h));
+                    let dx = pos.x - start_x;
+                    let dy = pos.y - start_y;
                     self.card_w = (start_w + dx * 2.0)
                         .round()
                         .clamp(views::MIN_CARD_W, views::MAX_CARD_W);
@@ -1591,7 +1711,8 @@ impl Application for PlumeApp {
                     }
                     return Task::none();
                 }
-                if !self.dragging {
+                // On lume-comp the compositor moves the layer; Hyprland needs it done here.
+                if !self.dragging || self.compositor != CompositorKind::Hyprland {
                     return Task::none();
                 }
                 let now = Instant::now();
@@ -1624,6 +1745,11 @@ impl Application for PlumeApp {
             }
             Msg::MouseLeftReleased => {
                 let was_resizing = self.resizing;
+                let synced = if self.dragging && self.compositor == CompositorKind::LumeComp {
+                    self.fetch_position(false)
+                } else {
+                    Task::none()
+                };
                 self.dragging = false;
                 self.drag_anchor = None;
                 self.last_committed_margin = None;
@@ -1638,7 +1764,7 @@ impl Application for PlumeApp {
                             .chain(set_blur_region(id, blur).discard());
                     }
                 }
-                Task::none()
+                synced
             }
             Msg::CycleStt => {
                 self.cycle_stt();
@@ -1792,7 +1918,16 @@ impl Application for PlumeApp {
                 }
                 Task::none()
             }
-            Msg::StealthSynced => Task::none(),
+            Msg::StealthSynced(Ok(())) => Task::none(),
+            Msg::StealthSynced(Err(err)) => {
+                log::warn!("stealth not applied: {err}");
+                let message = if self.stealth {
+                    "Stealth is not available here: the overlay may show up in screen captures"
+                } else {
+                    "Could not make the overlay visible to screen captures"
+                };
+                self.show_notice(message.to_string(), true)
+            }
             Msg::WindowFocused(focused) => {
                 self.window_focused = focused;
                 if !focused {
@@ -1818,6 +1953,12 @@ impl Application for PlumeApp {
             }
             Msg::PointerLeft => {
                 self.pointer_inside = false;
+                if self.dragging && self.compositor == CompositorKind::LumeComp {
+                    // The compositor let go of the move without a release here (the session got
+                    // locked): the overlay is wherever it left it.
+                    self.dragging = false;
+                    return self.fetch_position(false);
+                }
                 if self.dragging || self.resizing || !self.visible || !self.expanded || self.ghost {
                     return Task::none();
                 }
@@ -2069,6 +2210,69 @@ fn resolve_hyprland_signature() -> Option<String> {
     None
 }
 
+/// Keeps the `lume_plume` layer out of screen captures (`enabled`) or lets it in.
+///
+/// On `lume-comp` it is asked on `link`, kept open: that lasts as long as the connection does,
+/// so it ends with this process. A broken connection is opened again once.
+async fn apply_stealth(
+    compositor: CompositorKind,
+    enabled: bool,
+    link: &tokio::sync::Mutex<Option<lume_wm::lume_comp::Connection>>,
+) -> Result<(), String> {
+    match compositor {
+        CompositorKind::LumeComp => {
+            let action = || lume_wm::WmAction::SetLayerCaptureHidden {
+                namespace: NAMESPACE.to_string(),
+                hidden: enabled,
+            };
+            let mut link = link.lock().await;
+            if let Some(conn) = link.as_mut() {
+                match conn.send_action(action()).await {
+                    Ok(()) => return Ok(()),
+                    // Refused: asking again on another connection changes nothing.
+                    Err(err) if err.kind() == std::io::ErrorKind::Other => {
+                        return Err(format!("lume-comp: {err}"));
+                    }
+                    Err(err) => log::warn!("lume-comp connection lost: {err}"),
+                }
+            }
+            *link = None;
+            let mut conn = lume_wm::lume_comp::Connection::open()
+                .await
+                .map_err(|err| format!("lume-comp: {err}"))?;
+            let res = conn.send_action(action()).await.map_err(|err| format!("lume-comp: {err}"));
+            *link = Some(conn);
+            res
+        }
+        CompositorKind::Hyprland => {
+            apply_hyprland_stealth(enabled).await;
+            Ok(())
+        }
+        CompositorKind::Unknown => Err("no known compositor to ask".to_string()),
+    }
+}
+
+/// Opens the connection to lume-comp again after it was lost, asks again for the stealth that
+/// went with it, and reads the Plume's place on it.
+async fn relink(
+    link: &mut Option<lume_wm::lume_comp::Connection>,
+    stealth: bool,
+) -> std::io::Result<lume_wm::WmLayerGeometry> {
+    let mut conn = lume_wm::lume_comp::Connection::open().await?;
+    if stealth {
+        let hide = lume_wm::WmAction::SetLayerCaptureHidden {
+            namespace: NAMESPACE.to_string(),
+            hidden: true,
+        };
+        if let Err(err) = conn.send_action(hide).await {
+            log::warn!("lume-comp: stealth not asked for again: {err}");
+        }
+    }
+    let geometry = conn.layer_geometry(NAMESPACE).await;
+    *link = Some(conn);
+    geometry
+}
+
 /// Toggles Hyprland's `no_screen_share` layer rule for `lume_plume` in-place via Lua IPC
 /// so Stealth <-> Visible changes never destroy or recreate the Wayland surface.
 async fn apply_hyprland_stealth(enabled: bool) {
@@ -2115,8 +2319,22 @@ fn query_hyprland_cursor_pos() -> Option<(i32, i32)> {
     Some((x, y))
 }
 
-/// Queries the active Hyprland monitor's logical `(width, height)` for centering & drag clamping.
-fn query_active_monitor_logical_size() -> (i32, i32) {
+/// Logical `(width, height)` of the focused output, for centering & drag clamping.
+fn query_active_monitor_logical_size(compositor: CompositorKind) -> (i32, i32) {
+    let fallback = (1920, 1080);
+    match compositor {
+        CompositorKind::LumeComp => lume_wm::lume_comp::snapshot_blocking()
+            .ok()
+            .and_then(|state| state.focused_output_ref().map(lume_wm::WmOutput::logical_size))
+            .map(|(w, h)| ((w.round() as i32).max(640), (h.round() as i32).max(480)))
+            .unwrap_or(fallback),
+        CompositorKind::Hyprland => query_hyprland_monitor_logical_size(),
+        CompositorKind::Unknown => fallback,
+    }
+}
+
+/// Queries the active Hyprland monitor's logical `(width, height)`.
+fn query_hyprland_monitor_logical_size() -> (i32, i32) {
     let fallback = (1920, 1080);
     let mut cmd = Command::new("hyprctl");
     if let Some(sig) = resolve_hyprland_signature() {
