@@ -471,6 +471,9 @@ pub struct Morph {
     /// A new window that is not yet in step with the display: it waits there,
     /// the bar's very pill.
     warming: bool,
+    /// How far the last frame moved it on, in seconds (0 when it did not):
+    /// for the trace, so the studio can step its own by the same.
+    stepped: f32,
 }
 
 impl Morph {
@@ -491,6 +494,7 @@ impl Morph {
             frame: None,
             frames: 0,
             warming: true,
+            stepped: 0.0,
         };
         morph.reopen(w, y);
         morph
@@ -604,6 +608,7 @@ impl Morph {
         }
         self.frame = Some(now);
         self.frames = self.frames.saturating_add(1);
+        self.stepped = 0.0;
         if self.warming {
             let in_step = before.is_some_and(|b| now.saturating_duration_since(b).as_secs_f32() >= 0.75 * pace::period());
             self.warming = !((self.frames > SEEN && in_step) || self.frames >= SET_OFF_AT_MOST);
@@ -616,6 +621,7 @@ impl Morph {
             self.land();
         } else if travelling && !self.warming {
             let dt = self.clock.step(now);
+            self.stepped = dt;
             let [w, h, r, y, p] = self.phase().drives;
             self.w.step(dt, w);
             self.h.step(dt, h);
@@ -642,6 +648,11 @@ impl Morph {
             self.clock.stop();
         }
         told
+    }
+
+    /// How far the last frame moved it on, in seconds.
+    pub(super) fn stepped(&self) -> f32 {
+        self.stepped
     }
 
     /// Close enough to the pill to hand over to it.

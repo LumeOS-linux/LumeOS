@@ -849,7 +849,14 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
                 let shape = morph.shape(open.height);
                 trace::mark(
                     "frame",
-                    format_args!("{:.3} p={:.4} w={:.2} h={:.2} told={told:?}", trace::ms(*now), shape.p, shape.w, shape.h),
+                    format_args!(
+                        "{:.3} p={:.4} w={:.2} h={:.2} told={told:?} dt={:.6}",
+                        trace::ms(*now),
+                        shape.p,
+                        shape.w,
+                        shape.h,
+                        morph.stepped()
+                    ),
                 );
                 if matches!(told, Some(Told::Settled | Told::Collapsed)) || !morph.is_moving() {
                     trace::flush();

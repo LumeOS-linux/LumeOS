@@ -242,7 +242,14 @@ impl<M: Clone> PillGrow<'_, M> {
             let shape = morph.shape(content);
             super::trace::mark(
                 "pill",
-                format_args!("{:.3} p={:.4} w={:.2} h={:.2} told={told:?}", super::trace::ms(now), shape.p, shape.w, shape.h),
+                format_args!(
+                    "{:.3} p={:.4} w={:.2} h={:.2} told={told:?} dt={:.6}",
+                    super::trace::ms(now),
+                    shape.p,
+                    shape.w,
+                    shape.h,
+                    morph.stepped()
+                ),
             );
         }
         match told {

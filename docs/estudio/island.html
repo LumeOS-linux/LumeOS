@@ -308,6 +308,14 @@ const VARIANTS=[
       pill:{response:0.40,damping:0.84}}},
 ];
 
+/* Feel::pill: the bar's pill growing out of the handle, with [island.pill]'s spring */
+function pillFeel(v){
+  const pf=feelOf(); const ps=new Section(v.t.pill||{}); const base=feelTuned(v.t);
+  const drv=Drive.spring(ps.f32('response',0.26),ps.f32('damping',1));
+  pf.open=new Phase([drv,drv,drv,drv,Drive.spring(f(f(ps.f32('response',0.26))*f(0.8)),1)]);
+  pf.close_dormant=pf.open; pf.close=pf.open; pf.stretch=base.stretch*0.5; pf.pill_out=0.3; pf.content_in=[0.45,1.0];
+  return pf;}
+
 /* ════════════════ Scenes ════════════════ */
 const MEDIA_PILL={w:224,h:32,r:14,y:0,dx:0};      // the bar's pill with media (notch: bottom radius 14)
 const DORMANT={w:54,h:8,r:7,y:0,dx:0};            // Pill::dormant(notch)
@@ -377,10 +385,7 @@ class Player{
       const on=what==='media-on';
       if(V){this.rest=on?MEDIA_PILL:DORMANT;this.pillKind=on?'mp':null;this.morph=null;return}
       // Proposal: the pill grows out of the handle with [island.pill]'s spring, the media fading in.
-      const pf=feelOf(); const ps=new Section(this.v.t.pill||{});
-      const drv=Drive.spring(ps.f32('response',0.26),ps.f32('damping',1));
-      pf.open=new Phase([drv,drv,drv,drv,Drive.spring(f(ps.f32('response',0.26)*f(0.8)),1)]);
-      pf.close_dormant=pf.open; pf.close=pf.open; pf.stretch=f.stretch*0.5; pf.pill_out=0.3; pf.content_in=[0.45,1.0];
+      const pf=pillFeel(this.v);
       if(on){this.islKind='mp';this.pillKind=null;this.morph=new Morph(DORMANT,MEDIA_PILL.w,0,pf);this.morph.r.head(MEDIA_PILL.r);this.morph.r.wait(0);this.pillMorph=true;this.contentH=MEDIA_PILL.h}
       else{this.morph.close(DORMANT);}
     }
@@ -524,6 +529,21 @@ function traceDump(){
   for(let i=0;i<2000&&!pl.done;i++){pl.tick();const m=pl.morph;
     if(m){const ch=pl.islKind==='mp'?MEDIA_PILL.h:heights[pl.islKind].h;const sh=m.shape(ch);rows.push([pl.frame,+(pl.t).toFixed(3),m.stage,+sh.p.toFixed(5),+sh.w.toFixed(4),+sh.h.toFixed(4),+sh.r.toFixed(4)])}}
   const pre=document.createElement('pre');pre.id='trace';pre.textContent=JSON.stringify({hz:HZ,pill_w:MEDIA_PILL.w,heights,rows});document.body.appendChild(pre);}
+/* ?replay&v=B&pill_w=&live_h=&eps=open:t/dt,t/dt…;close:…;grow:…;back:…
+   Each episode stepped by the very frames a real run moved on (LUME_ISLAND_TRACE's t in ms and dt in s): on a display
+   that drops frames the bar's FrameClock steps by more than one refresh, and this steps by the same. */
+function replayDump(){
+  const v=VARIANTS.find(x=>x.id===params.get('v'))||VARIANTS[0]; const out=[];
+  for(const ep of params.get('eps').split(';')){
+    const [kind,list]=ep.split(':'); const frames=list.split(',').map(x=>x.split('/').map(Number));
+    let m,ch;
+    if(kind==='open'||kind==='close'){ch=heights.live.h;m=new Morph(measured(MEDIA_PILL),WIDTHS.live,0,feelTuned(v.t));
+      if(kind==='close'){let n=0;while(m.travelling()&&n++<900)m.advance(n*PERIOD,PERIOD,ch);m.close(measured(MEDIA_PILL));}}
+    else{ch=MEDIA_PILL.h;m=new Morph(DORMANT,MEDIA_PILL.w,0,pillFeel(v));m.r.head(MEDIA_PILL.r);m.r.wait(0);
+      if(kind==='back'){let n=0;while(m.travelling()&&n++<900)m.advance(n*PERIOD,PERIOD,ch);m.close(DORMANT);}}
+    out.push(frames.map(([t,dt])=>{const told=m.advance(t/1000,f(dt),ch);const sh=m.shape(ch);
+      return[+sh.p.toFixed(5),+sh.w.toFixed(4),+sh.h.toFixed(4),told]}));}
+  const pre=document.createElement('pre');pre.id='trace';pre.textContent=JSON.stringify(out);document.body.appendChild(pre);}
 function statsDump(){
   const pre=document.createElement('pre');pre.id='stats';
   pre.textContent=JSON.stringify({pill_w:MEDIA_PILL.w,heights,stats:Object.fromEntries(VARIANTS.map(v=>[v.id,stats(v)]))});document.body.appendChild(pre);}
@@ -531,6 +551,7 @@ function init(){
   measure();
   if(CAPTURE){capture();return}
   if(params.has('trace')){traceDump();return}
+  if(params.has('replay')){replayDump();return}
   if(params.has('stats')){statsDump();return}
   const sc=$('#scenes');for(const s of SCENES){const b=document.createElement('button');b.textContent=s.name;b.className=s===scene?'on':'';
     b.onclick=()=>{scene=s;[...sc.children].forEach(x=>x.className='');b.className='on';$('#note').innerHTML=s.hint;playAll()};sc.appendChild(b)}
