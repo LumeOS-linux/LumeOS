@@ -20,6 +20,7 @@ mod demo;
 mod harness;
 mod icons;
 mod instance;
+mod lang;
 mod look;
 mod profile;
 mod pages;

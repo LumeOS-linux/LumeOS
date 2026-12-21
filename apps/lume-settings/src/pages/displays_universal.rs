@@ -1,46 +1,67 @@
-//! Displays > Android Devices: where the phone and the tablet sit around the
+//! Displays > Android Devices: where the phone and the tablet touch the
 //! screens for Universal Control (the desktop mouse and keyboard go on to the
-//! device past a stretch of a screen edge), like macOS's Arrange.
+//! device past a stretch of a screen edge), like macOS's Arrange, in the look
+//! chosen in the F66 preview («B · Mesa com ponte»).
 //!
-//! The live layout is drawn with each device as a small tile beyond its
-//! stretch. A tile is dragged to any free edge and slid along it; dropped
-//! back in the tray it is unlinked. Every change is checked (no edge where
-//! another monitor continues, no overlap with another device), written to
-//! `~/.config/lume-connect/universal.json` at once and `lumed` is told
-//! (SIGHUP): a device slid along its edge keeps its session.
+//! The live layout is drawn with `art`: the screens with their wallpaper,
+//! each device in vector at its panel's proportion, and one capsule per
+//! stretch («área») with a bridge to its device. A device may touch several
+//! edges of several screens:
+//! - drag a device from the tray to an edge to place it; dragging a placed
+//!   device's body to an edge replaces all its areas by that one (with Undo),
+//!   and dropping it in the tray unlinks it;
+//! - add an area with «＋ área» on the selected device (the free edges turn
+//!   dashed: click one) or by pulling a puller on its side to another edge;
+//! - drag a capsule along its edge (or on to another free edge), drag its
+//!   ends to stretch it, and remove it with its ×; the last one unlinks.
 //!
-//! Devices come from three places: the file, the USB cable (`adb devices`,
-//! the only transport Universal Control drives today) and the paired Lume
-//! Connect peers (`lume-devices.json`). A paired device not on the cable is
-//! shown but cannot be placed until it is plugged in once (its adb serial is
-//! what the file keys on).
+//! Every change is checked (no edge where another monitor continues, no
+//! overlap with another area), written to `~/.config/lume-connect/universal.json`
+//! at once and `lumed` is told (SIGHUP).
+//!
+//! Devices come from the file, the USB cable (`adb devices`, the only
+//! transport Universal Control drives today) and the paired Lume Connect
+//! peers (`lume-devices.json`). A device in the file is matched to its peer
+//! by the peer's id (`peer`, written the first time cable and pairing meet),
+//! then by serial, and by name only as a last resort. The state of each
+//! session (paused while the device is a Sidecar screen, …) comes from
+//! lume-universal's `state.json`.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::rc::Rc;
+use std::time::{Duration, SystemTime};
 
 use cosmic::Element;
-use cosmic::iced::alignment::{Horizontal, Vertical};
+use cosmic::iced::alignment::Horizontal;
 use cosmic::iced::font::Weight;
-use cosmic::iced::widget::canvas::{self, Action, Canvas, Frame, Geometry, Path, Stroke};
-use cosmic::iced::{Alignment, Color, Event, Length, Pixels, Point, Rectangle, Size, Task, mouse};
+use cosmic::iced::widget::canvas::{self, Action, Canvas, Frame, Geometry, Stroke};
+use cosmic::iced::{Alignment, Color, Event, Length, Point, Rectangle, Size, Task, Vector, mouse};
 use cosmic::widget;
 use lume_shell_core::hypr;
-use lume_shell_core::universal::{self as uni, Config, Device, Edge, MIN_SPAN_PCT, Mode, Refusal};
+use lume_shell_core::universal::{
+    self as uni, Config, Device, Edge, MIN_SPAN_PCT, Mode, Refusal, UniState,
+};
 
+use super::art::{self, Cap, Face, Glyph, Kind, Palette, Pass, Wall};
 use crate::demo::Drawn;
+use crate::lang::{pt, tr};
 use crate::look::Look;
-use crate::widgets::{self, card, row, slider, switch, text};
+use crate::widgets::{self, card, row, switch, text};
 
-const CANVAS_H: f32 = 340.0;
-const TRAY_H: f32 = 72.0;
-/// Room around the screens for the tiles (sides, top and bottom).
-const PAD_X: f32 = 72.0;
-const PAD_Y: f32 = 50.0;
-/// How near (canvas px) an edge a tile must be dropped to snap to it.
-const SNAP: f32 = 70.0;
-/// Stretch a device gets when first placed, in 0..1 of the edge.
+/// The table (screens and devices) and, under it, the tray.
+const CANVAS_H: f32 = 480.0;
+const TRAY_H: f32 = 152.0;
+/// How near (canvas px) an edge a device or a puller must be dropped.
+const SNAP: f32 = 60.0;
+/// Stretch an area gets when first placed, in 0..1 of the edge.
 const FIRST_LEN: f64 = 0.5;
+/// Stretch an area gets when added with «＋ área» or a puller.
+const ADD_LEN: f64 = 0.4;
+/// How long Undo stays after a device's areas were replaced.
+const UNDO_SECS: u64 = 6;
 
 /// A device on the USB cable.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,56 +70,218 @@ pub struct Usb {
     pub model: String,
     /// Android's device name (Settings > About), `model` when unset.
     pub name: String,
+    /// The panel in px (`wm size`), portrait or not as the device says.
+    pub panel: Option<(u32, u32)>,
 }
 
 /// A paired Lume Connect peer that is online.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Peer {
+    /// The pairing's `device_id` (what `peer` in the file keys on).
+    pub id: String,
     pub name: String,
     pub tablet: bool,
 }
+
+/// An area: `(output, edge, start, end)`, start and end in 0..1.
+pub type At = (String, Edge, f64, f64);
 
 #[derive(Debug, Clone)]
 pub enum Msg {
     Found(Vec<Usb>, Vec<Peer>),
     Rescan,
-    Place { serial: String, name: String, output: String, edge: Edge, start: f64, end: f64 },
+    /// lume-universal's `state.json` may have changed.
+    Tick,
+    /// The device's only area: replaces all it had (a body dragged to an edge).
+    Place {
+        serial: String,
+        name: String,
+        peer: Option<String>,
+        at: At,
+    },
+    /// One more area.
+    Add {
+        serial: String,
+        name: String,
+        peer: Option<String>,
+        at: At,
+    },
+    /// Area `idx` moved or stretched.
+    Move {
+        serial: String,
+        idx: usize,
+        at: At,
+    },
+    /// Area `idx` removed (the last one unlinks the device).
+    Remove {
+        serial: String,
+        idx: usize,
+    },
     Unplace(String),
+    Undo,
+    UndoGone(u64),
     Enabled(String, bool),
-    Length(String, f32),
-    LengthDone,
 }
 
-/// One tile: a device that can be (or is) placed.
+/// What the page says about a device's state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Status {
+    pub text: String,
+    /// The short form, for the tray's cards.
+    pub short: String,
+    pub glyph: Glyph,
+    pub tone: Tone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Accent,
+    Subtle,
+    Warn,
+    Danger,
+}
+
+/// One device that can be (or is) placed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tile {
     /// adb serial; `None`: paired but never seen on the cable.
     serial: Option<String>,
+    /// The pairing's id, when it is paired.
+    peer: Option<String>,
     name: String,
-    tablet: bool,
+    kind: Kind,
+    panel: (u32, u32),
     paired: bool,
     on_cable: bool,
-    /// `(output, edge, start, end)` with start/end in 0..1.
-    at: Option<(String, Edge, f64, f64)>,
+    links: Vec<At>,
     enabled: bool,
+    /// lume-universal's word on it.
+    state: Option<UniState>,
+    detail: String,
+}
+
+impl Tile {
+    fn face(&self) -> Face {
+        match self.state {
+            Some(UniState::PausedSidecar) => Face::Sidecar,
+            _ if self.serial.is_none() || !self.enabled => Face::Dim,
+            _ => Face::Live,
+        }
+    }
+
+    fn paused(&self) -> bool {
+        self.state == Some(UniState::PausedSidecar) || !self.enabled
+    }
+
+    fn status(&self) -> Status {
+        let s = |text: String, short: &str, glyph, tone| Status {
+            text,
+            short: short.into(),
+            glyph,
+            tone,
+        };
+        if self.state == Some(UniState::PausedSidecar) {
+            return s(
+                tr(
+                    "Em Sidecar: controle universal pausado",
+                    "In Sidecar: Universal Control paused",
+                )
+                .into(),
+                tr("Em Sidecar · pausado", "In Sidecar · paused"),
+                Glyph::Pause,
+                Tone::Warn,
+            );
+        }
+        if self.state == Some(UniState::Error) {
+            let why = if self.detail.is_empty() {
+                tr("erro", "error").to_string()
+            } else {
+                self.detail.clone()
+            };
+            return s(
+                format!("{}: {why}", tr("Erro", "Error")),
+                tr("Erro", "Error"),
+                Glyph::Off,
+                Tone::Danger,
+            );
+        }
+        if self.serial.is_none() {
+            return s(
+                tr(
+                    "Pareado · ligue no cabo uma vez",
+                    "Paired · plug it in once",
+                )
+                .into(),
+                tr("Pareado", "Paired"),
+                Glyph::Paired,
+                Tone::Subtle,
+            );
+        }
+        if !self.enabled {
+            return s(
+                tr("Controle universal desligado", "Universal Control off").into(),
+                tr("Desligado", "Off"),
+                Glyph::Off,
+                Tone::Subtle,
+            );
+        }
+        if !self.on_cable {
+            return s(
+                tr("Fora do cabo", "Not on the cable").into(),
+                tr("Fora do cabo", "Unplugged"),
+                Glyph::Usb,
+                Tone::Subtle,
+            );
+        }
+        // `adb` lists a wireless device as `ip:port` or by its mDNS service name.
+        let wireless = self
+            .serial
+            .as_deref()
+            .is_some_and(|s| s.contains(':') || s.contains("._adb-tls"));
+        let (via, glyph) = if wireless {
+            ("Wi-Fi", Glyph::Wifi)
+        } else {
+            (tr("No cabo", "On the cable"), Glyph::Usb)
+        };
+        let text = if self.links.is_empty() {
+            format!(
+                "{via} · {}",
+                tr("arraste até uma borda", "drag it to an edge")
+            )
+        } else if self.state == Some(UniState::Idle) && self.detail == "linking" {
+            format!("{via} · {}", tr("conectando…", "connecting…"))
+        } else {
+            format!("{via} · {}", tr("pronto", "ready"))
+        };
+        s(text, via, glyph, Tone::Accent)
+    }
 }
 
 pub struct Devices {
     cfg: Config,
     usb: Vec<Usb>,
     peers: Vec<Peer>,
+    state: uni::State,
+    state_seen: Option<SystemTime>,
     scanning: bool,
     /// What the last change did (`true`: refused or failed).
     note: Option<(bool, String)>,
-    /// A stretch length being dragged on a slider: `(serial, % of the edge)`.
-    length: Option<(String, f32)>,
     /// `universal.json` could not be read: nothing is written over it.
     unreadable: Option<String>,
+    /// A device's areas before they were replaced: `(generation, serial, areas)`.
+    undo: Option<(u64, String, Vec<uni::Link>)>,
+    undo_gen: u64,
+    /// What the pointer holds and what is selected, shared by both canvases.
+    hand: Shared,
 }
 
 /// A device's name in a message: its serial when it has none.
 fn shown(d: &Device) -> &str {
-    if d.name.trim().is_empty() { &d.serial } else { &d.name }
+    if d.name.trim().is_empty() {
+        &d.serial
+    } else {
+        &d.name
+    }
 }
 
 fn same_name(a: &str, b: &str) -> bool {
@@ -107,13 +290,43 @@ fn same_name(a: &str, b: &str) -> bool {
 }
 
 fn adb() -> PathBuf {
-    std::env::var_os("LUME_ADB").map(PathBuf::from).unwrap_or_else(|| "adb".into())
+    std::env::var_os("LUME_ADB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "adb".into())
 }
 
-/// `adb devices -l`, USB transports only, with each device's name. Read
-/// only: nothing is changed on a device.
+fn adb_shell(serial: &str, args: &[&str]) -> Option<String> {
+    Command::new("timeout")
+        .args(["3"])
+        .arg(adb())
+        .args(["-s", serial, "shell"])
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// `wm size`'s physical size: "Physical size: 1440x3088".
+fn parse_wm_size(out: &str) -> Option<(u32, u32)> {
+    let line = out.lines().find(|l| l.starts_with("Physical size:"))?;
+    let (w, h) = line
+        .trim_start_matches("Physical size:")
+        .trim()
+        .split_once('x')?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+/// `adb devices -l`, USB transports only, with each device's name and
+/// panel. Read only: nothing is changed on a device.
 fn scan_usb() -> Vec<Usb> {
-    let Ok(out) = Command::new(adb()).args(["devices", "-l"]).stdin(Stdio::null()).stderr(Stdio::null()).output() else {
+    let Ok(out) = Command::new(adb())
+        .args(["devices", "-l"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
         return Vec::new();
     };
     let mut found = Vec::new();
@@ -131,18 +344,18 @@ fn scan_usb() -> Vec<Usb> {
             .find_map(|p| p.strip_prefix("model:"))
             .unwrap_or(serial)
             .replace('_', " ");
-        let name = Command::new("timeout")
-            .args(["3"])
-            .arg(adb())
-            .args(["-s", serial, "shell", "settings", "get", "global", "device_name"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        let name = adb_shell(serial, &["settings", "get", "global", "device_name"])
             .filter(|n| !n.is_empty() && n != "null")
             .unwrap_or_else(|| model.clone());
-        found.push(Usb { serial: serial.into(), model, name });
+        let panel = adb_shell(serial, &["wm", "size"])
+            .as_deref()
+            .and_then(parse_wm_size);
+        found.push(Usb {
+            serial: serial.into(),
+            model,
+            name,
+            panel,
+        });
     }
     found
 }
@@ -165,13 +378,113 @@ fn read_peers() -> Vec<Peer> {
         .flatten()
         .filter(|p| p.get("device_id").and_then(|s| s.as_str()) != Some(local))
         .filter_map(|p| {
-            let name = p.get("name").and_then(|s| s.as_str()).filter(|s| !s.is_empty())?;
+            let name = p
+                .get("name")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())?;
             let role = p.get("role").and_then(|s| s.as_str()).unwrap_or("");
             let id = p.get("device_id").and_then(|s| s.as_str()).unwrap_or("");
-            let tablet = [role, id, name].iter().any(|s| s.to_lowercase().contains("tab"));
-            Some(Peer { name: name.into(), tablet })
+            let tablet = [role, id, name]
+                .iter()
+                .any(|s| s.to_lowercase().contains("tab"));
+            Some(Peer {
+                id: id.into(),
+                name: name.into(),
+                tablet,
+            })
         })
         .collect()
+}
+
+/// A panel for a model that did not say (`wm size` failed), else a common one.
+fn panel_of(model: &str, tablet: bool) -> (u32, u32) {
+    let m = model.to_uppercase().replace([' ', '_'], "-");
+    const KNOWN: &[(&str, (u32, u32))] = &[
+        ("SM-S908", (1440, 3088)), // Galaxy S22 Ultra
+        ("SM-S918", (1440, 3088)), // S23 Ultra
+        ("SM-S928", (1440, 3120)), // S24 Ultra
+        ("SM-S901", (1080, 2340)), // S22
+        ("SM-T73", (2560, 1600)),  // Tab S7 FE
+        ("SM-T97", (2800, 1752)),  // Tab S7+
+        ("SM-T87", (2560, 1600)),  // Tab S7
+        ("SM-X70", (2560, 1600)),  // Tab S8
+        ("SM-T22", (1340, 800)),   // Tab A7 Lite
+    ];
+    KNOWN
+        .iter()
+        .find(|(k, _)| m.starts_with(k))
+        .map(|&(_, p)| p)
+        .unwrap_or(if tablet { (2560, 1600) } else { (1080, 2400) })
+}
+
+/// A tablet's panel is near 16:10; a phone's is long.
+fn kind_of(panel: (u32, u32), hint_tablet: bool) -> Kind {
+    let (l, s) = (
+        panel.0.max(panel.1) as f32,
+        panel.0.min(panel.1).max(1) as f32,
+    );
+    if l / s < 1.8 || (hint_tablet && l / s < 2.0) {
+        Kind::Tablet
+    } else {
+        Kind::Phone
+    }
+}
+
+fn link_at(l: &uni::Link) -> Option<At> {
+    Some((l.output.clone(), l.edge()?, l.stretch()?.0, l.stretch()?.1))
+}
+
+/// `at` (0..1, already on the grid) as the file keeps it: % in tenths.
+fn new_link(at: &At) -> uni::Link {
+    let (output, edge, a, b) = at;
+    let pct = |v: f64| (v * 1000.0).round() / 10.0;
+    uni::Link::new(output, *edge, pct(*a), pct(*b))
+}
+
+/// Whose areas count as free for a change.
+#[derive(Clone, Copy)]
+enum Room {
+    /// None: all the device's areas stay where they are (adding one).
+    Keep,
+    /// Its area `i` moves.
+    Moving(usize),
+    /// All of them go (the device's only area now).
+    Replace,
+}
+
+fn edge_word(e: Edge) -> &'static str {
+    match e {
+        Edge::Left => tr("esquerda", "left"),
+        Edge::Right => tr("direita", "right"),
+        Edge::Top => tr("de cima", "top"),
+        Edge::Bottom => tr("de baixo", "bottom"),
+    }
+}
+
+/// A screen's name for messages and rows.
+fn screen_of(monitors: &[hypr::Monitor], output: &str) -> String {
+    monitors
+        .iter()
+        .find(|m| m.name == output)
+        .map(|m| art::screen_name(&m.name, &m.make, &m.model, pt()))
+        .unwrap_or_else(|| output.to_string())
+}
+
+fn where_of(monitors: &[hypr::Monitor], (out, e, a, b): &At) -> String {
+    let (a, b) = (a * 100.0, b * 100.0);
+    if pt() {
+        format!(
+            "{}, borda {} ({a:.0}–{b:.0} %)",
+            screen_of(monitors, out),
+            edge_word(*e)
+        )
+    } else {
+        format!(
+            "{}, {} edge ({a:.0}–{b:.0} %)",
+            screen_of(monitors, out),
+            edge_word(*e)
+        )
+    }
 }
 
 impl Devices {
@@ -180,13 +493,33 @@ impl Devices {
             cfg: Config::default(),
             usb: Vec::new(),
             peers: Vec::new(),
+            state: uni::State::default(),
+            state_seen: None,
             scanning: false,
             note: None,
-            length: None,
             unreadable: None,
+            undo: None,
+            undo_gen: 0,
+            hand: Shared::default(),
         };
         d.reload();
         d
+    }
+
+    /// Selects as a click would (for the harness's pictures).
+    #[cfg(test)]
+    pub(crate) fn pick(
+        &self,
+        device: Option<&str>,
+        link: Option<(&str, usize)>,
+        adding: Option<&str>,
+    ) {
+        let mut h = self.hand.0.borrow_mut();
+        h.pick = Pick {
+            device: device.map(Into::into),
+            link: link.map(|(s, i)| (s.into(), i)),
+            adding: adding.map(Into::into),
+        };
     }
 
     /// Reads the file again. Unreadable: what was shown stays, writing stops,
@@ -201,22 +534,55 @@ impl Devices {
                 }
             }
             Err(e) => {
-                let why = format!("Could not read {}: {e}. Fix or remove it; nothing is saved meanwhile.", path.display());
+                let why = if pt() {
+                    format!(
+                        "Não deu para ler {}: {e}. Conserte ou apague o arquivo; nada é gravado enquanto isso.",
+                        path.display()
+                    )
+                } else {
+                    format!(
+                        "Could not read {}: {e}. Fix or remove it; nothing is saved meanwhile.",
+                        path.display()
+                    )
+                };
                 self.note = Some((true, why.clone()));
                 self.unreadable = Some(why);
             }
         }
     }
 
+    /// lume-universal's state, when its file changed.
+    fn read_state(&mut self) -> bool {
+        let seen = std::fs::metadata(uni::state_path())
+            .and_then(|m| m.modified())
+            .ok();
+        if seen == self.state_seen && seen.is_some() {
+            // `lumed` leaves the file behind when it dies: what it said ends.
+            if self.state.devices.is_empty() || self.state.current() {
+                return false;
+            }
+            self.state = uni::State::default();
+            return true;
+        }
+        self.state_seen = seen;
+        let next = uni::State::read();
+        let changed = next != self.state;
+        self.state = next;
+        changed
+    }
+
     /// Re-reads the file and looks for devices (off the UI thread).
     pub fn scan(&mut self) -> Task<Msg> {
         self.reload();
+        self.read_state();
         if self.scanning {
             return Task::none();
         }
         self.scanning = true;
         Task::future(async {
-            let (usb, peers) = tokio::task::spawn_blocking(|| (scan_usb(), read_peers())).await.unwrap_or_default();
+            let (usb, peers) = tokio::task::spawn_blocking(|| (scan_usb(), read_peers()))
+                .await
+                .unwrap_or_default();
             Msg::Found(usb, peers)
         })
     }
@@ -224,7 +590,13 @@ impl Devices {
     pub fn tiles(&self) -> Vec<Tile> {
         let mut tiles = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
-        let peer_of = |names: &[&str]| self.peers.iter().find(|p| names.iter().any(|n| same_name(&p.name, n)));
+        let by_id = |id: &str| self.peers.iter().find(|p| !id.is_empty() && p.id == id);
+        let by_name = |names: &[&str]| {
+            self.peers
+                .iter()
+                .find(|p| names.iter().any(|n| same_name(&p.name, n)))
+        };
+        let state_of = |serial: &str| self.state.devices.iter().find(|s| s.serial == serial);
         for d in &self.cfg.devices {
             // Sidecar (the device as a screen) is lume-sidecar's.
             if d.mode == Mode::Sidecar || !seen.insert(d.serial.as_str()) {
@@ -235,80 +607,154 @@ impl Devices {
             if let Some(u) = usb {
                 names.extend([u.name.as_str(), u.model.as_str()]);
             }
-            let peer = peer_of(&names);
+            let peer = d.peer().and_then(by_id).or_else(|| by_name(&names));
             let name = peer
                 .map(|p| p.name.clone())
                 .or_else(|| (!d.name.is_empty()).then(|| d.name.clone()))
                 .or_else(|| usb.map(|u| u.name.clone()))
                 .unwrap_or_else(|| d.serial.clone());
-            let tablet = peer.is_some_and(|p| p.tablet) || name.to_lowercase().contains("tab");
+            let hint = peer.is_some_and(|p| p.tablet) || name.to_lowercase().contains("tab");
+            let panel = usb
+                .and_then(|u| u.panel)
+                .unwrap_or_else(|| panel_of(usb.map_or("", |u| u.model.as_str()), hint));
+            let st = state_of(&d.serial);
             tiles.push(Tile {
                 serial: Some(d.serial.clone()),
+                peer: peer
+                    .map(|p| p.id.clone())
+                    .or_else(|| d.peer().map(str::to_string)),
                 name,
-                tablet,
+                kind: kind_of(panel, hint),
+                panel,
                 paired: peer.is_some(),
                 on_cable: usb.is_some(),
-                at: d.links.first().and_then(|l| l.edge().zip(l.stretch()).map(|(e, (a, b))| (l.output.clone(), e, a, b))),
+                links: d.links.iter().filter_map(link_at).collect(),
                 enabled: d.mode == Mode::Universal,
+                state: st.map(|s| s.state),
+                detail: st.map(|s| s.detail.clone()).unwrap_or_default(),
             });
         }
         for u in &self.usb {
             if !seen.insert(u.serial.as_str()) {
                 continue;
             }
-            let peer = peer_of(&[u.name.as_str(), u.model.as_str()]);
-            let name = peer.map(|p| p.name.clone()).unwrap_or_else(|| u.name.clone());
+            let peer = by_name(&[u.name.as_str(), u.model.as_str()]);
+            let name = peer
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| u.name.clone());
+            let hint = peer.is_some_and(|p| p.tablet) || name.to_lowercase().contains("tab");
+            let panel = u.panel.unwrap_or_else(|| panel_of(&u.model, hint));
             tiles.push(Tile {
                 serial: Some(u.serial.clone()),
-                tablet: peer.is_some_and(|p| p.tablet) || name.to_lowercase().contains("tab"),
+                peer: peer.map(|p| p.id.clone()),
+                kind: kind_of(panel, hint),
+                panel,
                 name,
                 paired: peer.is_some(),
                 on_cable: true,
-                at: None,
+                links: Vec::new(),
                 enabled: true,
+                state: None,
+                detail: String::new(),
             });
         }
         for p in &self.peers {
-            if tiles.iter().any(|t| same_name(&t.name, &p.name)) {
+            // Already a tile: by the pairing's id first, the name last.
+            if tiles
+                .iter()
+                .any(|t| t.peer.as_deref() == Some(p.id.as_str()) && !p.id.is_empty())
+                || tiles.iter().any(|t| same_name(&t.name, &p.name))
+            {
                 continue;
             }
+            let panel = panel_of("", p.tablet);
             tiles.push(Tile {
                 serial: None,
+                peer: Some(p.id.clone()),
                 name: p.name.clone(),
-                tablet: p.tablet,
+                kind: kind_of(panel, p.tablet),
+                panel,
                 paired: true,
                 on_cable: false,
-                at: None,
+                links: Vec::new(),
                 enabled: false,
+                state: None,
+                detail: String::new(),
             });
         }
         tiles
     }
 
+    fn refusal(&self, why: Refusal, next: &Config) -> String {
+        match why {
+            Refusal::BadStretch => {
+                if pt() {
+                    format!("A área precisa ter pelo menos {MIN_SPAN_PCT:.0} % da borda.")
+                } else {
+                    format!("The stretch must be at least {MIN_SPAN_PCT:.0} % of the edge.")
+                }
+            }
+            Refusal::SharedEdge => tr(
+                "Outra tela continua ali: o ponteiro já vai para ela.",
+                "Another display continues there: the pointer goes on to it.",
+            )
+            .into(),
+            Refusal::Taken(other) => {
+                let name = next
+                    .devices
+                    .iter()
+                    .find(|d| d.serial == other)
+                    .map_or(other.clone(), |d| shown(d).into());
+                if pt() {
+                    format!("{name} já tem parte desse trecho.")
+                } else {
+                    format!("{name} already has part of that stretch.")
+                }
+            }
+            Refusal::NoOutput => tr(
+                "Essa tela não está ligada.",
+                "That display is not connected.",
+            )
+            .into(),
+            Refusal::TooMany => {
+                if pt() {
+                    format!(
+                        "Já são {} áreas somando todos os aparelhos, o máximo.",
+                        uni::MAX_LINKS
+                    )
+                } else {
+                    format!(
+                        "That is {} areas already across all devices, the most there can be.",
+                        uni::MAX_LINKS
+                    )
+                }
+            }
+        }
+    }
+
     /// Checks, writes and tells `lumed`. A refused change writes nothing.
-    fn commit(&mut self, next: Config, what: &str, serial: &str, monitors: &[hypr::Monitor]) {
+    fn commit(
+        &mut self,
+        next: Config,
+        what: String,
+        serial: &str,
+        monitors: &[hypr::Monitor],
+    ) -> bool {
         if let Some(why) = &self.unreadable {
             self.note = Some((true, why.clone()));
-            return;
+            return false;
         }
         // Turning a device off claims nothing: always allowed, even when its
         // display is gone or now continues into another one.
         if let Some(d) = next.devices.iter().find(|d| d.serial == serial)
             && d.mode == Mode::Universal
-            && let Err(why) = uni::check(&next, d, monitors)
         {
-            let why = match why {
-                Refusal::BadStretch => format!("The stretch must be at least {MIN_SPAN_PCT:.0} % of the edge."),
-                Refusal::SharedEdge => "Another display continues there: the pointer goes on to it.".into(),
-                Refusal::Taken(other) => {
-                    let name = next.devices.iter().find(|d| d.serial == other).map_or(other.clone(), |d| shown(d).into());
-                    format!("{name} already has part of that stretch.")
+            for i in 0..d.links.len() {
+                if let Err(why) = uni::check_link(&next, d, i, monitors) {
+                    self.note = Some((true, self.refusal(why, &next)));
+                    return false;
                 }
-                Refusal::NoOutput => "That display is not connected.".into(),
-                Refusal::TooMany => format!("At most {} stretches cross, of all the devices together.", uni::MAX_LINKS),
-            };
-            self.note = Some((true, why));
-            return;
+            }
         }
         let path = uni::default_path();
         let written = if next.devices.is_empty() {
@@ -324,16 +770,75 @@ impl Devices {
             Ok(()) => {
                 self.cfg = next;
                 let told = uni::reload_lumed();
-                self.note = Some((
-                    false,
-                    if told { format!("{what} Applied.") } else { format!("{what} Saved; Lume Connect (lumed) is not running.") },
-                ));
+                let tail = if told {
+                    tr("Aplicado.", "Applied.")
+                } else {
+                    tr(
+                        "Gravado; o Lume Connect (lumed) não está rodando.",
+                        "Saved; Lume Connect (lumed) is not running.",
+                    )
+                };
+                self.note = Some((false, format!("{what} {tail}")));
+                true
             }
-            Err(e) => self.note = Some((true, format!("Could not save {}: {e}", path.display()))),
+            Err(e) => {
+                self.note = Some((
+                    true,
+                    format!(
+                        "{} {}: {e}",
+                        tr("Não deu para gravar", "Could not save"),
+                        path.display()
+                    ),
+                ));
+                false
+            }
         }
     }
 
+    /// `at` on the file's grid, inside the free room it may take.
+    fn grid(&self, monitors: &[hypr::Monitor], serial: &str, room: Room, at: &At) -> Option<At> {
+        let (out, edge, a, b) = at;
+        let free = free_room(&self.cfg, monitors, out, *edge, serial, room);
+        let (a, b) = uni::stretch_pct(&free, (*a, *b))?;
+        Some((out.clone(), *edge, a / 100.0, b / 100.0))
+    }
+
+    /// The device of `serial` in `cfg`, made when it is not there yet.
+    fn entry<'c>(
+        cfg: &'c mut Config,
+        serial: &str,
+        name: &str,
+        peer: Option<&str>,
+    ) -> &'c mut Device {
+        let i = match cfg.devices.iter().position(|d| d.serial == serial) {
+            Some(i) => i,
+            None => {
+                let mut d = Device::new(serial, name, "", Edge::Right, 0.0, 1.0);
+                d.links.clear();
+                cfg.devices.push(d);
+                cfg.devices.len() - 1
+            }
+        };
+        let d = &mut cfg.devices[i];
+        if d.name.is_empty() {
+            d.name = name.into();
+        }
+        if let Some(p) = peer
+            && d.peer().is_none()
+        {
+            d.rest
+                .insert("peer".into(), serde_json::Value::String(p.into()));
+        }
+        d
+    }
+
     pub fn update(&mut self, msg: Msg, monitors: &[hypr::Monitor]) -> Task<Msg> {
+        let no_room = || {
+            (
+                true,
+                tr("Não há espaço livre ali.", "No free room there.").to_string(),
+            )
+        };
         match msg {
             Msg::Found(usb, peers) => {
                 self.scanning = false;
@@ -341,66 +846,141 @@ impl Devices {
                 self.peers = peers;
             }
             Msg::Rescan => return self.scan(),
-            Msg::Place { serial, name, output, edge, start, end } => {
-                let mut next = self.cfg.clone();
-                // On the file's grid, inside the free room the ghost showed.
-                let free = uni::free_parts(&self.cfg, monitors, &output, edge, &serial, Some(0));
-                let Some((start, end)) = uni::stretch_pct(&free, (start, end)) else {
-                    self.note = Some((true, "No free room there.".into()));
+            Msg::Tick => {
+                self.read_state();
+            }
+            Msg::Place {
+                serial,
+                name,
+                peer,
+                at,
+            } => {
+                let Some(at) = self.grid(monitors, &serial, Room::Replace, &at) else {
+                    self.note = Some(no_room());
                     return Task::none();
                 };
-                match next.devices.iter_mut().find(|d| d.serial == serial) {
-                    Some(d) => {
-                        d.place(0, &output, edge, start, end);
-                        d.mode = Mode::Universal;
-                        if d.name.is_empty() {
-                            d.name = name.clone();
-                        }
-                    }
-                    None => next.devices.push(Device::new(&serial, &name, &output, edge, start, end)),
-                }
-                self.commit(next, &format!("{name}: {output}, {} edge.", edge.name()), &serial, monitors);
-            }
-            Msg::Unplace(serial) => {
                 let mut next = self.cfg.clone();
-                next.devices.retain(|d| d.serial != serial);
-                self.commit(next, "Device removed from the arrangement.", &serial, monitors);
-            }
-            Msg::Enabled(serial, on) => {
-                let mut next = self.cfg.clone();
-                if let Some(d) = next.devices.iter_mut().find(|d| d.serial == serial) {
-                    d.mode = if on { Mode::Universal } else { Mode::Off };
-                    let what = if on { "Universal Control on." } else { "Universal Control off." };
-                    let what = format!("{}: {what}", shown(d));
-                    self.commit(next, &what, &serial, monitors);
+                let d = Self::entry(&mut next, &serial, &name, peer.as_deref());
+                let before = std::mem::replace(&mut d.links, vec![new_link(&at)]);
+                d.mode = Mode::Universal;
+                let what = format!("{name}: {}.", where_of(monitors, &at));
+                if self.commit(next, what, &serial, monitors) && before.len() > 1 {
+                    self.undo_gen += 1;
+                    self.undo = Some((self.undo_gen, serial, before));
+                    let g = self.undo_gen;
+                    return Task::future(async move {
+                        tokio::time::sleep(Duration::from_secs(UNDO_SECS)).await;
+                        Msg::UndoGone(g)
+                    });
                 }
             }
-            Msg::Length(serial, pct) => self.length = Some((serial, pct)),
-            Msg::LengthDone => {
-                let Some((serial, pct)) = self.length.take() else {
+            Msg::Add {
+                serial,
+                name,
+                peer,
+                at,
+            } => {
+                let Some(at) = self.grid(monitors, &serial, Room::Keep, &at) else {
+                    self.note = Some(no_room());
+                    return Task::none();
+                };
+                let mut next = self.cfg.clone();
+                let d = Self::entry(&mut next, &serial, &name, peer.as_deref());
+                d.links.push(new_link(&at));
+                d.mode = Mode::Universal;
+                let what = format!(
+                    "{name}: {} {}.",
+                    tr("nova área em", "new area on"),
+                    where_of(monitors, &at)
+                );
+                self.commit(next, what, &serial, monitors);
+            }
+            Msg::Move { serial, idx, at } => {
+                let Some(at) = self.grid(monitors, &serial, Room::Moving(idx), &at) else {
+                    self.note = Some(no_room());
                     return Task::none();
                 };
                 let mut next = self.cfg.clone();
                 let Some(d) = next.devices.iter_mut().find(|d| d.serial == serial) else {
                     return Task::none();
                 };
-                let Some(l) = d.links.first() else {
+                let Some(l) = d.links.get_mut(idx) else {
                     return Task::none();
                 };
-                let (Some(edge), Some((a, b))) = (l.edge(), l.stretch()) else {
+                let mut moved = new_link(&at);
+                moved.rest = std::mem::take(&mut l.rest);
+                *l = moved;
+                let what = format!("{}: {}.", shown(d), where_of(monitors, &at));
+                self.commit(next, what, &serial, monitors);
+            }
+            Msg::Remove { serial, idx } => {
+                let mut next = self.cfg.clone();
+                let Some(d) = next.devices.iter_mut().find(|d| d.serial == serial) else {
                     return Task::none();
                 };
-                let output = l.output.clone();
-                let free = uni::free_parts(&self.cfg, monitors, &output, edge, &serial, Some(0));
-                let Some((a, b)) = fit(&free, (a + b) / 2.0, f64::from(pct) / 100.0) else {
-                    return Task::none();
+                if idx < d.links.len() {
+                    d.links.remove(idx);
+                }
+                let what = if d.links.is_empty() {
+                    let name = shown(d).to_string();
+                    next.devices.retain(|d| d.serial != serial);
+                    format!(
+                        "{name}: {}",
+                        tr(
+                            "sem áreas, volta para a bandeja.",
+                            "no areas left, back in the tray."
+                        )
+                    )
+                } else {
+                    format!("{}: {}", shown(d), tr("área removida.", "area removed."))
                 };
-                let Some((a, b)) = uni::stretch_pct(&free, (a, b)) else {
-                    return Task::none();
-                };
-                d.place(0, &output, edge, a, b);
-                let what = format!("{}: stretch {:.0} % of the edge.", shown(d), b - a);
-                self.commit(next, &what, &serial, monitors);
+                self.commit(next, what, &serial, monitors);
+            }
+            Msg::Unplace(serial) => {
+                let mut next = self.cfg.clone();
+                next.devices.retain(|d| d.serial != serial);
+                self.commit(
+                    next,
+                    tr(
+                        "Aparelho tirado das telas.",
+                        "Device removed from the arrangement.",
+                    )
+                    .into(),
+                    &serial,
+                    monitors,
+                );
+            }
+            Msg::Undo => {
+                if let Some((_, serial, links)) = self.undo.take() {
+                    let mut next = self.cfg.clone();
+                    if let Some(d) = next.devices.iter_mut().find(|d| d.serial == serial) {
+                        d.links = links;
+                        let what =
+                            format!("{}: {}", shown(d), tr("áreas de volta.", "areas back."));
+                        self.commit(next, what, &serial, monitors);
+                    }
+                }
+            }
+            Msg::UndoGone(g) => {
+                if self.undo.as_ref().is_some_and(|u| u.0 == g) {
+                    self.undo = None;
+                }
+            }
+            Msg::Enabled(serial, on) => {
+                let mut next = self.cfg.clone();
+                if let Some(d) = next.devices.iter_mut().find(|d| d.serial == serial) {
+                    d.mode = if on { Mode::Universal } else { Mode::Off };
+                    let what = format!(
+                        "{}: {}",
+                        shown(d),
+                        if on {
+                            tr("controle universal ligado.", "Universal Control on.")
+                        } else {
+                            tr("controle universal desligado.", "Universal Control off.")
+                        }
+                    );
+                    self.commit(next, what, &serial, monitors);
+                }
             }
         }
         Task::none()
@@ -410,22 +990,39 @@ impl Devices {
         &'a self,
         monitors: &'a [hypr::Monitor],
         look: &'a Look,
+        wall: Option<&Wall>,
+        main: &str,
         wrap: fn(Msg) -> M,
     ) -> Vec<Element<'a, M>> {
         let tiles = self.tiles();
-        let arrange: Element<'a, Msg> = Canvas::new(Arrange {
+        let scene = Arrange {
             monitors: monitors.to_vec(),
             cfg: self.cfg.clone(),
             tiles: tiles.clone(),
-            colors: Colors::of(look),
-        })
-        .width(Length::Fill)
-        .height(Length::Fixed(CANVAS_H))
-        .into();
+            pal: Palette::of(look),
+            wall: wall.cloned(),
+            main: main.to_string(),
+            undo: self.undo.is_some(),
+            hand: self.hand.clone(),
+            pass: Pass::Under,
+        };
+        let layer = |pass| {
+            Canvas::new(Arrange {
+                pass,
+                ..scene.clone()
+            })
+            .width(Length::Fill)
+            .height(Length::Fixed(CANVAS_H))
+        };
+        let arrange: Element<'a, Msg> =
+            cosmic::iced::widget::stack![layer(Pass::Under), layer(Pass::Over)].into();
         let header = widget::column::with_children(vec![
-            text::<Msg>("Universal Control", 13.5, look.fg, Weight::Semibold).into(),
+            text::<Msg>(tr("Controle Universal", "Universal Control"), 13.5, look.fg, Weight::Semibold).into(),
             text::<Msg>(
-                "Drag a device to any free edge and slide it along: the pointer crosses to it there. Drop it back below to unlink it.",
+                tr(
+                    "Arraste um aparelho até a borda de uma tela: o ponteiro passa para ele por ali. Um aparelho pode encostar em várias bordas. Solte-o na bandeja para desvincular.",
+                    "Drag a device to the edge of a screen: the pointer crosses to it there. A device can touch several edges. Drop it in the tray to unlink it.",
+                ),
                 11.5,
                 look.fg_subtle,
                 Weight::Normal,
@@ -433,79 +1030,116 @@ impl Devices {
             .into(),
         ])
         .spacing(2);
-        let top = widgets::card_flush(
-            widget::column::with_children(vec![
-                widget::container(header).padding([12, 14, 10, 14]).into(),
-                widget::container(arrange).padding([0, 10, 10, 10]).into(),
-            ]),
-            look,
-        );
 
         let mut rows: Vec<Element<'a, Msg>> = Vec::new();
         for t in tiles {
-            let mut sub = Vec::new();
-            sub.push(if t.paired { "Paired" } else { "Not paired with Lume Connect" }.to_string());
-            sub.push(if t.on_cable { "USB".into() } else { "not on the USB cable".to_string() });
-            match &t.at {
-                Some((out, edge, a, b)) => sub.push(format!("{out}, {} edge, {:.0}–{:.0} %", edge.name(), a * 100.0, b * 100.0)),
-                None => sub.push("not placed".into()),
-            }
-            let subtitle = sub.join(" · ");
-            let Some(serial) = t.serial.clone() else {
-                rows.push(row(
-                    t.name.clone(),
-                    Some(format!("{subtitle}. Plug it in by USB once to place it.").into()),
-                    widget::Space::new().width(Length::Shrink),
-                    look,
-                ));
-                continue;
+            let st = t.status();
+            let place = if t.links.is_empty() {
+                tr("Fora das telas", "Not on a screen").to_string()
+            } else {
+                t.links
+                    .iter()
+                    .map(|at| where_of(monitors, at))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
             };
-            if t.at.is_none() {
-                rows.push(row(t.name.clone(), Some(subtitle.into()), widget::Space::new().width(Length::Shrink), look));
-                continue;
-            }
-            let s = serial.clone();
-            rows.push(row(t.name.clone(), Some(subtitle.into()), switch(t.enabled, move |on| Msg::Enabled(s.clone(), on), look), look));
-            if t.enabled
-                && let Some((_, _, a, b)) = &t.at
-            {
-                let pct = match &self.length {
-                    Some((s, p)) if *s == serial => *p,
-                    _ => ((b - a) * 100.0) as f32,
+            let subtitle = format!("{} — {place}", st.text);
+            let mut right: Vec<Element<'a, Msg>> = Vec::new();
+            if !t.links.is_empty() {
+                let n = t.links.len();
+                let count = if pt() {
+                    format!("{n} {}", if n > 1 { "áreas" } else { "área" })
+                } else {
+                    format!("{n} {}", if n > 1 { "areas" } else { "area" })
                 };
-                let s = serial.clone();
-                rows.push(widgets::slider_row(
-                    "Stretch of the edge",
-                    Some("How much of the edge crosses to this device".into()),
-                    format!("{pct:.0} %"),
-                    slider(MIN_SPAN_PCT as f32..=100.0, pct, 1.0, move |v| Msg::Length(s.clone(), v), Some(Msg::LengthDone), look),
-                    0.0,
-                    look,
-                ));
+                let chip = widgets::plain(
+                    widget::container(text::<Msg>(count, 11.0, look.fg_subtle, Weight::Normal))
+                        .padding([1, 7]),
+                    Color::TRANSPARENT,
+                    cosmic::iced::Border {
+                        radius: 9.0.into(),
+                        width: 1.0,
+                        color: look.card_edge,
+                    },
+                );
+                right.push(chip.into());
+                if let Some(serial) = t.serial.clone() {
+                    right.push(switch(
+                        t.enabled,
+                        move |on| Msg::Enabled(serial.clone(), on),
+                        look,
+                    ));
+                }
             }
+            let right: Element<'a, Msg> = widget::row::with_children(right)
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into();
+            rows.push(row(t.name.clone(), Some(subtitle.into()), right, look));
         }
         if rows.is_empty() {
             rows.push(row(
-                "No Android device found",
-                Some("Plug the phone or the tablet in by USB (with USB debugging on) or pair it in Connected Devices.".into()),
+                tr("Nenhum aparelho Android", "No Android device found"),
+                Some(
+                    tr(
+                        "Ligue o celular ou o tablet no cabo USB (com a depuração USB ligada) ou pareie em Aparelhos conectados.",
+                        "Plug the phone or the tablet in by USB (with USB debugging on) or pair it in Connected Devices.",
+                    )
+                    .into(),
+                ),
                 widget::Space::new().width(Length::Shrink),
                 look,
             ));
         }
+        let mut body: Vec<Element<'a, Msg>> = vec![
+            widget::container(header).padding([12, 14, 10, 14]).into(),
+            widget::container(arrange).padding([0, 10, 10, 10]).into(),
+            widget::container(card(rows, look))
+                .padding([0, 10, 12, 10])
+                .into(),
+        ];
         if let Some((bad, note)) = &self.note {
-            let c = if *bad { Color::from_rgb8(0xDC, 0x26, 0x26) } else { look.fg_subtle };
-            rows.push(text::<Msg>(note.clone(), 11.5, c, Weight::Normal).into());
+            let c = if *bad {
+                Color::from_rgb8(0xDC, 0x26, 0x26)
+            } else {
+                look.fg_subtle
+            };
+            body.push(
+                widget::container(text::<Msg>(note.clone(), 11.5, c, Weight::Normal))
+                    .padding([0, 14, 12, 14])
+                    .into(),
+            );
         }
-        let rescan = widgets::small_button(if self.scanning { "Looking…" } else { "Look for Devices" }, (!self.scanning).then_some(Msg::Rescan), look);
-        let actions: Element<'a, Msg> = widget::row::with_children(vec![rescan, widget::Space::new().width(Length::Fill).into()])
-            .align_y(Alignment::Center)
-            .into();
+        let top = widgets::card_flush(widget::column::with_children(body), look);
+        let looking = if self.scanning {
+            tr("Procurando…", "Looking…")
+        } else {
+            tr("Procurar aparelhos", "Look for Devices")
+        };
+        let rescan = widgets::small_button(looking, (!self.scanning).then_some(Msg::Rescan), look);
+        let actions: Element<'a, Msg> = widget::row::with_children(vec![
+            rescan,
+            widget::Space::new().width(Length::Fill).into(),
+        ])
+        .align_y(Alignment::Center)
+        .into();
+        vec![Element::from(top).map(wrap), actions.map(wrap)]
+    }
+}
 
-        vec![
-            Element::from(top).map(wrap),
-            widgets::group("DEVICES", card(rows, look), look).map(wrap),
-            actions.map(wrap),
-        ]
+/// The free room on `edge` of `output` for `serial`'s change (see `Room`).
+fn free_room(
+    cfg: &Config,
+    monitors: &[hypr::Monitor],
+    output: &str,
+    edge: Edge,
+    serial: &str,
+    room: Room,
+) -> Vec<(f64, f64)> {
+    match room {
+        Room::Keep => uni::free_parts(cfg, monitors, output, edge, "", None),
+        Room::Moving(i) => uni::free_parts(cfg, monitors, output, edge, serial, Some(i)),
+        Room::Replace => uni::free_parts(cfg, monitors, output, edge, serial, None),
     }
 }
 
@@ -519,35 +1153,18 @@ fn fit(free: &[(f64, f64)], want: f64, len: f64) -> Option<(f64, f64)> {
         .iter()
         .filter(|(a, b)| (b - a) * 100.0 >= MIN_SPAN_PCT)
         .min_by(|p, q| {
-            let d = |s: &&(f64, f64)| if want < s.0 { s.0 - want } else if want > s.1 { want - s.1 } else { 0.0 };
+            let d = |s: &&(f64, f64)| {
+                if want < s.0 {
+                    s.0 - want
+                } else if want > s.1 {
+                    want - s.1
+                } else {
+                    0.0
+                }
+            };
             d(p).total_cmp(&d(q))
         })?;
     uni::place(free, want, (room.1 - room.0).min(len))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Colors {
-    dark: bool,
-    accent: Color,
-    fg: Color,
-    fg_subtle: Color,
-    card_bg: Color,
-    card_edge: Color,
-    content_bg: Color,
-}
-
-impl Colors {
-    fn of(look: &Look) -> Self {
-        Self {
-            dark: look.dark,
-            accent: look.accent,
-            fg: look.fg,
-            fg_subtle: look.fg_subtle,
-            card_bg: look.card_bg,
-            card_edge: look.card_edge,
-            content_bg: look.content_bg,
-        }
-    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -555,44 +1172,211 @@ struct Arrange {
     monitors: Vec<hypr::Monitor>,
     cfg: Config,
     tiles: Vec<Tile>,
-    colors: Colors,
+    pal: Palette,
+    wall: Option<Wall>,
+    /// The main screen (the menu bar), as the Monitors tab has it.
+    main: String,
+    undo: bool,
+    hand: Shared,
+    pass: Pass,
 }
 
-/// A tile on the move: which, where the pointer holds it, and where it would land.
+/// What the pointer holds and what is selected. The `Over` canvas takes the
+/// events; the `Under` one draws from the same hand (a device in Sidecar
+/// shows its desktop under the body that moves with the pointer).
+#[derive(Clone, Default, PartialEq)]
+struct Hand {
+    held: Option<Held>,
+    pick: Pick,
+}
+
+#[derive(Clone, Default)]
+struct Shared(Rc<RefCell<Hand>>);
+
+impl PartialEq for Shared {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// What the pointer holds.
 #[derive(Clone, PartialEq)]
-struct Held {
-    /// By serial: a scan may change the tiles while one is in hand.
-    serial: String,
-    grab: (f32, f32),
-    at: Point,
-    target: Option<(String, Edge, f64, f64)>,
+enum Held {
+    /// A device's body: to an edge (its only area now) or to the tray.
+    Device {
+        serial: String,
+        grab: Vector,
+        at: Point,
+        start: Point,
+        moved: bool,
+        target: Option<At>,
+    },
+    /// Area `idx`: along its edge, or on to another.
+    Link {
+        serial: String,
+        idx: usize,
+        grab: f32,
+        start: Point,
+        moved: bool,
+        target: Option<At>,
+    },
+    /// An end of area `idx` (`a`: the start).
+    End {
+        serial: String,
+        idx: usize,
+        a: bool,
+        now: (f64, f64),
+    },
+    /// A puller: a new area where it is dropped.
+    Pull {
+        serial: String,
+        from: Point,
+        at: Point,
+        target: Option<At>,
+    },
+}
+
+impl Held {
+    fn serial(&self) -> &str {
+        match self {
+            Held::Device { serial, .. }
+            | Held::Link { serial, .. }
+            | Held::End { serial, .. }
+            | Held::Pull { serial, .. } => serial,
+        }
+    }
+}
+
+/// What is selected: a device, one of its areas, «＋ área».
+#[derive(Clone, Default, PartialEq)]
+struct Pick {
+    device: Option<String>,
+    link: Option<(String, usize)>,
+    adding: Option<String>,
 }
 
 #[derive(Default)]
 struct ArrangeState {
-    held: Option<Held>,
-    drawn: Drawn<(Arrange, Option<Held>)>,
+    drawn: Drawn<(Arrange, Hand)>,
 }
 
-/// Size of a tile (canvas px): a tablet lies flat, a phone stands.
-fn tile_size(t: &Tile) -> Size {
-    if t.tablet { Size::new(50.0, 34.0) } else { Size::new(24.0, 42.0) }
+/// Where everything is (canvas px).
+struct Layout {
+    /// Logical px → canvas px.
+    k: f32,
+    rects: Vec<(String, Rectangle)>,
+    /// Each tile's centre (placed or in the tray).
+    centres: Vec<Option<Point>>,
+    tray: Rectangle,
 }
 
-fn rounded(r: Rectangle, radius: f32) -> Path {
-    Path::rounded_rectangle(r.position(), Size::new(r.width.max(0.5), r.height.max(0.5)), radius.into())
+const fn normal(e: Edge) -> Vector {
+    match e {
+        Edge::Left => Vector::new(-1.0, 0.0),
+        Edge::Right => Vector::new(1.0, 0.0),
+        Edge::Top => Vector::new(0.0, -1.0),
+        Edge::Bottom => Vector::new(0.0, 1.0),
+    }
+}
+
+/// The area as a line on the screen's edge: `(from, to)`.
+fn edge_line(r: Rectangle, edge: Edge, a: f64, b: f64) -> (Point, Point) {
+    let (a, b) = (a as f32, b as f32);
+    match edge {
+        Edge::Right => (
+            Point::new(r.x + r.width, r.y + a * r.height),
+            Point::new(r.x + r.width, r.y + b * r.height),
+        ),
+        Edge::Left => (
+            Point::new(r.x, r.y + a * r.height),
+            Point::new(r.x, r.y + b * r.height),
+        ),
+        Edge::Top => (
+            Point::new(r.x + a * r.width, r.y),
+            Point::new(r.x + b * r.width, r.y),
+        ),
+        Edge::Bottom => (
+            Point::new(r.x + a * r.width, r.y + r.height),
+            Point::new(r.x + b * r.width, r.y + r.height),
+        ),
+    }
+}
+
+/// The capsule's ends: off the edge by 3.6 px.
+fn cap_ends(r: Rectangle, edge: Edge, a: f64, b: f64) -> (Point, Point) {
+    let (p, q) = edge_line(r, edge, a, b);
+    let n = normal(edge) * 3.6;
+    (p + n, q + n)
+}
+
+/// Inset by the round caps, as drawn.
+fn cap_drawn(r: Rectangle, edge: Edge, a: f64, b: f64) -> (Point, Point) {
+    let (p, q) = cap_ends(r, edge, a, b);
+    // `f32::signum(0.0)` is 1: a flat edge must not tilt.
+    let sign = |v: f32| if v.abs() < 1e-4 { 0.0 } else { v.signum() };
+    let d = Vector::new(sign(q.x - p.x), sign(q.y - p.y)) * 2.5;
+    (p + d, q - d)
+}
+
+fn dist_seg(p: Point, a: Point, b: Point) -> f32 {
+    let (vx, vy) = (b.x - a.x, b.y - a.y);
+    let len = (vx * vx + vy * vy).max(1e-6);
+    let t = (((p.x - a.x) * vx + (p.y - a.y) * vy) / len).clamp(0.0, 1.0);
+    (p.x - a.x - t * vx).hypot(p.y - a.y - t * vy)
+}
+
+fn along(r: Rectangle, edge: Edge, p: Point) -> f64 {
+    f64::from(if edge.is_vertical() {
+        (p.y - r.y) / r.height
+    } else {
+        (p.x - r.x) / r.width
+    })
+}
+
+/// The × of an area: beside it, off the edge, not over the bridge.
+fn close_at(r: Rectangle, edge: Edge, a: f64, b: f64) -> Point {
+    let (p, q) = cap_ends(r, edge, a, b);
+    let n = normal(edge);
+    let m = Point::new((p.x + q.x) / 2.0, (p.y + q.y) / 2.0);
+    let t = if n.x != 0.0 {
+        Vector::new(0.0, 1.0)
+    } else {
+        Vector::new(1.0, 0.0)
+    };
+    let half = (q.x - p.x).hypot(q.y - p.y) / 2.0;
+    m + n * 14.0 + t * (half - 6.0).min(18.0)
+}
+
+fn plus_rect(c: Point, sz: Size) -> Rectangle {
+    let (w, h) = (if pt() { 58.0 } else { 62.0 }, 20.0);
+    Rectangle::new(
+        Point::new(c.x - w / 2.0, c.y + sz.height / 2.0 + 44.0),
+        Size::new(w, h),
+    )
+}
+
+fn pullers(c: Point, sz: Size) -> [Point; 2] {
+    [
+        Point::new(c.x - sz.width / 2.0 - 9.0, c.y),
+        Point::new(c.x + sz.width / 2.0 + 9.0, c.y),
+    ]
+}
+
+fn dev_rect(c: Point, sz: Size) -> Rectangle {
+    Rectangle::new(Point::new(c.x - sz.width / 2.0, c.y - sz.height / 2.0), sz)
 }
 
 impl Arrange {
-    fn tray_h(&self) -> f32 {
-        TRAY_H
+    fn size_of(t: &Tile) -> Size {
+        art::device_size(t.kind, t.panel).0
     }
 
-    /// The screens in canvas px, above the tray.
-    fn rects(&self, size: Size) -> Vec<(&hypr::Monitor, Rectangle)> {
-        if self.monitors.is_empty() {
-            return Vec::new();
-        }
+    fn rect(&self, l: &Layout, output: &str) -> Option<Rectangle> {
+        l.rects.iter().find(|(n, _)| n == output).map(|(_, r)| *r)
+    }
+
+    /// The screens fitted in `size` with `pads` (l, r, t, b) around them.
+    fn screens(&self, size: Size, pads: (f32, f32, f32, f32)) -> (f32, Vec<(String, Rectangle)>) {
         let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
         for m in &self.monitors {
             let (w, h) = m.logical_size();
@@ -601,181 +1385,636 @@ impl Arrange {
             x1 = x1.max(m.x as f32 + w);
             y1 = y1.max(m.y as f32 + h);
         }
-        let avail = Size::new((size.width - 2.0 * PAD_X).max(40.0), (size.height - self.tray_h() - 2.0 * PAD_Y).max(40.0));
-        let scale = (avail.width / (x1 - x0).max(1.0)).min(avail.height / (y1 - y0).max(1.0));
-        let ox = (size.width - (x1 - x0) * scale) / 2.0;
-        let oy = PAD_Y + (avail.height - (y1 - y0) * scale) / 2.0;
-        self.monitors
+        let aw = (size.width - pads.0 - pads.1).max(40.0);
+        let ah = (size.height - TRAY_H - pads.2 - pads.3).max(40.0);
+        let k = (aw / (x1 - x0).max(1.0)).min(ah / (y1 - y0).max(1.0));
+        let ox = pads.0 + (aw - (x1 - x0) * k) / 2.0;
+        let oy = pads.2 + (ah - (y1 - y0) * k) / 2.0;
+        let rects = self
+            .monitors
             .iter()
             .map(|m| {
                 let (w, h) = m.logical_size();
-                let r = Rectangle::new(
-                    Point::new(ox + (m.x as f32 - x0) * scale, oy + (m.y as f32 - y0) * scale),
-                    Size::new(w * scale, h * scale),
-                );
-                (m, r)
+                (
+                    m.name.clone(),
+                    Rectangle::new(
+                        Point::new(ox + (m.x as f32 - x0) * k, oy + (m.y as f32 - y0) * k),
+                        Size::new(w * k, h * k),
+                    ),
+                )
             })
-            .collect()
+            .collect();
+        (k, rects)
     }
 
-    fn rect_of(&self, size: Size, output: &str) -> Option<Rectangle> {
-        self.rects(size).into_iter().find(|(m, _)| m.name == output).map(|(_, r)| r)
+    /// Where a device sits next to one of its areas.
+    fn anchor(rects: &[(String, Rectangle)], at: &At, sz: Size) -> Option<Point> {
+        let (out, edge, a, b) = at;
+        let r = rects.iter().find(|(n, _)| n == out)?.1;
+        let (p, q) = edge_line(r, *edge, *a, *b);
+        let n = normal(*edge);
+        let off = 12.0
+            + if n.x != 0.0 {
+                sz.width / 2.0
+            } else {
+                sz.height / 2.0
+            };
+        Some(Point::new(
+            (p.x + q.x) / 2.0 + n.x * off,
+            (p.y + q.y) / 2.0 + n.y * off,
+        ))
     }
 
-    /// The stretch as a line on the screen's edge: `(from, to)`.
-    fn stretch_line(r: Rectangle, edge: Edge, a: f64, b: f64) -> (Point, Point) {
-        let (a, b) = (a as f32, b as f32);
-        match edge {
-            Edge::Right => (Point::new(r.x + r.width, r.y + a * r.height), Point::new(r.x + r.width, r.y + b * r.height)),
-            Edge::Left => (Point::new(r.x, r.y + a * r.height), Point::new(r.x, r.y + b * r.height)),
-            Edge::Top => (Point::new(r.x + a * r.width, r.y), Point::new(r.x + b * r.width, r.y)),
-            Edge::Bottom => (Point::new(r.x + a * r.width, r.y + r.height), Point::new(r.x + b * r.width, r.y + r.height)),
+    /// With several areas, the device sits between them when that covers
+    /// no screen and is near all of them; else by its first area.
+    fn centre(rects: &[(String, Rectangle)], t: &Tile) -> Option<Point> {
+        let sz = Self::size_of(t);
+        let anchors: Vec<Point> = t
+            .links
+            .iter()
+            .filter_map(|at| Self::anchor(rects, at, sz))
+            .collect();
+        let first = *anchors.first()?;
+        if anchors.len() > 1 {
+            let n = anchors.len() as f32;
+            let avg = Point::new(
+                anchors.iter().map(|a| a.x).sum::<f32>() / n,
+                anchors.iter().map(|a| a.y).sum::<f32>() / n,
+            );
+            let far = anchors
+                .iter()
+                .map(|a| (a.x - avg.x).hypot(a.y - avg.y))
+                .fold(0.0, f32::max);
+            let mut room = dev_rect(avg, sz);
+            room = Rectangle::new(
+                Point::new(room.x - 4.0, room.y - 4.0),
+                Size::new(room.width + 8.0, room.height + 8.0),
+            );
+            if far < 130.0 && !rects.iter().any(|(_, r)| r.intersects(&room)) {
+                return Some(avg);
+            }
+        }
+        Some(first)
+    }
+
+    fn layout(&self, size: Size) -> Layout {
+        let mut pads = (30.0, 30.0, 26.0, 30.0);
+        let (mut k, mut rects) = self.screens(size, pads);
+        // Room for the devices beyond the screens (a few rounds settle it).
+        for _ in 0..4 {
+            let mut need = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for t in self.tiles.iter().filter(|t| !t.links.is_empty()) {
+                let Some(c) = Self::centre(&rects, t) else {
+                    continue;
+                };
+                let sz = Self::size_of(t);
+                // The card with the name under it is often wider than the device.
+                let half = sz.width.max(art::label_width(&t.name, &t.status().text)) / 2.0;
+                need.0 = need.0.max(8.0 - (c.x - half));
+                need.1 = need.1.max(c.x + half + 8.0 - size.width);
+                need.2 = need.2.max(6.0 - (c.y - sz.height / 2.0));
+                need.3 = need
+                    .3
+                    .max(c.y + sz.height / 2.0 + 30.0 - (size.height - TRAY_H));
+            }
+            if need.0 <= 0.0 && need.1 <= 0.0 && need.2 <= 0.0 && need.3 <= 0.0 {
+                break;
+            }
+            pads = (
+                pads.0 + need.0.max(0.0),
+                pads.1 + need.1.max(0.0),
+                pads.2 + need.2.max(0.0),
+                pads.3 + need.3.max(0.0),
+            );
+            (k, rects) = self.screens(size, pads);
+        }
+        let tray = Rectangle::new(
+            Point::new(0.0, size.height - TRAY_H),
+            Size::new(size.width, TRAY_H),
+        );
+        let mut i = 0usize;
+        let centres = self
+            .tiles
+            .iter()
+            .map(|t| {
+                if !t.links.is_empty() {
+                    return Self::centre(&rects, t);
+                }
+                let cw = 200.0;
+                let x = 16.0 + i as f32 * (cw + 12.0);
+                i += 1;
+                Some(Point::new(x + 34.0, tray.y + 26.0 + (TRAY_H - 34.0) / 2.0))
+            })
+            .collect();
+        Layout {
+            k,
+            rects,
+            centres,
+            tray,
         }
     }
 
-    /// Where a placed tile sits: just outside the middle of its stretch.
-    fn placed_rect(r: Rectangle, edge: Edge, a: f64, b: f64, ts: Size) -> Rectangle {
-        let (p, q) = Self::stretch_line(r, edge, a, b);
-        let mid = Point::new((p.x + q.x) / 2.0, (p.y + q.y) / 2.0);
-        let gap = 8.0;
-        let pos = match edge {
-            Edge::Right => Point::new(mid.x + gap, mid.y - ts.height / 2.0),
-            Edge::Left => Point::new(mid.x - gap - ts.width, mid.y - ts.height / 2.0),
-            Edge::Top => Point::new(mid.x - ts.width / 2.0, mid.y - gap - ts.height),
-            Edge::Bottom => Point::new(mid.x - ts.width / 2.0, mid.y + gap),
-        };
-        Rectangle::new(pos, ts)
-    }
-
-    fn tray(&self, size: Size) -> Rectangle {
-        Rectangle::new(Point::new(0.0, size.height - self.tray_h()), Size::new(size.width, self.tray_h()))
-    }
-
-    /// Every tile's rectangle (unplaced ones in the tray).
-    fn tile_rects(&self, size: Size) -> Vec<Rectangle> {
-        let tray = self.tray(size);
-        let mut x = 56.0;
+    fn tile(&self, serial: &str) -> Option<(usize, &Tile)> {
         self.tiles
             .iter()
-            .map(|t| {
-                let ts = tile_size(t);
-                if let Some((out, edge, a, b)) = &t.at
-                    && let Some(r) = self.rect_of(size, out)
-                {
-                    return Self::placed_rect(r, *edge, *a, *b, ts);
-                }
-                let r = Rectangle::new(Point::new(x - ts.width / 2.0, tray.y + 6.0 + (42.0 - ts.height) / 2.0), ts);
-                x += 120.0;
-                r
-            })
-            .collect()
+            .enumerate()
+            .find(|(_, t)| t.serial.as_deref() == Some(serial))
     }
 
-    fn tile(&self, serial: &str) -> Option<&Tile> {
-        self.tiles.iter().find(|t| t.serial.as_deref() == Some(serial))
+    fn free(&self, output: &str, edge: Edge, serial: &str, room: Room) -> Vec<(f64, f64)> {
+        free_room(&self.cfg, &self.monitors, output, edge, serial, room)
     }
 
-    fn hit(&self, size: Size, p: Point) -> Option<usize> {
-        let rects = self.tile_rects(size);
-        (0..self.tiles.len()).rev().find(|&i| self.tiles[i].serial.is_some() && rects[i].expand(4.0).contains(p))
-    }
-
-    /// The free stretch a tile held at `p` would land on, if near an edge.
-    fn snap(&self, size: Size, tile: &Tile, p: Point) -> Option<(String, Edge, f64, f64)> {
-        let serial = tile.serial.as_deref()?;
-        let len = tile.at.as_ref().map_or(FIRST_LEN, |(_, _, a, b)| b - a);
+    /// The free area a thing held at `p` would land on, if near an edge.
+    fn snap(&self, l: &Layout, p: Point, len: f64, serial: &str, room: Room) -> Option<At> {
         let mut near: Vec<(f32, String, Edge, f64)> = Vec::new();
-        for (m, r) in self.rects(size) {
+        for (name, r) in &l.rects {
             for edge in Edge::ALL {
-                let (a, b) = Self::stretch_line(r, edge, 0.0, 1.0);
-                // Distance to the edge segment, and only from its outside
-                // (or a little inside: the pointer may overshoot).
-                let (along, out) = match edge {
+                let (a, b) = edge_line(*r, edge, 0.0, 1.0);
+                let (al, out) = match edge {
                     Edge::Right => ((p.y - a.y) / (b.y - a.y).max(1.0), p.x - a.x),
                     Edge::Left => ((p.y - a.y) / (b.y - a.y).max(1.0), a.x - p.x),
                     Edge::Top => ((p.x - a.x) / (b.x - a.x).max(1.0), a.y - p.y),
                     Edge::Bottom => ((p.x - a.x) / (b.x - a.x).max(1.0), p.y - a.y),
                 };
-                if out < -12.0 {
+                if out < -14.0 {
                     continue;
                 }
-                let clamped = along.clamp(0.0, 1.0);
-                let len_px = if edge.is_vertical() { r.height } else { r.width };
-                let off = (along - clamped).abs() * len_px;
-                let d = (out.max(0.0).powi(2) + off.powi(2)).sqrt();
+                let cl = al.clamp(0.0, 1.0);
+                let len_px = if edge.is_vertical() {
+                    r.height
+                } else {
+                    r.width
+                };
+                let d = (out.max(0.0).powi(2) + ((al - cl) * len_px).powi(2)).sqrt();
                 if d <= SNAP {
-                    near.push((d, m.name.clone(), edge, f64::from(clamped)));
+                    near.push((d, name.clone(), edge, f64::from(cl)));
                 }
             }
         }
-        // The nearest edge that has room: a full or shared one next to it
-        // does not hide a free one just as close.
         near.sort_by(|p, q| p.0.total_cmp(&q.0));
         near.into_iter().find_map(|(_, output, edge, want)| {
-            let free = uni::free_parts(&self.cfg, &self.monitors, &output, edge, serial, Some(0));
+            let free = self.free(&output, edge, serial, room);
             let (a, b) = fit(&free, want, len)?;
             Some((output, edge, a, b))
         })
+    }
+
+    /// The free edges «＋ área» offers.
+    fn slots(&self) -> Vec<At> {
+        let mut out = Vec::new();
+        for m in &self.monitors {
+            for edge in Edge::ALL {
+                for (a, b) in uni::free_parts(&self.cfg, &self.monitors, &m.name, edge, "", None) {
+                    out.push((m.name.clone(), edge, a, b));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// What a press hits, in the order it is checked.
+enum Hit {
+    Undo,
+    Slot(At),
+    Remove(String, usize),
+    End(String, usize, bool),
+    Plus(String),
+    Pull(String, Point),
+    Link(String, usize),
+    Device(usize),
+}
+
+impl Arrange {
+    fn undo_rect(&self, size: Size) -> Rectangle {
+        let m = tr(
+            "Áreas trocadas por esta borda.",
+            "Areas replaced by this edge.",
+        );
+        let w = art::text_w(m, 11.0, Weight::Normal) + 78.0;
+        Rectangle::new(
+            Point::new(size.width / 2.0 - w / 2.0, 10.0),
+            Size::new(w, 26.0),
+        )
+    }
+
+    fn hit(&self, l: &Layout, pick: &Pick, size: Size, p: Point) -> Option<Hit> {
+        if self.undo {
+            let u = self.undo_rect(size);
+            if Rectangle::new(
+                Point::new(u.x + u.width - 70.0, u.y),
+                Size::new(70.0, u.height),
+            )
+            .contains(p)
+            {
+                return Some(Hit::Undo);
+            }
+        }
+        if pick.adding.is_some() {
+            for (out, edge, a, b) in self.slots() {
+                let Some(r) = self.rect(l, &out) else {
+                    continue;
+                };
+                let (s, e) = cap_ends(r, edge, a, b);
+                if dist_seg(p, s, e) < 9.0 {
+                    let (s, e) = fit(&[(a, b)], along(r, edge, p), ADD_LEN)?;
+                    return Some(Hit::Slot((out, edge, s, e)));
+                }
+            }
+        }
+        if let Some((serial, i)) = &pick.link
+            && let Some((_, t)) = self.tile(serial)
+            && let Some((out, edge, a, b)) = t.links.get(*i)
+            && let Some(r) = self.rect(l, out)
+        {
+            let c = close_at(r, *edge, *a, *b);
+            if (p.x - c.x).hypot(p.y - c.y) < 9.0 {
+                return Some(Hit::Remove(serial.clone(), *i));
+            }
+            let (s, e) = cap_ends(r, *edge, *a, *b);
+            if (p.x - s.x).hypot(p.y - s.y) < 7.0 {
+                return Some(Hit::End(serial.clone(), *i, true));
+            }
+            if (p.x - e.x).hypot(p.y - e.y) < 7.0 {
+                return Some(Hit::End(serial.clone(), *i, false));
+            }
+        }
+        if let Some(serial) = &pick.device
+            && let Some((i, t)) = self.tile(serial)
+            && let Some(c) = l.centres[i]
+            && !t.links.is_empty()
+        {
+            let sz = Self::size_of(t);
+            if plus_rect(c, sz).contains(p) {
+                return Some(Hit::Plus(serial.clone()));
+            }
+            if pick.adding.is_none() {
+                for q in pullers(c, sz) {
+                    if (p.x - q.x).hypot(p.y - q.y) < 7.0 {
+                        return Some(Hit::Pull(serial.clone(), q));
+                    }
+                }
+            }
+        }
+        for t in &self.tiles {
+            let Some(serial) = &t.serial else { continue };
+            for (i, (out, edge, a, b)) in t.links.iter().enumerate().rev() {
+                let Some(r) = self.rect(l, out) else { continue };
+                let (s, e) = cap_ends(r, *edge, *a, *b);
+                if dist_seg(p, s, e) < 8.0 {
+                    return Some(Hit::Link(serial.clone(), i));
+                }
+            }
+        }
+        for (i, t) in self.tiles.iter().enumerate() {
+            if t.serial.is_none() {
+                continue;
+            }
+            if let Some(c) = l.centres[i] {
+                let r = dev_rect(c, Self::size_of(t));
+                let r = Rectangle::new(
+                    Point::new(r.x - 3.0, r.y - 3.0),
+                    Size::new(r.width + 6.0, r.height + 6.0),
+                );
+                if r.contains(p) {
+                    return Some(Hit::Device(i));
+                }
+                // The tray's card is the device's too.
+                if t.links.is_empty()
+                    && Rectangle::new(
+                        Point::new(c.x - 34.0, l.tray.y + 26.0),
+                        Size::new(200.0, TRAY_H - 34.0),
+                    )
+                    .contains(p)
+                {
+                    return Some(Hit::Device(i));
+                }
+            }
+        }
+        None
     }
 }
 
 impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for Arrange {
     type State = ArrangeState;
 
-    fn update(&self, state: &mut ArrangeState, event: &Event, bounds: Rectangle, cursor: mouse::Cursor) -> Option<Action<Msg>> {
+    fn update(
+        &self,
+        _: &mut ArrangeState,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<Action<Msg>> {
+        if self.pass == Pass::Under {
+            return None;
+        }
+        let mut hand = self.hand.0.borrow_mut();
+        let state = &mut *hand;
         let size = bounds.size();
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let p = cursor.position_in(bounds)?;
-                let i = self.hit(size, p)?;
-                let r = self.tile_rects(size)[i];
-                let t = &self.tiles[i];
-                state.held = Some(Held { serial: t.serial.clone()?, grab: (p.x - r.x, p.y - r.y), at: p, target: t.at.clone() });
-                Some(Action::request_redraw().and_capture())
+                let l = self.layout(size);
+                let Some(hit) = self.hit(&l, &state.pick, size, p) else {
+                    // A click on nothing lets go of the selection.
+                    if state.pick != Pick::default() {
+                        state.pick = Pick::default();
+                        return Some(Action::request_redraw());
+                    }
+                    return None;
+                };
+                let msg = match hit {
+                    Hit::Undo => Some(Msg::Undo),
+                    Hit::Slot(at) => {
+                        let serial = state.pick.adding.take()?;
+                        let (_, t) = self.tile(&serial)?;
+                        let idx = t.links.len();
+                        state.pick.link = Some((serial.clone(), idx));
+                        Some(Msg::Add {
+                            serial,
+                            name: t.name.clone(),
+                            peer: t.peer.clone(),
+                            at,
+                        })
+                    }
+                    Hit::Remove(serial, i) => {
+                        state.pick.link = None;
+                        Some(Msg::Remove { serial, idx: i })
+                    }
+                    Hit::End(serial, idx, a) => {
+                        let (_, t) = self.tile(&serial)?;
+                        let (_, _, s, e) = t.links.get(idx)?.clone();
+                        state.held = Some(Held::End {
+                            serial,
+                            idx,
+                            a,
+                            now: (s, e),
+                        });
+                        None
+                    }
+                    Hit::Plus(serial) => {
+                        state.pick.adding = if state.pick.adding.is_some() {
+                            None
+                        } else {
+                            Some(serial)
+                        };
+                        state.pick.link = None;
+                        None
+                    }
+                    Hit::Pull(serial, from) => {
+                        state.held = Some(Held::Pull {
+                            serial,
+                            from,
+                            at: p,
+                            target: None,
+                        });
+                        None
+                    }
+                    Hit::Link(serial, idx) => {
+                        let (_, t) = self.tile(&serial)?;
+                        let (out, edge, a, b) = t.links.get(idx)?.clone();
+                        let r = self.rect(&l, &out)?;
+                        let grab = (along(r, edge, p) - (a + b) / 2.0) as f32;
+                        state.pick = Pick {
+                            device: Some(serial.clone()),
+                            link: Some((serial.clone(), idx)),
+                            adding: None,
+                        };
+                        state.held = Some(Held::Link {
+                            serial,
+                            idx,
+                            grab,
+                            start: p,
+                            moved: false,
+                            target: None,
+                        });
+                        None
+                    }
+                    Hit::Device(i) => {
+                        let t = &self.tiles[i];
+                        let c = l.centres[i]?;
+                        let serial = t.serial.clone()?;
+                        state.pick = Pick {
+                            device: (!t.links.is_empty()).then(|| serial.clone()),
+                            link: None,
+                            adding: None,
+                        };
+                        state.held = Some(Held::Device {
+                            serial,
+                            grab: p - c,
+                            at: c,
+                            start: p,
+                            moved: false,
+                            target: None,
+                        });
+                        None
+                    }
+                };
+                Some(match msg {
+                    Some(m) => Action::publish(m).and_capture(),
+                    None => Action::request_redraw().and_capture(),
+                })
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 let held = state.held.as_mut()?;
                 let pos = cursor.position()?;
-                held.at = Point::new(pos.x - bounds.x, pos.y - bounds.y);
-                let Some(t) = self.tile(&held.serial) else {
+                let p = Point::new(pos.x - bounds.x, pos.y - bounds.y);
+                let l = self.layout(size);
+                let Some((_, t)) = self.tile(held.serial()) else {
                     // Gone meanwhile (unplugged, the file changed): let go.
                     state.held = None;
                     return Some(Action::request_redraw());
                 };
-                let ts = tile_size(t);
-                let centre = Point::new(held.at.x - held.grab.0 + ts.width / 2.0, held.at.y - held.grab.1 + ts.height / 2.0);
-                held.target = self.snap(size, t, centre);
+                match held {
+                    Held::End {
+                        serial,
+                        idx,
+                        a,
+                        now,
+                    } => {
+                        let (out, edge, s, e) = t.links.get(*idx)?.clone();
+                        let r = self.rect(&l, &out)?;
+                        let free = self.free(&out, edge, serial, Room::Moving(*idx));
+                        let room = free
+                            .iter()
+                            .copied()
+                            .find(|&(f0, f1)| f0 <= s + 1e-6 && f1 >= e - 1e-6)
+                            .unwrap_or((s, e));
+                        let v = along(r, edge, p).clamp(0.0, 1.0);
+                        let min = MIN_SPAN_PCT / 100.0;
+                        if *a {
+                            now.0 = v.clamp(room.0, now.1 - min);
+                        } else {
+                            now.1 = v.clamp(now.0 + min, room.1);
+                        }
+                    }
+                    Held::Pull {
+                        serial, at, target, ..
+                    } => {
+                        *at = p;
+                        *target = self.snap(&l, p, ADD_LEN, serial, Room::Keep);
+                    }
+                    Held::Link {
+                        serial,
+                        idx,
+                        grab,
+                        start,
+                        moved,
+                        target,
+                    } => {
+                        *moved |= (p.x - start.x).hypot(p.y - start.y) > 3.0;
+                        let (out, edge, a, b) = t.links.get(*idx)?.clone();
+                        let r = self.rect(&l, &out)?;
+                        let (s, e) = edge_line(r, edge, 0.0, 1.0);
+                        // Along its own edge while near it; away, another free edge.
+                        *target = if dist_seg(p, s, e) < 26.0 {
+                            let free = self.free(&out, edge, serial, Room::Moving(*idx));
+                            fit(&free, along(r, edge, p) - f64::from(*grab), b - a)
+                                .map(|(s, e)| (out.clone(), edge, s, e))
+                        } else {
+                            self.snap(&l, p, b - a, serial, Room::Moving(*idx))
+                        };
+                    }
+                    Held::Device {
+                        serial,
+                        grab,
+                        at,
+                        start,
+                        moved,
+                        target,
+                    } => {
+                        *moved |= (p.x - start.x).hypot(p.y - start.y) > 3.0;
+                        *at = p - *grab;
+                        let len = t.links.first().map_or(FIRST_LEN, |l| l.3 - l.2);
+                        *target = if *moved {
+                            self.snap(&l, *at, len, serial, Room::Replace)
+                        } else {
+                            None
+                        };
+                    }
+                }
                 Some(Action::request_redraw().and_capture())
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 let held = state.held.take()?;
-                let Some(t) = self.tile(&held.serial) else {
+                let l = self.layout(size);
+                let Some((_, t)) = self.tile(held.serial()) else {
                     return Some(Action::request_redraw());
                 };
-                let serial = held.serial;
-                let msg = match held.target {
-                    Some((output, edge, start, end)) => {
-                        if t.at.as_ref() == Some(&(output.clone(), edge, start, end)) {
+                let (name, peer) = (t.name.clone(), t.peer.clone());
+                let msg = match held {
+                    Held::End {
+                        serial, idx, now, ..
+                    } => {
+                        let (out, edge, s, e) = t.links.get(idx)?.clone();
+                        if (now.0 - s).abs() < 1e-9 && (now.1 - e).abs() < 1e-9 {
                             return Some(Action::request_redraw());
                         }
-                        Msg::Place { serial, name: t.name.clone(), output, edge, start, end }
+                        Msg::Move {
+                            serial,
+                            idx,
+                            at: (out, edge, now.0, now.1),
+                        }
                     }
-                    None if t.at.is_some() && self.tray(size).contains(held.at) => Msg::Unplace(serial),
-                    None => return Some(Action::request_redraw()),
+                    Held::Pull { serial, target, .. } => {
+                        let Some(at) = target else {
+                            return Some(Action::request_redraw());
+                        };
+                        state.pick.link = Some((serial.clone(), t.links.len()));
+                        Msg::Add {
+                            serial,
+                            name,
+                            peer,
+                            at,
+                        }
+                    }
+                    Held::Link {
+                        serial,
+                        idx,
+                        moved,
+                        target,
+                        ..
+                    } => {
+                        let Some(at) = target.filter(|_| moved) else {
+                            return Some(Action::request_redraw());
+                        };
+                        if t.links.get(idx) == Some(&at) {
+                            return Some(Action::request_redraw());
+                        }
+                        Msg::Move { serial, idx, at }
+                    }
+                    Held::Device {
+                        serial,
+                        at,
+                        moved,
+                        target,
+                        ..
+                    } => {
+                        if !moved {
+                            return Some(Action::request_redraw());
+                        }
+                        if l.tray.contains(at) {
+                            if t.links.is_empty() {
+                                return Some(Action::request_redraw());
+                            }
+                            state.pick = Pick::default();
+                            Msg::Unplace(serial)
+                        } else if let Some(at) = target {
+                            if t.serial.is_none() || (t.links.len() == 1 && t.links[0] == at) {
+                                return Some(Action::request_redraw());
+                            }
+                            state.pick = Pick {
+                                device: Some(serial.clone()),
+                                link: Some((serial.clone(), 0)),
+                                adding: None,
+                            };
+                            Msg::Place {
+                                serial,
+                                name,
+                                peer,
+                                at,
+                            }
+                        } else {
+                            return Some(Action::request_redraw());
+                        }
+                    }
                 };
                 Some(Action::publish(msg).and_capture())
+            }
+            Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
+                key: cosmic::iced::keyboard::Key::Named(cosmic::iced::keyboard::key::Named::Escape),
+                ..
+            }) if state.pick != Pick::default() => {
+                state.pick = Pick::default();
+                Some(Action::request_redraw().and_capture())
             }
             _ => None,
         }
     }
 
-    fn mouse_interaction(&self, state: &ArrangeState, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
+    fn mouse_interaction(
+        &self,
+        _: &ArrangeState,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if self.pass == Pass::Under {
+            return mouse::Interaction::default();
+        }
+        let state = self.hand.0.borrow();
         if state.held.is_some() {
             return mouse::Interaction::Grabbing;
         }
-        match cursor.position_in(bounds) {
-            Some(p) if self.hit(bounds.size(), p).is_some() => mouse::Interaction::Grab,
-            _ => mouse::Interaction::default(),
+        let Some(p) = cursor.position_in(bounds) else {
+            return mouse::Interaction::default();
+        };
+        let l = self.layout(bounds.size());
+        match self.hit(&l, &state.pick, bounds.size(), p) {
+            Some(Hit::Device(_) | Hit::Link(..) | Hit::Pull(..)) => mouse::Interaction::Grab,
+            Some(Hit::End(..)) => mouse::Interaction::ResizingHorizontally,
+            Some(_) => mouse::Interaction::Pointer,
+            None => mouse::Interaction::default(),
         }
     }
 
@@ -787,95 +2026,450 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for Arrange {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<cosmic::Renderer>> {
-        let held = state.held.clone();
-        vec![state.drawn.draw(renderer, bounds.size(), (self.clone(), held.clone()), |frame| self.paint(frame, bounds.size(), held.as_ref()))]
+        let hand = self.hand.0.borrow().clone();
+        let key = (self.clone(), hand.clone());
+        vec![
+            state
+                .drawn
+                .draw(renderer, bounds.size(), key, |frame| match self.pass {
+                    Pass::Under => self.paint_under(frame, bounds.size(), hand.held.as_ref()),
+                    Pass::Over => self.paint(frame, bounds.size(), hand.held.as_ref(), &hand.pick),
+                }),
+        ]
     }
 }
 
 impl Arrange {
-    fn label(frame: &mut Frame<cosmic::Renderer>, s: &str, at: Point, px: f32, color: Color, weight: Weight, align: Horizontal) {
-        frame.fill_text(canvas::Text {
-            content: s.to_string(),
-            position: at,
-            color,
-            size: Pixels(px),
-            font: widgets::font(weight),
-            align_x: align.into(),
-            align_y: Vertical::Center,
-            ..canvas::Text::default()
-        });
+    fn tone(&self, t: Tone) -> Color {
+        match t {
+            Tone::Accent => self.pal.accent,
+            Tone::Subtle => self.pal.fg_subtle,
+            Tone::Warn => Color::from_rgb8(0xD9, 0x77, 0x06),
+            Tone::Danger => Color::from_rgb8(0xDC, 0x26, 0x26),
+        }
     }
 
-    fn paint(&self, frame: &mut Frame<cosmic::Renderer>, size: Size, held: Option<&Held>) {
-        let c = self.colors;
-        let panel = Rectangle::new(Point::ORIGIN, size);
-        frame.fill(&rounded(panel, 10.0), c.content_bg);
-        let rects = self.rects(size);
-        if rects.is_empty() {
-            Self::label(frame, "Waiting for the display layout…", Point::new(size.width / 2.0, size.height / 2.0), 12.0, c.fg_subtle, Weight::Medium, Horizontal::Center);
+    fn art_of(&self, t: &Tile) -> art::Device {
+        let st = t.status();
+        // In the tray it sits on its card; placed, on the table.
+        let ground = if t.links.is_empty() {
+            self.pal.card
+        } else {
+            self.pal.content
+        };
+        art::Device {
+            kind: t.kind,
+            panel: t.panel,
+            face: t.face(),
+            glyph: st.glyph,
+            glyph_color: self.tone(st.tone),
+            ground,
+        }
+    }
+
+    /// The screens, numbered as Identify Displays does (left to right, top
+    /// to bottom, then by connector).
+    fn screens_pass(&self, frame: &mut Frame<cosmic::Renderer>, l: &Layout, pass: Pass) {
+        let mut order: Vec<&hypr::Monitor> = self.monitors.iter().collect();
+        order.sort_by(|a, b| (a.x, a.y, &a.name).cmp(&(b.x, b.y, &b.name)));
+        for m in &self.monitors {
+            let Some(r) = self.rect(l, &m.name) else {
+                continue;
+            };
+            let num = order.iter().position(|o| o.name == m.name).unwrap_or(0) + 1;
+            let label = art::screen_name(&m.name, &m.make, &m.model, pt());
+            let s = art::Screen {
+                label: &label,
+                sub: None,
+                num,
+                main: m.name == self.main,
+                state: art::ScreenState::On,
+                selected: false,
+            };
+            art::screen(frame, r, &s, &self.pal, self.wall.as_ref(), pass);
+        }
+    }
+
+    /// Under the images' layer: the panel, the screens' shadows and
+    /// wallpapers, the tray's cards, and the desktop of a device in Sidecar.
+    fn paint_under(&self, frame: &mut Frame<cosmic::Renderer>, size: Size, held: Option<&Held>) {
+        let pal = &self.pal;
+        frame.fill(
+            &art::rr(0.0, 0.0, size.width, size.height, 12.0),
+            pal.content,
+        );
+        art::dots(
+            frame,
+            Rectangle::new(Point::ORIGIN, Size::new(size.width, size.height - TRAY_H)),
+            pal,
+        );
+        if self.monitors.is_empty() {
+            art::label(
+                frame,
+                tr(
+                    "Esperando o arranjo das telas…",
+                    "Waiting for the display layout…",
+                ),
+                Point::new(size.width / 2.0, size.height / 2.0),
+                12.0,
+                pal.fg_subtle,
+                Weight::Medium,
+                Horizontal::Center,
+            );
             return;
         }
-        // The screens.
-        for (m, r) in &rects {
-            let fill = if c.dark { Color::from_rgba8(59, 130, 246, 0.14) } else { Color::from_rgba8(30, 58, 138, 0.09) };
-            frame.fill(&rounded(*r, 8.0), fill);
-            frame.stroke(&rounded(*r, 8.0), Stroke::default().with_color(c.card_edge).with_width(1.2));
-            Self::label(frame, &m.name, r.center(), 12.0, c.fg, Weight::Semibold, Horizontal::Center);
+        let l = self.layout(size);
+        self.screens_pass(frame, &l, Pass::Under);
+        // The tray.
+        let tray = l.tray;
+        frame.stroke(
+            &cosmic::iced::widget::canvas::Path::line(
+                Point::new(14.0, tray.y + 4.0),
+                Point::new(size.width - 14.0, tray.y + 4.0),
+            ),
+            Stroke::default().with_color(pal.card_edge).with_width(1.0),
+        );
+        art::label(
+            frame,
+            tr("APARELHOS DISPONÍVEIS", "AVAILABLE DEVICES"),
+            Point::new(16.0, tray.y + 15.0),
+            9.5,
+            pal.fg_subtle,
+            Weight::Semibold,
+            Horizontal::Left,
+        );
+        let in_tray: Vec<usize> = (0..self.tiles.len())
+            .filter(|&i| self.tiles[i].links.is_empty())
+            .collect();
+        if in_tray.is_empty() {
+            let dragging = matches!(held, Some(Held::Device { .. }));
+            let msg = if self.tiles.is_empty() {
+                tr("Nenhum aparelho Android ainda", "No Android device yet")
+            } else if dragging {
+                tr("Solte aqui para desvincular", "Drop here to unlink")
+            } else {
+                tr(
+                    "Todos os aparelhos estão nas telas. Solte um aqui para desvinculá-lo.",
+                    "Every device is on a screen. Drop one here to unlink it.",
+                )
+            };
+            art::label(
+                frame,
+                msg,
+                Point::new(size.width / 2.0, tray.y + TRAY_H / 2.0),
+                11.0,
+                pal.fg_subtle,
+                Weight::Normal,
+                Horizontal::Center,
+            );
         }
-        // The stretches of the placed devices (the one in hand is drawn at its target).
-        for t in &self.tiles {
-            if held.is_some_and(|h| t.serial.as_deref() == Some(h.serial.as_str())) {
+        for &i in &in_tray {
+            let t = &self.tiles[i];
+            let Some(c) = l.centres[i] else { continue };
+            let card = Rectangle::new(
+                Point::new(c.x - 34.0, tray.y + 26.0),
+                Size::new(200.0, TRAY_H - 34.0),
+            );
+            frame.fill(
+                &art::rr(card.x, card.y + 1.0, card.width, card.height, 10.0),
+                Color::from_rgba(0.0, 0.0, 0.0, 0.05),
+            );
+            let face = art::rr(card.x, card.y, card.width, card.height, 10.0);
+            frame.fill(&face, pal.card);
+            frame.stroke(
+                &face,
+                Stroke::default().with_color(pal.card_edge).with_width(1.0),
+            );
+            let st = t.status();
+            let my = card.y + card.height / 2.0;
+            art::label(
+                frame,
+                &t.name,
+                Point::new(card.x + 70.0, my - 16.0),
+                11.5,
+                pal.fg,
+                Weight::Semibold,
+                Horizontal::Left,
+            );
+            art::glyph(
+                frame,
+                st.glyph,
+                Point::new(card.x + 75.0, my),
+                self.tone(st.tone),
+            );
+            art::label(
+                frame,
+                &st.short,
+                Point::new(card.x + 84.0, my),
+                10.0,
+                pal.fg_subtle,
+                Weight::Normal,
+                Horizontal::Left,
+            );
+            let hint = if t.serial.is_none() {
+                tr("Ligue no cabo uma vez", "Plug it in once")
+            } else {
+                tr("Arraste até uma borda", "Drag it to an edge")
+            };
+            art::label(
+                frame,
+                hint,
+                Point::new(card.x + 70.0, my + 16.0),
+                10.0,
+                pal.fg_subtle,
+                Weight::Normal,
+                Horizontal::Left,
+            );
+        }
+        // A device in Sidecar shows the desktop: where it sits, or in hand.
+        for (i, t) in self.tiles.iter().enumerate() {
+            let at = match held {
+                Some(Held::Device { serial, at, .. })
+                    if Some(serial.as_str()) == t.serial.as_deref() =>
+                {
+                    Some(*at)
+                }
+                _ => l.centres[i],
+            };
+            if let Some(c) = at {
+                art::device(
+                    frame,
+                    c,
+                    &self.art_of(t),
+                    pal,
+                    self.wall.as_ref(),
+                    false,
+                    false,
+                    Pass::Under,
+                );
+            }
+        }
+    }
+
+    fn paint(
+        &self,
+        frame: &mut Frame<cosmic::Renderer>,
+        size: Size,
+        held: Option<&Held>,
+        pick: &Pick,
+    ) {
+        let pal = &self.pal;
+        if self.monitors.is_empty() {
+            return;
+        }
+        let l = self.layout(size);
+        self.screens_pass(frame, &l, Pass::Over);
+        // «＋ área»: the free edges, dashed.
+        if pick.adding.is_some() {
+            for (out, edge, a, b) in self.slots() {
+                if let Some(r) = self.rect(&l, &out) {
+                    let (p, q) = cap_drawn(r, edge, a, b);
+                    art::capsule(frame, p, q, Cap::Slot, pal);
+                }
+            }
+        }
+        let held_serial = held.map(Held::serial);
+        // Bridges first, then capsules, then the devices on top.
+        let mut caps: Vec<(Point, Point, Cap)> = Vec::new();
+        for (i, t) in self.tiles.iter().enumerate() {
+            if t.links.is_empty() {
                 continue;
             }
-            if let Some((out, edge, a, b)) = &t.at
-                && let Some(r) = self.rect_of(size, out)
-            {
-                let (p, q) = Self::stretch_line(r, *edge, *a, *b);
-                let col = if t.enabled { c.accent } else { c.fg_subtle };
-                frame.stroke(&Path::line(p, q), Stroke::default().with_color(col).with_width(4.0));
+            let body_held = matches!(held, Some(Held::Device { serial, .. }) if Some(serial.as_str()) == t.serial.as_deref());
+            if body_held {
+                continue;
+            }
+            let Some(c) = l.centres[i] else { continue };
+            let dev = dev_rect(c, Self::size_of(t));
+            for (j, at) in t.links.iter().enumerate() {
+                let shown = match held {
+                    Some(Held::Link {
+                        serial,
+                        idx,
+                        target: Some(tg),
+                        moved: true,
+                        ..
+                    }) if Some(serial.as_str()) == t.serial.as_deref() && *idx == j => tg.clone(),
+                    Some(Held::End {
+                        serial, idx, now, ..
+                    }) if Some(serial.as_str()) == t.serial.as_deref() && *idx == j => {
+                        (at.0.clone(), at.1, now.0, now.1)
+                    }
+                    _ => at.clone(),
+                };
+                let (out, edge, a, b) = &shown;
+                let Some(r) = self.rect(&l, out) else {
+                    continue;
+                };
+                let (p, q) = cap_ends(r, *edge, *a, *b);
+                art::bridge(frame, p, q, normal(*edge), dev, t.paused(), pal);
+                let (p, q) = cap_drawn(r, *edge, *a, *b);
+                caps.push((p, q, if t.paused() { Cap::Paused } else { Cap::On }));
             }
         }
-        if let Some(h) = held
-            && let Some((out, edge, a, b)) = &h.target
-            && let Some(r) = self.rect_of(size, out)
+        for (p, q, cap) in caps {
+            art::capsule(frame, p, q, cap, pal);
+        }
+        // Where the thing in hand would land.
+        let ghost = match held {
+            Some(Held::Device { target, .. } | Held::Pull { target, .. }) => target.clone(),
+            _ => None,
+        };
+        if let Some((out, edge, a, b)) = &ghost
+            && let Some(r) = self.rect(&l, out)
         {
-            let (p, q) = Self::stretch_line(r, *edge, *a, *b);
-            frame.stroke(&Path::line(p, q), Stroke::default().with_color(Color { a: 0.6, ..c.accent }).with_width(6.0));
+            let (p, q) = cap_drawn(r, *edge, *a, *b);
+            art::capsule(frame, p, q, Cap::Ghost, pal);
         }
-        // The tray.
-        let tray = self.tray(size);
-        let well = Rectangle::new(Point::new(tray.x + 6.0, tray.y), Size::new(tray.width - 12.0, tray.height - 6.0));
-        frame.fill(&rounded(well, 8.0), Color { a: if c.dark { 0.35 } else { 0.7 }, ..c.card_bg });
-        frame.stroke(&rounded(well, 8.0), Stroke::default().with_color(c.card_edge).with_width(1.0));
-        if self.tiles.iter().all(|t| t.at.is_some()) {
-            let msg = if self.tiles.is_empty() { "No Android device yet" } else { "Drop a device here to unlink it" };
-            Self::label(frame, msg, tray.center(), 11.0, c.fg_subtle, Weight::Normal, Horizontal::Center);
-        }
-        // The tiles.
-        let rects = self.tile_rects(size);
-        for (i, t) in self.tiles.iter().enumerate() {
-            let mut r = rects[i];
-            let in_hand = held.is_some_and(|h| t.serial.as_deref() == Some(h.serial.as_str()));
-            if let Some(h) = held.filter(|_| in_hand) {
-                r = Rectangle::new(Point::new(h.at.x - h.grab.0, h.at.y - h.grab.1), r.size());
+        // The devices in the tray (their cards are under).
+        for (i, t) in self
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.links.is_empty())
+        {
+            let Some(c) = l.centres[i] else { continue };
+            if held_serial != t.serial.as_deref() || !matches!(held, Some(Held::Device { .. })) {
+                art::device(
+                    frame,
+                    c,
+                    &self.art_of(t),
+                    pal,
+                    self.wall.as_ref(),
+                    false,
+                    false,
+                    Pass::Over,
+                );
             }
-            let live = t.serial.is_some() && t.enabled;
-            let (fill, edge_c) = if in_hand {
-                (c.accent, c.accent)
-            } else if live {
-                (c.card_bg, c.accent)
-            } else {
-                (Color { a: 0.5, ..c.card_bg }, c.fg_subtle)
-            };
-            frame.fill(&rounded(r, 5.0), fill);
-            frame.stroke(&rounded(r, 5.0), Stroke::default().with_color(edge_c).with_width(1.4));
-            // The screen of the device.
-            let inset = Rectangle::new(Point::new(r.x + 3.0, r.y + 3.0), Size::new(r.width - 6.0, r.height - 6.0));
-            frame.fill(&rounded(inset, 3.0), Color { a: if in_hand { 0.35 } else { 0.16 }, ..if in_hand { Color::WHITE } else { c.fg } });
-            let name_c = if t.serial.is_some() { c.fg } else { c.fg_subtle };
-            let short: String = t.name.chars().take(18).collect();
-            Self::label(frame, &short, Point::new(r.x + r.width / 2.0, r.y + r.height + 8.0), 9.5, name_c, Weight::Medium, Horizontal::Center);
         }
+        // The placed devices and their names.
+        for (i, t) in self.tiles.iter().enumerate() {
+            if t.links.is_empty()
+                || (matches!(held, Some(Held::Device { .. })) && held_serial == t.serial.as_deref())
+            {
+                continue;
+            }
+            let Some(c) = l.centres[i] else { continue };
+            let sz = Self::size_of(t);
+            let selected = pick.device.is_some() && pick.device.as_deref() == t.serial.as_deref();
+            art::device(
+                frame,
+                c,
+                &self.art_of(t),
+                pal,
+                self.wall.as_ref(),
+                selected,
+                false,
+                Pass::Over,
+            );
+            let st = t.status();
+            art::device_label(
+                frame,
+                c.x,
+                c.y + sz.height / 2.0 + 7.0,
+                &t.name,
+                &st.text,
+                st.glyph,
+                self.tone(st.tone),
+                pal,
+            );
+        }
+        // The selection's tools.
+        if held.is_none() {
+            if let Some(serial) = &pick.device
+                && let Some((i, t)) = self.tile(serial)
+                && let Some(c) = l.centres[i]
+                && !t.links.is_empty()
+            {
+                let sz = Self::size_of(t);
+                let plus = if pick.adding.is_some() {
+                    tr("Cancelar", "Cancel")
+                } else {
+                    tr("＋ área", "＋ Area")
+                };
+                art::pill(frame, plus_rect(c, sz), plus, pal);
+                if pick.adding.is_none() {
+                    for q in pullers(c, sz) {
+                        art::puller(frame, q, pal);
+                    }
+                }
+            }
+            if let Some((serial, j)) = &pick.link
+                && let Some((_, t)) = self.tile(serial)
+                && let Some((out, edge, a, b)) = t.links.get(*j)
+                && let Some(r) = self.rect(&l, out)
+            {
+                let (p, q) = cap_ends(r, *edge, *a, *b);
+                art::handle(frame, p, 4.6, pal);
+                art::handle(frame, q, 4.6, pal);
+                art::close(frame, close_at(r, *edge, *a, *b), pal);
+            }
+        }
+        // In hand: the device over everything, or the wire of a puller.
+        match held {
+            Some(Held::Device { serial, at, .. }) => {
+                if let Some((_, t)) = self.tile(serial) {
+                    art::device(
+                        frame,
+                        *at,
+                        &self.art_of(t),
+                        pal,
+                        self.wall.as_ref(),
+                        false,
+                        true,
+                        Pass::Over,
+                    );
+                }
+            }
+            Some(Held::Pull { from, at, .. }) => {
+                let wire = cosmic::iced::widget::canvas::Path::line(*from, *at);
+                frame.stroke(
+                    &wire,
+                    Stroke {
+                        line_dash: canvas::LineDash {
+                            segments: &[4.0, 3.0],
+                            offset: 0,
+                        },
+                        ..Stroke::default().with_color(pal.accent).with_width(1.6)
+                    },
+                );
+                art::handle(frame, *at, 3.6, pal);
+            }
+            _ => {}
+        }
+        if self.undo {
+            let u = self.undo_rect(size);
+            frame.fill(
+                &art::rr(u.x, u.y, u.width, u.height, 13.0),
+                if pal.dark {
+                    Color::from_rgb8(0x2C, 0x2F, 0x38)
+                } else {
+                    Color::from_rgb8(0x1D, 0x1D, 0x1F)
+                },
+            );
+            art::label(
+                frame,
+                tr(
+                    "Áreas trocadas por esta borda.",
+                    "Areas replaced by this edge.",
+                ),
+                Point::new(u.x + 12.0, u.y + 13.0),
+                11.0,
+                Color::WHITE,
+                Weight::Normal,
+                Horizontal::Left,
+            );
+            art::label(
+                frame,
+                tr("Desfazer", "Undo"),
+                Point::new(u.x + u.width - 36.0, u.y + 13.0),
+                11.0,
+                Color::from_rgb8(0x7F, 0xB8, 0xFF),
+                Weight::Semibold,
+                Horizontal::Center,
+            );
+        }
+        let _ = l.k;
     }
 }
 
@@ -888,8 +2482,25 @@ mod tests {
         let free = [(0.6, 1.0)];
         assert_eq!(fit(&free, 0.8, 0.3), Some((0.65, 0.95)));
         let p = fit(&free, 0.1, 0.5).unwrap();
-        assert!((p.0 - 0.6).abs() < 1e-9 && (p.1 - 1.0).abs() < 1e-9, "{p:?}");
+        assert!(
+            (p.0 - 0.6).abs() < 1e-9 && (p.1 - 1.0).abs() < 1e-9,
+            "{p:?}"
+        );
         assert_eq!(fit(&[], 0.5, 0.5), None);
+    }
+
+    #[test]
+    fn panels_and_kinds() {
+        assert_eq!(
+            parse_wm_size("Physical size: 1440x3088\nOverride size: 1080x2316"),
+            Some((1440, 3088))
+        );
+        assert_eq!(parse_wm_size("garbage"), None);
+        assert_eq!(panel_of("SM S908E", false), (1440, 3088));
+        assert_eq!(panel_of("SM_T735", true), (2560, 1600));
+        assert_eq!(kind_of((1440, 3088), false), Kind::Phone);
+        assert_eq!(kind_of((2560, 1600), false), Kind::Tablet);
+        assert_eq!(kind_of((1600, 2560), false), Kind::Tablet);
     }
 
     fn gr08() -> Vec<hypr::Monitor> {
@@ -910,21 +2521,33 @@ mod tests {
     }
 
     /// One test (the file is one): off always goes through, an unreadable
-    /// file is never written over, and the ghost's stretch is what is saved.
+    /// file is never written over, areas are added, moved and removed, and
+    /// the last one removed unlinks the device.
     #[test]
     fn the_file_is_written_only_when_it_should() {
-        let _turn = crate::harness::UNIVERSAL_FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = crate::harness::UNIVERSAL_FILE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = crate::harness::sandbox().join("lume-connect");
         let _ = std::fs::create_dir_all(&dir);
         let path = uni::default_path();
         assert!(path.starts_with(&dir), "{}", path.display());
         let ms = gr08();
         // On a display that is gone: turning it off still saves.
-        std::fs::write(&path, r#"{"devices":[{"serial":"GONE","name":"","output":"DP-9","edge":"right"}]}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"devices":[{"serial":"GONE","name":"","output":"DP-9","edge":"right"}]}"#,
+        )
+        .unwrap();
         let mut d = Devices::new();
         let _ = d.update(Msg::Enabled("GONE".into(), false), &ms);
-        assert_eq!(Config::load(&path).unwrap().devices[0].mode, Mode::Off, "{:?}", d.note);
-        // Turning it on is checked, and the message names it by its serial.
+        assert_eq!(
+            Config::load(&path).unwrap().devices[0].mode,
+            Mode::Off,
+            "{:?}",
+            d.note
+        );
+        // Turning it on is checked.
         let _ = d.update(Msg::Enabled("GONE".into(), true), &ms);
         assert_eq!(d.note.as_ref().map(|n| n.0), Some(true));
         assert_eq!(Config::load(&path).unwrap().devices[0].mode, Mode::Off);
@@ -933,28 +2556,99 @@ mod tests {
         d.reload();
         let _ = d.update(Msg::Enabled("GONE".into(), true), &ms);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
-        assert!(d.note.as_ref().is_some_and(|n| n.0 && n.1.contains("Could not read")), "{:?}", d.note);
+        assert!(d.note.as_ref().is_some_and(|n| n.0), "{:?}", d.note);
         // Readable again: writing comes back.
         std::fs::write(&path, r#"{"devices":[]}"#).unwrap();
         d.reload();
         assert!(d.unreadable.is_none());
-        // The free room left of HDMI-A-1 starts at 1240/1440: the ghost's
-        // exact stretch is saved on the grid, inside it.
-        let free = uni::free_parts(&d.cfg, &ms, "HDMI-A-1", Edge::Left, "S22", Some(0));
+        // Placed left of HDMI-A-1: the stretch is saved on the grid, inside
+        // the free room (from 1240/1440 down).
+        let free = uni::free_parts(&d.cfg, &ms, "HDMI-A-1", Edge::Left, "", None);
         let (a, b) = fit(&free, 0.95, 0.5).unwrap();
+        let tab = || ("S22".to_string(), "S22".to_string());
         let _ = d.update(
             Msg::Place {
-                serial: "S22".into(),
-                name: "S22".into(),
-                output: "HDMI-A-1".into(),
-                edge: Edge::Left,
-                start: a,
-                end: b,
+                serial: tab().0,
+                name: tab().1,
+                peer: Some("s22".into()),
+                at: ("HDMI-A-1".into(), Edge::Left, a, b),
             },
             &ms,
         );
         let saved = Config::load(&path).unwrap();
-        assert_eq!((saved.devices[0].links[0].start, saved.devices[0].links[0].end), (86.2, 100.0), "{:?}", d.note);
+        assert_eq!(saved.devices.len(), 1, "{:?}", d.note);
+        assert_eq!(
+            (
+                saved.devices[0].links[0].start,
+                saved.devices[0].links[0].end
+            ),
+            (86.2, 100.0),
+            "{:?}",
+            d.note
+        );
+        assert_eq!(saved.devices[0].peer(), Some("s22"));
+        // A second area, on another screen.
+        let _ = d.update(
+            Msg::Add {
+                serial: tab().0,
+                name: tab().1,
+                peer: None,
+                at: ("DP-2".into(), Edge::Right, 0.1, 0.6),
+            },
+            &ms,
+        );
+        assert_eq!(
+            Config::load(&path).unwrap().devices[0].links.len(),
+            2,
+            "{:?}",
+            d.note
+        );
+        // Moving the second along its edge.
+        let _ = d.update(
+            Msg::Move {
+                serial: tab().0,
+                idx: 1,
+                at: ("DP-2".into(), Edge::Right, 0.3, 0.8),
+            },
+            &ms,
+        );
+        let l = &Config::load(&path).unwrap().devices[0].links[1];
+        assert_eq!((l.start, l.end), (30.0, 80.0), "{:?}", d.note);
+        // Replacing both by one keeps an Undo that brings them back.
+        let _ = d.update(
+            Msg::Place {
+                serial: tab().0,
+                name: tab().1,
+                peer: None,
+                at: ("eDP-1".into(), Edge::Bottom, 0.2, 0.7),
+            },
+            &ms,
+        );
+        assert_eq!(Config::load(&path).unwrap().devices[0].links.len(), 1);
+        let _ = d.update(Msg::Undo, &ms);
+        assert_eq!(
+            Config::load(&path).unwrap().devices[0].links.len(),
+            2,
+            "{:?}",
+            d.note
+        );
+        // Removing one keeps the device; the last unlinks it.
+        let _ = d.update(
+            Msg::Remove {
+                serial: tab().0,
+                idx: 0,
+            },
+            &ms,
+        );
+        assert_eq!(Config::load(&path).unwrap().devices[0].links.len(), 1);
+        let _ = d.update(
+            Msg::Remove {
+                serial: tab().0,
+                idx: 0,
+            },
+            &ms,
+        );
+        assert!(!path.exists() || Config::load(&path).unwrap().devices.is_empty());
         let _ = std::fs::remove_file(&path);
     }
 
@@ -966,34 +2660,76 @@ mod tests {
         assert!(!same_name("Tab-S7-Lite", "Galaxy S22 Ultra"));
     }
 
+    /// The pairing's id wins over the name: a device saved as «celular»
+    /// stays one tile with its peer «Galaxy S22 Ultra», on the cable or not.
     #[test]
-    fn tiles_join_the_file_the_cable_and_the_peers() {
+    fn tiles_match_by_peer_id_not_by_name() {
         let mut d = Devices::new();
         d.cfg = serde_json::from_str(
-            r#"{"devices":[{"serial":"RX2W","name":"","output":"HDMI-A-1","edge":"right","end":60},
+            r#"{"devices":[{"serial":"RXCT","name":"celular","peer":"s22","links":[{"output":"eDP-1","edge":"left"}]},
+                           {"serial":"RX2W","name":"tab","links":[{"output":"HDMI-A-1","edge":"right","end":60}]},
                            {"serial":"SIDE","output":"HDMI-A-1","edge":"left","mode":"sidecar"}]}"#,
         )
         .unwrap();
-        d.usb = vec![
-            Usb { serial: "RX2W".into(), model: "SM T225".into(), name: "Tab-S7-Lite".into() },
-            Usb { serial: "R5CT".into(), model: "SM S908E".into(), name: "Galaxy S22 Ultra".into() },
-        ];
         d.peers = vec![
-            Peer { name: "Tab-S7-Lite".into(), tablet: true },
-            Peer { name: "Galaxy S22 Ultra".into(), tablet: false },
-            Peer { name: "Pixel".into(), tablet: false },
+            Peer {
+                id: "s22".into(),
+                name: "Galaxy S22 Ultra".into(),
+                tablet: false,
+            },
+            Peer {
+                id: "tab".into(),
+                name: "Tab-S7-Lite".into(),
+                tablet: true,
+            },
+            Peer {
+                id: "px".into(),
+                name: "Pixel".into(),
+                tablet: false,
+            },
         ];
+        // Not on the cable: «celular» still is the S22 (by id); «tab» has no
+        // id and no name in common, so the peer «Tab-S7-Lite» stays apart
+        // until the cable joins them.
         let tiles = d.tiles();
-        let names: Vec<_> = tiles.iter().map(|t| (t.name.as_str(), t.serial.as_deref(), t.paired, t.at.is_some())).collect();
+        let names: Vec<_> = tiles
+            .iter()
+            .map(|t| (t.name.as_str(), t.serial.as_deref()))
+            .collect();
         assert_eq!(
             names,
             [
-                ("Tab-S7-Lite", Some("RX2W"), true, true),
-                ("Galaxy S22 Ultra", Some("R5CT"), true, false),
-                ("Pixel", None, true, false),
+                ("Galaxy S22 Ultra", Some("RXCT")),
+                ("tab", Some("RX2W")),
+                ("Tab-S7-Lite", None),
+                ("Pixel", None)
             ]
         );
-        assert!(tiles[0].tablet && !tiles[1].tablet);
-        assert_eq!(tiles[0].at, Some(("HDMI-A-1".into(), Edge::Right, 0.0, 0.6)));
+        // On the cable with its Android name: joined, and the id comes along.
+        d.usb = vec![Usb {
+            serial: "RX2W".into(),
+            model: "SM T735".into(),
+            name: "Tab-S7-Lite".into(),
+            panel: Some((1600, 2560)),
+        }];
+        let tiles = d.tiles();
+        let names: Vec<_> = tiles
+            .iter()
+            .map(|t| (t.name.as_str(), t.serial.as_deref(), t.peer.as_deref()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("Galaxy S22 Ultra", Some("RXCT"), Some("s22")),
+                ("Tab-S7-Lite", Some("RX2W"), Some("tab")),
+                ("Pixel", None, Some("px"))
+            ]
+        );
+        assert_eq!(tiles[1].kind, Kind::Tablet);
+        assert_eq!(tiles[0].kind, Kind::Phone);
+        assert_eq!(
+            tiles[1].links,
+            [("HDMI-A-1".to_string(), Edge::Right, 0.0, 0.6)]
+        );
     }
 }
