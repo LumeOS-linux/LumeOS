@@ -1131,7 +1131,8 @@ fn next_buffer_damage(
         .iter()
         .filter_map(|&(x, y, w, h)| clamp_damage_rect(x, y, w, h, width, height))
         .collect();
-    if rects.is_empty() {
+    // Nothing, or the whole buffer, either way: the whole buffer (`None`).
+    if rects.is_empty() || rects.iter().any(|&(x, y, w, h)| x == 0 && y == 0 && w == width as i32 && h == height as i32) {
         return None;
     }
     if rects.len() <= MAX_BUFFER_DAMAGE_RECTS {
@@ -1694,7 +1695,24 @@ mod tests {
         // Few small rectangles go back as they are, nothing means the whole buffer.
         assert_eq!(next_buffer_damage(&[(10, 10, 5, 5)], w, h), Some(vec![(10, 10, 5, 5)]));
         assert_eq!(next_buffer_damage(&[], w, h), None);
-        assert_eq!(next_buffer_damage(&[(-5, -5, 3000, 3000)], w, h), Some(vec![(0, 0, 1920, 1200)]));
+        assert_eq!(next_buffer_damage(&[(-5, -5, 3000, 3000)], w, h), None);
+        assert_eq!(next_buffer_damage(&[(10, 10, 5, 5), (0, 0, 1920, 1200)], w, h), None);
+    }
+
+    #[test]
+    fn more_than_four_go_back_as_the_box_around_all_of_them() {
+        let (w, h) = (1920u32, 1200u32);
+        // Far apart, in opposite corners and the middle: one box that covers every one.
+        let scattered = [(5, 6, 10, 10), (1800, 20, 30, 30), (900, 600, 8, 8), (40, 1100, 20, 20), (1700, 1000, 50, 40)];
+        let sent = next_buffer_damage(&scattered, w, h).unwrap();
+        assert_eq!(sent, vec![(5, 6, 1825, 1114)]);
+        for &(x, y, rw, rh) in &scattered {
+            let (bx, by, bw, bh) = sent[0];
+            assert!(bx <= x && by <= y && bx + bw >= x + rw && by + bh >= y + rh, "({x},{y}) left out");
+        }
+        // Spread corner to corner, the box is the whole buffer: nothing to send (`None`).
+        let corners = [(0, 0, 4, 4), (1916, 0, 4, 4), (0, 1196, 4, 4), (1916, 1196, 4, 4), (900, 600, 4, 4)];
+        assert_eq!(next_buffer_damage(&corners, w, h), None);
     }
 
     #[test]
