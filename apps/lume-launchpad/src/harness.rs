@@ -399,7 +399,9 @@ fn a_page_turn_needs_no_message_and_goes_quiet() {
     let _ = b.app.update(Message::StepPage(1));
     b.sent.clear();
     let frames = b.settle();
-    assert!((20..70).contains(&frames), "{frames} frames of 8 ms");
+    // 70 frames was the bound at ω 21: as many more as the spring is slower.
+    let most = (70.0 * 21.0 / crate::feel::Feel::default().page_omega).ceil() as usize;
+    assert!((20..most).contains(&frames), "{frames} frames of 8 ms, at most {most}");
     assert_eq!(b.app.pager.page(), 1);
     assert_eq!(b.app.pager.page_x(1, W), 0.0);
     assert!(b.sent.is_empty(), "both pages were there from the start: {:?}", b.sent);
