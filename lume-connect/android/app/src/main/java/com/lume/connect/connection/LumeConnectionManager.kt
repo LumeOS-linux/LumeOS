@@ -7,7 +7,9 @@ import android.content.Context
 import android.util.Base64
 import android.util.Log
 import androidx.core.content.FileProvider
+import com.lume.connect.shizuku.ClipLimits
 import com.lume.connect.shizuku.ILumeClipboardCallback
+import com.lume.connect.shizuku.RemoteClip
 import com.lume.connect.shizuku.ShizukuManager
 import com.lume.connect.sidecar.SidecarActivity
 import com.lume.connect.sidecar.SidecarHosts
@@ -118,7 +120,7 @@ class LumeConnectionManager(
             if (!settings.load().clipSyncEnabled) return
             scope.launch {
                 val bytes = shizuku.readContentUri(uri).getOrNull() ?: return@launch
-                if (bytes.isEmpty() || bytes.size > 10 * 1024 * 1024) return@launch
+                if (bytes.isEmpty() || bytes.size > ClipLimits.MAX_IMAGE_BYTES) return@launch
                 val hash = shaHex(bytes)
                 val incoming = JSONObject()
                     .put("t", "clip_incoming")
@@ -468,33 +470,29 @@ class LumeConnectionManager(
         )
     }
 
-    private suspend fun handleRemoteClip(m: JSONObject) {
+    /** A clip from the computer: checked ([RemoteClip.parse]) before anything is decoded or set. */
+    internal suspend fun handleRemoteClip(m: JSONObject) {
         if (!settings.load().clipSyncEnabled) return
         val from = m.optString("from", "pc")
-        val kind = m.optString("kind", "text")
-        if (kind == "text") {
-            val text = m.optString("text", "")
-            val secret = m.optBoolean("secret", false)
-            if (text.isNotEmpty()) {
+        when (val clip = RemoteClip.parse(m)) {
+            is RemoteClip.Text -> {
                 // Shizuku first (its monitor knows the clip is ours); without it (not running,
                 // as after a reboot) the app writes it itself: writing needs no focus.
-                val viaShizuku = shizuku.setClipboardText(text, secret).getOrDefault(false)
-                if (!viaShizuku && !setOwnTextClip(text, secret)) return
-                appendClipLog("in", from, if (secret) "••••••••" else text.take(80), secret)
+                val set = RemoteClip.deliverText(
+                    viaShizuku = { shizuku.setClipboardText(clip.text, clip.secret).getOrDefault(false) },
+                    own = { setOwnTextClip(clip.text, clip.secret) },
+                )
+                if (set) appendClipLog("in", from, if (clip.secret) "••••••••" else clip.text.take(80), clip.secret)
             }
-        } else if (kind == "image") {
-            val b64 = m.optString("data_b64", "")
-            val mime = m.optString("mime", "image/png")
-            if (b64.isNotEmpty()) {
-                applyReceivedImageClipboard(from, mime, b64)
-            }
+            is RemoteClip.Image -> applyReceivedImageClipboard(from, clip.mime, clip.b64)
+            null -> Log.w("LumeConnection", "clip from $from left out (empty, too big or of an unknown kind)")
         }
     }
 
     private fun setOwnTextClip(text: String, secret: Boolean): Boolean = runCatching {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         // The label the Shizuku monitor takes as ours: it does not send it back.
-        val cd = ClipData.newPlainText("lume-connect", text)
+        val cd = ClipData.newPlainText(ClipLimits.APP_LABEL, text)
         if (secret) {
             cd.description.extras = android.os.PersistableBundle().apply {
                 putBoolean("android.content.extra.IS_SENSITIVE", true)
@@ -505,7 +503,10 @@ class LumeConnectionManager(
 
     private fun applyReceivedImageClipboard(from: String, mime: String, b64: String) {
         runCatching {
-            val bytes = Base64.decode(b64, Base64.DEFAULT)
+            val bytes = RemoteClip.decoded(Base64.decode(b64, Base64.DEFAULT)) ?: run {
+                Log.w("LumeConnection", "image from $from left out (empty or over ${ClipLimits.MAX_IMAGE_BYTES} bytes)")
+                return
+            }
             val ext = when (mime) {
                 "image/jpeg" -> "jpg"
                 "image/webp" -> "webp"

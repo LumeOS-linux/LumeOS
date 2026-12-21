@@ -15,7 +15,8 @@ import java.lang.reflect.Proxy
  * and the system then CLEARS the clipboard ("Could not grant permission to primary clip.
  * Clearing clipboard." in logcat). Measured on the Tab S7 (Magisk, Shizuku as root, 21/12):
  * every clip that came from the computer, and every copy made on the tablet, was wiped this
- * way by our own listener. Writing is allowed from root and from uid 2000.
+ * way by our own listener. The daemon writes from uid 2000 only too (in its own process, or
+ * through the helper); a root daemon without its helper leaves the writing to the app.
  */
 internal class ShellClipboard(private val pkg: String = SHELL_PKG) {
 
@@ -125,10 +126,14 @@ internal sealed class ClipReader {
     /** uid 2000: the service reads it itself. */
     object InProcess : ClipReader()
 
-    /** root: a uid 2000 child ([ClipHelperMain]) started with `su`, which reads it. */
-    data class Helper(val command: List<String>) : ClipReader()
+    /** root: a uid 2000 child ([ClipHelperMain]) started with [su], which reads it. */
+    data class Helper(val su: String, val apk: String) : ClipReader() {
+        /** The ways to start it, tried in order until one says `ready`. */
+        val commands: List<List<String>>
+            get() = asShell(su, "CLASSPATH='$apk' exec /system/bin/app_process /system/bin ${ClipHelperMain::class.java.name}")
+    }
 
-    /** Nobody may: clips from the device do not go out (writes still work). */
+    /** Nobody may: clips from the device do not go out (the app still writes clips in). */
     data class None(val why: String) : ClipReader()
 
     companion object {
@@ -136,8 +141,21 @@ internal sealed class ClipReader {
             "/debug_ramdisk/su", "/sbin/su", "/system/xbin/su", "/system/bin/su",
             "/data/adb/ksu/bin/su", "/data/adb/ap/bin/su",
         )
+        private val SAFE_URI = Regex("""^content://[A-Za-z0-9._~:/?#\[\]@!&()*+,;=%-]+$""")
 
         fun findSu(exists: (String) -> Boolean): String? = SU.firstOrNull(exists)
+
+        /**
+         * [inner] (a shell line) run as uid 2000 by [su]: Magisk, KernelSU and APatch take
+         * `su 2000 -c <line>`; the su of AOSP userdebug builds takes `su 2000 sh -c <line>`.
+         */
+        fun asShell(su: String, inner: String): List<List<String>> = listOf(
+            listOf(su, "${ShellClipboard.SHELL_UID}", "-c", inner),
+            listOf(su, "${ShellClipboard.SHELL_UID}", "sh", "-c", inner),
+        )
+
+        /** A content URI that may go inside single quotes on a shell line as is. */
+        fun safeContentUri(uri: String): Boolean = uri.length <= 2048 && SAFE_URI.matches(uri)
 
         /** The package from `/proc/self/cmdline` ("com.lume.connect:lumeshell"). */
         fun packageOf(cmdline: String): String? =
@@ -155,12 +173,7 @@ internal sealed class ClipReader {
             uid != ShellClipboard.ROOT_UID -> None("uid $uid may not read the clipboard")
             su == null -> None("root without su: no way to read as uid 2000")
             apk == null -> None("the app's apk was not found")
-            else -> Helper(
-                listOf(
-                    su, "${ShellClipboard.SHELL_UID}", "-c",
-                    "CLASSPATH='$apk' exec /system/bin/app_process /system/bin ${ClipHelperMain::class.java.name}",
-                )
-            )
+            else -> Helper(su, apk)
         }
     }
 }
