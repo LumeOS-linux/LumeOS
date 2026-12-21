@@ -2,13 +2,25 @@
 //! lume-desktop: the Desktop folder's files and the widgets, over the
 //! wallpaper.
 //!
-//! One transparent layer surface per monitor, on `Layer::Bottom`: above the
-//! wallpaper (`swaybg`, on `Background`, which a wallpaper change replaces
-//! with a new one) and below every window. It covers the screen, so a click
-//! on the empty desktop, a right click and a selection rectangle are its
-//! own. The compositor's glass is asked only where widgets and menus are
-//! (`set_blur_region`); with none, the region is empty and nothing is
-//! blurred.
+//! Layer surfaces on `Layer::Bottom`: above the wallpaper (`swaybg`, on
+//! `Background`, which a wallpaper change replaces with a new one) and below
+//! every window. A surface only where there is something, never one over
+//! the whole screen at rest (at 4K that was 93 MiB of buffers and the whole
+//! screen damaged at each change):
+//! - the base, along the right edge and the full height of the screen: the
+//!   files' columns and one free column to their left (a click on it, a
+//!   right click and a selection rectangle are its own), or, without files,
+//!   1 px wide, only to learn the height the bar leaves;
+//! - one per widget, the card and its shadow;
+//! - while something is dragged, a lift over the whole screen that shows
+//!   it on its way, gone with the drop;
+//! - the menu, the gallery and a notice, each on its own; while the menu
+//!   or the gallery is open, a catcher over the whole screen on
+//!   `Layer::Background` (above the wallpaper, below everything else), so
+//!   that a click on the bare wallpaper closes them.
+//!
+//! The compositor's glass is asked only under the cards (`set_blur_region`);
+//! the base asks for none.
 //!
 //! The files are only read: they are listed, shown, selected and opened.
 //! Moving, renaming, copying and deleting come with the Files app's
@@ -18,11 +30,16 @@
 //! wakes at the turn of the minute and only with a clock or a calendar on
 //! a screen, the system widget's sampler runs only while there is one.
 //! Off (`desktop_enabled`, the default), it has no surface at all.
+//!
+//! Settings turns it on and off, and shows, sizes and places each kind of
+//! widget (`lume_settings_core::desktop`), live through settings.json; what
+//! is changed here is written back there (`prefs`).
 
 mod entry;
 mod files;
 mod launch;
 mod layout;
+mod prefs;
 mod store;
 mod widgets;
 
@@ -40,7 +57,7 @@ use cosmic::iced::core::event::wayland::{Event as WlEvent, LayerEvent, OutputEve
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{IcedMargin, IcedOutput, SctkLayerSurfaceSettings};
 use cosmic::iced::platform_specific::shell::commands::blur::blur as set_blur_region;
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
-    Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface,
+    Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_input_zone, set_margin, set_size,
 };
 use cosmic::iced::widget::{pin, stack};
 use cosmic::iced::{
@@ -49,6 +66,7 @@ use cosmic::iced::{
 };
 use cosmic::widget::{self, container};
 use cosmic::{Application, Element, executor};
+use lume_settings_core::desktop::{self as dk, WidgetKind, WidgetPref};
 use lume_shell_core::system;
 use lume_ui::palette::Palette;
 use lume_ui::tokens::menu as tm;
@@ -71,6 +89,8 @@ const NOTICE_FOR: Duration = Duration::from_secs(5);
 /// How long after the last screen came or went the screens are taken as
 /// they are.
 const OUTPUTS_SETTLE: Duration = Duration::from_millis(400);
+/// The base's width with no files on it: only its height is wanted.
+const PROBE_W: f32 = 1.0;
 /// Under the icons' names, so that they read on any wallpaper.
 const LABEL_SHADOW: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.6);
 
@@ -116,6 +136,8 @@ struct Config {
     enabled: bool,
     files: bool,
     widgets: bool,
+    /// Each kind's entry (`WidgetKind::ALL`'s order), as the file has it.
+    prefs: [Option<WidgetPref>; 3],
 }
 
 impl Config {
@@ -123,10 +145,12 @@ impl Config {
         let s = lume_shell_core::shell::settings();
         let flag = |k: &str, d: bool| s.as_ref().and_then(|v| v.get(k)?.as_bool()).unwrap_or(d);
         let forced = std::env::var("LUME_DESKTOP").is_ok_and(|v| v == "1");
+        let prefs = s.as_ref().and_then(|v| v.get(dk::WIDGET_PREFS)).and_then(|v| v.as_object());
         Config {
-            enabled: forced || flag("desktop_enabled", false),
-            files: flag("desktop_files", true),
-            widgets: flag("desktop_widgets", true),
+            enabled: forced || flag(dk::ENABLED, dk::ENABLED_DEFAULT),
+            files: flag(dk::FILES, dk::FILES_DEFAULT),
+            widgets: flag(dk::WIDGETS, dk::WIDGETS_DEFAULT),
+            prefs: WidgetKind::ALL.map(|k| dk::pref_of(prefs, k)),
         }
     }
 }
@@ -220,11 +244,42 @@ struct Screen {
     connector: Option<String>,
     make: String,
     model: String,
-    surface: Option<window::Id>,
-    /// The surface's size, once the compositor said it; the output's
-    /// logical size until then.
-    size: Option<Size>,
+    /// The output's logical size. Its width is the screen's (nothing here
+    /// keeps a side); its height includes the bar's.
+    logical: Option<Size>,
+    /// The height the bar leaves, once the base was told it.
+    usable_h: Option<f32>,
+    base: Option<Base>,
+    cards: Vec<CardSurface>,
+}
+
+/// The surface along the right edge (see the module's doc).
+struct Base {
+    id: window::Id,
+    /// The width asked for it.
+    width: f32,
+    /// It shows files, and takes the pointer.
+    files: bool,
+}
+
+/// A widget's own surface.
+struct CardSurface {
+    widget: u64,
+    id: window::Id,
+    /// The surface, in the screen's coordinates (the card and its shadow).
+    area: Rectangle,
     /// The glass region last asked for.
+    glass: Option<Vec<Rectangle>>,
+}
+
+/// The surface over the whole screen that shows what is dragged.
+struct Lift {
+    id: window::Id,
+    /// The screen's base: which screen it is on.
+    owner: window::Id,
+    /// The compositor sized it: it is on screen, and what it shows is no
+    /// longer drawn where it was.
+    ready: bool,
     glass: Option<Vec<Rectangle>>,
 }
 
@@ -287,6 +342,11 @@ struct Desktop {
     notice: Option<(window::Id, String, u64)>,
     notice_seq: u64,
     overlays: Vec<Overlay>,
+    lift: Option<Lift>,
+    /// While the menu or the gallery is open: (its surface, the screen's base).
+    catcher: Option<(window::Id, window::Id)>,
+    /// Each kind's entry as last read from the file or written to it.
+    published: [Option<WidgetPref>; 3],
 }
 
 impl Application for Desktop {
@@ -329,6 +389,9 @@ impl Application for Desktop {
             notice: None,
             notice_seq: 0,
             overlays: Vec::new(),
+            lift: None,
+            catcher: None,
+            published: [None; 3],
         };
         (app, Task::none())
     }
@@ -342,7 +405,8 @@ impl Application for Desktop {
                 Event::PlatformSpecific(PlatformSpecific::Wayland(WlEvent::Layer(LayerEvent::Done, _, layer))) => {
                     Some(Message::LayerDone(layer))
                 }
-                Event::Window(window::Event::Resized(size)) => Some(Message::Resized(id, size)),
+                // A layer's first size comes as it opens, the next ones as resizes.
+                Event::Window(window::Event::Resized(size) | window::Event::Opened { size, .. }) => Some(Message::Resized(id, size)),
                 Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     *CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, position));
                     TRACKING
@@ -365,7 +429,13 @@ impl Application for Desktop {
             lume_ui::theme::subscription().map(Message::Palette),
             Subscription::run(settings_stream),
             if on && self.config.files { Subscription::run(folder_stream) } else { Subscription::none() },
-            if shown(Kind::Clock) || shown(Kind::Calendar) { Subscription::run(minute_stream) } else { Subscription::none() },
+            if shown(Kind::Clock) {
+                Subscription::run(minute_stream)
+            } else if shown(Kind::Calendar) {
+                Subscription::run(day_stream)
+            } else {
+                Subscription::none()
+            },
             if shown(Kind::System) { Subscription::run(system_stream) } else { Subscription::none() },
         ])
     }
@@ -379,8 +449,26 @@ impl Application for Desktop {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        // A tick of a widget's content changes only the surfaces that show
+        // it (the views of all of them are built again, and each committed,
+        // after a message that does not say which).
+        let ticks = match &message {
+            Message::Minute => Some(&[Kind::Clock, Kind::Calendar][..]),
+            Message::System(_) => Some(&[Kind::System][..]),
+            _ => None,
+        };
+        let before = ticks.map(|_| self.surfaces_seen());
         let task = self.on_message(message);
-        Task::batch([task, self.sync_overlays(), self.sync_glass()])
+        let prefs = self.sync_prefs();
+        let tasks = Task::batch([task, prefs, self.sync_surfaces(), self.sync_overlays(), self.sync_glass()]);
+        if let (Some(kinds), Some(before)) = (ticks, before) {
+            if self.surfaces_seen() == before {
+                window::changed(self.surfaces_showing(kinds));
+            } else {
+                window::all_changed();
+            }
+        }
+        tasks
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -391,10 +479,18 @@ impl Application for Desktop {
         if let Some(o) = self.overlays.iter().find(|o| o.id == id) {
             return self.overlay_view(o);
         }
-        match self.screens.iter().position(|s| s.surface == Some(id)) {
-            Some(i) => self.screen_view(i, id),
-            None => widget::Space::new().into(),
+        if self.lift.as_ref().is_some_and(|l| l.id == id) {
+            return self.lift_view();
         }
+        for (i, s) in self.screens.iter().enumerate() {
+            if s.base.as_ref().is_some_and(|b| b.id == id) {
+                return self.base_view(i);
+            }
+            if let Some(c) = s.cards.iter().find(|c| c.id == id) {
+                return self.card_view(i, c);
+            }
+        }
+        widget::Space::new().into()
     }
 }
 
@@ -418,10 +514,17 @@ impl Desktop {
                 // The compositor closed it (its output went away): forget it and
                 // what was on it, a new one comes with the output.
                 for s in &mut self.screens {
-                    if s.surface == Some(id) {
-                        s.surface = None;
-                        s.glass = None;
+                    if s.base.as_ref().is_some_and(|b| b.id == id) {
+                        s.base = None;
+                        s.usable_h = None;
                     }
+                    s.cards.retain(|c| c.id != id);
+                }
+                if self.lift.as_ref().is_some_and(|l| l.id == id) {
+                    self.lift = None;
+                }
+                if self.catcher.is_some_and(|(c, _)| c == id) {
+                    self.catcher = None;
                 }
                 self.forget_gone();
                 Task::none()
@@ -438,10 +541,14 @@ impl Desktop {
                 Task::none()
             }
             Message::Resized(id, size) => {
-                if let Some(s) = self.screens.iter_mut().find(|s| s.surface == Some(id)) {
-                    s.size = Some(size);
+                // The base's height is the screen's, below the bar.
+                if let Some(s) = self.screens.iter_mut().find(|s| s.base.as_ref().is_some_and(|b| b.id == id)) {
+                    s.usable_h = Some(size.height);
+                    self.keep_cells();
                 }
-                self.keep_cells();
+                if let Some(l) = self.lift.as_mut().filter(|l| l.id == id) {
+                    l.ready = true;
+                }
                 Task::none()
             }
             Message::Mouse(id, event, status) => self.on_mouse(id, event, status),
@@ -472,8 +579,7 @@ impl Desktop {
                     self.press = None;
                     TRACKING.store(false, Ordering::Relaxed);
                 }
-                let rescan = if config.enabled && config.files && !(was.enabled && was.files) { self.rescan() } else { Task::none() };
-                Task::batch([self.sync_surfaces(), rescan])
+                if config.enabled && config.files && !(was.enabled && was.files) { self.rescan() } else { Task::none() }
             }
             Message::Palette(palette) => {
                 self.palette = palette;
@@ -516,15 +622,16 @@ impl Desktop {
                     connector: None,
                     make: String::new(),
                     model: String::new(),
-                    surface: None,
-                    size: None,
-                    glass: None,
+                    logical: None,
+                    usable_h: None,
+                    base: None,
+                    cards: Vec::new(),
                 };
                 if let Some(info) = info {
                     s.connector = info.name.clone();
                     s.make = info.make.clone();
                     s.model = info.model.clone();
-                    s.size = info.logical_size.map(|(w, h)| Size::new(w as f32, h as f32));
+                    s.logical = info.logical_size.map(|(w, h)| Size::new(w as f32, h as f32));
                 }
                 self.screens.push(s);
             }
@@ -533,17 +640,16 @@ impl Desktop {
                     s.connector = info.name.clone();
                     s.make = info.make.clone();
                     s.model = info.model.clone();
-                    if s.surface.is_none() {
-                        s.size = info.logical_size.map(|(w, h)| Size::new(w as f32, h as f32));
-                    }
+                    s.logical = info.logical_size.map(|(w, h)| Size::new(w as f32, h as f32));
                 }
             }
             OutputEvent::Removed => {
                 let mut tasks = Vec::new();
                 self.screens.retain(|s| {
                     let gone = s.output == output;
-                    if gone && let Some(id) = s.surface {
-                        tasks.push(destroy_layer_surface(id));
+                    if gone {
+                        tasks.extend(s.base.iter().map(|b| destroy_layer_surface(b.id)));
+                        tasks.extend(s.cards.iter().map(|c| destroy_layer_surface(c.id)));
                     }
                     !gone
                 });
@@ -552,7 +658,7 @@ impl Desktop {
             }
         }
         let first = !self.scanned && self.config.enabled && self.config.files;
-        Task::batch([self.sync_surfaces(), if first { self.rescan() } else { Task::none() }, self.outputs_changed()])
+        Task::batch([if first { self.rescan() } else { Task::none() }, self.outputs_changed()])
     }
 
     /// Screens come one by one: which is the main one (where the files go) is
@@ -587,60 +693,246 @@ impl Desktop {
         }
     }
 
-    /// One surface on every named screen while the desktop is on; none
-    /// while it is off.
+    /// The width the base of screen `i` wants: its files' columns and one
+    /// free column to their left, or only a line.
+    fn base_width(&self, i: usize) -> f32 {
+        let Some(size) = self.size(i) else { return PROBE_W };
+        if !self.files_on(i) || self.entries.is_empty() {
+            return PROBE_W;
+        }
+        let Some((_, arr, _)) = self.arrangement(i) else { return PROBE_W };
+        let cols = arr.icons.iter().map(|(_, c, _)| c.0).max().map_or(0, |c| c + 1);
+        (MARGIN + f32::from(cols + 1) * CELL.width).min(size.width).ceil()
+    }
+
+    /// The widget surfaces screen `i` wants: each widget shown at rest, as
+    /// (id, the card, the surface).
+    fn wanted_cards(&self, i: usize) -> Vec<(u64, Rectangle, Rectangle)> {
+        let Some(size) = self.size(i) else { return Vec::new() };
+        self.widget_rects(i).into_iter().map(|(w, rect)| (w.id, rect, overlay_area(rect, size))).collect()
+    }
+
+    /// While the desktop is on, every named screen has its base, a surface
+    /// for each widget shown and, while something is dragged, the lift;
+    /// while it is off, none. Asked again after every message: what is
+    /// already right is left alone.
     fn sync_surfaces(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
-        for s in &mut self.screens {
-            let want = self.config.enabled && s.connector.is_some();
-            match (want, s.surface) {
-                (true, None) => {
+        for i in 0..self.screens.len() {
+            let want = self.config.enabled && self.screens[i].connector.is_some() && self.screens[i].logical.is_some();
+            if !want {
+                let s = &mut self.screens[i];
+                tasks.extend(s.base.take().map(|b| destroy_layer_surface(b.id)));
+                tasks.extend(s.cards.drain(..).map(|c| destroy_layer_surface(c.id)));
+                s.usable_h = None;
+                continue;
+            }
+            let width = self.base_width(i);
+            let files = width > PROBE_W;
+            let cards = if self.screens[i].usable_h.is_some() { self.wanted_cards(i) } else { Vec::new() };
+            let s = &mut self.screens[i];
+            match &mut s.base {
+                None => {
                     let id = window::Id::unique();
-                    s.surface = Some(id);
-                    // No glass asked yet: `sync_glass`, right after this in the
-                    // same update, asks for the cards (or for none) once. Asked
-                    // before the surface exists, the region waits for it and is
-                    // set when it is made, so there is never a frame of glass
-                    // over the whole screen. Asking here too, chained after
-                    // the surface, raced with it and the empty region won.
-                    s.glass = None;
-                    tasks.push(
-                        get_layer_surface(SctkLayerSurfaceSettings {
+                    s.base = Some(Base { id, width, files });
+                    tasks.push(get_layer_surface(SctkLayerSurfaceSettings {
+                        id,
+                        layer: Layer::Bottom,
+                        keyboard_interactivity: KeyboardInteractivity::OnDemand,
+                        anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::RIGHT,
+                        output: IcedOutput::Output(s.output.clone()),
+                        namespace: NAMESPACE.to_string(),
+                        size: Some((Some(width as u32), None)),
+                        // Not under the bar: the space others keep is left to them.
+                        exclusive_zone: 0,
+                        input_zone: if files { None } else { Some(Vec::new()) },
+                        size_limits: Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0),
+                        ..Default::default()
+                    }));
+                    // No glass on it, asked before it exists so that it is set
+                    // when it is made: never a frame of glass over its strip.
+                    tasks.push(set_blur_region(id, Some(Vec::new())).discard());
+                }
+                Some(b) => {
+                    if b.width != width {
+                        b.width = width;
+                        tasks.push(set_size(b.id, Some(width as u32), None));
+                    }
+                    if b.files != files {
+                        b.files = files;
+                        tasks.push(set_input_zone(b.id, if files { None } else { Some(Vec::new()) }));
+                    }
+                }
+            }
+            // A widget surface for each widget shown; one whose widget is
+            // gone goes, one whose widget moved follows it.
+            s.cards.retain(|c| {
+                let keep = cards.iter().any(|(id, ..)| *id == c.widget);
+                if !keep {
+                    tasks.push(destroy_layer_surface(c.id));
+                }
+                keep
+            });
+            for (widget, rect, area) in cards {
+                let inner = Rectangle::new(Point::new(rect.x - area.x, rect.y - area.y), rect.size());
+                match s.cards.iter_mut().find(|c| c.widget == widget) {
+                    Some(c) if c.area == area => {}
+                    Some(c) => {
+                        if c.area.size() != area.size() {
+                            tasks.push(set_size(c.id, Some(area.width as u32), Some(area.height as u32)));
+                        }
+                        tasks.push(set_margin(c.id, area.y as i32, 0, 0, area.x as i32));
+                        tasks.push(set_input_zone(c.id, Some(vec![inner])));
+                        c.area = area;
+                    }
+                    None => {
+                        let id = window::Id::unique();
+                        tasks.push(get_layer_surface(SctkLayerSurfaceSettings {
                             id,
                             layer: Layer::Bottom,
+                            // A click on it takes the keyboard, as on the base: Esc closes its menu.
                             keyboard_interactivity: KeyboardInteractivity::OnDemand,
-                            anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+                            anchor: Anchor::TOP | Anchor::LEFT,
                             output: IcedOutput::Output(s.output.clone()),
                             namespace: NAMESPACE.to_string(),
-                            size: Some((None, None)),
-                            // Not under the bar: the space others keep is left to them.
+                            margin: IcedMargin { top: area.y as i32, right: 0, bottom: 0, left: area.x as i32 },
+                            size: Some((Some(area.width as u32), Some(area.height as u32))),
                             exclusive_zone: 0,
+                            // Only the card takes the pointer: its shadow is the wallpaper's.
+                            input_zone: Some(vec![inner]),
                             size_limits: Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0),
-                            ..Default::default()
-                        }),
-                    );
+                        }));
+                        // The glass, asked by `sync_glass` right after this, in the
+                        // same update: set when it is made.
+                        s.cards.push(CardSurface { widget, id, area, glass: None });
+                    }
                 }
-                (false, Some(id)) => {
-                    s.surface = None;
-                    s.glass = None;
-                    tasks.push(destroy_layer_surface(id));
-                }
-                _ => {}
             }
         }
+        tasks.push(self.sync_lift());
+        tasks.push(self.sync_catcher());
         Task::batch(tasks)
+    }
+
+    /// The catcher, over the screen whose menu or gallery is open.
+    fn sync_catcher(&mut self) -> Task<Message> {
+        let open = self.menu.as_ref().map(|m| m.surface).or(self.gallery);
+        let want = open.and_then(|on| self.screen_of(on)).and_then(|i| Some((self.base_id(i)?, self.screens[i].output.clone())));
+        match (self.catcher, want) {
+            (Some((_, owner)), Some((base, _))) if owner == base => Task::none(),
+            (had, want) => {
+                let mut tasks: Vec<Task<Message>> = had.iter().map(|(id, _)| destroy_layer_surface(*id)).collect();
+                self.catcher = None;
+                if let Some((base, output)) = want {
+                    let id = window::Id::unique();
+                    tasks.push(get_layer_surface(SctkLayerSurfaceSettings {
+                        id,
+                        layer: Layer::Background,
+                        keyboard_interactivity: KeyboardInteractivity::None,
+                        anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+                        output: IcedOutput::Output(output),
+                        namespace: NAMESPACE.to_string(),
+                        size: Some((None, None)),
+                        exclusive_zone: 0,
+                        size_limits: Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0),
+                        ..Default::default()
+                    }));
+                    tasks.push(set_blur_region(id, Some(Vec::new())).discard());
+                    self.catcher = Some((id, base));
+                }
+                Task::batch(tasks)
+            }
+        }
+    }
+
+    /// The lift: over the whole screen while an icon or a widget is
+    /// dragged on it, and gone with the drop.
+    fn sync_lift(&mut self) -> Task<Message> {
+        let dragging = self
+            .press
+            .as_ref()
+            .filter(|p| p.moved && matches!(p.grab, Grab::Icon(_) | Grab::Widget { .. }))
+            .and_then(|p| self.screen_of(p.surface))
+            .and_then(|i| Some((self.screens[i].base.as_ref()?.id, self.screens[i].output.clone())));
+        match (&self.lift, dragging) {
+            (Some(l), Some((owner, _))) if l.owner == owner => Task::none(),
+            (lift, dragging) => {
+                let mut tasks: Vec<Task<Message>> = lift.iter().map(|l| destroy_layer_surface(l.id)).collect();
+                self.lift = None;
+                if let Some((owner, output)) = dragging {
+                    let id = window::Id::unique();
+                    tasks.push(get_layer_surface(SctkLayerSurfaceSettings {
+                        id,
+                        layer: Layer::Bottom,
+                        keyboard_interactivity: KeyboardInteractivity::None,
+                        anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+                        output: IcedOutput::Output(output),
+                        namespace: NAMESPACE.to_string(),
+                        size: Some((None, None)),
+                        exclusive_zone: 0,
+                        // The pointer stays with the surface pressed on.
+                        input_zone: Some(Vec::new()),
+                        size_limits: Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0),
+                        ..Default::default()
+                    }));
+                    tasks.push(set_blur_region(id, Some(Vec::new())).discard());
+                    self.lift = Some(Lift { id, owner, ready: false, glass: Some(Vec::new()) });
+                }
+                Task::batch(tasks)
+            }
+        }
+    }
+
+    /// Whether what is dragged is shown by the lift, not where it was.
+    fn lifted(&self) -> bool {
+        self.lift.as_ref().is_some_and(|l| l.ready)
     }
 
     /// Whether a widget of `kind` is on a screen connected now (not one of
     /// those kept for screens that are not).
     fn shown(&self, kind: Kind) -> bool {
-        (0..self.screens.len()).filter(|i| self.screens[*i].surface.is_some()).any(|i| {
-            self.store.monitors.get(&self.key(i)).is_some_and(|m| m.widgets.iter().any(|w| w.kind == kind))
+        (0..self.screens.len()).filter(|i| self.screens[*i].base.is_some()).any(|i| {
+            self.store.monitors.get(&self.key(i)).is_some_and(|m| m.widgets.iter().any(|w| w.kind == kind && !w.hidden))
         })
     }
 
+    /// The screen a surface of ours is on (its base, a widget's, the lift).
     fn screen_of(&self, surface: window::Id) -> Option<usize> {
-        self.screens.iter().position(|s| s.surface == Some(surface))
+        self.origin(surface).map(|(i, _)| i)
+    }
+
+    /// The screen a surface of ours is on, and where its top left corner is
+    /// on that screen: what turns a point on it into the screen's.
+    fn origin(&self, surface: window::Id) -> Option<(usize, Vector)> {
+        let whole = self.lift.as_ref().filter(|l| l.id == surface).map(|l| l.owner);
+        if let Some(owner) = whole.or(self.catcher.filter(|(c, _)| *c == surface).map(|(_, owner)| owner)) {
+            let i = self.screens.iter().position(|s| s.base.as_ref().is_some_and(|b| b.id == owner))?;
+            return Some((i, Vector::ZERO));
+        }
+        self.screens.iter().enumerate().find_map(|(i, s)| {
+            if let Some(b) = s.base.as_ref().filter(|b| b.id == surface) {
+                let width = s.logical.map_or(b.width, |l| l.width);
+                return Some((i, Vector::new(width - b.width, 0.0)));
+            }
+            s.cards.iter().find(|c| c.id == surface).map(|c| (i, Vector::new(c.area.x, c.area.y)))
+        })
+    }
+
+    /// The screen's size below the bar, once its base was told it.
+    fn size(&self, i: usize) -> Option<Size> {
+        let s = self.screens.get(i)?;
+        Some(Size::new(s.logical?.width, s.usable_h?))
+    }
+
+    /// The id that stands for screen `i` (its base's).
+    fn base_id(&self, i: usize) -> Option<window::Id> {
+        self.screens.get(i)?.base.as_ref().map(|b| b.id)
+    }
+
+    /// The screens connected now, the main one first.
+    fn connected(&self) -> Vec<usize> {
+        let main = self.primary();
+        main.into_iter().chain((0..self.screens.len()).filter(|i| Some(*i) != main && self.screens[*i].connector.is_some())).collect()
     }
 
     /// The screen the files are on: the bar's.
@@ -674,10 +966,10 @@ impl Desktop {
 
     /// What screen `i` shows where, and its widgets.
     fn arrangement(&self, i: usize) -> Option<(Size, Arrangement, Vec<Placed>)> {
-        let size = self.screens.get(i)?.size?;
+        let size = self.size(i)?;
         let monitor = self.store.monitors.get(&self.key(i));
         let placed: Vec<Placed> = match monitor {
-            Some(m) if self.config.widgets => m.widgets.clone(),
+            Some(m) if self.config.widgets => m.widgets.iter().filter(|w| !w.hidden).copied().collect(),
             _ => Vec::new(),
         };
         let spans: Vec<(Spot, Size)> = placed.iter().map(|p| (p.spot, p.span.size())).collect();
@@ -741,6 +1033,131 @@ impl Desktop {
             }
         }
         Hit::Empty
+    }
+
+    // --- Settings' widget entries ----------------------------------------
+
+    /// What Settings asked (an entry of the file that is not what the
+    /// desktop last read or wrote there) is done, as far as it can be; what
+    /// the desktop then has is written back when the file says otherwise.
+    /// Waits for the screens and the main one's size (before them, nothing
+    /// can be placed, nor said to be shown), and for the desktop and its
+    /// widgets to be on (Settings asks nothing of them while they are off).
+    /// With a `desktop.json` it could not read, nothing is done or written:
+    /// the places it keeps are not known, so neither is what is shown.
+    fn sync_prefs(&mut self) -> Task<Message> {
+        if !self.config.enabled
+            || !self.config.widgets
+            || self.store.unreadable
+            || !self.outputs_settled
+            || self.primary().and_then(|i| self.size(i)).is_none()
+        {
+            return Task::none();
+        }
+        let mut writes = Vec::new();
+        for (n, wk) in WidgetKind::ALL.into_iter().enumerate() {
+            let absent = WidgetPref::absent(wk);
+            let file = self.config.prefs[n];
+            if let Some(want) = file
+                && self.published[n] != Some(want)
+            {
+                self.apply_pref(prefs::kind(wk), want);
+            }
+            let have = self.actual_pref(prefs::kind(wk), file.or(self.published[n]).unwrap_or(absent));
+            if have != file.unwrap_or(absent) {
+                writes.push((wk, have));
+                // As the file will say: not taken for a new request.
+                self.config.prefs[n] = Some(have);
+            }
+            self.published[n] = Some(have);
+        }
+        if writes.is_empty() { Task::none() } else { write_prefs(writes) }
+    }
+
+    /// What the desktop has of `kind` (see `prefs::actual`).
+    fn actual_pref(&self, kind: Kind, fallback: WidgetPref) -> WidgetPref {
+        let monitors: Vec<&store::Monitor> =
+            self.connected().into_iter().filter_map(|i| self.store.monitors.get(&self.key(i))).collect();
+        let connected: Vec<&Placed> = monitors.iter().flat_map(|m| m.widgets.iter()).collect();
+        prefs::actual(connected.iter().copied(), self.store.monitors.values().flat_map(|m| m.widgets.iter()), kind, fallback)
+    }
+
+    /// The widgets of `kind` on screen `i` that are not hidden.
+    fn shown_ids(&self, i: usize, kind: Kind) -> Vec<u64> {
+        self.store
+            .monitors
+            .get(&self.key(i))
+            .map(|m| m.widgets.iter().filter(|w| w.kind == kind && !w.hidden).map(|w| w.id).collect())
+            .unwrap_or_default()
+    }
+
+    /// Does what Settings asked of `kind`: hidden (kept, with their places),
+    /// shown again (or a new one in the asked corner of the main screen,
+    /// when there is none), another size, another corner.
+    /// `desktop.json` is written only when something changed.
+    fn apply_pref(&mut self, kind: Kind, want: WidgetPref) {
+        let before = self.store.clone();
+        self.place_pref(kind, want);
+        self.keep_cells();
+        if self.store != before {
+            self.store.save();
+        }
+    }
+
+    fn place_pref(&mut self, kind: Kind, want: WidgetPref) {
+        let screens = self.connected();
+        let set_hidden = |store: &mut Store, hidden: bool| {
+            for m in store.monitors.values_mut() {
+                for w in m.widgets.iter_mut().filter(|w| w.kind == kind) {
+                    w.hidden = hidden;
+                }
+            }
+        };
+        if !want.shown {
+            set_hidden(&mut self.store, true);
+            return;
+        }
+        let corner = prefs::corner(want.corner);
+        let any_shown = |d: &Self| screens.iter().any(|&i| !d.shown_ids(i, kind).is_empty());
+        if !any_shown(self) {
+            set_hidden(&mut self.store, false);
+        }
+        if !any_shown(self)
+            && let Some(i) = self.primary()
+            && let Some(size) = self.size(i)
+        {
+            let span = prefs::span(want.size);
+            let taken: Vec<Rectangle> = self.widget_rects(i).into_iter().map(|(_, r)| r).collect();
+            if let Some(r) = layout::place_at_corner(span.size(), corner, size, &taken) {
+                let id = self.store.take_id();
+                self.mon(i).widgets.push(Placed { id, kind, span, spot: Spot::from(corner, r, size), hidden: false });
+            }
+        }
+        let have = self.actual_pref(kind, want);
+        let span = prefs::span(want.size);
+        if have.shown && have.size != want.size && kind.spans().contains(&span) {
+            for &i in &screens {
+                for id in self.shown_ids(i, kind) {
+                    self.resize_widget(i, id, span);
+                }
+            }
+        }
+        let have = self.actual_pref(kind, want);
+        if have.shown && have.corner != want.corner {
+            for &i in &screens {
+                let Some(size) = self.size(i) else { continue };
+                for id in self.shown_ids(i, kind) {
+                    let rects = self.widget_rects(i);
+                    let Some((w, _)) = rects.iter().find(|(w, _)| w.id == id) else { continue };
+                    let taken: Vec<Rectangle> = rects.iter().filter(|(o, _)| o.id != id).map(|(_, r)| *r).collect();
+                    if let Some(r) = layout::place_at_corner(w.span.size(), corner, size, &taken)
+                        && let Some(w) = self.mon(i).widgets.iter_mut().find(|w| w.id == id)
+                    {
+                        w.spot = Spot::from(corner, r, size);
+                    }
+                }
+            }
+        }
     }
 
     // --- Files ----------------------------------------------------------
@@ -809,15 +1226,18 @@ impl Desktop {
 
     // --- Pointer and keys ----------------------------------------------
 
+    /// Points come on the surface they happened on, and are taken to the
+    /// screen's coordinates (where everything is laid out). While a button
+    /// is held, the surface pressed on keeps the pointer, also off itself.
     fn on_mouse(&mut self, id: window::Id, event: mouse::Event, status: event::Status) -> Task<Message> {
-        let Some(i) = self.screen_of(id) else { return Task::none() };
+        let Some((i, origin)) = self.origin(id) else { return Task::none() };
         match event {
             mouse::Event::CursorMoved { position } => {
-                self.drag_to(id, position);
+                self.drag_to(id, position + origin);
                 Task::none()
             }
             mouse::Event::ButtonPressed(button) if status == event::Status::Ignored => {
-                let Some(at) = cursor_on(id) else { return Task::none() };
+                let Some(at) = cursor_on(id).map(|p| p + origin) else { return Task::none() };
                 // The menu and the gallery are layers of their own: a click on
                 // the desktop is outside them, and only closes them.
                 if self.menu.take().is_some() | self.gallery.take().is_some() {
@@ -826,7 +1246,7 @@ impl Desktop {
                 match button {
                     mouse::Button::Left => self.left_press(i, id, at),
                     mouse::Button::Right => {
-                        self.right_press(i, id, at);
+                        self.right_press(i, at);
                         Task::none()
                     }
                     _ => Task::none(),
@@ -972,7 +1392,7 @@ impl Desktop {
         self.store.save();
     }
 
-    fn right_press(&mut self, i: usize, id: window::Id, at: Point) {
+    fn right_press(&mut self, i: usize, at: Point) {
         let rows = match self.hit(i, at) {
             Hit::Icon(name) => {
                 if !self.selected.contains(&name) {
@@ -994,6 +1414,7 @@ impl Desktop {
                     .map(|s| Row::Item(format!("{} {}", tr("Tamanho:", "Size:"), s.name(*PT)), MenuAction::Resize(wid, *s)))
                     .collect();
                 rows.push(Row::Sep);
+                rows.push(Row::Item(tr("Adicionar widget…", "Add widget…").into(), MenuAction::AddWidget));
                 rows.push(Row::Item(tr("Remover widget", "Remove widget").into(), MenuAction::Remove(wid)));
                 rows
             }
@@ -1013,11 +1434,11 @@ impl Desktop {
         if rows.is_empty() {
             return;
         }
-        let Some(size) = self.screens[i].size else { return };
+        let (Some(size), Some(surface)) = (self.size(i), self.base_id(i)) else { return };
         let h = Menu::height(&rows);
         let x = at.x.min(size.width - MENU_W - 4.0).max(4.0);
         let y = if at.y + h > size.height - 4.0 { (at.y - h).max(4.0) } else { at.y };
-        self.menu = Some(Menu { surface: id, rect: Rectangle::new(Point::new(x, y), Size::new(MENU_W, h)), rows });
+        self.menu = Some(Menu { surface, rect: Rectangle::new(Point::new(x, y), Size::new(MENU_W, h)), rows });
     }
 
     fn placed(&self, i: usize, id: u64) -> Option<Placed> {
@@ -1045,33 +1466,38 @@ impl Desktop {
                 self.store.save();
             }
             MenuAction::Resize(id, span) => {
-                let Some(size) = self.screens[i].size else { return Task::none() };
-                let shown = self.widget_rects(i);
-                let Some(rect) = shown.iter().find(|(w, _)| w.id == id).map(|(_, r)| *r) else { return Task::none() };
-                let others: Vec<Rectangle> = shown.iter().filter(|(w, _)| w.id != id).map(|(_, r)| *r).collect();
-                // It grows from where it is; if that covers another widget, into
-                // the nearest place that does not; if there is none, it stays.
-                let grown = layout::fit(Rectangle::new(rect.position(), span.size()), size);
-                let grown = if others.iter().any(|o| layout::overlaps(*o, grown)) {
-                    match layout::nearest_free(grown, size, &others) {
-                        Some(r) => r,
-                        None => {
-                            return self
-                                .tell(menu.surface, tr("Não há lugar para esse tamanho", "There is no room for this size").to_string());
-                        }
-                    }
-                } else {
-                    grown
-                };
-                if let Some(w) = self.mon(i).widgets.iter_mut().find(|w| w.id == id) {
-                    w.span = span;
-                    w.spot = Spot::of(grown, size);
+                if !self.resize_widget(i, id, span) {
+                    return self.tell(menu.surface, tr("Não há lugar para esse tamanho", "There is no room for this size").to_string());
                 }
-                self.keep_cells();
-                self.store.save();
             }
         }
         Task::none()
+    }
+
+    /// Widget `id` of screen `i` in another size. It grows from where it is;
+    /// if that covers another widget, into the nearest place that does not;
+    /// if there is none, it stays as it was (false).
+    fn resize_widget(&mut self, i: usize, id: u64, span: Span) -> bool {
+        let Some(size) = self.size(i) else { return false };
+        let shown = self.widget_rects(i);
+        let Some(rect) = shown.iter().find(|(w, _)| w.id == id).map(|(_, r)| *r) else { return false };
+        let others: Vec<Rectangle> = shown.iter().filter(|(w, _)| w.id != id).map(|(_, r)| *r).collect();
+        let grown = layout::fit(Rectangle::new(rect.position(), span.size()), size);
+        let grown = if others.iter().any(|o| layout::overlaps(*o, grown)) {
+            match layout::nearest_free(grown, size, &others) {
+                Some(r) => r,
+                None => return false,
+            }
+        } else {
+            grown
+        };
+        if let Some(w) = self.mon(i).widgets.iter_mut().find(|w| w.id == id) {
+            w.span = span;
+            w.spot = Spot::of(grown, size);
+        }
+        self.keep_cells();
+        self.store.save();
+        true
     }
 
     /// A new widget in the first place, from the top left, that covers
@@ -1107,7 +1533,7 @@ impl Desktop {
         }
         let Some(spot) = spot else { return false };
         let id = self.store.take_id();
-        self.mon(i).widgets.push(Placed { id, kind, span, spot });
+        self.mon(i).widgets.push(Placed { id, kind, span, spot, hidden: false });
         self.keep_cells();
         self.store.save();
         true
@@ -1141,20 +1567,55 @@ impl Desktop {
     /// The widgets of screen `i` where they are shown, without placing the
     /// icons (which the glass does not need).
     fn widget_rects(&self, i: usize) -> Vec<(Placed, Rectangle)> {
-        let Some(size) = self.screens.get(i).and_then(|s| s.size) else { return Vec::new() };
+        let Some(size) = self.size(i) else { return Vec::new() };
         if !self.config.widgets {
             return Vec::new();
         }
         let Some(m) = self.store.monitors.get(&self.key(i)) else { return Vec::new() };
-        let spans: Vec<(Spot, Size)> = m.widgets.iter().map(|p| (p.spot, p.span.size())).collect();
-        m.widgets.iter().copied().zip(layout::place_widgets(size, &spans)).collect()
+        let shown: Vec<Placed> = m.widgets.iter().filter(|w| !w.hidden).copied().collect();
+        let spans: Vec<(Spot, Size)> = shown.iter().map(|p| (p.spot, p.span.size())).collect();
+        shown.into_iter().zip(layout::place_widgets(size, &spans)).collect()
     }
 
-    /// The cards of screen `i`, where the glass goes.
-    fn cards(&self, i: usize) -> Vec<Rectangle> {
-        // The menu, the gallery and a notice have glass of their own, on
-        // their own layers: only the widgets' is asked here.
-        self.widget_rects(i).into_iter().map(|(w, rect)| self.widget_rect(w.id, rect)).collect()
+    /// The widget being dragged, if one is.
+    /// Every surface, with what decides how it is laid out.
+    fn surfaces_seen(&self) -> Vec<(window::Id, Option<Rectangle>)> {
+        let mut seen = Vec::new();
+        for s in &self.screens {
+            seen.extend(s.base.as_ref().map(|b| (b.id, Some(Rectangle::new(Point::ORIGIN, Size::new(b.width, s.usable_h.unwrap_or(0.0)))))));
+            seen.extend(s.cards.iter().map(|c| (c.id, Some(c.area))));
+        }
+        seen.extend(self.lift.as_ref().map(|l| (l.id, None)));
+        seen.extend(self.overlays.iter().map(|o| (o.id, Some(o.area))));
+        seen
+    }
+
+    /// The surfaces that show a widget of one of `kinds`: its card, or the
+    /// lift while it is dragged.
+    fn surfaces_showing(&self, kinds: &[Kind]) -> Vec<window::Id> {
+        let mut ids = Vec::new();
+        for (i, s) in self.screens.iter().enumerate() {
+            for c in &s.cards {
+                if self.placed(i, c.widget).is_some_and(|w| kinds.contains(&w.kind)) {
+                    ids.push(c.id);
+                }
+            }
+        }
+        if let Some(lift) = &self.lift
+            && let Some(id) = self.dragged_widget()
+            && let Some(i) = self.screen_of(lift.owner)
+            && self.placed(i, id).is_some_and(|w| kinds.contains(&w.kind))
+        {
+            ids.push(lift.id);
+        }
+        ids
+    }
+
+    fn dragged_widget(&self) -> Option<u64> {
+        match &self.press {
+            Some(Press { grab: Grab::Widget { id, .. }, moved: true, .. }) => Some(*id),
+            _ => None,
+        }
     }
 
     // --- Menu, gallery and notice: layers of their own --------------------
@@ -1162,7 +1623,7 @@ impl Desktop {
     /// What is open over each screen, as (what, the screen's surface, the
     /// card on it).
     fn wanted_overlays(&self) -> Vec<(Over, window::Id, Rectangle)> {
-        let size_of = |on: window::Id| self.screen_of(on).and_then(|i| self.screens[i].size);
+        let size_of = |on: window::Id| self.screen_of(on).and_then(|i| self.size(i));
         let mut out = Vec::new();
         if let Some(m) = &self.menu {
             out.push((Over::Menu, m.surface, m.rect));
@@ -1201,7 +1662,7 @@ impl Desktop {
                 continue;
             }
             let Some(i) = self.screen_of(owner) else { continue };
-            let Some(size) = self.screens[i].size else { continue };
+            let Some(size) = self.size(i) else { continue };
             let area = overlay_area(card, size);
             let inner = Rectangle::new(Point::new(card.x - area.x, card.y - area.y), card.size());
             let id = window::Id::unique();
@@ -1256,15 +1717,36 @@ impl Desktop {
             .into()
     }
 
+    /// The glass of each widget's surface, under its card (none while the
+    /// lift shows it elsewhere), and the lift's, under the widget dragged.
     fn sync_glass(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
+        let away = self.dragged_widget().filter(|_| self.lifted());
         for i in 0..self.screens.len() {
-            let Some(id) = self.screens[i].surface else { continue };
-            let cards = self.cards(i);
-            if self.screens[i].glass.as_ref() != Some(&cards) {
-                self.screens[i].glass = Some(cards.clone());
-                tasks.push(set_blur_region(id, Some(cards)).discard());
+            let rects = self.widget_rects(i);
+            for c in &mut self.screens[i].cards {
+                let Some((_, rect)) = rects.iter().find(|(w, _)| w.id == c.widget) else { continue };
+                let glass = if away == Some(c.widget) {
+                    Vec::new()
+                } else {
+                    vec![Rectangle::new(Point::new(rect.x - c.area.x, rect.y - c.area.y), rect.size())]
+                };
+                if c.glass.as_ref() != Some(&glass) {
+                    c.glass = Some(glass.clone());
+                    tasks.push(set_blur_region(c.id, Some(glass)).discard());
+                }
             }
+        }
+        let lift_glass = match (self.dragged_widget(), self.press.as_ref().and_then(|p| self.screen_of(p.surface))) {
+            (Some(id), Some(i)) => self.widget_rects(i).iter().find(|(w, _)| w.id == id).map(|(_, r)| vec![self.widget_rect(id, *r)]),
+            _ => None,
+        }
+        .unwrap_or_default();
+        if let Some(l) = self.lift.as_mut()
+            && l.glass.as_ref() != Some(&lift_glass)
+        {
+            l.glass = Some(lift_glass.clone());
+            tasks.push(set_blur_region(l.id, Some(lift_glass)).discard());
         }
         Task::batch(tasks)
     }
@@ -1274,7 +1756,7 @@ impl Desktop {
         match &self.press {
             Some(Press { grab: Grab::Widget { id: w, start }, moved: true, .. }) if *w == id => {
                 let press = self.press.as_ref().expect("matched");
-                let size = self.screen_of(press.surface).and_then(|i| self.screens[i].size).unwrap_or(rect.size());
+                let size = self.screen_of(press.surface).and_then(|i| self.size(i)).unwrap_or(rect.size());
                 layout::fit(layout::snap(*start + press.by()), size)
             }
             _ => rect,
@@ -1283,32 +1765,36 @@ impl Desktop {
 
     // --- Views ----------------------------------------------------------
 
-    fn screen_view(&self, i: usize, id: window::Id) -> Element<'_, Message> {
-        let Some((_, arr, placed)) = self.arrangement(i) else { return widget::Space::new().into() };
-        let p = self.palette;
-        let data = widgets::Data { now: self.now, system: &self.system, palette: p, pt: *PT };
-        let mut layers: Vec<Element<'_, Message>> = vec![widget::Space::new().width(Length::Fill).height(Length::Fill).into()];
-        for (idx, rect) in &arr.widgets {
-            let w = placed[*idx];
-            let at = self.widget_rect(w.id, *rect);
-            layers.push(pin(widgets::view(w.kind, w.span, &data)).position(at.position()).into());
+    /// The icons dragged, by how much, while they are.
+    fn icons_dragged(&self) -> Option<Vector> {
+        self.press.as_ref().filter(|press| press.moved && matches!(press.grab, Grab::Icon(_))).map(Press::by)
+    }
+
+    /// The base: the files, and the selection rectangle being drawn. Drawn
+    /// in its own coordinates, the screen's moved by its place.
+    fn base_view(&self, i: usize) -> Element<'_, Message> {
+        let Some((_, arr, _)) = self.arrangement(i) else { return widget::Space::new().into() };
+        let Some((_, origin)) = self.base_id(i).and_then(|id| self.origin(id)) else { return widget::Space::new().into() };
+        if !self.files_on(i) {
+            return widget::Space::new().into();
         }
-        let dragging = self
-            .press
-            .as_ref()
-            .filter(|press| press.surface == id && press.moved && matches!(press.grab, Grab::Icon(_)))
-            .map(Press::by);
+        let p = self.palette;
+        let mut layers: Vec<Element<'_, Message>> = vec![widget::Space::new().width(Length::Fill).height(Length::Fill).into()];
+        let dragging = self.icons_dragged();
         let mut lifted = Vec::new();
         for (idx, _, rect) in &arr.icons {
             let e = &self.entries[*idx];
             let selected = self.selected.contains(&e.name);
+            let at = rect.position() - origin;
             match dragging {
-                Some(by) if selected => lifted.push(pin(self.icon_view(e, true)).position(rect.position() + by).into()),
-                _ => layers.push(pin(self.icon_view(e, selected)).position(rect.position()).into()),
+                // On the lift once it is up; here, as far as here goes, until then.
+                Some(_) if selected && self.lifted() => {}
+                Some(by) if selected => lifted.push(pin(self.icon_view(e, true)).position(at + by).into()),
+                _ => layers.push(pin(self.icon_view(e, selected)).position(at).into()),
             }
         }
         layers.extend(lifted);
-        if let Some(press) = self.press.as_ref().filter(|press| press.surface == id && press.moved)
+        if let Some(press) = self.press.as_ref().filter(|press| press.moved && self.screen_of(press.surface) == Some(i))
             && matches!(press.grab, Grab::Band { .. })
         {
             let r = layout::band(press.at, press.now);
@@ -1321,9 +1807,51 @@ impl Desktop {
                         ..Default::default()
                     }),
                 )))
-                .position(r.position())
+                .position(r.position() - origin)
                 .into(),
             );
+        }
+        stack(layers).width(Length::Fill).height(Length::Fill).into()
+    }
+
+    /// A widget's own surface: its card, at rest (nothing while the lift
+    /// shows it elsewhere).
+    fn card_view<'a>(&'a self, i: usize, c: &CardSurface) -> Element<'a, Message> {
+        let Some((w, rect)) = self.widget_rects(i).into_iter().find(|(w, _)| w.id == c.widget) else {
+            return widget::Space::new().into();
+        };
+        if self.lifted() && self.dragged_widget() == Some(w.id) {
+            return widget::Space::new().into();
+        }
+        let data = widgets::Data { now: self.now, system: &self.system, palette: self.palette, pt: *PT };
+        let at = Point::new(rect.x - c.area.x, rect.y - c.area.y);
+        stack![widget::Space::new().width(c.area.width).height(c.area.height), pin(widgets::view(w.kind, w.span, &data)).position(at)]
+            .width(c.area.width)
+            .height(c.area.height)
+            .into()
+    }
+
+    /// The lift: what is dragged, where it is going, over the whole screen.
+    fn lift_view(&self) -> Element<'_, Message> {
+        let mut layers: Vec<Element<'_, Message>> = vec![widget::Space::new().width(Length::Fill).height(Length::Fill).into()];
+        let Some(i) = self.press.as_ref().and_then(|p| self.screen_of(p.surface)) else {
+            return widget::Space::new().into();
+        };
+        if let Some(id) = self.dragged_widget()
+            && let Some((w, rect)) = self.widget_rects(i).into_iter().find(|(w, _)| w.id == id)
+        {
+            let data = widgets::Data { now: self.now, system: &self.system, palette: self.palette, pt: *PT };
+            layers.push(pin(widgets::view(w.kind, w.span, &data)).position(self.widget_rect(id, rect).position()).into());
+        }
+        if let Some(by) = self.icons_dragged()
+            && let Some((_, arr, _)) = self.arrangement(i)
+        {
+            for (idx, _, rect) in &arr.icons {
+                let e = &self.entries[*idx];
+                if self.selected.contains(&e.name) {
+                    layers.push(pin(self.icon_view(e, true)).position(rect.position() + by).into());
+                }
+            }
         }
         stack(layers).width(Length::Fill).height(Length::Fill).into()
     }
@@ -1448,6 +1976,23 @@ impl Desktop {
             GALLERY.width,
         )
     }
+}
+
+/// Writes widget entries to settings.json off the UI thread, all in one
+/// write (one lock, one rename), each into its own field of
+/// `desktop_widget_prefs`. `Store` re-reads first, keeps the rest, and
+/// never writes a file it could not read.
+fn write_prefs(writes: Vec<(WidgetKind, WidgetPref)>) -> Task<Message> {
+    cosmic::task::future(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut store = lume_settings_core::store::Store::open(lume_settings_core::store::default_path());
+            if let Err(e) = store.write_with(|m| dk::put_prefs(m, &writes)) {
+                log::warn!("settings.json {}: {e}", dk::WIDGET_PREFS);
+            }
+        })
+        .await;
+        Message::Noop
+    })
 }
 
 /// Opens `path` off the UI thread; a refusal comes back as a notice.
@@ -1581,6 +2126,37 @@ fn minute_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
+/// A tick at every turn of the day, for a calendar with no clock beside it
+/// (the clock's ticks serve both when it is shown). It looks at least every
+/// hour, as a sleep does not count the time the machine was suspended, and
+/// says something only when the date is another.
+fn day_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
+    cosmic::iced::stream::channel(1, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        loop {
+            if out.send(Message::Minute).await.is_err() {
+                return;
+            }
+            let day = chrono::Local::now().date_naive();
+            while chrono::Local::now().date_naive() == day {
+                let left = until_tomorrow(chrono::Local::now()).min(Duration::from_secs(3600));
+                tokio::time::sleep(left + Duration::from_millis(20)).await;
+            }
+        }
+    })
+}
+
+/// From `now` to the next local midnight (at least a second; an hour when
+/// the clock skips midnight).
+fn until_tomorrow(now: chrono::DateTime<chrono::Local>) -> Duration {
+    let next = now
+        .date_naive()
+        .succ_opt()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .and_then(|t| t.and_local_timezone(chrono::Local).earliest());
+    next.and_then(|t| (t - now).to_std().ok()).unwrap_or(Duration::from_secs(3600)).max(Duration::from_secs(1))
+}
+
 /// The bar's load sampler, live while a system widget is shown on a
 /// connected screen. A sample is a message only when a number shown changes.
 fn system_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
@@ -1608,6 +2184,16 @@ fn system_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
 mod tests {
     use super::*;
     use cosmic::iced::futures::StreamExt;
+
+    #[test]
+    fn the_calendar_waits_for_midnight() {
+        use chrono::TimeZone;
+        let at = |h, m, s| chrono::Local.with_ymd_and_hms(2026, 6, 10, h, m, s).earliest().unwrap();
+        assert_eq!(until_tomorrow(at(23, 59, 0)), Duration::from_secs(60));
+        assert_eq!(until_tomorrow(at(12, 0, 0)), Duration::from_secs(12 * 3600));
+        // Never less than a second, so no loop spins.
+        assert!(until_tomorrow(at(23, 59, 59)) >= Duration::from_secs(1));
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn turning_the_files_off_lets_go_of_the_watch() {

@@ -252,6 +252,7 @@ pages! {
     Shortcuts => shortcuts,
     Multitasking => multitasking,
     Dock => dock,
+    DesktopWidgets => desktop_widgets,
     Switcher => switcher,
     Island => island,
     Displays => displays,
