@@ -449,3 +449,44 @@ mod tests {
         assert_eq!(solid_grown, solid_initial * 2);
     }
 }
+
+#[cfg(test)]
+mod shader_tests {
+    /// Parses and validates `source` as wgpu would when making the pipeline.
+    fn validate(source: &str) {
+        use wgpu::naga;
+
+        let module = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
+        let _ = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
+    }
+
+    #[test]
+    fn the_gradient_shaders_are_valid() {
+        validate(concat!(
+            include_str!("shader/quad.wgsl"),
+            "\n",
+            include_str!("shader/vertex.wgsl"),
+            "\n",
+            include_str!("shader/quad/gradient.wgsl"),
+            "\n",
+            include_str!("shader/color.wgsl"),
+            "\n",
+            include_str!("shader/color/linear_rgb.wgsl")
+        ));
+        validate(concat!(
+            include_str!("shader/triangle.wgsl"),
+            "\n",
+            include_str!("shader/triangle/gradient.wgsl"),
+            "\n",
+            include_str!("shader/color.wgsl"),
+            "\n",
+            include_str!("shader/color/linear_rgb.wgsl")
+        ));
+    }
+}
