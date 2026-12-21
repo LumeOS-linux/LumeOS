@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use lume_protocol::SidecarCodec;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify, RwLock, mpsc, watch};
 use tracing::{debug, info, warn};
@@ -30,9 +30,10 @@ use crate::ext_capture;
 use crate::ext_shm::LatestFrameSlot;
 use crate::hypr::{SidecarDisplay, bind_touch_and_stylus_to_output, dispatch_gesture, recommended_scale};
 use crate::protocol::{
-    BitrateControl, ClientHello, FLAG_VIDEO_KEYFRAME, FrameType, GestureAction, RawFrame,
-    ResizeRequest, ServerHello, decode_key_packet, decode_pointer_packet, decode_stylus_packet,
-    decode_touch_frame, read_frame, read_preamble, write_frame, write_preamble, write_video_au,
+    AuthChallenge, AuthProof, BitrateControl, ClientAuth, ClientHello, FLAG_VIDEO_KEYFRAME,
+    FrameType, GestureAction, RawFrame, ResizeRequest, STREAM_MAGIC, STREAM_VERSION, ServerHello,
+    decode_key_packet, decode_pointer_packet, decode_stylus_packet, decode_touch_frame,
+    read_frame, read_preamble_version, write_frame, write_preamble, write_video_au,
 };
 use crate::lumecomp::{
     CompEvent, CompKeyMessage, CompPenMessage, MAX_TEXT_COMMIT, PointerState, ScreenMap, TouchState,
@@ -60,31 +61,141 @@ impl ServerAuth {
         self.session_tokens.write().await.insert(token);
     }
 
-    pub async fn validate(&self, candidate: &str) -> bool {
-        if candidate.is_empty() {
-            return false;
+    /// The client proved it knows one of the tokens (master or of one session): the proof of
+    /// the server with that token, for [`AuthProof`]. `None` refuses it.
+    pub async fn verify(&self, server_nonce: &str, client: &ClientAuth, channel: &str) -> Option<String> {
+        // A client nonce equal to the server's would let a reflected exchange pass for one.
+        if !crate::auth::is_nonce(&client.nonce) || client.nonce == server_nonce {
+            return None;
         }
-        if let Some(ref master) = self.master_token
-            && constant_time_eq(master.as_bytes(), candidate.as_bytes())
-        {
-            return true;
-        }
-        let guard = self.session_tokens.read().await;
-        guard
+        let given = client.mac.to_ascii_lowercase();
+        let sessions = self.session_tokens.read().await;
+        self.master_token
             .iter()
-            .any(|t| constant_time_eq(t.as_bytes(), candidate.as_bytes()))
+            .chain(sessions.iter())
+            .filter(|t| !t.is_empty())
+            .find(|t| {
+                let mac = crate::auth::client_mac(t, server_nonce, &client.nonce, channel);
+                constant_time_eq(mac.as_bytes(), given.as_bytes())
+            })
+            .map(|t| crate::auth::server_mac(t, server_nonce, &client.nonce, channel))
     }
 }
 
+/// A `ServerHello` that refuses, with why.
+fn refusal(session_id: String, error: &str) -> ServerHello {
+    ServerHello {
+        ok: false,
+        session_id,
+        codec: SidecarCodec::H264,
+        width: 0,
+        height: 0,
+        fps: 0,
+        scale: 1.0,
+        output_name: String::new(),
+        error: Some(error.into()),
+    }
+}
+
+async fn send_json<W: AsyncWrite + Unpin, T: serde::Serialize>(
+    w: &mut W,
+    kind: FrameType,
+    msg: &T,
+) -> std::io::Result<()> {
+    let raw = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
+    write_frame(w, kind, 0, &raw).await?;
+    w.flush().await
+}
+
+/// How long the whole handshake may take: preambles, challenge, `ClientHello` and proof. A
+/// connection that sends nothing, or reads nothing, lets go of its task and descriptor by then.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Protocol 2 up to an authenticated `ClientHello` (see [`crate::auth`]): the server's preamble
+/// and challenge, the client's proof, and the server's own proof. An app of protocol 1 is told to
+/// update, and what it sent after its preamble (the token, in the clear) is never read.
+pub async fn handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    auth: &ServerAuth,
+) -> Result<ClientHello, String> {
+    handshake_within(HANDSHAKE_TIMEOUT, reader, writer, auth).await
+}
+
+async fn handshake_within<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    limit: Duration,
+    reader: &mut R,
+    writer: &mut W,
+    auth: &ServerAuth,
+) -> Result<ClientHello, String> {
+    tokio::time::timeout(limit, handshake_steps(reader, writer, auth))
+        .await
+        .map_err(|_| format!("handshake not done in {} s", limit.as_secs_f32()))?
+}
+
+async fn handshake_steps<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    writer: &mut W,
+    auth: &ServerAuth,
+) -> Result<ClientHello, String> {
+    let version = read_preamble_version(reader)
+        .await
+        .map_err(|e| format!("preamble failed: {e}"))?;
+    if version != STREAM_VERSION {
+        if version == 1 {
+            // In the old framing, so the old app shows it.
+            let mut old = Vec::from(&STREAM_MAGIC[..]);
+            old.push(version);
+            let _ = writer.write_all(&old).await;
+            let _ = send_json(
+                writer,
+                FrameType::ServerHello,
+                &refusal(String::new(), "Sidecar protocol 1 refused: update Lume Connect"),
+            )
+            .await;
+        }
+        return Err(format!("protocol {version} refused"));
+    }
+    write_preamble(writer)
+        .await
+        .map_err(|e| format!("write preamble failed: {e}"))?;
+    let server_nonce = crate::auth::new_nonce().map_err(|e| format!("no random nonce: {e}"))?;
+    send_json(writer, FrameType::AuthChallenge, &AuthChallenge { nonce: server_nonce.clone() })
+        .await
+        .map_err(|e| format!("write AuthChallenge failed: {e}"))?;
+    let hello_frame = read_frame(reader)
+        .await
+        .map_err(|e| format!("failed reading ClientHello: {e}"))?;
+    if hello_frame.frame_type != FrameType::ClientHello {
+        return Err(format!("expected ClientHello, got {:?}", hello_frame.frame_type));
+    }
+    let hello: ClientHello = serde_json::from_slice(&hello_frame.payload)
+        .map_err(|e| format!("invalid ClientHello JSON: {e}"))?;
+    let channel = match hello.channel.as_deref() {
+        None | Some("video") => "video",
+        Some("input") => "input",
+        Some(other) => {
+            let _ = send_json(writer, FrameType::ServerHello, &refusal(String::new(), "unknown channel")).await;
+            return Err(format!("unknown channel {other:?}"));
+        }
+    };
+    let proof = match &hello.auth {
+        Some(client) => auth.verify(&server_nonce, client, channel).await,
+        None => None,
+    };
+    let Some(mac) = proof else {
+        let _ = send_json(writer, FrameType::ServerHello, &refusal(String::new(), "authentication failed")).await;
+        return Err("client authentication rejected".into());
+    };
+    send_json(writer, FrameType::AuthProof, &AuthProof { mac })
+        .await
+        .map_err(|e| format!("write AuthProof failed: {e}"))?;
+    Ok(hello)
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    use subtle::ConstantTimeEq;
+    a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
 enum ControlCmd {
@@ -199,40 +310,8 @@ async fn handle_client(
 ) -> Result<(), String> {
     let (mut reader, mut writer) = stream.into_split();
 
-    read_preamble(&mut reader)
-        .await
-        .map_err(|e| format!("preamble failed: {e}"))?;
-    let hello_frame = read_frame(&mut reader)
-        .await
-        .map_err(|e| format!("failed reading ClientHello: {e}"))?;
-    if hello_frame.frame_type != FrameType::ClientHello {
-        return Err(format!(
-            "expected ClientHello, got {:?}",
-            hello_frame.frame_type
-        ));
-    }
-    let hello: ClientHello = serde_json::from_slice(&hello_frame.payload)
-        .map_err(|e| format!("invalid ClientHello JSON: {e}"))?;
-
-    if !auth.validate(&hello.token).await {
-        let reject = ServerHello {
-            ok: false,
-            session_id: String::new(),
-            codec: SidecarCodec::H264,
-            width: 0,
-            height: 0,
-            fps: 0,
-            scale: 1.0,
-            output_name: String::new(),
-            error: Some("authentication failed".into()),
-        };
-        let _ = write_preamble(&mut writer).await;
-        if let Ok(raw) = serde_json::to_vec(&reject) {
-            let _ = write_frame(&mut writer, FrameType::ServerHello, 0, &raw).await;
-            let _ = writer.flush().await;
-        }
-        return Err("client authentication rejected".into());
-    }
+    // Nothing else happens before both sides proved they know the token (protocol 2).
+    let hello = handshake(&mut reader, &mut writer, &auth).await?;
 
     // Secondary dedicated Input + Control channel attaching to the live video session.
     if hello.channel.as_deref() == Some("input") {
@@ -256,7 +335,6 @@ async fn handle_client(
                 output_name: String::new(),
                 error: Some("no matching active video session".into()),
             };
-            let _ = write_preamble(&mut writer).await;
             if let Ok(raw) = serde_json::to_vec(&reject) {
                 let _ = write_frame(&mut writer, FrameType::ServerHello, 0, &raw).await;
                 let _ = writer.flush().await;
@@ -275,9 +353,6 @@ async fn handle_client(
             output_name: String::new(),
             error: None,
         };
-        write_preamble(&mut writer)
-            .await
-            .map_err(|e| format!("input channel preamble failed: {e}"))?;
         let raw = serde_json::to_vec(&ok_reply).map_err(|e| e.to_string())?;
         write_frame(&mut writer, FrameType::ServerHello, 0, &raw)
             .await
@@ -384,7 +459,6 @@ async fn handle_client(
                 output_name: String::new(),
                 error: Some(err.clone()),
             };
-            let _ = write_preamble(&mut writer).await;
             if let Ok(raw) = serde_json::to_vec(&reject) {
                 let _ = write_frame(&mut writer, FrameType::ServerHello, 0, &raw).await;
                 let _ = writer.flush().await;
@@ -442,9 +516,6 @@ async fn handle_client(
         output_name: display.output_name.clone(),
         error: None,
     };
-    write_preamble(&mut writer)
-        .await
-        .map_err(|e| format!("write preamble failed: {e}"))?;
     let hello_json = serde_json::to_vec(&server_hello).map_err(|e| e.to_string())?;
     write_frame(&mut writer, FrameType::ServerHello, 0, &hello_json)
         .await
@@ -1274,6 +1345,204 @@ async fn commit_utf8_text(text: &str, injector: Option<&mut InputInjector>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The R-F25e 2nd round handshake, from the side of a client (the app, or someone else).
+    mod handshake {
+        use super::*;
+        use crate::protocol::{STREAM_MAGIC, read_frame};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+        const TOKEN: &str = "the-paired-token-of-the-tablet";
+
+        fn hello_json(auth: Option<(&str, &str)>, channel: &str) -> Vec<u8> {
+            let mut v = serde_json::json!({
+                "device_id": "tab", "device_name": "Tab", "channel": channel,
+                "width": 1280, "height": 800,
+            });
+            if let Some((nonce, mac)) = auth {
+                v["auth"] = serde_json::json!({ "nonce": nonce, "mac": mac });
+            }
+            serde_json::to_vec(&v).unwrap()
+        }
+
+        /// Runs the server's side on one end of a pipe; the test is the client on the other.
+        fn serve(auth: ServerAuth) -> (DuplexStream, tokio::task::JoinHandle<Result<ClientHello, String>>) {
+            serve_through(auth, 64 * 1024)
+        }
+
+        /// [`serve`] over a pipe that holds only `bytes` (a client that does not read stalls the
+        /// server's writes).
+        fn serve_through(
+            auth: ServerAuth,
+            bytes: usize,
+        ) -> (DuplexStream, tokio::task::JoinHandle<Result<ClientHello, String>>) {
+            let (client, server) = tokio::io::duplex(bytes);
+            let task = tokio::spawn(async move {
+                let (mut r, mut w) = tokio::io::split(server);
+                handshake(&mut r, &mut w, &auth).await
+            });
+            (client, task)
+        }
+
+        async fn preamble(c: &mut DuplexStream) -> u8 {
+            let mut buf = [0u8; 5];
+            c.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf[..4], STREAM_MAGIC);
+            buf[4]
+        }
+
+        /// Up to the challenge: the server's nonce.
+        async fn challenged(c: &mut DuplexStream) -> String {
+            c.write_all(b"LMSC\x02").await.unwrap();
+            assert_eq!(preamble(c).await, 2);
+            let f = read_frame(c).await.unwrap();
+            assert_eq!(f.frame_type, FrameType::AuthChallenge);
+            let ch: AuthChallenge = serde_json::from_slice(&f.payload).unwrap();
+            assert!(crate::auth::is_nonce(&ch.nonce));
+            ch.nonce
+        }
+
+        async fn send_hello(c: &mut DuplexStream, payload: &[u8]) {
+            write_frame(c, FrameType::ClientHello, 0, payload).await.unwrap();
+            c.flush().await.unwrap();
+        }
+
+        /// Waits for the server's side, at most a minute of (paused) test time.
+        async fn outcome(task: tokio::task::JoinHandle<Result<ClientHello, String>>) -> Result<ClientHello, String> {
+            tokio::time::timeout(Duration::from_secs(60), task)
+                .await
+                .expect("the handshake hung: no time limit")
+                .unwrap()
+        }
+
+        /// R2-M1: a connection that takes the socket and sends nothing lets go of its task (and
+        /// descriptor) when the handshake time is up.
+        #[tokio::test(start_paused = true)]
+        async fn a_client_that_sends_nothing_lets_go_in_time() {
+            let (c, task) = serve(ServerAuth::new(Some(TOKEN.into())));
+            let err = outcome(task).await.unwrap_err();
+            assert!(err.contains("not done"), "{err}");
+            drop(c);
+        }
+
+        /// R2-M1: the time limit covers the server's writes too: a client that sends its preamble
+        /// and never reads stalls the challenge, and still lets go in time.
+        #[tokio::test(start_paused = true)]
+        async fn a_client_that_never_reads_lets_go_in_time() {
+            let (mut c, task) = serve_through(ServerAuth::new(Some(TOKEN.into())), 8);
+            c.write_all(b"LMSC\x02").await.unwrap();
+            let err = outcome(task).await.unwrap_err();
+            assert!(err.contains("not done"), "{err}");
+        }
+
+        /// R2-B1: only protocol 1 gets the "update Lume Connect" refusal; any other version gets
+        /// nothing back.
+        #[tokio::test]
+        async fn a_version_other_than_1_and_2_gets_no_reply() {
+            let (mut c, task) = serve(ServerAuth::new(Some(TOKEN.into())));
+            c.write_all(b"LMSC\x00").await.unwrap();
+            assert!(outcome(task).await.is_err());
+            let mut rest = Vec::new();
+            c.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty(), "replied {rest:?}");
+        }
+
+        /// R2-B1: the channel is "video" or "input"; any other is refused, even with a valid MAC.
+        #[tokio::test]
+        async fn an_unknown_channel_is_refused_even_with_a_valid_mac() {
+            let (mut c, task) = serve(ServerAuth::new(Some(TOKEN.into())));
+            let sn = challenged(&mut c).await;
+            let cn = crate::auth::new_nonce().unwrap();
+            let mac = crate::auth::client_mac(TOKEN, &sn, &cn, "audio");
+            send_hello(&mut c, &hello_json(Some((&cn, &mac)), "audio")).await;
+            let f = read_frame(&mut c).await.unwrap();
+            assert_eq!(f.frame_type, FrameType::ServerHello, "no AuthProof for an unknown channel");
+            assert!(!serde_json::from_slice::<ServerHello>(&f.payload).unwrap().ok);
+            assert!(outcome(task).await.is_err());
+        }
+
+        /// A1: an app of protocol 1 sends the token in the clear right after its preamble. It is
+        /// refused in its own framing (so it shows why), and that token is never read.
+        #[tokio::test]
+        async fn protocol_1_is_refused_and_its_token_never_read() {
+            let (mut c, task) = serve(ServerAuth::new(Some(TOKEN.into())));
+            let old = serde_json::json!({
+                "token": TOKEN, "device_id": "tab", "device_name": "Tab", "width": 1280, "height": 800
+            });
+            c.write_all(b"LMSC\x01").await.unwrap();
+            write_frame(&mut c, FrameType::ClientHello, 0, &serde_json::to_vec(&old).unwrap()).await.unwrap();
+            assert_eq!(preamble(&mut c).await, 1);
+            let f = read_frame(&mut c).await.unwrap();
+            assert_eq!(f.frame_type, FrameType::ServerHello);
+            let sh: ServerHello = serde_json::from_slice(&f.payload).unwrap();
+            assert!(!sh.ok);
+            assert!(sh.error.unwrap().contains("protocol 1"));
+            assert!(task.await.unwrap().is_err());
+        }
+
+        /// A1: the client proves the token, the server proves it back, and the token itself never
+        /// crosses the pipe.
+        #[tokio::test]
+        async fn both_sides_prove_the_token_without_sending_it() {
+            let (mut c, task) = serve(ServerAuth::new(Some(TOKEN.into())));
+            let sn = challenged(&mut c).await;
+            let cn = crate::auth::new_nonce().unwrap();
+            let mac = crate::auth::client_mac(TOKEN, &sn, &cn, "video");
+            let hello = hello_json(Some((&cn, &mac)), "video");
+            assert!(!String::from_utf8_lossy(&hello).contains(TOKEN));
+            send_hello(&mut c, &hello).await;
+            let f = read_frame(&mut c).await.unwrap();
+            assert_eq!(f.frame_type, FrameType::AuthProof);
+            let proof: AuthProof = serde_json::from_slice(&f.payload).unwrap();
+            assert_eq!(proof.mac, crate::auth::server_mac(TOKEN, &sn, &cn, "video"));
+            assert!(!String::from_utf8_lossy(&f.payload).contains(TOKEN));
+            let hello = task.await.unwrap().unwrap();
+            assert_eq!(hello.device_id, "tab");
+        }
+
+        /// A wrong token, a token sent in the clear, no proof, a proof for another channel or a
+        /// reflected nonce: refused, and the server proves nothing.
+        #[tokio::test]
+        async fn without_a_proof_of_the_token_nothing_goes() {
+            for case in ["wrong", "clear", "none", "channel", "reflected"] {
+                let (mut c, task) = serve(ServerAuth::new(Some(TOKEN.into())));
+                let sn = challenged(&mut c).await;
+                let cn = if case == "reflected" { sn.clone() } else { crate::auth::new_nonce().unwrap() };
+                let hello = match case {
+                    "wrong" => hello_json(Some((&cn, &crate::auth::client_mac("guess", &sn, &cn, "video"))), "video"),
+                    "clear" => serde_json::to_vec(&serde_json::json!({
+                        "token": TOKEN, "device_id": "tab", "device_name": "Tab", "width": 1, "height": 1
+                    })).unwrap(),
+                    "none" => hello_json(None, "video"),
+                    "channel" => hello_json(Some((&cn, &crate::auth::client_mac(TOKEN, &sn, &cn, "input"))), "video"),
+                    _ => hello_json(Some((&cn, &crate::auth::client_mac(TOKEN, &sn, &cn, "video"))), "video"),
+                };
+                send_hello(&mut c, &hello).await;
+                let f = read_frame(&mut c).await.unwrap();
+                assert_eq!(f.frame_type, FrameType::ServerHello, "{case}");
+                let sh: ServerHello = serde_json::from_slice(&f.payload).unwrap();
+                assert!(!sh.ok, "{case}");
+                assert!(task.await.unwrap().is_err(), "{case}");
+            }
+        }
+
+        /// The one-session token of a desktop offer works the same way, also on the input channel.
+        #[tokio::test]
+        async fn a_session_token_of_an_offer_proves_as_well() {
+            let auth = ServerAuth::new(Some(TOKEN.into()));
+            auth.register_session_token("offer-123".into()).await;
+            let (mut c, task) = serve(auth);
+            let sn = challenged(&mut c).await;
+            let cn = crate::auth::new_nonce().unwrap();
+            let mac = crate::auth::client_mac("offer-123", &sn, &cn, "input");
+            send_hello(&mut c, &hello_json(Some((&cn, &mac)), "input")).await;
+            let f = read_frame(&mut c).await.unwrap();
+            assert_eq!(f.frame_type, FrameType::AuthProof);
+            let proof: AuthProof = serde_json::from_slice(&f.payload).unwrap();
+            assert_eq!(proof.mac, crate::auth::server_mac("offer-123", &sn, &cn, "input"));
+            assert_eq!(task.await.unwrap().unwrap().channel.as_deref(), Some("input"));
+        }
+    }
 
     #[test]
     fn video_path_mode_defaults_normal_and_parses_swenc_and_shm() {

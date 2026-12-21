@@ -45,12 +45,15 @@
             </intent-filter>
         </activity>
 
-        <!-- Only the app opens it (explicit intents): its extras name the host
-             and port the pairing token is sent to. -->
+        <!-- Only this app and adb (DUMP, like :universal's DragActivity) open it: a third app
+             can't point it anywhere. With the paired token its port is fixed and its hosts are
+             the paired ones (SidecarTargets), and the token never goes on the wire (protocol 2:
+             mutual challenge-response, SidecarAuth). -->
         <activity
             android:name=".sidecar.SidecarActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation"
-            android:exported="false"
+            android:exported="true"
+            android:permission="android.permission.DUMP"
             android:launchMode="singleTop"
             android:resizeableActivity="true"
             android:screenOrientation="sensorLandscape"

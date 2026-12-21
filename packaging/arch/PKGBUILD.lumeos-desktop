@@ -162,6 +162,7 @@ _optional_bin_scripts=(
 
 _systemd_units=(
   lume.slice
+  lume-comp-session.target
   lume-ui.slice
   lume-accent-sync.service
   lume-accent-sync.path

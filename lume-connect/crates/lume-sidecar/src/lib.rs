@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod capture;
 pub mod dmabuf;
 pub mod encoder;

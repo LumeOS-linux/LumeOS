@@ -177,9 +177,7 @@ class SidecarClient(
             val input = DataInputStream(sock.getInputStream())
             val output = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 16 * 1024))
 
-            SidecarProtocol.writePreamble(output)
-            val helloBytes = SidecarProtocol.buildClientHelloJson(
-                token = params.token,
+            val hello = SidecarProtocol.buildClientHelloJson(
                 deviceId = params.deviceId,
                 deviceName = params.deviceName,
                 width = params.width,
@@ -191,15 +189,8 @@ class SidecarClient(
                 placement = params.placement,
                 preferredCodecs = params.preferredCodecs
             )
-            SidecarProtocol.writeFrame(output, SidecarProtocol.TYPE_CLIENT_HELLO, 0, helloBytes)
-            output.flush()
-
-            SidecarProtocol.readPreamble(input)
-            val respFrame = SidecarProtocol.readFrame(input)
-            if (respFrame.type != SidecarProtocol.TYPE_SERVER_HELLO) {
-                throw IllegalStateException("Expected ServerHello, got ${respFrame.type}")
-            }
-            val serverHello = SidecarProtocol.parseServerHello(respFrame.payload)
+            // The host proves it knows the token before anything else; the token is never sent.
+            val serverHello = SidecarProtocol.handshakeOn(sock, input, output, params.token, hello, "video")
             if (!serverHello.ok) {
                 throw IllegalStateException(serverHello.error ?: "Host recusou a sessão")
             }
@@ -355,9 +346,7 @@ class SidecarClient(
             val rawOut = s.getOutputStream()
             val out = DataOutputStream(rawOut)
 
-            SidecarProtocol.writePreamble(out)
-            val helloBytes = SidecarProtocol.buildClientHelloJson(
-                token = params.token,
+            val hello = SidecarProtocol.buildClientHelloJson(
                 deviceId = params.deviceId,
                 deviceName = params.deviceName,
                 width = 0,
@@ -370,12 +359,7 @@ class SidecarClient(
                 channel = "input",
                 sessionId = sessionId
             )
-            SidecarProtocol.writeFrame(out, SidecarProtocol.TYPE_CLIENT_HELLO, 0, helloBytes)
-            out.flush()
-
-            SidecarProtocol.readPreamble(inp)
-            val reply = SidecarProtocol.readFrame(inp)
-            val sh = SidecarProtocol.parseServerHello(reply.payload)
+            val sh = SidecarProtocol.handshakeOn(s, inp, out, params.token, hello, "input")
             if (!sh.ok) {
                 Log.w(TAG, "Input channel rejected: ${sh.error}")
                 return
