@@ -186,6 +186,11 @@ if(Q.has('trace')){const v=VARIANTS.find(x=>x.id===(Q.get('v')||'B'));const hz=+
   const rows=[];const s=new Spring(0,EPS);for(const[on,d]of[[1,v.t.in],[0,v.t.out]]){s.head(on);let n=0;while(s.moving()&&n<400){n++;s.step(P,spring(...d));rows.push([on,n,+s.val.toFixed(6)])}}
   const px=grown(ICON,v.t.zoom)*Math.round(ICON*PIXELS);
   document.body.innerHTML='<pre id="trace">'+JSON.stringify({v:v.id,hz,period:P,grow_px:px,card_from:v.t.card_from,rows})+'</pre>';}
+/* ?replay&v=B&eps=1:dt,dt,…;0:dt,…: each episode from rest at the other end, stepped by the dts a real run used (the VM's frame clock). */
+else if(Q.has('replay')){const v=VARIANTS.find(x=>x.id===(Q.get('v')||'B'));const out=[];
+  for(const ep of Q.get('eps').split(';')){const[to,list]=ep.split(':');const s=new Spring(1-(+to),EPS);s.head(+to);
+    out.push(list.split(',').map(Number).map(dt=>{s.step(f(dt),spring(...(+to?v.t.in:v.t.out)));return +s.val.toFixed(6)}))}
+  document.body.innerHTML='<pre id="trace">'+JSON.stringify(out)+'</pre>';}
 else document.fonts.ready.then(()=>{build();requestAnimationFrame(tick);const d=new URLSearchParams(location.search).get('demo');if(d&&PATHS[d])go(d)});
 </script>
 </body>
