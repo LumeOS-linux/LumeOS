@@ -129,7 +129,7 @@ impl ClipboardManager {
                 let applied_hash = content_hash(t.as_bytes());
                 *self.echo_hash.write().await = Some(applied_hash);
                 if let Err(e) =
-                    wl_copy_bytes(&self.runtime_dir, &wd, "text/plain;charset=utf-8", t.as_bytes())
+                    wl_copy_bytes(&self.runtime_dir, &wd, "text/plain;charset=utf-8", t.as_bytes(), secret)
                         .await
                 {
                     *self.echo_hash.write().await = None;
@@ -190,7 +190,7 @@ impl ClipboardManager {
                 let applied_hash = content_hash(&copy_bytes);
                 *self.echo_hash.write().await = Some(applied_hash);
                 if let Err(e) =
-                    wl_copy_bytes(&self.runtime_dir, &wd, &copy_mime, &copy_bytes).await
+                    wl_copy_bytes(&self.runtime_dir, &wd, &copy_mime, &copy_bytes, false).await
                 {
                     *self.echo_hash.write().await = None;
                     warn!(error = %e, wayland_display = %wd, "wl-copy image failed");
@@ -624,14 +624,42 @@ async fn wl_paste_bytes(
     Ok(out.stdout)
 }
 
+/// `wl-copy` arguments. A secret also offers `x-kde-passwordManagerHint`
+/// (`--sensitive`), as the clip came from the other side: clipboard managers
+/// keep it out of their history, and our own watcher reads it back as secret.
+fn wl_copy_args(mime: &str, sensitive: bool) -> Vec<&str> {
+    let mut args = vec!["--type", mime];
+    if sensitive {
+        args.push("--sensitive");
+    }
+    args
+}
+
 async fn wl_copy_bytes(
     runtime_dir: &Path,
     wayland_display: &str,
     mime: &str,
     bytes: &[u8],
+    sensitive: bool,
+) -> std::io::Result<()> {
+    match wl_copy_once(runtime_dir, wayland_display, &wl_copy_args(mime, sensitive), bytes).await {
+        Err(e) if sensitive => {
+            // A wl-copy older than 2.3 has no --sensitive: the text still goes.
+            warn!(error = %e, "wl-copy --sensitive failed; copying without the secret hint");
+            wl_copy_once(runtime_dir, wayland_display, &wl_copy_args(mime, false), bytes).await
+        }
+        done => done,
+    }
+}
+
+async fn wl_copy_once(
+    runtime_dir: &Path,
+    wayland_display: &str,
+    args: &[&str],
+    bytes: &[u8],
 ) -> std::io::Result<()> {
     let mut child = Command::new("wl-copy")
-        .args(["--type", mime])
+        .args(args)
         .env("XDG_RUNTIME_DIR", runtime_dir)
         .env("WAYLAND_DISPLAY", wayland_display)
         .stdin(Stdio::piped())
@@ -693,6 +721,15 @@ fn display_name(id: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secret_from_the_other_side_stays_secret_here() {
+        assert_eq!(
+            wl_copy_args("text/plain;charset=utf-8", true),
+            ["--type", "text/plain;charset=utf-8", "--sensitive"]
+        );
+        assert_eq!(wl_copy_args("image/png", false), ["--type", "image/png"]);
+    }
 
     fn image_entry(id: i64, img_path: &Path) -> HistoryEntry {
         HistoryEntry {
