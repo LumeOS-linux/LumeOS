@@ -36,6 +36,11 @@ struct Cli {
     #[arg(long, env = "LUME_SOCKET")]
     socket: Option<PathBuf>,
 
+    /// The addresses to tell the paired devices, as `ip,ip:port`, instead of the ones found here:
+    /// for a listener that is reached through a forward (a port mapping, a VM).
+    #[arg(long, env = "LUME_SIDECAR_ANNOUNCE")]
+    announce: Option<String>,
+
     /// Automatically configure `adb reverse` when an Android device is plugged in over USB.
     #[arg(long, default_value_t = true)]
     usb: bool,
@@ -281,7 +286,8 @@ async fn main() {
             .socket
             .clone()
             .unwrap_or_else(|| default_runtime_dir().join("lume-connect.sock"));
-        tokio::spawn(announce_hosts(sock, addr.ip(), port));
+        let fixed = cli.announce.as_deref().and_then(parse_announce);
+        tokio::spawn(announce_hosts(sock, addr.ip(), port, fixed));
     }
 
     let server_res = tokio::select! {
@@ -306,12 +312,37 @@ async fn main() {
 /// when the addresses change (Wi-Fi swapped, Tailscale up) and once a minute (an app that came
 /// online in between, or a lumed that restarted). An unreachable lumed is not an error: USB, and
 /// the paired host, still work.
-async fn announce_hosts(sock: PathBuf, bind: std::net::IpAddr, port: u16) {
+/// `ip,ip:port` of `--announce`; `None` (and a warning) when it does not read.
+fn parse_announce(s: &str) -> Option<(Vec<String>, u16)> {
+    let parsed = s.rsplit_once(':').and_then(|(ips, port)| {
+        let port: u16 = port.trim().parse().ok().filter(|p| *p > 0)?;
+        let ips: Vec<String> = ips
+            .split(',')
+            .map(|ip| ip.trim().to_string())
+            .filter(|ip| ip.parse::<std::net::IpAddr>().is_ok())
+            .collect();
+        (!ips.is_empty()).then_some((ips, port))
+    });
+    if parsed.is_none() {
+        warn!(announce = %s, "LUME_SIDECAR_ANNOUNCE is not `ip,ip:port`: announcing what is found here");
+    }
+    parsed
+}
+
+async fn announce_hosts(
+    sock: PathBuf,
+    bind: std::net::IpAddr,
+    port: u16,
+    fixed: Option<(Vec<String>, u16)>,
+) {
     const CHECK: std::time::Duration = std::time::Duration::from_secs(5);
     const AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
     let mut last: Option<(Vec<String>, std::time::Instant)> = None;
     loop {
-        let ips = announced_ips(bind, &discover_host_ips(false).await);
+        let (ips, port) = match &fixed {
+            Some((ips, port)) => (ips.clone(), *port),
+            None => (announced_ips(bind, &discover_host_ips(false).await), port),
+        };
         let due = match &last {
             None => true,
             Some((prev, at)) => prev != &ips || at.elapsed() >= AGAIN,
@@ -362,4 +393,20 @@ async fn run_doctor() {
     }
     let ips = discover_host_ips(!serials.is_empty()).await;
     println!("[INFO] Candidate host endpoints: {ips:?}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_announce;
+
+    #[test]
+    fn announce_reads_ips_and_one_port() {
+        assert_eq!(
+            parse_announce("192.168.0.111,100.85.137.118:14786"),
+            Some((vec!["192.168.0.111".into(), "100.85.137.118".into()], 14786))
+        );
+        assert_eq!(parse_announce("192.168.0.111"), None);
+        assert_eq!(parse_announce("gr08.lan:4785"), None);
+        assert_eq!(parse_announce("192.168.0.111:0"), None);
+    }
 }
