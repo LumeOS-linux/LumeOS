@@ -11,8 +11,10 @@
 //! it sees a real USB mouse and keyboard. Nothing needs to be installed on the
 //! device; with Lume Connect there, files dragged on the desktop can be
 //! dropped on its apps (`drop.rs`), and without it they land in Download.
+//! With it, files dragged on the device also come to the desktop (`bring.rs`).
 
 pub mod adb;
+pub mod bring;
 pub mod config;
 pub mod daemon;
 pub mod drop;

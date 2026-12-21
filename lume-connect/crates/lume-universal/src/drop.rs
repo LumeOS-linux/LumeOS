@@ -20,6 +20,13 @@
 //! (its drop URIs carry an id of its own), and it lives only as long as the
 //! app's control connection: the drag ending, a cancel, a failure or the app
 //! going away revoke it, and a read in progress stops.
+//!
+//! The other way (files dragged on the device, brought to the desktop), the
+//! same bridge serves a **catch** session: `CatchActivity` puts a thin strip
+//! on the edge that faces the desktop and says when a drag is over it. Only
+//! once the daemon has asked it to take the drop (the pointer goes to the
+//! desktop with it) may it offer files and send them; they land in a private
+//! inbox ([`crate::bring`]).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -41,6 +48,10 @@ pub const APK_PACKAGE: &str = "com.lume.connect";
 /// "Lume Connect (dev)": the module alone, for a test bench only.
 pub const DEV_APK_PACKAGE: &str = "com.lume.connect.dev";
 const DRAG_ACTIVITY: &str = "com.lume.connect.universal.DragActivity";
+const CATCH_ACTIVITY: &str = "com.lume.connect.universal.CatchActivity";
+/// A package found signed right is trusted this long before it is read again
+/// (a catcher goes up for every drag on the device).
+const CERT_TRUST: Duration = Duration::from_secs(120);
 /// SHA-256 of Lume Connect's release signing certificate
 /// (`CN=Gabriel Rieger, O=gfr08, C=BR`). `LUME_UNIVERSAL_APK_CERT` overrides it.
 const RELEASE_CERT_SHA256: Option<&str> =
@@ -370,12 +381,25 @@ pub enum FromApk {
     Cancelled,
     /// Saved in Download by the app (no app took the drop).
     Saved { names: Vec<String> },
+    /// Catch session: a drag is over the strip (`over`) or left it (`out`).
+    Over,
+    Out,
+    /// Catch session: the strip will take the drop (answer to `take`).
+    Taking,
+    /// Catch session: the dropped files, before they are sent.
+    Offer { files: Vec<crate::bring::Offered> },
+    /// Catch session: every file went out.
+    Sent,
+    /// First line of a connection that sends file `index` of the offer.
+    Put { token: String, index: usize },
 }
 
 #[derive(Debug)]
 pub enum Cmd {
     /// End the drag now; the sender is answered when it has.
     Cancel(oneshot::Sender<()>),
+    /// Catch session: take the drop that comes next; answered when it will.
+    Take(oneshot::Sender<()>),
     /// Nothing more will come for this token: close.
     Close,
 }
@@ -388,6 +412,26 @@ pub enum ApkEvent {
     Failed(String),
     Ended { accepted: bool },
     Gone,
+    /// Catch session: a drag is over the strip, or not any more.
+    Over(bool),
+    /// Catch session: the files offered were taken into this inbox.
+    Offered(Arc<crate::bring::Inbox>),
+    /// Catch session: every offered file is complete in the inbox.
+    Complete,
+}
+
+/// The device's side of a catch session, as the bridge sees it.
+#[derive(Debug, Default)]
+struct Catch {
+    /// The daemon asked the app to take the drop: an offer may come.
+    taking: bool,
+    inbox: Option<Arc<crate::bring::Inbox>>,
+    offered: Vec<crate::bring::Offered>,
+    /// Per file: being received, or complete.
+    busy: Vec<bool>,
+    done: Vec<bool>,
+    /// Bytes the drop may still bring.
+    left: u64,
 }
 
 struct Session {
@@ -399,6 +443,8 @@ struct Session {
     at: Instant,
     /// Set when the token is revoked: reads in progress stop.
     gone: Arc<AtomicBool>,
+    /// A catch session (files from the device), not a drag to it.
+    catch: Option<Arc<Mutex<Catch>>>,
 }
 
 impl Session {
@@ -426,6 +472,8 @@ pub struct Bridge {
     sessions: Arc<Mutex<HashMap<String, Session>>>,
     /// Device-side port of each serial's `adb reverse`.
     reverse: Arc<Mutex<HashMap<String, u16>>>,
+    /// (serial, package) found signed with its certificate, and when.
+    trusted: Arc<Mutex<HashMap<(String, &'static str), Instant>>>,
 }
 
 impl Bridge {
@@ -463,6 +511,7 @@ impl Bridge {
             targets: Arc::default(),
             sessions: Arc::default(),
             reverse: Arc::default(),
+            trusted: Arc::default(),
         };
         let b = bridge.clone();
         let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
@@ -495,6 +544,23 @@ impl Bridge {
         serial: &str,
         files: Vec<FileMeta>,
     ) -> std::io::Result<(String, mpsc::UnboundedSender<Cmd>)> {
+        self.open_session(serial, files, None)
+    }
+
+    /// Registers a catch session for `serial` (files from the device).
+    pub fn open_catch(
+        &self,
+        serial: &str,
+    ) -> std::io::Result<(String, mpsc::UnboundedSender<Cmd>)> {
+        self.open_session(serial, Vec::new(), Some(Arc::default()))
+    }
+
+    fn open_session(
+        &self,
+        serial: &str,
+        files: Vec<FileMeta>,
+        catch: Option<Arc<Mutex<Catch>>>,
+    ) -> std::io::Result<(String, mpsc::UnboundedSender<Cmd>)> {
         let token = new_token()?;
         let (tx, rx) = mpsc::unbounded_channel();
         let mut s = self.sessions.lock().unwrap();
@@ -514,6 +580,7 @@ impl Bridge {
                 cmds: Some(rx),
                 at: Instant::now(),
                 gone: Arc::default(),
+                catch,
             },
         );
         Ok((token, tx))
@@ -549,6 +616,7 @@ impl Bridge {
     }
 
     pub fn forget_device(&self, serial: &str) {
+        self.trusted.lock().unwrap().retain(|(s, _), _| s != serial);
         self.sessions.lock().unwrap().retain(|_, v| {
             let keep = v.serial != serial;
             if !keep {
@@ -564,6 +632,29 @@ impl Bridge {
     /// installed and signed with its expected certificate. `Ok(false)`: no
     /// such app (not there, too old, or signed by someone else).
     pub async fn launch(&self, serial: &str, token: &str) -> Result<bool, String> {
+        self.launch_activity(serial, token, DRAG_ACTIVITY, "").await
+    }
+
+    /// Like [`Self::launch`], for the catcher of a drag on the device, on the
+    /// device's `facing` edge. The app gets the overlay permission it needs
+    /// (`appops`, only once it is known to be ours).
+    pub async fn launch_catch(
+        &self,
+        serial: &str,
+        token: &str,
+        facing: crate::wire::Edge,
+    ) -> Result<bool, String> {
+        let extra = format!("--es edge {}", facing.name());
+        self.launch_activity(serial, token, CATCH_ACTIVITY, &extra).await
+    }
+
+    async fn launch_activity(
+        &self,
+        serial: &str,
+        token: &str,
+        class: &str,
+        extra: &str,
+    ) -> Result<bool, String> {
         if self.targets.is_empty() {
             return Ok(false);
         }
@@ -598,8 +689,17 @@ impl Bridge {
             .insert(serial.to_string(), device_port);
         for (package, cert) in self.targets.iter() {
             // Whoever answers this start gets the token: only our own app may.
-            match package_cert(serial, package).await {
-                Ok(Some(got)) if got == *cert => {}
+            let key = (serial.to_string(), *package);
+            let fresh = self
+                .trusted
+                .lock()
+                .unwrap()
+                .get(&key)
+                .is_some_and(|t| t.elapsed() < CERT_TRUST);
+            match if fresh { Ok(Some(cert.clone())) } else { package_cert(serial, package).await } {
+                Ok(Some(got)) if got == *cert => {
+                    self.trusted.lock().unwrap().insert(key, Instant::now());
+                }
                 Ok(Some(got)) => {
                     warn!(%serial, package, got, "not signed with the expected certificate: not used");
                     continue;
@@ -610,9 +710,14 @@ impl Bridge {
                     continue;
                 }
             }
-            let activity = format!("{package}/{DRAG_ACTIVITY}");
+            let activity = format!("{package}/{class}");
+            let grant = if class == CATCH_ACTIVITY {
+                format!("appops set {package} SYSTEM_ALERT_WINDOW allow; ")
+            } else {
+                String::new()
+            };
             let cmd = format!(
-                "am start -W -f 0x10010000 -n {activity} --ei port {device_port} --es token {token}"
+                "{grant}am start -W -f 0x10010000 -n {activity} --ei port {device_port} --es token {token} {extra}"
             );
             let out = Command::new(adb())
                 .args(["-s", serial, "shell", &cmd])
@@ -625,6 +730,8 @@ impl Bridge {
                 info!(%serial, %activity, "drag activity started");
                 return Ok(true);
             }
+            // Not answering as ours: read again next time.
+            self.trusted.lock().unwrap().remove(&(serial.to_string(), *package));
         }
         Ok(false)
     }
@@ -687,8 +794,60 @@ impl Bridge {
                 w.shutdown().await.map_err(|e| e.to_string())?;
                 Ok(())
             }
+            FromApk::Put { token, index } => {
+                let (serial, catch, gone) = {
+                    let s = self.sessions.lock().unwrap();
+                    let sess = s
+                        .get(&token)
+                        .filter(|v| v.live(&self.ttl) && v.cmds.is_none())
+                        .ok_or("unknown token")?;
+                    let catch = sess.catch.clone().ok_or("not a catch session")?;
+                    (sess.serial.clone(), catch, sess.gone.clone())
+                };
+                let (inbox, file, limit) = {
+                    let mut c = catch.lock().unwrap();
+                    let inbox = c.inbox.clone().ok_or("nothing offered")?;
+                    if index >= c.offered.len() || c.busy[index] || c.done[index] {
+                        return Err("file not expected".into());
+                    }
+                    let limit = crate::bring::limit_of(&c.offered[index], c.left);
+                    let file = inbox.create_file(index).map_err(|e| e.to_string())?;
+                    c.busy[index] = true;
+                    (inbox, file, limit)
+                };
+                let result = crate::bring::receive(&mut r, file, limit, gone).await;
+                let complete = {
+                    let mut c = catch.lock().unwrap();
+                    c.busy[index] = false;
+                    match &result {
+                        Ok(n) => {
+                            c.done[index] = true;
+                            c.left = c.left.saturating_sub(*n);
+                        }
+                        Err(_) => inbox.remove_file(index),
+                    }
+                    c.done.iter().all(|d| *d)
+                };
+                let ev = |e| (serial.clone(), token.clone(), e);
+                match result {
+                    Ok(bytes) => {
+                        info!(%serial, index, bytes, "file from the device complete");
+                        let _ = w.write_all(b"{\"t\":\"ok\"}\n").await;
+                        if complete {
+                            let _ = events.send(ev(ApkEvent::Complete)).await;
+                        }
+                        Ok(())
+                    }
+                    Err(why) => {
+                        let _ = events
+                            .send(ev(ApkEvent::Failed(format!("file {index}: {why}"))))
+                            .await;
+                        Err(why)
+                    }
+                }
+            }
             FromApk::Hello { token } => {
-                let (serial, files, mut cmds) = {
+                let (serial, files, catch, mut cmds) = {
                     let mut s = self.sessions.lock().unwrap();
                     let sess = s
                         .get_mut(&token)
@@ -696,13 +855,17 @@ impl Bridge {
                         .ok_or("unknown token")?;
                     let cmds = sess.cmds.take().ok_or("token already used")?;
                     sess.at = Instant::now();
-                    (sess.serial.clone(), sess.files.clone(), cmds)
+                    (sess.serial.clone(), sess.files.clone(), sess.catch.clone(), cmds)
                 };
-                let list = serde_json::json!({ "t": "files", "files": &*files });
-                w.write_all(format!("{list}\n").as_bytes())
+                let first = match catch {
+                    Some(_) => serde_json::json!({ "t": "catch" }),
+                    None => serde_json::json!({ "t": "files", "files": &*files }),
+                };
+                w.write_all(format!("{first}\n").as_bytes())
                     .await
                     .map_err(|e| e.to_string())?;
                 let mut cancel: Option<oneshot::Sender<()>> = None;
+                let mut take: Option<oneshot::Sender<()>> = None;
                 let ev = |e| (serial.clone(), token.clone(), e);
                 // The daemon may let go of a drag (it ended on the device)
                 // while the app still copies its files: only an explicit
@@ -730,6 +893,30 @@ impl Bridge {
                                     info!(%serial, ?names, "saved in Download by the app");
                                     continue;
                                 }
+                                Ok(FromApk::Over) if catch.is_some() => ApkEvent::Over(true),
+                                Ok(FromApk::Out) if catch.is_some() => ApkEvent::Over(false),
+                                Ok(FromApk::Taking) => {
+                                    if let Some(t) = take.take() {
+                                        let _ = t.send(());
+                                    }
+                                    continue;
+                                }
+                                Ok(FromApk::Offer { files }) => {
+                                    let Some(c) = &catch else { continue };
+                                    let (answer, e) = match take_offer(c, files) {
+                                        Ok(inbox) => ("send", ApkEvent::Offered(inbox)),
+                                        Err(why) => ("refuse", ApkEvent::Failed(why)),
+                                    };
+                                    let line = format!("{{\"t\":\"{answer}\"}}\n");
+                                    if w.write_all(line.as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                    e
+                                }
+                                Ok(FromApk::Sent) => {
+                                    info!(%serial, "the device sent every file");
+                                    continue;
+                                }
                                 _ => continue,
                             };
                             if events.send(ev(e)).await.is_err() {
@@ -741,6 +928,12 @@ impl Bridge {
                                 Some(Cmd::Cancel(done)) => {
                                     cancel = Some(done);
                                     r#"{"t":"cancel"}"#
+                                }
+                                Some(Cmd::Take(done)) => {
+                                    let Some(c) = &catch else { continue };
+                                    c.lock().unwrap().taking = true;
+                                    take = Some(done);
+                                    r#"{"t":"take"}"#
                                 }
                                 Some(Cmd::Close) => r#"{"t":"close"}"#,
                                 None => {
@@ -764,6 +957,28 @@ impl Bridge {
             _ => Err("unexpected first message".into()),
         }
     }
+}
+
+/// The files a catcher offers, once it was asked to take the drop, and only
+/// once: a private inbox for them.
+fn take_offer(
+    catch: &Mutex<Catch>,
+    files: Vec<crate::bring::Offered>,
+) -> Result<Arc<crate::bring::Inbox>, String> {
+    let mut c = catch.lock().unwrap();
+    if !c.taking || c.inbox.is_some() {
+        return Err("an offer nobody asked for".into());
+    }
+    crate::bring::offer_ok(&files)?;
+    let base = crate::bring::base_dir().map_err(|e| e.to_string())?;
+    crate::bring::sweep(&base, crate::bring::KEEP);
+    let inbox = Arc::new(crate::bring::Inbox::create(&base, &files).map_err(|e| e.to_string())?);
+    c.busy = vec![false; files.len()];
+    c.done = vec![false; files.len()];
+    c.left = crate::bring::MAX_TOTAL;
+    c.offered = files;
+    c.inbox = Some(inbox.clone());
+    Ok(inbox)
 }
 
 async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(r: &mut R) -> Result<String, String> {
