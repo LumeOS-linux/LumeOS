@@ -19,34 +19,52 @@ class SidecarAuthTest {
         assertEquals("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", SidecarAuth.hex(mac))
     }
 
+    private val hello = """{"device_id":"t","auth":{"nonce":"$cn","mac":"${SidecarAuth.MAC_PLACEHOLDER}"}}""".toByteArray()
+    private val digest = SidecarAuth.helloDigest(hello)
+
     /** The same vector is in lume-sidecar's auth.rs: both sides compute the same strings. */
     @Test
     fun theMacsAreTheSameAsTheServers() {
+        assertEquals("f7f0e763b716f83cddd0495f215650f0ead28fae314ef3ded52764f5ea6a05b5", digest)
         assertEquals(
-            "b1ec8bf42487f4c7e6abf479967a9e0722c98f73c391d090481a9a9cd2f15886",
-            SidecarAuth.clientMac("lume-test-token", sn, cn, "video")
+            "6a3f419b3ada8e7996b2b54a83095f271a0a13816630b7247e7beef1bb5d2207",
+            SidecarAuth.clientMac("lume-test-token", sn, cn, "video", digest)
         )
         assertEquals(
-            "f947afb1c7b97ba6333f665a33610932c71ef49d1d9c31caf7b463e6619aaeb6",
-            SidecarAuth.serverMac("lume-test-token", sn, cn, "video")
+            "df2ee48c5ea1c0ce914c0ef779e2d012f2a84387779b69d110295416cba6aa74",
+            SidecarAuth.serverMac("lume-test-token", sn, cn, "video", digest)
         )
         assertEquals(
-            "7c504f740987b3743f4a8d3c4737cd2ac9bae46b2a5b5aeff2724231c0dfffcc",
-            SidecarAuth.clientMac("lume-test-token", sn, cn, "input")
+            "ca5083a3d20be02016e2ae4bcdcbc800c7a1f875f60199b8aca8b8d037e7eb29",
+            SidecarAuth.clientMac("lume-test-token", sn, cn, "input", digest)
         )
+    }
+
+    /** The MAC goes in last, in the placeholder's place, the same length: nothing else moves. */
+    @Test
+    fun theMacIsWrittenWhereThePlaceholderWas() {
+        val mac = "ab".repeat(32)
+        val sent = String(SidecarAuth.withMac(hello, mac))
+        assertEquals(String(hello).replace(SidecarAuth.MAC_PLACEHOLDER, mac), sent)
+        assertEquals(hello.size, sent.length)
+        val twice = """{"x":"${SidecarAuth.MAC_PLACEHOLDER}","mac":"${SidecarAuth.MAC_PLACEHOLDER}"}""".toByteArray()
+        assertTrue(runCatching { SidecarAuth.withMac(twice, mac) }.isFailure)
+        assertTrue(runCatching { SidecarAuth.withMac("{}".toByteArray(), mac) }.isFailure)
     }
 
     @Test
     fun onlyAServerThatKnowsTheTokenProvesIt() {
-        val good = SidecarAuth.serverMac("lume-test-token", sn, cn, "video")
-        assertTrue(SidecarAuth.serverProved("lume-test-token", sn, cn, "video", good))
-        assertTrue(SidecarAuth.serverProved("lume-test-token", sn, cn, "video", good.uppercase()))
-        assertFalse(SidecarAuth.serverProved("lume-test-token", sn, cn, "input", good))
-        assertFalse(SidecarAuth.serverProved("other", sn, cn, "video", good))
+        val good = SidecarAuth.serverMac("lume-test-token", sn, cn, "video", digest)
+        assertTrue(SidecarAuth.serverProved("lume-test-token", sn, cn, "video", digest, good))
+        assertTrue(SidecarAuth.serverProved("lume-test-token", sn, cn, "video", digest, good.uppercase()))
+        assertFalse(SidecarAuth.serverProved("lume-test-token", sn, cn, "input", digest, good))
+        assertFalse(SidecarAuth.serverProved("other", sn, cn, "video", digest, good))
+        // A proof over another hello (changed on the way) is no proof of this one.
+        assertFalse(SidecarAuth.serverProved("lume-test-token", sn, cn, "video", "00".repeat(32), good))
         // Echoing the client's own MAC back is no proof.
-        val echo = SidecarAuth.clientMac("lume-test-token", sn, cn, "video")
-        assertFalse(SidecarAuth.serverProved("lume-test-token", sn, cn, "video", echo))
-        assertFalse(SidecarAuth.serverProved("lume-test-token", sn, cn, "video", ""))
+        val echo = SidecarAuth.clientMac("lume-test-token", sn, cn, "video", digest)
+        assertFalse(SidecarAuth.serverProved("lume-test-token", sn, cn, "video", digest, echo))
+        assertFalse(SidecarAuth.serverProved("lume-test-token", sn, cn, "video", digest, ""))
     }
 
     @Test

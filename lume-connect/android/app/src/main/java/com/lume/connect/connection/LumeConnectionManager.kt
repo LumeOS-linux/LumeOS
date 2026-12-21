@@ -405,9 +405,12 @@ class LumeConnectionManager(
                 val payload = m.opt("payload")?.toString().orEmpty()
                 if (topic == SidecarHosts.TOPIC) {
                     // Where the desktop's Sidecar listens (F49): no address to type for Wi-Fi.
-                    SidecarHosts.parse(payload, from)?.let {
-                        SidecarHosts.accept(context, it)
-                        Log.i("LumeConnection", "Sidecar of $from listens on ${it.hosts.joinToString()} :${it.port}")
+                    val announced = SidecarHosts.parse(payload, from)
+                    if (announced != null) {
+                        SidecarHosts.accept(context, announced)
+                        Log.i("LumeConnection", "Sidecar of $from listens on ${announced.hosts.joinToString()} :${announced.port}")
+                    } else {
+                        Log.w("LumeConnection", "Sidecar of $from announced nothing this app can use (another protocol, or no address)")
                     }
                 }
                 _busEvents.tryEmit(IncomingBusEvent(from, topic, payload))

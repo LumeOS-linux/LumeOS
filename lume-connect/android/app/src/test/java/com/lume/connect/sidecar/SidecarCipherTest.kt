@@ -109,6 +109,26 @@ class SidecarCipherTest {
         assertTrue("$e", e is IOException && e.message!!.contains("tamanho"))
     }
 
+    /** R-F49 6: one key seals and opens at most 2^32 records and MAX_SEALED_BYTES, on both sides. */
+    @Test
+    fun aWornOutKeyStopsSealingAndOpening() {
+        val k = ByteArray(32) { 1 }
+        val full = SidecarCipher.Sealer(k).apply { sealed = SidecarCipher.MAX_SEALED_BYTES - 5 }
+        assertTrue(runCatching { full.seal(SidecarProtocol.TYPE_PING, 0, ByteArray(10)) }.isFailure)
+        val many = SidecarCipher.Sealer(k).apply { counter = SidecarCipher.MAX_RECORDS }
+        assertTrue(runCatching { many.seal(SidecarProtocol.TYPE_PING, 0, ByteArray(0)) }.isFailure)
+        val rec = SidecarCipher.Sealer(k).seal(SidecarProtocol.TYPE_PING, 0, ByteArray(10))
+        val (r1, i1) = reader(k, rec)
+        r1.opened = SidecarCipher.MAX_SEALED_BYTES - 5
+        assertTrue(runCatching { r1.readNext(i1) }.isFailure)
+        val (r2, i2) = reader(k, rec)
+        r2.counter = SidecarCipher.MAX_RECORDS
+        assertTrue(runCatching { r2.readNext(i2) }.isFailure)
+        val (r3, i3) = reader(k, rec)
+        r3.readNext(i3)
+        assertEquals(10, r3.length)
+    }
+
     @Test
     fun theDirectionsAndChannelsHaveTheirOwnKeys() {
         val v = SidecarCipher.derive("t", sn, cn, "video", "{}".toByteArray())

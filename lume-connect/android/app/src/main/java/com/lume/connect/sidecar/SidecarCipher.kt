@@ -31,6 +31,8 @@ object SidecarCipher {
     const val MAX_RECORD = HEADER_LEN + SidecarProtocol.MAX_FRAME_BYTES + TAG_LEN
     /** Bytes one key may seal before the connection is made again (as `crypt::MAX_SEALED_BYTES`). */
     const val MAX_SEALED_BYTES = 1L shl 38
+    /** Records one key seals or opens at most: the 2^32 a GCM key may take (as `crypt::MAX_RECORDS`). */
+    const val MAX_RECORDS = 1L shl 32
 
     class Keys(val server: ByteArray, val client: ByteArray)
 
@@ -74,15 +76,15 @@ object SidecarCipher {
     class Sealer(key: ByteArray) {
         private val key = SecretKeySpec(key, "AES")
         private val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        private var counter = 0L
-        private var sealed = 0L
+        internal var counter = 0L
+        internal var sealed = 0L
 
         /** One record (with its `len`) holding the frame `type`/`flags`/`payload`. */
         @Synchronized
         fun seal(type: Byte, flags: Int, payload: ByteArray, off: Int = 0, len: Int = payload.size): ByteArray {
             if (len > SidecarProtocol.MAX_FRAME_BYTES) throw IOException("frame exceeds MAX_FRAME_BYTES")
             val plainLen = HEADER_LEN + len
-            if (sealed + plainLen > MAX_SEALED_BYTES || counter == Long.MAX_VALUE) throw wornOut()
+            if (sealed + plainLen > MAX_SEALED_BYTES || counter >= MAX_RECORDS) throw wornOut()
             val plain = ByteArray(plainLen)
             plain[0] = type
             System.arraycopy(be32(len), 0, plain, 1, 4)
@@ -113,7 +115,8 @@ object SidecarCipher {
     class Reader(key: ByteArray, private val initialCapacity: Int = 256 * 1024) {
         private val key = SecretKeySpec(key, "AES")
         private val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        private var counter = 0L
+        internal var counter = 0L
+        internal var opened = 0L
         private val lenBuf = ByteArray(4)
         private var record = ByteArray(initialCapacity)
         var buffer: ByteArray = ByteArray(initialCapacity)
@@ -144,7 +147,8 @@ object SidecarCipher {
             if (recLen > record.size) record = ByteArray(maxOf(recLen, record.size * 2))
             input.readFully(record, 0, recLen)
             if (recLen > buffer.size) buffer = ByteArray(maxOf(recLen, buffer.size * 2))
-            if (counter == Long.MAX_VALUE) throw wornOut()
+            // The host stops at the same limits: a record past them is not its own.
+            if (counter >= MAX_RECORDS || opened + (recLen - TAG_LEN) > MAX_SEALED_BYTES) throw wornOut()
             val t0 = System.nanoTime()
             val plainLen = try {
                 cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_LEN * 8, nonce(counter)))
@@ -155,6 +159,7 @@ object SidecarCipher {
             }
             openNanos = System.nanoTime() - t0
             counter++
+            opened += plainLen
             if (plainLen < HEADER_LEN) throw IOException("Quadro cifrado curto demais")
             type = buffer[0]
             val len = ((buffer[1].toInt() and 0xff) shl 24) or ((buffer[2].toInt() and 0xff) shl 16) or

@@ -27,7 +27,10 @@ object SidecarHosts {
     /** The last announcement, from memory (see [load] for after a restart). */
     fun current(): Announced? = latest
 
-    /** IPv4 dotted quad or IPv6 hex literal, not loopback, unspecified or multicast. */
+    /**
+     * IPv4 dotted quad or IPv6 hex literal (read as a literal, never looked up), not loopback,
+     * unspecified, multicast or IPv6 link-local (no scope to reach it with).
+     */
     fun isUsableAddress(s: String): Boolean {
         val v4 = Regex("""^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$""").matchEntire(s)
         if (v4 != null) {
@@ -36,8 +39,9 @@ object SidecarHosts {
             return o[0] != 127 && o[0] != 0 && o[0] < 224
         }
         if (!s.contains(':') || !s.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' }) return false
-        val low = s.lowercase()
-        return low != "::" && low != "::1" && !low.startsWith("ff")
+        // Only hex digits and colons: java.net reads it as an IPv6 literal, with no DNS.
+        val a = runCatching { java.net.InetAddress.getByName(s) }.getOrNull() as? java.net.Inet6Address ?: return false
+        return !a.isLoopbackAddress && !a.isAnyLocalAddress && !a.isMulticastAddress && !a.isLinkLocalAddress
     }
 
     /** Tailscale hands out addresses from 100.64.0.0/10 (and fd7a:115c:a1e0::/48). */
@@ -51,9 +55,13 @@ object SidecarHosts {
         return host.lowercase().startsWith("fd7a:115c:a1e0:")
     }
 
-    /** The bus payload, or null when it is not a usable announcement. */
+    /**
+     * The bus payload, or null when it is not a usable announcement: also when the lume-sidecar
+     * speaks another protocol than this app ([SidecarProtocol.VERSION]), which could not connect.
+     */
     fun parse(payload: String, from: String): Announced? {
         val j = runCatching { JSONObject(payload) }.getOrNull() ?: return null
+        if (j.optInt("protocol", 0) != SidecarProtocol.VERSION.toInt()) return null
         val port = j.optInt("port", 0)
         if (port !in 1..65535) return null
         val arr = j.optJSONArray("host_ips") ?: return null

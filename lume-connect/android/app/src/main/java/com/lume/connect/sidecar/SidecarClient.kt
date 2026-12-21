@@ -86,6 +86,10 @@ class SidecarClient(
     @Volatile
     private var surface: Surface? = null
 
+    /** The size asked for last ([requestResize] changes it live): a new connection asks for it again. */
+    @Volatile
+    private var wanted = Triple(params.width, params.height, params.fps)
+
     fun attachSurfaceAndStart(targetSurface: Surface) {
         surface = targetSurface
         scope.launch { runSession() }
@@ -134,6 +138,7 @@ class SidecarClient(
     }
 
     fun requestResize(width: Int, height: Int, fps: Int? = null) {
+        wanted = Triple(width, height, fps ?: wanted.third)
         val obj = JSONObject().put("width", width).put("height", height)
         if (fps != null) obj.put("fps", fps)
         enqueue(SidecarProtocol.TYPE_RESIZE_REQUEST, obj.toString().toByteArray(Charsets.UTF_8))
@@ -153,23 +158,35 @@ class SidecarClient(
         }
     }
 
-    /** How one connection ended, and whether making it again can help. */
-    private class Ended(val reason: String?, val retry: Boolean, val wasConnected: Boolean)
+    /**
+     * How one connection ended, and whether making it again can help. [closedAtPreamble]: the host
+     * closed before its preamble ([SidecarProtocol.ClosedAtPreamble]).
+     */
+    private class Ended(
+        val reason: String?,
+        val retry: Boolean,
+        val wasConnected: Boolean,
+        val closedAtPreamble: Boolean = false
+    )
 
     /**
      * Connects and keeps the session: when the stream drops (Wi-Fi swapped, the PC slept, a Tailscale
      * route changed) it connects again on its own, with a new handshake and new keys, for up to
-     * [RECONNECT_FOR_MS] (only [FIRST_CONNECT_FOR_MS] if it never got in). A host that refuses or
-     * can't prove the token is not tried again.
+     * [RECONNECT_FOR_MS] (only [FIRST_CONNECT_FOR_MS] if it never got in). A host that refuses,
+     * can't prove the token, speaks another protocol or sends a record that does not open is not
+     * tried again ([SidecarProtocol.isFinal]); one that closes before its preamble
+     * [CLOSED_AT_PREAMBLE_TIMES] times in a row is an old lume-sidecar, and is not either.
      */
     private suspend fun runSession() {
         var downSince = System.nanoTime()
         var everConnected = false
         var attempt = 0
+        var closedAtPreamble = 0
         try {
             while (!closed.get()) {
                 val ended = runOnce(attempt)
                 if (closed.get()) break
+                closedAtPreamble = if (ended.closedAtPreamble) closedAtPreamble + 1 else 0
                 if (ended.wasConnected) {
                     everConnected = true
                     downSince = System.nanoTime()
@@ -177,10 +194,11 @@ class SidecarClient(
                 }
                 val limitMs = if (everConnected) RECONNECT_FOR_MS else FIRST_CONNECT_FOR_MS
                 val downMs = (System.nanoTime() - downSince) / 1_000_000
-                if (!ended.retry || downMs >= limitMs) {
+                val final = !ended.retry || closedAtPreamble >= CLOSED_AT_PREAMBLE_TIMES
+                if (final || downMs >= limitMs) {
                     _stats.value = _stats.value.copy(
                         connected = false,
-                        statusText = if (ended.retry) "Host indisponível" else "Desconectado",
+                        statusText = if (final) "Desconectado" else "Host indisponível",
                         error = ended.reason
                     )
                     break
@@ -230,6 +248,7 @@ class SidecarClient(
             statusText = "Autenticando ($transportLabel)..."
         )
         val sessionOver = AtomicBoolean(false)
+        val inputEnded = java.util.concurrent.atomic.AtomicReference<Ended?>(null)
         var dec: SidecarDecoder? = null
         var inputChannelJob: kotlinx.coroutines.Job? = null
         var connected = false
@@ -239,12 +258,13 @@ class SidecarClient(
             val input = DataInputStream(BufferedInputStream(sock.getInputStream(), 256 * 1024))
             val output = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 16 * 1024))
 
+            val (width, height, fps) = wanted
             val hello = SidecarProtocol.buildClientHelloJson(
                 deviceId = params.deviceId,
                 deviceName = params.deviceName,
-                width = params.width,
-                height = params.height,
-                fps = params.fps,
+                width = width,
+                height = height,
+                fps = fps,
                 dpi = params.dpi,
                 bitrateKbps = params.bitrateKbps,
                 mode = params.mode,
@@ -253,11 +273,7 @@ class SidecarClient(
             )
             // The host proves it knows the token before anything else; the token is never sent, and
             // all that follows is sealed with keys of this connection.
-            val secured = try {
-                SidecarProtocol.handshakeOn(sock, input, output, params.token, hello, "video")
-            } catch (e: IllegalStateException) {
-                return Ended(e.message, retry = false, wasConnected = false)
-            }
+            val secured = SidecarProtocol.handshakeOn(sock, input, output, params.token, hello, "video")
             val serverHello = secured.hello
             if (!serverHello.ok) {
                 return Ended(serverHello.error ?: "Host recusou a sessão", retry = false, wasConnected = false)
@@ -303,8 +319,11 @@ class SidecarClient(
             // Video socket stays 100% unidirectional (zero adbd Nagle turnaround while touching/drawing!).
             inputChannelJob = if (serverHello.sessionId.isNotBlank()) {
                 scope.launch {
-                    runDedicatedInputChannel(hostUsed, serverHello.sessionId, sessionOver) {
-                        // The link went quiet: end this connection so a new one is made.
+                    runDedicatedInputChannel(hostUsed, serverHello.sessionId, sessionOver) { reason, final, attached ->
+                        // No input or no Pong: end this connection too, so a new one is made (or
+                        // not, when it can't help). Without the input channel ever attached it does
+                        // not count as connected, so a host that keeps refusing it is given up on.
+                        inputEnded.compareAndSet(null, Ended(reason, retry = !final, wasConnected = attached))
                         runCatching { sock.close() }
                     }
                 }
@@ -387,17 +406,22 @@ class SidecarClient(
                 start()
             }
             videoThread.join()
+            inputEnded.get()?.let { return it }
             val err = readerErr.get()
             if (err != null && !closed.get()) {
                 Log.w(TAG, "Sidecar stream ended: ${err.message}")
                 // A record that does not open is someone in the middle, not a flaky link.
-                val tampered = err.cause is javax.crypto.AEADBadTagException
-                return Ended(err.message, retry = !tampered, wasConnected = true)
+                return Ended(err.message, retry = !SidecarProtocol.isFinal(err), wasConnected = true)
             }
             return Ended(null, retry = !closed.get(), wasConnected = true)
         } catch (e: Exception) {
             if (!closed.get()) Log.w(TAG, "Sidecar session ended: ${e.message}")
-            return Ended(e.message, retry = !closed.get(), wasConnected = connected)
+            return Ended(
+                e.message,
+                retry = !closed.get() && !SidecarProtocol.isFinal(e),
+                wasConnected = connected,
+                closedAtPreamble = e is SidecarProtocol.ClosedAtPreamble
+            )
         } finally {
             sessionOver.set(true)
             inputChannelJob?.cancel()
@@ -470,24 +494,34 @@ class SidecarClient(
     /**
      * The input channel. It also watches the link: the host answers every Ping, so when no Pong
      * came for [PONG_DEADLINE_MS] the path is gone without a word (Wi-Fi swapped, a route that
-     * died), and [onLinkLost] ends the connection; [runSession] then makes a new one. The video
-     * socket alone can't tell: a still screen sends nothing for minutes.
+     * died). Then, and when the channel can't be opened or breaks, [onLinkLost] gets why, whether
+     * connecting again can't help, and whether the channel had been attached; it ends the
+     * connection and [runSession] makes a new one. The video socket alone can't tell: a still
+     * screen sends nothing for minutes, and a session without input is of no use.
      */
     private suspend fun runDedicatedInputChannel(
         host: String,
         sessionId: String,
         sessionOver: AtomicBoolean,
-        onLinkLost: () -> Unit
+        onLinkLost: (reason: String?, final: Boolean, attached: Boolean) -> Unit
     ) {
+        val s = Socket()
+        val lost = AtomicBoolean(false)
+        var attached = false
+        fun lose(reason: String?, final: Boolean) {
+            if (closed.get() || sessionOver.get() || !lost.compareAndSet(false, true)) return
+            Log.w(TAG, "Input channel lost: $reason")
+            runCatching { s.close() }
+            onLinkLost(reason, final, attached)
+        }
         try {
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
-            val s = Socket()
             s.tcpNoDelay = true
             s.sendBufferSize = 64 * 1024
             s.receiveBufferSize = 64 * 1024
             runCatching { s.trafficClass = 0x10 }
-            s.connect(InetSocketAddress(host, params.port), 2000)
             inputSocket = s
+            s.connect(InetSocketAddress(host, params.port), 2000)
 
             val inp = DataInputStream(s.getInputStream())
             val rawOut = s.getOutputStream()
@@ -509,9 +543,10 @@ class SidecarClient(
             val secured = SidecarProtocol.handshakeOn(s, inp, out, params.token, hello, "input")
             val sh = secured.hello
             if (!sh.ok) {
-                Log.w(TAG, "Input channel rejected: ${sh.error}")
+                lose("Canal de entrada recusado: ${sh.error}", final = false)
                 return
             }
+            attached = true
             Log.i(TAG, "Dedicated Input/Control TCP channel attached ($host:${params.port}), sealed")
             val lastPongNs = java.util.concurrent.atomic.AtomicLong(System.nanoTime())
 
@@ -530,7 +565,10 @@ class SidecarClient(
                             _stats.value = _stats.value.copy(rttMs = rtt)
                         }
                     }
-                } catch (_: Exception) {}
+                } catch (e: Exception) {
+                    // A record that does not open is final; a closed or reset channel is a link lost.
+                    lose(e.message, SidecarProtocol.isFinal(e))
+                }
             }, "sidecar-pong").apply {
                 priority = Thread.MAX_PRIORITY
                 isDaemon = true
@@ -544,8 +582,7 @@ class SidecarClient(
                     val quietMs = (System.nanoTime() - lastPongNs.get()) / 1_000_000
                     if (quietMs >= PONG_DEADLINE_MS) {
                         Log.w(TAG, "No Pong for $quietMs ms on $host: the link is gone, connecting again")
-                        runCatching { s.close() }
-                        onLinkLost()
+                        lose("Sem resposta do host por $quietMs ms", final = false)
                         break
                     }
                     enqueue(SidecarProtocol.TYPE_PING, SidecarProtocol.encodePing(System.nanoTime() / 1_000L))
@@ -555,24 +592,25 @@ class SidecarClient(
 
             // Coalesce queued packets (each sealed in its own record) into a single socket.write().
             val batchBuf = java.io.ByteArrayOutputStream(512)
-            while (!closed.get() && !sessionOver.get()) {
-                val item = sendQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
-                batchBuf.reset()
-                secured.sealer.write(batchBuf, item.first, 0, item.second)
-                var drained = 0
-                while (drained < 16) {
-                    val next = sendQueue.poll() ?: break
-                    secured.sealer.write(batchBuf, next.first, 0, next.second)
-                    drained++
+            try {
+                while (!closed.get() && !sessionOver.get() && !lost.get()) {
+                    val item = sendQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                    batchBuf.reset()
+                    secured.sealer.write(batchBuf, item.first, 0, item.second)
+                    var drained = 0
+                    while (drained < 16) {
+                        val next = sendQueue.poll() ?: break
+                        secured.sealer.write(batchBuf, next.first, 0, next.second)
+                        drained++
+                    }
+                    rawOut.write(batchBuf.toByteArray())
                 }
-                rawOut.write(batchBuf.toByteArray())
+            } finally {
+                pingJob.cancel()
+                pongThread.interrupt()
             }
-            pingJob.cancel()
-            pongThread.interrupt()
         } catch (e: Exception) {
-            if (!closed.get()) {
-                Log.w(TAG, "Input channel ended: ${e.message}")
-            }
+            lose(e.message, SidecarProtocol.isFinal(e))
         }
     }
 
@@ -597,6 +635,8 @@ class SidecarClient(
         private const val PING_EVERY_MS = 1_000L
         /** No Pong for this long and the link is taken for gone. */
         const val PONG_DEADLINE_MS = 5_000L
+        /** The host closed before its preamble this many times in a row: an old lume-sidecar. */
+        const val CLOSED_AT_PREAMBLE_TIMES = 3
         /** After a worse host answered, how long a better one still trying gets. */
         const val DIAL_GRACE_MS = 250L
         private const val DIAL_LIMIT_MS = 3_000L
