@@ -221,7 +221,7 @@ impl<M: Clone> PillGrow<'_, M> {
         let feel = || Feel::pill(self.physics);
         match &mut state.morph {
             None if self.leaving => {
-                let mut morph = Morph::grow(rest, rest, feel(), true);
+                let mut morph = Morph::grown(rest, feel());
                 morph.close(handle(self.notch));
                 state.morph = Some(morph);
             }

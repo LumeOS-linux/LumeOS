@@ -509,6 +509,14 @@ impl Morph {
         morph
     }
 
+    /// Already grown into `pill` and at rest, content shown: the bar's pill as
+    /// it is drawn (a grow that settled lets its morph go), to shrink from.
+    pub(super) fn grown(pill: Pill, feel: Feel) -> Self {
+        let mut morph = Self::grow(pill, pill, feel, true);
+        morph.land();
+        morph
+    }
+
     /// Open towards `to` (its height comes with each frame's `content`).
     pub(super) fn retarget(&mut self, to: Pill) {
         self.w.head(to.w);
@@ -904,9 +912,15 @@ mod tests {
         let open = *path.last().unwrap();
         assert_eq!((open.w, open.h, open.r, open.p), (224.0, 32.0, 14.0, 1.0));
         morph.close(handle);
-        run_to(&mut morph, &mut now, BAR_PILL.h);
+        let back = run_to(&mut morph, &mut now, BAR_PILL.h);
         assert!(morph.is_closed());
         assert_eq!(morph.shape(BAR_PILL.h), Shape { w: 54.0, h: 8.0, r: 7.0, y: 0.0, dx: 0.0, p: 0.0 });
+        // The media stopping long after: the settled grow was let go, and the
+        // pill shrinks from one at rest, its content fading as it goes.
+        let mut leaving = Morph::grown(BAR_PILL, feel);
+        assert_eq!(leaving.shape(BAR_PILL.h), open);
+        leaving.close(handle);
+        assert_eq!(run_to(&mut leaving, &mut now, BAR_PILL.h), back);
     }
 
     /// The shapes at 60 Hz to rest, `content` high.
