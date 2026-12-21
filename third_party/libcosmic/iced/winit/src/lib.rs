@@ -1392,13 +1392,16 @@ async fn run_instance<P>(
                 // lume: the frame on screen is this very one. The surface is
                 // committed all the same: the frame callback that paces the
                 // window only comes after a commit.
+                // The frame is looked at even when it has to be presented
+                // (a surface just configured shows nothing yet): else the one
+                // after it would be drawn again, the same, whatever it shows.
                 if window.keeps_frames
-                    && !reconfigured
                     && !current_compositor.is_damaged(
                         &mut window.renderer,
                         window.state.viewport(),
                         window.state.background_color(),
                     )
+                    && !reconfigured
                 {
                     window.raw.pre_present_notify();
 
