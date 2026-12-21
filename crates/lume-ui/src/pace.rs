@@ -247,6 +247,16 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Paced<'_, M> {
         self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
     }
 
+    fn drag_destinations(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        dnd_rectangles: &mut cosmic::iced::advanced::clipboard::DndDestinationRectangles,
+    ) {
+        self.content.as_widget().drag_destinations(&tree.children[0], layout, renderer, dnd_rectangles);
+    }
+
     fn update(
         &mut self,
         tree: &mut Tree,

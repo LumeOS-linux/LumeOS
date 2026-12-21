@@ -190,6 +190,18 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for MuteCursor<'_> {
         self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
     }
 
+    fn drag_destinations(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        dnd_rectangles: &mut cosmic::iced::advanced::clipboard::DndDestinationRectangles,
+    ) {
+        if !self.muted {
+            self.content.as_widget().drag_destinations(&tree.children[0], layout, renderer, dnd_rectangles);
+        }
+    }
+
     fn update(
         &mut self,
         tree: &mut Tree,
@@ -286,3 +298,98 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for MuteCursor<'_> {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::iced::core::renderer::Headless;
+    use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+
+    /// What the window lays out over the list and the sidebar (and the
+    /// sidebar's plate) must not hide
+    /// their drop targets from the compositor (2026-12-20: nothing could be
+    /// dropped on lume-files, as this dropped them), unless a popup is open.
+    #[test]
+    fn the_drop_targets_show_through_unless_a_popup_is_open() {
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+        let count = |renderer: &mut cosmic::Renderer, muted: bool| {
+            let target = crate::view::drop_target(
+                widget::Space::new().width(100.0).height(40.0).into(),
+                crate::dnd::DropTo::Trash,
+                crate::DropHover::Sidebar(0),
+                false,
+                8.0,
+            );
+            // As the sidebar has it: its rows under the sliding plate.
+            let rows = widget::column::with_capacity(1).push(target);
+            let plate = crate::motion::Plate::new(rows, (None, Some(0), 1.0));
+            let ui = UserInterface::build(mute_cursor(plate, muted), Size::new(300.0, 200.0), Cache::default(), renderer);
+            ui.dnd_rectangles(0, renderer).into_rectangles().len()
+        };
+        assert_eq!(count(&mut renderer, false), 1);
+        assert_eq!(count(&mut renderer, true), 0);
+    }
+
+    /// A hover rebuilds the target (its highlight): it keeps its id with the
+    /// compositor (the tree's diff hands it back) and still takes the drop.
+    #[test]
+    fn a_rebuilt_drop_target_still_takes_the_drop() {
+        use cosmic::iced::clipboard::dnd::{DndAction, DndEvent, OfferEvent};
+
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+        let view = |hovered: bool| {
+            crate::view::drop_target(
+                widget::Space::new().width(100.0).height(40.0).into(),
+                crate::dnd::DropTo::Trash,
+                crate::DropHover::Sidebar(3),
+                hovered,
+                8.0,
+            )
+        };
+        let size = Size::new(300.0, 200.0);
+        let mut messages = Vec::new();
+        let mut ui = UserInterface::build(view(false), size, Cache::default(), &mut renderer);
+        let first = ui.dnd_rectangles(0, &renderer).into_rectangles();
+        let id = Some(first[0].id);
+        // A motion enters it as well (an Enter carries a window handle).
+        let _ = ui.update(
+            &[Event::Dnd(DndEvent::Offer(id, OfferEvent::Motion { x: 10.0, y: 10.0 }))],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        assert!(matches!(messages[..], [Message::DropHover(Some(crate::DropHover::Sidebar(3)))]), "{messages:?}");
+
+        // The hover redraws it.
+        let mut ui = UserInterface::build(view(true), size, ui.into_cache(), &mut renderer);
+        let again = ui.dnd_rectangles(0, &renderer).into_rectangles();
+        assert_eq!(first[0].id, again[0].id);
+        let events = [
+            Event::Dnd(DndEvent::Offer(id, OfferEvent::SelectedAction(DndAction::Move))),
+            Event::Dnd(DndEvent::Offer(id, OfferEvent::Drop)),
+            Event::Dnd(DndEvent::Offer(
+                id,
+                OfferEvent::Data { data: b"file:///tmp/f43/a.bin\r\n".to_vec(), mime_type: "text/uri-list".into() },
+            )),
+        ];
+        messages.clear();
+        let _ = ui.update(
+            &events,
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        let dropped: Vec<_> = messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::FileDrop(crate::dnd::DropTo::Trash, d, action) => Some((d.paths.clone(), *action)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dropped, vec![(vec![std::path::PathBuf::from("/tmp/f43/a.bin")], DndAction::Move)]);
+    }
+}

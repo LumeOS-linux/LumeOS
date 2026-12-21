@@ -6,15 +6,21 @@
 //! and live-selects intersecting items in content coordinates (surviving
 //! scrolling and supporting auto-scroll near the top/bottom edges).
 
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cosmic::Element;
-use cosmic::iced::advanced::clipboard::DndDestinationRectangles;
+use cosmic::iced::advanced::clipboard::{DndDestinationRectangles, DndSource, IconSurface};
+use cosmic::iced::clipboard::dnd::{self as wdnd, DndAction, DndDestinationRectangle, DndEvent, OfferEvent, SourceEvent};
+use cosmic::iced::clipboard::mime::AllowedMimeTypes;
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
 use cosmic::iced::advanced::{Clipboard, InputMethod, Renderer as _, Shell, mouse, overlay, renderer};
 use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::{Background, Border, Color, Event, Length, Point, Rectangle, Size, Vector, touch, window};
+
+use crate::dnd::{DropTo, Dropped, Payload};
 
 /// Minimum pointer travel (logical px) before a press turns into a marquee drag.
 const DRAG_THRESHOLD: f32 = 5.0;
@@ -179,6 +185,36 @@ impl ScrollFilter {
 struct State {
     phase: Phase,
     scroll: ScrollFilter,
+    /// This pane's drop rectangle (`drag_destinations`).
+    drop_id: u128,
+    /// A drag over the pane: where, onto what, and whether it was dropped.
+    hover: Option<Hover>,
+    /// Our own drag while it lasts: the listing it left and its positions.
+    own: Option<((u64, u64), Vec<usize>)>,
+}
+
+/// What a drag over the pane is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hit {
+    /// A folder item: the drop goes into it.
+    Item(usize),
+    /// The folder shown.
+    Pane,
+    /// Nothing that takes drops.
+    None,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Hover {
+    hit: Hit,
+    dropped: bool,
+    action: DndAction,
+}
+
+/// Drop rectangle ids of our own, far from libcosmic's (`Id::unique`, `DragId`).
+fn next_drop_id() -> u128 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    (1u128 << 100) + u128::from(NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 #[derive(Debug, Default)]
@@ -189,6 +225,8 @@ enum Phase {
         origin_window: Point,
         origin_content: Point,
         started_on_child: bool,
+        /// On an item's grab area: past `dnd::THRESHOLD` it is dragged.
+        grab: Option<usize>,
     },
     Active {
         origin_content: Point,
@@ -214,6 +252,54 @@ pub struct Marquee<'a, M> {
     on_end: Box<dyn Fn() -> M + 'a>,
     on_cancel: Box<dyn Fn() -> M + 'a>,
     on_empty_click: Box<dyn Fn() -> M + 'a>,
+    drag: Option<FileDrag<'a, M>>,
+    drop: Option<FileDrop<'a, M>>,
+}
+
+/// Dragging items out of the pane (to other apps, tabs and windows).
+pub struct FileDrag<'a, M> {
+    /// The window the drag starts in.
+    pub window: window::Id,
+    /// The item whose grab area holds a point of the scrolled content.
+    pub grab: Box<dyn Fn(Point) -> Option<usize> + 'a>,
+    /// What dragging the item at a position carries (built once, at the start).
+    pub payload: Box<dyn Fn(usize) -> Option<Payload> + 'a>,
+    pub on_start: Box<dyn Fn(usize) -> M + 'a>,
+    pub on_end: Box<dyn Fn() -> M + 'a>,
+}
+
+/// Dropping into the pane: onto a folder item, or into the folder shown.
+/// The hover is the widget's own: no message until the drop.
+pub struct FileDrop<'a, M> {
+    /// The folder item that takes drops at a point of the scrolled content.
+    pub folder_at: Box<dyn Fn(Point) -> Option<usize> + 'a>,
+    /// Where an item is, in the scrolled content.
+    pub item_rect: Box<dyn Fn(usize) -> Option<Rectangle> + 'a>,
+    /// Where a drop onto an item goes.
+    pub target_of: Box<dyn Fn(usize) -> Option<DropTo> + 'a>,
+    /// Where a drop onto the pane goes (None: the place takes no drops).
+    pub pane: Option<DropTo>,
+    /// The corners of an item's highlight.
+    pub radius: f32,
+    pub on_drop: Box<dyn Fn(DropTo, Dropped, DndAction) -> M + 'a>,
+}
+
+impl<'a, M> Marquee<'a, M> {
+    pub fn file_drag(mut self, drag: Option<FileDrag<'a, M>>) -> Self {
+        self.drag = drag;
+        self
+    }
+
+    pub fn file_drop(mut self, drop: Option<FileDrop<'a, M>>) -> Self {
+        self.drop = drop;
+        self
+    }
+}
+
+impl<'a, M: 'a> From<Marquee<'a, M>> for Element<'a, M> {
+    fn from(m: Marquee<'a, M>) -> Self {
+        Element::new(m)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -233,8 +319,8 @@ pub fn marquee<'a, M: 'a>(
     on_end: impl Fn() -> M + 'a,
     on_cancel: impl Fn() -> M + 'a,
     on_empty_click: impl Fn() -> M + 'a,
-) -> Element<'a, M> {
-    Element::new(Marquee {
+) -> Marquee<'a, M> {
+    Marquee {
         content: content.into(),
         enabled,
         allow_empty_click,
@@ -250,7 +336,9 @@ pub fn marquee<'a, M: 'a>(
         on_end: Box::new(on_end),
         on_cancel: Box::new(on_cancel),
         on_empty_click: Box::new(on_empty_click),
-    })
+        drag: None,
+        drop: None,
+    }
 }
 
 impl<M> Marquee<'_, M> {
@@ -341,6 +429,130 @@ impl<M> Marquee<'_, M> {
     }
 }
 
+impl<M> Marquee<'_, M> {
+    /// What a drag at `at` (window coordinates) is on.
+    fn hit(&self, state: &State, bounds: Rectangle, at: Point) -> Hit {
+        let Some(drop) = &self.drop else {
+            return Hit::None;
+        };
+        let rel = Point::new(at.x - bounds.x, at.y - bounds.y);
+        // Under the toolbar and the list's header: not the pane's.
+        if rel.y < self.sticky_top {
+            return Hit::None;
+        }
+        let scroll_y = state.scroll.effective_y(self.scope, self.scroll_y);
+        let content = Point::new(rel.x, rel.y + scroll_y);
+        if let Some(pos) = (drop.folder_at)(content)
+            && !state.own.as_ref().is_some_and(|(scope, own)| *scope == self.scope && own.contains(&pos))
+        {
+            return Hit::Item(pos);
+        }
+        if drop.pane.is_some() { Hit::Pane } else { Hit::None }
+    }
+
+    /// A drag-and-drop event: our own drag's end, or a drag over the pane.
+    /// Motion only redraws when what is under the drag changes.
+    fn on_dnd(&self, state: &mut State, event: &DndEvent<wdnd::DndSurface>, bounds: Rectangle, shell: &mut Shell<'_, M>) {
+        let my_id = state.drop_id;
+        let mine = |id: &Option<u128>| *id == Some(my_id);
+        match event {
+            DndEvent::Source(SourceEvent::Finished | SourceEvent::Cancelled) => {
+                if state.own.take().is_some()
+                    && let Some(drag) = &self.drag
+                {
+                    shell.publish((drag.on_end)());
+                }
+            }
+            DndEvent::Offer(id, OfferEvent::Enter { x, y, .. }) if mine(id) => {
+                let hit = self.hit(state, bounds, Point::new(*x as f32, *y as f32));
+                state.hover = Some(Hover { hit, dropped: false, action: DndAction::empty() });
+                shell.request_redraw();
+                shell.capture_event();
+            }
+            DndEvent::Offer(id, OfferEvent::Motion { x, y }) if mine(id) => {
+                let hit = self.hit(state, bounds, Point::new(*x as f32, *y as f32));
+                match &mut state.hover {
+                    Some(h) if h.hit == hit => {}
+                    Some(h) => {
+                        h.hit = hit;
+                        shell.request_redraw();
+                    }
+                    None => {
+                        state.hover = Some(Hover { hit, dropped: false, action: DndAction::empty() });
+                        shell.request_redraw();
+                    }
+                }
+                shell.capture_event();
+            }
+            DndEvent::Offer(_, OfferEvent::Leave) => {
+                if state.hover.is_some_and(|h| !h.dropped) {
+                    state.hover = None;
+                    shell.request_redraw();
+                }
+            }
+            DndEvent::Offer(id, OfferEvent::LeaveDestination) if mine(id) => {
+                if state.hover.is_some_and(|h| !h.dropped) {
+                    state.hover = None;
+                    shell.request_redraw();
+                }
+            }
+            DndEvent::Offer(id, OfferEvent::SelectedAction(action)) if mine(id) => {
+                if let Some(h) = &mut state.hover {
+                    h.action = *action;
+                }
+                shell.capture_event();
+            }
+            DndEvent::Offer(id, OfferEvent::Drop) if mine(id) => {
+                if let Some(h) = &mut state.hover {
+                    h.dropped = true;
+                }
+                shell.capture_event();
+            }
+            DndEvent::Offer(id, OfferEvent::Data { data, mime_type }) if mine(id) => {
+                if let Some(h) = state.hover.take()
+                    && h.dropped
+                    && let Some(drop) = &self.drop
+                {
+                    let target = match h.hit {
+                        Hit::Item(pos) => (drop.target_of)(pos),
+                        Hit::Pane => drop.pane.clone(),
+                        Hit::None => None,
+                    };
+                    match (target, Dropped::try_from((data.clone(), mime_type.clone()))) {
+                        (Some(target), Ok(dropped)) => shell.publish((drop.on_drop)(target, dropped, h.action)),
+                        (_, Err(err)) => log::info!("drop of {mime_type} not taken: {err}"),
+                        (None, _) => {}
+                    }
+                }
+                shell.request_redraw();
+                shell.capture_event();
+            }
+            _ => {}
+        }
+    }
+
+    /// Starts dragging the item at `pos` (and the selection with it).
+    fn start_drag(&self, state: &mut State, pos: usize, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, M>) -> bool {
+        let Some(drag) = &self.drag else {
+            return false;
+        };
+        let Some(Payload { paths, positions, icon, offset }) = (drag.payload)(pos) else {
+            return false;
+        };
+        cosmic::iced::advanced::clipboard::start_dnd::<cosmic::Theme, cosmic::Renderer>(
+            clipboard,
+            false,
+            Some(DndSource::Surface(drag.window)),
+            Some(IconSurface::new(icon, tree::State::None, offset)),
+            Box::new(crate::dnd::DragOut::new(&paths)),
+            DndAction::Copy | DndAction::Move,
+        );
+        state.own = Some((self.scope, positions));
+        shell.publish((drag.on_start)(pos));
+        true
+    }
+}
+
 pub fn rect_from_points(a: Point, b: Point) -> Rectangle {
     let x = a.x.min(b.x);
     let y = a.y.min(b.y);
@@ -388,7 +600,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(State::default())
+        tree::State::new(State { drop_id: next_drop_id(), ..State::default() })
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -450,6 +662,28 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         let state = tree.state.downcast_mut::<State>();
         state.scroll.sync_from_app(self.scope, self.scroll_y);
 
+        if let Event::Dnd(dnd_event) = event {
+            self.update_child(
+                state,
+                &mut tree.children[0],
+                event,
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+            if !shell.is_event_captured() {
+                self.on_dnd(state, dnd_event, bounds, shell);
+            }
+            return;
+        }
+        if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) {
+            // A drag of ours that never told how it ended.
+            state.own = None;
+        }
+
         if !self.enabled {
             if matches!(state.phase, Phase::Active { .. }) {
                 state.phase = Phase::Idle;
@@ -498,10 +732,17 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
                         && rel.y >= self.sticky_top
                         && rel.x <= (bounds.width - SCROLLBAR_GUARD).max(0.0)
                     {
+                        let origin_content = Point::new(rel.x, rel.y + state.scroll.live_y());
+                        let grab = if child_captured {
+                            self.drag.as_ref().and_then(|d| (d.grab)(origin_content))
+                        } else {
+                            None
+                        };
                         state.phase = Phase::Pending {
                             origin_window: win_pos,
-                            origin_content: Point::new(rel.x, rel.y + state.scroll.live_y()),
+                            origin_content,
                             started_on_child: child_captured,
+                            grab,
                         };
                     }
                     return;
@@ -522,10 +763,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
                 origin_window: orig_win,
                 origin_content: orig_content,
                 started_on_child: on_child,
+                grab,
             } => match event {
                 Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                    let threshold = if grab.is_some() { crate::dnd::THRESHOLD } else { DRAG_THRESHOLD };
                     if let Some(pos) = cursor.position()
-                        && (pos.x - orig_win.x).hypot(pos.y - orig_win.y) >= DRAG_THRESHOLD
+                        && (pos.x - orig_win.x).hypot(pos.y - orig_win.y) >= threshold
                     {
                         // Release any pressed child button without firing its on_press.
                         if on_child {
@@ -544,6 +787,14 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
                         }
                         if let Some((id, y, h)) = state.scroll.flush() {
                             shell.publish((self.make_scrolled)(id, y, h));
+                        }
+                        if let Some(item) = grab {
+                            // On an item: it is dragged, never a selection box.
+                            state.phase = Phase::Idle;
+                            self.start_drag(state, item, clipboard, shell);
+                            shell.capture_event();
+                            shell.request_redraw();
+                            return;
                         }
                         let cur = clamp_to_content(pos, bounds, self.sticky_top, state.scroll.live_y());
                         let rect = rect_from_points(orig_content, cur);
@@ -795,6 +1046,38 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         let state = tree.state.downcast_ref::<State>();
         let active = matches!(state.phase, Phase::Active { .. });
         let child_cursor = if active { mouse::Cursor::Unavailable } else { cursor };
+        let hover = state.hover.filter(|h| !h.dropped).map(|h| h.hit);
+
+        // The folder a drag is over: a tint under its row or cell.
+        if let (Some(Hit::Item(pos)), Some(drop)) = (hover, &self.drop)
+            && let Some(rect) = (drop.item_rect)(pos)
+        {
+            let bounds = layout.bounds();
+            let scroll_y = state.scroll.effective_y(self.scope, self.scroll_y);
+            let rect = crate::dnd::on_screen(rect, bounds, scroll_y);
+            let below = Rectangle {
+                y: bounds.y + self.sticky_top,
+                height: (bounds.height - self.sticky_top).max(0.0),
+                ..bounds
+            };
+            if let Some(clip) = below.intersection(viewport)
+                && rect.intersects(&clip)
+            {
+                let mut accent: Color = theme.cosmic().accent_color().into();
+                let fill = Color { a: if theme.cosmic().is_dark { 0.34 } else { 0.26 }, ..accent };
+                accent.a = 0.9;
+                renderer.with_layer(clip, |renderer| {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: rect,
+                            border: Border { color: accent, width: 1.5, radius: drop.radius.into() },
+                            ..renderer::Quad::default()
+                        },
+                        Background::Color(fill),
+                    );
+                });
+            }
+        }
 
         self.content.as_widget().draw(
             &tree.children[0],
@@ -805,6 +1088,32 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
             child_cursor,
             viewport,
         );
+
+        // A drop into the folder shown (not one of ours from it): a ring
+        // inside the pane.
+        if hover == Some(Hit::Pane) && state.own.as_ref().is_none_or(|(scope, _)| *scope != self.scope) {
+            let bounds = layout.bounds();
+            let ring = Rectangle {
+                x: bounds.x + 3.0,
+                y: bounds.y + self.sticky_top + 3.0,
+                width: (bounds.width - 6.0).max(0.0),
+                height: (bounds.height - self.sticky_top - 6.0).max(0.0),
+            };
+            if let Some(clip) = bounds.intersection(viewport) {
+                let mut accent: Color = theme.cosmic().accent_color().into();
+                accent.a = 0.85;
+                renderer.with_layer(clip, |renderer| {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: ring,
+                            border: Border { color: accent, width: 2.0, radius: 10.0.into() },
+                            ..renderer::Quad::default()
+                        },
+                        Background::Color(Color::TRANSPARENT),
+                    );
+                });
+            }
+        }
 
         if let Phase::Active {
             origin_content,
@@ -881,6 +1190,24 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         renderer: &cosmic::Renderer,
         dnd_rectangles: &mut DndDestinationRectangles,
     ) {
+        if self.drop.is_some() {
+            // From under the toolbar and the list's header that sit over the
+            // pane's top (the search field, the column titles are not it).
+            let b = layout.bounds();
+            let top = self.sticky_top.clamp(0.0, b.height);
+            dnd_rectangles.push(DndDestinationRectangle {
+                id: state.state.downcast_ref::<State>().drop_id,
+                rectangle: wdnd::Rectangle {
+                    x: f64::from(b.x),
+                    y: f64::from(b.y + top),
+                    width: f64::from(b.width),
+                    height: f64::from(b.height - top),
+                },
+                mime_types: Dropped::allowed().iter().cloned().map(Cow::Owned).collect(),
+                actions: DndAction::Copy | DndAction::Move,
+                preferred: DndAction::Move,
+            });
+        }
         if let Some(child_layout) = layout.children().next() {
             self.content.as_widget().drag_destinations(
                 &state.children[0],
@@ -1065,6 +1392,7 @@ mod tests {
                 || Msg::Other,
                 || Msg::Other,
             )
+            .into()
         };
 
         let mut app_scroll_y = 0.0f32;
@@ -1150,5 +1478,278 @@ mod tests {
             )),
         );
         assert!(after.is_empty());
+    }
+
+    mod dnd_tests {
+        use super::super::*;
+        use crate::dnd::{DropTo, Payload};
+        use cosmic::iced::core::renderer::Headless;
+        use cosmic::iced::runtime::user_interface::{Cache, State as UiState, UserInterface};
+        use cosmic::widget;
+        use std::cell::RefCell;
+        use std::path::PathBuf;
+        use std::rc::Rc;
+
+        #[derive(Clone, Debug, PartialEq)]
+        enum Msg {
+            Click,
+            MarqueeStart,
+            DragStart(usize),
+            DragEnd,
+            Drop(DropTo, Vec<PathBuf>, DndAction),
+            Other,
+        }
+
+        /// Records the drags started.
+        #[derive(Default)]
+        struct Board {
+            started: Rc<RefCell<Vec<(Vec<String>, Option<Vec<u8>>, DndAction)>>>,
+        }
+
+        impl Clipboard for Board {
+            fn read(&self, _: cosmic::iced::advanced::clipboard::Kind) -> Option<String> {
+                None
+            }
+            fn write(&mut self, _: cosmic::iced::advanced::clipboard::Kind, _: String) {}
+            fn start_dnd(
+                &mut self,
+                _internal: bool,
+                _source: Option<DndSource>,
+                _icon: Option<cosmic::iced::advanced::clipboard::DynIconSurface>,
+                content: Box<dyn cosmic::iced::clipboard::mime::AsMimeTypes + Send + 'static>,
+                actions: DndAction,
+            ) {
+                let mimes = content.available().to_vec();
+                let uris = content.as_bytes("text/uri-list").map(|b| b.into_owned());
+                self.started.borrow_mut().push((mimes, uris, actions));
+            }
+        }
+
+        /// An item at (0, 0, 100, 50): a button (it takes the press); the
+        /// rest is empty. The pane is the folder `/d`, the item `/d/sub`.
+        /// `sticky`: the toolbar's height over the pane's top.
+        fn view(sticky: f32) -> Element<'static, Msg> {
+            let item = widget::button::custom(widget::Space::new().width(100.0).height(50.0))
+                .padding(0)
+                .on_press(Msg::Click);
+            let content = widget::container(widget::column::with_capacity(1).push(item))
+                .width(Length::Fill)
+                .height(Length::Fill);
+            let on_item = |p: Point| (p.x < 100.0 && p.y < 50.0).then_some(0usize);
+            marquee(
+                content,
+                true,
+                true,
+                (1, 1),
+                0.0,
+                false,
+                sticky,
+                |_| None,
+                |_, _, _| Msg::Other,
+                |_| Msg::MarqueeStart,
+                |_| Msg::Other,
+                |_, _| Msg::Other,
+                || Msg::Other,
+                || Msg::Other,
+                || Msg::Other,
+            )
+            .file_drag(Some(FileDrag {
+                window: window::Id::unique(),
+                grab: Box::new(on_item),
+                payload: Box::new(|pos| {
+                    Some(Payload {
+                        paths: vec![PathBuf::from("/d/sub")],
+                        positions: vec![pos],
+                        icon: widget::Space::new().width(10.0).height(10.0).into(),
+                        offset: Vector::ZERO,
+                    })
+                }),
+                on_start: Box::new(Msg::DragStart),
+                on_end: Box::new(|| Msg::DragEnd),
+            }))
+            .file_drop(Some(FileDrop {
+                folder_at: Box::new(on_item),
+                item_rect: Box::new(|_| Some(Rectangle::new(Point::ORIGIN, Size::new(100.0, 50.0)))),
+                target_of: Box::new(|_| Some(DropTo::Folder(PathBuf::from("/d/sub")))),
+                pane: Some(DropTo::Folder(PathBuf::from("/d"))),
+                radius: 9.0,
+                on_drop: Box::new(|to, dropped, action| Msg::Drop(to, dropped.paths, action)),
+            }))
+            .into()
+        }
+
+        struct Harness {
+            renderer: cosmic::Renderer,
+            cache: Cache,
+            board: Board,
+            sticky: f32,
+        }
+
+        impl Harness {
+            fn new() -> Self {
+                Self::with_sticky(0.0)
+            }
+
+            fn with_sticky(sticky: f32) -> Self {
+                let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+                let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+                Self { renderer, cache: Cache::default(), board: Board::default(), sticky }
+            }
+
+            fn ui(&mut self) -> UserInterface<'static, Msg, cosmic::Theme, cosmic::Renderer> {
+                UserInterface::build(view(self.sticky), Size::new(800.0, 600.0), std::mem::take(&mut self.cache), &mut self.renderer)
+            }
+
+            /// The pane's drop rectangle id.
+            fn drop_id(&mut self) -> u128 {
+                let ui = self.ui();
+                let rects = ui.dnd_rectangles(0, &self.renderer).into_rectangles();
+                self.cache = ui.into_cache();
+                assert_eq!(rects.len(), 1);
+                let r = &rects[0].rectangle;
+                assert_eq!((r.y, r.width, r.height), (f64::from(self.sticky), 800.0, 600.0 - f64::from(self.sticky)));
+                assert!(rects[0].mime_types.iter().any(|m| m == "text/uri-list"));
+                rects[0].id
+            }
+
+            fn send(&mut self, at: Point, event: Event) -> (Vec<Msg>, bool) {
+                let mut ui = self.ui();
+                let mut msgs = Vec::new();
+                let (state, _) = ui.update(&[event], mouse::Cursor::Available(at), &mut self.renderer, &mut self.board, &mut msgs);
+                self.cache = ui.into_cache();
+                let redraw = match state {
+                    UiState::Updated { redraw_request, .. } => redraw_request != window::RedrawRequest::Wait,
+                    UiState::Outdated => true,
+                };
+                (msgs, redraw)
+            }
+        }
+
+        fn offer(id: u128, ev: OfferEvent<wdnd::DndSurface>) -> Event {
+            Event::Dnd(DndEvent::Offer(Some(id), ev))
+        }
+
+        fn motion(id: u128, x: f64, y: f64) -> Event {
+            offer(id, OfferEvent::Motion { x, y })
+        }
+
+        #[test]
+        fn a_drag_over_the_pane_sends_nothing_until_the_drop() {
+            let mut h = Harness::new();
+            let id = h.drop_id();
+            let o = Point::ORIGIN;
+            // Onto the folder item: a redraw for its highlight, no message.
+            assert_eq!(h.send(o, motion(id, 10.0, 10.0)), (vec![], true));
+            // Moving on the same item: nothing at all.
+            for k in 0..20 {
+                let x = 11.0 + f64::from(k) * 4.0;
+                assert_eq!(h.send(o, motion(id, x.min(99.0), 20.0)), (vec![], false));
+            }
+            // Onto the folder shown: one redraw.
+            assert_eq!(h.send(o, motion(id, 400.0, 300.0)), (vec![], true));
+            assert_eq!(h.send(o, motion(id, 420.0, 310.0)), (vec![], false));
+            h.send(o, offer(id, OfferEvent::SelectedAction(DndAction::Move)));
+            h.send(o, offer(id, OfferEvent::Drop));
+            let data = b"file:///x/a\r\nfile:///x/b\r\n".to_vec();
+            let (msgs, _) = h.send(o, offer(id, OfferEvent::Data { data, mime_type: "text/uri-list".into() }));
+            let paths = vec![PathBuf::from("/x/a"), PathBuf::from("/x/b")];
+            assert_eq!(msgs, [Msg::Drop(DropTo::Folder("/d".into()), paths.clone(), DndAction::Move)]);
+
+            // Into the folder item, with Copy.
+            h.send(o, motion(id, 50.0, 25.0));
+            h.send(o, offer(id, OfferEvent::SelectedAction(DndAction::Copy)));
+            h.send(o, offer(id, OfferEvent::Drop));
+            let data = b"file:///x/a\nfile:///x/b\n".to_vec();
+            let (msgs, _) = h.send(o, offer(id, OfferEvent::Data { data, mime_type: "text/uri-list".into() }));
+            assert_eq!(msgs, [Msg::Drop(DropTo::Folder("/d/sub".into()), paths, DndAction::Copy)]);
+
+            // Left before the drop: its data (if any came) is not taken.
+            h.send(o, motion(id, 400.0, 300.0));
+            assert_eq!(h.send(o, Event::Dnd(DndEvent::Offer(None, OfferEvent::Leave))), (vec![], true));
+            let data = b"file:///x/a\n".to_vec();
+            let (msgs, _) = h.send(o, offer(id, OfferEvent::Data { data, mime_type: "text/uri-list".into() }));
+            assert!(msgs.is_empty());
+
+            // Another destination's events are not ours.
+            let (msgs, redraw) = h.send(o, motion(id + 1, 10.0, 10.0));
+            assert!(msgs.is_empty() && !redraw);
+        }
+
+        /// The toolbar and the list's header over the pane's top are not
+        /// where files go: the pane's target starts under them.
+        #[test]
+        fn nothing_drops_under_the_toolbar() {
+            let mut h = Harness::with_sticky(60.0);
+            let id = h.drop_id();
+            let o = Point::ORIGIN;
+            // Over the item, under the toolbar: not lit, not taken.
+            assert_eq!(h.send(o, motion(id, 50.0, 20.0)), (vec![], true));
+            h.send(o, offer(id, OfferEvent::SelectedAction(DndAction::Move)));
+            h.send(o, offer(id, OfferEvent::Drop));
+            let data = b"file:///x/a\n".to_vec();
+            let (msgs, _) = h.send(o, offer(id, OfferEvent::Data { data, mime_type: "text/uri-list".into() }));
+            assert!(msgs.is_empty(), "{msgs:?}");
+            // Under it, the pane.
+            h.send(o, motion(id, 400.0, 300.0));
+            h.send(o, offer(id, OfferEvent::SelectedAction(DndAction::Move)));
+            h.send(o, offer(id, OfferEvent::Drop));
+            let data = b"file:///x/a\n".to_vec();
+            let (msgs, _) = h.send(o, offer(id, OfferEvent::Data { data, mime_type: "text/uri-list".into() }));
+            assert_eq!(msgs, [Msg::Drop(DropTo::Folder("/d".into()), vec![PathBuf::from("/x/a")], DndAction::Move)]);
+        }
+
+        fn press() -> Event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+        }
+
+        fn release() -> Event {
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+        }
+
+        fn moved(p: Point) -> Event {
+            Event::Mouse(mouse::Event::CursorMoved { position: p })
+        }
+
+        #[test]
+        fn a_press_on_an_item_drags_it_and_elsewhere_draws_a_box() {
+            let mut h = Harness::new();
+            let at = Point::new(10.0, 10.0);
+            h.send(at, press());
+            // Under the threshold: still a click.
+            let p = Point::new(15.0, 10.0);
+            assert!(h.send(p, moved(p)).0.is_empty());
+            assert!(h.board.started.borrow().is_empty());
+            // Past it: the item is dragged, no selection box, no click.
+            let p = Point::new(17.0, 10.0);
+            assert_eq!(h.send(p, moved(p)).0, [Msg::DragStart(0)]);
+            {
+                let started = h.board.started.borrow();
+                assert_eq!(started.len(), 1);
+                let (mimes, uris, actions) = &started[0];
+                assert_eq!(mimes[0], crate::dnd::LUME_MIME);
+                assert!(mimes.iter().any(|m| m == "text/uri-list"));
+                assert_eq!(uris.as_deref(), Some(&b"file:///d/sub\r\n"[..]));
+                assert_eq!(*actions, DndAction::Copy | DndAction::Move);
+            }
+            assert!(h.send(p, release()).0.is_empty());
+            // Its end comes from the compositor.
+            assert_eq!(h.send(p, Event::Dnd(DndEvent::Source(SourceEvent::Finished))).0, [Msg::DragEnd]);
+            assert!(h.send(p, Event::Dnd(DndEvent::Source(SourceEvent::Finished))).0.is_empty());
+
+            // A shaky click (5 px) on the item is a click: a double click opens.
+            h.send(at, press());
+            let p = Point::new(15.0, 10.0);
+            h.send(p, moved(p));
+            assert_eq!(h.send(p, release()).0, [Msg::Click]);
+            assert_eq!(h.board.started.borrow().len(), 1);
+
+            // On the empty space: the selection box, never a drag.
+            let at = Point::new(400.0, 300.0);
+            h.send(at, press());
+            let p = Point::new(420.0, 320.0);
+            assert_eq!(h.send(p, moved(p)).0, [Msg::MarqueeStart]);
+            h.send(p, release());
+            assert_eq!(h.board.started.borrow().len(), 1);
+        }
     }
 }

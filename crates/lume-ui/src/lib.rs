@@ -262,6 +262,16 @@ pub fn header_tabs<'a, M: Clone + 'static>(tabs: Vec<HeaderTab<'a, M>>, edges: (
     header_tabs_inner(tabs, edges, None, None, None::<fn(usize, Element<'a, M>) -> Element<'a, M>>)
 }
 
+/// Same as [`header_tabs`], letting the caller wrap each tab pill (e.g.
+/// with a `DndDestination`, to drop files onto a tab).
+pub fn header_tabs_wrapped<'a, M: Clone + 'static>(
+    tabs: Vec<HeaderTab<'a, M>>,
+    edges: (f32, f32),
+    wrap_tab: impl Fn(usize, Element<'a, M>) -> Element<'a, M>,
+) -> Element<'a, M> {
+    header_tabs_inner(tabs, edges, None, None, Some(wrap_tab))
+}
+
 /// Same as [`header_tabs`], capping each tab at `max_tab_w` logical pixels so
 /// fewer tabs stay centered at a comfortable width and shrink proportionally
 /// once the track fills the header.

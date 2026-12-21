@@ -1842,9 +1842,14 @@ pub fn duplicate_path(from: &Path, exists: impl Fn(&Path) -> bool) -> Option<Pat
 /// 2"… (the whole name, extension and all, as the Finder names them).
 pub fn alias_path(from: &Path, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let dir = from.parent()?;
-    let name = from.file_name()?.to_string_lossy().into_owned();
+    // The name as it is, bytes and all (not every name is UTF-8).
+    let name = from.file_name()?;
     (1_u64..)
-        .map(|n| dir.join(if n == 1 { format!("{name} alias") } else { format!("{name} alias {n}") }))
+        .map(|n| {
+            let mut alias = name.to_os_string();
+            alias.push(if n == 1 { " alias".to_string() } else { format!(" alias {n}") });
+            dir.join(alias)
+        })
         .find(|p| !exists(p))
 }
 
@@ -1884,6 +1889,11 @@ mod finder_names {
         let taken = |p: &Path| p == Path::new("/d/Notes.txt alias");
         assert_eq!(alias_path(Path::new("/d/Notes.txt"), |_| false), Some(PathBuf::from("/d/Notes.txt alias")));
         assert_eq!(alias_path(Path::new("/d/Notes.txt"), taken), Some(PathBuf::from("/d/Notes.txt alias 2")));
+        // A name that is not UTF-8 keeps its bytes.
+        use std::os::unix::ffi::OsStrExt;
+        let odd = Path::new("/d").join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        let alias = alias_path(&odd, |_| false).unwrap();
+        assert_eq!(alias.file_name().unwrap().as_bytes(), b"caf\xe9 alias");
     }
 
     #[test]

@@ -435,6 +435,8 @@ pub fn view<'a>(
     width: f32,
     lights: Element<'a, Message>,
     locked: bool,
+    droppable: bool,
+    drop_hover: Option<usize>,
 ) -> Element<'a, Message> {
     let mut column = widget::column::with_capacity(sections.len() * 8).spacing(2);
     let mut first = true;
@@ -464,7 +466,12 @@ pub fn view<'a>(
         first = false;
         for place in &section.places {
             let is_active = active_idx == Some(row_idx);
-            column = column.push(row(place, bookmark_rename, is_active));
+            let mut el = row(place, bookmark_rename, is_active);
+            if droppable && let Some(to) = drop_to(place) {
+                let key = crate::DropHover::Sidebar(row_idx);
+                el = crate::view::drop_target(el, to, key, drop_hover == Some(row_idx), ROW_RADIUS);
+            }
+            column = column.push(el);
             row_idx += 1;
         }
     }
@@ -514,6 +521,15 @@ pub fn view<'a>(
         .push(right_rule)
         .height(Length::Fill)
         .into()
+}
+
+/// Where files dropped onto a sidebar row go: a folder, or the Trash.
+fn drop_to(place: &Place) -> Option<crate::dnd::DropTo> {
+    match &place.target {
+        Target::Go(Location::Path(path)) => Some(crate::dnd::DropTo::Folder(path.clone())),
+        Target::Go(Location::Trash) => Some(crate::dnd::DropTo::Trash),
+        _ => None,
+    }
 }
 
 /// LumeOS flush full-bleed sidebar (no floating Tahoe inset).

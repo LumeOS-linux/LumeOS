@@ -19,7 +19,6 @@ use cosmic_files::mime_app::Mime;
 use resvg::tiny_skia::{self, Pixmap, PixmapPaint, Transform};
 use resvg::usvg;
 
-use crate::Message;
 
 /// Around an icon, the room its shadow takes, px: an item's icon is that
 /// much wider and taller than its nominal size at each side.
@@ -69,14 +68,14 @@ static SPECIAL_DIRS: LazyLock<HashMap<PathBuf, &'static str>> = LazyLock::new(||
 /// differ while a zoom grows or shrinks the icons); `fallback` is the icon
 /// `cosmic_files` found for it. `on_screen`: compose its thumbnail if it
 /// was not yet (that reads its file).
-pub fn item<'a>(
-    item: &'a Item,
+pub fn item<'e, M: 'e>(
+    item: &Item,
     size: u16,
     px: f32,
     scale: f32,
     fallback: &IconHandle,
     on_screen: bool,
-) -> Element<'a, Message> {
+) -> Element<'e, M> {
     let opacity = if item.hidden { HIDDEN } else { 1.0 };
     match &item.thumbnail_opt {
         Some(ItemThumbnail::Image(handle, dims)) => {
@@ -115,7 +114,7 @@ pub fn item<'a>(
 
 /// A composed icon of nominal `size` drawn at `px`, its margin scaling along
 /// while it zooms.
-fn composed_image<'a>(handle: ImageHandle, size: u16, px: f32, opacity: f32) -> Element<'a, Message> {
+fn composed_image<'e, M: 'e>(handle: ImageHandle, size: u16, px: f32, opacity: f32) -> Element<'e, M> {
     let drawn = px * (f32::from(size) + 2.0 * MARGIN) / f32::from(size);
     let side = px + 2.0 * MARGIN;
     widget::container(
@@ -284,7 +283,7 @@ fn frame(image: &Pixmap, (w, h): (f32, f32), size: f32, scale: f32, dark: bool) 
 
 /// A thumbnail not composed (see `framed`), contained in `px`: 2 px corners, a 1 px edge and the shadow
 /// Nautilus's `.file-thumbnail` has.
-fn thumbnail<'a>(handle: ImageHandle, dims: Option<(u32, u32)>, px: f32, opacity: f32) -> Element<'a, Message> {
+fn thumbnail<'e, M: 'e>(handle: ImageHandle, dims: Option<(u32, u32)>, px: f32, opacity: f32) -> Element<'e, M> {
     let (w, h) = match dims {
         Some((w, h)) if w > 0 && h > 0 => {
             let k = px / w.max(h) as f32;
@@ -299,7 +298,7 @@ fn thumbnail<'a>(handle: ImageHandle, dims: Option<(u32, u32)>, px: f32, opacity
         .filter_method(widget::image::FilterMethod::Linear)
         .border_radius(2.0)
         .opacity(opacity);
-    let image: Element<'a, Message> = if dims.is_none() {
+    let image: Element<'e, M> = if dims.is_none() {
         image.into()
     } else {
         let framed = cosmic::style::Container::custom(move |theme: &cosmic::Theme| {
