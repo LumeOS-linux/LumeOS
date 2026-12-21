@@ -102,8 +102,9 @@ fn watchdog_duration() -> Duration {
 pub enum Msg {
     /// IPC open/toggle request (`shot-ui copy|annotate|ocr`).
     Open(Action),
-    /// Async freeze finished for session `serial`.
-    Frozen(u64, Result<Session, String>),
+    /// Async freeze finished for session `serial`, with the icon file of
+    /// each window's app (found off the UI thread).
+    Frozen(u64, Result<(Session, HashMap<String, Option<PathBuf>>), String>),
     /// Pointer moved over `output` at output-local logical coordinates.
     PointerMove { output: String, pos: Point },
     /// Pointer left `output`.
@@ -153,6 +154,11 @@ pub enum Msg {
     Watchdog(u64),
     /// Per-window animation step requested by `lume_ui::pace::paced`.
     Step,
+    /// `shot-ui demo` (`lume-prova shot demo`): open, a selection, the flash
+    /// and the close, on their own, with nothing taken.
+    Demo,
+    /// The demo's next beat for session `serial`.
+    DemoStep(u64, u8),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +231,83 @@ struct Flash {
     started: Instant,
 }
 
+/// How the selector comes and goes: `[shot]` of `tuning.toml`
+/// (`lume_ui::tuning`), read when a session opens. Without the file it is
+/// what it always was: the dim at once, a white flash of 0.35 over the taken
+/// rectangle, the layers gone when it ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Motion {
+    /// The dim fading in (`open.ms`, 0 = at once).
+    open_ms: u64,
+    /// From the take until the layers go (`close.ms`), never shorter than the flash.
+    close_ms: u64,
+    /// How much of the dim and outline fade out meanwhile (`close.fade`, 0..1).
+    close_fade: f32,
+    /// The flash's starting white (`flash.alpha`) and its length (`flash.ms`).
+    flash_alpha: f32,
+    flash_ms: u64,
+}
+
+impl Default for Motion {
+    fn default() -> Self {
+        Self { open_ms: 0, close_ms: anim::QUICK, close_fade: 0.0, flash_alpha: 0.35, flash_ms: anim::QUICK }
+    }
+}
+
+impl Motion {
+    fn read() -> Self {
+        Self::from_section(&lume_ui::tuning::section("shot"))
+    }
+
+    fn from_section(t: &lume_ui::tuning::Section) -> Self {
+        let d = Self::default();
+        // A transition is never shorter than 70 ms; 0 means none.
+        let ms = |key: &str, default: u64| {
+            t.num(key).map_or(default, |v| match v.clamp(0.0, 3000.0).round() as u64 {
+                0 => 0,
+                v => v.max(anim::FLOOR_MS),
+            })
+        };
+        let flash_ms = ms("flash.ms", d.flash_ms);
+        Self {
+            open_ms: ms("open.ms", d.open_ms),
+            close_ms: ms("close.ms", d.close_ms).max(flash_ms),
+            close_fade: t.num("close.fade").map_or(d.close_fade, |v| v.clamp(0.0, 1.0)),
+            flash_alpha: t.num("flash.alpha").map_or(d.flash_alpha, |v| v.clamp(0.0, 1.0)),
+            flash_ms,
+        }
+    }
+
+    fn opening(&self, opened: Instant, now: Instant) -> bool {
+        self.open_ms > 0 && now.saturating_duration_since(opened) < Duration::from_millis(self.open_ms)
+    }
+
+    /// How much of the dim and outline shows: fading in after `opened`, out
+    /// after a take.
+    fn shown(&self, opened: Instant, closing: Option<Instant>, now: Instant) -> f32 {
+        let mut v = if self.open_ms > 0 {
+            decel(now.saturating_duration_since(opened).as_secs_f32() * 1000.0 / self.open_ms as f32)
+        } else {
+            1.0
+        };
+        if let Some(at) = closing
+            && self.close_fade > 0.0
+        {
+            let t = now.saturating_duration_since(at).as_secs_f32() * 1000.0 / self.close_ms.max(1) as f32;
+            v *= 1.0 - self.close_fade * decel(t);
+        }
+        v.clamp(0.0, 1.0)
+    }
+
+    fn flash(&self, started: Instant, now: Instant) -> f32 {
+        if self.flash_ms == 0 {
+            return 0.0;
+        }
+        let t = (now.saturating_duration_since(started).as_secs_f32() * 1000.0 / self.flash_ms as f32).clamp(0.0, 1.0);
+        self.flash_alpha * (1.0 - anim::ease::out_cubic(t))
+    }
+}
+
 /// Per-output toolbar UI & animation state (kept per output so pointer moves on
 /// one monitor never animate or mutate other monitors, `SelectorWindow.qml:16-18`).
 struct OutputUi {
@@ -273,7 +356,8 @@ impl OutputUi {
 
 struct OutputFrame {
     output: OutputInfo,
-    ppm_path: PathBuf,
+    /// The frozen pixels (RGBA), shared with `handle` and with a take.
+    pixels: cosmic::iced::core::Bytes,
     width: u32,
     height: u32,
     k: f32,
@@ -311,6 +395,11 @@ struct SessionState {
     take_armed: bool,
     last_click: Option<(Instant, String, Point)>,
     closing: Option<Flash>,
+    /// When the layers were made, and how the session comes and goes.
+    opened: Instant,
+    motion: Motion,
+    /// `shot-ui demo`: a selection and a flash on their own, nothing taken.
+    demo: bool,
     last_activity: Instant,
     /// Cursor guide collapse state & animation (`SelectorWindow.qml:568-624`).
     guide_collapsed: bool,
@@ -400,6 +489,10 @@ pub struct Selector {
     starting: bool,
     start_action: Action,
     session: Option<SessionState>,
+    /// `[shot]` of tuning.toml as it was when the last session opened.
+    motion: Motion,
+    /// The session being frozen is a demo (`shot-ui demo`).
+    demo_next: bool,
 }
 
 impl Default for Selector {
@@ -412,6 +505,8 @@ impl Default for Selector {
             starting: false,
             start_action: Action::Copy,
             session: None,
+            motion: Motion::default(),
+            demo_next: false,
         }
     }
 }
@@ -591,19 +686,42 @@ impl Selector {
         let serial = self.serial;
         self.starting = true;
         self.start_action = action;
+        self.motion = Motion::read();
         let window_padding = self.config.window_padding;
 
         let freeze = cosmic::task::future(async move {
             if hid_toast {
                 tokio::time::sleep(TOAST_UNMAP_DELAY).await;
             }
-            Msg::Frozen(serial, shot::freeze(window_padding).await)
+            let frozen = match shot::freeze(window_padding).await {
+                Ok(session) => {
+                    let ids: Vec<String> = session
+                        .frames
+                        .iter()
+                        .flat_map(|f| f.targets.iter().map(|t| t.app_id.clone()))
+                        .filter(|id| !id.is_empty())
+                        .collect();
+                    let icons = tokio::task::spawn_blocking(move || {
+                        let mut map = HashMap::new();
+                        for id in ids {
+                            map.entry(id).or_insert_with_key(|id| icons::for_class(id));
+                        }
+                        map
+                    })
+                    .await
+                    .unwrap_or_default();
+                    Ok((session, icons))
+                }
+                Err(e) => Err(e),
+            };
+            Msg::Frozen(serial, frozen)
         });
         Task::batch([prev_evict, freeze])
     }
 
     fn cancel(&mut self) -> Task<Msg> {
         self.starting = false;
+        self.demo_next = false;
         self.serial = self.serial.wrapping_add(1);
         notifications::send(notifications::Command::HoldShotToasts(false));
         let Some(s) = self.session.take() else { return Task::none() };
@@ -644,7 +762,9 @@ impl Selector {
 
         let req = TakeRequest {
             session_dir: session.dir.clone(),
-            ppm_path: frame.ppm_path.clone(),
+            pixels: frame.pixels.clone(),
+            frame_w: frame.width,
+            frame_h: frame.height,
             phys,
             k,
             tag,
@@ -669,16 +789,20 @@ impl Selector {
             }
         });
 
-        let close_task = if animations {
+        Task::batch([take_task, self.close_after_flash(serial, animations)])
+    }
+
+    /// The layers go once the flash (and the fade out) are over.
+    fn close_after_flash(&mut self, serial: u64, animations: bool) -> Task<Msg> {
+        let close_ms = self.session.as_ref().map_or(0, |s| s.motion.close_ms);
+        if animations && close_ms > 0 {
             cosmic::task::future(async move {
-                tokio::time::sleep(anim::ms(anim::QUICK)).await;
+                tokio::time::sleep(Duration::from_millis(close_ms)).await;
                 Msg::FinishClose(serial)
             })
         } else {
             self.finish_close()
-        };
-
-        Task::batch([take_task, close_task])
+        }
     }
 
     fn take_sel(&mut self, animations: bool) -> Task<Msg> {
@@ -723,6 +847,21 @@ impl Overlay for Selector {
         self.session.is_some() && Self::SERVICES.contains(&changed)
     }
 
+    /// Only the displays a message may change are drawn again: the pointer's,
+    /// the selection's, one still animating or flashing. The others keep
+    /// their last frame (a full-screen layer each, 4K at 1.5 included).
+    fn draws_on(&self, output: &str) -> bool {
+        let Some(s) = &self.session else { return true };
+        s.pointer_screen.as_deref() == Some(output)
+            || s.toolbar_hovered.as_deref() == Some(output)
+            || s.sel.as_ref().is_some_and(|x| x.output == output)
+            || s.dragging.as_ref().is_some_and(|d| d.output == output)
+            || s.closing.as_ref().is_some_and(|f| f.output == output)
+            || s.frame(output).is_some_and(|f| f.ui.animating())
+            || s.motion.opening(s.opened, Instant::now())
+            || (s.closing.is_some() && s.motion.close_fade > 0.0)
+    }
+
     fn outputs(&self) -> Vec<String> {
         match &self.session {
             Some(s) => s.frames.iter().map(|f| f.output.name.clone()).collect(),
@@ -755,6 +894,11 @@ impl Overlay for Selector {
             Point::ORIGIN,
             Size::new(frame.output.logical_w.ceil().max(1.0), frame.output.logical_h.ceil().max(1.0)),
         )]
+    }
+
+    /// The frozen output fills the layer: nothing under it needs drawing.
+    fn opaque(&self, output: &str) -> bool {
+        self.session.as_ref().is_some_and(|s| s.frame(output).is_some())
     }
 
     fn keyboard(&self, output: &str) -> KeyboardInteractivity {
@@ -796,6 +940,7 @@ impl Overlay for Selector {
             "annotate" => Some(Msg::Open(Action::Annotate)),
             "ocr" => Some(Msg::Open(Action::Ocr)),
             "cancel" => Some(Msg::Cancel),
+            "demo" => Some(Msg::Demo),
             _ => None,
         }
     }
@@ -807,9 +952,41 @@ impl Overlay for Selector {
                 shot::trace::mark("open", format_args!("{action:?}"));
                 return self.open(action, cx);
             }
+            Msg::Demo => {
+                if self.starting || self.session.is_some() {
+                    return Task::none();
+                }
+                self.demo_next = true;
+                return self.open(Action::Copy, cx);
+            }
+            Msg::DemoStep(serial, beat) => {
+                let Some(s) = self.session.as_mut() else { return Task::none() };
+                if s.serial != serial || !s.demo || s.closing.is_some() {
+                    return Task::none();
+                }
+                let Some(frame) = s.frame(&s.key_screen) else { return Task::none() };
+                let (w, h, k) = (frame.output.logical_w, frame.output.logical_h, frame.k);
+                let out = s.key_screen.clone();
+                if beat == 1 {
+                    let rect = span(Point::new(w * 0.3, h * 0.3), Point::new(w * 0.7, h * 0.7), k);
+                    s.sel = Some(Selection { output: out, rect, k });
+                    s.phase = Phase::Adjust;
+                    s.pointer_pos = None;
+                    self.sync_outputs(animations);
+                    return cosmic::task::future(async move {
+                        tokio::time::sleep(Duration::from_millis(900)).await;
+                        Msg::DemoStep(serial, 2)
+                    });
+                }
+                let rect = s.sel.as_ref().map_or_else(|| Rect::new(0.0, 0.0, w, h), |x| x.rect);
+                s.closing = Some(Flash { output: out, rect, started: Instant::now() });
+                notifications::send(notifications::Command::HoldShotToasts(false));
+                self.sync_outputs(animations);
+                return self.close_after_flash(serial, animations);
+            }
             Msg::Frozen(serial, res) => {
                 if serial != self.serial || !self.starting {
-                    if let Ok(stale) = res {
+                    if let Ok((stale, _)) = res {
                         let dir = stale.dir;
                         return run(async move {
                             let _ = tokio::task::spawn_blocking(move || shot::cleanup_dir(&dir)).await;
@@ -827,7 +1004,7 @@ impl Overlay for Selector {
                             shot::report(&Report::Error(err), &cfg, false).await;
                         });
                     }
-                    Ok(frozen) => {
+                    Ok((frozen, icon_paths)) => {
                         if self.start_action == Action::Ocr && !frozen.ocr_available {
                             let dir = frozen.dir;
                             let cfg = self.config.clone();
@@ -851,7 +1028,7 @@ impl Overlay for Selector {
                             .frames
                             .into_iter()
                             .map(|f| {
-                                let handle = image::Handle::from_rgba(f.width, f.height, f.rgba);
+                                let handle = image::Handle::from_rgba(f.width, f.height, f.rgba.clone());
                                 let filter = if (f.k - f.k.round()).abs() < 1e-3 {
                                     image::FilterMethod::Nearest
                                 } else {
@@ -862,12 +1039,13 @@ impl Overlay for Selector {
                                     if t.app_id.is_empty() || icon_map.contains_key(&t.app_id) {
                                         continue;
                                     }
-                                    icon_map.insert(t.app_id.clone(), resolve_app_icon(&t.app_id));
+                                    let path = icon_paths.get(&t.app_id).cloned().flatten();
+                                    icon_map.insert(t.app_id.clone(), path.map(app_icon));
                                 }
                                 let is_focused = f.output.name == focused;
                                 OutputFrame {
                                     output: f.output,
-                                    ppm_path: f.ppm_path,
+                                    pixels: f.rgba,
                                     width: f.width,
                                     height: f.height,
                                     k: f.k,
@@ -898,6 +1076,9 @@ impl Overlay for Selector {
                             take_armed: false,
                             last_click: None,
                             closing: None,
+                            opened: now,
+                            motion: if animations { self.motion } else { Motion { open_ms: 0, close_fade: 0.0, flash_ms: 0, ..self.motion } },
+                            demo: std::mem::take(&mut self.demo_next),
                             last_activity: now,
                             guide_collapsed: false,
                             guide_epoch: 0,
@@ -912,7 +1093,15 @@ impl Overlay for Selector {
                             Msg::Watchdog(serial)
                         });
                         let guide_timer = Self::schedule_guide_collapse(serial, 0);
-                        return Task::batch([watchdog, guide_timer]);
+                        let demo = if self.session.as_ref().is_some_and(|s| s.demo) {
+                            cosmic::task::future(async move {
+                                tokio::time::sleep(Duration::from_millis(450)).await;
+                                Msg::DemoStep(serial, 1)
+                            })
+                        } else {
+                            Task::none()
+                        };
+                        return Task::batch([watchdog, guide_timer, demo]);
                     }
                 }
             }
@@ -1347,7 +1536,8 @@ impl Overlay for Selector {
             .closing
             .as_ref()
             .filter(|f| f.output == output)
-            .map(|f| (f.rect, flash_alpha(f.started, shared.animations)));
+            .map(|f| (f.rect, session.motion.flash(f.started, now)));
+        let shown = session.motion.shown(session.opened, session.closing.as_ref().map(|f| f.started), now);
 
         let actions_w = estimate_actions_width(session.ocr_available);
         let b_y = bottom_y(h);
@@ -1374,6 +1564,7 @@ impl Overlay for Selector {
             pointer,
             active_grab,
             flash,
+            shown,
             accent: look.accent,
         });
 
@@ -1501,7 +1692,8 @@ impl Overlay for Selector {
             widget::Space::new().into()
         };
 
-        let busy = session.closing.as_ref().is_some_and(|f| f.output == output)
+        let busy = session.closing.as_ref().is_some_and(|f| f.output == output || session.motion.close_fade > 0.0)
+            || session.motion.opening(session.opened, now)
             || (session.animations && (session.guide_expand.is_running() || frame.ui.animating()));
         lume_ui::pace::paced(
             stack([base_image, overlay_surface, target_layer, size_layer, guide_layer, loupe_layer, toolbar_layer])
@@ -1931,20 +2123,11 @@ fn handle_at(r: Rect, x: f32, y: f32) -> Grab {
     if r.contains_inclusive(x, y) { Grab::Move } else { Grab::New }
 }
 
-fn flash_alpha(started: Instant, animations: bool) -> f32 {
-    if !animations {
-        return 0.0;
-    }
-    let t = (started.elapsed().as_secs_f32() * 1000.0 / anim::QUICK as f32).clamp(0.0, 1.0);
-    0.35 * (1.0 - anim::ease::out_cubic(t))
-}
-
-fn resolve_app_icon(app_id: &str) -> Option<AppIcon> {
-    let path = icons::for_class(app_id)?;
+fn app_icon(path: PathBuf) -> AppIcon {
     if path.extension().is_some_and(|e| e == "svg") {
-        Some(AppIcon::Svg(svg::Handle::from_path(path)))
+        AppIcon::Svg(svg::Handle::from_path(path))
     } else {
-        Some(AppIcon::Raster(image::Handle::from_path(path)))
+        AppIcon::Raster(image::Handle::from_path(path))
     }
 }
 
@@ -1962,14 +2145,30 @@ struct SelectorSurface {
     pointer: Option<Point>,
     active_grab: Option<Grab>,
     flash: Option<(Rect, f32)>,
+    /// How much of the dim, outline, aim and handles shows (the open and
+    /// close fades of `Motion`).
+    shown: f32,
     accent: Color,
 }
 
 #[derive(Default)]
 struct SurfaceState {
     last_pos: Option<Point>,
+    /// Where the pointer went since the last frame. A mouse reports several
+    /// times a refresh: the selector hears of the last place once a frame,
+    /// at its start, and that frame shows it (and before a press or a
+    /// release, which act there).
+    pending: Option<Point>,
     left_down: bool,
     right_down: bool,
+}
+
+impl SurfaceState {
+    fn flush(&mut self, output: &str, shell: &mut Shell<'_, Msg>) {
+        if let Some(p) = self.pending.take() {
+            shell.publish(Msg::PointerMove { output: output.to_string(), pos: p });
+        }
+    }
 }
 
 impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
@@ -2006,11 +2205,21 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
         let state = tree.state.downcast_mut::<SurfaceState>();
         let bounds = layout.bounds();
 
+        if let Event::Window(window::Event::RedrawRequested(_)) = event {
+            state.flush(&self.output, shell);
+            return;
+        }
+        if matches!(event, Event::Keyboard(_)) {
+            // A key acts where the pointer is now.
+            state.flush(&self.output, shell);
+            return;
+        }
         let Event::Mouse(ev) = event else { return };
         match *ev {
             mouse::Event::CursorEntered => {
                 if let Some(p) = cursor.position_in(bounds) {
                     state.last_pos = Some(p);
+                    state.pending = None;
                     shell.publish(Msg::PointerMove { output: self.output.clone(), pos: p });
                 }
             }
@@ -2018,11 +2227,14 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
                 let p = Point::new(position.x - bounds.x, position.y - bounds.y);
                 if state.left_down || state.right_down || bounds.contains(position) {
                     state.last_pos = Some(p);
-                    shell.publish(Msg::PointerMove { output: self.output.clone(), pos: p });
+                    if state.pending.replace(p).is_none() {
+                        shell.request_redraw();
+                    }
                 }
             }
             mouse::Event::CursorLeft => {
                 if !state.left_down && !state.right_down {
+                    state.pending = None;
                     shell.publish(Msg::PointerLeave(self.output.clone()));
                 }
             }
@@ -2032,6 +2244,7 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
                     return;
                 }
                 if let Some(p) = cursor.position_in(bounds) {
+                    state.flush(&self.output, shell);
                     let right = button == mouse::Button::Right;
                     if right {
                         state.right_down = true;
@@ -2047,6 +2260,7 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
                 let right = button == mouse::Button::Right;
                 let down = if right { state.right_down } else { state.left_down };
                 if down {
+                    state.flush(&self.output, shell);
                     state.left_down = false;
                     state.right_down = false;
                     let p = cursor
@@ -2119,6 +2333,9 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
             );
         };
 
+        let fade = |c: Color| Color { a: c.a * self.shown, ..c };
+        let (dim, halo, accent) = (fade(DIM_COLOR), fade(HALO_COLOR), fade(self.accent));
+
         // 1. Dim outside the lit hole (4 non-overlapping rects, zero overdraw on the hole).
         if !self.whole_output {
             let hx0 = self.hole.x.clamp(0.0, sw);
@@ -2126,19 +2343,19 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
             let hx1 = (self.hole.x + self.hole.w).clamp(0.0, sw);
             let hy1 = (self.hole.y + self.hole.h).clamp(0.0, sh);
             if hx1 <= hx0 || hy1 <= hy0 {
-                quad(0.0, 0.0, sw, sh, DIM_COLOR, 0.0, Color::TRANSPARENT, 0.0);
+                quad(0.0, 0.0, sw, sh, dim, 0.0, Color::TRANSPARENT, 0.0);
             } else {
-                quad(0.0, 0.0, sw, hy0, DIM_COLOR, 0.0, Color::TRANSPARENT, 0.0);
-                quad(0.0, hy1, sw, sh - hy1, DIM_COLOR, 0.0, Color::TRANSPARENT, 0.0);
-                quad(0.0, hy0, hx0, hy1 - hy0, DIM_COLOR, 0.0, Color::TRANSPARENT, 0.0);
-                quad(hx1, hy0, sw - hx1, hy1 - hy0, DIM_COLOR, 0.0, Color::TRANSPARENT, 0.0);
+                quad(0.0, 0.0, sw, hy0, dim, 0.0, Color::TRANSPARENT, 0.0);
+                quad(0.0, hy1, sw, sh - hy1, dim, 0.0, Color::TRANSPARENT, 0.0);
+                quad(0.0, hy0, hx0, hy1 - hy0, dim, 0.0, Color::TRANSPARENT, 0.0);
+                quad(hx1, hy0, sw - hx1, hy1 - hy0, dim, 0.0, Color::TRANSPARENT, 0.0);
             }
         }
 
         // 2. Outline outside the captured pixels (1 px dark halo + 2 px accent), or
         //    an inset 3 px accent frame when the whole output is the target.
         if self.whole_output {
-            quad(0.0, 0.0, sw, sh, Color::TRANSPARENT, 3.0, self.accent, 0.0);
+            quad(0.0, 0.0, sw, sh, Color::TRANSPARENT, 3.0, accent, 0.0);
         } else if self.hole.w > 0.0 && self.hole.h > 0.0 {
             quad(
                 self.hole.x - 3.0,
@@ -2147,7 +2364,7 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
                 self.hole.h + 6.0,
                 Color::TRANSPARENT,
                 1.0,
-                HALO_COLOR,
+                halo,
                 0.0,
             );
             quad(
@@ -2157,7 +2374,7 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
                 self.hole.h + 4.0,
                 Color::TRANSPARENT,
                 2.0,
-                self.accent,
+                accent,
                 0.0,
             );
         }
@@ -2167,7 +2384,7 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
             && self.aim_lines
             && let Some(p) = self.pointer
         {
-            let aim = Color { a: 0.22, ..self.accent };
+            let aim = Color { a: 0.22 * self.shown, ..self.accent };
             quad(shot::snap(p.x, self.k), 0.0, 1.0, sh, aim, 0.0, Color::TRANSPARENT, 0.0);
             quad(0.0, shot::snap(p.y, self.k), sw, 1.0, aim, 0.0, Color::TRANSPARENT, 0.0);
         }
@@ -2180,7 +2397,7 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
                 }
                 let cx = self.hole.x + fx * self.hole.w;
                 let cy = self.hole.y + fy * self.hole.h;
-                quad(cx - 5.0, cy - 5.0, 10.0, 10.0, Color::WHITE, 1.0, HANDLE_BORDER, 5.0);
+                quad(cx - 5.0, cy - 5.0, 10.0, 10.0, fade(Color::WHITE), 1.0, fade(HANDLE_BORDER), 5.0);
             }
         }
 
@@ -2274,6 +2491,27 @@ mod tests {
     fn loupe_capture_center_clamps_and_scales() {
         assert_eq!(loupe::capture_center(Point::new(10.6, 20.4), 2.0, 3840, 2160), (21, 40));
         assert_eq!(loupe::capture_center(Point::new(-5.0, 5000.0), 2.0, 3840, 2160), (0, 2159));
+    }
+
+    #[test]
+    fn motion_reads_shot_and_keeps_the_floor() {
+        let none = Motion::from_section(&lume_ui::tuning::Section::default());
+        assert_eq!(none, Motion::default());
+        let t = lume_ui::tuning::parse(
+            "[shot]\nopen = { ms = 30 }\nclose = { ms = 50, fade = 2.0 }\nflash = { alpha = 0.5, ms = 200 }\n",
+        )
+        .unwrap();
+        let m = Motion::from_section(&lume_ui::tuning::Section::of(t, "shot"));
+        assert_eq!(m.open_ms, anim::FLOOR_MS, "a transition is never under 70 ms");
+        assert_eq!(m.close_ms, 200, "the layers stay until the flash is over");
+        assert_eq!(m.close_fade, 1.0);
+        assert_eq!(m.flash_alpha, 0.5);
+        let t0 = Instant::now();
+        assert!(m.opening(t0, t0) && !m.opening(t0, t0 + Duration::from_millis(80)));
+        assert_eq!(m.shown(t0, None, t0), 0.0);
+        assert_eq!(m.shown(t0, None, t0 + Duration::from_millis(80)), 1.0);
+        assert_eq!(m.shown(t0, Some(t0), t0 + Duration::from_secs(1)), 0.0);
+        assert!((m.flash(t0, t0) - 0.5).abs() < 1e-6 && m.flash(t0, t0 + Duration::from_millis(200)) < 1e-6);
     }
 
     #[test]

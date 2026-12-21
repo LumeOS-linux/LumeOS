@@ -42,6 +42,7 @@ pub mod monitor_solver;
 pub mod monitors;
 pub mod net;
 pub mod notifications;
+pub mod outcap;
 pub mod observer;
 pub mod overview;
 pub mod phones;

@@ -31,6 +31,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -209,19 +210,19 @@ pub struct OutputInfo {
     pub focused: bool,
 }
 
-/// One output's frozen capture: physical PPM path, decoded RGBA pixels, and hover targets.
+/// One output's frozen capture: its RGBA pixels and hover targets.
 #[derive(Clone)]
 pub struct FrozenFrame {
     pub output: OutputInfo,
-    pub ppm_path: PathBuf,
-    /// Physical capture width read from the PPM header.
+    /// Physical capture width.
     pub width: u32,
-    /// Physical capture height read from the PPM header.
+    /// Physical capture height.
     pub height: u32,
     /// Capture pixels per logical pixel (`width / output.logical_w`).
     pub k: f32,
-    /// Decoded RGBA8888 pixel data (`width * height * 4` bytes).
-    pub rgba: Vec<u8>,
+    /// Opaque RGBA8888 pixels (`width * height * 4` bytes): the image the
+    /// selector shows, and what a take crops, without a copy.
+    pub rgba: Bytes,
     /// Visible window targets on this output, top-most first.
     pub targets: Vec<Target>,
 }
@@ -230,7 +231,6 @@ impl fmt::Debug for FrozenFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FrozenFrame")
             .field("output", &self.output)
-            .field("ppm_path", &self.ppm_path)
             .field("width", &self.width)
             .field("height", &self.height)
             .field("k", &self.k)
@@ -243,7 +243,8 @@ impl fmt::Debug for FrozenFrame {
 /// Result of freezing every live output for a screenshot session.
 #[derive(Debug, Clone)]
 pub struct Session {
-    /// Temporary session directory holding `<output>.ppm` files.
+    /// Temporary session directory (the annotate crop; `grim`'s PPMs when the
+    /// compositor cannot copy outputs in process, gone once decoded).
     pub dir: PathBuf,
     /// Successfully captured and decoded outputs.
     pub frames: Vec<FrozenFrame>,
@@ -256,10 +257,12 @@ pub struct Session {
 /// Parameters for cropping and exporting a captured region.
 #[derive(Debug, Clone)]
 pub struct TakeRequest {
-    /// Session directory to delete once the PPM has been read.
+    /// Session directory to delete once the crop is out.
     pub session_dir: PathBuf,
-    /// Path to the frozen output's PPM file.
-    pub ppm_path: PathBuf,
+    /// The frozen output's RGBA pixels ([`FrozenFrame::rgba`]).
+    pub pixels: Bytes,
+    pub frame_w: u32,
+    pub frame_h: u32,
     /// Crop rectangle in physical capture pixels.
     pub phys: PhysRect,
     /// Capture pixels per logical pixel of the source output.
@@ -511,6 +514,27 @@ pub fn crop_ppm_rgb(ppm: &Path, rect: PhysRect) -> Result<Vec<u8>, String> {
         }
     }
     Ok(pixels)
+}
+
+/// Copies `rect` out of a frozen output's RGBA pixels as contiguous RGB888.
+pub fn crop_rgba_rgb(pixels: &[u8], fw: u32, fh: u32, rect: PhysRect) -> Result<Vec<u8>, String> {
+    if rect.w == 0
+        || rect.h == 0
+        || rect.x.checked_add(rect.w).is_none_or(|e| e > fw)
+        || rect.y.checked_add(rect.h).is_none_or(|e| e > fh)
+        || pixels.len() < fw as usize * fh as usize * 4
+    {
+        return Err(format!("{}x{}+{}+{} is outside the {fw}x{fh} frame", rect.w, rect.h, rect.x, rect.y));
+    }
+    let stride = fw as usize * 4;
+    let mut out = Vec::with_capacity(rect.w as usize * rect.h as usize * 3);
+    for y in rect.y..rect.y + rect.h {
+        let at = y as usize * stride + rect.x as usize * 4;
+        for p in pixels[at..at + rect.w as usize * 4].chunks_exact(4) {
+            out.extend_from_slice(&p[..3]);
+        }
+    }
+    Ok(out)
 }
 
 /// Encodes contiguous RGB888 pixels to a PNG file using `png::Compression::Fast`.
@@ -1046,6 +1070,30 @@ pub async fn freeze(window_padding: i32) -> Result<Session, String> {
     let prune_base = base.clone();
     tokio::task::spawn_blocking(move || prune_stale_runtime(&prune_base));
 
+    // The compositor copies every output into our memory in one go; `grim`
+    // (one process and one PPM each) only where it cannot.
+    let names: Vec<String> = outputs.iter().map(|o| o.name.clone()).collect();
+    let inproc = tokio::task::spawn_blocking(move || crate::outcap::capture_outputs(&names, GRIM_TIMEOUT))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+    match inproc {
+        Ok(shots) => {
+            let mut frames = Vec::with_capacity(shots.len());
+            for (output, shot) in outputs.into_iter().zip(shots) {
+                trace::mark("captured", &output.name);
+                let k = if output.logical_w > 0.0 { shot.width as f32 / output.logical_w } else { 1.0 };
+                let targets = targets_map.remove(&output.name).unwrap_or_default();
+                frames.push(FrozenFrame { output, width: shot.width, height: shot.height, k, rgba: shot.rgba, targets });
+            }
+            let focused_output =
+                frames.iter().find(|f| f.output.focused).unwrap_or(&frames[0]).output.name.clone();
+            trace::mark("freeze", "done");
+            return Ok(Session { dir: session_dir, frames, focused_output, ocr_available });
+        }
+        Err(err) => log::info!("shot: in-process capture unavailable ({err}), using grim"),
+    }
+
     // Capture and decode every output in parallel.
     let mut tasks = Vec::with_capacity(outputs.len());
     for output in outputs {
@@ -1101,6 +1149,8 @@ async fn capture_one(output: OutputInfo, dir: PathBuf, targets: Vec<Target>) -> 
     let read_path = ppm_path.clone();
     let (width, height, rgba) = tokio::task::spawn_blocking(move || -> Result<(u32, u32, Vec<u8>), String> {
         let bytes = fs::read(&read_path).map_err(|e| format!("reading {}: {e}", read_path.display()))?;
+        // Decoded, the PPM is of no more use: takes crop from memory.
+        let _ = fs::remove_file(&read_path);
         decode_ppm_rgba(&bytes)
     })
     .await
@@ -1108,7 +1158,7 @@ async fn capture_one(output: OutputInfo, dir: PathBuf, targets: Vec<Target>) -> 
 
     trace::mark("decoded", format_args!("{} {width}x{height}", output.name));
     let k = if output.logical_w > 0.0 { width as f32 / output.logical_w } else { 1.0 };
-    Ok(FrozenFrame { output, ppm_path, width, height, k, rgba, targets })
+    Ok(FrozenFrame { output, width, height, k, rgba: Bytes::from(rgba), targets })
 }
 
 /// Crops the frozen PPM at physical pixels, encodes PNG fast, copies to the
@@ -1120,12 +1170,14 @@ pub async fn take_copy(req: TakeRequest, config: Config) {
     let base = run_dir();
     let tmp_png = base.join(format!("c-{}-{my_claim}.png", std::process::id()));
 
-    let ppm = req.ppm_path.clone();
+    let (pixels, fw, fh) = (req.pixels.clone(), req.frame_w, req.frame_h);
     let phys = req.phys;
     let out_tmp = tmp_png.clone();
     let encoded = tokio::task::spawn_blocking(move || {
         let _ = ensure_private_dir(&base);
-        crop_ppm_to_png(&ppm, phys, &out_tmp)
+        let rgb = crop_rgba_rgb(&pixels, fw, fh, phys)?;
+        drop(pixels);
+        encode_png_rgb(&rgb, phys.w, phys.h, &out_tmp)
     })
     .await;
 
@@ -1242,13 +1294,14 @@ pub async fn take_copy(req: TakeRequest, config: Config) {
 /// directory, and reports the result (`x-lume-shot:text` or error).
 pub async fn take_ocr(req: TakeRequest, config: Config) {
     let my_claim = CLIP_SERIAL.fetch_add(1, Ordering::SeqCst) + 1;
-    let ppm = req.ppm_path.clone();
+    let (pixels, fw, fh) = (req.pixels.clone(), req.frame_w, req.frame_h);
     let phys = req.phys;
     let scale_2x = req.k < 1.5;
     let rm_dir = req.session_dir.clone();
 
     let png_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        let rgb = crop_ppm_rgb(&ppm, phys)?;
+        let rgb = crop_rgba_rgb(&pixels, fw, fh, phys)?;
+        drop(pixels);
         cleanup_dir(&rm_dir);
         let (gw, gh, gray) = rgb_to_gray_resized(&rgb, phys.w, phys.h, scale_2x);
         encode_png_gray_bytes(&gray, gw, gh)
@@ -1307,13 +1360,15 @@ pub async fn take_annotate(req: TakeRequest, config: Config) {
 
 async fn take_annotate_with(req: TakeRequest, config: Config, flashshot: &Path) {
     let crop_png = req.session_dir.join("crop.png");
-    let ppm = req.ppm_path.clone();
+    let (pixels, fw, fh) = (req.pixels.clone(), req.frame_w, req.frame_h);
     let phys = req.phys;
     let out_crop = crop_png.clone();
     let ppm_dir = req.session_dir.clone();
 
     let encoded = tokio::task::spawn_blocking(move || {
-        crop_ppm_to_png(&ppm, phys, &out_crop)?;
+        let rgb = crop_rgba_rgb(&pixels, fw, fh, phys)?;
+        drop(pixels);
+        encode_png_rgb(&rgb, phys.w, phys.h, &out_crop)?;
         remove_ppms(&ppm_dir);
         Ok::<(), String>(())
     })
@@ -1512,6 +1567,23 @@ mod tests {
         assert_eq!(png_ihdr_size(&png_path), Some((2, 2)));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_crop_from_memory_is_the_crop_from_the_ppm() {
+        let (_, _, rgba) = {
+            let mut rgb = Vec::new();
+            for y in 0..3u8 {
+                for x in 0..4u8 {
+                    rgb.extend_from_slice(&[x * 10, y * 20, 99]);
+                }
+            }
+            decode_ppm_rgba(&sample_ppm(4, 3, &rgb)).unwrap()
+        };
+        let rect = PhysRect { x: 1, y: 1, w: 2, h: 2 };
+        assert_eq!(crop_rgba_rgb(&rgba, 4, 3, rect).unwrap(), vec![10, 20, 99, 20, 20, 99, 10, 40, 99, 20, 40, 99]);
+        assert!(crop_rgba_rgb(&rgba, 4, 3, PhysRect { x: 3, y: 0, w: 2, h: 1 }).is_err());
+        assert!(crop_rgba_rgb(&rgba[..10], 4, 3, rect).is_err());
     }
 
     #[test]
@@ -1751,7 +1823,9 @@ mod tests {
 
         let req = TakeRequest {
             session_dir: session_dir.clone(),
-            ppm_path: ppm_a,
+            pixels: Bytes::from(vec![42u8; 4 * 4 * 4]),
+            frame_w: 4,
+            frame_h: 4,
             phys: PhysRect { x: 0, y: 0, w: 2, h: 2 },
             k: 1.0,
             tag: "region".to_string(),
