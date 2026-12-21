@@ -144,6 +144,11 @@ impl Seg {
         Seg::APPLETS.into_iter().find(|seg| seg.popup() == Some(name))
     }
 
+    /// An applet's pill (`surfaces::APPLETS`).
+    pub fn is_applet(self) -> bool {
+        Seg::APPLETS.contains(&self)
+    }
+
     /// The pills that open an applet's card, as `surfaces::APPLETS` lists them.
     const APPLETS: [Seg; 11] = [
         Seg::Bluetooth,
@@ -235,6 +240,8 @@ pub enum Message {
     Topbar(topbar::Msg),
     /// A popover segment pressed (from the topbar).
     Press(Seg),
+    /// The pointer rested on an applet's pill with another one's card open.
+    HoverSwitch(Seg),
     ThemeChanged,
     /// The shell's palette changed (light/dark, accent, opacity).
     Look(Look),
@@ -260,6 +267,7 @@ macro_rules! ctx {
             media: &$bar.media,
             island: $bar.surfaces.island.surface.pill_state(),
             island_open: $bar.surfaces.is_open("island") && $bar.surfaces.island.surface.covers_topbar(),
+            applet_open: $bar.surfaces.applet_open(),
             island_morph: $bar.surfaces.is_open("island").then(|| $bar.surfaces.island.surface.morph()),
             look: $bar.effective_bar_look(),
             base_look: $bar.look,
@@ -1130,21 +1138,7 @@ impl Application for Bar {
                 }
             }
             Message::Topbar(m) => {
-                // With an applet's card open, the pointer over another
-                // applet's pill opens its card instead.
-                let switch = match &m {
-                    topbar::Msg::Hover(Some(seg)) => {
-                        seg.popup().filter(|name| self.surfaces.hover_switch(name)).map(|name| (name, seg.id()))
-                    }
-                    _ => None,
-                };
                 let task = self.topbar.update(m, &ctx!(self));
-                if let Some((name, id)) = switch
-                    && self.topbar.forward.is_none()
-                {
-                    let open = surfaces::Request::Open(name, Some(id));
-                    self.topbar.forward = Some(Message::Surfaces(surfaces::Event::Request(open)));
-                }
                 // What it leaves to main is done in this same update: sent
                 // back as a message, a click waited for every window's view
                 // to be built once more before its popover was even asked for.
@@ -1195,6 +1189,14 @@ impl Application for Bar {
                 }
             }
             Message::BootReady => return self.finish_boot(),
+            Message::HoverSwitch(seg) => {
+                if let Some(name) = seg.popup().filter(|name| self.surfaces.hover_switch(name)) {
+                    let open = surfaces::Request::Open(name, Some(seg.id()));
+                    return self.surfaces(surfaces::Event::Request(open));
+                }
+                window::changed(None);
+                return Task::none();
+            }
             Message::Press(seg) => {
                 let boot = if !self.boot_ready { self.finish_boot() } else { Task::none() };
                 if seg == Seg::Search {
@@ -1580,7 +1582,7 @@ mod tests {
         listed.sort_unstable();
         assert_eq!(names, listed);
         for name in surfaces::APPLETS {
-            assert!(Seg::opening(name).is_some(), "{name}");
+            assert!(Seg::opening(name).is_some_and(|s| s.is_applet()), "{name}");
         }
         for name in ["overview", "notifications", "ws_list", "procs", "island", "system_menu"] {
             assert!(Seg::opening(name).is_none() && !surfaces::APPLETS.contains(&name), "{name}");

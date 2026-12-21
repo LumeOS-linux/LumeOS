@@ -442,6 +442,12 @@ fn is_applet(name: &str, placement: Placement, modal: bool, menu: bool) -> bool 
         && matches!(placement, Placement::UnderPill | Placement::TopRight | Placement::TopLeft | Placement::TopCenter)
 }
 
+/// How long the pointer rests on an applet's pill, with another one's card
+/// open, before its card opens (`hover_ms` in `[applets]`).
+pub fn hover_dwell() -> Duration {
+    Duration::from_millis(applet_morph::Feel::now().hover_ms)
+}
+
 /// Whether the card's window is on `output`: one card goes over to another
 /// only on the same screen.
 fn on_output(host: &Host, output: &str) -> bool {
@@ -1169,7 +1175,13 @@ impl Registry {
         let screens = env.screens.clone();
         let bar = env.bar_window;
         self.reach = Reach::Everything;
+        let applets = self.applet_open();
         let mut task = self.event(event, shared, env);
+        // The bar's pills listen to the pointer only with an applet's card
+        // open (`right::segment`): it draws again when that changes.
+        if self.applet_open() != applets {
+            self.reach.extend(vec![BAR_TARGET]);
+        }
         // With a button down the overlays keep their layers as they are
         // (the release syncs them): see `Press`.
         if self.overlays_ready && !self.press.down {
@@ -1989,6 +2001,11 @@ impl Registry {
         }
         tasks.push(self.measure_soon(name));
         Some(Task::batch(tasks))
+    }
+
+    /// An applet's card is open.
+    pub fn applet_open(&self) -> bool {
+        self.slots().into_iter().any(|s| s.host().is_open() && is_applet(s.name(), s.placement(), s.modal(), s.menu()))
     }
 
     /// With an applet's card open, the pointer over another applet's pill

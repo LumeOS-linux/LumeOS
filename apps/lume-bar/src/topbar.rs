@@ -525,6 +525,9 @@ pub struct Ctx<'a> {
     pub island: surfaces::island::PillState,
     /// True while the unified expanded Dynamic Island layer surface is open.
     pub island_open: bool,
+    /// An applet's card is open: resting on another applet's pill opens its
+    /// card (`hover_switch` in `[applets]`).
+    pub applet_open: bool,
     /// The island's shape while it is open, for the orbs beside its pill: they
     /// leave and come back with it.
     pub island_morph: Option<&'a Cell<surfaces::island::Morph>>,
@@ -622,6 +625,8 @@ pub enum Msg {
     TrayQuit(usize),
     /// Pointer left a specific segment (ignored if another segment is already hovered).
     HoverExit(Seg),
+    /// The pointer rested on an applet's pill this long (its token).
+    HoverDwell(u64, Seg),
     /// Warm the Monitor app after resting on the Usage pill for 120 ms.
     MonitorWarm(u64),
     /// Measured bounds of a connections-group segment at drag start.
@@ -680,6 +685,9 @@ pub struct Topbar {
     /// the usage pill, which warms the Monitor). The veil under the others is
     /// the widget's own (hover.rs).
     pub hover: Option<Seg>,
+    /// The pointer's latest rest on an applet's pill (`Msg::HoverDwell`):
+    /// any move since, a drag or leaving it makes the older one stale.
+    hover_switch_gen: u64,
     /// What main must do within the same update (`Bar::update`).
     pub forward: Option<Message>,
     /// The windows' icons by class; None inside: the class has none.
@@ -753,6 +761,21 @@ pub struct Topbar {
 }
 
 impl Topbar {
+    /// The pointer came over `seg`: with an applet's card open and nothing
+    /// dragged, an applet's pill opens its card once the pointer rests there
+    /// (the token to wait with). Passing over it on the way to something
+    /// else, or pressing, opens nothing (R-F36).
+    fn rests_on(&mut self, seg: Option<Seg>, applet_open: bool) -> Option<(u64, Seg)> {
+        self.hover_switch_gen = self.hover_switch_gen.wrapping_add(1);
+        let seg = seg.filter(|s| applet_open && self.drag.is_none() && s.is_applet())?;
+        Some((self.hover_switch_gen, seg))
+    }
+
+    /// It rested: still there, untouched since.
+    fn rested(&self, token: u64, seg: Seg) -> bool {
+        token == self.hover_switch_gen && self.hover == Some(seg) && self.drag.is_none()
+    }
+
     pub fn new(look: Look) -> Topbar {
         let mut t = Topbar {
             hover: None,
@@ -766,6 +789,7 @@ impl Topbar {
             brightness: std::fs::read_dir("/sys/class/backlight").is_ok_and(|mut d| d.next().is_some()),
             scroll_acc: 0.0,
             drag: None,
+            hover_switch_gen: 0,
             ws_hover: None,
             group_saved: Vec::new(),
             wifi_expanded: false,
@@ -1755,6 +1779,7 @@ impl Topbar {
                 return run(async move { hypr::raise_window(&address, &ws).await });
             }
             Msg::DragStart(what) => {
+                self.hover_switch_gen = self.hover_switch_gen.wrapping_add(1);
                 let is_group = matches!(what, Dragged::Group(_));
                 let is_orb = matches!(what, Dragged::Orb(_));
                 self.drag = Some(Drag { what, origin: None, current: None, active: false });
@@ -1992,6 +2017,13 @@ impl Topbar {
             Msg::Hover(seg) => {
                 let prev = self.hover;
                 self.hover = seg;
+                if let Some((token, h)) = self.rests_on(seg, s.applet_open) {
+                    let dwell = surfaces::hover_dwell();
+                    return cosmic::task::future(async move {
+                        tokio::time::sleep(dwell).await;
+                        Message::Topbar(Msg::HoverDwell(token, h))
+                    });
+                }
                 // Fallback hover-based swap only if base slot rects haven't arrived yet.
                 if self.group_slots.is_empty()
                     && let Some(Drag { what: Dragged::Group(dragged), active: true, .. }) = &self.drag
@@ -2050,7 +2082,13 @@ impl Topbar {
                 return run(async move { audio::change_volume(delta).await });
             }
             Msg::TrayQuit(i) => return crate::surfaces::trayquit::open_for(s, i),
+            Msg::HoverDwell(token, seg) => {
+                if self.rested(token, seg) {
+                    self.forward = Some(Message::HoverSwitch(seg));
+                }
+            }
             Msg::HoverExit(seg) => {
+                self.hover_switch_gen = self.hover_switch_gen.wrapping_add(1);
                 if self.hover == Some(seg) {
                     self.hover = None;
                     if seg == Seg::Ram {
@@ -3498,6 +3536,27 @@ mod tests {
             only_menu: false,
             menu: String::new(),
         }
+    }
+
+    /// R-F36 #1: with a card open, resting on another applet's pill opens
+    /// it; passing on, leaving, pressing or dragging does not, nor anything
+    /// with no card open.
+    #[test]
+    fn resting_on_an_applet_opens_it_passing_over_does_not() {
+        let mut tb = Topbar::new(Look::new(true, Color::WHITE, 0.85));
+        assert_eq!(tb.rests_on(Some(Seg::Wifi), false), None, "no card open");
+        assert_eq!(tb.rests_on(Some(Seg::Ram), true), None, "not an applet");
+        let (token, seg) = tb.rests_on(Some(Seg::Wifi), true).unwrap();
+        tb.hover = Some(Seg::Wifi);
+        assert!(tb.rested(token, seg));
+        // On its way past: the next pill makes it stale.
+        let (next, _) = tb.rests_on(Some(Seg::Sound), true).unwrap();
+        tb.hover = Some(Seg::Sound);
+        assert!(!tb.rested(token, seg) && tb.rested(next, Seg::Sound));
+        // A press that may become a drag.
+        tb.drag = Some(Drag { what: Dragged::Group(Seg::Wifi), origin: None, current: None, active: false });
+        assert!(!tb.rested(next, Seg::Sound));
+        assert_eq!(tb.rests_on(Some(Seg::Bluetooth), true), None, "dragging");
     }
 
     #[test]
