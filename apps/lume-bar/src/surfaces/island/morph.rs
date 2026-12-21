@@ -142,6 +142,13 @@ pub(super) struct Phase {
 }
 
 impl Phase {
+    /// Every channel on the one spring `(response, damping)`, but `height`
+    /// and `progress`, which have their own.
+    fn of(shape: (f32, f32), height: (f32, f32), progress: (f32, f32)) -> Self {
+        let [s, h, p] = [shape, height, progress].map(|(response, damping)| Drive::spring(response, damping));
+        Self { drives: [s, h, s, s, p], delays: [0.0; 5] }
+    }
+
     const fn springs(pairs: [(f32, f32); 5]) -> Self {
         let [a, b, c, d, e] = pairs;
         Self {
@@ -221,30 +228,60 @@ pub struct Feel {
 }
 
 impl Feel {
-    /// The code's own, as approved in `docs/dynamic-island-redesign.html`
-    /// (iOS Liquid: ζ ≈ 0.66 out, 0.67 back: one cushion of about 6 %). Back
-    /// to the dormant handle it is critically damped: it melts into it.
-    /// Stiffness and damping of width, height, radius, top and progress.
+    /// The code's own. `Ios` is «B · macOS firme» of the motion studio
+    /// (`docs/estudio/island.html`), Gabriel's pick of 21/12: critically
+    /// damped, so it never goes past where it is headed; the content comes in
+    /// from 97 % and 6 px below. `Snappy` is the stiffer iOS Liquid of before.
     pub fn of(physics: IslandPhysics) -> Self {
-        let (open, close, close_dormant) = match physics {
-            IslandPhysics::Snappy => (
-                [(420.0, 31.0), (380.0, 29.0), (420.0, 31.0), (420.0, 31.0), (460.0, 35.0)],
-                [(320.0, 25.0), (360.0, 27.0), (340.0, 26.0), (350.0, 26.0), (440.0, 34.0)],
-                [(360.0, 34.0), (380.0, 36.0), (380.0, 36.0), (370.0, 35.0), (440.0, 36.0)],
-            ),
-            _ => (
-                [(265.0, 21.5), (230.0, 20.2), (250.0, 22.0), (265.0, 22.5), (290.0, 25.0)],
-                [(205.0, 19.2), (245.0, 21.4), (215.0, 20.4), (225.0, 20.6), (310.0, 26.5)],
-                [(210.0, 26.0), (220.0, 27.5), (220.0, 27.5), (215.0, 27.0), (260.0, 27.5)],
-            ),
-        };
+        if physics == IslandPhysics::Snappy {
+            return Self {
+                open: Phase::springs([(420.0, 31.0), (380.0, 29.0), (420.0, 31.0), (420.0, 31.0), (460.0, 35.0)]),
+                close: Phase::springs([(320.0, 25.0), (360.0, 27.0), (340.0, 26.0), (350.0, 26.0), (440.0, 34.0)]),
+                close_dormant: Phase::springs([(360.0, 34.0), (380.0, 36.0), (380.0, 36.0), (370.0, 35.0), (440.0, 36.0)]),
+                stretch: 1.0,
+                pill_out: 0.42,
+                content_in: (0.36, 1.0),
+                content_scale: 1.0,
+                content_rise: 0.0,
+                close_at_most: CLOSE_AT_MOST,
+            };
+        }
+        let close = Phase::of((0.24, 1.0), (0.24, 1.0), (0.20, 1.0));
         Self {
-            open: Phase::springs(open),
-            close: Phase::springs(close),
-            close_dormant: Phase::springs(close_dormant),
-            stretch: 1.0,
-            pill_out: 0.42,
-            content_in: (0.36, 1.0),
+            open: Phase::of((0.28, 1.0), (0.30, 1.0), (0.26, 1.0)),
+            close,
+            close_dormant: close,
+            stretch: 0.0,
+            pill_out: 0.35,
+            content_in: (0.30, 0.85),
+            content_scale: 0.97,
+            content_rise: 6.0,
+            close_at_most: CLOSE_AT_MOST,
+        }
+    }
+
+    /// The bar's own pill, growing out of the dormant handle when something
+    /// starts to show in it and back when it is gone: one spring for the shape
+    /// (`[island.pill]` `response`/`damping`), its progress a little quicker
+    /// and critically damped; a pill has no content to scale or raise.
+    pub fn pill(physics: IslandPhysics) -> Self {
+        Self::pill_tuned(physics, &lume_ui::tuning::section("island"))
+    }
+
+    /// [`Feel::pill`], with `island` as `[island]` of tuning.toml.
+    fn pill_tuned(physics: IslandPhysics, island: &Section) -> Self {
+        let table = island.sub("pill");
+        let island = Self::tuned(physics, island);
+        let (response, damping) = (table.f32("response", 0.26), table.f32("damping", 1.0));
+        let shape = Drive::spring(response, damping);
+        let phase = Phase { drives: [shape, shape, shape, shape, Drive::spring(response * 0.8, 1.0)], delays: [0.0; 5] };
+        Self {
+            open: phase,
+            close: phase,
+            close_dormant: phase,
+            stretch: island.stretch * 0.5,
+            pill_out: 0.3,
+            content_in: (0.45, 1.0),
             content_scale: 1.0,
             content_rise: 0.0,
             close_at_most: CLOSE_AT_MOST,
@@ -457,6 +494,34 @@ impl Morph {
         };
         morph.reopen(w, y);
         morph
+    }
+
+    /// From `from` to `to` on a window already up (the bar's): it sets off on
+    /// the very next frame, with no warming.
+    pub(super) fn grow(from: Pill, to: Pill, feel: Feel, animated: bool) -> Self {
+        let mut morph = Self::open(from, to.w, to.y, IslandPhysics::Ios, feel, animated);
+        morph.warming = false;
+        morph.retarget(to);
+        morph
+    }
+
+    /// Open towards `to` (its height comes with each frame's `content`).
+    pub(super) fn retarget(&mut self, to: Pill) {
+        self.w.head(to.w);
+        self.r.head(to.r);
+        self.y.head(to.y);
+        self.dx.head(to.dx);
+        if !self.animated {
+            self.land();
+        }
+    }
+
+    /// Open again towards `to`, from where it is (it was on its way back).
+    pub(super) fn regrow(&mut self, to: Pill) {
+        self.stage = Stage::Open;
+        self.retarget(to);
+        self.p.head(1.0);
+        self.wait();
     }
 
     /// Open, or on its way there again, from where it is: the width may have
@@ -742,7 +807,107 @@ mod tests {
         run(&mut morph, &mut now, 60.0);
         let (scale, rise) = morph.content();
         assert!((scale - 1.0).abs() < 1e-5 && rise.abs() < 1e-5, "{scale} {rise}");
-        assert_eq!(Morph::open(PILL, 468.0, 0.0, IslandPhysics::Ios, Feel::of(IslandPhysics::Ios), true).content(), (1.0, 0.0));
+        let snappy = Feel::of(IslandPhysics::Snappy);
+        assert_eq!(Morph::open(PILL, 468.0, 0.0, IslandPhysics::Snappy, snappy, true).content(), (1.0, 0.0));
+    }
+
+    /// The bar's media pill and the open Now Playing of the studio's page
+    /// (`docs/estudio/island.html?stats`).
+    const BAR_PILL: Pill = Pill { w: 224.0, h: 32.0, r: 14.0, y: 0.0, dx: 0.0 };
+    const NOW_PLAYING: f32 = 273.0;
+
+    /// «B · macOS firme», as the studio's page gives it to tuning.toml.
+    const B: &str = "[island]\nstretch = 0\npill_out = 0.35\ncontent_in = [0.3, 0.85]\ncontent_scale = 0.97\ncontent_rise = 6\n\
+        [island.open]\nresponse = 0.28\ndamping = 1\nheight = [0.3, 1]\nprogress = [0.26, 1]\n\
+        [island.close]\nresponse = 0.24\ndamping = 1\nprogress = [0.2, 1]\n\
+        [island.pill]\nresponse = 0.26\ndamping = 1\n";
+
+    #[test]
+    fn the_code_s_own_is_b_of_the_studio() {
+        assert_eq!(tuned(B), Feel::of(IslandPhysics::Ios), "B in tuning.toml changes nothing");
+        let section = Section::of(lume_ui::tuning::parse(B).unwrap(), "island");
+        assert_eq!(Feel::pill_tuned(IslandPhysics::Ios, &section), Feel::pill_tuned(IslandPhysics::Ios, &Section::of(Default::default(), "island")));
+    }
+
+    /// The studio's numbers for B at 60 Hz, counted from the frame it sets
+    /// off on: 90 % of the way at 183 ms, within a pixel for good at 383 ms,
+    /// never past where it is headed, back to the pill at 383 ms. (The page
+    /// first said 400 and 400: it counted in doubles, and a period of exactly
+    /// 1/60 s, where the bar steps 16 667 µs in f32, five steps of its spring
+    /// a frame and not four. It now counts as the bar does.)
+    #[test]
+    fn b_opens_and_closes_as_the_studio_shows() {
+        let frame = Duration::from_secs_f64(1.0 / 60.0);
+        let mut now = Instant::now();
+        let mut morph = Morph::open(BAR_PILL, 468.0, 0.0, IslandPhysics::Ios, Feel::of(IslandPhysics::Ios), true);
+        let (mut n, mut ninety, mut within, mut widest) = (0, None, None, 0.0f32);
+        loop {
+            now += frame;
+            morph.advance(now, NOW_PLAYING);
+            if morph.warming {
+                continue;
+            }
+            // The frame it sets off on is the first, as on the page.
+            n += 1;
+            let shape = morph.shape(NOW_PLAYING);
+            widest = widest.max(shape.w);
+            if ninety.is_none() && shape.w >= BAR_PILL.w + 0.9 * (468.0 - BAR_PILL.w) {
+                ninety = Some(n);
+            }
+            if (shape.w - 468.0).abs() > 1.0 || (shape.h - NOW_PLAYING).abs() > 1.0 {
+                within = None;
+            } else if within.is_none() {
+                within = Some(n);
+            }
+            assert!(n < 200);
+            if !morph.is_moving() {
+                break;
+            }
+        }
+        assert_eq!(ninety, Some(11), "183 ms");
+        assert_eq!(within, Some(23), "383 ms");
+        assert!(widest <= 468.0, "past where it is headed: {widest}");
+        morph.close(BAR_PILL);
+        let mut n = 0;
+        loop {
+            n += 1;
+            now += frame;
+            if morph.advance(now, NOW_PLAYING) == Some(Told::Collapsed) {
+                break;
+            }
+            assert!(n < 200);
+        }
+        assert_eq!(n, 23, "383 ms");
+    }
+
+    #[test]
+    fn the_bar_s_pill_grows_out_of_the_handle_and_back() {
+        let handle = Pill { w: 54.0, h: 8.0, r: 7.0, y: 0.0, dx: 0.0 };
+        let feel = Feel::pill_tuned(IslandPhysics::Ios, &Section::of(Default::default(), "island"));
+        let mut now = Instant::now();
+        let mut morph = Morph::grow(handle, BAR_PILL, feel, true);
+        assert_eq!(morph.shape(BAR_PILL.h), Shape { w: 54.0, h: 8.0, r: 7.0, y: 0.0, dx: 0.0, p: 0.0 });
+        let path = run_to(&mut morph, &mut now, BAR_PILL.h);
+        assert!(path.iter().all(|s| s.w <= BAR_PILL.w && s.h <= BAR_PILL.h), "never past the pill");
+        assert!(path[0].w > 54.0, "it sets off on the very next frame");
+        let open = *path.last().unwrap();
+        assert_eq!((open.w, open.h, open.r, open.p), (224.0, 32.0, 14.0, 1.0));
+        morph.close(handle);
+        run_to(&mut morph, &mut now, BAR_PILL.h);
+        assert!(morph.is_closed());
+        assert_eq!(morph.shape(BAR_PILL.h), Shape { w: 54.0, h: 8.0, r: 7.0, y: 0.0, dx: 0.0, p: 0.0 });
+    }
+
+    /// The shapes at 60 Hz to rest, `content` high.
+    fn run_to(morph: &mut Morph, now: &mut Instant, content: f32) -> Vec<Shape> {
+        let mut out = Vec::new();
+        while morph.is_moving() {
+            *now += Duration::from_secs_f64(1.0 / 60.0);
+            morph.advance(*now, content);
+            out.push(morph.shape(content));
+            assert!(out.len() < 600, "never at rest");
+        }
+        out
     }
 
     #[test]
@@ -788,7 +953,11 @@ mod tests {
         now += Duration::from_micros(19_500);
         morph.advance(now, CONTENT);
         let first = morph.shape(CONTENT);
-        assert!(first.p > 0.0 && first.p < 0.05, "one refresh's step, not the time it waited: {first:?}");
+        // A twin set off at once, one refresh on.
+        let mut twin = Morph::open(PILL, 468.0, 0.0, IslandPhysics::Ios, Feel::of(IslandPhysics::Ios), true);
+        twin.warming = false;
+        twin.advance(Instant::now(), CONTENT);
+        assert!(first.p > 0.0 && (first.p - twin.shape(CONTENT).p).abs() < 1e-6, "one refresh's step, not the time it waited: {first:?}");
         // And on in even steps.
         let mut last = first.p;
         let mut steps = Vec::new();

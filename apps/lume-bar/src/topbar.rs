@@ -599,6 +599,8 @@ const GROUP_SEGS: [Seg; 6] = [
 #[derive(Debug, Clone)]
 pub enum Msg {
     ToggleLoad,
+    /// The island pill is the dormant handle again.
+    PillGone,
     MediaCmd(media::Command),
     MediaScroll(f32),
     /// Right click on a foldable pill (Wi-Fi, VPN, media, tray chevron).
@@ -769,6 +771,25 @@ pub struct Topbar {
     orb_drag_layout: Option<OrbLayout>,
     /// Start timestamp of the liquid swallow pulse when a popup is absorbed by the island.
     island_absorb_at: Option<Instant>,
+    /// The island pill coming and going (`surfaces::island::PillGrow`).
+    pill_shift: RefCell<PillShift>,
+}
+
+/// What the island pill showed the last time it was built: it grows out of
+/// the dormant handle when something starts to show, and goes back into it
+/// with the media that was playing when that stops.
+#[derive(Default)]
+struct PillShift {
+    /// It showed something (not the dormant handle).
+    live: Option<bool>,
+    /// When it started to: a pill new since then grows out of the handle (one
+    /// on each display, so a moment, not a flag one of them would take).
+    grew_at: Option<Instant>,
+    /// It showed what is playing.
+    was_media: bool,
+    last_media: Option<media::Player>,
+    /// What it shows while it goes back into the handle.
+    leaving: Option<media::Player>,
 }
 
 impl Topbar {
@@ -833,6 +854,7 @@ impl Topbar {
             island_bounds: None,
             orb_drag_layout: None,
             island_absorb_at: None,
+            pill_shift: RefCell::default(),
         };
         t.read_settings();
         t
@@ -966,8 +988,12 @@ impl Topbar {
         if !s.config.island_enabled {
             return widget::Space::new().width(0).height(0).into();
         }
-        if s.island_open && s.config.island_max_orbs == 0 {
-            return widget::Space::new().width(0).height(0).into();
+        if s.island_open {
+            // The island is the pill now; when it is gone, the pill is as it is.
+            *self.pill_shift.borrow_mut() = PillShift::default();
+            if s.config.island_max_orbs == 0 {
+                return widget::Space::new().width(0).height(0).into();
+            }
         }
 
         let style = s.config.island_style;
@@ -1045,7 +1071,25 @@ impl Topbar {
 
         let now_unix = chrono::Utc::now().timestamp();
         let rec_since = s.sv.sys.screenrec.or(s.sv.sys.voice);
-        let media = s.media.current();
+        let media_now = s.media.current();
+        // Stopped: the pill goes back into the handle with what was playing.
+        let leaving: Option<media::Player> = {
+            let mut shift = self.pill_shift.borrow_mut();
+            if let Some(p) = media_now {
+                if shift.last_media.as_ref() != Some(p) {
+                    shift.last_media = Some(p.clone());
+                }
+                shift.leaving = None;
+            } else if shift.leaving.is_none()
+                && shift.was_media
+                && self.animations
+                && s.config.island_physics != IslandPhysics::Reduced
+            {
+                shift.leaving = shift.last_media.take();
+            }
+            shift.leaving.clone()
+        };
+        let media = media_now.or(leaving.as_ref());
         let pomo_on = s.island.pomo_running;
         let activity = s.island.activity.as_ref();
 
@@ -1259,6 +1303,19 @@ impl Topbar {
         };
 
         let is_idle = primary == Primary::Idle;
+        let shrinking = media_now.is_none() && leaving.is_some() && primary == Primary::Media;
+        let grow_at = {
+            let mut shift = self.pill_shift.borrow_mut();
+            let now = Instant::now();
+            if !is_idle && !shrinking && shift.live == Some(false) {
+                shift.grew_at = Some(now);
+            } else if is_idle || shift.grew_at.is_some_and(|at| now.saturating_duration_since(at) > Duration::from_secs(1)) {
+                shift.grew_at = None;
+            }
+            shift.live = Some(!is_idle);
+            shift.was_media = primary == Primary::Media && media_now.is_some();
+            shift.grew_at
+        };
         if is_idle && (s.config.island_auto_hide_idle || style == IslandStyle::Hidden) {
             return widget::Space::new().width(0).height(0).into();
         }
@@ -1330,23 +1387,31 @@ impl Topbar {
             }
             .into()
         } else {
-            container(inner)
-                .id(Seg::Island.id())
-                .height(pill_h)
-                .padding(Padding { top: 0.0, bottom: 0.0, left: pad_x.0, right: pad_x.1 })
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(bg.into()),
+            surfaces::island::PillGrow {
+                id: Seg::Island.id(),
+                content: container(inner)
+                    .height(pill_h)
+                    .padding(Padding { top: 0.0, bottom: 0.0, left: pad_x.0, right: pad_x.1 })
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .into(),
+                coat: surfaces::island::PillCoat {
+                    bg,
                     border: Border {
                         radius,
                         width: border_w,
                         color: if is_notch { Color::TRANSPARENT } else { pill_edge },
                     },
                     shadow: capsule_shadow,
-                    ..Default::default()
-                })))
-                .into()
+                },
+                notch: is_notch,
+                grow_at,
+                leaving: shrinking,
+                animated: self.animations && s.config.island_physics != IslandPhysics::Reduced,
+                physics: s.config.island_physics,
+                on_gone: Msg::PillGone,
+            }
+            .into()
         };
 
         let mut main_area = mouse_area(capsule)
@@ -1775,6 +1840,7 @@ impl Topbar {
                     self.island_absorb_at = Some(now);
                 }
             }
+            Msg::PillGone => self.pill_shift.borrow_mut().leaving = None,
             Msg::Second | Msg::Noop => {}
             Msg::TrayMenu(i) => return self.update_menu(s, i),
             Msg::TrayMiddle(i) => return close_popup().chain(self.tray_middle(s, i)),

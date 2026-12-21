@@ -33,10 +33,12 @@ use super::{Cx, Placement, Screen, Shared, Surface, kit, run};
 use crate::topbar::{IslandPhysics, IslandSkin, IslandStyle};
 use crate::{Look, Message, glyphs};
 
+mod grow;
 mod morph;
 pub(crate) mod trace;
 
 pub use morph::Morph;
+pub(crate) use grow::{PillCoat, PillGrow};
 pub(crate) use morph::Spring;
 use morph::{Feel, Pill, Shape, Told};
 

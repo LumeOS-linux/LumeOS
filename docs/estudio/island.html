@@ -143,20 +143,23 @@ const CLOSE_AT_MOST = 0.620;        // s
 const SEEN = 2;
 const FAINT = 0.003;
 const WIDTH = 504, MAX_HEIGHT = 520, RADIUS = 26;   // island.rs
-const TAU = Math.PI*2;
+/* f32, as in the bar: the same numbers to the last bit (a JS double drifts by
+   hundredths of a pixel, and once in a while takes another frame to settle) */
+const f = Math.fround;
+const TAU = f(Math.PI*2), STEP32 = f(1/240);
 const clamp = (x,a,b)=>Math.min(b,Math.max(a,x));
 
 class Spring{
-  constructor(val,eps){this.val=val;this.vel=0;this.target=val;this.eps=eps}
-  head(t){this.target=t} land(){this.val=this.target;this.vel=0}
+  constructor(val,eps){this.val=f(val);this.vel=0;this.target=f(val);this.eps=eps.map(f)}
+  head(t){this.target=f(t)} land(){this.val=this.target;this.vel=0}
   moving(){return Math.abs(this.val-this.target)>=this.eps[0]||Math.abs(this.vel)>=this.eps[1]}
-  step(dt,[k,c]){ if(dt<=0)return; const steps=Math.max(1,Math.ceil(dt/STEP)); const h=dt/steps;
-    for(let i=0;i<steps;i++){this.vel+=(k*(this.target-this.val)-c*this.vel)*h;this.val+=this.vel*h}
+  step(dt,[k,c]){ dt=f(dt); if(dt<=0)return; const steps=Math.max(1,Math.ceil(f(dt/STEP32))); const h=f(dt/steps);
+    for(let i=0;i<steps;i++){this.vel=f(this.vel+f(f(f(k*f(this.target-this.val))-f(c*this.vel))*h));this.val=f(this.val+f(this.vel*h))}
     if(!this.moving())this.land(); }
 }
 const Drive={
-  spring(response,damping){const w=TAU/clamp(response,0.08,3);return{kind:'s',k:w*w,c:2*clamp(damping,0.1,3)*w}},
-  raw(k,c){return{kind:'s',k,c}},
+  spring(response,damping){const w=f(TAU/f(clamp(f(response),0.08,3)));return{kind:'s',k:f(w*w),c:f(f(2*f(clamp(f(damping),0.1,3)))*w)}},
+  raw(k,c){return{kind:'s',k:f(k),c:f(c)}},
   curve(secs,bezier){return{kind:'c',secs,bezier}},
   response(d){return d.kind==='s'&&d.k>0?[TAU/Math.sqrt(d.k),d.c/(2*Math.sqrt(d.k))]:null},
 };
@@ -171,7 +174,7 @@ class Section{
   constructor(o){this.o=o||{}}
   isEmpty(){return Object.keys(this.o).length===0}
   has(k){return k in this.o}
-  num(k){const v=this.o[k];return typeof v==='number'?v:null}
+  num(k){const v=this.o[k];return typeof v==='number'?f(v):null}
   f32(k,d){const v=this.num(k);return v===null?d:v}
   nums(k,n){const v=this.o[k];return Array.isArray(v)&&v.length===n&&v.every(x=>typeof x==='number')?v.slice():null}
   sub(k){const v=this.o[k];return new Section(v&&typeof v==='object'&&!Array.isArray(v)?v:{})}
@@ -220,7 +223,7 @@ function feelTuned(obj){ const t=new Section(obj); const f=feelOf(); if(t.isEmpt
 class Channel{
   constructor(val,eps){this.s=new Spring(val,eps);this.tween=null;this.hold=0}
   val(){return this.s.val}
-  head(t){if(this.s.target!==t){this.s.head(t);this.tween=null}}
+  head(t){if(this.s.target!==f(t)){this.s.head(t);this.tween=null}}
   wait(secs){this.hold=this.s.moving()?secs:0}
   land(){this.s.land();this.tween=null;this.hold=0}
   moving(){return this.s.moving()}
@@ -292,7 +295,7 @@ const VARIANTS=[
       close:{response:0.32,damping:0.95,progress:[0.22,1.0]},
       close_dormant:{response:0.30,damping:1.0,progress:[0.22,1.0]},
       pill:{response:0.36,damping:0.82}}},
-  {id:'B',tag:'B',name:'macOS firme',sub:'Sem passar do ponto (ζ = 1), mais curta; conteúdo sobe 6 px e cresce de 97 %.',
+  {id:'B',tag:'B ✓',name:'macOS firme · escolhida (21/12)',sub:'Padrão do código desde a F56. Sem passar do ponto (ζ = 1), mais curta; conteúdo sobe 6 px e cresce de 97 %.',
    t:{stretch:0,pill_out:0.35,content_in:[0.30,0.85],content_scale:0.97,content_rise:6,
       open:{response:0.28,damping:1.0,height:[0.30,1.0],progress:[0.26,1.0]},
       close:{response:0.24,damping:1.0,progress:[0.20,1.0]},
@@ -308,7 +311,9 @@ const VARIANTS=[
 /* ════════════════ Scenes ════════════════ */
 const MEDIA_PILL={w:224,h:32,r:14,y:0,dx:0};      // the bar's pill with media (notch: bottom radius 14)
 const DORMANT={w:54,h:8,r:7,y:0,dx:0};            // Pill::dormant(notch)
-const AWAKE={w:94,h:24,r:12,y:0,dx:0};            // IdlePill woken (notch)
+const AWAKE={w:94,h:24,r:15,y:0,dx:0};            // IdlePill woken, as the island measures it (notch: h·0.65, 7..15)
+/* The pill the island grows out of and goes back to: its radius as island.rs measures it (notch) */
+const measured=p=>({...p,r:clamp(p.h*0.65,7,15)});
 const SCENES=[
   {id:'abrir',name:'Abrir e fechar',hint:'Clique na pílula com mídia: abre, fica 1,5 s, fecha.',
    from:'media',steps:[[0,'open','live'],[1500,'close']]},
@@ -321,7 +326,8 @@ const SCENES=[
   {id:'aviso',name:'Aviso (ideia nova)',hint:'Hoje: cartão separado abaixo da ilha. Ideia: a própria ilha vira o aviso e volta à pílula.',
    from:'media',steps:[[0,'notify'],[2600,'notify-end']]},
 ];
-const HZ=60, PERIOD=1/HZ;
+/* The bar steps by whole refreshes of pace::period(): whole microseconds, in f32 */
+const HZ=+(new URLSearchParams(location.search).get('hz')||60), PERIOD=f(f(Math.round(1e6/HZ))/f(1e6));
 
 /* ════════════════ Build the page ════════════════ */
 const $=s=>document.querySelector(s);
@@ -333,7 +339,9 @@ const heights={};
 function measure(){ // content heights, as the island lays them out
   const box=document.createElement('div');box.style.cssText='position:absolute;left:-9999px;top:0';document.body.appendChild(box);
   for(const id of['live','focus','shelf','ban','mp','hub']){const n=$('#t-'+id).content.firstElementChild.cloneNode(true);box.appendChild(n);heights[id]={w:n.offsetWidth,h:n.offsetHeight};}
-  box.remove(); MEDIA_PILL.w=Math.round(heights.mp.w); }
+  box.remove(); MEDIA_PILL.w=Math.round(heights.mp.w);
+  if(params.has('pill_w'))MEDIA_PILL.w=+params.get('pill_w');
+  for(const k of['live','focus','shelf','ban'])if(params.has(k+'_h'))heights[k].h=+params.get(k+'_h'); }
 const WIDTHS={live:468,shelf:468,focus:448,ban:380};
 
 function stageDom(){
@@ -359,9 +367,9 @@ class Player{
     if(kind)el.appendChild($('#t-'+kind).content.firstElementChild.cloneNode(true)); }
   act([at,what,arg]){
     const f=this.feel(), V=this.v.id==='atual';
-    if(what==='open'){this.islKind=arg;const from=this.wake?{...AWAKE,w:AWAKE.w,r:12,h:24}:this.rest;
+    if(what==='open'){this.islKind=arg;const from=this.wake?AWAKE:measured(this.rest);
       this.pillKind=this.wake?'hub':this.pillKind;this.wake=null;
-      this.morph=new Morph(from,WIDTHS[arg],0,f);this.closeTo=this.rest;}
+      this.morph=new Morph(from,WIDTHS[arg],0,f);this.closeTo=this.rest===DORMANT?DORMANT:measured(this.rest);}
     else if(what==='tab'){this.islKind=arg;this.morph.reopen(WIDTHS[arg],0);}
     else if(what==='close'){this.morph.close(this.closeTo); if(this.pillKind==='hub')this.pillKind=null;}
     else if(what==='wake'){this.wake=new Spring(0,[0.003,0.02]);this.wake.head(1);}
@@ -370,16 +378,16 @@ class Player{
       if(V){this.rest=on?MEDIA_PILL:DORMANT;this.pillKind=on?'mp':null;this.morph=null;return}
       // Proposal: the pill grows out of the handle with [island.pill]'s spring, the media fading in.
       const pf=feelOf(); const ps=new Section(this.v.t.pill||{});
-      const drv=Drive.spring(ps.f32('response',0.4),ps.f32('damping',1));
-      pf.open=new Phase([drv,drv,drv,drv,Drive.spring(ps.f32('response',0.4)*0.8,1)]);
+      const drv=Drive.spring(ps.f32('response',0.26),ps.f32('damping',1));
+      pf.open=new Phase([drv,drv,drv,drv,Drive.spring(f(ps.f32('response',0.26)*f(0.8)),1)]);
       pf.close_dormant=pf.open; pf.close=pf.open; pf.stretch=f.stretch*0.5; pf.pill_out=0.3; pf.content_in=[0.45,1.0];
       if(on){this.islKind='mp';this.pillKind=null;this.morph=new Morph(DORMANT,MEDIA_PILL.w,0,pf);this.morph.r.head(MEDIA_PILL.r);this.morph.r.wait(0);this.pillMorph=true;this.contentH=MEDIA_PILL.h}
       else{this.morph.close(DORMANT);}
     }
     else if(what==='notify'){
       if(V){this.oldBan={born:this.t,exit:null};return}
-      this.islKind='ban';this.morph=new Morph(MEDIA_PILL,WIDTHS.ban,0,f);this.closeTo=MEDIA_PILL;}
-    else if(what==='notify-end'){ if(V){this.oldBan.exit=this.t;return} this.morph.close(MEDIA_PILL);}
+      this.islKind='ban';this.morph=new Morph(measured(MEDIA_PILL),WIDTHS.ban,0,f);this.closeTo=measured(MEDIA_PILL);}
+    else if(what==='notify-end'){ if(V){this.oldBan.exit=this.t;return} this.morph.close(measured(MEDIA_PILL));}
   }
   /* one display frame */
   tick(){
@@ -501,15 +509,29 @@ function capture(){
   const v=VARIANTS.find(x=>x.id===params.get('v'))||VARIANTS[0];
   if(params.has('tuning'))try{v.t=JSON.parse(params.get('tuning'))}catch(e){}
   const host=document.createElement('div');document.body.appendChild(host);
-  const pl=new Player(v,host);const upto=Math.round((+params.get('t')||0)/1000/PERIOD);
+  const pl=new Player(v,host);
+  if(params.has('bg'))pl.st.style.background='#'+params.get('bg');const upto=Math.round((+params.get('t')||0)/1000/PERIOD);
   for(let i=0;i<upto&&!pl.done;i++)pl.tick();
   pl.draw();
   window.__shape=pl.morph?pl.morph.shape(pl.islKind==='mp'?MEDIA_PILL.h:heights[pl.islKind].h):null;
   document.title='ready';}
 
+/* ?trace&v=B&s=abrir: every frame's shape, as LUME_ISLAND_TRACE writes the bar's */
+function traceDump(){
+  for(const n of document.querySelectorAll('header.top,.bar-ctl,main,.note'))n.style.display='none';
+  const v=VARIANTS.find(x=>x.id===params.get('v'))||VARIANTS[0];
+  const pl=new Player(v,document.createElement('div'));const rows=[];
+  for(let i=0;i<2000&&!pl.done;i++){pl.tick();const m=pl.morph;
+    if(m){const ch=pl.islKind==='mp'?MEDIA_PILL.h:heights[pl.islKind].h;const sh=m.shape(ch);rows.push([pl.frame,+(pl.t).toFixed(3),m.stage,+sh.p.toFixed(5),+sh.w.toFixed(4),+sh.h.toFixed(4),+sh.r.toFixed(4)])}}
+  const pre=document.createElement('pre');pre.id='trace';pre.textContent=JSON.stringify({hz:HZ,pill_w:MEDIA_PILL.w,heights,rows});document.body.appendChild(pre);}
+function statsDump(){
+  const pre=document.createElement('pre');pre.id='stats';
+  pre.textContent=JSON.stringify({pill_w:MEDIA_PILL.w,heights,stats:Object.fromEntries(VARIANTS.map(v=>[v.id,stats(v)]))});document.body.appendChild(pre);}
 function init(){
   measure();
   if(CAPTURE){capture();return}
+  if(params.has('trace')){traceDump();return}
+  if(params.has('stats')){statsDump();return}
   const sc=$('#scenes');for(const s of SCENES){const b=document.createElement('button');b.textContent=s.name;b.className=s===scene?'on':'';
     b.onclick=()=>{scene=s;[...sc.children].forEach(x=>x.className='');b.className='on';$('#note').innerHTML=s.hint;playAll()};sc.appendChild(b)}
   const sp=$('#speeds');for(const[x,l]of[[1,'1×'],[0.5,'½×'],[0.25,'¼×'],[0.1,'⅒×']]){const b=document.createElement('button');b.textContent=l;b.className=x===1?'on':'';
