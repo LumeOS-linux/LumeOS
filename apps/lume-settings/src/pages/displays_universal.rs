@@ -248,7 +248,7 @@ impl Devices {
                 tablet,
                 paired: peer.is_some(),
                 on_cable: usb.is_some(),
-                at: d.edge().zip(d.stretch()).map(|(e, (a, b))| (d.output.clone(), e, a, b)),
+                at: d.links.first().and_then(|l| l.edge().zip(l.stretch()).map(|(e, (a, b))| (l.output.clone(), e, a, b))),
                 enabled: d.mode == Mode::Universal,
             });
         }
@@ -305,6 +305,7 @@ impl Devices {
                     format!("{name} already has part of that stretch.")
                 }
                 Refusal::NoOutput => "That display is not connected.".into(),
+                Refusal::TooMany => format!("At most {} stretches cross, of all the devices together.", uni::MAX_LINKS),
             };
             self.note = Some((true, why));
             return;
@@ -343,17 +344,14 @@ impl Devices {
             Msg::Place { serial, name, output, edge, start, end } => {
                 let mut next = self.cfg.clone();
                 // On the file's grid, inside the free room the ghost showed.
-                let free = uni::free_parts(&self.cfg, monitors, &output, edge, &serial);
+                let free = uni::free_parts(&self.cfg, monitors, &output, edge, &serial, Some(0));
                 let Some((start, end)) = uni::stretch_pct(&free, (start, end)) else {
                     self.note = Some((true, "No free room there.".into()));
                     return Task::none();
                 };
                 match next.devices.iter_mut().find(|d| d.serial == serial) {
                     Some(d) => {
-                        d.output = output.clone();
-                        d.edge = edge.name().into();
-                        d.start = start;
-                        d.end = end;
+                        d.place(0, &output, edge, start, end);
                         d.mode = Mode::Universal;
                         if d.name.is_empty() {
                             d.name = name.clone();
@@ -386,19 +384,22 @@ impl Devices {
                 let Some(d) = next.devices.iter_mut().find(|d| d.serial == serial) else {
                     return Task::none();
                 };
-                let (Some(edge), Some((a, b))) = (d.edge(), d.stretch()) else {
+                let Some(l) = d.links.first() else {
                     return Task::none();
                 };
-                let free = uni::free_parts(&self.cfg, monitors, &d.output, edge, &serial);
+                let (Some(edge), Some((a, b))) = (l.edge(), l.stretch()) else {
+                    return Task::none();
+                };
+                let output = l.output.clone();
+                let free = uni::free_parts(&self.cfg, monitors, &output, edge, &serial, Some(0));
                 let Some((a, b)) = fit(&free, (a + b) / 2.0, f64::from(pct) / 100.0) else {
                     return Task::none();
                 };
                 let Some((a, b)) = uni::stretch_pct(&free, (a, b)) else {
                     return Task::none();
                 };
-                d.start = a;
-                d.end = b;
-                let what = format!("{}: stretch {:.0} % of the edge.", shown(d), d.end - d.start);
+                d.place(0, &output, edge, a, b);
+                let what = format!("{}: stretch {:.0} % of the edge.", shown(d), b - a);
                 self.commit(next, &what, &serial, monitors);
             }
         }
@@ -711,7 +712,7 @@ impl Arrange {
         // does not hide a free one just as close.
         near.sort_by(|p, q| p.0.total_cmp(&q.0));
         near.into_iter().find_map(|(_, output, edge, want)| {
-            let free = uni::free_parts(&self.cfg, &self.monitors, &output, edge, serial);
+            let free = uni::free_parts(&self.cfg, &self.monitors, &output, edge, serial, Some(0));
             let (a, b) = fit(&free, want, len)?;
             Some((output, edge, a, b))
         })
@@ -939,7 +940,7 @@ mod tests {
         assert!(d.unreadable.is_none());
         // The free room left of HDMI-A-1 starts at 1240/1440: the ghost's
         // exact stretch is saved on the grid, inside it.
-        let free = uni::free_parts(&d.cfg, &ms, "HDMI-A-1", Edge::Left, "S22");
+        let free = uni::free_parts(&d.cfg, &ms, "HDMI-A-1", Edge::Left, "S22", Some(0));
         let (a, b) = fit(&free, 0.95, 0.5).unwrap();
         let _ = d.update(
             Msg::Place {
@@ -953,7 +954,7 @@ mod tests {
             &ms,
         );
         let saved = Config::load(&path).unwrap();
-        assert_eq!((saved.devices[0].start, saved.devices[0].end), (86.2, 100.0), "{:?}", d.note);
+        assert_eq!((saved.devices[0].links[0].start, saved.devices[0].links[0].end), (86.2, 100.0), "{:?}", d.note);
         let _ = std::fs::remove_file(&path);
     }
 
