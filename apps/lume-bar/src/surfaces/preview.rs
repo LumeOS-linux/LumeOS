@@ -3000,6 +3000,30 @@ impl Preview {
 mod tests {
     use super::*;
 
+    /// F70: on the popups' material the card is its glass and lume-comp is
+    /// left to put it behind; the pictures' stand-ins stay opaque. Off it,
+    /// as before: flat, opaque and never blurred.
+    #[test]
+    fn on_the_material_the_card_is_glass_and_the_pictures_opaque() {
+        let base = Look::new_with_blur(false, Color::from_rgb8(0x3E, 0x86, 0xBE), 1.0, true);
+        let (card, _, tile, _) = card_colors(&base, false);
+        assert_eq!((card.a, tile.a), (1.0, 1.0));
+        let glass = base.with_popup_material(Some(0.335)).popup_look(0.0);
+        let (card, plate, tile, border) = card_colors(&glass, false);
+        assert_eq!(card, glass.card.bg);
+        assert!(card.a < 1.0);
+        assert_eq!(plate, glass.plate);
+        assert_eq!(tile.a, 1.0, "the pictures stay opaque");
+        assert_eq!(border, glass.card.frame.inner);
+        assert_eq!(card_colors(&glass, true).3, glass.accent);
+
+        let at = Geometry { anchor: Anchor::TOP, margin: (0, 0, 0, 0), size: (1, 1) };
+        let mut p = Preview::default();
+        assert_eq!(p.blur_region("x", at), Some(Vec::new()));
+        p.glass = true;
+        assert_eq!(p.blur_region("x", at), None);
+    }
+
     #[test]
     fn the_entrance_waits_for_the_first_drawing() {
         let mut a = VisibilityAnim::open(0.0, true);
