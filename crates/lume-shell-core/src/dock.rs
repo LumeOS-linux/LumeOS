@@ -5,7 +5,7 @@
 //! pointer's magnifying glass. No drawing and no timers: the surface asks
 //! for all of it while the dock is on screen.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lume_settings_core::store::{self, Store};
@@ -308,7 +308,24 @@ pub struct DockConfig {
     pub edge_barrier: EdgeBarrier,
     /// Show the built-in Launchpad (all-apps horizontal grid) icon in the Dock.
     pub show_launchpad: bool,
+    /// How opaque the plate is: the Dock's exception to Shell transparency
+    /// (Settings > Appearance, under it), clearer than the rest of the shell,
+    /// as the owner's macOS reference (21/12).
+    pub transparency: f32,
+    /// How strong the glass behind the plate is, in the compositor's steps:
+    /// weaker than the shell's, as that reference.
+    pub blur_strength: u8,
 }
+
+/// The plate's opacity unless Settings says otherwise: the owner's macOS
+/// reference, measured (21/12).
+pub const TRANSPARENCY_DEFAULT: f32 = 0.335;
+/// The clearest the plate gets: below this the icons float on nothing.
+pub const TRANSPARENCY_MIN: f32 = 0.2;
+/// The glass behind the plate unless Settings says otherwise (sigma 6.8 in
+/// lume-comp), and the range Settings offers.
+pub const BLUR_STRENGTH_DEFAULT: u8 = 2;
+pub const BLUR_STRENGTH_MAX: u8 = 10;
 
 impl Default for DockConfig {
     fn default() -> Self {
@@ -334,6 +351,8 @@ impl Default for DockConfig {
             edge_dwell_ms: 80,
             edge_barrier: EdgeBarrier::Soft,
             show_launchpad: true,
+            transparency: TRANSPARENCY_DEFAULT,
+            blur_strength: BLUR_STRENGTH_DEFAULT,
         }
     }
 }
@@ -379,6 +398,8 @@ impl DockConfig {
             edge_dwell_ms: (s.f64("dock_edge_dwell_ms", f64::from(d.edge_dwell_ms)) as u32).clamp(30, 260),
             edge_barrier: EdgeBarrier::from_key(s.str("dock_edge_barrier", d.edge_barrier.as_key())),
             show_launchpad: s.bool("dock_show_launchpad", d.show_launchpad),
+            transparency: (s.f64("dock_transparency", f64::from(d.transparency)) as f32).clamp(TRANSPARENCY_MIN, 1.0),
+            blur_strength: s.i64("dock_blur_strength", i64::from(d.blur_strength)).clamp(1, i64::from(BLUR_STRENGTH_MAX)) as u8,
         }
     }
 }
@@ -735,6 +756,70 @@ pub fn launchpad_app() -> App {
     }
 }
 
+/// The places at the dock's end, after a separator (the owner's macOS
+/// reference, 21/12): the downloads folder and the trash, opened in
+/// lume-files. Their class is the themed icon they are drawn with.
+pub const DOWNLOADS_KEY: &str = "org.lumeos.dock.downloads";
+pub const TRASH_KEY: &str = "org.lumeos.dock.trash";
+
+pub fn is_place(key: &str) -> bool {
+    key == DOWNLOADS_KEY || key == TRASH_KEY
+}
+
+/// Downloads and the trash (its icon full when it has something).
+pub fn places(trash_full: bool) -> Vec<App> {
+    let place = |key: &str, icon: &str, name: &str| App {
+        key: key.into(),
+        class: icon.into(),
+        name: name.into(),
+        entry: None,
+        windows: Vec::new(),
+        pinned: false,
+    };
+    vec![
+        place(DOWNLOADS_KEY, "folder-download", "Downloads"),
+        place(TRASH_KEY, if trash_full { "user-trash-full" } else { "user-trash" }, "Trash"),
+    ]
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+}
+
+fn xdg(var: &str, under_home: &str) -> PathBuf {
+    std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home_dir().join(under_home))
+}
+
+/// Whether the user's trash has anything in it.
+pub fn trash_full() -> bool {
+    xdg("XDG_DATA_HOME", ".local/share").join("Trash/files").read_dir().is_ok_and(|mut d| d.next().is_some())
+}
+
+/// The downloads folder (`XDG_DOWNLOAD_DIR` in user-dirs.dirs, else ~/Downloads).
+pub fn downloads_dir() -> PathBuf {
+    let dirs = std::fs::read_to_string(xdg("XDG_CONFIG_HOME", ".config").join("user-dirs.dirs")).unwrap_or_default();
+    downloads_in(&dirs, &home_dir())
+}
+
+fn downloads_in(user_dirs: &str, home: &Path) -> PathBuf {
+    user_dirs
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("XDG_DOWNLOAD_DIR="))
+        .map(|v| v.trim().trim_matches('"'))
+        .filter(|v| !v.is_empty())
+        .map(|v| match v.strip_prefix("$HOME") {
+            Some(rest) => home.join(rest.trim_start_matches('/')),
+            None => PathBuf::from(v),
+        })
+        .find(|p| p.is_absolute() && p != home)
+        .unwrap_or_else(|| home.join("Downloads"))
+}
+
+/// A word for `sh -c`, as it is.
+fn sh_word(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// Starts the app (again: a new window, for the apps that open one). Through
 /// Hyprland: a child of the bar's would end with the bar's service.
 pub async fn launch(app: &App) {
@@ -743,6 +828,8 @@ pub async fn launch(app: &App) {
         return;
     }
     let command = match &app.entry {
+        _ if app.key == DOWNLOADS_KEY => format!("lume-files {}", sh_word(&downloads_dir().to_string_lossy())),
+        _ if app.key == TRASH_KEY => "lume-files trash:///".to_string(),
         Some(e) => clean_exec(&e.exec),
         None => app.key.clone(),
     };
@@ -784,10 +871,12 @@ fn save_favorites_at(path: &Path, keys: &[String]) -> Result<(), store::Error> {
 
 // ---- where the icons sit ----
 
-pub const GAP: f32 = 8.0;
+pub const GAP: f32 = 13.0;
 pub const PAD_X: f32 = 12.0;
-/// The room the separator takes, its line in the middle.
-pub const SEPARATOR: f32 = 17.0;
+/// The room the separator takes, its line in the middle. With GAP, a third
+/// of an icon between two and three quarters across a separator: the owner's
+/// macOS reference (21/12).
+pub const SEPARATOR: f32 = 15.0;
 // The owner's pick, "macOS" in docs/laboratorio-de-animacoes.html.
 /// How far the magnifying glass reaches on each side, from the pointer to an
 /// icon's centre, in icons (one and a gap): the owner's macOS reference,
@@ -818,13 +907,19 @@ pub struct Layout {
     /// An icon's size away from the pointer.
     pub icon: f32,
     pub slots: Vec<Slot>,
-    /// The separator's line, between the pinned and the others.
-    pub separator: Option<f32>,
+    /// The separators' lines, one between two groups of icons (the pinned
+    /// apps, the others, the places).
+    pub separators: Vec<f32>,
 }
 
 /// How open the magnifying glass is over each icon (0 to 1), the pointer at `x`.
 pub fn glass(pinned: usize, others: usize, room: f32, icon: f32, x: f32) -> Vec<f32> {
-    glass_over(&layout(pinned, others, room, icon, None), x)
+    glass_groups(&[pinned, others], room, icon, x)
+}
+
+/// [`glass`] over icons in groups ([`layout_groups`]).
+pub fn glass_groups(groups: &[usize], room: f32, icon: f32, x: f32) -> Vec<f32> {
+    glass_over(&layout_groups(groups, room, icon, MAGNIFY, 1.0, None), x)
 }
 
 /// [`glass`] over the icons of a flat layout.
@@ -870,12 +965,34 @@ pub fn layout_with(
     px: f32,
     glass: Option<(f32, &[f32])>,
 ) -> Layout {
-    let n = pinned + others;
+    layout_groups(&[pinned, others], room, icon, magnify, px, glass)
+}
+
+/// [`layout_with`] for icons in groups, in order, with a separator between
+/// two groups that have icons: the pinned apps, the others, the places.
+pub fn layout_groups(
+    groups: &[usize],
+    room: f32,
+    icon: f32,
+    magnify: f32,
+    px: f32,
+    glass: Option<(f32, &[f32])>,
+) -> Layout {
+    let n: usize = groups.iter().sum();
     if n == 0 {
         return Layout::default();
     }
-    let split = pinned > 0 && others > 0;
-    let fixed = PAD_X * 2.0 + GAP * (n - 1) as f32 + if split { SEPARATOR } else { 0.0 };
+    // The icons a separator comes before.
+    let mut breaks: Vec<usize> = Vec::new();
+    let mut seen = 0;
+    for &g in groups.iter().filter(|&&g| g > 0) {
+        if seen > 0 {
+            breaks.push(seen);
+        }
+        seen += g;
+    }
+    let seps = breaks.len() as f32;
+    let fixed = PAD_X * 2.0 + GAP * (n - 1) as f32 + SEPARATOR * seps;
     // Too many apps for the screen: smaller icons.
     let icon = icon.min(((room - 32.0 - fixed) / n as f32).floor()).max(16.0);
     let magnify = magnify.max(0.0);
@@ -884,16 +1001,24 @@ pub fn layout_with(
     let left = whole((room - width) / 2.0);
 
     let base = |i: usize| {
-        whole(left + PAD_X + i as f32 * (icon + GAP) + if split && i >= pinned { SEPARATOR } else { 0.0 })
+        whole(left + PAD_X + i as f32 * (icon + GAP) + SEPARATOR * breaks.iter().filter(|&&b| b <= i).count() as f32)
     };
     let rest: Vec<f32> = (0..n).map(|i| base(i) + icon / 2.0).collect();
     let (on, open) = glass.unwrap_or((0.0, &[]));
-    let wider = hover_room(n, icon, magnify, px) * on.clamp(0.0, 1.0);
+    // Never wider than the room, in whole pixels on each side (a full dock:
+    // the icons have the less to grow into).
+    let on = on.clamp(0.0, 1.0);
+    let wider = if on > 0.0 {
+        let free = ((room - width).max(0.0) * px / 2.0).floor() * 2.0 / px;
+        hover_room(n, icon, magnify, px).min(free) * on
+    } else {
+        0.0
+    };
     let grow: Vec<f32> =
         (0..n).map(|i| icon * magnify * open.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0)).collect();
     // All the room there is to grow into, the plate as it is now.
     let slack = (GAP - GAP_MIN) * (n - 1) as f32
-        + if split { SEPARATOR - SEPARATOR_MIN } else { 0.0 }
+        + (SEPARATOR - SEPARATOR_MIN) * seps
         + (PAD_X - PAD_MIN) * 2.0
         + wider;
     let total: f32 = grow.iter().sum();
@@ -901,32 +1026,66 @@ pub fn layout_with(
     let fit = if total > slack { slack / total } else { 1.0 };
     let sizes: Vec<f32> = grow.iter().map(|g| icon + g * fit).collect();
     let gaps: Vec<f32> =
-        (1..n).map(|i| GAP_MIN + if split && i == pinned { SEPARATOR_MIN } else { 0.0 }).collect();
+        (1..n).map(|i| GAP_MIN + if breaks.contains(&i) { SEPARATOR_MIN } else { 0.0 }).collect();
     let (x, width) = (left - wider / 2.0, width + wider);
     let centres = spread(&rest, &sizes, &gaps, (x + PAD_MIN, x + width - PAD_MIN));
     let slots: Vec<Slot> = centres.iter().zip(&sizes).map(|(c, s)| Slot { x: c - s / 2.0, size: *s }).collect();
-    // The separator's line keeps to the middle of the room between its icons.
-    let separator = split.then(|| {
-        let (a, b) = (pinned - 1, pinned);
-        let now = (slots[a].x + slots[a].size + slots[b].x) / 2.0;
-        let then = (base(a) + icon + base(b)) / 2.0;
-        whole(base(b) - (GAP + SEPARATOR) / 2.0) + now - then
-    });
-    Layout { x, width, icon, slots, separator }
+    // A separator's line keeps to the middle of the room between its icons.
+    let separators = breaks
+        .iter()
+        .map(|&b| {
+            let a = b - 1;
+            let now = (slots[a].x + slots[a].size + slots[b].x) / 2.0;
+            let then = (base(a) + icon + base(b)) / 2.0;
+            whole(base(b) - (GAP + SEPARATOR) / 2.0) + now - then
+        })
+        .collect();
+    Layout { x, width, icon, slots, separators }
+}
+
+/// Where the plate of [`layout_groups`] is, `(x, width)`, without laying
+/// out its icons: the glass moves none of it, only `on` does. Nothing
+/// allocated, for what is asked on every frame under the pointer.
+pub fn plate_span(groups: &[usize], room: f32, icon: f32, magnify: f32, px: f32, on: f32) -> (f32, f32) {
+    let n: usize = groups.iter().sum();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let seps = groups.iter().filter(|&&g| g > 0).count().saturating_sub(1) as f32;
+    let fixed = PAD_X * 2.0 + GAP * (n - 1) as f32 + SEPARATOR * seps;
+    let icon = icon.min(((room - 32.0 - fixed) / n as f32).floor()).max(16.0);
+    let whole = |x: f32| (x * px).round() / px;
+    let width = fixed + icon * n as f32;
+    let left = whole((room - width) / 2.0);
+    let on = on.clamp(0.0, 1.0);
+    let wider = if on > 0.0 {
+        let free = ((room - width).max(0.0) * px / 2.0).floor() * 2.0 / px;
+        hover_room(n, icon, magnify.max(0.0), px).min(free) * on
+    } else {
+        0.0
+    };
+    (left - wider / 2.0, width + wider)
 }
 
 /// How much wider the plate is with the pointer on the dock: what the glass
 /// grows at most, its middle over an icon or a gap (where its sum peaks), in
 /// whole pixels on each side.
 pub fn hover_room(n: usize, icon: f32, magnify: f32, px: f32) -> f32 {
+    if magnify <= 0.0 {
+        return 0.0;
+    }
+    // The bell of [`glass_over`] over a row of icons a pitch apart, summed
+    // without a row in memory: it runs on every layout under the pointer.
     let pitch = icon + GAP;
-    let row = Layout {
-        icon,
-        slots: (0..n).map(|i| Slot { x: i as f32 * pitch, size: 0.0 }).collect(),
-        ..Layout::default()
+    let reach = REACH * pitch;
+    let bell = |d: f32| {
+        let d = d.abs() / reach;
+        if d < 1.0 { 0.5 * (1.0 + (std::f32::consts::PI * d).cos()) } else { 0.0 }
     };
-    let most = (0..2 * n).map(|k| glass_over(&row, k as f32 * pitch / 2.0).iter().sum::<f32>()).fold(0.0, f32::max);
-    (icon * magnify.max(0.0) * most * px / 2.0).ceil() * 2.0 / px
+    let most = (0..2 * n)
+        .map(|k| (0..n).map(|i| bell(k as f32 * pitch / 2.0 - i as f32 * pitch)).sum::<f32>())
+        .fold(0.0, f32::max);
+    (icon * magnify * most * px / 2.0).ceil() * 2.0 / px
 }
 
 /// Where the icons' centres go when they have `sizes`: as near `rest` as can
@@ -973,7 +1132,21 @@ fn spread(rest: &[f32], sizes: &[f32], gaps: &[f32], bounds: (f32, f32)) -> Vec<
 impl Layout {
     /// The icon at `x`, the gaps shared between neighbours.
     pub fn at(&self, x: f32) -> Option<usize> {
-        self.slots.iter().position(|s| x >= s.x - GAP / 2.0 && x < s.x + s.size + GAP / 2.0)
+        // Half a gap on each side, and never past the middle of a gap the
+        // glass made narrower (R-F57x 1): the next icon's edge is its own.
+        let end = |s: &Slot| s.x + s.size;
+        (0..self.slots.len()).find(|&i| {
+            let s = &self.slots[i];
+            let from = match i.checked_sub(1).map(|p| &self.slots[p]) {
+                Some(p) => (s.x - GAP / 2.0).max((end(p) + s.x) / 2.0),
+                None => s.x - GAP / 2.0,
+            };
+            let to = match self.slots.get(i + 1) {
+                Some(n) => (end(s) + GAP / 2.0).min((end(s) + n.x) / 2.0),
+                None => end(s) + GAP / 2.0,
+            };
+            x >= from && x < to
+        })
     }
 
     /// Where, among the first `pinned` icons, one dropped at `x` goes.
@@ -995,6 +1168,58 @@ pub fn moved(keys: &[String], from: usize, to: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// [`plate_span`] is where [`layout_groups`] puts the plate, whatever the
+    /// glass, the groups, the room, the scale or the way in.
+    #[test]
+    fn the_plate_span_is_the_layouts_plate() {
+        for groups in [[10, 2, 2], [10, 0, 2], [3, 0, 0], [0, 4, 0], [30, 10, 2]] {
+            for (room, px) in [(1280.0, 1.0), (2560.0, 1.5), (1707.0, 1.125), (600.0, 2.0)] {
+                for on in [0.0, 0.3, 1.0] {
+                    for x in [0.25, 0.5, 0.9] {
+                        let open = glass_groups(&groups, room, 38.0, room * x);
+                        let l = layout_groups(&groups, room, 38.0, 0.35, px, Some((on, &open)));
+                        let (sx, sw) = plate_span(&groups, room, 38.0, 0.35, px, on);
+                        assert!((l.x - sx).abs() < 1e-3 && (l.width - sw).abs() < 1e-3, "{groups:?} {room} {px} {on}");
+                    }
+                }
+            }
+        }
+        assert_eq!(plate_span(&[0, 0, 0], 1280.0, 38.0, 0.35, 1.0, 1.0), (0.0, 0.0));
+    }
+
+    fn config_of(json: &str) -> DockConfig {
+        let path = std::env::temp_dir().join(format!(
+            "lume-dock-config-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::write(&path, json).unwrap();
+        let cfg = DockConfig::read_at(&path);
+        std::fs::remove_file(&path).unwrap();
+        cfg
+    }
+
+    /// The Dock's exception: its defaults (the owner's macOS reference),
+    /// the floor of its transparency, the compositor's steps for its blur,
+    /// and a bad file or a wrong type leaves the defaults.
+    #[test]
+    fn the_docks_transparency_and_blur_are_what_settings_allow() {
+        let d = DockConfig::default();
+        assert_eq!((d.transparency, d.blur_strength), (TRANSPARENCY_DEFAULT, BLUR_STRENGTH_DEFAULT));
+        assert_eq!((TRANSPARENCY_DEFAULT, BLUR_STRENGTH_DEFAULT), (0.335, 2));
+        let both = |json: &str| {
+            let c = config_of(json);
+            (c.transparency, c.blur_strength)
+        };
+        assert_eq!(both("{}"), (0.335, 2));
+        assert_eq!(both(r#"{"dock_transparency":0.5,"dock_blur_strength":4}"#), (0.5, 4));
+        assert_eq!(both(r#"{"dock_transparency":0.05,"dock_blur_strength":0}"#), (TRANSPARENCY_MIN, 1));
+        assert_eq!(both(r#"{"dock_transparency":3,"dock_blur_strength":99}"#), (1.0, BLUR_STRENGTH_MAX));
+        assert_eq!(both(r#"{"dock_transparency":-1,"dock_blur_strength":-7}"#), (TRANSPARENCY_MIN, 1));
+        assert_eq!(both(r#"{"dock_transparency":"clear","dock_blur_strength":[2]}"#), (0.335, 2));
+        assert_eq!(both("{ not json"), (0.335, 2));
+    }
     use super::*;
 
     /// A 1920 x 1200 display at (1920, 0), its desktop 2, the Dock's plate at
@@ -1173,9 +1398,9 @@ mod tests {
         let l = layout(2, 3, 1000.0, 48.0, None);
         assert!((l.x + l.width / 2.0 - 500.0).abs() <= 0.5);
         assert!(l.slots.iter().all(|s| s.size == 48.0));
-        let sep = l.separator.expect("pinned and others");
+        let sep = *l.separators.first().expect("pinned and others");
         assert!(sep > l.slots[1].x + 48.0 && sep < l.slots[2].x);
-        assert_eq!(layout(0, 3, 1000.0, 48.0, None).separator, None);
+        assert!(layout(0, 3, 1000.0, 48.0, None).separators.is_empty());
         assert!(layout(0, 30, 1000.0, 48.0, None).width <= 1000.0);
     }
 
@@ -1189,7 +1414,7 @@ mod tests {
                 // Wider with the pointer on it, its left edge still on a whole pixel.
                 let on = layout_with(3, 4, room, 47.0, MAGNIFY, px, Some((1.0, &open)));
                 assert!((on.x * px - (on.x * px).round()).abs() < 1e-2, "{} at {px}", on.x);
-                let edges = l.slots.iter().map(|s| s.x).chain([l.x]).chain(l.separator);
+                let edges = l.slots.iter().map(|s| s.x).chain([l.x]).chain(l.separators.iter().copied());
                 for x in edges {
                     assert!((x * px - (x * px).round()).abs() < 1e-2, "{x} at {px}");
                 }
@@ -1390,5 +1615,111 @@ mod tests {
             assert!(monitor_below(&mons, name).is_none(), "{name}");
         }
         assert_eq!(dock_output_for(&mons, "HDMI-A-1"), Some("DP-2"));
+    }
+
+    /// Where the glass narrows a gap below GAP, the pointer over an icon's
+    /// edge is over that icon, not its neighbour (R-F57x 1); at rest each icon
+    /// still takes half a gap on each side, and the separator's room none.
+    #[test]
+    fn the_pointer_over_an_icon_is_over_that_icon() {
+        let (icon, magnify) = (38.0, 0.35);
+        let flat = layout_with(10, 3, 1920.0, icon, magnify, 1.0, None);
+        let mut narrowed = 0;
+        for i in 0..13 {
+            let x = flat.slots[i].x + icon / 2.0;
+            let l = layout_with(10, 3, 1920.0, icon, magnify, 1.0, Some((1.0, &glass_over(&flat, x))));
+            for (k, w) in l.slots.windows(2).enumerate() {
+                let gap = w[1].x - (w[0].x + w[0].size);
+                if gap < GAP - 0.5 {
+                    narrowed += 1;
+                }
+                assert_eq!(l.at(w[1].x + 0.01), Some(k + 1), "edge of icon {}", k + 1);
+                assert_eq!(l.at(w[0].x + w[0].size - 0.01), Some(k), "edge of icon {k}");
+            }
+        }
+        assert!(narrowed > 0, "the glass narrowed no gap: nothing was tested");
+        for (k, s) in flat.slots.iter().enumerate() {
+            assert_eq!(flat.at(s.x - GAP / 2.0 + 0.01), Some(k));
+            assert_eq!(flat.at(s.x + s.size + GAP / 2.0 - 0.01), Some(k));
+        }
+        assert_eq!(flat.at(flat.separators[0]), None);
+    }
+
+    /// The room under the pointer is what the glass grows at most (the same
+    /// sum as `glass_over` over a row), none without a glass, and never more
+    /// than the screen has (R-F57x 2 and 3).
+    #[test]
+    fn the_hover_room_is_the_glass_at_most_and_fits_the_screen() {
+        for n in [1, 3, 7, 13, 17] {
+            for icon in [36.0, 38.0, 48.0, 64.0] {
+                let pitch = icon + GAP;
+                let row = Layout {
+                    icon,
+                    slots: (0..n).map(|i| Slot { x: i as f32 * pitch, size: 0.0 }).collect(),
+                    ..Layout::default()
+                };
+                let most =
+                    (0..2 * n).map(|k| glass_over(&row, k as f32 * pitch / 2.0).iter().sum::<f32>()).fold(0.0, f32::max);
+                for (magnify, px) in [(0.25, 1.0), (0.35, 1.5), (0.7, 1.0), (1.0, 2.0)] {
+                    let want = (icon * magnify * most * px / 2.0).ceil() * 2.0 / px;
+                    assert!((hover_room(n, icon, magnify, px) - want).abs() < 1e-3, "{n} {icon} {magnify} {px}");
+                }
+                assert_eq!(hover_room(n, icon, 0.0, 1.0), 0.0);
+            }
+        }
+        // A dock with no room to spare: at rest it fills the screen less 32 px, under the pointer no more than all of it.
+        for (n, room) in [(40, 1920.0), (20, 1080.0)] {
+            let flat = layout_with(n, 0, room, 48.0, 0.7, 1.0, None);
+            let open = glass_over(&flat, room / 2.0);
+            let l = layout_with(n, 0, room, 48.0, 0.7, 1.0, Some((1.0, &open)));
+            assert!(l.x >= 0.0 && l.x + l.width <= room, "{n} in {room}: {} + {}", l.x, l.width);
+            assert!(l.slots.windows(2).all(|w| w[1].x >= w[0].x + w[0].size + GAP_MIN - 0.01));
+        }
+    }
+
+    /// The places come last, after a separator of their own: the pinned
+    /// apps, the others, the places, a separator between two groups that
+    /// have icons, each line in the middle of its room; the glass and the
+    /// one hover width hold over all of them.
+    #[test]
+    fn the_places_come_after_a_separator_of_their_own() {
+        let three = layout_groups(&[5, 2, 2], 1920.0, 38.0, 0.35, 1.0, None);
+        assert_eq!(three.slots.len(), 9);
+        assert_eq!(three.separators.len(), 2);
+        for (&sep, b) in three.separators.iter().zip([5, 7]) {
+            let (a, b) = (&three.slots[b - 1], &three.slots[b]);
+            assert!((sep - (a.x + a.size + b.x) / 2.0).abs() < 0.51, "{sep}");
+            assert!((b.x - (a.x + a.size) - (GAP + SEPARATOR)).abs() < 0.01);
+        }
+        // No others: one separator, before the places. No places: as before.
+        assert_eq!(layout_groups(&[5, 0, 2], 1920.0, 38.0, 0.35, 1.0, None).separators.len(), 1);
+        assert_eq!(layout_groups(&[5, 2, 0], 1920.0, 38.0, 0.35, 1.0, None), layout_with(5, 2, 1920.0, 38.0, 0.35, 1.0, None));
+        let wider = hover_room(9, 38.0, 0.35, 1.0);
+        let (first, last) = (three.slots[0].x, three.slots[8].x + 38.0);
+        let mut x = first - 20.0;
+        while x <= last + 20.0 {
+            let open = glass_groups(&[5, 2, 2], 1920.0, 38.0, x);
+            let l = layout_groups(&[5, 2, 2], 1920.0, 38.0, 0.35, 1.0, Some((1.0, &open)));
+            assert_eq!((l.x, l.width), (three.x - wider / 2.0, three.width + wider), "pointer at {x}");
+            assert!(l.slots.windows(2).all(|w| w[1].x >= w[0].x + w[0].size + GAP_MIN - 0.01));
+            assert!(l.separators.iter().zip([5, 7]).all(|(&s, b)| s > l.slots[b - 1].x + l.slots[b - 1].size && s < l.slots[b].x));
+            x += 3.0;
+        }
+    }
+
+    #[test]
+    fn downloads_is_the_user_dirs_one_or_home_downloads() {
+        let home = Path::new("/home/u");
+        assert_eq!(downloads_in("XDG_DOWNLOAD_DIR=\"$HOME/Baixados\"\n", home), home.join("Baixados"));
+        assert_eq!(downloads_in("# x\nXDG_DOWNLOAD_DIR=\"/data/dl\"", home), PathBuf::from("/data/dl"));
+        // Unset, the home itself (xdg-user-dirs turns one off so) or nothing: ~/Downloads.
+        for dirs in ["", "XDG_DOWNLOAD_DIR=\"$HOME/\"", "XDG_DESKTOP_DIR=\"$HOME/Desktop\""] {
+            assert_eq!(downloads_in(dirs, home), home.join("Downloads"), "{dirs}");
+        }
+        let places = places(true);
+        assert_eq!(places.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Downloads", "Trash"]);
+        assert!(places.iter().all(|a| is_place(&a.key) && !a.pinned && a.windows.is_empty()));
+        assert_eq!(places[1].class, "user-trash-full");
+        assert_eq!(sh_word("/a b/it's"), "'/a b/it'\\''s'");
     }
 }

@@ -87,6 +87,12 @@ pub trait Overlay: Default + 'static {
     fn blur_region(&self, _output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
         None
     }
+    /// A summary of [`Overlay::blur_region`] on `output`: while it stays the
+    /// same, the region is neither asked for nor built again (a layer synced
+    /// on every frame under the pointer). `None`: asked for every time.
+    fn blur_key(&self, _output: &str) -> Option<u64> {
+        None
+    }
     /// Keyboard interactivity of its layer on `output` (None by default).
     /// Whether its layer on `output` is opaque edge to edge: the compositor
     /// then draws nothing of what is under it (a full-screen layer redrawn
@@ -145,6 +151,8 @@ pub(super) struct OWin {
     geometry: Geometry,
     input: Vec<Rectangle>,
     blur: Option<Vec<Rectangle>>,
+    /// The [`Overlay::blur_key`] `blur` was made at, and whether hidden.
+    blur_key: Option<(u64, bool)>,
     keyboard: KeyboardInteractivity,
     opaque: bool,
     pub(super) hidden: bool,
@@ -159,6 +167,7 @@ impl OWin {
             geometry: Geometry { anchor: Anchor::TOP | Anchor::LEFT, margin: (0, 0, 0, 0), size: (1, 1) },
             input: Vec::new(),
             blur: None,
+            blur_key: None,
             keyboard: KeyboardInteractivity::None,
             opaque: false,
             hidden,
@@ -235,9 +244,15 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
             let Some((screen, output)) = screens.iter().find(|(s, _)| s.name == *name) else { continue };
             let geometry = self.overlay.geometry(screen);
             let input = if hidden { Vec::new() } else { self.overlay.input(name) };
-            let blur = match self.overlay.blur_region(name, geometry) {
-                Some(_) if hidden => Some(Vec::new()),
-                other => other,
+            let blur_key = self.overlay.blur_key(name).map(|key| (key, hidden));
+            let known = blur_key.is_some() && self.windows.iter().any(|w| w.output == *name && w.blur_key == blur_key);
+            let blur = if known {
+                None
+            } else {
+                match self.overlay.blur_region(name, geometry) {
+                    Some(_) if hidden => Some(Vec::new()),
+                    other => other,
+                }
             };
             let keyboard = if hidden { KeyboardInteractivity::None } else { self.overlay.keyboard(name) };
             let opaque = !hidden && self.overlay.opaque(name);
@@ -260,10 +275,11 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                         tasks.push(set_input_zone(w.id, Some(input.clone())));
                         w.input = input;
                     }
-                    if w.blur != blur {
+                    if !known && w.blur != blur {
                         tasks.push(set_blur_region(w.id, blur.clone()).discard());
                         w.blur = blur;
                     }
+                    w.blur_key = blur_key;
                     if w.keyboard != keyboard {
                         tasks.push(set_keyboard_interactivity(w.id, keyboard));
                         w.keyboard = keyboard;
@@ -305,7 +321,17 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                     if opaque {
                         tasks.push(set_opaque_zone(id, whole()));
                     }
-                    self.windows.push(OWin { id, output: name.clone(), geometry, input, blur, keyboard, opaque, hidden });
+                    self.windows.push(OWin {
+                        id,
+                        output: name.clone(),
+                        geometry,
+                        input,
+                        blur,
+                        blur_key,
+                        keyboard,
+                        opaque,
+                        hidden,
+                    });
                 }
             }
         }

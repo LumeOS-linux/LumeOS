@@ -47,7 +47,7 @@ use lume_ui::shell::menu_plate::MenuPlate;
 use resvg::{tiny_skia, usvg};
 
 use super::{Geometry, Overlay, OverlayCx, Screen, Shared, kit, run};
-use crate::Look;
+use crate::{Look, glyphs};
 use crate::symbols;
 
 /// The strip that wakes the dock, on the screen's very edge (4 logical px so
@@ -57,13 +57,26 @@ const STRIP: f32 = 4.0;
 /// window previews need extra headroom above the plate.
 const MIN_LAYER_H: f32 = 460.0;
 
-const PAD_TOP: f32 = 8.0;
-/// Under the icons: the running dot's room.
-const DOT_ROOM: f32 = 10.0;
-const DOT: f32 = 4.0;
+/// Over the icons, and under them (the running dot's room): with the icon,
+/// a plate 1.64 icons high, as the owner's macOS reference (21/12).
+const PAD_TOP: f32 = 12.0;
+const DOT_ROOM: f32 = 12.0;
+const DOT: f32 = 3.0;
+/// The dot's top, off the icon's bottom.
+const DOT_OFF: f32 = 6.0;
 const DOT_GAP: f32 = 3.0;
 const MAX_DOTS: usize = 4;
-const PLATE_RADIUS: f32 = 20.0;
+/// The plate's corner radius, of its height: the circle closest to the
+/// reference's continuous corner.
+const PLATE_ROUND: f32 = 0.33;
+/// The separator's ends, off the plate's sides, of its height.
+const SEPARATOR_INSET: f32 = 0.12;
+/// The name bubble over a hovered icon: its height, its air off the icon at
+/// its fullest, and its arrow (across the base, to the tip).
+const TIP_H: f32 = 24.0;
+const TIP_AIR: f32 = 25.0;
+const ARROW_LONG: f32 = 12.0;
+const ARROW_DEEP: f32 = 6.0;
 /// The plate floats this far off the edge.
 const BOTTOM: f32 = 8.0;
 const MENU_W: f32 = 240.0;
@@ -316,6 +329,9 @@ pub struct Dock {
     universal: lume_shell_core::universal::Config,
     /// Each monitor's width and height, as the host last gave them.
     widths: RefCell<HashMap<String, f32>>,
+    /// The name bubble's arrows drawn so far, by way and colours: built once,
+    /// not on every frame under the pointer.
+    arrows: RefCell<Vec<(glyphs::Toward, [u32; 8], svg::Handle)>>,
     heights: RefCell<HashMap<String, f32>>,
     up: Option<Up>,
     favorites: Vec<String>,
@@ -443,6 +459,12 @@ impl Dock {
 
     fn plate_h(&self) -> f32 {
         PAD_TOP + self.icon_size() + DOT_ROOM
+    }
+
+    /// The plate's corners: a third of its height, the circle closest to the
+    /// reference's continuous corner (PLATE_ROUND).
+    fn plate_radius(&self) -> f32 {
+        (PLATE_ROUND * self.plate_h()).round()
     }
 
     fn thumb_h(&self) -> f32 {
@@ -643,11 +665,15 @@ impl Dock {
         self.apps.iter().filter(|a| a.pinned).count()
     }
 
+    /// The icons in their groups, a separator between two: the pinned apps,
+    /// the others, the places (Downloads, Trash).
+    fn groups(&self) -> [usize; 3] {
+        groups_of(&self.apps)
+    }
+
     fn layout(&self, output: &str, glass: Option<(f32, &[f32])>) -> Layout {
-        let pinned = self.pinned();
-        core::layout_with(
-            pinned,
-            self.apps.len() - pinned,
+        core::layout_groups(
+            &self.groups(),
             self.axis_len(output),
             self.icon_size(),
             self.magnify_scale(),
@@ -663,40 +689,138 @@ impl Dock {
 
     /// Whether the plate is heading for its hover size: the glass is wanted.
     fn on_to(&self, up: &Up) -> f32 {
-        if up.magnify && self.cfg.magnify && up.pointer.is_some() { 1.0 } else { 0.0 }
+        if up.magnify && self.glass_on() && up.pointer.is_some() { 1.0 } else { 0.0 }
     }
 
-    /// Where lume-comp has to look for something to put glass behind. It finds
-    /// the shape by itself, so this only keeps it from the empty rest of the
-    /// layer, and stays the same while the plate slides and its icons grow.
-    fn glass_bounds(&self, up: &Up) -> Option<Vec<Rectangle>> {
-        if up.menu.is_some() || up.peek.is_some() {
-            return None;
+    /// The glass is on and grows something (a scale of 0 grows nothing: no
+    /// frames for it, R-F57x 4).
+    fn glass_on(&self) -> bool {
+        self.cfg.magnify && self.magnify_scale() > 0.0
+    }
+
+    /// The plate's glass, exactly: the Dock is clearer than the rest of the
+    /// shell (lume-comp's OWN_OPACITY), so its glass is the region it asks
+    /// for, not its drawing. Only at the widths the plate settles at, at rest
+    /// and under the pointer, and the one at rest while it goes from one to
+    /// the other: the region changes twice in a hover, never per frame. The
+    /// slide is the compositor's and moves it along with the layer.
+    fn glass_region(&self, up: &Up) -> Vec<Rectangle> {
+        let (x, width, card) = self.glass_parts(up);
+        let mut rects = super::overlay::rounded_blur_rects(self.glass_plate_rect(&up.output, x, width), self.plate_radius());
+        if let Some((card, radius)) = card {
+            rects.extend(super::overlay::rounded_blur_rects(card, radius));
         }
-        let l = self.layout_now(up);
-        let (start, len) = glass_span(l.x, l.width);
-        let depth = BOTTOM + self.plate_h() + 1.0;
-        Some(vec![match self.position(&up.output) {
+        rects
+    }
+
+    /// What [`Dock::glass_region`] is made of: the plate's `(x, width)` where
+    /// it settles (at rest while it changes), and the menu or a still peek
+    /// card with its corners. The peek card glides between icons and fades:
+    /// it gets its glass when it stops. Nothing allocated but for a peek.
+    fn glass_parts(&self, up: &Up) -> (f32, f32, Option<(Rectangle, f32)>) {
+        let to = self.on_to(up);
+        let on = if (up.on - to).abs() < 0.002 { to } else { 0.0 };
+        let (x, width) = core::plate_span(
+            &self.groups(),
+            self.axis_len(&up.output),
+            self.icon_size(),
+            self.magnify_scale(),
+            self.pixels(&up.output),
+            on,
+        );
+        let card = if let Some((app, centre)) = up.menu.as_ref().and_then(|(key, c)| Some((self.app(key)?, *c))) {
+            Some((self.menu_rect(&up.output, app, centre), lume_ui::tokens::menu::CARD_RADIUS))
+        } else if up.peek_closing.is_none() && !up.peek_axis.running() && up.peek_anim.value() > 0.35 {
+            self.peek(up).map(|(_, _, _, card)| (card, 16.0))
+        } else {
+            None
+        };
+        (x, width, card)
+    }
+
+    /// What [`Overlay::blur_region`] depends on, hashed: equal keys, the same
+    /// region, so the sync neither builds nor sends it again.
+    fn glass_key(&self, up: Option<&Up>) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let bits = |h: &mut std::collections::hash_map::DefaultHasher, v: &[f32]| v.iter().for_each(|v| v.to_bits().hash(h));
+        match up {
+            None => 0u8.hash(&mut h),
+            Some(up) if !motion::is_supported() && (up.hiding || up.slide.value() <= 0.85) => 1u8.hash(&mut h),
+            Some(up) => {
+                2u8.hash(&mut h);
+                let (x, width, card) = self.glass_parts(up);
+                (self.position(&up.output) as u8).hash(&mut h);
+                let (layer_h, layer_w) = (self.layer_h(), self.sidebar_layer_w(&up.output));
+                bits(&mut h, &[x, width, self.plate_h(), self.plate_radius(), layer_h, layer_w]);
+                if let Some((c, r)) = card {
+                    bits(&mut h, &[c.x, c.y, c.width, c.height, r]);
+                }
+            }
+        }
+        h.finish()
+    }
+
+    /// The name bubble's arrow toward `to` in these colours, drawn once.
+    fn arrow(&self, to: glyphs::Toward, fill: Color, edge: Color) -> svg::Handle {
+        let key = [fill.r, fill.g, fill.b, fill.a, edge.r, edge.g, edge.b, edge.a].map(f32::to_bits);
+        let mut arrows = self.arrows.borrow_mut();
+        if let Some((_, _, h)) = arrows.iter().find(|(t, k, _)| *t == to && *k == key) {
+            return h.clone();
+        }
+        // A new look (light, dark, accent): the old ones go.
+        if arrows.len() >= 6 {
+            arrows.clear();
+        }
+        let h = glyphs::bubble_arrow(to, ARROW_LONG, ARROW_DEEP, fill, edge);
+        arrows.push((to, key, h.clone()));
+        h
+    }
+
+    /// Where the plate `(x, width)` is in the layer, in whole pixels inside
+    /// it (rounded_blur_rects keeps the glass a little further in).
+    fn glass_plate_rect(&self, output: &str, x: f32, width: f32) -> Rectangle {
+        let from = x.ceil();
+        let len = ((x + width).floor() - from).max(1.0);
+        let plate_h = self.plate_h();
+        match self.position(output) {
             core::DockPosition::Bottom => {
-                Rectangle::new(Point::new(start, self.layer_h() - depth), Size::new(len, depth))
+                Rectangle::new(Point::new(from, (self.layer_h() - BOTTOM - plate_h).max(0.0)), Size::new(len, plate_h))
             }
-            core::DockPosition::Left => Rectangle::new(Point::new(0.0, start), Size::new(depth, len)),
-            core::DockPosition::Right => {
-                Rectangle::new(Point::new(self.sidebar_layer_w(&up.output) - depth, start), Size::new(depth, len))
-            }
-        }])
+            core::DockPosition::Left => Rectangle::new(Point::new(BOTTOM, from), Size::new(plate_h, len)),
+            core::DockPosition::Right => Rectangle::new(
+                Point::new((self.sidebar_layer_w(output) - BOTTOM - plate_h).max(0.0), from),
+                Size::new(plate_h, len),
+            ),
+        }
+    }
+
+    /// Where an app's menu is drawn (view_up), its card's bounds.
+    fn menu_rect(&self, output: &str, app: &App, centre: f32) -> Rectangle {
+        let (plate_h, mh) = (self.plate_h(), menu_height(app));
+        let along = |len: f32, room: f32| (centre - len / 2.0).clamp(8.0, (room - len - 8.0).max(8.0)).round();
+        let (x, y) = match self.position(output) {
+            core::DockPosition::Bottom => (
+                (centre - MENU_W / 2.0).clamp(8.0, (self.width(output) - MENU_W - 8.0).max(8.0)),
+                self.layer_h() - BOTTOM - plate_h - 14.0 - mh,
+            ),
+            core::DockPosition::Left => ((BOTTOM + plate_h + 14.0).round(), along(mh, self.height(output))),
+            core::DockPosition::Right => (
+                (self.sidebar_layer_w(output) - BOTTOM - plate_h - 14.0 - MENU_W).max(8.0).round(),
+                along(mh, self.height(output)),
+            ),
+        };
+        Rectangle::new(Point::new(x, y), Size::new(MENU_W, mh))
     }
 
     /// Where the glass is heading, icon by icon.
     fn glass_to(&self, up: &Up) -> Vec<f32> {
-        let pinned = self.pinned();
-        if !self.cfg.magnify {
+        if !self.glass_on() {
             return vec![0.0; self.apps.len()];
         }
         match up.pointer.filter(|_| up.magnify) {
-            Some(p) => core::glass(
-                pinned,
-                self.apps.len() - pinned,
+            Some(p) => core::glass_groups(
+                &self.groups(),
                 self.axis_len(&up.output),
                 self.icon_size(),
                 self.axis_coord(&up.output, p),
@@ -715,7 +839,7 @@ impl Dock {
     /// The dock is not at rest: its icons go where they are told, between
     /// pixels too. Rounded one by one they tremble.
     fn lively(&self, up: &Up) -> bool {
-        up.drag.is_some() || (up.magnify && self.cfg.magnify) || up.on > 0.0 || up.glass.iter().any(|g| *g > 0.0)
+        up.drag.is_some() || (up.magnify && self.glass_on()) || up.on > 0.0 || up.glass.iter().any(|g| *g > 0.0)
     }
 
     /// The icon under the pointer. With a menu open the whole layer takes the
@@ -731,6 +855,7 @@ impl Dock {
         if self.cfg.show_launchpad {
             apps.insert(0, core::launchpad_app());
         }
+        apps.extend(core::places(core::trash_full()));
         self.apps = apps;
     }
 
@@ -749,17 +874,27 @@ impl Dock {
             self.icon_px = px;
             self.icons.clear();
         }
-        let wanted: Vec<String> =
-            self.apps.iter().map(|a| a.class.clone()).filter(|c| !self.icons.contains_key(c)).collect();
+        // The places (Downloads, Trash) are their drawing alone, loose as on
+        // macOS; the apps all share the squircle.
+        let wanted: Vec<(String, bool)> = self
+            .apps
+            .iter()
+            .filter(|a| !self.icons.contains_key(&a.class))
+            .map(|a| (a.class.clone(), core::is_place(&a.key)))
+            .collect();
         if wanted.is_empty() {
             return Task::none();
         }
         cosmic::task::future(async move {
             let drawn = tokio::task::spawn_blocking(move || {
-                let draw = |class: String| {
-                    let icon = lume_ui::lume_icons::svg_for_class(&class)
-                        .and_then(|bytes| draw_svg_bytes(bytes, px, false))
-                        .or_else(|| icons::for_class(&class).and_then(|p| draw_icon(&p, px)));
+                let draw = |(class, loose): (String, bool)| {
+                    let icon = if loose {
+                        icons::for_class(&class).and_then(|p| draw_loose(&p, px))
+                    } else {
+                        lume_ui::lume_icons::svg_for_class(&class)
+                            .and_then(|bytes| draw_svg_bytes(bytes, px, false))
+                            .or_else(|| icons::for_class(&class).and_then(|p| draw_icon(&p, px)))
+                    };
                     (class, icon)
                 };
                 wanted.into_iter().map(draw).collect()
@@ -777,16 +912,15 @@ impl Dock {
             return;
         }
         let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") else { return };
-        let pinned = self.apps.iter().filter(|a| a.pinned).count();
+        let groups = self.groups();
         let edge_off = BOTTOM + DOT_ROOM + self.icon_size() * 0.5;
         let mut buf = String::new();
         for m in &st.monitors {
             let (mw, mh) = m.logical_size();
             let pos = core::dock_position_for(&self.cfg, &st.monitors, &m.name);
             let axis = if pos.is_vertical() { mh } else { mw };
-            let layout = core::layout_with(
-                pinned,
-                self.apps.len().saturating_sub(pinned),
+            let layout = core::layout_groups(
+                &groups,
                 axis,
                 self.icon_size(),
                 self.magnify_scale(),
@@ -1324,51 +1458,16 @@ impl Overlay for Dock {
         let Some(up) = self.up.as_ref().filter(|u| u.output == output) else {
             return Some(Vec::new());
         };
-        if motion::is_supported() {
-            return self.glass_bounds(up);
-        }
-        if up.hiding || up.slide.value() <= 0.85 {
+        // Without the compositor's slide, the layer itself moves: no glass
+        // until it nearly rests.
+        if !motion::is_supported() && (up.hiding || up.slide.value() <= 0.85) {
             return Some(Vec::new());
         }
-        let l = self.layout_now(up);
-        // Never round outward past the pill edges (outward ceil causes a visible
-        // blur overhang on the left/right caps). Inset 1px inward so the blurred
-        // region stays strictly inside the rounded Dock glass pill.
-        let q_min = (l.x + 1.0).ceil();
-        let q_max = (l.x + l.width - 1.0).floor().max(q_min + 1.0);
-        let q_w = (q_max - q_min).max(1.0);
-        let plate = match self.position(output) {
-            core::DockPosition::Bottom => {
-                let layer_h = self.layer_h();
-                Rectangle::new(
-                    Point::new(q_min, (layer_h - BOTTOM - self.plate_h()).max(0.0)),
-                    Size::new(q_w, self.plate_h()),
-                )
-            }
-            core::DockPosition::Left => Rectangle::new(
-                Point::new(BOTTOM, q_min),
-                Size::new(self.plate_h(), q_w),
-            ),
-            core::DockPosition::Right => {
-                let layer_w = self.sidebar_layer_w(output);
-                Rectangle::new(
-                    Point::new((layer_w - BOTTOM - self.plate_h()).max(0.0), q_min),
-                    Size::new(self.plate_h(), q_w),
-                )
-            }
-        };
-        let mut rects = super::overlay::rounded_blur_rects(plate, PLATE_RADIUS);
-        // Drop the peek card's blur region while dismissing, fading in, or
-        // gliding horizontally between icons so we never spam 60Hz Wayland blur
-        // region updates or leave a ghost blur box behind a disappearing card.
-        if up.peek_closing.is_none()
-            && !up.peek_axis.running()
-            && up.peek_anim.value() > 0.35
-            && let Some((_, _, _, card)) = self.peek(up)
-        {
-            rects.extend(super::overlay::rounded_blur_rects(card, 16.0));
-        }
-        Some(rects)
+        Some(self.glass_region(up))
+    }
+
+    fn blur_key(&self, output: &str) -> Option<u64> {
+        Some(self.glass_key(self.up.as_ref().filter(|u| u.output == output)))
     }
 
     fn on_services(&mut self, changed: &'static str, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
@@ -1800,7 +1899,7 @@ impl Overlay for Dock {
             }
             Msg::Pin(key) => {
                 self.close_menu();
-                if key == core::LAUNCHPAD_KEY {
+                if key == core::LAUNCHPAD_KEY || core::is_place(&key) {
                     return Task::none();
                 }
                 let mut keys = self.favorites.clone();
@@ -2128,19 +2227,33 @@ impl Dock {
         let plate_left_right = layer_w - BOTTOM - plate_h;
         let mut layers: Vec<Element<'a, Msg>> = Vec::new();
 
-        let (bg, edge, shadow) = (look.panel, look.card.edge, look.card.shadow);
-        let (plate_w, plate_h_dim, plate_x, plate_y, shadow_off) = match pos {
-            core::DockPosition::Bottom => (l.width, plate_h, l.x, plate_top, Vector::new(0.0, 4.0)),
-            core::DockPosition::Left => (plate_h, l.width, BOTTOM, l.x, Vector::new(4.0, 0.0)),
-            core::DockPosition::Right => (plate_h, l.width, plate_left_right, l.x, Vector::new(-4.0, 0.0)),
+        // The plate (the owner's macOS reference, 21/12): clearer than the
+        // rest of the shell, by the Dock's exception to Shell transparency in
+        // Settings, a neutral tint along its depth, a thin light rim and a
+        // faint shadow.
+        let m = Material::of(look, self.cfg.transparency);
+        let radius = self.plate_radius();
+        let off = m.shadow_off;
+        let (plate_w, plate_h_dim, plate_x, plate_y, shadow_off, light_from) = match pos {
+            core::DockPosition::Bottom => (l.width, plate_h, l.x, plate_top, Vector::new(0.0, off), std::f32::consts::PI),
+            core::DockPosition::Left => (plate_h, l.width, BOTTOM, l.x, Vector::new(off, 0.0), 1.5 * std::f32::consts::PI),
+            core::DockPosition::Right => {
+                (plate_h, l.width, plate_left_right, l.x, Vector::new(-off, 0.0), 0.5 * std::f32::consts::PI)
+            }
         };
+        let plate_fill = cosmic::iced::Background::Gradient(cosmic::iced::Gradient::Linear(
+            m.tint().iter().fold(cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(light_from)), |g, &(at, c)| {
+                g.add_stop(at, c)
+            }),
+        ));
+        let shadow_blur = m.shadow_blur;
         layers.push(
             pin(
                 container(widget::Space::new().width(plate_w).height(plate_h_dim)).class(
                     cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                        background: Some(bg.into()),
-                        border: Border { radius: PLATE_RADIUS.into(), width: 1.0, color: edge },
-                        shadow: Shadow { color: shadow, offset: shadow_off, blur_radius: 16.0 },
+                        background: Some(plate_fill),
+                        border: Border { radius: radius.into(), width: 1.0, color: m.rim },
+                        shadow: Shadow { color: m.shadow, offset: shadow_off, blur_radius: shadow_blur },
                         ..Default::default()
                     })),
                 ),
@@ -2149,18 +2262,23 @@ impl Dock {
             .y(plate_y)
             .into(),
         );
-        if let Some(sep) = l.separator {
-            match pos {
-                core::DockPosition::Bottom => {
-                    layers.push(fill(sep, plate_top + 12.0, 1.0, plate_h - 24.0, 0.0, look.divider));
-                }
-                core::DockPosition::Left => {
-                    layers.push(fill(BOTTOM + 12.0, sep, plate_h - 24.0, 1.0, 0.0, look.divider));
-                }
-                core::DockPosition::Right => {
-                    layers.push(fill(plate_left_right + 12.0, sep, plate_h - 24.0, 1.0, 0.0, look.divider));
-                }
-            }
+        // The highlight (dark only): one pixel inside the rim, between the corners.
+        let along = (l.width - 2.0 * radius).max(0.0);
+        if m.highlight.a > 0.0 {
+            layers.push(match pos {
+                core::DockPosition::Bottom => fill(l.x + radius, plate_top + 1.0, along, 1.0, 0.0, m.highlight),
+                core::DockPosition::Left => fill(BOTTOM + plate_h - 2.0, l.x + radius, 1.0, along, 0.0, m.highlight),
+                core::DockPosition::Right => fill(plate_left_right + 1.0, l.x + radius, 1.0, along, 0.0, m.highlight),
+            });
+        }
+        let inset = (SEPARATOR_INSET * plate_h).round();
+        for &sep in &l.separators {
+            let across = plate_h - 2.0 * inset;
+            layers.push(match pos {
+                core::DockPosition::Bottom => fill(sep, plate_top + inset, 1.0, across, 0.0, m.divider),
+                core::DockPosition::Left => fill(BOTTOM + inset, sep, across, 1.0, 0.0, m.divider),
+                core::DockPosition::Right => fill(plate_left_right + inset, sep, across, 1.0, 0.0, m.divider),
+            });
         }
 
         // The icons in the order a drop would give them; the dragged one
@@ -2218,9 +2336,9 @@ impl Dock {
                 for (di, w) in app.windows.iter().take(MAX_DOTS).enumerate() {
                     let main_pos = start_main + di as f32 * (DOT + DOT_GAP);
                     let (dot_x, dot_y) = match pos {
-                        core::DockPosition::Bottom => (main_pos, layer_h - BOTTOM - (DOT_ROOM + DOT) / 2.0),
-                        core::DockPosition::Left => (BOTTOM + (DOT_ROOM - DOT) / 2.0, main_pos),
-                        core::DockPosition::Right => (layer_w - BOTTOM - (DOT_ROOM + DOT) / 2.0, main_pos),
+                        core::DockPosition::Bottom => (main_pos, layer_h - BOTTOM - DOT_ROOM + DOT_OFF),
+                        core::DockPosition::Left => (BOTTOM + DOT_ROOM - DOT_OFF - DOT, main_pos),
+                        core::DockPosition::Right => (layer_w - BOTTOM - DOT_ROOM + DOT_OFF, main_pos),
                     };
                     if core::minimized(w) {
                         layers.push(ring(dot_x, dot_y, DOT, look.fg_subtle));
@@ -2285,35 +2403,73 @@ impl Dock {
                 widget::motion(card_el).opacity(t).offset(anim_off).scale(scale).into();
             layers.push(pin(animated).x(card.x).y(card.y).into());
         } else if let Some(i) = hovered.filter(|_| up.drag.is_none() && !up.hiding) {
+            // The app's name in a bubble with an arrow at the icon, TIP_AIR off
+            // the icon at its fullest under the glass, so it never moves away
+            // from the dock while the glass works: only along it, with the icon.
             let (bg, edge) = (Color { a: 1.0, ..look.card.bg }, look.card.edge);
             let name = container(
                 lume_ui::text::callout(self.apps[i].name.clone())
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(look.fg)),
             )
-            .padding([4, 10])
+            .padding([0, 10])
+            .height(TIP_H)
+            .align_y(Alignment::Center)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                 background: Some(bg.into()),
                 border: Border { radius: 9.0.into(), width: 1.0, color: edge },
                 ..Default::default()
             })));
+            let arrow = |to: glyphs::Toward| {
+                let (w, h) = match to {
+                    glyphs::Toward::Down => (ARROW_LONG, ARROW_DEEP),
+                    glyphs::Toward::Left | glyphs::Toward::Right => (ARROW_DEEP, ARROW_LONG),
+                };
+                svg(self.arrow(to, bg, edge)).width(w).height(h)
+            };
+            // The bubble sets the size; the arrow lies 1 px over its edge.
+            let bubble = |to: glyphs::Toward| -> Element<'a, Msg> {
+                let room = ARROW_DEEP - 1.0;
+                match to {
+                    glyphs::Toward::Down => stack![
+                        cosmic::iced::widget::column![name, widget::Space::new().height(room)].align_x(Alignment::Center),
+                        container(arrow(to)).width(Length::Fill).height(Length::Fill).align_x(Alignment::Center).align_y(Alignment::End),
+                    ]
+                    .into(),
+                    glyphs::Toward::Left => stack![
+                        cosmic::iced::widget::row![widget::Space::new().width(room), name].align_y(Alignment::Center),
+                        container(arrow(to)).width(Length::Fill).height(Length::Fill).align_x(Alignment::Start).align_y(Alignment::Center),
+                    ]
+                    .into(),
+                    glyphs::Toward::Right => stack![
+                        cosmic::iced::widget::row![name, widget::Space::new().width(room)].align_y(Alignment::Center),
+                        container(arrow(to)).width(Length::Fill).height(Length::Fill).align_x(Alignment::End).align_y(Alignment::Center),
+                    ]
+                    .into(),
+                }
+            };
             let slot = l.slots[i];
             let centre = slot.x + slot.size / 2.0;
+            let fullest = self.icon_size() * (1.0 + self.magnify_scale());
+            let side_h = TIP_H.max(ARROW_LONG);
             match pos {
                 core::DockPosition::Bottom => {
-                    layers.push(over_bottom(name.into(), centre, 320.0, self.icon_size() * self.magnify_scale() + 4.0));
+                    // The fullest icon's top is DOT_ROOM + fullest over the plate's
+                    // bottom, so the bubble's bottom is TIP_AIR above that.
+                    let gap = DOT_ROOM + fullest + TIP_AIR - plate_h;
+                    layers.push(over_bottom(bubble(glyphs::Toward::Down), centre, 320.0, gap));
                 }
                 core::DockPosition::Left => {
-                    let tip_x = (BOTTOM + DOT_ROOM + slot.size + 10.0).round();
-                    let tip_y = (centre - 16.0).clamp(8.0, (screen_h - 40.0).max(8.0)).round();
-                    layers.push(pin(container(name).height(32.0).align_y(Alignment::Center)).x(tip_x).y(tip_y).into());
+                    let tip_x = (BOTTOM + DOT_ROOM + fullest + TIP_AIR).round();
+                    let tip_y = (centre - side_h / 2.0).clamp(8.0, (screen_h - side_h - 8.0).max(8.0)).round();
+                    layers.push(pin(bubble(glyphs::Toward::Left)).x(tip_x).y(tip_y).into());
                 }
                 core::DockPosition::Right => {
-                    let tip_w = (layer_w - BOTTOM - DOT_ROOM - slot.size - 10.0 - 8.0).clamp(80.0, 320.0);
-                    let tip_x = (layer_w - BOTTOM - DOT_ROOM - slot.size - 10.0 - tip_w).max(8.0).round();
-                    let tip_y = (centre - 16.0).clamp(8.0, (screen_h - 40.0).max(8.0)).round();
+                    let tip_w = (layer_w - BOTTOM - DOT_ROOM - fullest - TIP_AIR - 8.0).clamp(80.0, 320.0);
+                    let tip_x = (layer_w - BOTTOM - DOT_ROOM - fullest - TIP_AIR - tip_w).max(8.0).round();
+                    let tip_y = (centre - side_h / 2.0).clamp(8.0, (screen_h - side_h - 8.0).max(8.0)).round();
                     layers.push(
-                        pin(container(name).width(tip_w).align_x(Alignment::End).height(32.0).align_y(Alignment::Center))
+                        pin(container(bubble(glyphs::Toward::Right)).width(tip_w).align_x(Alignment::End))
                             .x(tip_x)
                             .y(tip_y)
                             .into(),
@@ -2667,7 +2823,8 @@ impl Dock {
                 .width(size)
                 .height(size)
                 .content_fit(ContentFit::Contain)
-                .border_radius([radius; 4])
+                // The places are their drawing to its edges (draw_loose): no corner to round.
+                .border_radius([if core::is_place(&app.key) { 0.0 } else { radius }; 4])
                 .opacity(opacity)
                 .into(),
             Some(None) => {
@@ -2765,7 +2922,148 @@ pub(crate) fn draw_icon(path: &Path, px: u32) -> Option<image::Handle> {
     Some(image::Handle::from_path(path))
 }
 
+/// A drawing as it is, without the squircle or its plate (the places):
+/// its transparent margin cut away and the rest fitted into `px` a side,
+/// centred, so it is as large as the apps' squircles.
+fn draw_loose(path: &Path, px: u32) -> Option<image::Handle> {
+    let data = std::fs::read(path).ok()?;
+    let pixmap = if path.extension().is_some_and(|e| e == "svg") {
+        let tree = usvg::Tree::from_data(&data, &usvg::Options::default()).ok()?;
+        let size = tree.size();
+        // Twice the side, for the margin it loses.
+        let k = 2.0 * px as f32 / size.width().max(size.height());
+        let mut pm = tiny_skia::Pixmap::new((size.width() * k).ceil() as u32, (size.height() * k).ceil() as u32)?;
+        resvg::render(&tree, tiny_skia::Transform::from_scale(k, k), &mut pm.as_mut());
+        pm
+    } else {
+        tiny_skia::Pixmap::decode_png(&data).ok()?
+    };
+    let (w, h) = (pixmap.width(), pixmap.height());
+    let raw: Vec<u8> = pixmap
+        .pixels()
+        .iter()
+        .flat_map(|p| {
+            let c = p.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect();
+    let rgba = fit_loose(&::image::RgbaImage::from_raw(w, h, raw)?, px);
+    Some(image::Handle::from_rgba(px, px, rgba.into_raw()))
+}
+
+/// [`draw_loose`]'s fit: the opaque part (alpha over 12, as the squircle
+/// mask's) scaled to `px` along its longer side, in the middle of a square.
+fn fit_loose(src: &::image::RgbaImage, px: u32) -> ::image::RgbaImage {
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for (x, y, p) in src.enumerate_pixels() {
+        if p[3] > 12 {
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+    }
+    let mut out = ::image::RgbaImage::new(px, px);
+    if x0 > x1 || y0 > y1 {
+        return out;
+    }
+    let (bw, bh) = (x1 - x0 + 1, y1 - y0 + 1);
+    let k = px as f32 / bw.max(bh) as f32;
+    let (tw, th) = (((bw as f32 * k).round() as u32).clamp(1, px), ((bh as f32 * k).round() as u32).clamp(1, px));
+    let part = ::image::imageops::crop_imm(src, x0, y0, bw, bh).to_image();
+    let scaled = ::image::imageops::resize(&part, tw, th, ::image::imageops::FilterType::Lanczos3);
+    ::image::imageops::overlay(&mut out, &scaled, i64::from((px - tw) / 2), i64::from((px - th) / 2));
+    out
+}
+
 /// Exact rendered height of `menu(app, ..)` for vertical clamping in sidebar mode.
+/// [`Dock::groups`] of a row of apps: the places come last.
+fn groups_of(apps: &[App]) -> [usize; 3] {
+    // A place is never pinned: one pinned by hand in settings.json counts
+    // with the places, not twice.
+    let places = apps.iter().filter(|a| core::is_place(&a.key)).count();
+    let pinned = apps.iter().filter(|a| a.pinned && !core::is_place(&a.key)).count();
+    [pinned, apps.len() - pinned - places, places]
+}
+
+/// The plate's material: every fill has the Dock's own alpha (its exception
+/// to Shell transparency in Settings), the rest are hairlines over it.
+#[derive(Debug, Clone, PartialEq)]
+struct Material {
+    /// The tint from the side away from the edge to the edge: its first
+    /// `stops` (iced's gradient holds eight), with no allocation per frame.
+    tint: [(f32, Color); 8],
+    stops: usize,
+    rim: Color,
+    /// Along the side away from the edge, inside the rim (none in light).
+    highlight: Color,
+    shadow: Color,
+    shadow_off: f32,
+    shadow_blur: f32,
+    divider: Color,
+}
+
+/// The light plate's tint along its depth, grey levels measured on the
+/// owner's macOS reference (21/12; ΔE 4.25 against it): a dark hairline
+/// under the top rim, light at once, a little deeper above the middle, and
+/// light again at the bottom rim.
+const LIGHT_TINT: [(f32, f32); 8] = [
+    (0.0, 34.1),
+    (0.0241, 0.0),
+    (0.0602, 142.6),
+    (0.0964, 165.4),
+    (0.3735, 108.3),
+    (0.9759, 163.9),
+    (0.988, 166.7),
+    (1.0, 255.0),
+];
+
+impl Material {
+    fn tint(&self) -> &[(f32, Color)] {
+        &self.tint[..self.stops]
+    }
+
+    fn of(look: &Look, alpha: f32) -> Material {
+        use lume_ui::palette::over;
+        let white = |a: f32| Color { a, ..Color::WHITE };
+        let black = |a: f32| Color { a, ..Color::BLACK };
+        let with = |c: Color| Color { a: alpha, ..c };
+        if look.dark {
+            let panel = look.panel;
+            Material {
+                tint: {
+                    let mut tint = [(1.0, Color::TRANSPARENT); 8];
+                    tint[..3].copy_from_slice(&[
+                        (0.0, with(over(panel, Color::WHITE, 0.12))),
+                        (0.45, with(panel)),
+                        (1.0, with(over(panel, Color::BLACK, 0.10))),
+                    ]);
+                    tint
+                },
+                stops: 3,
+                rim: white(0.18),
+                highlight: white(0.22),
+                shadow: black(0.30),
+                shadow_off: 10.0,
+                shadow_blur: 30.0,
+                divider: look.divider,
+            }
+        } else {
+            Material {
+                tint: LIGHT_TINT.map(|(at, grey)| {
+                    let g = grey / 255.0;
+                    (at, Color::from_rgba(g, g, g, alpha))
+                }),
+                stops: LIGHT_TINT.len(),
+                rim: white(0.25),
+                highlight: white(0.0),
+                shadow: black(0.10),
+                shadow_off: 6.0,
+                shadow_blur: 20.0,
+                // The reference's line: 57 levels under the plate.
+                divider: black(0.35),
+            }
+        }
+    }
+}
+
 fn menu_height(app: &App) -> f32 {
     let mut h = app.windows.len().min(MENU_WINDOWS) as f32 * MENU_ROW_H;
     let (shown, gone) = (app.shown().count(), app.minimized().count());
@@ -2779,7 +3077,7 @@ fn menu_height(app: &App) -> f32 {
         }
         h += kit::MENU_SEP_H;
     }
-    h += 2.0 * MENU_ROW_H;
+    h += if core::is_place(&app.key) { 1.0 } else { 2.0 } * MENU_ROW_H;
     if app.running() {
         h += kit::MENU_SEP_H + MENU_ROW_H;
     }
@@ -2832,7 +3130,9 @@ fn menu<'a>(app: &App, look: &Look, plate: &MenuPlate) -> Element<'a, Msg> {
         items.push(None);
     }
     items.push(row(if app.running() { "New Window" } else { "Open" }, false, Msg::New(key())));
-    items.push(row(if app.pinned { "Unpin from Dock" } else { "Pin to Dock" }, false, Msg::Pin(key())));
+    if !core::is_place(&app.key) {
+        items.push(row(if app.pinned { "Unpin from Dock" } else { "Pin to Dock" }, false, Msg::Pin(key())));
+    }
     if app.running() {
         items.push(None);
         items.push(row(if app.windows.len() > 1 { "Close All Windows" } else { "Close Window" }, false, Msg::Close(key())));
@@ -3177,14 +3477,6 @@ fn is_leave(event: &Event) -> bool {
     matches!(event, Event::Mouse(mouse::Event::CursorLeft))
 }
 
-/// The span of a plate in steps, so that it rarely changes while the plate grows.
-fn glass_span(start: f32, len: f32) -> (f32, f32) {
-    const STEP: f32 = 64.0;
-    let from = ((start - 1.0) / STEP).floor() * STEP;
-    let to = ((start + len + 1.0) / STEP).ceil() * STEP;
-    (from.max(0.0), to - from.max(0.0))
-}
-
 /// The dock's frames, off unless LUME_DOCK_TRACE names a file: for each step
 /// of the glass, the pointer along the dock, the plate (left edge, width,
 /// height) and each icon (left edge + size). Written out (appended) once the glass rests,
@@ -3356,20 +3648,6 @@ mod tests {
     }
 
     #[test]
-    fn glass_span_holds_the_plate_and_rarely_changes() {
-        let mut spans = Vec::new();
-        for grown in 0..60 {
-            let (start, len) = (500.0 - grown as f32 / 2.0, 900.0 + grown as f32);
-            let (from, width) = glass_span(start, len);
-            assert!(from < start && from + width > start + len, "{grown}");
-            spans.push((from, width));
-        }
-        spans.dedup();
-        assert!(spans.len() <= 3, "{spans:?}");
-        assert_eq!(glass_span(0.0, 63.0), (0.0, 64.0));
-    }
-
-    #[test]
     fn evict_thumbs_runs_while_dock_is_visible_and_spares_active_peek() {
         let mut dock = Dock::default();
         let make_app = |key: &str, addr: &str| core::App {
@@ -3401,5 +3679,148 @@ mod tests {
         assert_ne!(dock.thumb_evict_gen, prev_gen);
         let _ = dock.evict_expired_thumbs();
         assert!(dock.thumbs.is_empty(), "all expired thumbnails must clear while dock stays visible");
+    }
+
+    /// The plate's transparency is the Dock's exception in Settings and
+    /// nothing else: every fill has that alpha, whatever Shell transparency
+    /// says, and the gradient fits iced's eight stops.
+    #[test]
+    fn the_plate_has_the_docks_alpha_and_none_other() {
+        for dark in [false, true] {
+            for shell in [0.5, 0.83, 1.0] {
+                let look = Look::new(dark, Color::from_rgb(0.24, 0.52, 0.75), shell);
+                for alpha in [core::TRANSPARENCY_MIN, core::TRANSPARENCY_DEFAULT, 1.0] {
+                    let m = Material::of(&look, alpha);
+                    let tint = m.tint();
+                    assert!(tint.len() <= 8 && tint.len() >= 2);
+                    assert!(tint.iter().all(|(_, c)| c.a == alpha), "dark {dark}, shell {shell}, alpha {alpha}");
+                    assert!(tint.windows(2).all(|w| w[0].0 < w[1].0));
+                    assert_eq!((tint[0].0, tint[tint.len() - 1].0), (0.0, 1.0));
+                }
+            }
+        }
+    }
+
+    /// A place's drawing loses its margin and fills the icon along its
+    /// longer side, in the middle, with no plate behind it.
+    #[test]
+    fn a_loose_drawing_fills_the_icon_without_a_plate() {
+        let mut src = ::image::RgbaImage::new(100, 100);
+        for y in 30..60 {
+            for x in 10..90 {
+                src.put_pixel(x, y, ::image::Rgba([200, 120, 40, 255]));
+            }
+        }
+        let out = fit_loose(&src, 40);
+        assert_eq!(out.dimensions(), (40, 40));
+        assert_eq!(out.get_pixel(0, 20)[3], 255, "the long side reaches the edge");
+        assert_eq!(out.get_pixel(39, 20)[3], 255);
+        assert_eq!(out.get_pixel(20, 0)[3], 0, "no plate above it");
+        assert_eq!(out.get_pixel(20, 39)[3], 0, "nor below");
+        assert_eq!(out.get_pixel(20, 20)[3], 255);
+    }
+
+    /// The glass is the plate's rounded region, and changes only where the
+    /// plate settles: the rest one while the plate grows to its hover width,
+    /// the hover one there, wherever the pointer goes along it.
+    #[test]
+    fn the_glass_changes_only_where_the_plate_settles() {
+        let dock = Dock {
+            apps: (0..8)
+                .map(|i| App {
+                    key: format!("app{i}"),
+                    class: format!("app{i}"),
+                    name: format!("app{i}"),
+                    entry: None,
+                    windows: Vec::new(),
+                    pinned: true,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut up = Up::new("DP-1".into(), Glide::still(1.0));
+        let rest = dock.glass_region(&up);
+        let rest_key = dock.glass_key(Some(&up));
+        assert_ne!(rest_key, dock.glass_key(None));
+        let ends = |r: &[Rectangle]| {
+            let x0 = r.iter().map(|r| r.x).fold(f32::MAX, f32::min);
+            (x0, r.iter().map(|r| r.x + r.width).fold(f32::MIN, f32::max) - x0)
+        };
+        let (x, w) = ends(&rest);
+        let plate = dock.layout(&up.output, None);
+        assert!(x >= plate.x && x + w <= plate.x + plate.width, "inside the plate");
+        assert!(w >= plate.width - 5.0, "all of it, but the anti-aliased edge: {w} of {}", plate.width);
+
+        up.magnify = true;
+        let mut hover = None;
+        for px in [520.0, 600.0, 680.0] {
+            up.pointer = Some(Point::new(px, 1000.0));
+            up.glass = dock.glass_to(&up);
+            for on in [0.0, 0.3, 0.9, 0.99] {
+                up.on = on;
+                assert_eq!(dock.glass_region(&up), rest, "growing, on {on}");
+                assert_eq!(dock.glass_key(Some(&up)), rest_key, "growing, on {on}: nothing sent");
+            }
+            up.on = 1.0;
+            let now = dock.glass_region(&up);
+            assert!(ends(&now).1 > w, "wider under the pointer");
+            assert_eq!(*hover.get_or_insert(now.clone()), now, "one region along the plate");
+        }
+        let hover = hover.unwrap();
+        let key = |up: &Up| dock.glass_key(Some(up));
+        let settled = key(&up);
+        up.pointer = Some(Point::new(560.0, 1000.0));
+        up.glass = dock.glass_to(&up);
+        assert_eq!(key(&up), settled, "the pointer along the plate: the same key, the region not built again");
+
+        // Out: the rest one at once, while the plate shrinks back.
+        up.pointer = None;
+        for on in [0.99, 0.5, 0.01, 0.0] {
+            up.on = on;
+            assert_eq!(dock.glass_region(&up), rest, "shrinking, on {on}");
+        }
+        assert_ne!(key(&up), settled);
+        assert_eq!(key(&up), rest_key, "back at rest: the rest key");
+
+        // A menu over an icon: its card has glass too, the plate keeps its own.
+        up.menu = Some(("app2".into(), 600.0));
+        let with_menu = dock.glass_region(&up);
+        let card = dock.menu_rect(&up.output, &dock.apps[2], 600.0);
+        assert!(with_menu.starts_with(&rest) && with_menu.len() > rest.len());
+        let (cx, cw) = ends(&with_menu[rest.len()..]);
+        assert!(cx >= card.x && cx + cw <= card.x + card.width, "inside the menu's card");
+        assert_ne!(dock.glass_region(&up), hover);
+    }
+
+    /// A place pinned by hand in settings.json is still a place: counted once.
+    #[test]
+    fn a_place_pinned_by_hand_is_counted_once() {
+        let app = |key: &str, pinned: bool| App {
+            key: key.into(),
+            class: key.into(),
+            name: key.into(),
+            entry: None,
+            windows: Vec::new(),
+            pinned,
+        };
+        let mut apps = vec![app("firefox", true), app(core::TRASH_KEY, true)];
+        apps.extend(core::places(false).into_iter().filter(|p| p.key != core::TRASH_KEY));
+        assert_eq!(groups_of(&apps), [1, 0, 2]);
+    }
+
+    #[test]
+    fn the_places_are_a_group_of_their_own() {
+        let app = |key: &str, pinned: bool| App {
+            key: key.into(),
+            class: key.into(),
+            name: key.into(),
+            entry: None,
+            windows: Vec::new(),
+            pinned,
+        };
+        let mut apps = vec![core::launchpad_app(), app("firefox", true), app("foot", false)];
+        apps.extend(core::places(false));
+        assert_eq!(groups_of(&apps), [2, 1, 2]);
+        assert_eq!(groups_of(&apps[..2]), [2, 0, 0]);
     }
 }
