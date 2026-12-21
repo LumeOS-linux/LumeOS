@@ -47,6 +47,9 @@ const MAX_CARRY: usize = 512;
 /// The catcher has this long to say it takes the drop before the button
 /// comes up on the device anyway (then nothing is brought).
 const TAKE_WAIT: Duration = Duration::from_millis(400);
+/// A device whose app may not show the catcher (the user has not allowed
+/// "display over other apps") is not asked again sooner than this.
+const NO_OVERLAY_RETRY: Duration = Duration::from_secs(600);
 /// Files brought from the device that no drop answered for this long after
 /// they were complete go to Downloads (a compositor that ignores `Bring`).
 const BRING_UNCLAIMED: Duration = Duration::from_secs(300);
@@ -245,6 +248,10 @@ struct Dev {
     carry_files: Vec<FileMeta>,
     apk: Option<ApkLink>,
     catch: Option<CatchLink>,
+    /// The app said it may not show the catcher: not asked until then.
+    no_overlay: Option<Instant>,
+    /// The desktop was told so once.
+    no_overlay_told: bool,
 }
 
 struct Starting {
@@ -430,6 +437,8 @@ impl Daemon {
                     carry_files: Vec::new(),
                     apk: None,
                     catch: None,
+                    no_overlay: None,
+                    no_overlay_told: false,
                 },
             );
             self.query_size(&serial, true);
@@ -648,7 +657,7 @@ impl Daemon {
         let Some(d) = self.devs.get(serial) else {
             return;
         };
-        if !apk || d.catch.is_some() {
+        if !apk || d.catch.is_some() || d.no_overlay.is_some_and(|t| Instant::now() < t) {
             return;
         }
         let Some(facing) = d.cfg.edge().map(|e| e.facing()) else {
@@ -888,6 +897,15 @@ impl Daemon {
                 }
                 ApkEvent::Failed(why) => {
                     warn!(%serial, why, "the catcher failed");
+                    if why.contains("overlay") {
+                        // The user's to allow, in Lume Connect: dragging to the
+                        // desktop stays off meanwhile, said once here.
+                        d.no_overlay = Some(Instant::now() + NO_OVERLAY_RETRY);
+                        if !std::mem::replace(&mut d.no_overlay_told, true) {
+                            let name = if d.cfg.name.is_empty() { serial.to_string() } else { d.cfg.name.clone() };
+                            notify_no_overlay(&name);
+                        }
+                    }
                     self.catch_down(serial);
                 }
                 ApkEvent::Gone => d.catch = None,
@@ -1351,6 +1369,23 @@ impl Daemon {
     }
 }
 
+/// Dragging from `device` to the desktop is off until the user allows it.
+fn notify_no_overlay(device: &str) {
+    notify(&format!(
+        "Dragging from {device} to the computer is off: in Lume Connect on {device}, allow \"Display over other apps\" (Health tab)."
+    ));
+}
+
+fn notify(text: &str) {
+    let _ = std::process::Command::new("notify-send")
+        .args(["-a", "Lume Connect", "-i", "phone", "Lume Connect", text])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|mut c| std::thread::spawn(move || c.wait()));
+}
+
 /// A desktop notification for files from the device put in Downloads.
 fn notify_saved(names: &[String]) {
     let text = match names {
@@ -1358,13 +1393,7 @@ fn notify_saved(names: &[String]) {
         [one] => format!("{one} saved in Downloads"),
         many => format!("{} files saved in Downloads", many.len()),
     };
-    let _ = std::process::Command::new("notify-send")
-        .args(["-a", "Lume Connect", "-i", "folder-download", "Lume Connect", &text])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|mut c| std::thread::spawn(move || c.wait()));
+    notify(&text);
 }
 
 /// Whether a device moved from `old` to `new` keeps its running session: only

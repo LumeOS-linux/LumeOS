@@ -11,4 +11,11 @@
         <item quantity="other">%d files saved in Downloads</item>
     </plurals>
     <string name="universal_save_failed">Could not save the files from the computer</string>
+    <string name="universal_overlay_title">Drag files to the computer</string>
+    <string name="universal_overlay_why">To take a file you drag on this device over to the computer, Lume Connect puts a thin invisible strip on the screen edge that faces it, only while you drag. Android calls this “Display over other apps”. Nothing else is shown or read.</string>
+    <string name="universal_overlay_on">Allowed: drags to the computer are caught at the screen edge</string>
+    <string name="universal_overlay_off_detail">Off: needs “Display over other apps”. Everything else works without it.</string>
+    <string name="universal_overlay_off">Dragging to the computer is off: allow “Display over other apps” in Lume Connect (Health)</string>
+    <string name="universal_overlay_allow">Allow</string>
+    <string name="universal_overlay_later">Not now</string>
 </resources>

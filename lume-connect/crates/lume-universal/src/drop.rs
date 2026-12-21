@@ -636,8 +636,8 @@ impl Bridge {
     }
 
     /// Like [`Self::launch`], for the catcher of a drag on the device, on the
-    /// device's `facing` edge. The app gets the overlay permission it needs
-    /// (`appops`, only once it is known to be ours).
+    /// device's `facing` edge. The overlay permission it needs is the user's
+    /// to give, in the app: nothing grants it from here.
     pub async fn launch_catch(
         &self,
         serial: &str,
@@ -711,13 +711,8 @@ impl Bridge {
                 }
             }
             let activity = format!("{package}/{class}");
-            let grant = if class == CATCH_ACTIVITY {
-                format!("appops set {package} SYSTEM_ALERT_WINDOW allow; ")
-            } else {
-                String::new()
-            };
             let cmd = format!(
-                "{grant}am start -W -f 0x10010000 -n {activity} --ei port {device_port} --es token {token} {extra}"
+                "am start -W -f 0x10010000 -n {activity} --ei port {device_port} --es token {token} {extra}"
             );
             let out = Command::new(adb())
                 .args(["-s", serial, "shell", &cmd])

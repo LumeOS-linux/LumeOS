@@ -8,7 +8,6 @@ import android.graphics.PixelFormat
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
 import android.util.Log
 import android.view.DragEvent
 import android.view.Gravity
@@ -41,8 +40,8 @@ class CatchActivity : Activity() {
 
 /**
  * The catcher of a drag on the device that goes to the desktop: a thin overlay strip on the
- * screen edge that faces the desktop (`TYPE_APPLICATION_OVERLAY`; lume-universal grants the
- * app-op). Android hands it the drag like any window (also when it shows up mid-drag). It
+ * screen edge that faces the desktop (`TYPE_APPLICATION_OVERLAY`: only if the user allowed
+ * "Display over other apps" in the app, see [DragToComputer]). Android hands it the drag like any window (also when it shows up mid-drag). It
  * says when a drag is over it; only once the computer has asked it to take the drop (the
  * pointer goes to the desktop with it, and the button comes up here right after) does it
  * accept the drop, and hands it to [TakeActivity], which gets the read grant and sends the
@@ -72,8 +71,12 @@ internal object Catcher {
         val l = Link(port, token)
         link = l
         l.start()
-        if (!Settings.canDrawOverlays(ctx)) {
+        if (!DragToComputer.allowed(ctx)) {
             Log.w(TAG, "catcher: no overlay permission")
+            // Said on the device, now and then: the user turns it on in the app.
+            if (DragToComputer.tellNow(ctx)) {
+                android.widget.Toast.makeText(ctx, R.string.universal_overlay_off, android.widget.Toast.LENGTH_LONG).show()
+            }
             l.send(JSONObject().put("t", "failed").put("why", "no overlay permission"))
             l.close()
             link = null

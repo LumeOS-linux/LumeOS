@@ -145,6 +145,8 @@ private fun LumeConnectShell(app: LumeApp, p: LumePalette) {
             .fillMaxSize()
             .background(p.bg)
     ) {
+        DragToComputerAsk(p) { tab = 1 }
+
         // Pure OLED #000000 background (zero ambient mesh glow)
         when (tab) {
             0 -> ConnectTab(app, p, headerTitle, headerSubtitle)
@@ -214,6 +216,58 @@ private fun LumeConnectShell(app: LumeApp, p: LumePalette) {
             }
         }
     }
+}
+
+/**
+ * Asks once, on the app's own screen, for "Display over other apps", saying what it is for
+ * (dragging files from this device to the computer). Either answer is final here; the Health
+ * tab keeps the switch.
+ */
+@Composable
+private fun DragToComputerAsk(p: LumePalette, onAllowed: () -> Unit) {
+    val ctx = LocalContext.current
+    val drag = com.lume.connect.universal.DragToComputer
+    var show by remember { mutableStateOf(drag.shouldAsk(ctx)) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { onAllowed() }
+    if (!show) return
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = {
+            drag.asked(ctx)
+            show = false
+        },
+        containerColor = p.glassStrong,
+        title = {
+            Text(
+                androidx.compose.ui.res.stringResource(com.lume.connect.universal.R.string.universal_overlay_title),
+                color = p.textPrimary,
+                fontWeight = FontWeight.SemiBold
+            )
+        },
+        text = {
+            Text(
+                androidx.compose.ui.res.stringResource(com.lume.connect.universal.R.string.universal_overlay_why),
+                color = p.textSecondary,
+                fontSize = 13.5.sp
+            )
+        },
+        confirmButton = {
+            androidx.compose.material3.TextButton(onClick = {
+                drag.asked(ctx)
+                show = false
+                runCatching { launcher.launch(drag.settingsIntent(ctx)) }
+            }) {
+                Text(androidx.compose.ui.res.stringResource(com.lume.connect.universal.R.string.universal_overlay_allow), color = p.blueAccent)
+            }
+        },
+        dismissButton = {
+            androidx.compose.material3.TextButton(onClick = {
+                drag.asked(ctx)
+                show = false
+            }) {
+                Text(androidx.compose.ui.res.stringResource(com.lume.connect.universal.R.string.universal_overlay_later), color = p.textSecondary)
+            }
+        }
+    )
 }
 
 @Composable
@@ -608,6 +662,9 @@ private fun HealthTab(app: LumeApp, p: LumePalette, title: String, subtitle: Str
     val notifLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { report = app.healthChecker.evaluate() }
+    val overlayLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { report = app.healthChecker.evaluate() }
 
     LaunchedEffect(Unit) { report = app.healthChecker.evaluate() }
 
@@ -698,6 +755,9 @@ private fun HealthTab(app: LumeApp, p: LumePalette, title: String, subtitle: Str
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                         }
+                    }
+                    "overlay" -> runCatching {
+                        overlayLauncher.launch(com.lume.connect.universal.DragToComputer.settingsIntent(ctx))
                     }
                     "battery" -> {
                         val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {

@@ -2,8 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- The catcher strip of a drag that goes to the desktop. Granted by lume-universal
-         (`appops`, over adb) only once the app is known to be signed as ours. -->
+    <!-- The catcher strip of a drag that goes to the desktop. Only the user allows it, from
+         the app's own screen (DragToComputer); without it only that feature is off. -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <application>
