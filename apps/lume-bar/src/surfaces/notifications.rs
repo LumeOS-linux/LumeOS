@@ -95,6 +95,8 @@ pub struct NotificationCenter {
     cal_selected: Option<(i32, u32, u32)>,
     open: bool,
     idle_gen: u64,
+    /// Closed, and its caches not released yet: `idle_timer` runs.
+    idle_armed: bool,
 }
 
 /// The card's height on `screen` (NotificationCenter.qml `cardH`: the bar,
@@ -165,14 +167,10 @@ impl Surface for NotificationCenter {
         if evicted.is_empty() { Task::none() } else { image_cache::evict(evicted) }
     }
 
-    fn on_close_task(&mut self) -> Task<Msg> {
+    fn on_close(&mut self) {
         self.open = false;
         self.idle_gen = self.idle_gen.wrapping_add(1);
-        let epoch = self.idle_gen;
-        cosmic::task::future(async move {
-            tokio::time::sleep(IDLE_EVICT_AFTER).await;
-            Msg::IdleEvict(epoch)
-        })
+        self.idle_armed = true;
     }
 
     fn update(&mut self, msg: Msg, cx: &mut Cx) -> Task<Msg> {
@@ -370,6 +368,7 @@ impl Surface for NotificationCenter {
             Msg::ThumbReady => return Task::none(),
             Msg::IdleEvict(epoch) => {
                 if !self.open && epoch == self.idle_gen {
+                    self.idle_armed = false;
                     // Keep thumbnails for both active toasts and history so reopening
                     // the Notification Center does not re-decode full screenshots.
                     let evicted = pill::shot_thumbs::prune(&live_shot_paths(&cx.shared.sv.notifications));
@@ -530,6 +529,10 @@ impl Surface for NotificationCenter {
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
         if !open {
+            // Its caches go a while after it closed, on a timer of its own.
+            if self.idle_armed && !self.open {
+                return super::idle_timer(self.idle_gen, IDLE_EVICT_AFTER, Msg::IdleEvict);
+            }
             return Subscription::none();
         }
         // A screenshot card's thumbnail decodes off the UI thread: redraw when it lands.
