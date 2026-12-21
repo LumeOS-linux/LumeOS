@@ -774,7 +774,9 @@ impl Application for App {
                 Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => {
                     Some(Message::Find(find::Message::Modifiers(modifiers)))
                 }
-                Event::Window(window::Event::Resized(size)) => Some(Message::WindowWidth(window_id, size.width)),
+                Event::Window(window::Event::Opened { size, .. } | window::Event::Resized(size)) => {
+                    Some(Message::WindowWidth(window_id, size.width))
+                }
                 Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Popup(
                     event::wayland::PopupEvent::Done,
                     _,
