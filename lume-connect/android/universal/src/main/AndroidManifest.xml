@@ -2,6 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- The catcher strip of a drag that goes to the desktop. Granted by lume-universal
+         (`appops`, over adb) only once the app is known to be signed as ours. -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <application>
         <!-- Started by lume-universal with `adb shell am start` (shell holds DUMP;
@@ -17,6 +20,28 @@
             android:taskAffinity="${applicationId}.universal"
             android:noHistory="false"
             android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density" />
+
+        <!-- Started by lume-universal (shell only, as above) when a button held on the
+             device moves: puts the catcher strip on the edge that faces the desktop and
+             goes at once. -->
+        <activity
+            android:name=".CatchActivity"
+            android:exported="true"
+            android:permission="android.permission.DUMP"
+            android:theme="@style/Theme.LumeUniversal.Drag"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity="${applicationId}.universal.catch" />
+
+        <!-- Gets a drop the catcher took and sends its files to the computer. Not
+             exported: only the catcher starts it, with the drop's event. -->
+        <activity
+            android:name=".TakeActivity"
+            android:exported="false"
+            android:theme="@style/Theme.LumeUniversal.Drag"
+            android:excludeFromRecents="true"
+            android:taskAffinity="${applicationId}.universal.take"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density" />
 
         <!-- The dragged files. Not exported: a drop target reads them only with
