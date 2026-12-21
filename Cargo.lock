@@ -5910,6 +5910,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde_json",
  "tokio",
+ "toml 0.8.23",
 ]
 
 [[package]]
