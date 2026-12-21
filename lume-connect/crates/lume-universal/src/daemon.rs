@@ -106,6 +106,12 @@ fn check_comp_peer(stream: &UnixStream, extra: &[PathBuf]) -> Result<(), String>
 }
 
 fn comp_exe_allowed(exe: &std::path::Path, extra: &[PathBuf]) -> bool {
+    // A compositor whose binary was replaced on disk while it runs (the new
+    // one is installed for the next login) reads as `<path> (deleted)`:
+    // still that path. Only that exact suffix; the uid check is unchanged.
+    use std::os::unix::ffi::OsStrExt;
+    let raw = exe.as_os_str().as_bytes();
+    let exe = std::path::Path::new(std::ffi::OsStr::from_bytes(raw.strip_suffix(b" (deleted)").unwrap_or(raw)));
     extra.iter().any(|e| e == exe) || exe.file_name().is_some_and(|n| n == "lume-comp")
 }
 
@@ -1923,6 +1929,14 @@ mod tests {
         assert!(!comp_exe_allowed(Path::new("/tmp/lume-comp-evil"), &[]));
         let bench = [PathBuf::from("/usr/bin/python3")];
         assert!(comp_exe_allowed(Path::new("/usr/bin/python3"), &bench));
+        // Replaced on disk while it runs (installed for the next login).
+        assert!(comp_exe_allowed(Path::new("/home/gabriel/.local/bin/lume-comp (deleted)"), &[]));
+        assert!(comp_exe_allowed(Path::new("/usr/bin/python3 (deleted)"), &bench));
+        // Only that exact suffix.
+        assert!(!comp_exe_allowed(Path::new("/tmp/lume-comp (deleted) "), &[]));
+        assert!(!comp_exe_allowed(Path::new("/tmp/lume-comp(deleted)"), &[]));
+        assert!(!comp_exe_allowed(Path::new("/tmp/lume-comp (gone)"), &[]));
+        assert!(!comp_exe_allowed(Path::new("/tmp/evil (deleted)"), &[]));
     }
 
     /// A process that is not the compositor gets nothing, not even an Arm.
