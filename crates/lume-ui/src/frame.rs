@@ -187,6 +187,8 @@ pub struct Framed<'a, Message, Theme = cosmic::Theme, R = cosmic::Renderer> {
     radius: f32,
     colors: FrameColors,
     shadow: Shadow,
+    /// A second shadow under the first (the popups' material casts two short ones).
+    also: Option<Shadow>,
 }
 
 /// `content` drawn as a card: a panel of `background` with corners of
@@ -210,7 +212,15 @@ impl<'a, Message, Theme, R> Framed<'a, Message, Theme, R> {
         colors: FrameColors,
         shadow: Shadow,
     ) -> Self {
-        Self { content: content.into(), background, radius, colors, shadow }
+        Self { content: content.into(), background, radius, colors, shadow, also: None }
+    }
+
+    /// A second shadow, drawn with the first: the popups' material's contact
+    /// shadow is two short ones (`PopupGlass::contact`).
+    #[must_use]
+    pub fn and_shadow(mut self, shadow: Shadow) -> Self {
+        self.also = Some(shadow);
+        self
     }
 }
 
@@ -297,11 +307,11 @@ impl<Message, Theme, R: renderer::Renderer> Widget<Message, Theme, R> for Framed
             style.scale_factor as f32,
             renderer.opacity() < 1.0,
         );
-        let shadow = Shadow {
-            offset: self.shadow.offset * zoom,
-            blur_radius: self.shadow.blur_radius * zoom,
-            ..self.shadow
-        };
+        let zoomed = |s: Shadow| Shadow { offset: s.offset * zoom, blur_radius: s.blur_radius * zoom, ..s };
+        let shadow = zoomed(self.shadow);
+        if let Some(also) = self.also.filter(|s| s.color.a > 0.0) {
+            in_window(renderer, transformation, |renderer| draw_panel(renderer, &g, Color::TRANSPARENT, zoomed(also)));
+        }
         in_window(renderer, transformation, |renderer| draw_panel(renderer, &g, self.background, shadow));
         self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
         in_window(renderer, transformation, |renderer| draw_lines(renderer, &g, self.colors));

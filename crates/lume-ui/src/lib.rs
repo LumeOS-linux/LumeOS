@@ -13,6 +13,7 @@ pub mod lights;
 pub mod lume_icons;
 pub mod pace;
 pub mod palette;
+pub mod relief;
 pub mod scroll;
 pub mod symbol;
 pub mod shell;

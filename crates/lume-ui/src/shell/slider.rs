@@ -133,6 +133,9 @@ pub mod tahoe {
     pub const TICK_DROP: f32 = t::TAHOE_TICK_DROP;
     /// The widget's height: the knob and its shadow.
     pub const HEIGHT: f32 = t::TAHOE_HEIGHT;
+    /// On a popup of the popups' material (F70): a capsule this tall, concave,
+    /// filled in white up to the value (the approved preview's `.trilho`).
+    pub const GLASS_H: f32 = 24.0;
 
     /// A Tahoe slider over `range` (drag or press anywhere on it).
     pub fn slider<'a, M: Clone + 'a>(
@@ -199,8 +202,23 @@ pub mod tahoe {
         /// The value under `x`: the knob's centre follows the cursor.
         fn value_at(&self, bounds: Rectangle, x: f32) -> f32 {
             let (a, b) = (*self.range.start(), *self.range.end());
-            let t = ((x - bounds.x - KNOB.0 / 2.0) / (bounds.width - KNOB.0).max(1.0)).clamp(0.0, 1.0);
+            let w = self.knob_w();
+            let t = ((x - bounds.x - w / 2.0) / (bounds.width - w).max(1.0)).clamp(0.0, 1.0);
             snap(a + t * (b - a), a, b, self.step)
+        }
+
+        /// On a popup of the material (F70): a thick capsule, its white fill
+        /// the knob.
+        fn thick(&self) -> bool {
+            self.palette.glass.is_some()
+        }
+
+        fn knob_w(&self) -> f32 {
+            if self.thick() { GLASS_H } else { KNOB.0 }
+        }
+
+        fn height(&self) -> f32 {
+            if self.thick() { GLASS_H } else { HEIGHT }
         }
 
         /// How many steps, when there are few enough to dot.
@@ -247,11 +265,11 @@ pub mod tahoe {
         }
 
         fn size(&self) -> Size<Length> {
-            Size::new(Length::Fill, Length::Fixed(HEIGHT))
+            Size::new(Length::Fill, Length::Fixed(self.height()))
         }
 
         fn layout(&mut self, _tree: &mut Tree, _renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
-            layout::Node::new(limits.resolve(Length::Fill, Length::Fixed(HEIGHT), Size::ZERO))
+            layout::Node::new(limits.resolve(Length::Fill, Length::Fixed(self.height()), Size::ZERO))
         }
 
         fn update(
@@ -330,7 +348,7 @@ pub mod tahoe {
             _tree: &Tree,
             renderer: &mut cosmic::Renderer,
             _theme: &cosmic::Theme,
-            _style: &renderer::Style,
+            style: &renderer::Style,
             layout: Layout<'_>,
             _cursor: mouse::Cursor,
             _viewport: &Rectangle,
@@ -338,6 +356,22 @@ pub mod tahoe {
             let p = self.palette;
             let b = layout.bounds();
             let enabled = self.on_change.is_some();
+            if let Some(g) = p.glass {
+                // The track, a little concave, and its white fill up to the
+                // value, the fill's end the knob.
+                let scale = style.scale_factor as f32;
+                let dim = |mut r: crate::relief::Relief| {
+                    if !enabled {
+                        r.fill = r.fill.map(|c| Color { a: c.a * 0.5, ..c });
+                    }
+                    r
+                };
+                crate::relief::draw(renderer, b, GLASS_H / 2.0, &dim(g.track), scale);
+                let end = b.x + GLASS_H + (b.width - GLASS_H).max(0.0) * self.fraction();
+                let filled = Rectangle { width: (end - b.x).max(GLASS_H).min(b.width), ..b };
+                crate::relief::draw(renderer, filled, GLASS_H / 2.0, &dim(g.fill), scale);
+                return;
+            }
             let dim = |c: Color| if enabled { c } else { palette::over(p.card.bg, c, t::TAHOE_DISABLED) };
             let t = self.fraction();
             let k = knob(b, t);
@@ -424,6 +458,18 @@ pub mod tahoe {
             assert!((s.value_at(b, 10.0 + KNOB.0 / 2.0 + (200.0 - KNOB.0) * 0.5) - 0.5).abs() < 1e-6);
             assert_eq!(s.value_at(b, -50.0), 0.0);
             assert_eq!(s.value_at(b, 500.0), 1.0);
+        }
+
+        #[test]
+        fn on_the_glass_it_is_a_thick_capsule_filled_to_the_cursor() {
+            let mut p = pal().with_popup_material(Some(0.335)).popup_look(0.0);
+            let s = slider(0.0..=1.0, 0.0, |v| v, p);
+            assert!(s.thick());
+            assert_eq!(s.height(), GLASS_H);
+            let b = Rectangle { x: 0.0, y: 0.0, width: 224.0, height: GLASS_H };
+            assert!((s.value_at(b, GLASS_H / 2.0 + 100.0) - 0.5).abs() < 1e-6);
+            p.glass = None;
+            assert!(!slider(0.0..=1.0, 0.0, |v| v, p).thick());
         }
 
         #[test]

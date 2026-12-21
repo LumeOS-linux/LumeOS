@@ -161,6 +161,10 @@ if not isinstance(data, dict):
     sys.exit(1)
 
 keys = set(data.keys())
+# The bar writes the popups' material on by default (F70, popup_transparency
+# 0.335) at its first start: that alone is not an account in use.
+if data.get("popup_transparency") == 0.335:
+    keys.discard("popup_transparency")
 # Minimal seed: {} or {"theme": "dark"|"light"}
 if keys <= {"theme"}:
     sys.exit(1)

@@ -11,7 +11,9 @@
 //!   (toggle-theme writes it on every flip);
 //! - the accent: settings.json `accent` (Theme.accent = Settings.accent),
 //!   else the COSMIC theme's;
-//! - the shell opacity knob: settings.json `shell_opacity`.
+//! - the shell opacity knob: settings.json `shell_opacity`;
+//! - the popups' material (F70): settings.json `popup_transparency`, with
+//!   `blur_enabled` (without blur lume-comp has no glass for it).
 //!
 //! Live by inotify on the two folders (a write replaces the file), on a
 //! thread asleep at rest: no polling.
@@ -41,6 +43,9 @@ pub struct Inputs {
     pub accent: Color,
     pub shell_opacity: f32,
     pub blur_enabled: bool,
+    /// How opaque a popup's card is while the popups' material is on (Settings > Appearance >
+    /// Popup transparency, and Blur on); None: off.
+    pub popup_opacity: Option<f32>,
 }
 
 fn config_home() -> PathBuf {
@@ -106,13 +111,14 @@ pub fn read() -> Inputs {
     let shell_opacity =
         settings.as_ref().and_then(|v| v.get("shell_opacity")?.as_f64()).map_or(1.0, |o| o.clamp(0.5, 1.0) as f32);
     let blur_enabled = settings.as_ref().and_then(|v| v.get("blur_enabled")?.as_bool()).unwrap_or(false);
-    Inputs { dark: is_dark(), accent, shell_opacity, blur_enabled }
+    let popup_opacity = crate::palette::popup_opacity_of(settings.as_ref()).filter(|_| blur_enabled);
+    Inputs { dark: is_dark(), accent, shell_opacity, blur_enabled, popup_opacity }
 }
 
 /// The palette now.
 pub fn current() -> Palette {
     let i = read();
-    Palette::new_with_blur(i.dark, i.accent, i.shell_opacity, i.blur_enabled)
+    Palette::new_with_blur(i.dark, i.accent, i.shell_opacity, i.blur_enabled).with_popup_material(i.popup_opacity)
 }
 
 /// The palette at start and on every change of mode, portal color-scheme,
