@@ -292,10 +292,24 @@ async fn main() {
         tokio::spawn(announce_hosts(sock, addr.ip(), port, fixed));
     }
 
+    // systemd stops it with SIGTERM: the reverse and the sessions file are
+    // cleaned up then too (Universal Control resumes at once).
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
     let server_res = tokio::select! {
         r = run_server(listener, auth) => r,
         _ = tokio::signal::ctrl_c() => {
             info!("received Ctrl-C, shutting down lume-sidecar");
+            Ok(())
+        }
+        _ = terminate => {
+            info!("received SIGTERM, shutting down lume-sidecar");
             Ok(())
         }
     };

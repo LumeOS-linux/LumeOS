@@ -90,7 +90,8 @@ fn write(list: &[Session]) {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("json.tmp");
+        // Per process: a second `lume-sidecar` never renames this one's half.
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         let raw = serde_json::to_vec(&doc).map_err(std::io::Error::other)?;
         std::fs::write(&tmp, raw)?;
         std::fs::rename(tmp, &path)
