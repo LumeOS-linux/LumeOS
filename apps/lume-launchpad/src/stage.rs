@@ -17,6 +17,8 @@ use cosmic::iced::{
     Background, Border, Color, Event, Length, Point, Rectangle, Shadow, Size, Vector, mouse, touch, window,
 };
 
+use lume_ui::palette::FrameColors;
+
 use crate::Message;
 use crate::motion::{Entrance, FolderMotion};
 use crate::pager::Pager;
@@ -245,12 +247,21 @@ impl VeilPaint {
 pub struct Veil {
     paint: VeilPaint,
     on_ground: bool,
+    /// Where it is not: the parts of the popups' material ([`parts`]).
+    holes: Vec<Rectangle>,
 }
 
 impl Veil {
     /// `on_ground`: the surface is already cleared with its ground.
     pub fn new(paint: VeilPaint, on_ground: bool) -> Self {
-        Self { paint, on_ground }
+        Self { paint, on_ground, holes: Vec::new() }
+    }
+
+    /// Not drawn over `holes`: the cards lume-comp gives its popups' glass.
+    /// The surface is then cleared with nothing, not with the ground.
+    pub fn holes(mut self, holes: Vec<Rectangle>) -> Self {
+        self.holes = holes;
+        self
     }
 
     /// The strips, on whole pixels of a display at `scale`. One shade each,
@@ -309,8 +320,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Veil {
         _cursor: mouse::Cursor,
         _viewport: &Rectangle,
     ) {
-        for (bounds, color) in self.strips(layout.bounds(), style.scale_factor as f32) {
-            renderer.fill_quad(renderer::Quad { bounds, ..Default::default() }, Background::Color(color));
+        for (strip, color) in self.strips(layout.bounds(), style.scale_factor as f32) {
+            for bounds in cut(strip, &self.holes) {
+                renderer.fill_quad(renderer::Quad { bounds, ..Default::default() }, Background::Color(color));
+            }
         }
     }
 }
@@ -318,6 +331,199 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Veil {
 impl From<Veil> for Element<'_, Message> {
     fn from(veil: Veil) -> Self {
         Element::new(veil)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The parts of the popups' material
+// ---------------------------------------------------------------------------
+//
+// An open folder and the context menu are cards of the popups' material
+// (F70): lume-comp gives them its popups' glass, tint and tone
+// (`set_material_region`, `lume_launchpad/part`) and the Launchpad's own
+// glass, 1/16, to the rest. What the Launchpad draws under them would cover
+// that glass: the veils are not drawn there, and the grid not under them.
+
+/// How tall the steps are where a card's corners round.
+const PART_STEP: f32 = 2.0;
+
+/// The card `card` with corners of `radius` as whole-pixel rectangles, none of
+/// them outside it, none over another: steps of [`PART_STEP`] through the
+/// corners, one rectangle between. What is left of the card at its corners is
+/// in the Launchpad's own glass, under its own veil.
+pub fn parts(card: Rectangle, radius: f32) -> Vec<Rectangle> {
+    let (x0, y0) = (card.x.ceil(), card.y.ceil());
+    let (x1, y1) = ((card.x + card.width).floor(), (card.y + card.height).floor());
+    if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
+        return Vec::new();
+    }
+    let r = radius.clamp(0.0, (x1 - x0).min(y1 - y0) / 2.0);
+    let band = r.ceil();
+    let mut top = Vec::new();
+    let mut bottom = Vec::new();
+    let mut y = 0.0;
+    while y < band {
+        let h = PART_STEP.min(band - y);
+        // The band's outer edge is where the corner is narrowest.
+        let dy = (r - y).max(0.0);
+        let dx = (r - (r * r - dy * dy).max(0.0).sqrt()).ceil();
+        if x1 - x0 - 2.0 * dx >= 1.0 {
+            top.push(Rectangle::new(Point::new(x0 + dx, y0 + y), Size::new(x1 - x0 - 2.0 * dx, h)));
+            bottom.push(Rectangle::new(Point::new(x0 + dx, y1 - y - h), Size::new(x1 - x0 - 2.0 * dx, h)));
+        }
+        y += h;
+    }
+    let middle = Rectangle::new(Point::new(x0, y0 + band), Size::new(x1 - x0, (y1 - y0 - 2.0 * band).max(0.0)));
+    top.into_iter()
+        .chain((middle.height > 0.0).then_some(middle))
+        .chain(bottom.into_iter().rev())
+        .collect()
+}
+
+/// `rect` but for `holes`: rectangles next to each other, none over a hole.
+pub fn cut(rect: Rectangle, holes: &[Rectangle]) -> Vec<Rectangle> {
+    let mut pieces = vec![rect];
+    for hole in holes {
+        let mut left = Vec::with_capacity(pieces.len() + 3);
+        for piece in pieces {
+            let Some(over) = piece.intersection(hole).filter(|o| o.width > 0.0 && o.height > 0.0) else {
+                left.push(piece);
+                continue;
+            };
+            let (top, bottom) = (over.y - piece.y, piece.y + piece.height - (over.y + over.height));
+            let (before, after) = (over.x - piece.x, piece.x + piece.width - (over.x + over.width));
+            if top > 0.0 {
+                left.push(Rectangle { height: top, ..piece });
+            }
+            if bottom > 0.0 {
+                left.push(Rectangle { y: over.y + over.height, height: bottom, ..piece });
+            }
+            if before > 0.0 {
+                left.push(Rectangle { x: piece.x, y: over.y, width: before, height: over.height });
+            }
+            if after > 0.0 {
+                left.push(Rectangle { x: over.x + over.width, y: over.y, width: after, height: over.height });
+            }
+        }
+        pieces = left;
+    }
+    pieces
+}
+
+/// `content`, not drawn over the cards of `cards` (whole, corners and all):
+/// what is under a card of the popups' material does not show through it.
+/// With no card it is `content` itself, at no cost.
+pub struct Uncovered<'a> {
+    content: Element<'a, Message>,
+    cards: Vec<Rectangle>,
+}
+
+impl<'a> Uncovered<'a> {
+    pub fn new(content: impl Into<Element<'a, Message>>, cards: Vec<Rectangle>) -> Self {
+        Self { content: content.into(), cards }
+    }
+}
+
+impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Uncovered<'_> {
+    fn tag(&self) -> tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        self.content.as_widget_mut().diff(tree);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content.as_widget_mut().operate(tree, layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        if self.cards.is_empty() {
+            self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+            return;
+        }
+        for piece in cut(*viewport, &self.cards) {
+            renderer.with_layer(piece, |renderer| {
+                self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, &piece);
+            });
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>> {
+        self.content.as_widget_mut().overlay(tree, layout, renderer, viewport, translation)
+    }
+}
+
+impl<'a> From<Uncovered<'a>> for Element<'a, Message> {
+    fn from(uncovered: Uncovered<'a>) -> Self {
+        Element::new(uncovered)
     }
 }
 
@@ -582,6 +788,9 @@ pub struct StagePaint {
     pub tile: Plate,
     pub card: Plate,
     pub card_radius: f32,
+    /// The open card is of the popups' material: its frame (line and rim)
+    /// and its second contact shadow, as the bar's cards of it.
+    pub glass: Option<(FrameColors, Shadow)>,
 }
 
 /// An open folder: the veil over the grid and the card, which grows out of
@@ -594,6 +803,8 @@ pub struct FolderStage<'a> {
     motion: Rc<FolderMotion>,
     card: Rectangle,
     paint: StagePaint,
+    /// Where its veil is not ([`parts`]).
+    holes: Vec<Rectangle>,
 }
 
 impl<'a> FolderStage<'a> {
@@ -604,7 +815,13 @@ impl<'a> FolderStage<'a> {
         card: Rectangle,
         paint: StagePaint,
     ) -> Self {
-        Self { content: content.into(), motion, card, paint }
+        Self { content: content.into(), motion, card, paint, holes: Vec::new() }
+    }
+
+    /// Its veil not drawn over `holes`: the cards of the popups' material.
+    pub fn holes(mut self, holes: Vec<Rectangle>) -> Self {
+        self.holes = holes;
+        self
     }
 }
 
@@ -659,6 +876,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for FolderStage<'_> {
             }
             if self.motion.is_gone() {
                 shell.publish(Message::FolderGone);
+            }
+            // Where it stays: its card may be of the popups' material now.
+            if self.motion.take_rested() {
+                shell.publish(Message::FolderRested);
             }
         }
         let leaving = self.motion.is_leaving();
@@ -749,11 +970,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for FolderStage<'_> {
         let (frame, opacity) = self.motion.compose(inside.bounds());
         let t = frame.progress;
         let now = frame.now();
-        let StagePaint { veil, tile, card, card_radius } = self.paint;
-        renderer.fill_quad(
-            renderer::Quad { bounds: layout.bounds(), ..Default::default() },
-            Background::Color(veil.scale_alpha(t)),
-        );
+        let StagePaint { veil, tile, card, card_radius, glass } = self.paint;
+        for bounds in cut(layout.bounds(), &self.holes) {
+            renderer.fill_quad(renderer::Quad { bounds, ..Default::default() }, Background::Color(veil.scale_alpha(t)));
+        }
         let lerp = |a: f32, b: f32| a + (b - a) * t;
         let cursor = if self.motion.is_leaving() { mouse::Cursor::Unavailable } else { cursor };
         faded(renderer, opacity, |renderer| {
@@ -771,12 +991,29 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for FolderStage<'_> {
                 },
                 ..Default::default()
             };
-            renderer.with_motion(t < 1.0, |renderer| {
-                renderer.fill_quad(quad, Background::Color(mix(tile.fill, card.fill, t)));
+            let fill = mix(tile.fill, card.fill, t);
+            // Of the popups' material: the card's frame and contact shadows,
+            // as kit::card_frame draws them, and nothing else of card alpha
+            // outside it.
+            let framing = glass.map(|(colors, contact)| {
+                let radius = lerp(frame.origin.width * ICON_RADIUS, card_radius);
+                (lume_ui::frame::FrameGeometry::new(now, radius, style.scale_factor as f32, false), colors, contact)
             });
+            match &framing {
+                Some((g, _, contact)) => {
+                    lume_ui::frame::draw_panel(renderer, g, Color::TRANSPARENT, *contact);
+                    lume_ui::frame::draw_panel(renderer, g, fill, quad.shadow);
+                }
+                None => renderer.with_motion(t < 1.0, |renderer| {
+                    renderer.fill_quad(quad, Background::Color(fill));
+                }),
+            }
             self.content
                 .as_widget()
                 .draw(&tree.children[0], renderer, theme, style, inside, cursor, viewport);
+            if let Some((g, colors, _)) = &framing {
+                lume_ui::frame::draw_lines(renderer, g, *colors);
+            }
         });
     }
 
@@ -935,6 +1172,88 @@ impl<'a> From<StagePiece<'a>> for Element<'a, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How far `p` is inside the card `card` with corners of `r` (negative
+    /// outside).
+    fn depth_in(card: Rectangle, r: f32, p: Point) -> f32 {
+        let (hx, hy) = (card.width / 2.0 - r, card.height / 2.0 - r);
+        let (qx, qy) = ((p.x - card.center_x()).abs() - hx, (p.y - card.center_y()).abs() - hy);
+        let out = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
+        r - (out + qx.max(qy).min(0.0))
+    }
+
+    fn holding(rects: &[Rectangle], p: Point) -> usize {
+        rects.iter().filter(|r| r.x <= p.x && p.x < r.x + r.width && r.y <= p.y && p.y < r.y + r.height).count()
+    }
+
+    /// A card's part is whole pixels inside it, none twice, and all of it but
+    /// a pixel or two at the corners: lume-comp's popups' glass under the
+    /// card, and nothing of it outside.
+    #[test]
+    fn a_cards_part_is_inside_it_in_whole_pixels() {
+        for (card, r) in [
+            (Rectangle::new(Point::new(630.0, 280.0), Size::new(660.0, 520.0)), 30.0),
+            (Rectangle::new(Point::new(100.4, 80.6), Size::new(216.0, 181.0)), MENU_TEST_RADIUS),
+        ] {
+            let part = parts(card, r);
+            assert!(part.len() < 40, "{}", part.len());
+            for p in &part {
+                for v in [p.x, p.y, p.width, p.height] {
+                    assert_eq!(v.fract(), 0.0, "{p:?}");
+                }
+            }
+            let (x0, y0) = (card.x.floor() as i32 - 2, card.y.floor() as i32 - 2);
+            for y in y0..y0 + card.height as i32 + 4 {
+                for x in x0..x0 + card.width as i32 + 4 {
+                    let p = Point::new(x as f32 + 0.5, y as f32 + 0.5);
+                    let n = holding(&part, p);
+                    assert!(n <= 1, "{p:?} twice");
+                    let depth = depth_in(card, r, p);
+                    if n == 1 {
+                        assert!(depth > 0.0, "{p:?} outside the card ({depth})");
+                    } else {
+                        assert!(depth < 3.5, "{p:?} well inside the card ({depth}) is not in the part");
+                    }
+                }
+            }
+        }
+    }
+
+    const MENU_TEST_RADIUS: f32 = 14.0;
+
+    /// Outside the parts the veil is the very one it was, pixel by pixel; over
+    /// them there is none.
+    #[test]
+    fn the_veil_is_the_same_but_over_the_parts() {
+        let paint = VeilPaint {
+            top: Color { a: 0.56, ..Color::from_rgb8(14, 17, 24) },
+            middle: Color { a: 0.5, ..Color::from_rgb8(14, 17, 24) },
+            bottom: Color { a: 0.56, ..Color::from_rgb8(14, 17, 24) },
+        };
+        let bounds = Rectangle::with_size(Size::new(1920.0, 1080.0));
+        let mut holes = parts(Rectangle::new(Point::new(630.0, 280.0), Size::new(660.0, 520.0)), 30.0);
+        holes.extend(parts(Rectangle::new(Point::new(1500.4, 900.6), Size::new(216.0, 160.0)), MENU_TEST_RADIUS));
+        let veil = Veil::new(paint, false);
+        let strips = veil.strips(bounds, 1.0);
+        let pieces: Vec<(Rectangle, Color)> =
+            strips.iter().flat_map(|(strip, color)| cut(*strip, &holes).into_iter().map(|r| (r, *color))).collect();
+        for y in (0..1080).step_by(3) {
+            for x in (0..1920).step_by(3) {
+                let p = Point::new(x as f32 + 0.5, y as f32 + 0.5);
+                let at = |list: &[(Rectangle, Color)]| -> Vec<Color> {
+                    list.iter()
+                        .filter(|(r, _)| r.x <= p.x && p.x < r.x + r.width && r.y <= p.y && p.y < r.y + r.height)
+                        .map(|(_, c)| *c)
+                        .collect()
+                };
+                if holding(&holes, p) > 0 {
+                    assert!(at(&pieces).is_empty(), "veil over the part at {p:?}");
+                } else {
+                    assert_eq!(at(&pieces), at(&strips), "the veil at {p:?}");
+                }
+            }
+        }
+    }
 
     /// `over` blended on `ground`, which is premultiplied.
     fn blend(ground: Color, over: Color) -> Color {
