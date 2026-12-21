@@ -3,7 +3,7 @@ use cctk::sctk::{
     compositor::CompositorHandler,
     delegate_compositor,
     reexports::client::{
-        Connection, Dispatch, QueueHandle,
+        Connection, Dispatch, Proxy, QueueHandle,
         protocol::{wl_callback, wl_output, wl_surface},
     },
 };
@@ -36,6 +36,8 @@ impl CompositorHandler for SctkState {
         _time: u32,
     ) {
         _ = receive_frame(&mut self.frame_status, surface);
+        // lume: what waited for this callback has it.
+        self.end_bounded_wait(&surface.id());
     }
 
     fn transform_changed(
@@ -118,6 +120,8 @@ impl Dispatch<wl_callback::WlCallback, PresentedFrame> for SctkState {
             && is_last(frame.number, &frame.last)
         {
             receive_frame(&mut state.frame_status, &frame.surface);
+            // lume: what waited for this callback has it.
+            state.end_bounded_wait(&frame.surface.id());
         }
     }
 }
