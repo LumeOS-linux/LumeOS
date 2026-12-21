@@ -12,7 +12,7 @@
 //! Every output is captured at once on one connection, made for the capture
 //! and dropped after it: nothing stays open at rest.
 
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -139,24 +139,29 @@ pub fn capture_outputs(names: &[String], timeout: Duration) -> Result<Vec<Output
 
     for (i, l) in live.iter_mut().enumerate() {
         let g = &mut state.grabs[i];
+        // Stopped while it was describing the buffers: nothing to copy into.
+        if g.step != Step::Told {
+            destroy(&mut live);
+            return Err(format!("{}: the session stopped", names[i]));
+        }
         let (Some((w, h)), Some((format, _, _))) = (g.size, g.format) else {
             destroy(&mut live);
             return Err(format!("{}: no usable shm format", names[i]));
         };
-        let stride = w as usize * 4;
-        let len = stride * h as usize;
-        let (Ok(len_i), Ok(w_i), Ok(h_i), Ok(s_i)) =
-            (i32::try_from(len), i32::try_from(w), i32::try_from(h), i32::try_from(stride))
-        else {
+        let sizes = (w as usize).checked_mul(4).and_then(|stride| Some((stride, stride.checked_mul(h as usize)?)));
+        let Some((Ok(len_i), Ok(w_i), Ok(h_i), Ok(s_i), len)) = sizes.map(|(stride, len)| {
+            (i32::try_from(len), i32::try_from(w), i32::try_from(h), i32::try_from(stride), len)
+        }) else {
             destroy(&mut live);
             return Err(format!("{}: {w}x{h} is too big", names[i]));
         };
-        let fd = memfd_create("lume-shot", MemfdFlags::CLOEXEC).map_err(|e| format!("memfd: {e}"))?;
-        ftruncate(&fd, len as u64).map_err(|e| format!("memfd: {e}"))?;
-        // SAFETY: a private memfd of exactly `len` bytes, ours alone; the
-        // compositor writes it only before `ready`, and nothing reads it
-        // before that.
-        let map = unsafe { MmapMut::map_mut(&fd) }.map_err(|e| format!("mmap: {e}"))?;
+        let (fd, map) = match shm_file(len) {
+            Ok(file) => file,
+            Err(e) => {
+                destroy(&mut live);
+                return Err(e);
+            }
+        };
         let pool = shm.create_pool(fd.as_fd(), len_i, &qh, ());
         let buffer = pool.create_buffer(0, w_i, h_i, s_i, format, &qh, ());
         pool.destroy();
@@ -217,6 +222,17 @@ impl Live {
             b.destroy();
         }
     }
+}
+
+/// A private memfd of `len` bytes, mapped.
+fn shm_file(len: usize) -> Result<(OwnedFd, MmapMut), String> {
+    let fd = memfd_create("lume-shot", MemfdFlags::CLOEXEC).map_err(|e| format!("memfd: {e}"))?;
+    ftruncate(&fd, len as u64).map_err(|e| format!("memfd: {e}"))?;
+    // SAFETY: a private memfd of exactly `len` bytes, ours alone; the
+    // compositor writes it only before `ready`, and nothing reads it
+    // before that.
+    let map = unsafe { MmapMut::map_mut(&fd) }.map_err(|e| format!("mmap: {e}"))?;
+    Ok((fd, map))
 }
 
 fn destroy(live: &mut Vec<Live>) {

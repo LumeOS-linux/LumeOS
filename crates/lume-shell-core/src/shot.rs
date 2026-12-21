@@ -522,7 +522,7 @@ pub fn crop_rgba_rgb(pixels: &[u8], fw: u32, fh: u32, rect: PhysRect) -> Result<
         || rect.h == 0
         || rect.x.checked_add(rect.w).is_none_or(|e| e > fw)
         || rect.y.checked_add(rect.h).is_none_or(|e| e > fh)
-        || pixels.len() < fw as usize * fh as usize * 4
+        || (fw as usize).checked_mul(fh as usize).and_then(|n| n.checked_mul(4)).is_none_or(|n| pixels.len() < n)
     {
         return Err(format!("{}x{}+{}+{} is outside the {fw}x{fh} frame", rect.w, rect.h, rect.x, rect.y));
     }
@@ -1164,13 +1164,14 @@ async fn capture_one(output: OutputInfo, dir: PathBuf, targets: Vec<Target>) -> 
 /// Crops the frozen PPM at physical pixels, encodes PNG fast, copies to the
 /// Wayland clipboard (in its own process group), saves to `config.save_dir`,
 /// removes the session dir, and posts the report notification.
-pub async fn take_copy(req: TakeRequest, config: Config) {
+pub async fn take_copy(mut req: TakeRequest, config: Config) {
     let my_claim = CLIP_SERIAL.fetch_add(1, Ordering::SeqCst) + 1;
     let stem = make_stem(&now_timestamp(), &req.tag);
     let base = run_dir();
     let tmp_png = base.join(format!("c-{}-{my_claim}.png", std::process::id()));
 
-    let (pixels, fw, fh) = (req.pixels.clone(), req.frame_w, req.frame_h);
+    // Moved out, not cloned: `req` lives until the end, and the frame has to go right after the crop.
+    let (pixels, fw, fh) = (std::mem::take(&mut req.pixels), req.frame_w, req.frame_h);
     let phys = req.phys;
     let out_tmp = tmp_png.clone();
     let encoded = tokio::task::spawn_blocking(move || {
@@ -1292,9 +1293,10 @@ pub async fn take_copy(req: TakeRequest, config: Config) {
 /// Crops the frozen PPM, converts to grayscale, scales 200% if `k < 1.5` else
 /// 100%, runs `tesseract -l <ocr_langs>`, copies the text, removes the session
 /// directory, and reports the result (`x-lume-shot:text` or error).
-pub async fn take_ocr(req: TakeRequest, config: Config) {
+pub async fn take_ocr(mut req: TakeRequest, config: Config) {
     let my_claim = CLIP_SERIAL.fetch_add(1, Ordering::SeqCst) + 1;
-    let (pixels, fw, fh) = (req.pixels.clone(), req.frame_w, req.frame_h);
+    // Moved out, not cloned: `req` lives until the end, and the frame has to go right after the crop.
+    let (pixels, fw, fh) = (std::mem::take(&mut req.pixels), req.frame_w, req.frame_h);
     let phys = req.phys;
     let scale_2x = req.k < 1.5;
     let rm_dir = req.session_dir.clone();
@@ -1358,9 +1360,10 @@ pub async fn take_annotate(req: TakeRequest, config: Config) {
     take_annotate_with(req, config, &flashshot_path()).await;
 }
 
-async fn take_annotate_with(req: TakeRequest, config: Config, flashshot: &Path) {
+async fn take_annotate_with(mut req: TakeRequest, config: Config, flashshot: &Path) {
     let crop_png = req.session_dir.join("crop.png");
-    let (pixels, fw, fh) = (req.pixels.clone(), req.frame_w, req.frame_h);
+    // Moved out, not cloned: `req` lives until the end, and the frame has to go right after the crop.
+    let (pixels, fw, fh) = (std::mem::take(&mut req.pixels), req.frame_w, req.frame_h);
     let phys = req.phys;
     let out_crop = crop_png.clone();
     let ppm_dir = req.session_dir.clone();
@@ -1584,6 +1587,8 @@ mod tests {
         assert_eq!(crop_rgba_rgb(&rgba, 4, 3, rect).unwrap(), vec![10, 20, 99, 20, 20, 99, 10, 40, 99, 20, 40, 99]);
         assert!(crop_rgba_rgb(&rgba, 4, 3, PhysRect { x: 3, y: 0, w: 2, h: 1 }).is_err());
         assert!(crop_rgba_rgb(&rgba[..10], 4, 3, rect).is_err());
+        // A frame whose size does not fit in memory is refused, not wrapped around.
+        assert!(crop_rgba_rgb(&rgba, u32::MAX, u32::MAX, rect).is_err());
     }
 
     #[test]

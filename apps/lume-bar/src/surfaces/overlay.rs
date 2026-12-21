@@ -247,6 +247,8 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
             };
             match self.windows.iter_mut().find(|w| w.output == *name) {
                 Some(w) => {
+                    // The opaque region is in surface pixels: a new size needs it again.
+                    let resized = w.geometry.size != geometry.size;
                     if w.geometry != geometry {
                         let (t, r, b, l) = geometry.margin;
                         tasks.push(set_anchor(w.id, geometry.anchor));
@@ -266,7 +268,7 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                         tasks.push(set_keyboard_interactivity(w.id, keyboard));
                         w.keyboard = keyboard;
                     }
-                    if w.opaque != opaque {
+                    if w.opaque != opaque || (opaque && resized) {
                         tasks.push(set_opaque_zone(w.id, if opaque { whole() } else { None }));
                         w.opaque = opaque;
                     }
