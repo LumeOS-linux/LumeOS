@@ -13,6 +13,7 @@
 
 mod canvas;
 mod client;
+mod free;
 mod grid;
 mod hints;
 
@@ -110,6 +111,11 @@ struct LumeHintsApp {
     a11y_on_demand: bool,
     a11y_rx_tx: mpsc::UnboundedSender<(u64, WmState, HashMap<String, u32>, Option<String>, bool)>,
     a11y_events: Option<mpsc::UnboundedReceiver<Message>>,
+    /// Capsule saying free mode is on (the compositor moves the pointer), see `free`.
+    free_indicator: Option<window::Id>,
+    free_output: String,
+    free_band: String,
+    free_buttons: Vec<String>,
 }
 
 fn current_palette() -> Palette {
@@ -297,6 +303,10 @@ impl Application for LumeHintsApp {
             a11y_on_demand,
             a11y_rx_tx: req_tx,
             a11y_events: Some(ev_rx),
+            free_indicator: None,
+            free_output: String::new(),
+            free_band: String::new(),
+            free_buttons: Vec::new(),
         };
 
         let task = match startup {
@@ -309,6 +319,7 @@ impl Application for LumeHintsApp {
 
     fn subscription(&self) -> Subscription<Self::Message> {
         let is_open = self.overlay.is_some();
+        let has_surface = is_open || self.free_indicator.is_some();
 
         Subscription::batch([
             lume_ui::theme::subscription().map(|_| Message::ThemeChanged),
@@ -353,7 +364,7 @@ impl Application for LumeHintsApp {
             } else {
                 Subscription::none()
             },
-            if is_open {
+            if has_surface {
                 event::listen_with(|ev, _, id| match ev {
                     Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                         Some(Message::KeyPressed { key, modifiers })
@@ -433,6 +444,9 @@ impl Application for LumeHintsApp {
                 Task::none()
             }
             Message::SurfaceClosed(id) => {
+                if self.free_indicator == Some(id) {
+                    self.free_indicator = None;
+                }
                 if self.overlay == Some(id) {
                     self.overlay = None;
                     self.overlay_drawn = false;
@@ -460,7 +474,10 @@ impl Application for LumeHintsApp {
                 }
                 "close" | "hide" => self.close_overlay(),
                 "quit" => std::process::exit(0),
-                _ => Task::none(),
+                other => match free::parse_command(other) {
+                    Some(command) => self.on_free_command(command),
+                    None => Task::none(),
+                },
             },
             Message::ModifiersChanged(m) => {
                 self.modifiers = m;
@@ -517,6 +534,16 @@ impl Application for LumeHintsApp {
     }
 
     fn view_window(&self, id: window::Id) -> Element<'_, Self::Message> {
+        if self.free_indicator == Some(id) {
+            return Canvas::new(free::FreeIndicator {
+                palette: self.palette,
+                band: &self.free_band,
+                buttons: &self.free_buttons,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+        }
         if self.overlay != Some(id) {
             return cosmic::iced::widget::Space::new().into();
         }
@@ -759,6 +786,68 @@ impl LumeHintsApp {
         Task::batch([teardown_warm, teardown_old, open_task])
     }
 
+    /// Free mode went on, changed or went off in the compositor.
+    fn on_free_command(&mut self, command: free::FreeCommand) -> Task<Message> {
+        if env::var_os("LUME_HINTS_STATS").is_some() {
+            eprintln!("[lume-hints] {command:?} indicator={}", self.free_indicator.is_some());
+        }
+        match command {
+            free::FreeCommand::Off => {
+                self.free_output.clear();
+                self.free_indicator
+                    .take()
+                    .map(destroy_layer_surface)
+                    .unwrap_or_else(Task::none)
+            }
+            free::FreeCommand::Show {
+                band,
+                output,
+                buttons,
+            } => {
+                self.free_band = band;
+                self.free_buttons = buttons;
+                if self.free_indicator.is_some() && self.free_output == output {
+                    // Same surface; the next view draws the new band.
+                    return Task::none();
+                }
+                // First time, or the pointer went to another output: the capsule follows it.
+                let teardown = self
+                    .free_indicator
+                    .take()
+                    .map(destroy_layer_surface)
+                    .unwrap_or_else(Task::none);
+                self.free_output = output;
+                let target = self
+                    .outputs
+                    .iter()
+                    .find_map(|(name, wl)| {
+                        (name.as_deref() == Some(self.free_output.as_str()))
+                            .then(|| IcedOutput::Output(wl.clone()))
+                    })
+                    .unwrap_or(IcedOutput::Active);
+                let id = window::Id::unique();
+                self.free_indicator = Some(id);
+                let open = get_layer_surface(SctkLayerSurfaceSettings {
+                    id,
+                    layer: Layer::Overlay,
+                    keyboard_interactivity: KeyboardInteractivity::None,
+                    input_zone: Some(Vec::new()),
+                    anchor: Anchor::BOTTOM,
+                    output: target,
+                    namespace: free::NAMESPACE.to_string(),
+                    margin: IcedMargin {
+                        bottom: free::BOTTOM_MARGIN,
+                        ..IcedMargin::default()
+                    },
+                    size: Some((Some(free::SURFACE_W), Some(free::SURFACE_H))),
+                    exclusive_zone: 0,
+                    ..Default::default()
+                });
+                Task::batch([teardown, open])
+            }
+        }
+    }
+
     fn close_overlay(&mut self) -> Task<Message> {
         self.session_id = self.session_id.wrapping_add(1);
         self.a11y_loading = false;
@@ -800,6 +889,13 @@ impl LumeHintsApp {
                     return Task::none();
                 }
                 self.close_overlay()
+            }
+            Key::Named(Named::Tab) if modifiers.shift() => {
+                // Shift+Tab: free mode from here. The compositor closes this overlay ("close").
+                if let Err(err) = client::free_mode() {
+                    eprintln!("[lume-hints] free mode unavailable: {err}");
+                }
+                Task::none()
             }
             Key::Named(Named::Tab) => {
                 self.mode = match self.mode {

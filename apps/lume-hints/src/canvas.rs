@@ -770,7 +770,7 @@ impl<'a> HintsCanvas<'a> {
         };
 
         let legend = format!(
-            "{}  |  {}  |  Tab: Switch · Space: Drag · Shift: Right · Alt: Hover · Ctrl: Double · PgUp/Dn: Scroll · Esc: Close",
+            "{}  |  {}  |  Tab: Switch · ⇧Tab: Free · Space: Drag · Shift: Right · Alt: Hover · Ctrl: Double · PgUp/Dn: Scroll · Esc: Close",
             self.pending_action.label(),
             status
         );

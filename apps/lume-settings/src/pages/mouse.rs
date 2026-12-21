@@ -15,6 +15,7 @@ use cosmic::widget;
 use serde_json::json;
 
 use super::Ctx;
+use super::free_pointer::FreeTuning;
 use crate::look::Look;
 use crate::widgets::{
     CARD_PAD_H, RADIUS_GROUP, ROW_MIN_H, ROW_PAD, card, card_flush, group, hover_bg, page, row,
@@ -30,6 +31,8 @@ pub struct Page {
     /// Debounce counter so dragging the sensitivity slider writes once.
     sens_gen: u64,
     sens_dirty: bool,
+    /// Keyboard pointer (Super+Alt+H), written to tuning.toml when a slider is let go.
+    free: FreeTuning,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +47,11 @@ pub enum Msg {
     NaturalScroll(bool),
     DisableWhileTyping(bool),
     OpenWindowFocus,
+    FreeSpeed(f32),
+    FreeSlow(f32),
+    FreeMultiplier(f32),
+    FreeRamp(f32),
+    FreeSave,
     Done,
 }
 
@@ -141,12 +149,14 @@ impl Page {
             accel_profiles: ACCEL_PROFILE_LABELS.iter().map(|p| p.to_string()).collect(),
             sens_gen: 0,
             sens_dirty: false,
+            free: FreeTuning::load(),
         };
         let stored = ctx.store.object(hi::SETTINGS_KEY).cloned();
         (page, read(stored))
     }
 
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
+        self.free = FreeTuning::load();
         read(ctx.store.object(hi::SETTINGS_KEY).cloned())
     }
 
@@ -214,6 +224,22 @@ impl Page {
             Msg::OpenWindowFocus => {
                 ctx.goto = Some(crate::sections::Section::Decorations);
             }
+            Msg::FreeSpeed(v) => self.free.speed = (v / 50.0).round() as f64 * 50.0,
+            Msg::FreeSlow(v) => self.free.slow = (v as f64 * 100.0).round() / 100.0,
+            Msg::FreeMultiplier(v) => self.free.multiplier = (v as f64 * 10.0).round() / 10.0,
+            Msg::FreeRamp(v) => self.free.ramp_ms = (v / 10.0).round() as f64 * 10.0,
+            Msg::FreeSave => {
+                let free = self.free;
+                return Task::future(async move {
+                    if let Err(err) = tokio::task::spawn_blocking(move || free.save())
+                        .await
+                        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+                    {
+                        log::warn!("tuning.toml [hints.free]: {err}");
+                    }
+                    Msg::Done
+                });
+            }
             Msg::Done => {}
         }
         Task::none()
@@ -275,6 +301,45 @@ impl Page {
             );
             blocks.push(group("TOUCHPAD", touchpad_card, look));
         }
+
+        let free_card = card(
+            vec![
+                crate::widgets::slider_row(
+                    "Speed",
+                    Some("Hold I J K L to move the pointer".into()),
+                    format!("{:.0} px/s", self.free.speed),
+                    slider(200.0..=4000.0, self.free.speed as f32, 50.0, Msg::FreeSpeed, Some(Msg::FreeSave), look),
+                    0.0,
+                    look,
+                ),
+                crate::widgets::slider_row(
+                    "Precise (hold A)",
+                    None,
+                    format!("{:.0}%", self.free.slow * 100.0),
+                    slider(0.05..=0.5, self.free.slow as f32, 0.01, Msg::FreeSlow, Some(Msg::FreeSave), look),
+                    0.0,
+                    look,
+                ),
+                crate::widgets::slider_row(
+                    "Faster (each of S, D, F held)",
+                    None,
+                    format!("×{:.1}", self.free.multiplier),
+                    slider(1.2..=4.0, self.free.multiplier as f32, 0.1, Msg::FreeMultiplier, Some(Msg::FreeSave), look),
+                    0.0,
+                    look,
+                ),
+                crate::widgets::slider_row(
+                    "Time to full speed",
+                    None,
+                    format!("{:.0} ms", self.free.ramp_ms),
+                    slider(0.0..=1000.0, self.free.ramp_ms as f32, 10.0, Msg::FreeRamp, Some(Msg::FreeSave), look),
+                    0.0,
+                    look,
+                ),
+            ],
+            look,
+        );
+        blocks.push(group("KEYBOARD POINTER · SUPER+ALT+H", free_card, look));
 
         let focus = FocusConfig::load(&ctx.store);
         let focus_summary = if focus.hover_focus {
