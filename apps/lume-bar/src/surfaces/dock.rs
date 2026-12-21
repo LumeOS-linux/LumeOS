@@ -121,8 +121,6 @@ const HIDE_MS: u64 = 300;
 /// How softly each icon's size follows the pointer: a time constant, in
 /// seconds.
 const GLASS_TAU: f32 = 0.042;
-/// The glass is where the pointer is, in logical pixels.
-const LENS_NEAR: f32 = 0.1;
 /// A press that moves this far drags the icon.
 const DRAG_AT: f32 = 6.0;
 /// Installed apps are read again at most this often, as the dock comes up.
@@ -244,9 +242,9 @@ struct Up {
     magnify: bool,
     /// ...and how open it is over each icon, on its way, since the last frame.
     glass: Vec<f32>,
-    /// Where it is along the dock: it follows the pointer as the icons do, or
-    /// the dock would slide ahead of their growth. Stays until it has closed.
-    lens: Option<f32>,
+    /// How far the plate has grown for the pointer (0 at rest, 1 its hover
+    /// size), on the same curve as the icons.
+    on: f32,
     glass_clock: FrameClock,
     pointer: Option<Point>,
     /// When the pointer last did anything here; None until it does (a dock
@@ -285,7 +283,7 @@ impl Up {
             slide,
             magnify: false,
             glass: Vec::new(),
-            lens: None,
+            on: 0.0,
             glass_clock: FrameClock::default(),
             pointer: None,
             seen: None,
@@ -467,7 +465,7 @@ impl Dock {
         up.pointer = None;
         up.magnify = false;
         up.glass.clear();
-        up.lens = None;
+        up.on = 0.0;
         up.glass_clock.stop();
     }
 
@@ -631,7 +629,7 @@ impl Dock {
         self.apps.iter().filter(|a| a.pinned).count()
     }
 
-    fn layout(&self, output: &str, lens: Option<(f32, &[f32])>) -> Layout {
+    fn layout(&self, output: &str, glass: Option<(f32, &[f32])>) -> Layout {
         let pinned = self.pinned();
         core::layout_with(
             pinned,
@@ -640,20 +638,18 @@ impl Dock {
             self.icon_size(),
             self.magnify_scale(),
             self.pixels(output),
-            lens,
+            glass,
         )
     }
 
     /// The icons where they are drawn now.
     fn layout_now(&self, up: &Up) -> Layout {
-        self.layout(&up.output, up.lens.map(|x| (x, up.glass.as_slice())))
+        self.layout(&up.output, Some((up.on, &up.glass)))
     }
 
-    /// Where the glass is heading along the dock, if it is wanted.
-    fn lens_to(&self, up: &Up) -> Option<f32> {
-        up.pointer
-            .filter(|_| up.magnify && self.cfg.magnify)
-            .map(|p| self.axis_coord(&up.output, p))
+    /// Whether the plate is heading for its hover size: the glass is wanted.
+    fn on_to(&self, up: &Up) -> f32 {
+        if up.magnify && self.cfg.magnify && up.pointer.is_some() { 1.0 } else { 0.0 }
     }
 
     /// Where lume-comp has to look for something to put glass behind. It finds
@@ -699,13 +695,13 @@ impl Dock {
         let to = self.glass_to(up);
         up.glass.len() != to.len()
             || up.glass.iter().zip(&to).any(|(at, to)| (at - to).abs() > 0.002)
-            || self.lens_to(up).is_some_and(|to| up.lens.is_none_or(|at| (at - to).abs() > LENS_NEAR))
+            || up.on != self.on_to(up)
     }
 
     /// The dock is not at rest: its icons go where they are told, between
     /// pixels too. Rounded one by one they tremble.
     fn lively(&self, up: &Up) -> bool {
-        up.drag.is_some() || (up.magnify && self.cfg.magnify) || up.glass.iter().any(|g| *g > 0.0)
+        up.drag.is_some() || (up.magnify && self.cfg.magnify) || up.on > 0.0 || up.glass.iter().any(|g| *g > 0.0)
     }
 
     /// The icon under the pointer. With a menu open the whole layer takes the
@@ -1878,7 +1874,7 @@ impl Overlay for Dock {
                 }
             });
             up.glass = self.glass_to(&up);
-            up.lens = self.lens_to(&up);
+            up.on = self.on_to(&up);
             demo = up;
             Some(&demo)
         } else {
@@ -1934,7 +1930,7 @@ impl Dock {
     /// Each icon's size follows the pointer by itself, so a quick pass
     /// swells them in a wave instead of carrying the bulge along.
     fn step(&mut self) {
-        let Some((to, lens)) = self.up.as_ref().map(|u| (self.glass_to(u), self.lens_to(u))) else { return };
+        let Some((to, on)) = self.up.as_ref().map(|u| (self.glass_to(u), self.on_to(u))) else { return };
         let still = self.still;
         let Some(up) = self.up.as_mut() else { return };
         let dt = up.glass_clock.step(Instant::now());
@@ -1949,17 +1945,25 @@ impl Dock {
                 *at = to;
             }
         }
-        up.lens = match (up.lens, lens) {
-            (Some(at), Some(to)) if !still && (at - to).abs() > LENS_NEAR => {
-                moving = true;
-                Some(at + (to - at) * k)
-            }
-            (_, Some(to)) => Some(to),
-            // It closes where it is.
-            (at, None) => at.filter(|_| up.glass.iter().any(|g| *g > 0.0)),
-        };
+        // The plate on the same curve as the icons, in and out: no overshoot.
+        up.on += (on - up.on) * k;
+        if (up.on - on).abs() > 0.002 {
+            moving = true;
+        } else {
+            up.on = on;
+        }
         if !moving {
             up.glass_clock.stop();
+        }
+        if trace::on() {
+            let Some(up) = self.up.as_ref() else { return };
+            let l = self.layout_now(up);
+            let pointer = up.pointer.map_or(f32::NAN, |p| self.axis_coord(&up.output, p));
+            let slots: Vec<String> = l.slots.iter().map(|s| format!("{:.3}+{:.3}", s.x, s.size)).collect();
+            trace::mark(format_args!("{pointer:.3} {:.3} {:.3} {:.3} {}", l.x, l.width, self.plate_h(), slots.join(" ")));
+            if !moving {
+                trace::flush();
+            }
         }
     }
 
@@ -3042,6 +3046,44 @@ fn glass_span(start: f32, len: f32) -> (f32, f32) {
     let from = ((start - 1.0) / STEP).floor() * STEP;
     let to = ((start + len + 1.0) / STEP).ceil() * STEP;
     (from.max(0.0), to - from.max(0.0))
+}
+
+/// The dock's frames, off unless LUME_DOCK_TRACE names a file: for each step
+/// of the glass, the pointer along the dock, the plate (left edge, width,
+/// height) and each icon (left edge + size). Written out (appended) once the glass rests,
+/// so the frames themselves do no I/O.
+mod trace {
+    use std::io::Write;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::Instant;
+
+    static PATH: LazyLock<Option<String>> =
+        LazyLock::new(|| std::env::var("LUME_DOCK_TRACE").ok().filter(|p| !p.is_empty()));
+    static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
+    static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub(super) fn on() -> bool {
+        PATH.is_some()
+    }
+
+    pub(super) fn mark(rest: std::fmt::Arguments<'_>) {
+        let ms = ORIGIN.elapsed().as_secs_f64() * 1000.0;
+        if let Ok(mut log) = LOG.lock() {
+            log.push(format!("{ms:.3} {rest}\n"));
+        }
+    }
+
+    pub(super) fn flush() {
+        let Some(path) = PATH.as_ref() else { return };
+        let Ok(mut log) = LOG.lock() else { return };
+        if log.is_empty() {
+            return;
+        }
+        let text: String = log.drain(..).collect();
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = file.write_all(text.as_bytes());
+        }
+    }
 }
 
 #[cfg(test)]

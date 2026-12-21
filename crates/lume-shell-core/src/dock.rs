@@ -755,11 +755,19 @@ pub const PAD_X: f32 = 12.0;
 /// The room the separator takes, its line in the middle.
 pub const SEPARATOR: f32 = 17.0;
 // The owner's pick, "macOS" in docs/laboratorio-de-animacoes.html.
-/// How far the magnifying glass reaches on each side: from the pointer to
-/// an icon's centre, in pixels.
-const REACH: f32 = 150.0;
+/// How far the magnifying glass reaches on each side, from the pointer to an
+/// icon's centre, in icons (one and a gap): the owner's macOS reference,
+/// 21/12, where the icons one, two and three away from the one under the
+/// pointer grow 0.89, 0.5 and about 0.06 of what it grows.
+const REACH: f32 = 3.75;
 /// How much the icon under the pointer grows.
 pub const MAGNIFY: f32 = 0.7;
+/// The narrowest the glass makes a gap between two icons, ...
+const GAP_MIN: f32 = 2.0;
+/// ... the room across the separator (its line in the middle), ...
+const SEPARATOR_MIN: f32 = 9.0;
+/// ... and between an icon at an end and the plate's edge.
+const PAD_MIN: f32 = 4.0;
 
 /// One icon: its left edge and its size.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -782,8 +790,12 @@ pub struct Layout {
 
 /// How open the magnifying glass is over each icon (0 to 1), the pointer at `x`.
 pub fn glass(pinned: usize, others: usize, room: f32, icon: f32, x: f32) -> Vec<f32> {
-    let flat = layout(pinned, others, room, icon, None);
-    let reach = REACH;
+    glass_over(&layout(pinned, others, room, icon, None), x)
+}
+
+/// [`glass`] over the icons of a flat layout.
+fn glass_over(flat: &Layout, x: f32) -> Vec<f32> {
+    let reach = REACH * (flat.icon + GAP);
     let bell = |s: &Slot| {
         let d = (x - (s.x + s.size / 2.0)).abs() / reach;
         if d < 1.0 { 0.5 * (1.0 + (std::f32::consts::PI * d).cos()) } else { 0.0 }
@@ -791,17 +803,30 @@ pub fn glass(pinned: usize, others: usize, room: f32, icon: f32, x: f32) -> Vec<
     flat.slots.iter().map(bell).collect()
 }
 
-/// `pinned` and `others` icons centred in `room`. `lens` is the pointer's x
-/// and how open the glass is over each icon ([`glass`], or on its way there).
-/// The point of the dock under the pointer stays under it: the icons grow
-/// away from it, to both sides.
-pub fn layout(pinned: usize, others: usize, room: f32, icon: f32, lens: Option<(f32, &[f32])>) -> Layout {
-    layout_with(pinned, others, room, icon, MAGNIFY, 1.0, lens)
+/// `pinned` and `others` icons centred in `room`. `glass` is how far the
+/// pointer is on the dock (0 to 1, on its way in or out) and how open the
+/// magnifying glass is over each icon ([`glass`], or on its way there).
+///
+/// The plate has two widths (the owner, 21/12: "the first hover widens it,
+/// then it does not change until the hover goes"; his macOS reference: wider,
+/// as tall): at rest, and with the pointer on the dock, wider about its centre
+/// by what the glass grows at most along the middle of the dock
+/// ([`hover_room`]). Coming and going it passes from one to the other; while
+/// the pointer is on the dock it does not change at all, wherever the pointer
+/// is, the ends too. Only the icons fit
+/// themselves in it: they grow upwards from where they rest, and where two
+/// grown ones would come closer than [`GAP_MIN`] they are moved apart, as
+/// little as that takes and inside the plate ([`spread`]); an icon with room
+/// to spare does not move. Before, the plate was as wide as what the glass
+/// grew right there, so it changed under the pointer near the ends, and what
+/// grew on the pointer's left pushed every icon away from it back and forth.
+pub fn layout(pinned: usize, others: usize, room: f32, icon: f32, glass: Option<(f32, &[f32])>) -> Layout {
+    layout_with(pinned, others, room, icon, MAGNIFY, 1.0, glass)
 }
 
 /// [`layout`] for a display of `px` pixels per logical one. With no icon
 /// grown everything is on whole pixels, so nothing moves when the dock comes
-/// to rest.
+/// to rest; the plate stays on whole pixels on the pointer's way in and out.
 pub fn layout_with(
     pinned: usize,
     others: usize,
@@ -809,7 +834,7 @@ pub fn layout_with(
     icon: f32,
     magnify: f32,
     px: f32,
-    lens: Option<(f32, &[f32])>,
+    glass: Option<(f32, &[f32])>,
 ) -> Layout {
     let n = pinned + others;
     if n == 0 {
@@ -819,34 +844,96 @@ pub fn layout_with(
     let fixed = PAD_X * 2.0 + GAP * (n - 1) as f32 + if split { SEPARATOR } else { 0.0 };
     // Too many apps for the screen: smaller icons.
     let icon = icon.min(((room - 32.0 - fixed) / n as f32).floor()).max(16.0);
-    let width = fixed + icon * n as f32;
+    let magnify = magnify.max(0.0);
     let whole = |x: f32| (x * px).round() / px;
+    let width = fixed + icon * n as f32;
     let left = whole((room - width) / 2.0);
 
     let base = |i: usize| {
         whole(left + PAD_X + i as f32 * (icon + GAP) + if split && i >= pinned { SEPARATOR } else { 0.0 })
     };
-    let grow = |i: usize| match lens {
-        Some((_, open)) => icon * magnify.max(0.0) * open.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0),
-        None => 0.0,
+    let rest: Vec<f32> = (0..n).map(|i| base(i) + icon / 2.0).collect();
+    let (on, open) = glass.unwrap_or((0.0, &[]));
+    let wider = hover_room(n, icon, magnify, px) * on.clamp(0.0, 1.0);
+    let grow: Vec<f32> =
+        (0..n).map(|i| icon * magnify * open.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0)).collect();
+    // All the room there is to grow into, the plate as it is now.
+    let slack = (GAP - GAP_MIN) * (n - 1) as f32
+        + if split { SEPARATOR - SEPARATOR_MIN } else { 0.0 }
+        + (PAD_X - PAD_MIN) * 2.0
+        + wider;
+    let total: f32 = grow.iter().sum();
+    // More than that (only half way in or out): every icon a little less.
+    let fit = if total > slack { slack / total } else { 1.0 };
+    let sizes: Vec<f32> = grow.iter().map(|g| icon + g * fit).collect();
+    let gaps: Vec<f32> =
+        (1..n).map(|i| GAP_MIN + if split && i == pinned { SEPARATOR_MIN } else { 0.0 }).collect();
+    let (x, width) = (left - wider / 2.0, width + wider);
+    let centres = spread(&rest, &sizes, &gaps, (x + PAD_MIN, x + width - PAD_MIN));
+    let slots: Vec<Slot> = centres.iter().zip(&sizes).map(|(c, s)| Slot { x: c - s / 2.0, size: *s }).collect();
+    // The separator's line keeps to the middle of the room between its icons.
+    let separator = split.then(|| {
+        let (a, b) = (pinned - 1, pinned);
+        let now = (slots[a].x + slots[a].size + slots[b].x) / 2.0;
+        let then = (base(a) + icon + base(b)) / 2.0;
+        whole(base(b) - (GAP + SEPARATOR) / 2.0) + now - then
+    });
+    Layout { x, width, icon, slots, separator }
+}
+
+/// How much wider the plate is with the pointer on the dock: what the glass
+/// grows at most, its middle over an icon or a gap (where its sum peaks), in
+/// whole pixels on each side.
+pub fn hover_room(n: usize, icon: f32, magnify: f32, px: f32) -> f32 {
+    let pitch = icon + GAP;
+    let row = Layout {
+        icon,
+        slots: (0..n).map(|i| Slot { x: i as f32 * pitch, size: 0.0 }).collect(),
+        ..Layout::default()
     };
-    // What grows on the pointer's left pushes the dock's left edge out.
-    let before: f32 = match lens {
-        Some((x, _)) => (0..n).map(|i| grow(i) * ((x - base(i)) / icon).clamp(0.0, 1.0)).sum(),
-        None => 0.0,
-    };
-    let total: f32 = (0..n).map(grow).sum();
-    let mut pushed = -before;
-    let mut slots = Vec::with_capacity(n);
-    let mut separator = None;
-    for i in 0..n {
-        if split && i == pinned {
-            separator = Some(whole(base(i) - (GAP + SEPARATOR) / 2.0) + pushed);
-        }
-        slots.push(Slot { x: base(i) + pushed, size: icon + grow(i) });
-        pushed += grow(i);
+    let most = (0..2 * n).map(|k| glass_over(&row, k as f32 * pitch / 2.0).iter().sum::<f32>()).fold(0.0, f32::max);
+    (icon * magnify.max(0.0) * most * px / 2.0).ceil() * 2.0 / px
+}
+
+/// Where the icons' centres go when they have `sizes`: as near `rest` as can
+/// be with `gaps[i]` between icons `i` and `i + 1`, and inside `bounds`. The
+/// least move there is (pool adjacent violators, on the centres less the
+/// room the icons before them need), so it changes smoothly with the sizes;
+/// an icon its neighbours leave room for stays exactly where it rests.
+fn spread(rest: &[f32], sizes: &[f32], gaps: &[f32], bounds: (f32, f32)) -> Vec<f32> {
+    let n = rest.len();
+    // The room the icons before each one need, from the first one's centre.
+    let mut need = vec![0.0f32; n];
+    for i in 1..n {
+        need[i] = need[i - 1] + (sizes[i - 1] + sizes[i]) / 2.0 + gaps[i - 1];
     }
-    Layout { x: left - before, width: width + total, icon, slots, separator }
+    // Pooled: (sum, count, first index).
+    let mut pools: Vec<(f32, usize, usize)> = Vec::with_capacity(n);
+    for i in 0..n {
+        pools.push((rest[i] - need[i], 1, i));
+        while pools.len() > 1 {
+            let (s1, c1, _) = pools[pools.len() - 1];
+            let (s0, c0, _) = pools[pools.len() - 2];
+            if s0 / c0 as f32 <= s1 / c1 as f32 {
+                break;
+            }
+            pools.pop();
+            let last = pools.len() - 1;
+            pools[last].0 += s1;
+            pools[last].1 += c1;
+        }
+    }
+    let lo = bounds.0 + sizes[0] / 2.0;
+    let hi = bounds.1 - sizes[n - 1] / 2.0 - need[n - 1];
+    let mut centres = vec![0.0; n];
+    for &(sum, count, first) in &pools {
+        let at = sum / count as f32;
+        let held = if lo <= hi { at.clamp(lo, hi) } else { (lo + hi) / 2.0 };
+        for i in first..first + count {
+            centres[i] = if count == 1 && held == at { rest[i] } else { held + need[i] };
+        }
+    }
+    centres
 }
 
 impl Layout {
@@ -959,7 +1046,10 @@ mod tests {
             for room in [1920.0, 2560.0, 1707.0] {
                 let l = layout_with(3, 4, room, 47.0, MAGNIFY, px, None);
                 let open = vec![0.0; 7];
-                assert_eq!(l, layout_with(3, 4, room, 47.0, MAGNIFY, px, Some((900.3, &open))), "the glass closed");
+                assert_eq!(l, layout_with(3, 4, room, 47.0, MAGNIFY, px, Some((0.0, &open))), "the glass closed");
+                // Wider with the pointer on it, its left edge still on a whole pixel.
+                let on = layout_with(3, 4, room, 47.0, MAGNIFY, px, Some((1.0, &open)));
+                assert!((on.x * px - (on.x * px).round()).abs() < 1e-2, "{} at {px}", on.x);
                 let edges = l.slots.iter().map(|s| s.x).chain([l.x]).chain(l.separator);
                 for x in edges {
                     assert!((x * px - (x * px).round()).abs() < 1e-2, "{x} at {px}");
@@ -969,24 +1059,97 @@ mod tests {
     }
 
     #[test]
-    fn the_glass_keeps_the_point_under_the_pointer() {
+    fn the_glass_grows_the_icon_under_the_pointer() {
         let flat = layout(3, 3, 1000.0, 48.0, None);
         for i in 0..6 {
-            let x = flat.slots[i].x + 12.0;
-            let open = glass(3, 3, 1000.0, 48.0, x);
-            // Half way there too.
-            let half: Vec<f32> = open.iter().map(|o| o / 2.0).collect();
-            assert_eq!(layout(3, 3, 1000.0, 48.0, Some((x, &half))).at(x), Some(i));
-            let l = layout(3, 3, 1000.0, 48.0, Some((x, &open)));
-            assert_eq!(l.at(x), Some(i));
-            let s = l.slots[i];
-            assert!(((x - s.x) / s.size - 0.25).abs() < 0.01, "icon {i}");
-            assert!(l.slots.iter().all(|s| s.size <= 48.0 * (1.0 + MAGNIFY) + 0.01));
-            assert!(l.slots.windows(2).all(|w| w[1].x >= w[0].x + w[0].size + GAP - 0.01));
+            for at in [4.0, 12.0, 24.0, 36.0, 44.0] {
+                let x = flat.slots[i].x + at;
+                let open = glass(3, 3, 1000.0, 48.0, x);
+                // Half way there too.
+                let half: Vec<f32> = open.iter().map(|o| o / 2.0).collect();
+                for (on, open) in [(0.5, &half), (1.0, &open)] {
+                    let l = layout(3, 3, 1000.0, 48.0, Some((on, open)));
+                    // Its neighbours make room, so near its sides the pointer can be over one of them.
+                    let under = l.at(x).expect("over an icon");
+                    assert!(under.abs_diff(i) <= 1, "icon {i}, {at} px in: {under}");
+                    if at == 24.0 {
+                        assert_eq!(under, i, "icon {i}, in its middle");
+                    }
+                    assert!(l.slots.iter().all(|s| s.size <= 48.0 * (1.0 + MAGNIFY) + 0.01));
+                    assert!(l.slots.windows(2).all(|w| w[1].x >= w[0].x + w[0].size + GAP_MIN - 0.01));
+                }
+            }
         }
         let x = flat.slots[2].x + 24.0;
-        let centre = layout(3, 3, 1000.0, 48.0, Some((x, &glass(3, 3, 1000.0, 48.0, x))));
+        let centre = layout(3, 3, 1000.0, 48.0, Some((1.0, &glass(3, 3, 1000.0, 48.0, x))));
         assert!((centre.slots[2].size - 48.0 * (1.0 + MAGNIFY)).abs() < 0.01);
+    }
+
+    /// The owner, 21/12: "the first hover widens it, then it does not change
+    /// until the hover goes". With the pointer anywhere on the dock, the ends
+    /// too, and the glass all or part of the way open over it, the plate is the
+    /// same rectangle, the hover width, whatever the size and the glass; the
+    /// icons stay inside it and do not run into each other.
+    #[test]
+    fn the_plate_has_one_width_under_the_pointer() {
+        for (icon, magnify) in [(38.0, 0.25), (48.0, 0.25), (48.0, MAGNIFY), (64.0, 1.0), (36.0, 0.1)] {
+            for (pinned, others) in [(7, 6), (10, 0), (3, 1), (1, 0)] {
+                for px in [1.0, 1.5] {
+                    let flat = layout_with(pinned, others, 1920.0, icon, magnify, px, None);
+                    let wider = hover_room(pinned + others, icon, magnify, px);
+                    let hover = (flat.x - wider / 2.0, flat.width + wider);
+                    let (first, last) = (flat.slots[0].x, flat.slots[pinned + others - 1].x + icon);
+                    let mut x = first - 60.0;
+                    while x <= last + 60.0 {
+                        let open = glass_over(&flat, x);
+                        for k in [0.0f32, 0.1, 0.5, 1.0] {
+                            let part: Vec<f32> = open.iter().map(|o| o * k).collect();
+                            let l = layout_with(pinned, others, 1920.0, icon, magnify, px, Some((1.0, &part)));
+                            assert_eq!((l.x, l.width), hover, "{icon} {magnify} at {x}");
+                            let (a, z) = (l.slots[0], l.slots[l.slots.len() - 1]);
+                            assert!(a.x >= l.x + PAD_MIN - 0.01 && z.x + z.size <= l.x + l.width - PAD_MIN + 0.01);
+                            assert!(l.slots.windows(2).all(|w| w[1].x >= w[0].x + w[0].size + GAP_MIN - 0.01));
+                        }
+                        x += 3.0;
+                    }
+                    // Coming in, half way: in between; at rest: the rest width.
+                    let half = layout_with(pinned, others, 1920.0, icon, magnify, px, Some((0.5, &[])));
+                    assert!(half.width >= flat.width && half.width <= hover.1);
+                    assert_eq!(layout_with(pinned, others, 1920.0, icon, magnify, px, Some((0.0, &[]))), flat);
+                }
+            }
+        }
+    }
+
+    /// The owner, 21/12: "on macOS only what I pass the pointer over moves,
+    /// the rest is still". The pointer walks a quarter of a pixel a frame
+    /// along the middle of the dock, with his icons and glass: an icon the
+    /// glass does not reach does not move at all, and the ones it does move
+    /// a little and smoothly.
+    #[test]
+    fn icons_away_from_the_pointer_stay_still() {
+        let (pinned, others, room, icon) = (10, 7, 1920.0, 38.0);
+        // His glass before and since 21/12.
+        for (magnify, px) in [(0.25, 1.0), (0.25, 1.5), (0.35, 1.0), (0.35, 1.5)] {
+            let flat = layout_with(pinned, others, room, icon, magnify, px, None);
+            let (from, to) = (flat.slots[6].x, flat.slots[8].x + icon);
+            let walk: Vec<(f32, Layout)> = (0..)
+                .map(|k| from + k as f32 * 0.25)
+                .take_while(|&x| x <= to)
+                .map(|x| (x, layout_with(pinned, others, room, icon, magnify, px, Some((1.0, &glass_over(&flat, x))))))
+                .collect();
+            let mut away = 0;
+            for i in 0..pinned + others {
+                let c = flat.slots[i].x + icon / 2.0;
+                if walk.iter().all(|(x, _)| (c - x).abs() >= REACH * (icon + GAP)) {
+                    away += 1;
+                    assert!(walk.iter().all(|(_, l)| l.slots[i] == flat.slots[i]), "icon {i} moved at {px}");
+                }
+                let step = walk.windows(2).map(|w| (w[1].1.slots[i].x - w[0].1.slots[i].x).abs()).fold(0.0, f32::max);
+                assert!(step < 0.2, "icon {i} jumped {step} px in a frame at {px}");
+            }
+            assert!(away >= 4, "{away}");
+        }
     }
 
     #[test]
