@@ -37,11 +37,32 @@ use cosmic::widget::{self, container, image, mouse_area, svg};
 use cosmic::{Application, Element, executor};
 
 use backend::{BackendTx, Response, Row};
-use lume_ui::palette::FrameColors;
+use lume_ui::palette::{FrameColors, Palette, PopupGlass};
 
 /// lume-comp closes this namespace on a press outside of it (`lume::dismiss`):
 /// renaming it breaks clicking outside.
 const NAMESPACE: &str = "lume_launcher_rs";
+
+/// Whether the session's compositor is lume-comp, which tells the tones.
+static IS_LUME_COMP: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp);
+
+/// lume-comp's tone of the card (F70): as the launcher connects, then as it
+/// changes. Only this namespace's are the launcher's.
+fn popup_tone_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
+    cosmic::iced::stream::channel(8, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let mut news = lume_wm::lume_comp::subscribe_popup_tones();
+        while let Some(news) = news.recv().await {
+            if matches!(&news, lume_wm::ToneNews::Tone(tone) if tone.namespace != NAMESPACE) {
+                continue;
+            }
+            if out.send(Message::ToneNews(news)).await.is_err() {
+                return;
+            }
+        }
+    })
+}
 
 // Exact Raycast macOS Tahoe geometry (measured 1:1 from Raycast v2 / macOS Tahoe):
 // 750 × 475 px window, 27 px concentric outer squircle (9 px inset + 18 px pill radius),
@@ -281,6 +302,9 @@ struct Launcher {
     icons_pending: std::collections::HashSet<String>,
     icons_failed: std::collections::HashSet<String>,
     look: Look,
+    /// The shell's palette the look comes from: with the popups' material
+    /// (F70) when Settings and lume-comp have it, for [`Launcher::look`].
+    palette: Palette,
     stats: bool,
     focused: bool,
     surface_focused: bool,
@@ -693,6 +717,8 @@ struct SelectionPlate {
     bg: Color,
     edge: Color,
     shadow: Color,
+    /// On the popups' material (F70): a bubble of its glass instead.
+    relief: Option<lume_ui::relief::Relief>,
 }
 
 impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for SelectionPlate {
@@ -751,15 +777,15 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Selec
             return;
         }
         let origin = layout.bounds().position();
+        let bounds = Rectangle { x: origin.x, y: origin.y + plate_screen_y, width: self.width, height: self.height };
+        if let Some(relief) = &self.relief {
+            lume_ui::relief::draw(renderer, bounds, PLATE_RADIUS, relief, s);
+            return;
+        }
         renderer.fill_quad(
             cosmic::iced::core::renderer::Quad {
-                bounds: Rectangle {
-                    x: origin.x,
-                    y: origin.y + plate_screen_y,
-                    width: self.width,
-                    height: self.height,
-                },
-                border: Border { radius: 12.0.into(), width: 1.0, color: self.edge },
+                bounds,
+                border: Border { radius: PLATE_RADIUS.into(), width: 1.0, color: self.edge },
                 shadow: Shadow { color: self.shadow, offset: Vector::new(0.0, 3.0), blur_radius: 12.0 },
                 snap: true,
                 ..cosmic::iced::core::renderer::Quad::default()
@@ -768,6 +794,9 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Selec
         );
     }
 }
+
+/// The selection plate's corners.
+const PLATE_RADIUS: f32 = 12.0;
 
 const OVERSCAN_ROWS: usize = 10;
 const OVERSCAN_PX: f32 = ROW_H * OVERSCAN_ROWS as f32;
@@ -1397,11 +1426,62 @@ struct Look {
     pill_fill: Color,
     pill_edge: Color,
     pill_shadow: Color,
+    /// The popups' material (F70), at the card's tone: None off it.
+    glass: Option<PopupGlass>,
+}
+
+/// The shell's palette from `inputs`, with the popups' material when on.
+fn palette_of(inputs: &lume_ui::theme::Inputs) -> Palette {
+    Palette::new_with_blur(inputs.dark, inputs.accent, inputs.shell_opacity, inputs.blur_enabled)
+        .with_popup_material(inputs.popup_opacity)
 }
 
 impl Look {
-    fn read() -> Look {
-        let inputs = lume_ui::theme::read();
+    /// The card on the popups' material (F70): `p` is the shell's palette at
+    /// the card's tone (`tone::look_for`). Its gray at Popup transparency, the
+    /// material's ink, rules and veils; the selected row, the keycaps and the
+    /// pills are bubbles of the same glass.
+    fn glass(p: &Palette) -> Option<Look> {
+        let g = p.glass?;
+        Some(Look {
+            dark: p.dark,
+            accent: p.accent,
+            plate: p.card.bg,
+            fg: p.fg,
+            sub: p.fg_subtle,
+            section: p.fg_subtle,
+            kind: p.fg_subtle,
+            selection: g.bubble.fill[0],
+            selection_edge: g.bubble.ring,
+            selection_shadow: g.contact[0].color,
+            header_rule: g.divider,
+            hover: g.hover,
+            shadow: g.contact[0].color,
+            glyph_bg: g.disc.fill[1],
+            frame: p.card.frame,
+            pop_frame: p.card.frame,
+            kbd_bg: g.bubble.fill[1],
+            kbd_border: g.bubble.ring,
+            kbd_fg: p.fg_subtle,
+            pop_bg: p.card.bg,
+            pop_divider: g.separator,
+            pill_fill: g.bubble.fill[1],
+            pill_edge: g.bubble.ring,
+            pill_shadow: g.contact[0].color,
+            glass: Some(g),
+        })
+    }
+
+    /// The card's shadows: the material's two short contact ones on it, the
+    /// wide one off it (`offset` down, `blur` wide).
+    fn shadows(&self, offset: f32, blur: f32) -> (Shadow, Option<Shadow>) {
+        match self.glass {
+            Some(g) => (g.contact[0], Some(g.contact[1])),
+            None => (Shadow { color: self.shadow, offset: Vector::new(0.0, offset), blur_radius: blur }, None),
+        }
+    }
+
+    fn read(inputs: &lume_ui::theme::Inputs) -> Look {
         let accent = inputs.accent;
         let dark = inputs.dark;
         let alpha = lume_ui::palette::popup_alpha(inputs.shell_opacity, inputs.blur_enabled);
@@ -1438,6 +1518,7 @@ impl Look {
                 pill_fill: Color::from_rgba(0.141, 0.161, 0.204, pill_alpha),
                 pill_edge: w(0.16),
                 pill_shadow: Color::from_rgba(0.0, 0.0, 0.0, 0.46),
+                glass: None,
             }
         } else {
             let plate = Color::from_rgba(0.953, 0.961, 0.973, alpha); // #F3F5F8 Tahoe Light canvas so pure white selection card pops with depth
@@ -1469,6 +1550,7 @@ impl Look {
                 pill_fill: Color::from_rgba(1.0, 1.0, 1.0, pill_alpha),
                 pill_edge: light_border,
                 pill_shadow: Color::from_rgba(0.059, 0.090, 0.165, 0.14),
+                glass: None,
             }
         }
     }
@@ -1510,6 +1592,9 @@ enum Message {
     Dismiss,
     Nop,
     Frame,
+    ToneNews(lume_wm::ToneNews),
+    /// A frame of the card turning from one tone to the other.
+    ToneFrame,
 }
 
 impl Application for Launcher {
@@ -1528,6 +1613,7 @@ impl Application for Launcher {
 
     fn init(core: Core, open_at_boot: bool) -> (Self, Task<Message>) {
         let animations_enabled = lume_ui::anim::shell_animations();
+        let inputs = lume_ui::theme::read();
         (
             Self {
                 core,
@@ -1553,7 +1639,8 @@ impl Application for Launcher {
                 icons: HashMap::new(),
                 icons_pending: Default::default(),
                 icons_failed: Default::default(),
-                look: Look::read(),
+                look: Look::read(&inputs),
+                palette: palette_of(&inputs),
                 stats: std::env::var_os("LUME_LAUNCHER_STATS").is_some(),
                 focused: false,
                 surface_focused: false,
@@ -1593,6 +1680,13 @@ impl Application for Launcher {
                 Subscription::none()
             },
             lume_ui::theme::subscription().map(|_| Message::ThemeChanged),
+            if *IS_LUME_COMP { Subscription::run(popup_tone_stream) } else { Subscription::none() },
+            // The card turning to another tone draws every frame of its 150 ms.
+            if is_open && lume_ui::tone::turning() {
+                lume_ui::anim::frames().map(|_| Message::ToneFrame)
+            } else {
+                Subscription::none()
+            },
             Subscription::run(backend::ipc_server),
             Subscription::run(backend::worker),
             if self.window.is_some() && !self.window_drawn {
@@ -1644,7 +1738,7 @@ impl Application for Launcher {
     }
 
     fn system_theme_update(&mut self, keys: &[&'static str], new: &cosmic::cosmic_theme::Theme) -> Task<Message> {
-        self.look = Look::read();
+        self.read_look();
         if keys.contains(&"icon_theme") && !new.icon_theme.is_empty() {
             self.send_icon_theme(&new.icon_theme);
         }
@@ -1652,15 +1746,15 @@ impl Application for Launcher {
     }
 
     fn system_theme_mode_update(&mut self, _keys: &[&'static str], _new: &cosmic::cosmic_theme::ThemeMode) -> Task<Message> {
-        self.look = Look::read();
+        self.read_look();
         Task::none()
     }
 
     fn style(&self) -> Option<cosmic::iced::theme::Style> {
         Some(cosmic::iced::theme::Style {
             background_color: Color::TRANSPARENT,
-            text_color: self.look.fg,
-            icon_color: self.look.fg,
+            text_color: self.look().fg,
+            icon_color: self.look().fg,
         })
     }
 
@@ -2042,7 +2136,7 @@ impl Application for Launcher {
             }
             Message::DecodeIcons => self.decode_missing_icons(),
             Message::ThemeChanged => {
-                self.look = Look::read();
+                self.read_look();
                 self.animations_enabled = lume_ui::anim::shell_animations();
                 self.scroll_anim.set_enabled(self.animations_enabled);
                 self.plate_anim.set_enabled(self.animations_enabled);
@@ -2061,6 +2155,24 @@ impl Application for Launcher {
                 }
             }
             Message::WarmDone => self.finish_warm_up(),
+            // The card's tone, as lume-comp measures what is behind it (F70).
+            Message::ToneNews(lume_wm::ToneNews::Tone(tone)) => {
+                lume_ui::tone::set(&tone.namespace, tone.dark, Duration::from_millis(tone.fade_ms));
+                Task::none()
+            }
+            // lume-comp came or went: whether it has the material, and every
+            // tone told again. Only once it has it is the approved opacity
+            // written where settings.json has none yet (as the bar does).
+            Message::ToneNews(lume_wm::ToneNews::Material(has)) => {
+                lume_ui::tone::forget_all();
+                lume_ui::tone::confirm(has);
+                if has && lume_shell_core::popup_glass::seed(&lume_settings_core::store::default_path()) {
+                    eprintln!("[lume-launcher-ui] popup material on");
+                }
+                self.read_look();
+                Task::none()
+            }
+            Message::ToneFrame => Task::none(),
             Message::WindowDrawn(id) => {
                 if self.window == Some(id) {
                     self.window_drawn = true;
@@ -2078,7 +2190,7 @@ impl Application for Launcher {
         if Some(id) != self.window {
             return widget::Space::new().into();
         }
-        let look = self.look;
+        let look = self.look();
 
         // ── 1. HEADER (62 px, seamless — zero bottom divider) ──────────────
         let leading: Element<'_, Message> = if self.mode == Mode::Apps {
@@ -2146,6 +2258,10 @@ impl Application for Launcher {
             .font(cosmic::iced::Font { weight: lume_ui::text::WEIGHT_ROW, ..cosmic::font::default() })
             .padding(0)
             .width(Length::Fill);
+        // On the popups' material the field writes in its ink, at the card's
+        // tone (libcosmic's takes the system theme's, and paints a plate
+        // under the pointer).
+        let input = if look.glass.is_some() { input.style(glass_input(look)) } else { input };
 
         let right_hint: Element<'_, Message> = if !self.query.is_empty() {
             let sub = look.sub;
@@ -2260,6 +2376,7 @@ impl Application for Launcher {
                         bg: look.selection,
                         edge: look.selection_edge,
                         shadow: look.selection_shadow,
+                        relief: look.glass.map(|g| g.bubble),
                     }),
                 );
             }
@@ -2485,6 +2602,7 @@ impl Application for Launcher {
             .height(CARD_H)
             .clip(true);
 
+        let (shadow, also) = look.shadows(14.0, 28.0);
         let card = lume_ui::frame::framed(
             container(card_inner).width(CARD_W).height(CARD_H).class(cosmic::style::Container::Custom(Box::new(
                 move |_| container::Style { text_color: Some(look.fg), icon_color: Some(look.fg), ..Default::default() },
@@ -2492,8 +2610,12 @@ impl Application for Launcher {
             look.plate,
             RADIUS_OUTER,
             look.frame,
-            Shadow { color: look.shadow, offset: Vector::new(0.0, 14.0), blur_radius: 28.0 },
+            shadow,
         );
+        let card = match also {
+            Some(also) => card.and_shadow(also),
+            None => card,
+        };
 
         let animated_card: Element<'_, Message> = Element::new(LauncherMotion {
             content: mouse_area(card).on_press(Message::Nop).into(),
@@ -2510,6 +2632,34 @@ impl Application for Launcher {
         )
         .on_press(Message::Dismiss)
         .into()
+    }
+}
+
+/// The search field on the popups' material: bare on the card, its text,
+/// placeholder and selection the material's.
+fn glass_input(look: Look) -> cosmic::theme::TextInput {
+    let (fg, hint, accent) = (look.fg, look.sub, look.accent);
+    let state = move || {
+        Box::new(move |_: &cosmic::Theme| cosmic::widget::text_input::Appearance {
+            background: Color::TRANSPARENT.into(),
+            border_radius: 0.0.into(),
+            border_width: 0.0,
+            border_offset: None,
+            border_color: Color::TRANSPARENT,
+            icon_color: None,
+            text_color: Some(fg),
+            placeholder_color: hint,
+            selected_text_color: Color::WHITE,
+            selected_fill: accent,
+            label_color: fg,
+        }) as Box<dyn Fn(&cosmic::Theme) -> cosmic::widget::text_input::Appearance>
+    };
+    cosmic::theme::TextInput::Custom {
+        active: state(),
+        error: state(),
+        hovered: state(),
+        focused: state(),
+        disabled: state(),
     }
 }
 
@@ -2979,6 +3129,20 @@ impl Launcher {
         }
     }
 
+    /// The theme, the accent, the opacities and the popups' material, read
+    /// again.
+    fn read_look(&mut self) {
+        let inputs = lume_ui::theme::read();
+        self.look = Look::read(&inputs);
+        self.palette = palette_of(&inputs);
+    }
+
+    /// The card's look now: of the popups' material at its tone (F70) when
+    /// it is on, else the launcher's own.
+    fn look(&self) -> Look {
+        lume_ui::tone::look_for(NAMESPACE, &self.palette).and_then(|p| Look::glass(&p)).unwrap_or(self.look)
+    }
+
     fn hide(&mut self) -> Task<Message> {
         self.open_at_boot = false;
         if self.window.is_none() {
@@ -3016,6 +3180,9 @@ impl Launcher {
         if should_refresh {
             self.send_query();
         }
+        // Its layer gone, it opens again in the shell's tone until lume-comp
+        // measures it again, as lume-comp's glass does.
+        lume_ui::tone::forget(NAMESPACE);
         destroy_layer_surface(id)
     }
 
@@ -3404,15 +3571,13 @@ impl Launcher {
 }
 
 fn popover_shell<'a>(content: Element<'a, Message>, width: f32, look: Look) -> Element<'a, Message> {
-    mouse_area(lume_ui::frame::framed(
-        container(content).width(width),
-        look.pop_bg,
-        POPOVER_RADIUS,
-        look.pop_frame,
-        Shadow { color: look.shadow, offset: Vector::new(0.0, 12.0), blur_radius: 26.0 },
-    ))
-    .on_press(Message::Nop)
-    .into()
+    let (shadow, also) = look.shadows(12.0, 26.0);
+    let card = lume_ui::frame::framed(container(content).width(width), look.pop_bg, POPOVER_RADIUS, look.pop_frame, shadow);
+    let card = match also {
+        Some(also) => card.and_shadow(also),
+        None => card,
+    };
+    mouse_area(card).on_press(Message::Nop).into()
 }
 
 /// Evaluates simple Spotlight arithmetic expressions (`+ - * / ()`), returning a
@@ -3611,6 +3776,38 @@ mod tests {
         fn drop(&mut self) {
             cosmic::iced::widget::scroll_motion::set_test_clock(None);
         }
+    }
+
+    /// F70: off the popups' material the card keeps its own look; on it,
+    /// the material's gray at Popup transparency, its ink at the card's tone
+    /// and the selection a bubble of the glass, with short contact shadows.
+    #[test]
+    fn the_card_is_of_the_material_only_when_it_is_on() {
+        let accent = Color::from_rgb8(0x3E, 0x86, 0xBE);
+        let inputs = lume_ui::theme::Inputs {
+            dark: false,
+            accent,
+            shell_opacity: 1.0,
+            blur_enabled: true,
+            popup_opacity: None,
+        };
+        let off = palette_of(&inputs);
+        assert!(lume_ui::tone::look_for(NAMESPACE, &off).is_none());
+        assert!(Look::glass(&off).is_none());
+        assert!(Look::read(&inputs).glass.is_none());
+
+        let on = palette_of(&lume_ui::theme::Inputs { popup_opacity: Some(0.335), ..inputs });
+        let toned = lume_ui::tone::look_for(NAMESPACE, &on).expect("the launcher is a popup of the material");
+        let look = Look::glass(&toned).expect("the material");
+        let g = look.glass.unwrap();
+        assert_eq!(look.plate, Color::from_rgba8(246, 246, 246, 0.335));
+        assert_eq!(look.fg, toned.fg);
+        assert_eq!(look.hover, g.hover);
+        let (first, second) = look.shadows(14.0, 28.0);
+        assert_eq!((first, second), (g.contact[0], Some(g.contact[1])));
+        let dark = Look::glass(&on.popup_look(1.0)).unwrap();
+        assert_eq!(dark.plate, Color::from_rgba8(34, 34, 34, 0.335));
+        assert!(dark.dark);
     }
 
     #[test]
