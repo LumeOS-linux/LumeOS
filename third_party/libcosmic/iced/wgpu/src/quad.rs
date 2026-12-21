@@ -256,6 +256,10 @@ impl Layer {
     }
 }
 
+/// lume: how many instances a quad with nothing inside is drawn as (see
+/// [`Batch::add`]); its `snap` carries the band, from 1, above its first bit.
+const HOLLOW_BANDS: u32 = 4;
+
 /// A group of [`Quad`]s rendered together.
 #[derive(Default, Debug)]
 pub struct Batch {
@@ -280,14 +284,40 @@ impl Batch {
 
     /// Adds a [`Quad`] with the provided `Background` type to the quad [`Layer`].
     pub fn add(&mut self, quad: Quad, background: &Background) {
-        let kind = match background {
+        let (kind, count) = match background {
+            // lume: a quad with nothing inside draws only its border and its
+            // shadow, near its edges; the shader gives 0 everywhere else, and
+            // blending 0 changes nothing. So it is drawn as four bands around
+            // that hole (`HOLLOW_BANDS`, see `solid_vs_main`), and not at all
+            // when it has no border and no shadow either: the frame and rim
+            // of a card, or a shadow on its own, cost the GPU their edges
+            // instead of their whole area.
+            Background::Color(color) if color.a == 0.0 => {
+                let shadow = quad.shadow_color.components()[3] > 0.0;
+
+                if quad.border_width <= 0.0 && !shadow {
+                    return;
+                }
+
+                for band in 1..=HOLLOW_BANDS {
+                    self.solids.push(Solid {
+                        color: color::pack(*color),
+                        quad: Quad {
+                            snap: quad.snap | (band << 1),
+                            ..quad
+                        },
+                    });
+                }
+
+                (Kind::Solid, HOLLOW_BANDS as usize)
+            }
             Background::Color(color) => {
                 self.solids.push(Solid {
                     color: color::pack(*color),
                     quad,
                 });
 
-                Kind::Solid
+                (Kind::Solid, 1)
             }
             Background::Gradient(gradient) => {
                 self.gradients.push(Gradient {
@@ -298,16 +328,16 @@ impl Batch {
                     quad,
                 });
 
-                Kind::Gradient
+                (Kind::Gradient, 1)
             }
         };
 
         match self.order.last_mut() {
-            Some((last_kind, count)) if kind == *last_kind => {
-                *count += 1;
+            Some((last_kind, last_count)) if kind == *last_kind => {
+                *last_count += count;
             }
             _ => {
-                self.order.push((kind, 1));
+                self.order.push((kind, count));
             }
         }
     }
@@ -343,8 +373,29 @@ impl Batch {
             }
         };
         for s in &self.solids {
-            solid.add(covered(&s.quad), clip, scale);
-            note("solid", &s.quad, Some(s.color));
+            match s.quad.snap >> 1 {
+                0 => {
+                    solid.add(covered(&s.quad), clip, scale);
+                    note("solid", &s.quad, Some(s.color));
+                }
+                1 => {
+                    // The bands, once: the area less the hole (roughly).
+                    let q = &s.quad;
+                    let inset = q.border_radius.iter().copied().fold(0.0, f32::max)
+                        .max(q.border_width + 0.5 / scale) + 1.0 / scale;
+                    let hole = Rectangle {
+                        x: q.position[0] + inset,
+                        y: q.position[1] + inset,
+                        width: (q.size[0] - 2.0 * inset).max(0.0),
+                        height: (q.size[1] - 2.0 * inset).max(0.0),
+                    };
+                    let area = |r: Rectangle| r.intersection(&clip).map_or(0.0, |r| f64::from(r.width * r.height * scale * scale));
+                    solid.count += 1;
+                    solid.pixels += (area(covered(q)) - area(hole)).max(0.0);
+                    note("hollow", q, Some(s.color));
+                }
+                _ => {}
+            }
         }
         for g in &self.gradients {
             gradient.add(covered(&g.quad), clip, scale);
@@ -467,6 +518,21 @@ mod shader_tests {
     }
 
     #[test]
+    fn the_solid_shader_is_valid() {
+        validate(concat!(
+            include_str!("shader/quad.wgsl"),
+            "\n",
+            include_str!("shader/vertex.wgsl"),
+            "\n",
+            include_str!("shader/quad/solid.wgsl"),
+            "\n",
+            include_str!("shader/color.wgsl"),
+            "\n",
+            include_str!("shader/color/linear_rgb.wgsl")
+        ));
+    }
+
+    #[test]
     fn the_gradient_shaders_are_valid() {
         validate(concat!(
             include_str!("shader/quad.wgsl"),
@@ -488,5 +554,52 @@ mod shader_tests {
             "\n",
             include_str!("shader/color/linear_rgb.wgsl")
         ));
+    }
+}
+
+#[cfg(test)]
+mod hollow_tests {
+    use super::*;
+    use crate::core::Color;
+
+    fn quad(border_width: f32, shadow: Color) -> Quad {
+        Quad {
+            position: [10.0, 20.0],
+            size: [300.0, 200.0],
+            border_color: color::pack(Color::WHITE),
+            border_radius: [12.0; 4],
+            border_width,
+            shadow_color: color::pack(shadow),
+            shadow_offset: [0.0, 4.0],
+            shadow_blur_radius: 16.0,
+            snap: 1,
+        }
+    }
+
+    #[test]
+    fn a_quad_with_nothing_inside_is_drawn_as_four_bands() {
+        let mut batch = Batch::default();
+        batch.add(quad(1.0, Color::TRANSPARENT), &Background::Color(Color::TRANSPARENT));
+        batch.add(quad(0.0, Color::BLACK), &Background::Color(Color::TRANSPARENT));
+
+        assert_eq!(batch.solids.len(), 8);
+        assert_eq!(
+            batch.solids.iter().map(|s| s.quad.snap).collect::<Vec<_>>(),
+            [3, 5, 7, 9, 3, 5, 7, 9],
+            "the snap bit stays, the band is above it"
+        );
+        assert!(matches!(batch.order.as_slice(), [(Kind::Solid, 8)]));
+    }
+
+    #[test]
+    fn a_quad_that_draws_nothing_is_left_out_and_others_stay_whole() {
+        let mut batch = Batch::default();
+        batch.add(quad(0.0, Color::TRANSPARENT), &Background::Color(Color::TRANSPARENT));
+        assert!(batch.is_empty());
+
+        batch.add(quad(1.0, Color::BLACK), &Background::Color(Color::from_rgba(0.1, 0.2, 0.3, 0.5)));
+        batch.add(quad(0.0, Color::TRANSPARENT), &Background::Color(Color::WHITE));
+        assert_eq!(batch.solids.iter().map(|s| s.quad.snap).collect::<Vec<_>>(), [1, 1]);
+        assert!(matches!(batch.order.as_slice(), [(Kind::Solid, 2)]));
     }
 }
