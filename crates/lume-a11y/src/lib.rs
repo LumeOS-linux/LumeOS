@@ -25,6 +25,7 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const COMPONENT: &str = "org.a11y.atspi.Component";
 const COLLECTION: &str = "org.a11y.atspi.Collection";
+const TEXT: &str = "org.a11y.atspi.Text";
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
 
@@ -638,6 +639,10 @@ const MEDIA_MIN_H: f64 = 36.0;
 const MEDIA_LINK_MAX_H: f64 = 96.0;
 const MEDIA_MAX_LINKS: usize = 64;
 const MEDIA_CLIMB: usize = 6;
+/// An empty part of a card must look like media: no strip of padding, no column of text.
+const REGION_MIN_W: f64 = 96.0;
+const REGION_MIN_H: f64 = 68.0;
+const REGION_ASPECT: std::ops::RangeInclusive<f64> = 0.4..=3.0;
 /// A container with more children than this is a list or a page region, not a card.
 const MEDIA_MAX_CHILDREN: usize = 24;
 /// A container covering more of the window than this is a page region, not a card.
@@ -678,8 +683,9 @@ pub fn media_candidate(rect: &Rect, links: &[Rect], centers: &[(f64, f64)]) -> b
 /// link beside it goes to the same place (YouTube's `a#thumbnail`). The browser then drops the
 /// link, its image and every badge inside it from the tree, and only an empty box is left where
 /// the thumbnail is drawn. Starting from the visible text links, this climbs to the first
-/// container that also holds a large empty box wholly above or to the left of the link and
-/// offers that box as a target: a click on its center lands on the hidden link.
+/// container that also holds a large empty box wholly above or to the left of the link (or, when
+/// the hidden link was the card's direct child, an empty media-shaped part of the card itself)
+/// and offers it as a target: a click on its center lands on the hidden link.
 ///
 /// Cost: one `Parent` and one `GetExtents` per distinct ancestor (siblings share them), plus
 /// `GetChildren` and a few reads for the containers that stick out above or left of a link.
@@ -748,16 +754,16 @@ async fn media_slots(
                 l.y - card.y >= MEDIA_MIN_H || l.x - card.x >= MEDIA_MIN_W
             });
             if sticks_out {
-                open.push((a, ls, up));
+                open.push((a, card, ls, up));
             } else if let Some(up) = up {
                 climbing.extend(ls.into_iter().map(|i| (i, up.clone())));
             }
         }
         let opened: Vec<(Vec<usize>, Option<ObjRef>, Option<(ObjRef, Rect)>)> = stream::iter(open)
-            .map(|(a, ls, up)| async move {
+            .map(|(a, card, ls, up)| async move {
                 let unit = read[ls[0]].1;
                 let rects: Vec<Rect> = ls.iter().map(|&i| read[i].0.rect).collect();
-                let slot = media_in(conn, &a, &rects, centers, mapping, unit).await;
+                let slot = media_in(conn, (&a, card), &rects, centers, mapping, unit).await;
                 (ls, up, slot)
             })
             .buffer_unordered(PARALLEL_CALLS)
@@ -811,34 +817,88 @@ fn media_name(media: &Rect, read: &[(A11yElement, f64)]) -> String {
         .unwrap_or_default()
 }
 
-/// The hidden media of one card container, if it has one (see [`media_slots`]).
+/// The part of a card left of, or above, everything the card exposes, when it has the shape of
+/// media (a thumbnail, not a strip of padding) and is beside one of the card's links.
+///
+/// YouTube's newer cards (`yt-lockup-view-model`) put the `aria-hidden` thumbnail link straight
+/// inside the card, so not even an empty box is left: only the card's own box still covers it.
+pub fn empty_media_region(
+    card: &Rect,
+    kids: &[Rect],
+    links: &[Rect],
+    centers: &[(f64, f64)],
+) -> Option<Rect> {
+    let kids: Vec<&Rect> = kids.iter().filter(|k| k.w >= 1.0 && k.h >= 1.0).collect();
+    let top = kids.iter().map(|k| k.y).reduce(f64::min)?;
+    let left = kids.iter().map(|k| k.x).reduce(f64::min)?;
+    let above = Rect { x: card.x, y: card.y, w: card.w, h: top - card.y };
+    let beside = Rect { x: card.x, y: card.y, w: left - card.x, h: card.h };
+    [above, beside].into_iter().find(|r| {
+        let aspect = r.w / r.h.max(1.0);
+        r.w >= REGION_MIN_W
+            && r.h >= REGION_MIN_H
+            && REGION_ASPECT.contains(&aspect)
+            && media_candidate(r, links, centers)
+    })
+}
+
+/// The hidden media of one card container, if it has one (see [`media_slots`]): an empty child
+/// box first, else the empty part of the card itself ([`empty_media_region`]).
 async fn media_in(
     conn: &zbus::Connection,
-    card: &ObjRef,
+    card: (&ObjRef, Rect),
     links: &[Rect],
     centers: &[(f64, f64)],
     mapping: WindowMapping,
     unit: f64,
 ) -> Option<(ObjRef, Rect)> {
+    let (card, card_rect) = card;
     let kids = children(conn, card).await;
     if kids.len() > MEDIA_MAX_CHILDREN {
         return None;
     }
-    let boxes = join_all(kids.into_iter().map(|kid| async move {
+    let boxes: Vec<(ObjRef, Rect)> = join_all(kids.into_iter().map(|kid| async move {
         let area = extents(conn, &kid).await?;
-        let rect = mapping.to_global(area, unit);
-        media_candidate(&rect, links, centers).then_some((kid, rect))
+        Some((kid, mapping.to_global(area, unit)))
     }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect();
+    let checked = join_all(
+        boxes
+            .iter()
+            .filter(|(_, rect)| media_candidate(rect, links, centers))
+            .map(|(kid, rect)| async move {
+                let (role, count) = tokio::join!(read_role(conn, kid), child_count(conn, kid));
+                let empty_box = role.is_some_and(|r| MEDIA_BOX_ROLES.contains(&r)) && count == Some(0);
+                empty_box.then(|| (kid.clone(), *rect))
+            }),
+    )
     .await;
-    let checked = join_all(boxes.into_iter().flatten().map(|(kid, rect)| async move {
-        let (role, count) = tokio::join!(read_role(conn, &kid), child_count(conn, &kid));
-        (role.is_some_and(|r| MEDIA_BOX_ROLES.contains(&r)) && count == Some(0)).then_some((kid, rect))
-    }))
-    .await;
-    checked
+    if let Some(found) = checked
         .into_iter()
         .flatten()
         .max_by(|a, b| a.1.area().total_cmp(&b.1.area()))
+    {
+        return Some(found);
+    }
+    let rects: Vec<Rect> = boxes.iter().map(|(_, r)| *r).collect();
+    let region = empty_media_region(&card_rect, &rects, links, centers)?;
+    // A paragraph whose link sits a few lines down also leaves an "empty" part: its text.
+    (!has_own_text(conn, card).await).then(|| (card.clone(), region))
+}
+
+/// Whether the object has text of its own (not only the placeholders of its child objects).
+async fn has_own_text(conn: &zbus::Connection, obj: &ObjRef) -> bool {
+    const EMBEDDED_OBJECT: char = '\u{fffc}';
+    let Some(reply) = call(conn, obj, TEXT, "GetText", &(0i32, -1i32)).await else {
+        return false;
+    };
+    reply
+        .body()
+        .deserialize::<String>()
+        .is_ok_and(|t| t.chars().any(|c| c != EMBEDDED_OBJECT && !c.is_whitespace()))
 }
 
 /// Matches a compositor window against enumerated AT-SPI frames.
@@ -1492,6 +1552,30 @@ mod tests {
             el("A much longer link far away in the next row of results", 612.0, 900.0, 400.0, 26.0),
         ];
         assert_eq!(media_name(&thumb, &read), "What Is AlphaFold? | NEJM 5 minutes, 15 seconds");
+    }
+
+    #[test]
+    fn empty_media_region_covers_a_lockup_thumbnail_but_not_padding_or_text() {
+        let r = |x: f64, y: f64, w: f64, h: f64| Rect { x, y, w, h };
+        // yt-lockup-view-model in the grid: the card exposes only its metadata below the thumbnail.
+        let card = r(123.0, 470.0, 348.0, 300.0);
+        let meta = r(123.0, 708.0, 348.0, 62.0);
+        let title = r(123.0, 708.0, 348.0, 45.0);
+        let more = (459.0, 720.0);
+        let got = empty_media_region(&card, &[meta], &[title], &[title.center(), more]).unwrap();
+        assert_eq!(got, r(123.0, 470.0, 348.0, 238.0));
+        // Search list: thumbnail to the left of the text column.
+        let card = r(96.0, 325.0, 1200.0, 281.0);
+        let text = r(612.0, 325.0, 684.0, 120.0);
+        let title = r(612.0, 325.0, 216.0, 26.0);
+        let got = empty_media_region(&card, &[text], &[title], &[title.center()]).unwrap();
+        assert_eq!(got, r(96.0, 325.0, 516.0, 281.0));
+        // A strip of top padding is not media.
+        let card = r(0.0, 0.0, 1200.0, 120.0);
+        let link = r(20.0, 48.0, 200.0, 24.0);
+        assert!(empty_media_region(&card, &[link], &[link], &[link.center()]).is_none());
+        // Nothing exposed at all: no region to measure against.
+        assert!(empty_media_region(&card, &[], &[link], &[]).is_none());
     }
 
     #[test]
