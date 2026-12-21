@@ -386,7 +386,21 @@ impl Dock {
     }
 
     fn should_autohide(&self, st: &hypr::State, output: &str) -> bool {
-        core::should_autohide(&self.cfg, st, output)
+        core::should_autohide_over(&self.cfg, st, output, self.plate_rect(output))
+    }
+
+    /// Where the plate is at rest on `output`, in its logical px (x, y,
+    /// width, height): what a window has to keep off for the Dock to stay.
+    /// With no apps yet, the whole edge.
+    fn plate_rect(&self, output: &str) -> [f32; 4] {
+        let l = self.layout(output, None);
+        let (start, len) = if l.width > 0.0 { (l.x, l.width) } else { (0.0, self.axis_len(output)) };
+        let depth = BOTTOM + self.plate_h();
+        match self.position(output) {
+            core::DockPosition::Bottom => [start, self.height(output) - depth, len, depth],
+            core::DockPosition::Left => [0.0, start, depth, len],
+            core::DockPosition::Right => [self.width(output) - depth, start, depth, len],
+        }
     }
 
     /// Reconciles Dock visibility whenever Hyprland state or Dock config changes.
@@ -397,7 +411,8 @@ impl Dock {
             self.auto_hiding = false;
             return Task::none();
         }
-        let focus_hide = core::should_autohide(&self.cfg, st, &self.focused);
+        let focus_hide = self.should_autohide(st, &self.focused);
+        let hide_on_up = self.up.as_ref().is_some_and(|u| self.should_autohide(st, &u.output));
         if let Some(up) = self.up.as_mut() {
             if !focus_hide && !self.focused.is_empty() {
                 up.linger = None;
@@ -409,7 +424,6 @@ impl Dock {
                 }
                 return Task::none();
             }
-            let hide_on_up = core::should_autohide(&self.cfg, st, &up.output);
             let can_hide =
                 hide_on_up && !prev && !up.hiding && up.pointer.is_none() && up.menu.is_none() && up.press.is_none();
             self.auto_hiding = hide_on_up;
@@ -762,6 +776,10 @@ impl Dock {
     /// to `$XDG_RUNTIME_DIR/lume-dock-targets.tsv` so `lume-winanim`'s Genie minimize
     /// funnels each window directly into its own icon on the Dock.
     fn publish_dock_targets(&mut self, st: &hypr::State) {
+        // Tests never write the live file Genie minimize aims with.
+        if cfg!(test) {
+            return;
+        }
         let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") else { return };
         let pinned = self.apps.iter().filter(|a| a.pinned).count();
         let edge_off = BOTTOM + DOT_ROOM + self.icon_size() * 0.5;
@@ -1372,8 +1390,6 @@ impl Overlay for Dock {
         {
             Self::reset_up_transient(up);
         }
-        let vis_task = self.sync_autohide(cx);
-        let barrier_task = self.sync_edge_barrier();
         // Keep `lume-dock-targets.tsv` fresh even while auto-hidden so Genie minimize
         // always aims at each running app's exact Dock icon X/Y.
         let dragging = self.up.as_ref().is_some_and(|u| u.press.is_some());
@@ -1398,6 +1414,10 @@ impl Overlay for Dock {
         } else {
             (Task::none(), Task::none())
         };
+        // The apps first: whether a window is in the way is asked of the plate
+        // they make (R-F57, review 3.3), not of the one before them.
+        let vis_task = self.sync_autohide(cx);
+        let barrier_task = self.sync_edge_barrier();
         Task::batch([vis_task, barrier_task, evict_task, icons_task])
     }
 
@@ -1476,6 +1496,7 @@ impl Overlay for Dock {
                 }
                 let wait = self.wait();
                 let pwait = self.wait();
+                let hides = self.should_autohide(&cx.shared.sv.hypr, &output);
                 let mut tasks: Vec<Task<Msg>> = Vec::new();
                 if let Some(up) = self.up.as_mut().filter(|u| u.output == output && !u.hiding) {
                     // A press that leaves is no click and no drop.
@@ -1492,7 +1513,7 @@ impl Overlay for Dock {
                         up.peek_linger = Some(pwait);
                         tasks.push(after(PEEK_LINGER, Msg::PeekLinger(pwait)));
                     }
-                    if core::should_autohide(&self.cfg, &cx.shared.sv.hypr, &output) {
+                    if hides {
                         up.linger = Some(wait);
                         let linger = if up.menu.is_some() { MENU_LINGER } else { LINGER };
                         tasks.push(after(linger, Msg::Linger(wait)));
@@ -3241,6 +3262,55 @@ mod tests {
         // Moving over it is no leave.
         let events = [Event::Mouse(mouse::Event::CursorMoved { position: over })];
         assert_eq!(leaves(&events, mouse::Cursor::Available(over), &mut renderer), 0);
+    }
+
+    /// A new state is asked about with the plate it makes: the dock up with no
+    /// apps yet (the first state), a floating window down in the corner, off
+    /// the plate the running app makes. Asked with the apps before it, the
+    /// plate was the whole edge and the dock hid (R-F57, review 3.3).
+    #[test]
+    fn the_dock_asks_about_the_way_with_the_plate_of_the_new_state() {
+        let mut dock = Dock::up_for_test(&["DP-1"]);
+        dock.cfg = core::DockConfig { enabled: true, autohide: true, autohide_tiled_only: true, ..Default::default() };
+        dock.focused = "DP-1".into();
+        let mut sv = crate::services::Services::default();
+        sv.hypr = hypr::State {
+            monitors: vec![hypr::Monitor {
+                id: 1,
+                name: "DP-1".into(),
+                width: 1920,
+                height: 1200,
+                scale: 1.0,
+                focused: true,
+                active_workspace: hypr::WorkspaceRef { id: 1, name: "1".into() },
+                ..Default::default()
+            }],
+            clients: vec![hypr::Client {
+                address: "0x1".into(),
+                class: "firefox".into(),
+                mapped: true,
+                floating: true,
+                at: [0, 1000],
+                size: [400, 200],
+                monitor: 1,
+                workspace: hypr::WorkspaceRef { id: 1, name: "1".into() },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let media = lume_shell_core::media::State::default();
+        let shared = Shared { look: Look::current(), animations: true, config: Default::default(), sv: &sv, media: &media };
+        let mut cx = OverlayCx { shared: &shared, open: Vec::new() };
+        let _ = dock.on_services("hypr", &mut cx);
+        assert!(!dock.apps.is_empty());
+        assert!(dock.up.as_ref().is_some_and(|u| !u.hiding), "a window off the plate hid the dock");
+        // Over the plate it is in the way.
+        let plate = dock.plate_rect("DP-1");
+        sv.hypr.clients[0].at = [plate[0] as i32, 1000];
+        let shared = Shared { look: Look::current(), animations: true, config: Default::default(), sv: &sv, media: &media };
+        let mut cx = OverlayCx { shared: &shared, open: Vec::new() };
+        let _ = dock.on_services("hypr", &mut cx);
+        assert!(dock.up.as_ref().is_some_and(|u| u.hiding));
     }
 
     #[test]
