@@ -106,6 +106,7 @@ fn refusal(session_id: String, error: &str) -> ServerHello {
         scale: 1.0,
         output_name: String::new(),
         error: Some(error.into()),
+        transport: None,
     }
 }
 
@@ -465,6 +466,7 @@ async fn handle_client(
                 scale: 1.0,
                 output_name: String::new(),
                 error: Some("no matching active video session".into()),
+                transport: None,
             };
             if let Ok(raw) = serde_json::to_vec(&reject) {
                 let _ = writer.write_frame(FrameType::ServerHello, 0, &raw).await;
@@ -483,6 +485,7 @@ async fn handle_client(
             scale: 1.0,
             output_name: String::new(),
             error: None,
+            transport: None,
         };
         let raw = serde_json::to_vec(&ok_reply).map_err(|e| e.to_string())?;
         writer
@@ -540,6 +543,20 @@ async fn handle_client(
         }
     }
 
+    // How this device may come (cable, Wi-Fi, automatic): the last choice made, here or on it.
+    let transport = settle_transport(&hello);
+    let came = crate::transport::transport_of_peer(peer.ip());
+    if let Some(why) = transport.and_then(|c| crate::transport::refusal(c.transport, came)) {
+        warn!(%peer, device = %hello.device_name, "{why}");
+        let mut reject = refusal(String::new(), why);
+        reject.transport = transport;
+        if let Ok(raw) = serde_json::to_vec(&reject) {
+            let _ = writer.write_frame(FrameType::ServerHello, 0, &raw).await;
+            let _ = writer.flush().await;
+        }
+        return Err(why.into());
+    }
+
     // Either side may be the long one: a tablet held upright is 1600x2560.
     let req_w = hello.width.clamp(480, 3840) & !1;
     let req_h = hello.height.clamp(480, 3840) & !1;
@@ -573,6 +590,7 @@ async fn handle_client(
                     scale: 1.0,
                     output_name: String::new(),
                     error: Some(NO_GPU_ENCODER.to_string()),
+                    transport: None,
                 };
                 if let Ok(raw) = serde_json::to_vec(&reject) {
                     let _ = writer.write_frame(FrameType::ServerHello, 0, &raw).await;
@@ -619,6 +637,7 @@ async fn handle_client(
                 scale: 1.0,
                 output_name: String::new(),
                 error: Some(err.clone()),
+                transport: None,
             };
             if let Ok(raw) = serde_json::to_vec(&reject) {
                 let _ = writer.write_frame(FrameType::ServerHello, 0, &raw).await;
@@ -680,6 +699,7 @@ async fn handle_client(
         scale: display.scale,
         output_name: display.output_name.clone(),
         error: None,
+        transport,
     };
     let hello_json = serde_json::to_vec(&server_hello).map_err(|e| e.to_string())?;
     writer
@@ -1596,6 +1616,30 @@ fn remember_size(width: u32, height: u32, scale: f32) {
     }
 }
 
+/// The choice of how `hello`'s device comes that holds: the newer of the PC's (`sidecar.json`)
+/// and the device's, kept in `sidecar.json` when the device's is newer (see `transport`).
+fn settle_transport(hello: &ClientHello) -> Option<crate::transport::TransportChoice> {
+    use crate::transport::{kept_choice, settle, with_choice};
+    let path = crate::lumecomp::sidecar_config_path();
+    let kept = path
+        .as_ref()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|old| kept_choice(&old, &hello.device_id));
+    let holds = settle(kept, hello.transport);
+    if let (Some(path), Some(choice)) = (path, holds)
+        && holds != kept
+    {
+        match keep_in(&path, |old| with_choice(old, &hello.device_id, choice)) {
+            Ok(KeptSize::Written) => {
+                info!(device = %hello.device_name, transport = ?choice.transport, "Sidecar connection choice kept")
+            }
+            Ok(_) => {}
+            Err(e) => warn!(path = %path.display(), error = %e, "could not keep the connection choice"),
+        }
+    }
+    holds
+}
+
 #[derive(Debug, PartialEq)]
 enum KeptSize {
     Written,
@@ -1613,6 +1657,16 @@ fn keep_size_in(
     height: u32,
     scale: f32,
 ) -> std::io::Result<KeptSize> {
+    keep_in(path, |old| with_size(old, width, height, scale))
+}
+
+/// `edit` of `path`, written only if it is still the same opt-in file: same mode as before,
+/// a temporary name nobody else uses, data on disk before the rename, and no rename at all if
+/// the file went away (or was replaced) meanwhile, so turning the Sidecar off is never undone.
+fn keep_in(
+    path: &std::path::Path,
+    edit: impl FnOnce(&str) -> Option<String>,
+) -> std::io::Result<KeptSize> {
     use std::io::{Read, Write};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
@@ -1624,7 +1678,7 @@ fn keep_size_in(
     let meta = file.metadata()?;
     let mut old = String::new();
     file.read_to_string(&mut old)?;
-    let Some(new) = with_size(&old, width, height, scale) else {
+    let Some(new) = edit(&old) else {
         return Ok(KeptSize::NotAnObject);
     };
 
