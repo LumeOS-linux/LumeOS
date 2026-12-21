@@ -119,6 +119,8 @@ class SidecarActivity : ComponentActivity() {
     private var lastViewportW: Int = 1
     private var lastViewportH: Int = 1
     private var lastVideoW: Int = 1920
+    /** The size choice the stream is at now (from the intent or the button), for the sidebar. */
+    private var streamLongEdge: Int = SidecarResolution.DEFAULT_LONG_EDGE
     private var lastVideoH: Int = 1200
 
     /** "Prender no Sidecar" (see [SidecarLock]). */
@@ -150,6 +152,7 @@ class SidecarActivity : ComponentActivity() {
             }
         }
         connectParams = params
+        streamLongEdge = SidecarResolution.longEdgeOf(params.width, params.height, physLongEdge())
         onBackPressedDispatcher.addCallback(this, lockBack)
         restoreLock(savedInstanceState)
         val sidecarClient = SidecarClient(params)
@@ -238,11 +241,12 @@ class SidecarActivity : ComponentActivity() {
                         cas.requestRedraw()
                     }
                 },
-                resolutionLabel = SidecarResolution.label(chosenLongEdge()),
+                resolutionLabel = SidecarResolution.label(streamLongEdge),
                 onCycleResolution = {
                     // The next size, live: the PC resizes the screen and keeps the desktop area
                     // (its scale follows the size) and remembers it in sidecar.json.
-                    val next = SidecarResolution.next(chosenLongEdge())
+                    val next = SidecarResolution.next(streamLongEdge)
+                    streamLongEdge = next
                     getSharedPreferences(RES_PREFS, MODE_PRIVATE).edit().putInt(RES_LONG_EDGE, next).apply()
                     val (w, h) = computeStreamResolution(next)
                     sidecarClient.requestResize(w, h)
@@ -513,6 +517,11 @@ class SidecarActivity : ComponentActivity() {
             minOf(bounds.width(), bounds.height()),
             longEdge
         )
+    }
+
+    private fun physLongEdge(): Int {
+        val bounds = windowManager.maximumWindowMetrics.bounds
+        return maxOf(bounds.width(), bounds.height())
     }
 
     /** The size the user picked last on this tablet; 1920 on the long edge until then. */

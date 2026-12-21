@@ -209,7 +209,11 @@ class SidecarClient(
                         bitrateMbps = mbps
                     )
                 },
-                onNeedKeyframe = { requestKeyframe() }
+                onNeedKeyframe = { requestKeyframe() },
+                // A live resize changes the picture: the HUD and the CAS pass follow it.
+                onVideoSize = { w, h ->
+                    _stats.value = _stats.value.copy(videoWidth = w, videoHeight = h)
+                }
             )
             dec.start()
             decoder = dec

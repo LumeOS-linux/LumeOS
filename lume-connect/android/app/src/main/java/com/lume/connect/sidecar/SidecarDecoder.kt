@@ -31,7 +31,9 @@ class SidecarDecoder(
     private val fps: Int,
     private val surface: Surface,
     private val onStats: (fps: Float, decodeMs: Float, bitrateMbps: Float) -> Unit,
-    private val onNeedKeyframe: () -> Unit = {}
+    private val onNeedKeyframe: () -> Unit = {},
+    /** The picture size the decoder now puts out (it changes on a live resize). */
+    private val onVideoSize: (width: Int, height: Int) -> Unit = { _, _ -> }
 ) {
     private var codec: MediaCodec? = null
     private var callbackThread: HandlerThread? = null
@@ -151,6 +153,8 @@ class SidecarDecoder(
 
             override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
                 Log.d(TAG, "Output format: $format")
+                val (w, h) = visibleSize(format)
+                if (w > 0 && h > 0) onVideoSize(w, h)
             }
         }, handler)
 
@@ -158,6 +162,19 @@ class SidecarDecoder(
         mc.start()
         codec = mc
         Log.i(TAG, "Started Async MediaCodec (${mc.name} $mime ${width}x${height}@${fps})")
+    }
+
+    /** The visible picture size of [format]: the crop rectangle when there is one. */
+    private fun visibleSize(format: MediaFormat): Pair<Int, Int> {
+        val hasCrop = format.containsKey("crop-left") && format.containsKey("crop-right") &&
+            format.containsKey("crop-top") && format.containsKey("crop-bottom")
+        if (hasCrop) {
+            return (format.getInteger("crop-right") - format.getInteger("crop-left") + 1) to
+                (format.getInteger("crop-bottom") - format.getInteger("crop-top") + 1)
+        }
+        val w = if (format.containsKey(MediaFormat.KEY_WIDTH)) format.getInteger(MediaFormat.KEY_WIDTH) else 0
+        val h = if (format.containsKey(MediaFormat.KEY_HEIGHT)) format.getInteger(MediaFormat.KEY_HEIGHT) else 0
+        return w to h
     }
 
     /**

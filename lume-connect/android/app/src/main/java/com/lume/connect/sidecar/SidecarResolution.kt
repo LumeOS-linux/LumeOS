@@ -33,6 +33,16 @@ object SidecarResolution {
         return if (i < 0) DEFAULT_LONG_EDGE else choices[(i + 1) % choices.size]
     }
 
+    /**
+     * The choice a stream of [width] x [height] stands for on a panel whose long edge is
+     * [physLong]: the panel's own size is [NATIVE], anything else its long edge (a size from
+     * the intent that is not one of [choices] still shows as itself).
+     */
+    fun longEdgeOf(width: Int, height: Int, physLong: Int): Int {
+        val long = maxOf(width, height)
+        return if (long <= 0 || long >= physLong - 16) NATIVE else long
+    }
+
     /** What the sidebar shows for [longEdge]: "Nativa" or the long edge. */
     fun label(longEdge: Int): String = if (longEdge <= 0) "Nativa" else "$longEdge"
 }

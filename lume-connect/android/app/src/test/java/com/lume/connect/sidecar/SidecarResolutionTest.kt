@@ -30,4 +30,18 @@ class SidecarResolutionTest {
         assertEquals("Nativa", SidecarResolution.label(0))
         assertEquals("1920", SidecarResolution.label(1920))
     }
+
+    @Test
+    fun the_label_follows_the_size_the_session_opened_with() {
+        // `lume-sidecar-tablet extend nativa` passes --ei width 2560 --ei height 1600.
+        assertEquals(SidecarResolution.NATIVE, SidecarResolution.longEdgeOf(2560, 1600, 2560))
+        assertEquals("Nativa", SidecarResolution.label(SidecarResolution.longEdgeOf(2560, 1600, 2560)))
+        assertEquals(1920, SidecarResolution.longEdgeOf(1920, 1200, 2560))
+        assertEquals(1280, SidecarResolution.longEdgeOf(800, 1280, 2560))
+        // 16-aligned native size of a 2340x1080 panel is still the native choice.
+        assertEquals(SidecarResolution.NATIVE, SidecarResolution.longEdgeOf(2336, 1072, 2340))
+        // An odd size from the intent shows as itself; the button then goes to the default.
+        assertEquals("1600", SidecarResolution.label(SidecarResolution.longEdgeOf(1600, 1000, 2560)))
+        assertEquals(1920, SidecarResolution.next(SidecarResolution.longEdgeOf(1600, 1000, 2560)))
+    }
 }
