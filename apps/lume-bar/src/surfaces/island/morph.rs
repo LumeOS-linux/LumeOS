@@ -9,7 +9,7 @@
 
 use std::time::{Duration, Instant};
 
-use lume_ui::pace::FrameClock;
+use lume_ui::pace::{self, FrameClock};
 use lume_ui::tuning::Section;
 
 use super::{MAX_HEIGHT, RADIUS, WIDTH};
@@ -27,6 +27,15 @@ const CHANNELS: [&str; 5] = ["width", "height", "radius", "top", "progress"];
 
 /// The frame that tells the island is on screen: the one after its first.
 const SEEN: u8 = 2;
+
+/// A new window's first frames come at once, before it is up (its configure,
+/// its scale), and the one after them late: the compositor takes the new
+/// buffers in. Moved on those, the capsule stood still and then leapt. It sets
+/// off on the first frame that comes about a refresh (three quarters of one)
+/// after the one before it, once seen; at the latest on this one. Half a
+/// refresh let a quick frame through before the late one, on the first open
+/// of a bar.
+const SET_OFF_AT_MOST: u8 = SEEN + 4;
 
 /// What is about to fade in is drawn from the start, too faint to be seen: its
 /// glyphs, icons and cover are ready when it shows. Drawn for the first time
@@ -422,6 +431,9 @@ pub struct Morph {
     /// The last frame it moved on to, and how many since the open.
     frame: Option<Instant>,
     frames: u8,
+    /// A new window that is not yet in step with the display: it waits there,
+    /// the bar's very pill.
+    warming: bool,
 }
 
 impl Morph {
@@ -441,6 +453,7 @@ impl Morph {
             clock: FrameClock::default(),
             frame: None,
             frames: 0,
+            warming: true,
         };
         morph.reopen(w, y);
         morph
@@ -478,6 +491,8 @@ impl Morph {
     /// Back to `pill`.
     pub(super) fn close(&mut self, pill: Pill) {
         self.stage = Stage::Closing(None);
+        // Shut before it set off: it goes back from where it is, at once.
+        self.warming = false;
         self.w.head(pill.w);
         self.h.head(pill.h);
         self.r.head(pill.r);
@@ -518,17 +533,23 @@ impl Morph {
     /// Moves on to the frame at `now`, with what is in the open island
     /// `content` high.
     pub(super) fn advance(&mut self, now: Instant, content: f32) -> Option<Told> {
-        if self.stage == Stage::Closed || self.frame.replace(now) == Some(now) {
+        let before = self.frame;
+        if self.stage == Stage::Closed || before == Some(now) {
             return None;
         }
+        self.frame = Some(now);
         self.frames = self.frames.saturating_add(1);
+        if self.warming {
+            let in_step = before.is_some_and(|b| now.saturating_duration_since(b).as_secs_f32() >= 0.75 * pace::period());
+            self.warming = !((self.frames > SEEN && in_step) || self.frames >= SET_OFF_AT_MOST);
+        }
         if self.stage == Stage::Open {
             self.h.head(content);
         }
         let travelling = self.travelling();
         if !self.animated {
             self.land();
-        } else if travelling {
+        } else if travelling && !self.warming {
             let dt = self.clock.step(now);
             let [w, h, r, y, p] = self.phase().drives;
             self.w.step(dt, w);
@@ -696,6 +717,7 @@ mod tests {
         let feel = tuned("[island.open]\ncurve = [0.4, 0.0, 0.2, 1.0]\nduration_ms = 300\nprogress_delay_ms = 100\n");
         let mut now = Instant::now();
         let mut morph = Morph::open(PILL, 468.0, 0.0, IslandPhysics::Ios, feel, true);
+        set_off(&mut morph, &mut now, 60.0);
         let set_off_at = now;
         // The shape has set off, the progress still waits.
         for _ in 0..4 {
@@ -745,11 +767,85 @@ mod tests {
         }
     }
 
+    /// Frames at `hz` until it sets off.
+    fn set_off(morph: &mut Morph, now: &mut Instant, hz: f64) {
+        while morph.warming {
+            *now += Duration::from_secs_f64(1.0 / hz);
+            morph.advance(*now, CONTENT);
+        }
+    }
+
+    #[test]
+    fn a_new_window_sets_off_in_step_with_the_display() {
+        let mut now = Instant::now();
+        let mut morph = Morph::open(PILL, 468.0, 0.0, IslandPhysics::Ios, Feel::of(IslandPhysics::Ios), true);
+        let pill = morph.shape(CONTENT);
+        // Its first frames, at once, and the late one after them.
+        morph.advance(now, CONTENT);
+        now += Duration::from_micros(1_900);
+        assert_eq!(morph.advance(now, CONTENT), Some(Told::Seen));
+        assert_eq!(morph.shape(CONTENT), pill, "it waits there, the bar's very pill");
+        now += Duration::from_micros(19_500);
+        morph.advance(now, CONTENT);
+        let first = morph.shape(CONTENT);
+        assert!(first.p > 0.0 && first.p < 0.05, "one refresh's step, not the time it waited: {first:?}");
+        // And on in even steps.
+        let mut last = first.p;
+        let mut steps = Vec::new();
+        for _ in 0..4 {
+            now += Duration::from_micros(16_667);
+            morph.advance(now, CONTENT);
+            let p = morph.shape(CONTENT).p;
+            steps.push(p - last);
+            last = p;
+        }
+        assert!(steps.windows(2).all(|w| w[1] < w[0] * 2.2), "no leap: {steps:?}");
+    }
+
+    #[test]
+    fn a_quick_frame_before_the_late_one_does_not_set_it_off() {
+        let mut now = Instant::now();
+        let mut morph = Morph::open(PILL, 468.0, 0.0, IslandPhysics::Ios, Feel::of(IslandPhysics::Ios), true);
+        let pill = morph.shape(CONTENT);
+        // As on a bar's first open (VM1, 75 Hz): 7 ms, 2.4 ms, then 23.6 ms.
+        for ms in [0.0, 1.9, 7.0, 2.4] {
+            now += Duration::from_secs_f32(ms / 1000.0);
+            morph.advance(now, CONTENT);
+        }
+        assert_eq!(morph.shape(CONTENT), pill);
+        now += Duration::from_micros(23_600);
+        morph.advance(now, CONTENT);
+        assert!(!morph.warming && morph.shape(CONTENT).p > 0.0);
+    }
+
+    #[test]
+    fn frames_that_never_fall_in_step_still_set_off() {
+        let mut now = Instant::now();
+        let mut morph = Morph::open(PILL, 468.0, 0.0, IslandPhysics::Ios, Feel::of(IslandPhysics::Ios), true);
+        for _ in 0..SET_OFF_AT_MOST {
+            now += Duration::from_millis(1);
+            morph.advance(now, CONTENT);
+        }
+        assert!(!morph.warming);
+        assert!(morph.shape(CONTENT).p > 0.0);
+    }
+
+    #[test]
+    fn shut_before_it_set_off_it_goes_back() {
+        let mut now = Instant::now();
+        let mut morph = Morph::open(PILL, 468.0, 0.0, IslandPhysics::Ios, Feel::of(IslandPhysics::Ios), true);
+        morph.advance(now, CONTENT);
+        morph.close(PILL);
+        let path = run(&mut morph, &mut now, 60.0);
+        assert_eq!(path.last().unwrap().1, Some(Told::Collapsed));
+    }
+
     #[test]
     fn the_travel_is_the_same_at_any_refresh() {
         let at = |hz: f64| {
             let mut morph = Morph::open(PILL, 468.0, 0.0, IslandPhysics::Ios, Feel::of(IslandPhysics::Ios), true);
             let mut now = Instant::now();
+            set_off(&mut morph, &mut now, hz);
             for _ in 0..(0.2 * hz) as usize {
                 now += Duration::from_secs_f64(1.0 / hz);
                 morph.advance(now, CONTENT);

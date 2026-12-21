@@ -39,7 +39,8 @@ pub fn set_refresh(hz: f32) {
     }
 }
 
-fn period() -> f32 {
+/// The refresh period of the display the program is on, in seconds.
+pub fn period() -> f32 {
     PERIOD_US.load(Ordering::Relaxed) as f32 / 1_000_000.0
 }
 
