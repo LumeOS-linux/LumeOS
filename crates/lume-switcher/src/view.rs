@@ -144,16 +144,40 @@ pub fn fallback_color(look: &Palette, opacity: f32) -> Color {
 
 /// The card's frame: its glass, the opaque frame every shell card has
 /// (`lume_ui::frame`) and its shadow, clipping what is inside.
+///
+/// On the popups' material (F70; `look` from `Palette::popup_look`) the card
+/// is the material's and casts its two short contact shadows instead of the
+/// wide one, light enough for lume-comp never to take them for card.
 pub fn frame<'a, M: 'a>(width: f32, look: &Palette, content: Element<'a, M>) -> Element<'a, M> {
     let card = look.card;
-    lume_ui::frame::framed(
-        container(content).width(width).clip(true),
-        card.bg,
-        CARD_RADIUS,
-        card.frame,
-        Shadow { color: card.shadow, offset: Vector::new(0.0, 10.0), blur_radius: 24.0 },
-    )
-    .into()
+    let shadow = match look.glass {
+        Some(g) => g.contact[0],
+        None => Shadow { color: card.shadow, offset: Vector::new(0.0, 10.0), blur_radius: 24.0 },
+    };
+    let framed = lume_ui::frame::framed(container(content).width(width).clip(true), card.bg, CARD_RADIUS, card.frame, shadow);
+    match look.glass {
+        Some(g) => framed.and_shadow(g.contact[1]).into(),
+        None => framed.into(),
+    }
+}
+
+/// A window's tile on the popups' material: a bubble of the same glass, the
+/// material's hover veil over it under the pointer, the accent's soft tint
+/// and outline when selected. None off the material (the tile keeps its own
+/// background and hairline).
+fn glass_tile(look: &Palette, selected: bool, hovered: bool) -> Option<lume_ui::relief::Relief> {
+    let g = look.glass?;
+    let bubble = g.bubble;
+    Some(if selected {
+        lume_ui::relief::Relief {
+            ring: look.accent_outline,
+            ..bubble.filled(bubble.fill.map(|c| palette::over(c, look.accent_soft, 0.72)))
+        }
+    } else if hovered {
+        bubble.filled(bubble.fill.map(|c| palette::atop(g.hover, c)))
+    } else {
+        bubble
+    })
 }
 
 /// The card's content, in its style (the frame goes around it).
@@ -476,13 +500,17 @@ fn tahoe_cards<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
 
             let inner = widget::column::with_children(vec![thumb, meta.into()]).spacing(6).padding(TAHOE_CARD_PAD);
 
-            let card = container(inner).width(geo.cell_w).height(geo.cell_h).class(cosmic::style::Container::Custom(Box::new(
-                move |_| container::Style {
-                    background: Some(Background::Color(card_bg)),
-                    border: Border { radius: TAHOE_CARD_RADIUS.into(), width: 1.0, color: card_edge },
-                    ..Default::default()
-                },
-            )));
+            let card = container(inner).width(geo.cell_w).height(geo.cell_h);
+            let card: Element<'a, M> = match glass_tile(look, selected, hovered) {
+                Some(relief) => lume_ui::relief::relief(card, relief, TAHOE_CARD_RADIUS).into(),
+                None => card
+                    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                        background: Some(Background::Color(card_bg)),
+                        border: Border { radius: TAHOE_CARD_RADIUS.into(), width: 1.0, color: card_edge },
+                        ..Default::default()
+                    })))
+                    .into(),
+            };
 
             layers.push(pin(c.target(host, card, i)).x(at.x).y(at.y).into());
         }
