@@ -1050,6 +1050,23 @@ mod tests {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
+    /// F70: on the popups' material a window's tile is a bubble of the
+    /// glass (lit by the hover veil, tinted in the accent when selected);
+    /// off it, the tile keeps its own background.
+    #[test]
+    fn on_the_material_the_tiles_are_bubbles() {
+        let accent = Color::from_rgb8(0x3B, 0x82, 0xF6);
+        let off = Palette::new_with_blur(false, accent, 1.0, true);
+        assert!(glass_tile(&off, false, false).is_none());
+        let on = off.with_popup_material(Some(0.335)).popup_look(0.0);
+        let g = on.glass.unwrap();
+        assert_eq!(glass_tile(&on, false, false), Some(g.bubble));
+        let hovered = glass_tile(&on, false, true).unwrap();
+        assert_eq!(hovered.fill[0], palette::atop(g.hover, g.bubble.fill[0]));
+        let selected = glass_tile(&on, true, false).unwrap();
+        assert_eq!(selected.ring, on.accent_outline);
+    }
+
     /// Before: a fixed white at 0.45, 1.05:1 on the light card (it was not
     /// there). Now the theme's secondary text color, seen on both cards.
     #[test]
