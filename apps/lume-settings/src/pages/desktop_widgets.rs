@@ -132,7 +132,7 @@ impl Page {
                     rows.push(row("Size", None, segmented_control(&sizes, p.size, move |s| Msg::Size(kind, s), false, look), look));
                     rows.push(row(
                         "Position",
-                        Some("The corner of the main display it is kept near".into()),
+                        Some("The corner it is kept near, on every display it is on".into()),
                         select(&self.corner_labels, Some(p.corner.index()), move |i| Msg::Corner(kind, i), look),
                         look,
                     ));

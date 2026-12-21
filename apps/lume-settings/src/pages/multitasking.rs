@@ -68,13 +68,31 @@ pub struct Page {
     /// (matching `MultitaskingPage.qml`'s 120 ms `applyPinTimer`).
     pin_gen: u64,
     pending_pins: Vec<(String, bool)>,
-    /// lume-comp's workspace settings; `None` while they cannot be read
-    /// (then they are not offered, so nothing is written over them).
-    workspaces: Option<WorkspaceConfig>,
+    /// lume-comp's workspace settings.
+    workspaces: Workspaces,
 }
 
-fn read_workspaces() -> Option<WorkspaceConfig> {
-    ws::read().map_err(|e| log::warn!("workspaces: {e}")).ok()
+/// What the page knows of lume-comp's workspace settings.
+#[derive(Debug, Clone, Copy)]
+enum Workspaces {
+    /// Not under lume-comp: they would do nothing, and are not offered.
+    Elsewhere,
+    Read(WorkspaceConfig),
+    /// Kept, but not readable: said so, and never written over.
+    Unreadable,
+}
+
+fn read_workspaces() -> Workspaces {
+    if !hypr::is_lume_comp() {
+        return Workspaces::Elsewhere;
+    }
+    match ws::read() {
+        Ok(w) => Workspaces::Read(w),
+        Err(e) => {
+            log::warn!("workspaces: {e}");
+            Workspaces::Unreadable
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -245,11 +263,11 @@ impl Page {
     /// Writes the compositor's key (re-read first, the other fields kept);
     /// lume-comp picks it up at once.
     fn write_workspaces(&mut self, change: impl FnOnce(&mut WorkspaceConfig)) {
-        if self.workspaces.is_none() {
+        if !matches!(self.workspaces, Workspaces::Read(_)) {
             return;
         }
         match ws::write_with(change) {
-            Ok(w) => self.workspaces = Some(w),
+            Ok(w) => self.workspaces = Workspaces::Read(w),
             Err(e) => {
                 log::warn!("workspaces: {e}");
                 self.workspaces = read_workspaces();
@@ -590,7 +608,19 @@ impl Page {
                 look,
             ),
         ];
-        if let Some(w) = self.workspaces {
+        if let Workspaces::Unreadable = self.workspaces {
+            workspace_rows.push(row(
+                "Switching direction",
+                Some(
+                    "The compositor's workspace settings could not be read, so they are left as they are \
+                     (~/.config/cosmic/com.system76.CosmicComp/v1/workspaces)"
+                        .into(),
+                ),
+                widget::Space::new(),
+                look,
+            ));
+        }
+        if let Workspaces::Read(w) = self.workspaces {
             const DIRECTIONS: [(WorkspaceLayout, &str); 2] =
                 [(WorkspaceLayout::Horizontal, "Horizontal"), (WorkspaceLayout::Vertical, "Vertical")];
             workspace_rows.push(row(
