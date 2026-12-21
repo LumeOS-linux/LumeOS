@@ -251,6 +251,9 @@ impl<M: Clone> PillGrow<'_, M> {
                     morph.stepped()
                 ),
             );
+            if matches!(told, Some(Told::Settled | Told::Collapsed)) {
+                super::trace::flush();
+            }
         }
         match told {
             Some(Told::Collapsed) if !state.told_gone => {
