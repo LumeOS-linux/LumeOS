@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Sockets and Hyprland helpers for `lume-launchpad`:
-//! - Control socket: `$XDG_RUNTIME_DIR/lume-launchpad.sock` (`toggle|open|close|quit|reload`)
+//! - Control socket: `$XDG_RUNTIME_DIR/lume-launchpad.sock` (`toggle|open|close|quit|reload|next|previous`)
 //! - `lume-launcherd` client socket: `$XDG_RUNTIME_DIR/lume-launcher.sock`
 //! - Hyprland focused-monitor logical geometry helper via `.socket.sock`
 

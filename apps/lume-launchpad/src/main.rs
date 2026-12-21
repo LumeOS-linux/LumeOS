@@ -15,9 +15,11 @@
 //!   lume-launchpad open       show (starts daemon if absent)
 //!   lume-launchpad close      hide
 //!   lume-launchpad reload     reload settings, layout store, and live apps
+//!   lume-launchpad next       turn to the next page (previous: back), if shown
 //!   lume-launchpad quit       terminate daemon
 
 mod backend;
+mod feel;
 mod folder;
 #[cfg(test)]
 mod harness;
@@ -62,7 +64,7 @@ use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     set_keyboard_interactivity,
 };
 use cosmic::iced::platform_specific::shell::commands::motion::{
-    self as surface, Curve, Look as SurfaceLook, Motion,
+    self as surface, Look as SurfaceLook, Motion,
 };
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::widget::{column, pin, row, stack};
@@ -82,7 +84,7 @@ use lume_ui::shell::menu_plate::MenuPlate;
 use backend::{AppRow, BackendTx, MonitorGeometry, Response};
 use folder::{FOLDER_TITLE_INPUT_ID, OpenFolder};
 use icons::{IconCache, bespoke_svg};
-use motion::{CLOSE_TIMEOUT, ENTRANCE_ZOOM, Entrance, FolderMotion};
+use motion::{Entrance, FolderMotion};
 use pager::{Chevron, DragPayload, DragState, DropIntent, EdgeDir, PageDots, Pager};
 use stage::{EntranceLayer, LayerKind, Page, PageStrip, Veil, VeilPaint};
 use tile::{ICON_RADIUS, Role, Tile, TileGeometry, TilePaint};
@@ -106,7 +108,7 @@ static ICON_CLOSE: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|
 fn main() -> cosmic::iced::Result {
     let arg = std::env::args().nth(1).unwrap_or_default();
     match arg.as_str() {
-        "toggle" | "open" | "close" | "hide" | "quit" | "reload" => {
+        "toggle" | "open" | "close" | "hide" | "quit" | "reload" | "next" | "previous" => {
             backend::client_command(&arg);
             return Ok(());
         }
@@ -777,6 +779,10 @@ impl Launchpad {
                 "close" | "hide" => self.begin_hide(),
                 "reload" => self.reload_state(),
                 "quit" => iced::exit(),
+                // Turns a page as the arrows on screen do (`lume-prova`'s demo).
+                "next" | "previous" if self.window.is_some() && !self.entrance.is_closing() => {
+                    self.update(Message::StepPage(if cmd.trim() == "next" { 1 } else { -1 }))
+                }
                 _ => Task::none(),
             },
 
@@ -1695,8 +1701,9 @@ impl Launchpad {
 
     /// The compositor brings the surface in, from its first frame on.
     fn enter(&self, id: window::Id) -> Task<Message> {
-        let (shown, away) = self.surface_looks();
-        let entrance = Motion::to(shown).from(away).over(Entrance::OPEN_TIME, Curve::Spring).with_frame();
+        let open = feel::now().open;
+        let (shown, away) = self.surface_looks(open.zoom);
+        let entrance = Motion::to(shown).from(away).over(open.time, open.curve).with_frame();
         surface::surface_motion(id, entrance).discard()
     }
 
@@ -1800,8 +1807,9 @@ impl Launchpad {
         if let Some(id) = self.window {
             self.entrance.revive();
             let back = if self.entrance.by_compositor() {
-                let (shown, _) = self.surface_looks();
-                surface::surface_motion(id, Motion::to(shown).over(Entrance::OPEN_TIME, Curve::Spring)).discard()
+                let open = feel::now().open;
+                let (shown, _) = self.surface_looks(open.zoom);
+                surface::surface_motion(id, Motion::to(shown).over(open.time, open.curve)).discard()
             } else {
                 Task::none()
             };
@@ -1883,12 +1891,13 @@ impl Launchpad {
         Task::batch([entrance, surface_task.chain(glass)])
     }
 
-    /// The whole surface at rest, and where it comes from and goes to.
-    fn surface_looks(&self) -> (SurfaceLook, SurfaceLook) {
+    /// The whole surface at rest, and where it comes from and goes to, `zoom`
+    /// bigger.
+    fn surface_looks(&self, zoom: f32) -> (SurfaceLook, SurfaceLook) {
         let center = Point::new(self.monitor.width / 2.0, self.monitor.height / 2.0);
         (
             SurfaceLook::new().opacity(1.0).scale(1.0, center),
-            SurfaceLook::new().opacity(0.0).scale(1.0 + ENTRANCE_ZOOM, center),
+            SurfaceLook::new().opacity(0.0).scale(1.0 + zoom, center),
         )
     }
 
@@ -1934,18 +1943,20 @@ impl Launchpad {
         self.hide_epoch = self.hide_epoch.wrapping_add(1);
         let epoch = self.hide_epoch;
         let exit = if self.entrance.by_compositor() {
-            let (_, away) = self.surface_looks();
-            surface::surface_motion(id, Motion::to(away).over(Entrance::CLOSE_TIME, Curve::Spring))
+            let close = feel::now().close;
+            let (_, away) = self.surface_looks(close.zoom);
+            surface::surface_motion(id, Motion::to(away).over(close.time, close.curve))
                 .map(|()| cosmic::Action::App(Message::Hidden))
         } else {
             Task::none()
         };
+        let timeout = motion::close_timeout();
         Task::batch([
             exit,
             set_input_zone(id, Some(Vec::new())),
             set_keyboard_interactivity(id, KeyboardInteractivity::None),
             cosmic::task::future(async move {
-                tokio::time::sleep(CLOSE_TIMEOUT).await;
+                tokio::time::sleep(timeout).await;
                 Message::HideTimeout(epoch)
             }),
         ])

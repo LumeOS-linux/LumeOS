@@ -41,6 +41,7 @@ pub mod conversion;
 pub mod platform_specific;
 
 mod error;
+mod frame_log;
 mod proxy;
 mod window;
 
@@ -1182,6 +1183,7 @@ async fn run_instance<P>(
                 }
 
                 let mut reconfigured = false;
+                let frame_start = Instant::now();
 
                 // Window was resized between redraws
                 if window.surface_version != window.state.surface_version() {
@@ -1342,6 +1344,7 @@ async fn run_instance<P>(
                     }
                 };
                 interact_span.finish();
+                let frame_updated = Instant::now();
 
                 let draw_span = debug::draw(id);
                 interface.draw(
@@ -1357,6 +1360,8 @@ async fn run_instance<P>(
                 platform_specific_handler
                     .update_subsurfaces(id, window.raw.rwh_06_window_handle());
                 draw_span.finish();
+                let frame_drawn = Instant::now();
+                let frame_size = (physical_size.width, physical_size.height);
 
                 if let user_interface::State::Updated {
                     redraw_request,
@@ -1387,13 +1392,16 @@ async fn run_instance<P>(
                 // lume: the frame on screen is this very one. The surface is
                 // committed all the same: the frame callback that paces the
                 // window only comes after a commit.
+                // The frame is looked at even when it has to be presented
+                // (a surface just configured shows nothing yet): else the one
+                // after it would be drawn again, the same, whatever it shows.
                 if window.keeps_frames
-                    && !reconfigured
                     && !current_compositor.is_damaged(
                         &mut window.renderer,
                         window.state.viewport(),
                         window.state.background_color(),
                     )
+                    && !reconfigured
                 {
                     window.raw.pre_present_notify();
 
@@ -1401,13 +1409,16 @@ async fn run_instance<P>(
                         .commit_unchanged(id, window.raw.rwh_06_window_handle())
                     {
                         window.retry.presented();
+                        if frame_log::on() {
+                            frame_log::note(id, 'U', frame_start, frame_updated, frame_drawn, frame_size);
+                        }
                         continue;
                     }
                 }
 
                 let present_span = debug::present(id);
                 let mut is_sent = false;
-                match current_compositor.present(
+                let presented = current_compositor.present(
                     &mut window.renderer,
                     &mut window.surface,
                     window.state.viewport(),
@@ -1416,7 +1427,16 @@ async fn run_instance<P>(
                         is_sent = true;
                         window.raw.pre_present_notify();
                     },
-                ) {
+                );
+                if frame_log::on() {
+                    let kind = match &presented {
+                        Ok(()) if current_compositor.is_provisional(&window.renderer) => 'p',
+                        Ok(()) => 'P',
+                        Err(_) => 'E',
+                    };
+                    frame_log::note(id, kind, frame_start, frame_updated, frame_drawn, frame_size);
+                }
+                match presented {
                     Ok(()) => {
                         present_span.finish();
                         window.retry.presented();

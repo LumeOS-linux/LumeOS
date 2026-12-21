@@ -31,17 +31,8 @@ pub const HOVER_OUT_MS: u64 = 200;
 pub const PRESS_IN_MS: u64 = FLOOR_MS;
 pub const PRESS_OUT_MS: u64 = 180;
 
-/// How much bigger the grid starts (and ends) around the screen's center.
-pub const ENTRANCE_ZOOM: f32 = 0.05;
-/// Natural frequencies (rad/s). A critically damped spring is within 1 % of
-/// its target after `6.64 / omega` s: 300 ms in, 220 ms out.
-const ENTRANCE_OMEGA: f32 = 22.0;
-const EXIT_OMEGA: f32 = 30.0;
-/// `omega * seconds` at which such a spring counts as arrived.
-const SETTLED: f32 = 6.64;
-/// 290 ms open, 245 ms closed.
-const FOLDER_OPEN_OMEGA: f32 = 23.0;
-const FOLDER_CLOSE_OMEGA: f32 = 27.0;
+// How fast the Launchpad, its pages and its folders move, and how much bigger
+// the grid starts and ends around the screen's center: see `crate::feel`.
 
 /// `t` in 0..=1 between two rectangles.
 pub fn lerp_rect(a: Rectangle, b: Rectangle, t: f32) -> Rectangle {
@@ -144,7 +135,7 @@ pub struct Glide {
 impl Glide {
     /// At rest on `value`. `eps` is how close counts as arrived.
     pub fn at(value: f32, eps: f32) -> Self {
-        Self { value, velocity: 0.0, target: value, omega: ENTRANCE_OMEGA, eps, clock: FrameClock::default() }
+        Self { value, velocity: 0.0, target: value, omega: crate::feel::Feel::default().open.omega(), eps, clock: FrameClock::default() }
     }
 
     pub fn value(&self) -> f32 {
@@ -211,14 +202,10 @@ pub struct Entrance {
 }
 
 impl Entrance {
-    /// The same springs, as the compositor takes them.
-    pub const OPEN_TIME: Duration = Duration::from_millis((SETTLED * 1000.0 / ENTRANCE_OMEGA) as u64);
-    pub const CLOSE_TIME: Duration = Duration::from_millis((SETTLED * 1000.0 / EXIT_OMEGA) as u64);
-
     /// A new surface coming in.
     pub fn open(animate: bool) -> Rc<Self> {
         let mut glide = Glide::at(0.0, FADE_EPS);
-        glide.head(1.0, ENTRANCE_OMEGA, animate);
+        glide.head(1.0, crate::feel::now().open.omega(), animate);
         Rc::new(Self {
             glide: Cell::new(glide),
             closing: Cell::new(false),
@@ -254,7 +241,7 @@ impl Entrance {
         if self.closing.replace(true) || self.by_compositor {
             return;
         }
-        self.head(0.0, EXIT_OMEGA);
+        self.head(0.0, crate::feel::now().close.omega());
         self.gone.set(!self.glide.get().moving());
     }
 
@@ -262,7 +249,7 @@ impl Entrance {
     pub fn revive(&self) {
         self.closing.set(false);
         self.gone.set(false);
-        self.head(1.0, ENTRANCE_OMEGA);
+        self.head(1.0, crate::feel::now().open.omega());
     }
 
     fn head(&self, target: f32, omega: f32) {
@@ -305,7 +292,7 @@ impl Entrance {
 
     /// The size of the grid around [`Entrance::center`]; exactly 1 at rest.
     pub fn zoom(&self) -> f32 {
-        1.0 + ENTRANCE_ZOOM * (1.0 - self.glide.get().value())
+        1.0 + crate::feel::now().open.zoom * (1.0 - self.glide.get().value())
     }
 
     pub fn center(&self) -> Point {
@@ -362,7 +349,7 @@ pub struct FolderMotion {
 impl FolderMotion {
     pub fn open(animate: bool) -> Rc<Self> {
         let mut glide = Glide::at(0.0, TRAVEL_EPS);
-        glide.head(1.0, FOLDER_OPEN_OMEGA, animate);
+        glide.head(1.0, crate::feel::now().folder_open_omega, animate);
         let nowhere = Rectangle::default();
         Rc::new(Self {
             glide: Cell::new(glide),
@@ -382,7 +369,7 @@ impl FolderMotion {
             return;
         }
         self.dissolve.set(dissolve);
-        self.head(0.0, FOLDER_CLOSE_OMEGA);
+        self.head(0.0, crate::feel::now().folder_close_omega);
         self.gone.set(!self.glide.get().moving());
     }
 
@@ -390,7 +377,7 @@ impl FolderMotion {
     pub fn reopen(&self) {
         self.leaving.set(false);
         self.gone.set(false);
-        self.head(1.0, FOLDER_OPEN_OMEGA);
+        self.head(1.0, crate::feel::now().folder_open_omega);
     }
 
     fn head(&self, target: f32, omega: f32) {
@@ -469,8 +456,10 @@ impl FolderMotion {
 const POINTABLE_FROM: f32 = 0.9;
 
 /// After this a close that never got its frames (a screen that went off) is
-/// taken as done.
-pub const CLOSE_TIMEOUT: Duration = Duration::from_millis(900);
+/// taken as done: well after the close itself.
+pub fn close_timeout() -> Duration {
+    Duration::from_millis(900).max(crate::feel::now().close.time + Duration::from_millis(400))
+}
 
 #[cfg(test)]
 mod tests {
@@ -544,7 +533,7 @@ mod tests {
     #[test]
     fn a_glide_arrives_without_a_bounce_and_asks_for_nothing_more() {
         let mut g = Glide::at(0.0, FADE_EPS);
-        g.head(1.0, ENTRANCE_OMEGA, true);
+        g.head(1.0, crate::feel::Feel::default().open.omega(), true);
         let path = run(&mut g, Instant::now());
         assert!(path.windows(2).all(|w| w[1] >= w[0]), "monotonic: {path:?}");
         assert!(path.iter().all(|v| (0.0..=1.0).contains(v)));
@@ -558,7 +547,7 @@ mod tests {
     fn the_first_frame_and_a_late_one_do_not_jump() {
         let t0 = Instant::now();
         let mut g = Glide::at(0.0, FADE_EPS);
-        g.head(1.0, ENTRANCE_OMEGA, true);
+        g.head(1.0, crate::feel::Feel::default().open.omega(), true);
         assert!(g.tick(at(t0, 500)), "the surface took half a second to come");
         assert!(g.value() < 0.06, "{}", g.value());
         // After a stall it goes on as if only `MAX_DT` had gone by: a quarter of
@@ -575,7 +564,7 @@ mod tests {
     fn a_glide_keeps_its_velocity_when_turned_around() {
         let t0 = Instant::now();
         let mut g = Glide::at(0.0, TRAVEL_EPS);
-        g.head(1.0, FOLDER_OPEN_OMEGA, true);
+        g.head(1.0, crate::feel::Feel::default().folder_open_omega, true);
         let mut now = t0;
         for _ in 0..8 {
             now += FRAME;
@@ -583,7 +572,7 @@ mod tests {
         }
         let (value, velocity) = (g.value(), g.velocity);
         assert!(value > 0.1 && value < 0.9 && velocity > 0.0);
-        g.head(0.0, FOLDER_CLOSE_OMEGA, true);
+        g.head(0.0, crate::feel::Feel::default().folder_close_omega, true);
         assert_eq!((g.value(), g.velocity), (value, velocity), "no step when it turns");
         let path = run(&mut g, now);
         assert!(path.iter().all(|v| *v <= 1.0));
