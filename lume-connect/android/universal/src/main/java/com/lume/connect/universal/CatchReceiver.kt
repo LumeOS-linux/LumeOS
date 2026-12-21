@@ -19,11 +19,12 @@ import android.content.Intent
  */
 class CatchReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val port = intent.getIntExtra("port", 0)
-        val token = intent.getStringExtra("token")
-        val edge = intent.getStringExtra("edge") ?: "left"
-        if (port <= 0 || token.isNullOrEmpty()) return
-        Catcher.start(context.applicationContext, port, token, edge)
+        val req = CatchRequest.parse(
+            intent.getIntExtra("port", 0),
+            intent.getStringExtra("token"),
+            intent.getStringExtra("edge"),
+        ) ?: return
+        Catcher.start(context.applicationContext, req.port, req.token, req.edge)
         if (isOrderedBroadcast) setResult(ANSWERED, ANSWER, null)
     }
 
@@ -31,5 +32,19 @@ class CatchReceiver : BroadcastReceiver() {
         /** `am broadcast` prints `Broadcast completed: result=7, data="lume-catch"`. */
         const val ANSWERED = 7
         const val ANSWER = "lume-catch"
+    }
+}
+
+/** What lume-universal asks for: the bridge's port on the device, a token, the facing edge. */
+internal data class CatchRequest(val port: Int, val token: String, val edge: String) {
+    companion object {
+        private val EDGES = setOf("left", "right", "top", "bottom")
+        private val TOKEN = Regex("^[0-9a-f]{32}$")
+
+        /** `null` for anything lume-universal does not send (no answer: no catcher). */
+        fun parse(port: Int, token: String?, edge: String?): CatchRequest? {
+            if (port !in 1..65535 || token == null || !TOKEN.matches(token)) return null
+            return CatchRequest(port, token, edge?.takeIf { it in EDGES } ?: "left")
+        }
     }
 }

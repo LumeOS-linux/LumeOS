@@ -490,6 +490,11 @@ pub struct Bridge {
     unanswered: Arc<Mutex<HashMap<(String, &'static str), Instant>>>,
     /// Tokens revoked lately, newest last.
     ended: Arc<Mutex<VecDeque<String>>>,
+    /// `adb reverse` set up and taken down one at a time, so the removal for an
+    /// ended session never undoes the tunnel a newer one of the device set up.
+    reverse_ops: Arc<tokio::sync::Mutex<()>>,
+    /// The adb binary ([`adb`], or a fake one in tests).
+    adb: Arc<str>,
 }
 
 /// How the app is started for a session.
@@ -539,6 +544,8 @@ impl Bridge {
             trusted: Arc::default(),
             unanswered: Arc::default(),
             ended: Arc::default(),
+            reverse_ops: Arc::default(),
+            adb: adb().into(),
         };
         let b = bridge.clone();
         let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
@@ -635,16 +642,33 @@ impl Bridge {
         }
     }
 
+    /// Takes the device's `adb reverse` down, unless a session of it is still
+    /// live by the time it runs (after any setup under way).
     fn remove_reverse(&self, serial: &str) {
-        if let Some(port) = self.reverse.lock().unwrap().remove(serial) {
-            let serial = serial.to_string();
-            tokio::spawn(async move {
-                let _ = Command::new(adb())
-                    .args(["-s", &serial, "reverse", "--remove", &format!("tcp:{port}")])
-                    .output()
-                    .await;
-            });
-        }
+        let b = self.clone();
+        let serial = serial.to_string();
+        tokio::spawn(async move {
+            let _one_at_a_time = b.reverse_ops.lock().await;
+            if b.sessions.lock().unwrap().values().any(|v| v.serial == serial) {
+                return;
+            }
+            let Some(port) = b.reverse.lock().unwrap().remove(&serial) else {
+                return;
+            };
+            let _ = Command::new(&*b.adb)
+                .args(["-s", &serial, "reverse", "--remove", &format!("tcp:{port}")])
+                .output()
+                .await;
+        });
+    }
+
+    /// `token` is still a live session: its drag has not ended.
+    fn is_live(&self, token: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(token)
+            .is_some_and(|s| s.live(&self.ttl))
     }
 
     pub fn forget_device(&self, serial: &str) {
@@ -705,12 +729,17 @@ impl Bridge {
         if self.targets.iter().all(|(package, _)| skip(package)) {
             return Ok(false);
         }
+        // A drag that ended meanwhile starts nothing (no tunnel, no app).
+        let one_at_a_time = self.reverse_ops.lock().await;
+        if !self.is_live(token) {
+            return Ok(false);
+        }
         let known = self.reverse.lock().unwrap().get(serial).copied();
         let host = format!("tcp:{}", self.port);
         let mut device_port = None;
         for want in [known, None] {
             let spec = format!("tcp:{}", want.unwrap_or(0));
-            let out = Command::new(adb())
+            let out = Command::new(&*self.adb)
                 .args(["-s", serial, "reverse", &spec, &host])
                 .output()
                 .await
@@ -734,6 +763,9 @@ impl Bridge {
             .lock()
             .unwrap()
             .insert(serial.to_string(), device_port);
+        // Revoked from here on, the removal queued behind this lock takes the
+        // tunnel down again.
+        drop(one_at_a_time);
         for (package, cert) in self.targets.iter() {
             if skip(package) {
                 continue;
@@ -760,8 +792,11 @@ impl Bridge {
                     continue;
                 }
             }
+            if !self.is_live(token) {
+                return Ok(false);
+            }
             let cmd = start_command(start, package, device_port, token, extra);
-            let out = Command::new(adb())
+            let out = Command::new(&*self.adb)
                 .args(["-s", serial, "shell", &cmd])
                 .output()
                 .await
@@ -1282,8 +1317,11 @@ fn start_command(start: Start, package: &str, port: u16, token: &str, extra: &st
     match start {
         // NEW_TASK | NO_ANIMATION.
         Start::Activity(class) => format!("am start -W -f 0x10010000 -n {package}/{class} {args}"),
-        // RECEIVER_FOREGROUND | INCLUDE_STOPPED_PACKAGES.
-        Start::Broadcast(class) => format!("am broadcast -f 0x10000020 -n {package}/{class} {args}"),
+        // RECEIVER_FOREGROUND | INCLUDE_STOPPED_PACKAGES; to the user in front
+        // only (am broadcast goes to every user by default).
+        Start::Broadcast(class) => {
+            format!("am broadcast -f 0x10000020 --user current -n {package}/{class} {args}")
+        }
     }
     .trim_end()
     .to_string()
@@ -1689,21 +1727,106 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn the_catcher_goes_up_by_a_broadcast_not_an_activity() {
-        let cmd = start_command(Start::Broadcast(CATCH_RECEIVER), APK_PACKAGE, 38123, "ab12", "--es edge top");
-        assert_eq!(
-            cmd,
-            "am broadcast -f 0x10000020 -n com.lume.connect/com.lume.connect.universal.CatchReceiver --ei port 38123 --es token ab12 --es edge top"
+    /// A fake `adb` for one test: logs its arguments, answers `reverse tcp:0`
+    /// with a port and `am broadcast` as an app with (`7`) or without (`0`) the
+    /// receiver, per the `mode` file next to it.
+    fn fake_adb(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lume-fake-adb-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bin, log, mode) = (dir.join("adb"), dir.join("log"), dir.join("mode"));
+        std::fs::write(&mode, "7").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> '{log}'
+case "$*" in
+  *"reverse --remove"*) exit 0 ;;
+  *"reverse tcp:0 "*) echo 38123 ;;
+  *"am broadcast"*)
+    echo "Broadcasting: Intent {{ flg=0x10000020 cmp=x (has extras) }}"
+    if [ "$(cat '{mode}')" = 7 ]; then echo 'Broadcast completed: result=7, data="lume-catch"'; else echo 'Broadcast completed: result=0'; fi ;;
+  *"am start"*) echo "Starting: Intent {{ cmp=x }}"; echo "Status: ok" ;;
+esac
+"#,
+            log = log.display(),
+            mode = mode.display()
         );
-        assert!(!cmd.contains("am start"));
-        let drag = start_command(Start::Activity(DRAG_ACTIVITY), APK_PACKAGE, 38123, "ab12", "");
-        assert!(drag.starts_with("am start -W -f 0x10010000 -n com.lume.connect/com.lume.connect.universal.DragActivity"));
-        // The receiver's answer, as `am broadcast` prints it.
-        assert!(catch_answered("Broadcasting: Intent { flg=0x10000020 cmp=com.lume.connect/.universal.CatchReceiver (has extras) }\nBroadcast completed: result=7, data=\"lume-catch\"\n"));
-        // An app without the receiver: nobody answers.
-        assert!(!catch_answered("Broadcasting: Intent { flg=0x10000020 cmp=com.lume.connect/.universal.CatchReceiver (has extras) }\nBroadcast completed: result=0\n"));
-        assert!(!catch_answered("Security exception: Permission Denial: broadcast asks to run as user -1\njava.lang.SecurityException"));
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (bin, log, mode)
+    }
+
+    async fn bridge_with(adb: &Path) -> Bridge {
+        let (etx, _erx) = mpsc::channel(8);
+        let mut b = Bridge::start_with(etx, Ttl { unclaimed: UNCLAIMED_TTL, max: SESSION_MAX }).await.unwrap();
+        b.adb = adb.to_string_lossy().into();
+        b.targets = Arc::new(vec![(APK_PACKAGE, "cert".to_string())]);
+        // Signed right, as package_cert would say.
+        b.trusted.lock().unwrap().insert(("SER".into(), APK_PACKAGE), Instant::now());
+        b
+    }
+
+    fn log_of(log: &Path) -> Vec<String> {
+        std::fs::read_to_string(log).unwrap_or_default().lines().map(str::to_string).collect()
+    }
+
+    /// `launch_catch` sends a broadcast to the receiver, for the user in front,
+    /// never `am start`; an app without the receiver is not asked again soon.
+    #[tokio::test]
+    async fn the_catcher_goes_up_by_a_broadcast_not_an_activity() {
+        let (adb, log, mode) = fake_adb("bcast");
+        let b = bridge_with(&adb).await;
+        let (t, _c) = b.open_catch("SER").unwrap();
+        assert_eq!(b.launch_catch("SER", &t, crate::wire::Edge::Top).await, Ok(true));
+        let seen = log_of(&log);
+        assert_eq!(seen[0], format!("-s SER reverse tcp:0 tcp:{}", b.port));
+        assert_eq!(
+            seen[1],
+            format!("-s SER shell am broadcast -f 0x10000020 --user current -n com.lume.connect/com.lume.connect.universal.CatchReceiver --ei port 38123 --es token {t} --es edge top")
+        );
+        assert!(!seen.iter().any(|l| l.contains("am start")));
+        // An older app: unanswered, so no catcher, and not asked again for a while.
+        std::fs::write(&mode, "0").unwrap();
+        let (t2, _c2) = b.open_catch("SER").unwrap();
+        assert_eq!(b.launch_catch("SER", &t2, crate::wire::Edge::Left).await, Ok(false));
+        let (t3, _c3) = b.open_catch("SER").unwrap();
+        assert_eq!(b.launch_catch("SER", &t3, crate::wire::Edge::Left).await, Ok(false));
+        let broadcasts = log_of(&log).iter().filter(|l| l.contains("am broadcast")).count();
+        assert_eq!(broadcasts, 2, "the old app was asked again: {:?}", log_of(&log));
+        assert!(!log_of(&log).iter().any(|l| l.contains("am start")));
+        // The drag to the device still goes by its activity.
+        let (d, _dc) = b.open("SER", Vec::new()).unwrap();
+        assert_eq!(b.launch("SER", &d).await, Ok(true));
+        assert!(log_of(&log).last().unwrap().contains("shell am start -W -f 0x10010000 -n com.lume.connect/com.lume.connect.universal.DragActivity"));
+        let _ = std::fs::remove_dir_all(adb.parent().unwrap());
+    }
+
+    /// A drag that ended before its catcher went up starts nothing; the tunnel
+    /// of a device goes only when none of its sessions is left.
+    #[tokio::test]
+    async fn an_ended_drag_starts_nothing_and_keeps_a_newer_tunnel() {
+        let (adb, log, _mode) = fake_adb("revoke");
+        let b = bridge_with(&adb).await;
+        let (t0, _c0) = b.open_catch("SER").unwrap();
+        b.revoke(&t0);
+        assert_eq!(b.launch_catch("SER", &t0, crate::wire::Edge::Top).await, Ok(false));
+        assert!(log_of(&log).is_empty(), "{:?}", log_of(&log));
+
+        let (t1, _c1) = b.open_catch("SER").unwrap();
+        assert_eq!(b.launch_catch("SER", &t1, crate::wire::Edge::Top).await, Ok(true));
+        let (t2, _c2) = b.open_catch("SER").unwrap();
+        b.revoke(&t1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // t2 still uses the tunnel: it stays.
+        assert!(!log_of(&log).iter().any(|l| l.contains("--remove")), "{:?}", log_of(&log));
+        assert_eq!(b.reverse.lock().unwrap().get("SER"), Some(&38123));
+        b.revoke(&t2);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let removed: Vec<_> = log_of(&log).into_iter().filter(|l| l.contains("--remove")).collect();
+        assert_eq!(removed, vec!["-s SER reverse --remove tcp:38123".to_string()]);
+        assert!(b.reverse.lock().unwrap().get("SER").is_none());
+        let _ = std::fs::remove_dir_all(adb.parent().unwrap());
     }
 
     /// A catcher whose drag ended before it said hello is let go quietly; a
