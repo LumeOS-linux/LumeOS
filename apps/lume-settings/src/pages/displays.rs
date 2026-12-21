@@ -31,9 +31,10 @@ use serde_json::json;
 
 use super::Ctx;
 use crate::demo::Drawn;
+use crate::lang::{pt, tr};
 use crate::look::Look;
 use crate::widgets::{
-    self, RADIUS_CTL, RADIUS_GROUP, card, card_flush, fill, group, label, plain, row, slider,
+    self, RADIUS_GROUP, card, card_flush, fill, group, label, plain, row, slider,
     slider_row, switch, switch_row, text,
 };
 use lume_settings_core::shell_ipc;
@@ -50,7 +51,8 @@ use lume_shell_core::monitor_solver;
 use lume_shell_core::monitors::{self, Monitor, Spec};
 
 const CONFIRM_SECONDS: u32 = 15;
-const CANVAS_H: f32 = 220.0;
+/// The arrangement's table (inside the card's 10 px padding).
+const CANVAS_H: f32 = 280.0;
 const CANVAS_PAD: f32 = 28.0;
 const TOPOLOGY_CANVAS_H: f32 = 280.0;
 const FALLBACK_SCALES: [f64; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
@@ -59,6 +61,8 @@ const PRIMARY_KEY: &str = "primary_display";
 
 #[path = "displays_universal.rs"]
 pub(crate) mod universal;
+#[path = "displays_art.rs"]
+pub(crate) mod art;
 
 static OPEN_DOCK_TAB: AtomicBool = AtomicBool::new(false);
 static OPEN_ANDROID_TAB: AtomicBool = AtomicBool::new(false);
@@ -139,6 +143,9 @@ fn stacked_overlap_pct(monitors: &[hypr::Monitor]) -> Option<(String, String, f3
 /// in canvas px, and live zero-overlap solved preview coordinates for all tiles.
 struct Drag {
     idx: usize,
+    /// The main screen's menu bar is in hand (dropped on another screen,
+    /// that one becomes the main one), not the screen.
+    menu_bar: bool,
     grab: (f32, f32),
     lx: f64,
     ly: f64,
@@ -207,12 +214,16 @@ pub struct Page {
 
     /// The Android Devices tab.
     universal: universal::Devices,
+    /// The wallpaper's thumbnail on the screens, and the file it is of.
+    wall: Option<art::Wall>,
+    wall_path: String,
 }
 
 #[derive(Debug, Clone)]
 pub enum Msg {
     SelectTab(DisplaysTab),
     Universal(universal::Msg),
+    Wall(String, Option<art::Wall>),
     Read(Vec<Monitor>, Option<Vec<hypr::Monitor>>),
     Refresh,
     Reload,
@@ -251,6 +262,25 @@ pub enum Msg {
     DockEdgeDwell(f32),
     DockEdgeDwellDone,
     DockEdgeBarrier(usize),
+}
+
+/// The wallpaper's thumbnail (off the UI thread), when it is not the one
+/// shown already, in its own proportion (each screen crops it): 960 px
+/// cover the largest screen of the table at 1.5×.
+fn load_wall(have: &str) -> Task<Msg> {
+    let path = lume_settings_core::wallpapers::read_status().current;
+    if path.is_empty() || path == have {
+        return Task::none();
+    }
+    Task::future(async move {
+        let p = path.clone();
+        let thumb = tokio::task::spawn_blocking(move || lume_settings_core::wallpapers::decode_fitted(std::path::Path::new(&p), 960, 960))
+            .await
+            .ok()
+            .flatten();
+        let wall = thumb.map(|t| art::Wall::new(t.width, t.height, t.rgba));
+        Msg::Wall(path, wall)
+    })
 }
 
 fn read() -> Task<Msg> {
@@ -368,10 +398,6 @@ fn bluelight_path() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config/lumeos/bluelight.json")
 }
 
-fn display_name(m: &Monitor) -> &str {
-    [&m.label, &m.description, &m.name].into_iter().find(|s| !s.is_empty()).map(|s| s.as_str()).unwrap_or("")
-}
-
 /// Valid fractional scales on Hyprland's 1/120 grid (`1.0×`..=`3.0×`),
 /// delegating to [`monitor_solver::valid_scales`] so standard fractional scales
 /// (such as `1.5×` on `2560×1440` and `1.25×`/`1.5×` on `1366×768`) are always
@@ -410,10 +436,6 @@ fn nearest_scale(scales: &[f64], v: f64) -> usize {
         }
     }
     best
-}
-
-fn alpha(c: Color, a: f32) -> Color {
-    Color { a: c.a * a, ..c }
 }
 
 impl Page {
@@ -460,10 +482,12 @@ impl Page {
             intensity: 0.6,
             intensity_gen: 0,
             universal: universal::Devices::new(),
+            wall: None,
+            wall_path: String::new(),
         };
         p.read_bluelight();
         let scan = if p.tab == DisplaysTab::Android { p.universal.scan().map(Msg::Universal) } else { Task::none() };
-        (p, Task::batch([read(), scan]))
+        (p, Task::batch([read(), scan, load_wall("")]))
     }
 
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
@@ -480,10 +504,11 @@ impl Page {
         }
         self.confirm_left = 0;
         self.force_reload = true;
+        let wall = load_wall(&self.wall_path);
         if self.tab == DisplaysTab::Android {
-            return Task::batch([read(), self.universal.scan().map(Msg::Universal)]);
+            return Task::batch([read(), self.universal.scan().map(Msg::Universal), wall]);
         }
-        read()
+        Task::batch([read(), wall])
     }
 
     /// Cleanly resets any transient modal/countdown state when leaving the page.
@@ -553,12 +578,13 @@ impl Page {
         self.pending != self.current
     }
 
-    fn index_of(&self, name: &str) -> Option<usize> {
-        self.pending.iter().position(|m| m.name == name)
+    #[cfg(test)]
+    pub(crate) fn universal(&self) -> &universal::Devices {
+        &self.universal
     }
 
-    fn label_of<'a>(&'a self, name: &'a str) -> &'a str {
-        self.pending.iter().find(|m| m.name == name).map(display_name).unwrap_or(name)
+    fn index_of(&self, name: &str) -> Option<usize> {
+        self.pending.iter().position(|m| m.name == name)
     }
 
     /// The lit outputs mirroring `name`.
@@ -605,7 +631,7 @@ impl Page {
 
     fn sync_options(&mut self) {
         self.mirror_names.clear();
-        self.mirror_labels = vec!["Off (extend)".to_string()];
+        self.mirror_labels = vec![tr("Não (estender)", "Off (extend)").to_string()];
         self.resolutions.clear();
         self.rate_modes.clear();
         self.rate_labels.clear();
@@ -618,7 +644,7 @@ impl Page {
                 continue;
             }
             self.mirror_names.push(m.name.clone());
-            self.mirror_labels.push(format!("{} ({})", display_name(m), m.name));
+            self.mirror_labels.push(format!("{} ({})", art::screen_name(&m.name, &m.make, &m.model, pt()), m.name));
         }
         self.resolutions = monitors::resolutions(&sel.modes);
         self.rate_modes = monitors::modes_at(&sel.modes, &self.cur_res());
@@ -708,6 +734,12 @@ impl Page {
                     self.sync_monitor_labels();
                 }
             }
+            Msg::Wall(path, wall) => {
+                if wall.is_some() {
+                    self.wall_path = path;
+                    self.wall = wall;
+                }
+            }
             Msg::Refresh => return read(),
             Msg::Reload => {
                 self.force_reload = true;
@@ -719,8 +751,15 @@ impl Page {
                     let bx = (g.ox + (m.x as f64 - g.min_x) * g.fit) as f32;
                     let by = (g.oy + (m.y as f64 - g.min_y) * g.fit) as f32;
                     let preview = self.pending.iter().map(|mon| (mon.x, mon.y)).collect();
+                    let (_, bh) = monitors::box_size(&self.pending, m);
+                    let r = Rectangle::new(Point::new(bx, by), Size::new(1.0, (bh as f64 * g.fit) as f32));
+                    let menu_bar = m.name == self.main_name(ctx)
+                        && !m.disabled
+                        && m.mirror.is_none()
+                        && self.cursor.y <= by + 2.6 + art::menu_bar_h(r) + 3.0;
                     self.drag = Some(Drag {
                         idx: i,
+                        menu_bar,
                         grab: (self.cursor.x - bx, self.cursor.y - by),
                         lx: m.x as f64,
                         ly: m.y as f64,
@@ -732,7 +771,7 @@ impl Page {
             }
             Msg::Move(p) => {
                 self.cursor = p;
-                if self.drag.is_some() {
+                if self.drag.as_ref().is_some_and(|d| !d.menu_bar) {
                     let g = self.geom(self.canvas_w.get());
                     let (idx, lx, ly) = {
                         let d = self.drag.as_mut().unwrap();
@@ -747,7 +786,25 @@ impl Page {
                 }
             }
             Msg::Release => {
-                if let Some(d) = self.drag.take() {
+                if let Some(d) = self.drag.take_if(|d| d.menu_bar) {
+                    // Dropped on a lit screen: the top bar goes there.
+                    let g = self.geom(self.canvas_w.get());
+                    let to = self.pending.iter().find(|m| {
+                        let (bw, bh) = monitors::box_size(&self.pending, m);
+                        let x = (g.ox + (m.x as f64 - g.min_x) * g.fit) as f32;
+                        let y = (g.oy + (m.y as f64 - g.min_y) * g.fit) as f32;
+                        !m.disabled
+                            && m.mirror.is_none()
+                            && Rectangle::new(Point::new(x, y), Size::new((bw as f64 * g.fit) as f32, (bh as f64 * g.fit) as f32)).contains(self.cursor)
+                    });
+                    if let Some(to) = to.map(|m| m.name.clone())
+                        && to != self.pending[d.idx].name
+                    {
+                        ctx.set(PRIMARY_KEY, serde_json::Value::String(to.clone()));
+                        self.selected = self.index_of(&to).unwrap_or(self.selected);
+                        self.sync_options();
+                    }
+                } else if let Some(d) = self.drag.take() {
                     let solved = monitors::solve_drag_pending(
                         &self.pending,
                         d.idx,
@@ -980,12 +1037,10 @@ impl Page {
         match self.tab {
             DisplaysTab::Monitors => {
                 blocks.push(self.arrangement(ctx));
-                blocks.push(self.arrangement_actions(look));
                 if self.dirty() {
                     blocks.push(self.apply_bar(look));
                 }
                 if let Some(sel) = self.sel() {
-                    blocks.push(self.monitor_header(sel, look));
                     blocks.push(self.monitor_card(sel, ctx));
                 }
                 blocks.push(self.night_light(look));
@@ -1017,7 +1072,7 @@ impl Page {
                 blocks.push(widget::Space::new().height(Length::Fixed(8.0)).into());
             }
             DisplaysTab::Android => {
-                blocks.extend(self.universal.view(&self.hypr_monitors, look, Msg::Universal));
+                blocks.extend(self.universal.view(&self.hypr_monitors, look, self.wall.as_ref(), &self.main_name(ctx), Msg::Universal));
                 blocks.push(widget::Space::new().height(Length::Fixed(8.0)).into());
             }
         }
@@ -1027,9 +1082,9 @@ impl Page {
     fn tab_switcher<'a>(&'a self, look: &'a Look) -> Element<'a, Msg> {
         widgets::segmented_control(
             &[
-                (DisplaysTab::Monitors, "Monitors & Arrangement"),
-                (DisplaysTab::DockAndEdges, "Dock & Edge Zones"),
-                (DisplaysTab::Android, "Android Devices"),
+                (DisplaysTab::Monitors, tr("Monitores e arranjo", "Monitors & Arrangement")),
+                (DisplaysTab::DockAndEdges, tr("Dock e zonas de borda", "Dock & Edge Zones")),
+                (DisplaysTab::Android, tr("Aparelhos Android", "Android Devices")),
             ],
             self.tab,
             Msg::SelectTab,
@@ -1038,148 +1093,92 @@ impl Page {
         )
     }
 
+    /// The arrangement card: the table with the screens (drawn by `art`),
+    /// then the selected screen's name and the arrangement buttons.
     fn arrangement<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
         let main = self.main_name(ctx);
-        let canvas = responsive(move |size| self.boxes(size.width, &main, look));
-        let area = mouse_area(canvas).on_move(Msg::Move);
-        plain(area, look.card_bg, Border { radius: RADIUS_GROUP.into(), width: 1.0, color: look.card_edge })
+        let table = responsive(move |size| self.boxes(size.width, &main, look));
+        let area = mouse_area(table).on_move(Msg::Move);
+        // The table is CANVAS_H tall inside the padding.
+        let scene = widget::container(area).width(Length::Fill).height(CANVAS_H + 20.0).padding(10);
+        let mut col = vec![scene.into()];
+        if let Some(sel) = self.sel() {
+            col.push(self.monitor_header(sel, ctx));
+        }
+        plain(widget::column::with_children(col), look.card_bg, Border { radius: RADIUS_GROUP.into(), width: 1.0, color: look.card_edge })
             .width(Length::Fill)
-            .height(CANVAS_H)
             .clip(true)
             .into()
     }
 
-    fn arrangement_actions<'a>(&'a self, look: &'a Look) -> Element<'a, Msg> {
-        let multi = self.pending.iter().filter(|m| !m.disabled && m.mirror.is_none()).count() >= 2;
-        let mut items: Vec<Element<'a, Msg>> = vec![
-            widgets::small_button("Identify Displays", Some(Msg::IdentifyDisplays), look),
-        ];
-        if multi {
-            items.push(widgets::small_button("Auto-Arrange", Some(Msg::AutoArrange), look));
-            items.push(widgets::small_button("Guided Arrange…", Some(Msg::StartArrangeWizard), look));
+    /// A screen's name as the table shows it (from its EDID).
+    fn screen_label(&self, name: &str) -> String {
+        match self.pending.iter().chain(&self.current).find(|m| m.name == name) {
+            Some(m) => art::screen_name(&m.name, &m.make, &m.model, pt()),
+            None => name.to_string(),
         }
-        items.push(widget::Space::new().width(Length::Fill).into());
-        widget::row::with_children(items)
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into()
     }
 
     fn boxes<'a>(&'a self, width: f32, main: &str, look: &'a Look) -> Element<'a, Msg> {
         self.canvas_w.set(width);
         if self.pending.is_empty() {
-            return widget::container(label("No monitors detected", 13.0, look.fg_subtle)).center(Length::Fill).into();
+            return widget::container(label(tr("Nenhuma tela encontrada", "No monitors detected"), 13.0, look.fg_subtle)).center(Length::Fill).into();
         }
         let g = self.geom(width);
-        let p = &look.palette;
         let number_map = monitor_heuristics::display_number_map(&self.current);
         let mut next_fallback_num = number_map.len() + 1;
+        let mut screens = Vec::with_capacity(self.pending.len());
         let mut layers = stack![];
         for (i, m) in self.pending.iter().enumerate() {
             let (lx, ly) = match &self.drag {
-                Some(d) => d.preview.get(i).map_or((m.x as f64, m.y as f64), |&(px, py)| (px as f64, py as f64)),
-                None => (m.x as f64, m.y as f64),
+                Some(d) if !d.menu_bar => d.preview.get(i).map_or((m.x as f64, m.y as f64), |&(px, py)| (px as f64, py as f64)),
+                _ => (m.x as f64, m.y as f64),
             };
             let (bw, bh) = monitors::box_size(&self.pending, m);
             let (w, h) = ((bw as f64 * g.fit) as f32, (bh as f64 * g.fit) as f32);
             let x = (g.ox + (lx - g.min_x) * g.fit) as f32;
             let y = (g.oy + (ly - g.min_y) * g.fit) as f32;
-            let sel = i == self.selected;
-            let mirror = !m.disabled && m.mirror.is_some();
-            let ghost = m.disabled || mirror;
-            let opacity = if m.disabled { 0.55 } else if mirror && !sel { 0.8 } else { 1.0 };
-            let bg = if ghost { Color::TRANSPARENT } else if sel { look.accent } else { p.card.track };
-            let edge = if mirror { look.accent } else if look.dark { look.fg_subtle } else { Color::from_rgba(0.0, 0.0, 0.0, 0.35) };
-            let edge_w = if mirror || m.disabled { if sel { 2.0 } else { 1.0 } } else { 0.0 };
-            let (name_c, sub_c) = if ghost {
-                let c = if mirror { look.accent } else { look.fg_subtle };
-                (c, c)
-            } else if sel {
-                (Color::WHITE, Color::WHITE)
-            } else {
-                (look.fg, look.fg_subtle)
-            };
-            let sub = if m.disabled {
-                "Off".to_string()
+            let num = number_map.iter().find(|(n, _)| n == &m.name).map(|&(_, idx)| idx).unwrap_or_else(|| {
+                let v = next_fallback_num;
+                next_fallback_num += 1;
+                v
+            });
+            let (state, sub) = if m.disabled {
+                (art::ScreenState::Off, tr("Desligada", "Off").to_string())
             } else if let Some(src) = &m.mirror {
-                format!("Mirrors {src}")
+                (art::ScreenState::Mirror, format!("{} {}", tr("Espelha", "Mirrors"), self.screen_label(src)))
             } else {
-                format!("{}×{}", m.width, m.height)
+                let scale = format!("{}", (m.scale * 1000.0).round() / 1000.0);
+                let scale = if pt() { scale.replace('.', ",") } else { scale };
+                (art::ScreenState::On, format!("{} × {} · {scale}×", m.width, m.height))
             };
-            let mut texts = widget::column::with_capacity(3)
-                .spacing(1)
-                .align_x(Alignment::Center)
-                .push(text::<Msg>(m.name.clone(), 12.0, alpha(name_c, opacity), Weight::Semibold).wrapping(Wrapping::None))
-                .push(text::<Msg>(sub, 9.0, alpha(sub_c, opacity), Weight::Normal).wrapping(Wrapping::None));
-            let on = self.mirrors_of(&m.name);
-            if !ghost && !on.is_empty() {
-                let names: Vec<&str> = on.iter().map(|x| x.name.as_str()).collect();
-                let c = if sel { Color::WHITE } else { look.accent };
-                texts = texts.push(
-                    text::<Msg>(format!("Also on {}", names.join(", ")), 9.0, alpha(c, opacity), Weight::Normal)
-                        .wrapping(Wrapping::None),
-                );
-            }
-            let mut inner = stack![widget::container(texts).center(Length::Fill)];
-            if !ghost && m.name == main {
-                let bar_h = (h * 0.07).clamp(3.0, 6.0);
-                let c = if sel { Color { a: 0.9, ..Color::WHITE } } else { alpha(look.fg, 0.55) };
-                inner = inner.push(
-                    pin(plain(widget::Space::new(), c, Border { radius: (bar_h / 2.0).into(), ..Default::default() })
-                        .width((w - 6.0).max(0.0))
-                        .height(bar_h))
-                    .x(3.0)
-                    .y(3.0),
-                );
-            }
-            // Numbered display badge (`1`, `2`, `3`) matching Identify Displays.
-            if !m.disabled {
-                let badge_num = number_map
-                    .iter()
-                    .find(|(n, _)| n == &m.name)
-                    .map(|&(_, idx)| idx)
-                    .unwrap_or_else(|| {
-                        let v = next_fallback_num;
-                        next_fallback_num += 1;
-                        v
-                    });
-                let badge_bg = if sel {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.26)
-                } else if look.dark {
-                    Color::from_rgba(0.0, 0.0, 0.0, 0.40)
-                } else {
-                    Color::from_rgba(0.059, 0.090, 0.165, 0.14)
-                };
-                let badge_fg = if sel { Color::WHITE } else { look.fg };
-                let badge_y = if !ghost && m.name == main { 10.0 } else { 5.0 };
-                if w >= 36.0 && h >= 28.0 {
-                    let badge = plain(
-                        widget::container(text::<Msg>(badge_num.to_string(), 9.5, alpha(badge_fg, opacity), Weight::Bold))
-                            .center(16.0),
-                        alpha(badge_bg, opacity),
-                        Border { radius: 8.0.into(), ..Default::default() },
-                    )
-                    .width(16.0)
-                    .height(16.0);
-                    inner = inner.push(pin(badge).x(5.0).y(badge_y));
-                }
-            }
-            let boxed = plain(inner, alpha(bg, opacity), Border { radius: RADIUS_CTL.into(), width: edge_w, color: alpha(edge, opacity) })
-                .width(w)
-                .height(h)
-                .clip(true);
-            let hit = mouse_area(boxed).on_press(Msg::Press(i)).interaction(mouse::Interaction::Pointer);
+            screens.push(TableScreen {
+                rect: Rectangle::new(Point::new(x, y), Size::new(w, h)),
+                label: self.screen_label(&m.name),
+                sub,
+                num,
+                main: m.name == main,
+                state,
+                selected: i == self.selected,
+            });
+            let hit = mouse_area(widget::Space::new().width(w).height(h)).on_press(Msg::Press(i)).interaction(mouse::Interaction::Grab);
             layers = layers.push(pin(hit).x(x).y(y));
         }
-        layers.width(Length::Fill).height(Length::Fill).into()
+        let held_bar = self.drag.as_ref().filter(|d| d.menu_bar).map(|_| self.cursor);
+        let table = |pass| {
+            Canvas::new(Table { screens: screens.clone(), pal: art::Palette::of(look), wall: self.wall.clone(), held_bar, pass })
+                .width(Length::Fill)
+                .height(Length::Fill)
+        };
+        stack![table(art::Pass::Under), table(art::Pass::Over), layers.width(Length::Fill).height(Length::Fill)].into()
     }
 
     fn apply_bar<'a>(&'a self, look: &'a Look) -> Element<'a, Msg> {
         widget::row::with_children(vec![
             widget::Space::new().width(Length::Fill).into(),
-            widgets::small_button("Revert", Some(Msg::Discard), look),
-            widgets::accent_button("Apply", Some(Msg::Apply), look),
+            widgets::small_button(tr("Reverter", "Revert"), Some(Msg::Discard), look),
+            widgets::accent_button(tr("Aplicar", "Apply"), Some(Msg::Apply), look),
         ])
         .spacing(8)
         .align_y(Alignment::Center)
@@ -1273,7 +1272,7 @@ impl Page {
             s
         };
         let revert_btn = widget::button::custom(
-            widget::container(text::<Msg>("Revert", 13.0, look.fg, Weight::Medium))
+            widget::container(text::<Msg>(tr("Reverter", "Revert"), 13.0, look.fg, Weight::Medium))
                 .center_x(Length::Fill)
                 .center_y(30),
         )
@@ -1300,7 +1299,7 @@ impl Page {
             s
         };
         let keep_btn = widget::button::custom(
-            widget::container(text::<Msg>("Keep Changes", 13.0, Color::WHITE, Weight::Semibold))
+            widget::container(text::<Msg>(tr("Manter", "Keep Changes"), 13.0, Color::WHITE, Weight::Semibold))
                 .center_x(Length::Fill)
                 .center_y(30),
         )
@@ -1319,14 +1318,16 @@ impl Page {
             .width(Length::Fill);
 
         let secs_lbl = if self.confirm_left == 1 {
-            "Reverting automatically in 1 second.".to_string()
+            tr("Volta sozinho em 1 segundo.", "Reverting automatically in 1 second.").to_string()
+        } else if pt() {
+            format!("Volta sozinho em {} segundos.", self.confirm_left)
         } else {
             format!("Reverting automatically in {} seconds.", self.confirm_left)
         };
         let body = widget::column::with_children(vec![
             badge.into(),
             widget::Space::new().height(6).into(),
-            text::<Msg>("Keep these display settings?", 14.5, look.fg, Weight::Bold).into(),
+            text::<Msg>(tr("Manter estes ajustes de tela?", "Keep these display settings?"), 14.5, look.fg, Weight::Bold).into(),
             label(secs_lbl, 12.0, look.fg_subtle),
             widget::container(progress).padding([8, 0, 10, 0]).into(),
             buttons.into(),
@@ -1368,37 +1369,42 @@ impl Page {
         Some(mouse_area(backdrop).on_press(Msg::Release).into())
     }
 
-    fn monitor_header<'a>(&'a self, sel: &'a Monitor, look: &'a Look) -> Element<'a, Msg> {
+    /// Under the table: the selected screen, its connector and state, and
+    /// the arrangement buttons.
+    fn monitor_header<'a>(&'a self, sel: &'a Monitor, ctx: &'a Ctx) -> Element<'a, Msg> {
+        let look = &ctx.look;
         let status = if sel.disabled {
-            "Off".to_string()
+            tr("Desligada", "Off").to_string()
         } else if let Some(src) = &sel.mirror {
-            format!("Mirroring {}", self.label_of(src))
+            format!("{} {}", tr("Espelha", "Mirroring"), self.screen_label(src))
         } else {
             let on = self.mirrors_of(&sel.name);
-            if on.is_empty() {
-                "Active".to_string()
-            } else {
-                format!("Active · shown on {}", on.iter().map(|x| display_name(x)).collect::<Vec<_>>().join(", "))
+            let mut s = tr("Ativa", "Active").to_string();
+            if sel.name == self.main_name(ctx) {
+                s.push_str(tr(" · principal", " · main"));
             }
+            if !on.is_empty() {
+                let names: Vec<String> = on.iter().map(|x| self.screen_label(&x.name)).collect();
+                s.push_str(&format!(" · {} {}", tr("também em", "shown on"), names.join(", ")));
+            }
+            s
         };
-        let status_c = if !sel.disabled && sel.mirror.is_some() { look.accent } else { look.fg_subtle };
-        widget::row::with_children(vec![
-            widget::container(
-                text::<Msg>(format!("{}  ·  {}", display_name(sel), sel.name), 13.0, look.fg, Weight::Semibold)
-                    .wrapping(Wrapping::None),
-            )
-            .width(Length::Fill)
-            .clip(true)
-            .into(),
-            label(status, 12.0, status_c),
-        ])
-        .spacing(8)
-        .padding([4, 4, 0, 4])
-        .align_y(Alignment::Center)
-        .into()
+        let multi = self.pending.iter().filter(|m| !m.disabled && m.mirror.is_none()).count() >= 2;
+        let mut items: Vec<Element<'a, Msg>> = vec![
+            text::<Msg>(self.screen_label(&sel.name), 13.0, look.fg, Weight::Semibold).wrapping(Wrapping::None).into(),
+            widget::container(text::<Msg>(format!("{} · {status}", sel.name), 12.0, look.fg_subtle, Weight::Normal).wrapping(Wrapping::None))
+                .width(Length::Fill)
+                .clip(true)
+                .into(),
+            widgets::small_button(tr("Identificar telas", "Identify Displays"), Some(Msg::IdentifyDisplays), look),
+        ];
+        if multi {
+            items.push(widgets::small_button(tr("Organizar automaticamente", "Auto-Arrange"), Some(Msg::AutoArrange), look));
+            items.push(widgets::small_button(tr("Arranjo guiado…", "Guided Arrange…"), Some(Msg::StartArrangeWizard), look));
+        }
+        widget::row::with_children(items).spacing(8).padding([2, 14, 12, 14]).align_y(Alignment::Center).into()
     }
 
-    /// A row whose subtitle may take another color (the danger note).
     fn row_c<'a>(
         title: &'a str,
         sub: Option<(String, Color)>,
@@ -1425,15 +1431,15 @@ impl Page {
         let look = &ctx.look;
         let last = self.sel_is_last_active();
         let enabled_sub = if last {
-            ("Can't turn off the last active display".to_string(), look.palette.danger)
+            (tr("Não dá para desligar a última tela ativa", "Can't turn off the last active display").to_string(), look.palette.danger)
         } else if sel.disabled {
-            ("Display is off — windows moved elsewhere".to_string(), look.fg_subtle)
+            (tr("Tela desligada; as janelas foram para outra", "Display is off — windows moved elsewhere").to_string(), look.fg_subtle)
         } else {
-            ("Turn off to stop using this display".to_string(), look.fg_subtle)
+            (tr("Desligue para parar de usar esta tela", "Turn off to stop using this display").to_string(), look.fg_subtle)
         };
         let sw = lume_ui::shell::switch::switch(!sel.disabled, Msg::Enabled, look.palette);
         let sw: Element<'a, Msg> = if last { sw.disabled().into() } else { sw.into() };
-        let mut rows = vec![Self::row_c("Enabled", Some(enabled_sub), sw, look)];
+        let mut rows = vec![Self::row_c(tr("Ligada", "Enabled"), Some(enabled_sub), sw, look)];
         if sel.disabled {
             return card(rows, look);
         }
@@ -1443,31 +1449,40 @@ impl Page {
         let is_main = sel.name == main;
         let can = sel.mirror.is_none();
         let main_sub = if !can {
-            "A mirrored display can't hold the top bar"
+            tr("Tela espelhada não recebe a barra superior", "A mirrored display can't hold the top bar")
         } else if is_main {
-            if ctx.store.str(PRIMARY_KEY, "").is_empty() { "The top bar is here (automatic)" } else { "The top bar is here" }
+            if ctx.store.str(PRIMARY_KEY, "").is_empty() {
+                tr("A barra superior está aqui (automático)", "The top bar is here (automatic)")
+            } else {
+                tr("A barra superior está aqui", "The top bar is here")
+            }
         } else {
-            "Move the top bar to this display"
+            tr("Levar a barra superior para esta tela", "Move the top bar to this display")
         };
         let msw = lume_ui::shell::switch::switch(is_main, Msg::Main, look.palette);
         let msw: Element<'a, Msg> = if can { msw.into() } else { msw.disabled().into() };
-        rows.push(Self::row_c("Main display", Some((main_sub.to_string(), look.fg_subtle)), msw, look));
+        rows.push(Self::row_c(tr("Tela principal", "Main display"), Some((main_sub.to_string(), look.fg_subtle)), msw, look));
 
         // Mirror.
         let mirror_sub = if let Some(src) = &sel.mirror {
-            format!("Shows {}, scaled to fit this screen", self.label_of(src))
+            if pt() {
+                format!("Mostra {}, ajustada a esta tela", self.screen_label(src))
+            } else {
+                format!("Shows {}, scaled to fit this screen", self.screen_label(src))
+            }
         } else {
             let on = self.mirrors_of(&sel.name);
             if on.is_empty() {
-                "Show another display's content on this one".to_string()
+                tr("Mostrar nesta tela o conteúdo de outra", "Show another display's content on this one").to_string()
             } else {
-                format!("Source for {}", on.iter().map(|x| display_name(x)).collect::<Vec<_>>().join(", "))
+                let names = on.iter().map(|x| self.screen_label(&x.name)).collect::<Vec<_>>().join(", ");
+                format!("{} {names}", tr("Origem de", "Source for"))
             }
         };
         let mirror_idx =
             sel.mirror.as_ref().and_then(|src| self.mirror_names.iter().position(|n| n == src)).map(|j| j + 1).unwrap_or(0);
         rows.push(Self::row_c(
-            "Mirror",
+            tr("Espelhar", "Mirror"),
             Some((mirror_sub, look.fg_subtle)),
             Self::select(&self.mirror_labels, Some(mirror_idx), Msg::Mirror, look),
             look,
@@ -1480,14 +1495,18 @@ impl Page {
         } else {
             Some(self.resolutions.iter().position(|r| *r == res).unwrap_or(0))
         };
-        rows.push(Self::row_c("Resolution", None, Self::select(&self.resolutions, res_idx, Msg::Resolution, look), look));
+        rows.push(Self::row_c(tr("Resolução", "Resolution"), None, Self::select(&self.resolutions, res_idx, Msg::Resolution, look), look));
         let best = self.rate_modes.iter().filter_map(|m| monitors::parse_mode(m)).map(|p| p.refresh).fold(0.0, f64::max);
         let cur = monitors::parse_mode(&sel.mode).map(|p| p.refresh).unwrap_or(0.0);
         let rate_note = (best - cur > 1.0)
-            .then(|| (format!("{} Hz is available at this resolution", best.round()), look.palette.danger));
+            .then(|| {
+            let hz = best.round();
+            let t = if pt() { format!("{hz} Hz disponível nesta resolução") } else { format!("{hz} Hz is available at this resolution") };
+            (t, look.palette.danger)
+        });
         let cur_label = monitors::rate_label(&sel.mode);
         let rate_idx = self.rate_labels.iter().position(|l| *l == cur_label);
-        rows.push(Self::row_c("Refresh rate", rate_note, Self::select(&self.rate_labels, rate_idx, Msg::Rate, look), look));
+        rows.push(Self::row_c(tr("Taxa de atualização", "Refresh rate"), rate_note, Self::select(&self.rate_labels, rate_idx, Msg::Rate, look), look));
 
         // Scale (a mirror's is its source's).
         let scale_of = match &sel.mirror {
@@ -1495,10 +1514,16 @@ impl Page {
             None => Some(sel.scale),
         };
         let scale_sub = sel.mirror.as_ref().map(|src| {
-            (format!("Shared with {} — sizes everything on both screens", self.label_of(src)), look.fg_subtle)
+            let name = self.screen_label(src);
+            let t = if pt() {
+                format!("Igual à de {name}: vale para as duas telas")
+            } else {
+                format!("Shared with {name} — sizes everything on both screens")
+            };
+            (t, look.fg_subtle)
         });
         rows.push(Self::row_c(
-            "Scale",
+            tr("Escala", "Scale"),
             scale_sub,
             Self::select(&self.scale_labels, Some(scale_of.map(|v| nearest_scale(&self.scales, v)).unwrap_or(0)), Msg::Scale, look),
             look,
@@ -1506,14 +1531,14 @@ impl Page {
 
         if sel.mirror.is_none() {
             rows.push(Self::row_c(
-                "Orientation",
+                tr("Orientação", "Orientation"),
                 None,
                 Self::select(&self.transform_labels, Some(sel.transform.min(3) as usize), Msg::Orientation, look),
                 look,
             ));
         }
 
-        let pos_title = if sel.mirror.is_some() { "Position when extended" } else { "Position" };
+        let pos_title = if sel.mirror.is_some() { tr("Posição quando estendida", "Position when extended") } else { tr("Posição", "Position") };
         let pos = widget::text(format!("{}, {}", sel.x, sel.y))
             .size(13)
             .font(cosmic::iced::Font::MONOSPACE)
@@ -1526,14 +1551,14 @@ impl Page {
         // A SettingsCard with its own 14 px margins; the switch row, then
         // (lit) a divider and the temperature, 12 px apart.
         let mut rows = vec![Self::row_c(
-            "Night Light",
-            Some(("Reduce blue light for warmer colors".to_string(), look.fg_subtle)),
+            tr("Luz noturna", "Night Light"),
+            Some((tr("Menos luz azul, cores mais quentes", "Reduce blue light for warmer colors").to_string(), look.fg_subtle)),
             switch(self.night, Msg::NightLight, look),
             look,
         )];
         if self.night {
             let temp = widgets::slider_row(
-                "Temperature",
+                tr("Temperatura", "Temperature"),
                 None,
                 format!("{} K", self.temp()),
                 widgets::slider(0.0..=1.0, self.intensity, 0.01, Msg::Intensity, None, look),
@@ -1544,7 +1569,7 @@ impl Page {
             rows.push(temp);
         }
         // The page's 16 spacing and the title's -8 margin: 8 px.
-        widgets::group_gap("NIGHT LIGHT", widgets::card_pad(widget::column::with_children(rows).spacing(12), 14.0, look), 8.0, look)
+        widgets::group_gap(tr("LUZ NOTURNA", "NIGHT LIGHT"), widgets::card_pad(widget::column::with_children(rows).spacing(12), 14.0, look), 8.0, look)
     }
 
     // -------------------------------------------------------------------------
@@ -2095,7 +2120,14 @@ impl Page {
         } else {
             cosmic::iced::time::every(Duration::from_secs(2)).map(|_| Msg::Refresh)
         };
-        Subscription::batch([release, changes])
+        // lume-universal's state (paused for Sidecar, …): its file, looked
+        // at every 2 s while the Android tab is shown (a stat when unchanged).
+        let state = if self.tab == DisplaysTab::Android {
+            cosmic::iced::time::every(Duration::from_secs(2)).map(|_| Msg::Universal(universal::Msg::Tick))
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([release, changes, state])
     }
 }
 
@@ -2670,6 +2702,57 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for DockTopologyCanva
                         self.accent,
                     );
                 }
+            }
+        })]
+    }
+}
+
+/// A screen on the arrangement table.
+#[derive(Debug, Clone, PartialEq)]
+struct TableScreen {
+    rect: Rectangle,
+    label: String,
+    sub: String,
+    num: usize,
+    main: bool,
+    state: art::ScreenState,
+    selected: bool,
+}
+
+/// The arrangement table: dots, screens and, while it is dragged, the menu bar.
+#[derive(Clone, PartialEq)]
+struct Table {
+    screens: Vec<TableScreen>,
+    pal: art::Palette,
+    wall: Option<art::Wall>,
+    held_bar: Option<Point>,
+    pass: art::Pass,
+}
+
+impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for Table {
+    type State = Drawn<Table>;
+
+    fn draw(&self, state: &Drawn<Table>, renderer: &cosmic::Renderer, _theme: &cosmic::Theme, bounds: Rectangle, _cursor: mouse::Cursor) -> Vec<Geometry<cosmic::Renderer>> {
+        let size = bounds.size();
+        vec![state.draw(renderer, size, self.clone(), |frame| {
+            let pal = &self.pal;
+            if self.pass == art::Pass::Under {
+                frame.fill(&art::rr(0.0, 0.0, size.width, size.height, 12.0), pal.content);
+                art::dots(frame, Rectangle::new(Point::ORIGIN, size), pal);
+            }
+            // The selected one last, so that its ring is not covered.
+            let mut order: Vec<&TableScreen> = self.screens.iter().collect();
+            order.sort_by_key(|s| s.selected);
+            for s in order {
+                let main = s.main && self.held_bar.is_none();
+                let screen = art::Screen { label: &s.label, sub: Some(&s.sub), num: s.num, main, state: s.state, selected: s.selected };
+                art::screen(frame, s.rect, &screen, pal, self.wall.as_ref(), self.pass);
+            }
+            if let Some(p) = self.held_bar.filter(|_| self.pass == art::Pass::Over) {
+                let w = 46.0;
+                let bar = art::rr(p.x - w / 2.0, p.y - 3.0, w, 6.0, 3.0);
+                frame.fill(&bar, if pal.dark { Color::from_rgb8(0x3A, 0x3D, 0x46) } else { Color::WHITE });
+                frame.stroke(&bar, Stroke::default().with_color(pal.accent).with_width(1.2));
             }
         })]
     }
