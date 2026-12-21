@@ -1,4 +1,4 @@
-//! Sidecar TCP streaming server (`LMSC` v1).
+//! Sidecar TCP streaming server (`LMSC` v3).
 //!
 //! Coordinates per-session:
 //! 1. Authentication (ephemeral offer token or shared `~/.config/lume-connect/token`)
@@ -7,8 +7,8 @@
 //! 4. Wayland `zwlr_screencopy` capture -> GStreamer VA-API encode -> TCP_NODELAY stream
 //! 5. Live resize/rotation, dynamic bitrate control, on-demand IDR, text paste, and gestures
 
-use std::collections::{HashSet, VecDeque};
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -17,10 +17,11 @@ use std::time::{Duration, Instant};
 use lume_protocol::SidecarCodec;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Notify, RwLock, mpsc, watch};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::capture::{CapturedFrame, OutputCapturer};
+use crate::crypt::{SealedReader, SealedWriter, SessionKeys};
 use crate::dmabuf;
 use crate::encoder::{
     EncodedUnit, IDLE_IDR_MIN_QUIET, IdrGate, NO_GPU_ENCODER, SharedFrame, SoftwareEncoderPref,
@@ -33,7 +34,8 @@ use crate::protocol::{
     AuthChallenge, AuthProof, BitrateControl, ClientAuth, ClientHello, FLAG_VIDEO_KEYFRAME,
     FrameType, GestureAction, RawFrame, ResizeRequest, STREAM_MAGIC, STREAM_VERSION, ServerHello,
     decode_key_packet, decode_pointer_packet, decode_stylus_packet, decode_touch_frame,
-    read_frame, read_preamble_version, write_frame, write_preamble, write_video_au,
+    MAX_HANDSHAKE_FRAME_BYTES, read_frame_up_to, read_preamble_version, write_frame,
+    write_preamble,
 };
 use crate::lumecomp::{
     CompEvent, CompKeyMessage, CompPenMessage, MAX_TEXT_COMMIT, PointerState, ScreenMap, TouchState,
@@ -62,8 +64,15 @@ impl ServerAuth {
     }
 
     /// The client proved it knows one of the tokens (master or of one session): the proof of
-    /// the server with that token, for [`AuthProof`]. `None` refuses it.
-    pub async fn verify(&self, server_nonce: &str, client: &ClientAuth, channel: &str) -> Option<String> {
+    /// the server with that token, for [`AuthProof`], and the token (the keys come from it).
+    /// `None` refuses it.
+    pub async fn verify(
+        &self,
+        server_nonce: &str,
+        client: &ClientAuth,
+        channel: &str,
+        hello_digest: &str,
+    ) -> Option<(String, String)> {
         // A client nonce equal to the server's would let a reflected exchange pass for one.
         if !crate::auth::is_nonce(&client.nonce) || client.nonce == server_nonce {
             return None;
@@ -75,10 +84,13 @@ impl ServerAuth {
             .chain(sessions.iter())
             .filter(|t| !t.is_empty())
             .find(|t| {
-                let mac = crate::auth::client_mac(t, server_nonce, &client.nonce, channel);
+                let mac = crate::auth::client_mac(t, server_nonce, &client.nonce, channel, hello_digest);
                 constant_time_eq(mac.as_bytes(), given.as_bytes())
             })
-            .map(|t| crate::auth::server_mac(t, server_nonce, &client.nonce, channel))
+            .map(|t| {
+                let mac = crate::auth::server_mac(t, server_nonce, &client.nonce, channel, hello_digest);
+                (mac, t.clone())
+            })
     }
 }
 
@@ -109,16 +121,20 @@ async fn send_json<W: AsyncWrite + Unpin, T: serde::Serialize>(
 
 /// How long the whole handshake may take: preambles, challenge, `ClientHello` and proof. A
 /// connection that sends nothing, or reads nothing, lets go of its task and descriptor by then.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The app gives up on a dial in 3 s; over Tailscale the handshake is well under one.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const PREAMBLE_FAILED: &str = "preamble failed";
 
-/// Protocol 2 up to an authenticated `ClientHello` (see [`crate::auth`]): the server's preamble
-/// and challenge, the client's proof, and the server's own proof. An app of protocol 1 is told to
-/// update, and what it sent after its preamble (the token, in the clear) is never read.
+/// Protocol 3 up to an authenticated `ClientHello` (see [`crate::auth`]): the server's preamble
+/// and challenge, the client's proof, and the server's own proof; then the keys of the sealed
+/// stream ([`crate::crypt`]). An app of protocol 1 is told to update, and what it sent after its
+/// preamble (the token, in the clear) is never read. One of protocol 2 gets our preamble, and
+/// says the version is not its own.
 pub async fn handshake<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R,
     writer: &mut W,
     auth: &ServerAuth,
-) -> Result<ClientHello, String> {
+) -> Result<(ClientHello, SessionKeys), String> {
     handshake_within(HANDSHAKE_TIMEOUT, reader, writer, auth).await
 }
 
@@ -127,7 +143,7 @@ async fn handshake_within<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R,
     writer: &mut W,
     auth: &ServerAuth,
-) -> Result<ClientHello, String> {
+) -> Result<(ClientHello, SessionKeys), String> {
     tokio::time::timeout(limit, handshake_steps(reader, writer, auth))
         .await
         .map_err(|_| format!("handshake not done in {} s", limit.as_secs_f32()))?
@@ -137,10 +153,10 @@ async fn handshake_steps<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R,
     writer: &mut W,
     auth: &ServerAuth,
-) -> Result<ClientHello, String> {
+) -> Result<(ClientHello, SessionKeys), String> {
     let version = read_preamble_version(reader)
         .await
-        .map_err(|e| format!("preamble failed: {e}"))?;
+        .map_err(|e| format!("{PREAMBLE_FAILED}: {e}"))?;
     if version != STREAM_VERSION {
         if version == 1 {
             // In the old framing, so the old app shows it.
@@ -153,6 +169,10 @@ async fn handshake_steps<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 &refusal(String::new(), "Sidecar protocol 1 refused: update Lume Connect"),
             )
             .await;
+        } else if version == 2 {
+            // The app of protocol 2 reads it and says the host speaks another version.
+            let _ = write_preamble(writer).await;
+            let _ = writer.flush().await;
         }
         return Err(format!("protocol {version} refused"));
     }
@@ -163,7 +183,7 @@ async fn handshake_steps<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     send_json(writer, FrameType::AuthChallenge, &AuthChallenge { nonce: server_nonce.clone() })
         .await
         .map_err(|e| format!("write AuthChallenge failed: {e}"))?;
-    let hello_frame = read_frame(reader)
+    let hello_frame = read_frame_up_to(reader, MAX_HANDSHAKE_FRAME_BYTES)
         .await
         .map_err(|e| format!("failed reading ClientHello: {e}"))?;
     if hello_frame.frame_type != FrameType::ClientHello {
@@ -179,18 +199,30 @@ async fn handshake_steps<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             return Err(format!("unknown channel {other:?}"));
         }
     };
+    // The MAC covers the whole hello, so nothing in it is acted on unless it came as sent.
     let proof = match &hello.auth {
-        Some(client) => auth.verify(&server_nonce, client, channel).await,
+        Some(client) => match crate::auth::hello_as_maced(&hello_frame.payload, &client.mac) {
+            Some(maced) => {
+                let digest = crate::auth::hello_digest(&maced);
+                auth.verify(&server_nonce, client, channel, &digest).await
+            }
+            None => None,
+        },
         None => None,
     };
-    let Some(mac) = proof else {
+    let Some((mac, token)) = proof else {
         let _ = send_json(writer, FrameType::ServerHello, &refusal(String::new(), "authentication failed")).await;
         return Err("client authentication rejected".into());
     };
+    let keys = crate::crypt::derive(&token, &server_nonce, &client_nonce_of(&hello), channel, &hello_frame.payload);
     send_json(writer, FrameType::AuthProof, &AuthProof { mac })
         .await
         .map_err(|e| format!("write AuthProof failed: {e}"))?;
-    Ok(hello)
+    Ok((hello, keys))
+}
+
+fn client_nonce_of(hello: &ClientHello) -> String {
+    hello.auth.as_ref().map(|a| a.nonce.clone()).unwrap_or_default()
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -255,6 +287,78 @@ impl FrameSource {
 type ActiveInputSlot = Arc<RwLock<Option<(String, mpsc::Sender<RawFrame>)>>>;
 type ActiveCancelSlot = Arc<Mutex<Option<(Arc<AtomicBool>, Arc<Notify>)>>>;
 
+/// Connections the server holds at once, in any state. A session takes two (video and input).
+const MAX_CONNECTIONS: usize = 64;
+/// Handshakes in flight at once from the loopback (USB through adb, or a local forward), from
+/// everyone else, and from one address that is not the loopback. Someone on the LAN without the
+/// token can keep his share busy for [`HANDSHAKE_TIMEOUT`] at a time, never the USB's, and never
+/// more than [`MAX_HANDSHAKE_FRAME_BYTES`] of memory for each.
+const PENDING_LOCAL: usize = 16;
+const PENDING_REMOTE: usize = 32;
+const PENDING_PER_ADDRESS: usize = 4;
+
+/// The limits above.
+struct Gate {
+    connections: Arc<Semaphore>,
+    local: Arc<Semaphore>,
+    remote: Arc<Semaphore>,
+    per_address: Arc<StdMutex<HashMap<IpAddr, usize>>>,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self {
+            connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            local: Arc::new(Semaphore::new(PENDING_LOCAL)),
+            remote: Arc::new(Semaphore::new(PENDING_REMOTE)),
+            per_address: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl Gate {
+    /// A place for a new connection from `ip`, and one for its handshake; `None` refuses it.
+    fn admit(&self, ip: IpAddr) -> Option<(OwnedSemaphorePermit, Pending)> {
+        let ip = ip.to_canonical();
+        let connection = self.connections.clone().try_acquire_owned().ok()?;
+        if ip.is_loopback() {
+            let slot = self.local.clone().try_acquire_owned().ok()?;
+            return Some((connection, Pending { _slot: slot, address: None }));
+        }
+        let slot = self.remote.clone().try_acquire_owned().ok()?;
+        {
+            let mut per = self.per_address.lock().unwrap_or_else(|e| e.into_inner());
+            let n = per.entry(ip).or_insert(0);
+            if *n >= PENDING_PER_ADDRESS {
+                return None;
+            }
+            *n += 1;
+        }
+        let address = Some((ip, self.per_address.clone()));
+        Some((connection, Pending { _slot: slot, address }))
+    }
+}
+
+/// A handshake in flight; dropped when it is done, either way.
+struct Pending {
+    _slot: OwnedSemaphorePermit,
+    address: Option<(IpAddr, Arc<StdMutex<HashMap<IpAddr, usize>>>)>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some((ip, per)) = &self.address {
+            let mut per = per.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = per.get_mut(ip) {
+                *n -= 1;
+                if *n == 0 {
+                    per.remove(ip);
+                }
+            }
+        }
+    }
+}
+
 /// Runs the Sidecar TCP server on `bind_addr`. Supports dual-channel sessions:
 /// - Primary socket (`channel = "video"`): 100% unidirectional Video stream PC -> Android.
 /// - Secondary socket (`channel = "input"`): dedicated Touch / Stylus / Keyboard / Ping channel
@@ -266,9 +370,24 @@ pub async fn run_server(listener: TcpListener, auth: ServerAuth) -> std::io::Res
 
     let active_cancel: ActiveCancelSlot = Arc::new(Mutex::new(None));
     let active_input: ActiveInputSlot = Arc::new(RwLock::new(None));
+    let gate = Gate::default();
 
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                // Out of descriptors (EMFILE) or a connection reset before it was taken: wait a
+                // little and go on, the listener stays up.
+                warn!(error = %e, "accept failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let Some((connection, pending)) = gate.admit(peer.ip()) else {
+            // Dropped at once: no task, no buffer, nothing read.
+            debug!(%peer, "too many connections at once, refused");
+            continue;
+        };
         let _ = stream.set_nodelay(true);
         // Enable TCP_QUICKACK on Linux to prevent 40 ms Delayed-ACK stalls on small CQP P-frames.
         #[cfg(target_os = "linux")]
@@ -291,8 +410,15 @@ pub async fn run_server(listener: TcpListener, auth: ServerAuth) -> std::io::Res
         let active_input = active_input.clone();
 
         tokio::spawn(async move {
+            let _connection = connection;
             info!(%peer, "Sidecar client connected");
-            if let Err(e) = handle_client(stream, peer, auth, active_cancel, active_input).await {
+            let result = handle_client(stream, peer, auth, active_cancel, active_input, pending).await;
+            if let Err(e) = result {
+                if e.starts_with(PREAMBLE_FAILED) && e.contains("eof") {
+                    // The app dials every address at once and closes the ones it does not keep.
+                    debug!(%peer, "connection closed before its preamble");
+                    return;
+                }
                 warn!(%peer, error = %e, "Sidecar session ended with error");
             } else {
                 info!(%peer, "Sidecar session ended cleanly");
@@ -307,11 +433,16 @@ async fn handle_client(
     auth: ServerAuth,
     active_cancel: ActiveCancelSlot,
     active_input: ActiveInputSlot,
+    pending: Pending,
 ) -> Result<(), String> {
     let (mut reader, mut writer) = stream.into_split();
 
-    // Nothing else happens before both sides proved they know the token (protocol 2).
-    let hello = handshake(&mut reader, &mut writer, &auth).await?;
+    // Nothing else happens before both sides proved they know the token, and all that follows is
+    // sealed (protocol 3).
+    let (hello, keys) = handshake(&mut reader, &mut writer, &auth).await?;
+    drop(pending);
+    let mut reader = SealedReader::new(reader, &keys.client);
+    let mut writer = SealedWriter::new(writer, &keys.server);
 
     // Secondary dedicated Input + Control channel attaching to the live video session.
     if hello.channel.as_deref() == Some("input") {
@@ -336,7 +467,7 @@ async fn handle_client(
                 error: Some("no matching active video session".into()),
             };
             if let Ok(raw) = serde_json::to_vec(&reject) {
-                let _ = write_frame(&mut writer, FrameType::ServerHello, 0, &raw).await;
+                let _ = writer.write_frame(FrameType::ServerHello, 0, &raw).await;
                 let _ = writer.flush().await;
             }
             return Err("input channel rejected: session_id mismatch".into());
@@ -354,7 +485,8 @@ async fn handle_client(
             error: None,
         };
         let raw = serde_json::to_vec(&ok_reply).map_err(|e| e.to_string())?;
-        write_frame(&mut writer, FrameType::ServerHello, 0, &raw)
+        writer
+            .write_frame(FrameType::ServerHello, 0, &raw)
             .await
             .map_err(|e| format!("input channel hello failed: {e}"))?;
         writer
@@ -364,13 +496,17 @@ async fn handle_client(
 
         info!(%peer, session_id = %req_sid, "dedicated Input/Control channel attached");
         loop {
-            let frame = match read_frame(&mut reader).await {
+            let frame = match reader.read_frame().await {
                 Ok(f) => f,
-                Err(_) => break,
+                Err(e) => {
+                    debug!(%peer, error = %e, "input channel closed");
+                    break;
+                }
             };
             if frame.frame_type == FrameType::Ping {
                 // Answer Ping directly on the dedicated Input/Control socket (zero impact on video!).
-                if write_frame(&mut writer, FrameType::Pong, 0, &frame.payload)
+                if writer
+                    .write_frame(FrameType::Pong, 0, &frame.payload)
                     .await
                     .is_err()
                     || writer.flush().await.is_err()
@@ -439,7 +575,7 @@ async fn handle_client(
                     error: Some(NO_GPU_ENCODER.to_string()),
                 };
                 if let Ok(raw) = serde_json::to_vec(&reject) {
-                    let _ = write_frame(&mut writer, FrameType::ServerHello, 0, &raw).await;
+                    let _ = writer.write_frame(FrameType::ServerHello, 0, &raw).await;
                     let _ = writer.flush().await;
                 }
                 return Err(NO_GPU_ENCODER.to_string());
@@ -485,7 +621,7 @@ async fn handle_client(
                 error: Some(err.clone()),
             };
             if let Ok(raw) = serde_json::to_vec(&reject) {
-                let _ = write_frame(&mut writer, FrameType::ServerHello, 0, &raw).await;
+                let _ = writer.write_frame(FrameType::ServerHello, 0, &raw).await;
                 let _ = writer.flush().await;
             }
             return Err(err);
@@ -542,7 +678,8 @@ async fn handle_client(
         error: None,
     };
     let hello_json = serde_json::to_vec(&server_hello).map_err(|e| e.to_string())?;
-    write_frame(&mut writer, FrameType::ServerHello, 0, &hello_json)
+    writer
+        .write_frame(FrameType::ServerHello, 0, &hello_json)
         .await
         .map_err(|e| format!("write ServerHello failed: {e}"))?;
     writer
@@ -750,22 +887,16 @@ async fn handle_client(
                     let t_w = std::time::Instant::now();
                     if let Some(pong) = pending_pong.take() {
                         // Single coalesced write: VideoAu + Pong together in one syscall.
-                        let total_au = 12 + au.data.len();
-                        let mut combined = Vec::with_capacity(9 + total_au + 9 + pong.len());
-                        combined.push(FrameType::VideoAu as u8);
-                        combined.extend_from_slice(&(total_au as u32).to_be_bytes());
-                        combined.extend_from_slice(&flags.to_be_bytes());
-                        combined.extend_from_slice(&au.pts_us.to_be_bytes());
-                        combined.extend_from_slice(&seq.to_be_bytes());
-                        combined.extend_from_slice(&au.data);
-                        combined.push(FrameType::Pong as u8);
-                        combined.extend_from_slice(&(pong.len() as u32).to_be_bytes());
-                        combined.extend_from_slice(&0u32.to_be_bytes());
-                        combined.extend_from_slice(&pong);
-                        if writer.write_all(&combined).await.is_err() {
+                        let pts = au.pts_us.to_be_bytes();
+                        let seq_be = seq.to_be_bytes();
+                        let frames: [(FrameType, u32, &[&[u8]]); 2] = [
+                            (FrameType::VideoAu, flags, &[&pts, &seq_be, &au.data]),
+                            (FrameType::Pong, 0, &[&pong]),
+                        ];
+                        if writer.write_frames(&frames).await.is_err() {
                             break;
                         }
-                    } else if write_video_au(&mut writer, au.pts_us, seq, flags, &au.data).await.is_err() {
+                    } else if writer.write_video_au(au.pts_us, seq, flags, &au.data).await.is_err() {
                         break;
                     }
                     if writer.flush().await.is_err() {
@@ -787,6 +918,7 @@ async fn handle_client(
                             idr_forced = idr_writer.forced_count(),
                             host_gap_max_ms = format!("{:.1}", max_au_gap_ms),
                             write_max_ms = format!("{:.2}", max_write_ms),
+                            seal_max_ms = format!("{:.2}", writer.take_seal_max_ms()),
                             "host stream stats"
                         );
                         win_frames = 0;
@@ -836,7 +968,7 @@ async fn handle_client(
                 }
             },
             Some(f) = input_chan_rx.recv() => f,
-            res = read_frame(&mut reader) => match res {
+            res = reader.read_frame() => match res {
                 Ok(f) => f,
                 Err(e) => {
                     debug!(%peer, error = %e, "client stream closed");
@@ -1546,6 +1678,8 @@ mod tests {
 
         const TOKEN: &str = "the-paired-token-of-the-tablet";
 
+        type Outcome = Result<(ClientHello, SessionKeys), String>;
+
         fn hello_json(auth: Option<(&str, &str)>, channel: &str) -> Vec<u8> {
             let mut v = serde_json::json!({
                 "device_id": "tab", "device_name": "Tab", "channel": channel,
@@ -1557,8 +1691,34 @@ mod tests {
             serde_json::to_vec(&v).unwrap()
         }
 
+        /// A hello the way the app makes it: the MAC (of `token`, over the hello with the
+        /// placeholder) written in last. `change` edits the hello before the MAC.
+        fn maced(
+            token: &str,
+            sn: &str,
+            cn: &str,
+            channel: &str,
+            change: impl FnOnce(&mut serde_json::Value),
+        ) -> Vec<u8> {
+            use crate::auth::{MAC_PLACEHOLDER, client_mac, hello_digest};
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&hello_json(Some((cn, MAC_PLACEHOLDER)), channel)).unwrap();
+            change(&mut v);
+            let bytes = serde_json::to_vec(&v).unwrap();
+            let mac = client_mac(token, sn, cn, channel, &hello_digest(&bytes));
+            String::from_utf8(bytes).unwrap().replace(MAC_PLACEHOLDER, &mac).into_bytes()
+        }
+
+        /// The server's proof for that hello.
+        fn proof_for(token: &str, sn: &str, cn: &str, channel: &str, hello: &[u8]) -> String {
+            let mac: serde_json::Value = serde_json::from_slice(hello).unwrap();
+            let mac = mac["auth"]["mac"].as_str().unwrap();
+            let digest = crate::auth::hello_digest(&crate::auth::hello_as_maced(hello, mac).unwrap());
+            crate::auth::server_mac(token, sn, cn, channel, &digest)
+        }
+
         /// Runs the server's side on one end of a pipe; the test is the client on the other.
-        fn serve(auth: ServerAuth) -> (DuplexStream, tokio::task::JoinHandle<Result<ClientHello, String>>) {
+        fn serve(auth: ServerAuth) -> (DuplexStream, tokio::task::JoinHandle<Outcome>) {
             serve_through(auth, 64 * 1024)
         }
 
@@ -1567,7 +1727,7 @@ mod tests {
         fn serve_through(
             auth: ServerAuth,
             bytes: usize,
-        ) -> (DuplexStream, tokio::task::JoinHandle<Result<ClientHello, String>>) {
+        ) -> (DuplexStream, tokio::task::JoinHandle<Outcome>) {
             let (client, server) = tokio::io::duplex(bytes);
             let task = tokio::spawn(async move {
                 let (mut r, mut w) = tokio::io::split(server);
@@ -1585,8 +1745,8 @@ mod tests {
 
         /// Up to the challenge: the server's nonce.
         async fn challenged(c: &mut DuplexStream) -> String {
-            c.write_all(b"LMSC\x02").await.unwrap();
-            assert_eq!(preamble(c).await, 2);
+            c.write_all(b"LMSC\x03").await.unwrap();
+            assert_eq!(preamble(c).await, 3);
             let f = read_frame(c).await.unwrap();
             assert_eq!(f.frame_type, FrameType::AuthChallenge);
             let ch: AuthChallenge = serde_json::from_slice(&f.payload).unwrap();
@@ -1600,7 +1760,7 @@ mod tests {
         }
 
         /// Waits for the server's side, at most a minute of (paused) test time.
-        async fn outcome(task: tokio::task::JoinHandle<Result<ClientHello, String>>) -> Result<ClientHello, String> {
+        async fn outcome(task: tokio::task::JoinHandle<Outcome>) -> Outcome {
             tokio::time::timeout(Duration::from_secs(60), task)
                 .await
                 .expect("the handshake hung: no time limit")
@@ -1622,15 +1782,15 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn a_client_that_never_reads_lets_go_in_time() {
             let (mut c, task) = serve_through(ServerAuth::new(Some(TOKEN.into())), 8);
-            c.write_all(b"LMSC\x02").await.unwrap();
+            c.write_all(b"LMSC\x03").await.unwrap();
             let err = outcome(task).await.unwrap_err();
             assert!(err.contains("not done"), "{err}");
         }
 
-        /// R2-B1: only protocol 1 gets the "update Lume Connect" refusal; any other version gets
-        /// nothing back.
+        /// R2-B1: only protocol 1 gets the "update Lume Connect" refusal, and 2 our preamble; any
+        /// other version gets nothing back.
         #[tokio::test]
-        async fn a_version_other_than_1_and_2_gets_no_reply() {
+        async fn a_version_other_than_1_2_and_3_gets_no_reply() {
             let (mut c, task) = serve(ServerAuth::new(Some(TOKEN.into())));
             c.write_all(b"LMSC\x00").await.unwrap();
             assert!(outcome(task).await.is_err());
@@ -1645,8 +1805,7 @@ mod tests {
             let (mut c, task) = serve(ServerAuth::new(Some(TOKEN.into())));
             let sn = challenged(&mut c).await;
             let cn = crate::auth::new_nonce().unwrap();
-            let mac = crate::auth::client_mac(TOKEN, &sn, &cn, "audio");
-            send_hello(&mut c, &hello_json(Some((&cn, &mac)), "audio")).await;
+            send_hello(&mut c, &maced(TOKEN, &sn, &cn, "audio", |_| {})).await;
             let f = read_frame(&mut c).await.unwrap();
             assert_eq!(f.frame_type, FrameType::ServerHello, "no AuthProof for an unknown channel");
             assert!(!serde_json::from_slice::<ServerHello>(&f.payload).unwrap().ok);
@@ -1679,17 +1838,100 @@ mod tests {
             let (mut c, task) = serve(ServerAuth::new(Some(TOKEN.into())));
             let sn = challenged(&mut c).await;
             let cn = crate::auth::new_nonce().unwrap();
-            let mac = crate::auth::client_mac(TOKEN, &sn, &cn, "video");
-            let hello = hello_json(Some((&cn, &mac)), "video");
+            let hello = maced(TOKEN, &sn, &cn, "video", |_| {});
             assert!(!String::from_utf8_lossy(&hello).contains(TOKEN));
             send_hello(&mut c, &hello).await;
             let f = read_frame(&mut c).await.unwrap();
             assert_eq!(f.frame_type, FrameType::AuthProof);
             let proof: AuthProof = serde_json::from_slice(&f.payload).unwrap();
-            assert_eq!(proof.mac, crate::auth::server_mac(TOKEN, &sn, &cn, "video"));
+            assert_eq!(proof.mac, proof_for(TOKEN, &sn, &cn, "video", &hello));
             assert!(!String::from_utf8_lossy(&f.payload).contains(TOKEN));
-            let hello = task.await.unwrap().unwrap();
+            let (hello, _) = task.await.unwrap().unwrap();
             assert_eq!(hello.device_id, "tab");
+        }
+
+        /// F49: an app of protocol 2 would go on in the clear after the proof. It gets only our
+        /// preamble (it says the version is not its own), and no challenge.
+        #[tokio::test]
+        async fn protocol_2_gets_only_the_preamble_of_3() {
+            let (mut c, task) = serve(ServerAuth::new(Some(TOKEN.into())));
+            c.write_all(b"LMSC\x02").await.unwrap();
+            assert!(outcome(task).await.is_err());
+            let mut rest = Vec::new();
+            c.read_to_end(&mut rest).await.unwrap();
+            assert_eq!(rest, b"LMSC\x03");
+        }
+
+        /// Up to the proof, as a client: the keys the client draws from the hello it sent.
+        async fn proved(c: &mut DuplexStream) -> SessionKeys {
+            let sn = challenged(c).await;
+            let cn = crate::auth::new_nonce().unwrap();
+            let sent = maced(TOKEN, &sn, &cn, "video", |_| {});
+            send_hello(c, &sent).await;
+            let f = read_frame(c).await.unwrap();
+            assert_eq!(f.frame_type, FrameType::AuthProof);
+            crate::crypt::derive(TOKEN, &sn, &cn, "video", &sent)
+        }
+
+        /// F49: after the proof both sides hold the same keys, and what the server sends next is
+        /// sealed: it opens with the client's key, and the clear text is not on the pipe.
+        #[tokio::test]
+        async fn after_the_proof_the_stream_is_sealed_with_the_same_keys() {
+            let (mut c, task) = serve(ServerAuth::new(Some(TOKEN.into())));
+            let mine = proved(&mut c).await;
+            let (_, theirs) = task.await.unwrap().unwrap();
+            assert_eq!(mine, theirs);
+            let (sr, mut sw) = tokio::io::duplex(4096);
+            let mut w = SealedWriter::new(&mut sw, &theirs.server);
+            w.write_frame(FrameType::ServerHello, 0, br#"{"ok":true,"output_name":"HEADLESS-9"}"#).await.unwrap();
+            drop(w);
+            drop(sw);
+            let mut raw = Vec::new();
+            let mut sr = sr;
+            sr.read_to_end(&mut raw).await.unwrap();
+            assert!(!raw.windows(10).any(|w| w == b"HEADLESS-9"));
+            let mut r = SealedReader::new(std::io::Cursor::new(raw), &mine.server);
+            let f = r.read_frame().await.unwrap();
+            assert_eq!(f.frame_type, FrameType::ServerHello);
+            // The server's key does not open what the client sends (one key per direction).
+            assert_ne!(mine.server, mine.client);
+        }
+
+        /// R-F49 3: someone in the middle who changes the hello (the mode, the size) is refused
+        /// before the server acts on any of it: the MAC covers the whole hello.
+        #[tokio::test]
+        async fn a_hello_changed_on_the_way_is_refused() {
+            for change in ["mode", "size", "mac twice"] {
+                let (mut c, task) = serve(ServerAuth::new(Some(TOKEN.into())));
+                let sn = challenged(&mut c).await;
+                let cn = crate::auth::new_nonce().unwrap();
+                let sent = maced(TOKEN, &sn, &cn, "video", |_| {});
+                let mut v: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+                match change {
+                    "mode" => v["mode"] = serde_json::json!("mirror"),
+                    "size" => v["width"] = serde_json::json!(3840),
+                    _ => v["device_name"] = v["auth"]["mac"].clone(),
+                }
+                send_hello(&mut c, &serde_json::to_vec(&v).unwrap()).await;
+                let f = read_frame(&mut c).await.unwrap();
+                assert_eq!(f.frame_type, FrameType::ServerHello, "{change}");
+                assert!(!serde_json::from_slice::<ServerHello>(&f.payload).unwrap().ok, "{change}");
+                assert!(outcome(task).await.is_err(), "{change}");
+            }
+        }
+
+        /// R-F49 1: before the proof, a hello that says it is big is refused from its header,
+        /// with nothing of it held.
+        #[tokio::test]
+        async fn a_big_hello_is_refused_before_it_is_read() {
+            let (mut c, task) = serve(ServerAuth::new(Some(TOKEN.into())));
+            challenged(&mut c).await;
+            let mut hdr = vec![FrameType::ClientHello as u8];
+            hdr.extend_from_slice(&(16u32 * 1024 * 1024).to_be_bytes());
+            hdr.extend_from_slice(&0u32.to_be_bytes());
+            c.write_all(&hdr).await.unwrap();
+            let err = outcome(task).await.unwrap_err();
+            assert!(err.contains("exceeds"), "{err}");
         }
 
         /// A wrong token, a token sent in the clear, no proof, a proof for another channel or a
@@ -1701,13 +1943,18 @@ mod tests {
                 let sn = challenged(&mut c).await;
                 let cn = if case == "reflected" { sn.clone() } else { crate::auth::new_nonce().unwrap() };
                 let hello = match case {
-                    "wrong" => hello_json(Some((&cn, &crate::auth::client_mac("guess", &sn, &cn, "video"))), "video"),
+                    "wrong" => maced("guess", &sn, &cn, "video", |_| {}),
                     "clear" => serde_json::to_vec(&serde_json::json!({
                         "token": TOKEN, "device_id": "tab", "device_name": "Tab", "width": 1, "height": 1
                     })).unwrap(),
                     "none" => hello_json(None, "video"),
-                    "channel" => hello_json(Some((&cn, &crate::auth::client_mac(TOKEN, &sn, &cn, "input"))), "video"),
-                    _ => hello_json(Some((&cn, &crate::auth::client_mac(TOKEN, &sn, &cn, "video"))), "video"),
+                    "channel" => {
+                        let mut h = maced(TOKEN, &sn, &cn, "input", |_| {});
+                        let at = h.windows(7).position(|w| w == b"\"input\"").unwrap();
+                        h.splice(at..at + 7, b"\"video\"".iter().copied());
+                        h
+                    }
+                    _ => maced(TOKEN, &sn, &cn, "video", |_| {}),
                 };
                 send_hello(&mut c, &hello).await;
                 let f = read_frame(&mut c).await.unwrap();
@@ -1726,14 +1973,36 @@ mod tests {
             let (mut c, task) = serve(auth);
             let sn = challenged(&mut c).await;
             let cn = crate::auth::new_nonce().unwrap();
-            let mac = crate::auth::client_mac("offer-123", &sn, &cn, "input");
-            send_hello(&mut c, &hello_json(Some((&cn, &mac)), "input")).await;
+            let hello = maced("offer-123", &sn, &cn, "input", |_| {});
+            send_hello(&mut c, &hello).await;
             let f = read_frame(&mut c).await.unwrap();
             assert_eq!(f.frame_type, FrameType::AuthProof);
             let proof: AuthProof = serde_json::from_slice(&f.payload).unwrap();
-            assert_eq!(proof.mac, crate::auth::server_mac("offer-123", &sn, &cn, "input"));
-            assert_eq!(task.await.unwrap().unwrap().channel.as_deref(), Some("input"));
+            assert_eq!(proof.mac, proof_for("offer-123", &sn, &cn, "input", &hello));
+            assert_eq!(task.await.unwrap().unwrap().0.channel.as_deref(), Some("input"));
         }
+    }
+
+    /// R-F49 1: handshakes at once are capped per address and in all, the loopback (the USB)
+    /// keeps its own share, and a finished handshake gives its place back.
+    #[test]
+    fn the_gate_caps_handshakes_and_keeps_the_usb_its_share() {
+        let gate = Gate::default();
+        let lan: IpAddr = "192.168.0.50".parse().unwrap();
+        let held: Vec<_> = (0..PENDING_PER_ADDRESS).map(|_| gate.admit(lan).unwrap()).collect();
+        assert!(gate.admit(lan).is_none(), "one address over its share");
+        let mut others = Vec::new();
+        for i in 0..(PENDING_REMOTE - PENDING_PER_ADDRESS) {
+            others.push(gate.admit(format!("10.0.{}.{}", i / 200, i % 200 + 1).parse().unwrap()).unwrap());
+        }
+        assert!(gate.admit("10.9.9.9".parse().unwrap()).is_none(), "the LAN share is full");
+        assert!(gate.admit("127.0.0.1".parse().unwrap()).is_some(), "the USB still gets in");
+        assert!(gate.admit("::ffff:127.0.0.1".parse().unwrap()).is_some());
+        drop(held);
+        assert!(gate.admit(lan).is_some(), "places come back");
+        assert!(gate.admit("10.9.9.9".parse().unwrap()).is_some());
+        drop(others);
+        assert!(gate.per_address.lock().unwrap().is_empty());
     }
 
     #[test]

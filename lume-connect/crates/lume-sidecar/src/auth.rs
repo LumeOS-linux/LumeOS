@@ -1,7 +1,7 @@
-//! Protocol 2 of the Sidecar: mutual challenge-response on the shared token, before anything
-//! else (R-F25e 2nd round). The token never goes on the wire, over USB, Tailscale or LAN.
+//! The handshake of the Sidecar: mutual challenge-response on the shared token, before anything
+//! else. The token never goes on the wire, over USB, Tailscale or LAN.
 //!
-//! 1. Both sides send the preamble `LMSC` + 2; the server then sends `AuthChallenge`
+//! 1. Both sides send the preamble `LMSC` + 3; the server then sends `AuthChallenge`
 //!    `{"nonce": <64 hex>}`.
 //! 2. The client sends `ClientHello` with `"auth": {"nonce": <64 hex>, "mac": client_mac(..)}`.
 //! 3. The server answers `AuthProof` `{"mac": server_mac(..)}` with the token that matched (or a
@@ -9,12 +9,14 @@
 //!    only with a valid proof: a listener that doesn't know the token learns nothing from it and
 //!    gets nothing more.
 //!
-//! MACs are HMAC-SHA256 keyed by the token over `"LMSC2 <client|server> <server nonce> <client
-//! nonce> <channel>"`, in lowercase hex. The app has the same strings (`SidecarAuth.kt`), checked
-//! against the same vector in both test suites.
+//! MACs are HMAC-SHA256 keyed by the token over `"LMSC3 <client|server> <server nonce> <client
+//! nonce> <channel> <hello digest>"`, in lowercase hex. The hello digest is the SHA-256 of the
+//! exact `ClientHello` bytes with the MAC itself written as [`MAC_PLACEHOLDER`] (the client fills
+//! the MAC in last, in place, the same length): a `ClientHello` changed on the way (size, mode,
+//! output) is refused before the server acts on any of it. The app has the same strings
+//! (`SidecarAuth.kt`), checked against the same vector in both test suites.
 //!
-//! The stream after the handshake is not encrypted: over USB it stays on the cable, over
-//! Tailscale it is inside WireGuard; on a plain LAN, someone in the middle could still see it.
+//! The stream after the proof is sealed with keys drawn from the handshake (`crypt`).
 
 use std::io::Read;
 
@@ -50,17 +52,62 @@ pub fn is_nonce(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn mac(role: &str, token: &str, server_nonce: &str, client_nonce: &str, channel: &str) -> String {
-    let msg = format!("LMSC2 {role} {server_nonce} {client_nonce} {channel}");
+/// What stands for the MAC in the `ClientHello` the MAC covers: 64 zeros.
+pub const MAC_PLACEHOLDER: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// The digest the MACs cover: `hello` is the `ClientHello` with [`MAC_PLACEHOLDER`] for the MAC.
+pub fn hello_digest(hello: &[u8]) -> String {
+    hex::encode(Sha256::digest(hello))
+}
+
+/// The `ClientHello` `raw` as its MAC `mac` covered it: the one place `"<mac>"` is written put back
+/// to the placeholder. `None` if it is not there exactly once.
+pub fn hello_as_maced(raw: &[u8], mac: &str) -> Option<Vec<u8>> {
+    if mac.len() != MAC_PLACEHOLDER.len() {
+        return None;
+    }
+    let quoted = format!("\"{mac}\"");
+    let q = quoted.as_bytes();
+    let mut at = raw.windows(q.len()).enumerate().filter(|(_, w)| *w == q).map(|(i, _)| i);
+    let first = at.next()?;
+    if at.next().is_some() {
+        return None;
+    }
+    let mut out = raw.to_vec();
+    out[first + 1..first + 1 + mac.len()].copy_from_slice(MAC_PLACEHOLDER.as_bytes());
+    Some(out)
+}
+
+fn mac(
+    role: &str,
+    token: &str,
+    server_nonce: &str,
+    client_nonce: &str,
+    channel: &str,
+    hello_digest: &str,
+) -> String {
+    let msg = format!("LMSC3 {role} {server_nonce} {client_nonce} {channel} {hello_digest}");
     hex::encode(hmac_sha256(token.as_bytes(), msg.as_bytes()))
 }
 
-pub fn client_mac(token: &str, server_nonce: &str, client_nonce: &str, channel: &str) -> String {
-    mac("client", token, server_nonce, client_nonce, channel)
+pub fn client_mac(
+    token: &str,
+    server_nonce: &str,
+    client_nonce: &str,
+    channel: &str,
+    hello_digest: &str,
+) -> String {
+    mac("client", token, server_nonce, client_nonce, channel, hello_digest)
 }
 
-pub fn server_mac(token: &str, server_nonce: &str, client_nonce: &str, channel: &str) -> String {
-    mac("server", token, server_nonce, client_nonce, channel)
+pub fn server_mac(
+    token: &str,
+    server_nonce: &str,
+    client_nonce: &str,
+    channel: &str,
+    hello_digest: &str,
+) -> String {
+    mac("server", token, server_nonce, client_nonce, channel, hello_digest)
 }
 
 #[cfg(test)]
@@ -87,18 +134,33 @@ mod tests {
     #[test]
     fn the_macs_are_the_same_as_the_apps() {
         let (sn, cn) = ("11".repeat(32), "22".repeat(32));
+        let hello = format!(r#"{{"device_id":"t","auth":{{"nonce":"{cn}","mac":"{MAC_PLACEHOLDER}"}}}}"#);
+        let d = hello_digest(hello.as_bytes());
+        assert_eq!(d, "f7f0e763b716f83cddd0495f215650f0ead28fae314ef3ded52764f5ea6a05b5");
         assert_eq!(
-            client_mac("lume-test-token", &sn, &cn, "video"),
-            "b1ec8bf42487f4c7e6abf479967a9e0722c98f73c391d090481a9a9cd2f15886"
+            client_mac("lume-test-token", &sn, &cn, "video", &d),
+            "6a3f419b3ada8e7996b2b54a83095f271a0a13816630b7247e7beef1bb5d2207"
         );
         assert_eq!(
-            server_mac("lume-test-token", &sn, &cn, "video"),
-            "f947afb1c7b97ba6333f665a33610932c71ef49d1d9c31caf7b463e6619aaeb6"
+            server_mac("lume-test-token", &sn, &cn, "video", &d),
+            "df2ee48c5ea1c0ce914c0ef779e2d012f2a84387779b69d110295416cba6aa74"
         );
         assert_eq!(
-            client_mac("lume-test-token", &sn, &cn, "input"),
-            "7c504f740987b3743f4a8d3c4737cd2ac9bae46b2a5b5aeff2724231c0dfffcc"
+            client_mac("lume-test-token", &sn, &cn, "input", &d),
+            "ca5083a3d20be02016e2ae4bcdcbc800c7a1f875f60199b8aca8b8d037e7eb29"
         );
+    }
+
+    #[test]
+    fn the_hello_goes_back_to_the_placeholder_only_where_the_mac_is_written_once() {
+        let mac = "ab".repeat(32);
+        let sent = format!(r#"{{"a":1,"auth":{{"mac":"{mac}"}}}}"#);
+        let maced = format!(r#"{{"a":1,"auth":{{"mac":"{MAC_PLACEHOLDER}"}}}}"#);
+        assert_eq!(hello_as_maced(sent.as_bytes(), &mac).unwrap(), maced.as_bytes());
+        let twice = format!(r#"{{"x":"{mac}","auth":{{"mac":"{mac}"}}}}"#);
+        assert!(hello_as_maced(twice.as_bytes(), &mac).is_none());
+        assert!(hello_as_maced(b"{}", &mac).is_none());
+        assert!(hello_as_maced(sent.as_bytes(), "ab").is_none());
     }
 
     #[test]

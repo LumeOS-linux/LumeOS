@@ -1,4 +1,4 @@
-//! Binary wire protocol for Lume Sidecar (`LMSC` v1).
+//! Binary wire protocol for Lume Sidecar (`LMSC` v3).
 //!
 //! Designed for sub-frame overhead on 60–120 Hz video access units and high-rate
 //! multitouch / stylus events over `TCP_NODELAY` (LAN, Tailscale, or USB `adb reverse`).
@@ -8,15 +8,18 @@
 //! - `len` (`u32`, 4 bytes, capped at [`MAX_FRAME_BYTES`])
 //! - `flags` (`u32`, 4 bytes)
 //! - `payload` (`len` bytes)
+//!
+//! From protocol 3 on, these frames go in the clear only up to the server's `AuthProof`; after it,
+//! each one is sealed in a record of its own (`crypt`).
 
 use lume_protocol::{SidecarCodec, SidecarMode, SidecarPlacement};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const STREAM_MAGIC: &[u8; 4] = b"LMSC";
-/// 2: mutual challenge-response before anything else (`auth`); 1 sent the token in the clear,
-/// and is refused.
-pub const STREAM_VERSION: u8 = 2;
+/// 3: the handshake of 2 (mutual challenge-response, `auth`), then everything sealed (`crypt`).
+/// 2 left the stream in the clear and 1 sent the token in the clear: both are refused.
+pub const STREAM_VERSION: u8 = 3;
 pub const HEADER_LEN: usize = 9;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_TOUCH_POINTS: usize = 10;
@@ -391,6 +394,18 @@ pub async fn write_video_au<W: AsyncWrite + Unpin>(
 }
 
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<RawFrame> {
+    read_frame_up_to(r, MAX_FRAME_BYTES).await
+}
+
+/// The frames before the handshake is proven ([`MAX_HANDSHAKE_FRAME_BYTES`]) are small: someone
+/// who has not shown the token does not get 16 MiB held for him by announcing it.
+pub const MAX_HANDSHAKE_FRAME_BYTES: usize = 16 * 1024;
+
+/// [`read_frame`] with a lower cap on the payload.
+pub async fn read_frame_up_to<R: AsyncRead + Unpin>(
+    r: &mut R,
+    max: usize,
+) -> std::io::Result<RawFrame> {
     let mut hdr = [0u8; HEADER_LEN];
     r.read_exact(&mut hdr).await?;
     let frame_type = FrameType::from_u8(hdr[0]).ok_or_else(|| {
@@ -400,7 +415,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<RawF
         )
     })?;
     let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-    if len > MAX_FRAME_BYTES {
+    if len > max.min(MAX_FRAME_BYTES) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("frame length {len} exceeds maximum"),

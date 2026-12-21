@@ -59,4 +59,18 @@ class SidecarTargetsTest {
             SidecarTargets.plan("offer", "tok", listOf("192.168.1.5"), 4790, paired)
         )
     }
+
+    /** F49: with the paired token, the addresses the desktop announced are known too, on its port. */
+    @Test
+    fun theAnnouncedHostsAndPortGoWithThePairedToken() {
+        val a = SidecarHosts.Announced(listOf("192.168.0.10", "100.85.1.2"), 4790, 3, "pc")
+        val plan = SidecarTargets.plan(null, "tok", null, 4999, paired, a)
+        assertEquals(Plan.Go(listOf("127.0.0.1", "192.168.0.10", "100.85.1.2", "100.64.0.1"), 4790, "tok"), plan)
+        // Asking for one of them is fine; for anything else, still refused.
+        assertEquals(
+            Plan.Go(listOf("192.168.0.10"), 4790, "tok"),
+            SidecarTargets.plan(null, "tok", listOf("192.168.0.10"), null, paired, a)
+        )
+        assertTrue(SidecarTargets.plan(null, "tok", listOf("192.168.0.99"), null, paired, a) is Plan.Refuse)
+    }
 }

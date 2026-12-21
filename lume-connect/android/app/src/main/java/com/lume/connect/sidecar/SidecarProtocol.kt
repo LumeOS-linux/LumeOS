@@ -13,14 +13,20 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Binary wire protocol matching `crates/lume-sidecar/src/protocol.rs` (`LMSC` v1).
+ * Binary wire protocol matching `crates/lume-sidecar/src/protocol.rs` (`LMSC` v3). Frames go in
+ * the clear only up to the server's `AuthProof`; after it each one is sealed ([SidecarCipher]).
  */
 object SidecarProtocol {
     val MAGIC = byteArrayOf('L'.code.toByte(), 'M'.code.toByte(), 'S'.code.toByte(), 'C'.code.toByte())
-    /** 2: mutual challenge-response before anything else ([SidecarAuth]); 1 sent the token. */
-    const val VERSION: Byte = 2
+    /**
+     * 3: the handshake of 2 (mutual challenge-response, [SidecarAuth]), then everything sealed
+     * ([SidecarCipher]). 2 left the stream in the clear and 1 sent the token: both are refused.
+     */
+    const val VERSION: Byte = 3
     const val DEFAULT_PORT = 4785
     const val MAX_FRAME_BYTES = 16 * 1024 * 1024
+    /** The frames before the host proved the token are small: no 16 MiB held for a stranger. */
+    const val MAX_HANDSHAKE_FRAME_BYTES = 16 * 1024
 
     const val FLAG_VIDEO_KEYFRAME = 1 shl 0
     const val FLAG_VIDEO_CONFIG = 1 shl 1
@@ -118,10 +124,10 @@ object SidecarProtocol {
         try {
             input.readFully(buf)
         } catch (e: EOFException) {
-            // A lume-sidecar of protocol 1 reads our preamble, refuses version 2 and closes
-            // without a byte.
-            throw IOException(
-                "O host fechou a conexão no handshake: se o lume-sidecar for antigo (protocolo 1), atualize o lume-sidecar",
+            // A lume-sidecar of protocol 1 or 2 reads our preamble, refuses version 3 and closes
+            // without a byte; so does a host too busy to take one more connection.
+            throw ClosedAtPreamble(
+                "O host fechou a conexão no handshake: se o lume-sidecar for antigo (protocolo 1 ou 2), atualize o lume-sidecar",
                 e
             )
         }
@@ -130,9 +136,12 @@ object SidecarProtocol {
         }
         val version = buf[4].toInt() and 0xff
         if (version != VERSION.toInt()) {
-            throw IOException(
-                if (version == 1) "Host com o protocolo 1 do Sidecar: atualize o lume-sidecar"
-                else "Unsupported LMSC version $version"
+            throw SidecarRefused(
+                when (version) {
+                    1 -> "Host com o protocolo 1 do Sidecar: atualize o lume-sidecar"
+                    2 -> "Host com o protocolo 2 do Sidecar (sem cifra): atualize o lume-sidecar"
+                    else -> "Unsupported LMSC version $version"
+                }
             )
         }
     }
@@ -146,7 +155,7 @@ object SidecarProtocol {
         }
     }
 
-    fun readFrame(input: DataInputStream): RawFrame {
+    fun readFrame(input: DataInputStream, max: Int = MAX_FRAME_BYTES): RawFrame {
         val hdr = ByteArray(9)
         input.readFully(hdr, 0, 9)
         val type = hdr[0]
@@ -158,7 +167,7 @@ object SidecarProtocol {
             ((hdr[6].toInt() and 0xff) shl 16) or
             ((hdr[7].toInt() and 0xff) shl 8) or
             (hdr[8].toInt() and 0xff)
-        if (len < 0 || len > MAX_FRAME_BYTES) {
+        if (len < 0 || len > minOf(max, MAX_FRAME_BYTES)) {
             throw IOException("Invalid frame length: $len")
         }
         val payload = ByteArray(len)
@@ -241,12 +250,42 @@ object SidecarProtocol {
     }
 
     /**
-     * Protocol 2 ([SidecarAuth]) up to the session's `ServerHello`: the server proves it knows
-     * `token` before anything else goes on; the token itself is never sent. Throws when the host
-     * refuses, can't prove it, or speaks another protocol.
+     * The host refused, could not prove the token, speaks another protocol, or a sealed record did
+     * not open (someone in the middle): connecting again would end the same way, so the app stops
+     * and says why.
      */
+    class SidecarRefused(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+    /**
+     * The host closed before its preamble: an old lume-sidecar (protocol 1 or 2) does so for good,
+     * a host too busy for one more connection for a moment, so it is not final on the first time.
+     */
+    class ClosedAtPreamble(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+    /** Whether connecting again can't help after [e] ([SidecarRefused], or a record that did not open). */
+    fun isFinal(e: Throwable?): Boolean {
+        var c = e
+        var depth = 0
+        while (c != null && depth < 8) {
+            if (c is SidecarRefused || c is javax.crypto.AEADBadTagException) return true
+            c = c.cause
+            depth++
+        }
+        return false
+    }
+
+    /**
+     * A connection after the handshake: the session's `ServerHello`, and the sealed halves of the
+     * stream ([SidecarCipher]) that everything after it goes through.
+     */
+    class Secured(
+        val hello: ServerHello,
+        val sealer: SidecarCipher.Sealer,
+        val reader: SidecarCipher.Reader
+    )
+
     /** How long the whole handshake may take on a socket (see [handshakeOn]). */
-    const val HANDSHAKE_TIMEOUT_MS = 10_000
+    const val HANDSHAKE_TIMEOUT_MS = 6_000
 
     /**
      * [handshake] on [sock] with a read timeout for the handshake only: a listener that takes the
@@ -261,7 +300,7 @@ object SidecarProtocol {
         hello: JSONObject,
         channel: String,
         timeoutMs: Int = HANDSHAKE_TIMEOUT_MS
-    ): ServerHello {
+    ): Secured {
         sock.soTimeout = timeoutMs
         val reply = try {
             handshake(input, output, token, hello, channel)
@@ -272,44 +311,59 @@ object SidecarProtocol {
         return reply
     }
 
+    /**
+     * Protocol 3 up to the session's `ServerHello`: the server proves it knows `token` before
+     * anything else goes on (the token itself is never sent), and the keys of the sealed stream
+     * come from the handshake. Throws when the host refuses, can't prove it, speaks another
+     * protocol, or its first sealed record does not open (the hello was changed on the way).
+     */
     fun handshake(
         input: DataInputStream,
         output: DataOutputStream,
         token: String,
         hello: JSONObject,
         channel: String
-    ): ServerHello {
+    ): Secured {
         writePreamble(output)
         output.flush()
         readPreamble(input)
-        val challenge = readFrame(input)
+        val challenge = readFrame(input, MAX_HANDSHAKE_FRAME_BYTES)
         if (challenge.type != TYPE_AUTH_CHALLENGE) {
             throw IOException("Expected AuthChallenge, got ${challenge.type}")
         }
         val serverNonce = JSONObject(String(challenge.payload, Charsets.UTF_8)).optString("nonce", "")
         if (!SidecarAuth.isNonce(serverNonce)) throw IOException("Invalid AuthChallenge")
         val clientNonce = SidecarAuth.newNonce()
-        hello.put(
-            "auth",
-            JSONObject()
-                .put("nonce", clientNonce)
-                .put("mac", SidecarAuth.clientMac(token, serverNonce, clientNonce, channel))
-        )
-        writeFrame(output, TYPE_CLIENT_HELLO, 0, hello.toString().toByteArray(Charsets.UTF_8))
+        hello.put("auth", JSONObject().put("nonce", clientNonce).put("mac", SidecarAuth.MAC_PLACEHOLDER))
+        // The MACs cover the whole hello (with the placeholder), the keys these exact bytes: what
+        // the server reads is what the client sent, or it is refused.
+        val maced = hello.toString().toByteArray(Charsets.UTF_8)
+        val digest = SidecarAuth.helloDigest(maced)
+        val helloBytes = SidecarAuth.withMac(maced, SidecarAuth.clientMac(token, serverNonce, clientNonce, channel, digest))
+        writeFrame(output, TYPE_CLIENT_HELLO, 0, helloBytes)
         output.flush()
-        val proof = readFrame(input)
+        val proof = readFrame(input, MAX_HANDSHAKE_FRAME_BYTES)
         if (proof.type == TYPE_SERVER_HELLO) {
             val refused = parseServerHello(proof.payload)
-            throw IllegalStateException(refused.error ?: "Host recusou a sessão")
+            throw SidecarRefused(refused.error ?: "Host recusou a sessão")
         }
         if (proof.type != TYPE_AUTH_PROOF) throw IOException("Expected AuthProof, got ${proof.type}")
         val mac = JSONObject(String(proof.payload, Charsets.UTF_8)).optString("mac", "")
-        if (!SidecarAuth.serverProved(token, serverNonce, clientNonce, channel, mac)) {
-            throw IllegalStateException("O host não provou que conhece o token: conexão recusada")
+        if (!SidecarAuth.serverProved(token, serverNonce, clientNonce, channel, digest, mac)) {
+            throw SidecarRefused("O host não provou que conhece o token: conexão recusada")
         }
-        val reply = readFrame(input)
+        val keys = SidecarCipher.derive(token, serverNonce, clientNonce, channel, helloBytes)
+        val reader = SidecarCipher.Reader(keys.server)
+        val reply = try {
+            reader.readFrame(input)
+        } catch (e: IOException) {
+            if (e.cause is javax.crypto.AEADBadTagException) {
+                throw SidecarRefused("A sessão cifrada não confere: o handshake foi alterado no caminho. Conexão recusada", e)
+            }
+            throw e
+        }
         if (reply.type != TYPE_SERVER_HELLO) throw IOException("Expected ServerHello, got ${reply.type}")
-        return parseServerHello(reply.payload)
+        return Secured(parseServerHello(reply.payload), SidecarCipher.Sealer(keys.client), reader)
     }
 
     fun parseServerHello(payload: ByteArray): ServerHello {
