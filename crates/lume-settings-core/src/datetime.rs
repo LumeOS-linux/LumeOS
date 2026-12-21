@@ -1,10 +1,27 @@
 //! Date & Time service (DateTimePage.qml): reads and writes timezone and NTP
 //! via `timedatectl` (with `/etc/localtime` fallback for reading timezone) and
-//! clock display flags via `gsettings` (`org.gnome.desktop.interface`).
+//! topbar clock display flags via `~/.config/lumeos/settings.json` (the live
+//! store `lume-bar` watches), mirrored to `gsettings`
+//! (`org.gnome.desktop.interface`) for GTK/GNOME apps.
 
 use std::process::{Command, Stdio};
 
+use serde_json::Value;
+
+use crate::store;
+
 const GSETTINGS_SCHEMA: &str = "org.gnome.desktop.interface";
+
+/// `settings.json` keys read live by `lume-bar` and shared with Settings > Desktop.
+pub const KEY_FORMAT_24H: &str = "topbar_clock_24h";
+pub const KEY_SHOW_SECONDS: &str = "topbar_clock_seconds";
+pub const KEY_SHOW_DATE: &str = "topbar_clock_date";
+pub const KEY_SHOW_WEEKDAY: &str = "topbar_clock_weekday";
+
+pub const DEFAULT_FORMAT_24H: bool = true;
+pub const DEFAULT_SHOW_SECONDS: bool = false;
+pub const DEFAULT_SHOW_DATE: bool = true;
+pub const DEFAULT_SHOW_WEEKDAY: bool = true;
 
 /// Common IANA timezones in the exact order of `DateTimePage.qml`.
 pub const COMMON_TIMEZONES: &[&str] = &[
@@ -60,7 +77,7 @@ pub const COMMON_TIMEZONES: &[&str] = &[
     "UTC",
 ];
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DateTimeState {
     pub timezone: String,
     pub ntp_enabled: bool,
@@ -70,12 +87,66 @@ pub struct DateTimeState {
     pub show_weekday: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+impl Default for DateTimeState {
+    fn default() -> Self {
+        let clock = ClockFormat::default();
+        Self {
+            timezone: String::new(),
+            ntp_enabled: false,
+            format_24h: clock.format_24h,
+            show_seconds: clock.show_seconds,
+            show_date: clock.show_date,
+            show_weekday: clock.show_weekday,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClockFormat {
     pub format_24h: bool,
     pub show_seconds: bool,
     pub show_date: bool,
     pub show_weekday: bool,
+}
+
+impl Default for ClockFormat {
+    fn default() -> Self {
+        Self {
+            format_24h: DEFAULT_FORMAT_24H,
+            show_seconds: DEFAULT_SHOW_SECONDS,
+            show_date: DEFAULT_SHOW_DATE,
+            show_weekday: DEFAULT_SHOW_WEEKDAY,
+        }
+    }
+}
+
+impl ClockFormat {
+    /// Resolves clock flags from a `settings.json` JSON value (`Value::Null`
+    /// when missing/unreadable). Never falls back to `gsettings`, so the bar
+    /// and Settings always agree. When `topbar_clock_weekday` is absent it
+    /// inherits `topbar_clock_date`.
+    pub fn from_json(v: &Value) -> Self {
+        let flag = |k: &str, d: bool| v.get(k).and_then(Value::as_bool).unwrap_or(d);
+        let show_date = flag(KEY_SHOW_DATE, DEFAULT_SHOW_DATE);
+        Self {
+            format_24h: flag(KEY_FORMAT_24H, DEFAULT_FORMAT_24H),
+            show_seconds: flag(KEY_SHOW_SECONDS, DEFAULT_SHOW_SECONDS),
+            show_date,
+            show_weekday: flag(KEY_SHOW_WEEKDAY, show_date),
+        }
+    }
+
+    /// Resolves clock flags from a `settings.json` [`store::Store`] with the
+    /// exact same rules as [`ClockFormat::from_json`].
+    pub fn from_store(settings: &store::Store) -> Self {
+        let show_date = settings.bool(KEY_SHOW_DATE, DEFAULT_SHOW_DATE);
+        Self {
+            format_24h: settings.bool(KEY_FORMAT_24H, DEFAULT_FORMAT_24H),
+            show_seconds: settings.bool(KEY_SHOW_SECONDS, DEFAULT_SHOW_SECONDS),
+            show_date,
+            show_weekday: settings.bool(KEY_SHOW_WEEKDAY, show_date),
+        }
+    }
 }
 
 pub fn common_timezones() -> Vec<String> {
@@ -114,29 +185,6 @@ pub fn parse_localtime_target(target: &str) -> Option<String> {
     (!tz.is_empty()).then(|| tz.to_string())
 }
 
-/// Parses clock keys from `gsettings list-recursively org.gnome.desktop.interface`.
-pub fn parse_gsettings_clock(raw: &str) -> ClockFormat {
-    let mut out = ClockFormat::default();
-    for line in raw.lines() {
-        let mut parts = line.splitn(3, ' ');
-        let (Some(schema), Some(key), Some(val)) = (parts.next(), parts.next(), parts.next()) else {
-            continue;
-        };
-        if schema != GSETTINGS_SCHEMA {
-            continue;
-        }
-        let val = val.trim();
-        match key {
-            "clock-format" => out.format_24h = val.trim_matches('\'').trim() == "24h",
-            "clock-show-seconds" => out.show_seconds = val == "true",
-            "clock-show-date" => out.show_date = val == "true",
-            "clock-show-weekday" => out.show_weekday = val == "true",
-            _ => {}
-        }
-    }
-    out
-}
-
 fn read_timezone_from_etc() -> Option<String> {
     if let Ok(target) = std::fs::read_link("/etc/localtime")
         && let Some(tz) = parse_localtime_target(&target.to_string_lossy())
@@ -171,8 +219,9 @@ fn run_status(cmd: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
-/// Reads timezone, NTP and GNOME clock flags once.
-pub fn read() -> DateTimeState {
+/// Reads system timezone and NTP status once via `timedatectl` (with
+/// `/etc/localtime` fallback for timezone).
+pub fn read_system_time() -> (String, bool) {
     let (mut timezone, ntp_enabled) = run_output("timedatectl", &["show", "-p", "Timezone", "-p", "NTP"])
         .map(|raw| parse_timedatectl(&raw))
         .unwrap_or_default();
@@ -181,9 +230,15 @@ pub fn read() -> DateTimeState {
     {
         timezone = tz;
     }
-    let clock = run_output("gsettings", &["list-recursively", GSETTINGS_SCHEMA])
-        .map(|raw| parse_gsettings_clock(&raw))
-        .unwrap_or_default();
+    (timezone, ntp_enabled)
+}
+
+/// Reads timezone, NTP and clock display flags once (`settings.json` +
+/// `DEFAULT_*`, never falling back to `gsettings`).
+pub fn read() -> DateTimeState {
+    let (timezone, ntp_enabled) = read_system_time();
+    let st = store::Store::open(store::default_path());
+    let clock = ClockFormat::from_store(&st);
     DateTimeState {
         timezone,
         ntp_enabled,
@@ -210,20 +265,19 @@ fn set_gsetting(key: &str, value: &str) -> Result<(), String> {
     run_status("gsettings", &["set", GSETTINGS_SCHEMA, key, value])
 }
 
-pub fn set_clock_format(format_24h: bool) -> Result<(), String> {
-    set_gsetting("clock-format", if format_24h { "24h" } else { "12h" })
-}
-
-pub fn set_clock_show_seconds(on: bool) -> Result<(), String> {
-    set_gsetting("clock-show-seconds", if on { "true" } else { "false" })
-}
-
-pub fn set_clock_show_date(on: bool) -> Result<(), String> {
-    set_gsetting("clock-show-date", if on { "true" } else { "false" })
-}
-
-pub fn set_clock_show_weekday(on: bool) -> Result<(), String> {
-    set_gsetting("clock-show-weekday", if on { "true" } else { "false" })
+/// Best-effort mirror of a topbar clock setting to GNOME's `gsettings` schema
+/// so GTK/GNOME apps stay in sync with `settings.json`.
+pub fn mirror_clock_gsetting(settings_key: &str, on: bool) {
+    let (gkey, val) = match settings_key {
+        KEY_FORMAT_24H => ("clock-format", if on { "24h" } else { "12h" }),
+        KEY_SHOW_SECONDS => ("clock-show-seconds", if on { "true" } else { "false" }),
+        KEY_SHOW_DATE => ("clock-show-date", if on { "true" } else { "false" }),
+        KEY_SHOW_WEEKDAY => ("clock-show-weekday", if on { "true" } else { "false" }),
+        _ => return,
+    };
+    if let Err(e) = set_gsetting(gkey, val) {
+        log::debug!("datetime: gsettings mirror ({gkey}={val}): {e}");
+    }
 }
 
 #[cfg(test)]
@@ -256,27 +310,50 @@ mod tests {
     }
 
     #[test]
-    fn gsettings_clock_flags() {
-        let raw = "\
-org.gnome.desktop.interface accent-color 'blue'
-org.gnome.desktop.interface clock-format '24h'
-org.gnome.desktop.interface clock-show-date true
-org.gnome.desktop.interface clock-show-seconds false
-org.gnome.desktop.interface clock-show-weekday true
-org.other.schema clock-show-seconds true
-";
-        assert_eq!(
-            parse_gsettings_clock(raw),
-            ClockFormat {
-                format_24h: true,
-                show_seconds: false,
-                show_date: true,
-                show_weekday: true,
-            }
-        );
+    fn clock_format_uses_settings_json_only_and_inherits_weekday_from_date() {
+        let dir = std::env::temp_dir().join(format!("lume-datetime-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
 
-        let raw_12h = "org.gnome.desktop.interface clock-format '12h'\n";
-        assert_eq!(parse_gsettings_clock(raw_12h), ClockFormat::default());
+        // 1. Missing all 4 keys (fresh account / en_US): Store and JSON agree on DEFAULT_*.
+        let empty = dir.join("empty.json");
+        std::fs::write(&empty, "{}").unwrap();
+        let st_empty = store::Store::open(&empty);
+        let v_empty: Value = serde_json::from_str("{}").unwrap();
+        assert_eq!(ClockFormat::from_store(&st_empty), ClockFormat::default());
+        assert_eq!(ClockFormat::from_json(&v_empty), ClockFormat::default());
+        assert_eq!(ClockFormat::from_json(&Value::Null), ClockFormat::default());
+
+        // 2. A3: topbar_clock_date=false with topbar_clock_weekday absent keeps weekday off too.
+        let date_off = dir.join("date-off.json");
+        std::fs::write(&date_off, r#"{"topbar_clock_date":false}"#).unwrap();
+        let st_date_off = store::Store::open(&date_off);
+        let v_date_off: Value = serde_json::from_str(r#"{"topbar_clock_date":false}"#).unwrap();
+        let expected_off = ClockFormat {
+            format_24h: true,
+            show_seconds: false,
+            show_date: false,
+            show_weekday: false,
+        };
+        assert_eq!(ClockFormat::from_store(&st_date_off), expected_off);
+        assert_eq!(ClockFormat::from_json(&v_date_off), expected_off);
+
+        // 3. Explicit topbar_clock_weekday=true overrides inherited date=false.
+        let wd_only = dir.join("wd-only.json");
+        let raw_wd = r#"{"topbar_clock_date":false,"topbar_clock_weekday":true,"topbar_clock_24h":false,"topbar_clock_seconds":true}"#;
+        std::fs::write(&wd_only, raw_wd).unwrap();
+        let st_wd = store::Store::open(&wd_only);
+        let v_wd: Value = serde_json::from_str(raw_wd).unwrap();
+        let expected_wd = ClockFormat {
+            format_24h: false,
+            show_seconds: true,
+            show_date: false,
+            show_weekday: true,
+        };
+        assert_eq!(ClockFormat::from_store(&st_wd), expected_wd);
+        assert_eq!(ClockFormat::from_json(&v_wd), expected_wd);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

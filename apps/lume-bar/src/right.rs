@@ -566,17 +566,6 @@ pub fn monitor_icon(name: &str, color: Color) -> Element<'static, Msg> {
     }
 }
 
-/// The weekday the QML calendar pill shows ("ddd" in the time locale).
-pub fn weekday(now: &chrono::DateTime<chrono::Local>) -> String {
-    use chrono::Datelike;
-    let i = now.weekday().num_days_from_sunday() as usize;
-    if *IS_PT_LOCALE {
-        ["dom.", "seg.", "ter.", "qua.", "qui.", "sex.", "sáb."][i].to_string()
-    } else {
-        ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][i].to_string()
-    }
-}
-
 #[allow(dead_code)]
 impl Topbar {
     /// The player the bar follows: a note (dimmed when paused) and, when
@@ -746,14 +735,74 @@ fn buds_out(s: &Ctx<'_>) -> bool {
     })
 }
 
+/// Short weekday without trailing dot matching `docs/topbar-tahoe.html`.
+fn weekday_short<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>, pt_locale: bool) -> &'static str {
+    use chrono::Datelike;
+    let i = now.weekday().num_days_from_sunday() as usize;
+    if pt_locale {
+        ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"][i]
+    } else {
+        ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][i]
+    }
+}
+
 /// Short month name matching docs/topbar-tahoe.html (`sex, 11 dez · 22:11`).
-fn month_short(now: &chrono::DateTime<chrono::Local>) -> &'static str {
+fn month_short_for<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>, pt_locale: bool) -> &'static str {
     use chrono::Datelike;
     let m = now.month0() as usize;
-    if *IS_PT_LOCALE {
+    if pt_locale {
         ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"][m]
     } else {
         ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][m]
+    }
+}
+
+/// Formats the topbar clock's optional date/weekday prefix and time text
+/// according to the live clock flags and locale (`pt` vs English).
+pub(crate) fn format_clock<Tz: chrono::TimeZone>(
+    now: &chrono::DateTime<Tz>,
+    format_24h: bool,
+    show_seconds: bool,
+    show_date: bool,
+    show_weekday: bool,
+    pt_locale: bool,
+) -> (Option<String>, String) {
+    use chrono::{Datelike, Timelike};
+    let date_prefix = match (show_weekday, show_date) {
+        (true, true) => {
+            Some(format!("{}, {} {}", weekday_short(now, pt_locale), now.day(), month_short_for(now, pt_locale)))
+        }
+        (false, true) => Some(format!("{} {}", now.day(), month_short_for(now, pt_locale))),
+        (true, false) => Some(weekday_short(now, pt_locale).to_string()),
+        (false, false) => None,
+    };
+    let time_str = if format_24h {
+        if show_seconds {
+            format!("{:02}:{:02}:{:02}", now.hour(), now.minute(), now.second())
+        } else {
+            format!("{:02}:{:02}", now.hour(), now.minute())
+        }
+    } else {
+        let (is_pm, hour12) = now.hour12();
+        let meridiem = if is_pm { "PM" } else { "AM" };
+        if show_seconds {
+            format!("{hour12}:{:02}:{:02} {meridiem}", now.minute(), now.second())
+        } else {
+            format!("{hour12}:{:02} {meridiem}", now.minute())
+        }
+    };
+    (date_prefix, time_str)
+}
+
+/// Worst-case width sample for the current time format so proportional digits
+/// (e.g. SF Pro Text Semibold: `8` is the widest digit, `AM` is wider than `PM`)
+/// never jitter the clock pill's left edge on second/minute ticks.
+pub(crate) fn clock_time_sizer(format_24h: bool, show_seconds: bool) -> &'static str {
+    match (format_24h, show_seconds) {
+        (true, false) => "88:88",
+        (true, true) => "88:88:88",
+        (false, false) => "88:88 AM",
+        (false, true) => "88:88:88 AM",
     }
 }
 
@@ -762,17 +811,18 @@ impl Topbar {
     /// `sex, 11 dez · 22:11 [3]`, clicking opens Notifications (`Seg::Bell`).
     pub(crate) fn calendar_pill<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
         let look = s.look;
-        let wd = weekday(&s.now);
-        let wd_clean = wd.trim_end_matches('.');
-        let date_str = format!("{wd_clean}, {} {}", s.now.format("%-d"), month_short(&s.now));
-        let time_str = if s.config.topbar_clock_seconds {
-            s.now.format("%H:%M:%S").to_string()
-        } else {
-            s.now.format("%H:%M").to_string()
-        };
+        let (date_prefix, time_str) = format_clock(
+            &s.now,
+            s.config.topbar_clock_24h,
+            s.config.topbar_clock_seconds,
+            s.config.topbar_clock_date,
+            s.config.topbar_clock_weekday,
+            *IS_PT_LOCALE,
+        );
+        let time_sizer = clock_time_sizer(s.config.topbar_clock_24h, s.config.topbar_clock_seconds);
         let dot_color = Color { a: 0.45, ..look.fg };
         let mut parts: Vec<Element<'a, Msg>> = Vec::new();
-        if s.config.topbar_clock_date {
+        if let Some(date_str) = date_prefix {
             parts.push(
                 text(date_str)
                     .size(lume_ui::text::px(crate::FONT_PX))
@@ -788,13 +838,22 @@ impl Topbar {
                     .into(),
             );
         }
+        let sizer_el = text(time_sizer)
+            .size(lume_ui::text::px(crate::FONT_PX))
+            .font(cosmic::font::semibold())
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .class(cosmic::style::Text::Color(look.fg));
+        let shown_el = text(time_str)
+            .size(lume_ui::text::px(crate::FONT_PX))
+            .font(cosmic::font::semibold())
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .class(cosmic::style::Text::Color(look.fg));
         parts.push(
-            text(time_str)
-                .size(lume_ui::text::px(crate::FONT_PX))
-                .font(cosmic::font::semibold())
-                .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                .class(cosmic::style::Text::Color(look.fg))
-                .into(),
+            stack![
+                widget::motion(sizer_el).opacity(0.0),
+                container(shown_el).width(Length::Fill).align_x(Alignment::End),
+            ]
+            .into(),
         );
         let unread = s.sv.notifications.list.len();
         if s.sv.notifications.dnd {
@@ -1110,6 +1169,10 @@ impl Topbar {
         s.sv.sys.fan.as_deref().hash(&mut h);
         s.sv.power.present.hash(&mut h);
         s.sv.cast.casting.hash(&mut h);
+        s.config.topbar_clock_24h.hash(&mut h);
+        s.config.topbar_clock_seconds.hash(&mut h);
+        s.config.topbar_clock_date.hash(&mut h);
+        s.config.topbar_clock_weekday.hash(&mut h);
         h.finish()
     }
 
@@ -1140,5 +1203,134 @@ impl Topbar {
             width += (count - 1) as f32 * 5.0;
         }
         width
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{FixedOffset, TimeZone};
+
+    #[test]
+    fn clock_format_obeys_all_four_flags_and_locale() {
+        let tz = FixedOffset::west_opt(3 * 3600).unwrap();
+        // Sunday 2026-12-20 16:05:09 -03:00
+        let afternoon = tz.with_ymd_and_hms(2026, 12, 20, 16, 5, 9).unwrap();
+
+        // 24h, no seconds, date + weekday (pt_BR & en)
+        assert_eq!(
+            format_clock(&afternoon, true, false, true, true, true),
+            (Some("dom, 20 dez".into()), "16:05".into())
+        );
+        assert_eq!(
+            format_clock(&afternoon, true, false, true, true, false),
+            (Some("Sun, 20 Dec".into()), "16:05".into())
+        );
+
+        // 24h + seconds
+        assert_eq!(
+            format_clock(&afternoon, true, true, true, true, true),
+            (Some("dom, 20 dez".into()), "16:05:09".into())
+        );
+
+        // 12h without and with seconds
+        assert_eq!(
+            format_clock(&afternoon, false, false, true, true, true),
+            (Some("dom, 20 dez".into()), "4:05 PM".into())
+        );
+        assert_eq!(
+            format_clock(&afternoon, false, true, true, true, false),
+            (Some("Sun, 20 Dec".into()), "4:05:09 PM".into())
+        );
+
+        // Midnight and noon edge cases in 12h vs 24h
+        let midnight = tz.with_ymd_and_hms(2026, 12, 21, 0, 15, 3).unwrap();
+        assert_eq!(
+            format_clock(&midnight, true, false, false, false, true),
+            (None, "00:15".into())
+        );
+        assert_eq!(
+            format_clock(&midnight, false, false, false, false, true),
+            (None, "12:15 AM".into())
+        );
+        let noon = tz.with_ymd_and_hms(2026, 12, 21, 12, 30, 0).unwrap();
+        assert_eq!(
+            format_clock(&noon, false, false, false, false, true),
+            (None, "12:30 PM".into())
+        );
+
+        // Date only, weekday only, and neither
+        assert_eq!(
+            format_clock(&midnight, true, false, true, false, true),
+            (Some("21 dez".into()), "00:15".into())
+        );
+        assert_eq!(
+            format_clock(&midnight, true, false, true, false, false),
+            (Some("21 Dec".into()), "00:15".into())
+        );
+        assert_eq!(
+            format_clock(&midnight, true, false, false, true, true),
+            (Some("seg".into()), "00:15".into())
+        );
+        assert_eq!(
+            format_clock(&midnight, true, false, false, true, false),
+            (Some("Mon".into()), "00:15".into())
+        );
+        assert_eq!(
+            format_clock(&midnight, true, true, false, false, true),
+            (None, "00:15:03".into())
+        );
+
+        // Fixed-width worst-case sizers (A2)
+        assert_eq!(clock_time_sizer(true, false), "88:88");
+        assert_eq!(clock_time_sizer(true, true), "88:88:88");
+        assert_eq!(clock_time_sizer(false, false), "88:88 AM");
+        assert_eq!(clock_time_sizer(false, true), "88:88:88 AM");
+    }
+
+    #[test]
+    fn bar_and_settings_resolve_missing_clock_keys_identically() {
+        use lume_settings_core::{datetime::ClockFormat, store::Store};
+
+        let dir = std::env::temp_dir().join(format!("lume-bar-clock-a1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A1: store missing all 4 keys (even if gsettings has clock-show-weekday=false / 12h)
+        // must produce the exact same ClockFormat in Settings and TopbarConfig.
+        let empty = dir.join("empty.json");
+        std::fs::write(&empty, "{}").unwrap();
+        let st_empty = Store::open(&empty);
+        let cfg_empty = crate::topbar::TopbarConfig::from_json(&serde_json::json!({}));
+        let dt_empty = ClockFormat::from_store(&st_empty);
+        assert_eq!(
+            ClockFormat {
+                format_24h: cfg_empty.topbar_clock_24h,
+                show_seconds: cfg_empty.topbar_clock_seconds,
+                show_date: cfg_empty.topbar_clock_date,
+                show_weekday: cfg_empty.topbar_clock_weekday,
+            },
+            dt_empty
+        );
+        assert_eq!(dt_empty, ClockFormat::default());
+
+        // A3: topbar_clock_date=false with topbar_clock_weekday absent keeps weekday off in both.
+        let date_off = dir.join("date-off.json");
+        std::fs::write(&date_off, r#"{"topbar_clock_date":false}"#).unwrap();
+        let st_off = Store::open(&date_off);
+        let cfg_off = crate::topbar::TopbarConfig::from_json(&serde_json::json!({"topbar_clock_date": false}));
+        let dt_off = ClockFormat::from_store(&st_off);
+        assert_eq!(
+            ClockFormat {
+                format_24h: cfg_off.topbar_clock_24h,
+                show_seconds: cfg_off.topbar_clock_seconds,
+                show_date: cfg_off.topbar_clock_date,
+                show_weekday: cfg_off.topbar_clock_weekday,
+            },
+            dt_off
+        );
+        assert!(!dt_off.show_date && !dt_off.show_weekday);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

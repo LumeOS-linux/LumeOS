@@ -618,16 +618,28 @@ fn media_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
-/// A tick at every minute boundary (clock only; `settings_stream` handles
-/// live settings.json updates via `AsyncFd` inotify).
+/// Delay until just past the next minute boundary (never panics on leap seconds).
+fn until_next_minute(sec: u32, nanos: u32) -> Duration {
+    let left = (60.0 - sec as f64 - nanos as f64 / 1e9).clamp(0.0, 60.0);
+    Duration::from_secs_f64(left + 0.02)
+}
+
+/// Delay until just past the next second boundary.
+fn until_next_second(nanos: u32) -> Duration {
+    let left = (1.0 - nanos as f64 / 1e9).clamp(0.0, 1.0);
+    Duration::from_secs_f64(left + 0.005)
+}
+
+/// A tick at every minute boundary (active ONLY when `topbar_clock_seconds` is
+/// disabled; `settings_stream` handles live settings.json updates via `AsyncFd`
+/// inotify).
 fn minute_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(1, async |mut out| {
         use chrono::Timelike;
         use cosmic::iced::futures::SinkExt;
         loop {
             let now = chrono::Local::now();
-            let left = 60.0 - now.second() as f64 - now.nanosecond() as f64 / 1e9;
-            tokio::time::sleep(Duration::from_secs_f64(left.max(0.05) + 0.02)).await;
+            tokio::time::sleep(until_next_minute(now.second(), now.nanosecond())).await;
             if out.send(Message::Minute).await.is_err() {
                 return;
             }
@@ -642,8 +654,7 @@ fn clock_second_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
         use cosmic::iced::futures::SinkExt;
         loop {
             let now = chrono::Local::now();
-            let left = 1.0 - now.nanosecond() as f64 / 1e9;
-            tokio::time::sleep(Duration::from_secs_f64(left.max(0.05) + 0.01)).await;
+            tokio::time::sleep(until_next_second(now.nanosecond())).await;
             if out.send(Message::ClockSecond).await.is_err() {
                 return;
             }
@@ -983,7 +994,11 @@ impl Application for Bar {
         Subscription::batch([
             self.sv.subscription_for(ready).map(Message::Service),
             Subscription::run(media_stream),
-            if ready { Subscription::run(minute_stream) } else { Subscription::none() },
+            if ready && !self.config.topbar_clock_seconds {
+                Subscription::run(minute_stream)
+            } else {
+                Subscription::none()
+            },
             if ready && self.config.topbar_clock_seconds {
                 Subscription::run(clock_second_stream)
             } else {
@@ -1091,11 +1106,40 @@ impl Application for Bar {
                 window::changed(ids);
             }
             Message::ClockSecond => {
+                use chrono::Timelike;
+                let prev = self.now;
                 self.now = chrono::Local::now();
-                window::changed(self.surface.as_ref().map(|(bar, _)| *bar));
+                if prev.timestamp() == self.now.timestamp() && prev.offset() == self.now.offset() {
+                    window::changed(None);
+                } else if prev.minute() != self.now.minute()
+                    || prev.hour() != self.now.hour()
+                    || prev.date_naive() != self.now.date_naive()
+                {
+                    let mut ids = self.surfaces.clock_windows();
+                    ids.extend(self.surface.as_ref().map(|(bar, _)| *bar));
+                    window::changed(ids);
+                } else {
+                    window::changed(self.surface.as_ref().map(|(bar, _)| *bar));
+                }
             }
             Message::SettingsChanged => {
+                let prev_clock = (
+                    self.config.topbar_clock_24h,
+                    self.config.topbar_clock_seconds,
+                    self.config.topbar_clock_date,
+                    self.config.topbar_clock_weekday,
+                );
                 self.take_settings();
+                if prev_clock
+                    != (
+                        self.config.topbar_clock_24h,
+                        self.config.topbar_clock_seconds,
+                        self.config.topbar_clock_date,
+                        self.config.topbar_clock_weekday,
+                    )
+                {
+                    self.now = chrono::Local::now();
+                }
                 self.sync_bar_glyphs();
                 let close_if_off = if !self.config.island_enabled && self.surfaces.is_open("island") {
                     self.surfaces.close("island")
@@ -1733,6 +1777,21 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    #[test]
+    fn clock_ticks_align_to_minute_and_second_boundaries() {
+        // At :00.000, minute tick sleeps ~60.02 s (never wakes every second).
+        assert_eq!(until_next_minute(0, 0), Duration::from_millis(60_020));
+        // At :45.500, minute tick sleeps 14.52 s to land right after the next minute.
+        assert_eq!(until_next_minute(45, 500_000_000), Duration::from_millis(14_520));
+        // Leap second (sec = 60) clamps cleanly without panicking.
+        assert_eq!(until_next_minute(60, 0), Duration::from_millis(20));
+
+        // Second tick lands ~5 ms past the next second boundary.
+        assert_eq!(until_next_second(0), Duration::from_millis(1_005));
+        assert_eq!(until_next_second(750_000_000), Duration::from_millis(255));
+        assert_eq!(until_next_second(1_000_000_000), Duration::from_millis(5));
     }
 }
 
