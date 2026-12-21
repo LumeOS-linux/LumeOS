@@ -652,6 +652,8 @@ impl Selector {
         }
     }
     fn open(&mut self, action: Action, cx: &OverlayCx<'_, '_>) -> Task<Msg> {
+        // A move of the last session is not one of this one.
+        self.moved.borrow_mut().take();
         // A new shot right during the last one's flash finishes closing first.
         let prev_evict = if self.session.as_ref().is_some_and(|s| s.closing.is_some()) {
             self.finish_close()
@@ -729,6 +731,7 @@ impl Selector {
     fn cancel(&mut self) -> Task<Msg> {
         self.starting = false;
         self.demo_next = false;
+        self.moved.borrow_mut().take();
         self.serial = self.serial.wrapping_add(1);
         notifications::send(notifications::Command::HoldShotToasts(false));
         let Some(s) = self.session.take() else { return Task::none() };
@@ -745,6 +748,7 @@ impl Selector {
     }
 
     fn finish_close(&mut self) -> Task<Msg> {
+        self.moved.borrow_mut().take();
         let Some(s) = self.session.take() else { return Task::none() };
         shot::trace::mark("closed", s.serial);
         let ids: Vec<image_cache::Id> = s.frames.iter().map(|f| f.handle.id()).collect();
@@ -2508,6 +2512,18 @@ mod tests {
     fn loupe_capture_center_clamps_and_scales() {
         assert_eq!(loupe::capture_center(Point::new(10.6, 20.4), 2.0, 3840, 2160), (21, 40));
         assert_eq!(loupe::capture_center(Point::new(-5.0, 5000.0), 2.0, 3840, 2160), (0, 2159));
+    }
+
+    #[test]
+    fn a_move_never_outlives_its_session() {
+        let mut selector = Selector::default();
+        let pending = || Some(("DP-1".to_string(), Point::new(10.0, 10.0)));
+        *selector.moved.borrow_mut() = pending();
+        let _ = selector.cancel();
+        assert!(selector.moved.borrow().is_none());
+        *selector.moved.borrow_mut() = pending();
+        let _ = selector.finish_close();
+        assert!(selector.moved.borrow().is_none());
     }
 
     #[test]
