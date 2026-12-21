@@ -321,7 +321,21 @@ impl Page {
                     ctx.set("topbar_tahoe_ink", json!(key));
                 }
             }
-            Msg::TopbarBool(key, on) => ctx.set(key, json!(on)),
+            Msg::TopbarBool(key, on) => {
+                ctx.set(key, json!(on));
+                if matches!(
+                    key,
+                    lume_settings_core::datetime::KEY_SHOW_DATE | lume_settings_core::datetime::KEY_SHOW_SECONDS
+                ) {
+                    return Task::future(async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            lume_settings_core::datetime::mirror_clock_gsetting(key, on);
+                        })
+                        .await;
+                        Msg::Done
+                    });
+                }
+            }
             Msg::TopbarRadius(v) => self.topbar_radius = Some(v),
             Msg::TopbarRadiusDone => {
                 if let Some(v) = self.topbar_radius.take() {

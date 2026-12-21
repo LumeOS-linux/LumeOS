@@ -396,7 +396,9 @@ pub struct TopbarConfig {
     pub topbar_show_app: bool,
     pub topbar_show_tray: bool,
     pub topbar_battery_pct: bool,
+    pub topbar_clock_24h: bool,
     pub topbar_clock_date: bool,
+    pub topbar_clock_weekday: bool,
     pub topbar_clock_seconds: bool,
     pub notification_width: f32,
 }
@@ -426,8 +428,10 @@ impl Default for TopbarConfig {
             topbar_show_app: true,
             topbar_show_tray: true,
             topbar_battery_pct: true,
-            topbar_clock_date: true,
-            topbar_clock_seconds: false,
+            topbar_clock_24h: lume_settings_core::datetime::DEFAULT_FORMAT_24H,
+            topbar_clock_date: lume_settings_core::datetime::DEFAULT_SHOW_DATE,
+            topbar_clock_weekday: lume_settings_core::datetime::DEFAULT_SHOW_WEEKDAY,
+            topbar_clock_seconds: lume_settings_core::datetime::DEFAULT_SHOW_SECONDS,
             notification_width: notifications::CARD_WIDTH_DEFAULT,
         }
     }
@@ -494,8 +498,22 @@ impl TopbarConfig {
             topbar_show_app: flag("topbar_show_app", true),
             topbar_show_tray: flag("topbar_show_tray", true),
             topbar_battery_pct: flag("topbar_battery_pct", true),
-            topbar_clock_date: flag("topbar_clock_date", true),
-            topbar_clock_seconds: flag("topbar_clock_seconds", false),
+            topbar_clock_24h: flag(
+                lume_settings_core::datetime::KEY_FORMAT_24H,
+                lume_settings_core::datetime::DEFAULT_FORMAT_24H,
+            ),
+            topbar_clock_date: flag(
+                lume_settings_core::datetime::KEY_SHOW_DATE,
+                lume_settings_core::datetime::DEFAULT_SHOW_DATE,
+            ),
+            topbar_clock_weekday: flag(
+                lume_settings_core::datetime::KEY_SHOW_WEEKDAY,
+                lume_settings_core::datetime::DEFAULT_SHOW_WEEKDAY,
+            ),
+            topbar_clock_seconds: flag(
+                lume_settings_core::datetime::KEY_SHOW_SECONDS,
+                lume_settings_core::datetime::DEFAULT_SHOW_SECONDS,
+            ),
             notification_width: notifications::clamp_card_width(num(
                 notifications::CARD_WIDTH_KEY,
                 notifications::CARD_WIDTH_DEFAULT,
