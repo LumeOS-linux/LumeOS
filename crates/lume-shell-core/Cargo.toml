@@ -18,7 +18,7 @@ wayland-backend = "0.3"
 wayland-client = "0.31"
 wayland-scanner = "0.31"
 wayland-protocols-hyprland = { version = "1.2", features = ["client"] }
-rustix = { version = "1", features = ["fs", "event"] }
+rustix = { version = "1", features = ["fs", "event", "time"] }
 memmap2 = "0.9"
 libc = "0.2"
 png = "0.18"

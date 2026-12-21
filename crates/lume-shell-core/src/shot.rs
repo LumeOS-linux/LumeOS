@@ -38,6 +38,44 @@ use tokio::process::Command;
 
 use crate::{detached, hypr, monitors, notifications};
 
+/// Timestamps of a capture's steps, for measuring it: one line per step,
+/// `<CLOCK_MONOTONIC ms> <tag> <detail>`, appended to `$LUME_SHOT_TRACE`.
+/// Without the variable nothing is opened or formatted.
+pub mod trace {
+    use std::fmt::Display;
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+
+    static FILE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+
+    fn file() -> Option<&'static Mutex<std::fs::File>> {
+        FILE.get_or_init(|| {
+            let path = std::env::var_os("LUME_SHOT_TRACE")?;
+            std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(Mutex::new)
+        })
+        .as_ref()
+    }
+
+    pub fn on() -> bool {
+        file().is_some()
+    }
+
+    /// Milliseconds on the monotonic clock (what `Instant` and Python's
+    /// `time.monotonic()` read).
+    pub fn now_ms() -> f64 {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+        t.tv_sec as f64 * 1000.0 + t.tv_nsec as f64 / 1e6
+    }
+
+    pub fn mark(tag: &str, detail: impl Display) {
+        let Some(file) = file() else { return };
+        let line = format!("{:.3} {tag} {detail}\n", now_ms());
+        if let Ok(mut f) = file.lock() {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+}
+
 /// Monotonic session counter for unique runtime session directories.
 static SESSION_SERIAL: AtomicU64 = AtomicU64::new(0);
 /// Monotonic clipboard claim counter: the newest take owns the clipboard.
@@ -984,10 +1022,12 @@ pub async fn report(report: &Report, config: &Config, superseded: bool) {
 /// Freezes every awake Hyprland output in parallel with `grim -t ppm`, decodes
 /// every frame to RGBA, and returns the session ready to map.
 pub async fn freeze(window_padding: i32) -> Result<Session, String> {
+    trace::mark("freeze", "start");
     let ocr_available = has_tesseract();
     let (monitors_json, clients_json) = tokio::try_join!(hypr::request("j/monitors"), hypr::request("j/clients"))
         .map_err(|e| format!("Could not query Hyprland: {e}"))?;
     let (outputs, mut targets_map) = parse_targets(&monitors_json, &clients_json, window_padding)?;
+    trace::mark("freeze", "queried");
     if outputs.is_empty() {
         return Err("Could not capture the screens".to_string());
     }
@@ -1036,6 +1076,7 @@ pub async fn freeze(window_padding: i32) -> Result<Session, String> {
         .name
         .clone();
 
+    trace::mark("freeze", "done");
     Ok(Session { dir: session_dir, frames, focused_output, ocr_available })
 }
 
@@ -1055,6 +1096,7 @@ async fn capture_one(output: OutputInfo, dir: PathBuf, targets: Vec<Target>) -> 
     if !status.success() {
         return Err(format!("grim failed on {} ({status})", output.name));
     }
+    trace::mark("captured", &output.name);
 
     let read_path = ppm_path.clone();
     let (width, height, rgba) = tokio::task::spawn_blocking(move || -> Result<(u32, u32, Vec<u8>), String> {
@@ -1064,6 +1106,7 @@ async fn capture_one(output: OutputInfo, dir: PathBuf, targets: Vec<Target>) -> 
     .await
     .map_err(|e| format!("decode task panicked on {}: {e}", output.name))??;
 
+    trace::mark("decoded", format_args!("{} {width}x{height}", output.name));
     let k = if output.logical_w > 0.0 { width as f32 / output.logical_w } else { 1.0 };
     Ok(FrozenFrame { output, ppm_path, width, height, k, rgba, targets })
 }
@@ -1086,6 +1129,7 @@ pub async fn take_copy(req: TakeRequest, config: Config) {
     })
     .await;
 
+    trace::mark("take", "encoded");
     let ok = matches!(encoded, Ok(Ok(()))) && fs::metadata(&tmp_png).is_ok_and(|m| m.len() > 0);
     if !ok {
         if let Ok(Err(err)) = encoded {
@@ -1111,6 +1155,7 @@ pub async fn take_copy(req: TakeRequest, config: Config) {
         res
     };
 
+    trace::mark("take", format_args!("copied {copied}"));
     // Free the ~40 MB session dir as soon as the crop is encoded and copied.
     let rm_dir = req.session_dir.clone();
     let _ = tokio::task::spawn_blocking(move || cleanup_dir(&rm_dir)).await;
@@ -1135,6 +1180,7 @@ pub async fn take_copy(req: TakeRequest, config: Config) {
         .flatten();
     }
 
+    trace::mark("take", format_args!("saved {}", saved_path.is_some()));
     let lw = req.phys.w as f32 / req.k.max(0.01);
     let lh = req.phys.h as f32 / req.k.max(0.01);
 

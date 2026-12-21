@@ -621,6 +621,7 @@ impl Selector {
 
     fn finish_close(&mut self) -> Task<Msg> {
         let Some(s) = self.session.take() else { return Task::none() };
+        shot::trace::mark("closed", s.serial);
         let ids: Vec<image_cache::Id> = s.frames.iter().map(|f| f.handle.id()).collect();
         if s.owns_dir {
             let dir = s.dir;
@@ -656,6 +657,7 @@ impl Selector {
         session.toolbar_hovered_btn = None;
         session.toolbar_armed_btn = None;
         session.closing = Some(Flash { output: output.to_string(), rect, started: Instant::now() });
+        shot::trace::mark("take", format_args!("start {action:?} {}x{}", phys.w, phys.h));
         notifications::send(notifications::Command::HoldShotToasts(false));
 
         let config = self.config.clone();
@@ -801,7 +803,10 @@ impl Overlay for Selector {
     fn update(&mut self, msg: Msg, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
         let animations = cx.shared.animations;
         match msg {
-            Msg::Open(action) => return self.open(action, cx),
+            Msg::Open(action) => {
+                shot::trace::mark("open", format_args!("{action:?}"));
+                return self.open(action, cx);
+            }
             Msg::Frozen(serial, res) => {
                 if serial != self.serial || !self.starting {
                     if let Ok(stale) = res {
@@ -813,6 +818,7 @@ impl Overlay for Selector {
                     return Task::none();
                 }
                 self.starting = false;
+                shot::trace::mark("frozen", res.is_ok());
                 match res {
                     Err(err) => {
                         notifications::send(notifications::Command::HoldShotToasts(false));
@@ -911,6 +917,7 @@ impl Overlay for Selector {
                 }
             }
             Msg::PointerMove { output, pos } => {
+                shot::trace::mark("move", format_args!("{output} {:.1} {:.1}", pos.x, pos.y));
                 let Some(s) = self.session.as_mut() else { return Task::none() };
                 if s.closing.is_some() {
                     return Task::none();
@@ -2096,6 +2103,7 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for SelectorSurface {
         let oy = bounds.y;
         let sw = bounds.width;
         let sh = bounds.height;
+        shot::trace::mark("draw", &self.output);
 
         let mut quad = |x: f32, y: f32, w: f32, h: f32, fill: Color, border_w: f32, border_c: Color, radius: f32| {
             if w <= 0.0 || h <= 0.0 {
