@@ -777,9 +777,9 @@ pub struct Topbar {
 
 /// What the island pill showed the last time it was built: it grows out of
 /// the dormant handle when something starts to show, and goes back into it
-/// with the media that was playing when that stops.
-#[derive(Default)]
-struct PillShift {
+/// with the media that was playing when that stops and nothing else is to
+/// show (anything else takes the pill from where it is instead).
+struct PillShift<P = media::Player> {
     /// It showed something (not the dormant handle).
     live: Option<bool>,
     /// When it started to: a pill new since then grows out of the handle (one
@@ -787,9 +787,54 @@ struct PillShift {
     grew_at: Option<Instant>,
     /// It showed what is playing.
     was_media: bool,
-    last_media: Option<media::Player>,
+    last_media: Option<P>,
     /// What it shows while it goes back into the handle.
-    leaving: Option<media::Player>,
+    leaving: Option<P>,
+}
+
+impl<P> Default for PillShift<P> {
+    fn default() -> Self {
+        Self { live: None, grew_at: None, was_media: false, last_media: None, leaving: None }
+    }
+}
+
+impl<P: Clone + PartialEq> PillShift<P> {
+    /// Before the pill is built: what it goes back into the handle with. The
+    /// media that just stopped, when it showed media, nothing `others` (a
+    /// recording, an activity, a scrolled view, a focus timer) is to take the
+    /// pill and it may move; while it goes, more of that ends it.
+    fn leaving(&mut self, media_now: Option<&P>, others: bool, animate: bool) -> Option<P> {
+        if let Some(p) = media_now {
+            if self.last_media.as_ref() != Some(p) {
+                self.last_media = Some(p.clone());
+            }
+            self.leaving = None;
+        } else if others || !animate {
+            self.leaving = None;
+            self.last_media = None;
+        } else if self.leaving.is_none() && self.was_media {
+            self.leaving = self.last_media.take();
+        }
+        self.leaving.clone()
+    }
+
+    /// After it is built: `idle` the dormant handle, `media` what is playing
+    /// (or leaving), `playing` media there is now. Since when a pill new on a
+    /// display grows out of the handle.
+    fn shown(&mut self, idle: bool, media: bool, playing: bool, now: Instant) -> Option<Instant> {
+        if !media {
+            self.leaving = None;
+        }
+        let shrinking = media && !playing && self.leaving.is_some();
+        if !idle && !shrinking && self.live == Some(false) {
+            self.grew_at = Some(now);
+        } else if idle || self.grew_at.is_some_and(|at| now.saturating_duration_since(at) >= surfaces::island::GROWS_FOR) {
+            self.grew_at = None;
+        }
+        self.live = Some(!idle);
+        self.was_media = media && playing;
+        self.grew_at
+    }
 }
 
 impl Topbar {
@@ -1072,26 +1117,26 @@ impl Topbar {
         let now_unix = chrono::Utc::now().timestamp();
         let rec_since = s.sv.sys.screenrec.or(s.sv.sys.voice);
         let media_now = s.media.current();
-        // Stopped: the pill goes back into the handle with what was playing.
-        let leaving: Option<media::Player> = {
-            let mut shift = self.pill_shift.borrow_mut();
-            if let Some(p) = media_now {
-                if shift.last_media.as_ref() != Some(p) {
-                    shift.last_media = Some(p.clone());
-                }
-                shift.leaving = None;
-            } else if shift.leaving.is_none()
-                && shift.was_media
-                && self.animations
-                && s.config.island_physics != IslandPhysics::Reduced
-            {
-                shift.leaving = shift.last_media.take();
-            }
-            shift.leaving.clone()
-        };
-        let media = media_now.or(leaving.as_ref());
         let pomo_on = s.island.pomo_running;
         let activity = s.island.activity.as_ref();
+
+        // Resolve scrolled preview override (cleared automatically if disabled)
+        let scrolled_view = self.island_view.filter(|&v| match v {
+            "live" => s.config.island_modules.media,
+            "shelf" => s.config.island_modules.shelf,
+            "focus" => s.config.island_modules.focus,
+            "mirror" => s.config.island_modules.mirror,
+            _ => false,
+        });
+        // Stopped: the pill goes back into the handle with what was playing,
+        // unless something else is to show in it.
+        let others = rec_since.is_some() || s.sv.sys.transcribing || activity.is_some() || scrolled_view.is_some() || pomo_on;
+        let leaving = self.pill_shift.borrow_mut().leaving(
+            media_now,
+            others,
+            self.animations && s.config.island_physics != IslandPhysics::Reduced,
+        );
+        let media = media_now.or(leaving.as_ref());
 
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Primary {
@@ -1115,15 +1160,6 @@ impl Topbar {
                 })))
                 .into()
         };
-
-        // Resolve scrolled preview override (cleared automatically if disabled)
-        let scrolled_view = self.island_view.filter(|&v| match v {
-            "live" => s.config.island_modules.media,
-            "shelf" => s.config.island_modules.shelf,
-            "focus" => s.config.island_modules.focus,
-            "mirror" => s.config.island_modules.mirror,
-            _ => false,
-        });
 
         let (primary, inner, on_left, on_right): (Primary, Element<'a, Msg>, Msg, Msg) = if let Some(since) = rec_since {
             let secs = (now_unix - since).max(0);
@@ -1304,18 +1340,7 @@ impl Topbar {
 
         let is_idle = primary == Primary::Idle;
         let shrinking = media_now.is_none() && leaving.is_some() && primary == Primary::Media;
-        let grow_at = {
-            let mut shift = self.pill_shift.borrow_mut();
-            let now = Instant::now();
-            if !is_idle && !shrinking && shift.live == Some(false) {
-                shift.grew_at = Some(now);
-            } else if is_idle || shift.grew_at.is_some_and(|at| now.saturating_duration_since(at) > Duration::from_secs(1)) {
-                shift.grew_at = None;
-            }
-            shift.live = Some(!is_idle);
-            shift.was_media = primary == Primary::Media && media_now.is_some();
-            shift.grew_at
-        };
+        let grow_at = self.pill_shift.borrow_mut().shown(is_idle, primary == Primary::Media, media_now.is_some(), Instant::now());
         if is_idle && (s.config.island_auto_hide_idle || style == IslandStyle::Hidden) {
             return widget::Space::new().width(0).height(0).into();
         }
@@ -3600,6 +3625,71 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Reveal<'_, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One build of the pill: what plays, whether anything else is to show,
+    /// and what the bar then shows (the order of `dynamic_island`: a
+    /// recording, an activity or a scrolled view before media, a focus timer
+    /// after it). What it shows, and whether it shrinks into the handle.
+    fn build(shift: &mut PillShift<String>, playing: Option<&str>, before: bool, focus: bool) -> (&'static str, bool) {
+        let playing = playing.map(str::to_string);
+        let leaving = shift.leaving(playing.as_ref(), before || focus, true);
+        let media = playing.is_some() || leaving.is_some();
+        let shows = if before { "other" } else if media { "media" } else if focus { "focus" } else { "idle" };
+        shift.shown(shows == "idle", shows == "media", playing.is_some(), Instant::now());
+        (shows, shows == "media" && playing.is_none())
+    }
+
+    #[test]
+    fn media_stopping_alone_goes_back_into_the_handle_and_is_gone_after() {
+        let mut shift = PillShift::default();
+        assert_eq!(build(&mut shift, None, false, false), ("idle", false));
+        assert_eq!(build(&mut shift, Some("song"), false, false), ("media", false));
+        assert_eq!(build(&mut shift, None, false, false), ("media", true), "shrinks with the song");
+        assert_eq!(build(&mut shift, None, false, false), ("media", true));
+        shift.leaving = None; // Msg::PillGone
+        assert_eq!(build(&mut shift, None, false, false), ("idle", false));
+        assert_eq!(build(&mut shift, None, false, false), ("idle", false), "and stays gone");
+    }
+
+    #[test]
+    fn media_stopping_under_a_focus_timer_hands_the_pill_over_at_once() {
+        let mut shift = PillShift::default();
+        assert_eq!(build(&mut shift, Some("song"), false, true), ("media", false));
+        // No shrinking into the empty handle to jump to the timer after.
+        assert_eq!(build(&mut shift, None, false, true), ("focus", false));
+        assert_eq!(build(&mut shift, None, false, false), ("idle", false), "no song back when the timer ends");
+    }
+
+    #[test]
+    fn something_else_coming_while_it_shrinks_ends_the_shrink_for_good() {
+        for other_from_the_start in [false, true] {
+            let mut shift = PillShift::default();
+            build(&mut shift, Some("song"), false, false);
+            if other_from_the_start {
+                // A recording starts as the song stops.
+                assert_eq!(build(&mut shift, None, true, false), ("other", false));
+            } else {
+                assert_eq!(build(&mut shift, None, false, false), ("media", true));
+                // A recording, an activity or a scroll takes the pill halfway.
+                assert_eq!(build(&mut shift, None, true, false), ("other", false));
+            }
+            assert!(shift.leaving.is_none());
+            // Long after, it ends: the old song is not raised from the dead.
+            assert_eq!(build(&mut shift, None, false, false), ("idle", false));
+            assert_eq!(build(&mut shift, None, false, true), ("focus", false));
+        }
+    }
+
+    #[test]
+    fn a_new_pill_grows_for_a_moment_only() {
+        let mut shift: PillShift<String> = PillShift::default();
+        let t0 = Instant::now();
+        assert_eq!(shift.shown(true, false, false, t0), None);
+        assert_eq!(shift.shown(false, true, true, t0), Some(t0));
+        let later = t0 + surfaces::island::GROWS_FOR;
+        assert_eq!(shift.shown(false, true, true, later - Duration::from_millis(1)), Some(t0));
+        assert_eq!(shift.shown(false, true, true, later), None, "a display built after it is there at once");
+    }
 
     fn tray_item(service: &str, path: &str) -> tray::Item {
         tray::Item {

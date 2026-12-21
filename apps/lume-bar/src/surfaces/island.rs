@@ -38,7 +38,7 @@ mod morph;
 pub(crate) mod trace;
 
 pub use morph::Morph;
-pub(crate) use grow::{PillCoat, PillGrow};
+pub(crate) use grow::{GROWS_FOR, PillCoat, PillGrow};
 pub(crate) use morph::Spring;
 use morph::{Feel, Pill, Shape, Told};
 

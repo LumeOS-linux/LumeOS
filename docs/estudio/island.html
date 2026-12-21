@@ -311,8 +311,9 @@ const VARIANTS=[
 /* Feel::pill: the bar's pill growing out of the handle, with [island.pill]'s spring */
 function pillFeel(v){
   const pf=feelOf(); const ps=new Section(v.t.pill||{}); const base=feelTuned(v.t);
-  const drv=Drive.spring(ps.f32('response',0.26),ps.f32('damping',1));
-  pf.open=new Phase([drv,drv,drv,drv,Drive.spring(f(f(ps.f32('response',0.26))*f(0.8)),1)]);
+  const resp=f(clamp(f(ps.f32('response',0.26)),0.08,3)); // in bounds before the progress takes 0.8 of it (Feel::pill_tuned)
+  const drv=Drive.spring(resp,ps.f32('damping',1));
+  pf.open=new Phase([drv,drv,drv,drv,Drive.spring(f(resp*f(0.8)),1)]);
   pf.close_dormant=pf.open; pf.close=pf.open; pf.stretch=base.stretch*0.5; pf.pill_out=0.3; pf.content_in=[0.45,1.0];
   return pf;}
 

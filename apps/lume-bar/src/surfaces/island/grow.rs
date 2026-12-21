@@ -53,7 +53,8 @@ struct Growing {
 
 /// A pill new this long after it started to show grows; later, it is a new
 /// window of the bar (another display, the island gone) and is there at once.
-const GROWS_FOR: Duration = Duration::from_millis(400);
+/// The bar keeps the moment (`grow_at`) just as long.
+pub(crate) const GROWS_FOR: Duration = Duration::from_millis(400);
 
 /// The dormant handle (`idle_pill.rs`, asleep).
 fn handle(notch: bool) -> Pill {
@@ -251,20 +252,21 @@ impl<M: Clone> PillGrow<'_, M> {
                     morph.stepped()
                 ),
             );
-            if matches!(told, Some(Told::Settled | Told::Collapsed)) {
-                super::trace::flush();
-            }
         }
-        match told {
-            Some(Told::Collapsed) if !state.told_gone => {
-                state.told_gone = true;
-                shell.publish(self.on_gone.clone());
-            }
-            Some(Told::Settled) if !self.leaving => {
-                state.morph = None;
-                return false;
-            }
-            _ => {}
+        // At rest on the pill, however it got there (a settle on the second
+        // frame is told as seen; a regrow that found it there tells nothing):
+        // it is drawn as laid out again, with no layer of its own.
+        let grown = !self.leaving && morph.is_open() && !morph.is_moving();
+        if matches!(told, Some(Told::Collapsed)) || grown {
+            super::trace::flush();
+        }
+        if matches!(told, Some(Told::Collapsed)) && !state.told_gone {
+            state.told_gone = true;
+            shell.publish(self.on_gone.clone());
+        }
+        if grown {
+            state.morph = None;
+            return false;
         }
         state.morph.is_some_and(|m| m.is_moving())
     }
@@ -273,5 +275,125 @@ impl<M: Clone> PillGrow<'_, M> {
 impl<'a, M: Clone + 'a> From<PillGrow<'a, M>> for Element<'a, M> {
     fn from(pill: PillGrow<'a, M>) -> Self {
         Element::new(pill)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REST: Pill = Pill { w: 224.0, h: 32.0, r: 14.0, y: 0.0, dx: 0.0 };
+
+    fn pill(leaving: bool, grow_at: Option<Instant>) -> PillGrow<'static, u8> {
+        PillGrow {
+            id: Id::unique(),
+            content: cosmic::widget::Space::new().into(),
+            coat: PillCoat { bg: Color::BLACK, border: Border::default(), shadow: Shadow::default() },
+            notch: true,
+            grow_at,
+            leaving,
+            animated: true,
+            physics: IslandPhysics::Ios,
+            on_gone: 7,
+        }
+    }
+
+    /// `n` frames of 60 Hz on `rest`: whether it wants another, and what it said.
+    fn frames(p: &PillGrow<'_, u8>, state: &mut Growing, now: &mut Instant, rest: Pill, n: usize) -> (bool, Vec<u8>) {
+        let mut said = Vec::new();
+        let mut shell = Shell::new(&mut said);
+        let mut more = false;
+        for _ in 0..n {
+            *now += Duration::from_micros(16_667);
+            more = p.step(state, *now, rest, rest.h, &mut shell);
+        }
+        (more, said)
+    }
+
+    fn fresh() -> Growing {
+        Growing { fresh: true, ..Growing::default() }
+    }
+
+    /// The width it is drawn at now (laid out `REST`).
+    fn width(p: &PillGrow<'_, u8>, state: &Growing) -> f32 {
+        p.drawn(state, Rectangle { x: 0.0, y: 0.0, width: REST.w, height: REST.h }).0.width
+    }
+
+    #[test]
+    fn it_grows_out_of_the_handle_and_lets_its_morph_go_at_rest() {
+        let mut now = Instant::now();
+        let p = pill(false, Some(now));
+        let mut state = fresh();
+        assert_eq!(width(&p, &state), 54.0, "the handle, before its first frame");
+        let (more, said) = frames(&p, &mut state, &mut now, REST, 1);
+        assert!(more && state.morph.is_some() && width(&p, &state) > 54.0);
+        let (more, said2) = frames(&p, &mut state, &mut now, REST, 60);
+        assert!(!more && state.morph.is_none(), "at rest it is drawn as laid out, with no layer");
+        assert!(said.is_empty() && said2.is_empty());
+        assert_eq!(width(&p, &state), REST.w);
+    }
+
+    #[test]
+    fn a_pill_new_after_the_moment_is_there_at_once() {
+        let mut now = Instant::now();
+        let p = pill(false, Some(now - GROWS_FOR - Duration::from_millis(1)));
+        let mut state = fresh();
+        let (more, _) = frames(&p, &mut state, &mut now, REST, 1);
+        assert!(!more && state.morph.is_none());
+        assert_eq!(width(&p, &state), REST.w);
+    }
+
+    #[test]
+    fn stopped_halfway_it_goes_back_from_where_it_is_and_says_so_once() {
+        let mut now = Instant::now();
+        let mut state = fresh();
+        frames(&pill(false, Some(now)), &mut state, &mut now, REST, 4);
+        let halfway = width(&pill(false, None), &state);
+        assert!(halfway > 54.0 && halfway < REST.w);
+        let leaving = pill(true, None);
+        let (_, said) = frames(&leaving, &mut state, &mut now, REST, 1);
+        assert!(said.is_empty());
+        // It keeps the speed it had for a moment (a frame's travel), and does
+        // not jump to the whole pill or the handle.
+        let next = width(&leaving, &state);
+        assert!((next - halfway).abs() < 25.0 && next < REST.w, "{halfway} → {next}");
+        let (more, said) = frames(&leaving, &mut state, &mut now, REST, 60);
+        assert_eq!(said, vec![7], "gone, told once");
+        assert!(!more);
+        assert_eq!(width(&leaving, &state), 54.0);
+        let (_, said) = frames(&leaving, &mut state, &mut now, REST, 3);
+        assert!(said.is_empty());
+    }
+
+    #[test]
+    fn back_on_the_way_out_it_grows_again_and_lets_go_at_rest() {
+        let mut now = Instant::now();
+        let mut state = fresh();
+        frames(&pill(false, Some(now)), &mut state, &mut now, REST, 60);
+        assert!(state.morph.is_none());
+        // Stops: it shrinks from the pill at rest...
+        frames(&pill(true, None), &mut state, &mut now, REST, 5);
+        let shrunk = width(&pill(true, None), &state);
+        assert!(shrunk < REST.w && shrunk > 54.0);
+        // ...and starts again before it is gone: back from there.
+        let (_, said) = frames(&pill(false, None), &mut state, &mut now, REST, 1);
+        assert!(said.is_empty() && state.morph.is_some());
+        let (more, said) = frames(&pill(false, None), &mut state, &mut now, REST, 60);
+        assert!(!more && said.is_empty() && state.morph.is_none());
+        assert_eq!(width(&pill(false, None), &state), REST.w);
+    }
+
+    #[test]
+    fn at_rest_with_nothing_told_settled_it_still_lets_go() {
+        // A morph already on the pill (a regrow that found it there): nothing
+        // travels, so it is never told settled; its second frame is told seen.
+        // Before, it was kept for good, drawn through a layer of its own.
+        let mut now = Instant::now();
+        let p = pill(false, None);
+        let mut state = Growing { morph: Some(Morph::grown(REST, Feel::pill(IslandPhysics::Ios))), ..Growing::default() };
+        let (more, _) = frames(&p, &mut state, &mut now, REST, 1);
+        assert!(more && state.morph.is_some(), "the first frame of a morph is never its last");
+        let (more, _) = frames(&p, &mut state, &mut now, REST, 1);
+        assert!(!more && state.morph.is_none());
     }
 }

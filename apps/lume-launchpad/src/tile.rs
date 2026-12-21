@@ -235,7 +235,9 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
                 // Sensed here too: a page or a card can slide under a pointer
                 // that does not move.
                 state.hover.set(over, self.animate);
-                state.hover.tick(now, &hover::now());
+                if state.hover.moving() {
+                    state.hover.tick(now, &hover::now());
+                }
                 state.select.set(self.selected, now, self.animate);
                 state.merge.set(self.merging, now, self.animate);
                 if !over {
@@ -302,11 +304,14 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
         };
         let now = state.now;
         let feel = hover::now();
+        // The icon may go past (a spring under 1 of damping in
+        // [launchpad.hover]); its card and shadow light up to 1 and no more.
         let hover = state.hover.value();
+        let lit_hover = hover.clamp(0.0, 1.0);
         let select = state.select.value(now);
         let press = state.press.value(now);
         let merge = state.merge.value(now);
-        let lit = hover.max(select);
+        let lit = lit_hover.max(select);
 
         // Where the Launchpad's entrance puts a point of the settled grid.
         let (zoom, center) = match &self.entrance {
@@ -357,7 +362,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
 
         renderer.with_motion(moving, |renderer| {
             // The card behind a lit tile.
-            let card = mix(self.paint.hover.scale_alpha(hover), self.paint.selected, select).scale_alpha(card_alpha);
+            let card = mix(self.paint.hover.scale_alpha(lit_hover), self.paint.selected, select).scale_alpha(card_alpha);
             if card.a > 0.002 {
                 let rest = layout.bounds().shrink(self.geometry.inset);
                 renderer.fill_quad(

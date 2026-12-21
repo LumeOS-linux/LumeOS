@@ -295,4 +295,80 @@ mod tests {
         assert_eq!(f.fall, HoverFeel::default().fall);
         assert_eq!(f.card(1.0), 1.0);
     }
+
+    #[test]
+    fn after_a_long_rest_the_next_move_starts_with_one_refresh() {
+        let feel = HoverFeel::default();
+        let mut h = Hover::default();
+        let t0 = Instant::now();
+        h.set(true, true);
+        let mut now = t0;
+        let mut n = 0;
+        while h.tick(now, &feel) {
+            now += std::time::Duration::from_micros(16_667);
+            n += 1;
+            assert!(n < 100);
+        }
+        assert_eq!((h.value(), h.moving()), (1.0, false));
+        // Ten seconds still: the clock stopped with it, so the way out does
+        // not count them as time travelled (it would land at once).
+        now += std::time::Duration::from_secs(10);
+        h.set(false, true);
+        let period = lume_ui::pace::period();
+        let mut twin = Hover { value: 1.0, velocity: 0.0, target: 0.0, clock: FrameClock::default() };
+        twin.step(period, feel.fall);
+        assert!(h.tick(now, &feel));
+        assert_eq!(h.value(), twin.value());
+        assert!(h.value() > 0.5, "one refresh in, not ten seconds: {}", h.value());
+    }
+
+    #[test]
+    fn back_and_forth_it_never_goes_past_and_always_comes_to_rest() {
+        let feel = HoverFeel::default();
+        for hz in [60.0f32, 75.0, 120.0, 144.0, 240.0] {
+            let period = (1_000_000.0 / hz).round() / 1_000_000.0;
+            for first in 1..12 {
+                for second in 1..12 {
+                    let mut h = Hover::default();
+                    let mut on = true;
+                    h.set(on, true);
+                    for n in 0..400 {
+                        if n == first || n == first + second {
+                            on = !on;
+                            h.set(on, true);
+                        }
+                        if !h.moving() && n > first + second {
+                            break;
+                        }
+                        h.step(period, if h.is_on() { feel.rise } else { feel.fall });
+                        assert!((0.0..=1.0).contains(&h.value()), "{hz} Hz, {first}/{second}: {}", h.value());
+                    }
+                    assert!(!h.moving(), "{hz} Hz, {first}/{second}: still moving");
+                    assert_eq!(h.value(), if on { 1.0 } else { 0.0 });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_file_gets_wrong_leaves_the_code_s_own() {
+        let code = HoverFeel::default();
+        for text in [
+            "[launchpad.hover]\nzoom = nan\nlift = inf\nshadow_grow = -inf\ncard_from = nan\n",
+            "[launchpad.hover]\nzoom = \"big\"\nin = \"fast\"\nout = [\"a\", \"b\"]\ncard_from = [1]\n",
+            "[launchpad]\nhover = 123\n",
+        ] {
+            assert_eq!(feel(text), code, "{text}");
+        }
+        let f = feel("[launchpad.hover]\nzoom = -1\nlift = -4\nshadow_grow = -2\ncard_from = 3\nin = [-1, -1]\nout = [99, 99]\n");
+        assert_eq!((f.zoom, f.lift, f.shadow_grow, f.card_from), (0.0, 0.0, 0.0, 1.0));
+        assert_eq!((f.rise, f.fall), (spring(0.08, 0.1), spring(3.0, 3.0)));
+        // Underdamped on purpose, the icon goes past 1; the tile lights its
+        // card and shadow up to 1 only (tile.rs).
+        let loose = feel("[launchpad.hover]\nin = [0.2, 0.1]\n");
+        let mut h = Hover::default();
+        h.set(true, true);
+        let peak = (0..60).map(|_| { h.step(1.0 / 60.0, loose.rise); h.value() }).fold(0.0f32, f32::max);
+        assert!(peak > 1.5, "{peak}");
+    }
 }

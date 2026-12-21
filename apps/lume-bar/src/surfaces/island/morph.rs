@@ -18,6 +18,9 @@ use crate::topbar::IslandPhysics;
 /// A spring is stepped this finely, whatever the display's refresh.
 const STEP: f32 = 1.0 / 240.0;
 
+/// The response (s) a spring takes, at least and at most.
+const RESPONSE: (f32, f32) = (0.08, 3.0);
+
 /// A collapse that has not settled by then ends where it was going.
 const CLOSE_AT_MOST: Duration = Duration::from_millis(620);
 
@@ -98,7 +101,7 @@ impl Drive {
     /// A spring that settles in about `response` seconds, `damping` 1 with no
     /// overshoot at all, less with some (SwiftUI's two numbers).
     fn spring(response: f32, damping: f32) -> Self {
-        let omega = std::f32::consts::TAU / response.clamp(0.08, 3.0);
+        let omega = std::f32::consts::TAU / response.clamp(RESPONSE.0, RESPONSE.1);
         Self::Spring(omega * omega, 2.0 * damping.clamp(0.1, 3.0) * omega)
     }
 
@@ -272,7 +275,10 @@ impl Feel {
     fn pill_tuned(physics: IslandPhysics, island: &Section) -> Self {
         let table = island.sub("pill");
         let island = Self::tuned(physics, island);
-        let (response, damping) = (table.f32("response", 0.26), table.f32("damping", 1.0));
+        // In bounds before the progress takes its share of it: a response
+        // out of them gives the progress 0.8 of the bound, not the bound.
+        let response = table.f32("response", 0.26).clamp(RESPONSE.0, RESPONSE.1);
+        let damping = table.f32("damping", 1.0);
         let shape = Drive::spring(response, damping);
         let phase = Phase { drives: [shape, shape, shape, shape, Drive::spring(response * 0.8, 1.0)], delays: [0.0; 5] };
         Self {
@@ -886,17 +892,86 @@ mod tests {
         assert_eq!(ninety, Some(11), "183 ms");
         assert_eq!(within, Some(23), "383 ms");
         assert!(widest <= 468.0, "past where it is headed: {widest}");
+        let tallest = NOW_PLAYING;
         morph.close(BAR_PILL);
         let mut n = 0;
         loop {
             n += 1;
             now += frame;
-            if morph.advance(now, NOW_PLAYING) == Some(Told::Collapsed) {
+            let told = morph.advance(now, NOW_PLAYING);
+            let shape = morph.shape(NOW_PLAYING);
+            // Never under the pill it goes back to, nor over where it was.
+            assert!(shape.w >= BAR_PILL.w && shape.h >= BAR_PILL.h, "past the pill at {n}: {shape:?}");
+            assert!(shape.w <= 468.0 && shape.h <= tallest, "{shape:?}");
+            if told == Some(Told::Collapsed) {
                 break;
             }
             assert!(n < 200);
         }
         assert_eq!(n, 23, "383 ms");
+    }
+
+    #[test]
+    fn closed_halfway_through_the_opening_it_turns_back_from_where_it_is() {
+        let frame = Duration::from_secs_f64(1.0 / 60.0);
+        for opened_for in [1, 3, 6, 10, 16] {
+            let mut now = Instant::now();
+            let mut morph = Morph::open(BAR_PILL, 468.0, 0.0, IslandPhysics::Ios, Feel::of(IslandPhysics::Ios), true);
+            let mut n = 0;
+            while n < opened_for {
+                now += frame;
+                morph.advance(now, NOW_PLAYING);
+                if !morph.warming {
+                    n += 1;
+                }
+            }
+            let before = morph.shape(NOW_PLAYING);
+            morph.close(BAR_PILL);
+            let mut last = before;
+            let mut frames = 0;
+            loop {
+                now += frame;
+                frames += 1;
+                let told = morph.advance(now, NOW_PLAYING);
+                let shape = morph.shape(NOW_PLAYING);
+                // No jump: each frame is within a frame's travel of the last.
+                assert!((shape.w - last.w).abs() < 40.0 && (shape.h - last.h).abs() < 40.0, "{last:?} → {shape:?}");
+                assert!(shape.w >= BAR_PILL.w && shape.h >= BAR_PILL.h, "under the pill after {opened_for}: {shape:?}");
+                assert!(shape.w <= 468.0 && shape.h <= NOW_PLAYING, "{shape:?}");
+                last = shape;
+                if told == Some(Told::Collapsed) {
+                    break;
+                }
+                assert!(frames < 60, "never collapses after {opened_for}");
+            }
+            assert_eq!(morph.shape(NOW_PLAYING).w, BAR_PILL.w);
+        }
+    }
+
+    #[test]
+    fn the_pill_keeps_its_spring_in_bounds_whatever_the_file_says() {
+        let code = Feel::pill_tuned(IslandPhysics::Ios, &Section::of(Default::default(), "island"));
+        for (text, response) in [
+            ("[island.pill]\nresponse = \"fast\"\ndamping = [1]\n", 0.26),
+            ("[island.pill]\nresponse = nan\ndamping = inf\n", 0.26),
+            ("[island.pill]\nresponse = -1\ndamping = -5\n", RESPONSE.0),
+            ("[island.pill]\nresponse = 100\n", RESPONSE.1),
+            ("[island]\npill = 123\n", 0.26),
+        ] {
+            let feel = Feel::pill_tuned(IslandPhysics::Ios, &Section::of(lume_ui::tuning::parse(text).unwrap(), "island"));
+            let [w, .., p] = feel.open.drives;
+            let (r, d) = w.response().expect("a spring");
+            assert!((r - response).abs() < 1e-4, "{text}: response {r}");
+            assert!((0.0999..=3.0001).contains(&d), "{text}: damping {d}");
+            // The progress takes 0.8 of the response in bounds (itself kept in
+            // them), and is critical.
+            let (pr, pd) = p.response().unwrap();
+            let want = (response * 0.8).max(RESPONSE.0);
+            assert!((pr - want).abs() < 1e-4 && (pd - 1.0).abs() < 1e-4, "{text}: progress {pr} {pd}");
+            if response == 0.26 {
+                assert_eq!(feel.open.drives[4], code.open.drives[4]);
+            }
+        }
     }
 
     #[test]
