@@ -10,10 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cosmic::app::Task;
-use cosmic::iced::font::Weight;
 use cosmic::iced::{Alignment, Background, Border, Shadow, Subscription, Vector, clipboard};
 use cosmic::{Element, widget};
 use lume_ui::symbol::{sym, symbol};
+use lume_ui::text::Style as TextStyle;
 use image::{DynamicImage, ImageFormat};
 use viewer_core::{ClipboardImage, image_mime_type};
 
@@ -148,9 +148,7 @@ pub fn toast(state: &State, look: ViewerLook) -> Option<Element<'_, crate::Messa
     let toast = state.toast.as_ref()?;
     let mut row = widget::row::with_capacity(3)
         .push(
-            widget::text(&toast.text)
-                .size(lume_ui::text::px(13.0))
-                .font(cosmic::font::Font { weight: Weight::Medium, ..cosmic::font::default() })
+            lume_ui::text::text(&toast.text, TextStyle::Row)
                 .class(cosmic::style::Text::Color(look.fg)),
         )
         .spacing(10)
@@ -158,9 +156,7 @@ pub fn toast(state: &State, look: ViewerLook) -> Option<Element<'_, crate::Messa
     if toast.undo.is_some() {
         let undo_bg = look.accent_fill();
         let undo = widget::button::custom(
-            widget::text("Undo")
-                .size(lume_ui::text::px(12.5))
-                .font(cosmic::font::semibold())
+            lume_ui::text::emphasized("Undo", TextStyle::Control)
                 .class(cosmic::style::Text::Color(look.accent)),
         )
         .padding([4, 10])
@@ -189,7 +185,7 @@ pub fn toast(state: &State, look: ViewerLook) -> Option<Element<'_, crate::Messa
         row = row.push(undo);
     }
     let dismiss = widget::button::custom(
-        widget::container(symbol(sym::XMARK, 10.5, Weight::Semibold).class(cosmic::style::Text::Color(look.fg_subtle)))
+        widget::container(symbol(sym::XMARK, 10.5, TextStyle::Row.emphasized_weight()).class(cosmic::style::Text::Color(look.fg_subtle)))
             .width(24)
             .height(24)
             .align_x(Alignment::Center)

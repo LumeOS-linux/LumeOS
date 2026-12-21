@@ -3,12 +3,12 @@
 //! canvas stage (pure black in fullscreen), grouped LumeOS properties inspector,
 //! crisp SF-Symbol popover menu, and floating pill toast.
 
-use cosmic::iced::font::Weight;
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector, mouse};
 use cosmic::{Element, widget};
 use lume_ui::symbol::{Symbol, sym, symbol};
+use lume_ui::text::Style as TextStyle;
 
 use crate::{App, Message, actions, props, stage};
 
@@ -200,7 +200,7 @@ fn pill_icon_btn<'a>(
         look.fg
     };
     let rest_bg = active.then(|| look.accent_fill());
-    let glyph = widget::container(symbol(s, size, Weight::Semibold).class(cosmic::style::Text::Color(fg)))
+    let glyph = widget::container(symbol(s, size, TextStyle::ToolbarTitle.emphasized_weight()).class(cosmic::style::Text::Color(fg)))
         .width(PILL_BTN_W)
         .height(24)
         .align_x(Alignment::Center)
@@ -241,7 +241,7 @@ fn circle_pill_btn<'a>(s: Symbol, size: f32, active: bool, msg: Message, look: V
     let fg = if active { look.accent } else { look.fg };
     let bg = if active { look.accent_fill() } else { look.pill_bg };
     let edge = if active { Color { a: 0.40, ..look.accent } } else { look.pill_edge };
-    let glyph = widget::container(symbol(s, size, Weight::Semibold).class(cosmic::style::Text::Color(fg)))
+    let glyph = widget::container(symbol(s, size, TextStyle::ToolbarTitle.emphasized_weight()).class(cosmic::style::Text::Color(fg)))
         .width(ROUND_W)
         .height(ROUND_W)
         .align_x(Alignment::Center)
@@ -309,9 +309,7 @@ fn header(app: &App, look: ViewerLook) -> Element<'_, Message> {
 
     let mut title_row = widget::row::with_capacity(2)
         .push(
-            widget::text(app.title())
-                .size(lume_ui::text::px(13.5))
-                .font(cosmic::font::semibold())
+            lume_ui::text::emphasized(app.title(), TextStyle::ToolbarTitle)
                 .wrapping(Wrapping::None)
                 // A long name gives way to the controls, as the unified toolbar's title.
                 .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
@@ -329,9 +327,7 @@ fn header(app: &App, look: ViewerLook) -> Element<'_, Message> {
             Color::from_rgba(0.059, 0.090, 0.165, 0.07)
         };
         let badge = widget::container(
-            widget::text(format!("{} / {total}", i + 1))
-                .size(lume_ui::text::px(11.5))
-                .font(cosmic::font::Font { weight: Weight::Medium, ..cosmic::font::default() })
+            lume_ui::text::emphasized(format!("{} / {total}", i + 1), TextStyle::Compact)
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle)),
         )
@@ -353,9 +349,7 @@ fn header(app: &App, look: ViewerLook) -> Element<'_, Message> {
     let percent = format!("{:.0}%", app.percent());
     let zoom_fg = if has_image { look.fg } else { Color { a: 0.30, ..look.fg } };
     let zoom_btn_content = widget::container(
-        widget::text(percent)
-            .size(lume_ui::text::px(12.0))
-            .font(cosmic::font::Font { weight: Weight::Medium, ..cosmic::font::default() })
+        lume_ui::text::text(percent, TextStyle::Readout)
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(zoom_fg)),
     )
@@ -458,7 +452,7 @@ fn stage(app: &App, look: ViewerLook) -> Element<'_, Message> {
         };
         let mut col = widget::column::with_capacity(3)
             .push(
-                widget::container(symbol(sym::PHOTO, 26.0, Weight::Normal).class(cosmic::style::Text::Color(hint)))
+                widget::container(symbol(sym::PHOTO, 26.0, TextStyle::PaneTitle.weight()).class(cosmic::style::Text::Color(hint)))
                     .width(56)
                     .height(56)
                     .align_x(Alignment::Center)
@@ -472,17 +466,14 @@ fn stage(app: &App, look: ViewerLook) -> Element<'_, Message> {
                     }))),
             )
             .push(
-                widget::text(title)
-                    .size(lume_ui::text::px(14.5))
-                    .font(cosmic::font::semibold())
+                lume_ui::text::emphasized(title, TextStyle::PaneTitle)
                     .class(cosmic::style::Text::Color(if app.fullscreen { Color::WHITE } else { look.fg })),
             )
             .spacing(10)
             .align_x(Alignment::Center);
         if let Some(detail) = sub {
             col = col.push(
-                widget::text(detail)
-                    .size(lume_ui::text::px(12.5))
+                lume_ui::text::text(detail, TextStyle::Control)
                     .class(cosmic::style::Text::Color(hint))
                     .align_x(Alignment::Center),
             );
@@ -529,14 +520,12 @@ fn lume_menu_row<'a>(
     let icon_fg = if danger { look.danger } else { look.fg_subtle };
     let mut r = widget::row::with_capacity(3)
         .push(
-            widget::container(symbol(ic, 13.0, Weight::Medium).class(cosmic::style::Text::Color(icon_fg)))
+            widget::container(symbol(ic, 13.0, TextStyle::Row.weight()).class(cosmic::style::Text::Color(icon_fg)))
                 .width(18)
                 .align_x(Alignment::Center),
         )
         .push(
-            widget::text(label)
-                .size(lume_ui::text::px(13.0))
-                .font(cosmic::font::Font { weight: Weight::Medium, ..cosmic::font::default() })
+            lume_ui::text::text(label, TextStyle::Row)
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(fg))
                 .width(Length::Fill),
@@ -545,8 +534,7 @@ fn lume_menu_row<'a>(
         .align_y(Alignment::Center);
     if !accel.is_empty() {
         r = r.push(
-            widget::text(accel)
-                .size(lume_ui::text::px(11.5))
+            lume_ui::text::text(accel, TextStyle::Compact)
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle)),
         );

@@ -14,12 +14,12 @@ use std::time::SystemTime;
 
 use chrono::{DateTime, Local, NaiveDate};
 use cosmic::app::Task;
-use cosmic::iced::font::Weight;
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Length};
 use cosmic::{Element, widget};
 use exif::{Exif, In, Rational, Reader, Tag, Value};
 use lume_ui::symbol::{sym, symbol};
+use lume_ui::text::Style as TextStyle;
 
 use crate::view::{ViewerLook, fill_color, hairline};
 
@@ -142,7 +142,7 @@ pub fn view(state: &State, dims: Option<(u32, u32)>, animated: bool, look: Viewe
     }
 
     let close_btn = widget::button::custom(
-        widget::container(symbol(sym::XMARK, 11.0, Weight::Semibold).class(cosmic::style::Text::Color(look.fg_subtle)))
+        widget::container(symbol(sym::XMARK, 11.0, TextStyle::PaneTitle.emphasized_weight()).class(cosmic::style::Text::Color(look.fg_subtle)))
             .width(26)
             .height(26)
             .align_x(Alignment::Center)
@@ -169,9 +169,7 @@ pub fn view(state: &State, dims: Option<(u32, u32)>, animated: bool, look: Viewe
 
     let top = widget::container(
         widget::row::with_children(vec![
-            widget::text("Properties")
-                .size(lume_ui::text::px(14.5))
-                .font(cosmic::font::semibold())
+            lume_ui::text::emphasized("Properties", TextStyle::PaneTitle)
                 .class(cosmic::style::Text::Color(look.fg))
                 .width(Length::Fill)
                 .into(),
@@ -249,7 +247,7 @@ pub fn view(state: &State, dims: Option<(u32, u32)>, animated: bool, look: Viewe
             .height(Length::Fill)
             .into()
     } else if state.path.is_none() {
-        widget::container(widget::text("No image open").size(lume_ui::text::px(12.5)).class(cosmic::style::Text::Color(look.fg_subtle)))
+        widget::container(lume_ui::text::text("No image open", TextStyle::Control).class(cosmic::style::Text::Color(look.fg_subtle)))
             .padding(16)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -268,9 +266,7 @@ pub fn view(state: &State, dims: Option<(u32, u32)>, animated: bool, look: Viewe
 
 fn prop_group(title: &'static str, rows: Vec<(&'static str, String)>, look: ViewerLook) -> Element<'static, crate::Message> {
     let heading = widget::container(
-        widget::text(title)
-            .size(lume_ui::text::px(10.5))
-            .font(cosmic::font::semibold())
+        lume_ui::text::emphasized(title, TextStyle::GroupTitle)
             .class(cosmic::style::Text::Color(look.fg_subtle)),
     )
     .padding([0, 6]);
@@ -280,9 +276,8 @@ fn prop_group(title: &'static str, rows: Vec<(&'static str, String)>, look: View
     for (i, (label, value)) in rows.into_iter().enumerate() {
         let item = widget::container(
             widget::column::with_children(vec![
-                widget::text(label).size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
-                widget::text(value)
-                    .size(lume_ui::text::px(12.5))
+                lume_ui::text::subheadline(label).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
+                lume_ui::text::text(value, TextStyle::Control)
                     .wrapping(Wrapping::WordOrGlyph)
                     .class(cosmic::style::Text::Color(look.fg))
                     .into(),
