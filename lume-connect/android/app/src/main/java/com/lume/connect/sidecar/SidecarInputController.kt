@@ -443,9 +443,18 @@ class SidecarInputController(
         return null
     }
 
-    /** The activity is going away: a pen that was near leaves with it. */
+    /**
+     * The activity is going away: a pen that was near leaves with it, and fingers still down are
+     * cancelled, so nothing stays pressed on the desktop (Android may not send their UP/CANCEL to
+     * a view that is going away).
+     */
     fun release() {
         sendPenLeave()
+        val cancels = pointerSlots.entries.map { (pid, slot) ->
+            SidecarProtocol.TouchPointPacket(slot, SidecarProtocol.TOUCH_CANCEL, 0, 0, 0, 0, pid + 1)
+        }
+        pointerSlots.clear()
+        if (cancels.isNotEmpty()) sendTouch(cancels)
         main.removeCallbacksAndMessages(null)
     }
 
@@ -459,8 +468,12 @@ class SidecarInputController(
     }
 
     private companion object {
-        /** Android sends HOVER_EXIT just before the pen touches down: that is not a leave. */
-        const val HOVER_EXIT_GRACE_MS = 60L
+        /**
+         * Android sends HOVER_EXIT just before the pen touches down: that is not a leave. The
+         * DOWN may come some frames later on a busy device, so the wait is generous; a real leave
+         * is only this much later.
+         */
+        const val HOVER_EXIT_GRACE_MS = 150L
         /** After a lift, a pen still near hovers within this; if not, it left. */
         const val LIFT_WITHOUT_HOVER_MS = 250L
     }
