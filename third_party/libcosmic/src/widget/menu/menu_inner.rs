@@ -1724,7 +1724,7 @@ fn process_scroll_events<Message>(
                 if y == 0.0 {
                     return;
                 }
-                let now = iced_core::time::Instant::now();
+                let now = iced_widget::scroll_motion::event_now();
                 if !wheel.glide.is_active() || wheel.depth != depth {
                     wheel.glide.reset();
                     wheel.virt = LUME_VIRT_HALF;
@@ -1744,7 +1744,8 @@ fn process_scroll_events<Message>(
         if delta_y == 0.0 {
             return;
         }
-        wheel.glide.stop();
+        // The touchpad takes over: the wheel's glide and notches are done.
+        wheel.glide.reset();
         wheel.pending += delta_y;
         wheel.cursor = overlay_cursor;
         wheel.depth = depth;

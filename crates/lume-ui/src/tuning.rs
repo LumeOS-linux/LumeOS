@@ -105,6 +105,9 @@ fn reload() {
     }
     live.generation.fetch_add(1, Ordering::AcqRel);
     log::info!("tuning: {} read again", file.display());
+    // The wheel's numbers are read by every scrollable as it scrolls, not
+    // when a view is built: they take the new ones now.
+    crate::scroll::refresh_feel();
 }
 
 /// Blocks on inotify over the folder (the file is often replaced, not

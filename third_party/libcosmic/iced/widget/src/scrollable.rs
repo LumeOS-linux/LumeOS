@@ -1146,7 +1146,7 @@ where
                             // goes (`scroll_motion`); the frames move the
                             // content there. A touchpad's glide stops.
                             let lines = self.direction.align(-movement);
-                            let now = Instant::now();
+                            let now = scroll_motion::event_now();
                             let max_x = (content_bounds.width - bounds.width).max(0.0);
                             let max_y = (content_bounds.height - bounds.height).max(0.0);
                             let at_x = state.offset_x.absolute(bounds.width, content_bounds.width);
@@ -1154,8 +1154,14 @@ where
                             state.lume_pending = Vector::ZERO;
                             state.lume_tick = None;
                             scroll_motion::trace("lines", lines.y, at_y);
-                            let moves_x = lines.x != 0.0 && state.lume_wheel_x.wheel(lines.x, now, at_x, max_x);
-                            let moves_y = lines.y != 0.0 && state.lume_wheel_y.wheel(lines.y, now, at_y, max_y);
+                            // Only on the axes it scrolls: the others go
+                            // to whatever holds it.
+                            let moves_x = lines.x != 0.0
+                                && self.direction.horizontal().is_some()
+                                && state.lume_wheel_x.wheel(lines.x, now, at_x, max_x);
+                            let moves_y = lines.y != 0.0
+                                && self.direction.vertical().is_some()
+                                && state.lume_wheel_y.wheel(lines.y, now, at_y, max_y);
                             if moves_x || moves_y {
                                 shell.request_redraw();
                                 shell.capture_event();
@@ -1163,8 +1169,10 @@ where
                             return;
                         }
                         mouse::ScrollDelta::Pixels { x, y } if self.lume_fast_wheel => {
-                            state.lume_wheel_x.stop();
-                            state.lume_wheel_y.stop();
+                            // The touchpad takes over: the wheel's glide and
+                            // its notches are done.
+                            state.lume_wheel_x.reset();
+                            state.lume_wheel_y.reset();
                             // lume: FastWheel: the pixels, with the pad's
                             // gain, join the same glide as a notch.
                             let delta = self.direction.align(-Vector::new(x, y) * LUME_PAD_GAIN);
@@ -1188,6 +1196,8 @@ where
                             // Touchpads are smooth already: follow the
                             // fingers, dropping any glide in progress.
                             state.lume_stop();
+                            state.lume_wheel_x.reset();
+                            state.lume_wheel_y.reset();
                             -Vector::new(x, y)
                         }
                     };
@@ -2416,6 +2426,10 @@ impl State {
         bounds: Rectangle,
         content_bounds: Rectangle,
     ) {
+        // lume: a finger, the middle button's autoscroll or a `scroll_by`
+        // moves it: the wheel's glide would pull it back on its next frame.
+        self.lume_wheel_x.stop();
+        self.lume_wheel_y.stop();
         if bounds.height < content_bounds.height {
             self.offset_y = Offset::Absolute(
                 (self.offset_y.absolute(bounds.height, content_bounds.height)

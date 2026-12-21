@@ -96,12 +96,14 @@ pub fn feel_of(section: &crate::tuning::Section) -> Feel {
 }
 
 /// Reads `[scroll]` of tuning.toml again when the file changed since the
-/// last call: cheap (one atomic) otherwise. Every scrollable built here
-/// calls it.
+/// last call: cheap (one atomic load) otherwise. Every scrollable built
+/// here calls it, `FastWheel` on every wheel event, and the tuning watch as
+/// soon as the file changes (iced's scrollables read the numbers as they
+/// scroll).
 pub fn refresh_feel() {
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
     let now = crate::tuning::generation();
-    if SEEN.swap(now, Ordering::Relaxed) != now {
+    if SEEN.load(Ordering::Relaxed) != now && SEEN.swap(now, Ordering::Relaxed) != now {
         cosmic::iced::widget::scroll_motion::set_feel(feel_of(&crate::tuning::section("scroll")));
     }
 }
@@ -166,5 +168,15 @@ mod tests {
         assert!(!feel.accel);
         assert_eq!(feel.track_click, TrackClick::Page);
         assert_eq!(feel.accel_max, Feel::DEFAULT.accel_max);
+
+        // A key of the wrong kind is the default's; out of range, brought in.
+        let text = "[scroll]\nnotch = \"big\"\naccel = 3\ntrack_click = 1\nduration_ms = 99999\n";
+        let feel = feel_of(&Section::of(parse(text).unwrap(), "scroll")).clamped();
+        assert_eq!(feel.notch, Feel::DEFAULT.notch);
+        assert_eq!(feel.accel, Feel::DEFAULT.accel);
+        assert_eq!(feel.track_click, Feel::DEFAULT.track_click);
+        assert_eq!(feel.duration, 2.0);
+        // A file that does not parse is not read.
+        assert!(parse("[scroll\nnotch = ").is_err());
     }
 }

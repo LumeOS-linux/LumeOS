@@ -430,7 +430,7 @@ impl State {
     /// A page towards `dir` (`1.0` down, `-1.0` up), from where the glide
     /// goes: `max(0.875 h, h - 40)` of a viewport `h` high (Chromium on the
     /// Mac). Whether it will move.
-    fn page(&mut self, dir: f32, viewport_h: f32, max_offset: f32, now: Instant) -> bool {
+    fn page(&mut self, dir: f32, viewport_h: f32, max_offset: f32, animations: bool, now: Instant) -> bool {
         if let Some(anim) = self.anim.take() {
             let (raw, done) = anim.sample(now);
             self.offset = Offset::Absolute(if done { anim.to } else { raw }.clamp(0.0, max_offset));
@@ -439,7 +439,13 @@ impl State {
         let page = (0.875 * viewport_h).max(viewport_h - 40.0);
         let base = self.glide.destination().unwrap_or(at);
         let to = (base + dir * page).clamp(0.0, max_offset);
-        let moves = self.glide.go(to, now, at);
+        let moves = if animations {
+            self.glide.go(to, now, at, max_offset)
+        } else {
+            self.glide.stop();
+            self.offset = Offset::Absolute(to);
+            (to - at).abs() > f32::EPSILON
+        };
         if moves {
             self.moved_at = Some(now);
         }
@@ -449,8 +455,9 @@ impl State {
     /// Applies a touchpad's pixels (`pixels_y > 0` scrolls up, `< 0` scrolls
     /// down), which join the same glide as a notch.
     fn on_wheel_pixels(&mut self, pixels_y: f32, animations: bool, max_offset: f32, now: Instant) -> bool {
-        // The wheel's glide gives way where it is (its last frame).
-        self.glide.stop();
+        // The wheel's glide gives way where it is (its last frame), and
+        // its notches are done.
+        self.glide.reset();
         if max_offset <= 0.0 || pixels_y == 0.0 {
             return false;
         }
@@ -771,7 +778,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
                     }
                     _ => true,
                 };
-                if reached || !state.page(paging.dir, bounds.height, max_offset, *now) {
+                if reached || !state.page(paging.dir, bounds.height, max_offset, self.animations, *now) {
                     state.paging = None;
                 } else {
                     let next = *now + PAGE_REPEAT_EVERY;
@@ -792,26 +799,26 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
         if let Event::Keyboard(cosmic::iced::keyboard::Event::ModifiersChanged(m)) = event {
             state.alt = m.alt();
         }
-        if matches!(
+        let lets_go = matches!(
             event,
-            Event::Mouse(
-                mouse::Event::CursorMoved { .. }
-                    | mouse::Event::CursorLeft
-                    | mouse::Event::ButtonPressed(_)
-                    | mouse::Event::ButtonReleased(_)
-            )
-        ) {
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left) | mouse::Event::CursorLeft)
+                | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. })
+        );
+        if lets_go || matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::ButtonPressed(_))) {
+            // Held, it stays grown; let go, it is the pointer that says.
+            let held = !lets_go && state.interaction.scrollbar_grabbed().is_some();
             let over = !self.locked
-                && (state.interaction.scrollbar_grabbed().is_some()
+                && (held
                     || ScrollbarGeometry::new(state.current_offset(max_offset), bounds, content_bounds, 0.0)
                         .is_some_and(|sb| sb.is_mouse_over(cursor)));
-            if state.bar_grow.set(over, Instant::now()) {
+            let now = Instant::now();
+            if state.bar_grow.set(over, now) {
+                if !self.animations {
+                    state.bar_grow.start = None;
+                }
                 shell.request_redraw();
             }
-            if matches!(
-                event,
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left) | mouse::Event::CursorLeft)
-            ) {
+            if lets_go {
                 state.paging = None;
             }
         }
@@ -888,7 +895,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
                             // A page towards the pointer, and more while held.
                             let dir = if pos.y < sb.scroller_bounds.y { -1.0 } else { 1.0 };
                             let now = Instant::now();
-                            if state.page(dir, bounds.height, max_offset, now) {
+                            if state.page(dir, bounds.height, max_offset, self.animations, now) {
                                 state.paging = Some(Paging { dir, next: now + PAGE_REPEAT_DELAY });
                                 shell.request_redraw();
                                 shell.request_redraw_at(window::RedrawRequest::At(now + PAGE_REPEAT_DELAY));
@@ -998,7 +1005,9 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
                         Event::Mouse(mouse::Event::WheelScrolled { delta })
                             if cursor_over.is_some() =>
                         {
-                            let now = Instant::now();
+                            // `[scroll]` of tuning.toml, if it changed since.
+                            scroll::refresh_feel();
+                            let now = scroll_motion::event_now();
                             match *delta {
                                 mouse::ScrollDelta::Lines { y, .. } => trace("lines", y, state.current_offset(max_offset)),
                                 mouse::ScrollDelta::Pixels { y, .. } => trace("px", y, state.current_offset(max_offset)),
@@ -1422,20 +1431,20 @@ mod tests {
         let mut s = State::default();
         let t0 = Instant::now();
         // max(0.875 h, h - 40): 360 of 400, 960 of 1000, 175 of 200.
-        assert!(s.page(1.0, 400.0, 2000.0, t0));
+        assert!(s.page(1.0, 400.0, 2000.0, true, t0));
         assert!((s.glide.destination().unwrap() - 360.0).abs() < 0.01);
         assert_eq!(s.current_offset(2000.0), 0.0);
         // Another while it glides goes on from where it goes.
-        assert!(s.page(1.0, 400.0, 2000.0, t0 + Duration::from_millis(50)));
+        assert!(s.page(1.0, 400.0, 2000.0, true, t0 + Duration::from_millis(50)));
         assert!((s.glide.destination().unwrap() - 720.0).abs() < 0.01);
         let mut s = State::default();
-        assert!(s.page(1.0, 1000.0, 2000.0, t0));
+        assert!(s.page(1.0, 1000.0, 2000.0, true, t0));
         assert!((s.glide.destination().unwrap() - 960.0).abs() < 0.01);
         let mut s = State::default();
-        assert!(s.page(1.0, 200.0, 2000.0, t0));
+        assert!(s.page(1.0, 200.0, 2000.0, true, t0));
         assert!((s.glide.destination().unwrap() - 175.0).abs() < 0.01);
         // Not past the end.
-        assert!(!State::default().page(-1.0, 400.0, 2000.0, t0));
+        assert!(!State::default().page(-1.0, 400.0, 2000.0, true, t0));
     }
 
     #[test]
