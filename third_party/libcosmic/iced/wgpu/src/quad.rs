@@ -107,6 +107,12 @@ impl State {
 
             for (kind, count) in &quads.order {
                 match kind {
+                    Kind::Solid if crate::prof::SKIP.solid => {
+                        solid_offset += count;
+                    }
+                    Kind::Gradient if crate::prof::SKIP.gradient => {
+                        gradient_offset += count;
+                    }
                     Kind::Solid => {
                         pipeline.solid.render(
                             render_pass,
@@ -314,6 +320,7 @@ impl Batch {
         scale: f32,
         solid: &mut crate::prof::Tally,
         gradient: &mut crate::prof::Tally,
+        big: &mut Vec<String>,
     ) {
         let covered = |q: &Quad| {
             let blur = q.shadow_blur_radius;
@@ -324,11 +331,24 @@ impl Batch {
                 height: q.size[1] + q.shadow_offset[1].abs() + 2.0 * blur,
             }
         };
+        let mut note = |kind: &str, q: &Quad, color: Option<color::Packed>| {
+            let c = covered(q);
+            let area = c.intersection(&clip).map_or(0.0, |r| r.width * r.height * scale * scale);
+            if area >= crate::prof::big_quad() {
+                big.push(format!(
+                    "{kind} {:.0},{:.0} {:.0}x{:.0} shadow {:.0} {:.3}Mpx color {:?} border {:.1}",
+                    q.position[0], q.position[1], q.size[0], q.size[1],
+                    q.shadow_blur_radius, area / 1e6, color.map(|c| c.components()), q.border_width,
+                ));
+            }
+        };
         for s in &self.solids {
             solid.add(covered(&s.quad), clip, scale);
+            note("solid", &s.quad, Some(s.color));
         }
         for g in &self.gradients {
             gradient.add(covered(&g.quad), clip, scale);
+            note("gradient", &g.quad, None);
         }
     }
 

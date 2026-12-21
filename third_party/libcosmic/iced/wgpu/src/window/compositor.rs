@@ -403,8 +403,10 @@ pub fn present(
     background_color: Color,
     on_pre_present: impl FnOnce(),
 ) -> Result<(), compositor::SurfaceError> {
+    let asked = crate::prof::on().then(std::time::Instant::now);
     match surface.get_current_texture() {
         Ok(frame) => {
+            let acquire = asked.map_or(0.0, |a| crate::prof::ms(a, std::time::Instant::now()));
             // configure_surface clamps to this limit
             let max_extent =
                 renderer.engine.device.limits().max_texture_dimension_2d;
@@ -447,7 +449,15 @@ pub fn present(
 
             // Present the frame
             on_pre_present();
+            let presenting = crate::prof::on().then(std::time::Instant::now);
             frame.present();
+            if let Some(p) = presenting {
+                renderer.prof_presented(
+                    acquire,
+                    crate::prof::ms(p, std::time::Instant::now()),
+                    (viewport.physical_width(), viewport.physical_height()),
+                );
+            }
 
             if suboptimal {
                 return Err(compositor::SurfaceError::Outdated);

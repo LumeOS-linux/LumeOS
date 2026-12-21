@@ -116,6 +116,9 @@ pub struct Renderer {
     shown: Option<frame::Fingerprint>,
     /// The frame [`Renderer::is_damaged`] last looked at.
     next: Option<frame::Fingerprint>,
+
+    /// lume: what the frame being presented asked (see [`prof`]).
+    prof: Option<prof::Frame>,
 }
 
 impl Renderer {
@@ -153,6 +156,8 @@ impl Renderer {
             shown: None,
             next: None,
 
+            prof: None,
+
             engine,
         }
     }
@@ -169,8 +174,14 @@ impl Renderer {
             },
         );
 
+        let started = prof::on().then(std::time::Instant::now);
         self.prepare(&mut encoder, viewport);
+        let prepared = prof::on().then(std::time::Instant::now);
         self.render(&mut encoder, target, clear_color, viewport);
+        if let (Some(a), Some(b), Some(frame)) = (started, prepared, self.prof.as_mut()) {
+            frame.prepare = prof::ms(a, b);
+            frame.encode = prof::ms(b, std::time::Instant::now());
+        }
 
         self.quad.trim();
         self.triangle.trim();
@@ -196,9 +207,13 @@ impl Renderer {
     ) -> wgpu::SubmissionIndex {
         let encoder = self.draw(clear_color, frame, viewport);
 
+        let started = prof::on().then(std::time::Instant::now);
         self.staging_belt.finish();
         let submission = self.engine.queue.submit([encoder.finish()]);
         self.staging_belt.recall();
+        if let (Some(a), Some(frame)) = (started, self.prof.as_mut()) {
+            frame.submit = prof::ms(a, std::time::Instant::now());
+        }
         submission
     }
 
@@ -260,6 +275,16 @@ impl Renderer {
     /// Renders the current surface to an offscreen buffer.
     ///
     /// Returns RGBA bytes of the texture data.
+    /// lume: sends what the frame just presented asked, with how long
+    /// waiting for its texture and presenting it took (see [`prof`]).
+    pub fn prof_presented(&mut self, acquire: f64, present: f64, size: (u32, u32)) {
+        if let Some(mut frame) = self.prof.take() {
+            frame.acquire = acquire;
+            frame.present = present;
+            frame.send(size.0, size.1);
+        }
+    }
+
     pub fn screenshot(
         &mut self,
         viewport: &Viewport,
@@ -583,6 +608,7 @@ impl Renderer {
                     s,
                     &mut prof_frame.solid,
                     &mut prof_frame.gradient,
+                    &mut prof_frame.big,
                 );
                 text::tally(&layer.text, clip, s, &mut prof_frame.text);
                 #[cfg(any(feature = "svg", feature = "image"))]
@@ -786,7 +812,7 @@ impl Renderer {
         let _ = ManuallyDrop::into_inner(render_pass);
 
         if prof_on {
-            prof_frame.send(viewport.physical_width(), viewport.physical_height());
+            self.prof = Some(prof_frame);
         }
 
         debug::layers_rendered(|| {

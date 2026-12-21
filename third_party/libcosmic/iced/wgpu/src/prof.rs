@@ -6,7 +6,10 @@
 //! shadow too: that is what the shader covers). Their sum over the window's
 //! own area is how many times each pixel is written.
 //!
-//! `LUME_GPU_SKIP=quad,text,image,mesh,shader` leaves those out of the
+//! `LUME_GPU_PROF_BIG=<physical px>` adds each quad covering at least that
+//! much, after the line, indented.
+//!
+//! `LUME_GPU_SKIP=quad,solid,gradient,text,image,mesh,shader` leaves those out of the
 //! render (they are still prepared), so a GPU timer tells what each costs.
 //! A thread of its own writes the lines, so a frame does no I/O.
 
@@ -41,6 +44,8 @@ static SINK: LazyLock<Option<std::sync::Mutex<Sender<String>>>> =
 #[derive(Clone, Copy, Default)]
 pub struct Skip {
     pub quad: bool,
+    pub solid: bool,
+    pub gradient: bool,
     pub text: bool,
     pub image: bool,
     pub mesh: bool,
@@ -52,6 +57,8 @@ pub static SKIP: LazyLock<Skip> = LazyLock::new(|| {
     let has = |name: &str| list.split(',').any(|s| s.trim() == name);
     Skip {
         quad: has("quad"),
+        solid: has("solid"),
+        gradient: has("gradient"),
         text: has("text"),
         image: has("image"),
         mesh: has("mesh"),
@@ -82,6 +89,13 @@ impl Tally {
 
 #[derive(Default)]
 pub struct Frame {
+    /// Milliseconds: waiting for the surface's texture, preparing (uploads,
+    /// text), encoding the render, submitting, presenting.
+    pub acquire: f64,
+    pub prepare: f64,
+    pub encode: f64,
+    pub submit: f64,
+    pub present: f64,
     pub layers: usize,
     pub passes: usize,
     pub solid: Tally,
@@ -90,6 +104,15 @@ pub struct Frame {
     pub image: Tally,
     pub mesh: Tally,
     pub shader: Tally,
+    pub big: Vec<String>,
+}
+
+/// The least a quad covers to be listed (`LUME_GPU_PROF_BIG`), or never.
+pub fn big_quad() -> f32 {
+    static BIG: LazyLock<f32> = LazyLock::new(|| {
+        std::env::var("LUME_GPU_PROF_BIG").ok().and_then(|v| v.parse().ok()).unwrap_or(f32::INFINITY)
+    });
+    *BIG
 }
 
 impl Frame {
@@ -101,7 +124,12 @@ impl Frame {
             .unwrap_or_default();
         let t = |t: &Tally| format!("{}/{:.3}", t.count, t.pixels / 1e6);
         let line = format!(
-            "{wall:.3} {width}x{height} layers {} passes {} solid {} gradient {} text {} image {} mesh {} shader {}\n",
+            "{wall:.3} {width}x{height} acquire {:.3} prepare {:.3} encode {:.3} submit {:.3} present {:.3} layers {} passes {} solid {} gradient {} text {} image {} mesh {} shader {}\n",
+            self.acquire,
+            self.prepare,
+            self.encode,
+            self.submit,
+            self.present,
             self.layers,
             self.passes,
             t(&self.solid),
@@ -111,8 +139,19 @@ impl Frame {
             t(&self.mesh),
             t(&self.shader),
         );
+        let mut line = line;
+        for big in &self.big {
+            line.push_str("  ");
+            line.push_str(big);
+            line.push('\n');
+        }
         if let Ok(tx) = sink.lock() {
             let _ = tx.send(line);
         }
     }
+}
+
+/// Milliseconds from `a` to `b`.
+pub fn ms(a: std::time::Instant, b: std::time::Instant) -> f64 {
+    b.saturating_duration_since(a).as_secs_f64() * 1000.0
 }
