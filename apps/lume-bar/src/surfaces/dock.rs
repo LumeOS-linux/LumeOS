@@ -1911,12 +1911,13 @@ impl Overlay for Dock {
             .on_right_press(Msg::Menu);
         let out_frame = output.to_string();
         let out_move = output.to_string();
-        paced_with_pointer(
+        let paced = paced_with_pointer(
             area,
             self.busy(up),
             move |_, p| Msg::Step(out_frame.clone(), p),
             move |p| Msg::Move(out_move.clone(), p),
-        )
+        );
+        Element::new(LeaveWatch { content: paced, output: output.to_string() })
     }
 }
 
@@ -3036,6 +3037,110 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for DockEdgeWake<'_> {
     }
 }
 
+/// The dock up: the pointer leaving its layer is a leave, whether or not its
+/// `mouse_area` knew the pointer was there. That one is new when the dock
+/// comes up, and hovered only by a motion over it: the pointer resting on the
+/// edge that called the dock, then gone in one jump (a tablet, a barrier
+/// holding it), left no leave and no Check under lume-comp, and the dock stayed
+/// up (R-F57). The area's own exit stays: it also tells of a press dragged off
+/// the layer. Two leaves for one are harmless: the second sets the same waits
+/// again at the same moment.
+struct LeaveWatch<'a> {
+    content: Element<'a, Msg>,
+    output: String,
+}
+
+impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for LeaveWatch<'_> {
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: WidgetLayout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn cosmic::iced::advanced::widget::Operation,
+    ) {
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: WidgetLayout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Msg>,
+        viewport: &Rectangle,
+    ) {
+        if is_leave(event) {
+            shell.publish(Msg::Leave(self.output.clone()));
+        }
+        self.content
+            .as_widget_mut()
+            .update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: WidgetLayout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: WidgetLayout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: WidgetLayout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<cosmic::iced::advanced::overlay::Element<'b, Msg, cosmic::Theme, cosmic::Renderer>> {
+        self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+}
+
+/// The pointer (or the finger) left the layer.
+fn is_leave(event: &Event) -> bool {
+    matches!(event, Event::Mouse(mouse::Event::CursorLeft) | Event::Touch(touch::Event::FingerLost { .. }))
+}
+
 /// The span of a plate in steps, so that it rarely changes while the plate grows.
 fn glass_span(start: f32, len: f32) -> (f32, f32) {
     const STEP: f32 = 64.0;
@@ -3092,6 +3197,36 @@ mod tests {
             dock.universal = cfg(raw);
             assert_eq!(spans(&dock), vec![(0.0, 1920.0)], "{raw}");
         }
+    }
+
+    /// The dock came up under a pointer resting on the edge: no motion
+    /// reached its new view, and then the pointer is gone in one jump. That is
+    /// a leave (R-F57: it was none, and the dock stayed up under lume-comp).
+    #[test]
+    fn a_pointer_gone_without_moving_over_the_dock_is_a_leave() {
+        use cosmic::iced::advanced::clipboard::Null;
+        use cosmic::iced::core::renderer::Headless;
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+        let dock = Dock::up_for_test(&["DP-1"]);
+        let (sv, media) = (crate::services::Services::default(), lume_shell_core::media::State::default());
+        let shared = Shared { look: Look::current(), animations: true, config: Default::default(), sv: &sv, media: &media };
+        let leaves = |events: &[Event], cursor: mouse::Cursor, renderer: &mut cosmic::Renderer| {
+            let mut ui = UserInterface::build(dock.view("DP-1", &shared), Size::new(1280.0, 473.0), Cache::default(), renderer);
+            let mut messages = Vec::new();
+            let _ = ui.update(events, cursor, renderer, &mut Null, &mut messages);
+            messages.iter().filter(|m| matches!(m, Msg::Leave(o) if o == "DP-1")).count()
+        };
+        assert!(leaves(&[Event::Mouse(mouse::Event::CursorLeft)], mouse::Cursor::Unavailable, &mut renderer) >= 1);
+        // Moved over it first, then gone: a leave too.
+        let over = Point::new(640.0, 460.0);
+        let events = [Event::Mouse(mouse::Event::CursorMoved { position: over }), Event::Mouse(mouse::Event::CursorLeft)];
+        assert!(leaves(&events, mouse::Cursor::Unavailable, &mut renderer) >= 1);
+        // Moving over it is no leave.
+        let events = [Event::Mouse(mouse::Event::CursorMoved { position: over })];
+        assert_eq!(leaves(&events, mouse::Cursor::Available(over), &mut renderer), 0);
     }
 
     #[test]
