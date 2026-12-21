@@ -28,6 +28,7 @@ use cosmic::iced::advanced::{
     Clipboard, InputMethod, Renderer as _, Shell, Widget, mouse, overlay, renderer,
 };
 use cosmic::iced::clipboard::dnd;
+use cosmic::iced::widget::scroll_motion::trace;
 use cosmic::iced::widget::scrollable::{self, AbsoluteOffset, Catalog as _, RelativeOffset};
 use cosmic::iced::{Background, Color, Event, Length, Point, Rectangle, Size, Vector, touch, window};
 
@@ -605,7 +606,9 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
 
         // Advance active wheel animation and autohide fade only on frame ticks.
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
-            if state.step_anim(*now, max_offset) {
+            let running = state.step_anim(*now, max_offset);
+            trace("frame", 0.0, state.current_offset(max_offset));
+            if running {
                 shell.request_redraw();
             } else if max_offset > 0.0 && state.interaction.scrollbar_grabbed().is_none() {
                 let hovering_sb = ScrollbarGeometry::new(
@@ -806,6 +809,10 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
                             if cursor_over.is_some() =>
                         {
                             let now = Instant::now();
+                            match *delta {
+                                mouse::ScrollDelta::Lines { y, .. } => trace("lines", y, state.current_offset(max_offset)),
+                                mouse::ScrollDelta::Pixels { y, .. } => trace("px", y, state.current_offset(max_offset)),
+                            }
                             match *delta {
                                 mouse::ScrollDelta::Lines { y, .. } if y != 0.0 => {
                                     let was_scrolling = state.last_scrolled.is_some();
