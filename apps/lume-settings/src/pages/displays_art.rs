@@ -8,11 +8,14 @@
 //! shadows, a numbered name chip and a gradient bridge from each stretch to
 //! its device.
 //!
-//! Every size is in canvas px at 1x; the canvas is tessellated at the
-//! output's scale, so 1.125x and 1.5x get the same paths, not a stretched
-//! bitmap. The wallpaper thumbnail is the only bitmap: it is decoded at the
-//! physical size it is shown at.
+//! Every size is in canvas px at 1x. The wgpu renderer fills canvas paths
+//! as triangles with no coverage (the app runs without MSAA, which costs
+//! every frame), so a scene is not drawn on the window's canvas but
+//! rasterized by tiny-skia (analytic coverage, smooth like the SDF quads)
+//! at the output's physical scale, once per change of the scene, its size
+//! or the scale ([`Raster`]); scrolling only moves the image.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -26,6 +29,112 @@ use cosmic::iced::{Color, Pixels, Point, Rectangle, Size, Vector};
 use cosmic::widget::image;
 
 use crate::widgets;
+
+thread_local! {
+    /// The software renderer the scenes are rasterized with (`None` inside:
+    /// it could not be made; outside: not tried yet).
+    static SOFT: RefCell<Option<Option<cosmic::Renderer>>> = const { RefCell::new(None) };
+}
+
+fn with_soft<T>(f: impl FnOnce(&mut cosmic::Renderer) -> T) -> Option<T> {
+    use cosmic::iced::advanced::renderer::Headless;
+    SOFT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let soft = slot.get_or_insert_with(|| {
+            let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+            cosmic::iced::futures::executor::block_on(new).filter(|r| matches!(r, cosmic::Renderer::Secondary(_)))
+        });
+        soft.as_mut().map(f)
+    })
+}
+
+/// Whether scenes are rasterized (else they are drawn as canvas paths).
+pub fn raster_available() -> bool {
+    with_soft(|_| ()).is_some()
+}
+
+/// A scene rasterized with analytic antialiasing, kept until its key, its
+/// size or the output's scale change. Both [`Pass`]es go in, in order, as
+/// two layers (so the thumbnails sit under the bezels), and the image is
+/// drawn 1:1 on the physical grid with nearest sampling: no blur, even at a
+/// fractional offset.
+pub struct Raster<K> {
+    last: RefCell<Option<(K, Size, f32, image::Handle, Size)>>,
+}
+
+impl<K> Default for Raster<K> {
+    fn default() -> Self {
+        Self { last: RefCell::new(None) }
+    }
+}
+
+impl<K: PartialEq> Raster<K> {
+    pub fn draw(
+        &self,
+        renderer: &cosmic::Renderer,
+        size: Size,
+        key: K,
+        paint: impl Fn(&mut Frame<cosmic::Renderer>, Pass),
+    ) -> canvas::Geometry<cosmic::Renderer> {
+        let scale = lume_ui::scroll::display_scale();
+        let fresh = matches!(&*self.last.borrow(), Some((k, s, sc, ..)) if *k == key && *s == size && *sc == scale);
+        if !fresh {
+            let made = rasterize(size, scale, &paint);
+            *self.last.borrow_mut() = made.map(|(h, shown)| (key, size, scale, h, shown));
+        }
+        let mut frame = Frame::new(renderer, size);
+        match &*self.last.borrow() {
+            Some((_, _, _, handle, shown)) => frame.draw_image(
+                Rectangle::new(Point::ORIGIN, *shown),
+                canvas::Image::new(handle.clone()).filter_method(image::FilterMethod::Nearest),
+            ),
+            // No software renderer: the paths, aliased.
+            None => {
+                paint(&mut frame, Pass::Under);
+                paint(&mut frame, Pass::Over);
+            }
+        }
+        frame.into_geometry()
+    }
+}
+
+/// The two passes of a scene `size` big, at `scale`: the image and the
+/// logical size it covers (whole physical pixels).
+fn rasterize(
+    size: Size,
+    scale: f32,
+    paint: &impl Fn(&mut Frame<cosmic::Renderer>, Pass),
+) -> Option<(image::Handle, Size)> {
+    use cosmic::iced::advanced::Renderer as _;
+    use cosmic::iced::advanced::graphics::geometry::Renderer as _;
+    use cosmic::iced::advanced::renderer::Headless as _;
+    let (pw, ph) = ((size.width * scale).round().max(1.0) as u32, (size.height * scale).round().max(1.0) as u32);
+    with_soft(|soft| {
+        let bounds = Rectangle::new(Point::ORIGIN, size);
+        soft.reset(bounds);
+        for pass in [Pass::Under, Pass::Over] {
+            let mut frame = Frame::new(&*soft, size);
+            paint(&mut frame, pass);
+            let geometry = frame.into_geometry();
+            soft.with_layer(bounds, |r| r.draw_geometry(geometry));
+        }
+        let mut px = soft.screenshot(cosmic::iced::Size::new(pw, ph), scale, Color::TRANSPARENT);
+        unpremultiply(&mut px);
+        (image::Handle::from_rgba(pw, ph, px), Size::new(pw as f32 / scale, ph as f32 / scale))
+    })
+}
+
+/// tiny-skia's pixels are premultiplied; images hold straight alpha.
+fn unpremultiply(rgba: &mut [u8]) {
+    for p in rgba.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        if a != 0 && a != 255 {
+            for c in &mut p[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+}
 
 /// The colours the pictures take from the page's look.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1272,6 +1381,32 @@ mod tests {
             screen_name("DP-1", "Dell Inc.", "DELL U2723QE", true),
             "Dell U2723QE"
         );
+    }
+
+    #[test]
+    fn rasterized_edges_are_smooth() {
+        // A 7 px rounded corner at 1.6x: tiny-skia's coverage gives many
+        // partial alphas (MSAA x4 gave 3, no AA none).
+        let (handle, shown) = rasterize(Size::new(40.0, 30.0), 1.6, &|f: &mut Frame<cosmic::Renderer>, pass| {
+            if pass == Pass::Under {
+                f.fill(&rr(2.0, 2.0, 30.0, 20.0, 7.0), Color::WHITE);
+            }
+        })
+        .expect("tiny-skia renderer");
+        assert_eq!(shown, Size::new(64.0 / 1.6, 48.0 / 1.6));
+        let image::Handle::Rgba { width, height, pixels, .. } = handle else { panic!("rgba handle") };
+        assert_eq!((width, height), (64, 48));
+        let partial: std::collections::BTreeSet<u8> = pixels.chunks_exact(4).map(|p| p[3]).filter(|a| (1..255).contains(a)).collect();
+        assert!(partial.len() >= 12, "only {} partial alphas", partial.len());
+        // Straight alpha: an edge pixel of opaque white stays white.
+        assert!(pixels.chunks_exact(4).filter(|p| (1..255).contains(&p[3])).all(|p| p[0] >= 250 && p[1] >= 250 && p[2] >= 250));
+    }
+
+    #[test]
+    fn unpremultiplies() {
+        let mut px = vec![64, 32, 0, 128, 10, 20, 30, 255, 0, 0, 0, 0];
+        unpremultiply(&mut px);
+        assert_eq!(px, vec![128, 64, 0, 128, 10, 20, 30, 255, 0, 0, 0, 0]);
     }
 
     #[test]

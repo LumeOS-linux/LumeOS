@@ -97,13 +97,10 @@ fn main() -> cosmic::iced::Result {
     let section = arg.as_deref().and_then(open_target).unwrap_or(Section::Appearance);
     // No main window: the window comes and goes (show, hide) while the
     // process stays, warm, for the next open.
-    // MSAA on: the canvas pictures (Displays' arrangement table, Universal
-    // Control, the Dock topology) are lyon meshes, and without it the wgpu
-    // renderer rasterizes them aliased: stair-stepped rounded corners and
-    // capsule edges, worst at fractional scales. Containers are SDF quads
-    // and smooth either way. The multisample target is only allocated when
-    // a frame draws meshes.
-    let settings = Settings::default().no_main_window(true).exit_on_close(false).antialiasing(true);
+    // No MSAA: it costs every frame with a mesh about 1 ms of GPU even at
+    // 1100x720 (measured on the dummy, F71), and much more at 4K. The
+    // Displays pictures smooth their edges themselves (`art::Raster`).
+    let settings = Settings::default().no_main_window(true).exit_on_close(false);
     let flags = Flags { section, hidden: prewarm };
     let result = cosmic::app::run::<App>(lume_ui::settings(settings), flags);
     instance::release();

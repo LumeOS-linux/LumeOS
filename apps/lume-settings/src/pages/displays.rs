@@ -2731,32 +2731,46 @@ struct Table {
     pass: art::Pass,
 }
 
-impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for Table {
-    type State = Drawn<Table>;
+impl Table {
+    /// One pass of the table into `frame`, `size` big.
+    fn paint(&self, frame: &mut Frame<cosmic::Renderer>, size: Size, pass: art::Pass) {
+        let pal = &self.pal;
+        if pass == art::Pass::Under {
+            frame.fill(&art::rr(0.0, 0.0, size.width, size.height, 12.0), pal.content);
+            art::dots(frame, Rectangle::new(Point::ORIGIN, size), pal);
+        }
+        // The selected one last, so that its ring is not covered.
+        let mut order: Vec<&TableScreen> = self.screens.iter().collect();
+        order.sort_by_key(|s| s.selected);
+        for s in order {
+            let main = s.main && self.held_bar.is_none();
+            let screen = art::Screen { label: &s.label, sub: Some(&s.sub), num: s.num, main, state: s.state, selected: s.selected };
+            art::screen(frame, s.rect, &screen, pal, self.wall.as_ref(), pass);
+        }
+        if let Some(p) = self.held_bar.filter(|_| pass == art::Pass::Over) {
+            let w = 46.0;
+            let bar = art::rr(p.x - w / 2.0, p.y - 3.0, w, 6.0, 3.0);
+            frame.fill(&bar, if pal.dark { Color::from_rgb8(0x3A, 0x3D, 0x46) } else { Color::WHITE });
+            frame.stroke(&bar, Stroke::default().with_color(pal.accent).with_width(1.2));
+        }
+    }
+}
 
-    fn draw(&self, state: &Drawn<Table>, renderer: &cosmic::Renderer, _theme: &cosmic::Theme, bounds: Rectangle, _cursor: mouse::Cursor) -> Vec<Geometry<cosmic::Renderer>> {
+impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for Table {
+    type State = (Drawn<Table>, art::Raster<Table>);
+
+    fn draw(&self, state: &Self::State, renderer: &cosmic::Renderer, _theme: &cosmic::Theme, bounds: Rectangle, _cursor: mouse::Cursor) -> Vec<Geometry<cosmic::Renderer>> {
         let size = bounds.size();
-        vec![state.draw(renderer, size, self.clone(), |frame| {
-            let pal = &self.pal;
-            if self.pass == art::Pass::Under {
-                frame.fill(&art::rr(0.0, 0.0, size.width, size.height, 12.0), pal.content);
-                art::dots(frame, Rectangle::new(Point::ORIGIN, size), pal);
+        // Smooth edges: the whole table (both passes) as one image, on the
+        // Under canvas; the Over one is left empty.
+        if art::raster_available() {
+            if self.pass == art::Pass::Over {
+                return Vec::new();
             }
-            // The selected one last, so that its ring is not covered.
-            let mut order: Vec<&TableScreen> = self.screens.iter().collect();
-            order.sort_by_key(|s| s.selected);
-            for s in order {
-                let main = s.main && self.held_bar.is_none();
-                let screen = art::Screen { label: &s.label, sub: Some(&s.sub), num: s.num, main, state: s.state, selected: s.selected };
-                art::screen(frame, s.rect, &screen, pal, self.wall.as_ref(), self.pass);
-            }
-            if let Some(p) = self.held_bar.filter(|_| self.pass == art::Pass::Over) {
-                let w = 46.0;
-                let bar = art::rr(p.x - w / 2.0, p.y - 3.0, w, 6.0, 3.0);
-                frame.fill(&bar, if pal.dark { Color::from_rgb8(0x3A, 0x3D, 0x46) } else { Color::WHITE });
-                frame.stroke(&bar, Stroke::default().with_color(pal.accent).with_width(1.2));
-            }
-        })]
+            let key = Table { pass: art::Pass::Under, ..self.clone() };
+            return vec![state.1.draw(renderer, size, key, |frame, pass| self.paint(frame, size, pass))];
+        }
+        vec![state.0.draw(renderer, size, self.clone(), |frame| self.paint(frame, size, self.pass))]
     }
 }
 

@@ -1472,6 +1472,7 @@ struct Pick {
 #[derive(Default)]
 struct ArrangeState {
     drawn: Drawn<(Arrange, Hand)>,
+    raster: art::Raster<(Arrange, Hand)>,
 }
 
 /// Where everything is (canvas px).
@@ -2257,6 +2258,19 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for Arrange {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<cosmic::Renderer>> {
         let hand = self.hand.0.borrow().clone();
+        let size = bounds.size();
+        // Smooth edges: the whole scene (both passes) as one image, on the
+        // Under canvas; the Over one only takes the events.
+        if art::raster_available() {
+            if self.pass == Pass::Over {
+                return Vec::new();
+            }
+            let key = (Arrange { pass: Pass::Under, ..self.clone() }, hand.clone());
+            return vec![state.raster.draw(renderer, size, key, |frame, pass| match pass {
+                Pass::Under => self.paint_under(frame, size, hand.held.as_ref()),
+                Pass::Over => self.paint(frame, size, hand.held.as_ref(), &hand.pick),
+            })];
+        }
         let key = (self.clone(), hand.clone());
         vec![
             state
