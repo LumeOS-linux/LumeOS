@@ -1,0 +1,525 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>LumeOS · estúdio de animação · island</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+/* SF Pro is the theme's family (lume_ui::text); Inter only if it is missing. */
+:root{
+  --font: "SF Pro Text","SF Pro","Inter",system-ui,sans-serif;
+  --page:#0d0f14; --panel:#161922; --panel2:#1d212c; --ink:#eef1f7; --ink2:rgba(238,241,247,.64); --ink3:rgba(238,241,247,.40);
+  --line:rgba(255,255,255,.08); --accent:#FF6B63;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--page);color:var(--ink);font-family:var(--font);font-size:13px;-webkit-font-smoothing:antialiased}
+header.top{padding:18px 24px 8px;display:flex;flex-wrap:wrap;gap:14px 28px;align-items:flex-end}
+header.top h1{font-size:19px;margin:0;font-weight:650;letter-spacing:-.01em}
+header.top p{margin:4px 0 0;color:var(--ink2);max-width:860px;line-height:1.45}
+.bar-ctl{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 24px 14px;border-bottom:1px solid var(--line)}
+.seg{display:inline-flex;background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:3px;gap:2px}
+.seg button{all:unset;cursor:pointer;padding:5px 12px;border-radius:999px;color:var(--ink2);font-size:12px}
+.seg button.on{background:rgba(255,255,255,.14);color:var(--ink);font-weight:600}
+.btn{all:unset;cursor:pointer;padding:6px 14px;border-radius:999px;background:#fff;color:#07080c;font-weight:600;font-size:12px}
+.btn.ghost{background:var(--panel2);color:var(--ink);border:1px solid var(--line)}
+.lbl{color:var(--ink3);font-size:11px;margin-left:8px;text-transform:uppercase;letter-spacing:.06em}
+main{display:grid;grid-template-columns:repeat(auto-fill,minmax(600px,1fr));gap:18px;padding:18px 24px 40px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:18px;overflow:hidden;display:flex;flex-direction:column}
+.card-h{display:flex;align-items:center;gap:10px;padding:12px 14px 10px}
+.card-h .tag{font-weight:700;font-size:12px;background:rgba(255,255,255,.1);border-radius:7px;padding:2px 8px}
+.card-h h2{font-size:14px;margin:0;font-weight:650}
+.card-h .sub{color:var(--ink2);font-size:12px}
+.card-h .sp{flex:1}
+.warn{color:#f5b04a;font-size:11px;padding:0 14px 6px}
+.stats{display:flex;gap:14px;flex-wrap:wrap;padding:8px 14px;color:var(--ink2);font-size:11.5px;border-top:1px solid var(--line)}
+.stats b{color:var(--ink);font-weight:600}
+details.params{border-top:1px solid var(--line)}
+details.params summary{cursor:pointer;padding:9px 14px;color:var(--ink2);font-size:12px}
+.pgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px 10px;padding:4px 14px 12px}
+.pgrid label{display:flex;flex-direction:column;gap:3px;font-size:10.5px;color:var(--ink3)}
+.pgrid input{background:var(--panel2);border:1px solid var(--line);color:var(--ink);border-radius:7px;padding:4px 6px;font:12px ui-monospace,monospace;width:100%}
+.pgrid .grp{grid-column:1/-1;color:var(--ink2);font-size:11px;margin-top:4px;font-weight:600}
+pre.toml{margin:0 14px 12px;background:#0b0c10;border:1px solid var(--line);border-radius:10px;padding:10px;font:11.5px/1.45 ui-monospace,monospace;color:#cfd6e6;white-space:pre-wrap}
+
+/* ── The stage: a slice of the top of the screen, 1 CSS px = 1 logical px ── */
+.stage{position:relative;width:600px;height:330px;margin:0 auto;overflow:hidden;background:#20304a url(wall.jpg) center 18%/cover;}
+.stage.cap{margin:0}
+.topbar{position:absolute;left:5px;right:5px;top:5px;height:38px;border-radius:15px;
+  background:rgba(22,25,34,.42);border:0.5px solid rgba(255,255,255,.12);
+  backdrop-filter:blur(18px) saturate(1.4);-webkit-backdrop-filter:blur(18px) saturate(1.4)}
+.topbar .l,.topbar .r{position:absolute;top:0;height:38px;display:flex;align-items:center;gap:12px;color:rgba(255,255,255,.92);font-size:13px}
+.topbar .l{left:14px}.topbar .r{right:14px}
+.topbar .ws{display:flex;gap:5px}.topbar .ws i{width:7px;height:7px;border-radius:4px;background:rgba(255,255,255,.35)}.topbar .ws i.on{width:18px;background:#fff}
+.beside{position:absolute;top:5px;height:38px;display:flex;align-items:center;color:rgba(255,255,255,.88);font-size:12px;font-weight:600;gap:6px}
+.cap-shape{position:absolute;will-change:left,top,width,height}
+.clip{position:absolute;overflow:hidden}
+.pillc{position:absolute;display:flex;align-items:center;white-space:nowrap}
+.islc{position:absolute;transform-origin:50% 0}
+
+/* Island content, obsidian skin (Tokens::new, IslandSkin::Obsidian) */
+.isl{width:468px;color:#fff}
+.isl .hd{display:flex;align-items:center;gap:8px;padding:12px 14px 2px}
+.isl .track{display:flex;gap:2px;padding:3px;background:rgb(24.5,26,30);border:1px solid rgba(255,255,255,.075);border-radius:999px}
+.isl .tab{height:26px;padding:0 11px;display:flex;align-items:center;border-radius:999px;font-size:12px;color:rgba(255,255,255,.64)}
+.isl .tab.on{background:rgba(255,255,255,.16);color:#fff;font-weight:600}
+.isl .fill{flex:1}
+.isl .coll{width:28px;height:28px;border-radius:14px;background:rgb(24.5,26,30);display:grid;place-items:center;color:rgba(255,255,255,.64)}
+.isl .body{padding:10px 14px 14px}
+.card2{background:rgb(20,21,25);border:1px solid rgba(255,255,255,.075);border-radius:16px;padding:12px}
+.media{display:flex;gap:12px;align-items:center}
+.art{width:54px;height:54px;border-radius:11px;border:1px solid rgba(255,255,255,.11);background:linear-gradient(135deg,#e2483d,#7a1d17 70%);display:grid;place-items:center;font-size:22px}
+.mt{font-size:13px;font-weight:600}.ma{font-size:11px;color:rgba(255,255,255,.64);margin-top:2px}
+.scrub{margin-top:12px;height:4px;border-radius:2px;background:rgba(255,255,255,.10);position:relative}
+.scrub i{position:absolute;left:0;top:0;bottom:0;width:38%;border-radius:2px;background:#E04F45}
+.times{display:flex;justify-content:space-between;font-size:10px;color:rgba(255,255,255,.40);margin-top:5px}
+.trans{display:flex;justify-content:center;align-items:center;gap:22px;margin-top:8px}
+.trans .play{width:40px;height:40px;border-radius:20px;background:#fff;color:#07080c;display:grid;place-items:center;box-shadow:0 4px 14px rgba(0,0,0,.36)}
+.row2{display:flex;gap:8px;margin-top:10px}
+.chip{flex:1;height:30px;border-radius:999px;background:rgb(30,31.6,37);display:flex;align-items:center;justify-content:center;gap:6px;font-size:11px;color:rgba(255,255,255,.80)}
+.pomo{font-size:38px;font-weight:300;letter-spacing:.02em;text-align:center;padding:10px 0 4px}
+.shelfrow{display:flex;gap:8px}.file{flex:1;height:78px;border-radius:12px;background:rgb(30,31.6,37);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;font-size:10.5px;color:rgba(255,255,255,.7)}
+.file b{width:28px;height:34px;border-radius:5px;background:#60A5FA;display:block}
+/* the bar's pill content (compact_preview) */
+.mp,.hub{width:max-content}
+.mp{display:flex;align-items:center;gap:7px;padding:0 14px 0 13px;height:32px}
+.mp .a{width:19px;height:19px;border-radius:5px;background:#93251D;display:grid;place-items:center;font-size:10px}
+.mp .t{font-size:11px;font-weight:600}.mp .s{font-size:11px;color:rgba(255,255,255,.62)}
+.eq{display:flex;gap:2px;align-items:flex-end;height:11px}.eq i{width:2.5px;border-radius:1px;background:#FF6B63}
+.hub{font-size:11px;font-weight:600;color:rgba(255,255,255,.94);padding:0 12px}
+.ban{width:380px;display:flex;gap:11px;align-items:center;padding:12px 16px 12px 14px}
+.ban .ic{width:34px;height:34px;border-radius:9px;background:linear-gradient(#5ee077,#25b146);display:grid;place-items:center;font-size:17px}
+.ban .bt{font-size:13px;font-weight:600}.ban .bb{font-size:12px;color:rgba(255,255,255,.64);margin-top:1px}
+.oldban{position:absolute;width:400px;border-radius:20px;background:rgba(28,30,38,.86);border:1px solid rgba(255,255,255,.10);
+  backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);box-shadow:0 10px 30px rgba(0,0,0,.35)}
+.note{padding:0 24px 30px;color:var(--ink2);line-height:1.5;max-width:1100px}
+.note code{background:var(--panel2);padding:1px 5px;border-radius:5px}
+</style>
+</head>
+<body>
+<header class="top">
+  <div>
+    <h1>Island · estúdio de animação</h1>
+    <p>Cada quadro abaixo roda o <b>mesmo motor da lume-bar</b> (<code>island/morph.rs</code> portado linha a linha: molas a 1/240 s, os 5 canais, esticar com a velocidade, as dissoluções). Por isso cada variante já é um bloco de <code>tuning.toml</code>: o que você aprovar aqui é o que a barra faz, quadro a quadro. Escala 1:1 em pixels lógicos, ilha em <i>notch</i> com a pele Obsidian (a sua configuração).</p>
+  </div>
+</header>
+<div class="bar-ctl">
+  <span class="lbl">Cena</span>
+  <div class="seg" id="scenes"></div>
+  <span class="lbl">Velocidade</span>
+  <div class="seg" id="speeds"></div>
+  <button class="btn" id="playall">▶ Repetir todas</button>
+  <button class="btn ghost" id="loop">Loop: desligado</button>
+</div>
+<main id="grid"></main>
+<div class="note" id="note"></div>
+
+<!-- Content templates: measured once, then drawn by the morph -->
+<template id="t-live"><div class="isl">
+  <div class="hd"><div class="track"><div class="tab on">Now Playing</div><div class="tab">Shelf</div><div class="tab">Focus</div><div class="tab">Mirror</div></div><div class="fill"></div><div class="coll">⌃</div></div>
+  <div class="body"><div class="card2">
+    <div class="media"><div class="art">♪</div><div><div class="mt">Blinding Lights</div><div class="ma">The Weeknd · After Hours</div></div></div>
+    <div class="scrub"><i></i></div><div class="times"><span>1:16</span><span>3:20</span></div>
+    <div class="trans"><span>⏮</span><div class="play">❚❚</div><span>⏭</span></div>
+  </div>
+  <div class="row2"><div class="chip">🔈 Alto-falantes</div><div class="chip">☾ Não perturbe</div></div></div>
+</div></template>
+<template id="t-focus"><div class="isl" style="width:448px">
+  <div class="hd"><div class="track"><div class="tab">Now Playing</div><div class="tab">Shelf</div><div class="tab on">Focus</div><div class="tab">Mirror</div></div><div class="fill"></div><div class="coll">⌃</div></div>
+  <div class="body"><div class="card2"><div class="pomo">25:00</div><div class="row2"><div class="chip">▶ Iniciar</div><div class="chip">↺ Zerar</div></div></div></div>
+</div></template>
+<template id="t-shelf"><div class="isl">
+  <div class="hd"><div class="track"><div class="tab">Now Playing</div><div class="tab on">Shelf</div><div class="tab">Focus</div><div class="tab">Mirror</div></div><div class="fill"></div><div class="coll">⌃</div></div>
+  <div class="body"><div class="shelfrow"><div class="file"><b></b>relatorio.pdf</div><div class="file"><b style="background:#34d399"></b>planilha.xlsx</div><div class="file"><b style="background:#f59e0b"></b>foto.png</div></div></div>
+</div></template>
+<template id="t-ban"><div class="isl" style="width:380px"><div class="ban"><div class="ic">💬</div><div><div class="bt">Arthur</div><div class="bb">Subiu o deploy do KB, pode olhar?</div></div></div></div></template>
+<template id="t-mp"><div class="mp"><div class="a">♪</div><span class="t">Blinding Lights</span><span class="s">The Weeknd</span><div class="eq"><i style="height:5px"></i><i style="height:10px"></i><i style="height:7px"></i></div></div></template>
+<template id="t-hub"><div class="hub">Open Hub</div></template>
+
+<script>
+"use strict";
+/* ════════════════ The engine: apps/lume-bar/src/surfaces/island/morph.rs ════════════════ */
+const STEP = 1/240;                 // morph.rs STEP
+const CLOSE_AT_MOST = 0.620;        // s
+const SEEN = 2;
+const FAINT = 0.003;
+const WIDTH = 504, MAX_HEIGHT = 520, RADIUS = 26;   // island.rs
+const TAU = Math.PI*2;
+const clamp = (x,a,b)=>Math.min(b,Math.max(a,x));
+
+class Spring{
+  constructor(val,eps){this.val=val;this.vel=0;this.target=val;this.eps=eps}
+  head(t){this.target=t} land(){this.val=this.target;this.vel=0}
+  moving(){return Math.abs(this.val-this.target)>=this.eps[0]||Math.abs(this.vel)>=this.eps[1]}
+  step(dt,[k,c]){ if(dt<=0)return; const steps=Math.max(1,Math.ceil(dt/STEP)); const h=dt/steps;
+    for(let i=0;i<steps;i++){this.vel+=(k*(this.target-this.val)-c*this.vel)*h;this.val+=this.vel*h}
+    if(!this.moving())this.land(); }
+}
+const Drive={
+  spring(response,damping){const w=TAU/clamp(response,0.08,3);return{kind:'s',k:w*w,c:2*clamp(damping,0.1,3)*w}},
+  raw(k,c){return{kind:'s',k,c}},
+  curve(secs,bezier){return{kind:'c',secs,bezier}},
+  response(d){return d.kind==='s'&&d.k>0?[TAU/Math.sqrt(d.k),d.c/(2*Math.sqrt(d.k))]:null},
+};
+function bezier([x1,y1,x2,y2],x){ if(x<=0)return 0; if(x>=1)return 1;
+  const at=(a,b,t)=>{const u=1-t;return 3*u*u*t*a+3*u*t*t*b+t*t*t};
+  x1=clamp(x1,0,1);x2=clamp(x2,0,1);let lo=0,hi=1;
+  for(let i=0;i<24;i++){const m=.5*(lo+hi); if(at(x1,x2,m)<x)lo=m;else hi=m}
+  return at(y1,y2,.5*(lo+hi)); }
+
+/* tuning.toml's Section, over a plain object */
+class Section{
+  constructor(o){this.o=o||{}}
+  isEmpty(){return Object.keys(this.o).length===0}
+  has(k){return k in this.o}
+  num(k){const v=this.o[k];return typeof v==='number'?v:null}
+  f32(k,d){const v=this.num(k);return v===null?d:v}
+  nums(k,n){const v=this.o[k];return Array.isArray(v)&&v.length===n&&v.every(x=>typeof x==='number')?v.slice():null}
+  sub(k){const v=this.o[k];return new Section(v&&typeof v==='object'&&!Array.isArray(v)?v:{})}
+}
+const CHANNELS=['width','height','radius','top','progress'];
+class Phase{
+  constructor(drives,delays){this.drives=drives;this.delays=delays||[0,0,0,0,0]}
+  static springs(pairs){return new Phase(pairs.map(([k,c])=>Drive.raw(k,c)))}
+  clone(){return new Phase(this.drives.slice(),this.delays.slice())}
+  tuned(t){ if(t.isEmpty())return this; const self=this.clone();
+    const curve=t.nums('curve',4); const dm=t.num('duration_ms'); const secs=dm===null?null:clamp(dm,0,3000)/1000;
+    const [response,damping]=Drive.response(self.drives[0])||[0.35,1.0];
+    let all=null;
+    if(curve)all=Drive.curve(secs===null?0.3:secs,curve);
+    else if(secs!==null)all=Drive.curve(secs,[0.25,0.1,0.25,1.0]);
+    else if(t.has('response')||t.has('damping'))all=Drive.spring(t.f32('response',response),t.f32('damping',damping));
+    const sd=t.num('delay_ms'); const shapeDelay=sd===null?null:clamp(sd,0,2000)/1000;
+    CHANNELS.forEach((name,n)=>{
+      if(all)self.drives[n]=all;
+      if(n<4&&shapeDelay!==null)self.delays[n]=shapeDelay;
+      const rd=t.nums(name,2); if(rd)self.drives[n]=Drive.spring(rd[0],rd[1]);
+      const ms=t.num(name+'_duration_ms'); if(ms!==null)self.drives[n]=Drive.curve(clamp(ms,0,3000)/1000,curve||[0.25,0.1,0.25,1.0]);
+      const dl=t.num(name+'_delay_ms'); if(dl!==null)self.delays[n]=clamp(dl,0,2000)/1000;
+    });
+    return self; }
+}
+/* Feel::of(IslandPhysics::Ios): the code's own */
+function feelOf(){return{
+  open:Phase.springs([[265,21.5],[230,20.2],[250,22],[265,22.5],[290,25]]),
+  close:Phase.springs([[205,19.2],[245,21.4],[215,20.4],[225,20.6],[310,26.5]]),
+  close_dormant:Phase.springs([[210,26],[220,27.5],[220,27.5],[215,27],[260,27.5]]),
+  stretch:1,pill_out:0.42,content_in:[0.36,1.0],content_scale:1,content_rise:0,close_at_most:CLOSE_AT_MOST}}
+function feelTuned(obj){ const t=new Section(obj); const f=feelOf(); if(t.isEmpty())return f;
+  f.stretch=clamp(t.f32('stretch',f.stretch),0,6);
+  f.pill_out=clamp(t.f32('pill_out',f.pill_out),0.05,1);
+  const ci=t.nums('content_in',2); if(ci){const a=clamp(ci[0],0,0.95);f.content_in=[a,clamp(ci[1],a+0.05,1)]}
+  f.content_scale=clamp(t.f32('content_scale',f.content_scale),0.5,1.5);
+  f.content_rise=clamp(t.f32('content_rise',f.content_rise),-80,80);
+  const cm=t.num('close_at_most_ms'); if(cm!==null)f.close_at_most=clamp(cm,100,3000)/1000;
+  const close=t.sub('close'),dormant=t.sub('close_dormant');
+  f.open=f.open.tuned(t.sub('open'));
+  f.close_dormant=f.close_dormant.tuned(dormant.isEmpty()?close:dormant);
+  f.close=f.close.tuned(close);
+  return f; }
+
+class Channel{
+  constructor(val,eps){this.s=new Spring(val,eps);this.tween=null;this.hold=0}
+  val(){return this.s.val}
+  head(t){if(this.s.target!==t){this.s.head(t);this.tween=null}}
+  wait(secs){this.hold=this.s.moving()?secs:0}
+  land(){this.s.land();this.tween=null;this.hold=0}
+  moving(){return this.s.moving()}
+  step(dt,drive){
+    if(this.hold>0){const w=Math.min(this.hold,dt);this.hold-=w;dt-=w;if(dt<=0)return}
+    if(drive.kind==='s'){this.tween=null;this.s.step(dt,[drive.k,drive.c])}
+    else{ if(!this.s.moving()){this.land();return}
+      const [from,t0]=this.tween||[this.s.val,0]; const t=t0+dt;
+      const k=drive.secs<=0?1:bezier(drive.bezier,t/drive.secs); const v=from+(this.s.target-from)*k;
+      this.s.vel=(v-this.s.val)/dt;this.s.val=v;this.tween=[from,t]; if(t>=drive.secs)this.land(); }
+  }
+}
+class Morph{
+  /* Morph::open(pill, w, y, physics, feel, animated); the warm-up is the compositor's, not drawn here */
+  constructor(pill,w,y,feel){
+    const px=[0.05,0.08];
+    this.w=new Channel(pill.w,px);this.h=new Channel(pill.h,px);this.r=new Channel(pill.r,[0.04,0.08]);
+    this.y=new Channel(pill.y,[0.04,0.08]);this.dx=new Channel(pill.dx||0,px);this.p=new Channel(0,[0.002,0.006]);
+    this.feel=feel;this.stage='open';this.since=null;this.frames=0;this.reopen(w,y);
+  }
+  chans(){return[this.w,this.h,this.r,this.y,this.dx,this.p]}
+  reopen(w,y){this.stage='open';this.w.head(w);this.r.head(RADIUS);this.y.head(y);this.dx.head(0);this.p.head(1);this.wait()}
+  wait(){const d=this.phase().delays;[this.w,this.h,this.r,this.y,this.p].forEach((c,i)=>c.wait(d[i]));this.dx.wait(d[0])}
+  close(pill){this.stage='closing';this.since=null;this.w.head(pill.w);this.h.head(pill.h);this.r.head(pill.r);this.y.head(pill.y);this.dx.head(pill.dx||0);this.p.head(0);this.wait()}
+  isMoving(){return this.stage==='open'?(this.travelling()||this.frames<SEEN):this.stage==='closing'}
+  travelling(){return this.chans().some(c=>c.moving())}
+  land(){this.chans().forEach(c=>c.land())}
+  phase(){return this.stage==='open'?this.feel.open:(this.h.s.target<=9?this.feel.close_dormant:this.feel.close)}
+  /* advance(now, content): `now` in seconds, frames one refresh apart (FrameClock) */
+  advance(now,dt,content){
+    if(this.stage==='closed')return null;
+    this.frames++;
+    if(this.stage==='open')this.h.head(content);
+    const travelling=this.travelling(); let told=null;
+    if(travelling){const [w,h,r,y,p]=this.phase().drives;this.w.step(dt,w);this.h.step(dt,h);this.r.step(dt,r);this.y.step(dt,y);this.dx.step(dt,w);this.p.step(dt,p)}
+    if(this.stage==='closing'){ if(this.since===null)this.since=now;
+      if(this.arrived()||now-this.since>this.feel.close_at_most){this.land();this.stage='closed';told='collapsed'} }
+    else if(this.frames===SEEN)told='seen';
+    else if(travelling&&!this.travelling())told='settled';
+    return told;
+  }
+  arrived(){const near=(c,by)=>Math.abs(c.s.val-c.s.target)<by;
+    return near(this.w,.6)&&near(this.h,.5)&&near(this.y,.5)&&Math.abs(this.w.s.vel)<5&&Math.abs(this.h.s.vel)<5&&this.p.val()<.02}
+  shape(content){const p=clamp(this.p.val(),0,1),k=this.feel.stretch;
+    const st=(v,by,most)=>1+clamp(v*by*k*p,-most*k,most*k);
+    return{w:clamp(this.w.val()*st(this.w.s.vel,0.000024,0.024),44,WIDTH),
+      h:clamp(this.h.val()*st(this.h.s.vel,0.000028,0.026),6,MAX_HEIGHT),
+      r:clamp(this.r.val(),3,28),y:clamp(this.y.val(),0,20),dx:this.dx.val(),p}}
+  fades(){const p=clamp(this.p.val(),0,1),out=this.feel.pill_out;const pill=clamp((out-p)/out,0,1);
+    const [a,b]=this.feel.content_in;const isl=clamp((p-a)/(b-a),0,1);
+    if(this.stage==='open')return[pill,Math.max(isl,FAINT)];
+    if(this.stage==='closing')return[Math.max(pill,FAINT),isl];
+    return[pill,isl]}
+  beside(){return clamp((0.72-clamp(this.p.val(),0,1))/0.47,0,1)}
+  content(){const [a,b]=this.feel.content_in;const shown=clamp((clamp(this.p.val(),0,1)-a)/(b-a),0,1);
+    return[this.feel.content_scale+(1-this.feel.content_scale)*shown,this.feel.content_rise*(1-shown)]}
+}
+/* idle_pill.rs: the dormant handle waking under the pointer */
+const WAKE=[280,27],SLEEP=[240,26.5];
+
+/* ════════════════ Variants: each one is a [island] block of tuning.toml ════════════════ */
+const VARIANTS=[
+  {id:'atual',tag:'Hoje',name:'Atual (código)',sub:'Física "ios" aprovada antes (ζ ≈ 0,66): chega rápido, passa do alvo 3–5 % e assenta devagar; fecha com um vaivém no fim (0,5–0,6 s).',
+   readonly:true,t:{}},
+  {id:'A',tag:'A',name:'iPhone',sub:'Mola da Dynamic Island (ζ 0,82): abre com um passo além quase invisível, o conteúdo cresce de 90 %, fecha firme.',
+   warn:'Passa do ponto 0,4 % (2 px) ao abrir. A regra «sem quique» vale como padrão; aqui a escolha é sua.',
+   t:{stretch:1.6,pill_out:0.30,content_in:[0.38,0.90],content_scale:0.90,content_rise:0,
+      open:{response:0.40,damping:0.82,progress:[0.34,1.0]},
+      close:{response:0.32,damping:0.95,progress:[0.22,1.0]},
+      close_dormant:{response:0.30,damping:1.0,progress:[0.22,1.0]},
+      pill:{response:0.36,damping:0.82}}},
+  {id:'B',tag:'B',name:'macOS firme',sub:'Sem passar do ponto (ζ = 1), mais curta; conteúdo sobe 6 px e cresce de 97 %.',
+   t:{stretch:0,pill_out:0.35,content_in:[0.30,0.85],content_scale:0.97,content_rise:6,
+      open:{response:0.28,damping:1.0,height:[0.30,1.0],progress:[0.26,1.0]},
+      close:{response:0.24,damping:1.0,progress:[0.20,1.0]},
+      pill:{response:0.26,damping:1.0}}},
+  {id:'C',tag:'C',name:'Líquido',sub:'Alarga primeiro e depois desce (altura 30 ms atrás), estica com a velocidade; fecha encolhendo a altura antes da largura.',
+   warn:'Passa do ponto 0,2 % (1 px) ao abrir.',
+   t:{stretch:2.4,pill_out:0.28,content_in:[0.42,0.92],content_scale:0.94,content_rise:8,
+      open:{response:0.38,damping:0.86,height:[0.44,0.86],height_delay_ms:30,progress:[0.38,1.0]},
+      close:{response:0.30,damping:1.0,width_delay_ms:45,progress:[0.22,1.0]},
+      pill:{response:0.40,damping:0.84}}},
+];
+
+/* ════════════════ Scenes ════════════════ */
+const MEDIA_PILL={w:224,h:32,r:14,y:0,dx:0};      // the bar's pill with media (notch: bottom radius 14)
+const DORMANT={w:54,h:8,r:7,y:0,dx:0};            // Pill::dormant(notch)
+const AWAKE={w:94,h:24,r:12,y:0,dx:0};            // IdlePill woken (notch)
+const SCENES=[
+  {id:'abrir',name:'Abrir e fechar',hint:'Clique na pílula com mídia: abre, fica 1,5 s, fecha.',
+   from:'media',steps:[[0,'open','live'],[1500,'close']]},
+  {id:'aba',name:'Trocar de aba',hint:'Aberta: Now Playing → Focus (448 px) → Shelf → fecha.',
+   from:'media',steps:[[0,'open','live'],[1100,'tab','focus'],[2200,'tab','shelf'],[3300,'close']]},
+  {id:'ociosa',name:'Da alça ociosa',hint:'Ponteiro acorda a alça, clique abre o Shelf, fecha de volta à alça.',
+   from:'dormant',steps:[[0,'wake'],[420,'open','shelf'],[1900,'close']]},
+  {id:'midia',name:'Mídia começa/termina',hint:'Hoje a pílula troca seca. Proposta: a alça vira a pílula de mídia por mola, e volta.',
+   from:'dormant',steps:[[0,'media-on'],[1500,'media-off']]},
+  {id:'aviso',name:'Aviso (ideia nova)',hint:'Hoje: cartão separado abaixo da ilha. Ideia: a própria ilha vira o aviso e volta à pílula.',
+   from:'media',steps:[[0,'notify'],[2600,'notify-end']]},
+];
+const HZ=60, PERIOD=1/HZ;
+
+/* ════════════════ Build the page ════════════════ */
+const $=s=>document.querySelector(s);
+const params=new URLSearchParams(location.search);
+const CAPTURE=params.has('cap');
+let scene=SCENES.find(s=>s.id===params.get('s'))||SCENES[0];
+let speed=1, loop=false;
+const heights={};
+function measure(){ // content heights, as the island lays them out
+  const box=document.createElement('div');box.style.cssText='position:absolute;left:-9999px;top:0';document.body.appendChild(box);
+  for(const id of['live','focus','shelf','ban','mp','hub']){const n=$('#t-'+id).content.firstElementChild.cloneNode(true);box.appendChild(n);heights[id]={w:n.offsetWidth,h:n.offsetHeight};}
+  box.remove(); MEDIA_PILL.w=Math.round(heights.mp.w); }
+const WIDTHS={live:468,shelf:468,focus:448,ban:380};
+
+function stageDom(){
+  const st=document.createElement('div');st.className='stage'+(CAPTURE?' cap':'');
+  st.innerHTML=`<div class="topbar"><div class="l"><b style="font-weight:700"></b><div class="ws"><i class="on"></i><i></i><i></i></div></div>
+   <div class="r"><span>⌁</span><span>🔋 84%</span><span style="font-weight:600">08:52</span></div></div>
+   <div class="beside bl">Files</div><div class="beside br">27°</div>
+   <div class="oldban" style="display:none"></div>
+   <div class="cap-shape"></div><div class="clip"><div class="pillc"></div><div class="islc"></div></div>`;
+  return st; }
+
+class Player{
+  constructor(v,host){this.v=v;this.st=stageDom();host.appendChild(this.st);
+    this.el={shape:this.st.querySelector('.cap-shape'),clip:this.st.querySelector('.clip'),pill:this.st.querySelector('.pillc'),
+      isl:this.st.querySelector('.islc'),bl:this.st.querySelector('.bl'),br:this.st.querySelector('.br'),old:this.st.querySelector('.oldban')};
+    this.old=this.st.querySelector('.oldban');this.reset();}
+  feel(){return feelTuned(this.v.t)}
+  reset(){ // the scene's first frame
+    this.t=0;this.frame=0;this.stepIdx=0;this.morph=null;this.wake=null;this.oldBan=null;
+    this.pillKind=scene.from==='media'?'mp':null;this.islKind=null;this.pillMorph=null;
+    this.rest=scene.from==='media'?MEDIA_PILL:DORMANT;this.done=false;this.lastAct=0; }
+  setContent(el,kind){ if(el.dataset.kind===kind)return; el.dataset.kind=kind||''; el.innerHTML='';
+    if(kind)el.appendChild($('#t-'+kind).content.firstElementChild.cloneNode(true)); }
+  act([at,what,arg]){
+    const f=this.feel(), V=this.v.id==='atual';
+    if(what==='open'){this.islKind=arg;const from=this.wake?{...AWAKE,w:AWAKE.w,r:12,h:24}:this.rest;
+      this.pillKind=this.wake?'hub':this.pillKind;this.wake=null;
+      this.morph=new Morph(from,WIDTHS[arg],0,f);this.closeTo=this.rest;}
+    else if(what==='tab'){this.islKind=arg;this.morph.reopen(WIDTHS[arg],0);}
+    else if(what==='close'){this.morph.close(this.closeTo); if(this.pillKind==='hub')this.pillKind=null;}
+    else if(what==='wake'){this.wake=new Spring(0,[0.003,0.02]);this.wake.head(1);}
+    else if(what==='media-on'||what==='media-off'){
+      const on=what==='media-on';
+      if(V){this.rest=on?MEDIA_PILL:DORMANT;this.pillKind=on?'mp':null;this.morph=null;return}
+      // Proposal: the pill grows out of the handle with [island.pill]'s spring, the media fading in.
+      const pf=feelOf(); const ps=new Section(this.v.t.pill||{});
+      const drv=Drive.spring(ps.f32('response',0.4),ps.f32('damping',1));
+      pf.open=new Phase([drv,drv,drv,drv,Drive.spring(ps.f32('response',0.4)*0.8,1)]);
+      pf.close_dormant=pf.open; pf.close=pf.open; pf.stretch=f.stretch*0.5; pf.pill_out=0.3; pf.content_in=[0.45,1.0];
+      if(on){this.islKind='mp';this.pillKind=null;this.morph=new Morph(DORMANT,MEDIA_PILL.w,0,pf);this.morph.r.head(MEDIA_PILL.r);this.morph.r.wait(0);this.pillMorph=true;this.contentH=MEDIA_PILL.h}
+      else{this.morph.close(DORMANT);}
+    }
+    else if(what==='notify'){
+      if(V){this.oldBan={born:this.t,exit:null};return}
+      this.islKind='ban';this.morph=new Morph(MEDIA_PILL,WIDTHS.ban,0,f);this.closeTo=MEDIA_PILL;}
+    else if(what==='notify-end'){ if(V){this.oldBan.exit=this.t;return} this.morph.close(MEDIA_PILL);}
+  }
+  /* one display frame */
+  tick(){
+    this.frame++; this.t=this.frame*PERIOD*1000;
+    while(this.stepIdx<scene.steps.length&&scene.steps[this.stepIdx][0]<=this.t-PERIOD*1000+1e-6){this.act(scene.steps[this.stepIdx]);this.lastAct=this.t;this.stepIdx++;}
+    if(this.wake){this.wake.step(PERIOD,this.wake.target?WAKE:SLEEP)}
+    if(this.morph){const ch=this.islKind==='mp'?MEDIA_PILL.h:heights[this.islKind].h;
+      const told=this.morph.advance(this.t/1000,PERIOD,ch);
+      if(told==='collapsed'){ if(this.pillMorph){this.pillKind=this.morph.h.s.target<=9?null:'mp';if(!this.pillKind)this.rest=DORMANT;this.pillMorph=false}
+        else if(this.islKind==='mp'){} this.morph=null;this.islKind=null; if(this.rest===DORMANT&&scene.id!=='midia')this.pillKind=null;}
+    }
+    const busy=this.stepIdx<scene.steps.length||(this.morph&&this.morph.isMoving())||(this.wake&&this.wake.moving())||
+      (this.oldBan&&(this.oldBan.exit===null||this.t-this.oldBan.exit<200));
+    if(!busy&&this.t-this.lastAct>300)this.done=true;
+    this.draw();
+  }
+  draw(){
+    const W=600, cx=W/2, E=this.el;
+    let shape, fp=1, fi=0, scale=1, rise=0, beside=1, live=!!this.pillKind||!!this.morph;
+    if(this.morph){const ch=this.islKind==='mp'?MEDIA_PILL.h:heights[this.islKind].h;shape=this.morph.shape(ch);[fp,fi]=this.morph.fades();[scale,rise]=this.morph.content();beside=this.pillMorph?1:this.morph.beside();
+      if(this.pillMorph){live=true}}
+    else if(this.wake){const l=clamp(this.wake.val,0,1);shape={w:54+40*l,h:8+16*l,r:7+5*l,y:0,dx:0,p:0};fp=clamp((l-.35)/.65,0,1);this.pillKind='hub';live=false}
+    else {const r=this.rest;shape={...r,p:0};live=!!this.pillKind}
+    const sx=cx+shape.dx-shape.w/2, sy=shape.y;
+    // Coat::at (obsidian, notch)
+    const p=shape.p; const amb=this.islKind==='live'?fi:0;
+    const bg=`rgb(${(0.020+0.012*amb)*255},${0.024*255},${(0.035+0.002*amb)*255})`;
+    const pa=live?0.22:0, py=live?0.5:0, pb=live?3.5:0;
+    let sa=pa+(0.5-pa)*p, sy2=py+(14-py)*p, sb=pb+(30-pb)*p;
+    if(this.pillMorph){sa=0.22*p;sy2=0.5*p;sb=3.5*p}
+    if(this.wake&&!this.morph){const l=clamp(this.wake.val,0,1);sa=0.18*l;sy2=l;sb=5*l}
+    const s=E.shape.style; s.left=sx+'px';s.top=sy+'px';s.width=shape.w+'px';s.height=shape.h+'px';s.background=bg;
+    s.borderRadius=`0 0 ${shape.r}px ${shape.r}px`; s.boxShadow=`0 ${sy2}px ${sb}px rgba(0,0,0,${sa})`;
+    const c=E.clip.style; c.left=sx+'px';c.top=sy+'px';c.width=shape.w+'px';c.height=shape.h+'px';
+    // the pill's content, in the middle of the capsule
+    this.setContent(E.pill,fp>0?this.pillKind:null);
+    if(E.pill.firstElementChild){const k=E.pill.dataset.kind, hh=heights[k];E.pill.style.left=(shape.w/2-hh.w/2)+'px';E.pill.style.top=(shape.h/2-hh.h/2)+'px';E.pill.style.opacity=fp}
+    // the island's content, hanging from the capsule's top
+    this.setContent(E.isl,fi>0?this.islKind:null);
+    if(E.isl.firstElementChild){const ow=this.islKind==='mp'?heights.mp.w:WIDTHS[this.islKind];
+      const ox=shape.w/2-ow/2; const oy=this.islKind==='mp'?(shape.h/2-heights.mp.h/2):0;
+      E.isl.style.width=ow+'px';E.isl.style.left='0px';E.isl.style.top='0px';E.isl.style.opacity=fi;
+      E.isl.style.transform=`translate(${ox}px,${oy+rise}px) scale(${scale})`;}
+    // what sits beside the pill
+    const bw=(this.morph&&!this.pillMorph)?(this.closeTo||this.rest).w:shape.w;
+    E.bl.style.left=(cx-bw/2-58)+'px';E.br.style.left=(cx+bw/2+22)+'px';E.bl.style.opacity=E.br.style.opacity=beside;
+    // today's notification: a separate card under the island (island_toasts.rs: OutQuint in, InQuad out)
+    if(this.oldBan){const o=this.oldBan;let a,dy;
+      if(o.exit===null){const q=clamp((this.t-o.born)/180,0,1);a=1-Math.pow(1-q,5);dy=-8*(1-a)}
+      else{const q=clamp((this.t-o.exit)/130,0,1);a=1-q*q;dy=-8*(1-a)}
+      const ob=E.old;ob.style.display=a>0?'block':'none';ob.style.left=(cx-200)+'px';ob.style.top=(38+6+dy)+'px';ob.style.opacity=a;
+      if(!ob.firstChild)ob.appendChild($('#t-ban').content.firstElementChild.cloneNode(true));}
+    else E.old.style.display='none';
+  }
+}
+
+/* Numbers of a variant, run offline at 60 Hz: open from the media pill to Now Playing */
+function stats(v){
+  const f=feelTuned(v.t), ch=heights.live.h, m=new Morph(MEDIA_PILL,468,0,f);
+  let t=0,maxW=0,full=null,settle=null,t90=null;
+  for(let n=1;n<600;n++){t=n*PERIOD;const told=m.advance(t,PERIOD,ch);const s=m.shape(ch);maxW=Math.max(maxW,s.w);if(t90===null&&s.w>=MEDIA_PILL.w+0.9*(468-MEDIA_PILL.w))t90=t;
+    if(full===null&&m.fades()[1]>=0.999)full=t; if(told==='settled'){settle=t;break}}
+  // to within a pixel of rest
+  const m2=new Morph(MEDIA_PILL,468,0,f);let px=null;for(let n=1;n<600;n++){m2.advance(n*PERIOD,PERIOD,ch);const s=m2.shape(ch);
+    if(Math.abs(s.w-468)>1||Math.abs(s.h-ch)>1)px=null;else if(px===null)px=n*PERIOD; if(!m2.isMoving())break}
+  const mc=new Morph(MEDIA_PILL,468,0,f);for(let n=1;n<600&&mc.isMoving();n++)mc.advance(n*PERIOD,PERIOD,ch);
+  mc.close(MEDIA_PILL);let closeT=null;for(let n=1;n<600;n++){if(mc.advance(n*PERIOD,PERIOD,ch)==='collapsed'){closeT=n*PERIOD;break}}
+  return{t90:t90&&Math.round(t90*1000),px:px&&Math.round(px*1000),settle:settle&&Math.round(settle*1000),full:full&&Math.round(full*1000),over:((maxW-468)/468*100),closeT:closeT&&Math.round(closeT*1000)}}
+
+function toml(v){
+  const t=v.t; if(v.readonly)return'# sem [island]: vale o padrão do código (physics = "ios")';
+  const fmt=x=>Array.isArray(x)?'['+x.map(fmt).join(', ')+']':(Number.isInteger(x)?String(x):String(+x.toFixed(3)));
+  let out='[island]\n'; const subs=[];
+  for(const[k,x]of Object.entries(t)){if(x&&typeof x==='object'&&!Array.isArray(x))subs.push([k,x]);else out+=`${k} = ${fmt(x)}\n`}
+  for(const[k,o]of subs){out+=`\n[island.${k}]\n`;for(const[a,b]of Object.entries(o))out+=`${a} = ${fmt(b)}\n`}
+  return out.trimEnd();}
+
+const FIELDS=[['Abrir','open',['response','damping','height','height_delay_ms','progress']],
+  ['Fechar','close',['response','damping','progress','width_delay_ms']],
+  ['Forma e conteúdo',null,['stretch','pill_out','content_in','content_scale','content_rise']],
+  ['Pílula de mídia (cena 4)','pill',['response','damping']]];
+
+const players=[];
+function build(){
+  const grid=$('#grid');grid.innerHTML='';players.length=0;
+  for(const v of VARIANTS){
+    const card=document.createElement('section');card.className='card';
+    card.innerHTML=`<div class="card-h"><span class="tag">${v.tag}</span><h2>${v.name}</h2><span class="sp"></span><button class="btn ghost rp">▶ Repetir</button></div>
+      <div class="card-h" style="padding-top:0"><span class="sub">${v.sub}</span></div>${v.warn?`<div class="warn">⚠ ${v.warn}</div>`:''}<div class="host"></div><div class="stats"></div>
+      <details class="params"><summary>Parâmetros e tuning.toml</summary><div class="pgrid"></div><pre class="toml"></pre></details>`;
+    grid.appendChild(card);
+    const pl=new Player(v,card.querySelector('.host'));players.push(pl);
+    card.querySelector('.rp').onclick=()=>{pl.reset();pl.start=performance.now();pl.running=true};
+    const refresh=()=>{const s=stats(v);card.querySelector('.stats').innerHTML=
+      `<span>abre 90 %: <b>${s.t90} ms</b></span><span>para (±1 px): <b>${s.px} ms</b></span><span>conteúdo inteiro: <b>${s.full} ms</b></span><span>passa do alvo: <b>${s.over.toFixed(1)} %</b></span><span>fecha: <b>${s.closeT} ms</b></span>`;
+      card.querySelector('.toml').textContent=toml(v);};
+    const pg=card.querySelector('.pgrid');
+    if(v.readonly){const f=feelOf();const [r,d]=Drive.response(f.open.drives[0]);const [r2,d2]=Drive.response(f.close.drives[0]);
+      pg.innerHTML=`<div class="grp">Molas do código (largura): abrir resposta ${r.toFixed(3)} s, ζ ${d.toFixed(2)} · fechar ${r2.toFixed(3)} s, ζ ${d2.toFixed(2)} · esticar 1 · pill_out 0,42 · content_in [0,36 1]</div>`;}
+    else for(const[title,sub,keys]of FIELDS){const g=document.createElement('div');g.className='grp';g.textContent=title;pg.appendChild(g);
+      for(const k of keys){const obj=sub?(v.t[sub]=v.t[sub]||{}):v.t;const lab=document.createElement('label');
+        lab.innerHTML=`${k}<input>`;const inp=lab.querySelector('input');const val=obj[k];inp.value=val===undefined?'':Array.isArray(val)?val.join(', '):val;
+        inp.placeholder='—';inp.onchange=()=>{const s=inp.value.trim();if(!s)delete obj[k];else{const a=s.split(/[ ,]+/).map(Number);if(a.every(x=>!isNaN(x)))obj[k]=a.length===1?a[0]:a}
+          refresh();pl.reset();pl.start=performance.now();pl.running=true};pg.appendChild(lab)}}
+    refresh();
+  }
+}
+function playAll(){const now=performance.now();players.forEach(p=>{p.reset();p.start=now;p.running=true})}
+function frame(now){
+  for(const p of players){ if(!p.running)continue;
+    const due=Math.floor((now-p.start)*speed/1000/PERIOD);
+    let n=0; while(p.frame<due&&!p.done&&n++<20)p.tick();
+    if(p.done){p.running=false; if(loop)setTimeout(()=>{if(loop){p.reset();p.start=performance.now();p.running=true}},700)} }
+  requestAnimationFrame(frame);}
+
+/* Capture: ?cap&v=A&s=abrir&t=250 draws the one stage at that very frame, for the pixel comparison */
+function capture(){
+  for(const n of document.querySelectorAll('header.top,.bar-ctl,main,.note'))n.style.display='none';document.body.style.background='#000';
+  const v=VARIANTS.find(x=>x.id===params.get('v'))||VARIANTS[0];
+  if(params.has('tuning'))try{v.t=JSON.parse(params.get('tuning'))}catch(e){}
+  const host=document.createElement('div');document.body.appendChild(host);
+  const pl=new Player(v,host);const upto=Math.round((+params.get('t')||0)/1000/PERIOD);
+  for(let i=0;i<upto&&!pl.done;i++)pl.tick();
+  pl.draw();
+  window.__shape=pl.morph?pl.morph.shape(pl.islKind==='mp'?MEDIA_PILL.h:heights[pl.islKind].h):null;
+  document.title='ready';}
+
+function init(){
+  measure();
+  if(CAPTURE){capture();return}
+  const sc=$('#scenes');for(const s of SCENES){const b=document.createElement('button');b.textContent=s.name;b.className=s===scene?'on':'';
+    b.onclick=()=>{scene=s;[...sc.children].forEach(x=>x.className='');b.className='on';$('#note').innerHTML=s.hint;playAll()};sc.appendChild(b)}
+  const sp=$('#speeds');for(const[x,l]of[[1,'1×'],[0.5,'½×'],[0.25,'¼×'],[0.1,'⅒×']]){const b=document.createElement('button');b.textContent=l;b.className=x===1?'on':'';
+    b.onclick=()=>{speed=x;[...sp.children].forEach(y=>y.className='');b.className='on';playAll()};sp.appendChild(b)}
+  $('#playall').onclick=playAll;
+  $('#loop').onclick=()=>{loop=!loop;$('#loop').textContent='Loop: '+(loop?'ligado':'desligado');if(loop)playAll()};
+  $('#note').innerHTML=scene.hint;
+  build();players.forEach(p=>p.draw());requestAnimationFrame(frame);setTimeout(playAll,400);
+}
+document.fonts.ready.then(init);
+</script>
+</body>
+</html>
