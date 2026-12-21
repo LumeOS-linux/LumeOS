@@ -70,6 +70,9 @@ const MAX_CONNECTIONS: usize = 8;
 /// A reader that takes nothing for this long is dropped.
 const WRITE_STALL: Duration = Duration::from_secs(30);
 const MAX_LINE: usize = 4096;
+/// A catcher's offer is one line: up to [`crate::bring::MAX_FILES`] names
+/// (255 chars each, JSON-escaped) and their types.
+const MAX_OFFER_LINE: usize = 128 * 1024;
 
 /// A file larger than this (or a folder holding more) is not carried.
 pub const MAX_FILE: u64 = 4 << 30;
@@ -204,7 +207,7 @@ pub fn safe_name(name: &str) -> String {
         s.remove(0);
     }
     if s.trim().is_empty() {
-        s = "arquivo".into();
+        s = "file".into();
     }
     while s.len() > 200 {
         s.pop();
@@ -802,8 +805,14 @@ impl Bridge {
                 let (inbox, file, limit) = {
                     let mut c = catch.lock().unwrap();
                     let inbox = c.inbox.clone().ok_or("nothing offered")?;
-                    if index >= c.offered.len() || c.busy[index] || c.done[index] {
+                    if index >= c.offered.len() || c.done[index] {
                         return Err("file not expected".into());
+                    }
+                    // One at a time: what is left of the drop is known
+                    // exactly before each file (parallel sends would each
+                    // get the whole remainder).
+                    if c.busy.iter().any(|b| *b) {
+                        return Err("one file at a time".into());
                     }
                     let limit = crate::bring::limit_of(&c.offered[index], c.left);
                     let file = inbox.create_file(index).map_err(|e| e.to_string())?;
@@ -871,7 +880,7 @@ impl Bridge {
                 loop {
                     tokio::select! {
                         () = &mut end => break,
-                        line = read_line(&mut r) => {
+                        line = read_line_max(&mut r, if catch.is_some() { MAX_OFFER_LINE } else { MAX_LINE }) => {
                             let Ok(line) = line else { break };
                             let e = match serde_json::from_str::<FromApk>(&line) {
                                 Ok(FromApk::Ready) => ApkEvent::Ready,
@@ -977,8 +986,15 @@ fn take_offer(
 }
 
 async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(r: &mut R) -> Result<String, String> {
+    read_line_max(r, MAX_LINE).await
+}
+
+async fn read_line_max<R: tokio::io::AsyncBufRead + Unpin>(
+    r: &mut R,
+    max: usize,
+) -> Result<String, String> {
     let mut buf = Vec::new();
-    let mut limited = r.take(MAX_LINE as u64);
+    let mut limited = r.take(max as u64);
     let n = limited
         .read_until(b'\n', &mut buf)
         .await
@@ -1251,7 +1267,7 @@ mod tests {
     fn names_are_made_safe_for_the_device() {
         assert_eq!(safe_name("Relatório: final?.pdf"), "Relatório_ final_.pdf");
         assert_eq!(safe_name(".bashrc"), "bashrc");
-        assert_eq!(safe_name("..."), "arquivo");
+        assert_eq!(safe_name("..."), "file");
         assert_eq!(safe_name("a\nb"), "a_b");
         assert!(safe_name(&"é".repeat(300)).len() <= 200);
     }
@@ -1515,7 +1531,7 @@ mod tests {
             "/sys/kernel/mm/transparent_hugepage/enabled".into(),
             "/dev/null".into(),
         ] {
-            assert!(describe(&[bad.clone()]).is_empty(), "{bad} was carried");
+            assert!(describe(std::slice::from_ref(&bad)).is_empty(), "{bad} was carried");
         }
 
         // Sizes: one file over the cap; the drag stops adding at the total.
