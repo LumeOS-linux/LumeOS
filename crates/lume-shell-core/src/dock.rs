@@ -933,7 +933,32 @@ pub fn glass(pinned: usize, others: usize, room: f32, icon: f32, x: f32) -> Vec<
 
 /// [`glass`] over icons in groups ([`layout_groups`]).
 pub fn glass_groups(groups: &[usize], room: f32, icon: f32, x: f32) -> Vec<f32> {
-    glass_over(&layout_groups(groups, room, icon, MAGNIFY, 1.0, None), x)
+    (0..groups.iter().sum()).map(|i| glass_at(groups, room, icon, x, i)).collect()
+}
+
+/// [`glass_groups`] over icon `i` alone, the pointer at `x`: where its centre
+/// rests is worked out on its own, nothing allocated, for what is asked of
+/// every icon on every frame under the pointer. 0 past the last icon.
+pub fn glass_at(groups: &[usize], room: f32, icon: f32, x: f32, i: usize) -> f32 {
+    let n: usize = groups.iter().sum();
+    if i >= n {
+        return 0.0;
+    }
+    // The separators: one before each group with icons but the first; `before` of them come before icon `i`.
+    let (mut seen, mut seps, mut before) = (0, 0usize, 0usize);
+    for &g in groups.iter().filter(|&&g| g > 0) {
+        if seen > 0 {
+            seps += 1;
+            before += usize::from(seen <= i);
+        }
+        seen += g;
+    }
+    let fixed = PAD_X * 2.0 + GAP * (n - 1) as f32 + SEPARATOR * seps as f32;
+    let icon = icon.min(((room - 32.0 - fixed) / n as f32).floor()).max(16.0);
+    let left = ((room - (fixed + icon * n as f32)) / 2.0).round();
+    let centre = (left + PAD_X + i as f32 * (icon + GAP) + SEPARATOR * before as f32).round() + icon / 2.0;
+    let d = (x - centre).abs() / (REACH * (icon + GAP));
+    if d < 1.0 { 0.5 * (1.0 + (std::f32::consts::PI * d).cos()) } else { 0.0 }
 }
 
 /// [`glass`] over the icons of a flat layout.
@@ -946,8 +971,7 @@ fn glass_over(flat: &Layout, x: f32) -> Vec<f32> {
     flat.slots.iter().map(bell).collect()
 }
 
-/// `pinned` and `others` icons centred in `room`. `glass` is how far the
-/// pointer is on the dock (0 to 1, on its way in or out) and how open the
+/// `pinned` and `others` icons centred in `room`. `glass` is how open the
 /// magnifying glass is over each icon ([`glass`], or on its way there).
 ///
 /// The plate has one size, under the pointer too (the owner, 21/12: "vamos
@@ -961,13 +985,13 @@ fn glass_over(flat: &Layout, x: f32) -> Vec<f32> {
 /// takes and inside the plate ([`spread`]); an icon with room to spare does not
 /// move, and if the glass grows more than all the room there is (a full dock,
 /// or a strong glass) every icon grows a little less.
-pub fn layout(pinned: usize, others: usize, room: f32, icon: f32, glass: Option<(f32, &[f32])>) -> Layout {
+pub fn layout(pinned: usize, others: usize, room: f32, icon: f32, glass: Option<&[f32]>) -> Layout {
     layout_with(pinned, others, room, icon, MAGNIFY, 1.0, glass)
 }
 
 /// [`layout`] for a display of `px` pixels per logical one. With no icon
 /// grown everything is on whole pixels, so nothing moves when the dock comes
-/// to rest; the plate stays on whole pixels on the pointer's way in and out.
+/// to rest; the plate is there under the pointer too.
 pub fn layout_with(
     pinned: usize,
     others: usize,
@@ -975,7 +999,7 @@ pub fn layout_with(
     icon: f32,
     magnify: f32,
     px: f32,
-    glass: Option<(f32, &[f32])>,
+    glass: Option<&[f32]>,
 ) -> Layout {
     layout_groups(&[pinned, others], room, icon, magnify, px, glass)
 }
@@ -988,7 +1012,7 @@ pub fn layout_groups(
     icon: f32,
     magnify: f32,
     px: f32,
-    glass: Option<(f32, &[f32])>,
+    glass: Option<&[f32]>,
 ) -> Layout {
     let n: usize = groups.iter().sum();
     if n == 0 {
@@ -1017,13 +1041,13 @@ pub fn layout_groups(
         whole(left + PAD_X + i as f32 * (icon + GAP) + SEPARATOR * breaks.iter().filter(|&&b| b <= i).count() as f32)
     };
     let rest: Vec<f32> = (0..n).map(|i| base(i) + icon / 2.0).collect();
-    let open = glass.map_or(&[][..], |(_, open)| open);
+    let open = glass.unwrap_or(&[]);
     let grow: Vec<f32> =
         (0..n).map(|i| icon * magnify * open.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0)).collect();
     // All the room there is to grow into, in the plate as it rests.
     let slack = (GAP - GAP_MIN) * (n - 1) as f32 + (SEPARATOR - SEPARATOR_MIN) * seps + (PAD_X - PAD_MIN) * 2.0;
     let total: f32 = grow.iter().sum();
-    // More than that (only half way in or out): every icon a little less.
+    // More than that (a strong glass over a short dock, or a full one): every icon a little less.
     let fit = if total > slack { slack / total } else { 1.0 };
     let sizes: Vec<f32> = grow.iter().map(|g| icon + g * fit).collect();
     let gaps: Vec<f32> =
@@ -1146,14 +1170,14 @@ mod tests {
     fn the_plate_span_is_the_layouts_plate() {
         for groups in [[10, 2, 2], [10, 0, 2], [3, 0, 0], [0, 4, 0], [30, 10, 2]] {
             for (room, px) in [(1280.0, 1.0), (2560.0, 1.5), (1707.0, 1.125), (600.0, 2.0)] {
-                for on in [0.0, 0.3, 1.0] {
+                for k in [0.0, 0.3, 1.0] {
                     for x in [0.25, 0.5, 0.9] {
-                        let open = glass_groups(&groups, room, 38.0, room * x);
-                        let l = layout_groups(&groups, room, 38.0, 0.35, px, Some((on, &open)));
+                        let open: Vec<f32> = glass_groups(&groups, room, 38.0, room * x).iter().map(|o| o * k).collect();
+                        let l = layout_groups(&groups, room, 38.0, 0.35, px, Some(&open));
                         let (sx, sw, sd) = plate_span(&groups, room, 38.0, px);
                         assert!(
                             (l.x - sx).abs() < 1e-3 && (l.width - sw).abs() < 1e-3 && (l.depth - sd).abs() < 1e-3,
-                            "{groups:?} {room} {px} {on}"
+                            "{groups:?} {room} {px} {k}"
                         );
                     }
                 }
@@ -1162,8 +1186,34 @@ mod tests {
         assert_eq!(plate_span(&[0, 0, 0], 1280.0, 38.0, 1.0), (0.0, 0.0, 0.0));
     }
 
+    /// [`glass_at`], icon by icon and with nothing laid out, is the glass over
+    /// the icons where they rest: the bell over each centre of the flat layout.
+    #[test]
+    fn the_glass_over_one_icon_is_the_glass_over_the_layout() {
+        for groups in [[10, 2, 2], [10, 0, 2], [3, 0, 0], [0, 4, 0], [0, 0, 2], [30, 10, 2], [1, 1, 1]] {
+            for room in [1280.0, 2560.0, 1707.0, 600.0] {
+                for icon in [38.0, 48.0, 64.0] {
+                    let flat = layout_groups(&groups, room, icon, MAGNIFY, 1.0, None);
+                    let n = flat.slots.len();
+                    let mut x = flat.x - 80.0;
+                    while x < flat.x + flat.width + 80.0 {
+                        let want = glass_over(&flat, x);
+                        for (i, w) in want.iter().enumerate() {
+                            let got = glass_at(&groups, room, icon, x, i);
+                            assert!((got - w).abs() < 1e-5, "{groups:?} {room} {icon} at {x}, icon {i}: {got} for {w}");
+                        }
+                        assert_eq!(glass_at(&groups, room, icon, x, n), 0.0);
+                        let all = glass_groups(&groups, room, icon, x);
+                        assert!(all.len() == n && all.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-5));
+                        x += 7.0;
+                    }
+                }
+            }
+        }
+    }
+
     /// The owner, 21/12: "vamos manter sem aumento na barra, só o magnify".
-    /// Under the pointer, on the way in and out as well, the plate is the one
+    /// Under the pointer, with the glass on its way open as well, the plate is the one
     /// at rest, to the last bit: x, width and depth. The icon under the
     /// pointer grows to `1 + magnify` of itself (1.25 by default) and its
     /// neighbours less and less; they all keep inside the plate's width, apart
@@ -1181,13 +1231,13 @@ mod tests {
                         assert_eq!(rest.depth, plate_depth(icon), "at rest, as deep as ever");
                         let at = |i: usize| rest.slots[i].x + rest.slots[i].size / 2.0;
                         let n = rest.slots.len();
-                        for on in [0.1, 0.5, 1.0] {
+                        for k in [0.1, 0.5, 1.0] {
                             for x in [at(0), at(n / 3), at(n / 2), at(n - 1), room * 0.71] {
-                                // The glass opens along with `on` (the same curve, from the same start).
+                                // The glass on its way open, and all of it.
                                 let open: Vec<f32> =
-                                    glass_groups(&groups, room, rest.icon, x).iter().map(|o| o * on).collect();
-                                let l = layout_groups(&groups, room, icon, magnify, px, Some((on, &open)));
-                                let case = format!("{groups:?} {room} {icon} {magnify} {on} at {x}");
+                                    glass_groups(&groups, room, rest.icon, x).iter().map(|o| o * k).collect();
+                                let l = layout_groups(&groups, room, icon, magnify, px, Some(&open));
+                                let case = format!("{groups:?} {room} {icon} {magnify} {k} at {x}");
                                 assert_eq!((l.x, l.width, l.depth), (rest.x, rest.width, rest.depth), "{case}");
                                 let (a, z) = (l.slots[0], l.slots[n - 1]);
                                 assert!(a.x >= l.x + PAD_MIN - 0.01, "{case}: {a:?}");
@@ -1201,7 +1251,7 @@ mod tests {
                         // wherever the dock has the room (the glass is not cut down to fit).
                         let mid = n / 2;
                         let open = glass_groups(&groups, room, rest.icon, at(mid));
-                        let full = layout_groups(&groups, room, icon, magnify, px, Some((1.0, &open)));
+                        let full = layout_groups(&groups, room, icon, magnify, px, Some(&open));
                         let grown: f32 = open.iter().map(|o| rest.icon * magnify * o).sum();
                         let slack = (GAP - GAP_MIN) * (n - 1) as f32 + (PAD_X - PAD_MIN) * 2.0;
                         if grown <= slack {
@@ -1440,10 +1490,7 @@ mod tests {
             for room in [1920.0, 2560.0, 1707.0] {
                 let l = layout_with(3, 4, room, 47.0, MAGNIFY, px, None);
                 let open = vec![0.0; 7];
-                assert_eq!(l, layout_with(3, 4, room, 47.0, MAGNIFY, px, Some((0.0, &open))), "the glass closed");
-                // Wider with the pointer on it, its left edge still on a whole pixel.
-                let on = layout_with(3, 4, room, 47.0, MAGNIFY, px, Some((1.0, &open)));
-                assert!((on.x * px - (on.x * px).round()).abs() < 1e-2, "{} at {px}", on.x);
+                assert_eq!(l, layout_with(3, 4, room, 47.0, MAGNIFY, px, Some(&open)), "the glass closed");
                 let edges = l.slots.iter().map(|s| s.x).chain([l.x]).chain(l.separators.iter().copied());
                 for x in edges {
                     assert!((x * px - (x * px).round()).abs() < 1e-2, "{x} at {px}");
@@ -1461,8 +1508,8 @@ mod tests {
                 let open = glass(3, 3, 1000.0, 48.0, x);
                 // Half way there too.
                 let half: Vec<f32> = open.iter().map(|o| o / 2.0).collect();
-                for (on, open) in [(0.5, &half), (1.0, &open)] {
-                    let l = layout(3, 3, 1000.0, 48.0, Some((on, open)));
+                for open in [&half, &open] {
+                    let l = layout(3, 3, 1000.0, 48.0, Some(open));
                     // Its neighbours make room, so near its sides the pointer can be over one of them.
                     let under = l.at(x).expect("over an icon");
                     assert!(under.abs_diff(i) <= 1, "icon {i}, {at} px in: {under}");
@@ -1475,7 +1522,7 @@ mod tests {
             }
         }
         let x = flat.slots[2].x + 24.0;
-        let centre = layout(3, 3, 1000.0, 48.0, Some((1.0, &glass(3, 3, 1000.0, 48.0, x))));
+        let centre = layout(3, 3, 1000.0, 48.0, Some(&glass(3, 3, 1000.0, 48.0, x)));
         assert!((centre.slots[2].size - 48.0 * (1.0 + MAGNIFY)).abs() < 0.01);
     }
 
@@ -1497,7 +1544,7 @@ mod tests {
                         let open = glass_over(&flat, x);
                         for k in [0.0f32, 0.1, 0.5, 1.0] {
                             let part: Vec<f32> = open.iter().map(|o| o * k).collect();
-                            let l = layout_with(pinned, others, 1920.0, icon, magnify, px, Some((1.0, &part)));
+                            let l = layout_with(pinned, others, 1920.0, icon, magnify, px, Some(&part));
                             assert_eq!((l.x, l.width), hover, "{icon} {magnify} at {x}");
                             let (a, z) = (l.slots[0], l.slots[l.slots.len() - 1]);
                             assert!(a.x >= l.x + PAD_MIN - 0.01 && z.x + z.size <= l.x + l.width - PAD_MIN + 0.01);
@@ -1506,9 +1553,9 @@ mod tests {
                         x += 3.0;
                     }
                     // Coming in and going out, the glass shut: the rest layout.
-                    for on in [0.0, 0.5, 1.0] {
-                        assert_eq!(layout_with(pinned, others, 1920.0, icon, magnify, px, Some((on, &[]))), flat);
-                    }
+                    assert_eq!(layout_with(pinned, others, 1920.0, icon, magnify, px, Some(&[])), flat);
+                    let shut = vec![0.0; pinned + others];
+                    assert_eq!(layout_with(pinned, others, 1920.0, icon, magnify, px, Some(&shut)), flat);
                 }
             }
         }
@@ -1529,7 +1576,7 @@ mod tests {
             let walk: Vec<(f32, Layout)> = (0..)
                 .map(|k| from + k as f32 * 0.25)
                 .take_while(|&x| x <= to)
-                .map(|x| (x, layout_with(pinned, others, room, icon, magnify, px, Some((1.0, &glass_over(&flat, x))))))
+                .map(|x| (x, layout_with(pinned, others, room, icon, magnify, px, Some(&glass_over(&flat, x)))))
                 .collect();
             let mut away = 0;
             for i in 0..pinned + others {
@@ -1656,7 +1703,7 @@ mod tests {
         let mut narrowed = 0;
         for i in 0..13 {
             let x = flat.slots[i].x + icon / 2.0;
-            let l = layout_with(10, 3, 1920.0, icon, magnify, 1.0, Some((1.0, &glass_over(&flat, x))));
+            let l = layout_with(10, 3, 1920.0, icon, magnify, 1.0, Some(&glass_over(&flat, x)));
             for (k, w) in l.slots.windows(2).enumerate() {
                 let gap = w[1].x - (w[0].x + w[0].size);
                 if gap < GAP - 0.5 {
@@ -1681,7 +1728,7 @@ mod tests {
         for (n, room) in [(40, 1920.0), (20, 1080.0)] {
             let flat = layout_with(n, 0, room, 48.0, 0.7, 1.0, None);
             let open = glass_over(&flat, room / 2.0);
-            let l = layout_with(n, 0, room, 48.0, 0.7, 1.0, Some((1.0, &open)));
+            let l = layout_with(n, 0, room, 48.0, 0.7, 1.0, Some(&open));
             assert_eq!((l.x, l.width), (flat.x, flat.width));
             assert!(l.x >= 0.0 && l.x + l.width <= room, "{n} in {room}: {} + {}", l.x, l.width);
             assert!(l.slots.windows(2).all(|w| w[1].x >= w[0].x + w[0].size + GAP_MIN - 0.01));
@@ -1709,7 +1756,7 @@ mod tests {
         let mut x = first - 20.0;
         while x <= last + 20.0 {
             let open = glass_groups(&[5, 2, 2], 1920.0, 38.0, x);
-            let l = layout_groups(&[5, 2, 2], 1920.0, 38.0, 0.35, 1.0, Some((1.0, &open)));
+            let l = layout_groups(&[5, 2, 2], 1920.0, 38.0, 0.35, 1.0, Some(&open));
             assert_eq!((l.x, l.width, l.depth), (three.x, three.width, three.depth), "pointer at {x}");
             assert!(l.slots.windows(2).all(|w| w[1].x >= w[0].x + w[0].size + GAP_MIN - 0.01));
             assert!(l.separators.iter().zip([5, 7]).all(|(&s, b)| s > l.slots[b - 1].x + l.slots[b - 1].size && s < l.slots[b].x));

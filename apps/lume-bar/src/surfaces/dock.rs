@@ -59,7 +59,6 @@ const MIN_LAYER_H: f32 = 460.0;
 
 /// Over the icons, and under them (the running dot's room): with the icon,
 /// a plate 1.64 icons high, as the owner's macOS reference (21/12).
-const PAD_TOP: f32 = core::PLATE_PAD_TOP;
 const DOT_ROOM: f32 = core::PLATE_DOT_ROOM;
 const DOT: f32 = 3.0;
 /// The dot's top, off the icon's bottom.
@@ -75,6 +74,8 @@ const SEPARATOR_INSET: f32 = 0.12;
 /// its fullest, and its arrow (across the base, to the tip).
 const TIP_H: f32 = 24.0;
 const TIP_AIR: f32 = 25.0;
+/// How far past the plate's ends the pointer's room goes along the edge, at most (R-F57c m3).
+const SIDE_ROOM: f32 = 24.0;
 const ARROW_LONG: f32 = 12.0;
 const ARROW_DEEP: f32 = 6.0;
 /// The plate floats this far off the edge.
@@ -255,9 +256,6 @@ struct Up {
     magnify: bool,
     /// ...and how open it is over each icon, on its way, since the last frame.
     glass: Vec<f32>,
-    /// How far the plate has grown for the pointer (0 at rest, 1 its hover
-    /// size), on the same curve as the icons.
-    on: f32,
     glass_clock: FrameClock,
     pointer: Option<Point>,
     /// When the pointer last did anything here; None until it does (a dock
@@ -296,7 +294,6 @@ impl Up {
             slide,
             magnify: false,
             glass: Vec::new(),
-            on: 0.0,
             glass_clock: FrameClock::default(),
             pointer: None,
             seen: None,
@@ -510,7 +507,6 @@ impl Dock {
         up.pointer = None;
         up.magnify = false;
         up.glass.clear();
-        up.on = 0.0;
         up.glass_clock.stop();
     }
 
@@ -609,7 +605,8 @@ impl Dock {
         let peek_room = (self.thumb_max() * 1.8 + PEEK_PAD * 2.0 + TILE_PAD * 4.0 + TILE_GAP)
             .clamp(420.0, 860.0);
         let menu_room = BOTTOM + self.reach() + 14.0 + MENU_W + 24.0;
-        let tip_room = BOTTOM + self.plate_h() + self.icon_size() * self.magnify_scale() + 12.0 + 320.0;
+        // The name's bubble beside the fullest icon, as view_up puts it, at its widest.
+        let tip_room = BOTTOM + self.tip_off() + 320.0;
         let wanted = (plate_side + peek_room + 20.0).max(menu_room).max(tip_room).ceil();
         wanted.min((screen_w - 16.0).max(plate_side + 248.0)).min(screen_w)
     }
@@ -672,6 +669,12 @@ impl Dock {
         }
     }
 
+    /// How far the name's bubble is from the plate's bottom: TIP_AIR off the
+    /// fullest icon, the same wherever the pointer is.
+    fn tip_off(&self) -> f32 {
+        DOT_ROOM + self.icon_size() * (1.0 + self.magnify_scale()) + TIP_AIR
+    }
+
     fn in_plate_band(&self, output: &str, p: Point) -> bool {
         let reach = BOTTOM + self.plate_h() + self.icon_size() * self.magnify_scale();
         match self.position(output) {
@@ -691,7 +694,7 @@ impl Dock {
         groups_of(&self.apps)
     }
 
-    fn layout(&self, output: &str, glass: Option<(f32, &[f32])>) -> Layout {
+    fn layout(&self, output: &str, glass: Option<&[f32]>) -> Layout {
         core::layout_groups(
             &self.groups(),
             self.axis_len(output),
@@ -704,12 +707,7 @@ impl Dock {
 
     /// The icons where they are drawn now.
     fn layout_now(&self, up: &Up) -> Layout {
-        self.layout(&up.output, Some((up.on, &up.glass)))
-    }
-
-    /// Whether the plate is heading for its hover size: the glass is wanted.
-    fn on_to(&self, up: &Up) -> f32 {
-        if up.magnify && self.glass_on() && up.pointer.is_some() { 1.0 } else { 0.0 }
+        self.layout(&up.output, Some(&up.glass))
     }
 
     /// The glass is on and grows something (a scale of 0 grows nothing: no
@@ -745,7 +743,7 @@ impl Dock {
         let (x, width, depth) =
             core::plate_span(&self.groups(), self.axis_len(&up.output), self.icon_size(), self.pixels(&up.output));
         let card = if let Some((app, centre)) = up.menu.as_ref().and_then(|(key, c)| Some((self.app(key)?, *c))) {
-            Some((self.menu_rect(&up.output, app, centre, depth), lume_ui::tokens::menu::CARD_RADIUS))
+            Some((self.menu_rect(&up.output, app, centre), lume_ui::tokens::menu::CARD_RADIUS))
         } else if up.peek_closing.is_none() && !up.peek_axis.running() && up.peek_anim.value() > 0.35 {
             self.peek(up).map(|(_, _, _, card)| (card, 16.0))
         } else {
@@ -768,8 +766,8 @@ impl Dock {
                 let (x, width, depth, card) = self.glass_parts(up);
                 (self.position(&up.output) as u8).hash(&mut h);
                 // The plate's region is made of its rounded rectangle and corner, and of nothing
-                // else: in the spring's tail the plate moves less than half a pixel a frame and
-                // the region stays the same, so it is not built again for nothing (R-F57b M1).
+                // else: it does not move under the pointer, so while the icons grow and the peek
+                // card glides the key stays and the region is not built again (R-F57b M1).
                 let plate = self.glass_plate_rect(&up.output, x, width, depth);
                 bits(&mut h, &[plate.x, plate.y, plate.width, plate.height, radius_for(depth)]);
                 if let Some((c, r)) = card {
@@ -817,9 +815,11 @@ impl Dock {
         }
     }
 
-    /// Where an app's menu is drawn (view_up), its card's bounds.
-    fn menu_rect(&self, output: &str, app: &App, centre: f32, depth: f32) -> Rectangle {
-        let (plate_h, mh) = (depth, menu_height(app));
+    /// Where an app's menu is drawn (view_up), its card's bounds: off the
+    /// fullest icon ([`Dock::reach`]), which stays grown while the menu is
+    /// open (R-F57c B1).
+    fn menu_rect(&self, output: &str, app: &App, centre: f32) -> Rectangle {
+        let (plate_h, mh) = (self.reach(), menu_height(app));
         let along = |len: f32, room: f32| (centre - len / 2.0).clamp(8.0, (room - len - 8.0).max(8.0)).round();
         let (x, y) = match self.position(output) {
             core::DockPosition::Bottom => (
@@ -835,33 +835,40 @@ impl Dock {
         Rectangle::new(Point::new(x, y), Size::new(MENU_W, mh))
     }
 
+    /// What the glass is heading for: the icons' groups, the room along the
+    /// edge, the icon's size and where the pointer is along it; None when it
+    /// is shut (no pointer, a drag, or no glass in the settings). Nothing
+    /// allocated: it is asked on every frame (R-F57c M1).
+    fn glass_aim(&self, up: &Up) -> Option<([usize; 3], f32, f32, f32)> {
+        let p = up.pointer.filter(|_| up.magnify && self.glass_on())?;
+        Some((self.groups(), self.axis_len(&up.output), self.icon_size(), self.axis_coord(&up.output, p)))
+    }
+
+    /// Where the glass is heading over icon `i`.
+    fn aim_at(aim: &Option<([usize; 3], f32, f32, f32)>, i: usize) -> f32 {
+        aim.as_ref().map_or(0.0, |(groups, room, icon, x)| core::glass_at(groups, *room, *icon, *x, i))
+    }
+
     /// Where the glass is heading, icon by icon.
     fn glass_to(&self, up: &Up) -> Vec<f32> {
-        if !self.glass_on() {
-            return vec![0.0; self.apps.len()];
-        }
-        match up.pointer.filter(|_| up.magnify) {
-            Some(p) => core::glass_groups(
-                &self.groups(),
-                self.axis_len(&up.output),
-                self.icon_size(),
-                self.axis_coord(&up.output, p),
-            ),
-            None => vec![0.0; self.apps.len()],
-        }
+        let aim = self.glass_aim(up);
+        (0..self.apps.len()).map(|i| Self::aim_at(&aim, i)).collect()
     }
 
     fn glass_moving(&self, up: &Up) -> bool {
-        let to = self.glass_to(up);
-        up.glass.len() != to.len()
-            || up.glass.iter().zip(&to).any(|(at, to)| (at - to).abs() > 0.002)
-            || up.on != self.on_to(up)
+        if up.glass.len() != self.apps.len() {
+            return true;
+        }
+        match self.glass_aim(up) {
+            None => up.glass.iter().any(|g| *g > 0.002),
+            aim => up.glass.iter().enumerate().any(|(i, at)| (at - Self::aim_at(&aim, i)).abs() > 0.002),
+        }
     }
 
     /// The dock is not at rest: its icons go where they are told, between
     /// pixels too. Rounded one by one they tremble.
     fn lively(&self, up: &Up) -> bool {
-        up.drag.is_some() || (up.magnify && self.glass_on()) || up.on > 0.0 || up.glass.iter().any(|g| *g > 0.0)
+        up.drag.is_some() || (up.magnify && self.glass_on()) || up.glass.iter().any(|g| *g > 0.0)
     }
 
     /// The icon under the pointer. With a menu open the whole layer takes the
@@ -2021,7 +2028,6 @@ impl Overlay for Dock {
                 }
             });
             up.glass = self.glass_to(&up);
-            up.on = self.on_to(&up);
             demo = up;
             Some(&demo)
         } else {
@@ -2078,27 +2084,21 @@ impl Dock {
     /// Each icon's size follows the pointer by itself, so a quick pass
     /// swells them in a wave instead of carrying the bulge along.
     fn step(&mut self) {
-        let Some((to, on)) = self.up.as_ref().map(|u| (self.glass_to(u), self.on_to(u))) else { return };
-        let still = self.still;
+        let Some(aim) = self.up.as_ref().map(|u| self.glass_aim(u)) else { return };
+        let (n, still) = (self.apps.len(), self.still);
         let Some(up) = self.up.as_mut() else { return };
         let dt = up.glass_clock.step(Instant::now());
         let k = if still { 1.0 } else { 1.0 - (-dt / GLASS_TAU).exp() };
-        up.glass.resize(to.len(), 0.0);
+        up.glass.resize(n, 0.0);
         let mut moving = false;
-        for (at, to) in up.glass.iter_mut().zip(to) {
+        for (i, at) in up.glass.iter_mut().enumerate() {
+            let to = Self::aim_at(&aim, i);
             *at += (to - *at) * k;
             if (*at - to).abs() > 0.002 {
                 moving = true;
             } else {
                 *at = to;
             }
-        }
-        // The plate on the same curve as the icons, in and out: no overshoot.
-        up.on += (on - up.on) * k;
-        if (up.on - on).abs() > 0.002 {
-            moving = true;
-        } else {
-            up.on = on;
         }
         if !moving {
             up.glass_clock.stop();
@@ -2150,7 +2150,11 @@ impl Dock {
         // the edge the room takes all of the plate and the icons in it (R-F57b B2), the same all
         // through a hover.
         let room = self.icon_size() * self.magnify_scale();
-        let (from, to) = ((l.x - 2.0 * room).max(0.0), l.x + l.width + 2.0 * room);
+        // Along the edge the icons never leave the plate: a little more on either side keeps a
+        // pointer slipping off an end from leaving it, and takes no more of the windows behind
+        // (R-F57c m3).
+        let side = room.min(SIDE_ROOM);
+        let (from, to) = ((l.x - side).max(0.0), l.x + l.width + side);
         match pos {
             core::DockPosition::Bottom => {
                 let w = self.width(output);
@@ -2261,7 +2265,7 @@ impl Dock {
         // Settings, a neutral tint along its depth, a thin light rim and a
         // faint shadow.
         let m = Material::of(look, self.cfg.transparency);
-        let radius = radius_for(plate_h);
+        let radius = self.plate_radius();
         let off = m.shadow_off;
         let (plate_w, plate_h_dim, plate_x, plate_y, shadow_off, light_from) = match pos {
             core::DockPosition::Bottom => (l.width, plate_h, l.x, plate_top, Vector::new(0.0, off), std::f32::consts::PI),
@@ -2370,18 +2374,20 @@ impl Dock {
         if let Some((app, centre)) = up.menu.as_ref().and_then(|(key, c)| Some((self.app(key)?, *c))) {
             let menu_el = menu(app, look, &up.plate);
             match pos {
+                // Off the fullest icon, which stays grown under the menu (R-F57c B1): where
+                // menu_rect has its glass.
                 core::DockPosition::Bottom => {
-                    layers.push(over_bottom(menu_el, centre, MENU_W, 14.0));
+                    layers.push(over_bottom(menu_el, centre, MENU_W, self.reach() - plate_h + 14.0));
                 }
                 core::DockPosition::Left => {
                     let mh = menu_height(app);
-                    let mx = (BOTTOM + plate_h + 14.0).round();
+                    let mx = (BOTTOM + self.reach() + 14.0).round();
                     let my = (centre - mh / 2.0).clamp(8.0, (screen_h - mh - 8.0).max(8.0)).round();
                     layers.push(pin(menu_el).x(mx).y(my).into());
                 }
                 core::DockPosition::Right => {
                     let mh = menu_height(app);
-                    let mx = (layer_w - BOTTOM - plate_h - 14.0 - MENU_W).max(8.0).round();
+                    let mx = (layer_w - BOTTOM - self.reach() - 14.0 - MENU_W).max(8.0).round();
                     let my = (centre - mh / 2.0).clamp(8.0, (screen_h - mh - 8.0).max(8.0)).round();
                     layers.push(pin(menu_el).x(mx).y(my).into());
                 }
@@ -2460,23 +2466,22 @@ impl Dock {
             };
             let slot = l.slots[i];
             let centre = slot.x + slot.size / 2.0;
-            let fullest = self.icon_size() * (1.0 + self.magnify_scale());
+            // The fullest icon's top is DOT_ROOM + fullest over the plate's bottom, so the
+            // bubble is TIP_AIR off that (tip_off).
+            let off = self.tip_off();
             let side_h = TIP_H.max(ARROW_LONG);
             match pos {
                 core::DockPosition::Bottom => {
-                    // The fullest icon's top is DOT_ROOM + fullest over the plate's
-                    // bottom, so the bubble's bottom is TIP_AIR above that.
-                    let gap = DOT_ROOM + fullest + TIP_AIR - plate_h;
-                    layers.push(over_bottom(bubble(glyphs::Toward::Down), centre, 320.0, gap));
+                    layers.push(over_bottom(bubble(glyphs::Toward::Down), centre, 320.0, off - plate_h));
                 }
                 core::DockPosition::Left => {
-                    let tip_x = (BOTTOM + DOT_ROOM + fullest + TIP_AIR).round();
+                    let tip_x = (BOTTOM + off).round();
                     let tip_y = (centre - side_h / 2.0).clamp(8.0, (screen_h - side_h - 8.0).max(8.0)).round();
                     layers.push(pin(bubble(glyphs::Toward::Left)).x(tip_x).y(tip_y).into());
                 }
                 core::DockPosition::Right => {
-                    let tip_w = (layer_w - BOTTOM - DOT_ROOM - fullest - TIP_AIR - 8.0).clamp(80.0, 320.0);
-                    let tip_x = (layer_w - BOTTOM - DOT_ROOM - fullest - TIP_AIR - tip_w).max(8.0).round();
+                    let tip_w = (layer_w - BOTTOM - off - 8.0).clamp(80.0, 320.0);
+                    let tip_x = (layer_w - BOTTOM - off - tip_w).max(8.0).round();
                     let tip_y = (centre - side_h / 2.0).clamp(8.0, (screen_h - side_h - 8.0).max(8.0)).round();
                     layers.push(
                         pin(container(bubble(glyphs::Toward::Right)).width(tip_w).align_x(Alignment::End))
@@ -2984,7 +2989,7 @@ fn fit_loose(src: &::image::RgbaImage, px: u32) -> ::image::RgbaImage {
 }
 
 /// The corners of a plate `depth` deep: a third of it, the circle closest to the reference's
-/// continuous corner (PLATE_ROUND); the plate under the pointer has them as much larger.
+/// continuous corner (PLATE_ROUND).
 fn radius_for(depth: f32) -> f32 {
     (PLATE_ROUND * depth).round()
 }
@@ -3778,33 +3783,38 @@ mod tests {
         up.magnify = true;
         for px in [480.0, 520.0, 560.0, 600.0, 680.0, 760.0] {
             up.pointer = Some(Point::new(px, 1000.0));
-            up.glass = dock.glass_to(&up);
-            for on in [0.0, 0.3, 0.9, 0.99, 0.999, 1.0] {
-                up.on = on;
+            let to = dock.glass_to(&up);
+            // The icons on their way: the glass part of the way open, and all of it.
+            for k in [0.0, 0.3, 0.9, 0.99, 0.999, 1.0] {
+                up.glass = to.iter().map(|g| g * k).collect();
                 let drawn = dock.layout_now(&up);
                 assert_eq!(
                     (drawn.x, drawn.width, drawn.depth),
                     (plate.x, plate.width, plate.depth),
-                    "the plate drawn is the one at rest, pointer {px}, on {on}"
+                    "the plate drawn is the one at rest, pointer {px}, glass {k}"
                 );
+                if k == 1.0 {
+                    assert!(drawn.slots.iter().any(|s| s.size > drawn.icon), "the icons grown, pointer {px}");
+                }
                 let (gx, gw, gd, _) = dock.glass_parts(&up);
-                assert_eq!((gx, gw, gd), (plate.x, plate.width, plate.depth), "the glass's plate, pointer {px}, on {on}");
-                assert_eq!(dock.glass_region(&up), rest, "the region at rest, pointer {px}, on {on}");
-                assert_eq!(dock.glass_key(Some(&up)), rest_key, "nothing to send, pointer {px}, on {on}");
+                assert_eq!((gx, gw, gd), (plate.x, plate.width, plate.depth), "the glass's plate, pointer {px}, glass {k}");
+                assert_eq!(dock.glass_region(&up), rest, "the region at rest, pointer {px}, glass {k}");
+                assert_eq!(dock.glass_key(Some(&up)), rest_key, "nothing to send, pointer {px}, glass {k}");
             }
         }
-        // Out, the spring on its way back: still the same.
+        // Out, the icons on their way back: still the same.
+        let open = up.glass.clone();
         up.pointer = None;
-        for on in [0.99, 0.5, 0.01, 0.0] {
-            up.on = on;
-            assert_eq!(dock.glass_region(&up), rest, "on its way out, on {on}");
+        for k in [0.99, 0.5, 0.01, 0.0] {
+            up.glass = open.iter().map(|g| g * k).collect();
+            assert_eq!(dock.glass_region(&up), rest, "on its way out, glass {k}");
             assert_eq!(dock.glass_key(Some(&up)), rest_key);
         }
 
         // A menu over an icon: its card has glass too, the plate keeps its own.
         up.menu = Some(("app2".into(), 600.0));
         let with_menu = dock.glass_region(&up);
-        let card = dock.menu_rect(&up.output, &dock.apps[2], 600.0, dock.plate_h());
+        let card = dock.menu_rect(&up.output, &dock.apps[2], 600.0);
         assert!(with_menu.starts_with(&rest) && with_menu.len() > rest.len());
         let (cx, cw) = ends(&with_menu[rest.len()..]);
         assert!(cx >= card.x && cx + cw <= card.x + card.width, "inside the menu's card");
@@ -3860,12 +3870,15 @@ mod tests {
     /// to 1 + the magnification and its neighbours less and less, all of them
     /// on the dots above the edge the plate sits on and inside the plate's
     /// width, the plate as it is at rest. An icon that outgrows the room over
-    /// it goes past the plate's top, and the layer has room for it; its name
-    /// is over it.
+    /// it goes past the plate's top, and the layer has room for it; its name,
+    /// its windows' card and its menu are off it, in all three places, with
+    /// the largest icon and glass the settings allow too (R-F57c M2).
     #[test]
     fn only_the_icons_grow_from_the_plates_bottom_and_inside_it() {
         for position in [core::DockPosition::Bottom, core::DockPosition::Left, core::DockPosition::Right] {
-            for (n, icon, scale) in [(8, 38.0, 0.25), (12, 38.0, 0.25), (8, 38.0, 0.6), (14, 48.0, 1.0), (20, 38.0, 0.25)] {
+            for (n, icon, scale) in
+                [(8, 38.0, 0.25), (12, 38.0, 0.25), (8, 38.0, 0.6), (14, 48.0, 1.0), (20, 38.0, 0.25), (8, 64.0, 1.0)]
+            {
                 let mut dock = Dock {
                     apps: (0..n)
                         .map(|i| App {
@@ -3873,7 +3886,12 @@ mod tests {
                             class: format!("app{i}"),
                             name: format!("app{i}"),
                             entry: None,
-                            windows: Vec::new(),
+                            windows: vec![hypr::Client {
+                                address: format!("0x{i}"),
+                                class: format!("app{i}"),
+                                mapped: true,
+                                ..Default::default()
+                            }],
                             pinned: true,
                         })
                         .collect(),
@@ -3911,7 +3929,6 @@ mod tests {
                     core::DockPosition::Right => far - (o.x + size),
                 };
                 up.magnify = true;
-                up.on = 1.0;
                 let middle = rest.slots[n / 2];
                 let c = middle.x + middle.size / 2.0;
                 let row = (BOTTOM + DOT_ROOM + icon / 2.0).round();
@@ -3925,8 +3942,14 @@ mod tests {
                 assert_eq!((l.x, l.width, l.depth), (rest.x, rest.width, rest.depth), "{at}: the plate at rest");
                 let peak = l.slots.iter().map(|s| s.size).fold(0.0, f32::max);
                 assert!(peak <= icon * (1.0 + scale) + 1e-3, "{at}: no icon over 1 + magnify: {peak}");
-                if n <= 12 {
+                // All the glass grows fits in the plate's spare room (its gaps and ends down to their
+                // least; no separator here): the one under the pointer at 1 + magnify. More than that
+                // (a strong glass over a short dock), every icon a little less, inside the plate.
+                let grown: f32 = up.glass.iter().map(|g| icon * scale * g).sum();
+                if grown <= 11.0 * (n - 1) as f32 + 16.0 {
                     assert!((peak - icon * (1.0 + scale)).abs() < 1e-3, "{at}: the one under the pointer at 1 + magnify: {peak}");
+                } else {
+                    assert!(peak > icon * (1.0 + scale / 4.0), "{at}: still well grown: {peak}");
                 }
                 let i = l.slots.iter().position(|s| s.size == peak).unwrap();
                 assert!(l.slots[i].x <= c && l.slots[i].x + peak >= c, "{at}: the fullest is the one under the pointer");
@@ -3955,15 +3978,43 @@ mod tests {
                 assert!(tallest <= BOTTOM + dock.reach() + 1e-3, "{at}: the layer has room for it");
                 let room = if position.is_vertical() { side } else { layer_h };
                 assert!(BOTTOM + dock.reach() <= room, "{at}: within the layer");
+
+                // How far a card is from the edge on its near side, and on its far side.
+                let span = |r: Rectangle| match position {
+                    core::DockPosition::Bottom => (far - (r.y + r.height), far - r.y),
+                    core::DockPosition::Left => (r.x, r.x + r.width),
+                    core::DockPosition::Right => (far - (r.x + r.width), far - r.x),
+                };
+                // The name: TIP_AIR off the fullest icon, and inside the layer.
+                let tip = BOTTOM + dock.tip_off();
+                assert!(tip >= tallest + TIP_AIR - 1e-3, "{at}: the name {tip} off the icon's top {tallest}");
+                assert!(tip + if position.is_vertical() { 80.0 } else { TIP_H } <= room, "{at}: the name in the layer");
+                // The windows' card, over the icon.
+                up.peek = Some((format!("app{}", n / 2), c));
+                let (_, _, _, card) = dock.peek(&up).expect("the icon has a window");
+                let (near, out) = span(card);
+                assert!(near >= tallest + 8.0, "{at}: the card {near} off the icon's top {tallest}");
+                assert!(out <= room + 1e-3, "{at}: the card in the layer");
+                up.peek = None;
+                // The menu, over the icon, which stays grown under it.
+                up.menu = Some((format!("app{}", n / 2), c));
+                let menu = dock.menu_rect(&up.output, &dock.apps[n / 2], c);
+                let (near, _) = span(menu);
+                assert!(near >= tallest + 14.0 - 0.5, "{at}: the menu {near} off the icon's top {tallest}");
+                assert_eq!(dock.glass_parts(&up).3.map(|(r, _)| r), Some(menu), "{at}: the menu's glass where it is");
+                up.menu = None;
             }
         }
     }
 
-    /// The spring, frame by frame through `step`: in, out before it settles,
-    /// in again, and over to another icon on the way. Every frame the plate
-    /// drawn and its glass are the ones at rest; each time it settles exactly
-    /// where it was told, with nothing busy, nothing more to draw and nothing
-    /// more to send (R-F57b M2).
+    /// The spring, frame by frame through `step`, on the icons themselves:
+    /// in, out before it settles, in again, over to another icon on the way,
+    /// and onto the plate past the icons' reach. Every frame the plate drawn
+    /// and its glass are the ones at rest and the icon under the pointer grows
+    /// or shrinks a little, never back; each time it settles exactly where it
+    /// was told, with nothing busy, nothing more to draw and nothing more to
+    /// send (R-F57b M2, R-F57c B2). Where the glass grows nothing there is no
+    /// frame to draw at all.
     #[test]
     fn the_spring_settles_wherever_it_is_turned_and_the_glass_keeps_up() {
         let mut dock = Dock {
@@ -3983,70 +4034,89 @@ mod tests {
         up.magnify = true;
         dock.up = Some(up);
         let rest = dock.glass_region(dock.up.as_ref().unwrap());
+        let rest_key = dock.glass_key(dock.up.as_ref());
+        let flat = dock.layout(&dock.up.as_ref().unwrap().output, None);
+        let (icon, peak) = (flat.icon, flat.icon * (1.0 + dock.magnify_scale()));
         let row = dock.layer_h() - 30.0;
-        // One frame of the display: the clock starts over, so it moves on by one period.
-        let frame = |dock: &mut Dock| {
+        let centre = |i: usize| flat.slots[i].x + flat.slots[i].size / 2.0;
+        // One frame of the display: the clock starts over, so it moves on by one period. Every
+        // frame the plate and its glass are the ones at rest; it gives the icons' sizes.
+        let frame = |dock: &mut Dock| -> Vec<f32> {
             dock.up.as_mut().unwrap().glass_clock.stop();
             dock.step();
             let up = dock.up.as_ref().unwrap();
             let (x, width, depth, _) = dock.glass_parts(up);
             let l = dock.layout_now(up);
-            assert_eq!((x, width, depth), (l.x, l.width, l.depth), "the glass is the plate drawn, on {}", up.on);
-            let flat = dock.layout(&up.output, None);
-            assert_eq!((l.x, l.width, l.depth), (flat.x, flat.width, flat.depth), "the plate at rest, on {}", up.on);
-            up.on
+            assert_eq!((x, width, depth), (flat.x, flat.width, flat.depth), "the glass is the plate at rest");
+            assert_eq!((l.x, l.width, l.depth), (flat.x, flat.width, flat.depth), "the plate drawn is the one at rest");
+            assert_eq!(dock.glass_key(Some(up)), rest_key, "nothing to send");
+            l.slots.iter().map(|s| s.size).collect()
         };
         let point = |dock: &mut Dock, at: Option<f32>| {
-            let up = dock.up.as_mut().unwrap();
-            up.pointer = at.map(|x| Point::new(x, row));
+            dock.up.as_mut().unwrap().pointer = at.map(|x| Point::new(x, row));
         };
-        let settle = |dock: &mut Dock, to: f32| {
-            let mut last = dock.up.as_ref().unwrap().on;
+        // Until it settles, icon `i` toward `to`, never back; then exactly there and the glass
+        // where it was told, with nothing more to draw. How many frames it took.
+        let settle = |dock: &mut Dock, i: usize, to: f32| {
+            let mut last = dock.layout_now(dock.up.as_ref().unwrap()).slots[i].size;
             for n in 0..60 {
-                let on = frame(dock);
-                assert!((on - last) * (to - last) >= 0.0, "toward {to}, never back: {last} then {on}");
-                last = on;
+                let now = frame(dock)[i];
+                assert!((now - last) * (to - last) >= -1e-4, "toward {to}, never back: {last} then {now}");
+                last = now;
                 let up = dock.up.as_ref().unwrap();
                 if !dock.busy(up) {
-                    assert_eq!(up.on, to, "exactly where it was told");
-                    assert_eq!(up.glass, dock.glass_to(up), "the icons too");
-                    let key = dock.glass_key(Some(up));
+                    assert!((now - to).abs() < 1e-3, "exactly where it was told: {now} for {to}");
+                    assert_eq!(up.glass, dock.glass_to(up), "all the icons");
                     frame(dock);
-                    assert_eq!(dock.glass_key(dock.up.as_ref()), key, "settled: nothing more to send");
-                    assert!(!dock.busy(dock.up.as_ref().unwrap()), "nor to draw");
+                    assert!(!dock.busy(dock.up.as_ref().unwrap()), "nothing more to draw");
                     return n;
                 }
             }
             panic!("still moving after a second, toward {to}");
         };
-        // In, all the way.
-        point(&mut dock, Some(600.0));
-        assert!(settle(&mut dock, 1.0) > 3, "a spring, not a jump");
-        // Out, all the way: back to the region at rest.
+        // In, all the way: the icon under the pointer to its peak, frame by frame.
+        point(&mut dock, Some(centre(4)));
+        let first = frame(&mut dock)[4];
+        assert!(first > icon && first < peak, "a frame on the way: {first}");
+        assert!(settle(&mut dock, 4, peak) > 3, "a spring, not a jump");
+        // Out, all the way: back to the icons at rest.
         point(&mut dock, None);
-        settle(&mut dock, 0.0);
+        settle(&mut dock, 4, icon);
+        assert_eq!(dock.layout_now(dock.up.as_ref().unwrap()), flat);
         assert_eq!(dock.glass_region(dock.up.as_ref().unwrap()), rest);
         // In, out before it settles, in again before that settles.
-        point(&mut dock, Some(600.0));
+        point(&mut dock, Some(centre(4)));
+        let mut sizes = vec![icon];
         for _ in 0..3 {
-            frame(&mut dock);
+            sizes.push(frame(&mut dock)[4]);
         }
         point(&mut dock, None);
         for _ in 0..3 {
-            frame(&mut dock);
+            sizes.push(frame(&mut dock)[4]);
         }
-        let half = dock.up.as_ref().unwrap().on;
-        assert!(half > 0.0 && half < 1.0, "turned on the way: {half}");
-        point(&mut dock, Some(600.0));
-        settle(&mut dock, 1.0);
+        let half = sizes[sizes.len() - 1];
+        assert!(half > icon && half < peak, "turned on the way: {half}");
+        assert!(sizes[..4].windows(2).all(|w| w[1] > w[0]), "growing, then: {sizes:?}");
+        assert!(sizes[3..].windows(2).all(|w| w[1] < w[0]), "shrinking, then: {sizes:?}");
+        point(&mut dock, Some(centre(4)));
+        assert!(frame(&mut dock)[4] > half, "growing again at once");
+        settle(&mut dock, 4, peak);
         // Over to another icon while the icons swell: the plate stays, they follow.
-        point(&mut dock, Some(500.0));
+        point(&mut dock, Some(centre(2)));
         frame(&mut dock);
-        point(&mut dock, Some(700.0));
-        settle(&mut dock, 1.0);
+        point(&mut dock, Some(centre(6)));
+        settle(&mut dock, 6, peak);
         point(&mut dock, None);
-        settle(&mut dock, 0.0);
+        settle(&mut dock, 6, icon);
         assert_eq!(dock.glass_region(dock.up.as_ref().unwrap()), rest);
+        // On the plate's room past the icons' reach: the glass grows nothing there, so there is
+        // nothing to draw, not a frame (R-F57c B2).
+        let beyond = centre(0) - 4.0 * (icon + 13.0);
+        assert!(beyond > 0.0);
+        point(&mut dock, Some(beyond));
+        let up = dock.up.as_ref().unwrap();
+        assert!(up.glass.iter().all(|g| *g == 0.0) && dock.glass_to(up).iter().all(|g| *g == 0.0));
+        assert!(!dock.busy(up), "no frames where nothing grows");
     }
 
     /// The room that takes the pointer is all of the plate and of the icons
@@ -4098,11 +4168,12 @@ mod tests {
                         core::DockPosition::Left => Point::new(30.0, c.min(h - 1.0)),
                         core::DockPosition::Right => Point::new(side - 30.0, c.min(h - 1.0)),
                     });
-                    up.glass = dock.glass_to(&up);
-                    for on in [0.0, 0.3, 0.9, 1.0] {
-                        up.on = on;
+                    let to = dock.glass_to(&up);
+                    // The icons on their way and grown.
+                    for k in [0.0, 0.3, 0.9, 1.0] {
+                        up.glass = to.iter().map(|g| g * k).collect();
                         let room = dock.zones(&up)[0];
-                        assert_eq!(room, rest, "{at}: the same all through a hover, icon {target}, on {on}");
+                        assert_eq!(room, rest, "{at}: the same all through a hover, icon {target}, glass {k}");
                         let l = dock.layout_now(&up);
                         let inside = |a: f32, b: f32| match position {
                             core::DockPosition::Bottom => a >= room.x && b <= room.x + room.width,
@@ -4125,6 +4196,9 @@ mod tests {
                             core::DockPosition::Right => room.x <= side - BOTTOM - l.depth,
                         };
                         assert!(away, "{at}: the plate away from the edge in {room:?}");
+                        // Along the edge no more than SIDE_ROOM past the plate's ends (R-F57c m3).
+                        let (a, z) = if position.is_vertical() { (room.y, room.y + room.height) } else { (room.x, room.x + room.width) };
+                        assert!(a >= l.x - SIDE_ROOM - 1e-3 && z <= l.x + l.width + SIDE_ROOM + 1e-3, "{at}: {room:?}");
                     }
                 }
             }
