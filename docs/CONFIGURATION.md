@@ -146,6 +146,7 @@ LumeOS maps directional focus to the right-hand home cluster (`I`/`J`/`K`/`L` â€
 | `Super + -` / `Super + +` (lume-comp) Â· `Super + O` / `Super + P` (this Hyprland preset) | Shrink / grow window height (`Shift` for width). In lume-comp: the `-`/`_` and `=`/`+` keys or keypad `-` / `+`; hold to repeat |
 | `Super + Ctrl + I / J / K / L` | Swap current workspace with adjacent monitor |
 | `Super + Up` / `Super + Down` | Move current workspace to previous / next monitor |
+| `Super + Ctrl + Left` / `Right` (lume-comp; also `Up` / `Down` with a vertical workspace layout) | Previous / next workspace; with wraparound on, the arrows along the layout go from the last to the first and back |
 | `Super + Ctrl + Shift + Left` / `Right` | Move active window to neighbor workspace |
 
 ### Media & Hardware Keys

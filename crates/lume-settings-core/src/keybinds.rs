@@ -61,7 +61,11 @@ pub fn lume_comp_defaults() -> Vec<BindGroup> {
                 bind("Super + 1..9", "Switch to workspace", false),
                 bind("Super + Shift + 1..9", "Move window to workspace (follow)", false),
                 bind("Super + Alt + 1..9", "Move window to workspace (stay)", false),
-                bind("Super + Ctrl + Left / Right", "Switch to previous / next workspace", false),
+                bind(
+                    "Super + Ctrl + Left / Right",
+                    "Switch to previous / next workspace (also Up / Down with a vertical layout; around with wraparound along the layout)",
+                    false,
+                ),
                 bind("Super + Ctrl + Shift + Left / Right", "Move window to previous / next workspace", false),
                 bind("Super + Tab", "Toggle Desktop Overview", false),
             ],
