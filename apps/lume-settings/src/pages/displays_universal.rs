@@ -751,6 +751,11 @@ impl Devices {
                 "That display is not connected.",
             )
             .into(),
+            Refusal::SameSide => tr(
+                "Esse lado do aparelho já tem uma área.",
+                "That side of the device already has an area.",
+            )
+            .into(),
             Refusal::TooMany => {
                 if pt() {
                     format!(
@@ -1572,7 +1577,7 @@ impl Arrange {
                     Edge::Top => ((p.x - a.x) / (b.x - a.x).max(1.0), a.y - p.y),
                     Edge::Bottom => ((p.x - a.x) / (b.x - a.x).max(1.0), p.y - a.y),
                 };
-                if out < -14.0 {
+                if out < -14.0 || self.side_taken(serial, edge, room) {
                     continue;
                 }
                 let cl = al.clamp(0.0, 1.0);
@@ -1595,11 +1600,32 @@ impl Arrange {
         })
     }
 
-    /// The free edges «＋ área» offers.
-    fn slots(&self) -> Vec<At> {
+    /// Whether `serial` already has an area on an edge named `edge` (other
+    /// than the one `room` moves): the same side of the device would face
+    /// both, which shell-core refuses (`Refusal::SameSide`).
+    fn side_taken(&self, serial: &str, edge: Edge, room: Room) -> bool {
+        let Some(d) = self.cfg.devices.iter().find(|d| d.serial == serial) else {
+            return false;
+        };
+        d.links.iter().enumerate().any(|(j, l)| {
+            l.valid()
+                && l.edge() == Some(edge)
+                && match room {
+                    Room::Keep => true,
+                    Room::Moving(i) => j != i,
+                    Room::Replace => false,
+                }
+        })
+    }
+
+    /// The free edges «＋ área» offers `serial`.
+    fn slots(&self, serial: &str) -> Vec<At> {
         let mut out = Vec::new();
         for m in &self.monitors {
             for edge in Edge::ALL {
+                if self.side_taken(serial, edge, Room::Keep) {
+                    continue;
+                }
                 for (a, b) in uni::free_parts(&self.cfg, &self.monitors, &m.name, edge, "", None) {
                     out.push((m.name.clone(), edge, a, b));
                 }
@@ -1646,8 +1672,8 @@ impl Arrange {
                 return Some(Hit::Undo);
             }
         }
-        if pick.adding.is_some() {
-            for (out, edge, a, b) in self.slots() {
+        if let Some(serial) = pick.adding.as_deref() {
+            for (out, edge, a, b) in self.slots(serial) {
                 let Some(r) = self.rect(l, &out) else {
                     continue;
                 };
@@ -2290,8 +2316,8 @@ impl Arrange {
         let l = self.layout(size);
         self.screens_pass(frame, &l, Pass::Over);
         // «＋ área»: the free edges, dashed.
-        if pick.adding.is_some() {
-            for (out, edge, a, b) in self.slots() {
+        if let Some(serial) = pick.adding.as_deref() {
+            for (out, edge, a, b) in self.slots(serial) {
                 if let Some(r) = self.rect(&l, &out) {
                     let (p, q) = cap_drawn(r, edge, a, b);
                     art::capsule(frame, p, q, Cap::Slot, pal);
