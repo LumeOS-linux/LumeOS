@@ -1,0 +1,23 @@
+[package]
+name = "lume-polkit-agent"
+description = "LumeOS polkit authentication agent: the system's password prompt on the popups' glass"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libcosmic.workspace = true
+lume-ui.workspace = true
+lume-wm = { path = "../../crates/lume-wm" }
+lume-shell-core = { path = "../../crates/lume-shell-core" }
+tokio = { version = "1", features = ["rt", "sync", "time", "net", "io-util", "process", "macros"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+zeroize = { version = "1", features = ["std"] }
+libc = "0.2"
+log = "0.4"
+env_logger = "0.11"
+
+[dev-dependencies]
+# Peer-to-peer D-Bus: the tests play polkitd over a socket pair, no bus daemon.
+zbus = { version = "5", default-features = false, features = ["tokio", "p2p"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "net", "io-util", "process", "macros", "test-util"] }
