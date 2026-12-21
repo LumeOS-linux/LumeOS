@@ -561,7 +561,15 @@ where
             style
         } else {
             let theme = THEME.lock().unwrap();
-            if self.app.core().window.is_maximized && !theme.cosmic().frosted_maximized_apps {
+            // lume: an application of LumeOS paints an opaque ground under all of its window
+            // while the theme is opaque, so the clear color is only seen in its menus' popups,
+            // where lume-comp's glass is behind; an opaque clear there would hide it.
+            let ground_of_its_own =
+                crate::theme::glass_menus::is_glass_app() && !theme.transparent;
+            if self.app.core().window.is_maximized
+                && !theme.cosmic().frosted_maximized_apps
+                && !ground_of_its_own
+            {
                 crate::style::iced::application::style(theme.borrow())
             } else {
                 theme::Style {

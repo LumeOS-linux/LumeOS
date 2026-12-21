@@ -154,6 +154,7 @@ rfd = { version = "0.18", default-features = false, features = [
 ], optional = true }
 rustix = { version = "1.1", features = ["pipe", "process"], optional = true }
 serde = { workspace = true, features = ["derive"] }
+serde_json = "1"
 slotmap = "1.1.1"
 smol = { workspace = true, optional = true }
 thiserror.workspace = true

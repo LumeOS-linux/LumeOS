@@ -450,6 +450,7 @@ fn build_menu_card<'a>(
     is_maximized: bool,
     zoom_pct: i32,
     focused_item: Option<MenuItem>,
+    alpha: f32,
 ) -> Element<'a, Message> {
     let is_dark = chrome.is_dark;
     let fg = if is_dark {
@@ -536,8 +537,9 @@ fn build_menu_card<'a>(
     ]);
 
     let content = widget::column::with_children(items).spacing(1);
-    // 100% solid opaque surface matching lume-term's opaque chrome standard (zero bleed-through).
-    let bg = Color { a: 1.0, ..chrome.popover_bg };
+    // lume-comp's glass is behind the popup: as transparent as the shell while Blur is on,
+    // opaque when it is off (zero bleed-through).
+    let bg = Color { a: alpha, ..chrome.popover_bg };
     let border_col = if is_dark {
         Color::from_rgba(1.0, 1.0, 1.0, 0.14)
     } else {
@@ -782,6 +784,8 @@ impl App {
             self.pane_model.panes.maximized().is_some(),
             self.zoom_percent(),
             focused_item,
+            // The shell's menus' opacity, kept live by `lume_ui::theme::subscription`.
+            self.look.card.bg.a,
         );
 
         // When `lume_surface_motion_v1` is available, the card stays static at
@@ -1472,7 +1476,7 @@ mod tests {
         let chrome = lume::TermChrome::from_surface(Color::BLACK, Color::WHITE, 1.0, Color::from_rgb(0.0, 0.5, 1.0));
 
         for pane_count in [1, 2] {
-            let mut card = build_menu_card(&config, AppTheme::Dark, chrome.accent, chrome, pane_count, false, 100, None);
+            let mut card = build_menu_card(&config, AppTheme::Dark, chrome.accent, chrome, pane_count, false, 100, None, 1.0);
             let mut tree = Tree::new(card.as_widget());
             let limits = layout::Limits::new(Size::ZERO, Size::new(MENU_W, 800.0));
             let node = card.as_widget_mut().layout(&mut tree, &renderer, &limits);
