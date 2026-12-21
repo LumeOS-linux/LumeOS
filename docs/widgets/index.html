@@ -21,6 +21,8 @@ button { font: inherit; }
 .seg { display: inline-flex; background: rgba(0,0,0,.06); border-radius: 9px; padding: 2px; }
 .seg button { border: 0; background: transparent; padding: 5px 11px; border-radius: 7px; cursor: pointer; color: var(--ui-fg); white-space: nowrap; }
 .seg button.on { background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.14), 0 0 0 .5px rgba(0,0,0,.06); font-weight: 600; }
+#top .pair { display: inline-flex; align-items: center; gap: 6px; }
+#top .lbl { font-size: 12px; color: var(--ui-fg2); white-space: nowrap; }
 .tog { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; white-space: nowrap; }
 .tog input { accent-color: var(--ui-acc); }
 .sp { flex: 1; }
@@ -142,7 +144,8 @@ button { font: inherit; }
   <div class="seg" id="segDim" title="Tahoe: Ajustes › Mesa e Dock › Esmaecer widgets na mesa"><button data-v="auto">Esmaecer: auto</button><button data-v="always">sempre</button><button data-v="never">nunca</button></div>
   <label class="tog"><input type="checkbox" id="tEdit">Editar a Mesa</label>
   <label class="tog"><input type="checkbox" id="tRefr" checked>Refração (maquete)</label>
-  <div class="seg" id="segLang"><button data-v="pt">pt-BR</button><button data-v="en">en</button></div>
+  <span class="pair"><span class="lbl" title="LC_MESSAGES: rótulos, menus e avisos">Textos</span><div class="seg" id="segLang"><button data-v="pt">pt-BR</button><button data-v="en">en</button></div></span>
+  <span class="pair"><span class="lbl" title="LC_TIME: dias, meses e datas (a regra da barra)">Datas</span><div class="seg" id="segTlang"><button data-v="pt">pt-BR</button><button data-v="en">en</button></div></span>
   <span class="sp"></span>
   <div class="seg" id="segZoom" style="display:none"><button data-v="fit">Caber</button><button data-v="1">1:1</button></div>
 </div>
@@ -216,7 +219,9 @@ const S = {
   dim: Q.get('dim') || 'auto',
   edit: Q.has('edit'),
   refr: !Q.has('norefr'),
-  lang: Q.get('lang') || 'pt',
+  // The gr08: LC_MESSAGES in English (the Gabriel's «tudo em inglês», 21/12), LC_TIME pt_BR.
+  lang: Q.get('lang') || 'en',
+  tlang: Q.get('tlang') || 'pt',
   zoom: Q.get('zoom') || 'fit',
   params: loadParams(),
   layout: null,
@@ -245,8 +250,8 @@ function saveParams() { if (!CAP) localStorage.setItem('f64-params', JSON.string
 // Upower on the gr08 at 09:20 of 21/12 (laptop, mouse, keyboard).
 const BATT = [
   { kind: 'laptop', name: { pt: 'Notebook', en: 'Laptop' }, pct: 96, charging: true },
-  { kind: 'mouse', name: { pt: 'Mouse', en: 'Mouse' }, pct: 100 },
-  { kind: 'keyboard', name: { pt: 'Teclado', en: 'Keyboard' }, pct: 65 },
+  { kind: 'mouse', name: { pt: 'Mouse', en: 'Mouse' }, model: 'MX Anywhere 3S', pct: 100 },
+  { kind: 'keyboard', name: { pt: 'Teclado', en: 'Keyboard' }, model: 'Keyboard K380', pct: 65 },
 ];
 // Example events (there is no calendar source on the gr08 yet: see the report).
 const EVENTS = [
@@ -629,7 +634,7 @@ function widgetData(l) {
     cpu: S.load.cpu, mem: S.load.mem, gpu: S.load.gpu, hist: S.load.hist, histMin: 2,
     // &nobat: a machine without batteries (as the VMs).
     laptop: Q.has('nobat') ? null : { pct: BATT[0].pct, charging: !!BATT[0].charging, full: false },
-    devices: Q.has('nobat') ? [] : BATT.slice(1).map((b) => ({ kind: b.kind, pct: b.pct })),
+    devices: Q.has('nobat') ? [] : BATT.slice(1).map((b) => ({ kind: b.kind, pct: b.pct, name: b.model })),
     events: Q.has('noev') ? [] : EVENTS.map((e) => ({ t: e.t, end: e.end, title: e.title[l], color: e.color })) };
 }
 function v_isMono(ink) { return ink.red === '#FFFFFF' || ink.red === '#CFE6FA'; }
@@ -693,11 +698,12 @@ function cardEl(w, rect, v, p, dark, l) {
   el.style.cssText = `left:${rect.x}px;top:${rect.y}px;width:${rect.w}px;height:${rect.h}px`;
   if (v === 'A') {
     const M = GlassA.MARGIN;
-    const svg = GlassA.widget(w.kind, rect.w, rect.h, p, widgetData(l), dark, l);
+    const svg = GlassA.widget(w.kind, rect.w, rect.h, p, widgetData(l), dark, { words: l, dates: S.tlang });
     const path = GlassA.squircle(rect.w, rect.h, p.radius, p.smooth, 0);
     const maskUrl = `url('data:image/svg+xml;utf8,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${rect.w}" height="${rect.h}"><path d="${path}" fill="black"/></svg>`).replace(/'/g, '%27')}')`;
-    let bf = `blur(${p.blur}px) saturate(${p.sat})`;
-    if (S.refr && p.refr > 0) bf = `url(#${refrFilter(rect.w, rect.h, p.radius, p.refr)}) ${bf}`;
+    // The lens after the blur: with url() first, Chrome blurs far less (F65 saw the backdrop sharp).
+    const lensF = S.refr && p.refr > 0 ? ` url(#${refrFilter(rect.w, rect.h, p.radius, p.refr)})` : '';
+    const bf = `blur(${p.blur}px)${lensF} saturate(${p.sat})`;
     el.style.setProperty('--dimA', p.dimA);
     el.innerHTML = `<div class="glass" style="-webkit-mask:${maskUrl} 0 0/100% 100% no-repeat;mask:${maskUrl} 0 0/100% 100% no-repeat;backdrop-filter:${bf}"></div>`
       + `<img class="svgc" alt="" draggable="false" style="position:absolute;left:${-M}px;top:${-M}px;width:${rect.w + 2 * M}px;height:${rect.h + 2 * M}px;pointer-events:none" src="data:image/svg+xml;utf8,${encodeURIComponent(svg)}">`;
@@ -713,8 +719,9 @@ function cardEl(w, rect, v, p, dark, l) {
     // Chrome does not clip a backdrop-filter by clip-path: the glass takes a mask of the same path.
     const maskUrl = `url('data:image/svg+xml;utf8,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${rect.w}" height="${rect.h}"><path d="${path}" fill="black"/></svg>`).replace(/'/g, '%27')}')`;
     const mask = `-webkit-mask:${maskUrl} 0 0/100% 100% no-repeat;mask:${maskUrl} 0 0/100% 100% no-repeat`;
-    let bf = `blur(${p.blur}px) saturate(${p.sat})`;
-    if (S.refr && p.refr > 0) bf = `url(#${refrFilter(rect.w, rect.h, p.radius, p.refr)}) ${bf}`;
+    // The lens after the blur: with url() first, Chrome blurs far less (F65 saw the backdrop sharp).
+    const lensF = S.refr && p.refr > 0 ? ` url(#${refrFilter(rect.w, rect.h, p.radius, p.refr)})` : '';
+    const bf = `blur(${p.blur}px)${lensF} saturate(${p.sat})`;
     const shadowA = dark ? Math.min(0.6, p.shA * 2.2) : p.shA;
     const rimHi = (dark ? 0.55 : 1) * p.rim, rimLo = (dark ? 0.22 : 0.45) * p.rim;
     const gid = 'rim' + w.id + v;
@@ -766,7 +773,7 @@ function buildScreen(v, interactive) {
   scr.className = 'screen desk' + (dark ? ' dark' : '') + (S.edit && interactive ? ' edit' : '') + (S.win ? ' withwin' : '') +
     ((S.dim === 'always' || (S.dim === 'auto' && S.win)) ? ' dim' : '');
   scr.innerHTML = `<div class="wall"></div>
-    <div class="topbar"><b style="font-weight:700">LumeOS</b><span>Arquivos</span><span class="sp"></span><span class="num">${(S.lang === 'pt' ? L10N.pt.wdS : L10N.en.wdS)[S.now.getDay()]}, ${S.now.getDate()} ${(S.lang === 'pt' ? L10N.pt.moS : L10N.en.moS)[S.now.getMonth()]} · ${two(S.now.getHours())}:${two(S.now.getMinutes())}</span></div>
+    <div class="topbar"><b style="font-weight:700">LumeOS</b><span>Arquivos</span><span class="sp"></span><span class="num">${(S.tlang === 'pt' ? L10N.pt.wdS : L10N.en.wdS)[S.now.getDay()]}, ${S.now.getDate()} ${(S.tlang === 'pt' ? L10N.pt.moS : L10N.en.moS)[S.now.getMonth()]} · ${two(S.now.getHours())}:${two(S.now.getMinutes())}</span></div>
     <div class="work"></div>`;
   const work = scr.querySelector('.work');
   const p = v === 'hoje' ? null : S.params[v];
@@ -968,13 +975,13 @@ function render() {
 }
 function renderCap() {
   if (Q.get('w')) {
-    // ?cap&w=clock&s=M[&dark][&lang=en][&t=...][&load=..][&noev][&bg=808080][&rim=0][&nobat]: the widget's SVG alone, at 1:1, on a flat colour.
+    // ?cap&w=clock&s=M[&dark][&lang=en][&t=...][&load=..][&noev][&bg=808080][&rim=0][&nobat][&lang=en|pt][&tlang=pt|en]: the widget's SVG alone, at 1:1, on a flat colour.
     document.getElementById('top').style.display = 'none'; document.getElementById('panel').style.display = 'none';
     document.body.style.background = '#' + (Q.get('bg') || '808080'); view.style.padding = 0; view.style.overflow = 'hidden';
     // &rim=0: without the light on the edge, as lume-desktop draws it (the compositor's, F65).
     const p = { ...S.params.A, ...(Q.has('rim') ? { rim: +Q.get('rim') } : {}) }, [ww, hh] = spanSize(Q.get('s') || 'M', p);
     const img = new Image(); img.id = 'cap';
-    img.src = 'data:image/svg+xml;utf8,' + encodeURIComponent(GlassA.widget(Q.get('w'), ww, hh, p, widgetData(S.lang), S.dark, S.lang));
+    img.src = 'data:image/svg+xml;utf8,' + encodeURIComponent(GlassA.widget(Q.get('w'), ww, hh, p, widgetData(S.lang), S.dark, { words: S.lang, dates: S.tlang }));
     img.style.cssText = 'position:absolute;left:0;top:0';
     view.appendChild(img);
     return;
@@ -998,6 +1005,7 @@ function syncTop() {
   seg('segView', S.view, (x) => (S.view = x));
   seg('segDim', S.dim, (x) => (S.dim = x));
   seg('segLang', S.lang, (x) => (S.lang = x));
+  seg('segTlang', S.tlang, (x) => (S.tlang = x));
   seg('segZoom', S.zoom, (x) => (S.zoom = x));
   document.getElementById('segZoom').style.display = S.view === 'desk' ? '' : 'none';
   const b = (id, k) => { const el = document.getElementById(id); el.checked = S[k]; el.onchange = () => { S[k] = el.checked; if (k === 'edit' && S.edit) S.view = 'desk'; syncTop(); render(); }; };

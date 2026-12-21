@@ -105,7 +105,7 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// How far the pointer goes, pressed, before it is a drag.
 const DRAG_START: f32 = 4.0;
 const MENU_W: f32 = 230.0;
-const GALLERY: Size = Size::new(440.0, 236.0);
+const GALLERY_W: f32 = 440.0;
 const NOTICE: Size = Size::new(440.0, 64.0);
 const NOTICE_FOR: Duration = Duration::from_secs(5);
 /// How long after the last screen came or went the screens are taken as
@@ -141,21 +141,20 @@ const TARGET_TOP: f32 = 12.0;
 const DONE: Size = Size::new(76.0, 32.0);
 const DONE_GAP: f32 = 8.0;
 
-/// Dates and the widgets' words in Portuguese: the bar's rule (`LC_TIME`
-/// before `LANG`), so the desktop's date reads as the bar's.
-static TIME_PT: LazyLock<bool> = LazyLock::new(|| {
-    ["LC_ALL", "LC_TIME", "LANG"]
-        .iter()
-        .find_map(|k| std::env::var(k).ok().filter(|s| !s.is_empty()))
-        .is_some_and(|l| l.starts_with("pt"))
-});
+/// The widgets' dates (names of days and months, the long date) in
+/// Portuguese: the bar's rule (`LC_TIME` before `LANG`), so the desktop's
+/// date reads as the bar's. Their words follow [`PT`], as the menus.
+static TIME_PT: LazyLock<bool> = LazyLock::new(|| portuguese("LC_TIME", |k| std::env::var(k).ok()));
 
-static PT: LazyLock<bool> = LazyLock::new(|| {
-    ["LC_ALL", "LC_MESSAGES", "LANG"]
-        .iter()
-        .find_map(|k| std::env::var(k).ok().filter(|s| !s.is_empty()))
-        .is_some_and(|l| l.starts_with("pt"))
-});
+/// The menus' and the widgets' words in Portuguese (`LC_MESSAGES` before
+/// `LANG`; the gr08's is English).
+static PT: LazyLock<bool> = LazyLock::new(|| portuguese("LC_MESSAGES", |k| std::env::var(k).ok()));
+
+/// Whether the locale of `category` is Portuguese: `LC_ALL`, then the
+/// category, then `LANG`, the first one set and not empty (POSIX's order).
+fn portuguese(category: &str, var: impl Fn(&str) -> Option<String>) -> bool {
+    ["LC_ALL", category, "LANG"].iter().find_map(|k| var(k).filter(|s| !s.is_empty())).is_some_and(|l| l.starts_with("pt"))
+}
 
 fn tr(pt: &'static str, en: &'static str) -> &'static str {
     if *PT { pt } else { en }
@@ -436,8 +435,11 @@ struct Desktop {
     gallery: Option<window::Id>,
     now: chrono::DateTime<chrono::Local>,
     system: widgets::Load,
-    /// The CPU as sampled, newest last, for as long as [`HISTORY`].
-    samples: std::collections::VecDeque<(Instant, u8)>,
+    /// The CPU as sampled, newest last, for as long as [`HISTORY`], on the
+    /// boot clock (it counts a suspend, as `Instant` does not).
+    samples: std::collections::VecDeque<(Duration, u8)>,
+    /// The last sample's time on both clocks: they part only over a suspend.
+    sampled: Option<(Instant, Duration)>,
     batteries: widgets::Batteries,
     notice: Option<(window::Id, String, u64)>,
     notice_seq: u64,
@@ -492,6 +494,7 @@ impl Application for Desktop {
             now: chrono::Local::now(),
             system: widgets::Load::default(),
             samples: std::collections::VecDeque::new(),
+            sampled: None,
             batteries: widgets::Batteries::default(),
             notice: None,
             notice_seq: 0,
@@ -563,7 +566,9 @@ impl Application for Desktop {
         // it (the views of all of them are built again, and each committed,
         // after a message that does not say which).
         let ticks = match &message {
-            Message::Minute => Some(&[Kind::Clock, Kind::Calendar][..]),
+            // The calendar shows no minute: its surface changes with the date only.
+            Message::Minute if chrono::Local::now().date_naive() != self.now.date_naive() => Some(&[Kind::Clock, Kind::Calendar][..]),
+            Message::Minute => Some(&[Kind::Clock][..]),
             Message::System(_) => Some(&[Kind::System][..]),
             Message::Batteries(_) => Some(&[Kind::Battery][..]),
             _ => None,
@@ -678,9 +683,16 @@ impl Desktop {
                 Task::none()
             }
             Message::System(state) => {
-                let now = Instant::now();
+                let (mono, now) = (Instant::now(), boottime());
+                // Back from a suspend: what came before it is not the last minutes.
+                if let Some((m, b)) = self.sampled
+                    && now.saturating_sub(b) > mono.duration_since(m) + Duration::from_secs(5)
+                {
+                    self.samples.clear();
+                }
+                self.sampled = Some((mono, now));
                 self.samples.push_back((now, state.cpu));
-                while self.samples.len() > 2 && self.samples.get(1).is_some_and(|(t, _)| now.duration_since(*t) > HISTORY) {
+                while self.samples.len() > 2 && self.samples.get(1).is_some_and(|(t, _)| now.saturating_sub(*t) > HISTORY) {
                     self.samples.pop_front();
                 }
                 self.system = state;
@@ -2218,15 +2230,13 @@ impl Desktop {
     /// The CPU over [`HISTORY`], one value a [`HISTORY_STEP`], oldest first:
     /// what was sampled last at each step (the sampler only says a change).
     fn history(&self) -> Vec<u8> {
-        let now = Instant::now();
-        let steps = (HISTORY.as_secs() / HISTORY_STEP.as_secs()) as u32;
-        let Some(first) = self.samples.front().map(|(_, v)| *v) else { return Vec::new() };
-        (0..=steps)
-            .map(|i| {
-                let at = now.checked_sub(HISTORY_STEP * (steps - i)).unwrap_or(now);
-                self.samples.iter().take_while(|(t, _)| *t <= at).last().map_or(first, |(_, v)| *v)
-            })
-            .collect()
+        history_of(&self.samples, boottime())
+    }
+
+    /// What a widget's view needs: the CPU's history only for the one that
+    /// draws it (the medium system widget).
+    fn history_for(&self, kind: Kind, span: Span) -> Vec<u8> {
+        if kind == Kind::System && span == Span::M { self.history() } else { Vec::new() }
     }
 
     fn widget_data<'a>(&'a self, history: &'a [u8]) -> widgets::Data<'a> {
@@ -2237,7 +2247,7 @@ impl Desktop {
             history_min: (HISTORY.as_secs() / 60) as u32,
             batteries: &self.batteries,
             palette: self.palette,
-            pt: *TIME_PT,
+            lang: glass::Lang { words_pt: *PT, dates_pt: *TIME_PT },
         }
     }
 
@@ -2250,7 +2260,7 @@ impl Desktop {
         if self.lifted() && self.dragged_widget() == Some(w.id) {
             return widget::Space::new().into();
         }
-        let history = self.history();
+        let history = self.history_for(w.kind, w.span);
         let data = self.widget_data(&history);
         let at = Point::new(rect.x - c.area.x, rect.y - c.area.y);
         let shadow = Vector::new(widgets::MARGIN, widgets::MARGIN);
@@ -2276,8 +2286,8 @@ impl Desktop {
         if let Some(id) = self.dragged_widget()
             && let Some((w, rect)) = self.widget_rects(i).into_iter().find(|(w, _)| w.id == id)
         {
-            let history = self.history();
-        let data = self.widget_data(&history);
+            let history = self.history_for(w.kind, w.span);
+            let data = self.widget_data(&history);
             let shadow = Vector::new(widgets::MARGIN, widgets::MARGIN);
             layers.push(pin(widgets::view(w.kind, w.span, &data)).position(self.widget_rect(id, rect).position() - shadow).into());
         }
@@ -2494,12 +2504,11 @@ impl Desktop {
             col.push(lume_ui::shell::card::plate(widget::row::with_children(row).spacing(6.0).align_y(Alignment::Center), p));
         }
         lume_ui::shell::card::card(
-            container(widget::column::with_children(col).spacing(8.0))
-                .width(GALLERY.width)
-                .height(GALLERY.height)
+            container(widget::column::with_children(col).spacing(GALLERY_GAP))
+                .width(GALLERY_W)
                 .padding(lume_ui::shell::card::CARD_PAD),
             p,
-            GALLERY.width,
+            GALLERY_W,
         )
     }
 }
@@ -2569,11 +2578,24 @@ fn icon_area(cell: Rectangle) -> Rectangle {
     Rectangle::new(Point::new(cell.x + 14.0, cell.y + 6.0), Size::new(cell.width - 28.0, cell.height - 12.0))
 }
 
+const GALLERY_GAP: f32 = 8.0;
+
+/// The gallery's size: its title row and a plate for each kind of
+/// [`Kind::ALL`], at the text size now (the user's, which can change). The
+/// card hugs what it holds; this is the surface it sits on.
+fn gallery_size() -> Size {
+    let s = lume_ui::text::scale();
+    // A row's line (Body: 16) or its size buttons (Callout: 15, padded 4 + 4),
+    // in a plate padded 15 above and below; a couple of px for rounding.
+    let row = (16.0 * s).max(15.0 * s + 8.0).ceil() + 2.0 * 15.0 + 2.0;
+    let title = (16.0 * s).max(lume_ui::tokens::list::CLOSE).ceil();
+    let n = Kind::ALL.len() as f32;
+    Size::new(GALLERY_W, 2.0 * lume_ui::shell::card::CARD_PAD + title + n * (GALLERY_GAP + row))
+}
+
 fn gallery_rect(screen: Size) -> Rectangle {
-    Rectangle::new(
-        Point::new(((screen.width - GALLERY.width) / 2.0).round(), ((screen.height - GALLERY.height) / 3.0).round()),
-        GALLERY,
-    )
+    let size = gallery_size();
+    Rectangle::new(Point::new(((screen.width - size.width) / 2.0).round(), ((screen.height - size.height) / 3.0).round()), size)
 }
 
 /// The notice, at the top; in edit mode, under its «OK».
@@ -2702,26 +2724,86 @@ fn folder_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     })
 }
 
-/// A tick at every turn of the minute, as the bar's clock.
+/// The boot clock: it counts the time the machine was suspended.
+fn boottime() -> Duration {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    Duration::new(t.tv_sec.max(0) as u64, t.tv_nsec.clamp(0, 999_999_999) as u32)
+}
+
+/// The CPU at each [`HISTORY_STEP`] over [`HISTORY`] up to `now`, oldest
+/// first: what was sampled last by then (the sampler only says a change).
+/// A step before the first sample (the machine just booted, or just woke)
+/// takes the first one, not the last.
+fn history_of(samples: &std::collections::VecDeque<(Duration, u8)>, now: Duration) -> Vec<u8> {
+    let steps = (HISTORY.as_secs() / HISTORY_STEP.as_secs()) as u32;
+    let Some(first) = samples.front().map(|(_, v)| *v) else { return Vec::new() };
+    (0..=steps)
+        .map(|i| {
+            let at = now.saturating_sub(HISTORY_STEP * (steps - i));
+            samples.iter().take_while(|(t, _)| *t <= at).last().map_or(first, |(_, v)| *v)
+        })
+        .collect()
+}
+
+/// Sleeps until the wall clock reads `at`, or until the clock is set (by
+/// hand, by NTP, or as the machine wakes from a suspend, when the time
+/// asleep is added at once): a timerfd on the real-time clock. tokio's
+/// sleeps run on the monotonic one, which stops while suspended, and the
+/// clock would show the minute it went to sleep for as long as was left.
+async fn sleep_until_wall(at: std::time::SystemTime) {
+    use rustix::time::{Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec};
+    let left = at.duration_since(std::time::SystemTime::now()).unwrap_or_default();
+    let since = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let fd = rustix::time::timerfd_create(TimerfdClockId::Realtime, TimerfdFlags::NONBLOCK | TimerfdFlags::CLOEXEC).ok().filter(|fd| {
+        let value = Timespec { tv_sec: since.as_secs() as _, tv_nsec: since.subsec_nanos() as _ };
+        let spec = Itimerspec { it_interval: Timespec { tv_sec: 0, tv_nsec: 0 }, it_value: value };
+        rustix::time::timerfd_settime(fd, TimerfdTimerFlags::ABSTIME | TimerfdTimerFlags::CANCEL_ON_SET, &spec).is_ok()
+    });
+    // SAFETY: the OwnedFd is moved into the AsyncFd, which owns it (open,
+    // the same file) until it drops it, as the other watchers here do.
+    let Some(fd) = fd.and_then(|fd| unsafe { tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }.ok()) else {
+        tokio::time::sleep(left).await;
+        return;
+    };
+    loop {
+        let Ok(mut ready) = fd.readable().await else { return };
+        let mut expirations = [0u8; 8];
+        match rustix::io::read(fd.get_ref(), &mut expirations[..]) {
+            // Expired, or the clock was set (ECANCELED): either way, look at it again.
+            Ok(_) | Err(rustix::io::Errno::CANCELED) => return,
+            Err(rustix::io::Errno::AGAIN) => ready.clear_ready(),
+            Err(_) => {
+                tokio::time::sleep(left).await;
+                return;
+            }
+        }
+    }
+}
+
+/// The next turn of the minute on the wall clock.
+fn next_minute(now: std::time::SystemTime) -> std::time::SystemTime {
+    let since = now.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    std::time::UNIX_EPOCH + Duration::from_secs((since.as_secs() / 60 + 1) * 60)
+}
+
+/// A tick at every turn of the minute, as the bar's clock, and as the
+/// machine wakes.
 fn minute_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(1, async |mut out| {
-        use chrono::Timelike;
         use cosmic::iced::futures::SinkExt;
         loop {
             if out.send(Message::Minute).await.is_err() {
                 return;
             }
-            let now = chrono::Local::now();
-            let left = 60.0 - now.second() as f64 - now.nanosecond() as f64 / 1e9;
-            tokio::time::sleep(Duration::from_secs_f64(left.max(0.05) + 0.02)).await;
+            sleep_until_wall(next_minute(std::time::SystemTime::now()) + Duration::from_millis(20)).await;
         }
     })
 }
 
 /// A tick at every turn of the day, for a calendar with no clock beside it
-/// (the clock's ticks serve both when it is shown). It looks at least every
-/// hour, as a sleep does not count the time the machine was suspended, and
-/// says something only when the date is another.
+/// (the clock's ticks serve both when it is shown), and as the machine wakes
+/// or the clock is set. It looks at least every hour (a change of time zone
+/// sets no clock), and says something only when the date is another.
 fn day_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(1, async |mut out| {
         use cosmic::iced::futures::SinkExt;
@@ -2732,7 +2814,7 @@ fn day_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
             let day = chrono::Local::now().date_naive();
             while chrono::Local::now().date_naive() == day {
                 let left = until_tomorrow(chrono::Local::now()).min(Duration::from_secs(3600));
-                tokio::time::sleep(left + Duration::from_millis(20)).await;
+                sleep_until_wall(std::time::SystemTime::now() + left + Duration::from_millis(20)).await;
             }
         }
     })
@@ -2752,9 +2834,19 @@ fn until_tomorrow(now: chrono::DateTime<chrono::Local>) -> Duration {
 /// The bar's load sampler, live while a system widget is shown on a
 /// connected screen. A sample is a message only when a number shown changes.
 fn system_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
+    /// The detailed sampling, on while the stream lives: off as it is
+    /// dropped (the widget gone, the desktop off), the sampler back to its
+    /// quiet pace.
+    struct Detailed;
+    impl Drop for Detailed {
+        fn drop(&mut self) {
+            system::set_detailed_load(false);
+        }
+    }
     cosmic::iced::stream::channel(1, async |mut out| {
         use cosmic::iced::futures::SinkExt;
         system::set_detailed_load(true);
+        let _detailed = Detailed;
         let mut rx = system::spawn();
         let mut sent = None;
         loop {
@@ -2773,23 +2865,29 @@ fn system_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
 }
 
 /// UPower's batteries, live while a battery widget is shown: the machine's
-/// (as the bar reads it) and the peripherals', read again on every change
-/// UPower tells. A message only when a number or a state shown changes.
+/// (as the bar reads it) and the peripherals' (added, removed or changed).
+/// A message only when a number or a state shown changes; both watchers end
+/// with the stream.
 fn battery_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(1, async |mut out| {
         use cosmic::iced::futures::SinkExt;
-        let mut rx = lume_shell_core::power::spawn();
+        let mut own = lume_shell_core::power::spawn();
+        let mut peripherals = lume_shell_core::power::spawn_peripherals();
         let mut sent = None;
         loop {
-            let power = rx.borrow_and_update().clone();
-            let shown = widgets::Batteries::of(&power, &lume_shell_core::power::peripherals().await);
+            let power = own.borrow_and_update().clone();
+            let shown = widgets::Batteries::of(&power, &peripherals.borrow_and_update());
             if sent.as_ref() != Some(&shown) {
                 sent = Some(shown.clone());
                 if out.send(Message::Batteries(shown)).await.is_err() {
                     return;
                 }
             }
-            if rx.changed().await.is_err() {
+            let changed = tokio::select! {
+                r = own.changed() => r,
+                r = peripherals.changed() => r,
+            };
+            if changed.is_err() {
                 return;
             }
         }
@@ -2800,6 +2898,69 @@ fn battery_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
 mod tests {
     use super::*;
     use cosmic::iced::futures::StreamExt;
+
+    #[test]
+    fn the_words_follow_messages_and_the_dates_time() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
+        // The gr08: English with Portuguese dates.
+        let gr08 = env(&[("LANG", "en_GB.UTF-8"), ("LC_TIME", "pt_BR.UTF-8"), ("LC_ALL", "")]);
+        assert!(portuguese("LC_TIME", gr08));
+        assert!(!portuguese("LC_MESSAGES", gr08));
+        // LC_ALL wins over both; LANG is the last word.
+        let all = env(&[("LANG", "en_GB.UTF-8"), ("LC_ALL", "pt_BR.UTF-8"), ("LC_MESSAGES", "en_US.UTF-8")]);
+        assert!(portuguese("LC_MESSAGES", all) && portuguese("LC_TIME", all));
+        let lang = env(&[("LANG", "pt_PT.UTF-8")]);
+        assert!(portuguese("LC_MESSAGES", lang) && portuguese("LC_TIME", lang));
+        assert!(!portuguese("LC_TIME", env(&[])));
+    }
+
+    #[test]
+    fn the_cpu_history_starts_with_the_first_sample_even_just_after_boot() {
+        let samples: std::collections::VecDeque<(Duration, u8)> = [(Duration::from_secs(10), 5), (Duration::from_secs(20), 50)].into();
+        // 30 s after boot: the steps before the first sample take it, not the last one.
+        let h = history_of(&samples, Duration::from_secs(30));
+        assert_eq!(h.len(), 61);
+        assert_eq!((h[0], h[54], h[55], h[60]), (5, 5, 50, 50));
+        assert!(history_of(&std::collections::VecDeque::new(), Duration::from_secs(30)).is_empty());
+        // Well after: the window is the last two minutes.
+        let h = history_of(&samples, Duration::from_secs(1000));
+        assert!(h.iter().all(|v| *v == 50));
+    }
+
+    #[test]
+    fn the_next_minute_is_on_the_wall_clock() {
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_037) + Duration::from_millis(400);
+        assert_eq!(next_minute(at), std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_060));
+        let on = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_060);
+        assert_eq!(next_minute(on), std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_120));
+    }
+
+    #[test]
+    fn a_wall_clock_sleep_ends_on_time() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let start = Instant::now();
+        rt.block_on(sleep_until_wall(std::time::SystemTime::now() + Duration::from_millis(150)));
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(140) && took < Duration::from_secs(2), "{took:?}");
+        // Already past: at once.
+        let start = Instant::now();
+        rt.block_on(sleep_until_wall(std::time::SystemTime::now() - Duration::from_secs(5)));
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn the_gallery_holds_every_kind() {
+        let size = gallery_size();
+        // Its title row and a plate for each kind, at text scale 1: none cut.
+        let row = 2.0 * 15.0 + 15.0 + 8.0;
+        let need = 2.0 * lume_ui::shell::card::CARD_PAD + lume_ui::tokens::list::CLOSE + Kind::ALL.len() as f32 * (GALLERY_GAP + row);
+        assert_eq!(Kind::ALL.len(), 4);
+        assert!(size.height >= need, "{} < {need}", size.height);
+        assert!(size.height <= need + 4.0 * 4.0, "no more than a few px a row to spare: {}", size.height);
+        let r = gallery_rect(Size::new(1280.0, 800.0));
+        assert_eq!(r.size(), size);
+        assert!(r.y >= 0.0 && r.y + r.height <= 800.0);
+    }
 
     #[test]
     fn edit_mode_s_minus_sits_on_the_corner_and_takes_the_pointer_there() {

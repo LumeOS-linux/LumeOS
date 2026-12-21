@@ -20,9 +20,14 @@ pub const MARGIN: f64 = 41.0;
 const ASC: f64 = 1950.0 / 2048.0;
 const DESC: f64 = 494.0 / 2048.0;
 
-const TEXT: &str = "SF Pro Text";
-const DISPLAY: &str = "SF Pro Display";
-const ROUNDED: &str = "SF Pro Rounded";
+// After SF Pro, families most Linux systems have: without a match usvg tries
+// «serif» (Times New Roman) and, without that either, draws no text at all.
+const TEXT: &str = "SF Pro Text, Inter, Noto Sans, DejaVu Sans, Liberation Sans";
+const DISPLAY: &str = "SF Pro Display, Inter, Noto Sans, DejaVu Sans, Liberation Sans";
+const ROUNDED: &str = "SF Pro Rounded, Inter, Noto Sans, DejaVu Sans, Liberation Sans";
+/// The families after SF Pro, for the test without it.
+#[cfg(test)]
+const FALLBACKS: [&str; 4] = ["Inter", "Noto Sans", "DejaVu Sans", "Liberation Sans"];
 
 /// The numbers of the look (the preview's panel, proposal A).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -77,8 +82,30 @@ fn n2(v: f64) -> String {
     format!("{r}")
 }
 
+/// Text for the SVG, in an element or an attribute: XML's five escaped, line
+/// breaks and tabs as spaces, and the control characters XML 1.0 refuses
+/// (one of them would make the whole document fail to parse) left out.
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(' '),
+            '\u{0}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => {}
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+/// A colour that can go in an attribute: `#rrggbb`, or a grey.
+fn colour(s: &str) -> &str {
+    let hex = s.strip_prefix('#').filter(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    if hex.is_some() { s } else { "#8E8E93" }
 }
 
 /// The baseline of a line of `size` in a box `lh` high at `top` (CSS's line box).
@@ -311,12 +338,51 @@ fn bolt(cx: f64, cy: f64, c: Ink) -> String {
     format!("<g transform=\"translate({} {})\"><path d=\"M4.8 0 0.6 6.6h3l-.8 5.4 4.6-7H4.2z\" {}/></g>", n2(cx - 4.0), n2(cy - 6.0), fill(c))
 }
 
-/// The words, in Portuguese or in English.
-struct Words {
+/// The names of days and months, as `LC_TIME` says (the bar's rule).
+struct Dates {
     wd: [&'static str; 7],
     wd_short: [&'static str; 7],
     mo: [&'static str; 12],
     ini: [&'static str; 7],
+    pt: bool,
+}
+
+const PT_DATES: Dates = Dates {
+    wd: ["domingo", "segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado"],
+    wd_short: ["DOM", "SEG", "TER", "QUA", "QUI", "SEX", "SÁB"],
+    mo: ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"],
+    ini: ["D", "S", "T", "Q", "Q", "S", "S"],
+    pt: true,
+};
+
+const EN_DATES: Dates = Dates {
+    wd: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
+    wd_short: ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"],
+    mo: ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"],
+    ini: ["S", "M", "T", "W", "T", "F", "S"],
+    pt: false,
+};
+
+impl Dates {
+    fn weekday(&self, i: u32) -> &'static str {
+        self.wd[i as usize % 7]
+    }
+
+    fn short(&self, i: u32) -> &'static str {
+        self.wd_short[i as usize % 7]
+    }
+
+    fn month(&self, m: u32) -> &'static str {
+        self.mo[m as usize % 12]
+    }
+
+    fn long(&self, day: u32, month0: u32) -> String {
+        if self.pt { format!("{day} de {}", self.month(month0)) } else { format!("{} {day}", self.month(month0)) }
+    }
+}
+
+/// The widgets' words, as `LC_MESSAGES` says (the menus' rule).
+struct Words {
     no_events: &'static str,
     mem: &'static str,
     sys: &'static str,
@@ -325,14 +391,11 @@ struct Words {
     on_battery: &'static str,
     full: &'static str,
     no_batteries: &'static str,
+    battery: &'static str,
     pt: bool,
 }
 
 const PT: Words = Words {
-    wd: ["domingo", "segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado"],
-    wd_short: ["DOM", "SEG", "TER", "QUA", "QUI", "SEX", "SÁB"],
-    mo: ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"],
-    ini: ["D", "S", "T", "Q", "Q", "S", "S"],
     no_events: "Sem eventos hoje",
     mem: "Memória",
     sys: "SISTEMA",
@@ -341,14 +404,11 @@ const PT: Words = Words {
     on_battery: "Na bateria",
     full: "Carregada",
     no_batteries: "Sem baterias",
+    battery: "Bateria",
     pt: true,
 };
 
 const EN: Words = Words {
-    wd: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
-    wd_short: ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"],
-    mo: ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"],
-    ini: ["S", "M", "T", "W", "T", "F", "S"],
     no_events: "No events today",
     mem: "Memory",
     sys: "SYSTEM",
@@ -357,14 +417,11 @@ const EN: Words = Words {
     on_battery: "On battery",
     full: "Charged",
     no_batteries: "No batteries",
+    battery: "Battery",
     pt: false,
 };
 
 impl Words {
-    fn long(&self, day: u32, month: usize) -> String {
-        if self.pt { format!("{day} de {}", self.mo[month]) } else { format!("{} {day}", self.mo[month]) }
-    }
-
     fn device(&self, d: Device) -> &'static str {
         match (d, self.pt) {
             (Device::Mouse, _) => "Mouse",
@@ -374,9 +431,25 @@ impl Words {
             (Device::Headset, false) => "Headset",
             (Device::Laptop, true) => "Notebook",
             (Device::Laptop, false) => "Laptop",
-            (Device::Other, _) => "",
+            (Device::Other, _) => self.battery,
         }
     }
+
+    /// A battery's name: its kind, or its model when the kind does not say
+    /// which one it is (another kind, or two of the same).
+    fn label(&self, b: &Cell, all: &[Cell]) -> String {
+        let model = b.name.trim();
+        let twins = all.iter().filter(|o| o.device == b.device).count() > 1;
+        if !model.is_empty() && (b.device == Device::Other || twins) { model.to_string() } else { self.device(b.device).to_string() }
+    }
+}
+
+/// The languages of a widget's words and of its dates, which follow two
+/// locale categories (`LC_MESSAGES` and `LC_TIME`), as the bar's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Lang {
+    pub words_pt: bool,
+    pub dates_pt: bool,
 }
 
 /// The month of (`year`, `month0`), weeks Sunday first, 0 outside it.
@@ -404,10 +477,12 @@ pub fn month_grid(year: i32, month0: u32) -> Vec<[u32; 7]> {
 }
 
 /// A battery shown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Cell {
     pub device: Device,
     pub pct: u8,
+    /// UPower's model (empty for the machine's own).
+    pub name: String,
 }
 
 /// The machine's own battery.
@@ -428,7 +503,7 @@ pub struct Event {
 }
 
 /// What a widget shows.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Shown {
     pub year: i32,
     /// 0 to 11.
@@ -520,9 +595,64 @@ fn document(w: f64, h: f64, defs: &str, body: &str) -> String {
 }
 
 /// What a widget shows, in a document the size of its card's.
-pub fn content(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, pt: bool) -> String {
+pub fn content(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, lang: Lang) -> String {
+    draw(what, w, h, p, d, dark, lang, false).base
+}
+
+/// A part of a widget that changes on its own (a ring and its number, the
+/// CPU's line): a small document of its own, at (`x`, `y`) on the card, so
+/// that a new number rasterizes that much and not the whole widget.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Piece {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub svg: String,
+}
+
+/// A widget as lume-desktop draws it: what does not change with the
+/// numbers, in a document the size of its card's, and the pieces that do.
+/// Laid over each other they are [`content`], pixel for pixel: the pieces
+/// cover nothing else, and start and end on even logical pixels (whole ones
+/// at a scale of 1.5 or 2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Parts {
+    pub base: String,
+    pub pieces: Vec<Piece>,
+}
+
+pub fn parts(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, lang: Lang) -> Parts {
+    draw(what, w, h, p, d, dark, lang, true)
+}
+
+/// Out to even logical pixels.
+fn even_out(x: f64, y: f64, w: f64, h: f64) -> (f64, f64, f64, f64) {
+    let (x0, y0) = ((x / 2.0).floor() * 2.0, (y / 2.0).floor() * 2.0);
+    let (x1, y1) = (((x + w) / 2.0).ceil() * 2.0, ((y + h) / 2.0).ceil() * 2.0);
+    (x0, y0, x1 - x0, y1 - y0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, lang: Lang, split: bool) -> Parts {
     let k = inks(dark);
-    let t = if pt { &PT } else { &EN };
+    let t = if lang.words_pt { &PT } else { &EN };
+    let dt = if lang.dates_pt { &PT_DATES } else { &EN_DATES };
+    let mut pieces = Vec::new();
+    // What changes with the numbers: a piece of its own when split, in the
+    // document otherwise.
+    let mut put = |s: &mut String, defs: &mut String, (x, y, pw, ph): (f64, f64, f64, f64), piece_defs: String, body: String| {
+        if split {
+            let (x, y, pw, ph) = even_out(x, y, pw, ph);
+            let svg = format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{pw}\" height=\"{ph}\" viewBox=\"{x} {y} {pw} {ph}\"><defs>{piece_defs}</defs>{body}</svg>"
+            );
+            pieces.push(Piece { x, y, w: pw, h: ph, svg });
+        } else {
+            *defs += &piece_defs;
+            *s += &body;
+        }
+    };
     let pad = p.pad;
     let (iw, ih) = (w - 2.0 * pad, h - 2.0 * pad);
     let bot = pad + ih;
@@ -559,23 +689,23 @@ pub fn content(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, pt
         What::Clock => {
             if w == h {
                 let dd = iw.min(ih);
-                s += &dial(&k, t, d, pad + (iw - dd) / 2.0, pad + (ih - dd) / 2.0, dd, true);
+                s += &dial(&k, dt, d, pad + (iw - dd) / 2.0, pad + (ih - dd) / 2.0, dd, true);
             } else {
                 let dd = ih;
-                s += &dial(&k, t, d, pad, pad, dd, false);
+                s += &dial(&k, dt, d, pad, pad, dd, false);
                 let tl = (p.clock_px + 0.5).floor();
                 let total = tl + 8.0 + 20.0 + 17.0;
                 let top = pad + (ih - total) / 2.0;
                 let x = pad + dd + pad + 2.0;
                 let tracking = format!(" letter-spacing=\"{}\" style=\"font-feature-settings:'calt' 1\"", n2(-p.clock_px * 0.01));
                 s += &text(x - 2.0, top, tl, p.clock_px, p.clock_w, DISPLAY, k.fg, &format!("{:02}:{:02}", d.hour, d.minute), "", &tracking);
-                s += &text(x, top + tl + 8.0, 20.0, p.body_px + 3.0, 600, TEXT, k.fg, &esc(t.wd[d.weekday as usize]), "", "");
-                s += &text(x, top + tl + 28.0, 17.0, p.body_px + 1.0, 500, TEXT, k.fg2, &esc(&t.long(d.day, d.month0 as usize)), "", "");
+                s += &text(x, top + tl + 8.0, 20.0, p.body_px + 3.0, 600, TEXT, k.fg, &esc(dt.weekday(d.weekday)), "", "");
+                s += &text(x, top + tl + 28.0, 17.0, p.body_px + 1.0, 500, TEXT, k.fg2, &esc(&dt.long(d.day, d.month0)), "", "");
             }
         }
         What::Calendar => {
             let day_lh = (p.day_px * 1.02 + 0.5).floor();
-            let weekday = t.wd[d.weekday as usize].split('-').next().unwrap_or_default().to_uppercase();
+            let weekday = dt.weekday(d.weekday).split('-').next().unwrap_or_default().to_uppercase();
             let tracking = format!(" letter-spacing=\"{}\" style=\"font-feature-settings:'calt' 1\"", n2(-p.day_px * 0.01));
             let today = |x: f64| {
                 cap(x, pad, &weekday, k.red, "")
@@ -594,7 +724,7 @@ pub fn content(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, pt
                 for (i, e) in ev.iter().enumerate() {
                     let i = i as f64;
                     let top = if compact { bot - count * (bh + gap) + gap + i * (bh + gap) } else { y0 + gap + i * (bh + gap) };
-                    let _ = write!(out, "<rect x=\"{}\" y=\"{}\" width=\"3\" height=\"{}\" rx=\"1.5\" {}/>", n2(x), n2(top), n2(bh), fill(c(e.color, 1.0)));
+                    let _ = write!(out, "<rect x=\"{}\" y=\"{}\" width=\"3\" height=\"{}\" rx=\"1.5\" {}/>", n2(x), n2(top), n2(bh), fill(c(colour(e.color), 1.0)));
                     out += &fading(defs, x + 10.0, col_w - 10.0, text(x + 10.0, top, p.body_px + 3.0, p.body_px, 600, TEXT, k.fg, &esc(&e.title), "", ""));
                     out += &text(
                         x + 10.0,
@@ -619,12 +749,12 @@ pub fn content(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, pt
                 let (gx, gw) = (pad + lw + pad, iw - pad - lw);
                 s += &today(pad);
                 s += &events(&mut defs, pad, lw, 2, true, 0.0);
-                s += &grid(&k, t, d, p, gx, pad, gw, ih, p.body_px - 1.0, true, cap_lh, &ls);
+                s += &grid(&k, dt, d, p, gx, pad, gw, ih, p.body_px - 1.0, true, cap_lh, &ls);
             } else {
                 s += &cap(pad, pad, &weekday, k.red, "");
-                s += &text(pad, pad + cap_lh, 24.0, 20.0, 700, DISPLAY, k.fg, &esc(&t.long(d.day, d.month0 as usize)), "", "");
+                s += &text(pad, pad + cap_lh, 24.0, 20.0, 700, DISPLAY, k.fg, &esc(&dt.long(d.day, d.month0)), "", "");
                 let (gy, gh) = (pad + cap_lh + 24.0 + 8.0, 160.0);
-                s += &grid(&k, t, d, p, pad, gy, iw, gh, p.body_px, false, cap_lh, &ls);
+                s += &grid(&k, dt, d, p, pad, gy, iw, gh, p.body_px, false, cap_lh, &ls);
                 let _ = write!(s, "<rect x=\"{pad}\" y=\"{}\" width=\"{}\" height=\"1\" {}/>", n2(gy + gh + 8.0), n2(iw), fill(k.track));
                 s += &events(&mut defs, pad, iw, 3, false, gy + gh + 9.0);
             }
@@ -640,8 +770,8 @@ pub fn content(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, pt
             let top = bot - (dd + 6.0 + 14.0);
             let xs: Vec<f64> = if wide { (0..items.len()).map(|i| pad + i as f64 * (dd + 14.0)).collect() } else { vec![pad, pad + iw - dd] };
             for (i, (label, v, col)) in items.iter().enumerate() {
-                s += &ring(xs[i], top, dd, p.ring, *v, *col, k.track);
-                s += &pct(xs[i] + dd / 2.0, top + dd / 2.0 - 10.0, 20.0, 16.0, k.fg, *v, "middle");
+                let body = ring(xs[i], top, dd, p.ring, *v, *col, k.track) + &pct(xs[i] + dd / 2.0, top + dd / 2.0 - 10.0, 20.0, 16.0, k.fg, *v, "middle");
+                put(&mut s, &mut defs, (xs[i], top, dd, dd), String::new(), body);
                 s += &text(xs[i] + dd / 2.0, top + dd + 6.0, 14.0, p.body_px - 1.0, 600, TEXT, k.fg2, &esc(label), "middle", "");
             }
             if wide {
@@ -657,47 +787,56 @@ pub fn content(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, pt
                     let y = sy + sh - f64::from(*v) / 100.0 * (sh - 4.0) - 2.0;
                     let _ = write!(line, "{}{},{}", if i == 0 { 'M' } else { 'L' }, n2(x), n2(y));
                 }
-                let _ = write!(
-                    defs,
+                let gradient = format!(
                     "<linearGradient id=\"h\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0\" stop-color=\"{c}\" stop-opacity=\"0.35\"/>\
                      <stop offset=\"1\" stop-color=\"{c}\" stop-opacity=\"0\"/></linearGradient>",
                     c = k.ring[0].hex
                 );
-                let _ = write!(s, "<path d=\"{line}L{},{}L{},{}Z\" fill=\"url(#h)\"/>", n2(sx + sw), n2(sy + sh), n2(sx), n2(sy + sh));
-                let _ = write!(s, "<path d=\"{line}\" fill=\"none\" {} stroke-width=\"1.8\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>", stroke(k.ring[0]));
+                let body = format!(
+                    "<path d=\"{line}L{},{}L{},{}Z\" fill=\"url(#h)\"/><path d=\"{line}\" fill=\"none\" {} stroke-width=\"1.8\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>",
+                    n2(sx + sw),
+                    n2(sy + sh),
+                    n2(sx),
+                    n2(sy + sh),
+                    stroke(k.ring[0])
+                );
+                // The line's stroke reaches 0.9 out of its box.
+                put(&mut s, &mut defs, (sx - 1.0, sy - 1.0, sw + 2.0, sh + 2.0), gradient, body);
                 s += &text(sx, sy + sh + 6.0, 14.0, p.body_px - 1.0, 600, TEXT, k.fg2, &format!("CPU · {} min", d.history_min), "", "");
             }
         }
         What::Battery => {
             s += &cap(pad, pad, t.bat, k.fg2, "");
             let col = |pct: u8| if pct <= 20 { k.red } else { k.bat };
-            let mut all: Vec<Cell> = d.own.map(|o| Cell { device: Device::Laptop, pct: o.pct }).into_iter().collect();
-            all.extend(d.devices.iter().copied());
+            let mut all: Vec<Cell> = d.own.map(|o| Cell { device: Device::Laptop, pct: o.pct, name: String::new() }).into_iter().collect();
+            all.extend(d.devices.iter().cloned());
             if all.is_empty() {
                 s += &text(pad, bot - (p.body_px + 3.0), p.body_px + 3.0, p.body_px, 500, TEXT, k.fg2, &esc(t.no_batteries), "", "");
             } else if w == h {
-                let main = all[0];
-                let rows: Vec<Cell> = all.iter().skip(1).take(2).copied().collect();
+                let main = &all[0];
+                let rows: Vec<&Cell> = all.iter().skip(1).take(2).collect();
                 let top = bot - (52.0 + 8.0 + rows.len() as f64 * 20.0);
                 s += &ring(pad, top, 52.0, p.ring, main.pct, col(main.pct), k.track);
                 s += &glyph(main.device, pad + 26.0, top + 26.0, k.fg);
                 s += &pct(pad + 64.0, top + 5.0, 28.0, 26.0, k.fg, main.pct, "");
                 let (status, charging) = match (main.device, d.own) {
-                    (Device::Laptop, Some(o)) => (if o.full { t.full } else if o.charging { t.charging } else { t.on_battery }, o.charging && !o.full),
-                    _ => (t.device(main.device), false),
+                    (Device::Laptop, Some(o)) => {
+                        ((if o.full { t.full } else if o.charging { t.charging } else { t.on_battery }).to_string(), o.charging && !o.full)
+                    }
+                    _ => (t.label(main, &all), false),
                 };
                 if charging {
                     s += &bolt(pad + 64.0 + 4.0, top + 33.0 + 7.0, k.fg2);
                 }
-                s += &text(pad + 64.0 + if charging { 12.0 } else { 0.0 }, top + 33.0, 14.0, p.body_px - 1.0, 500, TEXT, k.fg2, &esc(status), "", "");
+                s += &text(pad + 64.0 + if charging { 12.0 } else { 0.0 }, top + 33.0, 14.0, p.body_px - 1.0, 500, TEXT, k.fg2, &esc(&status), "", "");
                 for (i, b) in rows.iter().enumerate() {
                     let y = top + 52.0 + 8.0 + i as f64 * 20.0;
                     s += &glyph(b.device, pad + 11.0, y + 10.0, k.fg2);
-                    s += &fading(&mut defs, pad + 30.0, iw - 30.0 - 40.0, text(pad + 30.0, y, 20.0, p.body_px, 500, TEXT, k.fg, &esc(t.device(b.device)), "", ""));
+                    s += &fading(&mut defs, pad + 30.0, iw - 30.0 - 40.0, text(pad + 30.0, y, 20.0, p.body_px, 500, TEXT, k.fg, &esc(&t.label(b, &all)), "", ""));
                     s += &pct(pad + iw, y, 20.0, p.body_px, k.fg, b.pct, "end");
                 }
             } else {
-                let shown: Vec<Cell> = all.iter().take(4).copied().collect();
+                let shown: Vec<&Cell> = all.iter().take(4).collect();
                 let n = shown.len() as f64;
                 let col_w = 84.0;
                 let gap = (iw - n * col_w) / n;
@@ -711,11 +850,11 @@ pub fn content(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, pt
             }
         }
     }
-    document(w + 2.0 * MARGIN, h + 2.0 * MARGIN, &defs, &s)
+    Parts { base: document(w + 2.0 * MARGIN, h + 2.0 * MARGIN, &defs, &s), pieces }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn grid(k: &Inks, t: &Words, d: &Shown, p: &Params, gx: f64, gy: f64, gw: f64, gh: f64, num_px: f64, title: bool, cap_lh: f64, ls: &str) -> String {
+fn grid(k: &Inks, t: &Dates, d: &Shown, p: &Params, gx: f64, gy: f64, gw: f64, gh: f64, num_px: f64, title: bool, cap_lh: f64, ls: &str) -> String {
     let weeks = month_grid(d.year, d.month0);
     let head = if title { cap_lh + 2.0 } else { 0.0 };
     let cw = gw / 7.0;
@@ -723,7 +862,7 @@ fn grid(k: &Inks, t: &Words, d: &Shown, p: &Params, gx: f64, gy: f64, gw: f64, g
     let dot = row_h.min(cw) - 1.0;
     let mut s = String::new();
     if title {
-        s += &text(gx, gy, cap_lh, p.cap_px, 600, TEXT, k.red, &esc(&t.mo[d.month0 as usize].to_uppercase()), "", ls);
+        s += &text(gx, gy, cap_lh, p.cap_px, 600, TEXT, k.red, &esc(&t.month(d.month0).to_uppercase()), "", ls);
     }
     for (i, c) in t.ini.iter().enumerate() {
         let col = if i == 0 || i == 6 { k.fg3 } else { k.fg2 };
@@ -755,7 +894,7 @@ fn grid(k: &Inks, t: &Words, d: &Shown, p: &Params, gx: f64, gy: f64, gw: f64, g
     s
 }
 
-fn dial(k: &Inks, t: &Words, d: &Shown, x: f64, y: f64, dd: f64, small: bool) -> String {
+fn dial(k: &Inks, t: &Dates, d: &Shown, x: f64, y: f64, dd: f64, small: bool) -> String {
     let c = dd / 2.0;
     let (cx, cy) = (x + c, y + c);
     let mut s = String::new();
@@ -795,7 +934,7 @@ fn dial(k: &Inks, t: &Words, d: &Shown, x: f64, y: f64, dd: f64, small: bool) ->
             n2(centre(cy - dd * 0.2, sz)),
             fill(k.fg2),
             n2(sz * 0.04),
-            t.wd_short[d.weekday as usize],
+            t.short(d.weekday),
             d.day
         );
     }
@@ -881,7 +1020,10 @@ mod tests {
             history: vec![30, 41],
             history_min: 2,
             own: Some(Own { pct: 96, charging: true, full: false }),
-            devices: vec![Cell { device: Device::Mouse, pct: 100 }, Cell { device: Device::Keyboard, pct: 65 }],
+            devices: vec![
+                Cell { device: Device::Mouse, pct: 100, name: "MX Anywhere 3S".into() },
+                Cell { device: Device::Keyboard, pct: 65, name: "K380".into() },
+            ],
             events: Vec::new(),
         }
     }
@@ -901,7 +1043,7 @@ mod tests {
             (What::Battery, 360.0, 170.0),
         ] {
             for dark in [false, true] {
-                let svg = content(what, w, h, &A, &d, dark, true);
+                let svg = content(what, w, h, &A, &d, dark, PT_ALL);
                 assert!(svg.starts_with("<svg") && svg.ends_with("</svg>"));
                 assert_eq!(svg.matches("<text").count(), svg.matches("</text>").count(), "{what:?}");
                 assert!(!svg.contains("NaN") && !svg.contains("inf"), "{what:?} {w}×{h}: {svg}");
@@ -910,12 +1052,196 @@ mod tests {
         assert!(card(360.0, 170.0, &A, false).contains("feGaussianBlur"));
     }
 
-    #[test]
-    fn the_words_follow_the_language() {
-        let d = shown();
-        assert!(content(What::Calendar, 360.0, 170.0, &A, &d, false, true).contains(">SEGUNDA<"));
-        assert!(content(What::Calendar, 360.0, 170.0, &A, &d, false, true).contains(">DEZEMBRO<"));
-        assert!(content(What::Calendar, 360.0, 170.0, &A, &d, false, false).contains(">MONDAY<"));
-        assert!(content(What::Clock, 360.0, 170.0, &A, &d, false, true).contains("21 de dezembro"));
+    /// The texts of a tree that came out drawn (usvg flattens each into paths).
+    fn text_paths(g: &resvg::usvg::Group) -> usize {
+        g.children()
+            .iter()
+            .map(|n| match n {
+                resvg::usvg::Node::Group(g) => text_paths(g),
+                resvg::usvg::Node::Text(t) => usize::from(!t.flattened().children().is_empty()),
+                _ => 0,
+            })
+            .sum()
     }
+
+    #[test]
+    fn without_sf_pro_the_words_are_still_drawn() {
+        use resvg::usvg::{Options, Tree, fontdb};
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let sf: Vec<_> = db.faces().filter(|f| f.families.iter().any(|(n, _)| n.starts_with("SF Pro"))).map(|f| f.id).collect();
+        for id in sf {
+            db.remove_face(id);
+        }
+        if !db.faces().any(|f| f.families.iter().any(|(n, _)| FALLBACKS.contains(&n.as_str()))) {
+            eprintln!("no fallback family on this machine: nothing to prove here");
+            return;
+        }
+        let opt = Options { fontdb: std::sync::Arc::new(db), ..Default::default() };
+        let d = shown();
+        for (what, w, h) in [(What::Clock, 360.0, 170.0), (What::Calendar, 360.0, 170.0), (What::System, 170.0, 170.0), (What::Battery, 170.0, 170.0)] {
+            let svg = content(what, w, h, &A, &d, false, PT_ALL);
+            let tree = Tree::from_str(&svg, &opt).expect("parses");
+            let texts = svg.matches("<text").count();
+            assert!(texts > 0);
+            assert_eq!(text_paths(tree.root()), texts, "{what:?}: every text drawn without SF Pro");
+        }
+    }
+
+    const PT_ALL: Lang = Lang { words_pt: true, dates_pt: true };
+    const EN_ALL: Lang = Lang { words_pt: false, dates_pt: false };
+    /// The gr08's: messages in English, dates in Portuguese.
+    const GR08: Lang = Lang { words_pt: false, dates_pt: true };
+
+    #[test]
+    fn the_words_follow_messages_and_the_dates_time() {
+        let d = shown();
+        let cal = |l| content(What::Calendar, 360.0, 170.0, &A, &d, false, l);
+        assert!(cal(PT_ALL).contains(">SEGUNDA<") && cal(PT_ALL).contains(">DEZEMBRO<") && cal(PT_ALL).contains("Sem eventos hoje"));
+        assert!(cal(EN_ALL).contains(">MONDAY<") && cal(EN_ALL).contains(">DECEMBER<") && cal(EN_ALL).contains("No events today"));
+        // As the gr08: the day in Portuguese, the words in English.
+        assert!(cal(GR08).contains(">SEGUNDA<") && cal(GR08).contains("No events today"));
+        let clock = content(What::Clock, 360.0, 170.0, &A, &d, false, GR08);
+        assert!(clock.contains("21 de dezembro") && clock.contains("segunda-feira"));
+        let sys = content(What::System, 170.0, 170.0, &A, &d, false, GR08);
+        assert!(sys.contains(">SYSTEM<") && sys.contains(">Memory<"));
+        let bat = content(What::Battery, 170.0, 170.0, &A, &d, false, GR08);
+        assert!(bat.contains(">BATTERIES<") && bat.contains("Charging"));
+    }
+
+    /// A document as usvg reads it (an empty font list: the XML is what is checked).
+    fn parse(svg: &str) -> resvg::usvg::Tree {
+        resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).unwrap_or_else(|e| panic!("{e}: {svg}"))
+    }
+
+    #[test]
+    fn every_widget_parses_as_xml_with_events_of_any_text() {
+        let mut d = shown();
+        let nasty = "<b>&\"quoted\" 'it's'\u{1}\u{8}\u{b}\u{1f} tab\there\u{fffe}";
+        d.events = vec![
+            Event { start: "09:00".into(), end: "10<30".into(), title: nasty.into(), color: "#FF3B30" },
+            Event { start: "11:00".into(), end: "12:00".into(), title: "Daily & review".into(), color: "\"/><rect width=\"9999\"" },
+            Event { start: "13:00".into(), end: "14:00".into(), title: "x".into(), color: "#zzzzzz" },
+        ];
+        for (what, w, h) in [
+            (What::Clock, 170.0, 170.0),
+            (What::Clock, 360.0, 170.0),
+            (What::Calendar, 170.0, 170.0),
+            (What::Calendar, 360.0, 170.0),
+            (What::Calendar, 360.0, 360.0),
+            (What::System, 170.0, 170.0),
+            (What::System, 360.0, 170.0),
+            (What::Battery, 170.0, 170.0),
+            (What::Battery, 360.0, 170.0),
+        ] {
+            for dark in [false, true] {
+                for lang in [PT_ALL, EN_ALL, GR08] {
+                    let svg = content(what, w, h, &A, &d, dark, lang);
+                    parse(&svg);
+                    assert!(!svg.contains("9999") && !svg.contains("#zzzzzz"), "{what:?}: a colour got through");
+                    for piece in parts(what, w, h, &A, &d, dark, lang).pieces {
+                        parse(&piece.svg);
+                    }
+                }
+            }
+        }
+        let cal = content(What::Calendar, 360.0, 360.0, &A, &d, false, PT_ALL);
+        assert!(cal.contains("&lt;b&gt;&amp;&quot;quoted&quot; &apos;it&apos;s&apos; tab here"), "{cal}");
+        assert!(cal.contains("10&lt;30") && cal.contains("#8E8E93"));
+    }
+
+    #[test]
+    fn escaping_leaves_out_what_xml_refuses() {
+        assert_eq!(esc("a&b<c>d\"e'f"), "a&amp;b&lt;c&gt;d&quot;e&apos;f");
+        assert_eq!(esc("x\u{0}\u{7}\u{1b}y\nz\u{ffff}"), "xy z");
+        assert_eq!(esc("ação 🔋"), "ação 🔋");
+        assert_eq!(colour("#3E86BE"), "#3E86BE");
+        for bad in ["red", "#12345", "#1234567", "#12345g", "\"/>", ""] {
+            assert_eq!(colour(bad), "#8E8E93", "{bad}");
+        }
+    }
+
+    #[test]
+    fn months_turn_over_with_their_weeks() {
+        // December 2026 to January 2027.
+        let jan = month_grid(2027, 0);
+        assert_eq!(jan[0], [0, 0, 0, 0, 0, 1, 2]);
+        assert_eq!(*jan.last().unwrap().iter().max().unwrap(), 31);
+        // A leap February, and one that fills four weeks exactly.
+        let feb24 = month_grid(2024, 1);
+        assert_eq!(feb24[0], [0, 0, 0, 0, 1, 2, 3]);
+        assert_eq!(*feb24.last().unwrap().iter().max().unwrap(), 29);
+        let feb26 = month_grid(2026, 1);
+        assert_eq!(feb26.len(), 4);
+        assert_eq!(feb26[3], [22, 23, 24, 25, 26, 27, 28]);
+        // Six weeks: August 2026 starts on a Saturday.
+        let aug = month_grid(2026, 7);
+        assert_eq!(aug.len(), 6);
+        assert_eq!(aug[0], [0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(aug[5], [30, 31, 0, 0, 0, 0, 0]);
+        // Out of range: nothing, not a panic.
+        assert!(month_grid(2026, 12).is_empty());
+        let mut d = shown();
+        (d.year, d.month0, d.day, d.weekday) = (2026, 7, 31, 1);
+        parse(&content(What::Calendar, 360.0, 360.0, &A, &d, false, PT_ALL));
+        (d.month0, d.weekday) = (99, 99);
+        parse(&content(What::Calendar, 360.0, 170.0, &A, &d, false, PT_ALL));
+        parse(&content(What::Clock, 170.0, 170.0, &A, &d, false, PT_ALL));
+    }
+
+    #[test]
+    fn batteries_are_named_by_kind_or_by_model() {
+        let cell = |device, name: &str| Cell { device, pct: 50, name: name.into() };
+        let one = [cell(Device::Mouse, "MX Anywhere 3S"), cell(Device::Keyboard, "K380")];
+        assert_eq!(EN.label(&one[0], &one), "Mouse");
+        assert_eq!(PT.label(&one[1], &one), "Teclado");
+        let two = [cell(Device::Mouse, "MX Anywhere 3S"), cell(Device::Mouse, "MX Master 3")];
+        assert_eq!(EN.label(&two[1], &two), "MX Master 3");
+        let other = [cell(Device::Other, " Pen 2 "), cell(Device::Other, "")];
+        assert_eq!(EN.label(&other[0], &other), "Pen 2");
+        assert_eq!(PT.label(&other[1], &other), "Bateria");
+        // The widget: none, only peripherals, a low one, more than four.
+        let mut d = shown();
+        let bat = |d: &Shown, w| content(What::Battery, w, 170.0, &A, d, false, EN_ALL);
+        d.own = None;
+        d.devices.clear();
+        assert!(bat(&d, 170.0).contains("No batteries"));
+        d.devices = vec![cell(Device::Other, "Pen 2")];
+        let s = bat(&d, 170.0);
+        assert!(s.contains(">Pen 2<") && !s.contains("No batteries"));
+        d.devices = vec![Cell { pct: 12, ..cell(Device::Mouse, "") }];
+        assert!(bat(&d, 170.0).contains(inks(false).red.hex), "20 % or less is red");
+        d.devices = (0..6).map(|i| Cell { pct: 10 * i, ..cell(Device::Keyboard, "") }).collect();
+        assert_eq!(bat(&d, 360.0).matches("stroke-dasharray").count(), 3, "four rings at most, the empty one with no arc");
+    }
+
+    /// Rasterized as iced does (resvg), with the machine's fonts.
+    fn raster(tree: &resvg::usvg::Tree, pixmap: &mut resvg::tiny_skia::Pixmap, x: f32, y: f32) {
+        resvg::render(tree, resvg::tiny_skia::Transform::from_translate(x, y), &mut pixmap.as_mut());
+    }
+
+    #[test]
+    fn the_pieces_over_the_base_are_the_whole_widget() {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        let opt = resvg::usvg::Options { fontdb: std::sync::Arc::new(db), ..Default::default() };
+        let d = shown();
+        for (what, w, h) in [(What::System, 170.0, 170.0), (What::System, 360.0, 170.0), (What::Clock, 360.0, 170.0)] {
+            let (pw, ph) = ((w + 2.0 * MARGIN) as u32, (h + 2.0 * MARGIN) as u32);
+            let mut whole = resvg::tiny_skia::Pixmap::new(pw, ph).unwrap();
+            raster(&resvg::usvg::Tree::from_str(&content(what, w, h, &A, &d, false, GR08), &opt).unwrap(), &mut whole, 0.0, 0.0);
+            let p = parts(what, w, h, &A, &d, false, GR08);
+            assert_eq!(p.pieces.len(), if what == What::System { if w > h { 4 } else { 2 } } else { 0 }, "{what:?}");
+            let mut laid = resvg::tiny_skia::Pixmap::new(pw, ph).unwrap();
+            raster(&resvg::usvg::Tree::from_str(&p.base, &opt).unwrap(), &mut laid, 0.0, 0.0);
+            for piece in &p.pieces {
+                assert!(piece.x % 2.0 == 0.0 && piece.y % 2.0 == 0.0 && piece.w % 2.0 == 0.0 && piece.h % 2.0 == 0.0, "{piece:?}");
+                let tree = resvg::usvg::Tree::from_str(&piece.svg, &opt).unwrap();
+                raster(&tree, &mut laid, (MARGIN + piece.x) as f32, (MARGIN + piece.y) as f32);
+            }
+            let worst = whole.data().iter().zip(laid.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(worst <= 1, "{what:?} {w}×{h}: the pieces differ from the whole by {worst}");
+        }
+    }
+
 }

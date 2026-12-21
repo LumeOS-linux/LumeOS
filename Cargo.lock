@@ -5606,6 +5606,7 @@ dependencies = [
  "lume-shell-core",
  "lume-ui",
  "open",
+ "resvg 0.45.1",
  "rustix 1.1.6",
  "serde",
  "serde_json",

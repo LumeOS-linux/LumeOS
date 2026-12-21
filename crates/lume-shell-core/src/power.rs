@@ -96,11 +96,38 @@ fn peripheral_kind(up_kind: u32) -> PeripheralKind {
     }
 }
 
-/// The batteries UPower knows that do not power the machine (its own and the
-/// line power left out), in UPower's order. Empty when UPower is not there.
-pub async fn peripherals() -> Vec<Peripheral> {
-    let Ok(conn) = zbus::Connection::system().await else { return Vec::new() };
-    let Ok(upower) = zbus::Proxy::new(&conn, "org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower").await else {
+/// What UPower says of one of its devices, as [`peripheral`] reads it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Reading<'a> {
+    power_supply: bool,
+    up_kind: u32,
+    present: bool,
+    percentage: f64,
+    /// UPower's UpDeviceState: 0 unknown.
+    state: u32,
+    model: &'a str,
+}
+
+/// A device that is a peripheral's battery, or none: not line power (kind
+/// 1), not a battery that powers the machine (PowerSupply), and present. A
+/// battery whose kind is plain "battery" (2) but powers nothing of the
+/// machine is a peripheral too; 0 % is a level only when UPower knows the
+/// state (it says 0 for "unknown" too).
+fn peripheral(r: Reading) -> Option<Peripheral> {
+    if r.power_supply || r.up_kind == 1 || !r.present || r.percentage < 0.0 || (r.percentage <= 0.0 && r.state == 0) {
+        return None;
+    }
+    Some(Peripheral {
+        kind: peripheral_kind(r.up_kind),
+        percent: r.percentage.round().clamp(0.0, 100.0) as u8,
+        model: r.model.trim().to_string(),
+    })
+}
+
+/// The batteries UPower knows that do not power the machine, in UPower's
+/// order. Empty when UPower is not there.
+async fn read_peripherals(conn: &zbus::Connection) -> Vec<Peripheral> {
+    let Ok(upower) = zbus::Proxy::new(conn, "org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower").await else {
         return Vec::new();
     };
     let Ok(paths) = upower.call::<_, _, Vec<zbus::zvariant::OwnedObjectPath>>("EnumerateDevices", &()).await else {
@@ -109,27 +136,87 @@ pub async fn peripherals() -> Vec<Peripheral> {
     let iface = zbus::names::InterfaceName::from_static_str_unchecked("org.freedesktop.UPower.Device");
     let mut out = Vec::new();
     for path in paths {
-        let Ok(builder) = zbus::fdo::PropertiesProxy::builder(&conn).destination("org.freedesktop.UPower").and_then(|b| b.path(path)) else {
+        let Ok(builder) = zbus::fdo::PropertiesProxy::builder(conn).destination("org.freedesktop.UPower").and_then(|b| b.path(path)) else {
             continue;
         };
         let Ok(props) = builder.build().await else { continue };
         let Ok(all) = props.get_all(iface.clone().into()).await else { continue };
         let get = |k: &str| all.get(k).and_then(|v| v.try_clone().ok());
-        let powers_machine = get("PowerSupply").and_then(|v| bool::try_from(v).ok()).unwrap_or(true);
-        let up_kind = get("Type").and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
-        let present = get("IsPresent").and_then(|v| bool::try_from(v).ok()).unwrap_or(false);
-        let percentage = get("Percentage").and_then(|v| f64::try_from(v).ok()).unwrap_or(0.0);
-        // 1 is line power, 2 a battery of the machine.
-        if powers_machine || up_kind <= 2 || !present || percentage <= 0.0 {
-            continue;
-        }
-        out.push(Peripheral {
-            kind: peripheral_kind(up_kind),
-            percent: percentage.round().clamp(0.0, 100.0) as u8,
-            model: get("Model").and_then(|v| String::try_from(v).ok()).unwrap_or_default(),
-        });
+        let model = get("Model").and_then(|v| String::try_from(v).ok()).unwrap_or_default();
+        let reading = Reading {
+            power_supply: get("PowerSupply").and_then(|v| bool::try_from(v).ok()).unwrap_or(true),
+            up_kind: get("Type").and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
+            present: get("IsPresent").and_then(|v| bool::try_from(v).ok()).unwrap_or(false),
+            percentage: get("Percentage").and_then(|v| f64::try_from(v).ok()).unwrap_or(-1.0),
+            state: get("State").and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
+            model: &model,
+        };
+        out.extend(peripheral(reading));
     }
     out
+}
+
+/// The peripherals' batteries, live: read again when UPower adds or removes
+/// a device or a property of one changes, on one connection. The task ends
+/// when the receiver is dropped.
+pub fn spawn_peripherals() -> watch::Receiver<Vec<Peripheral>> {
+    let (tx, rx) = watch::channel(Vec::new());
+    tokio::spawn(async move {
+        loop {
+            let conn = tokio::select! {
+                _ = tx.closed() => return,
+                conn = zbus::Connection::system() => conn,
+            };
+            if let Ok(conn) = conn {
+                // DeviceAdded and DeviceRemoved, and any device's PropertiesChanged.
+                let rules = (
+                    zbus::MatchRule::builder()
+                        .msg_type(zbus::message::Type::Signal)
+                        .sender("org.freedesktop.UPower")
+                        .and_then(|r| r.interface("org.freedesktop.UPower"))
+                        .map(|r| r.build()),
+                    zbus::MatchRule::builder()
+                        .msg_type(zbus::message::Type::Signal)
+                        .sender("org.freedesktop.UPower")
+                        .and_then(|r| r.interface("org.freedesktop.DBus.Properties"))
+                        .and_then(|r| r.member("PropertiesChanged"))
+                        .and_then(|r| r.path_namespace("/org/freedesktop/UPower/devices"))
+                        .map(|r| r.build()),
+                );
+                if let (Ok(a), Ok(b)) = rules
+                    && let (Ok(a), Ok(b)) = (
+                        zbus::MessageStream::for_match_rule(a, &conn, Some(16)).await,
+                        zbus::MessageStream::for_match_rule(b, &conn, Some(16)).await,
+                    )
+                {
+                    // Subscribed before the first reading: no change falls between.
+                    publish(&tx, read_peripherals(&conn).await);
+                    let mut stream = futures_util::stream::select(a, b);
+                    loop {
+                        tokio::select! {
+                            _ = tx.closed() => return,
+                            m = stream.next() => match m {
+                                Some(Ok(_)) => publish(&tx, read_peripherals(&conn).await),
+                                _ => break,
+                            },
+                        }
+                    }
+                }
+            }
+            if pause(&tx, 5).await {
+                return;
+            }
+        }
+    });
+    rx
+}
+
+/// Waits `secs`, or less if every receiver of `tx` is gone: then true.
+async fn pause<T>(tx: &watch::Sender<T>, secs: u64) -> bool {
+    tokio::select! {
+        _ = tx.closed() => true,
+        _ = tokio::time::sleep(Duration::from_secs(secs)) => false,
+    }
 }
 
 /// UPower's estimates move with every poll of the battery. They are kept as
@@ -190,9 +277,12 @@ async fn read(conn: &zbus::Connection) -> zbus::Result<State> {
 pub fn spawn() -> watch::Receiver<State> {
     let (tx, rx) = watch::channel(State::default());
     tokio::spawn(async move {
+        // Ends when every receiver is gone (a widget that stops showing it).
         loop {
             let Ok(conn) = zbus::Connection::system().await else {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                if pause(&tx, 5).await {
+                    return;
+                }
                 continue;
             };
             if let Ok(s) = read(&conn).await {
@@ -212,16 +302,28 @@ pub fn spawn() -> watch::Receiver<State> {
                 zbus::MessageStream::for_match_rule(a, &conn, Some(16)).await,
                 zbus::MessageStream::for_match_rule(b, &conn, Some(16)).await,
             ) else {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                if pause(&tx, 5).await {
+                    return;
+                }
                 continue;
             };
             let mut stream = futures_util::stream::select(a, b);
-            while let Some(Ok(_)) = stream.next().await {
-                if let Ok(s) = read(&conn).await {
-                    publish(&tx, s);
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    m = stream.next() => match m {
+                        Some(Ok(_)) => {
+                            if let Ok(s) = read(&conn).await {
+                                publish(&tx, s);
+                            }
+                        }
+                        _ => break,
+                    },
                 }
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            if pause(&tx, 2).await {
+                return;
+            }
         }
     });
     rx
@@ -298,6 +400,26 @@ pub async fn act(action: PowerAction) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peripherals_are_the_batteries_that_power_nothing_of_the_machine() {
+        let mouse = Reading { up_kind: 5, present: true, percentage: 100.0, state: 4, model: " MX Anywhere 3S ", ..Default::default() };
+        assert_eq!(peripheral(mouse), Some(Peripheral { kind: PeripheralKind::Mouse, percent: 100, model: "MX Anywhere 3S".into() }));
+        // A plain "battery" that powers nothing of the machine: a peripheral of another kind.
+        let pen = Reading { up_kind: 2, state: 2, percentage: 41.6, ..mouse };
+        assert_eq!(peripheral(pen).map(|p| (p.kind, p.percent)), Some((PeripheralKind::Other, 42)));
+        // Empty, and UPower knows it: shown at 0 %.
+        assert_eq!(peripheral(Reading { percentage: 0.0, state: 2, ..mouse }).map(|p| p.percent), Some(0));
+        // Not peripherals: the machine's battery, line power, one not there, an unknown 0.
+        assert_eq!(peripheral(Reading { power_supply: true, up_kind: 2, ..mouse }), None);
+        assert_eq!(peripheral(Reading { up_kind: 1, ..mouse }), None);
+        assert_eq!(peripheral(Reading { present: false, ..mouse }), None);
+        assert_eq!(peripheral(Reading { percentage: 0.0, state: 0, ..mouse }), None);
+        assert_eq!(peripheral(Reading { percentage: -1.0, ..mouse }), None);
+        assert_eq!(peripheral_kind(17), PeripheralKind::Headset);
+        assert_eq!(peripheral_kind(19), PeripheralKind::Headset);
+        assert_eq!(peripheral_kind(6), PeripheralKind::Keyboard);
+    }
 
     #[test]
     fn readings_are_as_fine_as_shown() {

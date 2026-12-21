@@ -14,8 +14,8 @@ use std::hash::{Hash, Hasher};
 
 use chrono::{Datelike, Local, Timelike};
 use cosmic::Element;
-use cosmic::iced::Size;
-use cosmic::iced::widget::stack;
+use cosmic::iced::widget::{pin, stack};
+use cosmic::iced::{Point, Rectangle, Size};
 use cosmic::widget::{self, svg};
 use lume_shell_core::system;
 use lume_ui::palette::Palette;
@@ -131,6 +131,7 @@ impl Batteries {
                     P::Other => glass::Device::Other,
                 },
                 pct: p.percent,
+                name: p.model.clone(),
             })
             .collect();
         Batteries { own, devices }
@@ -146,29 +147,34 @@ pub struct Data<'a> {
     pub history_min: u32,
     pub batteries: &'a Batteries,
     pub palette: Palette,
-    /// Dates and words in Portuguese (the bar's rule: `LC_TIME`).
-    pub pt: bool,
+    /// The words by `LC_MESSAGES`, the dates by `LC_TIME` (as the bar's).
+    pub lang: glass::Lang,
 }
 
 impl Data<'_> {
-    fn shown(&self) -> glass::Shown {
-        glass::Shown {
-            year: self.now.year(),
-            month0: self.now.month0(),
-            day: self.now.day(),
-            weekday: self.now.weekday().num_days_from_sunday(),
-            hour: self.now.hour(),
-            minute: self.now.minute(),
-            cpu: self.system.cpu,
-            mem: self.system.mem,
-            gpu: self.system.gpu,
-            history: self.history.to_vec(),
-            history_min: self.history_min,
-            own: self.batteries.own,
-            devices: self.batteries.devices.clone(),
-            // No calendar source yet: the day shows that it has none.
-            events: Vec::new(),
+    /// What a widget of `kind` and `span` shows, and nothing else: a tick
+    /// of what another widget shows leaves its document as it was.
+    pub fn shown(&self, kind: Kind, span: Span) -> glass::Shown {
+        let mut s = glass::Shown::default();
+        if matches!(kind, Kind::Clock | Kind::Calendar) {
+            (s.year, s.month0, s.day) = (self.now.year(), self.now.month0(), self.now.day());
+            s.weekday = self.now.weekday().num_days_from_sunday();
         }
+        match kind {
+            Kind::Clock => (s.hour, s.minute) = (self.now.hour(), self.now.minute()),
+            // No calendar source yet: the day shows that it has none.
+            Kind::Calendar => {}
+            Kind::System => {
+                (s.cpu, s.mem) = (self.system.cpu, self.system.mem);
+                if span == Span::M {
+                    s.gpu = self.system.gpu;
+                    s.history = self.history.to_vec();
+                    s.history_min = self.history_min;
+                }
+            }
+            Kind::Battery => (s.own, s.devices) = (self.batteries.own, self.batteries.devices.clone()),
+        }
+        s
     }
 }
 
@@ -181,26 +187,57 @@ fn what(kind: Kind) -> glass::What {
     }
 }
 
-thread_local! {
-    /// The SVGs drawn, by what they show: the same bytes, the same handle,
-    /// so a view built again rasterizes nothing new.
-    static DRAWN: RefCell<HashMap<u64, svg::Handle>> = RefCell::new(HashMap::new());
+/// A widget's content as last drawn: what it showed, its document and its pieces.
+struct Drawn {
+    key: u64,
+    base: svg::Handle,
+    pieces: Vec<(Rectangle, svg::Handle)>,
 }
 
-fn drawn(key: impl Hash, draw: impl FnOnce() -> String) -> svg::Handle {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    key.hash(&mut h);
-    let key = h.finish();
-    DRAWN.with_borrow_mut(|m| {
-        if let Some(handle) = m.get(&key) {
-            return handle.clone();
+thread_local! {
+    /// The cards drawn, one a size and look: a few, never let go.
+    static CARDS: RefCell<HashMap<(u32, u32, bool), svg::Handle>> = RefCell::new(HashMap::new());
+    /// Each kind and size's content as last drawn: a tick replaces it, so
+    /// nothing piles up, and a view built again with the same data draws
+    /// nothing new. (Equal bytes are the same image to iced: a document
+    /// that did not change is not rasterized again.)
+    static CONTENT: RefCell<HashMap<(Kind, Span), Drawn>> = RefCell::new(HashMap::new());
+}
+
+fn card(w: f64, h: f64, dark: bool) -> svg::Handle {
+    CARDS.with_borrow_mut(|m| {
+        m.entry((w as u32, h as u32, dark))
+            .or_insert_with(|| svg::Handle::from_memory(glass::card(w, h, &glass::A, dark).into_bytes()))
+            .clone()
+    })
+}
+
+fn content(kind: Kind, span: Span, d: &Data) -> (svg::Handle, Vec<(Rectangle, svg::Handle)>) {
+    let size = span.size();
+    let (w, h) = (f64::from(size.width), f64::from(size.height));
+    let dark = d.palette.dark;
+    let shown = d.shown(kind, span);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (dark, d.lang, &shown).hash(&mut hasher);
+    let key = hasher.finish();
+    CONTENT.with_borrow_mut(|m| {
+        if let Some(x) = m.get(&(kind, span))
+            && x.key == key
+        {
+            return (x.base.clone(), x.pieces.clone());
         }
-        if m.len() > 64 {
-            m.clear();
-        }
-        let handle = svg::Handle::from_memory(draw().into_bytes());
-        m.insert(key, handle.clone());
-        handle
+        let parts = glass::parts(what(kind), w, h, &glass::A, &shown, dark, d.lang);
+        let pieces: Vec<(Rectangle, svg::Handle)> = parts
+            .pieces
+            .into_iter()
+            .map(|p| {
+                let r = Rectangle::new(Point::new(p.x as f32, p.y as f32), Size::new(p.w as f32, p.h as f32));
+                (r, svg::Handle::from_memory(p.svg.into_bytes()))
+            })
+            .collect();
+        let base = svg::Handle::from_memory(parts.base.into_bytes());
+        m.insert((kind, span), Drawn { key, base: base.clone(), pieces: pieces.clone() });
+        (base, pieces)
     })
 }
 
@@ -212,13 +249,14 @@ pub const MARGIN: f32 = glass::MARGIN as f32;
 /// every side.
 pub fn view<'a, M: Clone + 'static>(kind: Kind, span: Span, d: &Data) -> Element<'a, M> {
     let size = span.size();
-    let (w, h) = (f64::from(size.width), f64::from(size.height));
-    let dark = d.palette.dark;
-    let card = drawn(("card", w as u32, h as u32, dark), || glass::card(w, h, &glass::A, dark));
-    let shown = d.shown();
-    let content = drawn(("content", kind, span, dark, d.pt, &shown), || glass::content(what(kind), w, h, &glass::A, &shown, dark, d.pt));
+    let card = card(f64::from(size.width), f64::from(size.height), d.palette.dark);
+    let (base, pieces) = content(kind, span, d);
     let (vw, vh) = (size.width + 2.0 * MARGIN, size.height + 2.0 * MARGIN);
-    stack![widget::svg(card).width(vw).height(vh), widget::svg(content).width(vw).height(vh)].width(vw).height(vh).into()
+    let mut layers: Vec<Element<'a, M>> = vec![widget::svg(card).width(vw).height(vh).into(), widget::svg(base).width(vw).height(vh).into()];
+    for (r, handle) in pieces {
+        layers.push(pin(widget::svg(handle).width(r.width).height(r.height)).position(Point::new(MARGIN + r.x, MARGIN + r.y)).into());
+    }
+    stack(layers).width(vw).height(vh).into()
 }
 
 #[cfg(test)]
@@ -231,6 +269,76 @@ mod tests {
         let b = system::State { fan: Some("auto".into()), clipsync: true, screenrec: Some(1), voice: Some(2), transcribing: true, ..a.clone() };
         assert_eq!(Load::of(&a), Load::of(&b));
         assert_ne!(Load::of(&a), Load::of(&system::State { cpu: 13, ..a.clone() }));
+    }
+
+    fn data<'a>(load: &'a Load, history: &'a [u8], batteries: &'a Batteries) -> Data<'a> {
+        use chrono::TimeZone;
+        Data {
+            now: Local.with_ymd_and_hms(2026, 12, 21, 9, 18, 0).unwrap(),
+            system: load,
+            history,
+            history_min: 2,
+            batteries,
+            palette: Palette::new(false, cosmic::iced::Color::from_rgb(0.24, 0.53, 0.75), 0.83),
+            lang: glass::Lang { words_pt: false, dates_pt: true },
+        }
+    }
+
+    #[test]
+    fn batteries_keep_the_models_and_the_machine_s_own() {
+        use lume_shell_core::power::{Peripheral, PeripheralKind, State};
+        let peripherals = [
+            Peripheral { kind: PeripheralKind::Mouse, percent: 100, model: "MX Anywhere 3S".into() },
+            Peripheral { kind: PeripheralKind::Other, percent: 40, model: "Pen 2".into() },
+        ];
+        let b = Batteries::of(&State { present: true, level: 0.964, charging: true, ..Default::default() }, &peripherals);
+        assert_eq!(b.own, Some(glass::Own { pct: 96, charging: true, full: false }));
+        assert_eq!(b.devices.len(), 2);
+        assert_eq!((b.devices[1].device, b.devices[1].pct, b.devices[1].name.as_str()), (glass::Device::Other, 40, "Pen 2"));
+        // A desktop or a VM: no battery of its own, maybe peripherals.
+        let b = Batteries::of(&State::default(), &peripherals[..1]);
+        assert_eq!(b.own, None);
+        assert_eq!(b.devices[0].device, glass::Device::Mouse);
+        assert_eq!(Batteries::of(&State::default(), &[]), Batteries::default());
+    }
+
+    #[test]
+    fn a_widget_s_document_changes_only_with_what_it_shows() {
+        let (b, hist) = (Batteries::default(), [30u8, 41]);
+        let (l1, l2) = (Load { cpu: 10, mem: 40, gpu: Some(3) }, Load { cpu: 55, mem: 41, gpu: Some(9) });
+        let (d1, d2) = (data(&l1, &hist, &b), data(&l2, &[], &b));
+        // The calendar and the clock do not care about the load.
+        assert_eq!(d1.shown(Kind::Calendar, Span::M), d2.shown(Kind::Calendar, Span::M));
+        assert_eq!(d1.shown(Kind::Clock, Span::S), d2.shown(Kind::Clock, Span::S));
+        // Nor the calendar about the minute.
+        let mut later = data(&l1, &hist, &b);
+        later.now += chrono::Duration::minutes(7);
+        assert_eq!(d1.shown(Kind::Calendar, Span::L), later.shown(Kind::Calendar, Span::L));
+        assert_ne!(d1.shown(Kind::Clock, Span::M), later.shown(Kind::Clock, Span::M));
+        // The small system widget shows no history and no GPU; the medium one does.
+        let s = d1.shown(Kind::System, Span::S);
+        assert!(s.history.is_empty() && s.gpu.is_none() && s.cpu == 10);
+        let m = d1.shown(Kind::System, Span::M);
+        assert_eq!((m.history.as_slice(), m.gpu), (&hist[..], Some(3)));
+    }
+
+    #[test]
+    fn ticks_replace_a_widget_s_content_and_never_the_cards() {
+        let (b, hist) = (Batteries::default(), []);
+        let card0 = card(170.0, 170.0, false).id();
+        let mut base = None;
+        for cpu in 0..=100u8 {
+            let load = Load { cpu, mem: 100 - cpu, gpu: None };
+            let d = data(&load, &hist, &b);
+            let (h, pieces) = content(Kind::System, Span::S, &d);
+            // The numbers are pieces: the rest stays one document.
+            assert_eq!(pieces.len(), 2);
+            assert_eq!(*base.get_or_insert(h.id()), h.id());
+            let _ = content(Kind::Clock, Span::M, &d);
+            assert_eq!(card(170.0, 170.0, false).id(), card0);
+        }
+        assert!(CARDS.with_borrow(|m| m.len()) <= 2);
+        assert!(CONTENT.with_borrow(|m| m.len()) <= 2);
     }
 
     #[test]

@@ -12,7 +12,11 @@
   const baseline = (top, lh, size) => top + lh / 2 + size * (ASC - (ASC + DESC) / 2);
   const centre = (cy, size) => cy + size * (ASC - (ASC + DESC) / 2);
   const n2 = (v) => String(Math.round(v * 100) / 100);
-  const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  // XML's five escaped, line breaks and tabs as spaces, and the control characters XML 1.0 refuses left out (as glass.rs).
+  const esc = (s) => String(s).replace(/[\t\n\r]/g, ' ').replace(/[\u0000-\u001f\ufffe\uffff]/g, '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+  // A colour that can go in an attribute: #rrggbb, or a grey.
+  const colour = (s) => (/^#[0-9a-fA-F]{6}$/.test(s) ? s : '#8E8E93');
 
   const C = (hex, a) => ({ hex, a: a == null ? 1 : a });
   function ink(dark) {
@@ -53,7 +57,9 @@
     return `<text x="${n2(x)}" y="${n2(baseline(top, lh, size))}" font-family="${family}" font-size="${n2(size)}" font-weight="${weight}" ${fill(c)}`
       + `${anchor && anchor !== 'start' ? ` text-anchor="${anchor}"` : ''}${extra || ''}>${s}</text>`;
   }
-  const TEXT = 'SF Pro Text', DISPLAY = 'SF Pro Display', ROUNDED = 'SF Pro Rounded';
+  // After SF Pro, families most Linux systems have (the same lists as glass.rs: without a match, resvg draws no text).
+  const FALLBACK = ', Inter, Noto Sans, DejaVu Sans, Liberation Sans';
+  const TEXT = 'SF Pro Text' + FALLBACK, DISPLAY = 'SF Pro Display' + FALLBACK, ROUNDED = 'SF Pro Rounded' + FALLBACK;
 
   function ring(x, y, d, w, pct, c, track) {
     const r = (d - w) / 2, cx = x + d / 2, cy = y + d / 2, len = 2 * Math.PI * r * Math.max(0, Math.min(100, pct)) / 100;
@@ -83,13 +89,13 @@
           mo: ['janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'],
           ini: ['D', 'S', 'T', 'Q', 'Q', 'S', 'S'], long: (d, m) => `${d} de ${m}`,
           noEv: 'Sem eventos hoje', mem: 'Memória', sys: 'SISTEMA', bat: 'BATERIAS', charging: 'Carregando', onBat: 'Na bateria', full: 'Carregada',
-          noBat: 'Sem baterias', hist: (m) => `CPU · ${m} min`, dev: { mouse: 'Mouse', keyboard: 'Teclado', headset: 'Fone', laptop: 'Notebook' } },
+          noBat: 'Sem baterias', hist: (m) => `CPU · ${m} min`, dev: { mouse: 'Mouse', keyboard: 'Teclado', headset: 'Fone', laptop: 'Notebook', other: 'Bateria' } },
     en: { wd: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'],
           wdS: ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'],
           mo: ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'],
           ini: ['S', 'M', 'T', 'W', 'T', 'F', 'S'], long: (d, m) => `${m} ${d}`,
           noEv: 'No events today', mem: 'Memory', sys: 'SYSTEM', bat: 'BATTERIES', charging: 'Charging', onBat: 'On battery', full: 'Charged',
-          noBat: 'No batteries', hist: (m) => `CPU · ${m} min`, dev: { mouse: 'Mouse', keyboard: 'Keyboard', headset: 'Headset', laptop: 'Laptop' } },
+          noBat: 'No batteries', hist: (m) => `CPU · ${m} min`, dev: { mouse: 'Mouse', keyboard: 'Keyboard', headset: 'Headset', laptop: 'Laptop', other: 'Battery' } },
   };
   const upper = (s) => s.toUpperCase();
   const first = (s) => s.split('-')[0];
@@ -105,9 +111,17 @@
     return weeks;
   }
 
-  /// The SVG of a widget. `d`: { y, mo, day, wd, h, mi, cpu, mem, gpu, hist[], laptop:{pct,charging,full}|null, devices:[{kind,pct}], events:[{t,end,title,color}] }.
+  // A battery's name: its kind, or its model when the kind does not say which one it is (another kind, or two of the same).
+  function label(T, b, all) {
+    const model = (b.name || '').trim(), twins = all.filter((o) => o.kind === b.kind).length > 1;
+    return model && (b.kind === 'other' || twins) ? model : (T.dev[b.kind] || T.dev.other);
+  }
+
+  /// The SVG of a widget. `d`: { y, mo, day, wd, h, mi, cpu, mem, gpu, hist[], laptop:{pct,charging,full}|null, devices:[{kind,pct,name}], events:[{t,end,title,color}] }.
+  /// `lang`: 'pt' | 'en', or { words, dates }: the words follow LC_MESSAGES and the dates LC_TIME, as in lume-desktop.
   function widget(kind, w, h, p, d, dark, lang) {
-    const k = ink(dark), T = L10N[lang], pad = p.pad, iw = w - 2 * pad, ih = h - 2 * pad, bot = pad + ih;
+    const L = typeof lang === 'string' ? { words: lang, dates: lang } : lang;
+    const k = ink(dark), T = L10N[L.words], DT = L10N[L.dates], pad = p.pad, iw = w - 2 * pad, ih = h - 2 * pad, bot = pad + ih;
     const W = w + 2 * MARGIN, H = h + 2 * MARGIN;
     const capLh = Math.round(p.capPx * 1.25), ls = n2(p.capPx * 0.04);
     const cap = (x, top, s, c, anchor) => text(x, top, capLh, p.capPx, 600, TEXT, c, esc(s), anchor, ` letter-spacing="${ls}" style="font-feature-settings:'calt' 1"`);
@@ -147,7 +161,7 @@
       let s = '';
       ev.forEach((e, i) => {
         const top = compact ? bot - ev.length * (bh + gap) + gap + i * (bh + gap) : y0 + gap + i * (bh + gap);
-        s += `<rect x="${n2(x)}" y="${n2(top)}" width="3" height="${n2(bh)}" rx="1.5" ${fill(C(e.color))}/>`;
+        s += `<rect x="${n2(x)}" y="${n2(top)}" width="3" height="${n2(bh)}" rx="1.5" ${fill(C(colour(e.color)))}/>`;
         s += fading(x + 10, colW - 10, text(x + 10, top, p.bodyPx + 3, p.bodyPx, 600, TEXT, k.fg, esc(e.title)));
         s += text(x + 10, top + p.bodyPx + 3, p.bodyPx + 2, p.bodyPx - 1, 500, TEXT, k.fg2, `${esc(e.t)}–${esc(e.end)}`);
       });
@@ -156,8 +170,8 @@
     const grid = (gx, gy, gw, gh, numPx, title) => {
       const weeks = monthGrid(d.y, d.mo), head = title ? capLh + 2 : 0, cw = gw / 7;
       const rowH = (gh - head - 14) / weeks.length, dot = Math.min(rowH, cw) - 1;
-      let s = title ? cap(gx, gy, upper(T.mo[d.mo]), k.red) : '';
-      T.ini.forEach((c, i) => { s += text(gx + cw * (i + 0.5), gy + head, 14, p.capPx - 1.5, 600, TEXT, i === 0 || i === 6 ? k.fg3 : k.fg2, c, 'middle'); });
+      let s = title ? cap(gx, gy, upper(DT.mo[d.mo % 12]), k.red) : '';
+      DT.ini.forEach((c, i) => { s += text(gx + cw * (i + 0.5), gy + head, 14, p.capPx - 1.5, 600, TEXT, i === 0 || i === 6 ? k.fg3 : k.fg2, c, 'middle'); });
       weeks.forEach((wk, r) => wk.forEach((n, i) => {
         if (!n) return;
         const cx = gx + cw * (i + 0.5), cy = gy + head + 14 + rowH * (r + 0.5);
@@ -184,7 +198,7 @@
       }
       if (small) {
         const sz = Math.round(D * 0.07);
-        s += `<text x="${n2(cx)}" y="${n2(centre(cy - D * 0.2, sz))}" font-family="${TEXT}" font-size="${sz}" font-weight="600" ${fill(k.fg2)} text-anchor="middle" letter-spacing="${n2(sz * 0.04)}" style="font-feature-settings:'calt' 1">${T.wdS[d.wd]} ${d.day}</text>`;
+        s += `<text x="${n2(cx)}" y="${n2(centre(cy - D * 0.2, sz))}" font-family="${TEXT}" font-size="${sz}" font-weight="600" ${fill(k.fg2)} text-anchor="middle" letter-spacing="${n2(sz * 0.04)}" style="font-feature-settings:'calt' 1">${DT.wdS[d.wd % 7]} ${d.day}</text>`;
       }
       const hand = (an, ln, wd) => `<line x1="${n2(cx - 7 * Math.sin(an))}" y1="${n2(cy + 7 * Math.cos(an))}" x2="${n2(cx + ln * Math.sin(an))}" y2="${n2(cy - ln * Math.cos(an))}" ${stroke(k.fg)} stroke-width="${wd}" stroke-linecap="round"/>`;
       s += hand(((d.h % 12) + d.mi / 60) * Math.PI / 6, c * 0.5, 4.6) + hand(d.mi * Math.PI / 30, c * 0.74, 3.2);
@@ -202,12 +216,12 @@
         const D = ih; s += dial(pad, pad, D, false);
         const tl = Math.round(p.clockPx), total = tl + 8 + 20 + 17, top = pad + (ih - total) / 2, x = pad + D + pad + 2;
         s += text(x - 2, top, tl, p.clockPx, p.clockW, DISPLAY, k.fg, `${two(d.h)}:${two(d.mi)}`, null, ` letter-spacing="${n2(-p.clockPx * 0.01)}" style="font-feature-settings:'calt' 1"`);
-        s += text(x, top + tl + 8, 20, p.bodyPx + 3, 600, TEXT, k.fg, esc(T.wd[d.wd]));
-        s += text(x, top + tl + 28, 17, p.bodyPx + 1, 500, TEXT, k.fg2, esc(T.long(d.day, T.mo[d.mo])));
+        s += text(x, top + tl + 8, 20, p.bodyPx + 3, 600, TEXT, k.fg, esc(DT.wd[d.wd % 7]));
+        s += text(x, top + tl + 28, 17, p.bodyPx + 1, 500, TEXT, k.fg2, esc(DT.long(d.day, DT.mo[d.mo % 12])));
       }
     } else if (kind === 'calendar') {
       const dayLh = Math.round(p.dayPx * 1.02);
-      const today = (x) => cap(x, pad, upper(first(T.wd[d.wd])), k.red)
+      const today = (x) => cap(x, pad, upper(first(DT.wd[d.wd % 7])), k.red)
         + text(x - 1, pad + capLh + 2, dayLh, p.dayPx, p.dayW, DISPLAY, k.fg, String(d.day), null, ` letter-spacing="${n2(-p.dayPx * 0.01)}" style="font-feature-settings:'calt' 1"`);
       if (w === h && w < 2 * p.s) {
         s += today(pad) + events(pad, iw, 1, true);
@@ -215,8 +229,8 @@
         const lw = Math.floor((iw - pad) * 0.47), gx = pad + lw + pad, gw = iw - pad - lw;
         s += today(pad) + events(pad, lw, 2, true) + grid(gx, pad, gw, ih, p.bodyPx - 1, true);
       } else {
-        s += cap(pad, pad, upper(first(T.wd[d.wd])), k.red);
-        s += text(pad, pad + capLh, 24, 20, 700, DISPLAY, k.fg, esc(T.long(d.day, T.mo[d.mo])));
+        s += cap(pad, pad, upper(first(DT.wd[d.wd % 7])), k.red);
+        s += text(pad, pad + capLh, 24, 20, 700, DISPLAY, k.fg, esc(DT.long(d.day, DT.mo[d.mo % 12])));
         const gy = pad + capLh + 24 + 8, gh = 160;
         s += grid(pad, gy, iw, gh, p.bodyPx, false);
         s += `<rect x="${pad}" y="${n2(gy + gh + 8)}" width="${n2(iw)}" height="1" ${fill(k.track)}/>`;
@@ -253,14 +267,14 @@
         const main = all[0], rows = all.slice(1, 3), top = bot - (52 + 8 + rows.length * 20);
         s += ring(pad, top, 52, p.ring, main.pct, col(main), k.track) + glyph(main.kind, pad + 26, top + 26, k.fg);
         s += pct(pad + 64, top + 5, 28, 26, k.fg, main.pct);
-        const st = main.kind === 'laptop' ? (d.laptop.full ? T.full : d.laptop.charging ? T.charging : T.onBat) : (T.dev[main.kind] || '');
+        const st = main.kind === 'laptop' ? (d.laptop.full ? T.full : d.laptop.charging ? T.charging : T.onBat) : label(T, main, all);
         const charging = main.kind === 'laptop' && d.laptop.charging && !d.laptop.full;
         if (charging) s += glyph('bolt', pad + 64 + 4, top + 33 + 7, k.fg2);
         s += text(pad + 64 + (charging ? 12 : 0), top + 33, 14, p.bodyPx - 1, 500, TEXT, k.fg2, esc(st));
         rows.forEach((b, i) => {
           const y = top + 52 + 8 + i * 20;
           s += glyph(b.kind, pad + 11, y + 10, k.fg2);
-          s += fading(pad + 30, iw - 30 - 40, text(pad + 30, y, 20, p.bodyPx, 500, TEXT, k.fg, esc(T.dev[b.kind] || b.name || '')));
+          s += fading(pad + 30, iw - 30 - 40, text(pad + 30, y, 20, p.bodyPx, 500, TEXT, k.fg, esc(label(T, b, all))));
           s += pct(pad + iw, y, 20, p.bodyPx, k.fg, b.pct, 'end');
         });
       } else {
