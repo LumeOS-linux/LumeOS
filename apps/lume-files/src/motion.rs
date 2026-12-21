@@ -401,6 +401,16 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Plate<'_> {
         self.content.as_widget_mut().operate(tree, layout, renderer, operation);
     }
 
+    fn drag_destinations(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        dnd_rectangles: &mut DndDestinationRectangles,
+    ) {
+        self.content.as_widget().drag_destinations(tree, layout, renderer, dnd_rectangles);
+    }
+
     fn overlay<'b>(
         &'b mut self,
         tree: &'b mut Tree,

@@ -21,6 +21,7 @@ mod chrome;
 mod columns_dialog;
 mod dates;
 mod dbus;
+mod dnd;
 mod float;
 mod fold_table;
 mod groups;
@@ -487,6 +488,17 @@ pub struct Flags {
     chooser: Option<(chooser::ChooserRequest, Option<PathBuf>)>,
 }
 
+/// What a drag is over, outside the folder pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropHover {
+    /// A sidebar row (its index among the rows).
+    Sidebar(usize),
+    Tab(usize),
+}
+
+/// How long a drag rests on a tab before the tab opens.
+const SPRING_DELAY: Duration = Duration::from_millis(700);
+
 #[derive(Clone, Debug)]
 pub enum Message {
     Go(Location),
@@ -669,6 +681,16 @@ pub enum Message {
     MarqueeAutoScroll(f32, iced::Rectangle),
     MarqueeEnd,
     MarqueeCancel,
+    /// A drag of items started at this position (it selects it, if it was not).
+    FileDragStart(usize),
+    /// Our drag ended, dropped or not.
+    FileDragEnd,
+    /// Files dropped somewhere in the window, with the compositor's action.
+    FileDrop(dnd::DropTo, dnd::Dropped, cosmic::iced::clipboard::dnd::DndAction),
+    /// A drag came over a sidebar row or a tab, or left it.
+    DropHover(Option<DropHover>),
+    /// A drag rested on a tab: it opens (the Finder's spring-loaded tabs).
+    DropSpring(usize),
     Op(ops::Event),
     Watch(watch::Event),
     Drag,
@@ -902,6 +924,8 @@ pub struct App {
     window_h: f32,
     scale: f32,
     last_click: Option<(u64, usize, Instant)>,
+    /// A drag over a sidebar row or a tab (the pane draws its own).
+    drop_hover: Option<DropHover>,
     /// Ctrl+L: the path being typed.
     path_edit: Option<pathbar::PathEdit>,
     search_id: widget::Id,
@@ -1349,12 +1373,43 @@ impl App {
                     ch.save_name = item.name.clone();
                 }
             }
+            Message::FileDragStart(pos) => {
+                self.menu = None;
+                self.bookmark_menu = None;
+                // The press that started it is not half of a double click.
+                self.last_click = None;
+                if !self.tab().selected.contains(&pos) {
+                    self.tab_mut().click(pos, false, false);
+                }
+            }
+            Message::FileDragEnd => self.drop_hover = None,
+            Message::FileDrop(to, dropped, action) => {
+                self.drop_hover = None;
+                return self.drop_files(&to, dropped, action);
+            }
+            Message::DropHover(hover) => {
+                self.drop_hover = hover;
+                if let Some(DropHover::Tab(i)) = hover
+                    && i != self.active
+                {
+                    return cosmic::task::future(async move {
+                        tokio::time::sleep(SPRING_DELAY).await;
+                        Message::DropSpring(i)
+                    });
+                }
+            }
+            Message::DropSpring(i) => {
+                if self.drop_hover == Some(DropHover::Tab(i)) && i != self.active {
+                    return self.handle(Message::TabActivate(i));
+                }
+            }
             Message::Key(mods, key) => return self.on_key(mods, key),
             Message::Modifiers(mods) => {
                 if !mods.control() {
                     self.wheel_zoom_acc = 0.0;
                 }
                 self.modifiers = mods;
+                dnd::set_modifiers(mods.control(), mods.shift());
             }
             Message::Scrolled(id, y, h) => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
@@ -3801,6 +3856,31 @@ impl App {
         h
     }
 
+    /// Files dropped onto a folder (or the Trash): copied, moved or linked
+    /// there as `dnd::plan` decides.
+    fn drop_files(&mut self, to: &dnd::DropTo, dropped: dnd::Dropped, action: cosmic::iced::clipboard::dnd::DndAction) -> Task<Message> {
+        match dnd::plan(to, dropped, action) {
+            None => Task::none(),
+            Some(dnd::Plan::Op(op)) => self.ops.start(op),
+            Some(dnd::Plan::Link { paths, to }) => {
+                for from in paths {
+                    let Some(name) = from.file_name() else { continue };
+                    let mut link = to.join(name);
+                    if link.symlink_metadata().is_ok() {
+                        match ops::alias_path(&link, |p| p.symlink_metadata().is_ok()) {
+                            Some(alias) => link = alias,
+                            None => continue,
+                        }
+                    }
+                    if let Err(err) = std::os::unix::fs::symlink(&from, &link) {
+                        return self.ops.show_error(format!("Could not make a link to {}: {err}", from.display()));
+                    }
+                }
+                Task::none()
+            }
+        }
+    }
+
     fn apply_marquee_rect(&mut self, rect: iced::Rectangle) {
         let eff = self.effective_layout();
         let content_w = self.content_w();
@@ -4476,6 +4556,7 @@ impl Application for App {
             window_h: initial_h,
             scale: 1.0,
             last_click: None,
+            drop_hover: None,
             path_edit: None,
             search_id: widget::Id::unique(),
             pending_mount: None,
@@ -4684,8 +4765,16 @@ impl Application for App {
                 .collect();
             let tab_h = lume_ui::tokens::TAB_H + 4.0;
             header_h += tab_h;
+            let targets: Vec<Option<dnd::DropTo>> =
+                if self.chooser.is_none() { self.tabs.iter().map(view::pane_drop).collect() } else { Vec::new() };
+            let hover = self.drop_hover;
             header_col = header_col.push(
-                widget::container(lume_ui::header_tabs(tabs, self.tab_motion.edges(now)))
+                widget::container(lume_ui::header_tabs_wrapped(tabs, self.tab_motion.edges(now), move |i, pill| {
+                    match targets.get(i).cloned().flatten() {
+                        Some(to) => view::drop_target(pill, to, DropHover::Tab(i), hover == Some(DropHover::Tab(i)), 8.0),
+                        None => pill,
+                    }
+                }))
                     .padding([0, 6, 4, 6])
                     .height(tab_h),
             );
@@ -4707,6 +4796,7 @@ impl Application for App {
                 header_h,
                 popup_open,
                 allow_multi,
+                if self.chooser.is_none() { self.core.main_window_id() } else { None },
             ),
             self.tab_motion.content(now),
             view::content_bg,
@@ -4741,6 +4831,11 @@ impl Application for App {
             sidebar_w,
             lume_ui::lights::view(self.lights, lume_ui::glass::Look::current().dark, Message::Lights),
             popup_open,
+            self.chooser.is_none(),
+            match self.drop_hover {
+                Some(DropHover::Sidebar(i)) => Some(i),
+                _ => None,
+            },
         );
         let content = widget::container(pane)
             .padding([0.0, 0.0, 0.0, self.content_x()])

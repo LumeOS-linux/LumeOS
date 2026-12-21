@@ -844,6 +844,23 @@ mod list_anim {
             }
         }
 
+        fn drag_destinations(
+            &self,
+            tree: &Tree,
+            layout: Layout<'_>,
+            renderer: &cosmic::Renderer,
+            dnd_rectangles: &mut cosmic::iced::advanced::clipboard::DndDestinationRectangles,
+        ) {
+            if let Some(child_layout) = layout.children().next() {
+                self.content.as_widget().drag_destinations(
+                    tree,
+                    child_layout.with_virtual_offset(layout.virtual_offset()),
+                    renderer,
+                    dnd_rectangles,
+                );
+            }
+        }
+
         fn update(
             &mut self,
             tree: &mut Tree,
@@ -1292,6 +1309,220 @@ pub fn items_in_rect(
     hit
 }
 
+/// Where the items are, for a drag (in the scrolled content, as
+/// `marquee::Marquee` sees it): asked only when a drag starts and when one
+/// moves over the pane, so the rows are measured once per view, lazily.
+struct Geometry<'a> {
+    tab: &'a Tab,
+    layout: Layout,
+    content_w: f32,
+    top_inset: f32,
+    /// The list's Name column ends here: from it on, a press draws a
+    /// selection box (Windows Explorer's details view).
+    name_end: f32,
+    rows: std::cell::OnceCell<crate::rows::Rows>,
+    /// The grid's row starts in `visible`.
+    starts: std::cell::OnceCell<Vec<usize>>,
+}
+
+impl<'a> Geometry<'a> {
+    fn new(tab: &'a Tab, layout: Layout, content_w: f32, top_inset: f32, cols: Columns) -> Self {
+        let others: f32 = cols.shown(place_of(tab)).into_iter().map(|c| cols.width(c)).sum();
+        let name_end = (content_w - LIST_PAD_X - ROW_PAD_X - STAR_W - others).max(LIST_PAD_X + 1.0);
+        Self {
+            tab,
+            layout,
+            content_w,
+            top_inset,
+            name_end,
+            rows: std::cell::OnceCell::new(),
+            starts: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn rows(&self) -> &crate::rows::Rows {
+        self.rows.get_or_init(|| rows(self.tab, &self.layout, self.content_w))
+    }
+
+    /// The row or cell of the item at `pos`.
+    fn rect(&self, pos: usize) -> Option<cosmic::iced::Rectangle> {
+        if pos >= self.tab.visible.len() {
+            return None;
+        }
+        let at = self.rows();
+        match self.tab.view {
+            View::List => {
+                let half_gap = self.layout.row_gap / 2.0;
+                let x1 = (self.content_w - LIST_PAD_X).max(LIST_PAD_X + 1.0);
+                Some(cosmic::iced::Rectangle {
+                    x: LIST_PAD_X,
+                    y: self.top_inset + HEADER_ROW_H + at.top(pos) + half_gap,
+                    width: x1 - LIST_PAD_X,
+                    height: (list_row_h(self.tab, &self.layout) - self.layout.row_gap).max(1.0),
+                })
+            }
+            View::Grid => {
+                let (columns, column_w) = grid_metrics(&self.layout, self.content_w);
+                let starts = self.starts.get_or_init(|| self.tab.grid_row_starts(columns));
+                let r = starts.partition_point(|&s| s <= pos).checked_sub(1)?;
+                let c = pos - starts[r];
+                let cell_w = self.layout.grid_cell_w();
+                let beside = ((column_w - cell_w) / 2.0).floor().max(0.0);
+                let gap = if r + 1 < at.count() { GRID_GAP } else { 0.0 };
+                let y0 = self.top_inset + at.top(r);
+                Some(cosmic::iced::Rectangle {
+                    x: GRID_PAD + c as f32 * (column_w + GRID_GAP) + beside,
+                    y: y0,
+                    width: cell_w,
+                    height: (self.top_inset + at.top(r + 1) - gap - y0).max(1.0),
+                })
+            }
+        }
+    }
+
+    /// The item whose row or cell holds `p`.
+    fn item_at(&self, p: cosmic::iced::Point) -> Option<usize> {
+        let tab = self.tab;
+        if tab.visible.is_empty() {
+            return None;
+        }
+        let pos = match tab.view {
+            View::List => self.rows().at(p.y - self.top_inset - HEADER_ROW_H),
+            View::Grid => {
+                let (columns, column_w) = grid_metrics(&self.layout, self.content_w);
+                let r = self.rows().at(p.y - self.top_inset);
+                let starts = self.starts.get_or_init(|| tab.grid_row_starts(columns));
+                let first = *starts.get(r)?;
+                let end = *starts.get(r + 1)?;
+                let c = ((p.x - GRID_PAD) / (column_w + GRID_GAP)).floor();
+                if c < 0.0 {
+                    return None;
+                }
+                let pos = first + c as usize;
+                if pos >= end {
+                    return None;
+                }
+                pos
+            }
+        };
+        self.rect(pos).filter(|r| r.contains(p)).map(|_| pos)
+    }
+
+    /// The item a press at `p` would drag: in the list, only from its Name
+    /// column.
+    fn grab(&self, p: cosmic::iced::Point) -> Option<usize> {
+        if self.tab.view == View::List && p.x > self.name_end {
+            return None;
+        }
+        self.item_at(p)
+    }
+
+    /// The folder item a drop at `p` would go into.
+    fn folder_at(&self, p: cosmic::iced::Point) -> Option<usize> {
+        if self.tab.location.is_trash() && !self.tab.is_starred() {
+            return None;
+        }
+        let pos = self.item_at(p)?;
+        let item = self.tab.item_at(pos)?;
+        (item.metadata.is_dir() && item.path_opt().is_some()).then_some(pos)
+    }
+}
+
+/// A sidebar row or a tab that files can be dropped onto: `to` takes them;
+/// while a drag is over it (`hovered`) it is tinted with the accent. Only
+/// entering and leaving send a message, never the motion.
+pub fn drop_target<'a>(
+    content: Element<'a, Message>,
+    to: crate::dnd::DropTo,
+    key: crate::DropHover,
+    hovered: bool,
+    radius: f32,
+) -> Element<'a, Message> {
+    let content: Element<'a, Message> = if hovered {
+        widget::container(content)
+            .class(cosmic::style::Container::Custom(Box::new(move |t: &cosmic::Theme| {
+                let mut accent: Color = t.cosmic().accent_color().into();
+                let fill = Color { a: if t.cosmic().is_dark { 0.34 } else { 0.26 }, ..accent };
+                accent.a = 0.9;
+                cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(fill)),
+                    border: cosmic::iced::Border { color: accent, width: 1.5, radius: radius.into() },
+                    ..Default::default()
+                }
+            })))
+            .into()
+    } else {
+        // The same tree either way: a hover does not rebuild the row's state.
+        widget::container(content).into()
+    };
+    cosmic::widget::DndDestination::for_data::<crate::dnd::Dropped>(content, move |data, action| match data {
+        Some(dropped) => Message::FileDrop(to.clone(), dropped, action),
+        None => Message::DropHover(None),
+    })
+    .on_enter(move |_, _, _| Message::DropHover(Some(key)))
+    .on_leave(|| Message::DropHover(None))
+    .into()
+}
+
+/// Where a drop onto the pane of `tab` goes: its folder, or the Trash.
+pub fn pane_drop(tab: &Tab) -> Option<crate::dnd::DropTo> {
+    if tab.is_other_locations() || tab.showing_search() || tab.is_starred() {
+        return None;
+    }
+    if tab.location.is_trash() {
+        return Some(crate::dnd::DropTo::Trash);
+    }
+    if tab.is_virtual() {
+        return None;
+    }
+    tab.location.path_opt().map(|p| crate::dnd::DropTo::Folder(p.clone()))
+}
+
+/// The pane's drop: onto a folder item or into the folder.
+fn file_drop<'a>(tab: &'a Tab, geo: Option<std::rc::Rc<Geometry<'a>>>) -> crate::marquee::FileDrop<'a, Message> {
+    let at = geo.clone();
+    let rect = geo;
+    crate::marquee::FileDrop {
+        folder_at: Box::new(move |p| at.as_ref()?.folder_at(p)),
+        item_rect: Box::new(move |pos| rect.as_ref()?.rect(pos)),
+        target_of: Box::new(move |pos| tab.path_at(pos).map(crate::dnd::DropTo::Folder)),
+        pane: pane_drop(tab),
+        radius: match tab.view {
+            View::List => ROW_RADIUS,
+            View::Grid => GRID_RADIUS,
+        },
+        on_drop: Box::new(Message::FileDrop),
+    }
+}
+
+/// Dragging items of `tab` out: the pressed one, or the selection it is in.
+fn file_drag<'a>(
+    tab: &'a Tab,
+    geo: std::rc::Rc<Geometry<'a>>,
+    window: cosmic::iced::window::Id,
+    scale: f32,
+) -> crate::marquee::FileDrag<'a, Message> {
+    crate::marquee::FileDrag {
+        window,
+        grab: Box::new(move |p| geo.grab(p)),
+        payload: Box::new(move |pos| {
+            let positions: Vec<usize> =
+                if tab.selected.contains(&pos) { tab.selected.iter().copied().collect() } else { vec![pos] };
+            // The pressed one first: it is the icon in front.
+            let order: Vec<usize> = std::iter::once(pos).chain(positions.iter().copied().filter(|&p| p != pos)).collect();
+            let paths: Vec<std::path::PathBuf> = order.iter().filter_map(|&p| tab.path_at(p)).collect();
+            if paths.is_empty() {
+                return None;
+            }
+            let shown: Vec<&Item> = order.iter().take(3).filter_map(|&p| tab.item_at(p)).collect();
+            let (icon, offset) = crate::dnd::icon(&shown, paths.len(), scale);
+            Some(crate::dnd::Payload { paths, positions, icon, offset })
+        }),
+        on_start: Box::new(Message::FileDragStart),
+        on_end: Box::new(|| Message::FileDragEnd),
+    }
+}
+
 /// The items of `tab`, scrolling; list or grid. A press on the empty space
 /// clears the selection, dragging draws a rubber-band selection box, a right
 /// press opens the folder's menu, and Ctrl+wheel zooms in/out without scrolling.
@@ -1308,6 +1539,7 @@ pub fn items<'a>(
     top_inset: f32,
     locked: bool,
     allow_multi: bool,
+    window: Option<cosmic::iced::window::Id>,
 ) -> Element<'a, Message> {
     if tab.is_other_locations() && !tab.showing_search() {
         return widget::container(other_locations(other))
@@ -1337,14 +1569,36 @@ pub fn items<'a>(
             (false, false, false, true) => "Loading…",
             (false, false, false, false) => "Folder is empty",
         };
-        return cosmic_files::mouse_area::MouseArea::new(
+        let empty = cosmic_files::mouse_area::MouseArea::new(
             widget::container(dim_text(text))
                 .padding([top_inset, 0.0, 0.0, 0.0])
                 .center(Length::Fill),
         )
         .on_scroll(on_wheel)
         .on_right_press(Message::ContextEmpty)
-        .on_right_press_window_position()
+        .on_right_press_window_position();
+        if window.is_none() {
+            return empty.into();
+        }
+        // Still a place to drop into.
+        return crate::marquee::marquee(
+            empty,
+            false,
+            false,
+            (tab.id, tab.scan_gen),
+            0.0,
+            false,
+            top_inset,
+            |_| None,
+            Message::Scrolled,
+            |_| Message::None,
+            |_| Message::None,
+            |_, _| Message::None,
+            || Message::None,
+            || Message::None,
+            || Message::None,
+        )
+        .file_drop(Some(file_drop(tab, None)))
         .into();
     }
     let list_inset = top_inset + HEADER_ROW_H;
@@ -1387,6 +1641,15 @@ pub fn items<'a>(
         || Message::MarqueeCancel,
         || Message::EmptyClick,
     );
+    // Drags out and drops in: not in a file chooser (no window given).
+    let wrapped: Element<'a, Message> = match window {
+        Some(window) => {
+            let geo = std::rc::Rc::new(Geometry::new(tab, *layout, content_w, top_inset, cols));
+            let drag = (!tab.location.is_trash() || tab.is_starred()).then(|| file_drag(tab, geo.clone(), window, scale));
+            wrapped.file_drag(drag).file_drop(Some(file_drop(tab, Some(geo)))).into()
+        }
+        None => wrapped.into(),
+    };
     let area = cosmic_files::mouse_area::MouseArea::new(wrapped)
         .on_scroll(on_wheel)
         .on_right_press(Message::ContextEmpty)
@@ -1783,6 +2046,74 @@ pub fn selection_bar<'a>(tab: &'a Tab) -> Option<Element<'a, Message>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `/d` with a folder, a file and a folder, as `view` would list it.
+    fn drag_tab(view: View) -> Tab {
+        use crate::tab::tests::fake_item;
+        let mut tab = Tab::new(1, Location::Path("/d".into()), view);
+        let scan_gen = tab.scan_gen;
+        tab.scanned(
+            crate::tab::Scan {
+                tab: 1,
+                scan_gen,
+                items: vec![
+                    fake_item("/d/A", "A", true, 1, "inode/directory"),
+                    fake_item("/d/b.txt", "b.txt", false, 10, "text/plain"),
+                    fake_item("/d/C", "C", true, 0, "inode/directory"),
+                ],
+                modified: vec![String::new(); 3],
+                modified_full: vec![String::new(); 3],
+                free: None,
+            },
+            Columns::default(),
+        );
+        tab
+    }
+
+    #[test]
+    fn a_drag_finds_the_item_under_it_in_the_list_and_the_grid() {
+        let layout = Layout::default();
+        for view in [View::List, View::Grid] {
+            let tab = drag_tab(view);
+            assert_eq!(tab.visible.len(), 3);
+            let geo = Geometry::new(&tab, layout, 900.0, 52.0, Columns::default());
+            for pos in 0..3 {
+                let r = geo.rect(pos).expect("a rect");
+                let mid = cosmic::iced::Point::new(r.x + r.width / 2.0, r.y + r.height / 2.0);
+                assert_eq!(geo.item_at(mid), Some(pos), "{view:?} {pos} at {mid:?}");
+                // Its top left corner, just inside.
+                assert_eq!(geo.item_at(cosmic::iced::Point::new(r.x + 1.0, r.y + 1.0)), Some(pos), "{view:?}");
+                let is_dir = tab.item_at(pos).unwrap().metadata.is_dir();
+                assert_eq!(geo.folder_at(mid), is_dir.then_some(pos), "{view:?} {pos}");
+            }
+            // Above the first one and far below the last: nothing.
+            assert_eq!(geo.item_at(cosmic::iced::Point::new(40.0, 1.0)), None);
+            assert_eq!(geo.item_at(cosmic::iced::Point::new(40.0, 5000.0)), None);
+            let r = geo.rect(0).unwrap();
+            let mid_y = r.y + r.height / 2.0;
+            match view {
+                // The list's Name column grabs; the columns after it draw a box.
+                View::List => {
+                    assert_eq!(geo.grab(cosmic::iced::Point::new(r.x + 20.0, mid_y)), Some(0));
+                    assert!(geo.name_end < r.x + r.width);
+                    assert_eq!(geo.grab(cosmic::iced::Point::new(geo.name_end + 2.0, mid_y)), None);
+                    assert_eq!(geo.item_at(cosmic::iced::Point::new(geo.name_end + 2.0, mid_y)), Some(0));
+                }
+                // Between two cells: nothing.
+                View::Grid => {
+                    let next = geo.rect(1).unwrap();
+                    assert_eq!(next.y, r.y);
+                    let gap_x = (r.x + r.width + next.x) / 2.0;
+                    assert_eq!(geo.item_at(cosmic::iced::Point::new(gap_x, mid_y)), None);
+                    assert_eq!(geo.grab(cosmic::iced::Point::new(r.x + 5.0, mid_y)), Some(0));
+                }
+            }
+        }
+        // The pane takes drops in a folder, the Trash trashes; Starred does not.
+        assert_eq!(pane_drop(&drag_tab(View::List)), Some(crate::dnd::DropTo::Folder("/d".into())));
+        assert_eq!(pane_drop(&Tab::new(2, Location::Trash, View::List)), Some(crate::dnd::DropTo::Trash));
+        assert_eq!(pane_drop(&Tab::new(3, Location::Recents, View::List)), None);
+    }
 
     #[test]
     fn column_cells_ellipsize_within_narrowest_column_without_clip() {

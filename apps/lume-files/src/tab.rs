@@ -2117,7 +2117,7 @@ pub async fn scan_starred(tab: u64, scan_gen: u64, paths: Vec<PathBuf>, sizes: I
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cmp::Ordering;
     use std::time::Duration;
 
@@ -2125,7 +2125,7 @@ mod tests {
 
     use super::*;
 
-    fn fake_item(path: &str, name: &str, is_dir: bool, size: u64, mime: &str) -> Item {
+    pub(crate) fn fake_item(path: &str, name: &str, is_dir: bool, size: u64, mime: &str) -> Item {
         let pb = PathBuf::from(path);
         let icon = widget::icon::from_name("text-x-generic").handle();
         Item {
