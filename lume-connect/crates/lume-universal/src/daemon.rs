@@ -504,28 +504,58 @@ impl Daemon {
             return;
         }
         let mut early = self.paused.clone();
-        early.extend(known);
+        early.extend(known.clone());
         self.sidecar_pending = true;
         self.set_paused(early).await;
-        let on_cable: Vec<String> = if self.ask_adb {
-            self.on_cable.iter().map(|c| c.serial.clone()).collect()
+        // Asked of every device on the cable with no pairing id that is not
+        // matched already, all at once and both questions together: a hung
+        // device costs one QUERY_WAIT (3 s), under PAUSE_CHECK.
+        let ask: Vec<(usize, String, bool)> = if self.ask_adb {
+            idents
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| {
+                    i.peer.is_none() && !known.contains_key(&i.serial) && self.on_cable.iter().any(|c| c.serial == i.serial)
+                })
+                .map(|(n, i)| (n, i.serial.clone(), i.android_name.is_none()))
+                .collect()
         } else {
             Vec::new()
         };
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let mut idents = idents;
-            let mut names = Vec::new();
             let reverse = format!("tcp:{}", live.port);
-            for i in idents.iter_mut().filter(|i| i.peer.is_none() && on_cable.contains(&i.serial)) {
-                if i.android_name.is_none() {
-                    i.android_name = adb::device_name(&i.serial).await;
-                    if let Some(n) = &i.android_name {
-                        names.push((i.serial.clone(), n.clone()));
-                    }
+            let port = live.port;
+            let asked: Vec<_> = ask
+                .into_iter()
+                .map(|(n, serial, want_name)| {
+                    let reverse = reverse.clone();
+                    tokio::spawn(async move {
+                        let name = async {
+                            if want_name {
+                                adb::device_name(&serial).await
+                            } else {
+                                None
+                            }
+                        };
+                        let rev = async { port != 0 && adb::reverse_list(&serial).await.iter().any(|r| r.split_whitespace().any(|t| t == reverse)) };
+                        let (name, rev) = tokio::join!(name, rev);
+                        (n, name, rev)
+                    })
+                })
+                .collect();
+            let mut names = Vec::new();
+            for h in asked {
+                let Ok((n, name, rev)) = h.await else {
+                    continue;
+                };
+                let i = &mut idents[n];
+                if let Some(name) = name {
+                    names.push((i.serial.clone(), name.clone()));
+                    i.android_name = Some(name);
                 }
-                i.reversed = live.port != 0
-                    && adb::reverse_list(&i.serial).await.iter().any(|r| r.split_whitespace().any(|t| t == reverse));
+                i.reversed = rev;
             }
             let map = pause::paused(&idents, &live.sessions);
             let _ = tx.send(Internal::Paused { seq, map, names }).await;
@@ -1459,8 +1489,15 @@ impl Daemon {
         // Only whether the sessions are still there: a `lume-sidecar` that
         // crashed pokes nobody.
         if self.pause_check.is_some_and(|t| Instant::now() >= t) {
-            self.pause_check = None;
-            self.check_sidecar().await;
+            if self.sidecar_pending {
+                // A check still waits for adb: starting another would drop
+                // its answer (and a device that hangs adb past PAUSE_CHECK
+                // would keep every answer from landing). Look again later.
+                self.pause_check = Some(Instant::now() + PAUSE_CHECK);
+            } else {
+                self.pause_check = None;
+                self.check_sidecar().await;
+            }
         }
         if self.comp_retry.is_some_and(|t| Instant::now() >= t) {
             self.comp_retry = None;
@@ -2285,6 +2322,31 @@ mod tests {
         let mut have: Vec<&String> = d.devs.keys().collect();
         have.sort();
         assert_eq!(have, ["B", "C"]);
+        let _ = std::fs::remove_dir_all(cfg.parent().unwrap());
+    }
+
+    // R-F61b S1b: the 5 s recheck must not start a new check over one that
+    // still waits for adb: its answer would be dropped, and with a device
+    // that hangs adb past 5 s no answer would ever land (the device stays
+    // paused, a new one never gets its mouse).
+    #[tokio::test]
+    async fn the_recheck_waits_for_a_check_still_asking_adb() {
+        let (mut d, cfg, _rx) = unit_daemon("s1b", r#"{"devices":[]}"#);
+        d.sidecar_gen = 5;
+        d.sidecar_pending = true;
+        d.pause_check = Some(Instant::now() - Duration::from_millis(1));
+        d.tick().await;
+        assert_eq!(d.sidecar_gen, 5, "the check in flight was dropped");
+        assert!(d.sidecar_pending);
+        assert!(d.pause_check.is_some_and(|t| t > Instant::now()), "looked at again later");
+        // Its answer still lands.
+        d.internal(Internal::Paused {
+            seq: 5,
+            map: Default::default(),
+            names: Vec::new(),
+        })
+        .await;
+        assert!(!d.sidecar_pending);
         let _ = std::fs::remove_dir_all(cfg.parent().unwrap());
     }
 }

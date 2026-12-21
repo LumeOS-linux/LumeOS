@@ -306,6 +306,7 @@ impl Devices {
                 }
                 Refusal::NoOutput => "That display is not connected.".into(),
                 Refusal::TooMany => format!("At most {} stretches cross, of all the devices together.", uni::MAX_LINKS),
+                Refusal::SameSide => "That side of the device already has an area.".into(),
             };
             self.note = Some((true, why));
             return;
