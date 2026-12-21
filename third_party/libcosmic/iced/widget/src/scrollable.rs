@@ -39,6 +39,7 @@ use crate::core::touch;
 use crate::core::widget::operation::{self, Operation};
 use crate::core::widget::tree::{self, Tree};
 use crate::core::window;
+use crate::scroll_motion::{self, Glide};
 use crate::core::{
     self, Background, Clipboard, Color, Element, Event, InputMethod, Layout,
     Length, Padding, Pixels, Point, Rectangle, Shadow, Shell, Size, Theme,
@@ -179,10 +180,10 @@ where
         self
     }
 
-    /// lume: scrolls as the shell's FastWheel does: a wheel notch is
-    /// [`LUME_NOTCH`] (grown by [`lume_boost`] in a quick burst), touchpad
-    /// pixels count [`LUME_PAD_GAIN`] times, and both glide to where they
-    /// lead ([`LUME_GLIDE`]), with no inertia after the fingers stop.
+    /// lume: scrolls as the shell's FastWheel does: touchpad pixels count
+    /// [`LUME_PAD_GAIN`] times and glide to where they lead ([`LUME_GLIDE`]),
+    /// with no inertia after the fingers stop. The wheel is the same with or
+    /// without it: [`scroll_motion`]'s glide, on the frame.
     pub fn lume_fast_wheel(mut self, fast: bool) -> Self {
         self.lume_fast_wheel = fast;
         self
@@ -511,33 +512,16 @@ const LUME_GLIDE_TAU: f32 = 0.055;
 /// owner's pick in lumeos' docs/laboratorio-de-animacoes.html. The one
 /// source: libcosmic's menus and lume-ui's own scrollables read it here.
 ///
-/// A wheel notch, in logical pixels (the lab's "macOS", 2026-12-11).
-pub const LUME_NOTCH: f32 = 40.0;
+/// A wheel notch, in logical pixels: [`scroll_motion::Feel::DEFAULT`]'s,
+/// for what scales its own notch by it (the tuned one is
+/// [`scroll_motion::feel`]).
+pub const LUME_NOTCH: f32 = scroll_motion::Feel::DEFAULT.notch;
 /// lume: the time constant, in seconds, of the glide's exponential approach
 /// (the lab's 120 ms are three of them, 95 % of the way). It starts at full
 /// speed (the lab's "direto").
 pub const LUME_GLIDE: f32 = 0.040;
 /// lume: how many times a touchpad's pixels count: 1:1.
 pub const LUME_PAD_GAIN: f32 = 1.0;
-/// lume: notches closer than this are one burst.
-pub const LUME_BURST: Duration = Duration::from_millis(140);
-/// lume: the most a burst multiplies a notch by.
-pub const LUME_BOOST_MAX: f32 = 2.5;
-/// lume: how much each notch of a burst adds to the boost (the lab's: 0.1,
-/// times (max - 1) / 0.5 when that is more), so a higher max is reached in
-/// about as many notches.
-const LUME_BOOST_STEP: f32 = 0.3;
-
-/// lume: the burst's boost after a wheel event of `lines` notches, `since`
-/// the one before. By the notch, not by the event: a high resolution wheel
-/// sends many events of a fraction of a notch each.
-pub fn lume_boost(boost: f32, since: Option<Duration>, lines: f32) -> f32 {
-    match since {
-        Some(since) if since < LUME_BURST => (boost + LUME_BOOST_STEP * lines.abs()).min(LUME_BOOST_MAX),
-        _ => 1.0,
-    }
-}
-
 /// lume: how long an autohiding scrollbar stays after the content moved,
 /// and how long it then takes to fade out.
 const LUME_SHOW: Duration = Duration::from_millis(700);
@@ -772,7 +756,27 @@ where
         let content = layout.children().next().unwrap();
         let content_bounds = content.bounds();
 
-        // lume: a wheel notch glides to its place instead of jumping: the
+        // lume: the wheel's glide (`scroll_motion`) moves the content on
+        // frames only, on the display's refresh grid.
+        if let Event::Window(window::Event::RedrawRequested(now)) = event
+            && (state.lume_wheel_x.is_active() || state.lume_wheel_y.is_active())
+        {
+            let max_x = (content_bounds.width - bounds.width).max(0.0);
+            let max_y = (content_bounds.height - bounds.height).max(0.0);
+            if let Some(x) = state.lume_wheel_x.frame(*now, max_x) {
+                state.offset_x = Offset::Absolute(x);
+            }
+            if let Some(y) = state.lume_wheel_y.frame(*now, max_y) {
+                state.offset_y = Offset::Absolute(y);
+                scroll_motion::trace("frame", 0.0, y);
+            }
+            let _ = notify_scroll(state, &self.on_scroll, bounds, content_bounds, shell);
+            if state.lume_wheel_x.is_active() || state.lume_wheel_y.is_active() {
+                shell.request_redraw();
+            }
+        }
+
+        // lume: a touchpad's pixels (FastWheel) glide to their place: the
         // rest of the way is eased off on every frame (exponential approach,
         // frame-rate independent: quick start, soft stop).
         if let Event::Window(window::Event::RedrawRequested(now)) = event
@@ -1138,40 +1142,29 @@ where
                                 Vector::new(y, x)
                             };
 
-                            // lume: a notch is not applied at once: it is
-                            // added to what is still to glide (see above),
-                            // clamped to the content's ends.
-                            let notch = if self.lume_fast_wheel {
-                                let now = Instant::now();
-                                state.lume_boost = lume_boost(
-                                    state.lume_boost,
-                                    state.lume_notch_at.map(|at| now.saturating_duration_since(at)),
-                                    x.abs().max(y.abs()),
-                                );
-                                state.lume_notch_at = Some(now);
-                                LUME_NOTCH * state.lume_boost
-                            } else {
-                                60.0
-                            };
-                            let delta = self.direction.align(-movement * notch);
+                            // lume: a notch moves where the wheel's glide
+                            // goes (`scroll_motion`); the frames move the
+                            // content there. A touchpad's glide stops.
+                            let lines = self.direction.align(-movement);
+                            let now = Instant::now();
                             let max_x = (content_bounds.width - bounds.width).max(0.0);
                             let max_y = (content_bounds.height - bounds.height).max(0.0);
                             let at_x = state.offset_x.absolute(bounds.width, content_bounds.width);
                             let at_y = state.offset_y.absolute(bounds.height, content_bounds.height);
-                            let to_x = (at_x + state.lume_pending.x + delta.x).clamp(0.0, max_x);
-                            let to_y = (at_y + state.lume_pending.y + delta.y).clamp(0.0, max_y);
-                            state.lume_pending = Vector::new(to_x - at_x, to_y - at_y);
-                            if state.lume_pending.x != 0.0 || state.lume_pending.y != 0.0 {
-                                // FastWheel's first glide frame counts from the notch.
-                                if self.lume_fast_wheel && state.lume_tick.is_none() {
-                                    state.lume_tick = Some(Instant::now());
-                                }
+                            state.lume_pending = Vector::ZERO;
+                            state.lume_tick = None;
+                            scroll_motion::trace("lines", lines.y, at_y);
+                            let moves_x = lines.x != 0.0 && state.lume_wheel_x.wheel(lines.x, now, at_x, max_x);
+                            let moves_y = lines.y != 0.0 && state.lume_wheel_y.wheel(lines.y, now, at_y, max_y);
+                            if moves_x || moves_y {
                                 shell.request_redraw();
                                 shell.capture_event();
                             }
                             return;
                         }
                         mouse::ScrollDelta::Pixels { x, y } if self.lume_fast_wheel => {
+                            state.lume_wheel_x.stop();
+                            state.lume_wheel_y.stop();
                             // lume: FastWheel: the pixels, with the pad's
                             // gain, join the same glide as a notch.
                             let delta = self.direction.align(-Vector::new(x, y) * LUME_PAD_GAIN);
@@ -1194,8 +1187,7 @@ where
                         mouse::ScrollDelta::Pixels { x, y } => {
                             // Touchpads are smooth already: follow the
                             // fingers, dropping any glide in progress.
-                            state.lume_pending = Vector::ZERO;
-                            state.lume_tick = None;
+                            state.lume_stop();
                             -Vector::new(x, y)
                         }
                     };
@@ -2250,12 +2242,13 @@ struct State {
     last_scrolled: Option<Instant>,
     /// lume: when the content last moved (for autohiding scrollbars).
     lume_moved_at: Option<Instant>,
-    /// lume: the wheel scroll still to glide, and the last glide frame.
+    /// lume: FastWheel's touchpad pixels still to glide, and the last glide
+    /// frame.
     lume_pending: Vector,
     lume_tick: Option<Instant>,
-    /// lume: FastWheel's last notch and the boost of its burst.
-    lume_notch_at: Option<Instant>,
-    lume_boost: f32,
+    /// lume: the wheel's glide on each axis (`scroll_motion`).
+    lume_wheel_x: Glide,
+    lume_wheel_y: Glide,
     is_scrollbar_visible: bool,
     touch_press_start: Option<Point>,
     suppress_touch_hover: bool,
@@ -2286,8 +2279,8 @@ impl Default for State {
             lume_moved_at: None,
             lume_pending: Vector::ZERO,
             lume_tick: None,
-            lume_notch_at: None,
-            lume_boost: 1.0,
+            lume_wheel_x: Glide::default(),
+            lume_wheel_y: Glide::default(),
             is_scrollbar_visible: true,
             touch_press_start: None,
             suppress_touch_hover: false,
@@ -2409,6 +2402,14 @@ impl State {
         State::default()
     }
 
+    /// lume: drops the wheel's glide and the touchpad's.
+    fn lume_stop(&mut self) {
+        self.lume_pending = Vector::ZERO;
+        self.lume_tick = None;
+        self.lume_wheel_x.stop();
+        self.lume_wheel_y.stop();
+    }
+
     fn scroll(
         &mut self,
         delta: Vector<f32>,
@@ -2439,7 +2440,7 @@ impl State {
         content_bounds: Rectangle,
     ) {
         // lume: a jump drops any wheel glide in progress.
-        self.lume_pending = Vector::ZERO;
+        self.lume_stop();
         self.offset_y = Offset::Relative(percentage.clamp(0.0, 1.0));
         self.unsnap(bounds, content_bounds);
     }
@@ -2451,14 +2452,14 @@ impl State {
         content_bounds: Rectangle,
     ) {
         // lume: a jump drops any wheel glide in progress.
-        self.lume_pending = Vector::ZERO;
+        self.lume_stop();
         self.offset_x = Offset::Relative(percentage.clamp(0.0, 1.0));
         self.unsnap(bounds, content_bounds);
     }
 
     fn snap_to(&mut self, offset: RelativeOffset<Option<f32>>) {
         // lume: a jump drops any wheel glide in progress.
-        self.lume_pending = Vector::ZERO;
+        self.lume_stop();
         if let Some(x) = offset.x {
             self.offset_x = Offset::Relative(x.clamp(0.0, 1.0));
         }
@@ -2470,7 +2471,7 @@ impl State {
 
     fn scroll_to(&mut self, offset: AbsoluteOffset<Option<f32>>) {
         // lume: a jump drops any wheel glide in progress.
-        self.lume_pending = Vector::ZERO;
+        self.lume_stop();
         if let Some(x) = offset.x {
             self.offset_x = Offset::Absolute(x.max(0.0));
         }
@@ -3079,17 +3080,6 @@ pub fn default(theme: &Theme, status: Status) -> Style {
 #[cfg(test)]
 mod lume_tests {
     use super::*;
-
-    #[test]
-    fn a_burst_grows_by_the_notch_however_it_is_split() {
-        let soon = Some(Duration::from_millis(20));
-        let whole = lume_boost(1.0, soon, -1.0);
-        let split = (0..8).fold(1.0, |b, _| lume_boost(b, soon, -0.125));
-        assert!((whole - 1.0 - LUME_BOOST_STEP).abs() < 1e-4 && (whole - split).abs() < 1e-4);
-        assert_eq!((0..50).fold(1.0, |b, _| lume_boost(b, soon, 1.0)), LUME_BOOST_MAX);
-        assert_eq!(lume_boost(1.5, Some(LUME_BURST), 1.0), 1.0);
-        assert_eq!(lume_boost(1.5, None, 1.0), 1.0);
-    }
 
     #[test]
     fn a_scrollbar_about_to_hide_waits_for_the_fade() {

@@ -1667,34 +1667,41 @@ where
     })
 }
 
-/// lume: a long menu's wheel scroll: what is still to glide, its last
-/// frame, the last notch and its burst's boost, where the pointer was, and
-/// the menu it was over (each may be a popup, with a viewport of its own).
+/// lume: a long menu's wheel scroll: the wheel's glide (`scroll_motion`,
+/// the same as every scrollable's) on a position of its own, where it was
+/// at the last frame, what a touchpad still has to glide and its last
+/// frame, where the pointer was, and the menu it was over (each may be a
+/// popup, with a viewport of its own).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LumeWheel {
+    glide: iced_widget::scroll_motion::Glide,
+    virt: f32,
     pending: f32,
     tick: Option<iced_core::time::Instant>,
-    notch_at: Option<iced_core::time::Instant>,
-    boost: f32,
     cursor: Point,
     depth: usize,
 }
 
+/// lume: the middle of the glide's own range: a menu moves by the glide's
+/// steps, never to a place of it, so it starts every gesture here.
+const LUME_VIRT_HALF: f32 = 100_000.0;
+
 impl Default for LumeWheel {
     fn default() -> Self {
         Self {
+            glide: iced_widget::scroll_motion::Glide::default(),
+            virt: LUME_VIRT_HALF,
             pending: 0.0,
             tick: None,
-            notch_at: None,
-            boost: 1.0,
             cursor: Point::ORIGIN,
             depth: 0,
         }
     }
 }
 
-/// lume: the wheel adds to what is still to glide as iced's
-/// `Scrollable::lume_fast_wheel`, whose numbers it takes; [`lume_glide`] moves the menu there frame by frame.
+/// lume: a notch sets where the wheel's glide goes (`scroll_motion`);
+/// a touchpad's pixels add to what is still to glide. [`lume_glide`] moves
+/// the menu there frame by frame.
 fn process_scroll_events<Message>(
     menu: &mut Menu<'_, Message>,
     shell: &mut Shell<'_, Message>,
@@ -1714,20 +1721,30 @@ fn process_scroll_events<Message>(
         let wheel = &mut state.lume_wheel;
         let delta_y = match delta {
             ScrollDelta::Lines { y, .. } => {
+                if y == 0.0 {
+                    return;
+                }
                 let now = iced_core::time::Instant::now();
-                wheel.boost = feel::lume_boost(
-                    wheel.boost,
-                    wheel.notch_at.map(|at| now.saturating_duration_since(at)),
-                    y,
-                );
-                wheel.notch_at = Some(now);
-                y * feel::LUME_NOTCH * wheel.boost
+                if !wheel.glide.is_active() || wheel.depth != depth {
+                    wheel.glide.reset();
+                    wheel.virt = LUME_VIRT_HALF;
+                }
+                wheel.pending = 0.0;
+                wheel.tick = None;
+                // Offsets grow down; a notch down is a negative `y`.
+                let _ = wheel.glide.wheel(-y, now, wheel.virt, 2.0 * LUME_VIRT_HALF);
+                wheel.cursor = overlay_cursor;
+                wheel.depth = depth;
+                shell.capture_event();
+                shell.request_redraw();
+                return;
             }
             ScrollDelta::Pixels { y, .. } => y * feel::LUME_PAD_GAIN,
         };
         if delta_y == 0.0 {
             return;
         }
+        wheel.glide.stop();
         wheel.pending += delta_y;
         wheel.cursor = overlay_cursor;
         wheel.depth = depth;
@@ -1753,6 +1770,33 @@ fn lume_glide<Message>(
     use iced_widget::scrollable as feel;
 
     let depth = menu.depth;
+    let glide = menu.tree.inner.with_data_mut(|state| {
+        let wheel = &mut state.lume_wheel;
+        if !wheel.glide.is_active() || wheel.depth != depth {
+            return None;
+        }
+        let at = wheel.glide.frame(now, 2.0 * LUME_VIRT_HALF)?;
+        let step = wheel.virt - at;
+        wheel.virt = at;
+        Some((step, wheel.cursor))
+    });
+    if let Some((step, cursor)) = glide {
+        let moved = step == 0.0 || scroll_menus(menu, step, cursor, viewport_size, overlay_offset);
+        menu.tree.inner.with_data_mut(|state| {
+            let wheel = &mut state.lume_wheel;
+            if !moved {
+                // At the menu's end: no glide past it.
+                wheel.glide.stop();
+            }
+            if wheel.glide.is_active() {
+                shell.request_redraw();
+            }
+        });
+        if moved && step != 0.0 {
+            shell.request_redraw();
+        }
+        return;
+    }
     let step = menu.tree.inner.with_data_mut(|state| {
         let wheel = &mut state.lume_wheel;
         if wheel.pending == 0.0 || wheel.depth != depth {

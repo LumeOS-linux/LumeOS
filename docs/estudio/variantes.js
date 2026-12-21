@@ -233,8 +233,9 @@ class SuaveCurva extends CurveBase{
     const [cur,v]=this.now(now); const D=to-cur;
     if(Math.abs(D)<0.5){ this.off=to; this.a=null; return; }
     let T=this.p.T, s=3;
-    if(this.a && v*D>0){ s=v*(T/1000)/D; if(s>3){ T=3*Math.abs(D)/Math.abs(v)*1000; s=3; } }
-    else if(this.a) s=0;          // turning back: from a stop
+    const live=this.a && now-this.a.start < this.a.dur;   // a curve that ended is rest, even before its frame
+    if(live && v*D>0){ s=v*(T/1000)/D; if(s>3){ T=3*Math.abs(D)/Math.abs(v)*1000; s=3; } }
+    else if(live) s=0;            // turning back: from a stop
     else s=this.p.s0;             // from rest
     this.off=cur; this.a={from:cur,to,start:now,dur:Math.max(T,1000/120),bz:hermite(s)};
   }

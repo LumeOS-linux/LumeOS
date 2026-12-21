@@ -27,6 +27,7 @@ use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_margin,
 };
 use cosmic::iced::platform_specific::shell::commands::motion::{self, Curve, Look as SurfaceLook, Motion};
+use cosmic::iced::widget::scroll_motion::{self, Glide};
 use cosmic::iced::widget::{column, row, stack};
 use cosmic::iced::{
     self, Alignment, Background, Border, Color, Event, Gradient, Length, Limits, Padding, Point, Radians, Rectangle,
@@ -363,11 +364,31 @@ impl OpenAnim {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The tests' clock for a wheel event, so it agrees with their frames'.
+    static TEST_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// When a wheel event came (the tests' clock in tests).
+fn wheel_now() -> Instant {
+    #[cfg(test)]
+    if let Some(now) = TEST_NOW.with(std::cell::Cell::get) {
+        return now;
+    }
+    Instant::now()
+}
+
 /// GPU-direct smooth scroll state. Advances purely inside
 /// `PositionedList::update` (`WheelScrolled` + `RedrawRequested`) and `draw`
 /// without firing `Message::Frame`, without subscribing to `window::frames()`,
 /// and without rebuilding the iced widget tree on every scroll step.
 struct ScrollAnim {
+    /// The wheel's glide (`scroll_motion`, the same as every scrollable's),
+    /// and the end it may go to; the keyboard and the touchpad use the
+    /// exponential approach below.
+    glide: std::cell::Cell<Glide>,
+    glide_max: std::cell::Cell<f32>,
     cur: std::cell::Cell<f32>,
     target: std::cell::Cell<f32>,
     last_tick: std::cell::Cell<Option<Instant>>,
@@ -378,6 +399,8 @@ struct ScrollAnim {
 impl ScrollAnim {
     fn new(enabled: bool) -> Rc<Self> {
         Rc::new(Self {
+            glide: std::cell::Cell::new(Glide::default()),
+            glide_max: std::cell::Cell::new(0.0),
             cur: std::cell::Cell::new(0.0),
             target: std::cell::Cell::new(0.0),
             last_tick: std::cell::Cell::new(None),
@@ -386,9 +409,50 @@ impl ScrollAnim {
         })
     }
 
+    /// Stops the wheel's glide where its last frame left it.
+    fn stop_glide(&self) {
+        let mut glide = self.glide.get();
+        if glide.is_active() {
+            glide.stop();
+            self.glide.set(glide);
+            self.target.set(self.cur.get());
+            self.last_tick.set(None);
+            self.settled.set(true);
+        }
+    }
+
+    /// A wheel's `lines` (`> 0` scrolls down) of `notch` px each, the app's
+    /// own notch scaling the system's. The frames move it ([`Self::step`]).
+    /// Returns `true` if a redraw is needed.
+    fn wheel(&self, lines: f32, notch: f32, max_scroll: f32, now: Instant) -> bool {
+        if !self.enabled.get() {
+            return self.scroll_by(-lines * notch, max_scroll);
+        }
+        let mut glide = self.glide.get();
+        if !glide.is_active() {
+            // From where it is, even mid keyboard or touchpad glide.
+            self.target.set(self.cur.get());
+            self.last_tick.set(None);
+        }
+        lume_ui::scroll::refresh_feel();
+        let mut feel = scroll_motion::feel();
+        feel.notch *= notch / lume_ui::scroll::NOTCH;
+        let moves = glide.wheel_with(lines, now, self.cur.get(), max_scroll, &feel);
+        self.glide.set(glide);
+        self.glide_max.set(max_scroll);
+        if let Some(to) = glide.destination() {
+            self.target.set(to);
+        }
+        if glide.is_active() {
+            self.settled.set(false);
+        }
+        moves
+    }
+
     fn set_enabled(&self, enabled: bool) {
         self.enabled.set(enabled);
         if !enabled {
+            self.glide.set(Glide::default());
             self.cur.set(self.target.get());
             self.last_tick.set(None);
             self.settled.set(true);
@@ -396,6 +460,7 @@ impl ScrollAnim {
     }
 
     fn snap_to(&self, y: f32) {
+        self.glide.set(Glide::default());
         self.cur.set(y);
         self.target.set(y);
         self.last_tick.set(None);
@@ -403,6 +468,7 @@ impl ScrollAnim {
     }
 
     fn set_target(&self, y: f32) {
+        self.stop_glide();
         self.target.set(y);
         if !self.enabled.get() || (self.cur.get() - y).abs() <= ANIM_EPS {
             self.cur.set(y);
@@ -417,6 +483,12 @@ impl ScrollAnim {
     }
 
     fn clamp(&self, max_scroll: f32) {
+        self.glide_max.set(max_scroll);
+        if self.glide.get().is_active() {
+            // The glide's frames keep inside the new end.
+            self.target.set(self.target.get().min(max_scroll));
+            return;
+        }
         let cur = self.cur.get().clamp(0.0, max_scroll);
         let target = self.target.get().clamp(0.0, max_scroll);
         self.cur.set(cur);
@@ -430,6 +502,7 @@ impl ScrollAnim {
 
     /// Applies a wheel/trackpad delta; returns `true` if a redraw is needed.
     fn scroll_by(&self, dy: f32, max_scroll: f32) -> bool {
+        self.stop_glide();
         let cur = self.cur.get();
         let target = self.target.get();
         let next = (target - dy).clamp(0.0, max_scroll);
@@ -478,6 +551,20 @@ impl ScrollAnim {
 
     /// Advances one frame; returns `true` if another redraw is needed.
     fn step(&self, now: Instant) -> bool {
+        let mut glide = self.glide.get();
+        if glide.is_active() {
+            if let Some(y) = glide.frame(now, self.glide_max.get()) {
+                self.cur.set(y);
+            }
+            self.glide.set(glide);
+            if glide.is_active() {
+                return true;
+            }
+            self.target.set(self.cur.get());
+            self.last_tick.set(None);
+            self.settled.set(true);
+            return false;
+        }
         if self.settled.get() {
             return false;
         }
@@ -944,12 +1031,15 @@ impl cosmic::iced::core::Widget<Message, cosmic::Theme, cosmic::Renderer> for Po
                 if delta.is_release() {
                     return;
                 }
-                let dy = match delta {
-                    mouse::ScrollDelta::Lines { y, .. } => y * ROW_H * 1.4,
-                    mouse::ScrollDelta::Pixels { y, .. } => y * 1.0,
-                };
                 self.open_anim.settle();
-                if self.scroll_anim.scroll_by(dy, self.max_scroll) {
+                let moves = match delta {
+                    // A notch is a row and a half, on the wheel's glide.
+                    mouse::ScrollDelta::Lines { y, .. } => {
+                        self.scroll_anim.wheel(-y, ROW_H * 1.4, self.max_scroll, wheel_now())
+                    }
+                    mouse::ScrollDelta::Pixels { y, .. } => self.scroll_anim.scroll_by(*y, self.max_scroll),
+                };
+                if moves {
                     let st = tree.state.downcast_mut::<ListState>();
                     self.check_triggers(st, shell);
                     shell.request_redraw();
@@ -3855,8 +3945,15 @@ mod tests {
         let mut ui = UserInterface::build(app.view_window(id), size, Cache::default(), &mut renderer);
         let mut messages = Vec::new();
         let mut last_redraw = RedrawRequest::Wait;
+        let mut now = Instant::now();
 
-        for _ in 0..2 {
+        // Two notches 160 ms apart: past the wheel's acceleration window,
+        // so 1x each, inside the 152 px of slack.
+        for i in 0..2 {
+            if i == 1 {
+                now += Duration::from_millis(160);
+            }
+            TEST_NOW.with(|c| c.set(Some(now)));
             let ev = Event::Mouse(mouse::Event::WheelScrolled {
                 delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
             });
@@ -3873,7 +3970,6 @@ mod tests {
         let expected_target = 2.0 * ROW_H * 1.4;
         assert!((app.scroll_anim.target() - expected_target).abs() < 1e-3);
 
-        let mut now = Instant::now();
         let mut prev_cur = app.scroll_anim.cur();
         let mut frames = 0usize;
         while last_redraw != RedrawRequest::Wait && frames < 40 {
@@ -3916,7 +4012,8 @@ mod tests {
         let mut view_rebuilds = 0usize;
         let mut total_frames = 0usize;
 
-        // Drive 45 wheel notches across ~150 frames (~2,400 px), rebuilding view()
+        // Drive 45 wheel notches across ~280 frames (~2,500 px: one every
+        // 96 ms, barely sped up by the wheel's acceleration), rebuilding view()
         // ONLY when PositionedList publishes a message (matching iced_winit).
         let mut notches_left = 45usize;
         let mut redraw = RedrawRequest::NextFrame;
@@ -3926,9 +4023,10 @@ mod tests {
             let mut messages = Vec::new();
             let mut need_rebuild = false;
 
-            while !need_rebuild && (notches_left > 0 || redraw != RedrawRequest::Wait) && total_frames < 220 {
-                if notches_left > 0 && total_frames % 3 == 0 {
+            while !need_rebuild && (notches_left > 0 || redraw != RedrawRequest::Wait) && total_frames < 400 {
+                if notches_left > 0 && total_frames % 6 == 0 {
                     notches_left -= 1;
+                    TEST_NOW.with(|c| c.set(Some(now)));
                     let ev = Event::Mouse(mouse::Event::WheelScrolled {
                         delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
                     });
@@ -3966,7 +4064,7 @@ mod tests {
         assert!(app.scroll_anim.is_settled());
         assert!(app.scroll_anim.cur() > 2000.0, "expected deep scroll, got {}", app.scroll_anim.cur());
         // With OVERSCAN_ROWS=10 / REFILL_MARGIN=6 (4-row slack = 152 px), ~2,400 px
-        // triggers ~16 refills across ~150 frames (~9x fewer rebuilds than per-frame).
+        // triggers ~16 refills across ~280 frames (~17x fewer rebuilds than per-frame).
         assert!(
             view_rebuilds <= 20 && view_rebuilds * 6 < total_frames,
             "expected rare refills (<=20 and < frames/6), got {view_rebuilds} across {total_frames} frames"
@@ -4053,6 +4151,7 @@ mod tests {
                          tag: &str| {
             let mut ui = UserInterface::build(app.view_window(id), size, std::mem::take(cache), renderer);
             let mut burst_msgs = Vec::new();
+            TEST_NOW.with(|c| c.set(Some(*now)));
             for _ in 0..notches {
                 let ev = Event::Mouse(mouse::Event::WheelScrolled {
                     delta: mouse::ScrollDelta::Lines { x: 0.0, y: dir },
