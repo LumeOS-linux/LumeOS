@@ -142,6 +142,10 @@ pub enum Msg {
     Menu,
     Dwell(u64, String),
     Linger(u64),
+    /// The compositor took this edge barrier (true) or not yet (false).
+    BarrierSent(BarrierState, bool),
+    /// Tries to set the edge barrier again.
+    BarrierRetry,
     Hidden(u64),
     /// Time to see whether the pointer is still there.
     Check(u64),
@@ -351,9 +355,18 @@ pub struct Dock {
     auto_hiding: bool,
     /// Pixel size last used to rasterize icons (invalidates cache on resize).
     icon_px: u32,
-    /// Last compositor edge-barrier state pushed to `plugin:lume_winanim`.
-    last_barrier: Option<(bool, i32, i32, bool, u8)>,
+    /// The edge barrier the compositor took last (`sync_edge_barrier`).
+    last_barrier: Option<BarrierState>,
+    /// The one on its way to the compositor.
+    sending_barrier: Option<BarrierState>,
 }
+
+/// An edge barrier as the Dock asks for it: the upper outputs with a Dock at
+/// the bottom whose seam is held, the ends in tenths of %, inside, mode.
+type BarrierState = (Vec<String>, i32, i32, bool, u8);
+
+/// How long before trying again an edge barrier the compositor did not take.
+const BARRIER_RETRY: Duration = Duration::from_secs(2);
 
 fn after(wait: Duration, msg: Msg) -> Task<Msg> {
     cosmic::task::future(async move {
@@ -481,41 +494,48 @@ impl Dock {
         }
     }
 
+    /// Keeps the compositor's bottom-edge barrier (Hyprland's `lume_winanim`
+    /// plugin or lume-comp itself) on the outputs whose Dock sits at the
+    /// bottom with another output right below, so that resting the pointer
+    /// in the Dock's part of that edge reveals the Dock (`dwell_duration`).
+    /// A state counts as set only once the compositor took it; until then it
+    /// is tried again every [`BARRIER_RETRY`].
     fn sync_edge_barrier(&mut self) -> Task<Msg> {
-        if hypr::is_lume_comp() {
-            return Task::none();
-        }
         let mode: u8 = match self.cfg.edge_barrier {
             core::EdgeBarrier::Off => 0,
             core::EdgeBarrier::Soft => 1,
             core::EdgeBarrier::Firm => 2,
         };
-        let any_stacked_bottom = self.cfg.enabled
-            && self.cfg.split_edge
-            && mode > 0
-            && self.monitors.iter().any(|out| {
-                !self.position(out).is_vertical()
-                    && core::monitor_below(&self.hypr_monitors, out).is_some()
-            });
+        let mut stacked: Vec<String> = if self.cfg.enabled && self.cfg.split_edge && mode > 0 {
+            self.monitors
+                .iter()
+                .filter(|out| {
+                    !self.position(out).is_vertical() && core::monitor_below(&self.hypr_monitors, out).is_some()
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        stacked.sort();
         let a_i = (self.cfg.edge_handle_a.clamp(0.0, 100.0) * 10.0).round() as i32;
         let b_i = (self.cfg.edge_handle_b.clamp(0.0, 100.0) * 10.0).round() as i32;
-        let state = (any_stacked_bottom, a_i, b_i, self.cfg.edge_dock_inside, mode);
-        if self.last_barrier == Some(state) {
+        let state: BarrierState = (stacked, a_i, b_i, self.cfg.edge_dock_inside, mode);
+        if self.last_barrier.as_ref() == Some(&state) || self.sending_barrier.as_ref() == Some(&state) {
             return Task::none();
         }
-        self.last_barrier = Some(state);
-        let a = f64::from(a_i) / 10.0;
-        let b = f64::from(b_i) / 10.0;
-        let enabled_lua = if any_stacked_bottom { "true" } else { "false" };
-        let inside_lua = if self.cfg.edge_dock_inside { "true" } else { "false" };
-        let req = format!(
-            "eval if hl.get_config(\"plugin.lume_winanim.edge_barrier_enabled\") ~= nil then \
-             hl.config({{ plugin = {{ lume_winanim = {{ edge_barrier_enabled = {enabled_lua}, \
-             edge_barrier_a = {a:.1}, edge_barrier_b = {b:.1}, \
-             edge_barrier_inside = {inside_lua}, edge_barrier_mode = {mode} }} }} }}) end"
-        );
-        run(async move {
-            let _ = hypr::request(&req).await;
+        self.sending_barrier = Some(state.clone());
+        let barrier = lume_shell_core::edge_barrier::Barrier {
+            enabled: !state.0.is_empty(),
+            a: f64::from(a_i) / 10.0,
+            b: f64::from(b_i) / 10.0,
+            inside: state.3,
+            mode,
+            outputs: state.0.clone(),
+        };
+        cosmic::task::future(async move {
+            let ok = hypr::set_edge_barrier(barrier).await;
+            Msg::BarrierSent(state, ok)
         })
     }
 
@@ -1501,6 +1521,19 @@ impl Overlay for Dock {
                     return self.schedule_thumb_evict();
                 }
             }
+            Msg::BarrierSent(state, ok) => {
+                if self.sending_barrier.as_ref() == Some(&state) {
+                    self.sending_barrier = None;
+                }
+                if ok {
+                    self.last_barrier = Some(state);
+                } else {
+                    log::warn!("edge barrier not taken by the compositor yet; trying again");
+                    self.last_barrier = None;
+                    return after(BARRIER_RETRY, Msg::BarrierRetry);
+                }
+            }
+            Msg::BarrierRetry => return self.sync_edge_barrier(),
             Msg::Linger(wait) => {
                 if self
                     .up

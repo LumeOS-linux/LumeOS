@@ -27,6 +27,7 @@ pub mod dim;
 pub mod detached;
 pub mod display_profiles;
 pub mod dock;
+pub mod edge_barrier;
 pub mod edid;
 pub mod fan;
 pub mod file_watch;

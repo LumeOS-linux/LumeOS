@@ -1026,4 +1026,67 @@ mod tests {
         assert_eq!(dock_output_for(&mons, "HDMI-A-1"), Some("DP-2"));
         assert_eq!(dock_output_for(&mons, "DP-2"), Some("DP-2"));
     }
+
+    /// M4: the Dock's trigger spans are the parts lume-comp's edge barrier
+    /// holds (`held_spans` in `lume::edge_barrier`, same table): a part under
+    /// 4 px is no part, for both.
+    #[test]
+    fn dock_trigger_spans_match_the_barrier() {
+        let mon = |name: &str, x: i32, y: i32, w: i32, h: i32, scale: f64| hypr::Monitor {
+            name: name.into(),
+            x,
+            y,
+            width: w,
+            height: h,
+            scale,
+            ..Default::default()
+        };
+        let mons = vec![mon("HDMI-A-1", 1280, 0, 3840, 2160, 1.5), mon("DP-2", 1690, 1440, 1920, 1200, 1.0)];
+        let spans = |a: f32, b: f32, inside: bool| {
+            let cfg = DockConfig { edge_handle_a: a, edge_handle_b: b, edge_dock_inside: inside, ..Default::default() };
+            dock_trigger_spans(&cfg, &mons, "HDMI-A-1", 2560.0)
+                .into_iter()
+                .map(|(x0, x1)| (x0.round(), x1.round()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(spans(30.0, 70.0, true), vec![(768.0, 1792.0)]);
+        assert_eq!(spans(30.0, 70.0, false), vec![(0.0, 768.0), (1792.0, 2560.0)]);
+        assert_eq!(spans(50.0, 50.0, true), vec![]);
+        assert_eq!(spans(0.0, 0.0, true), vec![]);
+        assert_eq!(spans(0.05, 99.95, false), vec![]);
+        assert_eq!(spans(0.0, 100.0, false), vec![]);
+        assert_eq!(spans(0.0, 100.0, true), vec![(0.0, 2560.0)]);
+    }
+
+    /// lume-comp reports mode pixels, scale and logical positions (`state_from_wm`):
+    /// the stack of the report (HDMI-A-1 3840x2160 at 1.5 over a DP-2 that is not
+    /// centred under it, eDP-1 on the left, SIDECAR-1 on the right) is found.
+    #[test]
+    fn lume_comp_outputs_find_the_monitor_below() {
+        let out = |name: &str, x: i32, y: i32, width: i32, height: i32, scale: f64| lume_wm::WmOutput {
+            name: name.into(),
+            x,
+            y,
+            width,
+            height,
+            scale,
+            ..Default::default()
+        };
+        let wm = lume_wm::WmState {
+            compositor: "lume-comp".into(),
+            outputs: vec![
+                out("eDP-1", 0, 400, 1920, 1200, 1.5),
+                out("HDMI-A-1", 1280, 0, 3840, 2160, 1.5),
+                out("DP-2", 1690, 1440, 1920, 1200, 1.0),
+                out("SIDECAR-1", 3840, 200, 2388, 1668, 2.0),
+            ],
+            ..Default::default()
+        };
+        let mons = hypr::state_from_wm(&wm).monitors;
+        assert_eq!(monitor_below(&mons, "HDMI-A-1").map(|m| m.name.as_str()), Some("DP-2"));
+        for name in ["eDP-1", "DP-2", "SIDECAR-1"] {
+            assert!(monitor_below(&mons, name).is_none(), "{name}");
+        }
+        assert_eq!(dock_output_for(&mons, "HDMI-A-1"), Some("DP-2"));
+    }
 }
