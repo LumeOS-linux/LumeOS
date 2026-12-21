@@ -89,7 +89,8 @@ object SidecarProtocol {
         val fps: Int,
         val scale: Float,
         val outputName: String,
-        val error: String?
+        val error: String?,
+        val transport: SidecarTransport.Kept? = null
     )
 
     data class TouchPointPacket(
@@ -229,7 +230,8 @@ object SidecarProtocol {
         placement: String,
         preferredCodecs: List<String> = listOf("hevc", "h264"),
         channel: String = "video",
-        sessionId: String? = null
+        sessionId: String? = null,
+        transport: SidecarTransport.Kept? = null
     ): JSONObject {
         val obj = JSONObject()
             .put("device_id", deviceId)
@@ -246,6 +248,7 @@ object SidecarProtocol {
         if (!sessionId.isNullOrBlank()) {
             obj.put("session_id", sessionId)
         }
+        transport?.let { obj.put("transport", it.toJson()) }
         return obj
     }
 
@@ -377,7 +380,8 @@ object SidecarProtocol {
             fps = j.optInt("fps", 60),
             scale = j.optDouble("scale", 1.0).toFloat(),
             outputName = j.optString("output_name", ""),
-            error = j.optString("error", "").ifBlank { null }
+            error = j.optString("error", "").ifBlank { null },
+            transport = SidecarTransport.parse(j.optJSONObject("transport"))
         )
     }
 

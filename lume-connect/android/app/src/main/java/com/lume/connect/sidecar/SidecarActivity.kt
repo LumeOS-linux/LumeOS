@@ -547,6 +547,8 @@ class SidecarActivity : ComponentActivity() {
             pairedUrl = cfg.tailscaleWsUrl,
             announced = SidecarHosts.load(this)
         )
+        // Cable, Wi-Fi or either, as chosen last (SidecarTransport): SidecarClient filters by it.
+        SidecarTransport.load(this)
         val go = when (plan) {
             is SidecarTargets.Plan.Go -> plan
             is SidecarTargets.Plan.Refuse -> {

@@ -103,6 +103,10 @@ pub struct ClientHello {
     pub mirror_output: Option<String>,
     #[serde(default = "default_codecs")]
     pub preferred_codecs: Vec<SidecarCodec>,
+    /// How the device chose to reach the Sidecar, and when (`transport`); none from an app of
+    /// before.
+    #[serde(default)]
+    pub transport: Option<crate::transport::TransportChoice>,
 }
 
 /// The server's nonce, right after the preamble (protocol 2).
@@ -137,6 +141,9 @@ pub struct ServerHello {
     pub output_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The choice of how to come that holds for this device (`transport`), for the app to keep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<crate::transport::TransportChoice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

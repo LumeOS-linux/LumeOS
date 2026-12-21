@@ -223,10 +223,15 @@ class SidecarClient(
      */
     private fun candidates(attempt: Int): List<String> {
         val start = params.hostIps.map { it.trim() }.filter { it.isNotEmpty() }
-        if (attempt == 0) return start.distinct()
-        val announced = SidecarHosts.current()?.takeIf { it.port == params.port }?.hosts.orEmpty()
-        val usb = start.filter { it == SidecarTargets.USB_HOST }
-        return (usb + announced + start).distinct()
+        val all = if (attempt == 0) {
+            start
+        } else {
+            val announced = SidecarHosts.current()?.takeIf { it.port == params.port }?.hosts.orEmpty()
+            val usb = start.filter { it == SidecarTargets.USB_HOST }
+            usb + announced + start
+        }
+        // Cable only, Wi-Fi only or either, as chosen last here or on the desktop (SidecarTransport).
+        return SidecarTransport.filter(all.distinct(), SidecarTransport.current().choice)
     }
 
     private fun transportOf(host: String) = when {
@@ -238,7 +243,15 @@ class SidecarClient(
     private fun runOnce(attempt: Int): Ended {
         val hosts = candidates(attempt)
         val (sock, hostUsed) = connectFirstAvailable(hosts, params.port)
-            ?: return Ended("Não foi possível conectar em ${hosts.joinToString()} :${params.port}", retry = true, wasConnected = false)
+            ?: return Ended(
+                if (hosts.isEmpty()) {
+                    "Nenhum endereço para ${SidecarTransport.current().choice.label}: o desktop ainda não anunciou um"
+                } else {
+                    "Não foi possível conectar em ${hosts.joinToString()} :${params.port}"
+                },
+                retry = true,
+                wasConnected = false
+            )
         socket = sock
         sendQueue.clear()
         val transportLabel = transportOf(hostUsed)
@@ -269,14 +282,19 @@ class SidecarClient(
                 bitrateKbps = params.bitrateKbps,
                 mode = params.mode,
                 placement = params.placement,
-                preferredCodecs = params.preferredCodecs
+                preferredCodecs = params.preferredCodecs,
+                transport = SidecarTransport.current()
             )
             // The host proves it knows the token before anything else; the token is never sent, and
             // all that follows is sealed with keys of this connection.
             val secured = SidecarProtocol.handshakeOn(sock, input, output, params.token, hello, "video")
             val serverHello = secured.hello
+            // The host keeps the newer choice of cable or Wi-Fi for this device and sends it back.
+            val switched = SidecarTransport.adopt(serverHello.transport)
             if (!serverHello.ok) {
-                return Ended(serverHello.error ?: "Host recusou a sessão", retry = false, wasConnected = false)
+                // Refused for coming the other way, under a choice made on the desktop: the next
+                // try goes the way it asks.
+                return Ended(serverHello.error ?: "Host recusou a sessão", retry = switched, wasConnected = false)
             }
 
             val targetSurface = surface ?: throw IllegalStateException("Surface indisponível")

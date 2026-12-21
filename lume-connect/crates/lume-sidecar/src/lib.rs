@@ -10,6 +10,7 @@ pub mod lumecomp;
 pub mod mirror;
 pub mod protocol;
 pub mod server;
+pub mod transport;
 pub mod uinput;
 pub mod usb;
 

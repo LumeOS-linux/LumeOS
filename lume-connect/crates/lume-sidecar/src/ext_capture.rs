@@ -1110,6 +1110,106 @@ fn clamp_damage_rect(
     }
 }
 
+/// At most this many rectangles go back to the compositor as the damage of a buffer.
+const MAX_BUFFER_DAMAGE_RECTS: usize = 4;
+
+/// What is stale in the buffer the next frame is copied into: the damage the compositor gave the
+/// frame before (the other buffer of two holds the one before that), clamped to the buffer.
+///
+/// The compositor answers with what changed on the output *and* what the client said was stale,
+/// so echoing its rectangles one by one made the list grow by every frame for the whole session:
+/// the trail of everything the pointer ever touched, one copy per rectangle and frame. After a
+/// minute a frame cost the GPU ~190 ms instead of ~3 (F62, measured on the gr08). More than a few
+/// rectangles become the one that covers them all: still everything that may be stale, never a
+/// growing list. `None` means the whole buffer.
+fn next_buffer_damage(
+    reported: &[(i32, i32, i32, i32)],
+    width: u32,
+    height: u32,
+) -> Option<Vec<(i32, i32, i32, i32)>> {
+    let rects: Vec<_> = reported
+        .iter()
+        .filter_map(|&(x, y, w, h)| clamp_damage_rect(x, y, w, h, width, height))
+        .collect();
+    // Nothing, or the whole buffer, either way: the whole buffer (`None`).
+    if rects.is_empty() || rects.iter().any(|&(x, y, w, h)| x == 0 && y == 0 && w == width as i32 && h == height as i32) {
+        return None;
+    }
+    if rects.len() <= MAX_BUFFER_DAMAGE_RECTS {
+        return Some(rects);
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for (x, y, w, h) in rects {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x + w);
+        y1 = y1.max(y + h);
+    }
+    if x0 == 0 && y0 == 0 && x1 == width as i32 && y1 == height as i32 {
+        return None;
+    }
+    Some(vec![(x0, y0, x1 - x0, y1 - y0)])
+}
+
+/// The share of a `width` x `height` buffer that `rects` cover, in percent (overlaps counted
+/// twice, capped at 100). Tells a frame where only the pointer moved from one drawn anew whole.
+fn damage_percent(rects: &[(i32, i32, i32, i32)], width: u32, height: u32) -> f32 {
+    let full = width as f64 * height as f64;
+    if full <= 0.0 {
+        return 0.0;
+    }
+    let area: f64 = rects
+        .iter()
+        .filter_map(|&(x, y, w, h)| clamp_damage_rect(x, y, w, h, width, height))
+        .map(|(_, _, w, h)| w as f64 * h as f64)
+        .sum();
+    (100.0 * area / full).min(100.0) as f32
+}
+
+/// `CLOCK_MONOTONIC` in nanoseconds: the clock of the compositor's `presentation_time`.
+fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, writable timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    (ts.tv_sec as u64).saturating_mul(1_000_000_000) + ts.tv_nsec as u64
+}
+
+/// What the compositor delivered in the last second: how much of each frame changed and how long
+/// from drawing it (`presentation_time`) to `ready` (its GPU work and the copy included).
+#[derive(Default)]
+struct DeliveryStats {
+    frames: u32,
+    damage_pct_sum: f32,
+    full_frames: u32,
+    comp_lat_sum_ms: f32,
+    comp_lat_max_ms: f32,
+    comp_lat_n: u32,
+    gap_max_ms: f32,
+    rects_max: usize,
+}
+
+impl DeliveryStats {
+    fn frame(&mut self, rects: usize, damage_pct: f32, comp_lat_ms: Option<f32>, gap_ms: Option<f32>) {
+        self.frames += 1;
+        self.rects_max = self.rects_max.max(rects);
+        self.damage_pct_sum += damage_pct;
+        if damage_pct >= 99.0 {
+            self.full_frames += 1;
+        }
+        if let Some(lat) = comp_lat_ms {
+            self.comp_lat_sum_ms += lat;
+            self.comp_lat_max_ms = self.comp_lat_max_ms.max(lat);
+            self.comp_lat_n += 1;
+        }
+        if let Some(gap) = gap_ms {
+            self.gap_max_ms = self.gap_max_ms.max(gap);
+        }
+    }
+}
+
 /// Runs the native `ext_image_copy_capture_v1` -> GBM DMA-BUF -> GStreamer VA-API loop
 /// on a dedicated OS thread (because Wayland queues & GBM BOs are thread-local).
 pub fn run_ext_capture_blocking(
@@ -1231,6 +1331,7 @@ pub fn run_ext_capture_blocking(
         let mut enc_max_ms: f32 = 0.0;
         let mut enc_frames: u32 = 0;
         let mut enc_win = Instant::now();
+        let mut delivery = DeliveryStats::default();
 
         // Arm frame 0 on slot 0.
         state.frame_ready = false;
@@ -1397,8 +1498,19 @@ pub fn run_ext_capture_blocking(
 
             let ready_slot = armed;
             slot_initialized[ready_slot] = true;
-            last_frame_ready_at = Some(Instant::now());
+            let ready_at = Instant::now();
+            let gap_ms = last_frame_ready_at.map(|t| (ready_at - t).as_secs_f32() * 1000.0);
+            last_frame_ready_at = Some(ready_at);
             let damage_rects = std::mem::take(&mut state.frame_damage);
+            let comp_lat_ms = state
+                .frame_pts_ns
+                .map(|pts| monotonic_ns().saturating_sub(pts) as f32 / 1e6);
+            delivery.frame(
+                damage_rects.len(),
+                damage_percent(&damage_rects, state.buf_width, state.buf_height),
+                comp_lat_ms,
+                gap_ms,
+            );
 
             // IMMEDIATELY arm the NEXT capture on the opposite buffer BEFORE encoding
             // `ready_slot` (~0.05 ms) so Hyprland never misses a 60 Hz VSync!
@@ -1409,20 +1521,19 @@ pub fn run_ext_capture_blocking(
             state.frame_pts_ns = None;
             active_frame = session.create_frame(&qh, ());
             active_frame.attach_buffer(&cap_bufs[next_slot].wl_buf);
-            if !slot_initialized[next_slot] || damage_rects.is_empty() {
-                active_frame.damage_buffer(full_rect.0, full_rect.1, full_rect.2, full_rect.3);
+            let stale = if slot_initialized[next_slot] {
+                next_buffer_damage(&damage_rects, state.buf_width, state.buf_height)
             } else {
-                let mut sent_any = false;
-                for (dx, dy, dw, dh) in damage_rects {
-                    if let Some((cx, cy, cw, ch)) =
-                        clamp_damage_rect(dx, dy, dw, dh, state.buf_width, state.buf_height)
-                    {
-                        active_frame.damage_buffer(cx, cy, cw, ch);
-                        sent_any = true;
+                None
+            };
+            match stale {
+                Some(rects) => {
+                    for (x, y, w, h) in rects {
+                        active_frame.damage_buffer(x, y, w, h);
                     }
                 }
-                if !sent_any {
-                    active_frame.damage_buffer(full_rect.0, full_rect.1, full_rect.2, full_rect.3);
+                None => {
+                    active_frame.damage_buffer(full_rect.0, full_rect.1, full_rect.2, full_rect.3)
                 }
             }
             active_frame.capture();
@@ -1464,10 +1575,17 @@ pub fn run_ext_capture_blocking(
                     }
                     enc_frames += 1;
                     if enc_win.elapsed() >= Duration::from_secs(1) {
+                        let d = std::mem::take(&mut delivery);
                         info!(
                             enc_avg_ms = format!("{:.2}", enc_sum_ms / enc_frames as f32),
                             enc_max_ms = format!("{:.2}", enc_max_ms),
                             frames = enc_frames,
+                            damage_avg_pct = format!("{:.1}", d.damage_pct_sum / d.frames.max(1) as f32),
+                            full_frames = d.full_frames,
+                            damage_rects_max = d.rects_max,
+                            comp_lat_avg_ms = format!("{:.1}", d.comp_lat_sum_ms / d.comp_lat_n.max(1) as f32),
+                            comp_lat_max_ms = format!("{:.1}", d.comp_lat_max_ms),
+                            ready_gap_max_ms = format!("{:.1}", d.gap_max_ms),
                             "host VA-API encode latency"
                         );
                         enc_sum_ms = 0.0;
@@ -1538,6 +1656,63 @@ mod tests {
                 dmabuf_encoder_factory(codec)
             );
         }
+    }
+
+    #[test]
+    fn damage_percent_tells_a_pointer_frame_from_a_whole_one() {
+        // The pointer: two 48x48 squares (where it was, where it is) on 1920x1200.
+        let pointer = damage_percent(&[(100, 100, 48, 48), (140, 100, 48, 48)], 1920, 1200);
+        assert!(pointer > 0.0 && pointer < 0.5, "{pointer}");
+        assert_eq!(damage_percent(&[(0, 0, 1920, 1200)], 1920, 1200), 100.0);
+        // Overlaps never pass 100, and what is outside doesn't count.
+        assert_eq!(damage_percent(&[(0, 0, 1920, 1200), (0, 0, 10, 10)], 1920, 1200), 100.0);
+        assert_eq!(damage_percent(&[(5000, 0, 10, 10)], 1920, 1200), 0.0);
+        let mut d = DeliveryStats::default();
+        d.frame(1, 100.0, Some(4.0), None);
+        d.frame(3, 0.2, Some(80.0), Some(150.0));
+        assert_eq!((d.frames, d.full_frames, d.comp_lat_max_ms, d.gap_max_ms), (2, 1, 80.0, 150.0));
+        assert_eq!(d.rects_max, 3);
+    }
+
+    /// The compositor answers with its damage and the client's: echoing it as it came made the
+    /// list grow by every frame (F62). Fed back like the capture loop does, it stays bounded.
+    #[test]
+    fn the_damage_sent_back_does_not_grow_with_every_frame() {
+        let (w, h) = (1920u32, 1200u32);
+        let mut sent: Vec<(i32, i32, i32, i32)> = Vec::new();
+        for frame in 0..2000i32 {
+            // The pointer moves: where it was and where it is.
+            let x = (frame * 7) % 1800;
+            let mut reported = vec![(x, 300, 48, 48), (x + 7, 300, 48, 48)];
+            // The compositor adds what the client said was stale (`captured_frames`).
+            reported.extend(sent.iter().copied());
+            sent = next_buffer_damage(&reported, w, h).unwrap_or_else(|| vec![(0, 0, w as i32, h as i32)]);
+            assert!(sent.len() <= MAX_BUFFER_DAMAGE_RECTS, "frame {frame}: {} rects", sent.len());
+        }
+        // Still everything that may be stale: covers the last pointer rectangle.
+        let x = (1999 * 7) % 1800;
+        assert!(sent.iter().any(|&(sx, sy, sw, sh)| sx <= x && sy <= 300 && sx + sw >= x + 55 && sy + sh >= 348));
+        // Few small rectangles go back as they are, nothing means the whole buffer.
+        assert_eq!(next_buffer_damage(&[(10, 10, 5, 5)], w, h), Some(vec![(10, 10, 5, 5)]));
+        assert_eq!(next_buffer_damage(&[], w, h), None);
+        assert_eq!(next_buffer_damage(&[(-5, -5, 3000, 3000)], w, h), None);
+        assert_eq!(next_buffer_damage(&[(10, 10, 5, 5), (0, 0, 1920, 1200)], w, h), None);
+    }
+
+    #[test]
+    fn more_than_four_go_back_as_the_box_around_all_of_them() {
+        let (w, h) = (1920u32, 1200u32);
+        // Far apart, in opposite corners and the middle: one box that covers every one.
+        let scattered = [(5, 6, 10, 10), (1800, 20, 30, 30), (900, 600, 8, 8), (40, 1100, 20, 20), (1700, 1000, 50, 40)];
+        let sent = next_buffer_damage(&scattered, w, h).unwrap();
+        assert_eq!(sent, vec![(5, 6, 1825, 1114)]);
+        for &(x, y, rw, rh) in &scattered {
+            let (bx, by, bw, bh) = sent[0];
+            assert!(bx <= x && by <= y && bx + bw >= x + rw && by + bh >= y + rh, "({x},{y}) left out");
+        }
+        // Spread corner to corner, the box is the whole buffer: nothing to send (`None`).
+        let corners = [(0, 0, 4, 4), (1916, 0, 4, 4), (0, 1196, 4, 4), (1916, 1196, 4, 4), (900, 600, 4, 4)];
+        assert_eq!(next_buffer_damage(&corners, w, h), None);
     }
 
     #[test]
