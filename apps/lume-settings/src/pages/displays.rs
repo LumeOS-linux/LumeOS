@@ -57,17 +57,28 @@ const FALLBACK_SCALES: [f64; 5] = [1.0, 1.25, 1.5, 1.75, 2.0];
 const TRANSFORMS: [&str; 4] = ["Normal", "90°", "180°", "270°"];
 const PRIMARY_KEY: &str = "primary_display";
 
+#[path = "displays_universal.rs"]
+pub(crate) mod universal;
+
 static OPEN_DOCK_TAB: AtomicBool = AtomicBool::new(false);
+static OPEN_ANDROID_TAB: AtomicBool = AtomicBool::new(false);
 
 /// Ask Displays to open directly on the Dock & Edge Zones tab on the next visit.
 pub fn request_dock_tab() {
     OPEN_DOCK_TAB.store(true, Ordering::Relaxed);
 }
 
+/// Ask Displays to open on the Android Devices (Universal Control) tab.
+pub fn request_android_tab() {
+    OPEN_ANDROID_TAB.store(true, Ordering::Relaxed);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplaysTab {
     Monitors,
     DockAndEdges,
+    /// Universal Control: phones and tablets around the screens.
+    Android,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,11 +204,15 @@ pub struct Page {
     night: bool,
     intensity: f32,
     intensity_gen: u64,
+
+    /// The Android Devices tab.
+    universal: universal::Devices,
 }
 
 #[derive(Debug, Clone)]
 pub enum Msg {
     SelectTab(DisplaysTab),
+    Universal(universal::Msg),
     Read(Vec<Monitor>, Option<Vec<hypr::Monitor>>),
     Refresh,
     Reload,
@@ -405,6 +420,8 @@ impl Page {
     pub fn new(_ctx: &Ctx) -> (Page, Task<Msg>) {
         let initial_tab = if OPEN_DOCK_TAB.swap(false, Ordering::Relaxed) {
             DisplaysTab::DockAndEdges
+        } else if OPEN_ANDROID_TAB.swap(false, Ordering::Relaxed) {
+            DisplaysTab::Android
         } else {
             DisplaysTab::Monitors
         };
@@ -442,14 +459,19 @@ impl Page {
             night: false,
             intensity: 0.6,
             intensity_gen: 0,
+            universal: universal::Devices::new(),
         };
         p.read_bluelight();
-        (p, read())
+        let scan = if p.tab == DisplaysTab::Android { p.universal.scan().map(Msg::Universal) } else { Task::none() };
+        (p, Task::batch([read(), scan]))
     }
 
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
         if OPEN_DOCK_TAB.swap(false, Ordering::Relaxed) {
             self.tab = DisplaysTab::DockAndEdges;
+        }
+        if OPEN_ANDROID_TAB.swap(false, Ordering::Relaxed) {
+            self.tab = DisplaysTab::Android;
         }
         self.follow_focus = self.draws_focus(ctx);
         self.read_bluelight();
@@ -458,6 +480,9 @@ impl Page {
         }
         self.confirm_left = 0;
         self.force_reload = true;
+        if self.tab == DisplaysTab::Android {
+            return Task::batch([read(), self.universal.scan().map(Msg::Universal)]);
+        }
         read()
     }
 
@@ -665,7 +690,11 @@ impl Page {
                 if tab == DisplaysTab::Monitors {
                     self.dock_edge_hover_pct = None;
                 }
+                if tab == DisplaysTab::Android {
+                    return self.universal.scan().map(Msg::Universal);
+                }
             }
+            Msg::Universal(m) => return self.universal.update(m, &self.hypr_monitors).map(Msg::Universal),
             Msg::Read(list, hypr_monitors) => {
                 let changed = list != self.current;
                 self.current = list;
@@ -987,6 +1016,10 @@ impl Page {
                 ));
                 blocks.push(widget::Space::new().height(Length::Fixed(8.0)).into());
             }
+            DisplaysTab::Android => {
+                blocks.extend(self.universal.view(&self.hypr_monitors, look, Msg::Universal));
+                blocks.push(widget::Space::new().height(Length::Fixed(8.0)).into());
+            }
         }
         widgets::page_spaced(blocks, 16.0)
     }
@@ -996,6 +1029,7 @@ impl Page {
             &[
                 (DisplaysTab::Monitors, "Monitors & Arrangement"),
                 (DisplaysTab::DockAndEdges, "Dock & Edge Zones"),
+                (DisplaysTab::Android, "Android Devices"),
             ],
             self.tab,
             Msg::SelectTab,

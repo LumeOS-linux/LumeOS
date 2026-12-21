@@ -1280,3 +1280,73 @@ fn shortcuts_duplicate_non_adjacent_groups_settle_and_keep_all_rows() {
     assert_eq!(after_clear_msgs, 0, "clearing filter must settle cleanly");
 }
 
+
+/// Displays > Android Devices drawn off screen (dark and light, at rest and
+/// with a tile in hand: `drag.txt` = `x0,y0,x1,y1`), as raw RGBA in
+/// `$LUME_SETTINGS_SNAP` (default `/tmp/lume-settings-snap`) for a look.
+#[test]
+#[ignore = "writes images for a person to look at"]
+fn android_devices_tab_snapshot() {
+    use pages::displays::universal::{Msg as U, Peer, Usb};
+    // cargo-comp forwards no environment: fixed places on the build machine.
+    let out = std::env::var("LUME_SETTINGS_SNAP").unwrap_or_else(|_| "/tmp/lume-settings-snap".into());
+    let _ = std::fs::create_dir_all(&out);
+    let dir = sandbox();
+    let _ = std::fs::create_dir_all(dir.join("lume-connect"));
+    std::fs::write(
+        dir.join("lume-connect/universal.json"),
+        r#"{"devices":[{"serial":"RX2W4026KVH","name":"Tab-S7-Lite","output":"HDMI-A-1","edge":"right","end":60}]}"#,
+    )
+    .unwrap();
+    let mon = |name: &str, x, y, width, height, scale| lume_shell_core::hypr::Monitor {
+        name: name.into(),
+        x,
+        y,
+        width,
+        height,
+        scale,
+        ..Default::default()
+    };
+    let gr08 = vec![
+        mon("eDP-1", 0, 40, 1920, 1200, 1.0),
+        mon("HDMI-A-1", 1920, 0, 3840, 2160, 1.5),
+        mon("DP-2", 1920, 1440, 1920, 1080, 1.0),
+    ];
+    for dark in [true, false] {
+        let mut b = Bench::with_look(Section::Displays, dark);
+        let d = |m: pages::displays::Msg| Message::Page(PageMsg::Displays(m));
+        let _ = b.app.update(d(pages::displays::Msg::Read(Vec::new(), Some(gr08.clone()))));
+        let _ = b.app.update(d(pages::displays::Msg::SelectTab(pages::displays::DisplaysTab::Android)));
+        let _ = b.app.update(d(pages::displays::Msg::Universal(U::Found(
+            vec![
+                Usb { serial: "RX2W4026KVH".into(), model: "SM T225".into(), name: "Tab-S7-Lite".into() },
+                Usb { serial: "R5CT20ABCDE".into(), model: "SM S908E".into(), name: "Galaxy S22 Ultra".into() },
+            ],
+            vec![
+                Peer { name: "Tab-S7-Lite".into(), tablet: true },
+                Peer { name: "Galaxy S22 Ultra".into(), tablet: false },
+            ],
+        ))));
+        let tag = if dark { "dark" } else { "light" };
+        let px = b.screenshot();
+        std::fs::write(format!("{out}/android-{tag}.rgba"), &px).unwrap();
+        // Hold the phone tile (bottom-left of the canvas, in the tray) and
+        // carry it to the bottom of HDMI-A-1 beyond DP-2.
+        if let Ok(path) = std::fs::read_to_string(format!("{out}/drag.txt")) {
+            let pts: Vec<f32> = path.trim().split(',').filter_map(|v| v.parse().ok()).collect();
+            if pts.len() == 4 {
+                b.cursor = mouse::Cursor::Available(Point::new(pts[0], pts[1]));
+                let _ = b.send(Event::Mouse(mouse::Event::CursorMoved { position: Point::new(pts[0], pts[1]) }));
+                let _ = b.send(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+                b.cursor = mouse::Cursor::Available(Point::new(pts[2], pts[3]));
+                let _ = b.send(Event::Mouse(mouse::Event::CursorMoved { position: Point::new(pts[2], pts[3]) }));
+                let px = b.screenshot();
+                std::fs::write(format!("{out}/android-{tag}-drag.rgba"), &px).unwrap();
+                let (msgs, _) = b.send(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+                eprintln!("SNAP_DROP {tag}: {msgs:?}");
+                let px = b.screenshot();
+                std::fs::write(format!("{out}/android-{tag}-dropped.rgba"), &px).unwrap();
+            }
+        }
+    }
+}
