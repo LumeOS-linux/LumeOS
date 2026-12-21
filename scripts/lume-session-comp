@@ -238,10 +238,20 @@ _is_live_own_child() {
     [[ "$ppid" == "$$" && "$state" != "Z" ]]
 }
 
+# lume-comp-session.target: the units of this session (lume-sidecar.service, only with
+# its opt-in) hang on it, because graphical-session.target never comes up under
+# lume-comp. Restarted once the session environment is in systemd, stopped on exit
+# (on SIGKILL by the portal guard below). Not installed: systemctl fails, quietly.
+_stop_session_target() {
+    command -v systemctl >/dev/null 2>&1 || return 0
+    systemctl --user stop --no-block lume-comp-session.target 2>/dev/null || true
+}
+
 _cleanup() {
     (( _CLEANING )) && return 0
     _CLEANING=1
 
+    _stop_session_target
     _cleanup_portal_dropin
     (( ${#_UI_MARKS[@]} > 0 )) && rm -f "${_UI_MARKS[@]}" 2>/dev/null || true
 
@@ -386,6 +396,9 @@ if [[ -n "$PORTAL_DROPIN" ]] && command -v systemctl >/dev/null 2>&1; then
                 trap "" TERM HUP INT
                 [[ -n "$sp" ]] && kill "$sp" 2>/dev/null || true
                 if [[ -e "$dropin" || -L "$dropin" ]]; then
+                    if command -v systemctl >/dev/null 2>&1; then
+                        systemctl --user stop --no-block lume-comp-session.target 2>/dev/null || true
+                    fi
                     rm -f "$dropin" "$dropin".tmp.* 2>/dev/null || true
                     rmdir "$dir" 2>/dev/null || true
                     if command -v systemctl >/dev/null 2>&1; then
@@ -685,6 +698,7 @@ _watch_ui_slice_fallbacks
             systemctl --user is-active --quiet "$_unit" 2>/dev/null && systemctl --user stop "$_unit" 2>/dev/null || true
         done
         systemctl --user try-restart xdg-desktop-portal.service 2>/dev/null || true
+        systemctl --user restart lume-comp-session.target 2>/dev/null || true
     fi
 ) >"$LOGDIR/portals.log" 2>&1 &
 

@@ -373,6 +373,7 @@ if bash -c '
     usr/lib/lumeos/lume-update-helper
     usr/share/polkit-1/actions/org.lumeos.update.policy
     usr/lib/systemd/user/lume.slice
+    usr/lib/systemd/user/lume-comp-session.target
     usr/lib/systemd/user/lume-ui.slice
     usr/lib/systemd/user/lume-accent-sync.service
     usr/lib/systemd/user/lume-accent-sync.path

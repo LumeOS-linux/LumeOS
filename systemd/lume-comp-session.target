@@ -1,0 +1,7 @@
+[Unit]
+Description=LumeOS session under lume-comp
+# graphical-session.target never comes up under lume-comp (it refuses a manual start
+# and nothing here pulls it in). lume-session-comp restarts this target once the
+# session environment (WAYLAND_DISPLAY, LUME_COMP_SOCK...) is in systemd and stops it
+# when the session ends, so units that need the lume-comp session hang here
+# (WantedBy= + PartOf=), for instance lume-sidecar.service.

@@ -483,6 +483,23 @@ exit 0
     assert env_order[0].startswith("dbus --systemd "), f"dbus export must precede systemctl portal ops: {env_order}"
     assert (rec / "bar_hypr_env").read_text().strip() == "cmd= sig=", "Hyprland env leaked into lume-bar"
 
+    # The session's own target (lume-sidecar.service hangs on it, gated by its opt-in) is
+    # restarted after the environment reached systemd: graphical-session.target never
+    # comes up under lume-comp.
+    target_up = "--user restart lume-comp-session.target"
+    target_down = "--user stop --no-block lume-comp-session.target"
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and target_up not in (rec / "systemctl.log").read_text().splitlines():
+        time.sleep(0.02)
+    sc_lines = (rec / "systemctl.log").read_text().splitlines()
+    assert target_up in sc_lines, f"lume-comp-session.target was not started: {sc_lines}"
+    assert sc_lines.index(reload_cmd) < sc_lines.index(target_up), f"session target before daemon-reload: {sc_lines}"
+    env_order = (rec / "env_order.log").read_text().splitlines()
+    assert env_order.index("systemctl " + target_up) > 0 and env_order[0].startswith("dbus --systemd "), (
+        f"session target started before the environment was exported: {env_order}"
+    )
+    assert target_down not in sc_lines, f"session target stopped while the session runs: {sc_lines}"
+
     proc.send_signal(signal.SIGTERM)
     _, err = proc.communicate(timeout=5)
     assert err == "", f"unexpected stderr in portal test: {err!r}"
@@ -492,7 +509,10 @@ exit 0
     sc_after = (rec / "systemctl.log").read_text().splitlines()
     assert sc_after.count(reload_cmd) == 2, f"expected 2 daemon-reloads (start+exit), got {sc_after}"
     assert sc_after[-1] == reload_cmd, f"expected final daemon-reload after exit, got {sc_after}"
-    print(f"[OK] portal drop-in + refresh ran asynchronously ({startup_dt*1000:.0f}ms to daemons), replaced crash leftover, cleaned up on SIGTERM")
+    assert sc_after.count(target_down) == 1 and sc_after.index(target_down) > sc_after.index(target_up), (
+        f"lume-comp-session.target not stopped once at the end of the session: {sc_after}"
+    )
+    print(f"[OK] portal drop-in + refresh ran asynchronously ({startup_dt*1000:.0f}ms to daemons), replaced crash leftover, cleaned up on SIGTERM; lume-comp-session.target up after the env, down at the end")
 
     # 6b. Portal drop-in cleanup even on SIGKILL (simulating lume-comp child.kill())
     inner, env, rec, run = make_env("portals_kill", mode="stay")
@@ -525,7 +545,10 @@ exit 0
     assert not dropin_dir.exists(), "empty drop-in dir survived SIGKILL"
     sc_kill = (rec / "systemctl.log").read_text().splitlines()
     assert sc_kill[-1] == "--user daemon-reload", f"missing daemon-reload after SIGKILL: {sc_kill}"
-    print("[OK] portal drop-in removed and daemon-reload ran even after SIGKILL")
+    assert "--user stop --no-block lume-comp-session.target" in sc_kill, (
+        f"lume-comp-session.target survived SIGKILL: {sc_kill}"
+    )
+    print("[OK] portal drop-in removed, session target stopped and daemon-reload ran even after SIGKILL")
 
     # 7. Stale lume-launcherd verified per-PID via /proc/<pid>/exe (never loose name):
     #    7a) in-place upgraded binary (/proc/<pid>/exe ends with "(deleted)") replaced

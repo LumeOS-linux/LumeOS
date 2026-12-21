@@ -1,14 +1,21 @@
 [Unit]
 Description=Lume Sidecar virtual-display streaming host
+# Opt-in: without sidecar.json neither lume-comp nor Hyprland let the Sidecar in, so
+# nothing runs.
+ConditionPathExists=%h/.config/lume-connect/sidecar.json
 After=graphical-session.target network-online.target lumed.service
 Wants=lumed.service
+# Under lume-comp: starts with the session (lume-comp-session.target, restarted by
+# lume-session-comp at every login) and stops with it.
+PartOf=lume-comp-session.target
 
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/lume-sidecar serve
 EnvironmentFile=-%h/.config/lume-connect/env
+EnvironmentFile=-%h/.config/lume-connect/sidecar.env
 Restart=on-failure
 RestartSec=2
 
 [Install]
-WantedBy=graphical-session.target
+WantedBy=graphical-session.target lume-comp-session.target
