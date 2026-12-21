@@ -705,35 +705,33 @@ async fn media_slots(
     links.sort_by_key(|&i| reading_order(&read[i].0.rect));
     links.truncate(MEDIA_MAX_LINKS);
 
+    // One round trip per level: each ancestor's box and its own parent are asked together.
+    let first: Vec<(usize, Option<ObjRef>)> = stream::iter(links)
+        .map(|i| async move { (i, parent(conn, &read[i].0.obj).await) })
+        .buffer_unordered(PARALLEL_CALLS)
+        .collect()
+        .await;
     let mut climbing: Vec<(usize, ObjRef)> =
-        links.iter().map(|&i| (i, read[i].0.obj.clone())).collect();
+        first.into_iter().filter_map(|(i, p)| Some((i, p?))).collect();
     let mut examined: HashSet<ObjRef> = HashSet::new();
     let mut taken: HashSet<ObjRef> = HashSet::new();
     let mut out = Vec::new();
+    let centers = &centers;
     for _ in 0..MEDIA_CLIMB {
         if climbing.is_empty() {
             break;
         }
-        let distinct: HashSet<ObjRef> = climbing.iter().map(|(_, o)| o.clone()).collect();
-        let parents: HashMap<ObjRef, ObjRef> = stream::iter(distinct)
-            .map(|obj| async move { parent(conn, &obj).await.map(|p| (obj, p)) })
-            .buffer_unordered(PARALLEL_CALLS)
-            .filter_map(|x| async move { x })
-            .collect()
-            .await;
-        let mut by_parent: HashMap<ObjRef, Vec<usize>> = HashMap::new();
-        for (i, obj) in climbing.drain(..) {
-            if let Some(p) = parents.get(&obj) {
-                by_parent.entry(p.clone()).or_default().push(i);
-            }
+        let mut by_ancestor: HashMap<ObjRef, Vec<usize>> = HashMap::new();
+        for (i, a) in climbing.drain(..) {
+            by_ancestor.entry(a).or_default().push(i);
         }
         // A container a link already reached: that link climbs (or stopped) for both.
-        by_parent.retain(|p, _| examined.insert(p.clone()));
-        let boxes: Vec<(ObjRef, Vec<usize>, Rect)> = stream::iter(by_parent)
-            .map(|(p, ls)| async move {
+        by_ancestor.retain(|a, _| examined.insert(a.clone()));
+        let boxes: Vec<(ObjRef, Vec<usize>, Rect, Option<ObjRef>)> = stream::iter(by_ancestor)
+            .map(|(a, ls)| async move {
                 let unit = read[ls[0]].1;
-                let area = extents(conn, &p).await?;
-                Some((p, ls, mapping.to_global(area, unit)))
+                let (area, up) = tokio::join!(extents(conn, &a), parent(conn, &a));
+                Some((a, ls, mapping.to_global(area?, unit), up))
             })
             .buffer_unordered(PARALLEL_CALLS)
             .filter_map(|x| async move { x })
@@ -741,7 +739,7 @@ async fn media_slots(
             .await;
 
         let mut open = Vec::new();
-        for (p, ls, card) in boxes {
+        for (a, ls, card, up) in boxes {
             if card.area() > max_card {
                 continue;
             }
@@ -750,33 +748,31 @@ async fn media_slots(
                 l.y - card.y >= MEDIA_MIN_H || l.x - card.x >= MEDIA_MIN_W
             });
             if sticks_out {
-                open.push((p, ls));
-            } else {
-                climbing.extend(ls.into_iter().map(|i| (i, p.clone())));
+                open.push((a, ls, up));
+            } else if let Some(up) = up {
+                climbing.extend(ls.into_iter().map(|i| (i, up.clone())));
             }
         }
-        let centers = &centers;
-        let opened: Vec<(ObjRef, Vec<usize>, Option<(ObjRef, Rect)>)> = stream::iter(open)
-            .map(|(p, ls)| async move {
+        let opened: Vec<(Vec<usize>, Option<ObjRef>, Option<(ObjRef, Rect)>)> = stream::iter(open)
+            .map(|(a, ls, up)| async move {
                 let unit = read[ls[0]].1;
                 let rects: Vec<Rect> = ls.iter().map(|&i| read[i].0.rect).collect();
-                let slot = media_in(conn, &p, &rects, centers, mapping, unit).await;
-                (p, ls, slot)
+                let slot = media_in(conn, &a, &rects, centers, mapping, unit).await;
+                (ls, up, slot)
             })
             .buffer_unordered(PARALLEL_CALLS)
             .collect()
             .await;
-        for (p, ls, slot) in opened {
+        for (ls, up, slot) in opened {
             match slot {
                 Some((obj, rect)) => {
                     if !taken.insert(obj.clone()) {
                         continue;
                     }
-                    let title = ls.iter().map(|&i| &read[i].0).min_by_key(|e| reading_order(&e.rect));
                     let (cx, cy) = rect.center();
                     out.push(A11yElement {
                         role: "media",
-                        name: title.map(|e| e.name.clone()).unwrap_or_default(),
+                        name: media_name(&rect, read),
                         rect,
                         window_id: win.id.clone(),
                         app_id: win.app_id.clone(),
@@ -788,11 +784,31 @@ async fn media_slots(
                         obj,
                     });
                 }
-                None => climbing.extend(ls.into_iter().map(|i| (i, p.clone()))),
+                None => {
+                    if let Some(up) = up {
+                        climbing.extend(ls.into_iter().map(|i| (i, up.clone())));
+                    }
+                }
             }
         }
     }
     out
+}
+
+/// Names hidden media after the card's title: the longest-named link right beside it (the avatar
+/// and channel links are beside it too, with shorter names).
+fn media_name(media: &Rect, read: &[(A11yElement, f64)]) -> String {
+    read.iter()
+        .map(|(e, _)| e)
+        .filter(|e| e.role == "link" && media_beside_link(media, &e.rect))
+        .filter(|e| {
+            let gap_below = e.rect.y - (media.y + media.h);
+            let gap_right = e.rect.x - (media.x + media.w);
+            gap_below.max(gap_right) <= MEDIA_MIN_H
+        })
+        .max_by_key(|e| e.name.chars().count())
+        .map(|e| e.name.clone())
+        .unwrap_or_default()
 }
 
 /// The hidden media of one card container, if it has one (see [`media_slots`]).
@@ -1449,6 +1465,33 @@ mod tests {
         let thumb = r(448.0, 705.0, 500.0, 281.0);
         let title = r(964.0, 705.0, 600.0, 26.0);
         assert!(media_candidate(&thumb, &[title], &[title.center()]));
+    }
+
+    #[test]
+    fn media_is_named_after_the_card_title() {
+        let el = |name: &str, x: f64, y: f64, w: f64, h: f64| {
+            let e = A11yElement {
+                role: "link",
+                name: name.into(),
+                rect: Rect { x, y, w, h },
+                window_id: "w".into(),
+                app_id: "chrome".into(),
+                output: "DP-1".into(),
+                focused_window: true,
+                editable: false,
+                offscreen: false,
+                states: 0,
+                obj: ObjRef { bus: ":1.1".into(), path: format!("/{name}") },
+            };
+            (e, 1.0)
+        };
+        let thumb = Rect { x: 96.0, y: 325.0, w: 500.0, h: 281.0 };
+        let read = vec![
+            el("Go to channel NEJM Group", 612.0, 381.0, 32.0, 26.0),
+            el("What Is AlphaFold? | NEJM 5 minutes, 15 seconds", 612.0, 325.0, 216.0, 26.0),
+            el("A much longer link far away in the next row of results", 612.0, 900.0, 400.0, 26.0),
+        ];
+        assert_eq!(media_name(&thumb, &read), "What Is AlphaFold? | NEJM 5 minutes, 15 seconds");
     }
 
     #[test]
