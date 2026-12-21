@@ -1738,8 +1738,10 @@ impl Registry {
                         replaced.push((s.name(), close_gen));
                         continue;
                     }
-                    // On its way out towards another card: it gets there.
+                    // On its way out towards another card: it gets there,
+                    // taking no clicks over the new one.
                     if over {
+                        keys.extend(no_input(s.host()));
                         continue;
                     }
                 }
@@ -1943,7 +1945,10 @@ impl Registry {
                 }
                 _ => Task::none(),
             };
-            return Task::batch([keys, self.scrim_release(), gone]);
+            // Nor what is clicked: fading, or never seen, it is still over
+            // there in the Overlay layer (R-F36).
+            let clicks = Task::batch(no_input(s.host()));
+            return Task::batch([keys, clicks, self.scrim_release(), gone]);
         }
         s.host_mut().popover_anim = None;
         let release = self.scrim_release();
@@ -3258,6 +3263,28 @@ mod popover_tests {
         let back = asked(reg.open("bluetooth", None, None, false, &b.shared(), b.env()));
         assert!(reg.is_open("bluetooth") && reg.bluetooth.host.id() == Some(bt), "it turns around, not made again");
         assert!(back.motions.iter().any(|(id, m)| *id == snd && gone_at_once(m)), "{:?}", back.motions);
+        TEST_MOVES.set(None);
+    }
+
+    /// R-F36 3ª volta: closed (fading, or before its first frame), a card
+    /// takes no clicks; nor one still fading when another opens.
+    #[test]
+    fn a_closed_card_takes_no_clicks() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        TEST_MOVES.set(Some(true));
+        let mut reg = Registry::default();
+        let _ = asked(reg.open("bluetooth", None, None, false, &b.shared(), b.env()));
+        let bt = reg.bluetooth.host.id().unwrap();
+        let close = asked(reg.close("bluetooth"));
+        assert!(close.zones.contains(&(bt, Some(Vec::new()))), "fading: {:?}", close.zones);
+        // Sound opened while Bluetooth fades: Bluetooth goes on, with no clicks.
+        let open = asked(reg.open("sound", None, None, false, &b.shared(), b.env()));
+        assert!(open.zones.contains(&(bt, Some(Vec::new()))), "over: {:?}", open.zones);
+        // Never seen: closed before its first frame.
+        let (mut reg, _, snd, _) = bluetooth_then_sound(&b);
+        let close = asked(reg.close("sound"));
+        assert!(close.zones.contains(&(snd, Some(Vec::new()))), "unseen: {:?}", close.zones);
         TEST_MOVES.set(None);
     }
 
