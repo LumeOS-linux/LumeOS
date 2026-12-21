@@ -220,8 +220,9 @@ fn a_hover_fades_without_a_word_to_the_app() {
     let (messages, redraw) = b.point(x, y);
     assert!(messages.is_empty(), "{messages:?}");
     assert_eq!(redraw, RedrawRequest::NextFrame);
+    // The hover's spring (crate::hover) rests about 230 ms after it starts.
     let frames = b.settle();
-    assert!((5..20).contains(&frames), "{frames} frames of 8 ms");
+    assert!((10..40).contains(&frames), "{frames} frames of 8 ms");
     // Moving inside the tile is not news.
     let (messages, redraw) = b.point(x + 4.0, y + 4.0);
     assert!(messages.is_empty());

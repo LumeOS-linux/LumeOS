@@ -78,8 +78,8 @@ class Level{constructor(rise,fall){this.from=0;this.to=0;this.start=null;this.ms
   set(on,now){if(on===(this.to>.5))return;const from=this.value(now);this.to=on?1:0;this.from=from;
     this.ms=Math.max((on?this.rise:this.fall)*Math.abs(this.to-from),FLOOR_MS);this.start=now}}
 /* tile.rs grown(): a zoom that lands on whole pixels at each end */
-const PIXELS=1.125, ICON=84;
-const grown=(rest,zoom)=>{const side=Math.max(rest*PIXELS,1);return 2*Math.round(side*zoom/2)/side};
+const PIXELS=1.125, ICON=84, EPS=[0.004,0.1];
+const grown=(rest,zoom)=>{rest=Math.round(rest*PIXELS)/PIXELS;const side=Math.max(rest*PIXELS,1);return 2*Math.round(side*zoom/2)/side};
 
 const VARIANTS=[
   {id:'hoje',tag:'Hoje',name:'Atual (tile.rs)',sub:'Cresce 3,5 % (2 px por lado), fade de 100 ms ao entrar e 200 ms ao sair, sombra acesa. É o «cresce só 2–3 px» do pedido.',readonly:true,
@@ -100,7 +100,7 @@ class Tile{
   constructor(v,el,i){this.v=v;this.el=el;this.i=i;
     this.plate=el.querySelector('.plate');this.ic=el.querySelector('.ic');this.sh=el.querySelector('.sh');
     this.level=new Level(v.t.in_ms||100,v.t.out_ms||200);
-    this.h=new Spring(0,[0.002,0.01]);this.fx=new Spring(0,[0.02,0.1]);this.fy=new Spring(0,[0.02,0.1]);this.over=false;}
+    this.h=new Spring(0,EPS);this.fx=new Spring(0,[0.02,0.1]);this.fy=new Spring(0,[0.02,0.1]);this.over=false;}
   frame(now,ptr,dt){
     const r={x:this.i*CELL_W,y:0,w:CELL_W,h:CELL_H}; const t=this.v.t;
     const over=!!ptr&&ptr.x>=r.x&&ptr.x<r.x+r.w&&ptr.y>=r.y&&ptr.y<r.y+r.h;
@@ -134,7 +134,7 @@ class Row{
     this.mouse=null;
     this.grid.addEventListener('mousemove',e=>{const b=this.grid.getBoundingClientRect();this.mouse={x:e.clientX-b.left,y:e.clientY-b.top}});
     this.grid.addEventListener('mouseleave',()=>{this.mouse=null});}
-  reset(){this.tiles.forEach(t=>{t.h=new Spring(0,[0.002,0.01]);t.level=new Level(this.v.t.in_ms||100,this.v.t.out_ms||200);t.fx=new Spring(0,[.02,.1]);t.fy=new Spring(0,[.02,.1]);t.draw(0)})}
+  reset(){this.tiles.forEach(t=>{t.h=new Spring(0,EPS);t.level=new Level(this.v.t.in_ms||100,this.v.t.out_ms||200);t.fx=new Spring(0,[.02,.1]);t.fy=new Spring(0,[.02,.1]);t.draw(0)})}
 }
 /* Fake pointer paths, in grid px over ms */
 const PATHS={
@@ -157,11 +157,11 @@ function build(){const g=document.getElementById('grid');
       l.innerHTML=`${k}<input>`;const i=l.querySelector('input');i.value=val===undefined?'':Array.isArray(val)?val.join(', '):val;
       i.onchange=()=>{const s=i.value.trim();if(!s)delete v.t[k];else{const a=s.split(/[ ,]+/).map(Number);if(a.every(x=>!isNaN(x)))v.t[k]=a.length===1?a[0]:a}refresh();row.reset()};pg.appendChild(l)}
     refresh();row.reset();}}
-function stats(v){const t=v.t;const px=Math.round(grown(ICON,t.zoom)*ICON*PIXELS/2)/PIXELS;
+function stats(v){const t=v.t;const px=Math.round(grown(ICON,t.zoom)*Math.round(ICON*PIXELS)/2)/PIXELS;
   if(v.readonly)return{px:px.toFixed(1),in:t.in_ms,out:t.out_ms,over:'0'};
-  const s=new Spring(0,[0.002,0.01]);s.head(1);let n=0,inn=null,mx=0;while(n<400){n++;s.step(PERIOD,spring(...t.in));mx=Math.max(mx,s.val);if(inn===null&&s.val>=0.98)inn=n;if(!s.moving())break}
+  const s=new Spring(0,EPS);s.head(1);let n=0,inn=null,mx=0;while(n<400){n++;s.step(PERIOD,spring(...t.in));mx=Math.max(mx,s.val);if(inn===null&&s.val>=0.98)inn=n;if(!s.moving())break}
   s.head(0);let m=0,out=null;while(m<400){m++;s.step(PERIOD,spring(...t.out));if(out===null&&s.val<=0.02)out=m;if(!s.moving())break}
-  const over=Math.max(0,(mx-1))*grown(ICON,t.zoom)*ICON/2;
+  const over=Math.max(0,(mx-1))*grown(ICON,t.zoom)*Math.round(ICON*PIXELS)/2/PIXELS;
   return{px:px.toFixed(1),in:Math.round(inn*PERIOD*1000),out:Math.round(out*PERIOD*1000),over:over.toFixed(2)}}
 function toml(v){if(v.readonly)return'# sem [launchpad.hover]: vale o padrão do código';
   const fmt=x=>Array.isArray(x)?'['+x.join(', ')+']':String(x);let o='[launchpad.hover]\n';for(const[k,x]of Object.entries(v.t))o+=`${k} = ${fmt(x)}\n`;return o.trimEnd()}
@@ -180,7 +180,13 @@ document.getElementById('sweep').onclick=()=>go('sweep');
 document.getElementById('slow').onclick=()=>go('slow');
 document.getElementById('dwell').onclick=()=>go('dwell');
 const sp=document.getElementById('speeds');for(const[x,l]of[[1,'1×'],[0.5,'½×'],[0.25,'¼×'],[0.1,'⅒×']]){const b=document.createElement('button');b.textContent=l;b.className=x===1?'on':'';b.onclick=()=>{speed=x;[...sp.children].forEach(y=>y.className='');b.className='on'};sp.appendChild(b)}
-document.fonts.ready.then(()=>{build();requestAnimationFrame(tick);const d=new URLSearchParams(location.search).get('demo');if(d&&PATHS[d])go(d)});
+/* ?trace&v=B&hz=60: the hover's frames from rest to rest, in and then out, one refresh apart (the proof reads them). */
+const Q=new URLSearchParams(location.search);
+if(Q.has('trace')){const v=VARIANTS.find(x=>x.id===(Q.get('v')||'B'));const hz=+(Q.get('hz')||60);const P=f(f(Math.round(1e6/hz))/f(1e6));
+  const rows=[];const s=new Spring(0,EPS);for(const[on,d]of[[1,v.t.in],[0,v.t.out]]){s.head(on);let n=0;while(s.moving()&&n<400){n++;s.step(P,spring(...d));rows.push([on,n,+s.val.toFixed(6)])}}
+  const px=grown(ICON,v.t.zoom)*Math.round(ICON*PIXELS);
+  document.body.innerHTML='<pre id="trace">'+JSON.stringify({v:v.id,hz,period:P,grow_px:px,card_from:v.t.card_from,rows})+'</pre>';}
+else document.fonts.ready.then(()=>{build();requestAnimationFrame(tick);const d=new URLSearchParams(location.search).get('demo');if(d&&PATHS[d])go(d)});
 </script>
 </body>
 </html>
