@@ -815,6 +815,35 @@ fn placeholder_info() -> SessionInfo {
     }
 }
 
+/// Whether the pen goes to lume-comp as the pointer, not as a pen (`LUME_SIDECAR_PEN=pointer`).
+///
+/// A way around a compositor that falls over with the pen (21/12: a panic in `MoveGrab` from a
+/// tablet tool grab, F68): the pen still points, clicks and drags, without pressure or tilt.
+pub fn pen_as_pointer() -> bool {
+    std::env::var("LUME_SIDECAR_PEN").is_ok_and(|v| v.eq_ignore_ascii_case("pointer"))
+}
+
+/// The pointer packets for a pen packet: hovering moves the pointer, the tip is the left button.
+pub fn pen_pointer_packets(pkt: &StylusPacket) -> Vec<PointerPacket> {
+    let at = |kind, button| PointerPacket {
+        kind,
+        button,
+        // Normalized 0..=65535 over the picture, as the app sends an absolute pointer.
+        x: pkt.x as i16,
+        y: pkt.y as i16,
+        scroll_x: 0,
+        scroll_y: 0,
+    };
+    match pkt.action {
+        StylusAction::HoverEnter | StylusAction::HoverMove | StylusAction::Move => {
+            vec![at(PointerKind::AbsMove, 0)]
+        }
+        StylusAction::Down => vec![at(PointerKind::AbsMove, 0), at(PointerKind::ButtonDown, 1)],
+        StylusAction::Up => vec![at(PointerKind::AbsMove, 0), at(PointerKind::ButtonUp, 1)],
+        StylusAction::HoverExit => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1469,5 +1498,39 @@ mod tests {
         drop(session);
         assert_eq!(server.join().unwrap(), ["start", "pen"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_pen_as_the_pointer_points_and_clicks_with_its_tip() {
+        let ext: SessionInfo = serde_json::from_str(MODE_SESSION).unwrap();
+        let map = ScreenMap::of(&ext);
+        let pen = |action| StylusPacket {
+            action,
+            tool: StylusTool::Pen,
+            buttons: 0,
+            x: 65535,
+            y: 32768,
+            pressure: 2000,
+            tilt_x: 0,
+            tilt_y: 0,
+            distance: 0,
+        };
+        let mut state = PointerState::default();
+        let lines = |action, state: &mut PointerState| {
+            pen_pointer_packets(&pen(action))
+                .iter()
+                .filter_map(|p| state.apply(3, p, &map))
+                .map(|m| serde_json::to_value(m).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let hover = lines(StylusAction::HoverMove, &mut state);
+        assert_eq!(hover.len(), 1);
+        assert_eq!(hover[0]["x"], 1600.0);
+        assert!(hover[0].get("buttons").is_none_or(|b| b.is_null()));
+        let down = lines(StylusAction::Down, &mut state);
+        assert_eq!(down.last().unwrap()["buttons"], 1);
+        let up = lines(StylusAction::Up, &mut state);
+        assert_eq!(up.last().unwrap()["buttons"], 0);
+        assert!(lines(StylusAction::HoverExit, &mut state).is_empty());
     }
 }

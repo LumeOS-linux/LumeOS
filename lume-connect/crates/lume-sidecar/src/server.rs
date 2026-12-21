@@ -39,7 +39,7 @@ use crate::protocol::{
 };
 use crate::lumecomp::{
     CompEvent, CompKeyMessage, CompPenMessage, MAX_TEXT_COMMIT, PointerState, ScreenMap, TouchState,
-    text_commit_too_long,
+    pen_as_pointer, pen_pointer_packets, text_commit_too_long,
 };
 use crate::uinput::{DeviceNames, InputInjector};
 
@@ -635,6 +635,10 @@ async fn handle_client(
     let mut comp_events = display.comp_events.take();
     let mut touch_state = TouchState::default();
     let mut pointer_state = PointerState::default();
+    let pen_as_pointer = pen_as_pointer();
+    if pen_as_pointer {
+        info!("LUME_SIDECAR_PEN=pointer: the pen goes to lume-comp as the pointer");
+    }
     let mut injector = if display.comp.is_some() {
         None
     } else {
@@ -998,9 +1002,19 @@ async fn handle_client(
                 wake_tx.send_modify(|v| *v = v.wrapping_add(1));
                 if let Some(pkt) = decode_stylus_packet(&frame.payload) {
                     if let (Some(comp), Some(map)) = (display.comp.as_mut(), screen_map.as_ref()) {
-                        let msg = CompPenMessage::from_stylus(comp.info.id, &pkt, map);
-                        if let Err(e) = comp.send_pen(&msg) {
-                            warn!(error = %e, "sidecar.sock pen send failed");
+                        if pen_as_pointer {
+                            for p in pen_pointer_packets(&pkt) {
+                                if let Some(msg) = pointer_state.apply(comp.info.id, &p, map)
+                                    && let Err(e) = comp.send_pointer(&msg)
+                                {
+                                    warn!(error = %e, "sidecar.sock pointer send failed");
+                                }
+                            }
+                        } else {
+                            let msg = CompPenMessage::from_stylus(comp.info.id, &pkt, map);
+                            if let Err(e) = comp.send_pen(&msg) {
+                                warn!(error = %e, "sidecar.sock pen send failed");
+                            }
                         }
                     } else if let Some(inj) = injector.as_mut()
                         && let Err(e) = inj.inject_stylus(&pkt)
