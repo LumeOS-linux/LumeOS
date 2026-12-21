@@ -61,6 +61,8 @@ const PRIMARY_KEY: &str = "primary_display";
 
 #[path = "displays_universal.rs"]
 pub(crate) mod universal;
+#[path = "displays_sidecar.rs"]
+pub mod sidecar;
 #[path = "displays_art.rs"]
 pub(crate) mod art;
 

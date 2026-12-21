@@ -46,6 +46,7 @@ use lume_shell_core::universal::{
 };
 
 use super::art::{self, Cap, Face, Glyph, Kind, Palette, Pass, Wall};
+use super::sidecar::{self, Transport};
 use crate::demo::Drawn;
 use crate::lang::{pt, tr};
 use crate::look::Look;
@@ -121,6 +122,8 @@ pub enum Msg {
     Undo,
     UndoGone(u64),
     Enabled(String, bool),
+    /// How a paired device (its pairing id) comes in as a Sidecar display.
+    Transport(String, Transport),
 }
 
 /// What the page says about a device's state.
@@ -273,6 +276,13 @@ pub struct Devices {
     undo_gen: u64,
     /// What the pointer holds and what is selected, shared by both canvases.
     hand: Shared,
+    /// `sidecar.json` (lume-sidecar's), `None` when there is no config
+    /// folder; read again on the tick when its `stat` changed.
+    sidecar_path: Option<PathBuf>,
+    sidecar: sidecar::Sidecar,
+    sidecar_seen: Option<sidecar::Stamp>,
+    /// What the last Sidecar choice did, when it did not go through.
+    sidecar_note: Option<String>,
 }
 
 /// A device's name in a message: its serial when it has none.
@@ -515,7 +525,12 @@ impl Devices {
             undo: None,
             undo_gen: 0,
             hand: Shared::default(),
+            sidecar_path: sidecar::path(),
+            sidecar: sidecar::Sidecar::Off,
+            sidecar_seen: None,
+            sidecar_note: None,
         };
+        d.read_sidecar();
         d.reload();
         d
     }
@@ -599,6 +614,68 @@ impl Devices {
                 .unwrap_or_default();
             Msg::Found(usb, peers)
         })
+    }
+
+    /// Reads `sidecar.json` again.
+    fn read_sidecar(&mut self) {
+        let Some(path) = self.sidecar_path.as_deref() else {
+            self.sidecar = sidecar::Sidecar::Off;
+            self.sidecar_seen = None;
+            return;
+        };
+        self.sidecar_seen = sidecar::stamp_at(path);
+        self.sidecar = sidecar::read_at(path);
+    }
+
+    /// Reads `sidecar.json` again if its `stat` changed (turned on or off,
+    /// or a choice written by lume-sidecar): one `stat` on the tick.
+    fn tick_sidecar(&mut self) -> bool {
+        let now = self.sidecar_path.as_deref().and_then(sidecar::stamp_at);
+        if now == self.sidecar_seen {
+            return false;
+        }
+        self.read_sidecar();
+        true
+    }
+
+    /// The devices «Sidecar Connection» lists, as `(pairing id, name)`: every
+    /// tile with a pairing id, and the devices in Sidecar (which make no tile:
+    /// they are exactly the ones whose way in matters now).
+    fn sidecar_devices(&self, tiles: &[Tile]) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut push = |id: &str, name: &str| {
+            if !id.is_empty() && !out.iter().any(|(i, _)| i == id) {
+                out.push((id.to_string(), name.to_string()));
+            }
+        };
+        for t in tiles {
+            if let Some(id) = t.peer.as_deref() {
+                push(id, &t.name);
+            }
+        }
+        for d in self.cfg.devices.iter().filter(|d| d.mode == Mode::Sidecar) {
+            let usb = self.usb.iter().find(|u| u.serial == d.serial);
+            let mut names = vec![d.name.as_str()];
+            if let Some(u) = usb {
+                names.extend([u.name.as_str(), u.model.as_str()]);
+            }
+            let peer = match d.peer() {
+                Some(id) => self.peers.iter().find(|p| p.id == id),
+                None => self
+                    .peers
+                    .iter()
+                    .find(|p| names.iter().any(|n| same_name(&p.name, n))),
+            };
+            let Some(id) = peer.map(|p| p.id.as_str()).or(d.peer()) else {
+                continue;
+            };
+            let name = peer
+                .map(|p| p.name.as_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(shown(d));
+            push(id, name);
+        }
+        out
     }
 
     pub fn tiles(&self) -> Vec<Tile> {
@@ -884,10 +961,35 @@ impl Devices {
                 self.scanning = false;
                 self.usb = usb;
                 self.peers = peers;
+                self.read_sidecar();
+            }
+            Msg::Transport(id, t) => {
+                let Some(path) = self.sidecar_path.clone() else {
+                    return Task::none();
+                };
+                // Off or not an object: the group already says so (read
+                // again below), no second message.
+                self.sidecar_note = match sidecar::write_at(&path, &id, t) {
+                    Ok(Ok(()))
+                    | Ok(Err(sidecar::NotWritten::Off | sidecar::NotWritten::NotAnObject)) => None,
+                    Ok(Err(sidecar::NotWritten::Changed)) => Some(
+                        tr(
+                            "O sidecar.json mudou enquanto era gravado: tente de novo.",
+                            "sidecar.json changed, try again.",
+                        )
+                        .into(),
+                    ),
+                    Err(e) => {
+                        log::warn!("sidecar.json: {e}");
+                        Some(format!("sidecar.json: {e}"))
+                    }
+                };
+                self.read_sidecar();
             }
             Msg::Rescan => return self.scan(),
             Msg::Tick => {
                 self.read_state();
+                self.tick_sidecar();
             }
             Msg::Place {
                 serial,
@@ -1071,6 +1173,7 @@ impl Devices {
         ])
         .spacing(2);
 
+        let sidecar = self.sidecar_group(&tiles, look);
         let mut rows: Vec<Element<'a, Msg>> = Vec::new();
         for t in tiles {
             let st = t.status();
@@ -1163,7 +1266,78 @@ impl Devices {
         ])
         .align_y(Alignment::Center)
         .into();
-        vec![Element::from(top).map(wrap), actions.map(wrap)]
+        let mut out = vec![Element::from(top).map(wrap), actions.map(wrap)];
+        if let Some(s) = sidecar {
+            out.push(s.map(wrap));
+        }
+        out
+    }
+
+    /// «Sidecar Connection»: per paired device, cable, Wi-Fi or whichever
+    /// answers. Dimmed, with why, while `sidecar.json` is missing (the
+    /// Sidecar is off) or not a JSON object.
+    fn sidecar_group<'a>(&self, tiles: &[Tile], look: &Look) -> Option<Element<'a, Msg>> {
+        let devices = self.sidecar_devices(tiles);
+        if devices.is_empty() {
+            return None;
+        }
+        let (on, sub) = match &self.sidecar {
+            sidecar::Sidecar::On(_) => (
+                true,
+                tr(
+                    "Como ele se conecta quando é usado como tela",
+                    "How it connects when used as a display",
+                ),
+            ),
+            sidecar::Sidecar::Off => (false, tr("Ligue o Sidecar antes", "Turn on Sidecar first")),
+            sidecar::Sidecar::Invalid => (
+                false,
+                tr(
+                    "O sidecar.json não é um objeto JSON: nada é gravado nele",
+                    "sidecar.json is not a JSON object: nothing is written to it",
+                ),
+            ),
+        };
+        let rows: Vec<Element<'a, Msg>> = devices
+            .into_iter()
+            .map(|(id, name)| {
+                let now = match &self.sidecar {
+                    sidecar::Sidecar::On(c) => c.get(&id).copied().unwrap_or(Transport::Auto),
+                    _ => Transport::Auto,
+                };
+                let pick = widgets::segmented_control_enabled(
+                    &[
+                        (Transport::Auto, tr("Automático", "Automatic")),
+                        (Transport::Usb, tr("Cabo (USB)", "Cable (USB)")),
+                        (Transport::Wifi, "Wi-Fi"),
+                    ],
+                    now,
+                    move |v| Msg::Transport(id.clone(), v),
+                    false,
+                    on,
+                    look,
+                );
+                row(name, Some(sub.into()), pick, look)
+            })
+            .collect();
+        let mut col: Vec<Element<'a, Msg>> = vec![card(rows, look)];
+        if let Some(note) = &self.sidecar_note {
+            col.push(
+                widget::container(text::<Msg>(
+                    note.clone(),
+                    11.5,
+                    Color::from_rgb8(0xDC, 0x26, 0x26),
+                    Weight::Normal,
+                ))
+                .padding([0, 14])
+                .into(),
+            );
+        }
+        Some(widgets::group(
+            tr("Conexão do Sidecar", "Sidecar Connection"),
+            widget::column::with_children(col).spacing(6).into(),
+            look,
+        ))
     }
 }
 
@@ -2913,5 +3087,90 @@ mod tests {
             );
             assert_eq!(d.cfg.devices[0].mode, Mode::Sidecar);
         }
+    }
+
+    /// A device in Sidecar makes no tile, but it is listed under «Sidecar
+    /// Connection» (with its written peer or matched by name); alone, it still
+    /// makes the group.
+    #[test]
+    fn a_device_in_sidecar_is_listed_for_its_way_in() {
+        for file in [
+            r#"{"devices":[{"serial":"SIDE","name":"Tab-S7-Lite","peer":"tab","output":"HDMI-A-1","edge":"left","mode":"sidecar"}]}"#,
+            r#"{"devices":[{"serial":"SIDE","name":"Tab-S7-Lite","output":"HDMI-A-1","edge":"left","mode":"sidecar"}]}"#,
+        ] {
+            let mut d = Devices::new();
+            d.cfg = serde_json::from_str(file).unwrap();
+            d.usb = Vec::new();
+            d.peers = vec![peer("tab", "Tab-S7-Lite", true)];
+            let tiles = d.tiles();
+            assert!(tiles.is_empty(), "{file}");
+            assert_eq!(
+                d.sidecar_devices(&tiles),
+                [("tab".to_string(), "Tab-S7-Lite".to_string())],
+                "{file}"
+            );
+        }
+        // With other devices: each pairing once, tiles first.
+        let mut d = Devices::new();
+        d.cfg = serde_json::from_str(
+            r#"{"devices":[{"serial":"SIDE","name":"Tab-S7-Lite","peer":"tab","mode":"sidecar"}]}"#,
+        )
+        .unwrap();
+        d.usb = Vec::new();
+        d.peers = vec![
+            peer("tab", "Tab-S7-Lite", true),
+            peer("s22", "Galaxy S22 Ultra", false),
+        ];
+        let tiles = d.tiles();
+        let ids: Vec<_> = d
+            .sidecar_devices(&tiles)
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(ids, ["s22", "tab"]);
+    }
+
+    /// The tick reads `sidecar.json` again only when its `stat` changed: the
+    /// Sidecar turned on, a choice written by lume-sidecar, turned off.
+    #[test]
+    fn the_tick_follows_sidecar_json() {
+        let dir = std::env::temp_dir().join(format!("lume-f66-tick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sidecar.json");
+        let mut d = Devices::new();
+        d.sidecar_path = Some(path.clone());
+        d.read_sidecar();
+        assert_eq!(d.sidecar, sidecar::Sidecar::Off);
+        assert!(!d.tick_sidecar());
+
+        std::fs::write(&path, r#"{"width":1280}"#).unwrap();
+        assert!(d.tick_sidecar());
+        assert_eq!(d.sidecar, sidecar::Sidecar::On(Default::default()));
+        assert!(!d.tick_sidecar());
+
+        std::fs::write(
+            &path,
+            r#"{"width":1280,"transport":{"tab":{"transport":"wifi","changed_at_ms":9}}}"#,
+        )
+        .unwrap();
+        assert!(d.tick_sidecar());
+        assert_eq!(
+            d.sidecar,
+            sidecar::Sidecar::On([("tab".to_string(), Transport::Wifi)].into())
+        );
+
+        std::fs::write(&path, "[]").unwrap();
+        assert!(d.tick_sidecar());
+        assert_eq!(d.sidecar, sidecar::Sidecar::Invalid);
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(d.tick_sidecar());
+        assert_eq!(d.sidecar, sidecar::Sidecar::Off);
+        // A choice with the Sidecar off writes nothing and says nothing more.
+        let _ = d.update(Msg::Transport("tab".into(), Transport::Usb), &[]);
+        assert!(!path.exists());
+        assert_eq!(d.sidecar_note, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
