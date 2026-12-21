@@ -1464,6 +1464,16 @@ impl Daemon {
                     Out::KeyboardIdle => d.keyboard_grace = Some(Instant::now() + KEYBOARD_GRACE),
                     Out::Return { link: back, frac } => {
                         to_comp.push(ToComp::Return { link: back, frac });
+                        // Through another link than the one it came in by: a
+                        // compositor from before several links only honours
+                        // that one (and the device would keep the pointer).
+                        // A newer one is back already and ignores this.
+                        if let Some(entered) = d.ctl.as_ref().map(Controller::entered)
+                            && entered != back
+                            && entered != 0
+                        {
+                            to_comp.push(ToComp::Return { link: entered, frac });
+                        }
                         // Right after: a compositor that does not know it
                         // has already taken the pointer back.
                         if let Some((button, link)) = bring.take() {

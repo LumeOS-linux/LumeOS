@@ -137,6 +137,8 @@ pub struct Controller {
     /// The link in use: the one the pointer came in through, or the one of
     /// the side it was last pushed past.
     cur: usize,
+    /// The link the pointer came in by.
+    entered: u8,
     est: Estimator,
     visiting: bool,
     /// Placement waiting for [`PLACE_GAP`]: target along the edge, in px.
@@ -207,6 +209,7 @@ impl Controller {
         Self {
             p,
             cur: 0,
+            entered: 0,
             est,
             visiting: false,
             place: None,
@@ -248,6 +251,11 @@ impl Controller {
 
     fn facing(&self) -> Edge {
         self.link().1.facing()
+    }
+
+    /// The link the pointer came in by in this visit.
+    pub fn entered(&self) -> u8 {
+        self.entered
     }
 
     /// The links changed (Settings): the one in use stays if it is still
@@ -343,6 +351,7 @@ impl Controller {
         if let Some(i) = self.p.links.iter().position(|(l, _)| *l == link) {
             self.cur = i;
         }
+        self.entered = link;
         self.returned = false;
         self.clear_push();
         self.checked = false;
@@ -1426,6 +1435,7 @@ mod tests {
         t += 300;
         let (link, frac) = push(&mut c, &mut t, (0.0, -6.0), 200).expect("goes back through the top");
         assert_eq!(link, 1);
+        assert_eq!(c.entered(), 2);
         assert!((frac - x / 2559.0).abs() < 0.01, "{frac} vs {}", x / 2559.0);
 
         // In through the top (link 1), out through the right side (link 2).
