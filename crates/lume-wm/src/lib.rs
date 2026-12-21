@@ -92,8 +92,19 @@ mod tests {
             (WmAction::SetBlur { enabled: false }, r#"{"type":"set_blur","enabled":false}"#),
             (WmAction::SetAnimations { enabled: true }, r#"{"type":"set_animations","enabled":true}"#),
             (
-                WmAction::SetEdgeBarrier { enabled: true, a: 30.0, b: 70.5, inside: false, mode: 2 },
+                WmAction::SetEdgeBarrier { enabled: true, a: 30.0, b: 70.5, inside: false, mode: 2, outputs: vec![] },
                 r#"{"type":"set_edge_barrier","enabled":true,"a":30.0,"b":70.5,"inside":false,"mode":2}"#,
+            ),
+            (
+                WmAction::SetEdgeBarrier {
+                    enabled: true,
+                    a: 30.0,
+                    b: 70.0,
+                    inside: true,
+                    mode: 1,
+                    outputs: vec!["HDMI-A-1".into()],
+                },
+                r#"{"type":"set_edge_barrier","enabled":true,"a":30.0,"b":70.0,"inside":true,"mode":1,"outputs":["HDMI-A-1"]}"#,
             ),
         ];
         for (action, expected_json) in actions {

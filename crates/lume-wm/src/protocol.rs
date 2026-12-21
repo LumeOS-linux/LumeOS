@@ -368,7 +368,18 @@ pub enum WmAction {
     /// below it: the part `[a, b]` (% of the upper output's width) holds the
     /// pointer, or everything but it when `inside` is false. `mode` is 0 off,
     /// 1 soft (gives way to a long push), 2 firm. Only for relative motion.
-    SetEdgeBarrier { enabled: bool, a: f64, b: f64, inside: bool, mode: u8 },
+    /// lume-comp keeps it as long as the connection that sent it is open.
+    SetEdgeBarrier {
+        enabled: bool,
+        a: f64,
+        b: f64,
+        inside: bool,
+        mode: u8,
+        /// The upper outputs whose seam is held (those with a Dock at the
+        /// bottom); empty for all of them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        outputs: Vec<String>,
+    },
 }
 
 /// Touchpad / touchscreen gesture event streamed by `lume-comp`.

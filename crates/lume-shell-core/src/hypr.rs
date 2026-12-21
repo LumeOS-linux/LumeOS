@@ -43,15 +43,16 @@ pub async fn request(req: &str) -> std::io::Result<String> {
 /// when `inside` is false) holds the pointer so that resting there reveals
 /// the Dock. `mode` is 0 off, 1 soft, 2 firm. Hyprland does it in the
 /// `lume_winanim` plugin (when it is loaded), lume-comp by itself.
-pub async fn set_edge_barrier(enabled: bool, a: f64, b: f64, inside: bool, mode: u8) {
+///
+/// Returns whether the compositor took it. On lume-comp the barrier lasts as
+/// long as this process (`edge_barrier` keeps a connection for it, and sends
+/// it again when lume-comp comes back); the plugin keeps the last one.
+pub async fn set_edge_barrier(barrier: crate::edge_barrier::Barrier) -> bool {
     if is_lume_comp() {
-        let action = WmAction::SetEdgeBarrier { enabled, a, b, inside, mode };
-        if let Err(err) = lume_wm::lume_comp::send_action(action).await {
-            log::warn!("lume-comp edge barrier not set: {err}");
-        }
-        return;
+        return crate::edge_barrier::keep(barrier, Duration::from_secs(2)).await;
     }
-    let _ = request(&edge_barrier_lua(enabled, a, b, inside, mode)).await;
+    let crate::edge_barrier::Barrier { enabled, a, b, inside, mode, .. } = barrier;
+    request(&edge_barrier_lua(enabled, a, b, inside, mode)).await.is_ok()
 }
 
 fn edge_barrier_lua(enabled: bool, a: f64, b: f64, inside: bool, mode: u8) -> String {
