@@ -730,7 +730,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
         // Advance active wheel animation and autohide fade only on frame ticks.
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             let running = state.step_anim(*now, max_offset);
-            trace("frame", 0.0, state.current_offset(max_offset));
+            // The value: how long ago (ms) the redraw's `now` was taken.
+            trace(
+                "frame",
+                Instant::now().saturating_duration_since(*now).as_secs_f32() * 1000.0,
+                state.current_offset(max_offset),
+            );
             if running {
                 shell.request_redraw();
             } else if max_offset > 0.0 && state.interaction.scrollbar_grabbed().is_none() {

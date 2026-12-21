@@ -279,14 +279,20 @@ impl Accel {
 
 /// Puts a motion's frames on the display's refresh grid: the first frame
 /// of a motion is its anchor, every later one counts whole refreshes from
-/// it (never back). A frame drawn twice within one refresh shows one
+/// it (never back). A frame a clean refresh after the one before (the
+/// display's beat) counts from that one and becomes the anchor: the first
+/// frame is often drawn at the wheel event, off the beat, and counting from
+/// it would put the beat on the rounding edge, where a little jitter holds
+/// one frame and doubles the next. A frame drawn twice within one refresh shows one
 /// position; a late one moves on by as many refreshes as it was late. On a
 /// display faster than the refresh it was told ([`set_refresh`]: 60 Hz until
 /// then), frames come quicker than half of it, again and again: then each
 /// stands for its own moment.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FrameGrid {
+    /// A frame on the display's beat, and the moment it stands for.
     anchor: Option<Instant>,
+    anchor_t: Option<Instant>,
     last: Option<Instant>,
     /// When the frame that last moved on to a new refresh was drawn.
     stepped: Option<Instant>,
@@ -304,7 +310,8 @@ impl FrameGrid {
     /// of them is): it stands for the same moment.
     pub fn at(&mut self, now: Instant) -> Instant {
         let p = period();
-        if let Some(prev) = self.prev {
+        let before = self.prev;
+        if let Some(prev) = before {
             let dt = now.saturating_duration_since(prev);
             if dt > Duration::from_millis(2) && dt.as_secs_f64() < p.as_secs_f64() * 0.6 {
                 self.quick = self.quick.saturating_add(1);
@@ -317,27 +324,55 @@ impl FrameGrid {
         if self.quick >= 2 {
             // A faster display: its own frames are the grid.
             let t = self.last.map_or(now, |last| now.max(last));
-            self.anchor = Some(t);
+            self.anchor = Some(now);
+            self.anchor_t = Some(t);
             self.last = Some(t);
             self.stepped = Some(now);
             return t;
         }
-        let Some(anchor) = self.anchor else {
+        let (Some(anchor), Some(anchor_t), Some(last), Some(stepped)) =
+            (self.anchor, self.anchor_t, self.last, self.stepped)
+        else {
             self.anchor = Some(now);
+            self.anchor_t = Some(now);
             self.last = Some(now);
             self.stepped = Some(now);
             return now;
         };
         let p = p.as_secs_f64();
-        if let (Some(last), Some(stepped)) = (self.last, self.stepped)
-            && now.saturating_duration_since(stepped).as_secs_f64() < p / 2.0
+        let since_step = now.saturating_duration_since(stepped).as_secs_f64();
+        // On the beat: whole refreshes after the frame before (give or take
+        // a quarter); count from it, and it is the anchor from now on.
+        if let Some(prev) = before
+            && since_step >= p / 2.0
         {
+            let k = now.saturating_duration_since(prev).as_secs_f64() / p;
+            let n = k.round();
+            if n >= 1.0 && (k - n).abs() < 0.25 {
+                let mut t = last + Duration::from_secs_f64(n * p);
+                // Never more than a refresh off the clock (a display a bit
+                // slower or faster than told).
+                if t.saturating_duration_since(now).as_secs_f64() > p {
+                    t -= Duration::from_secs_f64(p);
+                } else if now.saturating_duration_since(t).as_secs_f64() > p {
+                    t += Duration::from_secs_f64(p);
+                }
+                let t = t.max(last);
+                self.anchor = Some(now);
+                self.anchor_t = Some(t);
+                if t != last {
+                    self.stepped = Some(now);
+                }
+                self.last = Some(t);
+                return t;
+            }
+        }
+        if since_step < p / 2.0 {
             return last;
         }
         let n = (now.saturating_duration_since(anchor).as_secs_f64() / p).round();
-        let t = anchor + Duration::from_secs_f64(n * p);
-        let t = self.last.map_or(t, |last| t.max(last));
-        if self.last != Some(t) {
+        let t = (anchor_t + Duration::from_secs_f64(n * p)).max(last);
+        if t != last {
             self.stepped = Some(now);
         }
         self.last = Some(t);

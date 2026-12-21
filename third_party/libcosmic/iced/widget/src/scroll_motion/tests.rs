@@ -388,3 +388,28 @@ fn feel_out_of_range_is_brought_back() {
     assert_eq!(f.accel_ref, Feel::DEFAULT.accel_ref);
     assert_eq!(Feel { duration: f32::INFINITY, ..Feel::DEFAULT }.clamped().duration, Feel::DEFAULT.duration);
 }
+
+
+#[test]
+fn frames_on_the_beat_after_one_off_it_move_one_refresh_each() {
+    // The dummy (21/12): the first frame drawn at the wheel event, the
+    // display's beat 8.4 ms after it, with a millisecond of jitter. Counted
+    // from the first frame, the beat sat on the rounding edge: one frame
+    // held, the next doubled. Counted from the beat, every frame after the
+    // second moves on one refresh.
+    let base = Instant::now();
+    let p = period().as_secs_f64() * 1000.0;
+    let jitter = [0.9, -0.9, 0.5, -1.0, 0.2, 1.0, -0.6, 0.0, -0.3, 0.8];
+    for off in [8.1, 8.44, 8.7, 3.0, 13.0] {
+        let mut g = FrameGrid::default();
+        let mut times = vec![0.3, off];
+        for k in 1..40 {
+            times.push(off + p * f64::from(k) + jitter[k as usize % jitter.len()]);
+        }
+        let ts: Vec<Instant> = times.iter().map(|&t| g.at(ms(base, t))).collect();
+        for k in 3..ts.len() {
+            let step = ts[k].duration_since(ts[k - 1]).as_secs_f64() * 1000.0;
+            assert!((step - p).abs() < 1e-3, "off {off}: frame {k} stepped {step} ms");
+        }
+    }
+}
