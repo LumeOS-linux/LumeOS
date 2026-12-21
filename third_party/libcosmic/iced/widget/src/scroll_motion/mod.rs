@@ -294,6 +294,8 @@ pub struct FrameGrid {
     prev: Option<Instant>,
     quick: u8,
     quick_dt: Duration,
+    /// The last [`FrameGrid::seen`]: what is shown never goes back.
+    seen: Option<Instant>,
 }
 
 impl FrameGrid {
@@ -344,9 +346,25 @@ impl FrameGrid {
 
     /// When the frame drawn at `now` is seen: its moment on the grid, one
     /// refresh later (on a faster display, one of its own frames later).
+    ///
+    /// Never before the last one. When a faster display is found (its lead,
+    /// one of its frames, is shorter than a refresh) or its frames come
+    /// closer, the lead shrinks: each frame then moves on by at least half
+    /// of its own interval until the shorter lead catches up, so the motion
+    /// slows for a few frames instead of stepping back or standing still.
     pub fn seen(&mut self, now: Instant) -> Instant {
+        let before = self.prev;
         let t = self.at(now);
-        t + if self.quick >= 2 { self.quick_dt } else { period() }
+        let quick = self.quick >= 2;
+        let mut s = t + if quick { self.quick_dt } else { period() };
+        if let Some(last) = self.seen {
+            // Drawn again at the same moment (no time passed): the same.
+            let moved_on = before.is_some_and(|b| now.saturating_duration_since(b) > Duration::from_millis(2));
+            let floor = if quick && moved_on { last + self.quick_dt / 2 } else { last };
+            s = s.max(floor);
+        }
+        self.seen = Some(s);
+        s
     }
 
     /// The next frame starts a motion.

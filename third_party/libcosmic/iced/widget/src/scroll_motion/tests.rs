@@ -210,21 +210,73 @@ fn a_shrinking_content_ends_the_glide_and_keeps_the_notches() {
     assert_eq!(g.destination(), Some(160.0));
 }
 
-#[test]
-fn a_faster_display_is_not_held_to_60_hz() {
-    // 120 Hz, never told: every frame moves on.
+/// The positions a 5-notch glide shows on frames drawn at `times` (ms).
+fn glide_on(times: &[f64]) -> Vec<f32> {
     let feel = Feel { accel: false, ..Feel::DEFAULT };
     let base = Instant::now();
     let mut g = Glide::default();
     let _ = g.wheel_with(5.0, base, 0.0, 1e5, &feel);
-    let mut last = -1.0;
-    for k in 0..20 {
-        let p = g.frame(ms(base, 0.5 + 8.333 * f64::from(k)), 1e5).unwrap();
-        if k >= 3 {
-            assert!(p > last, "frame {k} held at {p}");
+    let mut out = Vec::new();
+    for &t in times {
+        match g.frame(ms(base, t), 1e5) {
+            Some(p) => out.push(p),
+            None => break,
         }
-        last = p;
     }
+    out
+}
+
+/// Never back, from the first frame; and it gets there.
+fn never_back(name: &str, ps: &[f32]) {
+    for (k, w) in ps.windows(2).enumerate() {
+        assert!(w[1] >= w[0], "{name}: frame {} went back from {} to {}", k + 1, w[0], w[1]);
+    }
+    assert!((ps.last().copied().unwrap_or(0.0) - 200.0).abs() < 1e-3, "{name}: ended at {:?}", ps.last());
+}
+
+#[test]
+fn a_faster_display_is_not_held_to_60_hz() {
+    let every = |dt: f64, n: usize| (0..n).map(|k| 0.5 + dt * k as f64).collect::<Vec<_>>();
+    // 120 and 240 Hz, never told: never back, and once it has found the
+    // display, every frame moves on.
+    for (name, dt) in [("120 Hz", 8.333), ("240 Hz", 1000.0 / 240.0), ("144 Hz", 1000.0 / 144.0)] {
+        let ps = glide_on(&every(dt, 120));
+        never_back(name, &ps);
+        for k in 4..ps.len() {
+            if ps[k] < 199.0 {
+                assert!(ps[k] > ps[k - 1], "{name}: frame {k} held at {}", ps[k]);
+            }
+        }
+    }
+    // 120 Hz with a little jitter, and a frame that comes early.
+    let mut times = vec![0.5, 9.5, 18.5, 21.5];
+    let jitter = [0.7, -0.7, 0.3, -0.4, 0.0, 0.6];
+    for k in 0..60 {
+        times.push(21.5 + 8.333 * f64::from(k + 1) + jitter[k as usize % jitter.len()]);
+    }
+    never_back("120 Hz with jitter", &glide_on(&times));
+    // 60 Hz with frames bunched in one refresh (two or three of them).
+    let mut times = vec![0.5, 4.5, 8.5];
+    for k in 1..30 {
+        let t = 0.5 + 16.667 * f64::from(k);
+        times.push(t);
+        if k % 3 == 0 {
+            times.push(t + 4.0);
+            times.push(t + 8.0);
+        }
+    }
+    never_back("60 Hz bunched", &glide_on(&times));
+}
+
+#[test]
+fn a_frame_drawn_twice_at_one_moment_shows_the_same() {
+    let base = Instant::now();
+    let mut g = FrameGrid::default();
+    for k in 0..6 {
+        let _ = g.seen(ms(base, 4.167 * f64::from(k)));
+    }
+    let a = g.seen(ms(base, 25.0));
+    assert_eq!(g.seen(ms(base, 25.0)), a);
 }
 
 #[test]
