@@ -716,6 +716,57 @@ pub fn material_card(w: f64, h: f64, p: &Params, m: &Material) -> String {
     document(ww, hh, &defs, &body)
 }
 
+/// The deeper shadow of a widget picked up (macOS's): this far down, this
+/// soft, this dark on the light glass and on the dark one. It fits in
+/// [`MARGIN`]: at the margin's edge its tail is 2 % of it, under 2/255.
+pub const LIFT_Y: f64 = 14.0;
+pub const LIFT_BLUR: f64 = 26.0;
+pub const LIFT_A: f64 = 0.14;
+pub const LIFT_A_DARK: f64 = 0.30;
+
+/// What a widget picked up adds to its card's shadow, in the card's
+/// document (`w + 2 MARGIN` by `h + 2 MARGIN`): kept outside the card, so
+/// that the glass is not darker for it. Shown more or less opaque while it
+/// rises and settles.
+pub fn lift_shadow(w: f64, h: f64, p: &Params, dark: bool) -> String {
+    let (ww, hh) = (w + 2.0 * MARGIN, h + 2.0 * MARGIN);
+    let path = squircle(w, h, p.radius, p.smooth, 0.0);
+    let defs = format!(
+        "<mask id=\"o\" maskUnits=\"userSpaceOnUse\" x=\"{x}\" y=\"{x}\" width=\"{ww}\" height=\"{hh}\">\
+         <rect x=\"{x}\" y=\"{x}\" width=\"{ww}\" height=\"{hh}\" fill=\"#ffffff\"/><path d=\"{path}\" fill=\"#000000\"/></mask>\
+         <filter id=\"l\" x=\"-50%\" y=\"-50%\" width=\"200%\" height=\"200%\"><feGaussianBlur stdDeviation=\"{}\"/></filter>",
+        n2(LIFT_BLUR / 2.0),
+        x = -MARGIN,
+    );
+    let body = format!(
+        "<g mask=\"url(#o)\"><path d=\"{path}\" fill=\"#000000\" fill-opacity=\"{}\" transform=\"translate(0 {})\" filter=\"url(#l)\"/></g>",
+        n2(if dark { LIFT_A_DARK } else { LIFT_A }),
+        n2(LIFT_Y),
+    );
+    document(ww, hh, &defs, &body)
+}
+
+/// Around the outline of where a dragged widget lands, logical px.
+pub const OUTLINE_PAD: f64 = 2.0;
+/// Its line: this wide, white this opaque (macOS's, light on any wallpaper).
+pub const OUTLINE_W: f64 = 2.0;
+pub const OUTLINE_A: f64 = 0.6;
+
+/// The outline of where a dragged widget lands: the card's own shape, a
+/// light line just inside it, in a document `OUTLINE_PAD` larger than the
+/// card on every side.
+pub fn outline(w: f64, h: f64, p: &Params) -> String {
+    let (ww, hh) = (w + 2.0 * OUTLINE_PAD, h + 2.0 * OUTLINE_PAD);
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{ww}\" height=\"{hh}\" viewBox=\"0 0 {ww} {hh}\">\
+         <g transform=\"translate({OUTLINE_PAD} {OUTLINE_PAD})\"><path d=\"{}\" fill=\"none\" stroke=\"#ffffff\" stroke-opacity=\"{}\" \
+         stroke-width=\"{}\"/></g></svg>",
+        squircle(w, h, p.radius, p.smooth, OUTLINE_W / 2.0),
+        n2(OUTLINE_A),
+        n2(OUTLINE_W),
+    )
+}
+
 fn document(w: f64, h: f64, defs: &str, body: &str) -> String {
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\"><defs>{defs}</defs>\
