@@ -525,37 +525,24 @@ async fn handle_client(
         return Ok(());
     }
 
-    // Cancel any previous active session cleanly before connecting to sidecar.sock
-    // (lume-comp accepts only one client on sidecar.sock at a time).
-    let session_stop = Arc::new(AtomicBool::new(false));
-    let stop_notify = Arc::new(Notify::new());
-    {
-        let mut guard = active_cancel.lock().await;
-        if let Some((prev_stop, prev_notify)) =
-            guard.replace((session_stop.clone(), stop_notify.clone()))
-        {
-            let was_stopped = prev_stop.swap(true, Ordering::Relaxed);
-            prev_notify.notify_waiters();
-            drop(guard);
-            if !was_stopped {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-        }
-    }
-
     // How this device may come (cable, Wi-Fi, automatic): the last choice made, here or on it.
+    // Checked before the session that is on is touched: a connection the wrong way is refused
+    // and leaves it alone.
     let transport = settle_transport(&hello);
     let came = crate::transport::transport_of_peer(peer.ip());
-    if let Some(why) = transport.and_then(|c| crate::transport::refusal(c.transport, came)) {
-        warn!(%peer, device = %hello.device_name, "{why}");
-        let mut reject = refusal(String::new(), why);
-        reject.transport = transport;
-        if let Ok(raw) = serde_json::to_vec(&reject) {
-            let _ = writer.write_frame(FrameType::ServerHello, 0, &raw).await;
-            let _ = writer.flush().await;
+    let (session_stop, stop_notify) = match take_over(transport, came, &active_cancel).await {
+        Ok(session) => session,
+        Err(why) => {
+            warn!(%peer, device = %hello.device_name, "{why}");
+            let mut reject = refusal(String::new(), why);
+            reject.transport = transport;
+            if let Ok(raw) = serde_json::to_vec(&reject) {
+                let _ = writer.write_frame(FrameType::ServerHello, 0, &raw).await;
+                let _ = writer.flush().await;
+            }
+            return Err(why.into());
         }
-        return Err(why.into());
-    }
+    };
 
     // Either side may be the long one: a tablet held upright is 1600x2560.
     let req_w = hello.width.clamp(480, 3840) & !1;
@@ -1616,10 +1603,40 @@ fn remember_size(width: u32, height: u32, scale: f32) {
     }
 }
 
+/// Takes the place of the session that is on, if a connection that came `came` may have it
+/// under `transport` (the choice that holds for its device): that one is stopped, given a moment
+/// to let go of `sidecar.sock` (lume-comp takes one client at a time), and this one is the one
+/// to stop next. Refused, nothing is touched: the session on goes on.
+async fn take_over(
+    transport: Option<crate::transport::TransportChoice>,
+    came: crate::transport::Transport,
+    active_cancel: &ActiveCancelSlot,
+) -> Result<(Arc<AtomicBool>, Arc<Notify>), &'static str> {
+    if let Some(why) = transport.and_then(|c| crate::transport::refusal(c.transport, came)) {
+        return Err(why);
+    }
+    let session_stop = Arc::new(AtomicBool::new(false));
+    let stop_notify = Arc::new(Notify::new());
+    let mut guard = active_cancel.lock().await;
+    if let Some((prev_stop, prev_notify)) = guard.replace((session_stop.clone(), stop_notify.clone())) {
+        let was_stopped = prev_stop.swap(true, Ordering::Relaxed);
+        prev_notify.notify_waiters();
+        drop(guard);
+        if !was_stopped {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+    Ok((session_stop, stop_notify))
+}
+
 /// The choice of how `hello`'s device comes that holds: the newer of the PC's (`sidecar.json`)
 /// and the device's, kept in `sidecar.json` when the device's is newer (see `transport`).
 fn settle_transport(hello: &ClientHello) -> Option<crate::transport::TransportChoice> {
     use crate::transport::{kept_choice, settle, with_choice};
+    if hello.device_id.trim().is_empty() {
+        // No device to keep it under: only what the hello says, nothing written.
+        return hello.transport;
+    }
     let path = crate::lumecomp::sidecar_config_path();
     let kept = path
         .as_ref()
@@ -2189,5 +2206,32 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(left.len(), 1, "no temporary file left behind: {left:?}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// R-F62b: a connection refused for coming the other way (Wi-Fi, the device set to the
+    /// cable) leaves the session that is on alone; one that may come takes its place.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_the_wrong_way_leaves_the_session_on_alone() {
+        use crate::transport::{Transport, TransportChoice};
+        let on_stop = Arc::new(AtomicBool::new(false));
+        let on_notify = Arc::new(Notify::new());
+        let slot: ActiveCancelSlot = Arc::new(Mutex::new(Some((on_stop.clone(), on_notify.clone()))));
+        let cable = Some(TransportChoice { transport: Transport::Usb, changed_at_ms: 5 });
+
+        let refused = take_over(cable, Transport::Wifi, &slot).await;
+        assert!(refused.is_err(), "refused over Wi-Fi");
+        assert!(!on_stop.load(Ordering::Relaxed), "the session on was not stopped");
+        let kept = slot.lock().await.as_ref().map(|(stop, _)| Arc::ptr_eq(stop, &on_stop));
+        assert_eq!(kept, Some(true), "still the one to stop next");
+
+        let (taken, _) = take_over(cable, Transport::Usb, &slot).await.expect("by the cable");
+        assert!(on_stop.load(Ordering::Relaxed), "the one before is stopped");
+        let now = slot.lock().await.as_ref().map(|(stop, _)| Arc::ptr_eq(stop, &taken));
+        assert_eq!(now, Some(true), "the new one is the one to stop next");
+
+        // No choice (an app of before) or automatic: any way takes the place.
+        assert!(take_over(None, Transport::Wifi, &slot).await.is_ok());
+        let auto = Some(TransportChoice { transport: Transport::Auto, changed_at_ms: 9 });
+        assert!(take_over(auto, Transport::Wifi, &slot).await.is_ok());
     }
 }

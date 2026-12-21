@@ -421,7 +421,9 @@ private fun ConnectTab(app: LumeApp, p: LumePalette, title: String, subtitle: St
     var headsetMsg by remember { mutableStateOf<String?>(null) }
     var sidecarMode by remember { mutableStateOf("extend") }
     var sidecarPlacement by remember { mutableStateOf("right") }
-    var sidecarTransport by remember { mutableStateOf(SidecarTransport.load(context).choice) }
+    // The choice kept on the tablet, also one the host sent back while this screen was behind.
+    remember { SidecarTransport.load(context) }
+    val sidecarTransport by SidecarTransport.state.collectAsState()
 
     LazyColumn(
         contentPadding = PaddingValues(top = 46.dp, bottom = 112.dp, start = 16.dp, end = 16.dp),
@@ -530,11 +532,9 @@ private fun ConnectTab(app: LumeApp, p: LumePalette, title: String, subtitle: St
                 SoberSegmentedControl(
                     p = p,
                     options = SidecarTransport.Choice.entries.map { it.key to it.label },
-                    selectedKey = sidecarTransport.key,
+                    selectedKey = sidecarTransport.choice.key,
                     onSelect = { key ->
-                        SidecarTransport.Choice.of(key)?.let {
-                            sidecarTransport = SidecarTransport.choose(context, it).choice
-                        }
+                        SidecarTransport.Choice.of(key)?.let { SidecarTransport.choose(context, it) }
                     }
                 )
                 Spacer(Modifier.height(10.dp))

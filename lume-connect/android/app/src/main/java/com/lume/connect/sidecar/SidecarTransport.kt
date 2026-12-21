@@ -2,14 +2,17 @@ package com.lume.connect.sidecar
 
 import android.content.Context
 import android.content.SharedPreferences
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 
 /**
  * How this tablet reaches the Sidecar: by cable only (USB, `adb reverse`), by Wi-Fi only (LAN or
  * Tailscale) or by whichever answers first. Chosen here or in the desktop's Settings, for this
  * device: the hello carries the choice and when it was made, the host keeps the newer one per
- * device (`sidecar.json`, `transport.<device_id>`) and sends it back, and the app takes it when it
- * is newer than its own.
+ * device (`sidecar.json`, `transport.<device_id>`) and sends it back, and the app takes it unless
+ * its own is newer: on a tie the desktop's holds, as on the host (`transport.rs`, `settle`).
  */
 object SidecarTransport {
     private const val PREFS = "lume_sidecar_transport"
@@ -36,6 +39,11 @@ object SidecarTransport {
     @Volatile
     private var latest: Kept? = null
 
+    private val _state = MutableStateFlow(DEFAULT)
+
+    /** The choice in force, for a screen to show (also one taken from the host meanwhile). */
+    val state: StateFlow<Kept> = _state.asStateFlow()
+
     @Volatile
     private var prefs: SharedPreferences? = null
 
@@ -52,8 +60,11 @@ object SidecarTransport {
         Choice.WIFI -> hosts.filter { it != SidecarTargets.USB_HOST }
     }
 
-    /** Whether [theirs] should replace [mine]: only a newer choice does, so a tie keeps this one. */
-    fun isNewer(theirs: Kept, mine: Kept): Boolean = theirs.changedAtMs > mine.changedAtMs
+    /**
+     * Whether the host's choice [theirs] holds over this app's [mine]: unless this one is newer.
+     * On a tie (the same time, or both never chosen, 0) the desktop's holds, as on the host.
+     */
+    fun hostHolds(theirs: Kept, mine: Kept): Boolean = theirs.changedAtMs >= mine.changedAtMs
 
     /** The choice in force, from memory (see [load] for after a restart). */
     fun current(): Kept = latest ?: DEFAULT
@@ -64,6 +75,7 @@ object SidecarTransport {
         latest?.let { return it }
         val kept = Choice.of(p.getString(KEY_CHOICE, null))?.let { Kept(it, p.getLong(KEY_AT, 0L)) } ?: DEFAULT
         latest = kept
+        _state.value = kept
         return kept
     }
 
@@ -76,19 +88,20 @@ object SidecarTransport {
     }
 
     /**
-     * The host answered with the choice it holds for this device: taken when newer than this one.
-     * True when it changed what this app does.
+     * The host answered with the choice it holds for this device: taken unless this one is newer
+     * ([hostHolds]). True when it changed what this app does.
      */
     fun adopt(theirs: Kept?): Boolean {
         theirs ?: return false
         val mine = current()
-        if (!isNewer(theirs, mine)) return false
+        if (!hostHolds(theirs, mine) || theirs == mine) return false
         store(theirs)
         return theirs.choice != mine.choice
     }
 
     private fun store(kept: Kept) {
         latest = kept
+        _state.value = kept
         prefs?.edit()?.putString(KEY_CHOICE, kept.choice.key)?.putLong(KEY_AT, kept.changedAtMs)?.apply()
     }
 }

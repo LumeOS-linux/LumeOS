@@ -47,10 +47,25 @@ class SidecarTransportTest {
     }
 
     @Test
-    fun onlyANewerChoiceReplacesThisOne() {
+    fun theHostHoldsUnlessThisChoiceIsNewer() {
         val mine = SidecarTransport.Kept(SidecarTransport.Choice.WIFI, 10)
-        assertTrue(SidecarTransport.isNewer(SidecarTransport.Kept(SidecarTransport.Choice.USB, 11), mine))
-        assertFalse(SidecarTransport.isNewer(SidecarTransport.Kept(SidecarTransport.Choice.USB, 10), mine))
-        assertFalse(SidecarTransport.isNewer(SidecarTransport.Kept(SidecarTransport.Choice.USB, 9), mine))
+        assertTrue(SidecarTransport.hostHolds(SidecarTransport.Kept(SidecarTransport.Choice.USB, 11), mine))
+        assertFalse(SidecarTransport.hostHolds(SidecarTransport.Kept(SidecarTransport.Choice.USB, 9), mine))
+        // A tie goes to the desktop, as on the host (transport.rs, settle).
+        assertTrue(SidecarTransport.hostHolds(SidecarTransport.Kept(SidecarTransport.Choice.USB, 10), mine))
+    }
+
+    @Test
+    fun aChoiceOfTheDesktopWithoutATimeIsTakenWhenNoneWasMadeHere() {
+        // sidecar.json without changed_at_ms (0) against this app never chosen (automatic at 0):
+        // the host refuses the other way and sends its choice; the app takes it and tries again.
+        val never = SidecarTransport.current()
+        assertEquals(SidecarTransport.Kept(SidecarTransport.Choice.AUTO, 0), never)
+        val desktop = SidecarTransport.parse(JSONObject("""{"transport":"usb"}"""))!!
+        assertTrue(SidecarTransport.hostHolds(desktop, never))
+        assertTrue("it changes what the app dials", SidecarTransport.adopt(desktop))
+        assertEquals(desktop, SidecarTransport.current())
+        assertEquals("a screen showing the choice sees it", desktop, SidecarTransport.state.value)
+        assertFalse("the same again changes nothing", SidecarTransport.adopt(desktop))
     }
 }
