@@ -5842,12 +5842,15 @@ dependencies = [
 name = "lume-settings-core"
 version = "0.1.0"
 dependencies = [
+ "cosmic-config",
  "futures-util",
  "image",
  "inotify",
  "libc",
  "log",
  "lume-wm",
+ "ron",
+ "serde",
  "serde_json",
  "tokio",
  "toml_edit 0.22.27",
@@ -7214,6 +7217,7 @@ dependencies = [
  "libcosmic",
  "log",
  "lume-ui",
+ "lume-wm",
  "plume-core",
  "pulldown-cmark",
  "serde",
@@ -7240,6 +7244,7 @@ dependencies = [
  "image",
  "log",
  "lume-shell-core",
+ "lume-wm",
  "plume-core",
  "reqwest",
  "serde",
