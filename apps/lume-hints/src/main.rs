@@ -1002,13 +1002,39 @@ fn run_bench_a11y(on_demand: bool) {
                 first_batch_ms = Some(t_query.elapsed().as_millis() as u64);
             }
             total_elements += snap.elements.len();
+            let mut roles: HashMap<&str, usize> = HashMap::new();
+            for el in &snap.elements {
+                *roles.entry(el.role).or_default() += 1;
+            }
+            // `LUME_HINTS_DUMP=1`: every target, to compare runs element by element.
+            let dump = env::var_os("LUME_HINTS_DUMP").map(|_| {
+                snap.elements
+                    .iter()
+                    .map(|e| {
+                        serde_json::json!([
+                            e.role,
+                            e.name.chars().take(40).collect::<String>(),
+                            e.rect.x.round(),
+                            e.rect.y.round(),
+                            e.rect.w.round(),
+                            e.rect.h.round(),
+                            e.offscreen,
+                        ])
+                    })
+                    .collect::<Vec<_>>()
+            });
             windows.push(serde_json::json!({
                 "window_id": snap.window_id,
                 "app_id": snap.app_id,
                 "focused": snap.focused,
                 "elements": snap.elements.len(),
                 "build_ms": snap.build_ms,
+                "media_ms": (snap.media_ms * 100.0).round() / 100.0,
+                "media_found": snap.media_count,
+                "media_gave_up": snap.media_gave_up,
+                "roles": roles,
                 "note": snap.note,
+                "dump": dump,
             }));
         }
         let _ = q_handle.await;

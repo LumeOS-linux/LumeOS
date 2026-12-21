@@ -19,6 +19,12 @@ pub const HINT_PILL_W: f32 = 24.0;
 pub const HINT_PILL_H: f32 = 17.0;
 pub const HINT_PILL_GAP: f32 = 4.0;
 const SCREEN_PAD: f32 = 4.0;
+/// Targets at least this big (thumbnails, image links) carry their pill inside, at the top-left
+/// corner, instead of claiming the crowded space around them. Tall enough to skip text links
+/// that wrap to three lines; YouTube's smallest thumbnails (sidebar) are 168×94.
+const INSIDE_MIN_W: f32 = 120.0;
+const INSIDE_MIN_H: f32 = 80.0;
+const INSIDE_PAD: f32 = 6.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlacedPill {
@@ -152,6 +158,29 @@ pub fn layout_hint_pills(
         let (tcx, tcy) = tbox.center();
 
         let mut candidates: Vec<(f32, f32)> = Vec::with_capacity(48);
+        let inside = target.source != TargetSource::Ssd
+            && tbox.w >= INSIDE_MIN_W
+            && tbox.h >= INSIDE_MIN_H;
+        // Where the pill wants to be: the top-left corner inside a big target, else its center.
+        let (want_x, want_y) = if inside {
+            (
+                tbox.x + INSIDE_PAD + HINT_PILL_W * 0.5,
+                tbox.y + INSIDE_PAD + HINT_PILL_H * 0.5,
+            )
+        } else {
+            (tcx, tcy)
+        };
+        if inside {
+            let (x0, y0) = (tbox.x + INSIDE_PAD, tbox.y + INSIDE_PAD);
+            let col_step = HINT_PILL_W + HINT_PILL_GAP;
+            let row_step = HINT_PILL_H + HINT_PILL_GAP;
+            for row in 0..3 {
+                for col in 0..4 {
+                    candidates.push((x0 + col as f32 * col_step, y0 + row as f32 * row_step));
+                }
+            }
+            candidates.push((tcx - HINT_PILL_W * 0.5, tcy - HINT_PILL_H * 0.5));
+        }
         if target.source == TargetSource::Ssd && target.kind == "menu" {
             // Place in the open titlebar space immediately to the left of the menu chevron.
             candidates.push((tbox.x - HINT_PILL_W - 4.0, tbox.y + (tbox.h - HINT_PILL_H) * 0.5));
@@ -215,7 +244,7 @@ pub fn layout_hint_pills(
             let mut cost = 0.0f32;
             // Heavy penalty for overlapping own target rectangle.
             let self_ov = cand.overlap_area(&tbox);
-            if self_ov > 0.0 {
+            if self_ov > 0.0 && !inside {
                 cost += 10_000.0 + self_ov * 10.0;
             }
             // Penalty for covering neighbouring interactive targets, scaled by the fraction
@@ -241,7 +270,7 @@ pub fn layout_hint_pills(
             let (ccx, ccy) = cand.center();
             let (nx, ny) = tbox.nearest_point_to(ccx, ccy);
             let dist = ((ccx - nx).powi(2) + (ccy - ny).powi(2)).sqrt();
-            let center_dist = ((ccx - tcx).powi(2) + (ccy - tcy).powi(2)).sqrt();
+            let center_dist = ((ccx - want_x).powi(2) + (ccy - want_y).powi(2)).sqrt();
             cost + dist * 2.0 + center_dist * 0.25
         };
 
@@ -817,6 +846,68 @@ mod tests {
         assert!(!s.contains("ms"));
         assert!(!s.contains("a11y"));
         assert!(!s.contains("open"));
+    }
+
+    #[test]
+    fn big_target_pill_sits_inside_top_left_without_covering_its_small_child() {
+        use lume_a11y::Rect;
+
+        let mk = |code: [char; 2], x: f64, y: f64, w: f64, h: f64, kind: &str| HintTarget {
+            code,
+            rect: Rect { x, y, w, h },
+            focused_window: true,
+            source: TargetSource::A11y,
+            kind: kind.to_string(),
+        };
+        // A thumbnail, the duration badge inside it, the title below and the chips above.
+        let targets = vec![
+            mk(['a', 'a'], 221.0, 215.0, 80.0, 46.0, "button"),
+            mk(['a', 's'], 221.0, 315.0, 565.0, 317.0, "media"),
+            mk(['a', 'd'], 700.0, 596.0, 78.0, 28.0, "link"),
+            mk(['a', 'f'], 285.0, 650.0, 445.0, 64.0, "link"),
+        ];
+        let placed = layout_hint_pills(&targets, 0.0, 0.0, Size::new(1280.0, 900.0), None);
+        let thumb = placed.iter().find(|p| p.target_index == 1).unwrap();
+        assert!((thumb.x - (221.0 + INSIDE_PAD)).abs() < 0.01, "{thumb:?}");
+        assert!((thumb.y - (315.0 + INSIDE_PAD)).abs() < 0.01, "{thumb:?}");
+        assert!(thumb.anchor.is_none());
+        let badge = BoxF { x: 700.0, y: 596.0, w: 78.0, h: 28.0 };
+        for p in &placed {
+            let b = BoxF { x: p.x, y: p.y, w: p.w, h: p.h };
+            if p.target_index != 2 {
+                assert!(b.overlap_area(&badge) == 0.0, "pill {p:?} covers the badge");
+            }
+            for q in &placed {
+                let c = BoxF { x: q.x, y: q.y, w: q.w, h: q.h };
+                if q.target_index != p.target_index {
+                    assert!(!b.intersects(&c, HINT_PILL_GAP - 0.01));
+                }
+            }
+        }
+        // Small targets still carry their pill outside.
+        let title = placed.iter().find(|p| p.target_index == 3).unwrap();
+        let tb = BoxF { x: title.x, y: title.y, w: title.w, h: title.h };
+        assert!(tb.overlap_area(&BoxF { x: 285.0, y: 650.0, w: 445.0, h: 64.0 }) == 0.0);
+    }
+
+    #[test]
+    fn big_target_pill_steps_aside_from_a_child_in_its_top_left_corner() {
+        use lume_a11y::Rect;
+
+        let mk = |code: [char; 2], x: f64, y: f64, w: f64, h: f64| HintTarget {
+            code,
+            rect: Rect { x, y, w, h },
+            focused_window: true,
+            source: TargetSource::A11y,
+            kind: "link".to_string(),
+        };
+        // An image link with a small "live" button in its top-left corner.
+        let targets = vec![mk(['a', 'a'], 200.0, 300.0, 400.0, 225.0), mk(['a', 's'], 204.0, 304.0, 44.0, 22.0)];
+        let placed = layout_hint_pills(&targets, 0.0, 0.0, Size::new(1280.0, 900.0), None);
+        let big = placed.iter().find(|p| p.target_index == 0).unwrap();
+        let b = BoxF { x: big.x, y: big.y, w: big.w, h: big.h };
+        assert!(b.overlap_area(&BoxF { x: 204.0, y: 304.0, w: 44.0, h: 22.0 }) == 0.0, "{big:?}");
+        assert!(b.overlap_area(&BoxF { x: 200.0, y: 300.0, w: 400.0, h: 225.0 }) > 0.0, "{big:?}");
     }
 
     #[test]
