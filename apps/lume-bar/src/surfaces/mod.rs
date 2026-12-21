@@ -204,15 +204,11 @@ pub trait Surface: Default + 'static {
     fn on_open(&mut self, _shared: &Shared, _screen: &Screen) -> Task<Self::Msg> {
         Task::none()
     }
-    /// Called as it starts closing.
+    /// Called as it starts closing. It returns no task on purpose: the host
+    /// chains what makes and measures layers, and anything returned here
+    /// would sit in front of them. Work that waits (releasing caches a while
+    /// after closing) is a subscription: see [`idle_timer`] (F48).
     fn on_close(&mut self) {}
-    /// Called as it starts closing when the surface needs to schedule deferred
-    /// work (e.g. releasing caches after an idle grace window). Defaults to
-    /// calling [`Self::on_close`] and returning `Task::none()`.
-    fn on_close_task(&mut self) -> Task<Self::Msg> {
-        self.on_close();
-        Task::none()
-    }
     fn update(&mut self, msg: Self::Msg, cx: &mut Cx<'_, '_>) -> Task<Self::Msg>;
     /// The card's content (the host draws the card around it).
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Self::Msg>;
@@ -769,6 +765,23 @@ fn chain(tasks: Vec<Task<Message>>) -> Task<Message> {
     tasks.into_iter().fold(Task::none(), Task::chain)
 }
 
+/// `msg(epoch)` once `after` has passed, as a subscription: it runs beside
+/// every task, so nothing that makes or measures a layer can wait for it. As a
+/// closing task it once held a new popover's layer back 180 s, long enough to
+/// be destroyed before it was made and come up later with nobody to own it
+/// (F48). A new epoch replaces the old timer; none drops it.
+pub fn idle_timer<M>(epoch: u64, after: Duration, msg: fn(u64) -> M) -> Subscription<M>
+where
+    M: Send + 'static,
+{
+    Subscription::run_with((epoch, after, msg), |&(epoch, after, msg)| {
+        cosmic::iced::futures::stream::once(async move {
+            tokio::time::sleep(after).await;
+            msg(epoch)
+        })
+    })
+}
+
 impl<S: Surface> Slot<S> {
     fn new(name: &'static str, wrap: fn(S::Msg) -> SurfaceMsg) -> Self {
         Slot { surface: S::default(), host: Host::default(), name, wrap }
@@ -845,7 +858,7 @@ trait AnySlot {
     fn warmed(&mut self, shared: &Shared) -> Task<Message>;
     fn opened(&mut self, shared: &Shared, screen: &Screen) -> Task<Message>;
     fn ipc(&self, verb: &str, arg: &str) -> Option<Event>;
-    fn closing(&mut self) -> Task<Message>;
+    fn closing(&mut self);
 }
 
 impl<S: Surface> AnySlot for Slot<S> {
@@ -971,8 +984,8 @@ impl<S: Surface> AnySlot for Slot<S> {
         let wrap = self.wrap;
         self.surface.ipc(verb, arg).map(|m| Event::Msg(wrap(m)))
     }
-    fn closing(&mut self) -> Task<Message> {
-        lift(self.surface.on_close_task(), self.wrap)
+    fn closing(&mut self) {
+        self.surface.on_close();
     }
 }
 
@@ -1173,11 +1186,10 @@ impl Registry {
                 }
             }
         }
-        tasks.push(self.scrim_release());
-        if let Some(epoch) = self.press.scrims.take() {
-            tasks.push(self.scrim_park(epoch));
-        }
-        chain(tasks)
+        // The release waits out its grace: beside the rest, not before it.
+        let release = self.scrim_release();
+        let park = self.press.scrims.take().map_or_else(Task::none, |epoch| self.scrim_park(epoch));
+        Task::batch([chain(tasks), release, park])
     }
 
     /// Whether a piece runs here (None: the bar's own, always).
@@ -1272,10 +1284,11 @@ impl Registry {
                             .filter(|s| s.host().is_open() && !self.live(s.piece()))
                             .map(|s| s.name())
                             .collect();
-                        handback = chain(gone.into_iter().map(|n| self.close(n)).collect());
+                        // Each one's exit beside the others', none waiting.
+                        handback = Task::batch(gone.into_iter().map(|n| self.close(n)).collect::<Vec<_>>());
                     }
                     let open = self.open_names();
-                    return handback.chain(self.overlays.services(changed, shared, open));
+                    return Task::batch([handback, self.overlays.services(changed, shared, open)]);
                 }
                 let open = self.open_names();
                 let (task, affected_overlays) = self.overlays.services_scoped(changed, shared, open);
@@ -1330,7 +1343,8 @@ impl Registry {
                     Task::none()
                 };
                 let sent = Task::batch(fx.outbox.into_iter().map(|m| Task::done(cosmic::Action::App(m))).collect::<Vec<_>>());
-                Task::batch([task, close, measure, keyboard, open]).chain(sent)
+                // What it sends follows its own task, not its exit.
+                Task::batch([task.chain(sent), close, measure, keyboard, open])
             }
             Event::Placed(gen_id, name, seg, bar, under) => {
                 if gen_id != self.place_gen {
@@ -1361,11 +1375,13 @@ impl Registry {
                     self.press.epoch += 1;
                 }
                 let epoch = self.press.epoch;
+                // The press times out from now, not after the exits.
                 let close_task = self.close_all_smooth(shared);
-                close_task.chain(
+                Task::batch([
+                    close_task,
                     cosmic::iced::Task::future(tokio::time::sleep(PRESS_TIMEOUT))
                         .map(move |()| cosmic::Action::App(Message::Surfaces(Event::PressTimeout(epoch)))),
-                )
+                ])
             }
             Event::ScrimIdle(epoch) => {
                 self.reach = Reach::Nothing;
@@ -1541,14 +1557,22 @@ impl Registry {
 
         let modal = slot.modal();
         let dissolve = dissolve_ms(name, slot.placement(), modal, slot.menu());
+        // What makes and measures its layers and scrims is chained, so only
+        // what answers at once may go in `tasks`: anything that waits (a
+        // motion, a timer) goes beside it, in `motions`. Chained first, the
+        // Notification Center's 180 s cache timer held the new layer back that
+        // long; closed meanwhile, the popover was destroyed before it was made,
+        // and its layer came up later with nobody to own it: invisible, taking
+        // every click over its 300 px (F48).
         let mut tasks: Vec<Task<Message>> = Vec::new();
+        let mut keys: Vec<Task<Message>> = Vec::new();
         let mut parked = Vec::new();
         let mut replaced = Vec::new();
         for s in self.slots_mut() {
             if modal && s.modal() && s.name() != name && (s.host().reveal.is_some() || s.host().popover_anim.is_some()) {
                 let was_open = s.host().is_open();
                 if was_open {
-                    tasks.push(s.closing());
+                    s.closing();
                 }
                 s.host_mut().reveal = None;
                 // It stays as it is until the new one is on screen: taken
@@ -1558,6 +1582,13 @@ impl Registry {
                 {
                     anim.start_close(Instant::now());
                     replaced.push((s.name(), anim.close_gen));
+                    // It stays on screen a frame more, but what is typed is
+                    // for the new one already (as `close` does).
+                    if let Some(id) = s.host().id()
+                        && !matches!(s.keyboard(), KeyboardInteractivity::None)
+                    {
+                        keys.push(set_keyboard_interactivity(id, KeyboardInteractivity::None));
+                    }
                     continue;
                 }
                 s.host_mut().popover_anim = None;
@@ -1658,8 +1689,9 @@ impl Registry {
             motions.push(gone_after(seen, REPLACED_MAX, replaced));
         }
         let opened = slot.opened(shared, &screen);
+        // Beside: with a button held it is a motion, which waits.
         for n in parked {
-            tasks.push(self.unmap_when_up(n));
+            motions.push(self.unmap_when_up(n));
         }
         if modal {
             let bar_name = env.bar.as_ref().map(|(n, _)| n.as_str());
@@ -1668,6 +1700,7 @@ impl Registry {
         let measure = if name == "island" { Task::none() } else { self.measure_soon(name) };
         motions.push(chain(tasks).chain(measure));
         motions.push(opened);
+        motions.extend(keys);
         Task::batch(motions)
     }
 
@@ -1678,7 +1711,9 @@ impl Registry {
         if s.host().reveal.is_none() {
             return Task::none();
         }
-        let close_task = if s.host().is_open() { s.closing() } else { Task::none() };
+        if s.host().is_open() {
+            s.closing();
+        }
         s.host_mut().reveal = None;
         let name = s.name();
         if let Some(anim) = s.host().popover_anim.as_ref().filter(|a| a.fade_out > 0) {
@@ -1701,10 +1736,11 @@ impl Registry {
                 }
                 _ => Task::none(),
             };
-            return Task::batch([close_task, keys, self.scrim_release(), gone]);
+            return Task::batch([keys, self.scrim_release(), gone]);
         }
         s.host_mut().popover_anim = None;
-        Task::batch([close_task, self.unmap_when_up(name).chain(self.scrim_release())])
+        let release = self.scrim_release();
+        self.unmap_when_up(name).chain(release)
     }
 
     /// Turns a popover on its way out around, from what is on screen. None
@@ -1941,9 +1977,11 @@ impl Registry {
     pub fn preview_cycle(&mut self, name: &str, open: bool, shared: &Shared, screen: &Screen) -> Task<Message> {
         let Some(slot) = self.slot_mut(name) else { return Task::none() };
         if !open {
-            let close_task = if slot.host().is_open() { slot.closing() } else { Task::none() };
+            if slot.host().is_open() {
+                slot.closing();
+            }
             slot.host_mut().reveal = None;
-            return close_task;
+            return Task::none();
         }
         crate::profile::mark("open");
         let menu = slot.menu();
@@ -2707,6 +2745,170 @@ mod popover_tests {
         // An unmounted overlay is not woken needlessly.
         reg.overlays.island_toasts.windows.clear();
         assert!(!reg.close_reach("island").contains(&"island_toasts"));
+    }
+
+    /// F48 harness: a registry on one screen, over an inert output, with a
+    /// paused clock (it moves only when everything waits).
+    struct Bench {
+        output: WlOutput,
+        screen: Screen,
+        sv: Services,
+        media: core_media::State,
+        rt: tokio::runtime::Runtime,
+        _conn: cosmic::cctk::wayland_client::Connection,
+        _peer: std::os::unix::net::UnixStream,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            use cosmic::cctk::wayland_client::{Connection, Proxy};
+            let (sock, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let conn = Connection::from_socket(sock).unwrap();
+            let output = WlOutput::inert(conn.backend().downgrade());
+            let screen = Screen { name: "DP-1".into(), width: 2560.0, height: 1440.0, bar: true, focused: true };
+            let rt = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
+            Bench { output, screen, sv: Services::default(), media: core_media::State::default(), rt, _conn: conn, _peer: peer }
+        }
+
+        fn shared(&self) -> Shared<'_> {
+            Shared { look: Look::current(), animations: true, config: Default::default(), sv: &self.sv, media: &self.media }
+        }
+
+        fn env(&self) -> Env {
+            Env {
+                bar: Some(("DP-1".into(), self.output.clone())),
+                bar_window: None,
+                focused: Some(("DP-1".into(), self.output.clone())),
+                panel: WidgetId::unique(),
+                screens: vec![(self.screen.clone(), self.output.clone())],
+            }
+        }
+    }
+
+    /// The layers `task` asks for before it first waits: what
+    /// `iced_winit::update` drains at once, ahead of any later message (a
+    /// close among them). Polled with a waker that never wakes; every action
+    /// is kept meanwhile, as the platform keeps a motion's until it arrives
+    /// (dropped, the motion would end at once and nothing would wait).
+    fn made_at_once(task: Task<Message>) -> Vec<String> {
+        use cosmic::iced::futures::StreamExt;
+        use cosmic::iced::futures::task::noop_waker_ref;
+        use cosmic::iced::runtime::platform_specific::{self as ps, wayland::layer_surface};
+        use cosmic::iced::runtime::{Action as RtAction, task::into_stream};
+        use std::task::{Context, Poll};
+        let (mut made, mut kept) = (Vec::new(), Vec::new());
+        let Some(mut actions) = into_stream(task) else { return made };
+        let mut cx = Context::from_waker(noop_waker_ref());
+        while let Poll::Ready(Some(action)) = actions.poll_next_unpin(&mut cx) {
+            if let RtAction::PlatformSpecific(ps::Action::Wayland(ps::wayland::Action::LayerSurface(
+                layer_surface::Action::LayerSurface { builder },
+            ))) = &action
+            {
+                made.push(builder.namespace.clone());
+            }
+            kept.push(action);
+        }
+        made
+    }
+
+    /// F48: a popover in the place of the Notification Center or of the
+    /// clipboard asks for its layer at once. Their closing task (caches freed
+    /// 180 s later) came first in the same chain: the layer waited for it, and
+    /// a popover closed meanwhile came up minutes later owned by nobody,
+    /// invisible and taking every click over it.
+    #[test]
+    fn a_popover_that_replaces_another_is_made_at_once() {
+        for before in ["notifications", "clipboard"] {
+            let b = Bench::new();
+            let _runtime = b.rt.enter();
+            let mut reg = Registry::default();
+            // Not run: the clipboard's would list the machine's history.
+            let _ = reg.open(before, None, None, false, &b.shared(), b.env());
+            assert!(reg.is_open(before));
+            let made = made_at_once(reg.open("battery", None, None, false, &b.shared(), b.env()));
+            assert!(reg.is_open("battery") && !reg.is_open(before));
+            assert!(made.iter().any(|n| n == "lume_battery_popover"), "after {before}, asked for at once: {made:?}");
+        }
+    }
+
+    /// F48: with a button held, what the new popover replaces leaves by a
+    /// motion, which waits; its layer and the scrims are asked for at once
+    /// all the same.
+    #[test]
+    fn with_a_button_held_the_layer_and_the_scrims_are_made_at_once() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let mut reg = Registry::default();
+        let _ = made_at_once(reg.open("notifications", None, None, false, &b.shared(), b.env()));
+        // Parked, not dissolved, as a modal with no exit of its own is.
+        reg.notifications.host.popover_anim = None;
+        // The scrims gone meanwhile: the new popover stretches them anew.
+        reg.scrims.clear();
+        reg.press.down = true;
+        let made = made_at_once(reg.open("battery", None, None, false, &b.shared(), b.env()));
+        assert_eq!(reg.press.waiting, vec!["notifications"], "it waits for the release");
+        assert!(made.iter().any(|n| n == "lume_battery_popover"), "{made:?}");
+        assert!(made.iter().any(|n| n == "lume_popup_scrim"), "{made:?}");
+    }
+
+    /// F48: a click outside times the press out `PRESS_TIMEOUT` after the
+    /// click: not after the Notification Center's 180 s, nor after the
+    /// battery's exit.
+    #[test]
+    fn a_click_outside_times_out_from_the_click() {
+        use cosmic::iced::futures::StreamExt;
+        use cosmic::iced::runtime::{Action as RtAction, task::into_stream};
+        for open in ["notifications", "battery"] {
+            let b = Bench::new();
+            let _runtime = b.rt.enter();
+            let mut reg = Registry::default();
+            let _ = made_at_once(reg.open(open, None, None, false, &b.shared(), b.env()));
+            let task = reg.event(Event::Scrim, &b.shared(), b.env());
+            assert!(!reg.is_open(open));
+            let waited = b.rt.block_on(async move {
+                let t0 = tokio::time::Instant::now();
+                let mut actions = into_stream(task).expect("a timeout");
+                // Kept, as the platform keeps them (a motion's ends when it arrives).
+                let mut kept = Vec::new();
+                while let Some(action) = actions.next().await {
+                    if let RtAction::Output(cosmic::Action::App(Message::Surfaces(Event::PressTimeout(_)))) = action {
+                        return Some(t0.elapsed());
+                    }
+                    kept.push(action);
+                }
+                None
+            });
+            let waited = waited.expect("the press times out");
+            // Chained after the exits, it came their length later.
+            assert!(waited <= PRESS_TIMEOUT + Duration::from_millis(10), "{open} open: timed out after {waited:?}");
+        }
+    }
+
+    /// F48: closed, the Center frees its caches on a timer of its own (a
+    /// subscription, never a task anything could wait for); open again, the
+    /// timer is gone.
+    #[test]
+    fn the_idle_timer_runs_beside_every_task() {
+        use cosmic::iced::futures::StreamExt;
+        use cosmic::iced::advanced::subscription::into_recipes;
+        let b = Bench::new();
+        let mut center = notifications::NotificationCenter::default();
+        assert!(into_recipes(center.subscription(false)).is_empty());
+        center.on_close();
+        assert_eq!(into_recipes(center.subscription(false)).len(), 1, "closed, the timer runs");
+        let _runtime = b.rt.enter();
+        let _ = center.on_open(&b.shared(), &b.screen);
+        assert!(into_recipes(center.subscription(false)).is_empty(), "open again, no timer");
+        center.on_close();
+        assert_eq!(into_recipes(center.subscription(false)).len(), 1);
+        // The timer itself answers with the epoch it was made for.
+        let mut recipes = into_recipes(idle_timer(7, Duration::from_secs(180), |e| e));
+        let recipe = recipes.pop().unwrap();
+        let fired = b.rt.block_on(async move {
+            let events = cosmic::iced::futures::stream::empty().boxed();
+            recipe.stream(events).next().await
+        });
+        assert_eq!(fired, Some(7));
     }
 
     #[test]

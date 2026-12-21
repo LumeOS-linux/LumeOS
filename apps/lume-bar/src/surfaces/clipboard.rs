@@ -188,6 +188,8 @@ pub struct Clipboard {
     hover_clear: bool,
     open: bool,
     idle_gen: u64,
+    /// Closed, and its caches not released yet: `idle_timer` runs.
+    idle_armed: bool,
     search_id: widget::Id,
     list_id: widget::Id,
     text_id: widget::Id,
@@ -220,6 +222,7 @@ impl Default for Clipboard {
             hover_clear: false,
             open: false,
             idle_gen: 0,
+            idle_armed: false,
             search_id: widget::Id::unique(),
             list_id: widget::Id::unique(),
             text_id: widget::Id::unique(),
@@ -254,15 +257,10 @@ impl Surface for Clipboard {
         Task::batch([widget::text_input::focus(self.search_id.clone()), self.snap_top(), list_task()])
     }
 
-    fn on_close_task(&mut self) -> Task<Msg> {
+    fn on_close(&mut self) {
         self.open = false;
         self.idle_gen = self.idle_gen.wrapping_add(1);
-        let epoch = self.idle_gen;
-        let delay = idle_evict_after();
-        cosmic::task::future(async move {
-            tokio::time::sleep(delay).await;
-            Msg::IdleEvict(epoch)
-        })
+        self.idle_armed = true;
     }
 
     fn ipc(&self, verb: &str, _arg: &str) -> Option<Msg> {
@@ -271,6 +269,10 @@ impl Surface for Clipboard {
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
         if !open {
+            // Its caches go a while after it closed, on a timer of its own.
+            if self.idle_armed && !self.open {
+                return super::idle_timer(self.idle_gen, idle_evict_after(), Msg::IdleEvict);
+            }
             return Subscription::none();
         }
         keyboard_subscription()
@@ -436,6 +438,7 @@ impl Clipboard {
             Msg::HoverClear(on) => self.hover_clear = on,
             Msg::IdleEvict(epoch) => {
                 if !self.open && epoch == self.idle_gen {
+                    self.idle_armed = false;
                     let evicted = self.evict_idle_caches();
                     if !evicted.is_empty() {
                         return image_cache::evict(evicted);

@@ -20,3 +20,7 @@ resvg = { version = "0.45", default-features = false, features = ["raster-images
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[dev-dependencies]
+# A paused clock: a test proves a 5 s timeout does not wait 180 s, in no time.
+tokio = { version = "1", features = ["test-util"] }
