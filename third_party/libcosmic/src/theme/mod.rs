@@ -3,6 +3,7 @@
 
 //! Contains the [`Theme`] type and its widget stylesheet implementations.
 
+pub mod glass_menus;
 #[cfg(xdg_portal)]
 pub mod portal;
 pub mod style;

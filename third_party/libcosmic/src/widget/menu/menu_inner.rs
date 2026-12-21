@@ -767,7 +767,13 @@ impl<'b, Message: Clone + 'static> Menu<'b, Message> {
                 Rectangle::new(Point::ORIGIN, Size::INFINITE)
             };
 
-            let styling = theme.appearance(&self.style, self.is_overlay);
+            let mut styling = theme.appearance(&self.style, self.is_overlay);
+            // lume: on a surface of its own, the compositor's glass is behind the menu.
+            if !self.is_overlay
+                && let Some(alpha) = crate::theme::glass_menus::menu_alpha()
+            {
+                styling.background.a = styling.background.a.min(alpha);
+            }
             let roots = active_root.iter().skip(1).fold(
                 &self.menu_roots[active_root[0]].children,
                 |mt, next_active_root| &mt[*next_active_root].children,

@@ -65,6 +65,7 @@ pub(crate) fn iced_settings<App: Application>(
         ..Default::default()
     };
     iced.id = Some(App::APP_ID.to_owned());
+    crate::theme::glass_menus::set_app_id(App::APP_ID);
     #[cfg(target_os = "linux")]
     {
         window_settings.platform_specific.application_id = App::APP_ID.to_string();
