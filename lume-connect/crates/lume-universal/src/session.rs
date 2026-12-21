@@ -905,7 +905,7 @@ mod tests {
             seen.extend(c.motion(-8.0, 0.0, ms(t)));
             t += 16;
         }
-        let at = |pred: &dyn Fn(&Out) -> bool| seen.iter().position(|o| pred(o));
+        let at = |pred: &dyn Fn(&Out) -> bool| seen.iter().position(pred);
         let bring = at(&|o| *o == Out::Bring { button: BTN_LEFT }).expect("bring");
         let up = at(&|o| matches!(o, Out::Mouse(m) if m.buttons == 0)).unwrap();
         let ret = at(&is_return).unwrap();
