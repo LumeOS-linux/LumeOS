@@ -4012,8 +4012,8 @@ mod tests {
         let mut view_rebuilds = 0usize;
         let mut total_frames = 0usize;
 
-        // Drive 45 wheel notches across ~280 frames (~2,500 px: one every
-        // 96 ms, barely sped up by the wheel's acceleration), rebuilding view()
+        // Drive 45 wheel notches across ~320 frames (2,394 px: one every
+        // 112 ms, under the wheel's acceleration), rebuilding view()
         // ONLY when PositionedList publishes a message (matching iced_winit).
         let mut notches_left = 45usize;
         let mut redraw = RedrawRequest::NextFrame;
@@ -4024,7 +4024,7 @@ mod tests {
             let mut need_rebuild = false;
 
             while !need_rebuild && (notches_left > 0 || redraw != RedrawRequest::Wait) && total_frames < 400 {
-                if notches_left > 0 && total_frames % 6 == 0 {
+                if notches_left > 0 && total_frames % 7 == 0 {
                     notches_left -= 1;
                     TEST_NOW.with(|c| c.set(Some(now)));
                     let ev = Event::Mouse(mouse::Event::WheelScrolled {
@@ -4064,7 +4064,7 @@ mod tests {
         assert!(app.scroll_anim.is_settled());
         assert!(app.scroll_anim.cur() > 2000.0, "expected deep scroll, got {}", app.scroll_anim.cur());
         // With OVERSCAN_ROWS=10 / REFILL_MARGIN=6 (4-row slack = 152 px), ~2,400 px
-        // triggers ~16 refills across ~280 frames (~17x fewer rebuilds than per-frame).
+        // triggers ~16 refills across ~320 frames (~20x fewer rebuilds than per-frame).
         assert!(
             view_rebuilds <= 20 && view_rebuilds * 6 < total_frames,
             "expected rare refills (<=20 and < frames/6), got {view_rebuilds} across {total_frames} frames"
