@@ -154,6 +154,18 @@ pub fn set_input_zone<Message>(
     ))
 }
 
+/// <https://wayland.app/protocols/wayland#wl_surface:request:set_opaque_region>
+pub fn set_opaque_zone<Message>(
+    id: SurfaceId,
+    zone: Option<Vec<Rectangle>>,
+) -> Task<Message> {
+    task::effect(Action::PlatformSpecific(
+        platform_specific::Action::Wayland(wayland::Action::LayerSurface(
+            wayland::layer_surface::Action::OpaqueZone { id, zone },
+        )),
+    ))
+}
+
 pub fn set_show_on_lock<Message>(
     id: SurfaceId,
     value: bool,
