@@ -305,6 +305,31 @@ fn find_terminal_bin() -> Option<PathBuf> {
 }
 
 /// Launches `lume-term -w <dir>` detached in a new session (`setsid -f`).
+/// Ctrl+Shift's drop: a link in `to` to each of `paths`, named as it is (or
+/// "… alias" when the name is taken). All are tried; returns what failed.
+fn make_links(paths: &[PathBuf], to: &Path) -> Vec<String> {
+    let mut failed = Vec::new();
+    for from in paths {
+        let Some(name) = from.file_name() else { continue };
+        // Never a link to nothing.
+        if from.symlink_metadata().is_err() {
+            failed.push(format!("{} is gone", from.display()));
+            continue;
+        }
+        let mut link = to.join(name);
+        if link.symlink_metadata().is_ok() {
+            match ops::alias_path(&link, |p| p.symlink_metadata().is_ok()) {
+                Some(alias) => link = alias,
+                None => continue,
+            }
+        }
+        if let Err(err) = std::os::unix::fs::symlink(from, &link) {
+            failed.push(format!("{}: {err}", from.display()));
+        }
+    }
+    failed
+}
+
 fn unique_new_folder_path(parent: &Path) -> PathBuf {
     let first = parent.join("Untitled Folder");
     if first.symlink_metadata().is_err() {
@@ -689,8 +714,13 @@ pub enum Message {
     FileDrop(dnd::DropTo, dnd::Dropped, cosmic::iced::clipboard::dnd::DndAction),
     /// A drag came over a sidebar row or a tab, or left it.
     DropHover(Option<DropHover>),
-    /// A drag rested on a tab: it opens (the Finder's spring-loaded tabs).
-    DropSpring(usize),
+    /// A drag rested on a tab: it opens (the Finder's spring-loaded tabs),
+    /// if the drag has stayed on it since (the hover's generation).
+    DropSpring(u64, usize),
+    /// What a drop does, decided off the UI's thread (it reads the disk).
+    DropPlanned(Option<dnd::Plan>),
+    /// Links made by a Ctrl+Shift drop into this folder, with what failed.
+    DropLinked(PathBuf, Vec<String>),
     Op(ops::Event),
     Watch(watch::Event),
     Drag,
@@ -926,6 +956,13 @@ pub struct App {
     last_click: Option<(u64, usize, Instant)>,
     /// A drag over a sidebar row or a tab (the pane draws its own).
     drop_hover: Option<DropHover>,
+    /// Bumped by each change of `drop_hover`: a tab springs open only for
+    /// the hover that asked for it.
+    drop_hover_gen: u64,
+    /// A drag of ours is going on (from `FileDragStart` to `FileDragEnd`).
+    own_drag: bool,
+    /// The main window has the keyboard.
+    focused: bool,
     /// Ctrl+L: the path being typed.
     path_edit: Option<pathbar::PathEdit>,
     search_id: widget::Id,
@@ -1381,25 +1418,44 @@ impl App {
                 if !self.tab().selected.contains(&pos) {
                     self.tab_mut().click(pos, false, false);
                 }
+                self.own_drag = true;
             }
-            Message::FileDragEnd => self.drop_hover = None,
+            Message::FileDragEnd => {
+                self.set_drop_hover(None);
+                self.own_drag = false;
+                // The keys may have been let go in the window the drop went
+                // to: what this one last heard of them is stale.
+                if !self.focused {
+                    self.forget_modifiers();
+                }
+            }
             Message::FileDrop(to, dropped, action) => {
-                self.drop_hover = None;
-                return self.drop_files(&to, dropped, action);
+                self.set_drop_hover(None);
+                return self.drop_files(to, dropped, action);
+            }
+            Message::DropPlanned(plan) => return self.run_drop(plan),
+            Message::DropLinked(to, failed) => {
+                let rescan = self.rescan_watched(Some(std::slice::from_ref(&to)));
+                if failed.is_empty() {
+                    return rescan;
+                }
+                let text = format!("Could not make {} of the links: {}", failed.len(), failed.join("; "));
+                return Task::batch([rescan, self.ops.show_error(text)]);
             }
             Message::DropHover(hover) => {
-                self.drop_hover = hover;
+                self.set_drop_hover(hover);
                 if let Some(DropHover::Tab(i)) = hover
                     && i != self.active
                 {
+                    let generation = self.drop_hover_gen;
                     return cosmic::task::future(async move {
                         tokio::time::sleep(SPRING_DELAY).await;
-                        Message::DropSpring(i)
+                        Message::DropSpring(generation, i)
                     });
                 }
             }
-            Message::DropSpring(i) => {
-                if self.drop_hover == Some(DropHover::Tab(i)) && i != self.active {
+            Message::DropSpring(generation, i) => {
+                if generation == self.drop_hover_gen && self.drop_hover == Some(DropHover::Tab(i)) && i != self.active {
                     return self.handle(Message::TabActivate(i));
                 }
             }
@@ -1435,6 +1491,14 @@ impl App {
             }
             Message::WindowFocus(id, focused) => {
                 if self.core.main_window_id() == Some(id) {
+                    self.focused = focused;
+                    // Keys let go elsewhere are never told here. Not in the
+                    // middle of our drag: the drop moves the keyboard to the
+                    // window it lands on before that one asks for our data,
+                    // which carries the keys (`dnd::DragOut`); its end does it.
+                    if !focused && !self.own_drag {
+                        self.forget_modifiers();
+                    }
                     self.lights.update(lume_ui::lights::Event::Focus(focused));
                     if focused && self.chooser.is_none() {
                         dbus::claim_active_window();
@@ -3857,27 +3921,46 @@ impl App {
     }
 
     /// Files dropped onto a folder (or the Trash): copied, moved or linked
-    /// there as `dnd::plan` decides.
-    fn drop_files(&mut self, to: &dnd::DropTo, dropped: dnd::Dropped, action: cosmic::iced::clipboard::dnd::DndAction) -> Task<Message> {
-        match dnd::plan(to, dropped, action) {
+    /// there as `dnd::plan` decides, off the UI's thread (it reads the disk,
+    /// which may be slow: a network mount).
+    fn drop_files(&mut self, to: dnd::DropTo, dropped: dnd::Dropped, action: cosmic::iced::clipboard::dnd::DndAction) -> Task<Message> {
+        if self.ops.is_cancelling_to_close() {
+            return self.ops.refuse_while_cancelling();
+        }
+        cosmic::task::future(async move {
+            let plan = tokio::task::spawn_blocking(move || dnd::plan(&to, dropped, action)).await.ok().flatten();
+            Message::DropPlanned(plan)
+        })
+    }
+
+    fn run_drop(&mut self, plan: Option<dnd::Plan>) -> Task<Message> {
+        if self.ops.is_cancelling_to_close() {
+            return self.ops.refuse_while_cancelling();
+        }
+        match plan {
             None => Task::none(),
             Some(dnd::Plan::Op(op)) => self.ops.start(op),
-            Some(dnd::Plan::Link { paths, to }) => {
-                for from in paths {
-                    let Some(name) = from.file_name() else { continue };
-                    let mut link = to.join(name);
-                    if link.symlink_metadata().is_ok() {
-                        match ops::alias_path(&link, |p| p.symlink_metadata().is_ok()) {
-                            Some(alias) => link = alias,
-                            None => continue,
-                        }
-                    }
-                    if let Err(err) = std::os::unix::fs::symlink(&from, &link) {
-                        return self.ops.show_error(format!("Could not make a link to {}: {err}", from.display()));
-                    }
-                }
-                Task::none()
-            }
+            Some(dnd::Plan::Link { paths, to }) => cosmic::task::future(async move {
+                let dir = to.clone();
+                let failed = tokio::task::spawn_blocking(move || make_links(&paths, &dir))
+                    .await
+                    .unwrap_or_else(|err| vec![err.to_string()]);
+                Message::DropLinked(to, failed)
+            }),
+        }
+    }
+
+    /// What this window heard of the keys no longer holds.
+    fn forget_modifiers(&mut self) {
+        self.modifiers = Modifiers::empty();
+        self.wheel_zoom_acc = 0.0;
+        dnd::set_modifiers(false, false);
+    }
+
+    fn set_drop_hover(&mut self, hover: Option<DropHover>) {
+        if self.drop_hover != hover {
+            self.drop_hover = hover;
+            self.drop_hover_gen = self.drop_hover_gen.wrapping_add(1);
         }
     }
 
@@ -4557,6 +4640,9 @@ impl Application for App {
             scale: 1.0,
             last_click: None,
             drop_hover: None,
+            drop_hover_gen: 0,
+            own_drag: false,
+            focused: false,
             path_edit: None,
             search_id: widget::Id::unique(),
             pending_mount: None,
@@ -5313,6 +5399,90 @@ mod args_tests {
         };
         let (app, _init_task) = <App as cosmic::Application>::init(Core::default(), flags);
         app
+    }
+
+    /// Keys let go in another window are never told here (R-F43 #1): a
+    /// Shift held over would move the next drag across disks.
+    #[test]
+    fn keys_let_go_elsewhere_do_not_stay_held() {
+        use cosmic::Application;
+        let _turn = dnd::MODS_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = || dnd::Mods::now();
+        let mut app = make_test_app();
+        let id = window::Id::unique();
+        app.core.set_main_window_id(Some(id));
+
+        // Our drag with Shift: the drop gives the keyboard to the window it
+        // lands on before that one asks for our data. Still held until the
+        // drag ends, then forgotten.
+        let _ = app.update(Message::WindowFocus(id, true));
+        let _ = app.update(Message::Modifiers(Modifiers::SHIFT));
+        app.own_drag = true;
+        let _ = app.update(Message::WindowFocus(id, false));
+        assert!(app.modifiers.shift());
+        assert_eq!(held(), dnd::Mods { ctrl: false, shift: true });
+        let _ = app.update(Message::FileDragEnd);
+        assert!(app.modifiers.is_empty());
+        assert_eq!(held(), dnd::Mods::default());
+
+        // No drag of ours: losing the keyboard forgets them at once.
+        let _ = app.update(Message::WindowFocus(id, true));
+        let _ = app.update(Message::Modifiers(Modifiers::CTRL));
+        assert_eq!(held(), dnd::Mods { ctrl: true, shift: false });
+        let _ = app.update(Message::WindowFocus(id, false));
+        assert!(app.modifiers.is_empty());
+        assert_eq!(held(), dnd::Mods::default());
+
+        // A drag that ends with the window focused keeps what is held.
+        let _ = app.update(Message::WindowFocus(id, true));
+        let _ = app.update(Message::Modifiers(Modifiers::CTRL));
+        app.own_drag = true;
+        let _ = app.update(Message::FileDragEnd);
+        assert!(app.modifiers.control());
+        dnd::set_modifiers(false, false);
+    }
+
+    /// Ctrl+Shift's drop (R-F43 #4): every link is tried, none to nothing,
+    /// a taken name gets "alias", and what failed is told.
+    #[test]
+    fn links_are_all_tried_and_never_to_nothing() {
+        let dir = std::env::temp_dir().join(format!("lume-files-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("to")).unwrap();
+        std::fs::write(dir.join("a"), b"a").unwrap();
+        std::fs::write(dir.join("b"), b"b").unwrap();
+        std::fs::write(dir.join("to/b"), b"taken").unwrap();
+        let paths = [dir.join("gone"), dir.join("a"), dir.join("b")];
+        let failed = make_links(&paths, &dir.join("to"));
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].contains("gone"));
+        assert!(dir.join("to/gone").symlink_metadata().is_err());
+        assert_eq!(std::fs::read_link(dir.join("to/a")).unwrap(), dir.join("a"));
+        assert_eq!(std::fs::read_link(dir.join("to/b alias")).unwrap(), dir.join("b"));
+        assert_eq!(std::fs::read(dir.join("to/b")).unwrap(), b"taken");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tab springs open only for the hover that asked (R-F43 #6): left
+    /// and come back to, its first timer does not open it early.
+    #[test]
+    fn a_tab_springs_open_only_for_the_hover_that_asked() {
+        use cosmic::Application;
+        let mut app = make_test_app();
+        app.tabs.push(Tab::new(99, Location::Path(PathBuf::from("/usr")), View::List));
+        let gen_of = |app: &App| app.drop_hover_gen;
+        let _ = app.update(Message::DropHover(Some(DropHover::Tab(1))));
+        let first = gen_of(&app);
+        let _ = app.update(Message::DropHover(None));
+        let _ = app.update(Message::DropHover(Some(DropHover::Tab(1))));
+        let again = gen_of(&app);
+        assert_ne!(first, again);
+        // The first hover's timer: nothing.
+        let _ = app.update(Message::DropSpring(first, 1));
+        assert_eq!(app.active, 0);
+        // The hover still there: it opens.
+        let _ = app.update(Message::DropSpring(again, 1));
+        assert_eq!(app.active, 1);
     }
 
     #[test]

@@ -436,14 +436,16 @@ impl<M> Marquee<'_, M> {
             return Hit::None;
         };
         let rel = Point::new(at.x - bounds.x, at.y - bounds.y);
-        if rel.y >= self.sticky_top {
-            let scroll_y = state.scroll.effective_y(self.scope, self.scroll_y);
-            let content = Point::new(rel.x, rel.y + scroll_y);
-            if let Some(pos) = (drop.folder_at)(content)
-                && !state.own.as_ref().is_some_and(|(scope, own)| *scope == self.scope && own.contains(&pos))
-            {
-                return Hit::Item(pos);
-            }
+        // Under the toolbar and the list's header: not the pane's.
+        if rel.y < self.sticky_top {
+            return Hit::None;
+        }
+        let scroll_y = state.scroll.effective_y(self.scope, self.scroll_y);
+        let content = Point::new(rel.x, rel.y + scroll_y);
+        if let Some(pos) = (drop.folder_at)(content)
+            && !state.own.as_ref().is_some_and(|(scope, own)| *scope == self.scope && own.contains(&pos))
+        {
+            return Hit::Item(pos);
         }
         if drop.pane.is_some() { Hit::Pane } else { Hit::None }
     }
@@ -1189,14 +1191,17 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         dnd_rectangles: &mut DndDestinationRectangles,
     ) {
         if self.drop.is_some() {
+            // From under the toolbar and the list's header that sit over the
+            // pane's top (the search field, the column titles are not it).
             let b = layout.bounds();
+            let top = self.sticky_top.clamp(0.0, b.height);
             dnd_rectangles.push(DndDestinationRectangle {
                 id: state.state.downcast_ref::<State>().drop_id,
                 rectangle: wdnd::Rectangle {
                     x: f64::from(b.x),
-                    y: f64::from(b.y),
+                    y: f64::from(b.y + top),
                     width: f64::from(b.width),
-                    height: f64::from(b.height),
+                    height: f64::from(b.height - top),
                 },
                 mime_types: Dropped::allowed().iter().cloned().map(Cow::Owned).collect(),
                 actions: DndAction::Copy | DndAction::Move,
@@ -1522,7 +1527,8 @@ mod tests {
 
         /// An item at (0, 0, 100, 50): a button (it takes the press); the
         /// rest is empty. The pane is the folder `/d`, the item `/d/sub`.
-        fn view() -> Element<'static, Msg> {
+        /// `sticky`: the toolbar's height over the pane's top.
+        fn view(sticky: f32) -> Element<'static, Msg> {
             let item = widget::button::custom(widget::Space::new().width(100.0).height(50.0))
                 .padding(0)
                 .on_press(Msg::Click);
@@ -1537,7 +1543,7 @@ mod tests {
                 (1, 1),
                 0.0,
                 false,
-                0.0,
+                sticky,
                 |_| None,
                 |_, _, _| Msg::Other,
                 |_| Msg::MarqueeStart,
@@ -1576,17 +1582,22 @@ mod tests {
             renderer: cosmic::Renderer,
             cache: Cache,
             board: Board,
+            sticky: f32,
         }
 
         impl Harness {
             fn new() -> Self {
+                Self::with_sticky(0.0)
+            }
+
+            fn with_sticky(sticky: f32) -> Self {
                 let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
                 let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
-                Self { renderer, cache: Cache::default(), board: Board::default() }
+                Self { renderer, cache: Cache::default(), board: Board::default(), sticky }
             }
 
             fn ui(&mut self) -> UserInterface<'static, Msg, cosmic::Theme, cosmic::Renderer> {
-                UserInterface::build(view(), Size::new(800.0, 600.0), std::mem::take(&mut self.cache), &mut self.renderer)
+                UserInterface::build(view(self.sticky), Size::new(800.0, 600.0), std::mem::take(&mut self.cache), &mut self.renderer)
             }
 
             /// The pane's drop rectangle id.
@@ -1595,7 +1606,8 @@ mod tests {
                 let rects = ui.dnd_rectangles(0, &self.renderer).into_rectangles();
                 self.cache = ui.into_cache();
                 assert_eq!(rects.len(), 1);
-                assert_eq!((rects[0].rectangle.width, rects[0].rectangle.height), (800.0, 600.0));
+                let r = &rects[0].rectangle;
+                assert_eq!((r.y, r.width, r.height), (f64::from(self.sticky), 800.0, 600.0 - f64::from(self.sticky)));
                 assert!(rects[0].mime_types.iter().any(|m| m == "text/uri-list"));
                 rects[0].id
             }
@@ -1661,6 +1673,29 @@ mod tests {
             // Another destination's events are not ours.
             let (msgs, redraw) = h.send(o, motion(id + 1, 10.0, 10.0));
             assert!(msgs.is_empty() && !redraw);
+        }
+
+        /// The toolbar and the list's header over the pane's top are not
+        /// where files go: the pane's target starts under them.
+        #[test]
+        fn nothing_drops_under_the_toolbar() {
+            let mut h = Harness::with_sticky(60.0);
+            let id = h.drop_id();
+            let o = Point::ORIGIN;
+            // Over the item, under the toolbar: not lit, not taken.
+            assert_eq!(h.send(o, motion(id, 50.0, 20.0)), (vec![], true));
+            h.send(o, offer(id, OfferEvent::SelectedAction(DndAction::Move)));
+            h.send(o, offer(id, OfferEvent::Drop));
+            let data = b"file:///x/a\n".to_vec();
+            let (msgs, _) = h.send(o, offer(id, OfferEvent::Data { data, mime_type: "text/uri-list".into() }));
+            assert!(msgs.is_empty(), "{msgs:?}");
+            // Under it, the pane.
+            h.send(o, motion(id, 400.0, 300.0));
+            h.send(o, offer(id, OfferEvent::SelectedAction(DndAction::Move)));
+            h.send(o, offer(id, OfferEvent::Drop));
+            let data = b"file:///x/a\n".to_vec();
+            let (msgs, _) = h.send(o, offer(id, OfferEvent::Data { data, mime_type: "text/uri-list".into() }));
+            assert_eq!(msgs, [Msg::Drop(DropTo::Folder("/d".into()), vec![PathBuf::from("/x/a")], DndAction::Move)]);
         }
 
         fn press() -> Event {

@@ -1369,12 +1369,16 @@ impl<'a> Geometry<'a> {
                 let cell_w = self.layout.grid_cell_w();
                 let beside = ((column_w - cell_w) / 2.0).floor().max(0.0);
                 let gap = if r + 1 < at.count() { GRID_GAP } else { 0.0 };
+                // The next row's top is under the header of the group it
+                // starts, if it starts one (`rows`): not this row's.
+                let next = starts.get(r + 1).copied().unwrap_or(usize::MAX);
+                let heads = self.tab.groups.iter().filter(|g| g.at > starts[r] && g.at <= next).count();
                 let y0 = self.top_inset + at.top(r);
                 Some(cosmic::iced::Rectangle {
                     x: GRID_PAD + c as f32 * (column_w + GRID_GAP) + beside,
                     y: y0,
                     width: cell_w,
-                    height: (self.top_inset + at.top(r + 1) - gap - y0).max(1.0),
+                    height: (self.top_inset + at.top(r + 1) - gap - heads as f32 * GROUP_HEADER_H - y0).max(1.0),
                 })
             }
         }
@@ -2109,6 +2113,19 @@ mod tests {
                 }
             }
         }
+        // In groups, a grid row's cell ends at the row, not over the next
+        // group's header.
+        let mut tab = drag_tab(View::Grid);
+        let head = |at| crate::groups::Head { at, label: "g".into() };
+        tab.groups = vec![head(0), head(2)];
+        let geo = Geometry::new(&tab, layout, 300.0, 52.0, Columns::default());
+        let (first, last) = (geo.rect(0).unwrap(), geo.rect(2).unwrap());
+        assert!(last.y > first.y, "{first:?} {last:?}");
+        assert_eq!(first.height, last.height);
+        assert!(first.y + first.height + GROUP_HEADER_H <= last.y, "{first:?} {last:?}");
+        let header = cosmic::iced::Point::new(first.x + 5.0, last.y - GROUP_HEADER_H / 2.0);
+        assert_eq!(geo.item_at(header), None);
+
         // The pane takes drops in a folder, the Trash trashes; Starred does not.
         assert_eq!(pane_drop(&drag_tab(View::List)), Some(crate::dnd::DropTo::Folder("/d".into())));
         assert_eq!(pane_drop(&Tab::new(2, Location::Trash, View::List)), Some(crate::dnd::DropTo::Trash));

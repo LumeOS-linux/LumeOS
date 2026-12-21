@@ -10,16 +10,19 @@
 //! lume-files window that receives the drop learns the modifiers from the
 //! one that sent it (another tab, another window).
 //!
-//! In: Copy copies; Move moves on the same disk and copies across disks
-//! (COSMIC Files' `cross_device_copy`); Ctrl copies, Shift moves even across
-//! disks, Ctrl+Shift links (Nautilus). The Trash as the target trashes.
+//! In: Move moves on the same disk and copies across disks (COSMIC Files'
+//! `cross_device_copy`); Copy copies, and so does anything less clear (no
+//! action, Ask): a doubt never removes a file. Ctrl copies, Shift moves even
+//! across disks, Ctrl+Shift links (Nautilus). The Trash as the target
+//! trashes.
 //!
 //! Nothing here runs per frame: the payload is built once when the drag
 //! starts and the drop is decided once when its data arrives.
 
 use std::borrow::Cow;
 use std::error::Error;
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use cosmic::iced::clipboard::dnd::DndAction;
@@ -45,7 +48,10 @@ const URI_LIST: &str = "text/uri-list";
 pub const THRESHOLD: f32 = 6.0;
 
 /// The modifiers of the focused lume-files window (`Message::Modifiers`),
-/// read by a drag's data when the drop asks for it.
+/// read by a drag's data when the drop asks for it. Cleared when the window
+/// loses the keyboard with no drag of its own going on (or when that drag
+/// ends): a key released elsewhere is never told here, and a Shift held
+/// over would move the next drag across disks.
 static MODS: AtomicU8 = AtomicU8::new(0);
 const CTRL: u8 = 1;
 const SHIFT: u8 = 2;
@@ -60,8 +66,12 @@ pub struct Mods {
     pub shift: bool,
 }
 
+/// Tests that touch `MODS` take turns.
+#[cfg(test)]
+pub static MODS_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl Mods {
-    fn now() -> Self {
+    pub(crate) fn now() -> Self {
         let bits = MODS.load(Ordering::Relaxed);
         Self { ctrl: bits & CTRL != 0, shift: bits & SHIFT != 0 }
     }
@@ -117,14 +127,18 @@ impl AllowedMimeTypes for Dropped {
 }
 
 /// The local files of a `text/uri-list` (RFC 2483): comments, blank lines
-/// and URIs that are not `file:` are skipped rather than failing the list.
+/// and URIs that are not `file:` are skipped rather than failing the list,
+/// and so is what names no file here: another host, a query or a fragment
+/// (a file's `?` and `#` come escaped), a NUL byte (`%00`: no path has one,
+/// and the Trash panics on it).
 fn uri_paths(text: &str) -> Vec<PathBuf> {
     text.lines()
         .map(|l| l.trim_end_matches('\r').trim())
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .filter_map(|l| Url::parse(l).ok())
-        .filter(|u| u.scheme() == "file")
+        .filter(|u| u.scheme() == "file" && u.query().is_none() && u.fragment().is_none())
         .filter_map(|u| u.to_file_path().ok())
+        .filter(|p| p.is_absolute() && !p.as_os_str().as_bytes().contains(&0))
         .collect()
 }
 
@@ -164,7 +178,7 @@ pub enum DropTo {
 }
 
 /// What a drop does.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Plan {
     Op(Operation),
     /// Ctrl+Shift: a link to each item, in the folder.
@@ -172,23 +186,54 @@ pub enum Plan {
 }
 
 /// Decides a drop: what is dropped, where, with the action the compositor
-/// chose (`Copy`/`Move`/`Ask`). None when it would do nothing (an item onto
-/// itself, into its own subfolder, or moved to the folder it is in).
+/// chose. None when it would do nothing: an item onto itself, into its own
+/// subfolder, moved to the folder it is in, or nothing of it still there.
+/// Touches the disk (it resolves the paths): not on the UI's thread.
 pub fn plan(to: &DropTo, dropped: Dropped, action: DndAction) -> Option<Plan> {
+    plan_in(to, dropped, action, real_path, |p| std::fs::canonicalize(p).ok())
+}
+
+/// Where `p` really is: its folder resolved (symlinks, `..`), its own name
+/// kept (a link is moved or copied as a link, not as what it points to).
+/// None when it is not there.
+pub fn real_path(p: &Path) -> Option<PathBuf> {
+    let name = p.file_name()?;
+    let real = std::fs::canonicalize(p.parent()?).ok()?.join(name);
+    real.symlink_metadata().is_ok().then_some(real)
+}
+
+/// `plan`, with how a dropped path (`real`) and the target folder (`folder`)
+/// are found on disk.
+fn plan_in(
+    to: &DropTo,
+    dropped: Dropped,
+    action: DndAction,
+    real: impl Fn(&Path) -> Option<PathBuf>,
+    folder: impl Fn(&Path) -> Option<PathBuf>,
+) -> Option<Plan> {
     let mods = dropped.mods.unwrap_or_default();
-    let mut paths = dropped.paths;
+    // What is still there, with where it really is.
+    let mut items: Vec<(PathBuf, PathBuf)> = dropped
+        .paths
+        .into_iter()
+        .filter(|p| p.is_absolute())
+        .filter_map(|p| real(&p).map(|r| (p, r)))
+        .collect();
     let to = match to {
         DropTo::Trash => {
-            paths.retain(|p| p.is_absolute());
+            let paths: Vec<PathBuf> = items.into_iter().map(|(p, _)| p).collect();
             return (!paths.is_empty()).then_some(Plan::Op(Operation::Delete { paths }));
         }
         DropTo::Folder(to) => to.clone(),
     };
-    paths.retain(|p| !to.starts_with(p));
-    if paths.is_empty() {
+    let real_to = folder(&to)?;
+    // Not into itself, by any way there; the rest of the batch still goes.
+    items.retain(|(_, r)| !real_to.starts_with(r));
+    if items.is_empty() {
         return None;
     }
-    let in_place = paths.iter().all(|p| p.parent() == Some(to.as_path()));
+    let in_place = items.iter().all(|(_, r)| r.parent() == Some(real_to.as_path()));
+    let paths: Vec<PathBuf> = items.into_iter().map(|(p, _)| p).collect();
     match (mods.ctrl, mods.shift) {
         (true, true) => return Some(Plan::Link { paths, to }),
         (true, false) => return Some(Plan::Op(Operation::Copy { paths, to })),
@@ -196,12 +241,15 @@ pub fn plan(to: &DropTo, dropped: Dropped, action: DndAction) -> Option<Plan> {
         (false, true) => return Some(Plan::Op(Operation::Move { paths, to, cross_device_copy: false })),
         (false, false) => {}
     }
-    if action.contains(DndAction::Copy) && !action.contains(DndAction::Move) {
+    if action == DndAction::Move {
+        (!in_place).then_some(Plan::Op(Operation::Move { paths, to, cross_device_copy: true }))
+    } else if action.contains(DndAction::Copy) {
         Some(Plan::Op(Operation::Copy { paths, to }))
     } else if in_place {
+        // Nothing chosen (no action, Ask): not even a duplicate.
         None
     } else {
-        Some(Plan::Op(Operation::Move { paths, to, cross_device_copy: true }))
+        Some(Plan::Op(Operation::Copy { paths, to }))
     }
 }
 
@@ -321,6 +369,7 @@ mod tests {
 
     #[test]
     fn our_drag_carries_the_modifiers_of_the_drop_moment() {
+        let _turn = MODS_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let out = DragOut::new(&[p("/home/u/a b.txt"), p("/home/u/c")]);
         assert_eq!(out.available()[0], LUME_MIME);
         assert!(out.available().iter().any(|m| m == "text/uri-list"));
@@ -347,8 +396,30 @@ mod tests {
         assert_eq!(got.paths, [p("/tmp/z")]);
     }
 
+    #[test]
+    fn a_uri_list_names_only_files_here() {
+        let only = |list: &str| Dropped::try_from((list.as_bytes().to_vec(), URI_LIST.to_string())).map(|d| d.paths);
+        // A NUL byte, a query, a fragment, another host: none is a file here.
+        assert!(only("file:///tmp/a%00b\n").is_err());
+        assert!(only("file:///tmp/a?x=1\n").is_err());
+        assert!(only("file:///tmp/a#y\n").is_err());
+        assert!(only("file://otherhost/tmp/a\n").is_err());
+        // The same characters escaped are a file's name; localhost is here.
+        assert_eq!(only("file:///tmp/a%3Fx%23y\n").unwrap(), [p("/tmp/a?x#y")]);
+        assert_eq!(only("file://localhost/tmp/a\n").unwrap(), [p("/tmp/a")]);
+        // The rest of a list still goes.
+        assert_eq!(only("file:///tmp/a%00b\nfile:///tmp/c\n").unwrap(), [p("/tmp/c")]);
+        // Dots are resolved by the URL itself.
+        assert_eq!(only("file:///d/sub/../a.txt\n").unwrap(), [p("/d/a.txt")]);
+    }
+
     fn drop(paths: &[&str], mods: Option<Mods>) -> Dropped {
         Dropped { paths: paths.iter().map(|s| p(s)).collect(), mods }
+    }
+
+    /// `plan` over paths that are all there, as they are written.
+    fn plan(to: &DropTo, dropped: Dropped, action: DndAction) -> Option<Plan> {
+        plan_in(to, dropped, action, |p| Some(p.to_path_buf()), |p| Some(p.to_path_buf()))
     }
 
     fn kind(plan: Option<Plan>) -> &'static str {
@@ -367,13 +438,17 @@ mod tests {
     fn the_action_and_the_modifiers_decide() {
         let to = DropTo::Folder(p("/d"));
         let both = DndAction::Copy | DndAction::Move;
-        // From another app: what the compositor chose.
+        // From another app: what the compositor chose; in doubt, a copy.
         assert_eq!(kind(plan(&to, drop(&["/s/a"], None), DndAction::Move)), "auto");
         assert_eq!(kind(plan(&to, drop(&["/s/a"], None), DndAction::Copy)), "copy");
-        assert_eq!(kind(plan(&to, drop(&["/s/a"], None), DndAction::Ask)), "auto");
+        assert_eq!(kind(plan(&to, drop(&["/s/a"], None), DndAction::Ask)), "copy");
+        assert_eq!(kind(plan(&to, drop(&["/s/a"], None), DndAction::empty())), "copy");
+        assert_eq!(kind(plan(&to, drop(&["/s/a"], None), both)), "copy");
+        assert_eq!(kind(plan(&to, drop(&["/d/a"], None), DndAction::Ask)), "none");
         // From lume-files: its keys.
         let m = |ctrl, shift| Some(Mods { ctrl, shift });
-        assert_eq!(kind(plan(&to, drop(&["/s/a"], m(false, false)), both)), "auto");
+        assert_eq!(kind(plan(&to, drop(&["/s/a"], m(false, false)), DndAction::Move)), "auto");
+        assert_eq!(kind(plan(&to, drop(&["/s/a"], m(false, false)), both)), "copy");
         assert_eq!(kind(plan(&to, drop(&["/s/a"], m(true, false)), DndAction::Move)), "copy");
         assert_eq!(kind(plan(&to, drop(&["/s/a"], m(false, true)), DndAction::Copy)), "move");
         assert_eq!(kind(plan(&to, drop(&["/s/a"], m(true, true)), DndAction::Move)), "link");
@@ -396,5 +471,49 @@ mod tests {
             Some(Plan::Op(Operation::Move { paths, .. })) => assert_eq!(paths, [p("/x/y")]),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A scratch folder of its own, gone when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("lume-files-dnd-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_folder_is_not_dropped_into_itself_by_way_of_a_link() {
+        let t = Scratch::new("self");
+        let d = &t.0;
+        std::fs::create_dir_all(d.join("real/sub")).unwrap();
+        std::fs::create_dir_all(d.join("x")).unwrap();
+        std::fs::write(d.join("x/y"), b"y").unwrap();
+        std::os::unix::fs::symlink(d.join("real"), d.join("link")).unwrap();
+        let to = DropTo::Folder(d.join("link/sub"));
+        let dropped = Dropped { paths: vec![d.join("real"), d.join("x/y"), d.join("gone")], mods: None };
+        // The folder itself stays out, and what is gone; the rest goes.
+        match super::plan(&to, dropped, DndAction::Move) {
+            Some(Plan::Op(Operation::Move { paths, to: dest, cross_device_copy: true })) => {
+                assert_eq!(paths, [d.join("x/y")]);
+                assert_eq!(dest, d.join("link/sub"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Moved to where it is, by way of `..` and a link: nothing.
+        let here = Dropped { paths: vec![d.join("real/sub/../sub")], mods: None };
+        assert!(super::plan(&DropTo::Folder(d.join("link")), here, DndAction::Move).is_none());
+        // A link is taken as a link, not as what it points to.
+        assert_eq!(real_path(&d.join("link")), Some(std::fs::canonicalize(d).unwrap().join("link")));
+        assert_eq!(real_path(&d.join("gone")), None);
     }
 }
