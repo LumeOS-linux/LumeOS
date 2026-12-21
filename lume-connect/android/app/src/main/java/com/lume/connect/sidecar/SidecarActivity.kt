@@ -53,6 +53,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -61,6 +63,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -91,6 +96,11 @@ class SidecarActivity : ComponentActivity() {
     private lateinit var inputController: SidecarInputController
     private var connectParams: SidecarConnectParams? = null
     private var videoContainerView: SidecarSurfaceView? = null
+    /** Whether the desktop is shown: before, and after it fails, a pen hovers the app's screen. */
+    @Volatile
+    private var streamConnected = false
+    /** Where the app's own controls are over the desktop, in window pixels. */
+    private val penHoverBlockers = HashMap<String, android.graphics.Rect>()
     private var casRenderer: SidecarCasRenderer? = null
     private var directDisplaySurface: Surface? = null
     private var lastViewportW: Int = 1
@@ -201,6 +211,10 @@ class SidecarActivity : ComponentActivity() {
                 },
                 onRegisterSurfaceView = { view ->
                     videoContainerView = view
+                },
+                onConnectedChanged = { connected -> streamConnected = connected },
+                onHoverBlocker = { key, rect ->
+                    if (rect == null) penHoverBlockers.remove(key) else penHoverBlockers[key] = rect
                 }
             )
         }
@@ -237,6 +251,14 @@ class SidecarActivity : ComponentActivity() {
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
         val view = videoContainerView
         if (view != null && ::inputController.isInitialized && inputController.isStylusHover(ev)) {
+            val x = ev.x.toInt()
+            val y = ev.y.toInt()
+            if (!streamConnected || penHoverBlockers.values.any { it.contains(x, y) }) {
+                // Over the sidebar, the keyboard bar or the screen of a failed connection the pen
+                // hovers the app, not the desktop: there it went away.
+                inputController.penLeft()
+                return super.dispatchGenericMotionEvent(ev)
+            }
             val at = IntArray(2)
             view.getLocationInWindow(at)
             val local = MotionEvent.obtain(ev)
@@ -249,6 +271,12 @@ class SidecarActivity : ComponentActivity() {
             return true
         }
         return super.dispatchGenericMotionEvent(ev)
+    }
+
+    override fun onStop() {
+        // Home, recents, the screen off: the pen doesn't stay near on the desktop meanwhile.
+        if (::inputController.isInitialized) inputController.release()
+        super.onStop()
     }
 
     override fun onDestroy() {
@@ -451,6 +479,21 @@ private class SidecarSurfaceView(
     }
 }
 
+/**
+ * A control of the app over the desktop: a pen hovering it hovers the app, not the desktop (see
+ * `SidecarActivity.dispatchGenericMotionEvent`). Reports where it is, and that it went.
+ */
+private fun Modifier.penHoverBlocker(
+    key: String,
+    report: (String, android.graphics.Rect?) -> Unit
+): Modifier = composed {
+    DisposableEffect(key) { onDispose { report(key, null) } }
+    onGloballyPositioned { coords ->
+        val b = coords.boundsInWindow()
+        report(key, android.graphics.Rect(b.left.toInt(), b.top.toInt(), b.right.toInt(), b.bottom.toInt()))
+    }
+}
+
 @Composable
 private fun SidecarScreen(
     client: SidecarClient,
@@ -461,9 +504,12 @@ private fun SidecarScreen(
     onToggleCas: (Int) -> Unit,
     onSyncSize: () -> Unit,
     onDisconnect: () -> Unit,
-    onRegisterSurfaceView: (SidecarSurfaceView) -> Unit
+    onRegisterSurfaceView: (SidecarSurfaceView) -> Unit,
+    onConnectedChanged: (Boolean) -> Unit,
+    onHoverBlocker: (String, android.graphics.Rect?) -> Unit
 ) {
     val stats by client.stats.collectAsState()
+    LaunchedEffect(stats.connected) { onConnectedChanged(stats.connected) }
     var sidebarOpen by remember { mutableStateOf(false) }
     var showHud by remember { mutableStateOf(true) }
     var casLevel by remember { mutableStateOf(0) } // 0=Direct HWC (lowest latency), 1=CAS Med, 2=CAS Hi
@@ -605,6 +651,7 @@ private fun SidecarScreen(
                     .clip(CircleShape)
                     .background(Color.White.copy(alpha = 0.28f))
                     .border(0.5.dp, Color.White.copy(alpha = 0.45f), CircleShape)
+                    .penHoverBlocker("handle", onHoverBlocker)
                     .clickable { sidebarOpen = true }
             )
         }
@@ -620,6 +667,7 @@ private fun SidecarScreen(
         ) {
             Column(
                 modifier = Modifier
+                    .penHoverBlocker("sidebar", onHoverBlocker)
                     .width(66.dp)
                     .clip(RoundedCornerShape(22.dp))
                     .background(Color(0xDD111419))
@@ -710,6 +758,7 @@ private fun SidecarScreen(
             Row(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
+                    .penHoverBlocker("keyboard", onHoverBlocker)
                     .fillMaxWidth()
                     .background(Color(0xEB101318))
                     .border(0.6.dp, Color.White.copy(alpha = 0.14f))

@@ -119,6 +119,11 @@ class SidecarInputController(
         return true
     }
 
+    /** The pen hovers somewhere else than the desktop (a control of the app): it left that. */
+    fun penLeft() {
+        sendPenLeave()
+    }
+
     private fun sendPenLeave() {
         main.removeCallbacks(penLeave)
         if (!penNear) return
@@ -143,8 +148,10 @@ class SidecarInputController(
             }
         }
 
-        // 2. Palm rejection while resting hand with S-Pen nearby.
+        // 2. Palm rejection while resting hand with S-Pen nearby. The desktop dropped the fingers
+        // that were down when the pen came (see `emitStylus`); the ones lifted now free their slot.
         if (palmRejectionEnabled && SystemClock.uptimeMillis() < stylusActiveUntilMs) {
+            forgetLiftedFingers(event)
             return true
         }
 
@@ -228,6 +235,11 @@ class SidecarInputController(
             distance = dist
         )
         lastStylus = packet
+        if (!penNear) {
+            // The desktop takes the fingers that are down as the hand holding the pen, and drops
+            // them: they come back as new ones, if they stay after it.
+            pointerSlots.clear()
+        }
         penNear = true
         sendStylus(packet)
     }
@@ -409,6 +421,14 @@ class SidecarInputController(
             }
         }
         return true
+    }
+
+    /** The fingers of [event] that go up or are cancelled don't hold a slot anymore. */
+    private fun forgetLiftedFingers(event: MotionEvent) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> pointerSlots.clear()
+            MotionEvent.ACTION_POINTER_UP -> pointerSlots.remove(event.getPointerId(event.actionIndex))
+        }
     }
 
     private fun allocateSlot(pointerId: Int): Int? {
