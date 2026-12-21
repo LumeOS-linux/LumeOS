@@ -757,53 +757,72 @@ fn month_short_for<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>, pt_locale: 
     }
 }
 
-/// Formats the topbar clock's optional date/weekday prefix and time text
-/// according to the live clock flags and locale (`pt` vs English).
-pub(crate) fn format_clock<Tz: chrono::TimeZone>(
+/// Formats the topbar clock's optional date/weekday prefix according to the
+/// live clock flags and locale (`pt` vs English).
+pub(crate) fn format_clock_date<Tz: chrono::TimeZone>(
     now: &chrono::DateTime<Tz>,
-    format_24h: bool,
-    show_seconds: bool,
     show_date: bool,
     show_weekday: bool,
     pt_locale: bool,
-) -> (Option<String>, String) {
-    use chrono::{Datelike, Timelike};
-    let date_prefix = match (show_weekday, show_date) {
+) -> Option<String> {
+    use chrono::Datelike;
+    match (show_weekday, show_date) {
         (true, true) => {
             Some(format!("{}, {} {}", weekday_short(now, pt_locale), now.day(), month_short_for(now, pt_locale)))
         }
         (false, true) => Some(format!("{} {}", now.day(), month_short_for(now, pt_locale))),
         (true, false) => Some(weekday_short(now, pt_locale).to_string()),
         (false, false) => None,
-    };
-    let time_str = if format_24h {
-        if show_seconds {
-            format!("{:02}:{:02}:{:02}", now.hour(), now.minute(), now.second())
-        } else {
-            format!("{:02}:{:02}", now.hour(), now.minute())
-        }
-    } else {
-        let (is_pm, hour12) = now.hour12();
-        let meridiem = if is_pm { "PM" } else { "AM" };
-        if show_seconds {
-            format!("{hour12}:{:02}:{:02} {meridiem}", now.minute(), now.second())
-        } else {
-            format!("{hour12}:{:02} {meridiem}", now.minute())
-        }
-    };
-    (date_prefix, time_str)
+    }
 }
 
-/// Worst-case width sample for the current time format so proportional digits
-/// (e.g. SF Pro Text Semibold: `8` is the widest digit, `AM` is wider than `PM`)
-/// never jitter the clock pill's left edge on second/minute ticks.
-pub(crate) fn clock_time_sizer(format_24h: bool, show_seconds: bool) -> &'static str {
-    match (format_24h, show_seconds) {
-        (true, false) => "88:88",
-        (true, true) => "88:88:88",
-        (false, false) => "88:88 AM",
-        (false, true) => "88:88:88 AM",
+/// One fixed-position cell of the topbar clock's time readout (macOS-style
+/// per-digit tabular layout so proportional fonts like SF Pro Text never shift
+/// preceding digits or colons when seconds/minutes tick).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClockToken {
+    /// Fixed-width digit cell sized to `"8"`, glyph centered (`None` = blank
+    /// placeholder for the leading hour slot of single-digit 12-hour times).
+    Digit(Option<char>),
+    /// Own cell for the `:` separator.
+    Colon,
+    /// Own fixed-width cell sized to `" AM"` (`A` is wider than `P` in SF Pro).
+    Meridiem(&'static str),
+}
+
+/// Splits the current time into fixed-width cells (`Digit`, `Colon`, `Meridiem`).
+pub(crate) fn clock_time_tokens<Tz: chrono::TimeZone>(
+    now: &chrono::DateTime<Tz>,
+    format_24h: bool,
+    show_seconds: bool,
+) -> Vec<ClockToken> {
+    use chrono::Timelike;
+    let digit = |v: u32| char::from_digit(v, 10).unwrap_or('0');
+    let mut out = Vec::with_capacity(9);
+    let (h_tens, h_ones, meridiem) = if format_24h {
+        let h = now.hour();
+        (Some(digit(h / 10)), digit(h % 10), None)
+    } else {
+        let (is_pm, h12) = now.hour12();
+        let tens = (h12 >= 10).then(|| digit(h12 / 10));
+        (tens, digit(h12 % 10), Some(if is_pm { " PM" } else { " AM" }))
+    };
+    out.push(ClockToken::Digit(h_tens));
+    out.push(ClockToken::Digit(Some(h_ones)));
+    out.push(ClockToken::Colon);
+    let m = now.minute();
+    out.push(ClockToken::Digit(Some(digit(m / 10))));
+    out.push(ClockToken::Digit(Some(digit(m % 10))));
+    if show_seconds {
+        out.push(ClockToken::Colon);
+        let sec = now.second();
+        out.push(ClockToken::Digit(Some(digit(sec / 10))));
+        out.push(ClockToken::Digit(Some(digit(sec % 10))));
     }
+    if let Some(mer) = meridiem {
+        out.push(ClockToken::Meridiem(mer));
+    }
+    out
 }
 
 impl Topbar {
@@ -811,15 +830,13 @@ impl Topbar {
     /// `sex, 11 dez · 22:11 [3]`, clicking opens Notifications (`Seg::Bell`).
     pub(crate) fn calendar_pill<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
         let look = s.look;
-        let (date_prefix, time_str) = format_clock(
+        let date_prefix = format_clock_date(
             &s.now,
-            s.config.topbar_clock_24h,
-            s.config.topbar_clock_seconds,
             s.config.topbar_clock_date,
             s.config.topbar_clock_weekday,
             *IS_PT_LOCALE,
         );
-        let time_sizer = clock_time_sizer(s.config.topbar_clock_24h, s.config.topbar_clock_seconds);
+        let tokens = clock_time_tokens(&s.now, s.config.topbar_clock_24h, s.config.topbar_clock_seconds);
         let dot_color = Color { a: 0.45, ..look.fg };
         let mut parts: Vec<Element<'a, Msg>> = Vec::new();
         if let Some(date_str) = date_prefix {
@@ -838,23 +855,31 @@ impl Topbar {
                     .into(),
             );
         }
-        let sizer_el = text(time_sizer)
-            .size(lume_ui::text::px(crate::FONT_PX))
-            .font(cosmic::font::semibold())
-            .wrapping(cosmic::iced::widget::text::Wrapping::None)
-            .class(cosmic::style::Text::Color(look.fg));
-        let shown_el = text(time_str)
-            .size(lume_ui::text::px(crate::FONT_PX))
-            .font(cosmic::font::semibold())
-            .wrapping(cosmic::iced::widget::text::Wrapping::None)
-            .class(cosmic::style::Text::Color(look.fg));
-        parts.push(
-            stack![
-                widget::motion(sizer_el).opacity(0.0),
-                container(shown_el).width(Length::Fill).align_x(Alignment::End),
-            ]
-            .into(),
-        );
+        let clock_text = |val: String| {
+            text(val)
+                .size(lume_ui::text::px(crate::FONT_PX))
+                .font(cosmic::font::semibold())
+                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                .class(cosmic::style::Text::Color(look.fg))
+        };
+        let time_cells: Vec<Element<'a, Msg>> = tokens
+            .into_iter()
+            .map(|tok| match tok {
+                ClockToken::Digit(Some(c)) => stack![
+                    widget::motion(clock_text("8".into())).opacity(0.0),
+                    container(clock_text(c.to_string())).width(Length::Fill).align_x(Alignment::Center),
+                ]
+                .into(),
+                ClockToken::Digit(None) => widget::motion(clock_text("8".into())).opacity(0.0).into(),
+                ClockToken::Colon => clock_text(":".into()).into(),
+                ClockToken::Meridiem(m) => stack![
+                    widget::motion(clock_text(" AM".into())).opacity(0.0),
+                    container(clock_text(m.into())).width(Length::Fill).align_x(Alignment::Start),
+                ]
+                .into(),
+            })
+            .collect();
+        parts.push(row(time_cells).spacing(0).align_y(Alignment::Center).into());
         let unread = s.sv.notifications.list.len();
         if s.sv.notifications.dnd {
             parts.push(glyph("bell_slash_fill", 13.0, look.fg_subtle));
@@ -1211,6 +1236,19 @@ mod tests {
     use super::*;
     use chrono::{FixedOffset, TimeZone};
 
+    fn tokens_text(tokens: &[ClockToken]) -> String {
+        let mut s = String::new();
+        for tok in tokens {
+            match tok {
+                ClockToken::Digit(Some(c)) => s.push(*c),
+                ClockToken::Digit(None) => {}
+                ClockToken::Colon => s.push(':'),
+                ClockToken::Meridiem(m) => s.push_str(m),
+            }
+        }
+        s
+    }
+
     #[test]
     fn clock_format_obeys_all_four_flags_and_locale() {
         let tz = FixedOffset::west_opt(3 * 3600).unwrap();
@@ -1218,74 +1256,62 @@ mod tests {
         let afternoon = tz.with_ymd_and_hms(2026, 12, 20, 16, 5, 9).unwrap();
 
         // 24h, no seconds, date + weekday (pt_BR & en)
+        assert_eq!(format_clock_date(&afternoon, true, true, true), Some("dom, 20 dez".into()));
+        assert_eq!(format_clock_date(&afternoon, true, true, false), Some("Sun, 20 Dec".into()));
+        assert_eq!(tokens_text(&clock_time_tokens(&afternoon, true, false)), "16:05");
+
+        // 24h + seconds: fixed cell structure [D, D, :, D, D, :, D, D]
+        let t24s = clock_time_tokens(&afternoon, true, true);
+        assert_eq!(tokens_text(&t24s), "16:05:09");
         assert_eq!(
-            format_clock(&afternoon, true, false, true, true, true),
-            (Some("dom, 20 dez".into()), "16:05".into())
-        );
-        assert_eq!(
-            format_clock(&afternoon, true, false, true, true, false),
-            (Some("Sun, 20 Dec".into()), "16:05".into())
+            t24s,
+            vec![
+                ClockToken::Digit(Some('1')),
+                ClockToken::Digit(Some('6')),
+                ClockToken::Colon,
+                ClockToken::Digit(Some('0')),
+                ClockToken::Digit(Some('5')),
+                ClockToken::Colon,
+                ClockToken::Digit(Some('0')),
+                ClockToken::Digit(Some('9')),
+            ]
         );
 
-        // 24h + seconds
+        // 12h single-digit hour keeps empty leading Digit(None) cell so slot count stays fixed
+        let t12 = clock_time_tokens(&afternoon, false, false);
+        assert_eq!(tokens_text(&t12), "4:05 PM");
         assert_eq!(
-            format_clock(&afternoon, true, true, true, true, true),
-            (Some("dom, 20 dez".into()), "16:05:09".into())
+            t12,
+            vec![
+                ClockToken::Digit(None),
+                ClockToken::Digit(Some('4')),
+                ClockToken::Colon,
+                ClockToken::Digit(Some('0')),
+                ClockToken::Digit(Some('5')),
+                ClockToken::Meridiem(" PM"),
+            ]
         );
+        let t12s = clock_time_tokens(&afternoon, false, true);
+        assert_eq!(tokens_text(&t12s), "4:05:09 PM");
+        assert_eq!(t12s.len(), 9);
 
-        // 12h without and with seconds
-        assert_eq!(
-            format_clock(&afternoon, false, false, true, true, true),
-            (Some("dom, 20 dez".into()), "4:05 PM".into())
-        );
-        assert_eq!(
-            format_clock(&afternoon, false, true, true, true, false),
-            (Some("Sun, 20 Dec".into()), "4:05:09 PM".into())
-        );
-
-        // Midnight and noon edge cases in 12h vs 24h
+        // Midnight and noon edge cases in 12h vs 24h (two-digit 12h fills Digit(Some('1')))
         let midnight = tz.with_ymd_and_hms(2026, 12, 21, 0, 15, 3).unwrap();
-        assert_eq!(
-            format_clock(&midnight, true, false, false, false, true),
-            (None, "00:15".into())
-        );
-        assert_eq!(
-            format_clock(&midnight, false, false, false, false, true),
-            (None, "12:15 AM".into())
-        );
+        assert_eq!(format_clock_date(&midnight, false, false, true), None);
+        assert_eq!(tokens_text(&clock_time_tokens(&midnight, true, false)), "00:15");
+        let mid12 = clock_time_tokens(&midnight, false, false);
+        assert_eq!(tokens_text(&mid12), "12:15 AM");
+        assert_eq!(mid12[0], ClockToken::Digit(Some('1')));
+        assert_eq!(mid12.len(), t12.len());
         let noon = tz.with_ymd_and_hms(2026, 12, 21, 12, 30, 0).unwrap();
-        assert_eq!(
-            format_clock(&noon, false, false, false, false, true),
-            (None, "12:30 PM".into())
-        );
+        assert_eq!(tokens_text(&clock_time_tokens(&noon, false, false)), "12:30 PM");
 
         // Date only, weekday only, and neither
-        assert_eq!(
-            format_clock(&midnight, true, false, true, false, true),
-            (Some("21 dez".into()), "00:15".into())
-        );
-        assert_eq!(
-            format_clock(&midnight, true, false, true, false, false),
-            (Some("21 Dec".into()), "00:15".into())
-        );
-        assert_eq!(
-            format_clock(&midnight, true, false, false, true, true),
-            (Some("seg".into()), "00:15".into())
-        );
-        assert_eq!(
-            format_clock(&midnight, true, false, false, true, false),
-            (Some("Mon".into()), "00:15".into())
-        );
-        assert_eq!(
-            format_clock(&midnight, true, true, false, false, true),
-            (None, "00:15:03".into())
-        );
-
-        // Fixed-width worst-case sizers (A2)
-        assert_eq!(clock_time_sizer(true, false), "88:88");
-        assert_eq!(clock_time_sizer(true, true), "88:88:88");
-        assert_eq!(clock_time_sizer(false, false), "88:88 AM");
-        assert_eq!(clock_time_sizer(false, true), "88:88:88 AM");
+        assert_eq!(format_clock_date(&midnight, true, false, true), Some("21 dez".into()));
+        assert_eq!(format_clock_date(&midnight, true, false, false), Some("21 Dec".into()));
+        assert_eq!(format_clock_date(&midnight, false, true, true), Some("seg".into()));
+        assert_eq!(format_clock_date(&midnight, false, true, false), Some("Mon".into()));
+        assert_eq!(tokens_text(&clock_time_tokens(&midnight, true, true)), "00:15:03");
     }
 
     #[test]

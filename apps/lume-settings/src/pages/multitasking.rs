@@ -322,7 +322,10 @@ impl Page {
                 }
             }
             Msg::TopbarBool(key, on) => {
-                ctx.set(key, json!(on));
+                if let Err(e) = ctx.store.set(key, json!(on)) {
+                    log::warn!("settings.json {key}: {e}");
+                    return Task::none();
+                }
                 if matches!(
                     key,
                     lume_settings_core::datetime::KEY_SHOW_DATE | lume_settings_core::datetime::KEY_SHOW_SECONDS
@@ -737,5 +740,33 @@ impl Page {
 
     pub fn subscription(&self) -> Subscription<Msg> {
         Subscription::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lume_settings_core::store::Store;
+
+    #[test]
+    fn topbar_bool_keeps_store_and_skips_mirror_when_write_fails() {
+        let dir = std::env::temp_dir().join(format!("lume-settings-mt-b2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("broken.json");
+        std::fs::write(&bad, "{ broken").unwrap();
+
+        let mut ctx = Ctx {
+            store: Store::open(&bad),
+            look: crate::look::Look::new(true, cosmic::iced::Color::WHITE),
+            goto: None,
+            page_scroll: super::super::PageScroll::default(),
+        };
+        let (mut page, _) = Page::new(&ctx);
+        let _ = page.update(Msg::TopbarBool(lume_settings_core::datetime::KEY_SHOW_SECONDS, true), &mut ctx);
+        assert!(!ctx.store.bool(lume_settings_core::datetime::KEY_SHOW_SECONDS, false));
+        assert_eq!(std::fs::read_to_string(&bad).unwrap(), "{ broken");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
