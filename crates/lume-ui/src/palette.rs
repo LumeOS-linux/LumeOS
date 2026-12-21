@@ -8,7 +8,9 @@
 //! the QML are opaque mixes here, because iced mixes a translucent border
 //! with the fill in straight alpha.
 
-use cosmic::iced::Color;
+use cosmic::iced::{Color, Shadow, Vector};
+
+pub use crate::relief::Relief;
 
 /// Canonical text ink colors shared across every LumeOS desktop app.
 pub const LIGHT_FG: Color = Color::from_rgb8(0x1D, 0x1D, 0x1F);
@@ -103,6 +105,13 @@ pub struct Palette {
     /// A list row's veil in an ink, not fg (Theme.rowHoverBg, and pressed).
     pub row_veil: Color,
     pub row_veil_pressed: Color,
+    /// Settings > Appearance > Popup transparency: how opaque a popup's card
+    /// is once the popups' material is on (settings.json
+    /// `popup_transparency`, with Blur on). None: off, every popup as before.
+    pub popup_opacity: Option<f32>,
+    /// The popups' material, on the look of a popup ([`Palette::popup_look`])
+    /// while it is on; None everywhere else.
+    pub glass: Option<PopupGlass>,
 }
 
 /// Unified frosted popup surface tokens shared by every LumeOS popup/menu
@@ -113,6 +122,8 @@ pub struct PopupSurface {
     pub bg: Color,
     pub edge: Color,
     pub shadow: Color,
+    /// Made for the dark theme.
+    pub dark: bool,
 }
 
 /// Unified popup alpha from `shell_opacity` (`0.5..=1.0`) and `blur_enabled`.
@@ -137,6 +148,7 @@ impl PopupSurface {
                 bg: Color::from_rgba(0.086, 0.094, 0.118, a),
                 edge: Color::from_rgba(1.0, 1.0, 1.0, 0.095),
                 shadow: Color::from_rgba(0.0, 0.0, 0.0, 0.34),
+                dark,
             }
         } else {
             Self {
@@ -145,13 +157,29 @@ impl PopupSurface {
                 // seated over the soft cool ambient shadow.
                 edge: Color::from_rgba(1.0, 1.0, 1.0, if blur_enabled { 0.72 } else { 0.85 }),
                 shadow: Color::from_rgba(0.05, 0.08, 0.14, 0.24),
+                dark,
             }
         }
     }
 
     pub fn current(dark: bool) -> Self {
         let i = crate::theme::read();
-        Self::new(dark, i.shell_opacity, i.blur_enabled)
+        Self::new(dark, i.shell_opacity, i.blur_enabled).under_material(i.popup_opacity)
+    }
+
+    /// The menus of the shell's applications are of the popups' material in
+    /// lume-comp once it is on (m2 of R-F70): lume-comp's glass under them is
+    /// worked out for a card of the material's gray (246, or 34 in the dark
+    /// theme: their tone is the theme's) as opaque as Popup transparency, so
+    /// their card is that one, and their shadow stays under what lume-comp
+    /// would take for a card.
+    pub fn under_material(mut self, popup_opacity: Option<f32>) -> Self {
+        if let Some(op) = popup_opacity {
+            let grey = if self.dark { 34.0 / 255.0 } else { 246.0 / 255.0 };
+            self.bg = Color::from_rgba(grey, grey, grey, op);
+            self.shadow.a = self.shadow.a.min(popup_shadow_ceiling(op));
+        }
+        self
     }
 }
 
@@ -272,6 +300,8 @@ impl Palette {
                 separator: over(bg, Color::WHITE, 0.14),
                 row_veil: rgba(1.0, 1.0, 1.0, 0.06),
                 row_veil_pressed: rgba(1.0, 1.0, 1.0, 0.11),
+                popup_opacity: None,
+                glass: None,
             }
         } else {
             let panel = rgba(0.965, 0.973, 0.988, panel_a);
@@ -327,7 +357,586 @@ impl Palette {
                 separator: over(bg, Color::BLACK, 0.12),
                 row_veil: rgba(0.0, 0.0, 0.0, 0.055),
                 row_veil_pressed: rgba(0.0, 0.0, 0.0, 0.10),
+                popup_opacity: None,
+                glass: None,
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The popups' material (F70, approved by the owner on 21/12 from its preview,
+// bancada f70 `cena.html`, the `.novo` and `.escuro` rules).
+//
+// lume-comp draws the glass under a popup's card (`lume::glass::Tint`): what
+// is behind, blurred at Settings > Appearance > Popup blur, a little more
+// saturated, and only as clear as keeps black text readable. It counts on the
+// card the client draws on it being a 246 gray (34 on the dark tone) exactly
+// as opaque as Settings > Appearance > Popup transparency says, and it tells
+// card from shadow by their opacity: a pixel of at least 0.85·op is card, one
+// of at most 0.8·0.85·op only shadow ([`popup_shadow_ceiling`]).
+//
+// No fixed alpha of the bar's own: the card's opacity is the Settings one, as
+// the Dock's is. Without the key (or with Blur off) nothing here is used and
+// every popup looks as it did.
+// ---------------------------------------------------------------------------
+
+/// settings.json: how opaque a popup's card is, 0.2 to 1 (an OPACITY, as
+/// `dock_transparency`; Settings shows it as a transparency). Its presence
+/// turns the material on, in lume-comp and here.
+pub const POPUP_TRANSPARENCY_KEY: &str = "popup_transparency";
+/// settings.json: how strong the popups' blur is, 1 to 10 (lume-comp's own
+/// steps for them; it reads it, the bar never does).
+pub const POPUP_BLUR_KEY: &str = "popup_blur_strength";
+/// What the owner approved: a card 0.335 opaque, the Dock's.
+pub const POPUP_OPACITY_DEFAULT: f32 = 0.335;
+/// Never quite clear, so that lume-comp's tint has a card to work with.
+pub const POPUP_OPACITY_MIN: f32 = 0.2;
+pub const POPUP_BLUR_DEFAULT: u8 = 3;
+pub const POPUP_BLUR_MAX: u8 = 10;
+
+/// How opaque a popup's card is, from settings.json, as lume-comp reads it
+/// (`parse_shell_settings`): None without the key or with no number in it.
+pub fn popup_opacity_of(settings: Option<&serde_json::Value>) -> Option<f32> {
+    settings?
+        .get(POPUP_TRANSPARENCY_KEY)?
+        .as_f64()
+        .filter(|v| v.is_finite())
+        .map(|v| (v as f32).clamp(POPUP_OPACITY_MIN, 1.0))
+}
+
+/// The darkest a popup's shadow (or anything drawn outside its card) may be
+/// with the card `opacity` opaque: lume-comp takes a pixel of at most
+/// 0.8·0.85·op for shadow alone and glasses anything darker in part
+/// (`card_alpha_for`, `glass_shape.frag`'s smoothstep). A twentieth under it,
+/// so that rounding never crosses.
+pub fn popup_shadow_ceiling(opacity: f32) -> f32 {
+    0.8 * 0.85 * opacity * 0.95
+}
+
+/// The bar's surfaces whose card is of the popups' material: lume-comp's
+/// `glass::is_popup` (its `POPUPS`, the ends of `POPUP_ENDINGS`, never one of
+/// `WITHOUT`), so that the bar draws the card lume-comp expects. The top bar
+/// itself (`lume_bar`) is one too, as lume-comp has it since 21/12.
+pub fn is_popup_namespace(namespace: &str) -> bool {
+    const POPUPS: &[&str] = &[
+        "lume_bar",
+        "lume_control_centre",
+        "lume_tray_flyout",
+        "lume_tray_quit",
+        "lume_notification_center",
+        "lume_notification_popup",
+        "lume_clipboard",
+        "lume_emoji",
+        "lume_ws_list",
+        "lume_power_osd",
+        "lume_projection_osd",
+        "lume_volume_osd",
+        "lume_brightness_osd",
+    ];
+    const ENDINGS: &[&str] = &["_island", "_popover", "_menu"];
+    // Opaque, or over the whole screen (lume-comp's WITHOUT).
+    const WITHOUT: &[&str] = &[
+        "lume_island",
+        "lume_island_banner",
+        "lume_clip_toast",
+        "lume_corner_frame",
+        "lume_overview",
+        "lume_screenshot",
+        "lume_shot",
+        "lume_shot_preview",
+        "lume_arrange_wizard",
+    ];
+    namespace.starts_with("lume_")
+        && !namespace.ends_with("_scrim")
+        && !namespace.ends_with("_warm")
+        && !WITHOUT.contains(&namespace)
+        && (POPUPS.contains(&namespace) || ENDINGS.iter().any(|end| namespace.ends_with(end)))
+}
+
+/// The desktop's widgets (lume-desktop): a lens of lume-comp (F65) that it
+/// tints like the popups, with a tone of its own, though they are no popup
+/// (lume-comp does not tell their card from a shadow by its alpha).
+pub const WIDGET_NAMESPACE: &str = "lume_desktop_widget";
+
+/// The layer surfaces lume-comp tints like the popups and tells a tone
+/// (`popup_tone` of its IPC): the popups and the desktop's widgets.
+pub fn is_tinted_namespace(namespace: &str) -> bool {
+    namespace == WIDGET_NAMESPACE || is_popup_namespace(namespace)
+}
+
+/// `a` to `b` by `t`, every channel (straight alpha).
+pub fn mix(a: Color, b: Color, t: f32) -> Color {
+    // Exactly one or the other at the ends (no rounding on the way).
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    Color {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
+fn mix_shadow(a: Shadow, b: Shadow, t: f32) -> Shadow {
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    Shadow {
+        color: mix(a.color, b.color, t),
+        offset: a.offset + (b.offset - a.offset) * t.clamp(0.0, 1.0),
+        blur_radius: a.blur_radius + (b.blur_radius - a.blur_radius) * t.clamp(0.0, 1.0),
+    }
+}
+
+fn mix_relief(a: Relief, b: Relief, t: f32) -> Relief {
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    Relief {
+        fill: [mix(a.fill[0], b.fill[0], t), mix(a.fill[1], b.fill[1], t), mix(a.fill[2], b.fill[2], t)],
+        mid: a.mid + (b.mid - a.mid) * t.clamp(0.0, 1.0),
+        ring: mix(a.ring, b.ring, t),
+        top: mix(a.top, b.top, t),
+        bottom: mix(a.bottom, b.bottom, t),
+        wire: mix(a.wire, b.wire, t),
+        shadows: [mix_shadow(a.shadows[0], b.shadows[0], t), mix_shadow(a.shadows[1], b.shadows[1], t)],
+    }
+}
+
+/// `top` laid over `base`, both translucent: what the two make together.
+pub fn atop(top: Color, base: Color) -> Color {
+    let a = top.a + base.a * (1.0 - top.a);
+    if a <= 0.0 {
+        return Color::TRANSPARENT;
+    }
+    let ch = |t: f32, b: f32| (t * top.a + b * base.a * (1.0 - top.a)) / a;
+    Color { r: ch(top.r, base.r), g: ch(top.g, base.g), b: ch(top.b, base.b), a }
+}
+
+/// `a` to `b` by `t` as a CSS gradient goes (premultiplied).
+fn pmix(a: Color, b: Color, t: f32) -> Color {
+    let alpha = a.a + (b.a - a.a) * t;
+    if alpha <= 0.0 {
+        return Color::TRANSPARENT;
+    }
+    let ch = |x: f32, y: f32| (x * a.a + (y * b.a - x * a.a) * t) / alpha;
+    Color { r: ch(a.r, b.r), g: ch(a.g, b.g), b: ch(a.b, b.b), a: alpha }
+}
+
+fn ink(c: Color, a: f32) -> Color {
+    Color { a, ..c }
+}
+
+fn black(a: f32) -> Color {
+    ink(Color::BLACK, a)
+}
+
+fn white(a: f32) -> Color {
+    ink(Color::WHITE, a)
+}
+
+fn shadow(y: f32, blur: f32, color: Color) -> Shadow {
+    Shadow { color, offset: Vector::new(0.0, y), blur_radius: blur }
+}
+
+/// The colours, reliefs and shadows of the popups' material, on the light
+/// tone, the dark one or on the way between them (`tone`, 0 to 1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PopupGlass {
+    /// How opaque the card is (Settings > Appearance > Popup transparency).
+    pub opacity: f32,
+    /// 0 light, 1 dark; between while a popup turns ([`TONE_TURN`]).
+    pub tone: f32,
+    /// The card: a 246 gray (light) or a 34 gray (dark), `opacity` opaque.
+    pub card: Color,
+    /// Text: black at 0.86 and 0.60, white at 0.92 and 0.65.
+    pub fg: Color,
+    pub fg_subtle: Color,
+    /// A light ring one physical pixel wide just inside the card's edge.
+    pub rim: Color,
+    /// A dark ring one physical pixel wide just outside it, and the contact
+    /// shadow: all under [`popup_shadow_ceiling`].
+    pub wire: Color,
+    pub contact: [Shadow; 2],
+    /// Hairlines between a card's groups, and a menu's separator.
+    pub divider: Color,
+    pub separator: Color,
+    /// A module on the card (a Control Center tile, the player, Display and
+    /// Sound, the current network): a convex bubble of the same glass.
+    pub bubble: Relief,
+    /// The round well an icon sits in, off.
+    pub disc: Relief,
+    /// A slider's track, a little concave, and its white fill.
+    pub track: Relief,
+    pub fill: Relief,
+    /// The veils of a row or a bubble under the pointer, and pressed.
+    pub hover: Color,
+    pub pressed: Color,
+}
+
+/// How long a popup takes to turn from one tone to the other.
+pub const TONE_TURN: std::time::Duration = std::time::Duration::from_millis(150);
+
+impl PopupGlass {
+    /// The material with the card `opacity` opaque, at `tone` (0 light, 1 dark).
+    pub fn new(opacity: f32, tone: f32) -> PopupGlass {
+        let opacity = opacity.clamp(POPUP_OPACITY_MIN, 1.0);
+        let t = tone.clamp(0.0, 1.0);
+        let c = |light: Color, dark: Color| mix(light, dark, t);
+        let ceiling = popup_shadow_ceiling(opacity);
+        let outside = |a: f32| black(a.min(ceiling));
+        let gray = |v: u8, a: f32| ink(Color::from_rgb8(v, v, v), a);
+        let light = PopupGlass::light(opacity, ceiling);
+        let dark = PopupGlass::dark(opacity, ceiling);
+        PopupGlass {
+            opacity,
+            tone: t,
+            card: c(gray(246, opacity), gray(34, opacity)),
+            fg: c(black(0.86), white(0.92)),
+            fg_subtle: c(black(0.60), white(0.65)),
+            rim: c(white(0.34), white(0.16)),
+            wire: c(outside(0.08), outside(0.30)),
+            contact: [
+                mix_shadow(shadow(1.0, 1.5, outside(0.08)), shadow(1.0, 1.5, outside(0.10)), t),
+                mix_shadow(shadow(2.0, 5.0, outside(0.06)), shadow(2.0, 5.0, outside(0.08)), t),
+            ],
+            divider: c(black(0.10), white(0.14)),
+            separator: c(black(0.12), white(0.15)),
+            bubble: mix_relief(light.bubble, dark.bubble, t),
+            disc: mix_relief(light.disc, dark.disc, t),
+            track: mix_relief(light.track, dark.track, t),
+            fill: mix_relief(light.fill, dark.fill, t),
+            hover: c(black(0.06), white(0.08)),
+            pressed: c(black(0.10), white(0.13)),
+        }
+    }
+
+    /// The reliefs of the light tone (`.novo`).
+    fn light(opacity: f32, _ceiling: f32) -> PopupGlass {
+        let none = Shadow::default();
+        PopupGlass {
+            opacity,
+            tone: 0.0,
+            card: Color::TRANSPARENT,
+            fg: Color::TRANSPARENT,
+            fg_subtle: Color::TRANSPARENT,
+            rim: Color::TRANSPARENT,
+            wire: Color::TRANSPARENT,
+            contact: [none; 2],
+            divider: Color::TRANSPARENT,
+            separator: Color::TRANSPARENT,
+            // White 0.40 at the top, 0.24 past the middle, 0.20 at the bottom;
+            // a specular pixel on top (0.85), a fainter one below (0.22); a
+            // light ring (0.30), a dark wire outside (0.06) and a short contact.
+            bubble: Relief {
+                fill: [white(0.40), white(0.24), white(0.20)],
+                mid: 0.55,
+                ring: white(0.30),
+                top: white(0.85),
+                bottom: white(0.22),
+                wire: black(0.06),
+                shadows: [shadow(1.0, 1.5, black(0.07)), shadow(2.5, 6.0, black(0.06))],
+            },
+            // The disc: black 0.075 under a white 0.30 → black 0.05 sheen.
+            disc: Relief {
+                fill: [
+                    atop(white(0.30), black(0.075)),
+                    atop(pmix(white(0.30), black(0.05), 0.5), black(0.075)),
+                    atop(black(0.05), black(0.075)),
+                ],
+                mid: 0.5,
+                ring: Color::TRANSPARENT,
+                top: white(0.70),
+                bottom: black(0.07),
+                wire: Color::TRANSPARENT,
+                shadows: [shadow(0.6667, 1.5, black(0.10)), none],
+            },
+            // Concave: shaded along the top, a light pixel along the bottom.
+            track: Relief {
+                fill: [black(0.14), black(0.10), black(0.10)],
+                mid: 0.35,
+                ring: Color::TRANSPARENT,
+                top: black(0.10),
+                bottom: white(0.35),
+                wire: Color::TRANSPARENT,
+                shadows: [none, none],
+            },
+            fill: Relief {
+                fill: [Color::WHITE, Color::from_rgb8(0xFA, 0xFA, 0xFB), Color::from_rgb8(0xF6, 0xF6, 0xF7)],
+                mid: 0.5,
+                ring: Color::TRANSPARENT,
+                top: Color::WHITE,
+                bottom: Color::TRANSPARENT,
+                wire: Color::TRANSPARENT,
+                shadows: [shadow(0.6667, 1.0, black(0.12)), shadow(1.0, 3.0, black(0.14))],
+            },
+            hover: Color::TRANSPARENT,
+            pressed: Color::TRANSPARENT,
+        }
+    }
+
+    /// The reliefs of the dark tone (`.escuro.novo`).
+    fn dark(opacity: f32, _ceiling: f32) -> PopupGlass {
+        let none = Shadow::default();
+        PopupGlass {
+            bubble: Relief {
+                fill: [white(0.17), white(0.13), white(0.09)],
+                mid: 0.5,
+                ring: white(0.08),
+                top: white(0.22),
+                bottom: Color::TRANSPARENT,
+                wire: Color::TRANSPARENT,
+                shadows: [shadow(0.6667, 1.5, black(0.20)), none],
+            },
+            disc: Relief {
+                fill: [white(0.18), white(0.125), white(0.07)],
+                mid: 0.5,
+                ring: Color::TRANSPARENT,
+                top: white(0.24),
+                bottom: black(0.18),
+                wire: Color::TRANSPARENT,
+                shadows: [shadow(0.6667, 1.5, black(0.28)), none],
+            },
+            track: Relief {
+                fill: [atop(black(0.12), white(0.13)), white(0.13), white(0.13)],
+                mid: 0.35,
+                ring: Color::TRANSPARENT,
+                top: black(0.30),
+                bottom: white(0.10),
+                wire: Color::TRANSPARENT,
+                shadows: [none, none],
+            },
+            fill: Relief {
+                shadows: [shadow(0.6667, 1.0, black(0.30)), shadow(1.0, 3.0, black(0.30))],
+                ..PopupGlass::light(opacity, _ceiling).fill
+            },
+            ..PopupGlass::light(opacity, _ceiling)
+        }
+    }
+
+    /// A disc lit in `color` (the accent, or Always Active's orange): its
+    /// own colour, a little lighter at the top and deeper at the bottom.
+    pub fn lit_disc(&self, color: Color) -> Relief {
+        let color = Color { a: 1.0, ..color };
+        let t = self.tone;
+        Relief {
+            fill: [over(color, Color::WHITE, 0.12), color, over(color, Color::BLACK, 0.06)],
+            mid: 0.5,
+            ring: Color::TRANSPARENT,
+            top: mix(white(0.40), white(0.30), t),
+            bottom: mix(black(0.10), black(0.18), t),
+            wire: Color::TRANSPARENT,
+            shadows: [shadow(0.6667, 2.0, mix(black(0.16), black(0.30), t)), Shadow::default()],
+        }
+    }
+}
+
+impl Palette {
+    /// This palette with the popups' material on at `opacity` (None: off).
+    #[must_use]
+    pub fn with_popup_material(mut self, opacity: Option<f32>) -> Palette {
+        self.popup_opacity = opacity.map(|o| o.clamp(POPUP_OPACITY_MIN, 1.0));
+        self
+    }
+
+    /// The tone a popup has until told otherwise: the shell's.
+    pub fn popup_tone(&self) -> f32 {
+        if self.dark { 1.0 } else { 0.0 }
+    }
+
+    /// The look of a popup of the material, at `tone` (0 light, 1 dark):
+    /// its card, text, plates, discs and tracks of the material. This very
+    /// palette while the material is off.
+    pub fn popup_look(&self, tone: f32) -> Palette {
+        let Some(opacity) = self.popup_opacity else { return *self };
+        let g = PopupGlass::new(opacity, tone);
+        let mut p = *self;
+        p.dark = g.tone >= 0.5;
+        p.glass = Some(g);
+        p.fg = g.fg;
+        p.fg_subtle = g.fg_subtle;
+        p.card = CardColors {
+            bg: g.card,
+            edge: g.rim,
+            frame: FrameColors { outer: g.wire, inner: g.rim },
+            shadow: g.contact[0].color,
+            divider: g.divider,
+            track: g.track.fill[1],
+            row_hover: g.hover,
+            row_pressed: g.pressed,
+        };
+        p.plate = g.bubble.fill[1];
+        p.plate_hover = g.bubble.fill[0];
+        p.plate_pressed = g.bubble.fill[2];
+        p.pill = g.bubble.fill[1];
+        p.pill_edge = g.bubble.ring;
+        p.hover = g.bubble.fill[0];
+        p.button = g.bubble.fill[1];
+        p.button_hover = g.bubble.fill[0];
+        p.button_pressed = g.bubble.fill[2];
+        p.chevron = g.disc.fill[1];
+        p.chevron_pressed = g.disc.fill[2];
+        p.track_filled = Color::WHITE;
+        p.notif_peek = g.bubble.fill[1];
+        p.selection = g.hover;
+        p.glyph_bg = g.disc.fill[1];
+        p.separator = g.separator;
+        p.row_veil = g.hover;
+        p.row_veil_pressed = g.pressed;
+        p.link = mix(Color::from_rgb8(0x1A, 0x6F, 0xD8), Color::from_rgb8(0x6E, 0xB2, 0xE8), g.tone);
+        p
+    }
+}
+
+#[cfg(test)]
+mod popup_material {
+    use super::*;
+
+    fn accent() -> Color {
+        Color::from_rgb8(0x3E, 0x86, 0xBE)
+    }
+
+    #[test]
+    fn the_key_is_read_as_lume_comp_reads_it() {
+        let v = |j: &str| serde_json::from_str::<serde_json::Value>(j).unwrap();
+        assert_eq!(popup_opacity_of(None), None);
+        assert_eq!(popup_opacity_of(Some(&v("{}"))), None);
+        assert_eq!(popup_opacity_of(Some(&v(r#"{"popup_transparency":0.335}"#))), Some(0.335));
+        assert_eq!(popup_opacity_of(Some(&v(r#"{"popup_transparency":0.05}"#))), Some(0.2));
+        assert_eq!(popup_opacity_of(Some(&v(r#"{"popup_transparency":3}"#))), Some(1.0));
+        assert_eq!(popup_opacity_of(Some(&v(r#"{"popup_transparency":"x"}"#))), None);
+    }
+
+    #[test]
+    fn without_the_material_a_popup_looks_as_before() {
+        for dark in [false, true] {
+            let p = Palette::new_with_blur(dark, accent(), 1.0, true);
+            assert_eq!(p.popup_opacity, None);
+            assert_eq!(p.popup_look(0.0), p);
+            assert_eq!(p.popup_look(1.0), p);
+        }
+    }
+
+    /// What is drawn outside the card stays a shadow for lume-comp, at the
+    /// approved 0.335 (under 0.228) and at any opacity Settings allows.
+    #[test]
+    fn nothing_outside_the_card_is_taken_for_card() {
+        assert!(popup_shadow_ceiling(POPUP_OPACITY_DEFAULT) < 0.8 * 0.85 * 0.335);
+        assert!(popup_shadow_ceiling(POPUP_OPACITY_DEFAULT) < 0.228);
+        for op in [POPUP_OPACITY_MIN, POPUP_OPACITY_DEFAULT, 0.5, 1.0] {
+            for tone in [0.0, 0.5, 1.0] {
+                let g = PopupGlass::new(op, tone);
+                let ceiling = 0.8 * 0.85 * op;
+                assert!(g.wire.a < ceiling, "wire {} at {op}/{tone}", g.wire.a);
+                for s in g.contact {
+                    assert!(s.color.a < ceiling, "contact {} at {op}/{tone}", s.color.a);
+                    assert!(s.offset.y + s.blur_radius <= 7.0, "a contact shadow, short");
+                }
+            }
+        }
+        let g = PopupGlass::new(POPUP_OPACITY_DEFAULT, 0.0);
+        assert!(g.wire.a < 0.228 && g.contact.iter().all(|s| s.color.a < 0.228));
+        let g = PopupGlass::new(POPUP_OPACITY_DEFAULT, 1.0);
+        assert!(g.wire.a < 0.228 && g.contact.iter().all(|s| s.color.a < 0.228));
+    }
+
+    #[test]
+    fn the_light_tone_is_black_on_a_246_card() {
+        let p = Palette::new_with_blur(false, accent(), 1.0, true).with_popup_material(Some(0.335));
+        let look = p.popup_look(0.0);
+        let g = look.glass.expect("the material");
+        assert!(!look.dark);
+        assert_eq!(look.card.bg, Color::from_rgba8(246, 246, 246, 0.335));
+        assert_eq!(look.fg, Color { a: 0.86, ..Color::BLACK });
+        assert_eq!(look.fg_subtle, Color { a: 0.60, ..Color::BLACK });
+        assert_eq!(g.bubble.fill[0], Color { a: 0.40, ..Color::WHITE });
+        assert_eq!(g.bubble.top, Color { a: 0.85, ..Color::WHITE });
+        assert_eq!(look.card.frame.outer, Color { a: 0.08, ..Color::BLACK });
+        assert_eq!(look.card.frame.inner, Color { a: 0.34, ..Color::WHITE });
+    }
+
+    #[test]
+    fn the_dark_tone_is_white_on_a_34_card() {
+        let p = Palette::new_with_blur(false, accent(), 1.0, true).with_popup_material(Some(0.335));
+        let look = p.popup_look(1.0);
+        let g = look.glass.expect("the material");
+        assert!(look.dark);
+        assert_eq!(look.card.bg, Color::from_rgba8(34, 34, 34, 0.335));
+        assert_eq!(look.fg, Color { a: 0.92, ..Color::WHITE });
+        assert_eq!(look.fg_subtle, Color { a: 0.65, ..Color::WHITE });
+        assert_eq!(g.bubble.fill[0], Color { a: 0.17, ..Color::WHITE });
+        assert_eq!(g.bubble.fill[2], Color { a: 0.09, ..Color::WHITE });
+        // The CSS's 0.30 wire is too dark for lume-comp: it stays a shadow.
+        assert!(g.wire.a < 0.228);
+    }
+
+    #[test]
+    fn a_popup_turns_through_the_tones() {
+        let p = Palette::new_with_blur(false, accent(), 1.0, true).with_popup_material(Some(0.335));
+        let half = p.popup_look(0.5).glass.unwrap();
+        let (l, d) = (PopupGlass::new(0.335, 0.0), PopupGlass::new(0.335, 1.0));
+        assert!((half.card.r - (l.card.r + d.card.r) / 2.0).abs() < 1e-6);
+        assert_eq!(half.card.a, 0.335);
+        assert!(TONE_TURN.as_millis() == 150);
+    }
+
+    #[test]
+    fn the_popups_are_lume_comps() {
+        for ns in [
+            "lume_bar",
+            "lume_control_centre",
+            "lume_wifi_island",
+            "lume_bluetooth_island",
+            "lume_sound_popover",
+            "lume_notification_center",
+            "lume_notification_popup",
+            "lume_volume_osd",
+            "lume_brightness_osd",
+            "lume_tray_menu",
+            "lume_tray_flyout",
+            "lume_tray_quit",
+            "lume_app_menu",
+            "lume_system_menu",
+        ] {
+            assert!(is_popup_namespace(ns), "{ns}");
+        }
+        for ns in ["lume_island", "lume_dock", "lume_clip_toast", "lume_switcher", "lume_overview", "x_menu", WIDGET_NAMESPACE] {
+            assert!(!is_popup_namespace(ns), "{ns}");
+        }
+        assert!(is_tinted_namespace(WIDGET_NAMESPACE) && is_tinted_namespace("lume_bar"));
+        assert!(!is_tinted_namespace("lume_dock") && !is_tinted_namespace("lume_desktop"));
+    }
+
+    #[test]
+    fn app_menus_keep_their_shadow_under_the_material() {
+        let s = PopupSurface::new(false, 1.0, true).under_material(Some(0.335));
+        assert!(s.shadow.a < 0.228);
+        let s = PopupSurface::new(true, 1.0, true).under_material(None);
+        assert_eq!(s.shadow.a, 0.34);
+        assert_eq!(s, PopupSurface::new(true, 1.0, true), "without the material, as before");
+    }
+
+    /// m2 of R-F70: the card of an app's menu is the one lume-comp works its
+    /// glass out for, the material's gray as opaque as Popup transparency,
+    /// whatever the shell opacity.
+    #[test]
+    fn app_menus_draw_the_card_lume_comp_counts_on() {
+        for shell in [0.5, 0.8, 1.0] {
+            let light = PopupSurface::new(false, shell, true).under_material(Some(0.335));
+            assert_eq!(light.bg, Color::from_rgba(246.0 / 255.0, 246.0 / 255.0, 246.0 / 255.0, 0.335));
+            let dark = PopupSurface::new(true, shell, true).under_material(Some(0.335));
+            assert_eq!(dark.bg, Color::from_rgba(34.0 / 255.0, 34.0 / 255.0, 34.0 / 255.0, 0.335));
         }
     }
 }

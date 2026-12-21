@@ -252,6 +252,9 @@ pub enum Message {
     Surfaces(surfaces::Event),
     /// Native touchpad / touchscreen gesture streamed by `lume-comp`.
     TouchGesture(lume_wm::TouchGesture),
+    /// What lume-comp says of the popups' material (F70): whether it has it,
+    /// and each surface's tone (`popup_tone`).
+    ToneNews(lume_wm::ToneNews),
     /// `--preview` with LUME_BAR_DEMO: the n-th step of the open/close cycle.
     Demo(u32),
     /// `--preview --shot`: draw it, write it, leave.
@@ -418,9 +421,22 @@ impl Bar {
         }
     }
 
+    /// The bar of the `Glass` style on the popups' material (F70, variation A
+    /// «faixa de vidro»), at its tone: when Settings has Popup transparency.
+    fn bar_glass(&self) -> Option<Look> {
+        if self.config.topbar_style != topbar::TopbarStyle::Glass {
+            return None;
+        }
+        surfaces::tone::look_for(NAMESPACE, &self.look)
+    }
+
     /// Effective look for bare items directly on the topbar: applies adaptive Tahoe
-    /// ink in `Transparent` mode (windows are clamped strictly below topbar + outer gap).
+    /// ink in `Transparent` mode (windows are clamped strictly below topbar + outer gap),
+    /// and the popups' material at the bar's tone in `Glass` mode when it is on.
     fn effective_bar_look(&self) -> Look {
+        if let Some(glass) = self.bar_glass() {
+            return glass;
+        }
         if self.config.topbar_style == topbar::TopbarStyle::Transparent {
             let white = self.tahoe_white_ink();
             let mut l = self.look;
@@ -679,6 +695,21 @@ fn touch_gesture_stream() -> impl cosmic::iced::futures::Stream<Item = Message> 
             }
         }
         drop(state_rx);
+    })
+}
+
+/// lume-comp's word on the popups' material (F70): whether it has it and
+/// every surface's tone as the bar connects, then each tone as it changes
+/// (`popup_tone`).
+fn popup_tone_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
+    cosmic::iced::stream::channel(16, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let mut news = lume_wm::lume_comp::subscribe_popup_tones();
+        while let Some(news) = news.recv().await {
+            if out.send(Message::ToneNews(news)).await.is_err() {
+                return;
+            }
+        }
     })
 }
 
@@ -1011,6 +1042,11 @@ impl Application for Bar {
             } else {
                 Subscription::none()
             },
+            if ready && *IS_LUME_COMP {
+                Subscription::run(popup_tone_stream)
+            } else {
+                Subscription::none()
+            },
             // Light/dark, accent and opacity, live: initial palette is already
             // loaded in `init()`, so the live watcher waits until after the first frame.
             if ready {
@@ -1267,8 +1303,36 @@ impl Application for Bar {
             Message::Surfaces(event) => {
                 let promote =
                     !self.boot_ready && matches!(event, surfaces::Event::Ipc(..) | surfaces::Event::Request(..));
+                // The bar's own tone turning (a frame of it, or set by hand over IPC):
+                // its glyphs follow the ink.
+                let toned = matches!(event, surfaces::Event::ToneFrame | surfaces::Event::Ipc(..));
                 let boot = if promote { self.finish_boot() } else { Task::none() };
-                return Task::batch([boot, self.surfaces(event)]);
+                let task = self.surfaces(event);
+                // A popup that closed opens again in the shell's tone, as lume-comp's.
+                self.surfaces.forget_closed_tones();
+                if toned {
+                    self.sync_bar_glyphs();
+                }
+                return Task::batch([boot, task]);
+            }
+            Message::ToneNews(lume_wm::ToneNews::Tone(tone)) => {
+                surfaces::tone::set(&tone.namespace, tone.dark, std::time::Duration::from_millis(tone.fade_ms));
+                self.sync_bar_glyphs();
+            }
+            Message::ToneNews(lume_wm::ToneNews::Material(has)) => {
+                // lume-comp came or went: it tells every tone again.
+                surfaces::tone::forget_all();
+                surfaces::tone::confirm(has);
+                // The material is on by default (F70), only where lume-comp has
+                // it (B3 of R-F70): the approved opacity is written once where
+                // settings.json has none yet; never under another compositor.
+                if has {
+                    use lume_shell_core::popup_glass::{TRANSPARENCY_DEFAULT, TRANSPARENCY_KEY, seed};
+                    if seed(&lume_settings_core::store::default_path()) {
+                        log::info!("lume-bar: popup material on ({TRANSPARENCY_KEY} = {TRANSPARENCY_DEFAULT})");
+                    }
+                }
+                return self.update(Message::Look(read_look()));
             }
             Message::TouchGesture(gesture) => match gesture.kind.as_str() {
                 "edge_bottom_up" => {
@@ -1360,6 +1424,7 @@ impl Application for Bar {
             Color::from_rgba(0.059, 0.090, 0.165, 0.10)
         };
 
+        let bar_glass = self.bar_glass().and_then(|l| l.glass);
         let bar: Element<'_, Message> = match style {
             topbar::TopbarStyle::Transparent => {
                 // Tahoe bar-less mode over wallpaper: the extended 88 px gradient scrim
@@ -1436,6 +1501,38 @@ impl Application for Bar {
                     })))
                     .into()
             }
+            topbar::TopbarStyle::Glass if bar_glass.is_some() => {
+                let glass = bar_glass.expect("checked by the guard");
+                // The popups' material (F70, variation A «faixa de vidro»): the whole
+                // width is the card, gray 246 (light) or 34 (dark) as opaque as Popup
+                // transparency, and nothing opaque under it. At its foot only a
+                // hairline, under the shadow ceiling of lume-comp (`popup_shadow_ceiling`)
+                // in the dark too.
+                let card = glass.card;
+                let panel = container(
+                    container(content).padding(Padding { top: 0.0, bottom: 0.0, left: 12.0, right: 12.0 }),
+                )
+                .id(WidgetId::new(PANEL_ID))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(card.into()),
+                    ..Default::default()
+                })));
+                if cfg.topbar_border {
+                    let rule = container(widget::Space::new())
+                        .width(Length::Fill)
+                        .height(1)
+                        .class(fill(bar_hairline(glass.opacity, glass.tone), 0.0));
+                    stack![
+                        panel,
+                        container(rule).height(Length::Fill).align_y(Alignment::End).width(Length::Fill)
+                    ]
+                    .into()
+                } else {
+                    panel.into()
+                }
+            }
             topbar::TopbarStyle::Glass | topbar::TopbarStyle::Solid => {
                 let bar_alpha = if cfg.topbar_style == topbar::TopbarStyle::Solid {
                     1.0
@@ -1483,6 +1580,15 @@ impl Application for Bar {
             bar.into()
         }
     }
+}
+
+/// The hairline at the foot of the bar on the popups' material: black at
+/// 10 % on the light glass, at 35 % on the dark one as the preview has it,
+/// but never as opaque as lume-comp's shadow ceiling for that opacity.
+fn bar_hairline(opacity: f32, tone: f32) -> Color {
+    let ceiling = lume_ui::palette::popup_shadow_ceiling(opacity);
+    let a = (0.10 + (0.35 - 0.10) * tone.clamp(0.0, 1.0)).min(ceiling);
+    Color::from_rgba(0.0, 0.0, 0.0, a)
 }
 
 /// A plain filled box.
@@ -1615,6 +1721,24 @@ fn run(f: impl std::future::Future<Output = ()> + Send + 'static) -> Task<Messag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F70, the top bar on the popups' material: its hairline is the
+    /// preview's, and never as opaque as what lume-comp takes for a card.
+    #[test]
+    fn the_bars_hairline_stays_under_the_shadow_ceiling() {
+        let op = lume_ui::palette::POPUP_OPACITY_DEFAULT;
+        let ceiling = lume_ui::palette::popup_shadow_ceiling(op);
+        assert!((bar_hairline(op, 0.0).a - 0.10).abs() < 1e-6, "light: black at 10 %");
+        assert!(bar_hairline(op, 1.0).a <= ceiling && ceiling < 0.228, "dark: under the ceiling");
+        assert!((bar_hairline(1.0, 1.0).a - 0.35).abs() < 1e-6, "an opaque card: the preview's 35 %");
+        // The bar's look on the material: black ink at 86 % on the light glass.
+        let accent = Color::from_rgb8(0x3E, 0x86, 0xBE);
+        let base = Look::new_with_blur(false, accent, 1.0, true).with_popup_material(Some(op));
+        let bar = surfaces::tone::look_for(NAMESPACE, &base).expect("the bar is of the material");
+        let g = bar.glass.expect("glass");
+        assert!((g.card.a - op).abs() < 1e-6 && (g.card.r - 246.0 / 255.0).abs() < 1e-3);
+        assert!((bar.fg.a - 0.86).abs() < 1e-3 && bar.fg.r < 0.01);
+    }
 
     /// R-F36 #3: the applets whose cards go over to one another are the bar's
     /// pills' cards, each opened by its pill; nothing else.

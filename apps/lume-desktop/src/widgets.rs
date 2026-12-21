@@ -152,6 +152,15 @@ pub struct Data<'a> {
 }
 
 impl Data<'_> {
+    /// The popups' material (F70) the widgets are made of, at their tone
+    /// (`lume_ui::tone`, lume-comp's for `lume_desktop_widget`), when Settings
+    /// has Popup transparency; None otherwise (the look of proposal A).
+    pub fn material(&self) -> Option<glass::Material> {
+        let look = lume_ui::tone::look_for(lume_ui::palette::WIDGET_NAMESPACE, &self.palette)?;
+        let g = look.glass?;
+        Some(glass::Material::new(g.card.r, g.card.a, g.tone))
+    }
+
     /// What a widget of `kind` and `span` shows, and nothing else: a tick
     /// of what another widget shows leaves its document as it was.
     pub fn shown(&self, kind: Kind, span: Span) -> glass::Shown {
@@ -195,8 +204,10 @@ struct Drawn {
 }
 
 thread_local! {
-    /// The cards drawn, one a size and look: a few, never let go.
+    /// The cards drawn, one a size and look: a few, never let go. On the
+    /// material, one a size and its last tone (a turn replaces it).
     static CARDS: RefCell<HashMap<(u32, u32, bool), svg::Handle>> = RefCell::new(HashMap::new());
+    static MATERIAL_CARDS: RefCell<HashMap<(u32, u32), (glass::Material, svg::Handle)>> = RefCell::new(HashMap::new());
     /// Each kind and size's content as last drawn: a tick replaces it, so
     /// nothing piles up, and a view built again with the same data draws
     /// nothing new. (Equal bytes are the same image to iced: a document
@@ -204,7 +215,17 @@ thread_local! {
     static CONTENT: RefCell<HashMap<(Kind, Span), Drawn>> = RefCell::new(HashMap::new());
 }
 
-fn card(w: f64, h: f64, dark: bool) -> svg::Handle {
+fn card(w: f64, h: f64, dark: bool, material: Option<glass::Material>) -> svg::Handle {
+    if let Some(mat) = material {
+        return MATERIAL_CARDS.with_borrow_mut(|m| match m.get(&(w as u32, h as u32)) {
+            Some((was, handle)) if *was == mat => handle.clone(),
+            _ => {
+                let handle = svg::Handle::from_memory(glass::material_card(w, h, &glass::M, &mat).into_bytes());
+                m.insert((w as u32, h as u32), (mat, handle.clone()));
+                handle
+            }
+        });
+    }
     CARDS.with_borrow_mut(|m| {
         m.entry((w as u32, h as u32, dark))
             .or_insert_with(|| svg::Handle::from_memory(glass::card(w, h, &glass::A, dark).into_bytes()))
@@ -212,13 +233,17 @@ fn card(w: f64, h: f64, dark: bool) -> svg::Handle {
     })
 }
 
-fn content(kind: Kind, span: Span, d: &Data) -> (svg::Handle, Vec<(Rectangle, svg::Handle)>) {
+fn content(kind: Kind, span: Span, d: &Data, material: Option<glass::Material>) -> (svg::Handle, Vec<(Rectangle, svg::Handle)>) {
     let size = span.size();
     let (w, h) = (f64::from(size.width), f64::from(size.height));
-    let dark = d.palette.dark;
+    // On the material the ink is its tone's: it changes half way through a turn.
+    let (dark, look) = match material {
+        Some(m) => (m.dark(), &glass::M),
+        None => (d.palette.dark, &glass::A),
+    };
     let shown = d.shown(kind, span);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (dark, d.lang, &shown).hash(&mut hasher);
+    (dark, look.material, d.lang, &shown).hash(&mut hasher);
     let key = hasher.finish();
     CONTENT.with_borrow_mut(|m| {
         if let Some(x) = m.get(&(kind, span))
@@ -226,7 +251,7 @@ fn content(kind: Kind, span: Span, d: &Data) -> (svg::Handle, Vec<(Rectangle, sv
         {
             return (x.base.clone(), x.pieces.clone());
         }
-        let parts = glass::parts(what(kind), w, h, &glass::A, &shown, dark, d.lang);
+        let parts = glass::parts(what(kind), w, h, look, &shown, dark, d.lang);
         let pieces: Vec<(Rectangle, svg::Handle)> = parts
             .pieces
             .into_iter()
@@ -249,8 +274,9 @@ pub const MARGIN: f32 = glass::MARGIN as f32;
 /// every side.
 pub fn view<'a, M: Clone + 'static>(kind: Kind, span: Span, d: &Data) -> Element<'a, M> {
     let size = span.size();
-    let card = card(f64::from(size.width), f64::from(size.height), d.palette.dark);
-    let (base, pieces) = content(kind, span, d);
+    let material = d.material();
+    let card = card(f64::from(size.width), f64::from(size.height), d.palette.dark, material);
+    let (base, pieces) = content(kind, span, d, material);
     let (vw, vh) = (size.width + 2.0 * MARGIN, size.height + 2.0 * MARGIN);
     let mut layers: Vec<Element<'a, M>> = vec![widget::svg(card).width(vw).height(vh).into(), widget::svg(base).width(vw).height(vh).into()];
     for (r, handle) in pieces {
@@ -325,20 +351,43 @@ mod tests {
     #[test]
     fn ticks_replace_a_widget_s_content_and_never_the_cards() {
         let (b, hist) = (Batteries::default(), []);
-        let card0 = card(170.0, 170.0, false).id();
+        let card0 = card(170.0, 170.0, false, None).id();
         let mut base = None;
         for cpu in 0..=100u8 {
             let load = Load { cpu, mem: 100 - cpu, gpu: None };
             let d = data(&load, &hist, &b);
-            let (h, pieces) = content(Kind::System, Span::S, &d);
+            let (h, pieces) = content(Kind::System, Span::S, &d, None);
             // The numbers are pieces: the rest stays one document.
             assert_eq!(pieces.len(), 2);
             assert_eq!(*base.get_or_insert(h.id()), h.id());
-            let _ = content(Kind::Clock, Span::M, &d);
-            assert_eq!(card(170.0, 170.0, false).id(), card0);
+            let _ = content(Kind::Clock, Span::M, &d, None);
+            assert_eq!(card(170.0, 170.0, false, None).id(), card0);
         }
         assert!(CARDS.with_borrow(|m| m.len()) <= 2);
         assert!(CONTENT.with_borrow(|m| m.len()) <= 2);
+    }
+
+    /// F70: with Popup transparency (and a lume-comp that has it) the widgets
+    /// are of the popups' material, at their tone; without it, proposal A.
+    #[test]
+    fn the_widgets_take_the_material_and_its_tone() {
+        let (b, hist, load) = (Batteries::default(), [], Load::default());
+        let mut d = data(&load, &hist, &b);
+        assert_eq!(d.material(), None, "no Popup transparency");
+        d.palette = d.palette.with_popup_material(Some(0.335));
+        let m = d.material().expect("the material");
+        assert_eq!((m.grey, m.alpha, m.dark()), (246, 335, false));
+        let light = card(170.0, 170.0, false, Some(m));
+        assert_eq!(card(170.0, 170.0, false, Some(m)).id(), light.id(), "the same card while the tone stays");
+        // The ink of the light glass, then of the dark one: here the shell's
+        // dark tone, which a widget has until lume-comp measures it (no
+        // process-wide tone touched).
+        let (base, _) = content(Kind::Clock, Span::S, &d, Some(m));
+        d.palette = Palette::new(true, cosmic::iced::Color::from_rgb(0.24, 0.53, 0.75), 0.83).with_popup_material(Some(0.335));
+        let dm = d.material().expect("the material");
+        assert_eq!((dm.grey, dm.alpha, dm.dark()), (34, 335, true));
+        assert_ne!(card(170.0, 170.0, true, Some(dm)).id(), light.id());
+        assert_ne!(content(Kind::Clock, Span::S, &d, Some(dm)).0.id(), base.id());
     }
 
     #[test]

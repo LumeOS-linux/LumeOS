@@ -17,6 +17,7 @@
 pub mod ipc;
 pub mod kit;
 pub mod overlay;
+pub use lume_ui::tone;
 mod applet_morph;
 
 #[allow(unused_imports)]
@@ -63,6 +64,29 @@ pub struct Shared<'a> {
     /// The services (services.rs); `shared.audio` reads through.
     pub sv: &'a Services,
     pub media: &'a core_media::State,
+}
+
+impl<'a> Shared<'a> {
+    /// The same, drawn with `look`.
+    pub fn with_look(&self, look: Look) -> Shared<'a> {
+        Shared { look, animations: self.animations, config: self.config, sv: self.sv, media: self.media }
+    }
+}
+
+/// `shared` for a surface or an overlay of `namespace`: with the popups'
+/// material at its tone if it is one of those popups and the material is on
+/// (`tone::look_for`), else `shared` itself.
+macro_rules! toned {
+    ($namespace:expr, $shared:ident, $slot:ident) => {
+        let $slot;
+        let $shared = match tone::look_for($namespace, &$shared.look) {
+            Some(look) => {
+                $slot = $shared.with_look(look);
+                &$slot
+            }
+            None => $shared,
+        };
+    };
 }
 
 impl std::ops::Deref for Shared<'_> {
@@ -141,6 +165,9 @@ pub trait Surface: Default + 'static {
     const MENU: bool = false;
     /// The card's corner radius (generous macOS Tahoe 22 px popover rounding).
     const RADIUS: f32 = 22.0;
+    /// Its corners on the popups' material (F70): 24 for a popover, 18 for a
+    /// menu (`MENU`), as the approved preview; the Control Center its own.
+    const GLASS_RADIUS: f32 = if Self::MENU { 18.0 } else { 24.0 };
     /// When true, `Slot::view` does NOT wrap the surface in `kit::card_frame`:
     /// the surface paints its own individual floating cards (Notification Center).
     const FRAMELESS: bool = false;
@@ -325,6 +352,8 @@ pub enum Event {
     Overlay(OverlayMsg),
     /// The outputs changed: the overlays' layers follow.
     Sync,
+    /// A frame while a popup turns from one tone to the other (`tone`).
+    ToneFrame,
     /// A service's new state was applied (its field in services.rs): the
     /// overlays that watch it react (an OSD to the volume).
     Services(&'static str),
@@ -919,7 +948,8 @@ impl<S: Surface> Slot<S> {
         let card: Element<'a, Message> = if S::FRAMELESS {
             container(content).width(width).into()
         } else {
-            kit::card_frame(width, S::RADIUS, &shared.look, content)
+            let radius = if shared.look.glass.is_some() { S::GLASS_RADIUS } else { S::RADIUS };
+            kit::card_frame(width, radius, &shared.look, content)
         };
         let card = if primary { container(card).id(card_id(self.name)) } else { container(card) };
         let card: Element<'a, Message> = if let Some(anim) = &self.host.popover_anim {
@@ -958,6 +988,8 @@ trait AnySlot {
     fn modal(&self) -> bool;
     fn menu(&self) -> bool;
     fn piece(&self) -> Option<&'static str>;
+    /// Its layer's namespace.
+    fn namespace(&self) -> &'static str;
     fn services(&self) -> &'static [&'static str];
     fn layer(&self, id: window::Id, output: WlOutput, open_at: Option<(f32, f32, f32, (u32, u32))>) -> SctkLayerSurfaceSettings;
     fn mirror_layer(&self, id: window::Id, output: WlOutput, open_at: (f32, f32, f32, (u32, u32))) -> SctkLayerSurfaceSettings;
@@ -1018,6 +1050,9 @@ impl<S: Surface> AnySlot for Slot<S> {
     }
     fn piece(&self) -> Option<&'static str> {
         S::PIECE
+    }
+    fn namespace(&self) -> &'static str {
+        S::NAMESPACE
     }
     fn services(&self) -> &'static [&'static str] {
         S::SERVICES
@@ -1167,6 +1202,26 @@ impl Registry {
     }
 
     /// Whether `name` is open (or opening).
+    /// The tones of the surfaces whose layers are gone (closed) are forgotten:
+    /// they open again in the shell's tone, as lume-comp's glass does
+    /// (`BlurState::unmapped`), until it measures them again. An overlay
+    /// parked hidden keeps its layer, and its tone with it, as lume-comp.
+    pub fn forget_closed_tones(&self) {
+        let mut open: Vec<&'static str> = Vec::new();
+        let mut closed: Vec<&'static str> = Vec::new();
+        for s in self.slots() {
+            if s.host().window_ids().is_empty() { closed.push(s.namespace()) } else { open.push(s.namespace()) }
+        }
+        for o in self.overlays.slots() {
+            if o.windows().is_empty() { closed.push(o.namespace()) } else { open.push(o.namespace()) }
+        }
+        for namespace in closed {
+            if !open.contains(&namespace) {
+                tone::forget(namespace);
+            }
+        }
+    }
+
     pub fn is_open(&self, name: &str) -> bool {
         self.slot(name).is_some_and(|s| s.host().is_open())
     }
@@ -1353,6 +1408,12 @@ impl Registry {
                     ("toggle", Some(n)) => Request::Toggle(n, None),
                     ("open", Some(n)) => Request::Open(n, None),
                     ("close", Some(n)) => Request::Close(n),
+                    // A popup's tone by hand (`lume-bar msg tone-dark lume_wifi_island`),
+                    // by the same one way in lume-comp's measured tone is to use (`tone`).
+                    ("tone-dark" | "tone-light", _) => {
+                        tone::set(&name, verb == "tone-dark", lume_ui::palette::TONE_TURN);
+                        return Task::none();
+                    }
                     _ => {
                         // A verb a surface or an overlay answers (dnd on).
                         let routed = self
@@ -1382,7 +1443,7 @@ impl Registry {
                     task
                 }
             }
-            Event::Sync => Task::none(),
+            Event::Sync | Event::ToneFrame => Task::none(),
             Event::Services(changed) => {
                 if changed == "pieces" || changed == "settings" {
                     // The pieces Rust runs or global settings changed: a surface
@@ -2451,6 +2512,12 @@ impl Registry {
                 list => Subscription::run_with(list, shortcut_stream),
             },
             Subscription::run(ipc::stream),
+            // A popup turning to another tone draws every frame of its 150 ms.
+            if tone::turning() {
+                cosmic::iced::window::frames().map(|_| Message::Surfaces(Event::ToneFrame))
+            } else {
+                Subscription::none()
+            },
             // Every button down and up on the bar's surfaces (`Press`).
             cosmic::iced::event::listen_with(|event, _, _| match event {
                 cosmic::iced::Event::Mouse(cosmic::iced::mouse::Event::ButtonPressed(_)) => {
@@ -2598,6 +2665,7 @@ macro_rules! surfaces {
                 // Closed (the demo's cycle), nothing: the next open builds the
                 // card anew, as a parked surface's does.
                 $(if name == stringify!($name) {
+                    toned!(<$name::$ty as Surface>::NAMESPACE, shared, toned_shared);
                     return Some(if self.$name.host.reveal.is_some() || self.$name.host.warm_once() {
                         self.$name.view(shared)
                     } else {
@@ -2609,6 +2677,7 @@ macro_rules! surfaces {
 
             fn view_of<'a>(&'a self, id: window::Id, shared: &Shared<'a>) -> Option<Element<'a, Message>> {
                 $(if self.$name.host.id() == Some(id) {
+                    toned!(<$name::$ty as Surface>::NAMESPACE, shared, toned_shared);
                     return Some(if self.$name.host.reveal.is_some() || self.$name.host.popover_anim.is_some() || self.$name.host.warm_once() {
                         self.$name.view(shared)
                     } else {
@@ -2616,6 +2685,7 @@ macro_rules! surfaces {
                     });
                 }
                 if let Some((_, _, inset, scr)) = self.$name.host.extra_windows.iter().find(|w| w.0 == id) {
+                    toned!(<$name::$ty as Surface>::NAMESPACE, shared, toned_shared);
                     return Some(if self.$name.host.reveal.is_some() || self.$name.host.popover_anim.is_some() {
                         self.$name.view_on(shared, Some(scr), *inset, false)
                     } else {
@@ -2790,6 +2860,7 @@ macro_rules! overlays {
             #[allow(unused_variables)]
             fn preview_view<'a>(&'a self, name: &str, output: &str, shared: &Shared<'a>) -> Option<Element<'a, Message>> {
                 $(if name == stringify!($name) {
+                    toned!(<$name::$ty as Overlay>::NAMESPACE, shared, toned_shared);
                     return Some(
                         self.$name
                             .overlay
@@ -2806,6 +2877,7 @@ macro_rules! overlays {
                     if w.hidden {
                         return Some(widget::Space::new().into());
                     }
+                    toned!(<$name::$ty as Overlay>::NAMESPACE, shared, toned_shared);
                     return Some(
                         self.$name
                             .overlay

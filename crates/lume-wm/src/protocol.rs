@@ -4,7 +4,9 @@
 //! Matches `lume-comp/src/lume/ipc.rs` byte-for-byte:
 //! - `{"op":"snapshot"}` -> `{"ok":true,"state":<WmState>}`
 //! - `{"op":"subscribe"}` -> streams `{"event":"state","state":<WmState>}` and
-//!   `{"event":"touch_gesture","gesture":<TouchGesture>}`
+//!   `{"event":"touch_gesture","gesture":<TouchGesture>}`, and
+//!   `{"event":"popup_tone",...}` when a popup of the shell changes glass (see [`PopupTone`])
+//! - `{"op":"popup_tones"}` -> `{"ok":true,"tones":[<PopupTone>...]}`
 //! - `{"op":"action","action":<WmAction>}` -> `{"ok":true}` or `{"ok":false,"error":"..."}`
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +20,8 @@ pub enum WmRequest {
     Action { action: WmAction },
     /// Where the layer surface of `namespace` is: `{"ok":true,"layer":<WmLayerGeometry>}`.
     LayerGeometry { namespace: String },
+    /// The glass every popup on the screen is made of now: `{"ok":true,"tones":[<PopupTone>...]}`.
+    PopupTones,
     DiveAcquire {
         mode: DiveMode,
         #[serde(default)]
@@ -62,6 +66,43 @@ pub enum WmEvent {
         lease_id: u64,
         reason: DiveAbortReason,
     },
+    /// A popup of the shell goes to its light glass or to its dark one.
+    PopupTone {
+        #[serde(flatten)]
+        tone: PopupTone,
+    },
+}
+
+/// The tone of a popup of the popups' material (F70), from how light what is behind it is:
+/// `{"namespace":"lume_control_centre","dark":true,"target":1.0,"luma":0.11,"fade_ms":150}`.
+/// With `dark` its client draws the card in the dark glass's gray (34) as opaque as Popup
+/// transparency, and light text on it. Layer surfaces that share a namespace (the desktop's
+/// widgets) share the tone last told for it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PopupTone {
+    /// The namespace of its layer surface.
+    pub namespace: String,
+    /// It goes to the dark glass: light text on it.
+    pub dark: bool,
+    /// Where its glass goes: 0 the light one, 1 the dark one.
+    #[serde(default)]
+    pub target: f32,
+    /// How light what is behind it looks (0 to 1); `null` before it was measured.
+    #[serde(default)]
+    pub luma: Option<f32>,
+    /// How long the glass takes to get there, milliseconds.
+    #[serde(default)]
+    pub fade_ms: u64,
+}
+
+/// The reply to [`WmRequest::PopupTones`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PopupTonesReply {
+    pub ok: bool,
+    #[serde(default)]
+    pub tones: Vec<PopupTone>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Operating mode for a Lume Dive control lease.
@@ -689,6 +730,35 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[test]
+    fn popup_tones_read_as_lume_comp_writes_them() {
+        assert_eq!(serde_json::to_string(&WmRequest::PopupTones).unwrap(), r#"{"op":"popup_tones"}"#);
+        let ev: WmEvent = serde_json::from_str(
+            r#"{"event":"popup_tone","namespace":"lume_control_centre","dark":true,"target":1.0,"luma":0.11,"fade_ms":150}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ev,
+            WmEvent::PopupTone {
+                tone: PopupTone {
+                    namespace: "lume_control_centre".into(),
+                    dark: true,
+                    target: 1.0,
+                    luma: Some(0.11),
+                    fade_ms: 150,
+                },
+            }
+        );
+        // Not measured yet: lume-comp's NaN goes out as null.
+        let reply: PopupTonesReply = serde_json::from_str(
+            r#"{"ok":true,"tones":[{"namespace":"lume_bar","dark":false,"target":0.0,"luma":null,"fade_ms":150}]}"#,
+        )
+        .unwrap();
+        assert!(reply.ok);
+        assert_eq!(reply.tones[0].namespace, "lume_bar");
+        assert_eq!(reply.tones[0].luma, None);
     }
 
     #[test]

@@ -198,6 +198,8 @@ pub(super) struct Showing {
 pub(super) trait AnyOverlay {
     fn windows(&self) -> &[OWin];
     fn piece(&self) -> Option<&'static str>;
+    /// Its layers' namespace.
+    fn namespace(&self) -> &'static str;
     fn hide_under(&self) -> &'static [&'static str];
     /// Each of its layers, and whether it shows anything.
     fn showing(&self) -> Vec<Showing>;
@@ -214,6 +216,10 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
 
     fn piece(&self) -> Option<&'static str> {
         O::PIECE
+    }
+
+    fn namespace(&self) -> &'static str {
+        O::NAMESPACE
     }
 
     fn hide_under(&self) -> &'static [&'static str] {

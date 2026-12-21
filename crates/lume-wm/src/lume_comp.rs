@@ -12,7 +12,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{broadcast, watch};
 
 use crate::protocol::{
-    DiveAbortReason, DiveInputOp, DiveLeaseSnapshot, DiveMode, TouchGesture, WmAction, WmEvent,
+    DiveAbortReason, DiveInputOp, DiveLeaseSnapshot, DiveMode, PopupTone, PopupTonesReply, TouchGesture, WmAction, WmEvent,
     WmLayerGeometry, WmRequest, WmResponse, WmState,
 };
 
@@ -390,7 +390,7 @@ where
                         match serde_json::from_str::<WmEvent>(trimmed) {
                             Ok(WmEvent::State { state }) => publish_if_changed(&tx, state),
                             Ok(WmEvent::TouchGesture { gesture }) => on_gesture(gesture),
-                            Ok(WmEvent::DiveLease { .. } | WmEvent::DiveAborted { .. }) => {}
+                            Ok(WmEvent::DiveLease { .. } | WmEvent::DiveAborted { .. } | WmEvent::PopupTone { .. }) => {}
                             Err(err) => {
                                 log::debug!("lume-comp ignoring unrecognized event line: {err}");
                             }
@@ -686,6 +686,129 @@ async fn roundtrip_persistent(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "lume-comp IPC request timed out"))?
 }
 
+/// What a client of the popups' material hears from `lume-comp` (F70).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToneNews {
+    /// Whether the running `lume-comp` has the material: its `popup_tones` answered `ok` (an
+    /// older one refuses the request), or it went away. Told again only when it changes.
+    Material(bool),
+    /// A surface's tone. Those of `popup_tones` (where every surface is now) come with no fade.
+    Tone(PopupTone),
+}
+
+/// The tones of the popups of the shell (F70): on every connection whether `lume-comp` has the
+/// material and the latest tone of each (`popup_tones`), then every `popup_tone` event as it comes,
+/// from the default `lume-comp` socket, reconnecting when the compositor restarts. Ends when the
+/// receiver is dropped.
+pub fn subscribe_popup_tones() -> tokio::sync::mpsc::UnboundedReceiver<ToneNews> {
+    subscribe_popup_tones_at(socket_path())
+}
+
+/// Whether a line of the event stream is a `popup_tone` event: the rest (every `WmState`) is let
+/// go unread.
+fn is_popup_tone_line(line: &str) -> bool {
+    line.trim_start().starts_with(r#"{"event":"popup_tone""#)
+}
+
+/// [`subscribe_popup_tones`] from `path`.
+pub fn subscribe_popup_tones_at(path: PathBuf) -> tokio::sync::mpsc::UnboundedReceiver<ToneNews> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let subscribe_line = match serde_json::to_string(&WmRequest::Subscribe) {
+            Ok(s) => s + "\n",
+            Err(_) => return,
+        };
+        let mut told: Option<bool> = None;
+        let mut tell = move |tx: &tokio::sync::mpsc::UnboundedSender<ToneNews>, has: bool| {
+            if told == Some(has) {
+                return true;
+            }
+            told = Some(has);
+            tx.send(ToneNews::Material(has)).is_ok()
+        };
+        loop {
+            if tx.is_closed() {
+                return;
+            }
+            // Subscribed first, asked after: a tone decided in between comes twice, never not at all.
+            let stream = match UnixStream::connect(&path).await {
+                Ok(s) => s,
+                Err(_) => {
+                    // No lume-comp (yet): no material.
+                    if !tell(&tx, false) {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = tx.closed() => return,
+                        _ = tokio::time::sleep(RECONNECT_DELAY) => continue,
+                    }
+                }
+            };
+            let (read_half, mut write_half) = stream.into_split();
+            if write_half.write_all(subscribe_line.as_bytes()).await.is_err() {
+                tokio::select! {
+                    _ = tx.closed() => return,
+                    _ = tokio::time::sleep(RECONNECT_DELAY) => continue,
+                }
+            }
+            let _ = write_half.flush().await;
+            match popup_tones_at(&path).await {
+                Ok(tones) => {
+                    if !tell(&tx, true) {
+                        return;
+                    }
+                    for mut tone in tones {
+                        tone.fade_ms = 0;
+                        if tx.send(ToneNews::Tone(tone)).is_err() {
+                            return;
+                        }
+                    }
+                }
+                // An older lume-comp: no material, the popups as before.
+                Err(err) => {
+                    log::debug!("lume-comp popup_tones: {err}");
+                    if !tell(&tx, false) {
+                        return;
+                    }
+                }
+            }
+            let mut lines = BufReader::new(read_half).lines();
+            loop {
+                let next = tokio::select! {
+                    _ = tx.closed() => return,
+                    line = lines.next_line() => line,
+                };
+                let Ok(Some(line)) = next else { break };
+                if !is_popup_tone_line(&line) {
+                    continue;
+                }
+                if let Ok(WmEvent::PopupTone { tone }) = serde_json::from_str::<WmEvent>(line.trim())
+                    && tx.send(ToneNews::Tone(tone)).is_err()
+                {
+                    return;
+                }
+            }
+            tokio::select! {
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(RECONNECT_DELAY) => {}
+            }
+        }
+    });
+    rx
+}
+
+/// The latest tone of every popup on the screen (`{"op":"popup_tones"}`), from `path`.
+pub async fn popup_tones_at(path: &Path) -> io::Result<Vec<PopupTone>> {
+    let line = Connection::open_at(path).await?.request_line(&WmRequest::PopupTones).await?;
+    let reply: PopupTonesReply = serde_json::from_str(line.trim())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid lume-comp response: {e}")))?;
+    if reply.ok {
+        Ok(reply.tones)
+    } else {
+        Err(io::Error::other(reply.error.unwrap_or_else(|| "lume-comp popup_tones failed".into())))
+    }
+}
+
 /// Subscribes to live [`WmState`], [`DiveLeaseSnapshot`], and `DiveAborted` events
 /// from `path`, reconnecting automatically when `lume-comp` restarts.
 pub fn subscribe_dive_events_at(path: PathBuf) -> broadcast::Receiver<DiveStreamEvent> {
@@ -733,7 +856,7 @@ pub fn subscribe_dive_events_at(path: PathBuf) -> broadcast::Receiver<DiveStream
                     Ok(WmEvent::DiveAborted { lease_id, reason }) => {
                         let _ = tx.send(DiveStreamEvent::Aborted { lease_id, reason });
                     }
-                    Ok(WmEvent::TouchGesture { .. }) | Err(_) => {}
+                    Ok(WmEvent::TouchGesture { .. } | WmEvent::PopupTone { .. }) | Err(_) => {}
                 }
             }
             tokio::time::sleep(RECONNECT_DELAY).await;
@@ -922,7 +1045,8 @@ mod tests {
                         | WmRequest::DiveAcquire { .. }
                         | WmRequest::DiveRelease { .. }
                         | WmRequest::DiveInput { .. }
-                        | WmRequest::LayerGeometry { .. } => {
+                        | WmRequest::LayerGeometry { .. }
+                        | WmRequest::PopupTones => {
                             WmResponse { ok: false, state: None, lease_id: None, error: Some("unexpected".into()) }
                         }
                     };
@@ -969,6 +1093,123 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_file(&sock);
+    }
+
+    /// A fake `lume-comp` for the tones: `popup_tones` answers `tones_reply`; a subscriber gets
+    /// `events`, one line each, then the connection stays open.
+    fn fake_comp(name: &str, tones_reply: &'static str, events: Vec<String>) -> (PathBuf, tokio::task::JoinHandle<()>) {
+        let sock = temp_sock(name);
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { break };
+                let events = events.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    let Ok(Some(line)) = lines.next_line().await else { return };
+                    if line.contains("popup_tones") {
+                        let _ = w.write_all(format!("{tones_reply}\n").as_bytes()).await;
+                    } else if line.contains("subscribe") {
+                        for ev in events {
+                            let _ = w.write_all(format!("{ev}\n").as_bytes()).await;
+                            let _ = w.flush().await;
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    } else if line.contains("snapshot") {
+                        let resp = WmResponse { ok: true, state: Some(WmState::default()), lease_id: None, error: None };
+                        let _ = w.write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes()).await;
+                    }
+                });
+            }
+        });
+        (sock, srv)
+    }
+
+    async fn next_news(rx: &mut tokio::sync::mpsc::UnboundedReceiver<ToneNews>) -> ToneNews {
+        tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap()
+    }
+
+    const TONE_EVENT: &str =
+        r#"{"event":"popup_tone","namespace":"lume_desktop_widget","dark":true,"target":1.0,"luma":0.08,"fade_ms":150}"#;
+
+    #[tokio::test]
+    async fn popup_tones_come_asked_and_then_as_they_change() {
+        let state = serde_json::to_string(&WmEvent::State { state: WmState::default() }).unwrap();
+        let (sock, srv) = fake_comp(
+            "tones",
+            r#"{"ok":true,"tones":[{"namespace":"lume_bar","dark":true,"target":1.0,"luma":null,"fade_ms":150}]}"#,
+            // What else a subscriber is told goes by, unread.
+            vec![state, TONE_EVENT.to_string()],
+        );
+        let mut rx = subscribe_popup_tones_at(sock.clone());
+        assert_eq!(next_news(&mut rx).await, ToneNews::Material(true));
+        let ToneNews::Tone(first) = next_news(&mut rx).await else { panic!("a tone") };
+        // Where it is now: no fade.
+        assert_eq!((first.namespace.as_str(), first.dark, first.luma, first.fade_ms), ("lume_bar", true, None, 0));
+        let ToneNews::Tone(second) = next_news(&mut rx).await else { panic!("a tone") };
+        assert_eq!((second.namespace.as_str(), second.dark, second.fade_ms), ("lume_desktop_widget", true, 150));
+        drop(rx);
+        srv.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    /// A new client on an older `lume-comp`: it refuses `popup_tones`, so the material stays off,
+    /// and nothing else is heard.
+    #[tokio::test]
+    async fn an_older_lume_comp_leaves_the_material_off() {
+        let (sock, srv) = fake_comp(
+            "old-comp",
+            r#"{"ok":false,"error":"invalid request: unknown variant `popup_tones`, expected one of `snapshot`"}"#,
+            vec![serde_json::to_string(&WmEvent::State { state: WmState::default() }).unwrap()],
+        );
+        let mut rx = subscribe_popup_tones_at(sock.clone());
+        assert_eq!(next_news(&mut rx).await, ToneNews::Material(false));
+        assert!(tokio::time::timeout(Duration::from_millis(300), rx.recv()).await.is_err(), "nothing more");
+        drop(rx);
+        srv.abort();
+        let _ = std::fs::remove_file(&sock);
+        // No lume-comp at all: no material either.
+        let mut rx = subscribe_popup_tones_at(temp_sock("none"));
+        assert_eq!(next_news(&mut rx).await, ToneNews::Material(false));
+    }
+
+    /// An older client on the new `lume-comp`: a `popup_tone` in its stream is a line it does not
+    /// know, let go without an error, and what comes after still arrives.
+    #[tokio::test]
+    async fn an_older_client_lets_popup_tones_go_by() {
+        // The events an older client knew: `popup_tone` is none of them.
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "event", rename_all = "snake_case")]
+        #[allow(dead_code)]
+        enum OldWmEvent {
+            State { state: WmState },
+            TouchGesture { gesture: TouchGesture },
+        }
+        assert!(serde_json::from_str::<OldWmEvent>(TONE_EVENT).is_err(), "unknown to it: ignored, not fatal");
+
+        let gesture = WmEvent::TouchGesture {
+            gesture: TouchGesture { kind: "edge_bottom_up".into(), output: "eDP-1".into(), progress: 1.0 },
+        };
+        let (sock, srv) = fake_comp(
+            "old-client",
+            r#"{"ok":true,"tones":[]}"#,
+            vec![TONE_EVENT.to_string(), serde_json::to_string(&gesture).unwrap()],
+        );
+        let (_state_rx, mut gesture_rx) = LumeCompBackend::with_socket(&sock).subscribe_with_gestures();
+        let got = tokio::time::timeout(Duration::from_secs(3), gesture_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(got.kind, "edge_bottom_up");
+        srv.abort();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn only_popup_tone_lines_are_read() {
+        assert!(is_popup_tone_line(TONE_EVENT));
+        assert!(!is_popup_tone_line(&serde_json::to_string(&WmEvent::State { state: WmState::default() }).unwrap()));
+        assert!(!is_popup_tone_line(r#"{"event":"touch_gesture","gesture":"edge_bottom_up"}"#));
     }
 
     #[tokio::test]
@@ -1025,7 +1266,8 @@ mod tests {
                         | WmRequest::DiveAcquire { .. }
                         | WmRequest::DiveRelease { .. }
                         | WmRequest::DiveInput { .. }
-                        | WmRequest::LayerGeometry { .. } => {}
+                        | WmRequest::LayerGeometry { .. }
+                        | WmRequest::PopupTones => {}
                     }
                 });
             }

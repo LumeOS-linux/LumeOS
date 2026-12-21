@@ -88,6 +88,23 @@ const GROUP_RADIUS: f32 = 18.0;
 const TILE_RADIUS: f32 = 18.0;
 /// Icon well corner radius inside wide tiles (LumeOS `.cc-well { border-radius: 13px }`).
 const DISC_RADIUS: f32 = 13.0;
+/// On the popups' material (F70, the approved preview): the panel's corners,
+/// the modules' (player, Display, Sound: concentric with the panel), the
+/// tiles as capsules and their discs round.
+const GLASS_PANEL_RADIUS: f32 = 36.0;
+const GLASS_MODULE_RADIUS: f32 = 24.0;
+
+fn tile_radius(look: &Look) -> f32 {
+    if look.glass.is_some() { TILE_H / 2.0 } else { TILE_RADIUS }
+}
+
+fn disc_radius(look: &Look) -> f32 {
+    if look.glass.is_some() { DISC_SIZE / 2.0 } else { DISC_RADIUS }
+}
+
+fn group_radius(look: &Look) -> f32 {
+    if look.glass.is_some() { GLASS_MODULE_RADIUS } else { GROUP_RADIUS }
+}
 /// Fixed height of the Audio sub-view (`ControlCenter.qml`: `return 375`).
 const AUDIO_VIEW_H: f32 = 375.0;
 /// Maximum height of the main view, including Edit Controls and the "Add Controls" shelf.
@@ -844,6 +861,7 @@ impl Surface for ControlCenter {
     type Msg = Msg;
     const NAMESPACE: &'static str = "lume_control_centre";
     const WIDTH: f32 = CC_W;
+    const GLASS_RADIUS: f32 = GLASS_PANEL_RADIUS;
     const MAX_HEIGHT: f32 = MAIN_MAX_H;
     const PLACEMENT: Placement = Placement::TopRight;
     const SERVICES: &'static [&'static str] = &[
@@ -1302,14 +1320,17 @@ impl ControlCenter {
             } else {
                 Color::from_rgba(0.0, 0.0, 0.0, 0.07)
             };
+            // On the glass the outputs' button is the glyph alone, as the sun of
+            // Display (the approved preview): no disc around it.
+            let glass = look.glass.is_some();
             let out_btn = mouse_area(
-                container(kit::icon("speaker_3_fill", 13.0, look.fg))
+                container(kit::icon("speaker_3_fill", if glass { 18.0 } else { 13.0 }, look.fg))
                     .width(24)
                     .height(24)
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center)
                     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                        background: Some(out_bg.into()),
+                        background: (!glass).then(|| out_bg.into()),
                         border: Border { radius: 12.0.into(), ..Default::default() },
                         ..Default::default()
                     }))),
@@ -1549,6 +1570,7 @@ impl ControlCenter {
             .width(Length::Fill)
             .clip(true);
             let disc_fill = if toggled { look.accent } else { disc_bg(look) };
+            let disc_r = disc_radius(look);
             let disc = container(icon)
                 .width(DISC_SIZE)
                 .height(DISC_SIZE)
@@ -1556,7 +1578,7 @@ impl ControlCenter {
                 .center_y(DISC_SIZE)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                     background: Some(disc_fill.into()),
-                    border: Border { radius: DISC_RADIUS.into(), ..Default::default() },
+                    border: Border { radius: disc_r.into(), ..Default::default() },
                     ..Default::default()
                 })));
             container(widget::row::with_children(vec![disc.into(), labels.into()]).spacing(9).align_y(Alignment::Center))
@@ -1567,13 +1589,14 @@ impl ControlCenter {
                 .into()
         };
 
+        let tile_r = tile_radius(look);
         let body = container(stack![inner, grip_bar].width(tile_w).height(TILE_H))
             .width(tile_w)
             .height(TILE_H)
             .clip(true)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                 background: Some(bg.into()),
-                border: Border { radius: TILE_RADIUS.into(), width: 1.0, color: edge },
+                border: Border { radius: tile_r.into(), width: 1.0, color: edge },
                 ..Default::default()
             })));
 
@@ -1653,13 +1676,19 @@ impl ControlCenter {
         if compact {
             let icon = tile_icon(slot.id, shared, 24.0, icon_color);
             let on_press = if slot.id == TileId::Wifi { Msg::OpenWifi } else { Msg::Activate(slot.id) };
-            return widget::button::custom(container(icon).width(TILE_COL_W).height(TILE_H).center_x(TILE_COL_W).center_y(TILE_H))
+            let button = widget::button::custom(container(icon).width(TILE_COL_W).height(TILE_H).center_x(TILE_COL_W).center_y(TILE_H))
                 .width(TILE_COL_W)
                 .height(TILE_H)
                 .padding(0)
-                .class(tile_button_class(look, toggled, TILE_RADIUS))
-                .on_press(on_press)
-                .into();
+                .class(tile_button_class(look, toggled, tile_radius(look)))
+                .on_press(on_press);
+            // On the glass: a bubble, lit in the tile's colour while on.
+            return match look.glass {
+                Some(g) if toggled => {
+                    lume_ui::relief::relief(button, g.lit_disc(tile_active_color(slot.id, look)), tile_radius(look)).into()
+                }
+                _ => kit::bubble(look, tile_radius(look), button),
+            };
         }
 
         let wide_w = TILE_COL_W * 2.0 + TILE_GAP;
@@ -1701,6 +1730,7 @@ impl ControlCenter {
             .padding(0)
             .class(disc_button_class(look, toggled))
             .on_press(Msg::WifiToggle);
+            let disc = kit::disc(look, disc_radius(look), toggled.then(|| tile_active_color(slot.id, look)), disc);
 
             let body_btn = widget::button::custom(
                 container(labels)
@@ -1715,40 +1745,51 @@ impl ControlCenter {
             .class(wifi_body_button_class(look))
             .on_press(Msg::OpenWifi);
 
-            return container(
+            let glass = look.glass.is_some();
+            let tile_r = tile_radius(look);
+            let tile = container(
                 widget::row::with_children(vec![
                     widget::Space::new().width(DISC_INSET).into(),
-                    disc.into(),
+                    disc,
                     body_btn.into(),
                 ])
                 .align_y(Alignment::Center),
             )
             .width(wide_w)
             .height(TILE_H)
-            .clip(true)
+            .clip(!glass)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(bg.into()),
-                border: Border { radius: TILE_RADIUS.into(), width: 1.0, color: edge },
+                // On the glass the bubble under it is the tile.
+                background: (!glass).then(|| bg.into()),
+                border: if glass {
+                    Border::default()
+                } else {
+                    Border { radius: tile_r.into(), width: 1.0, color: edge }
+                },
                 ..Default::default()
-            })))
-            .into();
+            })));
+            return kit::bubble(look, tile_r, tile);
         }
 
         let active_col = tile_active_color(slot.id, look);
+        let glass = look.glass.is_some();
         let disc_fill = if toggled { active_col } else { disc_bg(look) };
+        let disc_r = disc_radius(look);
         let disc = container(icon)
             .width(DISC_SIZE)
             .height(DISC_SIZE)
             .center_x(DISC_SIZE)
             .center_y(DISC_SIZE)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(disc_fill.into()),
-                border: Border { radius: DISC_RADIUS.into(), ..Default::default() },
+                // On the glass the disc's relief is under it.
+                background: (!glass).then(|| disc_fill.into()),
+                border: Border { radius: disc_r.into(), ..Default::default() },
                 ..Default::default()
             })));
+        let disc = kit::disc(look, disc_r, toggled.then_some(active_col), disc);
 
         let content = container(
-            widget::row::with_children(vec![disc.into(), labels.into()])
+            widget::row::with_children(vec![disc, labels.into()])
                 .spacing(9)
                 .align_y(Alignment::Center),
         )
@@ -1757,13 +1798,13 @@ impl ControlCenter {
         .align_y(Alignment::Center)
         .padding(Padding { top: 0.0, right: 10.0, bottom: 0.0, left: DISC_INSET });
 
-        widget::button::custom(content)
+        let button = widget::button::custom(content)
             .width(wide_w)
             .height(TILE_H)
             .padding(0)
-            .class(tile_button_class(look, false, TILE_RADIUS))
-            .on_press(Msg::Activate(slot.id))
-            .into()
+            .class(tile_button_class(look, false, tile_radius(look)))
+            .on_press(Msg::Activate(slot.id));
+        kit::bubble(look, tile_radius(look), button)
     }
 
     fn audio_view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
@@ -1932,21 +1973,29 @@ fn edit_controls<'a>(look: &Look, editing: bool) -> Element<'a, Msg> {
         text_color: Some(fg),
         ..Default::default()
     };
-    widget::button::custom(
+    let button = widget::button::custom(
         container(text(label).size(lume_ui::text::px(11.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(fg)))
             .height(24)
             .padding([0, 12])
             .align_y(Alignment::Center),
     )
-    .padding(0)
-    .class(cosmic::style::Button::Custom {
-        active: Box::new(move |_, _| style(fill)),
-        disabled: Box::new(move |_| style(fill)),
-        hovered: Box::new(move |_, _| style(hover)),
-        pressed: Box::new(move |_, _| style(pressed)),
-    })
-    .on_press(Msg::EditControls)
-    .into()
+    .padding(0);
+    // On the glass: a bubble of it (lit in the accent while editing), the
+    // button only a veil under the pointer.
+    if let Some(g) = look.glass {
+        let veil = glass_button_class(look, 12.0, fg);
+        let relief = if editing { g.lit_disc(look.accent) } else { g.bubble };
+        return lume_ui::relief::relief(button.class(veil).on_press(Msg::EditControls), relief, 12.0).into();
+    }
+    button
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| style(fill)),
+            disabled: Box::new(move |_| style(fill)),
+            hovered: Box::new(move |_, _| style(hover)),
+            pressed: Box::new(move |_, _| style(pressed)),
+        })
+        .on_press(Msg::EditControls)
+        .into()
 }
 
 /// Sends a media transport command to the background MPRIS worker.
@@ -1979,16 +2028,22 @@ fn media_card<'a>(look: &Look, shared: &Shared<'a>) -> Element<'a, Msg> {
         None => ("Not Playing", "Open Dynamic Island", false),
     };
     let art_bg = Color::from_rgb8(0xFF, 0x5E, 0x62);
+    let glass = look.glass.is_some();
     let art = container(kit::icon("music_note", 16.0, Color::WHITE))
         .width(38)
         .height(38)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(art_bg.into()),
+            background: (!glass).then(|| art_bg.into()),
             border: Border { radius: 11.0.into(), ..Default::default() },
             ..Default::default()
         })));
+    // On the glass the cover has the relief of a lit disc (`.capa`).
+    let art: Element<'a, Msg> = match look.glass {
+        Some(g) => lume_ui::relief::relief(art, g.lit_disc(art_bg), 10.0).into(),
+        None => art.into(),
+    };
 
     let meta = container(
         widget::column::with_children(vec![
@@ -2010,7 +2065,7 @@ fn media_card<'a>(look: &Look, shared: &Shared<'a>) -> Element<'a, Msg> {
     .clip(true);
 
     let top = mouse_area(
-        widget::row::with_children(vec![art.into(), meta.into()])
+        widget::row::with_children(vec![art, meta.into()])
             .spacing(10)
             .align_y(Alignment::Center),
     )
@@ -2057,6 +2112,7 @@ fn media_card<'a>(look: &Look, shared: &Shared<'a>) -> Element<'a, Msg> {
 
     let bg = tile_bg(look);
     let edge = tile_edge(look, bg);
+    let radius = group_radius(look);
     let card = container(
         widget::row::with_children(vec![
             container(top).width(Length::Fill).into(),
@@ -2067,12 +2123,9 @@ fn media_card<'a>(look: &Look, shared: &Shared<'a>) -> Element<'a, Msg> {
     )
     .width(Length::Fill)
     .padding([10, 12])
-    .clip(true)
-    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-        background: Some(bg.into()),
-        border: Border { radius: GROUP_RADIUS.into(), width: 1.0, color: edge },
-        ..Default::default()
-    })));
+    .clip(!glass)
+    .class(cosmic::style::Container::Custom(Box::new(move |_| module_style(glass, bg, edge, radius))));
+    let card = kit::bubble(look, radius, card);
 
     container(card)
         .width(Length::Fill)
@@ -2111,16 +2164,28 @@ fn group_card_section<'a>(
 fn group_card<'a>(look: &Look, heading: Element<'a, Msg>, body: Element<'a, Msg>) -> Element<'a, Msg> {
     let bg = tile_bg(look);
     let edge = tile_edge(look, bg);
-    container(widget::column::with_children(vec![heading, body]).spacing(2))
+    let glass = look.glass.is_some();
+    let radius = group_radius(look);
+    let card = container(widget::column::with_children(vec![heading, body]).spacing(if glass { 6 } else { 2 }))
         .width(Length::Fill)
-        .padding([10, 18])
-        .clip(true)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+        .padding(if glass { Padding::from([11, 14]) } else { Padding::from([10, 18]) })
+        .clip(!glass)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| module_style(glass, bg, edge, radius))));
+    kit::bubble(look, radius, card)
+}
+
+/// A module's plate: flat with its hairline, or, on the glass, nothing (the
+/// bubble under it is the plate).
+fn module_style(glass: bool, bg: Color, edge: Color, radius: f32) -> container::Style {
+    if glass {
+        container::Style::default()
+    } else {
+        container::Style {
             background: Some(bg.into()),
-            border: Border { radius: GROUP_RADIUS.into(), width: 1.0, color: edge },
+            border: Border { radius: radius.into(), width: 1.0, color: edge },
             ..Default::default()
-        })))
-        .into()
+        }
+    }
 }
 
 /// Slider row inside a [`group_card`] (`CcSlider.qml` end-icon layout), reusing
@@ -2141,6 +2206,21 @@ fn cc_slider<'a>(
     let s = shell_slider::tahoe::slider(0.0..=1.0, value.clamp(0.0, 1.0), on_change, *look)
         .step(0.01_f32)
         .on_release(on_release);
+    if look.glass.is_some() {
+        // The approved preview's thick slider: the small icon inside the
+        // track's start (its click still mutes), the big one loose at the end.
+        let h = shell_slider::tahoe::GLASS_H;
+        let track = stack![
+            container(s).width(Length::Fill),
+            pin(container(left).width(h).height(h).center_x(h).center_y(h)).x(0.0).y(0.0),
+        ]
+        .width(Length::Fill);
+        return widget::row::with_children(vec![track.into(), container(right_icon).width(24).center_x(24).into()])
+            .spacing(10)
+            .height(h)
+            .align_y(Alignment::Center)
+            .into();
+    }
     widget::row::with_children(vec![
         container(left).width(18).center_x(18).into(),
         container(s).width(Length::Fill).into(),
@@ -2344,7 +2424,30 @@ fn add_chip_button_class(look: &Look) -> cosmic::style::Button {
     }
 }
 
+/// A button over a bubble or a disc of the popups' glass: no plate of its
+/// own (the relief under it is), a veil under the pointer and pressed.
+fn glass_button_class(look: &Look, radius: f32, fg: Color) -> cosmic::style::Button {
+    let (hov, prs) = (look.card.row_hover, look.card.row_pressed);
+    let mk = move |bg: Option<Color>| {
+        let mut s = widget::button::Style::new();
+        s.background = bg.map(Background::Color);
+        s.border_radius = radius.into();
+        s.text_color = Some(fg);
+        s.icon_color = Some(fg);
+        s
+    };
+    cosmic::style::Button::Custom {
+        active: Box::new(move |_, _| mk(None)),
+        disabled: Box::new(move |_| mk(None)),
+        hovered: Box::new(move |_, _| mk(Some(hov))),
+        pressed: Box::new(move |_, _| mk(Some(prs))),
+    }
+}
+
 fn tile_button_class(look: &Look, toggled: bool, radius: f32) -> cosmic::style::Button {
+    if look.glass.is_some() {
+        return glass_button_class(look, radius, if toggled { Color::WHITE } else { look.fg });
+    }
     let (base, hov, prs, fg) = if toggled {
         (
             look.accent,
@@ -2367,6 +2470,9 @@ fn tile_button_class(look: &Look, toggled: bool, radius: f32) -> cosmic::style::
 }
 
 fn disc_button_class(look: &Look, toggled: bool) -> cosmic::style::Button {
+    if look.glass.is_some() {
+        return glass_button_class(look, disc_radius(look), if toggled { Color::WHITE } else { look.fg });
+    }
     let (base, hov, prs, fg) = if toggled {
         (
             look.accent,
@@ -2377,10 +2483,11 @@ fn disc_button_class(look: &Look, toggled: bool) -> cosmic::style::Button {
     } else {
         (disc_bg(look), disc_hover(look), disc_pressed(look), look.fg)
     };
+    let radius = disc_radius(look);
     let mk = move |bg: Color| {
         let mut s = widget::button::Style::new();
         s.background = Some(Background::Color(bg));
-        s.border_radius = DISC_RADIUS.into();
+        s.border_radius = radius.into();
         s.text_color = Some(fg);
         s.icon_color = Some(fg);
         s
@@ -2395,8 +2502,11 @@ fn disc_button_class(look: &Look, toggled: bool) -> cosmic::style::Button {
 
 fn wifi_body_button_class(look: &Look) -> cosmic::style::Button {
     let fg = look.fg;
-    let hov = tile_hover(look);
-    let prs = tile_pressed_bg(look);
+    let (hov, prs) = if look.glass.is_some() {
+        (look.card.row_hover, look.card.row_pressed)
+    } else {
+        (tile_hover(look), tile_pressed_bg(look))
+    };
     let mk = move |bg: Option<Color>| {
         let mut s = widget::button::Style::new();
         s.background = bg.map(Background::Color);

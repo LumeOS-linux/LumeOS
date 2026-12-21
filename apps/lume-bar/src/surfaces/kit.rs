@@ -53,6 +53,16 @@ pub fn divider<M: 'static>(look: &Look) -> Element<'static, M> {
     .into()
 }
 
+/// A popover's list row on the popups' material (F70): 18, as the approved
+/// preview's Wi-Fi networks.
+pub const GLASS_ROW_RADIUS: f32 = 18.0;
+
+/// A menu's highlight, and its rows: 12 on the popups' material (F70), as the
+/// approved preview's menus (a card of 18, a margin of 6).
+pub fn highlight_radius(look: &Look) -> f32 {
+    if look.glass.is_some() { 12.0 } else { tm::HIGHLIGHT_RADIUS }
+}
+
 /// A menu's separator (tokens::menu): a hairline with `SEP_GAP` above and
 /// below, indented to the rows' text.
 pub const MENU_SEP_H: f32 = tm::SEP_GAP * 2.0 + tm::SEP_H;
@@ -149,7 +159,7 @@ pub fn plated<'a, M: Clone + 'a>(
     let height = spans.last().map_or(0.0, |&(top, h, _)| top + h);
     let content: Element<'a, M> = cosmic::iced::widget::stack![
         widget::Space::new().width(width).height(height),
-        plate.view(now, inset, width - 2.0 * inset, tm::HIGHLIGHT_RADIUS, look.accent),
+        plate.view(now, inset, width - 2.0 * inset, highlight_radius(look), look.accent),
         widget::column::with_children(rows).width(width),
     ]
     .into();
@@ -311,11 +321,13 @@ fn row_with<M: Clone + 'static>(
         items.push(icon("checkmark_alt", 15.0 * 0.9, ink(look.accent)));
     }
     // On a plate, a menu row (tokens::menu); else a LumeOS popover row (`border-radius: 10px`).
+    // On the popups' material (F70): a menu's rows round to 12, a popover's to 18.
     let (gap, height, radius, inner, outer) = if plated {
         let p = cosmic::iced::Padding { top: 0.0, bottom: 0.0, left: tm::TEXT_PAD_L, right: tm::TEXT_PAD_R };
-        (tm::ICON_GAP, tm::ROW_H, tm::HIGHLIGHT_RADIUS, p, tm::CARD_PAD)
+        (tm::ICON_GAP, tm::ROW_H, highlight_radius(look), p, tm::CARD_PAD)
     } else {
-        (10.0, 32.0, 10.0, cosmic::iced::Padding::from([0, 9]), 6.0)
+        let radius = if look.glass.is_some() { GLASS_ROW_RADIUS } else { 10.0 };
+        (10.0, 32.0, radius, cosmic::iced::Padding::from([0, 9]), 6.0)
     };
     let content = widget::row::with_children(items).spacing(gap).align_y(Alignment::Center);
     let button = widget::button::custom(container(content).padding(inner).height(height).align_y(Alignment::Center))
@@ -629,21 +641,56 @@ pub fn obsidian_popup_look(base: &Look, content_alpha: f32) -> Look {
 
 /// The card around a popover's content, with its shadow and the frame of
 /// a window (`lume_ui::frame`).
+///
+/// On the popups' material (F70) the card is the material's (`look.card`
+/// from `Palette::popup_look`: the 246 or 34 gray at Popup transparency, a
+/// light rim inside, a dark wire outside) and it casts the material's two
+/// short contact shadows instead of the wide one, light enough for lume-comp
+/// to never take them for card.
 pub fn card_frame<'a, M: 'a>(width: impl Into<Length>, radius: f32, look: &Look, content: Element<'a, M>) -> Element<'a, M> {
     let card = look.card;
-    lume_ui::frame::framed(
+    let framed = lume_ui::frame::framed(
         container(content).width(width).clip(true),
         card.bg,
         radius,
         card.frame,
         card_shadow(look),
-    )
-    .into()
+    );
+    match look.glass {
+        Some(g) => framed.and_shadow(g.contact[1]).into(),
+        None => framed.into(),
+    }
 }
 
-/// The shadow under a popover's card.
+/// The shadow under a popover's card (the first of the material's two).
 pub fn card_shadow(look: &Look) -> Shadow {
-    Shadow { color: look.card.shadow, offset: Vector::new(0.0, 10.0), blur_radius: 24.0 }
+    match look.glass {
+        Some(g) => g.contact[0],
+        None => Shadow { color: look.card.shadow, offset: Vector::new(0.0, 10.0), blur_radius: 24.0 },
+    }
+}
+
+/// `content` as a module on the popups' glass (F70: the Control Center's
+/// tiles, player and sliders' cards, the Wi-Fi's current network): a bubble
+/// of the same glass, convex, with corners of `radius`. Without the material,
+/// `content` as it is.
+pub fn bubble<'a, M: 'a>(look: &Look, radius: f32, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    match look.glass {
+        Some(g) => lume_ui::relief::relief(content, g.bubble, radius).into(),
+        None => content.into(),
+    }
+}
+
+/// `content` in a round well of the popups' glass (an icon's disc), lit in
+/// `lit` when on. Without the material, `content` as it is.
+pub fn disc<'a, M: 'a>(look: &Look, radius: f32, lit: Option<Color>, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    match look.glass {
+        Some(g) => {
+            let relief = lit.map_or(g.disc, |c| g.lit_disc(c));
+            lume_ui::relief::relief(content, relief, radius).into()
+        }
+        None => content.into(),
+    }
 }
 
 /// A popover's column: the content under the 14 px top padding, 8 px of air

@@ -51,7 +51,6 @@ const TILES_BOTTOM: f32 = 4.0;
 const ROW_H: f32 = tm::ROW_H;
 const SEP_H: f32 = tm::SEP_GAP * 2.0 + tm::SEP_H;
 const CARD_RADIUS: f32 = tm::CARD_RADIUS;
-const ROW_RADIUS: f32 = tm::HIGHLIGHT_RADIUS;
 /// An action waits for the menu's keyboard to go before it focuses.
 const AFTER_CLOSE: Duration = Duration::from_millis(40);
 
@@ -468,7 +467,7 @@ impl Surface for WindowMenu {
         col.push(
             mouse_area(stack![
                 widget::Space::new().width(rows_w).height(rows_h),
-                self.plate.view(now, 0.0, rows_w, ROW_RADIUS, plate_color),
+                self.plate.view(now, 0.0, rows_w, kit::highlight_radius(&look), plate_color),
                 widget::column::with_children(rows).width(rows_w),
             ])
             .on_exit(Msg::LeaveRows)
@@ -487,6 +486,11 @@ impl Surface for WindowMenu {
             look.card.frame,
             kit::card_shadow(&look),
         );
+        // On the popups' material: its second contact shadow too.
+        let card = match look.glass {
+            Some(g) => card.and_shadow(g.contact[1]),
+            None => card,
+        };
         lume_ui::pace::paced(card, self.moving_at(now), |_| Msg::Frame)
     }
 

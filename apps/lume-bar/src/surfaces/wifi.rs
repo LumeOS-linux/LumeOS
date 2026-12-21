@@ -594,16 +594,19 @@ fn network_row<'a>(
         Color::from_rgba(0.0, 0.0, 0.0, 0.08)
     };
     let sig_color = if ap.in_use { Color::WHITE } else { look.fg };
+    let glass = look.glass.is_some();
     let disc = container(svg(glyphs::wifi(signal, sig_color)).width(15).height(15))
         .width(28)
         .height(28)
         .center_x(28)
         .center_y(28)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(disc_bg.into()),
+            // On the popups' glass the disc's relief is under it.
+            background: (!glass).then(|| disc_bg.into()),
             border: Border { radius: 14.0.into(), ..Default::default() },
             ..Default::default()
         })));
+    let disc = kit::disc(look, 14.0, ap.in_use.then_some(look.accent), disc);
 
     let sub = if connecting {
         "Connecting…"
@@ -650,19 +653,25 @@ fn network_row<'a>(
         }
     }
 
-    let mut row_items: Vec<Element<'a, Msg>> = vec![disc.into(), ssid_label.into()];
+    let mut row_items: Vec<Element<'a, Msg>> = vec![disc, ssid_label.into()];
     if !trail.is_empty() {
         row_items.push(widget::row::with_children(trail).spacing(6).align_y(Alignment::Center).into());
     }
     let content = widget::row::with_children(row_items).spacing(10).align_y(Alignment::Center);
 
     let on_press = enabled.then(|| Msg::RowClick(ap.ssid.clone(), ap.secure));
-    let button = widget::button::custom(container(content).padding([0, 8]).height(44).align_y(Alignment::Center))
+    // On the popups' glass the rows round to 18, and the current network sits
+    // in a bubble of the glass, a little taller (the approved preview).
+    let radius = if glass { kit::GLASS_ROW_RADIUS } else { 10.0 };
+    let height = if glass && ap.in_use { 48 } else { 44 };
+    let button = widget::button::custom(container(content).padding([0, 8]).height(height).align_y(Alignment::Center))
         .width(Length::Fill)
         .padding(0)
-        .class(kit::bare_button(look.fg, 10.0))
+        .class(kit::bare_button(look.fg, radius))
         .on_press_maybe(on_press);
-    container(kit::row_veil(look, button, 10.0).enabled(enabled)).padding([0, 6]).into()
+    let row = kit::row_veil(look, button, radius).enabled(enabled);
+    let row: Element<'a, Msg> = if glass && ap.in_use { kit::bubble(look, radius, row) } else { row.into() };
+    container(row).padding([0, 6]).into()
 }
 
 /// 92 × 32 px modal action button (`WifiView.qml` `cancelBtn` / `connectBtn`).

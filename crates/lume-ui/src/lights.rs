@@ -464,7 +464,7 @@ const LUME_COMP_IO_TIMEOUT: Duration = Duration::from_millis(300);
 /// 1. `LUME_COMP_SOCK` or `LUME_COMP_SOCKET` if set and existing.
 /// 2. `None` if `HYPRLAND_INSTANCE_SIGNATURE` is set and non-empty.
 /// 3. `$XDG_RUNTIME_DIR/lume-comp.sock` if it exists.
-fn lume_comp_socket() -> Option<PathBuf> {
+pub(crate) fn lume_comp_socket() -> Option<PathBuf> {
     let sock = std::env::var("LUME_COMP_SOCK").ok();
     let sock_alt = std::env::var("LUME_COMP_SOCKET").ok();
     let hypr_sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();

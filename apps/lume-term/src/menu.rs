@@ -450,7 +450,7 @@ fn build_menu_card<'a>(
     is_maximized: bool,
     zoom_pct: i32,
     focused_item: Option<MenuItem>,
-    alpha: f32,
+    card: MenuCard,
 ) -> Element<'a, Message> {
     let is_dark = chrome.is_dark;
     let fg = if is_dark {
@@ -537,15 +537,7 @@ fn build_menu_card<'a>(
     ]);
 
     let content = widget::column::with_children(items).spacing(1);
-    // lume-comp's glass is behind the popup: as transparent as the shell while Blur is on,
-    // opaque when it is off (zero bleed-through).
-    let bg = Color { a: alpha, ..chrome.popover_bg };
-    let border_col = if is_dark {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.14)
-    } else {
-        Color::from_rgba(0.059, 0.090, 0.165, 0.13)
-    };
-    let shadow_col = Color::from_rgba(0.0, 0.0, 0.0, if is_dark { 0.52 } else { 0.18 });
+    let MenuCard { bg, border: border_col, shadow: shadow_col } = card;
 
     widget::container(content)
         .width(Length::Fixed(MENU_W))
@@ -563,6 +555,39 @@ fn build_menu_card<'a>(
             ..Default::default()
         })))
         .into()
+}
+
+/// The menu card's fill, hairline and shadow colours.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MenuCard {
+    pub(crate) bg: Color,
+    pub(crate) border: Color,
+    pub(crate) shadow: Color,
+}
+
+/// The menu's card. lume-comp's glass is behind the popup: as transparent as
+/// the shell while Blur is on, opaque when it is off (zero bleed-through).
+/// With the popups' material (`popup_opacity`, only where lume-comp has it),
+/// lume-comp tints every popup of a LumeOS app for the material's card, so
+/// the card is that one (`PopupSurface::under_material`: gray 246, or 34 in
+/// the dark theme, as opaque as Popup transparency) and its shadow stays
+/// under what lume-comp would take for a card. Without it, as it was.
+pub(crate) fn menu_card(chrome: &lume::TermChrome, alpha: f32, popup_opacity: Option<f32>) -> MenuCard {
+    let is_dark = chrome.is_dark;
+    let border = if is_dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+    } else {
+        Color::from_rgba(0.059, 0.090, 0.165, 0.13)
+    };
+    let shadow = Color::from_rgba(0.0, 0.0, 0.0, if is_dark { 0.52 } else { 0.18 });
+    match popup_opacity {
+        Some(op) => {
+            let surface = lume_ui::palette::PopupSurface::new(is_dark, 1.0, true).under_material(Some(op));
+            let ceiling = lume_ui::palette::popup_shadow_ceiling(op);
+            MenuCard { bg: surface.bg, border, shadow: Color { a: shadow.a.min(ceiling), ..shadow } }
+        }
+        None => MenuCard { bg: Color { a: alpha, ..chrome.popover_bg }, border, shadow },
+    }
 }
 
 /// Exact opacity, scale and logical offset for the menu card at animation
@@ -784,8 +809,9 @@ impl App {
             self.pane_model.panes.maximized().is_some(),
             self.zoom_percent(),
             focused_item,
-            // The shell's menus' opacity, kept live by `lume_ui::theme::subscription`.
-            self.look.card.bg.a,
+            // The shell's menus' opacity and the popups' material, kept live by
+            // `lume_ui::theme::subscription`.
+            menu_card(&chrome, self.look.card.bg.a, self.look.popup_opacity),
         );
 
         // When `lume_surface_motion_v1` is available, the card stays static at
@@ -1290,6 +1316,25 @@ mod tests {
     use crate::layered;
     use cosmic::iced::advanced::widget::tree;
 
+    /// R-F70: with the popups' material the menu's card is the PopupSurface's
+    /// (the one lume-comp tints for); without it, the card it always was.
+    #[test]
+    fn the_menu_card_is_the_materials_when_it_is_on() {
+        for (dark, bg, fg) in [(false, Color::WHITE, Color::BLACK), (true, Color::BLACK, Color::WHITE)] {
+            let chrome = lume::TermChrome::from_surface(bg, fg, 1.0, Color::from_rgb(0.0, 0.5, 1.0));
+            assert_eq!(chrome.is_dark, dark);
+            let on = menu_card(&chrome, 0.9, Some(0.335));
+            let surface = lume_ui::palette::PopupSurface::new(dark, 1.0, true).under_material(Some(0.335));
+            assert_eq!(on.bg, surface.bg);
+            let grey = if dark { 34.0 } else { 246.0 } / 255.0;
+            assert_eq!(on.bg, Color::from_rgba(grey, grey, grey, 0.335));
+            assert!(on.shadow.a <= lume_ui::palette::popup_shadow_ceiling(0.335));
+            let off = menu_card(&chrome, 0.9, None);
+            assert_eq!(off.bg, Color { a: 0.9, ..chrome.popover_bg });
+            assert_eq!(off.shadow.a, if dark { 0.52 } else { 0.18 });
+        }
+    }
+
     /// A widget whose tree state is a number: it survives a diff only if
     /// the tree keeps the widget's place.
     struct Stateful;
@@ -1476,7 +1521,7 @@ mod tests {
         let chrome = lume::TermChrome::from_surface(Color::BLACK, Color::WHITE, 1.0, Color::from_rgb(0.0, 0.5, 1.0));
 
         for pane_count in [1, 2] {
-            let mut card = build_menu_card(&config, AppTheme::Dark, chrome.accent, chrome, pane_count, false, 100, None, 1.0);
+            let mut card = build_menu_card(&config, AppTheme::Dark, chrome.accent, chrome, pane_count, false, 100, None, menu_card(&chrome, 1.0, None));
             let mut tree = Tree::new(card.as_widget());
             let limits = layout::Limits::new(Size::ZERO, Size::new(MENU_W, 800.0));
             let node = card.as_widget_mut().layout(&mut tree, &renderer, &limits);

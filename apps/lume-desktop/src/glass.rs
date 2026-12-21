@@ -49,6 +49,8 @@ pub struct Params {
     pub cap_px: f64,
     pub body_px: f64,
     pub ring: f64,
+    /// Of the popups' material (F70, [`M`]): its inks, its dial and its rings.
+    pub material: bool,
 }
 
 /// Proposal A as the Gabriel approved it (21/12). The light on its edge
@@ -72,7 +74,54 @@ pub const A: Params = Params {
     cap_px: 11.0,
     body_px: 12.0,
     ring: 7.0,
+    material: false,
 };
+
+/// The widgets on the popups' material (F70, decided on 21/12 with the
+/// preview's widgets scene), when Settings has Popup transparency: the card
+/// is the gray lume-comp tints for ([`material_card`]), corners of 24, no
+/// shadow but a short contact one; black ink at 86 % (white at 92 % on the
+/// dark glass), the dial with numbers and minute ticks, thinner rings.
+pub const M: Params = Params {
+    radius: 24.0,
+    tint: 0.0,
+    sh_y: 0.0,
+    sh_blur: 0.0,
+    sh_a: 0.0,
+    clock_px: 50.0,
+    day_px: 40.0,
+    day_w: 400,
+    ring: 5.0,
+    material: true,
+    ..A
+};
+
+/// The card of the popups' material at a tone: the gray (246 on the light
+/// glass, 34 on the dark one, between them while it turns) and how opaque
+/// (Popup transparency), in thousandths, and the tone, 0 to 1000.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Material {
+    pub grey: u8,
+    pub alpha: u16,
+    pub tone: u16,
+}
+
+impl Material {
+    /// From the card's colour and the tone (`lume_ui::palette::PopupGlass`).
+    pub fn new(card_grey: f32, opacity: f32, tone: f32) -> Material {
+        Material {
+            grey: (card_grey.clamp(0.0, 1.0) * 255.0).round() as u8,
+            alpha: (opacity.clamp(0.0, 1.0) * 1000.0).round() as u16,
+            tone: (tone.clamp(0.0, 1.0) * 1000.0).round() as u16,
+        }
+    }
+
+    /// What is written on it is light: past half way to the dark glass. The
+    /// content is a raster; it changes ink at once, the card turns all the way.
+    pub fn dark(&self) -> bool {
+        self.tone >= 500
+    }
+}
 
 /// A number as the preview writes it: rounded to hundredths, as JS's
 /// `Math.round` does (halves up), without a trailing `.0`.
@@ -153,7 +202,10 @@ struct Inks {
     rim_lo: f64,
 }
 
-fn inks(dark: bool) -> Inks {
+fn inks(dark: bool, material: bool) -> Inks {
+    if material {
+        return material_inks(dark);
+    }
     if dark {
         Inks {
             fg: c("#f5f5f7", 1.0),
@@ -187,6 +239,47 @@ fn inks(dark: bool) -> Inks {
             edge: 0.06,
             rim_hi: 1.0,
             rim_lo: 0.45,
+        }
+    }
+}
+
+/// The inks of the popups' material: those of the preview's widgets scene,
+/// black at 86 % and 60 % on the light glass, white at 92 % and 65 % on the
+/// dark one. The card has none of the rest.
+fn material_inks(dark: bool) -> Inks {
+    if dark {
+        Inks {
+            fg: c("#ffffff", 0.92),
+            fg2: c("#ffffff", 0.65),
+            fg3: c("#ffffff", 0.32),
+            red: c("#ff453a", 1.0),
+            track: c("#ffffff", 0.14),
+            ring: [c("#5aa2da", 1.0), c("#bf5af2", 1.0), c("#ff9f0a", 1.0)],
+            bat: c("#30d158", 1.0),
+            today: c("#ff453a", 1.0),
+            today_fg: c("#ffffff", 1.0),
+            glass: &[],
+            shadow_k: 0.0,
+            edge: 0.0,
+            rim_hi: 0.0,
+            rim_lo: 0.0,
+        }
+    } else {
+        Inks {
+            fg: c("#000000", 0.86),
+            fg2: c("#000000", 0.6),
+            fg3: c("#000000", 0.3),
+            red: c("#ff3b30", 1.0),
+            track: c("#000000", 0.1),
+            ring: [c("#3e86be", 1.0), c("#bf5af2", 1.0), c("#ff9500", 1.0)],
+            bat: c("#34c759", 1.0),
+            today: c("#ff3b30", 1.0),
+            today_fg: c("#ffffff", 1.0),
+            glass: &[],
+            shadow_k: 0.0,
+            edge: 0.0,
+            rim_hi: 0.0,
+            rim_lo: 0.0,
         }
     }
 }
@@ -536,7 +629,7 @@ pub enum What {
 /// The card: its shadow, its tint and the light on its edge, in a document
 /// `w + 2 MARGIN` by `h + 2 MARGIN`.
 pub fn card(w: f64, h: f64, p: &Params, dark: bool) -> String {
-    let k = inks(dark);
+    let k = inks(dark, false);
     let (ww, hh) = (w + 2.0 * MARGIN, h + 2.0 * MARGIN);
     let path = squircle(w, h, p.radius, p.smooth, 0.0);
     let ang = 165f64.to_radians();
@@ -584,6 +677,42 @@ pub fn card(w: f64, h: f64, p: &Params, dark: bool) -> String {
     } else {
         body
     };
+    document(ww, hh, &defs, &body)
+}
+
+/// The card on the popups' material (F70), in a document `w + 2 MARGIN` by
+/// `h + 2 MARGIN`: the gray lume-comp's tint counts on, as opaque as Popup
+/// transparency, and only the preview's short contact shadow around it
+/// (a hairline and two soft ones, 1 to 5 px, kept outside the card so that
+/// they do not darken it). The light on the edge is the compositor's lens.
+pub fn material_card(w: f64, h: f64, p: &Params, m: &Material) -> String {
+    let (ww, hh) = (w + 2.0 * MARGIN, h + 2.0 * MARGIN);
+    let path = squircle(w, h, p.radius, p.smooth, 0.0);
+    let t = f64::from(m.tone) / 1000.0;
+    let lerp = |a: f64, b: f64| a + (b - a) * t;
+    // One physical pixel at a scale of 1.5, just outside the card.
+    const HAIR: f64 = 2.0 / 3.0;
+    let defs = format!(
+        "<mask id=\"o\" maskUnits=\"userSpaceOnUse\" x=\"{x}\" y=\"{x}\" width=\"{ww}\" height=\"{hh}\">\
+         <rect x=\"{x}\" y=\"{x}\" width=\"{ww}\" height=\"{hh}\" fill=\"#ffffff\"/><path d=\"{path}\" fill=\"#000000\"/></mask>\
+         <filter id=\"c1\" x=\"-10%\" y=\"-10%\" width=\"120%\" height=\"120%\"><feGaussianBlur stdDeviation=\"0.75\"/></filter>\
+         <filter id=\"c2\" x=\"-10%\" y=\"-10%\" width=\"120%\" height=\"120%\"><feGaussianBlur stdDeviation=\"2.5\"/></filter>",
+        x = -MARGIN,
+    );
+    let body = format!(
+        "<g mask=\"url(#o)\"><path d=\"{path}\" fill=\"#000000\" fill-opacity=\"{}\" transform=\"translate(0 2)\" filter=\"url(#c2)\"/>\
+         <path d=\"{path}\" fill=\"#000000\" fill-opacity=\"{}\" transform=\"translate(0 {})\" filter=\"url(#c1)\"/>\
+         <path d=\"{}\" fill=\"none\" stroke=\"#000000\" stroke-opacity=\"{}\" stroke-width=\"{}\"/></g>\
+         <path d=\"{path}\" fill=\"rgb({g},{g},{g})\" fill-opacity=\"{}\"/>",
+        n2(lerp(0.06, 0.08)),
+        n2(lerp(0.08, 0.10)),
+        n2(HAIR),
+        squircle(w, h, p.radius, p.smooth, -HAIR / 2.0),
+        n2(lerp(0.08, 0.30)),
+        n2(HAIR),
+        format!("{:.3}", f64::from(m.alpha) / 1000.0).trim_end_matches('0').trim_end_matches('.'),
+        g = m.grey,
+    );
     document(ww, hh, &defs, &body)
 }
 
@@ -635,7 +764,7 @@ fn even_out(x: f64, y: f64, w: f64, h: f64) -> (f64, f64, f64, f64) {
 
 #[allow(clippy::too_many_arguments)]
 fn draw(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, lang: Lang, split: bool) -> Parts {
-    let k = inks(dark);
+    let k = inks(dark, p.material);
     let t = if lang.words_pt { &PT } else { &EN };
     let dt = if lang.dates_pt { &PT_DATES } else { &EN_DATES };
     let mut pieces = Vec::new();
@@ -689,18 +818,20 @@ fn draw(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, lang: Lan
         What::Clock => {
             if w == h {
                 let dd = iw.min(ih);
-                s += &dial(&k, dt, d, pad + (iw - dd) / 2.0, pad + (ih - dd) / 2.0, dd, true);
+                s += &dial(&k, dt, d, pad + (iw - dd) / 2.0, pad + (ih - dd) / 2.0, dd, true, p.material);
             } else {
-                let dd = ih;
-                s += &dial(&k, dt, d, pad, pad, dd, false);
-                let tl = (p.clock_px + 0.5).floor();
-                let total = tl + 8.0 + 20.0 + 17.0;
+                // On the material, the preview's: a dial a little smaller, 18 in
+                // from the side and from the time, the time's line 54 high.
+                let (dd, dx) = if p.material { (ih - 8.0, pad + 2.0) } else { (ih, pad) };
+                s += &dial(&k, dt, d, dx, pad + (ih - dd) / 2.0, dd, false, p.material);
+                let (tl, gap) = if p.material { ((p.clock_px * 1.08 + 0.5).floor(), 4.0) } else { ((p.clock_px + 0.5).floor(), 8.0) };
+                let total = tl + gap + 20.0 + 17.0;
                 let top = pad + (ih - total) / 2.0;
-                let x = pad + dd + pad + 2.0;
+                let x = dx + dd + pad + 2.0;
                 let tracking = format!(" letter-spacing=\"{}\" style=\"font-feature-settings:'calt' 1\"", n2(-p.clock_px * 0.01));
                 s += &text(x - 2.0, top, tl, p.clock_px, p.clock_w, DISPLAY, k.fg, &format!("{:02}:{:02}", d.hour, d.minute), "", &tracking);
-                s += &text(x, top + tl + 8.0, 20.0, p.body_px + 3.0, 600, TEXT, k.fg, &esc(dt.weekday(d.weekday)), "", "");
-                s += &text(x, top + tl + 28.0, 17.0, p.body_px + 1.0, 500, TEXT, k.fg2, &esc(&dt.long(d.day, d.month0)), "", "");
+                s += &text(x, top + tl + gap, 20.0, p.body_px + 3.0, 600, TEXT, k.fg, &esc(dt.weekday(d.weekday)), "", "");
+                s += &text(x, top + tl + gap + 20.0, 17.0, p.body_px + 1.0, 500, TEXT, k.fg2, &esc(&dt.long(d.day, d.month0)), "", "");
             }
         }
         What::Calendar => {
@@ -766,11 +897,23 @@ fn draw(what: What, w: f64, h: f64, p: &Params, d: &Shown, dark: bool, lang: Lan
             if wide && let Some(gpu) = d.gpu {
                 items.push(("GPU", gpu, k.ring[2]));
             }
-            let dd = if wide { 64.0 } else { 66.0 };
-            let top = bot - (dd + 6.0 + 14.0);
-            let xs: Vec<f64> = if wide { (0..items.len()).map(|i| pad + i as f64 * (dd + 14.0)).collect() } else { vec![pad, pad + iw - dd] };
+            // On the material the small one is the preview's: rings 45 across
+            // (to the middle of their line), under the title, each in the
+            // middle of a column 62 wide at either side.
+            let small = p.material && !wide;
+            let dd = if wide { 64.0 } else if small { 50.0 } else { 66.0 };
+            let top = if small { pad + cap_lh + 24.0 } else { bot - (dd + 6.0 + 14.0) };
+            let xs: Vec<f64> = if wide {
+                (0..items.len()).map(|i| pad + i as f64 * (dd + 14.0)).collect()
+            } else if small {
+                vec![pad + 31.0 - dd / 2.0, pad + iw - 31.0 - dd / 2.0]
+            } else {
+                vec![pad, pad + iw - dd]
+            };
+            let (num, num_lh) = if small { (15.0, 22.0) } else { (16.0, 20.0) };
             for (i, (label, v, col)) in items.iter().enumerate() {
-                let body = ring(xs[i], top, dd, p.ring, *v, *col, k.track) + &pct(xs[i] + dd / 2.0, top + dd / 2.0 - 10.0, 20.0, 16.0, k.fg, *v, "middle");
+                let body = ring(xs[i], top, dd, p.ring, *v, *col, k.track)
+                    + &pct(xs[i] + dd / 2.0, top + dd / 2.0 - num_lh / 2.0, num_lh, num, k.fg, *v, "middle");
                 put(&mut s, &mut defs, (xs[i], top, dd, dd), String::new(), body);
                 s += &text(xs[i] + dd / 2.0, top + dd + 6.0, 14.0, p.body_px - 1.0, 600, TEXT, k.fg2, &esc(label), "middle", "");
             }
@@ -876,7 +1019,25 @@ fn grid(k: &Inks, t: &Dates, d: &Shown, p: &Params, gx: f64, gy: f64, gw: f64, g
             let cx = gx + cw * (i as f64 + 0.5);
             let cy = gy + head + 14.0 + row_h * (r as f64 + 0.5);
             let (weight, col) = if *n == d.day {
-                let _ = write!(s, "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" {}/>", n2(cx), n2(cy), n2(dot / 2.0), fill(k.today));
+                if p.material {
+                    // The preview's: a capsule 20 by 18, red from top to bottom.
+                    let (tw, th) = (20f64.min(cw), 18f64.min(row_h));
+                    let _ = write!(
+                        s,
+                        "<defs><linearGradient id=\"td\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0\" stop-color=\"{}\"/>\
+                         <stop offset=\"1\" stop-color=\"{}\"/></linearGradient></defs>\
+                         <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"{}\" fill=\"url(#td)\"/>",
+                        if k.red.hex == "#ff453a" { "#ff5a50" } else { "#ff5248" },
+                        if k.red.hex == "#ff453a" { "#f53d32" } else { "#f2352b" },
+                        n2(cx - tw / 2.0),
+                        n2(cy - th / 2.0),
+                        n2(tw),
+                        n2(th),
+                        n2(th / 2.0)
+                    );
+                } else {
+                    let _ = write!(s, "<circle cx=\"{}\" cy=\"{}\" r=\"{}\" {}/>", n2(cx), n2(cy), n2(dot / 2.0), fill(k.today));
+                }
                 (700, k.today_fg)
             } else {
                 (500, if i == 0 || i == 6 { k.fg2 } else { k.fg })
@@ -894,9 +1055,13 @@ fn grid(k: &Inks, t: &Dates, d: &Shown, p: &Params, gx: f64, gy: f64, gw: f64, g
     s
 }
 
-fn dial(k: &Inks, t: &Dates, d: &Shown, x: f64, y: f64, dd: f64, small: bool) -> String {
+#[allow(clippy::too_many_arguments)]
+fn dial(k: &Inks, t: &Dates, d: &Shown, x: f64, y: f64, dd: f64, small: bool, material: bool) -> String {
     let c = dd / 2.0;
     let (cx, cy) = (x + c, y + c);
+    if material {
+        return material_dial(k, t, d, cx, cy, c, small);
+    }
     let mut s = String::new();
     for i in 0..60 {
         let a = f64::from(i) * std::f64::consts::PI / 30.0;
@@ -961,6 +1126,69 @@ fn dial(k: &Inks, t: &Dates, d: &Shown, x: f64, y: f64, dd: f64, small: bool) ->
         n2(cy),
         fill(k.red)
     );
+    s
+}
+
+/// The dial of the popups' material, the preview's (a dial 128 across):
+/// minute ticks only, the hours as numbers, two hands from the middle and a
+/// red dot on them.
+fn material_dial(k: &Inks, t: &Dates, d: &Shown, cx: f64, cy: f64, c: f64, small: bool) -> String {
+    let u = c / 64.0;
+    let mut s = String::new();
+    let tick = Ink { hex: k.fg.hex, a: k.fg.a * 0.45 };
+    for i in (0..60).filter(|i| i % 5 != 0) {
+        let a = f64::from(i) * std::f64::consts::PI / 30.0;
+        let (r1, r2) = (59.0 * u, 55.5 * u);
+        let _ = write!(
+            s,
+            "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" {} stroke-width=\"1\"/>",
+            n2(cx + r1 * a.sin()),
+            n2(cy - r1 * a.cos()),
+            n2(cx + r2 * a.sin()),
+            n2(cy - r2 * a.cos()),
+            stroke(tick)
+        );
+    }
+    let nsz = 12.5 * u;
+    let nr = 47.0 * u;
+    for hr in 1..=12 {
+        let a = f64::from(hr) * std::f64::consts::PI / 6.0;
+        let _ = write!(
+            s,
+            "<text x=\"{}\" y=\"{}\" font-family=\"{TEXT}\" font-size=\"{}\" font-weight=\"500\" {} text-anchor=\"middle\">{hr}</text>",
+            n2(cx + nr * a.sin()),
+            n2(centre(cy - nr * a.cos(), nsz)),
+            n2(nsz),
+            fill(k.fg)
+        );
+    }
+    if small {
+        let sz = (2.0 * c * 0.07 + 0.5).floor();
+        let _ = write!(
+            s,
+            "<text x=\"{}\" y=\"{}\" font-family=\"{TEXT}\" font-size=\"{sz}\" font-weight=\"600\" {} text-anchor=\"middle\">{} {}</text>",
+            n2(cx),
+            n2(centre(cy - c * 0.4, sz)),
+            fill(k.fg2),
+            t.short(d.weekday),
+            d.day
+        );
+    }
+    let hand = |an: f64, ln: f64, wd: f64| {
+        format!(
+            "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" {} stroke-width=\"{}\" stroke-linecap=\"round\"/>",
+            n2(cx),
+            n2(cy),
+            n2(cx + ln * an.sin()),
+            n2(cy - ln * an.cos()),
+            stroke(k.fg),
+            n2(wd)
+        )
+    };
+    let pi = std::f64::consts::PI;
+    s += &hand((f64::from(d.hour % 12) + f64::from(d.minute) / 60.0) * pi / 6.0, 30.0 * u, 3.2);
+    s += &hand(f64::from(d.minute) * pi / 30.0, 44.0 * u, 2.2);
+    let _ = write!(s, "<circle cx=\"{}\" cy=\"{}\" r=\"2.6\" {}/>", n2(cx), n2(cy), fill(k.red));
     s
 }
 
@@ -1042,11 +1270,12 @@ mod tests {
             (What::Battery, 170.0, 170.0),
             (What::Battery, 360.0, 170.0),
         ] {
-            for dark in [false, true] {
-                let svg = content(what, w, h, &A, &d, dark, PT_ALL);
+            for (dark, p) in [(false, &A), (true, &A), (false, &M), (true, &M)] {
+                let svg = content(what, w, h, p, &d, dark, PT_ALL);
                 assert!(svg.starts_with("<svg") && svg.ends_with("</svg>"));
                 assert_eq!(svg.matches("<text").count(), svg.matches("</text>").count(), "{what:?}");
                 assert!(!svg.contains("NaN") && !svg.contains("inf"), "{what:?} {w}×{h}: {svg}");
+                parse(&svg);
             }
         }
         assert!(card(360.0, 170.0, &A, false).contains("feGaussianBlur"));
@@ -1210,7 +1439,7 @@ mod tests {
         let s = bat(&d, 170.0);
         assert!(s.contains(">Pen 2<") && !s.contains("No batteries"));
         d.devices = vec![Cell { pct: 12, ..cell(Device::Mouse, "") }];
-        assert!(bat(&d, 170.0).contains(inks(false).red.hex), "20 % or less is red");
+        assert!(bat(&d, 170.0).contains(inks(false, false).red.hex), "20 % or less is red");
         d.devices = (0..6).map(|i| Cell { pct: 10 * i, ..cell(Device::Keyboard, "") }).collect();
         assert_eq!(bat(&d, 360.0).matches("stroke-dasharray").count(), 3, "four rings at most, the empty one with no arc");
     }
@@ -1226,11 +1455,17 @@ mod tests {
         db.load_system_fonts();
         let opt = resvg::usvg::Options { fontdb: std::sync::Arc::new(db), ..Default::default() };
         let d = shown();
-        for (what, w, h) in [(What::System, 170.0, 170.0), (What::System, 360.0, 170.0), (What::Clock, 360.0, 170.0)] {
+        for (what, w, h, look) in [
+            (What::System, 170.0, 170.0, &A),
+            (What::System, 360.0, 170.0, &A),
+            (What::Clock, 360.0, 170.0, &A),
+            (What::System, 170.0, 170.0, &M),
+            (What::System, 360.0, 170.0, &M),
+        ] {
             let (pw, ph) = ((w + 2.0 * MARGIN) as u32, (h + 2.0 * MARGIN) as u32);
             let mut whole = resvg::tiny_skia::Pixmap::new(pw, ph).unwrap();
-            raster(&resvg::usvg::Tree::from_str(&content(what, w, h, &A, &d, false, GR08), &opt).unwrap(), &mut whole, 0.0, 0.0);
-            let p = parts(what, w, h, &A, &d, false, GR08);
+            raster(&resvg::usvg::Tree::from_str(&content(what, w, h, look, &d, false, GR08), &opt).unwrap(), &mut whole, 0.0, 0.0);
+            let p = parts(what, w, h, look, &d, false, GR08);
             assert_eq!(p.pieces.len(), if what == What::System { if w > h { 4 } else { 2 } } else { 0 }, "{what:?}");
             let mut laid = resvg::tiny_skia::Pixmap::new(pw, ph).unwrap();
             raster(&resvg::usvg::Tree::from_str(&p.base, &opt).unwrap(), &mut laid, 0.0, 0.0);
@@ -1244,4 +1479,51 @@ mod tests {
         }
     }
 
+
+    /// F70: on the popups' material the card is the gray lume-comp's tint
+    /// counts on, as opaque as Popup transparency, with corners of 24 and only
+    /// a short contact shadow, outside it.
+    #[test]
+    fn on_the_material_the_card_is_the_tinted_gray() {
+        assert_eq!(M.radius, 24.0);
+        let light = Material::new(246.0 / 255.0, 0.335, 0.0);
+        assert_eq!((light.grey, light.alpha, light.dark()), (246, 335, false));
+        let svg = material_card(360.0, 170.0, &M, &light);
+        parse(&svg);
+        assert!(svg.contains("fill=\"rgb(246,246,246)\" fill-opacity=\"0.335\""), "{svg}");
+        assert!(svg.contains("mask=\"url(#o)\""), "the shadow is cut out of the card");
+        // No opaque shadow: every opacity but the card's is a contact one's.
+        let opacities: Vec<f64> = svg
+            .split("opacity=\"")
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(opacities.len(), 4);
+        assert!(opacities[..3].iter().all(|a| *a <= 0.08), "{opacities:?}");
+        let dark = material_card(360.0, 170.0, &M, &Material::new(34.0 / 255.0, 0.335, 1.0));
+        assert!(dark.contains("fill=\"rgb(34,34,34)\" fill-opacity=\"0.335\""));
+        assert!(!dark.contains("stroke-opacity=\"0.08\"") && dark.contains("stroke-opacity=\"0.3\""), "the dark hairline");
+        assert!(Material::new(0.5, 0.335, 0.5).dark());
+        // Without the material, the card it was.
+        assert!(card(360.0, 170.0, &A, false).contains("feGaussianBlur stdDeviation=\"15\""));
+    }
+
+    #[test]
+    fn on_the_material_the_widgets_write_with_its_inks() {
+        let d = shown();
+        let light = content(What::Calendar, 360.0, 170.0, &M, &d, false, EN_ALL);
+        assert!(light.contains("fill=\"#000000\" fill-opacity=\"0.86\"") && light.contains("fill=\"#000000\" fill-opacity=\"0.6\""));
+        assert!(light.contains("font-size=\"40\" font-weight=\"400\""), "the day as the preview's");
+        assert!(light.contains("url(#td)") && !light.contains("<circle"), "today in a red capsule");
+        let dark = content(What::Calendar, 360.0, 170.0, &M, &d, true, EN_ALL);
+        assert!(dark.contains("fill=\"#ffffff\" fill-opacity=\"0.92\"") && dark.contains("fill=\"#ffffff\" fill-opacity=\"0.65\""));
+        assert!(dark.contains("#ff453a"));
+        let clock = content(What::Clock, 360.0, 170.0, &M, &d, false, EN_ALL);
+        assert_eq!(clock.matches("<line").count(), 48 + 2, "minute ticks and two hands");
+        assert!(clock.contains("r=\"2.6\" fill=\"#ff3b30\""));
+        let sys = content(What::System, 170.0, 170.0, &M, &d, false, EN_ALL);
+        assert!(sys.contains("stroke-width=\"5\"") && sys.contains("stroke=\"#000000\" stroke-opacity=\"0.1\""));
+        // Without it, what they were.
+        assert!(content(What::Calendar, 360.0, 170.0, &A, &d, false, EN_ALL).contains("#1d1d1f"));
+    }
 }
