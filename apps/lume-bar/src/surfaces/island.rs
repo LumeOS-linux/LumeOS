@@ -22,7 +22,7 @@ use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
 use cosmic::iced::advanced::{Clipboard, Shell, mouse};
 use cosmic::iced::keyboard::{Key, key::Named};
 use cosmic::iced::widget::{column, row, text::Wrapping};
-use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Event, Length, Padding, Rectangle, Shadow, Size, Subscription, Vector, window};
+use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Event, Length, Padding, Rectangle, Shadow, Size, Subscription, Transformation, Vector, window};
 use cosmic::widget::text_editor::{self, Binding};
 use cosmic::widget::{self, container, image, mouse_area, svg};
 use lume_shell_core::{audio, caffeine, detached, hypr, media, notifications};
@@ -34,10 +34,11 @@ use crate::topbar::{IslandPhysics, IslandSkin, IslandStyle};
 use crate::{Look, Message, glyphs};
 
 mod morph;
+pub(crate) mod trace;
 
 pub use morph::Morph;
 pub(crate) use morph::Spring;
-use morph::{Pill, Shape, Told};
+use morph::{Feel, Pill, Shape, Told};
 
 const WIDTH: f32 = 504.0;
 const EXPANDED_W: f32 = 468.0;
@@ -199,7 +200,7 @@ impl Default for Island {
             tab: Tab::Live,
             recording: false,
             playing: false,
-            morph: Cell::new(Morph::open(Pill::DORMANT, EXPANDED_W, 0.0, IslandPhysics::Ios, false)),
+            morph: Cell::new(Morph::open(Pill::DORMANT, EXPANDED_W, 0.0, IslandPhysics::Ios, Feel::of(IslandPhysics::Ios), false)),
             pill: Pill::DORMANT,
             anchor_rect: None,
             anchor_dx: 0.0,
@@ -275,7 +276,9 @@ impl Island {
     fn head_open(&mut self, shared: &Shared<'_>) {
         self.handover = self.handover.wrapping_add(1);
         let width = self.target_width();
-        self.morph.get_mut().reopen(width, Self::open_top(shared));
+        let morph = self.morph.get_mut();
+        morph.set_feel(Feel::now(shared.config.island_physics));
+        morph.reopen(width, Self::open_top(shared));
     }
 
     fn target_width(&self) -> f32 {
@@ -809,6 +812,7 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
     }
 
     fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, _limits: &layout::Limits) -> layout::Node {
+        trace::mark("layout", format_args!(""));
         let open = layout::Limits::new(Size::new(self.width, 0.0), Size::new(self.width, MAX_HEIGHT));
         let island = self.children[0].as_widget_mut().layout(&mut tree.children[0], renderer, &open);
         let pill = layout::Limits::new(Size::ZERO, Size::new(self.width, PILL_CONTENT_H));
@@ -839,6 +843,16 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
         let frame = if let Event::Window(window::Event::RedrawRequested(now)) = event {
             let told = morph.advance(*now, open.height);
             self.morph.set(morph);
+            if trace::on() {
+                let shape = morph.shape(open.height);
+                trace::mark(
+                    "frame",
+                    format_args!("{:.3} p={:.4} w={:.2} h={:.2} told={told:?}", trace::ms(*now), shape.p, shape.w, shape.h),
+                );
+                if matches!(told, Some(Told::Settled | Told::Collapsed)) || !morph.is_moving() {
+                    trace::flush();
+                }
+            }
             if let Some(told) = told {
                 shell.publish(Msg::Morph(told));
             }
@@ -847,6 +861,9 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
             }
             true
         } else {
+            if trace::on() && let Event::Window(e) = event {
+                trace::mark("win", format_args!("{e:?}"));
+            }
             false
         };
         let (pill_shown, island_shown) = morph.fades();
@@ -907,6 +924,7 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
     ) {
         let open = layout.bounds();
         let morph = self.morph.get();
+        trace::mark("draw", format_args!(""));
         let shape = morph.shape(open.height);
         let (pill_shown, island_shown) = morph.fades();
         let bounds = self.capsule(open, &shape);
@@ -932,10 +950,26 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
                 } else {
                     Vector::new(bounds.center_x() - open.center_x(), bounds.y - open.y)
                 };
+                // The island's content may grow into place as it comes in
+                // (`content_scale`, `content_rise` of tuning.toml).
+                let (scale, rise) = if n == 0 { morph.content() } else { (1.0, 0.0) };
+                let by = by + Vector::new(0.0, rise);
                 renderer::Renderer::with_translation(renderer, by, |renderer| {
                     renderer::Renderer::with_opacity(renderer, opacity, |renderer| {
                         let seen = Rectangle { x: clip.x - by.x, y: clip.y - by.y, ..clip };
-                        self.children[n].as_widget().draw(&tree.children[n], renderer, theme, style, child, cursor, &seen);
+                        if (scale - 1.0).abs() < 0.001 {
+                            self.children[n].as_widget().draw(&tree.children[n], renderer, theme, style, child, cursor, &seen);
+                        } else {
+                            // About the middle of its top edge, where it hangs from.
+                            let (cx, cy) = (open.center_x(), open.y);
+                            let about = Transformation::translate(cx, cy)
+                                * Transformation::scale(scale)
+                                * Transformation::translate(-cx, -cy);
+                            renderer.with_transformation(about, |renderer| {
+                                let seen = Rectangle { x: cx + (seen.x - cx) / scale, y: cy + (seen.y - cy) / scale, width: seen.width / scale, height: seen.height / scale };
+                                self.children[n].as_widget().draw(&tree.children[n], renderer, theme, style, child, cursor, &seen);
+                            });
+                        }
                     });
                 });
             }
@@ -1037,6 +1071,9 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Beside<'_, M> {
         viewport: &Rectangle,
     ) {
         let opacity = self.morph.get().beside();
+        if self.morph.get().is_moving() {
+            trace::mark("bar-draw", format_args!(""));
+        }
         if opacity > 0.005 {
             renderer::Renderer::with_opacity(renderer, opacity, |renderer| {
                 self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
@@ -2600,6 +2637,7 @@ impl Surface for Island {
     const FRAMELESS: bool = true;
 
     fn on_open(&mut self, shared: &Shared, _screen: &Screen) -> Task<Msg> {
+        trace::mark("open", format_args!(""));
         self.recording = shared.sys.screenrec.is_some() || shared.sys.voice.is_some();
         self.playing = shared.media.current().is_some_and(|p| p.playing);
         self.out_menu_open = false;
@@ -2631,6 +2669,7 @@ impl Surface for Island {
             self.target_width(),
             Self::open_top(shared),
             shared.config.island_physics,
+            Feel::now(shared.config.island_physics),
             shared.animations,
         ));
 
@@ -2696,6 +2735,9 @@ impl Surface for Island {
     }
 
     fn update(&mut self, msg: Msg, cx: &mut Cx<'_, '_>) -> Task<Msg> {
+        if trace::on() {
+            trace::mark("msg", format_args!("{}", format!("{msg:?}").split(['(', ' ', '{']).next().unwrap_or("")));
+        }
         self.recording = cx.shared.sys.screenrec.is_some() || cx.shared.sys.voice.is_some();
         self.playing = cx.shared.media.current().is_some_and(|p| p.playing);
 
@@ -2754,6 +2796,7 @@ impl Surface for Island {
                 if !cx.shared.animations || reduced || !morph.is_open() {
                     cx.close();
                 } else {
+                    morph.set_feel(Feel::now(cx.shared.config.island_physics));
                     morph.close(pill);
                 }
             }
@@ -3005,6 +3048,7 @@ impl Surface for Island {
     }
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
+        trace::mark("view", format_args!(""));
         let t = Tokens::new(&shared.look, shared.config.island_skin);
         let tab = self.effective_tab(shared);
         let body = match tab {

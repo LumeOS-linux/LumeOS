@@ -138,6 +138,32 @@ pub enum Seg {
 }
 
 impl Seg {
+    /// The applet pill that opens `name`: `lume-bar msg press <name>` is a
+    /// click on it (the card opens under it, from another one if open).
+    fn opening(name: &str) -> Option<Seg> {
+        Seg::APPLETS.into_iter().find(|seg| seg.popup() == Some(name))
+    }
+
+    /// An applet's pill (`surfaces::APPLETS`).
+    pub fn is_applet(self) -> bool {
+        Seg::APPLETS.contains(&self)
+    }
+
+    /// The pills that open an applet's card, as `surfaces::APPLETS` lists them.
+    const APPLETS: [Seg; 11] = [
+        Seg::Bluetooth,
+        Seg::Wifi,
+        Seg::Sound,
+        Seg::Clipsync,
+        Seg::Brightness,
+        Seg::Battery,
+        Seg::Uplink,
+        Seg::Vpn,
+        Seg::Fan,
+        Seg::Devices,
+        Seg::ControlCenter,
+    ];
+
     /// The surface a segment opens under itself.
     pub fn popup(self) -> Option<&'static str> {
         match self {
@@ -214,6 +240,8 @@ pub enum Message {
     Topbar(topbar::Msg),
     /// A popover segment pressed (from the topbar).
     Press(Seg),
+    /// The pointer rested on an applet's pill with another one's card open.
+    HoverSwitch(Seg),
     ThemeChanged,
     /// The shell's palette changed (light/dark, accent, opacity).
     Look(Look),
@@ -239,6 +267,7 @@ macro_rules! ctx {
             media: &$bar.media,
             island: $bar.surfaces.island.surface.pill_state(),
             island_open: $bar.surfaces.is_open("island") && $bar.surfaces.island.surface.covers_topbar(),
+            applet_open: $bar.surfaces.applet_open(),
             island_morph: $bar.surfaces.is_open("island").then(|| $bar.surfaces.island.surface.morph()),
             look: $bar.effective_bar_look(),
             base_look: $bar.look,
@@ -1017,6 +1046,12 @@ impl Application for Bar {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if surfaces::island::trace::on() {
+            // What the bar handled while the island moves (LUME_ISLAND_TRACE).
+            let what = format!("{message:?}");
+            let what: String = what.chars().take_while(|c| !matches!(c, '{' | ',')).take(60).collect();
+            surfaces::island::trace::mark("app", format_args!("{what}"));
+        }
         match message {
             Message::Service(update) => {
                 use services::Update;
@@ -1154,6 +1189,14 @@ impl Application for Bar {
                 }
             }
             Message::BootReady => return self.finish_boot(),
+            Message::HoverSwitch(seg) => {
+                if let Some(name) = seg.popup().filter(|name| self.surfaces.hover_switch(name)) {
+                    let open = surfaces::Request::Open(name, Some(seg.id()));
+                    return self.surfaces(surfaces::Event::Request(open));
+                }
+                window::changed(None);
+                return Task::none();
+            }
             Message::Press(seg) => {
                 let boot = if !self.boot_ready { self.finish_boot() } else { Task::none() };
                 if seg == Seg::Search {
@@ -1173,6 +1216,10 @@ impl Application for Bar {
                 return boot;
             }
             Message::ClosePopup => return self.surfaces.close_all_smooth(&shared!(self)),
+            Message::Surfaces(surfaces::Event::Ipc(verb, name)) if verb == "press" && Seg::opening(&name).is_some() => {
+                let seg = Seg::opening(&name).expect("checked by the guard");
+                return self.update(Message::Press(seg));
+            }
             Message::Surfaces(event) => {
                 let promote =
                     !self.boot_ready && matches!(event, surfaces::Event::Ipc(..) | surfaces::Event::Request(..));
@@ -1524,6 +1571,23 @@ fn run(f: impl std::future::Future<Output = ()> + Send + 'static) -> Task<Messag
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R-F36 #3: the applets whose cards go over to one another are the bar's
+    /// pills' cards, each opened by its pill; nothing else.
+    #[test]
+    fn the_applets_are_the_pills_cards() {
+        let mut names: Vec<&str> = Seg::APPLETS.iter().filter_map(|s| s.popup()).collect();
+        names.sort_unstable();
+        let mut listed = surfaces::APPLETS.to_vec();
+        listed.sort_unstable();
+        assert_eq!(names, listed);
+        for name in surfaces::APPLETS {
+            assert!(Seg::opening(name).is_some_and(|s| s.is_applet()), "{name}");
+        }
+        for name in ["overview", "notifications", "ws_list", "procs", "island", "system_menu"] {
+            assert!(Seg::opening(name).is_none() && !surfaces::APPLETS.contains(&name), "{name}");
+        }
+    }
 
     #[test]
     fn startup_placement_is_immediate_without_flashing_on_secondary_monitor() {

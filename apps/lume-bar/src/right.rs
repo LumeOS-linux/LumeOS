@@ -130,7 +130,11 @@ fn segment<'a>(
     // The veil keeps to itself; the bar is told only of what it acts on: the
     // Monitor warms while the pointer rests on the usage pill, and a group
     // drag takes its target from here until the slots are measured.
-    if seg == Seg::Ram || (bar.drag.is_some() && group_id(seg).is_some()) {
+    // With an applet's card open, resting on another applet opens its card.
+    if seg == Seg::Ram
+        || (bar.drag.is_some() && group_id(seg).is_some())
+        || (s.applet_open && bar.drag.is_none() && seg.is_applet())
+    {
         area = area.on_enter(Msg::Hover(Some(seg))).on_exit(Msg::HoverExit(seg));
     }
     if let Some(m) = on_right {
@@ -882,9 +886,13 @@ impl Topbar {
                     .padding([0.0, pad_x])
                     .height(PILL_H)
                     .align_y(Alignment::Center);
-                let area = mouse_area(item_veil(&look, seg_box))
+                let mut area = mouse_area(item_veil(&look, seg_box))
                     .interaction(mouse::Interaction::Pointer)
                     .on_press(Msg::Press(seg));
+                // With an applet's card open, resting here opens this one's.
+                if s.applet_open && self.drag.is_none() && seg.is_applet() {
+                    area = area.on_enter(Msg::Hover(Some(seg))).on_exit(Msg::HoverExit(seg));
+                }
                 if seg == Seg::Sound {
                     bar_hit(area.on_scroll(|d| {
                         Msg::Volume(match d {
