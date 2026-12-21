@@ -633,6 +633,8 @@ async fn handle_client(
             return Err(err);
         }
     };
+    // Universal Control leaves this device alone until the session ends.
+    let _universal_paused = crate::presence::Mark::new(&hello.device_id, &hello.device_name, hello.mode, &peer);
 
     // Under lume-comp (F16b `sidecar.sock`), touch and pen travel directly over the
     // compositor's socket with no `/dev/uinput` needed. Keep `InputInjector` only for

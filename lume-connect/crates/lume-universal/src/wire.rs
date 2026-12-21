@@ -136,6 +136,22 @@ pub enum ToComp {
         output: String,
         span: Span,
     },
+    /// Right after `Arm`: how the push past the edge crosses (F61). The bare
+    /// pointer, once on the edge, must push `resist_px` px of hand motion
+    /// (unaccelerated) for at least `min_ms`, with no pause over `gap_ms`;
+    /// a drag of files crosses at `drag_px` of push, at once. A compositor
+    /// that does not know this frame ignores it.
+    ///
+    /// `group` (R-F61, optional byte): the links of one device share a
+    /// nonzero group, and a `Return` during a visit through one may leave by
+    /// any of them, never by another device's.
+    PushRule {
+        link: u8,
+        min_ms: u16,
+        gap_ms: u16,
+        drag_px: u16,
+        group: u8,
+    },
     Disarm {
         link: u8,
     },
@@ -229,6 +245,7 @@ const K_ARM_SPAN: u8 = 0x04;
 const K_BRING: u8 = 0x05;
 const K_BRING_READY: u8 = 0x06;
 const K_BRING_FAILED: u8 = 0x07;
+const K_PUSH_RULE: u8 = 0x08;
 const K_ENTER: u8 = 0x81;
 const K_MOTION: u8 = 0x82;
 const K_BUTTON: u8 = 0x83;
@@ -276,6 +293,20 @@ impl ToComp {
                     p.extend_from_slice(name);
                     frame(out, K_ARM_SPAN, &p);
                 }
+            }
+            Self::PushRule {
+                link,
+                min_ms,
+                gap_ms,
+                drag_px,
+                group,
+            } => {
+                let mut p = vec![*link];
+                p.extend_from_slice(&min_ms.to_le_bytes());
+                p.extend_from_slice(&gap_ms.to_le_bytes());
+                p.extend_from_slice(&drag_px.to_le_bytes());
+                p.push(*group);
+                frame(out, K_PUSH_RULE, &p);
             }
             Self::Disarm { link } => frame(out, K_DISARM, &[*link]),
             Self::Return { link, frac } => {
@@ -462,6 +493,13 @@ impl ToComp {
                 },
                 output: String::from_utf8(p.get(8..)?.to_vec()).ok()?,
             },
+            K_PUSH_RULE => Self::PushRule {
+                link: *p.first()?,
+                min_ms: u16::from_le_bytes(p.get(1..3)?.try_into().ok()?),
+                gap_ms: u16::from_le_bytes(p.get(3..5)?.try_into().ok()?),
+                drag_px: u16::from_le_bytes(p.get(5..7)?.try_into().ok()?),
+                group: p.get(7).copied().unwrap_or(0),
+            },
             K_DISARM => Self::Disarm { link: *p.first()? },
             K_RETURN => Self::Return {
                 link: *p.first()?,
@@ -526,6 +564,30 @@ mod tests {
             [13, 0, 0x04, 2, 1, 24, 0, 0x88, 0x13, 0x10, 0x27, b'D', b'P', b'-', b'1']
         );
         assert_eq!(enc_to(&ToComp::Disarm { link: 1 }), [2, 0, 0x02, 1]);
+        // F61: 150 ms, 200 ms, 24 px; group 1 (the comp's vector).
+        assert_eq!(
+            enc_to(&ToComp::PushRule {
+                link: 2,
+                min_ms: 150,
+                gap_ms: 200,
+                drag_px: 24,
+                group: 1,
+            }),
+            [9, 0, 0x08, 2, 150, 0, 200, 0, 24, 0, 1]
+        );
+        // Without the group byte (a lumed from before): group 0.
+        let mut old = vec![8, 0, 0x08, 1, 150, 0, 200, 0, 24, 0];
+        let (k, p) = split_frames(&mut old).unwrap().remove(0);
+        assert_eq!(
+            ToComp::decode(k, &p),
+            Some(ToComp::PushRule {
+                link: 1,
+                min_ms: 150,
+                gap_ms: 200,
+                drag_px: 24,
+                group: 0,
+            })
+        );
         assert_eq!(
             enc_to(&ToComp::Return { link: 1, frac: 0.5 }),
             [6, 0, 0x03, 1, 0, 0, 0, 0x3f]
@@ -623,6 +685,13 @@ mod tests {
                     start: 0,
                     end: 2500,
                 },
+            },
+            ToComp::PushRule {
+                link: 4,
+                min_ms: 300,
+                gap_ms: 150,
+                drag_px: 40,
+                group: 3,
             },
             ToComp::Disarm { link: 3 },
             ToComp::Return {

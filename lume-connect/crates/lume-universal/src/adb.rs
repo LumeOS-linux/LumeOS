@@ -161,6 +161,31 @@ pub async fn pointer_speed(serial: &str) -> Option<i32> {
     parse_pointer_speed(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// How long a read-only query that a decision waits on may take (a device
+/// that hangs must not hold the Sidecar check up).
+const QUERY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// `cmd`'s output, or nothing after [`QUERY_WAIT`] (the child is killed).
+async fn output_within(cmd: &mut Command) -> Option<std::process::Output> {
+    cmd.stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+    tokio::time::timeout(QUERY_WAIT, cmd.output()).await.ok()?.ok()
+}
+
+/// The name Android gives the device (Settings > About), if any.
+pub async fn device_name(serial: &str) -> Option<String> {
+    let out = output_within(Command::new(adb()).args(["-s", serial, "shell", "settings", "get", "global", "device_name"])).await?;
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!name.is_empty() && name != "null").then_some(name)
+}
+
+/// The device's `adb reverse` rules (`tcp:4785 tcp:4785`...).
+pub async fn reverse_list(serial: &str) -> Vec<String> {
+    let Some(out) = output_within(Command::new(adb()).args(["-s", serial, "reverse", "--list"])).await else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect()
+}
+
 /// One `adb shell hid -` process: one HID device on the phone, alive until
 /// stdin closes (the tool then destroys it) or the cable goes.
 pub struct HidProc {

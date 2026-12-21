@@ -12,11 +12,13 @@
 //!   Android has forgotten the slam's velocity and does not accelerate the
 //!   placement: it is exact. Clicks and scrolls meanwhile wait for it.
 //! - **Visit**: raw desktop motion is coalesced to one report per
-//!   [`MIN_REPORT_GAP`] and replayed on the estimator. Pushing past the facing
-//!   edge by `resist` px (no button held) first slams the pointer against that
-//!   edge, along the normal only: if the estimate had drifted, the pointer is
-//!   now where the estimate says, still at the same height. Pushing `resist`
-//!   px more returns control at that height.
+//!   [`MIN_REPORT_GAP`] and replayed on the estimator. Reaching past the
+//!   facing edge (no button held) first slams the pointer against that edge,
+//!   along the normal only: if the estimate had drifted, the pointer is now
+//!   where the estimate says, still at the same height. Control returns at
+//!   that height only for a deliberate push ([`PushRule`]): hand motion past
+//!   the edge, never Android's accelerated px, for long enough and without a
+//!   pause. A drag crosses at `resist` px of push, with no wait.
 //! - **Leave**: every button and key is released on the device, the pointer is
 //!   slammed back into the corner, and the keyboard device is dropped later.
 //! - **Carry**: the pointer brought files dragged on the desktop, held by a
@@ -38,18 +40,26 @@ use std::time::Duration;
 
 use crate::hid::{KeyboardReport, MouseReport, mouse_button_bit};
 use crate::keymap::KeyState;
-use crate::pointer::{AccelParams, Estimator, STOPPED_GAP};
+use crate::pointer::{AccelParams, Estimator};
 use crate::wire::Edge;
 
 /// At most one mouse report per 4 ms (250 Hz): reports bunched by the USB link
 /// would otherwise show Android a speed the hand never had.
 pub const MIN_REPORT_GAP: Duration = Duration::from_millis(4);
-/// Placement waits this long after the previous report (Android: 40 ms gap).
-pub const PLACE_GAP: Duration = Duration::from_millis(45);
+/// Silence before a report Android must not accelerate: its 40 ms stop gap
+/// plus a margin for the USB link. On the tablet (getevent, 21/12) the gaps
+/// arrived up to 2.5 ms shorter than sent; at 39 ms the slam's speed would
+/// still count and the report be tripled.
+pub const QUIET_GAP: Duration = Duration::from_millis(55);
+/// Placement waits this long after the parking slam.
+pub const PLACE_GAP: Duration = QUIET_GAP;
 /// Continuous (touchpad) scrolling: px per wheel detent.
 pub const PX_PER_DETENT: f32 = 20.0;
 /// Far larger than any screen, still a valid 16-bit report.
 const SLAM: i16 = -32767;
+/// Device px from the facing edge beyond which the pointer is away from it
+/// (the next time it reaches the edge is checked again).
+const CHECK_AWAY: f32 = 16.0;
 /// Px moved with a button held before it counts as a drag on the device.
 pub const GRAB_MOVE: f32 = 16.0;
 
@@ -61,8 +71,9 @@ pub enum Out {
     KeyboardUp,
     /// The keyboard may go away (after a grace period, decided by the caller).
     KeyboardIdle,
-    /// Give the desktop its pointer back at `frac` along the edge.
-    Return { frac: f32 },
+    /// Give the desktop its pointer back through `link`, at `frac` along
+    /// its edge.
+    Return { link: u8, frac: f32 },
     /// The carried files were let go of. `on_device`: the device had been
     /// dragging them (the button came up there, it drops them); otherwise the
     /// caller delivers them.
@@ -82,20 +93,66 @@ pub enum Out {
     Bring { button: u32 },
 }
 
+/// The push past the facing edge that takes control back to the desktop
+/// (and, in the compositor, to the device): like the Dock's Soft barrier,
+/// a push that starts once the pointer is on the edge, measured in hand
+/// motion (raw px, before any acceleration), lasting at least `min` and
+/// with no pause longer than `gap`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PushRule {
+    pub px: f32,
+    pub min: Duration,
+    pub gap: Duration,
+}
+
+impl Default for PushRule {
+    fn default() -> Self {
+        Self {
+            px: crate::config::DEFAULT_PUSH_PX as f32,
+            min: Duration::from_millis(crate::config::DEFAULT_PUSH_MS as u64),
+            gap: Duration::from_millis(crate::config::DEFAULT_PUSH_GAP_MS as u64),
+        }
+    }
+}
+
+/// One link of the device: its compositor id, the edge of the desktop
+/// output it is on, and the raw px of push past the device's side facing
+/// it that take a drag back (no wait).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Side {
+    pub link: u8,
+    pub edge: Edge,
+    pub resist: f32,
+}
+
+impl Side {
+    pub fn new(link: u8, edge: Edge, resist: f32) -> Self {
+        Self { link, edge, resist }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LinkParams {
-    /// Edge of the desktop output the device sits beyond.
-    pub edge: Edge,
+    /// The links the device sits beyond, each facing another side of the
+    /// device (the configuration leaves out a second one on the same side):
+    /// the pointer goes back through the link of the side it is pushed
+    /// past, and stays on the device at a side with none.
+    pub links: Vec<Side>,
     pub width: u32,
     pub height: u32,
-    /// Px pushed past the device edge before control returns.
-    pub resist: f32,
+    /// What takes the bare pointer back.
+    pub push: PushRule,
     pub accel: AccelParams,
 }
 
 #[derive(Debug)]
 pub struct Controller {
     p: LinkParams,
+    /// The link in use: the one the pointer came in through, or the one of
+    /// the side it was last pushed past.
+    cur: usize,
+    /// The link the pointer came in by.
+    entered: u8,
     est: Estimator,
     visiting: bool,
     /// Placement waiting for [`PLACE_GAP`]: target along the edge, in px.
@@ -105,8 +162,13 @@ pub struct Controller {
     keyboard_up: bool,
     acc: (f32, f32),
     wheel: (f32, f32),
+    /// Raw px a drag has been pushed past the facing edge.
     pressure: f32,
-    /// The pointer was slammed against the facing edge in this push.
+    /// The bare pointer's push: raw px, since when, last report in it.
+    push: f32,
+    push_since: Duration,
+    push_last: Option<Duration>,
+    /// The pointer was slammed against the facing edge since it came near.
     checked: bool,
     /// Motion waits until then after that check: the slam's speed must be
     /// forgotten by Android (and the estimate) before the push goes on.
@@ -160,6 +222,8 @@ impl Controller {
         let est = Estimator::new(p.accel, p.width, p.height);
         Self {
             p,
+            cur: 0,
+            entered: 0,
             est,
             visiting: false,
             place: None,
@@ -169,6 +233,9 @@ impl Controller {
             acc: (0.0, 0.0),
             wheel: (0.0, 0.0),
             pressure: 0.0,
+            push: 0.0,
+            push_since: Duration::ZERO,
+            push_last: None,
             checked: false,
             hold: None,
             last_report: None,
@@ -191,8 +258,36 @@ impl Controller {
         (self.est.x, self.est.y)
     }
 
+    /// The link in use: (compositor id, edge of the desktop output).
+    pub fn link(&self) -> (u8, Edge) {
+        let s = self.side();
+        (s.link, s.edge)
+    }
+
+    fn side(&self) -> Side {
+        self.p
+            .links
+            .get(self.cur)
+            .or(self.p.links.first())
+            .copied()
+            .unwrap_or(Side::new(0, Edge::Right, crate::config::MIN_RESIST as f32))
+    }
+
     fn facing(&self) -> Edge {
-        self.p.edge.facing()
+        self.link().1.facing()
+    }
+
+    /// The link the pointer came in by in this visit.
+    pub fn entered(&self) -> u8 {
+        self.entered
+    }
+
+    /// The links changed (Settings): the one in use stays if it is still
+    /// there, under its id.
+    pub fn set_links(&mut self, links: Vec<Side>) {
+        let id = self.link().0;
+        self.cur = links.iter().position(|s| s.link == id).unwrap_or(0);
+        self.p.links = links;
     }
 
     /// The device screen changed size (rotation). During a visit the pointer
@@ -266,7 +361,8 @@ impl Controller {
         vec![self.slam(now)]
     }
 
-    pub fn enter(&mut self, frac: f32, now: Duration) -> Vec<Out> {
+    /// The pointer came in through `link` at `frac` along its edge.
+    pub fn enter(&mut self, link: u8, frac: f32, now: Duration) -> Vec<Out> {
         let mut out = Vec::new();
         if !self.keyboard_up {
             self.keyboard_up = true;
@@ -276,8 +372,12 @@ impl Controller {
             return out;
         }
         self.visiting = true;
+        if let Some(i) = self.p.links.iter().position(|s| s.link == link) {
+            self.cur = i;
+        }
+        self.entered = link;
         self.returned = false;
-        self.pressure = 0.0;
+        self.clear_push();
         self.checked = false;
         self.hold = None;
         self.acc = (0.0, 0.0);
@@ -311,7 +411,18 @@ impl Controller {
         if self.hold.is_some_and(|h| now < h) {
             return Vec::new();
         }
-        self.hold = None;
+        if self.hold.take().is_some() && self.carry.is_none() && !self.bringing() {
+            // What came while the check settled is the rest of the motion
+            // that brought the pointer to the edge (a flick dies out there):
+            // toward the edge it is no push (R-F61 B4). A drag keeps it: it
+            // crosses at once.
+            match self.facing() {
+                Edge::Left => self.acc.0 = self.acc.0.max(0.0),
+                Edge::Right => self.acc.0 = self.acc.0.min(0.0),
+                Edge::Top => self.acc.1 = self.acc.1.max(0.0),
+                Edge::Bottom => self.acc.1 = self.acc.1.min(0.0),
+            }
+        }
         // Truncated, the remainder carries: nothing below a whole px is sent.
         let dx = self.acc.0.trunc().clamp(-32767.0, 32767.0) as i16;
         let dy = self.acc.1.trunc().clamp(-32767.0, 32767.0) as i16;
@@ -320,25 +431,50 @@ impl Controller {
         }
         self.acc.0 -= dx as f32;
         self.acc.1 -= dy as f32;
+        // Per side, indexed by `Edge as usize` (no allocation per report).
+        let on_edge = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom].map(|e| self.est.on_edge(e));
         let over = self.est.apply(now, dx as i32, dy as i32);
         let mut out = vec![self.mouse(now, dx, dy, 0, 0)];
+        // Past a side of another link (not of the one in use): that one is
+        // in use from now on, checked and pushed afresh. A side with no link
+        // keeps the pointer: Android stops it there.
+        if over.past(self.facing()) <= 0.0
+            && let Some(i) = self.p.links.iter().position(|s| over.past(s.edge.facing()) > 0.0)
+        {
+            self.cur = i;
+            self.clear_push();
+            self.checked = false;
+            // A drag held on the device went to another side: its catcher
+            // goes there too, and says again when the drag is over it.
+            if self.grab.signaled && self.buttons != 0 {
+                self.grab.over = false;
+                out.push(Out::Grabbing);
+            }
+        }
         let facing = self.facing();
-        let past = over.past(facing);
+        let was_on_edge = on_edge[facing as usize];
+        // Raw px of this report toward the facing edge (negative: away).
         let toward = match facing {
-            Edge::Left => dx < 0,
-            Edge::Right => dx > 0,
-            Edge::Top => dy < 0,
-            Edge::Bottom => dy > 0,
-        };
-        if past > 0.0 && toward {
-            self.pressure += past;
-        } else if !toward && (dx != 0 || dy != 0) {
-            // Sliding along the edge keeps the pressure; moving away clears it.
-            let along = if facing.is_vertical() { dx == 0 } else { dy == 0 };
-            if !along {
-                self.pressure = 0.0;
+            Edge::Left => -dx,
+            Edge::Right => dx,
+            Edge::Top => -dy,
+            Edge::Bottom => dy,
+        } as f32;
+        if toward <= 0.0 {
+            // Sliding along the edge keeps the push; moving away (more than
+            // a px of jitter) ends it. The check holds until the pointer is
+            // really away: a slide along the edge must not slam again.
+            if toward < -1.0 {
+                self.clear_push();
+            }
+            if self.est.dist_from(facing) > CHECK_AWAY {
                 self.checked = false;
             }
+            return out;
+        }
+        let past = over.past(facing);
+        if past <= 0.0 {
+            return out;
         }
         // The button of a carried drag does not hold the pointer here: going
         // back takes the drag back to the desktop. Nor does one dragging over
@@ -346,38 +482,72 @@ impl Controller {
         let carried = self.carry.filter(|c| c.on_device).map_or(0, |c| c.bit);
         let bring = self.bringing();
         let free = carried | if bring { self.buttons } else { 0 };
-        if self.pressure >= self.p.resist && self.buttons & !free == 0 && !self.returned {
-            if !self.checked {
-                // First make sure the pointer really is on the edge: a drifted
-                // estimate must not hand control back from mid-screen.
-                self.checked = true;
-                self.pressure = 0.0;
-                out.push(self.slam_normal(now));
-                // A pause Android's velocity tracker takes for a stop: the next
-                // report is not accelerated by the slam, so a few px of the same
-                // gesture cannot return at once (R7).
-                self.hold = Some(now + STOPPED_GAP);
-            } else {
-                self.returned = true;
-                if let Some(c) = self.carry.take()
-                    && c.on_device
-                {
-                    out.push(Out::CancelCarry);
-                    out.extend(self.set_button(c.bit, false, now));
-                }
-                if bring && let Some(button) = code_of(self.buttons) {
-                    out.push(Out::Bring { button });
-                    // Every button comes up here: the drop on the catcher.
-                    self.buttons = 0;
-                    out.push(self.mouse(now, 0, 0, 0, 0));
-                    self.grab = Grab::default();
-                }
-                out.push(Out::Return {
-                    frac: self.est.frac_along(facing),
-                });
-            }
+        if self.buttons & !free != 0 || self.returned {
+            return out;
         }
+        if !self.checked {
+            // First make sure the pointer really is on the edge: a drifted
+            // estimate must not hand control back from mid-screen. Nothing
+            // before this counts: neither the motion that brought the
+            // pointer here nor a push the estimate only imagined.
+            self.checked = true;
+            self.clear_push();
+            out.push(self.slam_normal(now));
+            // A pause Android's velocity tracker takes for a stop: the next
+            // report is not accelerated by the slam (R7).
+            self.hold = Some(now + QUIET_GAP);
+            return out;
+        }
+        // Raw px of this report past the edge: all of it from on the edge,
+        // else the part beyond it, without Android's gain.
+        let raw = if was_on_edge {
+            toward
+        } else {
+            past / over.gain.max(f32::EPSILON)
+        };
+        let drag = self.carry.is_some() || bring;
+        let go = if drag {
+            self.pressure += raw;
+            self.pressure >= self.side().resist
+        } else {
+            let rule = self.p.push;
+            if self.push_last.is_none_or(|l| now.saturating_sub(l) > rule.gap) {
+                self.push = 0.0;
+                self.push_since = now;
+            }
+            self.push_last = Some(now);
+            self.push += raw;
+            self.push >= rule.px && now.saturating_sub(self.push_since) >= rule.min
+        };
+        if !go {
+            return out;
+        }
+        self.returned = true;
+        self.clear_push();
+        if let Some(c) = self.carry.take()
+            && c.on_device
+        {
+            out.push(Out::CancelCarry);
+            out.extend(self.set_button(c.bit, false, now));
+        }
+        if bring && let Some(button) = code_of(self.buttons) {
+            out.push(Out::Bring { button });
+            // Every button comes up here: the drop on the catcher.
+            self.buttons = 0;
+            out.push(self.mouse(now, 0, 0, 0, 0));
+            self.grab = Grab::default();
+        }
+        out.push(Out::Return {
+            link: self.link().0,
+            frac: self.est.frac_along(facing),
+        });
         out
+    }
+
+    fn clear_push(&mut self) {
+        self.pressure = 0.0;
+        self.push = 0.0;
+        self.push_last = None;
     }
 
     /// A drag held on the device is over its catcher, with nothing carried.
@@ -401,11 +571,19 @@ impl Controller {
                 return Vec::new();
             }
             self.place = None;
-            let along = clamp_i16(target / self.p.accel.scale);
+            let along = target / self.p.accel.scale;
+            // The motion that came meanwhile goes in the same report: after
+            // the quiet gap Android gives it its plain gain. Sent alone a few
+            // ms later it looked like a flick and was tripled (F61: 439 raw
+            // px became ~1190 on the tablet).
+            let bx = self.acc.0.trunc();
+            let by = self.acc.1.trunc();
+            self.acc.0 -= bx;
+            self.acc.1 -= by;
             let (dx, dy) = if self.facing().is_vertical() {
-                (0, along)
+                (clamp_i16(bx), clamp_i16(along + by))
             } else {
-                (along, 0)
+                (clamp_i16(along + bx), clamp_i16(by))
             };
             self.est.apply(now, dx as i32, dy as i32);
             let out = vec![self.mouse(now, dx, dy, 0, 0)];
@@ -639,18 +817,18 @@ mod tests {
 
     fn tablet_right_of_desktop() -> Controller {
         Controller::new(LinkParams {
-            edge: Edge::Right,
+            links: vec![Side::new(1, Edge::Right, 24.0)],
             width: 2560,
             height: 1600,
-            resist: 24.0,
+            push: PushRule::default(),
             accel: AccelParams::default(),
         })
     }
 
     /// Enters at `t` and lets the placement go out ([`PLACE_GAP`] later).
     fn entered(c: &mut Controller, frac: f32, t: u64) {
-        c.enter(frac, ms(t));
-        let placed = mice(&c.tick(ms(t + 45)));
+        c.enter(1, frac, ms(t));
+        let placed = mice(&c.tick(ms(t) + PLACE_GAP));
         assert_eq!(placed.len(), 1, "placement");
     }
 
@@ -675,23 +853,23 @@ mod tests {
         assert_eq!((park[0].dx, park[0].dy), (-32767, -32767));
 
         // Entering parks it again (a touch may have moved it), and the
-        // placement waits for the 45 ms gap after that.
-        let out = c.enter(0.5, ms(10));
+        // placement waits for the 55 ms quiet gap after that.
+        let out = c.enter(1, 0.5, ms(10));
         assert_eq!(out[0], Out::KeyboardUp);
         let park = mice(&out);
         assert_eq!(park.len(), 1);
         assert_eq!((park[0].dx, park[0].dy), (-32767, -32767));
-        assert_eq!(c.deadline(), Some(ms(55)));
+        assert_eq!(c.deadline(), Some(ms(65)));
         // Motion meanwhile only accumulates.
         assert!(mice(&c.motion(5.0, 0.0, ms(20))).is_empty());
-        assert!(mice(&c.tick(ms(54))).is_empty());
-        let placed = mice(&c.tick(ms(55)));
+        assert!(mice(&c.tick(ms(64))).is_empty());
+        // It goes out with the placement, at the plain gain (F61).
+        let placed = mice(&c.tick(ms(65)));
         assert_eq!(placed.len(), 1);
-        assert_eq!((placed[0].dx, placed[0].dy), (0, 800));
-        assert_eq!(c.estimate(), (0.0, 800.0));
-        // The waiting motion goes out 4 ms later.
-        let moved = mice(&c.tick(ms(59)));
-        assert_eq!((moved[0].dx, moved[0].dy), (5, 0));
+        assert_eq!((placed[0].dx, placed[0].dy), (5, 800));
+        assert_eq!(c.estimate(), (5.0, 800.0));
+        assert!(mice(&c.tick(ms(69))).is_empty());
+        assert_eq!(c.deadline(), None);
     }
 
     #[test]
@@ -732,16 +910,21 @@ mod tests {
             assert!(!out.iter().any(|o| matches!(o, Out::Return { .. })));
             t += 16;
         }
-        // Keep pushing left against the edge: 24 px of pressure first slams
-        // the pointer against the edge (normal only), 24 px more return.
+        // Keep pushing left against the edge: reaching it first slams the
+        // pointer against it (normal only); then a deliberate push returns:
+        // 120 raw px for at least 150 ms.
         let mut ret = None;
         let mut checks = Vec::new();
         let mut pushed = 0;
-        for _ in 0..20 {
+        let mut first = None;
+        for _ in 0..60 {
             for o in c.motion(-4.0, 0.0, ms(t)) {
                 match o {
-                    Out::Return { frac } if ret.is_none() => ret = Some((frac, pushed)),
-                    Out::Mouse(m) if m.dx == -32767 => checks.push(pushed),
+                    Out::Return { frac, .. } if ret.is_none() => ret = Some((frac, pushed, t)),
+                    Out::Mouse(m) if m.dx == -32767 => {
+                        checks.push(pushed);
+                        first.get_or_insert(t);
+                    }
                     _ => {}
                 }
             }
@@ -749,11 +932,11 @@ mod tests {
             t += 16;
         }
         assert_eq!(checks.len(), 1, "one check: {checks:?}");
-        assert!(checks[0] >= 20 && checks[0] <= 24, "at 24 px of push: {checks:?}");
-        let (frac, at) = ret.expect("returned");
-        // Motion waits 40 ms after the check, so the slam's speed is forgotten
-        // (by Android and the estimate): 24 px more of new push are needed.
-        assert!(at >= checks[0] + 24 && at <= checks[0] + 32, "{at}");
+        // The way back from 30 px in: the check comes on reaching the edge.
+        assert!(checks[0] <= 12, "on reaching the edge: {checks:?}");
+        let (frac, at, when) = ret.expect("returned");
+        assert!(at >= checks[0] + 120 && at <= checks[0] + 136, "{at}");
+        assert!(when - first.unwrap() >= 150, "{when}");
         // The check kept the height.
         assert_eq!(c.estimate().1, y);
         assert!((frac - 0.25).abs() < 0.001, "{frac}");
@@ -787,14 +970,16 @@ mod tests {
         // 8 px 10 ms later: held, nothing goes out, no return.
         let out = c.motion(-8.0, 0.0, ms(at + 10));
         assert!(mice(&out).is_empty() && !out.iter().any(is_return), "{out:?}");
-        assert_eq!(c.deadline(), Some(ms(at) + STOPPED_GAP));
-        // After the pause: one report at the plain gain, still no return.
-        let out = c.tick(ms(at) + STOPPED_GAP);
-        let m = mice(&out);
-        assert_eq!(m.len(), 1);
-        assert_eq!(m[0].dx, -8);
-        assert!(!out.iter().any(is_return));
+        assert_eq!(c.deadline(), Some(ms(at) + QUIET_GAP));
+        // After the pause: what was held toward the edge is no push and
+        // would move nothing (the slam put the pointer on the edge): dropped
+        // (R-F61 B4). Still no return.
+        let out = c.tick(ms(at) + QUIET_GAP);
+        assert!(mice(&out).is_empty() && !out.iter().any(is_return), "{out:?}");
         assert_eq!(c.estimate().0, 0.0);
+        // Away from the edge it goes out as it came (Android's plain gain).
+        let out = c.motion(8.0, 0.0, ms(at) + QUIET_GAP + ms(8));
+        assert_eq!(mice(&out).iter().map(|m| m.dx).collect::<Vec<_>>(), [8]);
     }
 
     #[test]
@@ -811,15 +996,19 @@ mod tests {
         }
         let up = c.button(0x110, false, ms(t));
         assert_eq!(mice(&up).last().unwrap().buttons, 0);
-        // Released: the next push checks the edge, the one after returns.
+        // Released: the next push checks the edge, a deliberate push returns.
         let out = c.motion(-8.0, 0.0, ms(t + 16));
         assert!(mice(&out).iter().any(|m| m.dx == -32767));
         assert!(!out.iter().any(is_return));
-        let mut back = false;
-        for i in 2..6 {
-            back |= c.motion(-8.0, 0.0, ms(t + 16 * i)).iter().any(is_return);
+        let mut back = None;
+        for i in 2..40 {
+            if c.motion(-8.0, 0.0, ms(t + 16 * i)).iter().any(is_return) {
+                back.get_or_insert(i);
+            }
         }
-        assert!(back);
+        // 120 px at 8 a report after the check's pause, and 150 ms.
+        let i = back.expect("returned");
+        assert!((15..=20).contains(&i), "{i}");
     }
 
     const BTN_LEFT: u32 = 0x110;
@@ -844,12 +1033,12 @@ mod tests {
         let mut c = tablet_right_of_desktop();
         c.connected(ms(0));
         // Ready before the placement: the press waits for it.
-        c.enter(0.5, ms(100));
+        c.enter(1, 0.5, ms(100));
         c.carry(BTN_LEFT);
         assert!(c.carry_press(ms(110)).is_empty());
-        let placed = mice(&c.tick(ms(145)));
+        let placed = mice(&c.tick(ms(155)));
         assert_eq!((placed[0].dy, placed[0].buttons), (800, 0));
-        let pressed = mice(&c.tick(ms(149)));
+        let pressed = mice(&c.tick(ms(159)));
         assert_eq!(pressed.last().map(|m| m.buttons), Some(1));
         // Dragging on the device: the reports carry the button.
         let moved = mice(&c.motion(-40.0, 30.0, ms(200)));
@@ -979,7 +1168,7 @@ mod tests {
         assert!(c.motion(5.0, 5.0, ms(300)).is_empty());
         assert!(c.button(0x110, true, ms(300)).is_empty());
         // A quick second visit keeps the keyboard device.
-        let again = c.enter(0.5, ms(220));
+        let again = c.enter(1, 0.5, ms(220));
         assert!(!again.contains(&Out::KeyboardUp));
     }
 
@@ -1007,17 +1196,17 @@ mod tests {
             (Edge::Bottom, (-32767, -32767), (1280, 0)),
         ] {
             let mut c = Controller::new(LinkParams {
-                edge,
+                links: vec![Side::new(1, edge, 24.0)],
                 width: 2560,
                 height: 1600,
-                resist: 24.0,
+                push: PushRule::default(),
                 accel: AccelParams::default(),
             });
             let s = mice(&c.connected(ms(0)));
             assert_eq!((s[0].dx, s[0].dy), slam, "{edge:?}");
-            let again = mice(&c.enter(0.5, ms(100)));
+            let again = mice(&c.enter(1, 0.5, ms(100)));
             assert_eq!((again[0].dx, again[0].dy), slam, "{edge:?}");
-            let p = mice(&c.tick(ms(145)));
+            let p = mice(&c.tick(ms(155)));
             assert_eq!((p[0].dx, p[0].dy), place, "{edge:?}");
         }
     }
@@ -1026,17 +1215,17 @@ mod tests {
     fn a_click_before_the_placement_waits_for_it() {
         let mut c = tablet_right_of_desktop();
         c.connected(ms(0));
-        c.enter(0.5, ms(100));
+        c.enter(1, 0.5, ms(100));
         // Re-entered and clicked at once: nothing lands on the parked pointer,
         // and the placement is not rushed into the slam's velocity.
         assert!(c.button(0x110, true, ms(110)).is_empty());
         assert!(c.axis((0.0, 120.0), (0.0, 0.0), ms(112)).is_empty());
         assert!(c.button(0x110, false, ms(115)).is_empty());
-        assert!(mice(&c.tick(ms(140))).is_empty());
-        let placed = mice(&c.tick(ms(145)));
+        assert!(mice(&c.tick(ms(150))).is_empty());
+        let placed = mice(&c.tick(ms(155)));
         assert_eq!((placed[0].dx, placed[0].dy, placed[0].buttons), (0, 800, 0));
-        assert_eq!(c.deadline(), Some(ms(149)));
-        let after = mice(&c.tick(ms(149)));
+        assert_eq!(c.deadline(), Some(ms(159)));
+        let after = mice(&c.tick(ms(159)));
         let seen: Vec<_> = after.iter().map(|m| (m.buttons, m.wheel)).collect();
         assert_eq!(seen, vec![(1, 0), (1, -1), (0, 0)]);
         assert_eq!(c.deadline(), None);
@@ -1050,10 +1239,253 @@ mod tests {
         assert!(c.resize(2560, 1600, ms(200)).is_empty(), "same size");
         let park = mice(&c.resize(1600, 2560, ms(200)));
         assert_eq!((park[0].dx, park[0].dy), (-32767, -32767));
-        let placed = mice(&c.tick(ms(245)));
+        let placed = mice(&c.tick(ms(255)));
         // A quarter of the way down the (now longer) edge.
         assert_eq!((placed[0].dx, placed[0].dy), (0, 640));
         assert_eq!(c.estimate(), (0.0, 640.0));
+    }
+
+    // F61: what the device did on 21/12 (getevent on the tablet): the motion
+    // held back during the placement went out as one report 4 ms after it,
+    // which Android took for a flick and accelerated (×2.5 there).
+    #[test]
+    fn the_motion_held_back_by_the_placement_is_not_accelerated() {
+        let mut c = tablet_right_of_desktop();
+        c.connected(ms(0));
+        c.enter(1, 0.5, ms(100));
+        // The hand goes on into the device at 625 counts/s (5 px every 8 ms).
+        let hand = AccelParams::default().gain(Some(625.0));
+        let mut t = 100;
+        let mut gains = Vec::new();
+        for _ in 0..40 {
+            t += 8;
+            let x0 = c.estimate().0;
+            let sent: i32 = mice(&c.motion(5.0, 0.0, ms(t))).iter().map(|m| m.dx as i32).sum();
+            if sent > 0 {
+                gains.push((c.estimate().0 - x0) / sent as f32);
+            }
+        }
+        // Each report moves the pointer at most as the hand's speed does,
+        // right after the edge as well as away from it.
+        assert!(gains.len() > 30, "{gains:?}");
+        assert!(gains.iter().all(|g| *g <= hand + 0.01), "faster than the hand ({hand}): {gains:?}");
+        // All of the hand's motion arrives.
+        assert!((c.estimate().0 - 200.0 * hand).abs() < 200.0 * (hand - 1.0) + 1.0, "{}", c.estimate().0);
+    }
+
+    /// Moves the pointer `n` reports of `dx` raw px every `gap_ms`, from `t`;
+    /// returns the time after, the raw px sent toward the facing edge after
+    /// the edge check, and when control came back (if it did).
+    fn push_left(c: &mut Controller, t: &mut u64, dx: f32, gap_ms: u64, n: usize) -> (f32, Option<u64>) {
+        let mut after_check = 0.0;
+        let mut checked = false;
+        let mut back = None;
+        for _ in 0..n {
+            *t += gap_ms;
+            let out = c.motion(dx, 0.0, ms(*t));
+            for o in &out {
+                match o {
+                    Out::Mouse(m) if m.dx == -32767 => checked = true,
+                    Out::Mouse(m) if checked && m.dx < 0 => after_check += -(m.dx as f32),
+                    Out::Return { .. } if back.is_none() => back = Some(*t),
+                    _ => {}
+                }
+            }
+            if back.is_some() {
+                break;
+            }
+        }
+        (after_check, back)
+    }
+
+    fn settle(c: &mut Controller, t: &mut u64, until: u64) -> bool {
+        let mut back = false;
+        while *t < until {
+            *t += 4;
+            back |= c.tick(ms(*t)).iter().any(is_return);
+        }
+        back
+    }
+
+    // F61: a quick move that ends on the facing edge took control back to the
+    // desktop: 24 px of overshoot (accelerated) checked the edge, and the
+    // motion held during the check (40 ms) was already 24 px more.
+    #[test]
+    fn touching_the_edge_on_the_way_does_not_hand_control_back() {
+        let mut c = tablet_right_of_desktop();
+        c.connected(ms(0));
+        entered(&mut c, 0.5, 100);
+        let mut t = 200;
+        // 200 px into the device, slowly.
+        for _ in 0..40 {
+            t += 8;
+            c.motion(5.0, 0.0, ms(t));
+        }
+        // Back to the edge at 2800 counts/s (25 px every 9 ms, as the hand
+        // did on the tablet), going on for 60 ms there, then stopping.
+        let start = c.estimate().0;
+        assert!(start > 150.0, "{start}");
+        let mut back = None;
+        for _ in 0..20 {
+            if c.estimate().0 == 0.0 || back.is_some() {
+                break;
+            }
+            back = push_left(&mut c, &mut t, -25.0, 9, 1).1;
+        }
+        assert!(back.is_none() && c.estimate().0 == 0.0, "at the edge: {:?}", c.estimate());
+        let (_, back) = push_left(&mut c, &mut t, -25.0, 9, 7);
+        assert!(back.is_none(), "control went back after a touch of the edge");
+        let until = t + 300;
+        assert!(!settle(&mut c, &mut t, until), "nor once the hand stopped");
+    }
+
+    // F61: the push that takes control back is measured in hand motion, so a
+    // fast hand (Android's gain ×3) needs as much as a slow one, and it lasts.
+    #[test]
+    fn a_deliberate_push_returns_and_acceleration_does_not_shorten_it() {
+        for (dx, gap) in [(-3.0, 9), (-25.0, 9), (-60.0, 8)] {
+            let mut c = tablet_right_of_desktop();
+            c.connected(ms(0));
+            entered(&mut c, 0.5, 100);
+            let mut t = 200;
+            // On the edge from the start: the first report checks it.
+            let t0 = t;
+            let (raw, back) = push_left(&mut c, &mut t, dx, gap, 400);
+            let at = back.unwrap_or_else(|| panic!("{dx}: no return"));
+            assert!(raw >= 120.0, "{dx}: back after {raw} raw px of push");
+            assert!(at - t0 >= 150, "{dx}: back {} ms into the push", at - t0);
+        }
+    }
+
+    // F61: a pause in the push starts it over, as the Dock's Soft barrier.
+    #[test]
+    fn a_pause_in_the_push_starts_it_over() {
+        let mut c = tablet_right_of_desktop();
+        c.connected(ms(0));
+        entered(&mut c, 0.5, 100);
+        let mut t = 200;
+        // On the edge: the touch that checks it and its pause.
+        let (_, back) = push_left(&mut c, &mut t, -2.0, 8, 1);
+        let until = t + 100;
+        assert!(back.is_none() && !settle(&mut c, &mut t, until));
+        // 90 px in 120 ms, a 250 ms pause, 96 more in 128 ms: either would
+        // be short; together they would pass.
+        let (_, back) = push_left(&mut c, &mut t, -6.0, 8, 15);
+        assert!(back.is_none());
+        let until = t + 250;
+        assert!(!settle(&mut c, &mut t, until));
+        let (_, back) = push_left(&mut c, &mut t, -6.0, 8, 16);
+        assert!(back.is_none(), "the push before the pause still counted");
+        // Without the pause the same hand returns.
+        let (_, back) = push_left(&mut c, &mut t, -6.0, 8, 12);
+        assert!(back.is_some(), "a push that goes on returns");
+    }
+
+    // F61: a drag crosses at the short push (`resist`), with no wait.
+    #[test]
+    fn a_carried_drag_goes_back_at_the_short_push() {
+        let mut c = tablet_right_of_desktop();
+        c.connected(ms(0));
+        entered(&mut c, 0.5, 100);
+        c.carry(BTN_LEFT);
+        c.carry_press(ms(160));
+        let mut t = 200;
+        let (_, back) = push_left(&mut c, &mut t, -8.0, 8, 40);
+        let at = back.expect("returned");
+        // Right after the check's quiet gap: no 150 ms push.
+        assert!(at - 200 <= 8 + 55 + 8, "{} ms", at - 200);
+    }
+
+    // R-F61 B4: the rest of a flick, held while the check settled, is no
+    // push: dumped after the quiet gap, it plus a light touch 150 ms later
+    // took control back.
+    #[test]
+    fn the_rest_of_a_flick_held_by_the_check_is_no_push() {
+        let mut c = tablet_right_of_desktop();
+        c.connected(ms(0));
+        entered(&mut c, 0.5, 100);
+        // On the edge: the flick's first report checks it, the rest (120 raw
+        // px) comes during the quiet gap.
+        let mut t = 200;
+        let mut out = c.motion(-20.0, 0.0, ms(t));
+        assert!(mice(&out).iter().any(|m| m.dx == -32767), "checked");
+        for _ in 0..6 {
+            t += 8;
+            out.extend(c.motion(-20.0, 0.0, ms(t)));
+        }
+        let until = t + 60;
+        assert!(!settle(&mut c, &mut t, until));
+        // A light touch of the edge 160 ms later.
+        t += 160;
+        out.extend(c.motion(-20.0, 0.0, ms(t)));
+        assert!(!out.iter().any(is_return), "the flick's rest counted as push");
+        let until = t + 300;
+        assert!(!settle(&mut c, &mut t, until));
+        // A real push still returns.
+        let (_, back) = push_left(&mut c, &mut t, -6.0, 8, 400);
+        assert!(back.is_some());
+    }
+
+    // R-F61 (several areas): the push that takes a drag back is the one of
+    // the link it goes through.
+    #[test]
+    fn a_drag_goes_back_at_the_resist_of_its_link() {
+        let back_after = |link: u8, d: (f32, f32)| {
+            let mut c = Controller::new(LinkParams {
+                links: vec![Side::new(1, Edge::Bottom, 24.0), Side::new(2, Edge::Left, 200.0)],
+                width: 2560,
+                height: 1600,
+                push: PushRule::default(),
+                accel: AccelParams::default(),
+            });
+            c.connected(ms(0));
+            c.enter(link, 0.5, ms(100));
+            c.tick(ms(100) + PLACE_GAP);
+            c.carry(BTN_LEFT);
+            c.carry_press(ms(160));
+            let mut t = 200;
+            let got = push(&mut c, &mut t, d, 100).expect("returned");
+            assert_eq!(got.0, link);
+            t - 200
+        };
+        // Up through link 1 (24 px): right after the check's quiet gap.
+        let short = back_after(1, (0.0, -8.0));
+        assert!(short <= 8 + 55 + 8, "{short} ms");
+        // Right through link 2 (200 px): 200 px of hand at 1 px/ms.
+        let long = back_after(2, (8.0, 0.0));
+        assert!(long >= 150, "{long} ms");
+    }
+
+    // R-F61 (several areas): a drag on the device that goes over to the side
+    // of another link has its catcher moved there.
+    #[test]
+    fn a_drag_that_changes_side_asks_for_its_catcher_again() {
+        let mut c = tab_below_and_left();
+        c.connected(ms(0));
+        // In through link 1 near the right end of the device's top side.
+        c.enter(1, 0.95, ms(100));
+        c.tick(ms(100) + PLACE_GAP);
+        c.button(BTN_LEFT, true, ms(160));
+        let mut t = 200;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            t += 8;
+            seen.extend(c.motion(0.0, -8.0, ms(t)));
+        }
+        assert_eq!(seen.iter().filter(|o| **o == Out::Grabbing).count(), 1);
+        c.bring_over(true);
+        // Over to the right side, link 2's: asked for again, and the word
+        // of the old catcher no longer counts.
+        for _ in 0..30 {
+            t += 8;
+            seen.extend(c.motion(20.0, 0.0, ms(t)));
+            seen.extend(c.tick(ms(t)));
+        }
+        assert_eq!(seen.iter().filter(|o| **o == Out::Grabbing).count(), 2, "{seen:?}");
+        assert!(!seen.iter().any(is_return), "brought by the old catcher's word");
+        c.bring_over(true);
+        let back = push(&mut c, &mut t, (8.0, 0.0), 40);
+        assert_eq!(back.map(|b| b.0), Some(2));
     }
 
     #[test]
@@ -1066,5 +1498,113 @@ mod tests {
         assert_eq!(out[0], Out::KeyboardUp);
         assert!(matches!(out[1], Out::Keyboard(_)));
         assert!(!c.key(30, false).contains(&Out::KeyboardUp));
+    }
+
+    /// The Tab below eDP-1 (link 1: the desktop's bottom edge, the device's
+    /// top side faces it) and left of DP-2 (link 2: the desktop's left
+    /// edge, the device's right side).
+    fn tab_below_and_left() -> Controller {
+        Controller::new(LinkParams {
+            links: vec![Side::new(1, Edge::Bottom, 24.0), Side::new(2, Edge::Left, 24.0)],
+            width: 2560,
+            height: 1600,
+            push: PushRule::default(),
+            accel: AccelParams::default(),
+        })
+    }
+
+    /// Steady reports of `(dx, dy)` every 8 ms: the link and fraction it
+    /// went back through, if it did.
+    fn push(c: &mut Controller, t: &mut u64, d: (f32, f32), n: usize) -> Option<(u8, f32)> {
+        for _ in 0..n {
+            *t += 8;
+            let mut out = c.motion(d.0, d.1, ms(*t));
+            out.extend(c.tick(ms(*t)));
+            if let Some(Out::Return { link, frac }) = out.iter().find(|o| is_return(o)) {
+                return Some((*link, *frac));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn coming_in_through_a_link_puts_the_pointer_on_the_side_that_faces_it() {
+        let mut c = tab_below_and_left();
+        c.connected(ms(0));
+        // Through the left edge of DP-2, a quarter of the way down: the
+        // device's right side, a quarter of the way down.
+        let park = mice(&c.enter(2, 0.25, ms(100)));
+        assert_eq!((park[0].dx, park[0].dy), (32767, -32767));
+        c.tick(ms(100) + PLACE_GAP);
+        let (x, y) = c.estimate();
+        assert!(x >= 2559.0 && (y - 0.25 * 1599.0).abs() <= 1.0, "{:?}", (x, y));
+        assert_eq!(c.link(), (2, Edge::Left));
+        c.leave(ms(200));
+        // Through the bottom of eDP-1, at 60 %: the top side, at 60 %.
+        let park = mice(&c.enter(1, 0.6, ms(300)));
+        assert_eq!((park[0].dx, park[0].dy), (-32767, -32767));
+        c.tick(ms(300) + PLACE_GAP);
+        let (x, y) = c.estimate();
+        assert!(y == 0.0 && (x - 0.6 * 2559.0).abs() <= 1.0, "{:?}", (x, y));
+        assert_eq!(c.link(), (1, Edge::Bottom));
+    }
+
+    #[test]
+    fn the_pointer_goes_back_through_the_link_of_the_side_it_is_pushed_past() {
+        // In through the right side (link 2), out through the top (link 1).
+        let mut c = tab_below_and_left();
+        c.connected(ms(0));
+        c.enter(2, 0.5, ms(100));
+        let mut t = 100 + PLACE_GAP.as_millis() as u64;
+        c.tick(ms(t));
+        // To the middle, slowly.
+        assert_eq!(push(&mut c, &mut t, (-4.0, 0.0), 150), None);
+        let x = c.estimate().0;
+        assert!((800.0..2000.0).contains(&x), "{x}");
+        t += 300;
+        let (link, frac) = push(&mut c, &mut t, (0.0, -6.0), 200).expect("goes back through the top");
+        assert_eq!(link, 1);
+        assert_eq!(c.entered(), 2);
+        assert!((frac - x / 2559.0).abs() < 0.01, "{frac} vs {}", x / 2559.0);
+
+        // In through the top (link 1), out through the right side (link 2).
+        let mut c = tab_below_and_left();
+        c.connected(ms(0));
+        c.enter(1, 0.5, ms(100));
+        let mut t = 100 + PLACE_GAP.as_millis() as u64;
+        c.tick(ms(t));
+        assert_eq!(push(&mut c, &mut t, (0.0, 4.0), 100), None);
+        let y = c.estimate().1;
+        t += 300;
+        let (link, frac) = push(&mut c, &mut t, (6.0, 0.0), 300).expect("goes back through the right side");
+        assert_eq!(link, 2);
+        assert!((frac - y / 1599.0).abs() < 0.01, "{frac} vs {}", y / 1599.0);
+    }
+
+    #[test]
+    fn a_side_with_no_link_keeps_the_pointer() {
+        let mut c = tab_below_and_left();
+        c.connected(ms(0));
+        c.enter(2, 0.5, ms(100));
+        let mut t = 100 + PLACE_GAP.as_millis() as u64;
+        c.tick(ms(t));
+        // Left and bottom sides: nothing beyond them.
+        assert_eq!(push(&mut c, &mut t, (-6.0, 0.0), 400), None);
+        assert_eq!(c.estimate().0, 0.0);
+        assert_eq!(push(&mut c, &mut t, (0.0, 6.0), 400), None);
+        assert_eq!(c.estimate().1, 1599.0);
+        // The links still work from there.
+        t += 300;
+        assert_eq!(push(&mut c, &mut t, (6.0, 0.0), 600).map(|(l, _)| l), Some(2));
+    }
+
+    #[test]
+    fn the_link_in_use_stays_when_the_links_change() {
+        let mut c = tab_below_and_left();
+        c.enter(2, 0.5, ms(100));
+        c.set_links(vec![Side::new(5, Edge::Top, 24.0), Side::new(2, Edge::Left, 24.0)]);
+        assert_eq!(c.link(), (2, Edge::Left));
+        c.set_links(vec![Side::new(7, Edge::Right, 24.0)]);
+        assert_eq!(c.link(), (7, Edge::Right));
     }
 }
