@@ -6,33 +6,52 @@
 //! plugins, so existing Bluetooth peripherals and BR/EDR headsets keep working
 //! on the same adapter.
 //!
-//! Report delivery uses a hybrid strategy verified against BlueZ 5.88
-//! (`src/gatt-database.c`):
-//! 1. **Primary fast path (`AcquireNotify`)**: BlueZ hands us one `AF_UNIX`
-//!    `SOCK_SEQPACKET` socket per connected peer (`options["device"]`). Writing
-//!    7-byte mouse or 8-byte keyboard reports straight to that socket avoids
-//!    D-Bus marshalling per event and strictly isolates multiple bonded devices
-//!    connected at the same time (zero cross-talk).
-//! 2. **Bonded-reconnect fallback (`PropertiesChanged("Value")`)**: in BlueZ
-//!    5.88, `att_disconnect_cb()` closes a peer's `AcquireNotify` socket on
-//!    disconnect while persisting `ccc->value = 0x0001` for bonded devices; on
-//!    reconnect, `gatt_ccc_write_cb()` short-circuits `val == ccc->value` and
-//!    never re-invokes `AcquireNotify`. When a known bonded HOGP peer reconnects
-//!    without a fresh socket, we deliver via `PropertiesChanged("Value")`
-//!    **only if no other known HOGP peer is currently connected** (so
-//!    keystrokes/passwords can never broadcast to a second device; connected
-//!    non-HOGP peers like BR/EDR headsets never subscribed to our CCCD and do
-//!    not block delivery).
+//! # Strict per-peer report isolation (zero broadcast)
 //!
-//! Security: `Report Map` (0x2A4B) and both `Report` characteristics (0x2A4D)
-//! enforce `encrypt-authenticated-*` flags, requiring an encrypted, MITM-
-//! authenticated link (Numeric Comparison / Passkey via LE Secure Connections,
-//! never Just Works).
+//! Reports are **only** ever delivered through per-peer `AF_UNIX`
+//! `SOCK_SEQPACKET` sockets acquired via `GattCharacteristic1.AcquireNotify`.
+//! We deliberately never emit D-Bus `PropertiesChanged("Value")` for HID
+//! reports: in BlueZ 5.88 (`src/gatt-database.c`), `property_changed_cb()`
+//! broadcasts to every device whose CCCD is enabled (including peers that were
+//! rejected by `AcquireNotify` or bonded peers from an earlier run).
+//!
+//! # Bonded reconnect & daemon restart on BlueZ 5.88
+//!
+//! In BlueZ 5.88, `att_disconnect_cb()` shuts down a peer's `AcquireNotify`
+//! socket on disconnect while keeping `ccc->value = 0x0001` persisted for
+//! bonded devices. On reconnect within the same daemon run, `gatt_ccc_write_cb`
+//! short-circuits `val == ccc->value` and does not call `AcquireNotify` again.
+//! To restore isolated `AcquireNotify` sockets cleanly without ever falling
+//! back to broadcast:
+//! - On **daemon restart**, `RegisterApplication` allocates fresh GATT handles
+//!   (CCCDs start at `0x0000` and BlueZ sends `Service Changed`), so bonded
+//!   peers automatically re-discover `0x1812` and trigger `AcquireNotify`.
+//! - On **bonded reconnect within the same daemon run**, if an allowed paired
+//!   peer connects and does not re-acquire an `AcquireNotify` socket within
+//!   [`REACQUIRE_GRACE`], `HogpServer` re-registers the GATT application
+//!   (`UnregisterApplication` + `RegisterApplication`, rate-limited by
+//!   [`REFRESH_COOLDOWN`]), prompting connected bonded centrals via
+//!   `Service Changed` to re-subscribe and receive fresh isolated sockets.
+//!
+//! # GATT services exposed
+//!
+//! Only the HID Service (`0x1812`) is registered here. BlueZ 5.88 already
+//! registers its own `Device Information Service (0x180A)` with `PnP ID` at
+//! lower handles (`populate_devinfo_service`), so adding a second `0x180A`
+//! would be ignored by centrals; and we do not publish a fake fixed-100%
+//! `Battery Service (0x180F)`.
+//!
+//! # Security
+//!
+//! `Report Map (0x2A4B)`, both `Report (0x2A4D)` characteristics, `HID Control
+//! Point (0x2A4C)` and `Protocol Mode (0x2A4E)` all require MITM-authenticated
+//! encryption (`encrypt-authenticated-*`), preventing unauthenticated Just
+//! Works links or nearby unbonded writes.
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use tokio::sync::mpsc;
@@ -62,12 +81,6 @@ const HID_MOUSE_REF_PATH: &str = "/org/lumeos/universal/gatt/hid/mouse/ref";
 const HID_KBD_PATH: &str = "/org/lumeos/universal/gatt/hid/kbd";
 const HID_KBD_REF_PATH: &str = "/org/lumeos/universal/gatt/hid/kbd/ref";
 
-const DIS_SVC_PATH: &str = "/org/lumeos/universal/gatt/dis";
-const DIS_PNP_PATH: &str = "/org/lumeos/universal/gatt/dis/pnp";
-
-const BAT_SVC_PATH: &str = "/org/lumeos/universal/gatt/bat";
-const BAT_LVL_PATH: &str = "/org/lumeos/universal/gatt/bat/lvl";
-
 const ADV_PREFIX: &str = "/org/lumeos/universal/adv";
 const AGENT_PATH: &str = "/org/lumeos/universal/agent";
 
@@ -78,12 +91,6 @@ const UUID_HID_CONTROL_POINT: &str = "00002a4c-0000-1000-8000-00805f9b34fb";
 const UUID_REPORT: &str = "00002a4d-0000-1000-8000-00805f9b34fb";
 const UUID_PROTOCOL_MODE: &str = "00002a4e-0000-1000-8000-00805f9b34fb";
 const UUID_REPORT_REFERENCE: &str = "00002908-0000-1000-8000-00805f9b34fb";
-
-const UUID_DIS_SERVICE: &str = "0000180a-0000-1000-8000-00805f9b34fb";
-const UUID_PNP_ID: &str = "00002a50-0000-1000-8000-00805f9b34fb";
-
-const UUID_BATTERY_SERVICE: &str = "0000180f-0000-1000-8000-00805f9b34fb";
-const UUID_BATTERY_LEVEL: &str = "00002a19-0000-1000-8000-00805f9b34fb";
 
 /// Report IDs inside the composite HOGP Report Map. In HOGP notifications the
 /// ID is implied by the characteristic's Report Reference descriptor (0x2908),
@@ -100,6 +107,10 @@ pub const BLE_MIN_REPORT_GAP: Duration = Duration::from_millis(8);
 /// Generic HID appearance (Bluetooth SIG Assigned Numbers §2.6.3).
 pub const APPEARANCE_GENERIC_HID: u16 = 0x03C0;
 
+/// Default timeout (seconds) for discoverable pairing advertisements so the
+/// adapter never remains discoverable indefinitely.
+pub const DEFAULT_DISCOVERABLE_TIMEOUT_SECS: u16 = 120;
+
 /// HID Information (0x2A4A): bcdHID = 1.11 (0x0111 LE), country = 0,
 /// flags = RemoteWake (0x01) | NormallyConnectable (0x02).
 pub const HID_INFO_BYTES: [u8; 4] = [0x11, 0x01, 0x00, 0x03];
@@ -111,6 +122,13 @@ pub const MAX_PEERS: usize = 8;
 pub const BT_VERSION_4_2: u8 = 8;
 /// Bluetooth Core Specification version code for 4.1 (dual-role topology).
 pub const BT_VERSION_4_1: u8 = 7;
+
+/// How long to wait after a bonded peer connects before assuming BlueZ 5.88
+/// short-circuited its cached CCCD and refreshing the GATT application.
+const REACQUIRE_GRACE: Duration = Duration::from_millis(400);
+
+/// Minimum interval between GATT application refreshes to avoid refresh loops.
+const REFRESH_COOLDOWN: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReportKind {
@@ -152,8 +170,9 @@ pub fn hogp_report_map() -> Vec<u8> {
     map
 }
 
-/// Device Information Service PnP ID (0x2A50): USB-IF vendor source (0x02),
-/// pid.codes test VID (`0x1209`), Lume mouse PID (`0x4c4d`), version `0x0100`.
+/// Reference PnP ID encoding (USB-IF source `0x02`, pid.codes VID `0x1209`,
+/// Lume mouse PID `0x4c4d`, version `0x0100`). Not published as a duplicate
+/// `0x180A` GATT service because BlueZ 5.88 already owns `0x180A`.
 pub fn pnp_id_bytes() -> [u8; 7] {
     let vid = VENDOR_ID.to_le_bytes();
     let pid = MOUSE_PRODUCT_ID.to_le_bytes();
@@ -266,11 +285,15 @@ pub struct HogpConfig {
     pub appearance: u16,
     /// Whether the initial advertisement sets the general discoverable flag.
     pub discoverable: bool,
-    /// Start advertising immediately on [`HogpServer::start`].
+    /// Start advertising immediately on [`HogpServer::start`]. Defaults to
+    /// `false` so callers advertise only when a configured device is absent or
+    /// pairing mode is active.
     pub start_advertising: bool,
+    /// Timeout in seconds for discoverable advertisements (`None` = no timeout;
+    /// defaults to [`DEFAULT_DISCOVERABLE_TIMEOUT_SECS`]).
+    pub discoverable_timeout_secs: Option<u16>,
     /// Optional set of canonical MAC addresses allowed to acquire report
-    /// notifications (and pre-seeded as known bonded HOGP peers). `None` allows
-    /// any MITM-authenticated peer.
+    /// notifications. `None` allows any MITM-authenticated LE peer.
     pub allowed_macs: Option<HashSet<String>>,
     /// Override D-Bus system bus address (for isolated `btvirt` test benches).
     pub bus_address: Option<String>,
@@ -283,7 +306,8 @@ impl Default for HogpConfig {
             local_name: "Lume Universal".into(),
             appearance: APPEARANCE_GENERIC_HID,
             discoverable: false,
-            start_advertising: true,
+            start_advertising: false,
+            discoverable_timeout_secs: Some(DEFAULT_DISCOVERABLE_TIMEOUT_SECS),
             allowed_macs: None,
             bus_address: None,
         }
@@ -305,47 +329,34 @@ pub enum PeerEvent {
         device_path: String,
         mtu: u16,
     },
-    /// A bonded HOGP peer reconnected via BlueZ without re-calling
-    /// `AcquireNotify`; reports can use the single-peer `PropertiesChanged`
-    /// fallback while no other known HOGP peer is connected.
-    Reconnected { mac: String, device_path: String },
     /// A peer's notification channel closed or BlueZ reported disconnect.
     Disconnected { mac: String, device_path: String },
     /// Peer wrote to HID Control Point (0x2A4C): `true` = Suspend, `false` = Exit Suspend.
     Suspended { mac: String, suspended: bool },
-    /// BlueZ released the active advertisement (for example when a peer connected).
+    /// BlueZ released the active advertisement (for example when a peer
+    /// connected or the advertisement timeout elapsed).
     AdvertisementReleased,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendError {
-    /// No active `AcquireNotify` socket and not a connected bonded HOGP peer.
+    /// No active `AcquireNotify` socket for that peer/report kind.
     NotReady,
-    /// Bonded peer lacks an isolated `AcquireNotify` socket while another known
-    /// HOGP peer is also connected: refusing `PropertiesChanged` broadcast so
-    /// input/passwords never leak across devices.
-    SharedLinkBlocked,
     /// Kernel socket buffer full (`EAGAIN`/`EWOULDBLOCK`): caller may drop or retry.
     WouldBlock,
     /// Peer socket closed (`EPIPE`/`ECONNRESET`): peer entry has been cleared.
     Disconnected,
-    /// Unexpected OS or D-Bus error sending the report.
+    /// Unexpected OS error writing to the `SOCK_SEQPACKET` fd.
     Io(String),
 }
 
 impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SendError::NotReady => write!(f, "peer notification channel not ready"),
-            SendError::SharedLinkBlocked => {
-                write!(
-                    f,
-                    "refusing PropertiesChanged broadcast while multiple HOGP peers are connected"
-                )
-            }
+            SendError::NotReady => write!(f, "peer notification socket not ready"),
             SendError::WouldBlock => write!(f, "peer notification socket full"),
             SendError::Disconnected => write!(f, "peer notification socket closed"),
-            SendError::Io(e) => write!(f, "report send error: {e}"),
+            SendError::Io(e) => write!(f, "socket write error: {e}"),
         }
     }
 }
@@ -464,7 +475,7 @@ fn opt_str(options: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
         .and_then(|v| String::try_from(v.try_clone().ok()?).ok())
 }
 
-/// Snapshot of a connected HOGP peer's channel state.
+/// Snapshot of a connected HOGP peer's isolated socket state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerStatus {
     pub mac: String,
@@ -472,9 +483,6 @@ pub struct PeerStatus {
     pub mtu: u16,
     pub mouse_ready: bool,
     pub keyboard_ready: bool,
-    /// True when the peer is connected+bonded and eligible for single-peer
-    /// `PropertiesChanged` fallback if BlueZ did not re-invoke `AcquireNotify`.
-    pub bonded_fallback: bool,
 }
 
 /// Per-peer notification sockets owned by the HOGP GATT server.
@@ -494,38 +502,42 @@ struct BluezDeviceState {
     paired: bool,
 }
 
-/// Result of attempting direct socket delivery before considering the
-/// `PropertiesChanged` bonded-reconnect fallback.
 #[derive(Debug, PartialEq, Eq)]
-enum DispatchPlan {
-    SentViaSocket,
-    UseDbusFallback,
-    Err(SendError),
+enum DeviceTransition {
+    None,
+    Disconnected { mac: String, device_path: String },
+    /// A paired, allowed device reconnected without live `AcquireNotify` fds;
+    /// the server should check after [`REACQUIRE_GRACE`] whether a GATT app
+    /// refresh (`Service Changed`) is needed to re-trigger `AcquireNotify`.
+    NeedsReacquireCheck { mac: String },
 }
 
 struct PeerTable {
     peers: HashMap<String, PeerChannel>,
     allowed: Option<HashSet<String>>,
-    /// Peers known to have subscribed to our HOGP service (or pre-configured in
-    /// `allowed`). Non-HOGP devices (e.g. BR/EDR headsets) are never in here.
-    known_hogp: HashSet<String>,
-    /// Live `org.bluez.Device1` connection/pairing state on our adapter.
     devices: HashMap<String, BluezDeviceState>,
+    last_refresh: Option<Instant>,
 }
 
 impl PeerTable {
     fn new(allowed: Option<HashSet<String>>) -> Self {
-        let known_hogp = allowed.clone().unwrap_or_default();
         Self {
             peers: HashMap::new(),
             allowed,
-            known_hogp,
             devices: HashMap::new(),
+            last_refresh: None,
         }
     }
 
     fn is_allowed(&self, mac: &str) -> bool {
         self.allowed.as_ref().is_none_or(|set| set.contains(mac))
+    }
+
+    fn has_live_sockets(&mut self, mac: &str) -> bool {
+        self.reap_dead();
+        self.peers
+            .get(mac)
+            .is_some_and(|ch| ch.mouse.is_some() && ch.keyboard.is_some())
     }
 
     /// Drops entries whose sockets already received `POLLHUP` so they do not
@@ -550,7 +562,7 @@ impl PeerTable {
 
     /// Installs a newly acquired socket for `(mac, kind)`. Returns `true` when
     /// this call completes the peer (both mouse and keyboard ready for the
-    /// first time on this session).
+    /// first time on this connection).
     fn insert(
         &mut self,
         mac: String,
@@ -566,10 +578,9 @@ impl PeerTable {
         if !self.peers.contains_key(&mac) && self.peers.len() >= MAX_PEERS {
             return Err(format!("peer limit ({MAX_PEERS}) reached"));
         }
-        self.known_hogp.insert(mac.clone());
         // BlueZ creates brand-new Device1 objects with Connected=true inside
-        // InterfacesAdded (not PropertiesChanged), so mark this peer connected
-        // and paired here so its very first disconnect emits Disconnected.
+        // InterfacesAdded (not PropertiesChanged), so record connected+paired
+        // here so its very first disconnect emits Disconnected cleanly.
         self.devices.insert(
             mac.clone(),
             BluezDeviceState {
@@ -592,17 +603,15 @@ impl PeerTable {
         Ok(now_ready)
     }
 
-    /// Updates BlueZ `Device1` state for a device on our adapter. Returns a
-    /// `PeerEvent` when a known HOGP peer disconnects or reconnects without
-    /// live `AcquireNotify` sockets.
+    /// Updates BlueZ `Device1` state for a device on our adapter.
     fn update_device(
         &mut self,
         mac: String,
         device_path: String,
         connected: Option<bool>,
         paired: Option<bool>,
-    ) -> Option<PeerEvent> {
-        self.reap_dead();
+    ) -> DeviceTransition {
+        let reaped_this = self.reap_dead().into_iter().any(|(m, _)| m == mac);
         let entry = self
             .devices
             .entry(mac.clone())
@@ -623,45 +632,42 @@ impl PeerTable {
         let is_paired = entry.paired;
 
         if was_connected && !now_connected {
-            let had_peer = self.peers.remove(&mac).is_some() || self.known_hogp.contains(&mac);
-            if had_peer {
-                return Some(PeerEvent::Disconnected { mac, device_path });
+            let removed = self.peers.remove(&mac).is_some();
+            if reaped_this || removed {
+                return DeviceTransition::Disconnected { mac, device_path };
             }
         } else if !was_connected
             && now_connected
             && is_paired
             && self.is_allowed(&mac)
-            && self.known_hogp.contains(&mac)
             && !self.peers.contains_key(&mac)
         {
-            return Some(PeerEvent::Reconnected { mac, device_path });
+            return DeviceTransition::NeedsReacquireCheck { mac };
         }
-        None
+        DeviceTransition::None
     }
 
-    /// True if `mac` is a connected, paired, known HOGP peer and NO OTHER known
-    /// HOGP peer is currently connected (guaranteeing `PropertiesChanged`
-    /// cannot leak reports to any other device).
-    fn can_use_dbus_fallback(&self, mac: &str) -> Result<(), SendError> {
-        if !self.is_allowed(mac) || !self.known_hogp.contains(mac) {
-            return Err(SendError::NotReady);
+    /// True if `mac` is still connected, paired, allowed, lacks live sockets,
+    /// and the refresh cooldown has elapsed.
+    fn should_refresh_for(&mut self, mac: &str, now: Instant) -> bool {
+        if self.has_live_sockets(mac) || !self.is_allowed(mac) {
+            return false;
         }
-        let Some(dev) = self.devices.get(mac) else {
-            return Err(SendError::NotReady);
-        };
-        if !dev.connected || !dev.paired {
-            return Err(SendError::NotReady);
+        let still_connected_paired = self
+            .devices
+            .get(mac)
+            .is_some_and(|d| d.connected && d.paired);
+        if !still_connected_paired {
+            return false;
         }
-        let other_hogp_connected = self.known_hogp.iter().any(|other| {
-            other != mac
-                && (self.peers.contains_key(other)
-                    || self.devices.get(other).is_some_and(|d| d.connected))
-        });
-        if other_hogp_connected {
-            Err(SendError::SharedLinkBlocked)
-        } else {
-            Ok(())
+        if self
+            .last_refresh
+            .is_some_and(|t| now.saturating_duration_since(t) < REFRESH_COOLDOWN)
+        {
+            return false;
         }
+        self.last_refresh = Some(now);
+        true
     }
 
     fn remove_peer(&mut self, mac: &str) -> Option<String> {
@@ -670,78 +676,45 @@ impl PeerTable {
 
     fn peer_statuses(&mut self) -> Vec<PeerStatus> {
         self.reap_dead();
-        let mut by_mac: HashMap<String, PeerStatus> = HashMap::new();
-        for (mac, ch) in &self.peers {
-            by_mac.insert(
-                mac.clone(),
-                PeerStatus {
-                    mac: mac.clone(),
-                    device_path: ch.device_path.clone(),
-                    mtu: ch.mtu,
-                    mouse_ready: ch.mouse.is_some(),
-                    keyboard_ready: ch.keyboard.is_some(),
-                    bonded_fallback: false,
-                },
-            );
-        }
-        for mac in &self.known_hogp {
-            if by_mac.contains_key(mac) {
-                continue;
-            }
-            if let Some(dev) = self.devices.get(mac)
-                && dev.connected
-                && dev.paired
-            {
-                let eligible = self.can_use_dbus_fallback(mac).is_ok();
-                by_mac.insert(
-                    mac.clone(),
-                    PeerStatus {
-                        mac: mac.clone(),
-                        device_path: dev.device_path.clone(),
-                        mtu: 23,
-                        mouse_ready: eligible,
-                        keyboard_ready: eligible,
-                        bonded_fallback: eligible,
-                    },
-                );
-            }
-        }
-        let mut out: Vec<PeerStatus> = by_mac.into_values().collect();
+        let mut out: Vec<PeerStatus> = self
+            .peers
+            .iter()
+            .map(|(mac, ch)| PeerStatus {
+                mac: mac.clone(),
+                device_path: ch.device_path.clone(),
+                mtu: ch.mtu,
+                mouse_ready: ch.mouse.is_some(),
+                keyboard_ready: ch.keyboard.is_some(),
+            })
+            .collect();
         out.sort_by(|a, b| a.mac.cmp(&b.mac));
         out
     }
 
-    /// Tries the isolated `AcquireNotify` socket first; if absent, decides
-    /// whether the single-peer `PropertiesChanged` bonded-reconnect fallback is
-    /// safe.
-    fn try_send_socket(&mut self, mac: &str, kind: ReportKind, payload: &[u8]) -> DispatchPlan {
+    /// Delivers `payload` exclusively through `mac`'s isolated `AcquireNotify`
+    /// `SOCK_SEQPACKET` fd. Never broadcasts.
+    fn send_socket(&mut self, mac: &str, kind: ReportKind, payload: &[u8]) -> Result<(), SendError> {
         self.reap_dead();
-        if let Some(ch) = self.peers.get_mut(mac) {
-            let slot = match kind {
-                ReportKind::Mouse => &mut ch.mouse,
-                ReportKind::Keyboard => &mut ch.keyboard,
-            };
-            if let Some(fd) = slot.as_ref() {
-                let res = send_seqpacket(fd, payload);
-                return match res {
-                    Ok(()) => DispatchPlan::SentViaSocket,
-                    Err(SendError::Disconnected) => {
-                        *slot = None;
-                        if ch.mouse.is_none() && ch.keyboard.is_none() {
-                            self.peers.remove(mac);
-                        } else {
-                            ch.ready_emitted = false;
-                        }
-                        DispatchPlan::Err(SendError::Disconnected)
-                    }
-                    Err(e) => DispatchPlan::Err(e),
-                };
+        let Some(ch) = self.peers.get_mut(mac) else {
+            return Err(SendError::NotReady);
+        };
+        let slot = match kind {
+            ReportKind::Mouse => &mut ch.mouse,
+            ReportKind::Keyboard => &mut ch.keyboard,
+        };
+        let Some(fd) = slot.as_ref() else {
+            return Err(SendError::NotReady);
+        };
+        let res = send_seqpacket(fd, payload);
+        if matches!(res, Err(SendError::Disconnected)) {
+            *slot = None;
+            if ch.mouse.is_none() && ch.keyboard.is_none() {
+                self.peers.remove(mac);
+            } else {
+                ch.ready_emitted = false;
             }
         }
-        match self.can_use_dbus_fallback(mac) {
-            Ok(()) => DispatchPlan::UseDbusFallback,
-            Err(e) => DispatchPlan::Err(e),
-        }
+        res
     }
 }
 
@@ -826,9 +799,12 @@ impl StaticCharacteristic {
         }
         match kind {
             StaticWriteKind::ProtocolMode => {
-                if value[0] > 1 {
-                    return Err(zbus::fdo::Error::InvalidArgs(
-                        "protocol mode must be 0 (boot) or 1 (report)".into(),
+                // Boot Protocol (0) is intentionally unsupported because Boot
+                // Input/Output characteristics (0x2A22/0x2A32/0x2A33) are not
+                // exposed; HOGP hosts use Report Protocol (1).
+                if value[0] != 1 {
+                    return Err(zbus::fdo::Error::NotSupported(
+                        "only Report Protocol Mode (1) is supported".into(),
                     ));
                 }
                 *self.value.lock().unwrap() = value;
@@ -841,6 +817,7 @@ impl StaticCharacteristic {
                 }
                 let suspended = value[0] == 0;
                 if let Some(mac) = opt_device_path(&options).as_deref().and_then(mac_from_device_path)
+                    && self.shared.peers.lock().unwrap().is_allowed(&mac)
                 {
                     let _ = self
                         .shared
@@ -851,16 +828,6 @@ impl StaticCharacteristic {
         }
         Ok(())
     }
-
-    #[zbus(name = "StartNotify")]
-    fn start_notify(&self) -> zbus::fdo::Result<()> {
-        Ok(())
-    }
-
-    #[zbus(name = "StopNotify")]
-    fn stop_notify(&self) -> zbus::fdo::Result<()> {
-        Ok(())
-    }
 }
 
 struct ReportCharacteristic {
@@ -868,7 +835,7 @@ struct ReportCharacteristic {
     uuid: String,
     service: OwnedObjectPath,
     flags: Vec<String>,
-    last_value: Mutex<Vec<u8>>,
+    zero_report: Vec<u8>,
     shared: Arc<SharedState>,
 }
 
@@ -889,11 +856,6 @@ impl ReportCharacteristic {
         self.flags.clone()
     }
 
-    #[zbus(property, name = "Value")]
-    fn value(&self) -> Vec<u8> {
-        self.last_value.lock().unwrap().clone()
-    }
-
     /// Presence of `NotifyAcquired` tells BlueZ this server supports
     /// `AcquireNotify` (see `org.bluez.GattCharacteristic(5)`).
     #[zbus(property, name = "NotifyAcquired")]
@@ -904,8 +866,7 @@ impl ReportCharacteristic {
     #[zbus(name = "ReadValue")]
     fn read_value(&self, options: HashMap<String, OwnedValue>) -> zbus::fdo::Result<Vec<u8>> {
         let offset = opt_u16(&options, "offset", 0);
-        let guard = self.last_value.lock().unwrap();
-        slice_with_offset(&guard, offset)
+        slice_with_offset(&self.zero_report, offset)
     }
 
     #[zbus(name = "AcquireNotify")]
@@ -968,10 +929,8 @@ impl ReportCharacteristic {
 
     #[zbus(name = "StartNotify")]
     fn start_notify(&self) -> zbus::fdo::Result<()> {
-        // Always require AcquireNotify so BlueZ cannot silently fall back to
-        // StartNotify and enable CCCD for a peer that AcquireNotify rejected
-        // (allowlist, peer cap, or non-LE transport).
-        warn!(kind = ?self.kind, "rejecting StartNotify fallback; AcquireNotify is mandatory");
+        // Never use the StartNotify/PropertiesChanged broadcast path.
+        warn!(kind = ?self.kind, "rejecting StartNotify; AcquireNotify is mandatory");
         Err(zbus::fdo::Error::AccessDenied(
             "AcquireNotify is required for HOGP reports".into(),
         ))
@@ -1019,6 +978,7 @@ struct LeAdvertisement {
     local_name: String,
     appearance: u16,
     discoverable: bool,
+    timeout: u16,
     events: mpsc::UnboundedSender<PeerEvent>,
 }
 
@@ -1054,17 +1014,34 @@ impl LeAdvertisement {
     fn discoverable(&self) -> bool {
         self.discoverable
     }
+
+    /// Advertisement timeout in seconds (0 = no timeout, used only when
+    /// explicitly requested for non-discoverable bonded reconnects).
+    #[zbus(property, name = "Timeout")]
+    fn timeout(&self) -> u16 {
+        self.timeout
+    }
 }
 
-// --- Optional DisplayYesNo Pairing Agent (Numeric Comparison, never Just Works) ---
+// --- Optional DisplayYesNo Pairing Agent (Numeric Comparison / Passkey, never Just Works) ---
 
 #[derive(Debug, Clone)]
 pub enum PairingRequest {
     ConfirmPasskey { mac: String, passkey: u32 },
+    DisplayPasskey { mac: String, passkey: u32, entered: u16 },
+    DisplayPinCode { mac: String, pincode: String },
+    RequestPasskey { mac: String },
     AuthorizeService { mac: String, uuid: String },
 }
 
-pub type PairingCallback = Arc<dyn Fn(PairingRequest) -> bool + Send + Sync>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairingResponse {
+    Accept,
+    Reject,
+    Passkey(u32),
+}
+
+pub type PairingCallback = Arc<dyn Fn(PairingRequest) -> PairingResponse + Send + Sync>;
 
 struct BluezPairingAgent {
     callback: PairingCallback,
@@ -1086,15 +1063,50 @@ impl BluezPairingAgent {
         let mac = mac_from_device_path(device.as_str()).ok_or_else(|| {
             zbus::fdo::Error::InvalidArgs(format!("invalid device path: {}", device.as_str()))
         })?;
-        if (self.callback)(PairingRequest::ConfirmPasskey {
+        match (self.callback)(PairingRequest::ConfirmPasskey {
             mac: mac.clone(),
             passkey,
         }) {
-            info!(%mac, passkey, "Numeric Comparison confirmed");
-            Ok(())
-        } else {
-            warn!(%mac, passkey, "Numeric Comparison rejected");
-            Err(zbus::fdo::Error::AccessDenied("pairing rejected".into()))
+            PairingResponse::Accept => {
+                info!(%mac, passkey, "Numeric Comparison confirmed");
+                Ok(())
+            }
+            _ => {
+                warn!(%mac, passkey, "Numeric Comparison rejected");
+                Err(zbus::fdo::Error::AccessDenied("pairing rejected".into()))
+            }
+        }
+    }
+
+    #[zbus(name = "DisplayPasskey")]
+    fn display_passkey(&self, device: ObjectPath<'_>, passkey: u32, entered: u16) {
+        if let Some(mac) = mac_from_device_path(device.as_str()) {
+            let _ = (self.callback)(PairingRequest::DisplayPasskey {
+                mac,
+                passkey,
+                entered,
+            });
+        }
+    }
+
+    #[zbus(name = "DisplayPinCode")]
+    fn display_pin_code(&self, device: ObjectPath<'_>, pincode: String) {
+        if let Some(mac) = mac_from_device_path(device.as_str()) {
+            let _ = (self.callback)(PairingRequest::DisplayPinCode { mac, pincode });
+        }
+    }
+
+    #[zbus(name = "RequestPasskey")]
+    fn request_passkey(&self, device: ObjectPath<'_>) -> zbus::fdo::Result<u32> {
+        let mac = mac_from_device_path(device.as_str()).ok_or_else(|| {
+            zbus::fdo::Error::InvalidArgs(format!("invalid device path: {}", device.as_str()))
+        })?;
+        match (self.callback)(PairingRequest::RequestPasskey { mac: mac.clone() }) {
+            PairingResponse::Passkey(code) if code <= 999_999 => Ok(code),
+            _ => {
+                warn!(%mac, "passkey entry rejected");
+                Err(zbus::fdo::Error::AccessDenied("passkey rejected".into()))
+            }
         }
     }
 
@@ -1107,14 +1119,15 @@ impl BluezPairingAgent {
         let mac = mac_from_device_path(device.as_str()).ok_or_else(|| {
             zbus::fdo::Error::InvalidArgs(format!("invalid device path: {}", device.as_str()))
         })?;
-        if (self.callback)(PairingRequest::AuthorizeService {
+        match (self.callback)(PairingRequest::AuthorizeService {
             mac: mac.clone(),
             uuid: uuid.clone(),
         }) {
-            Ok(())
-        } else {
-            warn!(%mac, %uuid, "service authorization rejected");
-            Err(zbus::fdo::Error::AccessDenied("service rejected".into()))
+            PairingResponse::Accept => Ok(()),
+            _ => {
+                warn!(%mac, %uuid, "service authorization rejected");
+                Err(zbus::fdo::Error::AccessDenied("service rejected".into()))
+            }
         }
     }
 
@@ -1135,7 +1148,9 @@ impl BluezPairingAgent {
 
 /// Optional `DisplayYesNo` BlueZ pairing agent. Never registered automatically
 /// by [`HogpServer::start`] so the desktop's own Bluetooth agent stays in
-/// charge unless the caller explicitly opts in.
+/// charge unless the caller explicitly opts in (`request_default` replaces the
+/// desktop agent only while registered, so production UI should integrate with
+/// the desktop agent instead).
 pub struct PairingAgent {
     conn: zbus::Connection,
 }
@@ -1311,7 +1326,7 @@ async fn seed_adapter_devices(
         else {
             continue;
         };
-        table.update_device(
+        let _ = table.update_device(
             mac,
             p.to_string(),
             Some(prop_bool(dev, "Connected")),
@@ -1320,12 +1335,39 @@ async fn seed_adapter_devices(
     }
 }
 
+/// Unregisters and re-registers the HOGP GATT application so BlueZ clears
+/// stale bonded CCCD caches and sends `Service Changed` to connected centrals,
+/// causing them to re-subscribe and receive fresh isolated `AcquireNotify` fds.
+async fn refresh_gatt_application(
+    conn: &zbus::Connection,
+    adapter_path: &str,
+    gatt_lock: &tokio::sync::Mutex<()>,
+) -> Result<(), BtError> {
+    let _guard = gatt_lock.lock().await;
+    let gatt_mgr = zbus::Proxy::new(conn, BLUEZ_SERVICE, adapter_path, GATT_MANAGER_IFACE)
+        .await
+        .map_err(|e| BtError::Bluez(e.to_string()))?;
+    let root_path = ObjectPath::try_from(APP_ROOT).unwrap();
+    let _ = gatt_mgr
+        .call_method("UnregisterApplication", &(root_path.clone(),))
+        .await;
+    let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
+    gatt_mgr
+        .call_method("RegisterApplication", &(root_path, empty_opts))
+        .await
+        .map_err(|e| BtError::Bluez(format!("re-RegisterApplication: {e}")))?;
+    info!(adapter = %adapter_path, "refreshed BLE HOGP GATT application to re-acquire sockets");
+    Ok(())
+}
+
 /// Watches BlueZ `PropertiesChanged` on `org.bluez.Device1` under
-/// `adapter_path` to track bonded disconnects and reconnects.
+/// `adapter_path` to detect disconnects and trigger GATT app refresh when a
+/// bonded peer reconnects without BlueZ re-calling `AcquireNotify`.
 async fn spawn_device_watcher(
     conn: zbus::Connection,
     adapter_path: String,
     shared: Arc<SharedState>,
+    gatt_lock: Arc<tokio::sync::Mutex<()>>,
 ) -> Result<tokio::task::JoinHandle<()>, BtError> {
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
@@ -1368,13 +1410,40 @@ async fn spawn_device_watcher(
             if connected.is_none() && paired.is_none() {
                 continue;
             }
-            let ev = shared
+            let transition = shared
                 .peers
                 .lock()
                 .unwrap()
                 .update_device(mac, path, connected, paired);
-            if let Some(ev) = ev {
-                let _ = shared.events.send(ev);
+            match transition {
+                DeviceTransition::None => {}
+                DeviceTransition::Disconnected { mac, device_path } => {
+                    let _ = shared
+                        .events
+                        .send(PeerEvent::Disconnected { mac, device_path });
+                }
+                DeviceTransition::NeedsReacquireCheck { mac } => {
+                    let conn = conn.clone();
+                    let adapter_path = adapter_path.clone();
+                    let shared = shared.clone();
+                    let gatt_lock = gatt_lock.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(REACQUIRE_GRACE).await;
+                        let need = shared
+                            .peers
+                            .lock()
+                            .unwrap()
+                            .should_refresh_for(&mac, Instant::now());
+                        if need {
+                            info!(%mac, "bonded peer reconnected without AcquireNotify; refreshing GATT app");
+                            if let Err(e) =
+                                refresh_gatt_application(&conn, &adapter_path, &gatt_lock).await
+                            {
+                                warn!(%mac, error = %e, "GATT application refresh failed");
+                            }
+                        }
+                    });
+                }
             }
         }
     }))
@@ -1435,15 +1504,17 @@ struct ActiveAdv {
 }
 
 /// Running BlueZ BLE HOGP peripheral exposing composite Mouse + Keyboard GATT
-/// services, per-peer `AcquireNotify` report sockets, and a leak-proof
-/// single-peer `PropertiesChanged` fallback for BlueZ 5.88 bonded reconnects.
+/// services with strict per-peer `AcquireNotify` socket isolation (never
+/// broadcasting via `PropertiesChanged`).
 pub struct HogpServer {
     conn: zbus::Connection,
     caps: AdapterCaps,
     support: AdapterSupport,
     local_name: String,
     appearance: u16,
+    discoverable_timeout_secs: Option<u16>,
     shared: Arc<SharedState>,
+    gatt_lock: Arc<tokio::sync::Mutex<()>>,
     adv: tokio::sync::Mutex<Option<ActiveAdv>>,
     adv_seq: std::sync::atomic::AtomicU64,
     watcher: tokio::task::JoinHandle<()>,
@@ -1461,27 +1532,34 @@ impl HogpServer {
             peers: Mutex::new(PeerTable::new(cfg.allowed_macs)),
             events: tx,
         });
+        let gatt_lock = Arc::new(tokio::sync::Mutex::new(()));
 
         seed_adapter_devices(&conn, &caps.path, &shared).await;
-        let watcher = spawn_device_watcher(conn.clone(), caps.path.clone(), shared.clone()).await?;
+        let watcher =
+            spawn_device_watcher(conn.clone(), caps.path.clone(), shared.clone(), gatt_lock.clone())
+                .await?;
 
         if let Err(e) = serve_gatt_tree(&conn, &shared).await {
             watcher.abort();
             return Err(e);
         }
 
-        let gatt_mgr = zbus::Proxy::new(&conn, BLUEZ_SERVICE, caps.path.as_str(), GATT_MANAGER_IFACE)
-            .await
-            .map_err(|e| BtError::Bluez(e.to_string()))?;
-        let root_path = ObjectPath::try_from(APP_ROOT).unwrap();
-        let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        if let Err(e) = gatt_mgr
-            .call_method("RegisterApplication", &(root_path, empty_opts))
-            .await
         {
-            watcher.abort();
-            remove_gatt_tree(&conn).await;
-            return Err(BtError::Bluez(format!("RegisterApplication: {e}")));
+            let _g = gatt_lock.lock().await;
+            let gatt_mgr =
+                zbus::Proxy::new(&conn, BLUEZ_SERVICE, caps.path.as_str(), GATT_MANAGER_IFACE)
+                    .await
+                    .map_err(|e| BtError::Bluez(e.to_string()))?;
+            let root_path = ObjectPath::try_from(APP_ROOT).unwrap();
+            let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
+            if let Err(e) = gatt_mgr
+                .call_method("RegisterApplication", &(root_path, empty_opts))
+                .await
+            {
+                watcher.abort();
+                remove_gatt_tree(&conn).await;
+                return Err(BtError::Bluez(format!("RegisterApplication: {e}")));
+            }
         }
 
         info!(
@@ -1499,7 +1577,9 @@ impl HogpServer {
             support,
             local_name: cfg.local_name,
             appearance: cfg.appearance,
+            discoverable_timeout_secs: cfg.discoverable_timeout_secs,
             shared,
+            gatt_lock,
             adv: tokio::sync::Mutex::new(None),
             adv_seq: std::sync::atomic::AtomicU64::new(0),
             watcher,
@@ -1523,12 +1603,14 @@ impl HogpServer {
         self.support
     }
 
-    /// Snapshot of currently subscribed or bonded-reconnected HOGP peers.
+    /// Snapshot of currently subscribed HOGP peers with live sockets.
     pub fn peers(&self) -> Vec<PeerStatus> {
         self.shared.peers.lock().unwrap().peer_statuses()
     }
 
     /// Starts, re-registers, or stops the BLE HOGP peripheral advertisement.
+    /// Discoverable advertisements automatically apply `discoverable_timeout_secs`
+    /// so pairing mode does not stay open indefinitely.
     pub async fn set_advertising(&self, enabled: bool, discoverable: bool) -> Result<(), BtError> {
         let mut guard = self.adv.lock().await;
         let adv_mgr = zbus::Proxy::new(
@@ -1558,10 +1640,16 @@ impl HogpServer {
             .adv_seq
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = format!("{ADV_PREFIX}/{seq}");
+        let timeout = if discoverable {
+            self.discoverable_timeout_secs.unwrap_or(0)
+        } else {
+            0
+        };
         let adv = LeAdvertisement {
             local_name: self.local_name.clone(),
             appearance: self.appearance,
             discoverable,
+            timeout,
             events: self.shared.events.clone(),
         };
         self.conn
@@ -1584,7 +1672,13 @@ impl HogpServer {
             return Err(BtError::Bluez(format!("RegisterAdvertisement: {e}")));
         }
 
-        info!(adapter = %self.caps.path, %path, discoverable, "BLE HOGP advertisement active");
+        info!(
+            adapter = %self.caps.path,
+            %path,
+            discoverable,
+            timeout,
+            "BLE HOGP advertisement active"
+        );
         *guard = Some(ActiveAdv { path, discoverable });
         Ok(())
     }
@@ -1593,69 +1687,41 @@ impl HogpServer {
         self.adv.lock().await.as_ref().map(|a| a.discoverable)
     }
 
-    /// Sends one 7-byte mouse report strictly to `mac`.
-    pub async fn send_mouse(&self, mac: &str, report: MouseReport) -> Result<(), SendError> {
-        let bytes = report.bytes();
-        self.send_report(mac, ReportKind::Mouse, &bytes).await
-    }
-
-    /// Sends one 8-byte keyboard report strictly to `mac`.
-    pub async fn send_keyboard(&self, mac: &str, report: KeyboardReport) -> Result<(), SendError> {
-        let bytes = report.bytes();
-        self.send_report(mac, ReportKind::Keyboard, &bytes).await
-    }
-
-    async fn send_report(
-        &self,
-        mac: &str,
-        kind: ReportKind,
-        bytes: &[u8],
-    ) -> Result<(), SendError> {
+    /// Sends one 7-byte mouse report strictly to `mac`'s isolated socket.
+    pub fn send_mouse(&self, mac: &str, report: MouseReport) -> Result<(), SendError> {
         let Some(mac) = normalize_mac(mac) else {
             return Err(SendError::NotReady);
         };
-        let plan = self
-            .shared
+        let bytes = report.bytes();
+        self.shared
             .peers
             .lock()
             .unwrap()
-            .try_send_socket(&mac, kind, bytes);
-        match plan {
-            DispatchPlan::SentViaSocket => Ok(()),
-            DispatchPlan::Err(e) => Err(e),
-            DispatchPlan::UseDbusFallback => self.emit_value_changed(kind, bytes).await,
-        }
+            .send_socket(&mac, ReportKind::Mouse, &bytes)
     }
 
-    async fn emit_value_changed(&self, kind: ReportKind, bytes: &[u8]) -> Result<(), SendError> {
-        let path = match kind {
-            ReportKind::Mouse => HID_MOUSE_PATH,
-            ReportKind::Keyboard => HID_KBD_PATH,
+    /// Sends one 8-byte keyboard report strictly to `mac`'s isolated socket.
+    pub fn send_keyboard(&self, mac: &str, report: KeyboardReport) -> Result<(), SendError> {
+        let Some(mac) = normalize_mac(mac) else {
+            return Err(SendError::NotReady);
         };
-        let iface_ref = self
-            .conn
-            .object_server()
-            .interface::<_, ReportCharacteristic>(path)
-            .await
-            .map_err(|e| SendError::Io(e.to_string()))?;
-        let chrc = iface_ref.get().await;
-        *chrc.last_value.lock().unwrap() = bytes.to_vec();
-        chrc.value_changed(iface_ref.signal_emitter())
-            .await
-            .map_err(|e| SendError::Io(e.to_string()))
+        let bytes = report.bytes();
+        self.shared
+            .peers
+            .lock()
+            .unwrap()
+            .send_socket(&mac, ReportKind::Keyboard, &bytes)
     }
 
-    /// Explicitly drops cached sockets for `mac` (for example on unpair).
+    /// Explicitly drops cached sockets for `mac`.
     pub fn forget_peer(&self, mac: &str) {
-        if let Some(mac) = normalize_mac(mac) {
-            let mut table = self.shared.peers.lock().unwrap();
-            table.known_hogp.remove(&mac);
-            if let Some(device_path) = table.remove_peer(&mac) {
-                let _ = self.shared.events.send(PeerEvent::Disconnected {
-                    mac,
-                    device_path,
-                });
-            }
+        if let Some(mac) = normalize_mac(mac)
+            && let Some(device_path) = self.shared.peers.lock().unwrap().remove_peer(&mac)
+        {
+            let _ = self.shared.events.send(PeerEvent::Disconnected {
+                mac,
+                device_path,
+            });
         }
     }
 
@@ -1664,18 +1730,21 @@ impl HogpServer {
     pub async fn shutdown(self) {
         self.watcher.abort();
         let _ = self.set_advertising(false, false).await;
-        if let Ok(gatt_mgr) = zbus::Proxy::new(
-            &self.conn,
-            BLUEZ_SERVICE,
-            self.caps.path.as_str(),
-            GATT_MANAGER_IFACE,
-        )
-        .await
         {
-            let root_path = ObjectPath::try_from(APP_ROOT).unwrap();
-            let _ = gatt_mgr
-                .call_method("UnregisterApplication", &(root_path,))
-                .await;
+            let _g = self.gatt_lock.lock().await;
+            if let Ok(gatt_mgr) = zbus::Proxy::new(
+                &self.conn,
+                BLUEZ_SERVICE,
+                self.caps.path.as_str(),
+                GATT_MANAGER_IFACE,
+            )
+            .await
+            {
+                let root_path = ObjectPath::try_from(APP_ROOT).unwrap();
+                let _ = gatt_mgr
+                    .call_method("UnregisterApplication", &(root_path,))
+                    .await;
+            }
         }
         self.shared.peers.lock().unwrap().peers.clear();
         remove_gatt_tree(&self.conn).await;
@@ -1690,7 +1759,10 @@ async fn serve_gatt_tree(conn: &zbus::Connection, shared: &Arc<SharedState>) -> 
         .await
         .map_err(bus_err)?;
 
-    // 1. Human Interface Device Service (0x1812)
+    // Human Interface Device Service (0x1812).
+    // Device Information (0x180A) is already published by BlueZ itself
+    // (`populate_devinfo_service`), and we do not publish a fake 100% Battery
+    // Service (0x180F).
     let hid_svc = OwnedObjectPath::try_from(HID_SVC_PATH).unwrap();
     srv.at(
         HID_SVC_PATH,
@@ -1706,7 +1778,7 @@ async fn serve_gatt_tree(conn: &zbus::Connection, shared: &Arc<SharedState>) -> 
         StaticCharacteristic {
             uuid: UUID_HID_INFO.into(),
             service: hid_svc.clone(),
-            flags: vec!["read".into()],
+            flags: vec!["encrypt-authenticated-read".into()],
             value: Mutex::new(HID_INFO_BYTES.to_vec()),
             writable_kind: None,
             shared: shared.clone(),
@@ -1734,7 +1806,10 @@ async fn serve_gatt_tree(conn: &zbus::Connection, shared: &Arc<SharedState>) -> 
         StaticCharacteristic {
             uuid: UUID_HID_CONTROL_POINT.into(),
             service: hid_svc.clone(),
-            flags: vec!["write-without-response".into()],
+            flags: vec![
+                "write-without-response".into(),
+                "encrypt-authenticated-write".into(),
+            ],
             value: Mutex::new(vec![0x00]),
             writable_kind: Some(StaticWriteKind::ControlPoint),
             shared: shared.clone(),
@@ -1748,8 +1823,12 @@ async fn serve_gatt_tree(conn: &zbus::Connection, shared: &Arc<SharedState>) -> 
         StaticCharacteristic {
             uuid: UUID_PROTOCOL_MODE.into(),
             service: hid_svc.clone(),
-            flags: vec!["read".into(), "write-without-response".into()],
-            value: Mutex::new(vec![0x01]), // Report Protocol Mode
+            flags: vec![
+                "encrypt-authenticated-read".into(),
+                "write-without-response".into(),
+                "encrypt-authenticated-write".into(),
+            ],
+            value: Mutex::new(vec![0x01]), // Report Protocol Mode only
             writable_kind: Some(StaticWriteKind::ProtocolMode),
             shared: shared.clone(),
         },
@@ -1768,7 +1847,7 @@ async fn serve_gatt_tree(conn: &zbus::Connection, shared: &Arc<SharedState>) -> 
                 "encrypt-authenticated-read".into(),
                 "encrypt-authenticated-notify".into(),
             ],
-            last_value: Mutex::new(vec![0u8; 7]),
+            zero_report: vec![0u8; 7],
             shared: shared.clone(),
         },
     )
@@ -1780,7 +1859,7 @@ async fn serve_gatt_tree(conn: &zbus::Connection, shared: &Arc<SharedState>) -> 
         GattDescriptor {
             uuid: UUID_REPORT_REFERENCE.into(),
             characteristic: mouse_chrc,
-            flags: vec!["read".into()],
+            flags: vec!["encrypt-authenticated-read".into()],
             value: vec![MOUSE_REPORT_ID, 0x01], // Report ID 1, Input
         },
     )
@@ -1798,7 +1877,7 @@ async fn serve_gatt_tree(conn: &zbus::Connection, shared: &Arc<SharedState>) -> 
                 "encrypt-authenticated-read".into(),
                 "encrypt-authenticated-notify".into(),
             ],
-            last_value: Mutex::new(vec![0u8; 8]),
+            zero_report: vec![0u8; 8],
             shared: shared.clone(),
         },
     )
@@ -1810,58 +1889,8 @@ async fn serve_gatt_tree(conn: &zbus::Connection, shared: &Arc<SharedState>) -> 
         GattDescriptor {
             uuid: UUID_REPORT_REFERENCE.into(),
             characteristic: kbd_chrc,
-            flags: vec!["read".into()],
+            flags: vec!["encrypt-authenticated-read".into()],
             value: vec![KEYBOARD_REPORT_ID, 0x01], // Report ID 2, Input
-        },
-    )
-    .await
-    .map_err(bus_err)?;
-
-    // 2. Device Information Service (0x180A) + PnP ID (0x2A50)
-    let dis_svc = OwnedObjectPath::try_from(DIS_SVC_PATH).unwrap();
-    srv.at(
-        DIS_SVC_PATH,
-        GattService {
-            uuid: UUID_DIS_SERVICE.into(),
-        },
-    )
-    .await
-    .map_err(bus_err)?;
-
-    srv.at(
-        DIS_PNP_PATH,
-        StaticCharacteristic {
-            uuid: UUID_PNP_ID.into(),
-            service: dis_svc,
-            flags: vec!["read".into()],
-            value: Mutex::new(pnp_id_bytes().to_vec()),
-            writable_kind: None,
-            shared: shared.clone(),
-        },
-    )
-    .await
-    .map_err(bus_err)?;
-
-    // 3. Battery Service (0x180F) + Battery Level (0x2A19)
-    let bat_svc = OwnedObjectPath::try_from(BAT_SVC_PATH).unwrap();
-    srv.at(
-        BAT_SVC_PATH,
-        GattService {
-            uuid: UUID_BATTERY_SERVICE.into(),
-        },
-    )
-    .await
-    .map_err(bus_err)?;
-
-    srv.at(
-        BAT_LVL_PATH,
-        StaticCharacteristic {
-            uuid: UUID_BATTERY_LEVEL.into(),
-            service: bat_svc,
-            flags: vec!["read".into(), "notify".into()],
-            value: Mutex::new(vec![100]),
-            writable_kind: None,
-            shared: shared.clone(),
         },
     )
     .await
@@ -1880,11 +1909,7 @@ async fn remove_gatt_tree(conn: &zbus::Connection) {
     let _ = srv.remove::<StaticCharacteristic, _>(HID_MAP_PATH).await;
     let _ = srv.remove::<StaticCharacteristic, _>(HID_CTRL_PATH).await;
     let _ = srv.remove::<StaticCharacteristic, _>(HID_PROTO_PATH).await;
-    let _ = srv.remove::<StaticCharacteristic, _>(DIS_PNP_PATH).await;
-    let _ = srv.remove::<StaticCharacteristic, _>(BAT_LVL_PATH).await;
     let _ = srv.remove::<GattService, _>(HID_SVC_PATH).await;
-    let _ = srv.remove::<GattService, _>(DIS_SVC_PATH).await;
-    let _ = srv.remove::<GattService, _>(BAT_SVC_PATH).await;
     let _ = srv.remove::<zbus::fdo::ObjectManager, _>(APP_ROOT).await;
 }
 
@@ -2038,7 +2063,7 @@ mod tests {
     }
 
     #[test]
-    fn peer_table_isolates_peers_and_caps_entries() {
+    fn peer_table_isolates_peers_and_enforces_allowlist() {
         let mut table = PeerTable::new(None);
         let (m1_a, m1_b) = create_seqpacket_pair().unwrap();
         let (k1_a, _k1_b) = create_seqpacket_pair().unwrap();
@@ -2061,10 +2086,7 @@ mod tests {
         );
 
         let r = MouseReport { dx: 42, ..Default::default() };
-        assert_eq!(
-            table.try_send_socket("00:AA:01:01:00:01", ReportKind::Mouse, &r.bytes()),
-            DispatchPlan::SentViaSocket
-        );
+        table.send_socket("00:AA:01:01:00:01", ReportKind::Mouse, &r.bytes()).unwrap();
 
         let mut b1 = [0u8; 16];
         let n1 = unsafe { libc::recv(m1_b.as_raw_fd(), b1.as_mut_ptr().cast(), b1.len(), libc::MSG_DONTWAIT) };
@@ -2085,51 +2107,45 @@ mod tests {
     }
 
     #[test]
-    fn bonded_fallback_allows_sole_hogp_peer_with_headset_and_blocks_when_two_hogp_connected() {
-        let mut table = PeerTable::new(None);
+    fn bonded_reconnect_requests_reacquire_and_respects_cooldown() {
+        let mut table = PeerTable::new(Some(HashSet::from(["00:AA:01:01:00:01".into()])));
         let tab = "00:AA:01:01:00:01";
-        let phone = "00:AA:01:02:00:02";
-        let buds = "00:AA:01:03:00:03";
+        let stranger = "00:AA:01:09:00:09";
 
-        // Both tablet and phone were previously subscribed HOGP peers (insert
-        // itself marks them connected+paired, matching BlueZ InterfacesAdded);
-        // buds never subscribed to HOGP.
-        let (t_a, t_b) = create_seqpacket_pair().unwrap();
-        let (p_a, p_b) = create_seqpacket_pair().unwrap();
-        table.insert(tab.into(), "/org/bluez/hci0/dev_00_AA_01_01_00_01".into(), ReportKind::Mouse, 512, t_a).unwrap();
-        table.insert(phone.into(), "/org/bluez/hci0/dev_00_AA_01_02_00_02".into(), ReportKind::Mouse, 512, p_a).unwrap();
-        table.update_device(buds.into(), "/org/bluez/hci0/dev_00_AA_01_03_00_03".into(), Some(true), Some(true));
+        let (m_a, m_b) = create_seqpacket_pair().unwrap();
+        let (k_a, k_b) = create_seqpacket_pair().unwrap();
+        table.insert(tab.into(), "/org/bluez/hci0/dev_00_AA_01_01_00_01".into(), ReportKind::Mouse, 512, m_a).unwrap();
+        table.insert(tab.into(), "/org/bluez/hci0/dev_00_AA_01_01_00_01".into(), ReportKind::Keyboard, 512, k_a).unwrap();
 
-        // Tablet disconnects (its fd dies) and reconnects bonded while phone is still connected.
-        drop(t_b);
+        // Disconnect clears sockets; sending returns NotReady (never broadcasts).
+        drop(m_b);
+        drop(k_b);
         assert_eq!(
             table.update_device(tab.into(), "/org/bluez/hci0/dev_00_AA_01_01_00_01".into(), Some(false), None),
-            Some(PeerEvent::Disconnected {
+            DeviceTransition::Disconnected {
                 mac: tab.into(),
-                device_path: "/org/bluez/hci0/dev_00_AA_01_01_00_01".into()
-            })
+                device_path: "/org/bluez/hci0/dev_00_AA_01_01_00_01".into(),
+            }
         );
+        assert_eq!(
+            table.send_socket(tab, ReportKind::Mouse, &MouseReport::default().bytes()),
+            Err(SendError::NotReady)
+        );
+
+        // Stranger reconnecting never triggers a GATT refresh.
+        assert_eq!(
+            table.update_device(stranger.into(), "/org/bluez/hci0/dev_00_AA_01_09_00_09".into(), Some(true), Some(true)),
+            DeviceTransition::None
+        );
+
+        // Allowed bonded peer reconnecting triggers a reacquire check, rate-limited by cooldown.
         assert_eq!(
             table.update_device(tab.into(), "/org/bluez/hci0/dev_00_AA_01_01_00_01".into(), Some(true), None),
-            Some(PeerEvent::Reconnected {
-                mac: tab.into(),
-                device_path: "/org/bluez/hci0/dev_00_AA_01_01_00_01".into()
-            })
+            DeviceTransition::NeedsReacquireCheck { mac: tab.into() }
         );
-
-        let r = MouseReport { dx: 10, ..Default::default() };
-        // Phone is STILL connected -> must refuse D-Bus broadcast to prevent cross-device leak!
-        assert_eq!(
-            table.try_send_socket(tab, ReportKind::Mouse, &r.bytes()),
-            DispatchPlan::Err(SendError::SharedLinkBlocked)
-        );
-
-        // Phone disconnects (buds remain connected!) -> tablet is sole connected HOGP peer -> allowed!
-        drop(p_b);
-        table.update_device(phone.into(), "/org/bluez/hci0/dev_00_AA_01_02_00_02".into(), Some(false), None);
-        assert_eq!(
-            table.try_send_socket(tab, ReportKind::Mouse, &r.bytes()),
-            DispatchPlan::UseDbusFallback
-        );
+        let t0 = Instant::now();
+        assert!(table.should_refresh_for(tab, t0));
+        assert!(!table.should_refresh_for(tab, t0 + Duration::from_millis(500)));
+        assert!(table.should_refresh_for(tab, t0 + REFRESH_COOLDOWN));
     }
 }

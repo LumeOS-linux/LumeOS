@@ -1,8 +1,8 @@
 //! Standalone probe binary for `bt.rs` (BLE HOGP peripheral on BlueZ).
 //!
-//! Used by the `btvirt` virtual-controller test suite (Phase 2.3) and bench
-//! radio validation (Phase 2.4). Kept decoupled from `lume-universal/src/lib.rs`
-//! until F17b lands on `perf/integra`.
+//! Built only when `--features bt` is enabled so `lume-universal` (default
+//! features) and `lumed` do not pull `zbus`. Used by the `btvirt` virtual-
+//! controller test suite (Phase 2.3) and bench radio validation (Phase 2.4).
 
 use std::sync::Arc;
 
@@ -16,7 +16,10 @@ use tracing_subscriber::EnvFilter;
 #[path = "../bt.rs"]
 mod bt;
 
-use bt::{HogpConfig, HogpServer, PairingAgent, PairingRequest, PeerEvent, connect_bus, list_adapters};
+use bt::{
+    HogpConfig, HogpServer, PairingAgent, PairingRequest, PairingResponse, PeerEvent, connect_bus,
+    list_adapters,
+};
 
 #[derive(Parser)]
 #[command(name = "lume-universal-bt-probe", about = "BLE HOGP peripheral probe for lume-universal")]
@@ -41,9 +44,15 @@ enum Cmd {
         /// BLE advertised local name.
         #[arg(long, default_value = "Lume Universal")]
         name: String,
-        /// Mark initial advertisement as discoverable.
+        /// Start advertising on startup (non-discoverable unless `--discoverable` is set).
+        #[arg(long)]
+        advertise: bool,
+        /// Mark initial advertisement as discoverable (implies `--advertise`).
         #[arg(long)]
         discoverable: bool,
+        /// Timeout in seconds for discoverable advertisements (0 = no timeout).
+        #[arg(long, default_value_t = bt::DEFAULT_DISCOVERABLE_TIMEOUT_SECS)]
+        discoverable_timeout: u16,
         /// Allow only these peer MAC addresses to subscribe to HOGP reports (repeatable).
         #[arg(long = "allow")]
         allow: Vec<String>,
@@ -51,6 +60,9 @@ enum Cmd {
         /// (for automated btvirt test benches only).
         #[arg(long)]
         auto_confirm: bool,
+        /// Optional static 6-digit passkey for KeyboardOnly peers when `--auto-confirm` is set.
+        #[arg(long)]
+        passkey: Option<u32>,
         /// Read JSON control lines on stdin and emit JSON status/event lines on stdout.
         #[arg(long)]
         control_stdin: bool,
@@ -132,9 +144,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Cmd::Serve {
             adapter,
             name,
+            advertise,
             discoverable,
+            discoverable_timeout,
             allow,
             auto_confirm,
+            passkey,
             control_stdin,
         } => {
             let allowed_macs = if allow.is_empty() {
@@ -152,6 +167,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 adapter,
                 local_name: name,
                 discoverable,
+                start_advertising: advertise || discoverable,
+                discoverable_timeout_secs: (discoverable_timeout > 0)
+                    .then_some(discoverable_timeout),
                 allowed_macs,
                 bus_address: cli.bus.clone(),
                 ..HogpConfig::default()
@@ -162,14 +180,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     PairingAgent::register(
                         server.connection(),
                         true,
-                        Arc::new(|req| match req {
+                        Arc::new(move |req| match req {
                             PairingRequest::ConfirmPasskey { mac, passkey } => {
                                 emit(json!({ "t": "pair_confirm", "mac": mac, "passkey": passkey }));
-                                true
+                                PairingResponse::Accept
+                            }
+                            PairingRequest::DisplayPasskey {
+                                mac,
+                                passkey,
+                                entered,
+                            } => {
+                                emit(json!({ "t": "display_passkey", "mac": mac, "passkey": passkey, "entered": entered }));
+                                PairingResponse::Accept
+                            }
+                            PairingRequest::DisplayPinCode { mac, pincode } => {
+                                emit(json!({ "t": "display_pin", "mac": mac, "pincode": pincode }));
+                                PairingResponse::Accept
+                            }
+                            PairingRequest::RequestPasskey { mac } => {
+                                if let Some(code) = passkey {
+                                    emit(json!({ "t": "request_passkey", "mac": mac, "passkey": code }));
+                                    PairingResponse::Passkey(code)
+                                } else {
+                                    emit(json!({ "t": "request_passkey_rejected", "mac": mac }));
+                                    PairingResponse::Reject
+                                }
                             }
                             PairingRequest::AuthorizeService { mac, uuid } => {
                                 emit(json!({ "t": "auth_service", "mac": mac, "uuid": uuid }));
-                                true
+                                PairingResponse::Accept
                             }
                         }),
                     )
@@ -190,6 +229,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "secure_connections": sup.secure_connections,
                 "concurrent_dual_role": sup.concurrent_dual_role,
                 "report_map_len": bt::hogp_report_map().len(),
+                "pnp_id_len": bt::pnp_id_bytes().len(),
                 "min_report_gap_ms": bt::BLE_MIN_REPORT_GAP.as_millis() as u64,
             }));
 
@@ -217,11 +257,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             "mac": mac,
                             "device_path": device_path,
                             "mtu": mtu,
-                        })),
-                        PeerEvent::Reconnected { mac, device_path } => emit(json!({
-                            "t": "peer_reconnected",
-                            "mac": mac,
-                            "device_path": device_path,
                         })),
                         PeerEvent::Disconnected { mac, device_path } => emit(json!({
                             "t": "peer_disconnected",
@@ -270,7 +305,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 wheel,
                                 pan,
                             };
-                            match server.send_mouse(&mac, r).await {
+                            match server.send_mouse(&mac, r) {
                                 Ok(()) => emit(json!({ "t": "ok", "op": "mouse" })),
                                 Err(e) => emit(json!({ "t": "err", "op": "mouse", "why": e.to_string() })),
                             }
@@ -281,7 +316,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             keys,
                         } => {
                             let r = KeyboardReport { modifiers, keys };
-                            match server.send_keyboard(&mac, r).await {
+                            match server.send_keyboard(&mac, r) {
                                 Ok(()) => emit(json!({ "t": "ok", "op": "key" })),
                                 Err(e) => emit(json!({ "t": "err", "op": "key", "why": e.to_string() })),
                             }
@@ -313,7 +348,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     "mtu": p.mtu,
                                     "mouse": p.mouse_ready,
                                     "keyboard": p.keyboard_ready,
-                                    "bonded_fallback": p.bonded_fallback,
                                 }))
                                 .collect();
                             emit(json!({
