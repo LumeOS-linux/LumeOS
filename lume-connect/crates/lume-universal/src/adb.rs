@@ -161,6 +161,33 @@ pub async fn pointer_speed(serial: &str) -> Option<i32> {
     parse_pointer_speed(&String::from_utf8_lossy(&out.stdout))
 }
 
+/// The name Android gives the device (Settings > About), if any.
+pub async fn device_name(serial: &str) -> Option<String> {
+    let out = Command::new(adb())
+        .args(["-s", serial, "shell", "settings", "get", "global", "device_name"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!name.is_empty() && name != "null").then_some(name)
+}
+
+/// The device's `adb reverse` rules (`tcp:4785 tcp:4785`...).
+pub async fn reverse_list(serial: &str) -> Vec<String> {
+    let Ok(out) = Command::new(adb())
+        .args(["-s", serial, "reverse", "--list"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect()
+}
+
 /// One `adb shell hid -` process: one HID device on the phone, alive until
 /// stdin closes (the tool then destroys it) or the cable goes.
 pub struct HidProc {

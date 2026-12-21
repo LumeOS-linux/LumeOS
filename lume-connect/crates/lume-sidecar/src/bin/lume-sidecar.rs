@@ -197,6 +197,8 @@ async fn main() {
         .local_addr()
         .map(|a| a.port())
         .unwrap_or(DEFAULT_SIDECAR_PORT);
+    // No session yet: whatever a previous run left pauses no device.
+    lume_sidecar::presence::reset(port);
 
     let usb_serials = if cli.usb {
         let initial = setup_adb_reverse(port).await;
@@ -301,6 +303,7 @@ async fn main() {
     if !usb_serials.is_empty() {
         remove_adb_reverse(&usb_serials, port).await;
     }
+    lume_sidecar::presence::reset(port);
 
     if let Err(e) = server_res {
         eprintln!("lume-sidecar exited with error: {e}");

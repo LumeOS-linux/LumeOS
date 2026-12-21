@@ -20,6 +20,7 @@ pub mod daemon;
 pub mod drop;
 pub mod hid;
 pub mod keymap;
+pub mod pause;
 pub mod pointer;
 pub mod session;
 pub mod wire;

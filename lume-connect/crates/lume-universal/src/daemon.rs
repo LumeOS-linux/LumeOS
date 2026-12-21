@@ -21,6 +21,7 @@ use crate::bring::Inbox;
 use crate::config::{Config, DeviceLink, EdgeLink};
 use crate::drop::{self as dropping, ApkEvent, Bridge, Cmd, FileMeta};
 use crate::hid;
+use crate::pause;
 use crate::session::{Controller, LinkParams, Out};
 use crate::wire::{self, BringOutcome, FromComp, LeaveReason, ToComp};
 
@@ -109,6 +110,8 @@ fn comp_exe_allowed(exe: &std::path::Path, extra: &[PathBuf]) -> bool {
 }
 
 enum Internal {
+    /// Which devices the Sidecar sessions pause (serial → what they do).
+    Paused(std::collections::BTreeMap<String, String>),
     Size {
         serial: String,
         size: Option<(u32, u32)>,
@@ -276,7 +279,20 @@ struct Daemon {
     apk_tx: mpsc::Sender<(String, String, ApkEvent)>,
     brings: HashMap<u32, Bring>,
     next_bring: u32,
+    /// Devices in a Sidecar session: left alone until it ends (serial →
+    /// what the session is, for the state file).
+    paused: std::collections::BTreeMap<String, String>,
+    /// While some device is paused: when to make sure its `lume-sidecar`
+    /// still runs (a crash pokes nobody).
+    pause_check: Option<Instant>,
+    /// The configured devices and their modes, for the state file.
+    cfg_devs: Vec<(String, crate::config::Mode)>,
+    state: pause::StateFile,
+    state_dirty: bool,
 }
+
+/// How often a pause is checked against a `lume-sidecar` that may be gone.
+const PAUSE_CHECK: Duration = Duration::from_secs(5);
 
 /// Runs until the process ends. Until a device is linked in the
 /// configuration it only waits for SIGHUP (nothing else runs, adb included).
@@ -290,6 +306,7 @@ pub async fn run(opts: Options) -> std::io::Result<()> {
     adb::track_devices(dev_tx);
     let (tx, mut rx) = mpsc::channel(INTERNAL_QUEUE);
     let (apk_tx, mut apk_rx) = mpsc::channel(64);
+    let poke = bind_poke();
     let mut d = Daemon {
         opts,
         t0: Instant::now(),
@@ -304,7 +321,14 @@ pub async fn run(opts: Options) -> std::io::Result<()> {
         apk_tx,
         brings: HashMap::new(),
         next_bring: 0,
+        paused: Default::default(),
+        pause_check: None,
+        cfg_devs: Vec::new(),
+        state: pause::StateFile::default(),
+        state_dirty: true,
     };
+    d.check_sidecar();
+    let mut poke_buf = [0u8; 64];
     info!(socket = %d.opts.comp_socket.display(), config = %d.opts.config.display(), "lume-universal ready");
     loop {
         let deadline = d.next_deadline();
@@ -314,8 +338,18 @@ pub async fn run(opts: Options) -> std::io::Result<()> {
                 None => std::future::pending().await,
             }
         };
+        let poked = async {
+            match &poke {
+                Some(p) => p.recv(&mut poke_buf).await.ok(),
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
-            Some(list) = dev_rx.recv() => d.devices_changed(list).await,
+            Some(list) = dev_rx.recv() => {
+                d.devices_changed(list).await;
+                d.check_sidecar();
+            }
+            Some(_) = poked => d.check_sidecar(),
             Some(ev) = rx.recv() => d.internal(ev).await,
             Some((serial, token, ev)) = apk_rx.recv() => d.apk_event(&serial, &token, ev).await,
             _ = sleep => d.tick().await,
@@ -323,6 +357,25 @@ pub async fn run(opts: Options) -> std::io::Result<()> {
         }
         if std::mem::take(&mut d.comp_lost) {
             d.comp_closed().await;
+        }
+        if std::mem::take(&mut d.state_dirty) {
+            d.write_state();
+        }
+    }
+}
+
+/// The datagram socket `lume-sidecar` pokes when its sessions change.
+fn bind_poke() -> Option<tokio::net::UnixDatagram> {
+    let path = pause::poke_path()?;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::remove_file(&path);
+    match tokio::net::UnixDatagram::bind(&path) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            warn!(error = %e, "no poke socket: Sidecar sessions are seen only when the cable changes");
+            None
         }
     }
 }
@@ -337,6 +390,9 @@ impl Daemon {
         let mut take = |t: Instant| {
             best = Some(best.map_or(t, |b: Instant| b.min(t)));
         };
+        if let Some(t) = self.pause_check {
+            take(t);
+        }
         for d in self.devs.values() {
             if let Some(t) = d.ctl.as_ref().and_then(|c| c.deadline()) {
                 take(self.t0 + t);
@@ -376,14 +432,112 @@ impl Daemon {
         self.devices_changed(list).await;
     }
 
+    /// Reads the Sidecar sessions again. What `adb` has to tell (Android's
+    /// name, the reverse) is read off the main loop, only when needed.
+    fn check_sidecar(&mut self) {
+        let live = pause::live();
+        if live.sessions.is_empty() {
+            if !self.paused.is_empty() {
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(Internal::Paused(Default::default())).await;
+                });
+            }
+            return;
+        }
+        let cfg = Config::load(&self.opts.config).unwrap_or_default();
+        let idents: Vec<pause::Ident> = cfg
+            .devices
+            .iter()
+            .filter(|d| d.mode == crate::config::Mode::Universal)
+            .map(|d| pause::Ident {
+                serial: d.serial.clone(),
+                peer: d.peer().map(str::to_string),
+                name: d.name.clone(),
+                ..pause::Ident::default()
+            })
+            .collect();
+        let on_cable: Vec<String> = self.on_cable.iter().map(|c| c.serial.clone()).collect();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let mut idents = idents;
+            if pause::needs_adb(&idents, &live.sessions) {
+                let reverse = format!("tcp:{}", live.port);
+                for i in idents.iter_mut().filter(|i| i.peer.is_none() && on_cable.contains(&i.serial)) {
+                    i.android_name = adb::device_name(&i.serial).await;
+                    i.reversed = live.port != 0
+                        && adb::reverse_list(&i.serial).await.iter().any(|r| r.split_whitespace().any(|t| t == reverse));
+                }
+            }
+            let _ = tx.send(Internal::Paused(pause::paused(&idents, &live.sessions))).await;
+        });
+    }
+
+    async fn set_paused(&mut self, paused: std::collections::BTreeMap<String, String>) {
+        self.pause_check = (!paused.is_empty()).then(|| Instant::now() + PAUSE_CHECK);
+        if paused == self.paused {
+            return;
+        }
+        for (serial, what) in &paused {
+            if !self.paused.contains_key(serial) {
+                info!(%serial, %what, "in a Sidecar session: Universal Control paused for it");
+            }
+        }
+        for serial in self.paused.keys() {
+            if !paused.contains_key(serial) {
+                info!(%serial, "Sidecar session over: Universal Control back for it");
+            }
+        }
+        self.paused = paused;
+        self.state_dirty = true;
+        let list = std::mem::take(&mut self.on_cable);
+        self.devices_changed(list).await;
+    }
+
+    /// `state.json` for Settings, when something in it changed.
+    fn write_state(&mut self) {
+        use crate::config::Mode;
+        let now: Vec<(String, &'static str, String)> = self
+            .cfg_devs
+            .iter()
+            .map(|(serial, mode)| {
+                let (state, detail) = if let Some(what) = self.paused.get(serial) {
+                    ("paused_sidecar", what.clone())
+                } else if *mode == Mode::Off {
+                    ("off", String::new())
+                } else if *mode == Mode::Sidecar {
+                    ("off", "sidecar mode".to_string())
+                } else {
+                    match self.devs.get(serial) {
+                        Some(d) if d.failed => ("error", "the device refused the mouse (adb shell hid)".to_string()),
+                        Some(d) if d.ctl.is_some() => ("active", String::new()),
+                        Some(_) => ("idle", "linking".to_string()),
+                        None if !self.on_cable.iter().any(|c| &c.serial == serial) => ("idle", "not on the cable".to_string()),
+                        None => ("idle", "no link that crosses".to_string()),
+                    }
+                };
+                (serial.clone(), state, detail)
+            })
+            .collect();
+        if let Some(st) = self.state.update(now, pause::unix_now()) {
+            pause::StateFile::write(&st);
+        }
+    }
+
     async fn devices_changed(&mut self, list: Vec<UsbDevice>) {
         self.on_cable = list;
         let cfg = Config::load(&self.opts.config).unwrap_or_else(|e| {
             warn!(error = %e, "cannot read the configuration");
             Config::default()
         });
+        self.cfg_devs = cfg.devices.iter().map(|d| (d.serial.clone(), d.mode)).collect();
+        self.state_dirty = true;
         let mut wanted: HashMap<String, (DeviceLink, Vec<(u8, EdgeLink)>)> = HashMap::new();
         for (id, d, l) in cfg.universal_links() {
+            // In a Sidecar session: left alone until it ends.
+            if self.paused.contains_key(&d.serial) {
+                continue;
+            }
             if self.on_cable.iter().any(|c| c.serial == d.serial) {
                 wanted.entry(d.serial.clone()).or_insert_with(|| (d.clone(), Vec::new())).1.push((id, l));
             }
@@ -399,14 +553,16 @@ impl Daemon {
         }
         // Moved, given or relieved of a link (Settings > Displays): the
         // device keeps its session, the compositor only gets the new links.
-        let mut rearm = Vec::new();
+        // Every disarm before any arm: an id may pass from one device to
+        // another.
+        let (mut disarm, mut rearm) = (Vec::new(), Vec::new());
         for (serial, (l, links)) in &wanted {
             if let Some(d) = self.devs.get_mut(serial)
                 && (d.cfg != *l || d.links != *links)
             {
                 for (id, _) in &d.links {
                     if !links.iter().any(|(n, _)| n == id) {
-                        rearm.push(ToComp::Disarm { link: *id });
+                        disarm.push(ToComp::Disarm { link: *id });
                     }
                 }
                 d.cfg = l.clone();
@@ -421,7 +577,7 @@ impl Daemon {
                 rearm.extend(arm_of(d));
             }
         }
-        for m in rearm {
+        for m in disarm.into_iter().chain(rearm) {
             self.send_comp(m).await;
         }
         for (serial, (cfg, links)) in wanted {
@@ -480,6 +636,7 @@ impl Daemon {
             return;
         };
         info!(%serial, "device unlinked");
+        self.state_dirty = true;
         for (link, _) in &d.links {
             self.send_comp(ToComp::Disarm { link: *link }).await;
         }
@@ -604,6 +761,7 @@ impl Daemon {
                 size,
                 speed,
             } => self.size_known(&serial, size, speed).await,
+            Internal::Paused(p) => self.set_paused(p).await,
             Internal::CompClosed(g) => {
                 if self.comp.as_ref().is_some_and(|(cg, _)| *cg == g) {
                     self.comp_closed().await;
@@ -1071,6 +1229,7 @@ impl Daemon {
         info!(%serial, w = ctl.size().0, h = ctl.size().1, "mouse ready");
         let outs = ctl.connected(now);
         d.ctl = Some(ctl);
+        self.state_dirty = true;
         let arm = arm_of(d);
         self.apply(serial, outs).await;
         for a in arm {
@@ -1175,6 +1334,14 @@ impl Daemon {
 
     async fn tick(&mut self) {
         let now = self.now();
+        // Only whether the sessions are still there: a `lume-sidecar` that
+        // crashed pokes nobody.
+        if self.pause_check.is_some_and(|t| Instant::now() >= t) {
+            self.pause_check = Some(Instant::now() + PAUSE_CHECK);
+            if pause::live().sessions.is_empty() {
+                self.set_paused(Default::default()).await;
+            }
+        }
         if self.comp_retry.is_some_and(|t| Instant::now() >= t) {
             self.comp_retry = None;
             if !self.devs.is_empty() {
@@ -1406,6 +1573,7 @@ impl Daemon {
             if let Some(link) = back {
                 self.send_comp(ToComp::Return { link, frac: 0.5 }).await;
             }
+            self.state_dirty = true;
             if let Some(d) = self.devs.get_mut(serial) {
                 d.failed = true;
                 d.ctl = None;
@@ -1616,7 +1784,10 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         // SAFETY: the only test in this binary that touches the environment.
-        unsafe { std::env::set_var("LUME_ADB", &fake) };
+        unsafe {
+            std::env::set_var("LUME_ADB", &fake);
+            std::env::set_var("XDG_RUNTIME_DIR", &dir);
+        }
         let cfg_path = dir.join("universal.json");
         std::fs::write(
             &cfg_path,
@@ -1746,6 +1917,80 @@ mod tests {
         assert!(k[0].contains("\"command\":\"register\""), "{keyboard}");
         assert_eq!(k[2], "{\"id\":1,\"command\":\"report\",\"report\":[0,0,4,0,0,0,0,0]}");
         assert_eq!(k[3], "{\"id\":1,\"command\":\"report\",\"report\":[0,0,0,0,0,0,0,0]}");
+
+        // A Sidecar session of the Tab (its pairing id, over Wi-Fi: the
+        // address says nothing) pauses it until it ends.
+        std::fs::write(
+            &cfg_path,
+            r#"{"devices":[{"serial":"R52T","peer":"tab","output":"Virtual-1","edge":"right"},{"serial":"DEAD","output":"Virtual-1","edge":"left"}]}"#,
+        )
+        .unwrap();
+        let sock = dir.join("comp2.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let daemon = tokio::spawn(run(Options {
+            comp_socket: sock,
+            config: cfg_path.clone(),
+            comp_exes: vec![std::env::current_exe().unwrap()],
+        }));
+        let (mut s, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("daemon connected again")
+            .unwrap();
+        let mut buf = Vec::new();
+        assert!(matches!(read_to_comp(&mut s, &mut buf).await, ToComp::Arm { link: 1, .. }));
+        let sessions = dir.join("lume-sidecar/sessions.json");
+        std::fs::create_dir_all(sessions.parent().unwrap()).unwrap();
+        let poke = || {
+            let p = std::os::unix::net::UnixDatagram::unbound().unwrap();
+            p.send_to(b"sidecar", dir.join("lume-universal/poke.sock")).unwrap();
+        };
+        let state = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(dir.join("lume-universal/state.json")).unwrap()).unwrap()
+        };
+        std::fs::write(
+            &sessions,
+            format!(
+                r#"{{"v":1,"pid":{},"port":4785,"sessions":[{{"id":1,"device_id":"tab","device_name":"Tab-S7-Lite","mode":"extend","origin":"wifi","addr":"192.168.0.20","since":0}}]}}"#,
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        poke();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), read_to_comp(&mut s, &mut buf))
+                .await
+                .expect("the Tab disarmed")
+            {
+                ToComp::Disarm { link: 1 } => break,
+                ToComp::PushRule { .. } | ToComp::Disarm { link: 2 } => {}
+                other => panic!("expected the Tab disarmed, got {other:?}"),
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let st = state();
+        assert_eq!(st["devices"][0]["serial"], "R52T");
+        assert_eq!(st["devices"][0]["state"], "paused_sidecar", "{st}");
+        assert_eq!(st["devices"][0]["detail"], "extend over wifi");
+        assert_eq!(st["devices"][1]["state"], "error", "{st}");
+        // A session of another device leaves it paused only for its own.
+        std::fs::write(
+            &sessions,
+            format!(r#"{{"pid":{},"sessions":[{{"device_id":"phone","device_name":"S22","origin":"wifi"}}]}}"#, std::process::id()),
+        )
+        .unwrap();
+        poke();
+        let back = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let ToComp::Arm { link: 1, .. } = read_to_comp(&mut s, &mut buf).await {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(back.is_ok(), "the Tab armed again once its session ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(state()["devices"][0]["state"], "active", "{}", state());
+        daemon.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
