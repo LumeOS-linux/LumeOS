@@ -8,6 +8,7 @@ pub mod audio;
 pub mod bluetooth;
 pub mod datetime;
 pub mod decorations;
+pub mod desktop;
 pub mod devices;
 pub mod hypr_input;
 pub mod hypr_studio;

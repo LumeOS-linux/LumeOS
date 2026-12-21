@@ -34,6 +34,7 @@ pub enum Section {
     Shortcuts,
     Multitasking,
     Dock,
+    DesktopWidgets,
     Switcher,
     Island,
     Displays,
@@ -85,6 +86,7 @@ pub const ALL: &[Info] = &[
     Info { section: Appearance, id: "appearance", label: "Appearance", group: System, keywords: &["theme", "color", "font", "icon", "cursor", "dark", "accent", "animations"], symbolic: "apps/symbolic/org.gnome.Settings-appearance-symbolic.svg", sf: "circle.lefthalf.filled", tint: 0x6366F1 },
     Info { section: Multitasking, id: "multitasking", label: "Desktop", group: System, keywords: &["desktop", "topbar", "bar", "workspaces", "dwindle", "split", "layout", "virtual desktops", "pinned"], symbolic: "apps/symbolic/org.gnome.Settings-multitasking-symbolic.svg", sf: "desktopcomputer", tint: 0x5E5CE6 },
     Info { section: Dock, id: "dock", label: "Dock", group: System, keywords: &["dock", "launchpad", "app grid", "all apps", "autohide", "magnification", "minimize", "icon size", "preview", "favorites"], symbolic: "apps/symbolic/org.gnome.Settings-multitasking-symbolic.svg", sf: "menubar.dock.rectangle", tint: 0x3B82F6 },
+    Info { section: DesktopWidgets, id: "desktop-widgets", label: "Desktop & Widgets", group: System, keywords: &["desktop", "widgets", "widget", "icons", "files", "desktop folder", "clock", "calendar", "system monitor", "area de trabalho", "área de trabalho", "mesa"], symbolic: "places/symbolic/user-desktop-symbolic.svg", sf: "display", tint: 0x8B5CF6 },
     Info { section: Switcher, id: "switcher", label: "Window Switcher", group: System, keywords: &["alt-tab", "super-tab", "switcher", "window switcher", "cycle", "windows", "app switcher", "cards", "cover", "spotlight"], symbolic: "actions/symbolic/window-symbolic.svg", sf: "rectangle.stack", tint: 0x0EA5E9 },
     Info { section: Island, id: "island", label: "Dynamic Island", group: System, keywords: &["island", "dynamic island", "notch", "obsidian", "orbs", "media", "whisper", "focus", "shelf", "topbar"], symbolic: "apps/symbolic/org.gnome.Settings-multitasking-symbolic.svg", sf: "star.fill", tint: 0x111319 },
     Info { section: Displays, id: "displays", label: "Displays", group: System, keywords: &["monitor", "screen", "resolution", "scale", "brightness", "night light", "refresh", "dock", "edge", "shared edge", "sidebar", "pass-through", "stacked"], symbolic: "apps/symbolic/org.gnome.Settings-display-symbolic.svg", sf: "sun.max.fill", tint: 0x2563EB },
@@ -118,6 +120,7 @@ impl Section {
             "windows" | "focus" => "decorations",
             "lume-connect" | "syncthing" | "cross-device" => "devices",
             "desktop" => "multitasking",
+            "widgets" | "desktop-items" | "area-de-trabalho" => "desktop-widgets",
             "software-update" | "software-updates" | "update" => "updates",
             other => other,
         };
@@ -183,6 +186,11 @@ mod tests {
         assert_eq!(Section::from_id("default-apps"), Some(Section::Defaults));
         assert_eq!(Section::from_id("desktop"), Some(Section::Multitasking));
         assert_eq!(Section::from_id("dock"), Some(Section::Dock));
+        assert_eq!(Section::from_id("widgets"), Some(Section::DesktopWidgets));
+        let hits: Vec<_> = filtered("widgets").into_iter().flat_map(|(_, v)| v).map(|i| i.id).collect();
+        assert_eq!(hits, ["desktop-widgets"]);
+        let hits: Vec<_> = filtered("área de trabalho").into_iter().flat_map(|(_, v)| v).map(|i| i.id).collect();
+        assert_eq!(hits, ["desktop-widgets"]);
         assert_eq!(Section::from_id("updates"), Some(Section::Updates));
         assert_eq!(Section::from_id("software-update"), Some(Section::Updates));
     }
