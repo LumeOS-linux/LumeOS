@@ -132,7 +132,7 @@ impl Page {
         let dock_magnify = store.bool("dock_magnify", true);
         let dock_size = self.dock_size.unwrap_or(store.f64("dock_icon_size", 48.0).clamp(36.0, 64.0) as f32);
         let dock_mag_pct =
-            self.dock_mag.unwrap_or((store.f64("dock_magnify_scale", 0.7).clamp(0.1, 1.0) * 100.0).round() as f32);
+            self.dock_mag.unwrap_or((store.f64("dock_magnify_scale", f64::from(lume_shell_core::dock::MAGNIFY)).clamp(0.1, 1.0) * 100.0).round() as f32);
         let dock_preview = self.dock_preview.unwrap_or(
             store
                 .f64("dock_preview_size", f64::from(PREVIEW_SIZE_DEFAULT))

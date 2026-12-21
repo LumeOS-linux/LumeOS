@@ -59,8 +59,8 @@ const MIN_LAYER_H: f32 = 460.0;
 
 /// Over the icons, and under them (the running dot's room): with the icon,
 /// a plate 1.64 icons high, as the owner's macOS reference (21/12).
-const PAD_TOP: f32 = 12.0;
-const DOT_ROOM: f32 = 12.0;
+const PAD_TOP: f32 = core::PLATE_PAD_TOP;
+const DOT_ROOM: f32 = core::PLATE_DOT_ROOM;
 const DOT: f32 = 3.0;
 /// The dot's top, off the icon's bottom.
 const DOT_OFF: f32 = 6.0;
@@ -458,13 +458,27 @@ impl Dock {
     }
 
     fn plate_h(&self) -> f32 {
-        PAD_TOP + self.icon_size() + DOT_ROOM
+        core::plate_depth(self.icon_size())
     }
 
     /// The plate's corners: a third of its height, the circle closest to the
     /// reference's continuous corner (PLATE_ROUND).
     fn plate_radius(&self) -> f32 {
-        (PLATE_ROUND * self.plate_h()).round()
+        radius_for(self.plate_h())
+    }
+
+    /// How deep the plate is under the pointer on `output` ([`core::Layout::depth`]): the room
+    /// its icons grow into, and it.
+    fn hover_depth(&self, output: &str) -> f32 {
+        let (_, _, depth) = core::plate_span(
+            &self.groups(),
+            self.axis_len(output),
+            self.icon_size(),
+            self.magnify_scale(),
+            self.pixels(output),
+            if self.glass_on() { 1.0 } else { 0.0 },
+        );
+        depth.max(self.plate_h())
     }
 
     fn thumb_h(&self) -> f32 {
@@ -653,7 +667,7 @@ impl Dock {
     }
 
     fn in_plate_band(&self, output: &str, p: Point) -> bool {
-        let reach = BOTTOM + self.plate_h() + self.icon_size() * self.magnify_scale();
+        let reach = BOTTOM + self.hover_depth(output).max(self.plate_h() + self.icon_size() * self.magnify_scale());
         match self.position(output) {
             core::DockPosition::Bottom => p.y >= self.layer_h() - reach,
             core::DockPosition::Left => p.x <= reach,
@@ -705,22 +719,23 @@ impl Dock {
     /// the other: the region changes twice in a hover, never per frame. The
     /// slide is the compositor's and moves it along with the layer.
     fn glass_region(&self, up: &Up) -> Vec<Rectangle> {
-        let (x, width, card) = self.glass_parts(up);
-        let mut rects = super::overlay::rounded_blur_rects(self.glass_plate_rect(&up.output, x, width), self.plate_radius());
+        let (x, width, depth, card) = self.glass_parts(up);
+        let mut rects =
+            super::overlay::snug_blur_rects(self.glass_plate_rect(&up.output, x, width, depth), radius_for(depth));
         if let Some((card, radius)) = card {
             rects.extend(super::overlay::rounded_blur_rects(card, radius));
         }
         rects
     }
 
-    /// What [`Dock::glass_region`] is made of: the plate's `(x, width)` where
-    /// it settles (at rest while it changes), and the menu or a still peek
-    /// card with its corners. The peek card glides between icons and fades:
-    /// it gets its glass when it stops. Nothing allocated but for a peek.
-    fn glass_parts(&self, up: &Up) -> (f32, f32, Option<(Rectangle, f32)>) {
+    /// What [`Dock::glass_region`] is made of: the plate's `(x, width, depth)`
+    /// where it settles (at rest while it changes), and the menu or a still
+    /// peek card with its corners. The peek card glides between icons and
+    /// fades: it gets its glass when it stops. Nothing allocated but for a peek.
+    fn glass_parts(&self, up: &Up) -> (f32, f32, f32, Option<(Rectangle, f32)>) {
         let to = self.on_to(up);
         let on = if (up.on - to).abs() < 0.002 { to } else { 0.0 };
-        let (x, width) = core::plate_span(
+        let (x, width, depth) = core::plate_span(
             &self.groups(),
             self.axis_len(&up.output),
             self.icon_size(),
@@ -729,13 +744,13 @@ impl Dock {
             on,
         );
         let card = if let Some((app, centre)) = up.menu.as_ref().and_then(|(key, c)| Some((self.app(key)?, *c))) {
-            Some((self.menu_rect(&up.output, app, centre), lume_ui::tokens::menu::CARD_RADIUS))
+            Some((self.menu_rect(&up.output, app, centre, depth), lume_ui::tokens::menu::CARD_RADIUS))
         } else if up.peek_closing.is_none() && !up.peek_axis.running() && up.peek_anim.value() > 0.35 {
             self.peek(up).map(|(_, _, _, card)| (card, 16.0))
         } else {
             None
         };
-        (x, width, card)
+        (x, width, depth, card)
     }
 
     /// What [`Overlay::blur_region`] depends on, hashed: equal keys, the same
@@ -749,10 +764,10 @@ impl Dock {
             Some(up) if !motion::is_supported() && (up.hiding || up.slide.value() <= 0.85) => 1u8.hash(&mut h),
             Some(up) => {
                 2u8.hash(&mut h);
-                let (x, width, card) = self.glass_parts(up);
+                let (x, width, depth, card) = self.glass_parts(up);
                 (self.position(&up.output) as u8).hash(&mut h);
                 let (layer_h, layer_w) = (self.layer_h(), self.sidebar_layer_w(&up.output));
-                bits(&mut h, &[x, width, self.plate_h(), self.plate_radius(), layer_h, layer_w]);
+                bits(&mut h, &[x, width, depth, layer_h, layer_w]);
                 if let Some((c, r)) = card {
                     bits(&mut h, &[c.x, c.y, c.width, c.height, r]);
                 }
@@ -777,12 +792,15 @@ impl Dock {
         h
     }
 
-    /// Where the plate `(x, width)` is in the layer, in whole pixels inside
-    /// it (rounded_blur_rects keeps the glass a little further in).
-    fn glass_plate_rect(&self, output: &str, x: f32, width: f32) -> Rectangle {
-        let from = x.ceil();
-        let len = ((x + width).floor() - from).max(1.0);
-        let plate_h = self.plate_h();
+    /// Where the plate `(x, width)`, `depth` deep, is in the layer, to the
+    /// nearest whole pixels: its glass goes right up to its edge, under the
+    /// rim ([`super::overlay::snug_blur_rects`]). One pixel further in, as it
+    /// was, left what is behind sharp along the ends and the bottom of a
+    /// plate this clear (the owner, 21/12).
+    fn glass_plate_rect(&self, output: &str, x: f32, width: f32, depth: f32) -> Rectangle {
+        let from = x.round();
+        let len = ((x + width).round() - from).max(1.0);
+        let plate_h = depth.round();
         match self.position(output) {
             core::DockPosition::Bottom => {
                 Rectangle::new(Point::new(from, (self.layer_h() - BOTTOM - plate_h).max(0.0)), Size::new(len, plate_h))
@@ -796,8 +814,8 @@ impl Dock {
     }
 
     /// Where an app's menu is drawn (view_up), its card's bounds.
-    fn menu_rect(&self, output: &str, app: &App, centre: f32) -> Rectangle {
-        let (plate_h, mh) = (self.plate_h(), menu_height(app));
+    fn menu_rect(&self, output: &str, app: &App, centre: f32, depth: f32) -> Rectangle {
+        let (plate_h, mh) = (depth, menu_height(app));
         let along = |len: f32, room: f32| (centre - len / 2.0).clamp(8.0, (room - len - 8.0).max(8.0)).round();
         let (x, y) = match self.position(output) {
             core::DockPosition::Bottom => (
@@ -2119,7 +2137,8 @@ impl Dock {
         let output = up.output.as_str();
         let pos = self.position(output);
         let l = self.layout(output, None);
-        let room = self.icon_size() * self.magnify_scale();
+        // The plate under the pointer: deeper, as much as it is wider.
+        let room = (self.hover_depth(output) - self.plate_h()).max(self.icon_size() * self.magnify_scale());
         match pos {
             core::DockPosition::Bottom => {
                 let w = self.width(output);
@@ -2222,7 +2241,8 @@ impl Dock {
         let layer_h = self.layer_h();
         let layer_w = self.sidebar_layer_w(&up.output);
         let screen_h = self.height(&up.output);
-        let plate_h = self.plate_h();
+        // As deep as it is now: deeper under the pointer, from the edge it sits on.
+        let plate_h = l.depth;
         let plate_top = layer_h - BOTTOM - plate_h;
         let plate_left_right = layer_w - BOTTOM - plate_h;
         let mut layers: Vec<Element<'a, Msg>> = Vec::new();
@@ -2232,7 +2252,7 @@ impl Dock {
         // Settings, a neutral tint along its depth, a thin light rim and a
         // faint shadow.
         let m = Material::of(look, self.cfg.transparency);
-        let radius = self.plate_radius();
+        let radius = radius_for(plate_h);
         let off = m.shadow_off;
         let (plate_w, plate_h_dim, plate_x, plate_y, shadow_off, light_from) = match pos {
             core::DockPosition::Bottom => (l.width, plate_h, l.x, plate_top, Vector::new(0.0, off), std::f32::consts::PI),
@@ -2971,6 +2991,12 @@ fn fit_loose(src: &::image::RgbaImage, px: u32) -> ::image::RgbaImage {
     let scaled = ::image::imageops::resize(&part, tw, th, ::image::imageops::FilterType::Lanczos3);
     ::image::imageops::overlay(&mut out, &scaled, i64::from((px - tw) / 2), i64::from((px - th) / 2));
     out
+}
+
+/// The corners of a plate `depth` deep: a third of it, the circle closest to the reference's
+/// continuous corner (PLATE_ROUND); the plate under the pointer has them as much larger.
+fn radius_for(depth: f32) -> f32 {
+    (PLATE_ROUND * depth).round()
 }
 
 /// Exact rendered height of `menu(app, ..)` for vertical clamping in sidebar mode.
@@ -3785,11 +3811,100 @@ mod tests {
         // A menu over an icon: its card has glass too, the plate keeps its own.
         up.menu = Some(("app2".into(), 600.0));
         let with_menu = dock.glass_region(&up);
-        let card = dock.menu_rect(&up.output, &dock.apps[2], 600.0);
+        let card = dock.menu_rect(&up.output, &dock.apps[2], 600.0, dock.plate_h());
         assert!(with_menu.starts_with(&rest) && with_menu.len() > rest.len());
         let (cx, cw) = ends(&with_menu[rest.len()..]);
         assert!(cx >= card.x && cx + cw <= card.x + card.width, "inside the menu's card");
         assert_ne!(dock.glass_region(&up), hover);
+    }
+
+    /// The plate's glass goes right up to its rounded edge, at rest and
+    /// under the pointer: every pixel well inside the plate has glass, none
+    /// well outside it does, and no pixel has it twice (a see-through glass
+    /// would be darker there). Before, a pixel and a half and the corners'
+    /// steps were left out, and what was behind showed sharp along the ends
+    /// and the bottom (the owner, 21/12).
+    #[test]
+    fn the_glass_goes_right_up_to_the_plates_edge() {
+        let snug = super::super::overlay::snug_blur_rects;
+        for (rect, radius) in [
+            (Rectangle::new(Point::new(497.0, 345.0), Size::new(703.0, 62.0)), 20.0),
+            (Rectangle::new(Point::new(480.0, 336.0), Size::new(737.0, 71.5)), 24.0),
+            (Rectangle::new(Point::new(8.0, 100.0), Size::new(62.0, 500.0)), 20.0),
+            (Rectangle::new(Point::new(0.0, 0.0), Size::new(30.0, 12.0)), 9.0),
+        ] {
+            let rects = snug(rect, radius);
+            let (x0, y0) = (rect.x.round(), rect.y.round());
+            let (w, h) = ((rect.x + rect.width).round() - x0, (rect.y + rect.height).round() - y0);
+            let r = radius.round().min((w / 2.0).min(h / 2.0).floor());
+            // How far a pixel's centre is out of the rounded rectangle (negative: inside).
+            let out = |px: f32, py: f32| {
+                let qx = (px - (x0 + w / 2.0)).abs() - (w / 2.0 - r);
+                let qy = (py - (y0 + h / 2.0)).abs() - (h / 2.0 - r);
+                (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - r
+            };
+            for py in (y0 as i32 - 2)..((y0 + h) as i32 + 2) {
+                for px in (x0 as i32 - 2)..((x0 + w) as i32 + 2) {
+                    let (cx, cy) = (px as f32 + 0.5, py as f32 + 0.5);
+                    let n = rects
+                        .iter()
+                        .filter(|q| cx > q.x && cx < q.x + q.width && cy > q.y && cy < q.y + q.height)
+                        .count();
+                    let d = out(cx, cy);
+                    assert!(n <= 1, "{rect:?}: ({px}, {py}) has glass twice");
+                    if d < -0.75 {
+                        assert_eq!(n, 1, "{rect:?}: ({px}, {py}) inside the plate without glass");
+                    }
+                    if d > 0.75 {
+                        assert_eq!(n, 0, "{rect:?}: ({px}, {py}) outside the plate with glass");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Under the pointer the glass and the room that takes the pointer are
+    /// the plate's as it is then: wider and deeper in the same proportion,
+    /// so no band of it is left without glass.
+    #[test]
+    fn the_glass_and_the_pointers_room_follow_the_larger_plate() {
+        let dock = Dock {
+            apps: (0..8)
+                .map(|i| App {
+                    key: format!("app{i}"),
+                    class: format!("app{i}"),
+                    name: format!("app{i}"),
+                    entry: None,
+                    windows: Vec::new(),
+                    pinned: true,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut up = Up::new("DP-1".into(), Glide::still(1.0));
+        let span = |r: &[Rectangle]| {
+            let top = r.iter().map(|r| r.y).fold(f32::MAX, f32::min);
+            let bottom = r.iter().map(|r| r.y + r.height).fold(f32::MIN, f32::max);
+            let left = r.iter().map(|r| r.x).fold(f32::MAX, f32::min);
+            let right = r.iter().map(|r| r.x + r.width).fold(f32::MIN, f32::max);
+            (right - left, bottom - top, bottom)
+        };
+        let rest = dock.glass_region(&up);
+        let (rest_w, rest_h, rest_bottom) = span(&rest);
+        up.magnify = true;
+        up.pointer = Some(Point::new(600.0, 1000.0));
+        up.glass = dock.glass_to(&up);
+        up.on = 1.0;
+        let l = dock.layout_now(&up);
+        let rest_l = dock.layout(&up.output, None);
+        assert!((l.width / rest_l.width - l.depth / rest_l.depth).abs() < 1e-4, "as much deeper as wider");
+        assert!(l.depth > rest_l.depth);
+        let (w, h, bottom) = span(&dock.glass_region(&up));
+        assert_eq!(bottom, rest_bottom, "it grows from the edge it sits on");
+        assert!((w - l.width).abs() <= 1.0 && (h - l.depth).abs() <= 1.0, "the glass is the larger plate: {w}x{h}");
+        assert!(w > rest_w && h > rest_h);
+        let top = dock.layer_h() - BOTTOM - l.depth;
+        assert!(dock.zones(&up).iter().any(|z| z.y <= top), "the pointer's room covers the larger plate");
     }
 
     /// A place pinned by hand in settings.json is still a place: counted once.
