@@ -33,7 +33,7 @@ use crate::look::Look;
 use crate::widgets::{self, card, row, slider, switch, text};
 
 const CANVAS_H: f32 = 340.0;
-const TRAY_H: f32 = 66.0;
+const TRAY_H: f32 = 72.0;
 /// Room around the screens for the tiles (sides, top and bottom).
 const PAD_X: f32 = 72.0;
 const PAD_Y: f32 = 50.0;
@@ -92,6 +92,13 @@ pub struct Devices {
     note: Option<(bool, String)>,
     /// A stretch length being dragged on a slider: `(serial, % of the edge)`.
     length: Option<(String, f32)>,
+    /// `universal.json` could not be read: nothing is written over it.
+    unreadable: Option<String>,
+}
+
+/// A device's name in a message: its serial when it has none.
+fn shown(d: &Device) -> &str {
+    if d.name.trim().is_empty() { &d.serial } else { &d.name }
 }
 
 fn same_name(a: &str, b: &str) -> bool {
@@ -169,12 +176,41 @@ fn read_peers() -> Vec<Peer> {
 
 impl Devices {
     pub fn new() -> Self {
-        Self { cfg: Config::read(), usb: Vec::new(), peers: Vec::new(), scanning: false, note: None, length: None }
+        let mut d = Self {
+            cfg: Config::default(),
+            usb: Vec::new(),
+            peers: Vec::new(),
+            scanning: false,
+            note: None,
+            length: None,
+            unreadable: None,
+        };
+        d.reload();
+        d
+    }
+
+    /// Reads the file again. Unreadable: what was shown stays, writing stops,
+    /// and the note says why (a click must not wipe a file it cannot read).
+    fn reload(&mut self) {
+        let path = uni::default_path();
+        match Config::load(&path) {
+            Ok(cfg) => {
+                self.cfg = cfg;
+                if self.unreadable.take().is_some() {
+                    self.note = None;
+                }
+            }
+            Err(e) => {
+                let why = format!("Could not read {}: {e}. Fix or remove it; nothing is saved meanwhile.", path.display());
+                self.note = Some((true, why.clone()));
+                self.unreadable = Some(why);
+            }
+        }
     }
 
     /// Re-reads the file and looks for devices (off the UI thread).
     pub fn scan(&mut self) -> Task<Msg> {
-        self.cfg = Config::read();
+        self.reload();
         if self.scanning {
             return Task::none();
         }
@@ -251,14 +287,21 @@ impl Devices {
 
     /// Checks, writes and tells `lumed`. A refused change writes nothing.
     fn commit(&mut self, next: Config, what: &str, serial: &str, monitors: &[hypr::Monitor]) {
+        if let Some(why) = &self.unreadable {
+            self.note = Some((true, why.clone()));
+            return;
+        }
+        // Turning a device off claims nothing: always allowed, even when its
+        // display is gone or now continues into another one.
         if let Some(d) = next.devices.iter().find(|d| d.serial == serial)
+            && d.mode == Mode::Universal
             && let Err(why) = uni::check(&next, d, monitors)
         {
             let why = match why {
                 Refusal::BadStretch => format!("The stretch must be at least {MIN_SPAN_PCT:.0} % of the edge."),
                 Refusal::SharedEdge => "Another display continues there: the pointer goes on to it.".into(),
                 Refusal::Taken(other) => {
-                    let name = next.devices.iter().find(|d| d.serial == other).map_or(other.clone(), |d| d.name.clone());
+                    let name = next.devices.iter().find(|d| d.serial == other).map_or(other.clone(), |d| shown(d).into());
                     format!("{name} already has part of that stretch.")
                 }
                 Refusal::NoOutput => "That display is not connected.".into(),
@@ -299,7 +342,12 @@ impl Devices {
             Msg::Rescan => return self.scan(),
             Msg::Place { serial, name, output, edge, start, end } => {
                 let mut next = self.cfg.clone();
-                let (start, end) = ((start * 1000.0).round() / 10.0, (end * 1000.0).round() / 10.0);
+                // On the file's grid, inside the free room the ghost showed.
+                let free = uni::free_parts(&self.cfg, monitors, &output, edge, &serial);
+                let Some((start, end)) = uni::stretch_pct(&free, (start, end)) else {
+                    self.note = Some((true, "No free room there.".into()));
+                    return Task::none();
+                };
                 match next.devices.iter_mut().find(|d| d.serial == serial) {
                     Some(d) => {
                         d.output = output.clone();
@@ -325,7 +373,7 @@ impl Devices {
                 if let Some(d) = next.devices.iter_mut().find(|d| d.serial == serial) {
                     d.mode = if on { Mode::Universal } else { Mode::Off };
                     let what = if on { "Universal Control on." } else { "Universal Control off." };
-                    let what = format!("{}: {what}", if d.name.is_empty() { serial.clone() } else { d.name.clone() });
+                    let what = format!("{}: {what}", shown(d));
                     self.commit(next, &what, &serial, monitors);
                 }
             }
@@ -345,9 +393,12 @@ impl Devices {
                 let Some((a, b)) = fit(&free, (a + b) / 2.0, f64::from(pct) / 100.0) else {
                     return Task::none();
                 };
-                d.start = (a * 1000.0).round() / 10.0;
-                d.end = (b * 1000.0).round() / 10.0;
-                let what = format!("{}: stretch {:.0} % of the edge.", d.name, d.end - d.start);
+                let Some((a, b)) = uni::stretch_pct(&free, (a, b)) else {
+                    return Task::none();
+                };
+                d.start = a;
+                d.end = b;
+                let what = format!("{}: stretch {:.0} % of the edge.", shown(d), d.end - d.start);
                 self.commit(next, &what, &serial, monitors);
             }
         }
@@ -509,7 +560,8 @@ struct Arrange {
 /// A tile on the move: which, where the pointer holds it, and where it would land.
 #[derive(Clone, PartialEq)]
 struct Held {
-    tile: usize,
+    /// By serial: a scan may change the tiles while one is in hand.
+    serial: String,
     grab: (f32, f32),
     at: Point,
     target: Option<(String, Edge, f64, f64)>,
@@ -618,6 +670,10 @@ impl Arrange {
             .collect()
     }
 
+    fn tile(&self, serial: &str) -> Option<&Tile> {
+        self.tiles.iter().find(|t| t.serial.as_deref() == Some(serial))
+    }
+
     fn hit(&self, size: Size, p: Point) -> Option<usize> {
         let rects = self.tile_rects(size);
         (0..self.tiles.len()).rev().find(|&i| self.tiles[i].serial.is_some() && rects[i].expand(4.0).contains(p))
@@ -627,7 +683,7 @@ impl Arrange {
     fn snap(&self, size: Size, tile: &Tile, p: Point) -> Option<(String, Edge, f64, f64)> {
         let serial = tile.serial.as_deref()?;
         let len = tile.at.as_ref().map_or(FIRST_LEN, |(_, _, a, b)| b - a);
-        let mut best: Option<(f32, String, Edge, f64)> = None;
+        let mut near: Vec<(f32, String, Edge, f64)> = Vec::new();
         for (m, r) in self.rects(size) {
             for edge in Edge::ALL {
                 let (a, b) = Self::stretch_line(r, edge, 0.0, 1.0);
@@ -646,16 +702,19 @@ impl Arrange {
                 let len_px = if edge.is_vertical() { r.height } else { r.width };
                 let off = (along - clamped).abs() * len_px;
                 let d = (out.max(0.0).powi(2) + off.powi(2)).sqrt();
-                if d > SNAP || best.as_ref().is_some_and(|(bd, ..)| *bd <= d) {
-                    continue;
+                if d <= SNAP {
+                    near.push((d, m.name.clone(), edge, f64::from(clamped)));
                 }
-                best = Some((d, m.name.clone(), edge, f64::from(clamped)));
             }
         }
-        let (_, output, edge, want) = best?;
-        let free = uni::free_parts(&self.cfg, &self.monitors, &output, edge, serial);
-        let (a, b) = fit(&free, want, len)?;
-        Some((output, edge, a, b))
+        // The nearest edge that has room: a full or shared one next to it
+        // does not hide a free one just as close.
+        near.sort_by(|p, q| p.0.total_cmp(&q.0));
+        near.into_iter().find_map(|(_, output, edge, want)| {
+            let free = uni::free_parts(&self.cfg, &self.monitors, &output, edge, serial);
+            let (a, b) = fit(&free, want, len)?;
+            Some((output, edge, a, b))
+        })
     }
 }
 
@@ -669,14 +728,19 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for Arrange {
                 let p = cursor.position_in(bounds)?;
                 let i = self.hit(size, p)?;
                 let r = self.tile_rects(size)[i];
-                state.held = Some(Held { tile: i, grab: (p.x - r.x, p.y - r.y), at: p, target: self.tiles[i].at.clone() });
+                let t = &self.tiles[i];
+                state.held = Some(Held { serial: t.serial.clone()?, grab: (p.x - r.x, p.y - r.y), at: p, target: t.at.clone() });
                 Some(Action::request_redraw().and_capture())
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 let held = state.held.as_mut()?;
                 let pos = cursor.position()?;
                 held.at = Point::new(pos.x - bounds.x, pos.y - bounds.y);
-                let t = &self.tiles[held.tile];
+                let Some(t) = self.tile(&held.serial) else {
+                    // Gone meanwhile (unplugged, the file changed): let go.
+                    state.held = None;
+                    return Some(Action::request_redraw());
+                };
                 let ts = tile_size(t);
                 let centre = Point::new(held.at.x - held.grab.0 + ts.width / 2.0, held.at.y - held.grab.1 + ts.height / 2.0);
                 held.target = self.snap(size, t, centre);
@@ -684,8 +748,10 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for Arrange {
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 let held = state.held.take()?;
-                let t = &self.tiles[held.tile];
-                let serial = t.serial.clone()?;
+                let Some(t) = self.tile(&held.serial) else {
+                    return Some(Action::request_redraw());
+                };
+                let serial = held.serial;
                 let msg = match held.target {
                     Some((output, edge, start, end)) => {
                         if t.at.as_ref() == Some(&(output.clone(), edge, start, end)) {
@@ -756,8 +822,8 @@ impl Arrange {
             Self::label(frame, &m.name, r.center(), 12.0, c.fg, Weight::Semibold, Horizontal::Center);
         }
         // The stretches of the placed devices (the one in hand is drawn at its target).
-        for (i, t) in self.tiles.iter().enumerate() {
-            if held.is_some_and(|h| h.tile == i) {
+        for t in &self.tiles {
+            if held.is_some_and(|h| t.serial.as_deref() == Some(h.serial.as_str())) {
                 continue;
             }
             if let Some((out, edge, a, b)) = &t.at
@@ -788,7 +854,7 @@ impl Arrange {
         let rects = self.tile_rects(size);
         for (i, t) in self.tiles.iter().enumerate() {
             let mut r = rects[i];
-            let in_hand = held.is_some_and(|h| h.tile == i);
+            let in_hand = held.is_some_and(|h| t.serial.as_deref() == Some(h.serial.as_str()));
             if let Some(h) = held.filter(|_| in_hand) {
                 r = Rectangle::new(Point::new(h.at.x - h.grab.0, h.at.y - h.grab.1), r.size());
             }
@@ -807,7 +873,7 @@ impl Arrange {
             frame.fill(&rounded(inset, 3.0), Color { a: if in_hand { 0.35 } else { 0.16 }, ..if in_hand { Color::WHITE } else { c.fg } });
             let name_c = if t.serial.is_some() { c.fg } else { c.fg_subtle };
             let short: String = t.name.chars().take(18).collect();
-            Self::label(frame, &short, Point::new(r.x + r.width / 2.0, r.y + r.height + 9.0), 9.5, name_c, Weight::Medium, Horizontal::Center);
+            Self::label(frame, &short, Point::new(r.x + r.width / 2.0, r.y + r.height + 8.0), 9.5, name_c, Weight::Medium, Horizontal::Center);
         }
     }
 }
@@ -823,6 +889,72 @@ mod tests {
         let p = fit(&free, 0.1, 0.5).unwrap();
         assert!((p.0 - 0.6).abs() < 1e-9 && (p.1 - 1.0).abs() < 1e-9, "{p:?}");
         assert_eq!(fit(&[], 0.5, 0.5), None);
+    }
+
+    fn gr08() -> Vec<hypr::Monitor> {
+        let mon = |name: &str, x, y, width, height, scale| hypr::Monitor {
+            name: name.into(),
+            x,
+            y,
+            width,
+            height,
+            scale,
+            ..Default::default()
+        };
+        vec![
+            mon("eDP-1", 0, 40, 1920, 1200, 1.0),
+            mon("HDMI-A-1", 1920, 0, 3840, 2160, 1.5),
+            mon("DP-2", 1920, 1440, 1920, 1080, 1.0),
+        ]
+    }
+
+    /// One test (the file is one): off always goes through, an unreadable
+    /// file is never written over, and the ghost's stretch is what is saved.
+    #[test]
+    fn the_file_is_written_only_when_it_should() {
+        let _turn = crate::harness::UNIVERSAL_FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = crate::harness::sandbox().join("lume-connect");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = uni::default_path();
+        assert!(path.starts_with(&dir), "{}", path.display());
+        let ms = gr08();
+        // On a display that is gone: turning it off still saves.
+        std::fs::write(&path, r#"{"devices":[{"serial":"GONE","name":"","output":"DP-9","edge":"right"}]}"#).unwrap();
+        let mut d = Devices::new();
+        let _ = d.update(Msg::Enabled("GONE".into(), false), &ms);
+        assert_eq!(Config::load(&path).unwrap().devices[0].mode, Mode::Off, "{:?}", d.note);
+        // Turning it on is checked, and the message names it by its serial.
+        let _ = d.update(Msg::Enabled("GONE".into(), true), &ms);
+        assert_eq!(d.note.as_ref().map(|n| n.0), Some(true));
+        assert_eq!(Config::load(&path).unwrap().devices[0].mode, Mode::Off);
+        // Unreadable: nothing is written over it, and the note says so.
+        std::fs::write(&path, "{ not json").unwrap();
+        d.reload();
+        let _ = d.update(Msg::Enabled("GONE".into(), true), &ms);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+        assert!(d.note.as_ref().is_some_and(|n| n.0 && n.1.contains("Could not read")), "{:?}", d.note);
+        // Readable again: writing comes back.
+        std::fs::write(&path, r#"{"devices":[]}"#).unwrap();
+        d.reload();
+        assert!(d.unreadable.is_none());
+        // The free room left of HDMI-A-1 starts at 1240/1440: the ghost's
+        // exact stretch is saved on the grid, inside it.
+        let free = uni::free_parts(&d.cfg, &ms, "HDMI-A-1", Edge::Left, "S22");
+        let (a, b) = fit(&free, 0.95, 0.5).unwrap();
+        let _ = d.update(
+            Msg::Place {
+                serial: "S22".into(),
+                name: "S22".into(),
+                output: "HDMI-A-1".into(),
+                edge: Edge::Left,
+                start: a,
+                end: b,
+            },
+            &ms,
+        );
+        let saved = Config::load(&path).unwrap();
+        assert_eq!((saved.devices[0].start, saved.devices[0].end), (86.2, 100.0), "{:?}", d.note);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

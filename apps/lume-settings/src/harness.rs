@@ -23,7 +23,10 @@ use lume_settings_core::wallpapers::WallpaperStatus;
 
 use super::*;
 
-fn sandbox() -> PathBuf {
+/// Tests that write the sandbox's `lume-connect/universal.json` take turns.
+pub(crate) static UNIVERSAL_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn sandbox() -> PathBuf {
     static ONCE: Once = Once::new();
     let dir = std::env::temp_dir().join(format!("lume-settings-test-{}", std::process::id()));
     ONCE.call_once(|| {
@@ -1281,6 +1284,71 @@ fn shortcuts_duplicate_non_adjacent_groups_settle_and_keep_all_rows() {
 }
 
 
+/// A tile in hand keeps being that device while a scan changes the tiles
+/// (one more device ahead of it, or the device gone): the drop places the
+/// device that was taken, or nothing, and never panics.
+#[test]
+fn a_tile_in_hand_survives_a_scan() {
+    use pages::displays::universal::{Msg as U, Peer, Usb};
+    let _turn = UNIVERSAL_FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = sandbox();
+    let _ = std::fs::create_dir_all(dir.join("lume-connect"));
+    let only_tab = || {
+        std::fs::write(
+            dir.join("lume-connect/universal.json"),
+            r#"{"devices":[{"serial":"RX2W4026KVH","name":"Tab-S7-Lite","output":"HDMI-A-1","edge":"right","end":60}]}"#,
+        )
+        .unwrap()
+    };
+    only_tab();
+    let mon = |name: &str, x, y, width, height, scale| lume_shell_core::hypr::Monitor {
+        name: name.into(),
+        x,
+        y,
+        width,
+        height,
+        scale,
+        ..Default::default()
+    };
+    let gr08 = vec![
+        mon("eDP-1", 0, 40, 1920, 1200, 1.0),
+        mon("HDMI-A-1", 1920, 0, 3840, 2160, 1.5),
+        mon("DP-2", 1920, 1440, 1920, 1080, 1.0),
+    ];
+    let usb = |serial: &str, model: &str, name: &str| Usb { serial: serial.into(), model: model.into(), name: name.into() };
+    let tab = usb("RX2W4026KVH", "SM T225", "Tab-S7-Lite");
+    let s22 = usb("R5CT20ABCDE", "SM S908E", "Galaxy S22 Ultra");
+    let other = usb("AAAA0000", "Pixel 8", "Pixel 8");
+    let peers = || vec![Peer { name: "Tab-S7-Lite".into(), tablet: true }];
+    let d = |m: pages::displays::Msg| Message::Page(PageMsg::Displays(m));
+    let found = |usb: Vec<Usb>| d(pages::displays::Msg::Universal(U::Found(usb, peers())));
+    // The phone tile in the tray, and the bottom of HDMI-A-1 past DP-2.
+    let (from, to) = (Point::new(414.0, 472.0), Point::new(812.0, 352.0));
+    let drag = |b: &mut Bench, between: Message| {
+        b.cursor = mouse::Cursor::Available(from);
+        let _ = b.send(Event::Mouse(mouse::Event::CursorMoved { position: from }));
+        let _ = b.send(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+        let _ = b.app.update(between);
+        b.cursor = mouse::Cursor::Available(to);
+        let _ = b.send(Event::Mouse(mouse::Event::CursorMoved { position: to }));
+        let (msgs, _) = b.send(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+        format!("{msgs:?}")
+    };
+    let mut b = Bench::with_look(Section::Displays, true);
+    let _ = b.app.update(d(pages::displays::Msg::Read(Vec::new(), Some(gr08))));
+    let _ = b.app.update(d(pages::displays::Msg::SelectTab(pages::displays::DisplaysTab::Android)));
+    let _ = b.app.update(found(vec![tab.clone(), s22.clone()]));
+    // Another device shows up ahead of the phone while it is in hand.
+    let got = drag(&mut b, found(vec![tab.clone(), other.clone(), s22.clone()]));
+    assert!(got.contains("Place") && got.contains("R5CT20ABCDE") && !got.contains("AAAA0000"), "{got}");
+    // The phone goes away while it is in hand (back in the tray first).
+    only_tab();
+    let _ = b.app.update(d(pages::displays::Msg::Universal(U::Rescan)));
+    let _ = b.app.update(found(vec![tab.clone(), s22.clone()]));
+    let got = drag(&mut b, found(vec![tab, other]));
+    assert!(!got.contains("Place"), "{got}");
+}
+
 /// Displays > Android Devices drawn off screen (dark and light, at rest and
 /// with a tile in hand: `drag.txt` = `x0,y0,x1,y1`), as raw RGBA in
 /// `$LUME_SETTINGS_SNAP` (default `/tmp/lume-settings-snap`) for a look.
@@ -1289,6 +1357,7 @@ fn shortcuts_duplicate_non_adjacent_groups_settle_and_keep_all_rows() {
 fn android_devices_tab_snapshot() {
     use pages::displays::universal::{Msg as U, Peer, Usb};
     // cargo-comp forwards no environment: fixed places on the build machine.
+    let _turn = UNIVERSAL_FILE.lock().unwrap_or_else(|e| e.into_inner());
     let out = std::env::var("LUME_SETTINGS_SNAP").unwrap_or_else(|_| "/tmp/lume-settings-snap".into());
     let _ = std::fs::create_dir_all(&out);
     let dir = sandbox();
