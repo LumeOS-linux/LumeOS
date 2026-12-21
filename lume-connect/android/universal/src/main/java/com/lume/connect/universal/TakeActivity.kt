@@ -41,10 +41,10 @@ class TakeActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
         // Re-created (the grant died with the old one) or started by anything but the catcher.
         val event = if (savedInstanceState == null) eventOf(intent) else null
-        val port = Catcher.port
-        val token = Catcher.token
-        if (event == null || port <= 0 || token == null) {
-            if (savedInstanceState == null) Catcher.failed("no drop")
+        // Its own session, by id: never whatever catcher is up now.
+        val session = Catcher.handedOff(intent.getIntExtra(EXTRA_SESSION, 0))
+        if (event == null || session == null) {
+            if (savedInstanceState == null) session?.failed("no drop")
             finish()
             return
         }
@@ -53,14 +53,14 @@ class TakeActivity : Activity() {
         val uris = (0 until (clip?.itemCount ?: 0))
             .mapNotNull { clip?.getItemAt(it)?.uri }
             .filter { it.scheme == "content" }
-        Log.i(TAG, "take: ${uris.size} file(s), grant=${perms != null}")
+        Log.i(TAG, "take ${session.id}: ${uris.size} file(s), grant=${perms != null}")
         if (uris.isEmpty()) {
-            Catcher.failed("no files in the drop")
+            session.failed("no files in the drop")
             finish()
             return
         }
         moveTaskToBack(true)
-        Thread({ send(uris, port, token) }, "lume-universal-take").start()
+        Thread({ send(uris, session) }, "lume-universal-take").start()
     }
 
     @Suppress("DEPRECATION")
@@ -89,28 +89,28 @@ class TakeActivity : Activity() {
         return Meta(uri, name ?: uri.lastPathSegment ?: "file", size, mime)
     }
 
-    private fun send(uris: List<Uri>, port: Int, token: String) {
+    private fun send(uris: List<Uri>, session: Catcher.Session) {
         val why = runCatching {
             val files = uris.map { describe(it) }
             val list = JSONArray()
             files.forEach { list.put(JSONObject().put("name", it.name).put("size", it.size).put("mime", it.mime)) }
             val answered = CountDownLatch(1)
             var go = false
-            Catcher.offer(list) { ok ->
+            session.offer(list) { ok ->
                 go = ok
                 answered.countDown()
             }
             if (!answered.await(ANSWER_WAIT_S, TimeUnit.SECONDS)) error("no answer to the offer")
             if (!go) error("the computer refused the files")
-            files.forEachIndexed { i, f -> put(f, i, port, token) }
+            files.forEachIndexed { i, f -> put(f, i, session.port, session.token) }
             null
         }.exceptionOrNull()
         if (why == null) {
             Log.i(TAG, "take: every file sent")
-            Catcher.sent()
+            session.sent()
         } else {
             Log.w(TAG, "take: $why")
-            Catcher.failed(why.message ?: why.toString())
+            session.failed(why.message ?: why.toString())
         }
         main.post { finish() }
     }
@@ -148,6 +148,7 @@ class TakeActivity : Activity() {
 
     companion object {
         const val EXTRA_EVENT = "com.lume.connect.universal.event"
+        const val EXTRA_SESSION = "com.lume.connect.universal.session"
         private const val CHUNK = 256 * 1024
         private const val ANSWER_WAIT_S = 30L
     }
