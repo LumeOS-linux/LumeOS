@@ -1150,7 +1150,7 @@ pub fn segmented_control<'a, T: Copy + PartialEq + 'static, M: Clone + 'static>(
 pub fn segmented_control_enabled<'a, T: Copy + PartialEq + 'static, M: Clone + 'static>(
     options: &[(T, &'static str)],
     active: T,
-    on_select: impl Fn(T) -> M + Copy + 'static,
+    on_select: impl Fn(T) -> M,
     full_width: bool,
     enabled: bool,
     look: &Look,
@@ -1159,7 +1159,9 @@ pub fn segmented_control_enabled<'a, T: Copy + PartialEq + 'static, M: Clone + '
     const PILL_H: f32 = TOOLBAR_H - 2.0 * TRACK_PAD;
 
     let dark = look.dark;
-    let pill_fill = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.13) } else { Color::WHITE };
+    // Off: the chosen pill fades with the labels, and casts no shadow.
+    let fade = if enabled { 1.0 } else { 0.45 };
+    let pill_fill = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.13 * fade) } else { Color::from_rgba(1.0, 1.0, 1.0, fade) };
     let pill_edge = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.12) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.08) };
     let hover_bg = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.06) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.045) };
     let pressed_bg = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.10) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.08) };
@@ -1189,7 +1191,7 @@ pub fn segmented_control_enabled<'a, T: Copy + PartialEq + 'static, M: Clone + '
                         background: Some(Background::Color(pill_fill)),
                         border: Border { radius: RADIUS_SEGMENT_PILL.into(), width: 1.0, color: pill_edge },
                         shadow: cosmic::iced::Shadow {
-                            color: Color::from_rgba(0.0, 0.0, 0.0, if dark { 0.28 } else { 0.10 }),
+                            color: Color::from_rgba(0.0, 0.0, 0.0, if !enabled { 0.0 } else if dark { 0.28 } else { 0.10 }),
                             offset: cosmic::iced::Vector::new(0.0, 1.0),
                             blur_radius: 3.0,
                         },

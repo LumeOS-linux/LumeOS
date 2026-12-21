@@ -102,14 +102,54 @@ pub fn with_choice(raw: &str, id: &str, t: Transport, now_ms: u64) -> Option<Str
         .map(|s| s + "\n")
 }
 
-/// The choices now: `None` when there is no `sidecar.json` (Sidecar off) or
-/// it is not an object.
-pub fn read() -> Option<HashMap<String, Transport>> {
-    read_at(&path()?)
+/// What `sidecar.json` says now.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sidecar {
+    /// No file: the Sidecar is off (the file is its opt-in).
+    Off,
+    /// There, but not a JSON object (or not readable): the Sidecar may be on,
+    /// and nothing is written over it.
+    Invalid,
+    /// The choices in it, by device id.
+    On(HashMap<String, Transport>),
 }
 
-fn read_at(path: &Path) -> Option<HashMap<String, Transport>> {
-    choices(&std::fs::read_to_string(path).ok()?)
+/// The file as seen by `stat`: it changed when any of these did (a
+/// replacement by rename changes the inode; an edit in place, the mtime or
+/// the size).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    size: u64,
+}
+
+impl Stamp {
+    fn of(m: &std::fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            size: m.size(),
+        }
+    }
+}
+
+/// `path`'s stamp, `None` when it is not there (one `stat`, for the tick).
+pub fn stamp_at(path: &Path) -> Option<Stamp> {
+    std::fs::metadata(path).ok().map(|m| Stamp::of(&m))
+}
+
+/// What `path` says now.
+pub fn read_at(path: &Path) -> Sidecar {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Sidecar::Off,
+        Err(_) => Sidecar::Invalid,
+        Ok(raw) => choices(&raw).map_or(Sidecar::Invalid, Sidecar::On),
+    }
 }
 
 /// Why a choice was not written.
@@ -119,33 +159,41 @@ pub enum NotWritten {
     Off,
     /// The file is not a JSON object: left as it is.
     NotAnObject,
+    /// The file changed while the choice was being written (lume-sidecar
+    /// wrote it too): left as the other writer made it; try again.
+    Changed,
 }
 
-/// Writes `id`'s choice into the existing `sidecar.json`: a sibling written
-/// whole with the file's own mode, then renamed over it, only if the file is
-/// still the one read (lume-sidecar may have replaced it meanwhile).
-pub fn write(id: &str, t: Transport) -> std::io::Result<Result<(), NotWritten>> {
-    let Some(path) = path() else {
-        return Ok(Err(NotWritten::Off));
-    };
+/// Writes `id`'s choice into the existing `path` (lume-sidecar's
+/// `server::keep_in`, the other writer): the file opened once, its stamp and
+/// its text from that same descriptor; a sibling written whole with the file's
+/// own mode, renamed over it only if the file is still the one read.
+pub fn write_at(path: &Path, id: &str, t: Transport) -> std::io::Result<Result<(), NotWritten>> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
-    write_at(&path, id, t, now)
+    write_with(path, id, t, now, || {})
 }
 
-fn write_at(
+/// [`write_at`] with `between` run after the file was read and the sibling
+/// written, before the check (the tests change the file there).
+fn write_with(
     path: &Path,
     id: &str,
     t: Transport,
     now_ms: u64,
+    between: impl FnOnce(),
 ) -> std::io::Result<Result<(), NotWritten>> {
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
+    use std::io::Read;
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Err(NotWritten::Off)),
         Err(e) => return Err(e),
     };
-    let old = std::fs::read_to_string(path)?;
+    let meta = file.metadata()?;
+    let mut old = String::new();
+    file.read_to_string(&mut old)?;
+    drop(file);
     let Some(new) = with_choice(&old, id, t, now_ms) else {
         return Ok(Err(NotWritten::NotAnObject));
     };
@@ -168,12 +216,17 @@ fn write_at(
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    let same =
-        std::fs::metadata(path).is_ok_and(|now| now.ino() == meta.ino() && now.dev() == meta.dev());
-    if !same {
-        // Gone (Sidecar turned off) or replaced: not made again, not overwritten.
+    between();
+    let now = stamp_at(path);
+    if now != Some(Stamp::of(&meta)) {
+        // Gone (the Sidecar was turned off): not made again. Replaced or
+        // edited: not overwritten.
         let _ = std::fs::remove_file(&tmp);
-        return Ok(Err(NotWritten::Off));
+        return Ok(Err(if now.is_none() {
+            NotWritten::Off
+        } else {
+            NotWritten::Changed
+        }));
     }
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
@@ -235,11 +288,12 @@ mod tests {
         let d = dir("off");
         let p = d.join("sidecar.json");
         assert_eq!(
-            write_at(&p, "tab", Transport::Usb, 1).unwrap(),
+            write_with(&p, "tab", Transport::Usb, 1, || {}).unwrap(),
             Err(NotWritten::Off)
         );
         assert!(!p.exists());
-        assert_eq!(read_at(&p), None);
+        assert_eq!(read_at(&p), Sidecar::Off);
+        assert_eq!(stamp_at(&p), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -249,7 +303,10 @@ mod tests {
         let p = d.join("sidecar.json");
         std::fs::write(&p, r#"{"width":1280,"height":800}"#).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(write_at(&p, "tab", Transport::Wifi, 7).unwrap(), Ok(()));
+        assert_eq!(
+            write_with(&p, "tab", Transport::Wifi, 7, || {}).unwrap(),
+            Ok(())
+        );
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(v["width"], 1280);
@@ -258,15 +315,74 @@ mod tests {
             std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert_eq!(read_at(&p).unwrap().get("tab"), Some(&Transport::Wifi));
+        assert_eq!(
+            read_at(&p),
+            Sidecar::On(HashMap::from([("tab".into(), Transport::Wifi)]))
+        );
         // Nothing left beside it.
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
-        std::fs::write(&p, "[]").unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Missing, broken and good are three different things.
+    #[test]
+    fn missing_and_invalid_are_told_apart() {
+        let d = dir("read");
+        let p = d.join("sidecar.json");
+        assert_eq!(read_at(&p), Sidecar::Off);
+        for bad in ["[]", "{broken", "3"] {
+            std::fs::write(&p, bad).unwrap();
+            assert_eq!(read_at(&p), Sidecar::Invalid, "{bad}");
+            assert_eq!(
+                write_with(&p, "tab", Transport::Usb, 8, || {}).unwrap(),
+                Err(NotWritten::NotAnObject)
+            );
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), bad);
+        }
+        std::fs::write(&p, "").unwrap();
+        assert_eq!(read_at(&p), Sidecar::On(HashMap::new()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The file changes between the read and the rename: removed is «off»,
+    /// replaced (lume-sidecar's rename) or edited in place is «changed», and
+    /// the other writer's file stays as it is; nothing is left beside it.
+    #[test]
+    fn a_file_changed_meanwhile_is_not_written_over() {
+        let d = dir("race");
+        let p = d.join("sidecar.json");
+        let base = r#"{"width":1280,"height":800}"#;
+
+        std::fs::write(&p, base).unwrap();
+        let r = write_with(&p, "tab", Transport::Usb, 1, || {
+            std::fs::remove_file(&p).unwrap()
+        });
+        assert_eq!(r.unwrap(), Err(NotWritten::Off));
+        assert!(!p.exists());
+
+        std::fs::write(&p, base).unwrap();
+        let other = d.join("other.json");
+        let r = write_with(&p, "tab", Transport::Usb, 2, || {
+            std::fs::write(&other, r#"{"width":1,"height":2}"#).unwrap();
+            std::fs::rename(&other, &p).unwrap();
+        });
+        assert_eq!(r.unwrap(), Err(NotWritten::Changed));
         assert_eq!(
-            write_at(&p, "tab", Transport::Usb, 8).unwrap(),
-            Err(NotWritten::NotAnObject)
+            std::fs::read_to_string(&p).unwrap(),
+            r#"{"width":1,"height":2}"#
         );
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "[]");
+
+        std::fs::write(&p, base).unwrap();
+        let r = write_with(&p, "tab", Transport::Usb, 3, || {
+            std::fs::write(&p, r#"{"width":1280,"height":800,"scale":2}"#).unwrap();
+        });
+        assert_eq!(r.unwrap(), Err(NotWritten::Changed));
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            r#"{"width":1280,"height":800,"scale":2}"#
+        );
+
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
