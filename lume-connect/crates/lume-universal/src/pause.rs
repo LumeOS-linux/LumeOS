@@ -307,16 +307,16 @@ mod tests {
         };
         let b = ident("B", None, "");
         let usb = session("x", "Unknown", "extend", "usb");
-        assert_eq!(paused(&[a.clone(), b.clone()], &[usb.clone()]).keys().collect::<Vec<_>>(), ["A"]);
+        assert_eq!(paused(&[a.clone(), b.clone()], std::slice::from_ref(&usb)).keys().collect::<Vec<_>>(), ["A"]);
         // Two with the reverse: no telling which; nothing paused.
         let b = Ident { reversed: true, ..b };
-        assert!(paused(&[a.clone(), b.clone()], &[usb.clone()]).is_empty());
+        assert!(paused(&[a.clone(), b], std::slice::from_ref(&usb)).is_empty());
         // Over Wi-Fi the reverse says nothing.
         let wifi = session("x", "Unknown", "extend", "wifi");
-        assert!(paused(&[a.clone()], &[wifi.clone()]).is_empty());
+        assert!(paused(std::slice::from_ref(&a), &[wifi]).is_empty());
         // Matched by name already: adb is not needed.
         let named = ident("N", None, "Tab-S7-Lite");
-        assert!(!needs_adb(&[named.clone()], &[session("x", "tab-s7-lite", "extend", "usb")]));
+        assert!(!needs_adb(std::slice::from_ref(&named), &[session("x", "tab-s7-lite", "extend", "usb")]));
         assert!(needs_adb(&[named], &[usb]));
     }
 
