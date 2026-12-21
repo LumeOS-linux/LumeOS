@@ -669,7 +669,13 @@ impl Dock {
 
     /// Whether the plate is heading for its hover size: the glass is wanted.
     fn on_to(&self, up: &Up) -> f32 {
-        if up.magnify && self.cfg.magnify && up.pointer.is_some() { 1.0 } else { 0.0 }
+        if up.magnify && self.glass_on() && up.pointer.is_some() { 1.0 } else { 0.0 }
+    }
+
+    /// The glass is on and grows something (a scale of 0 grows nothing: no
+    /// frames for it, R-F57x 4).
+    fn glass_on(&self) -> bool {
+        self.cfg.magnify && self.magnify_scale() > 0.0
     }
 
     /// Where lume-comp has to look for something to put glass behind. It finds
@@ -696,7 +702,7 @@ impl Dock {
     /// Where the glass is heading, icon by icon.
     fn glass_to(&self, up: &Up) -> Vec<f32> {
         let pinned = self.pinned();
-        if !self.cfg.magnify {
+        if !self.glass_on() {
             return vec![0.0; self.apps.len()];
         }
         match up.pointer.filter(|_| up.magnify) {
@@ -721,7 +727,7 @@ impl Dock {
     /// The dock is not at rest: its icons go where they are told, between
     /// pixels too. Rounded one by one they tremble.
     fn lively(&self, up: &Up) -> bool {
-        up.drag.is_some() || (up.magnify && self.cfg.magnify) || up.on > 0.0 || up.glass.iter().any(|g| *g > 0.0)
+        up.drag.is_some() || (up.magnify && self.glass_on()) || up.on > 0.0 || up.glass.iter().any(|g| *g > 0.0)
     }
 
     /// The icon under the pointer. With a menu open the whole layer takes the
