@@ -546,7 +546,9 @@ impl Glide {
     }
 }
 
-fn tracing() -> bool {
+/// Whether [`trace`] writes (`LUME_SCROLL_TRACE=1`): put a trace whose
+/// arguments cost something behind it.
+pub fn tracing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LUME_SCROLL_TRACE").is_some_and(|v| v == "1"))
 }

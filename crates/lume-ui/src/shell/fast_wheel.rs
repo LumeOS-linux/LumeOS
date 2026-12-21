@@ -28,7 +28,7 @@ use cosmic::iced::advanced::{
     Clipboard, InputMethod, Renderer as _, Shell, Widget, mouse, overlay, renderer,
 };
 use cosmic::iced::clipboard::dnd;
-use cosmic::iced::widget::scroll_motion::{self, Glide, trace};
+use cosmic::iced::widget::scroll_motion::{self, Glide, trace, tracing};
 use cosmic::iced::widget::scrollable::{self, AbsoluteOffset, Catalog as _, RelativeOffset};
 use cosmic::iced::{Background, Color, Event, Length, Point, Rectangle, Size, Vector, touch, window};
 
@@ -730,12 +730,14 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
         // Advance active wheel animation and autohide fade only on frame ticks.
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             let running = state.step_anim(*now, max_offset);
-            // The value: how long ago (ms) the redraw's `now` was taken.
-            trace(
-                "frame",
-                Instant::now().saturating_duration_since(*now).as_secs_f32() * 1000.0,
-                state.current_offset(max_offset),
-            );
+            if tracing() {
+                // The value: how long ago (ms) the redraw's `now` was taken.
+                trace(
+                    "frame",
+                    Instant::now().saturating_duration_since(*now).as_secs_f32() * 1000.0,
+                    state.current_offset(max_offset),
+                );
+            }
             if running {
                 shell.request_redraw();
             } else if max_offset > 0.0 && state.interaction.scrollbar_grabbed().is_none() {
@@ -1018,9 +1020,11 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
                             // `[scroll]` of tuning.toml, if it changed since.
                             scroll::refresh_feel();
                             let now = scroll_motion::event_now();
-                            match *delta {
-                                mouse::ScrollDelta::Lines { y, .. } => trace("lines", y, state.current_offset(max_offset)),
-                                mouse::ScrollDelta::Pixels { y, .. } => trace("px", y, state.current_offset(max_offset)),
+                            if tracing() {
+                                match *delta {
+                                    mouse::ScrollDelta::Lines { y, .. } => trace("lines", y, state.current_offset(max_offset)),
+                                    mouse::ScrollDelta::Pixels { y, .. } => trace("px", y, state.current_offset(max_offset)),
+                                }
                             }
                             match *delta {
                                 mouse::ScrollDelta::Lines { y, .. } if y != 0.0 => {
