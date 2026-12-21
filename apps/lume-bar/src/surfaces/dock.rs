@@ -329,6 +329,9 @@ pub struct Dock {
     universal: lume_shell_core::universal::Config,
     /// Each monitor's width and height, as the host last gave them.
     widths: RefCell<HashMap<String, f32>>,
+    /// The name bubble's arrows drawn so far, by way and colours: built once,
+    /// not on every frame under the pointer.
+    arrows: RefCell<Vec<(glyphs::Toward, [u32; 8], svg::Handle)>>,
     heights: RefCell<HashMap<String, f32>>,
     up: Option<Up>,
     favorites: Vec<String>,
@@ -458,7 +461,8 @@ impl Dock {
         PAD_TOP + self.icon_size() + DOT_ROOM
     }
 
-    /// The plate's corners: well rounded, 0.42 of its height (style A).
+    /// The plate's corners: a third of its height, the circle closest to the
+    /// reference's continuous corner (PLATE_ROUND).
     fn plate_radius(&self) -> f32 {
         (PLATE_ROUND * self.plate_h()).round()
     }
@@ -701,29 +705,83 @@ impl Dock {
     /// the other: the region changes twice in a hover, never per frame. The
     /// slide is the compositor's and moves it along with the layer.
     fn glass_region(&self, up: &Up) -> Vec<Rectangle> {
-        let settled = (up.on - self.on_to(up)).abs() < 0.002;
-        let l = if settled { self.layout_now(up) } else { self.layout(&up.output, None) };
-        let mut rects = super::overlay::rounded_blur_rects(self.glass_plate_rect(&up.output, &l), self.plate_radius());
-        // The menu or the peek card over an icon, once still: the peek
-        // card glides between icons and fades, and gets its glass when it stops.
-        if let Some((app, centre)) = up.menu.as_ref().and_then(|(key, c)| Some((self.app(key)?, *c))) {
-            let card = self.menu_rect(&up.output, app, centre);
-            rects.extend(super::overlay::rounded_blur_rects(card, lume_ui::tokens::menu::CARD_RADIUS));
-        } else if up.peek_closing.is_none()
-            && !up.peek_axis.running()
-            && up.peek_anim.value() > 0.35
-            && let Some((_, _, _, card)) = self.peek(up)
-        {
-            rects.extend(super::overlay::rounded_blur_rects(card, 16.0));
+        let (x, width, card) = self.glass_parts(up);
+        let mut rects = super::overlay::rounded_blur_rects(self.glass_plate_rect(&up.output, x, width), self.plate_radius());
+        if let Some((card, radius)) = card {
+            rects.extend(super::overlay::rounded_blur_rects(card, radius));
         }
         rects
     }
 
-    /// Where the plate of `l` is in the layer, in whole pixels inside it
-    /// (rounded_blur_rects keeps the glass a little further in).
-    fn glass_plate_rect(&self, output: &str, l: &Layout) -> Rectangle {
-        let from = l.x.ceil();
-        let len = ((l.x + l.width).floor() - from).max(1.0);
+    /// What [`Dock::glass_region`] is made of: the plate's `(x, width)` where
+    /// it settles (at rest while it changes), and the menu or a still peek
+    /// card with its corners. The peek card glides between icons and fades:
+    /// it gets its glass when it stops. Nothing allocated but for a peek.
+    fn glass_parts(&self, up: &Up) -> (f32, f32, Option<(Rectangle, f32)>) {
+        let to = self.on_to(up);
+        let on = if (up.on - to).abs() < 0.002 { to } else { 0.0 };
+        let (x, width) = core::plate_span(
+            &self.groups(),
+            self.axis_len(&up.output),
+            self.icon_size(),
+            self.magnify_scale(),
+            self.pixels(&up.output),
+            on,
+        );
+        let card = if let Some((app, centre)) = up.menu.as_ref().and_then(|(key, c)| Some((self.app(key)?, *c))) {
+            Some((self.menu_rect(&up.output, app, centre), lume_ui::tokens::menu::CARD_RADIUS))
+        } else if up.peek_closing.is_none() && !up.peek_axis.running() && up.peek_anim.value() > 0.35 {
+            self.peek(up).map(|(_, _, _, card)| (card, 16.0))
+        } else {
+            None
+        };
+        (x, width, card)
+    }
+
+    /// What [`Overlay::blur_region`] depends on, hashed: equal keys, the same
+    /// region, so the sync neither builds nor sends it again.
+    fn glass_key(&self, up: Option<&Up>) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let bits = |h: &mut std::collections::hash_map::DefaultHasher, v: &[f32]| v.iter().for_each(|v| v.to_bits().hash(h));
+        match up {
+            None => 0u8.hash(&mut h),
+            Some(up) if !motion::is_supported() && (up.hiding || up.slide.value() <= 0.85) => 1u8.hash(&mut h),
+            Some(up) => {
+                2u8.hash(&mut h);
+                let (x, width, card) = self.glass_parts(up);
+                (self.position(&up.output) as u8).hash(&mut h);
+                let (layer_h, layer_w) = (self.layer_h(), self.sidebar_layer_w(&up.output));
+                bits(&mut h, &[x, width, self.plate_h(), self.plate_radius(), layer_h, layer_w]);
+                if let Some((c, r)) = card {
+                    bits(&mut h, &[c.x, c.y, c.width, c.height, r]);
+                }
+            }
+        }
+        h.finish()
+    }
+
+    /// The name bubble's arrow toward `to` in these colours, drawn once.
+    fn arrow(&self, to: glyphs::Toward, fill: Color, edge: Color) -> svg::Handle {
+        let key = [fill.r, fill.g, fill.b, fill.a, edge.r, edge.g, edge.b, edge.a].map(f32::to_bits);
+        let mut arrows = self.arrows.borrow_mut();
+        if let Some((_, _, h)) = arrows.iter().find(|(t, k, _)| *t == to && *k == key) {
+            return h.clone();
+        }
+        // A new look (light, dark, accent): the old ones go.
+        if arrows.len() >= 6 {
+            arrows.clear();
+        }
+        let h = glyphs::bubble_arrow(to, ARROW_LONG, ARROW_DEEP, fill, edge);
+        arrows.push((to, key, h.clone()));
+        h
+    }
+
+    /// Where the plate `(x, width)` is in the layer, in whole pixels inside
+    /// it (rounded_blur_rects keeps the glass a little further in).
+    fn glass_plate_rect(&self, output: &str, x: f32, width: f32) -> Rectangle {
+        let from = x.ceil();
+        let len = ((x + width).floor() - from).max(1.0);
         let plate_h = self.plate_h();
         match self.position(output) {
             core::DockPosition::Bottom => {
@@ -1406,6 +1464,10 @@ impl Overlay for Dock {
             return Some(Vec::new());
         }
         Some(self.glass_region(up))
+    }
+
+    fn blur_key(&self, output: &str) -> Option<u64> {
+        Some(self.glass_key(self.up.as_ref().filter(|u| u.output == output)))
     }
 
     fn on_services(&mut self, changed: &'static str, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
@@ -2180,7 +2242,7 @@ impl Dock {
             }
         };
         let plate_fill = cosmic::iced::Background::Gradient(cosmic::iced::Gradient::Linear(
-            m.tint.iter().fold(cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(light_from)), |g, &(at, c)| {
+            m.tint().iter().fold(cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(light_from)), |g, &(at, c)| {
                 g.add_stop(at, c)
             }),
         ));
@@ -2363,7 +2425,7 @@ impl Dock {
                     glyphs::Toward::Down => (ARROW_LONG, ARROW_DEEP),
                     glyphs::Toward::Left | glyphs::Toward::Right => (ARROW_DEEP, ARROW_LONG),
                 };
-                svg(glyphs::bubble_arrow(to, ARROW_LONG, ARROW_DEEP, bg, edge)).width(w).height(h)
+                svg(self.arrow(to, bg, edge)).width(w).height(h)
             };
             // The bubble sets the size; the arrow lies 1 px over its edge.
             let bubble = |to: glyphs::Toward| -> Element<'a, Msg> {
@@ -2761,7 +2823,8 @@ impl Dock {
                 .width(size)
                 .height(size)
                 .content_fit(ContentFit::Contain)
-                .border_radius([radius; 4])
+                // The places are their drawing to its edges (draw_loose): no corner to round.
+                .border_radius([if core::is_place(&app.key) { 0.0 } else { radius }; 4])
                 .opacity(opacity)
                 .into(),
             Some(None) => {
@@ -2913,8 +2976,10 @@ fn fit_loose(src: &::image::RgbaImage, px: u32) -> ::image::RgbaImage {
 /// Exact rendered height of `menu(app, ..)` for vertical clamping in sidebar mode.
 /// [`Dock::groups`] of a row of apps: the places come last.
 fn groups_of(apps: &[App]) -> [usize; 3] {
+    // A place is never pinned: one pinned by hand in settings.json counts
+    // with the places, not twice.
     let places = apps.iter().filter(|a| core::is_place(&a.key)).count();
-    let pinned = apps.iter().filter(|a| a.pinned).count();
+    let pinned = apps.iter().filter(|a| a.pinned && !core::is_place(&a.key)).count();
     [pinned, apps.len() - pinned - places, places]
 }
 
@@ -2922,8 +2987,10 @@ fn groups_of(apps: &[App]) -> [usize; 3] {
 /// to Shell transparency in Settings), the rest are hairlines over it.
 #[derive(Debug, Clone, PartialEq)]
 struct Material {
-    /// The tint from the side away from the edge to the edge.
-    tint: Vec<(f32, Color)>,
+    /// The tint from the side away from the edge to the edge: its first
+    /// `stops` (iced's gradient holds eight), with no allocation per frame.
+    tint: [(f32, Color); 8],
+    stops: usize,
     rim: Color,
     /// Along the side away from the edge, inside the rim (none in light).
     highlight: Color,
@@ -2949,6 +3016,10 @@ const LIGHT_TINT: [(f32, f32); 8] = [
 ];
 
 impl Material {
+    fn tint(&self) -> &[(f32, Color)] {
+        &self.tint[..self.stops]
+    }
+
     fn of(look: &Look, alpha: f32) -> Material {
         use lume_ui::palette::over;
         let white = |a: f32| Color { a, ..Color::WHITE };
@@ -2957,11 +3028,16 @@ impl Material {
         if look.dark {
             let panel = look.panel;
             Material {
-                tint: vec![
-                    (0.0, with(over(panel, Color::WHITE, 0.12))),
-                    (0.45, with(panel)),
-                    (1.0, with(over(panel, Color::BLACK, 0.10))),
-                ],
+                tint: {
+                    let mut tint = [(1.0, Color::TRANSPARENT); 8];
+                    tint[..3].copy_from_slice(&[
+                        (0.0, with(over(panel, Color::WHITE, 0.12))),
+                        (0.45, with(panel)),
+                        (1.0, with(over(panel, Color::BLACK, 0.10))),
+                    ]);
+                    tint
+                },
+                stops: 3,
                 rim: white(0.18),
                 highlight: white(0.22),
                 shadow: black(0.30),
@@ -2971,13 +3047,11 @@ impl Material {
             }
         } else {
             Material {
-                tint: LIGHT_TINT
-                    .iter()
-                    .map(|&(at, grey)| {
-                        let g = grey / 255.0;
-                        (at, Color::from_rgba(g, g, g, alpha))
-                    })
-                    .collect(),
+                tint: LIGHT_TINT.map(|(at, grey)| {
+                    let g = grey / 255.0;
+                    (at, Color::from_rgba(g, g, g, alpha))
+                }),
+                stops: LIGHT_TINT.len(),
                 rim: white(0.25),
                 highlight: white(0.0),
                 shadow: black(0.10),
@@ -3617,10 +3691,11 @@ mod tests {
                 let look = Look::new(dark, Color::from_rgb(0.24, 0.52, 0.75), shell);
                 for alpha in [core::TRANSPARENCY_MIN, core::TRANSPARENCY_DEFAULT, 1.0] {
                     let m = Material::of(&look, alpha);
-                    assert!(m.tint.len() <= 8 && m.tint.len() >= 2);
-                    assert!(m.tint.iter().all(|(_, c)| c.a == alpha), "dark {dark}, shell {shell}, alpha {alpha}");
-                    assert!(m.tint.windows(2).all(|w| w[0].0 < w[1].0));
-                    assert_eq!((m.tint[0].0, m.tint[m.tint.len() - 1].0), (0.0, 1.0));
+                    let tint = m.tint();
+                    assert!(tint.len() <= 8 && tint.len() >= 2);
+                    assert!(tint.iter().all(|(_, c)| c.a == alpha), "dark {dark}, shell {shell}, alpha {alpha}");
+                    assert!(tint.windows(2).all(|w| w[0].0 < w[1].0));
+                    assert_eq!((tint[0].0, tint[tint.len() - 1].0), (0.0, 1.0));
                 }
             }
         }
@@ -3663,6 +3738,8 @@ mod tests {
             .collect();
         let mut up = Up::new("DP-1".into(), Glide::still(1.0));
         let rest = dock.glass_region(&up);
+        let rest_key = dock.glass_key(Some(&up));
+        assert_ne!(rest_key, dock.glass_key(None));
         let ends = |r: &[Rectangle]| {
             let x0 = r.iter().map(|r| r.x).fold(f32::MAX, f32::min);
             (x0, r.iter().map(|r| r.x + r.width).fold(f32::MIN, f32::max) - x0)
@@ -3680,12 +3757,53 @@ mod tests {
             for on in [0.0, 0.3, 0.9, 0.99] {
                 up.on = on;
                 assert_eq!(dock.glass_region(&up), rest, "growing, on {on}");
+                assert_eq!(dock.glass_key(Some(&up)), rest_key, "growing, on {on}: nothing sent");
             }
             up.on = 1.0;
             let now = dock.glass_region(&up);
             assert!(ends(&now).1 > w, "wider under the pointer");
             assert_eq!(*hover.get_or_insert(now.clone()), now, "one region along the plate");
         }
+        let hover = hover.unwrap();
+        let key = |up: &Up| dock.glass_key(Some(up));
+        let settled = key(&up);
+        up.pointer = Some(Point::new(560.0, 1000.0));
+        up.glass = dock.glass_to(&up);
+        assert_eq!(key(&up), settled, "the pointer along the plate: the same key, the region not built again");
+
+        // Out: the rest one at once, while the plate shrinks back.
+        up.pointer = None;
+        for on in [0.99, 0.5, 0.01, 0.0] {
+            up.on = on;
+            assert_eq!(dock.glass_region(&up), rest, "shrinking, on {on}");
+        }
+        assert_ne!(key(&up), settled);
+        assert_eq!(key(&up), rest_key, "back at rest: the rest key");
+
+        // A menu over an icon: its card has glass too, the plate keeps its own.
+        up.menu = Some(("app2".into(), 600.0));
+        let with_menu = dock.glass_region(&up);
+        let card = dock.menu_rect(&up.output, &dock.apps[2], 600.0);
+        assert!(with_menu.starts_with(&rest) && with_menu.len() > rest.len());
+        let (cx, cw) = ends(&with_menu[rest.len()..]);
+        assert!(cx >= card.x && cx + cw <= card.x + card.width, "inside the menu's card");
+        assert_ne!(dock.glass_region(&up), hover);
+    }
+
+    /// A place pinned by hand in settings.json is still a place: counted once.
+    #[test]
+    fn a_place_pinned_by_hand_is_counted_once() {
+        let app = |key: &str, pinned: bool| App {
+            key: key.into(),
+            class: key.into(),
+            name: key.into(),
+            entry: None,
+            windows: Vec::new(),
+            pinned,
+        };
+        let mut apps = vec![app("firefox", true), app(core::TRASH_KEY, true)];
+        apps.extend(core::places(false).into_iter().filter(|p| p.key != core::TRASH_KEY));
+        assert_eq!(groups_of(&apps), [1, 0, 2]);
     }
 
     #[test]

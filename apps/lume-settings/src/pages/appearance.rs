@@ -331,6 +331,32 @@ fn index_of(list: &[String], v: &str) -> Option<usize> {
 }
 
 impl Page {
+    /// Writes the Dock transparency slider let go (a transparency, in %) as the plate's opacity,
+    /// at least dock::TRANSPARENCY_MIN, if it changed. Whether it wrote.
+    fn write_dock_transparency(&mut self, ctx: &mut Ctx) -> bool {
+        let Some(v) = self.dock_transparency.take() else { return false };
+        let opacity =
+            ((1.0 - f64::from(v) / 100.0).clamp(f64::from(dock::TRANSPARENCY_MIN), 1.0) * 100.0).round() / 100.0;
+        let now = dock::DockConfig::from_store(&ctx.store).transparency;
+        let changed = (opacity - f64::from(now)).abs() > 0.001;
+        if changed {
+            ctx.set("dock_transparency", json!(opacity));
+        }
+        changed
+    }
+
+    /// Writes the Dock blur slider let go (1 to dock::BLUR_STRENGTH_MAX), if it changed. Whether
+    /// it wrote.
+    fn write_dock_blur(&mut self, ctx: &mut Ctx) -> bool {
+        let Some(v) = self.dock_blur.take() else { return false };
+        let level = v.round().clamp(1.0, f32::from(dock::BLUR_STRENGTH_MAX)) as i64;
+        let changed = level != i64::from(dock::DockConfig::from_store(&ctx.store).blur_strength);
+        if changed {
+            ctx.set("dock_blur_strength", json!(level));
+        }
+        changed
+    }
+
     pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
         let page = Page {
             sys: System { dark: ctx.look.dark, cursor_size: 24, ..Default::default() },
@@ -429,22 +455,27 @@ impl Page {
                     self.blur_level = Some(v);
                 }
             }
-            Msg::DockTransparency(v) => self.dock_transparency = Some(v),
-            Msg::DockTransparencyDone => {
-                if let Some(v) = self.dock_transparency.take() {
-                    let opacity = ((1.0 - f64::from(v) / 100.0).clamp(f64::from(dock::TRANSPARENCY_MIN), 1.0) * 100.0).round() / 100.0;
-                    if (opacity - ctx.store.f64("dock_transparency", f64::from(dock::TRANSPARENCY_DEFAULT))).abs() > 0.001 {
-                        ctx.set("dock_transparency", json!(opacity));
-                    }
+            Msg::DockTransparency(v) => {
+                if !BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp() {
+                    self.dock_transparency = Some(v);
                 }
             }
-            Msg::DockBlur(v) => self.dock_blur = Some(v),
+            Msg::DockTransparencyDone => {
+                if !BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp() {
+                    self.write_dock_transparency(ctx);
+                }
+            }
+            Msg::DockBlur(v) => {
+                if !BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp() {
+                    self.dock_blur = Some(v);
+                }
+            }
             Msg::DockBlurDone => {
-                if let Some(v) = self.dock_blur.take() {
-                    let level = v.round().clamp(1.0, f32::from(dock::BLUR_STRENGTH_MAX)) as i64;
-                    if level != ctx.store.i64("dock_blur_strength", i64::from(dock::BLUR_STRENGTH_DEFAULT)) {
-                        ctx.set("dock_blur_strength", json!(level));
-                    }
+                if (!BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp()) && self.write_dock_blur(ctx) {
+                    // lume-comp reads it from settings.json at most four times a second, while
+                    // drawing: told now (the same SetBlur), the Dock shows it at once.
+                    let enabled = ctx.store.bool("blur_enabled", hypr::is_lume_comp());
+                    return send_lume_action(lume_wm::WmAction::SetBlur { enabled });
                 }
             }
             Msg::BlurLevelDone => {
@@ -996,6 +1027,69 @@ fn write_cosmic_icon_theme(theme: &str) {
 #[cfg(test)]
 mod tests {
     use super::{InterfaceGSettings, parse_interface_gsettings, px_to_pt, ron_quote, text_size_label};
+
+    mod dock_exception {
+        use super::super::{Ctx, Page, dock};
+        use crate::look::Look;
+        use cosmic::iced::Color;
+        use lume_settings_core::store::Store;
+
+        fn page_and_ctx(json: &str) -> (Page, Ctx, std::path::PathBuf) {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let dir = std::env::temp_dir().join(format!("lume-settings-appearance-dock-{nanos}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("settings.json");
+            std::fs::write(&path, json).unwrap();
+            let ctx = Ctx {
+                store: Store::open(&path),
+                look: Look::new(false, Color::from_rgb8(0x3E, 0x86, 0xBE)),
+                goto: None,
+                page_scroll: crate::pages::PageScroll::default(),
+            };
+            let (page, _) = Page::new(&ctx);
+            (page, ctx, dir)
+        }
+
+        /// The Dock transparency slider (a transparency, in %) is written as the plate's opacity,
+        /// never under the floor, and only when it changes.
+        #[test]
+        fn the_dock_transparency_is_written_as_an_opacity_with_its_floor() {
+            let (mut page, mut ctx, dir) = page_and_ctx("{}");
+            assert!(!page.write_dock_transparency(&mut ctx), "nothing let go, nothing written");
+            page.dock_transparency = Some(67.0);
+            assert!(page.write_dock_transparency(&mut ctx));
+            assert_eq!(ctx.store.f64("dock_transparency", 0.0), 0.33);
+            page.dock_transparency = Some(67.0);
+            assert!(!page.write_dock_transparency(&mut ctx), "the same: not written again");
+            page.dock_transparency = Some(100.0);
+            assert!(page.write_dock_transparency(&mut ctx));
+            assert_eq!(ctx.store.f64("dock_transparency", 0.0), (f64::from(dock::TRANSPARENCY_MIN) * 100.0).round() / 100.0);
+            page.dock_transparency = Some(0.0);
+            assert!(page.write_dock_transparency(&mut ctx));
+            assert_eq!(ctx.store.f64("dock_transparency", 0.0), 1.0);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        /// The Dock blur slider is written as one of the steps lume-comp has, only when it changes
+        /// (and then Settings tells lume-comp).
+        #[test]
+        fn the_dock_blur_is_written_in_its_steps() {
+            let (mut page, mut ctx, dir) = page_and_ctx("{}");
+            page.dock_blur = Some(f32::from(dock::BLUR_STRENGTH_DEFAULT));
+            assert!(!page.write_dock_blur(&mut ctx), "the default: nothing to write");
+            page.dock_blur = Some(4.4);
+            assert!(page.write_dock_blur(&mut ctx));
+            assert_eq!(ctx.store.i64("dock_blur_strength", 0), 4);
+            page.dock_blur = Some(99.0);
+            assert!(page.write_dock_blur(&mut ctx));
+            assert_eq!(ctx.store.i64("dock_blur_strength", 0), i64::from(dock::BLUR_STRENGTH_MAX));
+            page.dock_blur = Some(-3.0);
+            assert!(page.write_dock_blur(&mut ctx));
+            assert_eq!(ctx.store.i64("dock_blur_strength", 0), 1);
+            assert!(page.dock_blur.is_none(), "taken once written");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
     #[test]
     fn parse_interface_gsettings_reads_all_fields_and_defaults() {

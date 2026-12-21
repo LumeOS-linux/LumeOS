@@ -309,7 +309,7 @@ pub struct DockConfig {
     /// Show the built-in Launchpad (all-apps horizontal grid) icon in the Dock.
     pub show_launchpad: bool,
     /// How opaque the plate is: the Dock's exception to Shell transparency
-    /// (Settings > Window Decorations), clearer than the rest of the shell,
+    /// (Settings > Appearance, under it), clearer than the rest of the shell,
     /// as the owner's macOS reference (21/12).
     pub transparency: f32,
     /// How strong the glass behind the plate is, in the compositor's steps:
@@ -1043,6 +1043,30 @@ pub fn layout_groups(
     Layout { x, width, icon, slots, separators }
 }
 
+/// Where the plate of [`layout_groups`] is, `(x, width)`, without laying
+/// out its icons: the glass moves none of it, only `on` does. Nothing
+/// allocated, for what is asked on every frame under the pointer.
+pub fn plate_span(groups: &[usize], room: f32, icon: f32, magnify: f32, px: f32, on: f32) -> (f32, f32) {
+    let n: usize = groups.iter().sum();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let seps = groups.iter().filter(|&&g| g > 0).count().saturating_sub(1) as f32;
+    let fixed = PAD_X * 2.0 + GAP * (n - 1) as f32 + SEPARATOR * seps;
+    let icon = icon.min(((room - 32.0 - fixed) / n as f32).floor()).max(16.0);
+    let whole = |x: f32| (x * px).round() / px;
+    let width = fixed + icon * n as f32;
+    let left = whole((room - width) / 2.0);
+    let on = on.clamp(0.0, 1.0);
+    let wider = if on > 0.0 {
+        let free = ((room - width).max(0.0) * px / 2.0).floor() * 2.0 / px;
+        hover_room(n, icon, magnify.max(0.0), px).min(free) * on
+    } else {
+        0.0
+    };
+    (left - wider / 2.0, width + wider)
+}
+
 /// How much wider the plate is with the pointer on the dock: what the glass
 /// grows at most, its middle over an icon or a gap (where its sum peaks), in
 /// whole pixels on each side.
@@ -1144,6 +1168,58 @@ pub fn moved(keys: &[String], from: usize, to: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// [`plate_span`] is where [`layout_groups`] puts the plate, whatever the
+    /// glass, the groups, the room, the scale or the way in.
+    #[test]
+    fn the_plate_span_is_the_layouts_plate() {
+        for groups in [[10, 2, 2], [10, 0, 2], [3, 0, 0], [0, 4, 0], [30, 10, 2]] {
+            for (room, px) in [(1280.0, 1.0), (2560.0, 1.5), (1707.0, 1.125), (600.0, 2.0)] {
+                for on in [0.0, 0.3, 1.0] {
+                    for x in [0.25, 0.5, 0.9] {
+                        let open = glass_groups(&groups, room, 38.0, room * x);
+                        let l = layout_groups(&groups, room, 38.0, 0.35, px, Some((on, &open)));
+                        let (sx, sw) = plate_span(&groups, room, 38.0, 0.35, px, on);
+                        assert!((l.x - sx).abs() < 1e-3 && (l.width - sw).abs() < 1e-3, "{groups:?} {room} {px} {on}");
+                    }
+                }
+            }
+        }
+        assert_eq!(plate_span(&[0, 0, 0], 1280.0, 38.0, 0.35, 1.0, 1.0), (0.0, 0.0));
+    }
+
+    fn config_of(json: &str) -> DockConfig {
+        let path = std::env::temp_dir().join(format!(
+            "lume-dock-config-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::write(&path, json).unwrap();
+        let cfg = DockConfig::read_at(&path);
+        std::fs::remove_file(&path).unwrap();
+        cfg
+    }
+
+    /// The Dock's exception: its defaults (the owner's macOS reference),
+    /// the floor of its transparency, the compositor's steps for its blur,
+    /// and a bad file or a wrong type leaves the defaults.
+    #[test]
+    fn the_docks_transparency_and_blur_are_what_settings_allow() {
+        let d = DockConfig::default();
+        assert_eq!((d.transparency, d.blur_strength), (TRANSPARENCY_DEFAULT, BLUR_STRENGTH_DEFAULT));
+        assert_eq!((TRANSPARENCY_DEFAULT, BLUR_STRENGTH_DEFAULT), (0.335, 2));
+        let both = |json: &str| {
+            let c = config_of(json);
+            (c.transparency, c.blur_strength)
+        };
+        assert_eq!(both("{}"), (0.335, 2));
+        assert_eq!(both(r#"{"dock_transparency":0.5,"dock_blur_strength":4}"#), (0.5, 4));
+        assert_eq!(both(r#"{"dock_transparency":0.05,"dock_blur_strength":0}"#), (TRANSPARENCY_MIN, 1));
+        assert_eq!(both(r#"{"dock_transparency":3,"dock_blur_strength":99}"#), (1.0, BLUR_STRENGTH_MAX));
+        assert_eq!(both(r#"{"dock_transparency":-1,"dock_blur_strength":-7}"#), (TRANSPARENCY_MIN, 1));
+        assert_eq!(both(r#"{"dock_transparency":"clear","dock_blur_strength":[2]}"#), (0.335, 2));
+        assert_eq!(both("{ not json"), (0.335, 2));
+    }
     use super::*;
 
     /// A 1920 x 1200 display at (1920, 0), its desktop 2, the Dock's plate at

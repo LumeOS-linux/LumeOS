@@ -247,6 +247,12 @@ pub enum Toward {
 /// tip, filled like the bubble and edged on its two slanted sides only: the
 /// base lies over the bubble's own edge and hides it there.
 pub fn bubble_arrow(to: Toward, long: f32, deep: f32, fill: Color, edge: Color) -> svg::Handle {
+    let (w, h, body) = bubble_arrow_svg(to, long, deep, fill, edge);
+    handle(body, w, h)
+}
+
+/// [`bubble_arrow`]'s drawing: its size and its SVG body.
+fn bubble_arrow_svg(to: Toward, long: f32, deep: f32, fill: Color, edge: Color) -> (f32, f32, String) {
     let (f, e) = (hex(fill), hex(edge));
     let (fa, ea) = (fill.a, edge.a);
     let (w, h, area, sides) = match to {
@@ -272,5 +278,33 @@ pub fn bubble_arrow(to: Toward, long: f32, deep: f32, fill: Color, edge: Color) 
     let body = format!(
         r#"<path d="{area}" fill="{f}" fill-opacity="{fa}"/><path d="{sides}" fill="none" stroke="{e}" stroke-opacity="{ea}" stroke-width="1" stroke-linejoin="round"/>"#
     );
-    handle(body, w, h)
+    (w, h, body)
+}
+
+#[cfg(test)]
+mod bubble_arrow_tests {
+    use super::{Color, Toward, bubble_arrow_svg};
+
+    /// The arrow is as long across its base as asked and as deep to its tip,
+    /// pointing the way asked, in the bubble's colours; its edge runs along
+    /// the two slanted sides only, never across the base it shares with the
+    /// bubble.
+    #[test]
+    fn the_arrow_points_the_way_asked_with_no_edge_on_its_base() {
+        let (fill, edge) = (Color::from_rgb8(0xEC, 0xEC, 0xEE), Color::from_rgba8(0, 0, 0, 0.25));
+        let (w, h, body) = bubble_arrow_svg(Toward::Down, 12.0, 6.0, fill, edge);
+        assert_eq!((w, h), (12.0, 6.0));
+        assert!(body.contains(r#"d="M0 0 L12 0 L6 6 Z""#), "{body}");
+        assert!(body.contains(r#"d="M0.5 0 L6 5.5 L11.5 0""#), "the edge: two sides, open at the base: {body}");
+        assert!(body.contains(r##"fill="#ececee""##) && body.contains(r#"stroke-opacity="0.25""#), "{body}");
+        for to in [Toward::Left, Toward::Right] {
+            let (w, h, body) = bubble_arrow_svg(to, 12.0, 6.0, fill, edge);
+            assert_eq!((w, h), (6.0, 12.0), "{to:?}");
+            assert_eq!(body.matches(" Z").count(), 1, "only the area is closed: {body}");
+        }
+        let (_, _, left) = bubble_arrow_svg(Toward::Left, 12.0, 6.0, fill, edge);
+        assert!(left.contains("L0 6 Z"), "its tip at the left: {left}");
+        let (_, _, right) = bubble_arrow_svg(Toward::Right, 12.0, 6.0, fill, edge);
+        assert!(right.contains("L6 6 Z"), "its tip at the right: {right}");
+    }
 }
