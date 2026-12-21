@@ -11,7 +11,11 @@
 //! The older file had one link per device, in the device's own `output`,
 //! `edge`, `start` and `end`: it is read as that one link, and the first link
 //! is still written there too while a `lumed` that knows no `links` may read
-//! the file.
+//! the file. When those fields differ from the first link, a Settings that
+//! knows no `links` moved the device: they win over the first link.
+//!
+//! One side of a device faces one link: a second link of a device on an
+//! edge of the same name (the same side of it faces both) is left out.
 
 use std::path::{Path, PathBuf};
 
@@ -179,7 +183,19 @@ struct RawDevice {
 impl From<RawDevice> for Device {
     fn from(r: RawDevice) -> Self {
         let links = match r.links {
-            Some(links) => links,
+            // Moved by a Settings that knows no `links`: that wins.
+            Some(mut links) => {
+                if let Some(first) = links.first_mut()
+                    && !(r.output.is_empty() && r.edge.is_empty())
+                    && (first.output != r.output || first.edge != r.edge || first.start != r.start || first.end != r.end)
+                {
+                    first.output = r.output;
+                    first.edge = r.edge;
+                    first.start = r.start;
+                    first.end = r.end;
+                }
+                links
+            }
             None if r.output.is_empty() && r.edge.is_empty() => Vec::new(),
             None => vec![Link {
                 output: r.output,
@@ -305,7 +321,8 @@ impl Config {
 
     /// The links that cross, with their devices, as `lume-universal` takes
     /// them: in file order, a link overlapping an earlier one (of any
-    /// device) is left out, and so is any past the [`MAX_LINKS`]th.
+    /// device) is left out, and so is one on the same side as an earlier
+    /// one of its device, and any past the [`MAX_LINKS`]th.
     pub fn crossing(&self) -> Vec<(&Device, &Link)> {
         let mut out: Vec<(&Device, &Link)> = Vec::new();
         for d in self.devices.iter().take(250) {
@@ -316,7 +333,10 @@ impl Config {
                 if out.len() >= MAX_LINKS {
                     return out;
                 }
-                if !l.valid() || out.iter().any(|(_, o)| o.overlaps(l)) {
+                if !l.valid()
+                    || out.iter().any(|(_, o)| o.overlaps(l))
+                    || out.iter().any(|(od, o)| od.serial == d.serial && o.edge() == l.edge())
+                {
                     continue;
                 }
                 out.push((d, l));
@@ -420,6 +440,9 @@ pub enum Refusal {
     NoOutput,
     /// Already [`MAX_LINKS`] links cross, of all the devices together.
     TooMany,
+    /// The device has another link on an edge of that name: the same side
+    /// of the device would face both.
+    SameSide,
 }
 
 /// Checks link `idx` of `dev` against the layout, the links of the other
@@ -455,6 +478,9 @@ pub fn check_link(cfg: &Config, dev: &Device, idx: usize, monitors: &[Monitor]) 
     }
     if dev.links.iter().enumerate().any(|(j, l)| j != idx && l.overlaps(link)) {
         return Err(Refusal::Taken(dev.serial.clone()));
+    }
+    if dev.links.iter().enumerate().any(|(j, l)| j != idx && l.valid() && l.edge() == Some(edge)) {
+        return Err(Refusal::SameSide);
     }
     let before = rivals.flat_map(|o| &o.links).filter(|l| l.valid()).count()
         + dev.links.iter().take(idx).filter(|l| l.valid()).count();
@@ -820,12 +846,12 @@ mod tests {
     #[test]
     fn links_are_read_and_the_first_is_mirrored_for_an_older_lumed() {
         let raw = r#"{"devices":[{"serial":"T","name":"Tab-S7-Lite","peer":"tab","ui":{"x":3},
-            "output":"stale","edge":"top",
+            "output":"eDP-1","edge":"bottom","start":10,"end":60,
             "links":[{"output":"eDP-1","edge":"bottom","start":10,"end":60,"resist":30},
                      {"output":"DP-2","edge":"left"}]}],"future":1}"#;
         let cfg: Config = serde_json::from_str(raw).unwrap();
         let d = &cfg.devices[0];
-        // With `links`, the device's own fields are ignored.
+        // With `links`, the device's own fields mirror the first.
         assert_eq!(d.links.len(), 2);
         assert_eq!((d.links[0].output.as_str(), d.links[0].edge()), ("eDP-1", Some(Edge::Bottom)));
         assert_eq!(d.links[0].rest.get("resist"), Some(&serde_json::json!(30)));
@@ -846,6 +872,41 @@ mod tests {
         let legacy_empty: Device = serde_json::from_str(r#"{"serial":"X","output":"","edge":""}"#).unwrap();
         assert!(legacy_empty.links.is_empty());
         assert_eq!(Device::new("X", "", "DP-1", Edge::Left, 0.0, 100.0).peer(), None);
+    }
+
+    // R-F61 M2: a Settings that knows no `links` moves the device in its own
+    // fields and leaves `links` as it was: the move wins over the first link.
+    #[test]
+    fn a_move_by_an_older_settings_wins_over_the_first_link() {
+        let raw = r#"{"devices":[{"serial":"T","output":"HDMI-A-1","edge":"top","start":10,
+            "links":[{"output":"eDP-1","edge":"bottom","resist":30},{"output":"DP-2","edge":"left"}]},
+            {"serial":"S","links":[{"output":"DP-2","edge":"right"}]}]}"#;
+        let cfg: Config = serde_json::from_str(raw).unwrap();
+        let l = &cfg.devices[0].links;
+        assert_eq!((l[0].output.as_str(), l[0].edge(), l[0].stretch()), ("HDMI-A-1", Some(Edge::Top), Some((0.1, 1.0))));
+        assert_eq!(l[0].rest.get("resist"), Some(&serde_json::json!(30)), "the rest of the link stays");
+        assert_eq!(l[1].output, "DP-2");
+        // No own fields: `links` as they are.
+        assert_eq!(cfg.devices[1].links[0].output, "DP-2");
+        // Written back, it reads the same.
+        let back: Config = serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        assert_eq!(back, cfg);
+    }
+
+    // R-F61: one side of a device faces one link.
+    #[test]
+    fn a_second_link_on_the_same_side_is_refused() {
+        let ms = gr08();
+        let cfg = two_devices_two_links_each();
+        // The Tab is below eDP-1: below DP-2 too would be its top side
+        // again.
+        let mut tab = cfg.devices[0].clone();
+        tab.place(2, "DP-2", Edge::Bottom, 0.0, 50.0);
+        assert_eq!(check_link(&cfg, &tab, 2, &ms), Err(Refusal::SameSide));
+        let mut file = cfg.clone();
+        file.devices[0] = tab;
+        let kept: Vec<_> = file.crossing().iter().map(|(d, l)| format!("{} {} {}", d.serial, l.output, l.edge)).collect();
+        assert_eq!(kept, ["TAB eDP-1 bottom", "TAB DP-2 left", "S22 DP-2 right", "S22 HDMI-A-1 bottom"]);
     }
 
     /// The Tab below eDP-1 and left of DP-2; a Galaxy right of DP-2 and
@@ -886,17 +947,25 @@ mod tests {
 
     #[test]
     fn at_most_sixteen_links_cross() {
-        let ms = vec![mon("DP-1", 0, 0, 1920, 1080, 1.0)];
-        let mut d = Device::new("A", "", "DP-1", Edge::Left, 0.0, 5.0);
-        for i in 1..17 {
-            let at = f64::from(i) * 5.0;
-            d.place(i as usize, "DP-1", Edge::Left, at, at + 5.0);
-        }
-        assert_eq!(d.links.len(), 17);
-        let cfg = Config { devices: vec![d.clone()], ..Config::default() };
-        assert_eq!(cfg.crossing().len(), MAX_LINKS);
-        assert_eq!(check_link(&cfg, &d, 15, &ms), Ok(()));
-        assert_eq!(check_link(&cfg, &d, 16, &ms), Err(Refusal::TooMany));
+        // Five monitors apart, a device on each side of each: 20 links.
+        let ms: Vec<Monitor> = (0..5).map(|i| mon(&format!("DP-{i}"), i * 4000, 0, 1920, 1080, 1.0)).collect();
+        let devices: Vec<Device> = (0..5)
+            .map(|i| {
+                let out = format!("DP-{i}");
+                let mut d = Device::new(&format!("D{i}"), "", &out, Edge::Left, 0.0, 100.0);
+                for (j, e) in [Edge::Right, Edge::Top, Edge::Bottom].into_iter().enumerate() {
+                    d.place(j + 1, &out, e, 0.0, 100.0);
+                }
+                d
+            })
+            .collect();
+        let all = Config { devices: devices.clone(), ..Config::default() };
+        assert_eq!(all.crossing().len(), MAX_LINKS);
+        // Four devices have the 16: the 16th is fine, a fifth device is not.
+        let cfg = Config { devices: devices[..4].to_vec(), ..Config::default() };
+        assert_eq!(check_link(&cfg, &devices[3], 3, &ms), Ok(()));
+        assert_eq!(check_link(&cfg, &devices[4], 0, &ms), Err(Refusal::TooMany));
+        let d = devices[4].clone();
         // Off claims nothing, so no limit.
         let off = Device { mode: Mode::Off, ..d };
         assert_eq!(check(&cfg, &off, &ms), Ok(()));
