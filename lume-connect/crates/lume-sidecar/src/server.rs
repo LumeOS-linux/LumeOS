@@ -23,8 +23,8 @@ use tracing::{debug, info, warn};
 use crate::capture::{CapturedFrame, OutputCapturer};
 use crate::dmabuf;
 use crate::encoder::{
-    EncodedUnit, IDLE_IDR_MIN_QUIET, IdrGate, SharedFrame, SoftwareEncoderPref, VideoEncoder,
-    idle_idr_wait, pull_unit_from_sink,
+    EncodedUnit, IDLE_IDR_MIN_QUIET, IdrGate, NO_GPU_ENCODER, SharedFrame, SoftwareEncoderPref,
+    VideoEncoder, idle_idr_wait, pull_unit_from_sink,
 };
 use crate::ext_capture;
 use crate::ext_shm::LatestFrameSlot;
@@ -417,9 +417,34 @@ async fn handle_client(
         VideoPathMode::Software(pref) => {
             VideoEncoder::pick_software_codec(&hello.preferred_codecs, pref)
         }
-        VideoPathMode::Normal | VideoPathMode::Off => {
-            VideoEncoder::pick_codec(&hello.preferred_codecs)
+        VideoPathMode::Off => {
+            VideoEncoder::pick_codec(&hello.preferred_codecs).unwrap_or(SidecarCodec::H264)
         }
+        // Video only on the GPU: without a GPU encoder, a clear refusal on the tablet and the PC
+        // instead of a CPU encoder that cannot hold the frame rate.
+        VideoPathMode::Normal => match VideoEncoder::pick_codec(&hello.preferred_codecs) {
+            Some(c) => c,
+            None => {
+                warn!(%peer, "{NO_GPU_ENCODER}");
+                tell_pc("Sidecar não abriu", NO_GPU_ENCODER);
+                let reject = ServerHello {
+                    ok: false,
+                    session_id: String::new(),
+                    codec: SidecarCodec::H264,
+                    width: 0,
+                    height: 0,
+                    fps: 0,
+                    scale: 1.0,
+                    output_name: String::new(),
+                    error: Some(NO_GPU_ENCODER.to_string()),
+                };
+                if let Ok(raw) = serde_json::to_vec(&reject) {
+                    let _ = write_frame(&mut writer, FrameType::ServerHello, 0, &raw).await;
+                    let _ = writer.flush().await;
+                }
+                return Err(NO_GPU_ENCODER.to_string());
+            }
+        },
     };
 
     info!(
@@ -580,6 +605,7 @@ async fn handle_client(
                         stop_bg.clone(),
                     ) {
                         warn!(error = %e, "native ext_image_copy_capture DMA-BUF pipeline failed");
+                        tell_pc("Sidecar sem vídeo", &format!("A captura e codificação na placa falhou: {e}"));
                         stop_bg.store(true, Ordering::Relaxed);
                     }
                 })
@@ -604,6 +630,7 @@ async fn handle_client(
             .await
             {
                 warn!(error = %e, "DMA-BUF capture pipeline failed");
+                tell_pc("Sidecar sem vídeo", &format!("A captura e codificação na placa falhou: {e}"));
                 stop_bg.store(true, Ordering::Relaxed);
             }
         }));
@@ -910,7 +937,12 @@ async fn handle_client(
                     let nw = r.width.clamp(480, 3840) & !1;
                     let nh = r.height.clamp(480, 3840) & !1;
                     let nfps = r.fps.unwrap_or(display.fps).clamp(24, 120);
-                    let nscale = r.scale.unwrap_or(display.scale).clamp(0.5, 3.0);
+                    // No scale asked: the one for the new size (2 at 2560x1600, 1.5 at 1920x1200),
+                    // so the desktop keeps the same area and only gets sharper.
+                    let nscale = r
+                        .scale
+                        .filter(|s| *s >= 0.5 && *s <= 3.0)
+                        .unwrap_or_else(|| recommended_scale(nw, nh, 0));
                     let result = display.reconfigure(nw, nh, nfps, nscale).await;
                     if let Some(comp) = &display.comp {
                         // lume-comp let go of what was down as soon as it got the `mode`, whether
@@ -925,6 +957,7 @@ async fn handle_client(
                         Err(e) => warn!(error = %e, "failed to resize virtual display"),
                         Ok(()) => {
                             let _ = ctrl_tx.send(ControlCmd::Reconfigure { fps: nfps });
+                            remember_size(nw, nh, nscale);
                         }
                     }
                 }
@@ -1147,7 +1180,7 @@ fn encode_worker(
         };
         if need_new {
             stop_puller(&mut pull_stop, &mut pull_join);
-            encoder = None;
+            drop(encoder.take());
             last_pushed = None;
             let built = match software_pref {
                 Some(pref) => VideoEncoder::new_software(
@@ -1254,9 +1287,11 @@ fn encode_worker(
                     encoder = Some(enc);
                 }
                 Err(e) => {
+                    // No CPU fallback: the session ends with the reason instead of retrying forever.
                     warn!(error = %e, "failed to create VideoEncoder");
-                    std::thread::sleep(Duration::from_millis(250));
-                    continue;
+                    tell_pc("Sidecar sem vídeo", &e);
+                    stop.store(true, Ordering::Relaxed);
+                    break;
                 }
             }
         }
@@ -1340,6 +1375,55 @@ async fn commit_utf8_text(text: &str, injector: Option<&mut InputInjector>) {
             modifiers: 0,
         });
     }
+}
+
+/// A desktop notification on the PC (best effort, never blocks the session): the tablet gets the
+/// same reason through `ServerHello.error` or the end of the session.
+fn tell_pc(summary: &str, body: &str) {
+    let (summary, body) = (summary.to_string(), body.to_string());
+    let _ = std::thread::Builder::new().name("sidecar-notify".into()).spawn(move || {
+        let _ = std::process::Command::new("notify-send")
+            .args(["-a", "Lume Sidecar", "-u", "critical", &summary, &body])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    });
+}
+
+/// The size chosen on the tablet, kept in `sidecar.json` for the next session (the launcher
+/// script reads `width`/`height` from it). Only an existing file is touched: its existence is
+/// the Sidecar opt-in, never created here.
+fn remember_size(width: u32, height: u32, scale: f32) {
+    let Some(path) = crate::lumecomp::sidecar_config_path() else { return };
+    let Ok(old) = std::fs::read_to_string(&path) else { return };
+    match with_size(&old, width, height, scale) {
+        Some(new) => {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, new).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                warn!(path = %path.display(), "could not keep the Sidecar size in sidecar.json");
+            }
+        }
+        None => warn!(path = %path.display(), "sidecar.json is not a JSON object: size not kept"),
+    }
+}
+
+/// `sidecar.json` with `width`, `height` and `scale` set and every other key kept; `None` when
+/// the file is not a JSON object (it is then left alone). Empty counts as `{}`.
+fn with_size(old: &str, width: u32, height: u32, scale: f32) -> Option<String> {
+    let mut obj = if old.trim().is_empty() {
+        serde_json::Map::new()
+    } else {
+        match serde_json::from_str::<serde_json::Value>(old).ok()? {
+            serde_json::Value::Object(m) => m,
+            _ => return None,
+        }
+    };
+    obj.insert("width".into(), width.into());
+    obj.insert("height".into(), height.into());
+    obj.insert("scale".into(), serde_json::json!((scale * 100.0).round() / 100.0));
+    serde_json::to_string_pretty(&serde_json::Value::Object(obj)).ok().map(|s| s + "\n")
 }
 
 #[cfg(test)]
@@ -1614,5 +1698,22 @@ mod tests {
         assert_eq!(match_pushed_pts(&mut q, 400), Some(t4));
         assert!(q.is_empty());
         assert_eq!(match_pushed_pts(&mut q, 500), None);
+    }
+
+    #[test]
+    fn the_chosen_size_is_kept_without_losing_the_rest_of_sidecar_json() {
+        let new = with_size("{}", 1920, 1200, 1.5).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&new).unwrap();
+        assert_eq!(v["width"], 1920);
+        assert_eq!(v["height"], 1200);
+        assert_eq!(v["scale"], 1.5);
+        let kept = with_size(r#"{"other": true, "width": 1280}"#, 2560, 1600, 2.0).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&kept).unwrap();
+        assert_eq!(v["other"], true);
+        assert_eq!(v["width"], 2560);
+        assert_eq!(v["scale"], 2.0);
+        assert!(with_size("", 1280, 800, 1.0).is_some(), "an empty opt-in file is {{}}");
+        assert_eq!(with_size("[1, 2]", 1280, 800, 1.0), None, "not an object: left alone");
+        assert_eq!(with_size("{not json", 1280, 800, 1.0), None);
     }
 }
