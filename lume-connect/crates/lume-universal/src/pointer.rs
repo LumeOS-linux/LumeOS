@@ -149,6 +149,7 @@ impl Estimator {
         let nx = self.x + dx as f32 * gain;
         let ny = self.y + dy as f32 * gain;
         let over = Overshoot {
+            gain,
             left: (-nx).max(0.0),
             right: (nx - (self.width - 1.0)).max(0.0),
             top: (-ny).max(0.0),
@@ -169,6 +170,26 @@ impl Estimator {
         }
     }
 
+    /// Whether the pointer is against `edge` (where pushing on moves it no more).
+    pub fn on_edge(&self, edge: Edge) -> bool {
+        match edge {
+            Edge::Left => self.x <= 0.0,
+            Edge::Right => self.x >= self.width - 1.0,
+            Edge::Top => self.y <= 0.0,
+            Edge::Bottom => self.y >= self.height - 1.0,
+        }
+    }
+
+    /// Px from `edge` (0 when on it).
+    pub fn dist_from(&self, edge: Edge) -> f32 {
+        match edge {
+            Edge::Left => self.x,
+            Edge::Right => self.width - 1.0 - self.x,
+            Edge::Top => self.y,
+            Edge::Bottom => self.height - 1.0 - self.y,
+        }
+    }
+
     pub fn len_along(&self, facing: Edge) -> f32 {
         if facing.is_vertical() {
             self.height
@@ -180,6 +201,8 @@ impl Estimator {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Overshoot {
+    /// Android's gain for this report (device px per raw px).
+    pub gain: f32,
     pub left: f32,
     pub right: f32,
     pub top: f32,
@@ -257,7 +280,9 @@ mod tests {
         e.y = 25.0;
         let o = e.apply(ms(0), -8, 0);
         assert_eq!(o.past(Edge::Left), 3.0);
+        assert_eq!(o.gain, 1.0);
         assert_eq!(e.x, 0.0);
+        assert!(e.on_edge(Edge::Left) && !e.on_edge(Edge::Right));
         let o = e.apply(ms(200), 0, 40);
         assert_eq!(o.past(Edge::Bottom), 16.0);
         assert_eq!(e.y, 49.0);

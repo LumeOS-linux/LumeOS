@@ -37,9 +37,19 @@ pub struct DeviceLink {
     pub output: String,
     /// Side of that output: `left`, `right`, `top`, `bottom`.
     pub edge: String,
-    /// Px of push past an edge before control crosses (both ways).
+    /// Px of push past an edge that take a drag of files across (both
+    /// ways, at once). Hand motion: raw px, before any acceleration.
     #[serde(default = "default_resist")]
     pub resist: u16,
+    /// The bare pointer crosses (both ways) only for a deliberate push past
+    /// the edge, once on it: `push_px` raw px lasting at least `push_ms`,
+    /// with no pause longer than `push_gap_ms`. Like the Dock's Soft barrier.
+    #[serde(default = "default_push_px", skip_serializing_if = "is_default_push_px")]
+    pub push_px: u16,
+    #[serde(default = "default_push_ms", skip_serializing_if = "is_default_push_ms")]
+    pub push_ms: u16,
+    #[serde(default = "default_push_gap_ms", skip_serializing_if = "is_default_push_gap_ms")]
+    pub push_gap_ms: u16,
     /// Android "pointer speed" setting, -7..=7. Unset: read from the device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pointer_speed: Option<i32>,
@@ -80,6 +90,41 @@ fn default_resist() -> u16 {
     24
 }
 
+/// The Dock's Soft barrier: 120 px with no pause over 200 ms (lume-comp
+/// `edge_barrier`); and 150 ms, so a flick that ends on the edge never
+/// crosses (F61).
+pub const DEFAULT_PUSH_PX: u16 = 120;
+pub const DEFAULT_PUSH_MS: u16 = 150;
+pub const DEFAULT_PUSH_GAP_MS: u16 = 200;
+/// Limits the compositor also enforces.
+pub const MAX_PUSH_MS: u16 = 2000;
+pub const MIN_PUSH_GAP_MS: u16 = 20;
+pub const MAX_PUSH_GAP_MS: u16 = 2000;
+
+fn default_push_px() -> u16 {
+    DEFAULT_PUSH_PX
+}
+
+fn default_push_ms() -> u16 {
+    DEFAULT_PUSH_MS
+}
+
+fn default_push_gap_ms() -> u16 {
+    DEFAULT_PUSH_GAP_MS
+}
+
+fn is_default_push_px(v: &u16) -> bool {
+    *v == DEFAULT_PUSH_PX
+}
+
+fn is_default_push_ms(v: &u16) -> bool {
+    *v == DEFAULT_PUSH_MS
+}
+
+fn is_default_push_gap_ms(v: &u16) -> bool {
+    *v == DEFAULT_PUSH_GAP_MS
+}
+
 impl DeviceLink {
     pub fn edge(&self) -> Option<Edge> {
         Edge::parse(&self.edge)
@@ -108,6 +153,29 @@ impl DeviceLink {
             && self.edge() == other.edge()
             && a.start < b.end
             && b.start < a.end
+    }
+
+    /// Px that take a drag across, within the compositor's limits.
+    pub fn resist_px(&self) -> u16 {
+        self.resist.clamp(MIN_RESIST, MAX_RESIST)
+    }
+
+    /// The deliberate push, within the compositor's limits: (px, ms, gap ms).
+    pub fn push(&self) -> (u16, u16, u16) {
+        (
+            self.push_px.clamp(MIN_RESIST, MAX_RESIST),
+            self.push_ms.min(MAX_PUSH_MS),
+            self.push_gap_ms.clamp(MIN_PUSH_GAP_MS, MAX_PUSH_GAP_MS),
+        )
+    }
+
+    pub fn push_rule(&self) -> crate::session::PushRule {
+        let (px, ms, gap) = self.push();
+        crate::session::PushRule {
+            px: px as f32,
+            min: std::time::Duration::from_millis(ms as u64),
+            gap: std::time::Duration::from_millis(gap as u64),
+        }
     }
 
     /// The configured speed wins over the one read from the device.
@@ -197,6 +265,9 @@ mod tests {
         assert_eq!(links, vec![(1, "R52T"), (4, "P")]);
         assert_eq!(cfg.devices[0].span(), Some(Span::FULL));
         assert_eq!(cfg.devices[0].resist, 24);
+        // F61: a file without them gets the deliberate push.
+        assert_eq!(cfg.devices[0].push(), (120, 150, 200));
+        assert_eq!(cfg.devices[0].push_rule(), crate::session::PushRule::default());
         assert_eq!(cfg.devices[0].accel(None).scale, 1.0);
         assert_eq!(cfg.devices[3].accel(None).scale, 2.0);
         // Unset: what the device says; set: the configuration wins.
@@ -216,6 +287,9 @@ mod tests {
                 output: "DP-1".into(),
                 edge: "right".into(),
                 resist: 30,
+                push_px: 120,
+                push_ms: 150,
+                push_gap_ms: 200,
                 pointer_speed: None,
                 start: 0.0,
                 end: 100.0,
@@ -226,6 +300,7 @@ mod tests {
         // The whole edge writes nothing new: the file stays as it was.
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("start") && !raw.contains("end"), "{raw}");
+        assert!(!raw.contains("push"), "{raw}");
         assert_eq!(Config::load(&dir.join("none.json")).unwrap(), Config::default());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -259,5 +334,27 @@ mod tests {
         let links: Vec<_> = cfg.universal_links().into_iter().map(|(_, d)| d.serial.as_str()).collect();
         // BAD1 still overlaps S22.
         assert_eq!(links, vec!["S22", "OK"]);
+    }
+}
+
+#[cfg(test)]
+mod push_tests {
+    use super::*;
+
+    #[test]
+    fn the_push_is_configurable_and_kept_within_limits() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"devices":[
+                {"serial":"A","output":"DP-1","edge":"right","push_px":200,"push_ms":300,"push_gap_ms":150},
+                {"serial":"B","output":"DP-1","edge":"left","push_px":1,"push_ms":60000,"push_gap_ms":0,"resist":0}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.devices[0].push(), (200, 300, 150));
+        assert_eq!(cfg.devices[1].push(), (MIN_RESIST, MAX_PUSH_MS, MIN_PUSH_GAP_MS));
+        assert_eq!(cfg.devices[1].resist_px(), MIN_RESIST);
+        // Set ones are written back.
+        let raw = serde_json::to_string(&cfg).unwrap();
+        assert!(raw.contains("\"push_px\":200") && raw.contains("\"push_gap_ms\":150"), "{raw}");
     }
 }

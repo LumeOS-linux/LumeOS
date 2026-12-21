@@ -536,7 +536,7 @@ impl Daemon {
                 });
                 self.comp = Some((gen_, w));
                 info!("connected to the compositor");
-                let arms: Vec<ToComp> = self.devs.values().filter_map(arm_of).collect();
+                let arms: Vec<ToComp> = self.devs.values().flat_map(arm_of).collect();
                 for a in arms {
                     self.send_comp(a).await;
                 }
@@ -1009,7 +1009,8 @@ impl Daemon {
             edge,
             width: w,
             height: h,
-            resist: d.cfg.resist.clamp(crate::config::MIN_RESIST, crate::config::MAX_RESIST) as f32,
+            resist: d.cfg.resist_px() as f32,
+            push: d.cfg.push_rule(),
             accel: d.cfg.accel(d.device_speed),
         });
         let mut register = hid::register_line(
@@ -1057,7 +1058,7 @@ impl Daemon {
         d.ctl = Some(ctl);
         let arm = arm_of(d);
         self.apply(serial, outs).await;
-        if let Some(a) = arm {
+        for a in arm {
             self.send_comp(a).await;
         }
     }
@@ -1442,17 +1443,32 @@ fn same_session(new: &DeviceLink, old: &DeviceLink) -> bool {
     } == *old
 }
 
-fn arm_of(d: &Dev) -> Option<ToComp> {
+/// What the compositor needs to cross into `d`: the edge, then the push.
+/// `resist_px` is the deliberate push's distance, so a compositor that
+/// predates `PushRule` (it ignores the frame) still asks for that much.
+fn arm_of(d: &Dev) -> Vec<ToComp> {
     if d.failed || d.ctl.is_none() {
-        return None;
+        return Vec::new();
     }
-    Some(ToComp::Arm {
-        link: d.link,
-        edge: d.cfg.edge()?,
-        resist_px: d.cfg.resist.clamp(crate::config::MIN_RESIST, crate::config::MAX_RESIST),
-        output: d.cfg.output.clone(),
-        span: d.cfg.span()?,
-    })
+    let (Some(edge), Some(span)) = (d.cfg.edge(), d.cfg.span()) else {
+        return Vec::new();
+    };
+    let (px, min_ms, gap_ms) = d.cfg.push();
+    vec![
+        ToComp::Arm {
+            link: d.link,
+            edge,
+            resist_px: px,
+            output: d.cfg.output.clone(),
+            span,
+        },
+        ToComp::PushRule {
+            link: d.link,
+            min_ms,
+            gap_ms,
+            drag_px: d.cfg.resist_px(),
+        },
+    ]
 }
 
 #[cfg(test)]
@@ -1599,16 +1615,26 @@ mod tests {
             ToComp::Arm {
                 link: 1,
                 edge: Edge::Right,
-                resist_px: 24,
+                resist_px: 120,
                 output: "Virtual-1".into(),
                 span: crate::wire::Span::FULL,
+            }
+        );
+        assert_eq!(
+            read_to_comp(&mut s, &mut buf).await,
+            ToComp::PushRule {
+                link: 1,
+                min_ms: 150,
+                gap_ms: 200,
+                drag_px: 24,
             }
         );
         send(&mut s, FromComp::Enter { link: 1, frac: 0.5 }).await;
         tokio::time::sleep(Duration::from_millis(80)).await;
         send(&mut s, FromComp::Key { code: 30, pressed: true }).await;
         send(&mut s, FromComp::Key { code: 30, pressed: false }).await;
-        for _ in 0..20 {
+        // A deliberate push: 160 raw px over ~480 ms.
+        for _ in 0..40 {
             send(
                 &mut s,
                 FromComp::Motion {
@@ -1678,7 +1704,7 @@ mod tests {
         assert_eq!(lines[2], park);
         assert_eq!(lines[3], park);
         assert_eq!(lines[4], "{\"id\":1,\"command\":\"report\",\"report\":[0,0,0,32,3,0,0]}");
-        // Then leftward motion (however the scheduler bunched it: 20 × −4 px,
+        // Then leftward motion (however the scheduler bunched it: 40 × −4 px,
         // at most one report per 4 ms) with one check against the edge in
         // between, and parked again on leave.
         let moves: Vec<i16> = lines[5..lines.len() - 1].iter().map(|l| report_dx(l)).collect();
@@ -1686,7 +1712,7 @@ mod tests {
         assert_eq!(checks, 1, "{moves:?}");
         let pushed: Vec<i16> = moves.into_iter().filter(|&dx| dx != -32767).collect();
         assert!(pushed.iter().all(|&dx| dx < 0), "{pushed:?}");
-        assert_eq!(pushed.iter().map(|&dx| dx as i32).sum::<i32>(), -80, "{pushed:?}");
+        assert_eq!(pushed.iter().map(|&dx| dx as i32).sum::<i32>(), -160, "{pushed:?}");
         assert!(lines.last().unwrap().ends_with("[0,1,128,1,128,0,0]}"));
         let k: Vec<&str> = keyboard.lines().collect();
         assert!(k[0].contains("\"command\":\"register\""), "{keyboard}");

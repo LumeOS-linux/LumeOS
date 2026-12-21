@@ -27,8 +27,18 @@ enum Cmd {
         /// left, right, top or bottom
         #[arg(long)]
         edge: String,
+        /// Px of push that take a drag of files across
         #[arg(long, default_value_t = 24)]
         resist: u16,
+        /// The pointer crosses for a push of this many px past the edge...
+        #[arg(long, default_value_t = lume_universal::config::DEFAULT_PUSH_PX)]
+        push_px: u16,
+        /// ...lasting at least this many ms...
+        #[arg(long, default_value_t = lume_universal::config::DEFAULT_PUSH_MS)]
+        push_ms: u16,
+        /// ...with no pause longer than this many ms
+        #[arg(long, default_value_t = lume_universal::config::DEFAULT_PUSH_GAP_MS)]
+        push_gap_ms: u16,
         /// Android pointer speed setting, -7..=7 (default: read from the device)
         #[arg(long, allow_hyphen_values = true)]
         pointer_speed: Option<i32>,
@@ -112,6 +122,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             output,
             edge,
             resist,
+            push_px,
+            push_ms,
+            push_gap_ms,
             pointer_speed,
             name,
             start,
@@ -127,6 +140,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 output,
                 edge,
                 resist,
+                push_px,
+                push_ms,
+                push_gap_ms,
                 pointer_speed,
                 start,
                 end,
