@@ -129,7 +129,7 @@ impl ClipboardManager {
                 let applied_hash = content_hash(t.as_bytes());
                 *self.echo_hash.write().await = Some(applied_hash);
                 if let Err(e) =
-                    wl_copy_bytes(&self.runtime_dir, &wd, "text/plain;charset=utf-8", t.as_bytes())
+                    wl_copy_bytes(&self.runtime_dir, &wd, "text/plain;charset=utf-8", t.as_bytes(), secret)
                         .await
                 {
                     *self.echo_hash.write().await = None;
@@ -190,7 +190,7 @@ impl ClipboardManager {
                 let applied_hash = content_hash(&copy_bytes);
                 *self.echo_hash.write().await = Some(applied_hash);
                 if let Err(e) =
-                    wl_copy_bytes(&self.runtime_dir, &wd, &copy_mime, &copy_bytes).await
+                    wl_copy_bytes(&self.runtime_dir, &wd, &copy_mime, &copy_bytes, false).await
                 {
                     *self.echo_hash.write().await = None;
                     warn!(error = %e, wayland_display = %wd, "wl-copy image failed");
@@ -624,14 +624,39 @@ async fn wl_paste_bytes(
     Ok(out.stdout)
 }
 
+/// `wl-copy` arguments. A secret also offers `x-kde-passwordManagerHint`
+/// (`--sensitive`), as the clip came from the other side: clipboard managers
+/// keep it out of their history, and our own watcher reads it back as secret.
+fn wl_copy_args(mime: &str, sensitive: bool) -> Vec<&str> {
+    let mut args = vec!["--type", mime];
+    if sensitive {
+        args.push("--sensitive");
+    }
+    args
+}
+
+/// One `wl-copy`. A secret goes with `--sensitive` or not at all: when that
+/// fails (a wl-copy older than 2.3) it is an error, never plain text.
 async fn wl_copy_bytes(
     runtime_dir: &Path,
     wayland_display: &str,
     mime: &str,
     bytes: &[u8],
+    sensitive: bool,
 ) -> std::io::Result<()> {
-    let mut child = Command::new("wl-copy")
-        .args(["--type", mime])
+    wl_copy_with("wl-copy", runtime_dir, wayland_display, mime, bytes, sensitive).await
+}
+
+async fn wl_copy_with(
+    program: &str,
+    runtime_dir: &Path,
+    wayland_display: &str,
+    mime: &str,
+    bytes: &[u8],
+    sensitive: bool,
+) -> std::io::Result<()> {
+    let mut child = Command::new(program)
+        .args(wl_copy_args(mime, sensitive))
         .env("XDG_RUNTIME_DIR", runtime_dir)
         .env("WAYLAND_DISPLAY", wayland_display)
         .stdin(Stdio::piped())
@@ -693,6 +718,44 @@ fn display_name(id: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secret_from_the_other_side_stays_secret_here() {
+        assert_eq!(
+            wl_copy_args("text/plain;charset=utf-8", true),
+            ["--type", "text/plain;charset=utf-8", "--sensitive"]
+        );
+        assert_eq!(wl_copy_args("image/png", false), ["--type", "image/png"]);
+    }
+
+    /// A wl-copy that does not take --sensitive: the secret is not copied at
+    /// all (one call, an error), never again as plain text.
+    #[tokio::test]
+    async fn a_secret_wl_copy_cannot_mark_is_not_copied() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lume-fake-wl-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bin, log) = (dir.join("wl-copy"), dir.join("log"));
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\ncat > /dev/null\necho \"$*\" >> '{}'\ncase \"$*\" in *--sensitive*) exit 1 ;; esac\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let program = bin.to_str().unwrap();
+        let text = "text/plain;charset=utf-8";
+        let got = wl_copy_with(program, &dir, "wayland-x", text, b"hunter2", true).await;
+        assert!(got.is_err());
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(calls.lines().collect::<Vec<_>>(), ["--type text/plain;charset=utf-8 --sensitive"]);
+        // A clip that is no secret goes as before.
+        assert!(wl_copy_with(program, &dir, "wayland-x", text, b"hello", false).await.is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn image_entry(id: i64, img_path: &Path) -> HistoryEntry {
         HistoryEntry {

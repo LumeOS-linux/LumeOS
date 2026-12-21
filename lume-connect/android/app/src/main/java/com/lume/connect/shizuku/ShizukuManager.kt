@@ -170,9 +170,15 @@ class ShizukuManager(private val context: Context) {
             ensureBound().mapCatching { it.setClipboardText(text, secret) }
         }
 
+    /** The bytes of a copied image, read at uid 2000 by the service; fails over [ClipLimits.MAX_IMAGE_BYTES]. */
     suspend fun readContentUri(uriString: String): Result<ByteArray> =
         withContext(Dispatchers.IO) {
-            ensureBound().mapCatching { it.readContentUri(uriString) }
+            ensureBound().mapCatching { svc ->
+                val pfd = svc.openContentUri(uriString) ?: error("cannot open $uriString")
+                android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).use {
+                    ClipLimits.readCapped(it, ClipLimits.MAX_IMAGE_BYTES)
+                } ?: error("over ${ClipLimits.MAX_IMAGE_BYTES} bytes")
+            }
         }
 
     suspend fun btListJson(): Result<String> = withContext(Dispatchers.IO) {

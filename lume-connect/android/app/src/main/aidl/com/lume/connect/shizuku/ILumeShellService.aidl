@@ -12,7 +12,9 @@ interface ILumeShellService {
     boolean startClipboardMonitor(ILumeClipboardCallback callback) = 3;
     void stopClipboardMonitor() = 4;
     boolean setClipboardText(String text, boolean secret) = 5;
-    byte[] readContentUri(String uriString) = 6;
+    // 6 was byte[] readContentUri(String): an image over binder breaks its ~1 MB buffer.
+    // The bytes of a content URI (an image the user copied), read at uid 2000, through a pipe.
+    ParcelFileDescriptor openContentUri(String uriString) = 10;
 
     // Bluetooth (uid=2000 BLUETOOTH_PRIVILEGED - Buds 3 Pro switching)
     String btListJson() = 7;

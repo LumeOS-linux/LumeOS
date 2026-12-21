@@ -14,21 +14,25 @@
 //!   `/sdcard/Download` with `adb push`, and a notification says so.
 //!
 //! The bridge listens on 127.0.0.1 only, and answers only for a token it
-//! handed out to `am start` (which only the shell user can reach: the
-//! activity requires `android.permission.DUMP`). A token reads only its own
+//! handed out to `am start` or `am broadcast` (which only the shell user can
+//! reach: the activities and the receiver require `android.permission.DUMP`).
+//! A token reads only its own
 //! files, and nothing else on the computer. The token never leaves the app
 //! (its drop URIs carry an id of its own), and it lives only as long as the
 //! app's control connection: the drag ending, a cancel, a failure or the app
 //! going away revoke it, and a read in progress stops.
 //!
 //! The other way (files dragged on the device, brought to the desktop), the
-//! same bridge serves a **catch** session: `CatchActivity` puts a thin strip
-//! on the edge that faces the desktop and says when a drag is over it. Only
+//! same bridge serves a **catch** session: `CatchReceiver` puts a thin strip
+//! on the edge that faces the desktop and says when a drag is over it. It is a
+//! broadcast receiver, not an activity: an activity started mid-gesture becomes
+//! the top task for a moment, and that ends what the user was dragging (the
+//! Samsung Edge Panel closes, a home screen page swipe snaps back). Only
 //! once the daemon has asked it to take the drop (the pointer goes to the
 //! desktop with it) may it offer files and send them; they land in a private
 //! inbox ([`crate::bring`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -39,7 +43,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::adb::adb;
 
@@ -48,7 +52,11 @@ pub const APK_PACKAGE: &str = "com.lume.connect";
 /// "Lume Connect (dev)": the module alone, for a test bench only.
 pub const DEV_APK_PACKAGE: &str = "com.lume.connect.dev";
 const DRAG_ACTIVITY: &str = "com.lume.connect.universal.DragActivity";
-const CATCH_ACTIVITY: &str = "com.lume.connect.universal.CatchActivity";
+const CATCH_RECEIVER: &str = "com.lume.connect.universal.CatchReceiver";
+/// What `CatchReceiver` answers (`setResult(7, "lume-catch")`).
+const CATCH_ANSWER: &str = "result=7, data=\"lume-catch\"";
+/// Tokens revoked lately, remembered so a late `hello` is not a warning.
+const RECENT_ENDED: usize = 64;
 /// A package found signed right is trusted this long before it is read again
 /// (a catcher goes up for every drag on the device).
 const CERT_TRUST: Duration = Duration::from_secs(120);
@@ -477,6 +485,25 @@ pub struct Bridge {
     reverse: Arc<Mutex<HashMap<String, u16>>>,
     /// (serial, package) found signed with its certificate, and when.
     trusted: Arc<Mutex<HashMap<(String, &'static str), Instant>>>,
+    /// (serial, package) whose app left the catcher's broadcast unanswered (an
+    /// older Lume Connect), and when: not asked again for [`CERT_TRUST`].
+    unanswered: Arc<Mutex<HashMap<(String, &'static str), Instant>>>,
+    /// Tokens revoked lately, newest last.
+    ended: Arc<Mutex<VecDeque<String>>>,
+    /// `adb reverse` set up and taken down one at a time, so the removal for an
+    /// ended session never undoes the tunnel a newer one of the device set up.
+    reverse_ops: Arc<tokio::sync::Mutex<()>>,
+    /// The adb binary ([`adb`], or a fake one in tests).
+    adb: Arc<str>,
+}
+
+/// How the app is started for a session.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Start {
+    /// `am start -W` of an activity (a drag to the device: it must be in front).
+    Activity(&'static str),
+    /// `am broadcast` to a receiver (the catcher: nothing comes to the front).
+    Broadcast(&'static str),
 }
 
 impl Bridge {
@@ -515,6 +542,10 @@ impl Bridge {
             sessions: Arc::default(),
             reverse: Arc::default(),
             trusted: Arc::default(),
+            unanswered: Arc::default(),
+            ended: Arc::default(),
+            reverse_ops: Arc::default(),
+            adb: adb().into(),
         };
         let b = bridge.clone();
         let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
@@ -598,6 +629,11 @@ impl Bridge {
                 return;
             };
             sess.gone.store(true, Ordering::Relaxed);
+            let mut ended = self.ended.lock().unwrap();
+            if ended.len() == RECENT_ENDED {
+                ended.pop_front();
+            }
+            ended.push_back(token.to_string());
             let idle = !s.values().any(|v| v.serial == sess.serial);
             idle.then_some(sess.serial)
         };
@@ -606,20 +642,38 @@ impl Bridge {
         }
     }
 
+    /// Takes the device's `adb reverse` down, unless a session of it is still
+    /// live by the time it runs (after any setup under way).
     fn remove_reverse(&self, serial: &str) {
-        if let Some(port) = self.reverse.lock().unwrap().remove(serial) {
-            let serial = serial.to_string();
-            tokio::spawn(async move {
-                let _ = Command::new(adb())
-                    .args(["-s", &serial, "reverse", "--remove", &format!("tcp:{port}")])
-                    .output()
-                    .await;
-            });
-        }
+        let b = self.clone();
+        let serial = serial.to_string();
+        tokio::spawn(async move {
+            let _one_at_a_time = b.reverse_ops.lock().await;
+            if b.sessions.lock().unwrap().values().any(|v| v.serial == serial) {
+                return;
+            }
+            let Some(port) = b.reverse.lock().unwrap().remove(&serial) else {
+                return;
+            };
+            let _ = Command::new(&*b.adb)
+                .args(["-s", &serial, "reverse", "--remove", &format!("tcp:{port}")])
+                .output()
+                .await;
+        });
+    }
+
+    /// `token` is still a live session: its drag has not ended.
+    fn is_live(&self, token: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(token)
+            .is_some_and(|s| s.live(&self.ttl))
     }
 
     pub fn forget_device(&self, serial: &str) {
         self.trusted.lock().unwrap().retain(|(s, _), _| s != serial);
+        self.unanswered.lock().unwrap().retain(|(s, _), _| s != serial);
         self.sessions.lock().unwrap().retain(|_, v| {
             let keep = v.serial != serial;
             if !keep {
@@ -635,11 +689,13 @@ impl Bridge {
     /// installed and signed with its expected certificate. `Ok(false)`: no
     /// such app (not there, too old, or signed by someone else).
     pub async fn launch(&self, serial: &str, token: &str) -> Result<bool, String> {
-        self.launch_activity(serial, token, DRAG_ACTIVITY, "").await
+        self.launch_app(serial, token, Start::Activity(DRAG_ACTIVITY), "").await
     }
 
     /// Like [`Self::launch`], for the catcher of a drag on the device, on the
-    /// device's `facing` edge. The overlay permission it needs is the user's
+    /// device's `facing` edge, by a broadcast (nothing comes to the front, so
+    /// the gesture under way goes on). `Ok(false)` also for a Lume Connect too
+    /// old to have the receiver. The overlay permission it needs is the user's
     /// to give, in the app: nothing grants it from here.
     pub async fn launch_catch(
         &self,
@@ -648,17 +704,34 @@ impl Bridge {
         facing: crate::wire::Edge,
     ) -> Result<bool, String> {
         let extra = format!("--es edge {}", facing.name());
-        self.launch_activity(serial, token, CATCH_ACTIVITY, &extra).await
+        self.launch_app(serial, token, Start::Broadcast(CATCH_RECEIVER), &extra).await
     }
 
-    async fn launch_activity(
+    async fn launch_app(
         &self,
         serial: &str,
         token: &str,
-        class: &str,
+        start: Start,
         extra: &str,
     ) -> Result<bool, String> {
         if self.targets.is_empty() {
+            return Ok(false);
+        }
+        let skip = |package: &'static str| {
+            matches!(start, Start::Broadcast(_))
+                && self
+                    .unanswered
+                    .lock()
+                    .unwrap()
+                    .get(&(serial.to_string(), package))
+                    .is_some_and(|t| t.elapsed() < CERT_TRUST)
+        };
+        if self.targets.iter().all(|(package, _)| skip(package)) {
+            return Ok(false);
+        }
+        // A drag that ended meanwhile starts nothing (no tunnel, no app).
+        let one_at_a_time = self.reverse_ops.lock().await;
+        if !self.is_live(token) {
             return Ok(false);
         }
         let known = self.reverse.lock().unwrap().get(serial).copied();
@@ -666,7 +739,7 @@ impl Bridge {
         let mut device_port = None;
         for want in [known, None] {
             let spec = format!("tcp:{}", want.unwrap_or(0));
-            let out = Command::new(adb())
+            let out = Command::new(&*self.adb)
                 .args(["-s", serial, "reverse", &spec, &host])
                 .output()
                 .await
@@ -690,7 +763,13 @@ impl Bridge {
             .lock()
             .unwrap()
             .insert(serial.to_string(), device_port);
+        // Revoked from here on, the removal queued behind this lock takes the
+        // tunnel down again.
+        drop(one_at_a_time);
         for (package, cert) in self.targets.iter() {
+            if skip(package) {
+                continue;
+            }
             // Whoever answers this start gets the token: only our own app may.
             let key = (serial.to_string(), *package);
             let fresh = self
@@ -713,20 +792,38 @@ impl Bridge {
                     continue;
                 }
             }
-            let activity = format!("{package}/{class}");
-            let cmd = format!(
-                "am start -W -f 0x10010000 -n {activity} --ei port {device_port} --es token {token} {extra}"
-            );
-            let out = Command::new(adb())
+            if !self.is_live(token) {
+                return Ok(false);
+            }
+            let cmd = start_command(start, package, device_port, token, extra);
+            let out = Command::new(&*self.adb)
                 .args(["-s", serial, "shell", &cmd])
                 .output()
                 .await
                 .map_err(|e| e.to_string())?;
             let text = String::from_utf8_lossy(&out.stdout).to_string()
                 + &String::from_utf8_lossy(&out.stderr);
-            if am_started(&text) {
-                info!(%serial, %activity, "drag activity started");
-                return Ok(true);
+            match start {
+                Start::Activity(class) if am_started(&text) => {
+                    info!(%serial, activity = %format!("{package}/{class}"), "drag activity started");
+                    return Ok(true);
+                }
+                Start::Broadcast(class) if catch_answered(&text) => {
+                    debug!(%serial, receiver = %format!("{package}/{class}"), "catcher up");
+                    return Ok(true);
+                }
+                Start::Broadcast(_) if text.contains("Broadcast completed") => {
+                    // Ours, signed right, but without the receiver: an older
+                    // app. Its catcher would be an activity, which ends the
+                    // gesture under way: no catcher until it is updated.
+                    info!(%serial, package, "Lume Connect without the catch receiver: drags on the device stay there until it is updated");
+                    self.unanswered
+                        .lock()
+                        .unwrap()
+                        .insert((serial.to_string(), *package), Instant::now());
+                    continue;
+                }
+                _ => {}
             }
             // Not answering as ours: read again next time.
             self.trusted.lock().unwrap().remove(&(serial.to_string(), *package));
@@ -853,10 +950,15 @@ impl Bridge {
             FromApk::Hello { token } => {
                 let (serial, files, catch, mut cmds) = {
                     let mut s = self.sessions.lock().unwrap();
-                    let sess = s
-                        .get_mut(&token)
-                        .filter(|v| v.live(&self.ttl))
-                        .ok_or("unknown token")?;
+                    let Some(sess) = s.get_mut(&token).filter(|v| v.live(&self.ttl)) else {
+                        if self.ended.lock().unwrap().contains(&token) {
+                            // The drag ended (the button came up) before the
+                            // app connected: nothing to do, and no fault.
+                            debug!("hello for a session that already ended");
+                            return Ok(());
+                        }
+                        return Err("unknown token".into());
+                    };
                     let cmds = sess.cmds.take().ok_or("token already used")?;
                     sess.at = Instant::now();
                     (sess.serial.clone(), sess.files.clone(), sess.catch.clone(), cmds)
@@ -1207,6 +1309,27 @@ pub fn signer_cert_sha256(block: &[u8], sdk: u32) -> Result<String, String> {
     }
     let cert = cert.ok_or("no v2/v3 signature")?;
     Ok(Sha256::digest(cert).iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// The `adb shell` command that starts `start` of `package`.
+fn start_command(start: Start, package: &str, port: u16, token: &str, extra: &str) -> String {
+    let args = format!("--ei port {port} --es token {token} {extra}");
+    match start {
+        // NEW_TASK | NO_ANIMATION.
+        Start::Activity(class) => format!("am start -W -f 0x10010000 -n {package}/{class} {args}"),
+        // RECEIVER_FOREGROUND | INCLUDE_STOPPED_PACKAGES; to the user in front
+        // only (am broadcast goes to every user by default).
+        Start::Broadcast(class) => {
+            format!("am broadcast -f 0x10000020 --user current -n {package}/{class} {args}")
+        }
+    }
+    .trim_end()
+    .to_string()
+}
+
+/// `am broadcast` output: did `CatchReceiver` take it?
+pub fn catch_answered(text: &str) -> bool {
+    !text.contains("Exception") && text.contains(CATCH_ANSWER)
 }
 
 /// `am start` output: did the activity start?
@@ -1602,6 +1725,140 @@ mod tests {
         assert!(!am_started(
             "Exception occurred while executing 'start':\njava.lang.SecurityException: Permission Denial"
         ));
+    }
+
+    /// A fake `adb` for one test: logs its arguments, answers `reverse tcp:0`
+    /// with a port and `am broadcast` as an app with (`7`) or without (`0`) the
+    /// receiver, per the `mode` file next to it.
+    fn fake_adb(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lume-fake-adb-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bin, log, mode) = (dir.join("adb"), dir.join("log"), dir.join("mode"));
+        std::fs::write(&mode, "7").unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> '{log}'
+case "$*" in
+  *"reverse --remove"*) exit 0 ;;
+  *"reverse tcp:0 "*) echo 38123 ;;
+  *"am broadcast"*)
+    echo "Broadcasting: Intent {{ flg=0x10000020 cmp=x (has extras) }}"
+    if [ "$(cat '{mode}')" = 7 ]; then echo 'Broadcast completed: result=7, data="lume-catch"'; else echo 'Broadcast completed: result=0'; fi ;;
+  *"am start"*) echo "Starting: Intent {{ cmp=x }}"; echo "Status: ok" ;;
+esac
+"#,
+            log = log.display(),
+            mode = mode.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (bin, log, mode)
+    }
+
+    async fn bridge_with(adb: &Path) -> Bridge {
+        let (etx, _erx) = mpsc::channel(8);
+        let mut b = Bridge::start_with(etx, Ttl { unclaimed: UNCLAIMED_TTL, max: SESSION_MAX }).await.unwrap();
+        b.adb = adb.to_string_lossy().into();
+        b.targets = Arc::new(vec![(APK_PACKAGE, "cert".to_string())]);
+        // Signed right, as package_cert would say.
+        b.trusted.lock().unwrap().insert(("SER".into(), APK_PACKAGE), Instant::now());
+        b
+    }
+
+    fn log_of(log: &Path) -> Vec<String> {
+        std::fs::read_to_string(log).unwrap_or_default().lines().map(str::to_string).collect()
+    }
+
+    /// `launch_catch` sends a broadcast to the receiver, for the user in front,
+    /// never `am start`; an app without the receiver is not asked again soon.
+    #[tokio::test]
+    async fn the_catcher_goes_up_by_a_broadcast_not_an_activity() {
+        let (adb, log, mode) = fake_adb("bcast");
+        let b = bridge_with(&adb).await;
+        let (t, _c) = b.open_catch("SER").unwrap();
+        assert_eq!(b.launch_catch("SER", &t, crate::wire::Edge::Top).await, Ok(true));
+        let seen = log_of(&log);
+        assert_eq!(seen[0], format!("-s SER reverse tcp:0 tcp:{}", b.port));
+        assert_eq!(
+            seen[1],
+            format!("-s SER shell am broadcast -f 0x10000020 --user current -n com.lume.connect/com.lume.connect.universal.CatchReceiver --ei port 38123 --es token {t} --es edge top")
+        );
+        assert!(!seen.iter().any(|l| l.contains("am start")));
+        // An older app: unanswered, so no catcher, and not asked again for a while.
+        std::fs::write(&mode, "0").unwrap();
+        let (t2, _c2) = b.open_catch("SER").unwrap();
+        assert_eq!(b.launch_catch("SER", &t2, crate::wire::Edge::Left).await, Ok(false));
+        let (t3, _c3) = b.open_catch("SER").unwrap();
+        assert_eq!(b.launch_catch("SER", &t3, crate::wire::Edge::Left).await, Ok(false));
+        let broadcasts = log_of(&log).iter().filter(|l| l.contains("am broadcast")).count();
+        assert_eq!(broadcasts, 2, "the old app was asked again: {:?}", log_of(&log));
+        assert!(!log_of(&log).iter().any(|l| l.contains("am start")));
+        // The drag to the device still goes by its activity.
+        let (d, _dc) = b.open("SER", Vec::new()).unwrap();
+        assert_eq!(b.launch("SER", &d).await, Ok(true));
+        assert!(log_of(&log).last().unwrap().contains("shell am start -W -f 0x10010000 -n com.lume.connect/com.lume.connect.universal.DragActivity"));
+        let _ = std::fs::remove_dir_all(adb.parent().unwrap());
+    }
+
+    /// A drag that ended before its catcher went up starts nothing; the tunnel
+    /// of a device goes only when none of its sessions is left.
+    #[tokio::test]
+    async fn an_ended_drag_starts_nothing_and_keeps_a_newer_tunnel() {
+        let (adb, log, _mode) = fake_adb("revoke");
+        let b = bridge_with(&adb).await;
+        let (t0, _c0) = b.open_catch("SER").unwrap();
+        b.revoke(&t0);
+        assert_eq!(b.launch_catch("SER", &t0, crate::wire::Edge::Top).await, Ok(false));
+        assert!(log_of(&log).is_empty(), "{:?}", log_of(&log));
+
+        let (t1, _c1) = b.open_catch("SER").unwrap();
+        assert_eq!(b.launch_catch("SER", &t1, crate::wire::Edge::Top).await, Ok(true));
+        let (t2, _c2) = b.open_catch("SER").unwrap();
+        b.revoke(&t1);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // t2 still uses the tunnel: it stays.
+        assert!(!log_of(&log).iter().any(|l| l.contains("--remove")), "{:?}", log_of(&log));
+        assert_eq!(b.reverse.lock().unwrap().get("SER"), Some(&38123));
+        b.revoke(&t2);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let removed: Vec<_> = log_of(&log).into_iter().filter(|l| l.contains("--remove")).collect();
+        assert_eq!(removed, vec!["-s SER reverse --remove tcp:38123".to_string()]);
+        assert!(b.reverse.lock().unwrap().get("SER").is_none());
+        let _ = std::fs::remove_dir_all(adb.parent().unwrap());
+    }
+
+    /// A catcher whose drag ended before it said hello is let go quietly; a
+    /// token never handed out is still refused.
+    #[tokio::test]
+    async fn a_late_hello_for_an_ended_catch_is_no_fault() {
+        let (etx, _erx) = mpsc::channel(8);
+        let b = Bridge::start(etx).await.unwrap();
+        let (token, _cmds) = b.open_catch("SER").unwrap();
+        b.revoke(&token);
+        assert!(b.ended.lock().unwrap().contains(&token));
+        // The late hello is Ok (no warning), a stranger is an error.
+        let pair = || async {
+            let l = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let (c, s) = tokio::join!(TcpStream::connect(("127.0.0.1", port)), l.accept());
+            (c.unwrap(), s.unwrap().0)
+        };
+        let (etx, _erx) = mpsc::channel(8);
+        let (mut c, s) = pair().await;
+        c.write_all(format!("{{\"t\":\"hello\",\"token\":\"{token}\"}}\n").as_bytes()).await.unwrap();
+        assert_eq!(b.serve(s, etx.clone()).await, Ok(()));
+        let (mut c, s) = pair().await;
+        c.write_all(b"{\"t\":\"hello\",\"token\":\"00\"}\n").await.unwrap();
+        assert_eq!(b.serve(s, etx).await, Err("unknown token".to_string()));
+        // At most the last few are remembered.
+        for _ in 0..RECENT_ENDED {
+            let (t, _c) = b.open_catch("SER").unwrap();
+            b.revoke(&t);
+        }
+        assert!(!b.ended.lock().unwrap().contains(&token));
+        assert_eq!(b.ended.lock().unwrap().len(), RECENT_ENDED);
     }
 
     #[tokio::test]
