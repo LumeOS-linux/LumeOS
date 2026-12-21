@@ -1017,6 +1017,12 @@ impl Application for Bar {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if surfaces::island::trace::on() {
+            // What the bar handled while the island moves (LUME_ISLAND_TRACE).
+            let what = format!("{message:?}");
+            let what: String = what.chars().take_while(|c| !matches!(c, '{' | ',')).take(60).collect();
+            surfaces::island::trace::mark("app", format_args!("{what}"));
+        }
         match message {
             Message::Service(update) => {
                 use services::Update;
