@@ -1,0 +1,65 @@
+package com.lume.connect.sidecar
+
+import java.net.URI
+
+/**
+ * Where the Sidecar may connect, and with which token (R-F25e 2nd round).
+ *
+ * The paired token goes only to the paired desktop: USB (`adb reverse`, [USB_HOST]) or the host of
+ * the paired URL, on [SidecarProtocol.DEFAULT_PORT]. Asking for any other host with it is refused
+ * outright, not narrowed down. A caller that brings its own token (a desktop offer) picks hosts
+ * and port. Either way the token itself never goes on the wire: the server has to prove it knows
+ * it too (protocol 2, [SidecarAuth]), so a name that resolves somewhere else gets nothing.
+ */
+object SidecarTargets {
+    const val USB_HOST = "127.0.0.1"
+
+    private val UNSPECIFIED = setOf("0.0.0.0", "::", "0:0:0:0:0:0:0:0")
+
+    sealed interface Plan {
+        data class Go(val hosts: List<String>, val port: Int, val token: String) : Plan
+        data class Refuse(val reason: String) : Plan
+    }
+
+    /**
+     * The host of a `ws://` / `wss://` URL (any case), without brackets for IPv6 and without
+     * `user:pass@`; null for anything else, or for an unspecified address.
+     */
+    fun hostOfUrl(wsUrl: String): String? {
+        val uri = runCatching { URI(wsUrl.trim()) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme != "ws" && scheme != "wss") return null
+        val host = uri.host?.removePrefix("[")?.removeSuffix("]")?.lowercase() ?: return null
+        if (host.isBlank() || host in UNSPECIFIED) return null
+        return host
+    }
+
+    /** The hosts the paired token may go to, USB first. */
+    fun known(pairedUrl: String): List<String> =
+        listOfNotNull(USB_HOST, hostOfUrl(pairedUrl)).distinct()
+
+    fun plan(
+        givenToken: String?,
+        storedToken: String,
+        askedHosts: List<String>?,
+        askedPort: Int?,
+        pairedUrl: String
+    ): Plan {
+        val known = known(pairedUrl)
+        val asked = askedHosts.orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
+        val given = givenToken?.trim().orEmpty()
+        if (given.isNotEmpty()) {
+            return Plan.Go(asked.ifEmpty { known }, askedPort ?: SidecarProtocol.DEFAULT_PORT, given)
+        }
+        val token = storedToken.trim()
+        if (token.isEmpty()) {
+            return Plan.Refuse("Lume Connect sem pareamento: pareie com o desktop primeiro")
+        }
+        val strangers = asked.filter { it !in known }
+        if (strangers.isNotEmpty()) {
+            return Plan.Refuse("Host fora do pareamento recusado: ${strangers.joinToString()}")
+        }
+        // The port of a caller is not taken with the paired token.
+        return Plan.Go(asked.ifEmpty { known }, SidecarProtocol.DEFAULT_PORT, token)
+    }
+}

@@ -91,7 +91,6 @@ import com.lume.connect.health.HealthCheckItem
 import com.lume.connect.service.LumeForegroundService
 import com.lume.connect.shizuku.ShizukuStatus
 import com.lume.connect.sidecar.SidecarActivity
-import com.lume.connect.sidecar.SidecarProtocol
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -477,16 +476,10 @@ private fun ConnectTab(app: LumeApp, p: LumePalette, title: String, subtitle: St
                         .clip(CircleShape)
                         .background(Brush.horizontalGradient(listOf(p.blueTop, p.blueAccent)))
                         .clickable {
-                            val cfg = app.settings.load()
-                            val candidates = buildList {
-                                add("127.0.0.1") // USB adb reverse first (<10ms)
-                                SidecarActivity.extractHostFromUrl(cfg.tailscaleWsUrl)?.let { add(it) }
-                            }
+                            // The paired token and hosts (USB first, then the paired desktop) are
+                            // the Sidecar's own (SidecarTargets): nothing of them in the intent.
                             SidecarActivity.launch(
                                 context = context,
-                                hostIps = candidates,
-                                port = SidecarProtocol.DEFAULT_PORT,
-                                token = cfg.token,
                                 mode = sidecarMode,
                                 placement = sidecarPlacement
                             )

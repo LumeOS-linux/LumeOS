@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const STREAM_MAGIC: &[u8; 4] = b"LMSC";
-pub const STREAM_VERSION: u8 = 1;
+/// 2: mutual challenge-response before anything else (`auth`); 1 sent the token in the clear,
+/// and is refused.
+pub const STREAM_VERSION: u8 = 2;
 pub const HEADER_LEN: usize = 9;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_TOUCH_POINTS: usize = 10;
@@ -27,6 +29,8 @@ pub const FLAG_VIDEO_CONFIG: u32 = 1 << 1;
 pub enum FrameType {
     ClientHello = 0x01,
     ServerHello = 0x02,
+    AuthChallenge = 0x03,
+    AuthProof = 0x04,
     VideoAu = 0x10,
     RequestKeyframe = 0x11,
     ResizeRequest = 0x12,
@@ -47,6 +51,8 @@ impl FrameType {
         match v {
             0x01 => Some(Self::ClientHello),
             0x02 => Some(Self::ServerHello),
+            0x03 => Some(Self::AuthChallenge),
+            0x04 => Some(Self::AuthProof),
             0x10 => Some(Self::VideoAu),
             0x11 => Some(Self::RequestKeyframe),
             0x12 => Some(Self::ResizeRequest),
@@ -67,7 +73,9 @@ impl FrameType {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClientHello {
-    pub token: String,
+    /// Proof that the client knows the token (protocol 2); the token itself is never sent.
+    #[serde(default)]
+    pub auth: Option<ClientAuth>,
     pub device_id: String,
     pub device_name: String,
     #[serde(default)]
@@ -92,6 +100,25 @@ pub struct ClientHello {
     pub mirror_output: Option<String>,
     #[serde(default = "default_codecs")]
     pub preferred_codecs: Vec<SidecarCodec>,
+}
+
+/// The server's nonce, right after the preamble (protocol 2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuthChallenge {
+    pub nonce: String,
+}
+
+/// The client's nonce and `auth::client_mac`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientAuth {
+    pub nonce: String,
+    pub mac: String,
+}
+
+/// `auth::server_mac`: the server knows the token too.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuthProof {
+    pub mac: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -290,8 +317,8 @@ pub async fn write_preamble<W: AsyncWrite + Unpin>(w: &mut W) -> std::io::Result
     w.write_all(&buf).await
 }
 
-/// Reads and validates the 5-byte stream preamble.
-pub async fn read_preamble<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<()> {
+/// Reads the 5-byte stream preamble and returns its version (the magic is checked).
+pub async fn read_preamble_version<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<u8> {
     let mut buf = [0u8; 5];
     r.read_exact(&mut buf).await?;
     if &buf[..4] != STREAM_MAGIC {
@@ -300,10 +327,16 @@ pub async fn read_preamble<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<(
             "invalid Lume Sidecar stream magic",
         ));
     }
-    if buf[4] != STREAM_VERSION {
+    Ok(buf[4])
+}
+
+/// Reads and validates the 5-byte stream preamble.
+pub async fn read_preamble<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<()> {
+    let version = read_preamble_version(r).await?;
+    if version != STREAM_VERSION {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("unsupported Lume Sidecar protocol version {}", buf[4]),
+            format!("unsupported Lume Sidecar protocol version {version}"),
         ));
     }
     Ok(())

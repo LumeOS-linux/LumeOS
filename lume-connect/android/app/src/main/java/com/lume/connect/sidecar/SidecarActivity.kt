@@ -6,6 +6,7 @@ import android.graphics.Color as AndroidColor
 import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
@@ -13,6 +14,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
@@ -73,7 +75,6 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.lume.connect.LumeApp
-import com.lume.connect.connection.TokenProvider
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
@@ -102,7 +103,15 @@ class SidecarActivity : ComponentActivity() {
         enterImmersiveMode()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        val params = extractParams(intent)
+        val params = when (val extracted = extractParams(intent)) {
+            is SidecarConnectParams -> extracted
+            else -> {
+                val reason = (extracted as SidecarTargets.Plan.Refuse).reason
+                Toast.makeText(this, reason, Toast.LENGTH_LONG).show()
+                finish()
+                return
+            }
+        }
         connectParams = params
         val sidecarClient = SidecarClient(params)
         client = sidecarClient
@@ -248,37 +257,35 @@ class SidecarActivity : ComponentActivity() {
         return w to h
     }
 
-    private fun extractParams(intent: Intent): SidecarConnectParams {
+    /** The session to open, or why not (see [SidecarTargets.plan]). */
+    private fun extractParams(intent: Intent): Any {
         val app = application as LumeApp
         val cfg = app.settings.load()
         val dm = resources.displayMetrics
         val (defaultW, defaultH) = computeStreamResolution(maxLongEdge = 1920)
         val defaultFps = 60
 
-        // The paired token only goes to the hosts this app knows (USB adb reverse and the
-        // paired desktop). The activity is exported: an intent naming other hosts without
-        // bringing its own token would otherwise carry the stored token to them (F25e).
-        val known = buildList {
-            add("127.0.0.1")
-            extractHostFromUrl(cfg.tailscaleWsUrl)?.let { add(it) }
+        val asked = intent.getStringArrayListExtra(EXTRA_HOST_IPS)
+        val askedPort = if (intent.hasExtra(EXTRA_PORT)) intent.getIntExtra(EXTRA_PORT, 0) else null
+        val plan = SidecarTargets.plan(
+            givenToken = intent.getStringExtra(EXTRA_TOKEN),
+            storedToken = cfg.token,
+            askedHosts = asked,
+            askedPort = askedPort,
+            pairedUrl = cfg.tailscaleWsUrl
+        )
+        val go = when (plan) {
+            is SidecarTargets.Plan.Go -> plan
+            is SidecarTargets.Plan.Refuse -> {
+                Log.w("SidecarActivity", "Sidecar refused: ${plan.reason}")
+                return plan
+            }
         }
-        val givenToken = intent.getStringExtra(EXTRA_TOKEN).orEmpty().trim()
-        val asked = intent.getStringArrayListExtra(EXTRA_HOST_IPS)?.filter { it.isNotBlank() }
-        val ips = when {
-            asked.isNullOrEmpty() -> known
-            givenToken.isNotEmpty() -> asked
-            else -> asked.filter { it in known }.ifEmpty { known }
-        }
-        // Opened from its icon, the .sidecar test build has no settings of its own: it takes
-        // the main app's token from TokenProvider (same signing key only), never from `am`.
-        val token = givenToken
-            .ifEmpty { cfg.token.trim() }
-            .ifEmpty { TokenProvider.fromMainApp(this) }
 
         return SidecarConnectParams(
-            hostIps = ips,
-            port = intent.getIntExtra(EXTRA_PORT, SidecarProtocol.DEFAULT_PORT),
-            token = token,
+            hostIps = go.hosts,
+            port = go.port,
+            token = go.token,
             deviceId = cfg.deviceId,
             deviceName = cfg.deviceName,
             width = intent.getIntExtra(EXTRA_WIDTH, defaultW),
@@ -307,18 +314,12 @@ class SidecarActivity : ComponentActivity() {
         const val EXTRA_BITRATE_KBPS = "bitrate_kbps"
         const val EXTRA_CODEC = "codec"
 
-        fun extractHostFromUrl(wsUrl: String): String? {
-            if (wsUrl.isBlank()) return null
-            return runCatching {
-                val clean = wsUrl.trim().removePrefix("ws://").removePrefix("wss://")
-                clean.substringBefore("/").substringBefore(":").takeIf { it.isNotBlank() }
-            }.getOrNull()
-        }
+        fun extractHostFromUrl(wsUrl: String): String? = SidecarTargets.hostOfUrl(wsUrl)
 
         fun launch(
             context: Context,
-            hostIps: List<String>,
-            port: Int = SidecarProtocol.DEFAULT_PORT,
+            hostIps: List<String>? = null,
+            port: Int? = null,
             token: String? = null,
             mode: String = "extend",
             placement: String = "right",
@@ -329,8 +330,8 @@ class SidecarActivity : ComponentActivity() {
         ) {
             val intent = Intent(context, SidecarActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                putStringArrayListExtra(EXTRA_HOST_IPS, ArrayList(hostIps))
-                putExtra(EXTRA_PORT, port)
+                if (hostIps != null) putStringArrayListExtra(EXTRA_HOST_IPS, ArrayList(hostIps))
+                if (port != null) putExtra(EXTRA_PORT, port)
                 if (!token.isNullOrBlank()) putExtra(EXTRA_TOKEN, token)
                 putExtra(EXTRA_MODE, mode)
                 putExtra(EXTRA_PLACEMENT, placement)
