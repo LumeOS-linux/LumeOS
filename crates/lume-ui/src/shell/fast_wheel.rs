@@ -28,6 +28,7 @@ use cosmic::iced::advanced::{
     Clipboard, InputMethod, Renderer as _, Shell, Widget, mouse, overlay, renderer,
 };
 use cosmic::iced::clipboard::dnd;
+use cosmic::iced::widget::scroll_motion::{self, Glide, trace, tracing};
 use cosmic::iced::widget::scrollable::{self, AbsoluteOffset, Catalog as _, RelativeOffset};
 use cosmic::iced::{Background, Color, Event, Length, Point, Rectangle, Size, Vector, touch, window};
 
@@ -45,6 +46,15 @@ const MIN_SCROLLER_HEIGHT: f32 = crate::tokens::scrollbar::MIN_SCROLLER;
 // Autohide scrollbar hold and fade timings from `crate::anim`.
 const SCROLLBAR_HOLD: Duration = anim::ms(anim::BREATHE);
 const SCROLLBAR_FADE: Duration = anim::ms(anim::SLOW);
+
+// The scrollbar grows under the pointer (by `scroll::feel().bar_hover_grow`)
+// in this long, and shrinks back as long.
+const BAR_GROW_TIME: Duration = anim::ms(anim::BASE);
+
+// A page click on the track, held: another page after this long, then one
+// every `PAGE_REPEAT_EVERY` (macOS's).
+const PAGE_REPEAT_DELAY: Duration = Duration::from_millis(500);
+const PAGE_REPEAT_EVERY: Duration = Duration::from_millis(50);
 
 // Touch drag deadband before claiming a swipe over a tap (logical px).
 const TOUCH_DEADBAND: f32 = 8.0;
@@ -141,6 +151,7 @@ pub struct FastWheel<'a, M> {
 impl<'a, M> FastWheel<'a, M> {
     /// Creates a new vertical [`FastWheel`] wrapping `content`.
     pub fn new(content: impl Into<Element<'a, M>>) -> Self {
+        scroll::refresh_feel();
         let content = content.into();
         let size_hint = content.as_widget().size_hint();
         Self {
@@ -238,6 +249,46 @@ impl WheelAnim {
     }
 }
 
+/// How far the scrollbar has grown under the pointer (`0.0..=1.0`): eased
+/// from where it was to where it goes.
+#[derive(Debug, Clone, Copy, Default)]
+struct BarGrow {
+    from: f32,
+    to: f32,
+    start: Option<Instant>,
+}
+
+impl BarGrow {
+    fn value(&self, now: Instant) -> f32 {
+        let Some(start) = self.start else { return self.to };
+        let t = now.saturating_duration_since(start).as_secs_f32() / BAR_GROW_TIME.as_secs_f32();
+        if t >= 1.0 { self.to } else { self.from + (self.to - self.from) * anim::ease::out_cubic(t) }
+    }
+
+    /// Grows (`true`) or shrinks back. Whether that changed anything.
+    fn set(&mut self, grown: bool, now: Instant) -> bool {
+        let to = if grown { 1.0 } else { 0.0 };
+        if to == self.to {
+            return false;
+        }
+        self.from = self.value(now);
+        self.to = to;
+        self.start = Some(now);
+        true
+    }
+
+    fn is_animating(&self, now: Instant) -> bool {
+        self.start.is_some_and(|s| now.saturating_duration_since(s) < BAR_GROW_TIME)
+    }
+}
+
+/// A page click on the track, held: which way, and when the next page goes.
+#[derive(Debug, Clone, Copy)]
+struct Paging {
+    dir: f32,
+    next: Instant,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Interaction {
     None,
@@ -257,9 +308,15 @@ impl Interaction {
 #[derive(Debug, Clone, Copy)]
 struct State {
     offset: Offset,
+    /// The touchpad's glide.
     anim: Option<WheelAnim>,
-    wheel_boost: f32,
-    last_wheel_at: Option<Instant>,
+    /// The wheel's glide (`scroll_motion`): moves on frames only. A page
+    /// click on the track glides on it too.
+    glide: Glide,
+    bar_grow: BarGrow,
+    paging: Option<Paging>,
+    /// Alt is down: a click on the track does the other thing.
+    alt: bool,
     interaction: Interaction,
     touch_press_start: Option<Point>,
     suppress_touch_hover: bool,
@@ -274,8 +331,10 @@ impl Default for State {
         Self {
             offset: Offset::Absolute(0.0),
             anim: None,
-            wheel_boost: 1.0,
-            last_wheel_at: None,
+            glide: Glide::default(),
+            bar_grow: BarGrow::default(),
+            paging: None,
+            alt: false,
             interaction: Interaction::None,
             touch_press_start: None,
             suppress_touch_hover: false,
@@ -295,6 +354,13 @@ impl State {
     /// Advances any active wheel animation to `now`, clamping to `[0, max_offset]`.
     /// Returns `true` if the animation is still running and needs another frame.
     fn step_anim(&mut self, now: Instant, max_offset: f32) -> bool {
+        if self.glide.is_active() {
+            if let Some(y) = self.glide.frame(now, max_offset) {
+                self.offset = Offset::Absolute(y);
+                self.moved_at = Some(now);
+            }
+            return self.glide.is_active();
+        }
         let Some(anim) = self.anim else {
             return false;
         };
@@ -330,20 +396,68 @@ impl State {
         if max_offset <= 0.0 || lines_y == 0.0 {
             return false;
         }
-        self.wheel_boost = scroll::boost(
-            self.wheel_boost,
-            self.last_wheel_at.map(|at| now.saturating_duration_since(at)),
-            lines_y,
-        );
-        self.last_wheel_at = Some(now);
-        self.glide_by(-lines_y * step * self.wheel_boost, animations, max_offset, now)
+        // The touchpad's glide gives way; the wheel's starts where it is.
+        if let Some(anim) = self.anim.take() {
+            let (raw, done) = anim.sample(now);
+            self.offset = Offset::Absolute(if done { anim.to } else { raw }.clamp(0.0, max_offset));
+        }
+        let at = self.current_offset(max_offset);
+        let moves = if animations {
+            // A widget's own step scales the system's notch.
+            let mut feel = scroll_motion::feel();
+            feel.notch *= step / DEFAULT_STEP;
+            self.glide.wheel_with(-lines_y, now, at, max_offset, &feel)
+        } else {
+            self.glide.stop();
+            let to = (at - lines_y * step).clamp(0.0, max_offset);
+            self.offset = Offset::Absolute(to);
+            (to - at).abs() > f32::EPSILON
+        };
+        if moves {
+            self.moved_at = Some(now);
+            self.last_scrolled = Some(now);
+        }
+        moves
+    }
+
+    /// Stops any glide where it is.
+    fn halt(&mut self) {
+        self.anim = None;
+        self.glide.stop();
+        self.paging = None;
+    }
+
+    /// A page towards `dir` (`1.0` down, `-1.0` up), from where the glide
+    /// goes: `max(0.875 h, h - 40)` of a viewport `h` high (Chromium on the
+    /// Mac). Whether it will move.
+    fn page(&mut self, dir: f32, viewport_h: f32, max_offset: f32, animations: bool, now: Instant) -> bool {
+        if let Some(anim) = self.anim.take() {
+            let (raw, done) = anim.sample(now);
+            self.offset = Offset::Absolute(if done { anim.to } else { raw }.clamp(0.0, max_offset));
+        }
+        let at = self.current_offset(max_offset);
+        let page = (0.875 * viewport_h).max(viewport_h - 40.0);
+        let base = self.glide.destination().unwrap_or(at);
+        let to = (base + dir * page).clamp(0.0, max_offset);
+        let moves = if animations {
+            self.glide.go(to, now, at, max_offset)
+        } else {
+            self.glide.stop();
+            self.offset = Offset::Absolute(to);
+            (to - at).abs() > f32::EPSILON
+        };
+        if moves {
+            self.moved_at = Some(now);
+        }
+        moves
     }
 
     /// Applies a touchpad's pixels (`pixels_y > 0` scrolls up, `< 0` scrolls
     /// down), which join the same glide as a notch.
     fn on_wheel_pixels(&mut self, pixels_y: f32, animations: bool, max_offset: f32, now: Instant) -> bool {
-        self.wheel_boost = 1.0;
-        self.last_wheel_at = None;
+        // The wheel's glide gives way where it is (its last frame), and
+        // its notches are done.
+        self.glide.reset();
         if max_offset <= 0.0 || pixels_y == 0.0 {
             return false;
         }
@@ -380,7 +494,7 @@ impl State {
     }
 
     fn scrollbar_opacity(&self, now: Instant, hovered: bool) -> f32 {
-        if hovered || self.interaction.scrollbar_grabbed().is_some() || self.anim.is_some() {
+        if hovered || self.interaction.scrollbar_grabbed().is_some() || self.anim.is_some() || self.glide.is_active() {
             return 1.0;
         }
         let Some(at) = self.moved_at else {
@@ -400,21 +514,21 @@ impl State {
 
 impl operation::Scrollable for State {
     fn snap_to(&mut self, offset: RelativeOffset<Option<f32>>) {
-        self.anim = None;
+        self.halt();
         if let Some(y) = offset.y {
             self.offset = Offset::Relative(y.clamp(0.0, 1.0));
         }
     }
 
     fn scroll_to(&mut self, offset: AbsoluteOffset<Option<f32>>) {
-        self.anim = None;
+        self.halt();
         if let Some(y) = offset.y {
             self.offset = Offset::Absolute(y.max(0.0));
         }
     }
 
     fn scroll_by(&mut self, offset: AbsoluteOffset, bounds: Rectangle, content_bounds: Rectangle) {
-        self.anim = None;
+        self.halt();
         let max_offset = (content_bounds.height - bounds.height).max(0.0);
         let current = self.current_offset(max_offset);
         self.offset = Offset::Absolute((current + offset.y).clamp(0.0, max_offset));
@@ -429,12 +543,16 @@ struct ScrollbarGeometry {
 }
 
 impl ScrollbarGeometry {
-    fn new(offset: f32, bounds: Rectangle, content_bounds: Rectangle) -> Option<Self> {
+    /// `grown` (`0.0..=1.0`) of the way to `scroll::feel().bar_hover_grow`
+    /// times as wide. The part under the pointer is as wide as it gets.
+    fn new(offset: f32, bounds: Rectangle, content_bounds: Rectangle, grown: f32) -> Option<Self> {
         let max_offset = content_bounds.height - bounds.height;
         if max_offset <= 0.0 {
             return None;
         }
-        let total_width = SCROLLBAR_WIDTH + 2.0 * SCROLLBAR_MARGIN;
+        let grow = scroll::feel().bar_hover_grow;
+        let width = SCROLLBAR_WIDTH * (1.0 + (grow - 1.0) * grown.clamp(0.0, 1.0));
+        let total_width = SCROLLBAR_WIDTH * grow + 2.0 * SCROLLBAR_MARGIN;
         let track_height = (bounds.height - 2.0 * SCROLLBAR_PADDING).max(0.0);
         if track_height <= 0.0 {
             return None;
@@ -446,9 +564,9 @@ impl ScrollbarGeometry {
             height: track_height,
         };
         let track_bounds = Rectangle {
-            x: bounds.x + bounds.width - SCROLLBAR_MARGIN - SCROLLBAR_WIDTH,
+            x: bounds.x + bounds.width - SCROLLBAR_MARGIN - width,
             y: total_bounds.y,
-            width: SCROLLBAR_WIDTH,
+            width,
             height: track_height,
         };
         let ratio = bounds.height / content_bounds.height;
@@ -458,7 +576,7 @@ impl ScrollbarGeometry {
         let scroller_bounds = Rectangle {
             x: track_bounds.x,
             y: scroller_y,
-            width: SCROLLBAR_WIDTH,
+            width,
             height: scroller_height,
         };
         Some(Self { total_bounds, track_bounds, scroller_bounds })
@@ -468,8 +586,14 @@ impl ScrollbarGeometry {
         cursor.position().is_some_and(|p| self.total_bounds.contains(p))
     }
 
+    /// Whether `cursor` is on the scroller's height (anywhere across the
+    /// scrollbar's width).
+    fn is_on_scroller(&self, cursor: Point) -> bool {
+        cursor.y >= self.scroller_bounds.y && cursor.y <= self.scroller_bounds.y + self.scroller_bounds.height
+    }
+
     fn grab_at(&self, cursor: Point) -> f32 {
-        if self.scroller_bounds.contains(cursor) && self.scroller_bounds.height > 0.0 {
+        if self.is_on_scroller(cursor) && self.scroller_bounds.height > 0.0 {
             ((cursor.y - self.scroller_bounds.y) / self.scroller_bounds.height).clamp(0.0, 1.0)
         } else {
             0.5
@@ -605,13 +729,23 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
 
         // Advance active wheel animation and autohide fade only on frame ticks.
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
-            if state.step_anim(*now, max_offset) {
+            let running = state.step_anim(*now, max_offset);
+            if tracing() {
+                // The value: how long ago (ms) the redraw's `now` was taken.
+                trace(
+                    "frame",
+                    Instant::now().saturating_duration_since(*now).as_secs_f32() * 1000.0,
+                    state.current_offset(max_offset),
+                );
+            }
+            if running {
                 shell.request_redraw();
             } else if max_offset > 0.0 && state.interaction.scrollbar_grabbed().is_none() {
                 let hovering_sb = ScrollbarGeometry::new(
                     state.current_offset(max_offset),
                     bounds,
                     content_bounds,
+                    0.0,
                 )
                 .is_some_and(|sb| sb.is_mouse_over(cursor));
                 if hovering_sb {
@@ -630,10 +764,75 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
                     }
                 }
             } else if max_offset <= 0.0 {
-                state.anim = None;
+                state.halt();
                 state.moved_at = None;
             }
+            // A page click held on the track: another page, until the
+            // scroller reaches the pointer.
+            if let Some(paging) = state.paging
+                && *now >= paging.next
+            {
+                let reached = match (
+                    ScrollbarGeometry::new(state.current_offset(max_offset), bounds, content_bounds, 0.0),
+                    cursor.position(),
+                ) {
+                    (Some(sb), Some(pos)) => {
+                        let target = state.glide.destination().unwrap_or(state.current_offset(max_offset));
+                        let sb = ScrollbarGeometry::new(target, bounds, content_bounds, 0.0).unwrap_or(sb);
+                        sb.is_on_scroller(pos)
+                            || (paging.dir > 0.0 && pos.y < sb.scroller_bounds.y)
+                            || (paging.dir < 0.0 && pos.y > sb.scroller_bounds.y + sb.scroller_bounds.height)
+                    }
+                    _ => true,
+                };
+                if reached || !state.page(paging.dir, bounds.height, max_offset, self.animations, *now) {
+                    state.paging = None;
+                } else {
+                    let next = *now + PAGE_REPEAT_EVERY;
+                    state.paging = Some(Paging { next, ..paging });
+                    shell.request_redraw();
+                    shell.request_redraw_at(window::RedrawRequest::At(next));
+                }
+            } else if let Some(paging) = state.paging {
+                shell.request_redraw_at(window::RedrawRequest::At(paging.next));
+            }
+            if state.bar_grow.is_animating(*now) {
+                shell.request_redraw();
+            }
             notify_viewport(state, &self.on_scroll, bounds, content_bounds, shell);
+        }
+
+        // The scrollbar grows under the pointer, and while it is held.
+        if let Event::Keyboard(cosmic::iced::keyboard::Event::ModifiersChanged(m)) = event {
+            state.alt = m.alt();
+        }
+        // Let go: the button or the finger. The pointer leaving the window
+        // is not, while the thumb is still held (the drag goes on).
+        let released = matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. })
+        );
+        let left = matches!(event, Event::Mouse(mouse::Event::CursorLeft));
+        let lets_go = released || left;
+        if lets_go || matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::ButtonPressed(_))) {
+            // Held, it stays grown; let go, it is the pointer that says.
+            let held = !released && state.interaction.scrollbar_grabbed().is_some();
+            let over = !self.locked
+                && (held
+                    || (!left
+                        && ScrollbarGeometry::new(state.current_offset(max_offset), bounds, content_bounds, 0.0)
+                            .is_some_and(|sb| sb.is_mouse_over(cursor))));
+            let now = Instant::now();
+            if state.bar_grow.set(over, now) {
+                if !self.animations {
+                    state.bar_grow.start = None;
+                }
+                shell.request_redraw();
+            }
+            if lets_go {
+                state.paging = None;
+            }
         }
 
         if let Some(last_scrolled) = state.last_scrolled {
@@ -654,14 +853,14 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
         }
 
         let offset = state.current_offset(max_offset);
-        let scrollbar = ScrollbarGeometry::new(offset, bounds, content_bounds);
+        let scrollbar = ScrollbarGeometry::new(offset, bounds, content_bounds, 0.0);
         let cursor_over = cursor.position_over(bounds);
         let mouse_over_scrollbar = scrollbar.is_some_and(|sb| sb.is_mouse_over(cursor));
 
         let mut handled_by_scrollbar = false;
 
         if self.locked {
-            state.anim = None;
+            state.halt();
             state.interaction = Interaction::None;
             state.touch_press_start = None;
             if matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }))
@@ -677,7 +876,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
                 Event::Mouse(mouse::Event::CursorMoved { .. })
                 | Event::Touch(touch::Event::FingerMoved { .. }) => {
                     if let (Some(sb), Some(pos)) = (scrollbar, cursor.land().position()) {
-                        state.anim = None;
+                        state.halt();
                         let next = sb.offset_for(grabbed_at, pos, max_offset);
                         state.offset = Offset::Absolute(next);
                         state.moved_at = Some(Instant::now());
@@ -702,7 +901,20 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
                 | Event::Touch(touch::Event::FingerPressed { .. }) => {
                     if let (Some(sb), Some(pos)) = (scrollbar, cursor.position()) {
-                        state.anim = None;
+                        state.halt();
+                        let page = matches!(scroll::feel().track_click, scroll::TrackClick::Page) != state.alt;
+                        if page && !sb.is_on_scroller(pos) {
+                            // A page towards the pointer, and more while held.
+                            let dir = if pos.y < sb.scroller_bounds.y { -1.0 } else { 1.0 };
+                            let now = Instant::now();
+                            if state.page(dir, bounds.height, max_offset, self.animations, now) {
+                                state.paging = Some(Paging { dir, next: now + PAGE_REPEAT_DELAY });
+                                shell.request_redraw();
+                                shell.request_redraw_at(window::RedrawRequest::At(now + PAGE_REPEAT_DELAY));
+                            }
+                            shell.capture_event();
+                            return;
+                        }
                         let grabbed_at = sb.grab_at(pos);
                         let next = sb.offset_for(grabbed_at, pos, max_offset);
                         state.offset = Offset::Absolute(next);
@@ -805,7 +1017,15 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
                         Event::Mouse(mouse::Event::WheelScrolled { delta })
                             if cursor_over.is_some() =>
                         {
-                            let now = Instant::now();
+                            // `[scroll]` of tuning.toml, if it changed since.
+                            scroll::refresh_feel();
+                            let now = scroll_motion::event_now();
+                            if tracing() {
+                                match *delta {
+                                    mouse::ScrollDelta::Lines { y, .. } => trace("lines", y, state.current_offset(max_offset)),
+                                    mouse::ScrollDelta::Pixels { y, .. } => trace("px", y, state.current_offset(max_offset)),
+                                }
+                            }
                             match *delta {
                                 mouse::ScrollDelta::Lines { y, .. } if y != 0.0 => {
                                     let was_scrolling = state.last_scrolled.is_some();
@@ -864,7 +1084,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
                                 };
                                 if let Some(prev) = start_pos {
                                     let dy = prev.y - pos.y;
-                                    state.anim = None;
+                                    state.halt();
                                     let cur = state.current_offset(max_offset);
                                     let next = (cur + dy).clamp(0.0, max_offset);
                                     state.offset = Offset::Absolute(next);
@@ -949,7 +1169,8 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
         let max_offset = (content_bounds.height - bounds.height).max(0.0);
         let offset = state.current_offset(max_offset);
         let translation = Vector::new(0.0, crate::scroll::snap_offset(offset));
-        let scrollbar = ScrollbarGeometry::new(offset, bounds, content_bounds);
+        let scrollbar =
+            ScrollbarGeometry::new(offset, bounds, content_bounds, state.bar_grow.value(Instant::now()));
         let mouse_over_scrollbar = scrollbar.is_some_and(|sb| sb.is_mouse_over(cursor));
 
         let child_cursor = match cursor.position_over(bounds) {
@@ -1000,7 +1221,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
                                 renderer.fill_quad(
                                     renderer::Quad {
                                         bounds: sb.track_bounds,
-                                        border: style.border,
+                                        border: style.border.rounded(sb.track_bounds.width / 2.0),
                                         ..renderer::Quad::default()
                                     },
                                     style
@@ -1015,7 +1236,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
                                 renderer.fill_quad(
                                     renderer::Quad {
                                         bounds: sb.scroller_bounds,
-                                        border: style.scroller.border,
+                                        border: style.scroller.border.rounded(sb.scroller_bounds.width / 2.0),
                                         ..renderer::Quad::default()
                                     },
                                     style.scroller.background,
@@ -1055,7 +1276,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
         let content_bounds = content_layout.bounds();
         let max_offset = (content_bounds.height - bounds.height).max(0.0);
         let offset = state.current_offset(max_offset);
-        let scrollbar = ScrollbarGeometry::new(offset, bounds, content_bounds);
+        let scrollbar = ScrollbarGeometry::new(offset, bounds, content_bounds, 0.0);
         let mouse_over_scrollbar = scrollbar.is_some_and(|sb| sb.is_mouse_over(cursor));
         let translation = Vector::new(0.0, offset.round());
 
@@ -1154,45 +1375,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_notch_glides_and_settles() {
+    fn a_notch_moves_on_frames_only_and_settles() {
         let mut s = State::default();
         let t0 = Instant::now();
         assert!(s.on_wheel_lines(-1.0, DEFAULT_STEP, true, 1000.0, t0));
+        // The event does not move the content: the frames do.
+        assert_eq!(s.current_offset(1000.0), 0.0);
 
-        // One time constant in: 63 % of the way.
-        assert!(s.step_anim(t0 + Duration::from_secs_f32(scroll::GLIDE), 1000.0));
-        let mid = s.current_offset(1000.0) / DEFAULT_STEP;
-        assert!((mid - 0.632).abs() < 0.01, "{mid}");
+        assert!(s.step_anim(t0 + Duration::from_millis(100), 1000.0));
+        let mid = s.current_offset(1000.0);
+        assert!(mid > 0.0 && mid < DEFAULT_STEP, "{mid}");
 
         // Settles at the exact target and stops requesting frames.
         assert!(!s.step_anim(t0 + Duration::from_secs(1), 1000.0));
-        assert!(s.anim.is_none());
+        assert!(!s.glide.is_active());
         assert_eq!(s.current_offset(1000.0), DEFAULT_STEP);
+        assert!(!s.step_anim(t0 + Duration::from_secs(2), 1000.0));
     }
 
     #[test]
-    fn wheel_retargets_from_current_and_adds_onto_running_target() {
+    fn a_notch_on_the_way_adds_onto_where_it_goes() {
         let mut s = State::default();
         let t0 = Instant::now();
         assert!(s.on_wheel_lines(-1.0, DEFAULT_STEP, true, 2000.0, t0));
-
         let t1 = t0 + Duration::from_millis(50);
-        let (expected_cur, _) = s.anim.unwrap().sample(t1);
+        assert!(s.step_anim(t1, 2000.0));
         assert!(s.on_wheel_lines(-1.0, DEFAULT_STEP, true, 2000.0, t1));
-
-        let anim = s.anim.unwrap();
-        assert!((anim.from - expected_cur).abs() < 0.01);
-        let boost = scroll::boost(1.0, Some(Duration::from_millis(50)), 1.0);
-        assert!(boost > 1.0 && (anim.to - DEFAULT_STEP * (1.0 + boost)).abs() < 0.01);
+        // Two notches 50 ms apart: 20 notches/s, twice the reference, so
+        // the second goes twice as far.
+        assert!((s.glide.destination().unwrap() - DEFAULT_STEP * 3.0).abs() < 0.01);
     }
 
     #[test]
-    fn the_pads_pixels_join_the_glide() {
+    fn a_widgets_own_step_scales_the_notch() {
+        let mut s = State::default();
+        let t0 = Instant::now();
+        assert!(s.on_wheel_lines(-1.0, 120.0, true, 1000.0, t0));
+        assert!((s.glide.destination().unwrap() - 120.0).abs() < 0.01);
+
+        // With the animations off it goes there at once.
+        let mut s = State::default();
+        assert!(s.on_wheel_lines(-1.0, 120.0, false, 1000.0, t0));
+        assert!(!s.glide.is_active());
+        assert_eq!(s.current_offset(1000.0), 120.0);
+    }
+
+    #[test]
+    fn the_pads_pixels_take_over_from_where_the_wheel_was() {
         let mut s = State::default();
         let t0 = Instant::now();
         assert!(s.on_wheel_lines(-1.0, DEFAULT_STEP, true, 1000.0, t0));
-        assert!(s.on_wheel_pixels(-10.0, true, 1000.0, t0 + Duration::from_millis(10)));
-        assert!((s.anim.unwrap().to - DEFAULT_STEP - 10.0 * scroll::PAD_GAIN).abs() < 0.01);
+        assert!(s.step_anim(t0 + Duration::from_millis(50), 1000.0));
+        let at = s.current_offset(1000.0);
+        assert!(s.on_wheel_pixels(-10.0, true, 1000.0, t0 + Duration::from_millis(55)));
+        assert!(!s.glide.is_active());
+        assert!((s.anim.unwrap().to - at - 10.0 * scroll::PAD_GAIN).abs() < 0.01);
 
         // With the animations off it goes there at once; a tiny one adds up.
         let mut s = State::default();
@@ -1201,6 +1438,56 @@ mod tests {
         }
         assert!(s.anim.is_none());
         assert!((s.current_offset(1000.0) - scroll::PAD_GAIN).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_page_on_the_track_is_most_of_the_viewport_and_glides() {
+        let mut s = State::default();
+        let t0 = Instant::now();
+        // max(0.875 h, h - 40): 360 of 400, 960 of 1000, 175 of 200.
+        assert!(s.page(1.0, 400.0, 2000.0, true, t0));
+        assert!((s.glide.destination().unwrap() - 360.0).abs() < 0.01);
+        assert_eq!(s.current_offset(2000.0), 0.0);
+        // Another while it glides goes on from where it goes.
+        assert!(s.page(1.0, 400.0, 2000.0, true, t0 + Duration::from_millis(50)));
+        assert!((s.glide.destination().unwrap() - 720.0).abs() < 0.01);
+        let mut s = State::default();
+        assert!(s.page(1.0, 1000.0, 2000.0, true, t0));
+        assert!((s.glide.destination().unwrap() - 960.0).abs() < 0.01);
+        let mut s = State::default();
+        assert!(s.page(1.0, 200.0, 2000.0, true, t0));
+        assert!((s.glide.destination().unwrap() - 175.0).abs() < 0.01);
+        // Not past the end.
+        assert!(!State::default().page(-1.0, 400.0, 2000.0, true, t0));
+    }
+
+    #[test]
+    fn the_scrollbar_grows_under_the_pointer_and_back() {
+        let mut g = BarGrow::default();
+        let t0 = Instant::now();
+        assert_eq!(g.value(t0), 0.0);
+        assert!(g.set(true, t0));
+        assert!(!g.set(true, t0));
+        assert!(g.is_animating(t0 + BAR_GROW_TIME / 2));
+        let mid = g.value(t0 + BAR_GROW_TIME / 2);
+        assert!(mid > 0.5 && mid < 1.0, "{mid}");
+        assert_eq!(g.value(t0 + BAR_GROW_TIME), 1.0);
+        // Back from where it got to.
+        let t1 = t0 + BAR_GROW_TIME / 2;
+        assert!(g.set(false, t1));
+        assert!((g.value(t1) - mid).abs() < 1e-6);
+        assert_eq!(g.value(t1 + BAR_GROW_TIME), 0.0);
+
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(300.0, 200.0));
+        let content = Rectangle::new(Point::ORIGIN, Size::new(300.0, 500.0));
+        let thin = ScrollbarGeometry::new(0.0, bounds, content, 0.0).unwrap();
+        let wide = ScrollbarGeometry::new(0.0, bounds, content, 1.0).unwrap();
+        let grow = scroll::feel().bar_hover_grow;
+        assert_eq!(thin.scroller_bounds.width, SCROLLBAR_WIDTH);
+        assert_eq!(wide.scroller_bounds.width, SCROLLBAR_WIDTH * grow);
+        // Its right edge stays; what the pointer finds does not change.
+        assert_eq!(thin.scroller_bounds.x + thin.scroller_bounds.width, wide.scroller_bounds.x + wide.scroller_bounds.width);
+        assert_eq!(thin.total_bounds, wide.total_bounds);
     }
 
     #[test]

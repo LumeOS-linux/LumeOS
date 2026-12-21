@@ -34,6 +34,7 @@ pub mod progress_bar;
 pub mod radio;
 pub mod row;
 pub mod rule;
+pub mod scroll_motion;
 pub mod scrollable;
 pub mod sensor;
 pub mod slider;

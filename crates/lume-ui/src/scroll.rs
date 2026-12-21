@@ -1,15 +1,19 @@
-//! Every scrollable of the suite scrolls the same: a wheel notch is [`NOTCH`],
-//! a little more in a quick burst ([`boost`]), touchpad pixels count
-//! [`PAD_GAIN`] times, and both glide to where they lead ([`GLIDE`]). The
-//! numbers are the owner's pick in docs/laboratorio-de-animacoes.html and live
-//! in our iced, which does the scrolling (`Scrollable::lume_fast_wheel`,
-//! opt-in); these build a scrollable with it on, so none is left with the
-//! dry default. Build every scrollable here (clippy.toml says so to anything
-//! that calls libcosmic's or iced's own). lume-term keeps its own scrolling.
+//! Every scrollable of the suite scrolls the same. A wheel notch glides on
+//! one motion (`scroll_motion` in our iced, the owner's "Suave B" of
+//! docs/estudio/scroll.html): a curve of [`feel`]`().duration` that starts at
+//! full speed and ends at rest, a notch on the way going on at the speed it
+//! has, quick notches going further, moved on the display's frames only.
+//! Touchpad pixels count [`PAD_GAIN`] times and glide to where they lead
+//! ([`GLIDE`]). `[scroll]` in tuning.toml tunes the wheel live
+//! ([`refresh_feel`]). The scrolling lives in our iced
+//! (`Scrollable::lume_fast_wheel`, opt-in); these build a scrollable with it
+//! on, so none is left with the dry default. Build every scrollable here
+//! (clippy.toml says so to anything that calls libcosmic's or iced's own).
+//! lume-term keeps its own scrolling.
 //!
 //! The lists that scroll by a step of their own (the bar's Wi-Fi, Bluetooth,
 //! clipboard...) use [`crate::shell::fast_wheel`], and a hand-rolled scroll
-//! (the launcher's) takes the numbers from here.
+//! (the launcher's) takes the motion from here.
 
 #![allow(clippy::disallowed_methods)]
 
@@ -50,20 +54,70 @@ pub fn snap_offset(offset: f32) -> f32 {
     (offset * s).round() / s
 }
 
-/// A wheel notch in logical pixels, the glide's time constant in seconds, how
-/// many times a touchpad's pixels count, and a burst's boost.
-pub use cosmic::iced::widget::scrollable::{
-    LUME_GLIDE as GLIDE, LUME_NOTCH as NOTCH, LUME_PAD_GAIN as PAD_GAIN, lume_boost as boost,
-};
+/// A wheel notch in logical pixels (the default: the tuned one is in
+/// [`feel`]), the touchpad glide's time constant in seconds, and how many
+/// times a touchpad's pixels count.
+pub use cosmic::iced::widget::scrollable::{LUME_GLIDE as GLIDE, LUME_NOTCH as NOTCH, LUME_PAD_GAIN as PAD_GAIN};
+/// The wheel's motion: its numbers, now and by default.
+pub use cosmic::iced::widget::scroll_motion::{Feel, TrackClick, feel};
+
+/// The wheel's numbers in `section` (`[scroll]` of tuning.toml), each the
+/// default without its key; out of range, brought back in.
+///
+/// ```toml
+/// [scroll]
+/// notch = 40            # px a notch goes
+/// duration_ms = 200     # how long a notch glides
+/// start_slope = 3       # its speed at the start, times the average (0..3)
+/// accel = true          # quick notches go further
+/// accel_ref = 10        # notches a second that go 1x
+/// accel_max = 5         # the most a notch is multiplied by
+/// accel_window_ms = 150 # how far back the speed is taken
+/// track_click = "spot"  # a click on the track: "spot" (goes there) or "page"
+/// bar_hover_grow = 2    # how much the scrollbar grows under the pointer
+/// ```
+pub fn feel_of(section: &crate::tuning::Section) -> Feel {
+    let d = Feel::DEFAULT;
+    Feel {
+        notch: section.f32("notch", d.notch),
+        duration: section.num("duration_ms").map_or(d.duration, |ms| ms / 1000.0),
+        start_slope: section.f32("start_slope", d.start_slope),
+        accel: section.get("accel").and_then(crate::tuning::Value::as_bool).unwrap_or(d.accel),
+        accel_ref: section.f32("accel_ref", d.accel_ref),
+        accel_max: section.f32("accel_max", d.accel_max),
+        accel_window: section.num("accel_window_ms").map_or(d.accel_window, |ms| ms / 1000.0),
+        track_click: match section.str("track_click") {
+            Some("page") => TrackClick::Page,
+            Some("spot") => TrackClick::Spot,
+            _ => d.track_click,
+        },
+        bar_hover_grow: section.f32("bar_hover_grow", d.bar_hover_grow),
+    }
+}
+
+/// Reads `[scroll]` of tuning.toml again when the file changed since the
+/// last call: cheap (one atomic load) otherwise. Every scrollable built
+/// here calls it, `FastWheel` on every wheel event, and the tuning watch as
+/// soon as the file changes (iced's scrollables read the numbers as they
+/// scroll).
+pub fn refresh_feel() {
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let now = crate::tuning::generation();
+    if SEEN.load(Ordering::Relaxed) != now && SEEN.swap(now, Ordering::Relaxed) != now {
+        cosmic::iced::widget::scroll_motion::set_feel(feel_of(&crate::tuning::section("scroll")));
+    }
+}
 
 /// libcosmic's vertical scrollable (`cosmic::widget::scrollable`: an 8 px
 /// scrollbar), with FastWheel.
 pub fn vertical<'a, M>(content: impl Into<Element<'a, M>>) -> Scrollable<'a, M, Theme, Renderer> {
+    refresh_feel();
     cosmic::widget::scrollable::vertical(content).lume_fast_wheel(true)
 }
 
 /// libcosmic's horizontal scrollable, with FastWheel.
 pub fn horizontal<'a, M>(content: impl Into<Element<'a, M>>) -> Scrollable<'a, M, Theme, Renderer> {
+    refresh_feel();
     cosmic::widget::scrollable::horizontal(content).lume_fast_wheel(true)
 }
 
@@ -76,6 +130,7 @@ pub fn thin<'a, M>(content: impl Into<Element<'a, M>>) -> Scrollable<'a, M, Them
 /// iced's own scrollable (`cosmic::iced::widget::scrollable`), with
 /// FastWheel: for a direction of its own set after.
 pub fn plain<'a, M>(content: impl Into<Element<'a, M>>) -> Scrollable<'a, M, Theme, Renderer> {
+    refresh_feel();
     cosmic::iced::widget::scrollable(content).lume_fast_wheel(true)
 }
 
@@ -99,5 +154,29 @@ mod tests {
             }
         }
         set_display_scale(1.0);
+    }
+
+    #[test]
+    fn the_wheels_numbers_come_from_scroll_in_tuning() {
+        use crate::tuning::{Section, parse};
+
+        assert_eq!(feel_of(&Section::of(parse("").unwrap(), "scroll")), Feel::DEFAULT);
+        let text = "[scroll]\nnotch = 60\nduration_ms = 250\naccel = false\ntrack_click = \"page\"\n";
+        let feel = feel_of(&Section::of(parse(text).unwrap(), "scroll"));
+        assert_eq!(feel.notch, 60.0);
+        assert!((feel.duration - 0.25).abs() < 1e-6);
+        assert!(!feel.accel);
+        assert_eq!(feel.track_click, TrackClick::Page);
+        assert_eq!(feel.accel_max, Feel::DEFAULT.accel_max);
+
+        // A key of the wrong kind is the default's; out of range, brought in.
+        let text = "[scroll]\nnotch = \"big\"\naccel = 3\ntrack_click = 1\nduration_ms = 99999\n";
+        let feel = feel_of(&Section::of(parse(text).unwrap(), "scroll")).clamped();
+        assert_eq!(feel.notch, Feel::DEFAULT.notch);
+        assert_eq!(feel.accel, Feel::DEFAULT.accel);
+        assert_eq!(feel.track_click, Feel::DEFAULT.track_click);
+        assert_eq!(feel.duration, 2.0);
+        // A file that does not parse is not read.
+        assert!(parse("[scroll\nnotch = ").is_err());
     }
 }

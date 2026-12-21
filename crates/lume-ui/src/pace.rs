@@ -36,6 +36,8 @@ static PERIOD_US: AtomicU32 = AtomicU32::new(16_667);
 pub fn set_refresh(hz: f32) {
     if hz.is_finite() && hz >= 20.0 {
         PERIOD_US.store((1_000_000.0 / hz).round() as u32, Ordering::Relaxed);
+        // The wheel's glide samples on the same grid.
+        cosmic::iced::widget::scroll_motion::set_refresh(hz);
     }
 }
 
