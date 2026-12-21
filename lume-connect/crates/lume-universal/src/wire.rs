@@ -195,10 +195,31 @@ pub enum FromComp {
     Carry { path: String },
     /// The carried list is complete; releasing `button` drops it on the device.
     CarryEnd { button: u32, count: u16 },
-    /// The desktop drag of [`ToComp::Bring`] `id` is over. `dropped`: a
-    /// desktop app took the drop (it has the files, or will once they are
-    /// ready); otherwise it was cancelled or never started.
-    BringEnd { id: u32, dropped: bool },
+    /// The desktop drag of [`ToComp::Bring`] `id` is over.
+    BringEnd { id: u32, outcome: BringOutcome },
+}
+
+/// How a desktop drag of files from the device ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BringOutcome {
+    /// Dropped where no app took it: the files are kept (Downloads).
+    Nobody = 0,
+    /// A desktop app took the drop (it has the files, or will once ready).
+    Taken = 1,
+    /// Never started or cancelled (the session locked, a prompt took the
+    /// input, the button was already up): the files are dropped.
+    Cancelled = 2,
+}
+
+impl BringOutcome {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => Self::Nobody,
+            1 => Self::Taken,
+            2 => Self::Cancelled,
+            _ => return None,
+        })
+    }
 }
 
 const K_ARM: u8 = 0x01;
@@ -329,9 +350,9 @@ impl FromComp {
                 p.extend_from_slice(&count.to_le_bytes());
                 frame(out, K_CARRY_END, &p);
             }
-            Self::BringEnd { id, dropped } => {
+            Self::BringEnd { id, outcome } => {
                 let mut p = id.to_le_bytes().to_vec();
-                p.push(*dropped as u8);
+                p.push(*outcome as u8);
                 frame(out, K_BRING_END, &p);
             }
         }
@@ -414,7 +435,7 @@ impl FromComp {
             },
             K_BRING_END => Self::BringEnd {
                 id: u32_at(p, 0)?,
-                dropped: *p.get(4)? != 0,
+                outcome: BringOutcome::from_u8(*p.get(4)?)?,
             },
             _ => return None,
         })
@@ -528,10 +549,19 @@ mod tests {
         assert_eq!(
             enc_from(&FromComp::BringEnd {
                 id: 7,
-                dropped: true
+                outcome: BringOutcome::Taken
             }),
             [6, 0, 0x89, 7, 0, 0, 0, 1]
         );
+        assert_eq!(
+            enc_from(&FromComp::BringEnd {
+                id: 7,
+                outcome: BringOutcome::Cancelled
+            }),
+            [6, 0, 0x89, 7, 0, 0, 0, 2]
+        );
+        // An outcome nobody knows is no outcome: the frame is skipped.
+        assert_eq!(FromComp::decode(0x89, &[7, 0, 0, 0, 3]), None);
         assert_eq!(
             enc_from(&FromComp::Enter { link: 1, frac: 0.25 }),
             [6, 0, 0x81, 1, 0, 0, 0x80, 0x3e]
@@ -646,7 +676,7 @@ mod tests {
             },
             FromComp::BringEnd {
                 id: 9,
-                dropped: false,
+                outcome: BringOutcome::Nobody,
             },
         ];
         let mut buf = Vec::new();

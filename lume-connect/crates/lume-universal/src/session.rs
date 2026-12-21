@@ -874,7 +874,7 @@ mod tests {
             seen.extend(c.motion(-8.0, 0.0, ms(t)));
             t += 16;
         }
-        let at = |pred: &dyn Fn(&Out) -> bool| seen.iter().position(|o| pred(o)).unwrap();
+        let at = |pred: &dyn Fn(&Out) -> bool| seen.iter().position(pred).unwrap();
         let cancel = at(&|o| *o == Out::CancelCarry);
         let up = at(&|o| matches!(o, Out::Mouse(m) if m.buttons == 0));
         let ret = at(&is_return);

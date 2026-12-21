@@ -22,7 +22,7 @@ use crate::config::{Config, DeviceLink};
 use crate::drop::{self as dropping, ApkEvent, Bridge, Cmd, FileMeta};
 use crate::hid;
 use crate::session::{Controller, LinkParams, Out};
-use crate::wire::{self, FromComp, ToComp};
+use crate::wire::{self, BringOutcome, FromComp, LeaveReason, ToComp};
 
 /// The keyboard device stays this long after a visit: going back and forth
 /// does not recreate it, and Android's on-screen keyboard comes back after.
@@ -159,8 +159,8 @@ struct Bring {
     /// Every file is in the inbox (since then).
     complete: Option<Instant>,
     failed: bool,
-    /// The compositor's word: `Some(true)` dropped on a desktop app.
-    ended: Option<bool>,
+    /// The compositor's word on the desktop drag.
+    ended: Option<BringOutcome>,
 }
 
 /// The device app's side of a carried drag.
@@ -564,9 +564,11 @@ impl Daemon {
             return;
         }
         warn!("compositor connection lost");
+        // No app can get their list now (the compositor fails the reads
+        // waiting for it): kept in Downloads once complete.
         let ids: Vec<u32> = self.brings.keys().copied().collect();
         for id in ids {
-            self.bring_ended(id, false);
+            self.bring_ended(id, BringOutcome::Nobody);
         }
         let now = self.now();
         let serials: Vec<String> = self.devs.keys().cloned().collect();
@@ -720,17 +722,17 @@ impl Daemon {
                     l.close(self.bridge.as_ref());
                 }
                 match (b.ended, dir) {
-                    (Some(false), _) => self.bring_ended(id, false),
+                    (Some(o), _) if o != BringOutcome::Taken => self.bring_ended(id, o),
                     (_, Some(dir)) if dir.len() <= wire::MAX_BRING_DIR => {
                         info!(id, "files from the device complete");
                         self.send_comp(ToComp::BringReady { id, dir }).await;
-                        if self.brings.get(&id).is_some_and(|b| b.ended == Some(true)) {
+                        if self.brings.get(&id).is_some_and(|b| b.ended == Some(BringOutcome::Taken)) {
                             self.brings.remove(&id);
                         }
                     }
                     _ => {
                         self.send_comp(ToComp::BringFailed { id }).await;
-                        self.bring_ended(id, false);
+                        self.bring_ended(id, BringOutcome::Nobody);
                     }
                 }
             }
@@ -763,13 +765,27 @@ impl Daemon {
         }
     }
 
-    /// The desktop drag of bring `id` is over (`dropped`: an app took it).
-    /// Files nobody took go to Downloads once they are complete.
-    fn bring_ended(&mut self, id: u32, dropped: bool) {
+    /// The desktop drag of bring `id` is over. Files nobody took go to
+    /// Downloads once they are complete; a cancelled drag (a lock, a prompt)
+    /// drops them now, and stops what is still coming.
+    fn bring_ended(&mut self, id: u32, outcome: BringOutcome) {
         let Some(b) = self.brings.get_mut(&id) else {
             return;
         };
-        b.ended = Some(dropped);
+        b.ended = Some(outcome);
+        if outcome == BringOutcome::Cancelled {
+            let b = self.brings.remove(&id).expect("just seen");
+            info!(serial = %b.serial, id, "files from the device dropped (drag cancelled)");
+            if let Some(l) = b.link {
+                l.close(self.bridge.as_ref());
+            } else if let Some(br) = &self.bridge {
+                br.revoke(&b.token);
+            }
+            if let Some(i) = b.inbox {
+                i.remove();
+            }
+            return;
+        }
         if b.failed {
             self.brings.remove(&id);
             return;
@@ -779,7 +795,7 @@ impl Daemon {
             return;
         }
         let b = self.brings.remove(&id).expect("just seen");
-        if dropped {
+        if outcome == BringOutcome::Taken {
             return;
         }
         let Some(inbox) = b.inbox else {
@@ -1046,16 +1062,34 @@ impl Daemon {
         }
     }
 
+    #[allow(clippy::wrong_self_convention)] // "from the compositor", not a conversion
     async fn from_comp(&mut self, m: FromComp) {
         let now = self.now();
         let link = match &m {
             FromComp::Enter { link, .. } | FromComp::Leave { link, .. } => Some(*link),
             _ => None,
         };
-        if let FromComp::BringEnd { id, dropped } = m {
-            info!(id, dropped, "desktop drag of files from the device over");
-            self.bring_ended(id, dropped);
+        if let FromComp::BringEnd { id, outcome } = m {
+            info!(id, ?outcome, "desktop drag of files from the device over");
+            self.bring_ended(id, outcome);
             return;
+        }
+        // The session locked: no drag from the device goes on under it, and
+        // nothing of it lands anywhere (the compositor cancels its side too).
+        if let FromComp::Leave {
+            reason: LeaveReason::Locked,
+            ..
+        } = m
+        {
+            let open: Vec<u32> = self
+                .brings
+                .iter()
+                .filter(|(_, b)| b.ended.is_none())
+                .map(|(id, _)| *id)
+                .collect();
+            for id in open {
+                self.bring_ended(id, BringOutcome::Cancelled);
+            }
         }
         // The carried list belongs to the device being visited.
         if let FromComp::Carry { path } = m {
@@ -1139,7 +1173,7 @@ impl Daemon {
             .map(|(id, _)| *id)
             .collect();
         for id in unclaimed {
-            self.bring_ended(id, false);
+            self.bring_ended(id, BringOutcome::Nobody);
         }
         // The app never said whether it drags: the drop goes to Download.
         for d in self.devs.values_mut() {
@@ -1386,12 +1420,13 @@ fn notify(text: &str) {
         .map(|mut c| std::thread::spawn(move || c.wait()));
 }
 
-/// A desktop notification for files from the device put in Downloads.
+/// A desktop notification for files from the device put in Downloads. No
+/// file name: a notification may show over a locked screen.
 fn notify_saved(names: &[String]) {
-    let text = match names {
-        [] => return,
-        [one] => format!("{one} saved in Downloads"),
-        many => format!("{} files saved in Downloads", many.len()),
+    let text = match names.len() {
+        0 => return,
+        1 => "A file from the device was saved in Downloads".to_string(),
+        n => format!("{n} files from the device were saved in Downloads"),
     };
     notify(&text);
 }
