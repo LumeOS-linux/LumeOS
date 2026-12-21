@@ -7,12 +7,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use cctk::sctk::compositor::CompositorState;
 use cctk::sctk::reexports::client::{
-    Connection, Dispatch, Proxy, QueueHandle, globals::GlobalList,
-    protocol::wl_surface::WlSurface,
+    Connection, Dispatch, Proxy, QueueHandle,
+    globals::GlobalList,
+    protocol::{wl_compositor::WlCompositor, wl_surface::WlSurface},
 };
 use iced_futures::futures::channel::oneshot;
-use iced_runtime::core::{Size, window};
+use iced_runtime::core::{Rectangle, Size, window};
 use iced_runtime::platform_specific::wayland::{
     Action, layer_surface,
     motion::{Curve, Look, Motion, Start},
@@ -54,15 +56,22 @@ mod protocol {
     );
 }
 
-use protocol::{
-    lume_surface_motion_manager_v1::{self, LumeSurfaceMotionManagerV1},
-    lume_surface_motion_v1::{self, LumeSurfaceMotionV1},
+use protocol::lume_surface_motion_manager_v1::{
+    self, LumeSurfaceMotionManagerV1,
 };
+use protocol::lume_surface_motion_v1;
+/// A surface's motion object, at the version bound (`Proxy::version`).
+pub(crate) use protocol::lume_surface_motion_v1::LumeSurfaceMotionV1;
 
 struct Global {
     manager: LumeSurfaceMotionManagerV1,
     queue: QueueHandle<SctkState>,
+    /// To make the regions of `set_material_region`. Only with version 2.
+    compositor: Option<WlCompositor>,
 }
+
+/// The first version with `set_material_region`.
+const MATERIAL_SINCE: u32 = 2;
 
 static GLOBAL: OnceLock<Option<Global>> = OnceLock::new();
 
@@ -74,10 +83,16 @@ pub(crate) fn bind(globals: &GlobalList, queue: &QueueHandle<SctkState>) {
             return None;
         }
 
-        Some(Global {
-            manager: globals.bind(queue, 1..=1, ()).ok()?,
-            queue: queue.clone(),
-        })
+        // The version the compositor has, up to the one known here: a
+        // version 1 compositor is never sent a request of version 2.
+        let manager: LumeSurfaceMotionManagerV1 =
+            globals.bind(queue, 1..=MATERIAL_SINCE, ()).ok()?;
+        let compositor = (manager.version() >= MATERIAL_SINCE)
+            .then(|| CompositorState::bind(globals, queue).ok())
+            .flatten()
+            .map(|state| state.wl_compositor().clone());
+
+        Some(Global { manager, queue: queue.clone(), compositor })
     });
 }
 
@@ -87,6 +102,25 @@ fn global() -> Option<&'static Global> {
 
 pub(crate) fn is_supported() -> bool {
     global().is_some()
+}
+
+/// The compositor gives parts of surfaces the popups' material.
+pub(crate) fn is_material_supported() -> bool {
+    global().is_some_and(|global| global.compositor.is_some())
+}
+
+/// A material region as the protocol has it: logical px, rounded outwards so
+/// that no edge of the card is left out. Empty rectangles are dropped.
+pub(crate) fn material_rects(rectangles: &[Rectangle]) -> Vec<(i32, i32, i32, i32)> {
+    rectangles
+        .iter()
+        .filter(|r| r.width > 0.0 && r.height > 0.0)
+        .map(|r| {
+            let (x0, y0) = (r.x.floor(), r.y.floor());
+            let (x1, y1) = ((r.x + r.width).ceil(), (r.y + r.height).ceil());
+            (x0 as i32, y0 as i32, (x1 - x0) as i32, (y1 - y0) as i32)
+        })
+        .collect()
 }
 
 /// The transition under way and who waits for its end.
@@ -103,6 +137,8 @@ struct Object {
     /// The last committed pose sent the surface to opacity 0 (where the
     /// compositor omits its elements and may throttle frame callbacks).
     gone: bool,
+    /// The material region the compositor has (or will with the next commit).
+    material: Vec<(i32, i32, i32, i32)>,
 }
 
 impl Object {
@@ -121,7 +157,42 @@ impl Object {
             serial: 0,
             closed: false,
             gone: false,
+            material: Vec::new(),
         })
+    }
+
+    /// The object knows `set_material_region` and has another region.
+    fn wants_material(&self, rects: &[(i32, i32, i32, i32)]) -> bool {
+        !self.closed
+            && self.proxy.version() >= MATERIAL_SINCE
+            && self.material != rects
+    }
+
+    /// Sends the material region if it differs from what the compositor has,
+    /// for the next commit. Returns `true` if it did.
+    fn material(&mut self, rects: &[(i32, i32, i32, i32)]) -> bool {
+        if !self.wants_material(rects) {
+            return false;
+        }
+        let Some(global) = global() else {
+            return false;
+        };
+        let Some(compositor) = &global.compositor else {
+            return false;
+        };
+
+        if rects.is_empty() {
+            self.proxy.set_material_region(None);
+        } else {
+            let region = compositor.create_region(&global.queue, ());
+            for &(x, y, w, h) in rects {
+                region.add(x, y, w, h);
+            }
+            self.proxy.set_material_region(Some(&region));
+            region.destroy();
+        }
+        self.material = rects.to_vec();
+        true
     }
 
     fn look(&self, look: &Look) {
@@ -188,6 +259,8 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub(crate) struct Motions {
     object: Option<Object>,
     queued: Queue,
+    /// The material region the program wants, sent with the next frame.
+    material: Vec<(i32, i32, i32, i32)>,
 }
 
 impl Motions {
@@ -201,6 +274,25 @@ impl Motions {
         self.queued.push(motion, arrived)
     }
 
+    /// The program wants this material region. Returns `true` if a frame is
+    /// needed to send it.
+    pub(crate) fn set_material(&mut self, rects: Vec<(i32, i32, i32, i32)>) -> bool {
+        self.material = rects;
+        self.material_is_due()
+    }
+
+    fn material_is_due(&self) -> bool {
+        match &self.object {
+            Some(object) => object.wants_material(&self.material),
+            None => !self.material.is_empty(),
+        }
+    }
+
+    /// Something is to go with the next frame.
+    pub(crate) fn is_due(&self) -> bool {
+        !self.queued.is_empty() || self.material_is_due()
+    }
+
     /// The surface's last committed motion left it at opacity 0.
     pub(crate) fn was_gone(&self) -> bool {
         self.object
@@ -211,8 +303,12 @@ impl Motions {
     /// The window is not there. Returns `true` if what is still to be sent is
     /// for one to come.
     pub(crate) fn outlive_window(&mut self) -> bool {
-        self.object.take().is_none_or(|object| object.closed)
-            && !self.queued.is_empty()
+        let closed = self.object.take().is_none_or(|object| object.closed);
+        if !closed {
+            // The part was of the window that is gone.
+            self.material.clear();
+        }
+        closed && !self.queued.is_empty()
     }
 
     /// What is asked for now is for the window that comes after this one.
@@ -239,17 +335,50 @@ impl Motions {
     /// Makes the requests that go with a frame of this logical size. The
     /// caller commits it.
     pub(crate) fn before_frame(&mut self, surface: &WlSurface, size: Size) {
-        if self.queued.is_empty() || self.is_closed(surface) {
+        if self.is_closed(surface) {
             return;
         }
 
-        self.commit_now(surface);
+        if !self.queued.is_empty() {
+            self.commit_now(surface);
 
-        if let Some((motion, arrived)) = self.queued.take_with_frame(size)
-            && let Some(object) = self.object(surface)
-        {
-            object.send(&motion, arrived);
+            if let Some((motion, arrived)) = self.queued.take_with_frame(size)
+                && let Some(object) = self.object(surface)
+            {
+                object.send(&motion, arrived);
+            }
         }
+
+        // Not on a parked surface: its state is for the real content.
+        if size.width >= 2.0 && size.height >= 2.0 {
+            self.frame_state(surface);
+        }
+    }
+
+    /// What the surface's frame carries besides a motion, each sent only when
+    /// it changed: the material region. Another request of the same object
+    /// that goes with every frame belongs here.
+    fn frame_state(&mut self, surface: &WlSurface) {
+        if self.material_is_due() {
+            let material = std::mem::take(&mut self.material);
+            if let Some(object) = self.object(surface) {
+                let _ = object.material(&material);
+            }
+            self.material = material;
+        }
+    }
+
+    /// The surface's motion object, made if need be, at the version bound:
+    /// None without the compositor's global or once its window is closed.
+    #[allow(dead_code)] // For the requests of the frame to come (F73).
+    pub(crate) fn proxy(
+        &mut self,
+        surface: &WlSurface,
+    ) -> Option<&LumeSurfaceMotionV1> {
+        if self.is_closed(surface) {
+            return None;
+        }
+        self.object(surface).map(|object| &object.proxy)
     }
 
     fn object(&mut self, surface: &WlSurface) -> Option<&mut Object> {
@@ -258,6 +387,17 @@ impl Motions {
         }
         self.object.as_mut()
     }
+}
+
+/// The motion object of the window `id`, whose surface is `surface`, made if
+/// need be (see [`Motions::proxy`]).
+#[allow(dead_code)] // For the requests of the frame to come (F73).
+pub(crate) fn proxy_of<'a>(
+    motions: &'a mut HashMap<window::Id, Motions>,
+    id: window::Id,
+    surface: &WlSurface,
+) -> Option<&'a LumeSurfaceMotionV1> {
+    motions.entry(id).or_default().proxy(surface)
 }
 
 /// The popup or the layer surface that `action` closes.
@@ -279,13 +419,15 @@ pub(crate) fn window_closed(
     motions: &mut HashMap<window::Id, Motions>,
     id: window::Id,
 ) {
-    let Some(Motions { object, queued }) = motions.get_mut(&id) else {
+    let Some(Motions { object, queued, material }) = motions.get_mut(&id)
+    else {
         return;
     };
 
     if let Some(object) = object {
         object.closed = true;
         *queued = Queue::default();
+        material.clear();
     } else {
         _ = motions.remove(&id);
     }
@@ -464,8 +606,10 @@ mod tests {
                 serial: 0,
                 closed: false,
                 gone: false,
+                material: Vec::new(),
             }),
             queued: Queue::default(),
+            material: Vec::new(),
         };
         (motions, surface, (connection, compositor))
     }
@@ -583,6 +727,50 @@ mod tests {
         assert_eq!(gone.try_recv(), Ok(None), "the exit is still waited for");
         assert!(queue.take_with_frame(OPEN).is_none());
         assert_eq!(queue.take_now().len(), 1);
+    }
+
+    #[test]
+    fn a_material_region_is_rounded_outwards() {
+        let rects = material_rects(&[
+            Rectangle::new(
+                iced_runtime::core::Point::new(10.4, 20.6),
+                Size::new(100.2, 30.0),
+            ),
+            Rectangle::new(iced_runtime::core::Point::ORIGIN, Size::ZERO),
+        ]);
+        assert_eq!(rects, vec![(10, 20, 101, 31)]);
+    }
+
+    #[test]
+    fn a_version_1_compositor_is_never_sent_a_material_region() {
+        let (mut motions, surface, _wire) = shown();
+        assert_eq!(motions.object.as_ref().unwrap().proxy.version(), 1);
+
+        assert!(!motions.set_material(vec![(0, 0, 10, 10)]));
+        assert!(!motions.is_due(), "nothing waits for a frame");
+        motions.before_frame(&surface, OPEN);
+        assert!(motions.object.as_ref().unwrap().material.is_empty());
+    }
+
+    #[test]
+    fn a_closed_window_takes_its_material_region_along() {
+        let id = window::Id::unique();
+        let mut platform = PlatformSpecific::default();
+        let mut motions = Motions::default();
+        assert!(motions.set_material(vec![(0, 0, 10, 10)]), "for its window");
+        assert!(!motions.set_material(Vec::new()), "none: nothing to send");
+        assert!(motions.set_material(vec![(0, 0, 10, 10)]));
+        _ = platform.wayland.motions.insert(id, motions);
+
+        let (shown, surface, _wire) = shown();
+        let motions = platform.wayland.motions.get_mut(&id).unwrap();
+        motions.object = shown.object;
+        close(&mut platform, id);
+
+        let motions = platform.wayland.motions.get_mut(&id).unwrap();
+        assert!(motions.material.is_empty());
+        assert!(!motions.is_due());
+        motions.before_frame(&surface, OPEN);
     }
 
     #[test]

@@ -152,6 +152,24 @@ impl PlatformSpecific {
         (false, false)
     }
 
+    /// lume: the part of a surface made of the popups' material. Returns
+    /// `true` if it waits for the window's next frame, which is to be asked
+    /// for.
+    #[cfg(wayland_platform)]
+    pub(crate) fn set_material(
+        &mut self,
+        id: window::Id,
+        rectangles: &[crate::core::Rectangle],
+    ) -> bool {
+        // Nothing is sent where it cannot be had: the surface stays as it is.
+        if !wayland::motion::is_material_supported() {
+            return false;
+        }
+        let rects = wayland::motion::material_rects(rectangles);
+        let motions = self.wayland.motions.entry(id).or_default();
+        motions.set_material(rects)
+    }
+
     /// lume: the program closes a window, a popup or a layer surface.
     #[cfg(wayland_platform)]
     pub(crate) fn window_closed(&mut self, id: window::Id) {
