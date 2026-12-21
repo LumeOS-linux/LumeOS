@@ -1961,6 +1961,16 @@ impl Dock {
         if !moving {
             up.glass_clock.stop();
         }
+        if trace::on() {
+            let Some(up) = self.up.as_ref() else { return };
+            let l = self.layout_now(up);
+            let pointer = up.pointer.map_or(f32::NAN, |p| self.axis_coord(&up.output, p));
+            let slots: Vec<String> = l.slots.iter().map(|s| format!("{:.3}+{:.3}", s.x, s.size)).collect();
+            trace::mark(format_args!("{pointer:.3} {:.3} {:.3} {}", l.x, l.width, slots.join(" ")));
+            if !moving {
+                trace::flush();
+            }
+        }
     }
 
     /// Spans (px along the Dock's edge) that wake the Dock: the split-edge
@@ -3042,6 +3052,44 @@ fn glass_span(start: f32, len: f32) -> (f32, f32) {
     let from = ((start - 1.0) / STEP).floor() * STEP;
     let to = ((start + len + 1.0) / STEP).ceil() * STEP;
     (from.max(0.0), to - from.max(0.0))
+}
+
+/// The dock's frames, off unless LUME_DOCK_TRACE names a file: for each step
+/// of the glass, the pointer along the dock, the plate (left edge, width) and
+/// each icon (left edge + size). Written out (appended) once the glass rests,
+/// so the frames themselves do no I/O.
+mod trace {
+    use std::io::Write;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::Instant;
+
+    static PATH: LazyLock<Option<String>> =
+        LazyLock::new(|| std::env::var("LUME_DOCK_TRACE").ok().filter(|p| !p.is_empty()));
+    static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
+    static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub(super) fn on() -> bool {
+        PATH.is_some()
+    }
+
+    pub(super) fn mark(rest: std::fmt::Arguments<'_>) {
+        let ms = ORIGIN.elapsed().as_secs_f64() * 1000.0;
+        if let Ok(mut log) = LOG.lock() {
+            log.push(format!("{ms:.3} {rest}\n"));
+        }
+    }
+
+    pub(super) fn flush() {
+        let Some(path) = PATH.as_ref() else { return };
+        let Ok(mut log) = LOG.lock() else { return };
+        if log.is_empty() {
+            return;
+        }
+        let text: String = log.drain(..).collect();
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = file.write_all(text.as_bytes());
+        }
+    }
 }
 
 #[cfg(test)]
