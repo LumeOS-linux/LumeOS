@@ -32,6 +32,9 @@ pub const MAX_RECORD: usize = HEADER_LEN + MAX_FRAME_BYTES + TAG_LEN;
 /// Bytes one key may seal before the connection is closed and made again (well inside what
 /// AES-GCM allows for one key; a session at 50 Mbit/s gets there after about 12 hours).
 pub const MAX_SEALED_BYTES: u64 = 1 << 38;
+/// Records one key seals or opens at most: the 2^32 invocations SP 800-38D allows a GCM key.
+/// Years of video at any frame rate; the connection is made again before it.
+pub const MAX_RECORDS: u64 = 1 << 32;
 
 /// The two keys of one connection.
 #[derive(Clone, PartialEq, Eq)]
@@ -137,7 +140,7 @@ impl Sealer {
             ));
         }
         let plain_len = HEADER_LEN + payload_len;
-        if self.sealed + plain_len as u64 > MAX_SEALED_BYTES || self.counter == u64::MAX {
+        if self.sealed + plain_len as u64 > MAX_SEALED_BYTES || self.counter >= MAX_RECORDS {
             return Err(worn_out());
         }
         let record_len = ((plain_len + TAG_LEN) as u32).to_be_bytes();
@@ -165,6 +168,7 @@ impl Sealer {
 pub struct Opener {
     key: LessSafeKey,
     counter: u64,
+    opened: u64,
 }
 
 impl Opener {
@@ -172,13 +176,16 @@ impl Opener {
         Self {
             key: aead_key(key),
             counter: 0,
+            opened: 0,
         }
     }
 
     /// Opens one record (without its `len`, which is `record.len()`) in place and gives the frame.
     pub fn open<'a>(&mut self, record: &'a mut [u8]) -> io::Result<(FrameType, u32, &'a [u8])> {
         let record_len = (record.len() as u32).to_be_bytes();
-        if self.counter == u64::MAX {
+        // The other side stops at the same limits: a record past them is not its own.
+        let plain_len = record.len().saturating_sub(TAG_LEN) as u64;
+        if self.counter >= MAX_RECORDS || self.opened + plain_len > MAX_SEALED_BYTES {
             return Err(worn_out());
         }
         let plain = self
@@ -191,6 +198,7 @@ impl Opener {
                 )
             })?;
         self.counter += 1;
+        self.opened += plain.len() as u64;
         if plain.len() < HEADER_LEN {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "sealed frame too short"));
         }
@@ -447,6 +455,23 @@ mod tests {
         let mut s = Sealer::new(&[1u8; 32]);
         s.sealed = MAX_SEALED_BYTES - 5;
         assert!(s.seal(&mut Vec::new(), FrameType::Ping, 0, &[b"0123456789"]).is_err());
+        let mut s = Sealer::new(&[1u8; 32]);
+        s.counter = MAX_RECORDS;
+        assert!(s.seal(&mut Vec::new(), FrameType::Ping, 0, &[b""]).is_err());
+    }
+
+    #[test]
+    fn a_worn_out_key_stops_opening() {
+        let k = [1u8; 32];
+        let mut rec = Vec::new();
+        Sealer::new(&k).seal(&mut rec, FrameType::Ping, 0, &[b"0123456789"]).unwrap();
+        let mut o = Opener::new(&k);
+        o.opened = MAX_SEALED_BYTES - 5;
+        assert!(o.open(&mut rec.clone()[4..]).is_err());
+        let mut o = Opener::new(&k);
+        o.counter = MAX_RECORDS;
+        assert!(o.open(&mut rec.clone()[4..]).is_err());
+        assert!(Opener::new(&k).open(&mut rec[4..]).is_ok());
     }
 
     #[tokio::test]

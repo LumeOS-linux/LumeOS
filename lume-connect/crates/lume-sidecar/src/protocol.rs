@@ -394,6 +394,18 @@ pub async fn write_video_au<W: AsyncWrite + Unpin>(
 }
 
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<RawFrame> {
+    read_frame_up_to(r, MAX_FRAME_BYTES).await
+}
+
+/// The frames before the handshake is proven ([`MAX_HANDSHAKE_FRAME_BYTES`]) are small: someone
+/// who has not shown the token does not get 16 MiB held for him by announcing it.
+pub const MAX_HANDSHAKE_FRAME_BYTES: usize = 16 * 1024;
+
+/// [`read_frame`] with a lower cap on the payload.
+pub async fn read_frame_up_to<R: AsyncRead + Unpin>(
+    r: &mut R,
+    max: usize,
+) -> std::io::Result<RawFrame> {
     let mut hdr = [0u8; HEADER_LEN];
     r.read_exact(&mut hdr).await?;
     let frame_type = FrameType::from_u8(hdr[0]).ok_or_else(|| {
@@ -403,7 +415,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<RawF
         )
     })?;
     let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
-    if len > MAX_FRAME_BYTES {
+    if len > max.min(MAX_FRAME_BYTES) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("frame length {len} exceeds maximum"),
