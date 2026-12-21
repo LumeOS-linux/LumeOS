@@ -64,11 +64,34 @@ impl Spot {
             (true, false) => Corner::BottomLeft,
             (false, false) => Corner::BottomRight,
         };
+        Spot::from(corner, rect, screen)
+    }
+
+    /// The spot of `rect` counted from `corner`, snapped to the grid.
+    pub fn from(corner: Corner, rect: Rectangle, screen: Size) -> Spot {
+        let left = matches!(corner, Corner::TopLeft | Corner::BottomLeft);
+        let top = matches!(corner, Corner::TopLeft | Corner::TopRight);
         let dx = if left { rect.x - MARGIN } else { screen.width - MARGIN - rect.x - rect.width };
         let dy = if top { rect.y - MARGIN } else { screen.height - MARGIN - rect.y - rect.height };
         let units = |v: f32| ((v / GRID).round() as i32).max(0);
         Spot { corner, dx: units(dx), dy: units(dy) }
     }
+}
+
+/// Where an item of `size` goes when it is sent to `corner`: into the
+/// corner itself, or else the free place nearest to it, two grid steps
+/// away from every one of `taken`. None when there is no such place.
+pub fn place_at_corner(size: Size, corner: Corner, screen: Size, taken: &[Rectangle]) -> Option<Rectangle> {
+    let gap = 2.0 * GRID;
+    let roomy: Vec<Rectangle> = taken
+        .iter()
+        .map(|t| Rectangle::new(Point::new(t.x - gap, t.y - gap), Size::new(t.width + 2.0 * gap, t.height + 2.0 * gap)))
+        .collect();
+    let want = fit(Spot { corner, dx: 0, dy: 0 }.rect(size, screen), screen);
+    if !roomy.iter().any(|t| overlaps(*t, want)) {
+        return Some(want);
+    }
+    nearest_free(want, screen, &roomy)
 }
 
 /// `rect` moved, as little as it takes, to be inside the screen's margins.
@@ -315,6 +338,27 @@ mod tests {
         }
         // The first keeps the place it is fitted to.
         assert_eq!(shown[0], fit(a.0.rect(size, small), small));
+    }
+
+    #[test]
+    fn sent_to_a_corner_it_goes_there_or_next_to_what_is_there() {
+        let size = Size::new(160.0, 160.0);
+        let r = place_at_corner(size, Corner::BottomRight, FHD, &[]).unwrap();
+        assert_eq!((r.x + r.width, r.y + r.height), (FHD.width - MARGIN, FHD.height - MARGIN));
+        assert_eq!(Spot::from(Corner::BottomRight, r, FHD), Spot { corner: Corner::BottomRight, dx: 0, dy: 0 });
+        // Something already in the corner: the nearest free place, apart from it.
+        let second = place_at_corner(size, Corner::BottomRight, FHD, &[r]).unwrap();
+        assert!(!overlaps(second, r));
+        assert!((second.x - r.x).abs() + (second.y - r.y).abs() <= 2.0 * (160.0 + 2.0 * GRID) + GRID, "{second:?} far from {r:?}");
+        // No room at all.
+        let tiny = Size::new(200.0, 200.0);
+        let full = place_at_corner(size, Corner::TopLeft, tiny, &[]).unwrap();
+        assert_eq!(place_at_corner(size, Corner::TopLeft, tiny, &[full]), None);
+        // Counted from another corner than the nearest one, the spot keeps it.
+        let spot = Spot::from(Corner::TopLeft, r, FHD);
+        assert_eq!(spot.corner, Corner::TopLeft);
+        let back = spot.rect(size, FHD);
+        assert!((back.x - r.x).abs() <= GRID / 2.0 && (back.y - r.y).abs() <= GRID / 2.0, "{back:?} not at {r:?}");
     }
 
     #[test]

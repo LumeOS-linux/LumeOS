@@ -40,6 +40,13 @@ pub struct Placed {
     pub kind: Kind,
     pub span: Span,
     pub spot: Spot,
+    /// Turned off in Settings: kept, with its place, but not shown.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// The key of a monitor: its make and model, and the connector when two
@@ -181,11 +188,17 @@ mod tests {
         let mut s = Store::default();
         let id = s.take_id();
         let m = s.monitor("Samsung U28E590");
-        m.widgets.push(Placed { id, kind: Kind::Clock, span: Span::M, spot: Spot { corner: Corner::TopLeft, dx: 2, dy: 3 } });
+        m.widgets.push(Placed { id, kind: Kind::Clock, span: Span::M, spot: Spot { corner: Corner::TopLeft, dx: 2, dy: 3 }, hidden: false });
+        m.widgets.push(Placed { id: 9, kind: Kind::System, span: Span::S, spot: Spot { corner: Corner::BottomRight, dx: 0, dy: 0 }, hidden: true });
         m.icons.insert("notas.txt".into(), (0, 4));
         let raw = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Store>(&raw).unwrap(), s);
         // Missing fields are defaults, so an older file still loads.
         assert_eq!(serde_json::from_str::<Store>("{}").unwrap(), Store::default());
+        // A widget from before `hidden` existed is shown.
+        let old = r#"{"monitors":{"a":{"widgets":[{"id":1,"kind":"clock","span":"M","spot":{"corner":"top_left","dx":0,"dy":0}}]}}}"#;
+        assert!(!serde_json::from_str::<Store>(old).unwrap().monitors["a"].widgets[0].hidden);
+        // Shown ones are written as before.
+        assert!(!raw.contains("\"hidden\":false"));
     }
 }
