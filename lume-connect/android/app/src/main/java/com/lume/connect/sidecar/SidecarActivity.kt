@@ -1,11 +1,13 @@
 package com.lume.connect.sidecar
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color as AndroidColor
 import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -13,9 +15,11 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -45,14 +49,21 @@ import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.outlined.AspectRatio
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Keyboard
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Mouse
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.TouchApp
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -64,6 +75,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -75,6 +87,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.lume.connect.LumeApp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
@@ -98,6 +111,18 @@ class SidecarActivity : ComponentActivity() {
     private var lastVideoW: Int = 1920
     private var lastVideoH: Int = 1200
 
+    /** "Prender no Sidecar" (see [SidecarLock]). */
+    private val locked = mutableStateOf(false)
+    /** Whether Android pinned the screen too (home, recents and the shade held). */
+    private val pinned = mutableStateOf(false)
+    /** Locked but not pinned because Android would lock the tablet at the end (see [SidecarLock.mayPin]). */
+    private val pinSkipped = mutableStateOf(false)
+    private val lockBack = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() {
+            Log.i(LOCK_TAG, "back swallowed: the Sidecar is locked")
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enterImmersiveMode()
@@ -113,6 +138,7 @@ class SidecarActivity : ComponentActivity() {
             }
         }
         connectParams = params
+        onBackPressedDispatcher.addCallback(this, lockBack)
         val sidecarClient = SidecarClient(params)
         client = sidecarClient
 
@@ -201,7 +227,14 @@ class SidecarActivity : ComponentActivity() {
                 },
                 onRegisterSurfaceView = { view ->
                     videoContainerView = view
-                }
+                },
+                locked = locked,
+                pinned = pinned,
+                onLock = { setLocked(it) },
+                pinSkipped = pinSkipped,
+                pinHintSeen = { hintSeen("pin_hint_seen") },
+                onRawKeyboard = { show -> showRawKeyboard(show) },
+                lockHintSeen = { lockHintSeen() }
             )
         }
     }
@@ -224,9 +257,115 @@ class SidecarActivity : ComponentActivity() {
         return super.onKeyUp(keyCode, event)
     }
 
+    /** Locked, every key is decided by [SidecarLock.route] before any view sees it. */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!locked.value) return super.dispatchKeyEvent(event)
+        if (event.action == KeyEvent.ACTION_MULTIPLE && event.keyCode == KeyEvent.KEYCODE_UNKNOWN) {
+            event.characters?.let { client?.sendText(it) }
+            return true
+        }
+        return when (val r = SidecarLock.route(event.keyCode, locked = true)) {
+            is SidecarLock.Route.ToPc -> {
+                // The compositor repeats a held key itself.
+                if (event.action == KeyEvent.ACTION_UP) client?.sendKey(r.evdev, pressed = false)
+                else if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) client?.sendKey(r.evdev, pressed = true)
+                true
+            }
+            SidecarLock.Route.Swallow -> true
+            SidecarLock.Route.System -> super.dispatchKeyEvent(event)
+        }
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) enterImmersiveMode()
+        if (hasFocus) refreshPinned()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (locked.value) SamsungSystemKeys.request(this, true)
+    }
+
+    override fun onStop() {
+        if (locked.value) SamsungSystemKeys.request(this, false)
+        super.onStop()
+    }
+
+    /** Turns "Prender no Sidecar" on or off (off only through the held lock button). */
+    private fun setLocked(on: Boolean) {
+        if (locked.value == on) return
+        locked.value = on
+        lockBack.isEnabled = on
+        videoContainerView?.setEdgesLocked(on)
+        if (on) {
+            val exitLocked = readExitLocked()
+            if (SidecarLock.mayPin(exitLocked)) {
+                pinSkipped.value = false
+                startPin()
+            } else {
+                // Pinning would end in Android locking the tablet: the app never does that.
+                pinSkipped.value = true
+                Log.i(LOCK_TAG, "locked without pinning: lock_to_app_exit_locked=${exitLocked ?: "unset/unreadable"}")
+            }
+            Log.i(LOCK_TAG, "Samsung key methods: ${SamsungSystemKeys.describe()}")
+            SamsungSystemKeys.request(this, true)
+        } else {
+            // Only a pin of ours, and it was made only where ending it does not lock the tablet.
+            if (!pinSkipped.value && isLockTaskOn()) runCatching { stopLockTask() }
+            SamsungSystemKeys.request(this, false)
+            showRawKeyboard(false)
+            Log.i(LOCK_TAG, "unlocked")
+        }
+        refreshPinned()
+        lifecycleScope.launch {
+            // The pinning prompt answers later.
+            delay(1500)
+            refreshPinned()
+        }
+    }
+
+    private fun startPin() {
+        val pin = runCatching { startLockTask() }.exceptionOrNull()
+        Log.i(LOCK_TAG, "locked; startLockTask ${pin?.let { "failed: $it" } ?: "asked"}")
+    }
+
+    /** "Ask for PIN before unpinning" (`lock_to_app_exit_locked`); null when unset or not readable. */
+    private fun readExitLocked(): String? =
+        runCatching { android.provider.Settings.Secure.getString(contentResolver, "lock_to_app_exit_locked") }
+            .onFailure { Log.i(LOCK_TAG, "lock_to_app_exit_locked not readable: $it") }
+            .getOrNull()
+
+    private fun isLockTaskOn(): Boolean =
+        (getSystemService(ACTIVITY_SERVICE) as ActivityManager).lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE
+
+    private fun refreshPinned() {
+        val now = isLockTaskOn()
+        if (pinned.value != now) Log.i(LOCK_TAG, "pinned=$now")
+        pinned.value = now
+    }
+
+    private fun showRawKeyboard(show: Boolean) {
+        val view = videoContainerView?.imeView ?: return
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+        if (show) {
+            view.requestFocus()
+            imm.showSoftInput(view, 0)
+        } else {
+            imm.hideSoftInputFromWindow(view.windowToken, 0)
+            view.clearFocus()
+        }
+    }
+
+    /** True from the second time on: the hint on how to let go shows once. */
+    private fun lockHintSeen(): Boolean = hintSeen("hint_seen")
+
+    /** True from the second time on for the hint [key]. */
+    private fun hintSeen(key: String): Boolean {
+        val prefs = getSharedPreferences("sidecar_lock", MODE_PRIVATE)
+        val seen = prefs.getBoolean(key, false)
+        if (!seen) prefs.edit().putBoolean(key, true).apply()
+        return seen
     }
 
     override fun onDestroy() {
@@ -303,6 +442,7 @@ class SidecarActivity : ComponentActivity() {
     }
 
     companion object {
+        private const val LOCK_TAG = "SidecarLock"
         const val EXTRA_HOST_IPS = "host_ips"
         const val EXTRA_PORT = "port"
         const val EXTRA_TOKEN = "token"
@@ -353,10 +493,16 @@ private class SidecarSurfaceView(
     context: Context,
     private val inputController: SidecarInputController,
     private val onSurfaceReady: (android.view.Surface, Int, Int) -> Unit,
-    private val onViewportChanged: (Int, Int) -> Unit
+    private val onViewportChanged: (Int, Int) -> Unit,
+    onImeText: (String) -> Unit,
+    onImeBackspaces: (Int) -> Unit
 ) : FrameLayout(context) {
 
     private val surfaceView = SurfaceView(context)
+    private var edgesLocked = false
+
+    /** Where the Android keyboard types while locked (see [SidecarImeView]). */
+    val imeView = SidecarImeView(context, onImeText, onImeBackspaces)
     private var videoW = 16
     private var videoH = 9
     private var started = false
@@ -364,6 +510,7 @@ private class SidecarSurfaceView(
     init {
         setBackgroundColor(AndroidColor.BLACK)
         addView(surfaceView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(imeView, LayoutParams(1, 1))
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {}
 
@@ -407,7 +554,20 @@ private class SidecarSurfaceView(
         val l = (pw - targetW) / 2
         val t = (ph - targetH) / 2
         surfaceView.layout(l, t, l + targetW, t + targetH)
+        imeView.layout(0, 0, 1, 1)
         inputController.videoRect = RectF(l.toFloat(), t.toFloat(), (l + targetW).toFloat(), (t + targetH).toFloat())
+        applyEdgeExclusion()
+    }
+
+    fun setEdgesLocked(on: Boolean) {
+        edgesLocked = on
+        applyEdgeExclusion()
+    }
+
+    /** Locked, the side edges are a touch for the PC instead of Android's back gesture. */
+    private fun applyEdgeExclusion() {
+        val bands = SidecarLock.edgeBands(width, height, resources.displayMetrics.density, edgesLocked)
+        systemGestureExclusionRects = bands.map { android.graphics.Rect(it.left, it.top, it.right, it.bottom) }
     }
 
     private fun updateVideoRect() {
@@ -438,9 +598,21 @@ private fun SidecarScreen(
     onToggleCas: (Int) -> Unit,
     onSyncSize: () -> Unit,
     onDisconnect: () -> Unit,
-    onRegisterSurfaceView: (SidecarSurfaceView) -> Unit
+    onRegisterSurfaceView: (SidecarSurfaceView) -> Unit,
+    locked: MutableState<Boolean>,
+    pinned: MutableState<Boolean>,
+    onLock: (Boolean) -> Unit,
+    pinSkipped: MutableState<Boolean>,
+    pinHintSeen: () -> Boolean,
+    onRawKeyboard: (Boolean) -> Unit,
+    lockHintSeen: () -> Boolean
 ) {
     val stats by client.stats.collectAsState()
+    val isLocked by locked
+    val isPinned by pinned
+    var rawKeyboard by remember { mutableStateOf(false) }
+    var lockHint by remember { mutableStateOf(false) }
+    var pinHint by remember { mutableStateOf(false) }
     var sidebarOpen by remember { mutableStateOf(false) }
     var showHud by remember { mutableStateOf(true) }
     var casLevel by remember { mutableStateOf(0) } // 0=Direct HWC (lowest latency), 1=CAS Med, 2=CAS Hi
@@ -478,7 +650,11 @@ private fun SidecarScreen(
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
-                SidecarSurfaceView(ctx, inputController, onSurfaceReady, onViewportChanged).also {
+                SidecarSurfaceView(
+                    ctx, inputController, onSurfaceReady, onViewportChanged,
+                    onImeText = { client.sendText(it) },
+                    onImeBackspaces = { n -> repeat(n) { tapKey(EvdevKey.KEY_BACKSPACE) } }
+                ).also {
                     onRegisterSurfaceView(it)
                 }
             },
@@ -632,6 +808,23 @@ private fun SidecarScreen(
                     inputController.mode = next
                 }
 
+                // "Prender no Sidecar": on with a tap, off only by holding the lock button.
+                SidebarIconButton(
+                    icon = if (isLocked) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
+                    label = if (isLocked) "Preso" else "Prender",
+                    active = isLocked
+                ) {
+                    if (!isLocked) {
+                        onLock(true)
+                        // The screen is the PC's now: the side edges too.
+                        sidebarOpen = false
+                        lockHint = !lockHintSeen()
+                        pinHint = pinSkipped.value && !pinHintSeen()
+                    } else {
+                        lockHint = true
+                    }
+                }
+
                 // Sticky modifiers (Apple Sidecar style)
                 SidebarTextButton("Ctrl", modHeld[EvdevKey.KEY_LEFTCTRL] == true) {
                     toggleModifier(EvdevKey.KEY_LEFTCTRL)
@@ -653,8 +846,14 @@ private fun SidecarScreen(
                     tapKey(EvdevKey.KEY_Z)
                     client.sendKey(EvdevKey.KEY_LEFTCTRL, false)
                 }
-                SidebarIconButton(Icons.Outlined.Keyboard, "Tecl", showKeyboardBar) {
-                    showKeyboardBar = !showKeyboardBar
+                SidebarIconButton(Icons.Outlined.Keyboard, "Tecl", showKeyboardBar || rawKeyboard) {
+                    if (isLocked) {
+                        // Locked, the Android keyboard types straight into the PC.
+                        rawKeyboard = !rawKeyboard
+                        onRawKeyboard(rawKeyboard)
+                    } else {
+                        showKeyboardBar = !showKeyboardBar
+                    }
                 }
                 SidebarIconButton(Icons.Outlined.AspectRatio, "Fit", false) {
                     onSyncSize()
@@ -677,7 +876,8 @@ private fun SidecarScreen(
                     active = false,
                     tint = Color(0xFFFF6B6B)
                 ) {
-                    onDisconnect()
+                    // Locked, leaving is the lock button's job too.
+                    if (isLocked) lockHint = true else onDisconnect()
                 }
             }
         }
@@ -729,6 +929,102 @@ private fun SidecarScreen(
                 SidebarTextButton("×", false) { showKeyboardBar = false }
             }
         }
+
+        // 7. Locked: the only way back to Android is holding this button.
+        if (isLocked) {
+            LockButton(
+                pinned = isPinned,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 10.dp, end = 12.dp),
+                onLetGo = {
+                    rawKeyboard = false
+                    lockHint = false
+                    onLock(false)
+                }
+            )
+        }
+        if (isLocked && pinHint && !lockHint) {
+            LaunchedEffect(Unit) {
+                delay(10_000)
+                pinHint = false
+            }
+            Text(
+                SidecarLock.PIN_HINT,
+                color = Color.White,
+                fontSize = 13.sp,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 44.dp, start = 80.dp, end = 80.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xE6202634))
+                    .border(0.6.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+            )
+        }
+        if (isLocked && lockHint) {
+            LaunchedEffect(Unit) {
+                delay(10_000)
+                lockHint = false
+                pinHint = false
+            }
+            Text(
+                "Preso no Sidecar: gestos e teclas vão para o PC. " +
+                    "Para voltar ao Android, segure o cadeado por 1,5 s." +
+                    if (pinHint) "\n" + SidecarLock.PIN_HINT else "",
+                color = Color.White,
+                fontSize = 13.sp,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 44.dp, start = 80.dp, end = 80.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xE6202634))
+                    .border(0.6.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 16.dp, vertical = 10.dp)
+            )
+        }
+    }
+}
+
+/** The lock, held for [SidecarLock.UNLOCK_HOLD_MS] to let go; the ring fills while it is held. */
+@Composable
+private fun LockButton(pinned: Boolean, modifier: Modifier, onLetGo: () -> Unit) {
+    var progress by remember { mutableStateOf(0f) }
+    Box(
+        modifier = modifier
+            .size(44.dp)
+            .clip(CircleShape)
+            .background(Color(0xCC111419))
+            .border(0.7.dp, Color.White.copy(alpha = if (pinned) 0.45f else 0.25f), CircleShape)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    val hold = SidecarLock.Hold()
+                    hold.down(SystemClock.uptimeMillis())
+                    while (true) {
+                        val ev = withTimeoutOrNull(16) { awaitPointerEvent() }
+                        val now = SystemClock.uptimeMillis()
+                        progress = hold.progress(now)
+                        if (hold.letsGo(now)) {
+                            onLetGo()
+                            break
+                        }
+                        if (ev != null && ev.changes.none { it.pressed }) break
+                    }
+                    progress = 0f
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        if (progress > 0f) {
+            CircularProgressIndicator(
+                progress = { progress },
+                modifier = Modifier.size(40.dp),
+                color = Color(0xFF4C8DFF),
+                strokeWidth = 3.dp
+            )
+        }
+        Icon(Icons.Outlined.Lock, contentDescription = "Segure para soltar", tint = Color.White, modifier = Modifier.size(20.dp))
     }
 }
 
