@@ -68,7 +68,7 @@ button { font: inherit; }
 .w, .w * { transition: opacity .22s ease, filter .22s ease; }
 .desk.dim .w .glass { opacity: var(--dimA, .4); }
 .desk.dim .w .rim { opacity: calc(var(--dimA, .4) + .1); }
-.desk.dim .w .ct { filter: grayscale(1); opacity: .62; }
+.desk.dim .w .ct, .desk.dim .w .svgc { filter: grayscale(1); opacity: .62; }
 
 .t { font-family: "SF Pro Text"; white-space: nowrap; }
 .d { font-family: "SF Pro Display"; white-space: nowrap; }
@@ -151,6 +151,7 @@ button { font: inherit; }
   <aside id="panel"></aside>
 </div>
 <svg width="0" height="0" style="position:absolute"><defs id="defs"></defs></svg>
+<script src="glass-a.js"></script>
 
 <script>
 'use strict';
@@ -621,6 +622,15 @@ function tahoeContent(kind, span, w, h, p, ink, l) {
   }
   return '';
 }
+// What the widgets show, as lume-desktop hands it to the SVG (glass-a.js).
+function widgetData(l) {
+  const n = S.now;
+  return { y: n.getFullYear(), mo: n.getMonth(), day: n.getDate(), wd: n.getDay(), h: n.getHours(), mi: n.getMinutes(),
+    cpu: S.load.cpu, mem: S.load.mem, gpu: S.load.gpu, hist: S.load.hist, histMin: 2,
+    laptop: { pct: BATT[0].pct, charging: !!BATT[0].charging, full: false },
+    devices: BATT.slice(1).map((b) => ({ kind: b.kind, pct: b.pct })),
+    events: Q.has('noev') ? [] : EVENTS.map((e) => ({ t: e.t, end: e.end, title: e.title[l], color: e.color })) };
+}
 function v_isMono(ink) { return ink.red === '#FFFFFF' || ink.red === '#CFE6FA'; }
 
 // ======================================================================
@@ -680,7 +690,17 @@ function cardEl(w, rect, v, p, dark, l) {
   const el = document.createElement('div');
   el.className = 'w'; el.dataset.id = w.id;
   el.style.cssText = `left:${rect.x}px;top:${rect.y}px;width:${rect.w}px;height:${rect.h}px`;
-  if (v === 'hoje') {
+  if (v === 'A') {
+    const M = GlassA.MARGIN;
+    const svg = GlassA.widget(w.kind, rect.w, rect.h, p, widgetData(l), dark, l);
+    const path = GlassA.squircle(rect.w, rect.h, p.radius, p.smooth, 0);
+    const maskUrl = `url('data:image/svg+xml;utf8,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${rect.w}" height="${rect.h}"><path d="${path}" fill="black"/></svg>`).replace(/'/g, '%27')}')`;
+    let bf = `blur(${p.blur}px) saturate(${p.sat})`;
+    if (S.refr && p.refr > 0) bf = `url(#${refrFilter(rect.w, rect.h, p.radius, p.refr)}) ${bf}`;
+    el.style.setProperty('--dimA', p.dimA);
+    el.innerHTML = `<div class="glass" style="-webkit-mask:${maskUrl} 0 0/100% 100% no-repeat;mask:${maskUrl} 0 0/100% 100% no-repeat;backdrop-filter:${bf}"></div>`
+      + `<img class="svgc" alt="" draggable="false" style="position:absolute;left:${-M}px;top:${-M}px;width:${rect.w + 2 * M}px;height:${rect.h + 2 * M}px;pointer-events:none" src="data:image/svg+xml;utf8,${encodeURIComponent(svg)}">`;
+  } else if (v === 'hoje') {
     const bg = dark ? 'rgba(30,32,38,.83)' : 'rgba(246,248,252,.83)', edge = dark ? 'rgba(255,255,255,.12)' : 'rgba(255,255,255,.72)';
     el.innerHTML = `<div class="glass" style="border-radius:18px;background:${bg};backdrop-filter:blur(18px);box-shadow:0 11px 30px ${dark ? 'rgba(0,0,0,.34)' : 'rgba(13,20,36,.24)'}, inset 0 0 0 1px ${edge}"></div>
       <div class="ct" style="border-radius:18px">${hojeContent(w.kind, w.span, rect.w, rect.h, dark, l)}</div>`;
@@ -946,6 +966,17 @@ function render() {
   }
 }
 function renderCap() {
+  if (Q.get('w')) {
+    // ?cap&w=clock&s=M[&dark][&lang=en][&t=...][&load=..][&noev][&bg=808080]: the widget's SVG alone, at 1:1, on a flat colour.
+    document.getElementById('top').style.display = 'none'; document.getElementById('panel').style.display = 'none';
+    document.body.style.background = '#' + (Q.get('bg') || '808080'); view.style.padding = 0; view.style.overflow = 'hidden';
+    const p = S.params.A, [ww, hh] = spanSize(Q.get('s') || 'M', p);
+    const img = new Image(); img.id = 'cap';
+    img.src = 'data:image/svg+xml;utf8,' + encodeURIComponent(GlassA.widget(Q.get('w'), ww, hh, p, widgetData(S.lang), S.dark, S.lang));
+    img.style.cssText = 'position:absolute;left:0;top:0';
+    view.appendChild(img);
+    return;
+  }
   // ?cap&v=A&w=clock&s=M : one widget alone, at 1:1, over its own patch of wallpaper (for the image comparison).
   document.getElementById('top').style.display = 'none'; document.getElementById('panel').style.display = 'none';
   view.style.padding = 0;

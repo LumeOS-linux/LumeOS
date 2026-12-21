@@ -36,6 +36,7 @@ fn kind_label(kind: WidgetKind) -> &'static str {
         WidgetKind::Clock => "Clock",
         WidgetKind::Calendar => "Calendar",
         WidgetKind::System => "System",
+        WidgetKind::Battery => "Batteries",
     }
 }
 
@@ -44,6 +45,7 @@ fn kind_detail(kind: WidgetKind) -> &'static str {
         WidgetKind::Clock => "The time and the date",
         WidgetKind::Calendar => "Today, or the whole month",
         WidgetKind::System => "Processor, memory and graphics load",
+        WidgetKind::Battery => "This computer's battery, the mouse's and the keyboard's",
     }
 }
 

@@ -68,6 +68,70 @@ pub async fn set_profile(profile: &str) {
 
 const DEVICE: &str = "/org/freedesktop/UPower/devices/DisplayDevice";
 
+/// What a peripheral's battery belongs to (UPower's device kinds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PeripheralKind {
+    Mouse,
+    Keyboard,
+    Headset,
+    Other,
+}
+
+/// A battery that does not power the machine: a mouse, a keyboard, a headset.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Peripheral {
+    pub kind: PeripheralKind,
+    /// 0 to 100.
+    pub percent: u8,
+    pub model: String,
+}
+
+fn peripheral_kind(up_kind: u32) -> PeripheralKind {
+    // UPower's UpDeviceKind: 5 mouse, 6 keyboard, 17 headset, 19 headphones.
+    match up_kind {
+        5 => PeripheralKind::Mouse,
+        6 => PeripheralKind::Keyboard,
+        17 | 19 => PeripheralKind::Headset,
+        _ => PeripheralKind::Other,
+    }
+}
+
+/// The batteries UPower knows that do not power the machine (its own and the
+/// line power left out), in UPower's order. Empty when UPower is not there.
+pub async fn peripherals() -> Vec<Peripheral> {
+    let Ok(conn) = zbus::Connection::system().await else { return Vec::new() };
+    let Ok(upower) = zbus::Proxy::new(&conn, "org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower").await else {
+        return Vec::new();
+    };
+    let Ok(paths) = upower.call::<_, _, Vec<zbus::zvariant::OwnedObjectPath>>("EnumerateDevices", &()).await else {
+        return Vec::new();
+    };
+    let iface = zbus::names::InterfaceName::from_static_str_unchecked("org.freedesktop.UPower.Device");
+    let mut out = Vec::new();
+    for path in paths {
+        let Ok(builder) = zbus::fdo::PropertiesProxy::builder(&conn).destination("org.freedesktop.UPower").and_then(|b| b.path(path)) else {
+            continue;
+        };
+        let Ok(props) = builder.build().await else { continue };
+        let Ok(all) = props.get_all(iface.clone().into()).await else { continue };
+        let get = |k: &str| all.get(k).and_then(|v| v.try_clone().ok());
+        let powers_machine = get("PowerSupply").and_then(|v| bool::try_from(v).ok()).unwrap_or(true);
+        let up_kind = get("Type").and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+        let present = get("IsPresent").and_then(|v| bool::try_from(v).ok()).unwrap_or(false);
+        let percentage = get("Percentage").and_then(|v| f64::try_from(v).ok()).unwrap_or(0.0);
+        // 1 is line power, 2 a battery of the machine.
+        if powers_machine || up_kind <= 2 || !present || percentage <= 0.0 {
+            continue;
+        }
+        out.push(Peripheral {
+            kind: peripheral_kind(up_kind),
+            percent: percentage.round().clamp(0.0, 100.0) as u8,
+            model: get("Model").and_then(|v| String::try_from(v).ok()).unwrap_or_default(),
+        });
+    }
+    out
+}
+
 /// UPower's estimates move with every poll of the battery. They are kept as
 /// fine as they are shown (a percent, a minute), so that a reading which shows
 /// the same is the same state and redraws nothing.

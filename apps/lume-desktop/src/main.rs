@@ -40,6 +40,7 @@
 
 mod entry;
 mod files;
+mod glass;
 mod launch;
 mod layout;
 mod prefs;
@@ -81,6 +82,13 @@ use store::{Placed, Store};
 use widgets::{Kind, Span};
 
 const NAMESPACE: &str = "lume_desktop";
+/// Each widget's own surface: the compositor gives it the glass of what it
+/// draws (a continuous corner, a light tint), so it is told apart.
+const WIDGET_NAMESPACE: &str = "lume_desktop_widget";
+/// How long the system widget's CPU history reaches back, and its steps (the
+/// sampler's detailed pace).
+const HISTORY: Duration = Duration::from_secs(120);
+const HISTORY_STEP: Duration = Duration::from_secs(2);
 /// The bar's fallback order for the main screen, when Settings has none.
 const BAR_SCREENS: [&str; 2] = ["HDMI-A-1", "eDP-1"];
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -122,6 +130,15 @@ const TARGET_TOP: f32 = 12.0;
 /// comes under it.
 const DONE: Size = Size::new(76.0, 32.0);
 const DONE_GAP: f32 = 8.0;
+
+/// Dates and the widgets' words in Portuguese: the bar's rule (`LC_TIME`
+/// before `LANG`), so the desktop's date reads as the bar's.
+static TIME_PT: LazyLock<bool> = LazyLock::new(|| {
+    ["LC_ALL", "LC_TIME", "LANG"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|s| !s.is_empty()))
+        .is_some_and(|l| l.starts_with("pt"))
+});
 
 static PT: LazyLock<bool> = LazyLock::new(|| {
     ["LC_ALL", "LC_MESSAGES", "LANG"]
@@ -166,7 +183,7 @@ struct Config {
     files: bool,
     widgets: bool,
     /// Each kind's entry (`WidgetKind::ALL`'s order), as the file has it.
-    prefs: [Option<WidgetPref>; 3],
+    prefs: [Option<WidgetPref>; WidgetKind::ALL.len()],
 }
 
 impl Config {
@@ -202,6 +219,7 @@ enum Message {
     Thumb(PathBuf, Option<SystemTime>, Option<Thumb>),
     Minute,
     System(widgets::Load),
+    Batteries(widgets::Batteries),
     SettingsChanged,
     Palette(Palette),
     Menu(MenuAction),
@@ -406,6 +424,9 @@ struct Desktop {
     gallery: Option<window::Id>,
     now: chrono::DateTime<chrono::Local>,
     system: widgets::Load,
+    /// The CPU as sampled, newest last, for as long as [`HISTORY`].
+    samples: std::collections::VecDeque<(Instant, u8)>,
+    batteries: widgets::Batteries,
     notice: Option<(window::Id, String, u64)>,
     notice_seq: u64,
     overlays: Vec<Overlay>,
@@ -413,7 +434,7 @@ struct Desktop {
     /// While the menu or the gallery is open: (its surface, the screen's base).
     catcher: Option<(window::Id, window::Id)>,
     /// Each kind's entry as last read from the file or written to it.
-    published: [Option<WidgetPref>; 3],
+    published: [Option<WidgetPref>; WidgetKind::ALL.len()],
     /// Edit mode, and the screen's base it was asked on (where its «OK»
     /// and the catcher are).
     editing: Option<window::Id>,
@@ -458,12 +479,14 @@ impl Application for Desktop {
             gallery: None,
             now: chrono::Local::now(),
             system: widgets::Load::default(),
+            samples: std::collections::VecDeque::new(),
+            batteries: widgets::Batteries::default(),
             notice: None,
             notice_seq: 0,
             overlays: Vec::new(),
             lift: None,
             catcher: None,
-            published: [None; 3],
+            published: [None; WidgetKind::ALL.len()],
             editing: None,
             undo: None,
         };
@@ -511,6 +534,7 @@ impl Application for Desktop {
                 Subscription::none()
             },
             if shown(Kind::System) { Subscription::run(system_stream) } else { Subscription::none() },
+            if shown(Kind::Battery) { Subscription::run(battery_stream) } else { Subscription::none() },
         ])
     }
 
@@ -529,6 +553,7 @@ impl Application for Desktop {
         let ticks = match &message {
             Message::Minute => Some(&[Kind::Clock, Kind::Calendar][..]),
             Message::System(_) => Some(&[Kind::System][..]),
+            Message::Batteries(_) => Some(&[Kind::Battery][..]),
             _ => None,
         };
         let before = ticks.map(|_| self.surfaces_seen());
@@ -641,7 +666,16 @@ impl Desktop {
                 Task::none()
             }
             Message::System(state) => {
+                let now = Instant::now();
+                self.samples.push_back((now, state.cpu));
+                while self.samples.len() > 2 && self.samples.get(1).is_some_and(|(t, _)| now.duration_since(*t) > HISTORY) {
+                    self.samples.pop_front();
+                }
                 self.system = state;
+                Task::none()
+            }
+            Message::Batteries(b) => {
+                self.batteries = b;
                 Task::none()
             }
             Message::SettingsChanged => {
@@ -798,7 +832,7 @@ impl Desktop {
     /// (id, the card, the surface).
     fn wanted_cards(&self, i: usize) -> Vec<(u64, Rectangle, Rectangle)> {
         let Some(size) = self.size(i) else { return Vec::new() };
-        self.widget_rects(i).into_iter().map(|(w, rect)| (w.id, rect, overlay_area(rect, size))).collect()
+        self.widget_rects(i).into_iter().map(|(w, rect)| (w.id, rect, card_area(rect, size))).collect()
     }
 
     /// While the desktop is on, every named screen has its base, a surface
@@ -891,7 +925,7 @@ impl Desktop {
                             keyboard_interactivity: KeyboardInteractivity::OnDemand,
                             anchor: Anchor::TOP | Anchor::LEFT,
                             output: IcedOutput::Output(s.output.clone()),
-                            namespace: NAMESPACE.to_string(),
+                            namespace: WIDGET_NAMESPACE.to_string(),
                             margin: IcedMargin { top: area.y as i32, right: 0, bottom: 0, left: area.x as i32 },
                             size: Some((Some(area.width as u32), Some(area.height as u32))),
                             exclusive_zone: 0,
@@ -2163,6 +2197,32 @@ impl Desktop {
         stack(layers).width(Length::Fill).height(Length::Fill).into()
     }
 
+    /// The CPU over [`HISTORY`], one value a [`HISTORY_STEP`], oldest first:
+    /// what was sampled last at each step (the sampler only says a change).
+    fn history(&self) -> Vec<u8> {
+        let now = Instant::now();
+        let steps = (HISTORY.as_secs() / HISTORY_STEP.as_secs()) as u32;
+        let Some(first) = self.samples.front().map(|(_, v)| *v) else { return Vec::new() };
+        (0..=steps)
+            .map(|i| {
+                let at = now.checked_sub(HISTORY_STEP * (steps - i)).unwrap_or(now);
+                self.samples.iter().take_while(|(t, _)| *t <= at).last().map_or(first, |(_, v)| *v)
+            })
+            .collect()
+    }
+
+    fn widget_data<'a>(&'a self, history: &'a [u8]) -> widgets::Data<'a> {
+        widgets::Data {
+            now: self.now,
+            system: &self.system,
+            history,
+            history_min: (HISTORY.as_secs() / 60) as u32,
+            batteries: &self.batteries,
+            palette: self.palette,
+            pt: *TIME_PT,
+        }
+    }
+
     /// A widget's own surface: its card, at rest (nothing while the lift
     /// shows it elsewhere).
     fn card_view<'a>(&'a self, i: usize, c: &CardSurface) -> Element<'a, Message> {
@@ -2172,10 +2232,12 @@ impl Desktop {
         if self.lifted() && self.dragged_widget() == Some(w.id) {
             return widget::Space::new().into();
         }
-        let data = widgets::Data { now: self.now, system: &self.system, palette: self.palette, pt: *PT };
+        let history = self.history();
+        let data = self.widget_data(&history);
         let at = Point::new(rect.x - c.area.x, rect.y - c.area.y);
+        let shadow = Vector::new(widgets::MARGIN, widgets::MARGIN);
         let mut layers: Vec<Element<'a, Message>> =
-            vec![widget::Space::new().width(c.area.width).height(c.area.height).into(), pin(widgets::view(w.kind, w.span, &data)).position(at).into()];
+            vec![widget::Space::new().width(c.area.width).height(c.area.height).into(), pin(widgets::view(w.kind, w.span, &data)).position(at - shadow).into()];
         if self.editing.is_some() {
             let badge = square(badge_center(Rectangle::new(at, rect.size())), BADGE);
             layers.push(pin(self.badge()).position(badge.position()).into());
@@ -2196,8 +2258,10 @@ impl Desktop {
         if let Some(id) = self.dragged_widget()
             && let Some((w, rect)) = self.widget_rects(i).into_iter().find(|(w, _)| w.id == id)
         {
-            let data = widgets::Data { now: self.now, system: &self.system, palette: self.palette, pt: *PT };
-            layers.push(pin(widgets::view(w.kind, w.span, &data)).position(self.widget_rect(id, rect).position()).into());
+            let history = self.history();
+        let data = self.widget_data(&history);
+            let shadow = Vector::new(widgets::MARGIN, widgets::MARGIN);
+            layers.push(pin(widgets::view(w.kind, w.span, &data)).position(self.widget_rect(id, rect).position() - shadow).into());
         }
         if let Some(by) = self.icons_dragged()
             && let Some((_, arr, _)) = self.arrangement(i)
@@ -2560,6 +2624,19 @@ fn row_class(p: Palette) -> cosmic::style::Button {
 
 /// The layer a card is shown on: the card with room for its shadow
 /// (`tokens::card`), kept on the screen.
+/// A widget's surface: its card and the room for its shadow, kept on the screen.
+fn card_area(card: Rectangle, screen: Size) -> Rectangle {
+    around(card, widgets::MARGIN, screen)
+}
+
+fn around(card: Rectangle, pad: f32, screen: Size) -> Rectangle {
+    let x0 = (card.x - pad).max(0.0).floor();
+    let y0 = (card.y - pad).max(0.0).floor();
+    let x1 = (card.x + card.width + pad).min(screen.width).ceil();
+    let y1 = (card.y + card.height + pad).min(screen.height).ceil();
+    Rectangle::new(Point::new(x0, y0), Size::new((x1 - x0).max(1.0), (y1 - y0).max(1.0)))
+}
+
 fn overlay_area(card: Rectangle, screen: Size) -> Rectangle {
     let pad = lume_ui::tokens::card::SHADOW_BLUR + lume_ui::tokens::card::SHADOW_Y;
     let x0 = (card.x - pad).max(0.0).floor();
@@ -2667,6 +2744,30 @@ fn system_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
             if sent != Some(load) {
                 sent = Some(load);
                 if out.send(Message::System(load)).await.is_err() {
+                    return;
+                }
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// UPower's batteries, live while a battery widget is shown: the machine's
+/// (as the bar reads it) and the peripherals', read again on every change
+/// UPower tells. A message only when a number or a state shown changes.
+fn battery_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
+    cosmic::iced::stream::channel(1, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let mut rx = lume_shell_core::power::spawn();
+        let mut sent = None;
+        loop {
+            let power = rx.borrow_and_update().clone();
+            let shown = widgets::Batteries::of(&power, &lume_shell_core::power::peripherals().await);
+            if sent.as_ref() != Some(&shown) {
+                sent = Some(shown.clone());
+                if out.send(Message::Batteries(shown)).await.is_err() {
                     return;
                 }
             }

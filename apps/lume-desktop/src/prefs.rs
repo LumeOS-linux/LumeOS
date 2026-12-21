@@ -15,6 +15,7 @@ pub fn kind(k: WidgetKind) -> Kind {
         WidgetKind::Clock => Kind::Clock,
         WidgetKind::Calendar => Kind::Calendar,
         WidgetKind::System => Kind::System,
+        WidgetKind::Battery => Kind::Battery,
     }
 }
 
@@ -24,6 +25,7 @@ pub fn widget_kind(k: Kind) -> WidgetKind {
         Kind::Clock => WidgetKind::Clock,
         Kind::Calendar => WidgetKind::Calendar,
         Kind::System => WidgetKind::System,
+        Kind::Battery => WidgetKind::Battery,
     }
 }
 
