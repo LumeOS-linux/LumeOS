@@ -23,6 +23,7 @@ mod feel;
 mod folder;
 #[cfg(test)]
 mod harness;
+mod hover;
 mod icons;
 mod motion;
 mod pager;

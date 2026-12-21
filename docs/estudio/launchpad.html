@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>LumeOS · estúdio de animação · hover do launchpad</title>
+<style>
+:root{--font:"SF Pro Text","SF Pro","Inter",system-ui,sans-serif;--page:#0d0f14;--panel:#161922;--panel2:#1d212c;--ink:#eef1f7;--ink2:rgba(238,241,247,.64);--ink3:rgba(238,241,247,.40);--line:rgba(255,255,255,.08)}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--page);color:var(--ink);font-family:var(--font);font-size:13px;-webkit-font-smoothing:antialiased}
+header{padding:18px 24px 6px}
+header h1{font-size:19px;margin:0;font-weight:650}
+header p{margin:5px 0 0;color:var(--ink2);max-width:980px;line-height:1.45}
+.ctl{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 24px 14px;border-bottom:1px solid var(--line)}
+.seg{display:inline-flex;background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:3px;gap:2px}
+.seg button{all:unset;cursor:pointer;padding:5px 12px;border-radius:999px;color:var(--ink2);font-size:12px}
+.seg button.on{background:rgba(255,255,255,.14);color:var(--ink);font-weight:600}
+.btn{all:unset;cursor:pointer;padding:6px 14px;border-radius:999px;background:#fff;color:#07080c;font-weight:600;font-size:12px}
+.lbl{color:var(--ink3);font-size:11px;margin-left:8px;text-transform:uppercase;letter-spacing:.06em}
+main{padding:16px 24px 40px;display:flex;flex-direction:column;gap:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:18px;overflow:hidden}
+.card-h{display:flex;align-items:center;gap:10px;padding:11px 14px 8px}
+.card-h .tag{font-weight:700;font-size:12px;background:rgba(255,255,255,.1);border-radius:7px;padding:2px 8px}
+.card-h h2{font-size:14px;margin:0;font-weight:650}
+.card-h .sub{color:var(--ink2);font-size:12px}
+.warn{color:#f5b04a;font-size:11px}
+/* the Launchpad's own: glass over the wallpaper (real blur), dark veil */
+.pad{position:relative;height:200px;overflow:hidden;background:#20304a url(wall.jpg) center 60%/cover}
+.pad .veil{position:absolute;inset:0;backdrop-filter:blur(36px) saturate(1.2);-webkit-backdrop-filter:blur(36px) saturate(1.2);background:rgba(14,17,24,.575)}
+.grid{position:absolute;left:50%;top:16px;transform:translateX(-50%);display:flex}
+.cell{position:relative;width:202.4px;height:167.9px}
+.plate{position:absolute;inset:3px;border-radius:18px;will-change:transform,opacity}
+.ic{position:absolute;left:50%;width:84px;height:84px;will-change:transform}
+.ic .sh{position:absolute;inset:0;border-radius:19.74px}
+.ic img{position:absolute;inset:0;width:84px;height:84px}
+.lab{position:absolute;left:7px;right:7px;text-align:center;font-size:12px;line-height:15px;color:rgba(255,255,255,.96)}
+.ptr{position:absolute;width:14px;height:20px;pointer-events:none;display:none;z-index:5}
+.stats{display:flex;gap:16px;flex-wrap:wrap;padding:8px 14px;color:var(--ink2);font-size:11.5px;border-top:1px solid var(--line)}
+.stats b{color:var(--ink);font-weight:600}
+details{border-top:1px solid var(--line)} summary{cursor:pointer;padding:9px 14px;color:var(--ink2);font-size:12px}
+.pgrid{display:grid;grid-template-columns:repeat(6,1fr);gap:6px 10px;padding:4px 14px 12px}
+.pgrid label{display:flex;flex-direction:column;gap:3px;font-size:10.5px;color:var(--ink3)}
+.pgrid input{background:var(--panel2);border:1px solid var(--line);color:var(--ink);border-radius:7px;padding:4px 6px;font:12px ui-monospace,monospace}
+pre.toml{margin:0 14px 12px;background:#0b0c10;border:1px solid var(--line);border-radius:10px;padding:10px;font:11.5px/1.45 ui-monospace,monospace;color:#cfd6e6;white-space:pre-wrap}
+.note{padding:0 24px 30px;color:var(--ink2);line-height:1.5;max-width:1100px}
+</style>
+</head>
+<body>
+<header>
+  <h1>Launchpad · hover dos ícones</h1>
+  <p>Passe o mouse nos ícones de cada faixa, ou use as varreduras. Escala 1:1 da sua tela (eDP, 1920×1200 a 1,125): célula de 202×168 px e ícone de 84 px, sobre o vidro do Launchpad. «Hoje» roda o cálculo do <code>tile.rs</code>: cresce <code>HOVER_ZOOM</code> 3,5 % arredondado a pixels inteiros (2 px por lado), com um fade de 100 ms na entrada e 200 ms na saída. As propostas usam a mesma mola da island (f32, passos de 1/240 s) e voltam a pousar em pixel inteiro, nítidas. As pastas e o abrir e fechar do Launchpad são da F60 e ficam como ela fez.</p>
+</header>
+<div class="ctl">
+  <button class="btn" id="sweep">▶ Varredura rápida</button>
+  <button class="btn" id="slow">▶ Varredura lenta</button>
+  <button class="btn" id="dwell">▶ Entra, para, sai</button>
+  <span class="lbl">Velocidade</span><div class="seg" id="speeds"></div>
+</div>
+<main id="grid"></main>
+<div class="note">Pressionar continua como hoje (afunda 6 % e escurece). O ponteiro de mentira das varreduras passa nas quatro faixas ao mesmo tempo, na mesma altura e velocidade.</div>
+<script>
+"use strict";
+const f=Math.fround, TAU=f(Math.PI*2), STEP32=f(1/240);
+const clamp=(x,a,b)=>Math.min(b,Math.max(a,x));
+/* island/morph.rs Spring, f32 */
+class Spring{constructor(v,eps){this.val=f(v);this.vel=0;this.target=f(v);this.eps=eps.map(f)}
+  head(t){this.target=f(t)} land(){this.val=this.target;this.vel=0}
+  moving(){return Math.abs(this.val-this.target)>=this.eps[0]||Math.abs(this.vel)>=this.eps[1]}
+  step(dt,[k,c]){dt=f(dt);if(dt<=0)return;const n=Math.max(1,Math.ceil(f(dt/STEP32)));const h=f(dt/n);
+    for(let i=0;i<n;i++){this.vel=f(this.vel+f(f(f(k*f(this.target-this.val))-f(c*this.vel))*h));this.val=f(this.val+f(this.vel*h))}
+    if(!this.moving())this.land()}}
+const spring=(r,d)=>{const w=f(TAU/f(clamp(f(r),0.08,3)));return[f(w*w),f(f(2*f(clamp(f(d),0.1,3)))*w)]};
+/* lume_ui::anim::ease + motion.rs Level (today's hover) */
+const outQuad=t=>{t=clamp(t,0,1);return 1-(1-t)*(1-t)}, inOutQuad=t=>{t=clamp(t,0,1);return t<.5?2*t*t:1-Math.pow(-2*t+2,2)/2};
+const FLOOR_MS=70;
+class Level{constructor(rise,fall){this.from=0;this.to=0;this.start=null;this.ms=0;this.rise=rise;this.fall=fall}
+  value(now){if(this.start===null)return this.to;const t=(now-this.start)/this.ms;const e=this.to>this.from?outQuad(t):inOutQuad(t);return this.from+(this.to-this.from)*e}
+  running(now){return this.start!==null&&now-this.start<this.ms}
+  set(on,now){if(on===(this.to>.5))return;const from=this.value(now);this.to=on?1:0;this.from=from;
+    this.ms=Math.max((on?this.rise:this.fall)*Math.abs(this.to-from),FLOOR_MS);this.start=now}}
+/* tile.rs grown(): a zoom that lands on whole pixels at each end */
+const PIXELS=1.125, ICON=84, EPS=[0.004,0.1];
+const grown=(rest,zoom)=>{rest=Math.round(rest*PIXELS)/PIXELS;const side=Math.max(rest*PIXELS,1);return 2*Math.round(side*zoom/2)/side};
+
+const VARIANTS=[
+  {id:'hoje',tag:'Hoje',name:'Atual (tile.rs)',sub:'Cresce 3,5 % (2 px por lado), fade de 100 ms ao entrar e 200 ms ao sair, sombra acesa. É o «cresce só 2–3 px» do pedido.',readonly:true,
+   t:{zoom:0.035,in_ms:100,out_ms:200}},
+  {id:'A',tag:'A',name:'Dock do macOS',sub:'Cresce 12 % e sobe 3 px numa mola com um respiro (ζ 0,82); a sombra cresce junto; sai calma.',warn:'Passa do ponto ~0,3 px ao entrar. A regra «sem quique» vale como padrão; a escolha é sua.',
+   t:{zoom:0.12,lift:3,shadow_grow:0.6,in:[0.22,0.82],out:[0.30,1.0],card_from:1.0}},
+  {id:'B',tag:'B',name:'Firme e nítido',sub:'Cresce 8 % sem passar do ponto (ζ 1); a placa de fundo abre de 94 %; entra em 167 ms (98 %) e sai em 233 ms (2 %).',
+   t:{zoom:0.08,lift:0,shadow_grow:0.3,in:[0.16,1.0],out:[0.24,1.0],card_from:0.94}},
+  {id:'C',tag:'C',name:'iPad (segue o ponteiro)',sub:'Cresce 6 % e se inclina até 4 px para o lado do ponteiro; a placa de fundo abre de 90 %. Sem passar do ponto.',
+   t:{zoom:0.06,lift:0,follow:4,shadow_grow:0.3,in:[0.18,1.0],out:[0.28,1.0],card_from:0.90}},
+];
+const APPS=[['firefox','Firefox'],['org.gnome.Nautilus','Files'],['code','Visual Studio Code'],['blender','Blender'],['bitwarden','Bitwarden'],['btop','btop++'],['org.gnome.Snapshot','Camera']];
+const CELL_W=202.4, CELL_H=167.9, GAP=8, LABEL_H=15;
+const HZ=60, PERIOD=f(f(Math.round(1e6/HZ))/f(1e6));
+let speed=1;
+
+class Tile{
+  constructor(v,el,i){this.v=v;this.el=el;this.i=i;
+    this.plate=el.querySelector('.plate');this.ic=el.querySelector('.ic');this.sh=el.querySelector('.sh');
+    this.level=new Level(v.t.in_ms||100,v.t.out_ms||200);
+    this.h=new Spring(0,EPS);this.fx=new Spring(0,[0.02,0.1]);this.fy=new Spring(0,[0.02,0.1]);this.over=false;}
+  frame(now,ptr,dt){
+    const r={x:this.i*CELL_W,y:0,w:CELL_W,h:CELL_H}; const t=this.v.t;
+    const over=!!ptr&&ptr.x>=r.x&&ptr.x<r.x+r.w&&ptr.y>=r.y&&ptr.y<r.y+r.h;
+    let h;
+    if(this.v.readonly){this.level.set(over,now);h=this.level.value(now)}
+    else{this.h.head(over?1:0);const d=over?spring(...t.in):spring(...t.out);this.h.step(dt,d);h=this.h.val;
+      const fl=t.follow||0; const cx=r.x+r.w/2, cy=16+ (CELL_H-(ICON+GAP+LABEL_H*2))/2+ICON/2;
+      this.fx.head(over?clamp((ptr.x-cx)/(r.w/2),-1,1)*fl:0);this.fy.head(over?clamp((ptr.y-cy)/(r.h/2),-1,1)*fl:0);
+      this.fx.step(dt,d);this.fy.step(dt,d);}
+    this.draw(h);
+  }
+  draw(h){const t=this.v.t;
+    const scale=1+grown(ICON,t.zoom)*h;
+    const top=(CELL_H-(ICON+GAP+LABEL_H*2))/2;
+    const lift=(t.lift||0)*h, fx=this.v.readonly?0:this.fx.val, fy=this.v.readonly?0:this.fy.val;
+    this.ic.style.top=top+'px';this.ic.style.marginLeft=(-ICON/2)+'px';
+    this.ic.style.transform=`translate(${fx}px,${fy-lift}px) scale(${scale})`;
+    const lit=clamp(h,0,1), g=t.shadow_grow||0;
+    this.sh.style.boxShadow=lit>0.005?`0 ${5*(1+g*lit)}px ${12*(1+g*lit)}px rgba(0,0,0,${0.42*lit})`:'none';
+    const cf=t.card_from===undefined?1:t.card_from;
+    this.plate.style.background=`rgba(255,255,255,${0.11*lit})`;
+    this.plate.style.transform=`scale(${cf+(1-cf)*lit})`;}
+}
+class Row{
+  constructor(v,host){this.v=v;
+    const pad=document.createElement('div');pad.className='pad';pad.innerHTML='<div class="veil"></div><div class="grid"></div><svg class="ptr" viewBox="0 0 14 20"><path d="M1 1 L1 16 L5 12 L8 19 L10.5 18 L7.5 11 L13 11 Z" fill="#fff" stroke="#000" stroke-width="1"/></svg>';
+    host.appendChild(pad);this.pad=pad;this.grid=pad.querySelector('.grid');this.ptrEl=pad.querySelector('.ptr');
+    this.tiles=APPS.map(([id,name],i)=>{const c=document.createElement('div');c.className='cell';
+      c.innerHTML=`<div class="plate"></div><div class="ic"><div class="sh"></div><img src="icons/${id}.svg" onerror="this.style.background='#3a4152';this.style.borderRadius='20px'"></div><div class="lab" style="top:${(CELL_H-(ICON+GAP+LABEL_H*2))/2+ICON+GAP}px">${name}</div>`;
+      this.grid.appendChild(c);return new Tile(v,c,i)});
+    this.mouse=null;
+    this.grid.addEventListener('mousemove',e=>{const b=this.grid.getBoundingClientRect();this.mouse={x:e.clientX-b.left,y:e.clientY-b.top}});
+    this.grid.addEventListener('mouseleave',()=>{this.mouse=null});}
+  reset(){this.tiles.forEach(t=>{t.h=new Spring(0,EPS);t.level=new Level(this.v.t.in_ms||100,this.v.t.out_ms||200);t.fx=new Spring(0,[.02,.1]);t.fy=new Spring(0,[.02,.1]);t.draw(0)})}
+}
+/* Fake pointer paths, in grid px over ms */
+const PATHS={
+  sweep:{len:1400,at:t=>({x:-40+(APPS.length*CELL_W+80)*t/1400,y:70})},
+  slow:{len:3600,at:t=>({x:-40+(APPS.length*CELL_W+80)*t/3600,y:70})},
+  dwell:{len:2400,at:t=>t<200?{x:-40,y:70}:t<1400?{x:CELL_W*2.5+12*Math.sin(t/180),y:68}:{x:CELL_W*2.5,y:240}},
+};
+let path=null, pathT0=0;
+const rows=[];
+function build(){const g=document.getElementById('grid');
+  for(const v of VARIANTS){const c=document.createElement('section');c.className='card';
+    c.innerHTML=`<div class="card-h"><span class="tag">${v.tag}</span><h2>${v.name}</h2><span class="sub">${v.sub}</span></div>${v.warn?`<div class="card-h" style="padding-top:0"><span class="warn">⚠ ${v.warn}</span></div>`:''}<div class="host"></div><div class="stats"></div>
+      <details><summary>Parâmetros e tuning.toml</summary><div class="pgrid"></div><pre class="toml"></pre></details>`;
+    g.appendChild(c);const row=new Row(v,c.querySelector('.host'));rows.push(row);
+    const refresh=()=>{const s=stats(v);c.querySelector('.stats').innerHTML=`<span>cresce: <b>${s.px} px por lado</b></span><span>entra (98 %): <b>${s.in} ms</b></span><span>sai (2 %): <b>${s.out} ms</b></span><span>passa do ponto: <b>${s.over} px</b></span>`;
+      c.querySelector('.toml').textContent=toml(v)};
+    const pg=c.querySelector('.pgrid');
+    if(v.readonly)pg.innerHTML='<label>valores fixos do código (HOVER_ZOOM, HOVER_IN_MS, HOVER_OUT_MS)</label>';
+    else for(const k of['zoom','lift','follow','shadow_grow','card_from','in','out']){const l=document.createElement('label');const val=v.t[k];
+      l.innerHTML=`${k}<input>`;const i=l.querySelector('input');i.value=val===undefined?'':Array.isArray(val)?val.join(', '):val;
+      i.onchange=()=>{const s=i.value.trim();if(!s)delete v.t[k];else{const a=s.split(/[ ,]+/).map(Number);if(a.every(x=>!isNaN(x)))v.t[k]=a.length===1?a[0]:a}refresh();row.reset()};pg.appendChild(l)}
+    refresh();row.reset();}}
+function stats(v){const t=v.t;const px=Math.round(grown(ICON,t.zoom)*Math.round(ICON*PIXELS)/2)/PIXELS;
+  if(v.readonly)return{px:px.toFixed(1),in:t.in_ms,out:t.out_ms,over:'0'};
+  const s=new Spring(0,EPS);s.head(1);let n=0,inn=null,mx=0;while(n<400){n++;s.step(PERIOD,spring(...t.in));mx=Math.max(mx,s.val);if(inn===null&&s.val>=0.98)inn=n;if(!s.moving())break}
+  s.head(0);let m=0,out=null;while(m<400){m++;s.step(PERIOD,spring(...t.out));if(out===null&&s.val<=0.02)out=m;if(!s.moving())break}
+  const over=Math.max(0,(mx-1))*grown(ICON,t.zoom)*Math.round(ICON*PIXELS)/2/PIXELS;
+  return{px:px.toFixed(1),in:Math.round(inn*PERIOD*1000),out:Math.round(out*PERIOD*1000),over:over.toFixed(2)}}
+function toml(v){if(v.readonly)return'# sem [launchpad.hover]: vale o padrão do código';
+  const fmt=x=>Array.isArray(x)?'['+x.join(', ')+']':String(x);let o='[launchpad.hover]\n';for(const[k,x]of Object.entries(v.t))o+=`${k} = ${fmt(x)}\n`;return o.trimEnd()}
+/* frames: one refresh apart, the pointer read on each */
+let simT=0,last=null;
+function tick(now){
+  if(last===null)last=now;const due=(now-last)*speed;last=now;simT+=due;
+  let ptrFake=null;
+  if(path){const t=simT-pathT0;if(t>PATHS[path].len){path=null}else ptrFake=PATHS[path].at(t)}
+  for(const r of rows){const p=ptrFake||r.mouse;
+    r.ptrEl.style.display=ptrFake?'block':'none';if(ptrFake){const g=r.grid.getBoundingClientRect(),b=r.pad.getBoundingClientRect();r.ptrEl.style.left=(g.left-b.left+ptrFake.x)+'px';r.ptrEl.style.top=(g.top-b.top+ptrFake.y)+'px'}
+    for(const tl of r.tiles)tl.frame(simT,p,due/1000);}
+  requestAnimationFrame(tick)}
+function go(p){path=p;pathT0=simT;rows.forEach(r=>r.reset())}
+document.getElementById('sweep').onclick=()=>go('sweep');
+document.getElementById('slow').onclick=()=>go('slow');
+document.getElementById('dwell').onclick=()=>go('dwell');
+const sp=document.getElementById('speeds');for(const[x,l]of[[1,'1×'],[0.5,'½×'],[0.25,'¼×'],[0.1,'⅒×']]){const b=document.createElement('button');b.textContent=l;b.className=x===1?'on':'';b.onclick=()=>{speed=x;[...sp.children].forEach(y=>y.className='');b.className='on'};sp.appendChild(b)}
+/* ?trace&v=B&hz=60: the hover's frames from rest to rest, in and then out, one refresh apart (the proof reads them). */
+const Q=new URLSearchParams(location.search);
+if(Q.has('trace')){const v=VARIANTS.find(x=>x.id===(Q.get('v')||'B'));const hz=+(Q.get('hz')||60);const P=f(f(Math.round(1e6/hz))/f(1e6));
+  const rows=[];const s=new Spring(0,EPS);for(const[on,d]of[[1,v.t.in],[0,v.t.out]]){s.head(on);let n=0;while(s.moving()&&n<400){n++;s.step(P,spring(...d));rows.push([on,n,+s.val.toFixed(6)])}}
+  const px=grown(ICON,v.t.zoom)*Math.round(ICON*PIXELS);
+  document.body.innerHTML='<pre id="trace">'+JSON.stringify({v:v.id,hz,period:P,grow_px:px,card_from:v.t.card_from,rows})+'</pre>';}
+/* ?replay&v=B&eps=1:dt,dt,…;0:dt,…: each episode from rest at the other end, stepped by the dts a real run used (the VM's frame clock). */
+else if(Q.has('replay')){const v=VARIANTS.find(x=>x.id===(Q.get('v')||'B'));const out=[];
+  for(const ep of Q.get('eps').split(';')){const[to,list]=ep.split(':');const s=new Spring(1-(+to),EPS);s.head(+to);
+    out.push(list.split(',').map(Number).map(dt=>{s.step(f(dt),spring(...(+to?v.t.in:v.t.out)));return +s.val.toFixed(6)}))}
+  document.body.innerHTML='<pre id="trace">'+JSON.stringify(out)+'</pre>';}
+else document.fonts.ready.then(()=>{build();requestAnimationFrame(tick);const d=new URLSearchParams(location.search).get('demo');if(d&&PATHS[d])go(d)});
+</script>
+</body>
+</html>

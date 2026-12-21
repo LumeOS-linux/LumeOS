@@ -27,10 +27,10 @@ use lume_ui::scroll::snap_offset;
 
 use crate::Message;
 use crate::folder;
+use crate::hover::{self, Hover};
 use crate::motion::{Entrance, FolderMotion, Level, lerp_rect, smoothstep};
 
-/// How much a hovered icon grows and a pressed one shrinks.
-const HOVER_ZOOM: f32 = 0.035;
+/// How much a pressed icon shrinks; a hovered one grows by `crate::hover`.
 const PRESS_ZOOM: f32 = 0.06;
 /// How much a pressed icon darkens.
 const PRESS_DIM: f32 = 0.24;
@@ -142,7 +142,7 @@ impl<'a> Tile<'a> {
 
 #[derive(Debug)]
 struct State {
-    hover: Level,
+    hover: Hover,
     select: Level,
     press: Level,
     merge: Level,
@@ -153,7 +153,7 @@ struct State {
 impl State {
     fn new(selected: bool, merging: bool) -> Self {
         Self {
-            hover: Level::hover(false),
+            hover: Hover::default(),
             select: Level::hover(selected),
             press: Level::press(),
             merge: Level::hover(merging),
@@ -162,7 +162,7 @@ impl State {
     }
 
     fn running(&self, now: Instant) -> bool {
-        [&self.hover, &self.select, &self.press, &self.merge].iter().any(|l| l.running(now))
+        self.hover.moving() || [&self.select, &self.press, &self.merge].iter().any(|l| l.running(now))
     }
 }
 
@@ -234,7 +234,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
                 state.now = now;
                 // Sensed here too: a page or a card can slide under a pointer
                 // that does not move.
-                state.hover.set(over, now, self.animate);
+                state.hover.set(over, self.animate);
+                if state.hover.moving() {
+                    state.hover.tick(now, &hover::now());
+                }
                 state.select.set(self.selected, now, self.animate);
                 state.merge.set(self.merging, now, self.animate);
                 if !over {
@@ -246,7 +249,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
             }
             Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)
             | Event::Touch(touch::Event::FingerMoved { .. }) => {
-                if state.hover.set(over, Instant::now(), self.animate) {
+                if state.hover.set(over, self.animate) {
                     shell.request_redraw();
                 }
             }
@@ -300,11 +303,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
             return;
         };
         let now = state.now;
-        let hover = state.hover.value(now);
+        let feel = hover::now();
+        // The icon may go past (a spring under 1 of damping in
+        // [launchpad.hover]); its card and shadow light up to 1 and no more.
+        let hover = state.hover.value();
+        let lit_hover = hover.clamp(0.0, 1.0);
         let select = state.select.value(now);
         let press = state.press.value(now);
         let merge = state.merge.value(now);
-        let lit = hover.max(select);
+        let lit = lit_hover.max(select);
 
         // Where the Launchpad's entrance puts a point of the settled grid.
         let (zoom, center) = match &self.entrance {
@@ -340,9 +347,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
         icon_now = around(
             icon_now.center(),
             icon_now.size(),
-            1.0 + grown(icon_rest.width, HOVER_ZOOM, pixels) * hover
+            1.0 + grown(icon_rest.width, feel.zoom, pixels) * hover
                 - grown(icon_rest.width, PRESS_ZOOM, pixels) * press,
         );
+        // Risen by whole pixels once there.
+        icon_now.y -= (feel.lift * pixels).round() / pixels * hover;
         // Once lit it is at rest there, sharp again.
         let moving = state.running(now)
             || zoom != 1.0
@@ -353,14 +362,14 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
 
         renderer.with_motion(moving, |renderer| {
             // The card behind a lit tile.
-            let card = mix(self.paint.hover.scale_alpha(hover), self.paint.selected, select).scale_alpha(card_alpha);
+            let card = mix(self.paint.hover.scale_alpha(lit_hover), self.paint.selected, select).scale_alpha(card_alpha);
             if card.a > 0.002 {
                 let rest = layout.bounds().shrink(self.geometry.inset);
                 renderer.fill_quad(
                     renderer::Quad {
-                        bounds: around(spread(rest.center()), rest.size(), zoom),
+                        bounds: around(spread(rest.center()), rest.size(), zoom * feel.card(lit)),
                         border: Border {
-                            radius: self.geometry.radius.into(),
+                            radius: (self.geometry.radius * feel.card(lit)).into(),
                             width: if select > 0.0 { 1.0 } else { 0.0 },
                             color: self.paint.selected_edge.scale_alpha(select * card_alpha),
                         },
@@ -402,8 +411,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
                             border: Border { radius: corner.into(), ..Default::default() },
                             shadow: Shadow {
                                 color: shadow.scale_alpha(lit * card_alpha),
-                                offset: Vector::new(0.0, 5.0),
-                                blur_radius: 12.0,
+                                offset: Vector::new(0.0, 5.0 * (1.0 + feel.shadow_grow * lit)),
+                                blur_radius: 12.0 * (1.0 + feel.shadow_grow * lit),
                             },
                             ..Default::default()
                         },
@@ -545,12 +554,13 @@ mod tests {
         for pixels in [1.0f32, 1.25, 1.5, 1.6, 2.0] {
             for side in [56.0f32, 84.0, 96.0, 97.3] {
                 let rest = on_pixels(Rectangle { x: 100.3, y: 41.9, width: side, height: side }, pixels);
-                let lit = around(rest.center(), rest.size(), 1.0 + grown(rest.width, HOVER_ZOOM, pixels));
+                let zoom = hover::HoverFeel::default().zoom;
+                let lit = around(rest.center(), rest.size(), 1.0 + grown(rest.width, zoom, pixels));
                 for v in [lit.x, lit.y, lit.width, lit.height] {
                     let v = v * pixels;
                     assert!((v - v.round()).abs() < 1e-2, "{v} at {pixels}, {side} wide");
                 }
-                assert!((lit.width / rest.width - 1.0 - HOVER_ZOOM).abs() < 0.02);
+                assert!((lit.width / rest.width - 1.0 - zoom).abs() < 0.02);
             }
         }
     }
