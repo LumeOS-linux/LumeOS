@@ -26,3 +26,4 @@ pub mod updates;
 pub mod wallpapers;
 pub mod watch;
 pub mod wifi;
+pub mod workspaces;

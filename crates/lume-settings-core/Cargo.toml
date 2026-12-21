@@ -15,4 +15,9 @@ inotify = { version = "0.11", default-features = false }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 tokio = { version = "1", features = ["sync", "time", "rt"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+cosmic-config.workspace = true
+serde = { version = "1", features = ["derive"] }
 toml_edit = { version = "0.22", default-features = false, features = ["parse", "display"] }
+
+[dev-dependencies]
+ron = "0.12"

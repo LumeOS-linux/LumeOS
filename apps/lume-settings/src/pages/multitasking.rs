@@ -9,6 +9,10 @@
 //! `settings.json`, reloads Hyprland so `~/.config/hypr/config/pinned.lua`
 //! rebuilds its window rules, and then runs `eval` to pin or unpin windows of
 //! that class that are already open.
+//!
+//! Which way workspaces slide and whether the last leads back to the first
+//! belong to lume-comp: they are kept by cosmic-config
+//! (`lume_settings_core::workspaces`), which the compositor re-reads live.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -22,8 +26,9 @@ use cosmic::widget;
 use serde_json::json;
 
 use super::Ctx;
-use crate::widgets::{card, fill, group, page, row, stepper, switch, switch_row, text};
+use crate::widgets::{card, fill, group, page, row, segmented_control, stepper, switch, switch_row, text};
 use lume_settings_core::multitasking::{self as mt, MultitaskingState};
+use lume_settings_core::workspaces::{self as ws, WorkspaceConfig, WorkspaceLayout};
 use lume_shell_core::hypr;
 
 #[derive(Debug, Clone, Default)]
@@ -63,6 +68,13 @@ pub struct Page {
     /// (matching `MultitaskingPage.qml`'s 120 ms `applyPinTimer`).
     pin_gen: u64,
     pending_pins: Vec<(String, bool)>,
+    /// lume-comp's workspace settings; `None` while they cannot be read
+    /// (then they are not offered, so nothing is written over them).
+    workspaces: Option<WorkspaceConfig>,
+}
+
+fn read_workspaces() -> Option<WorkspaceConfig> {
+    ws::read().map_err(|e| log::warn!("workspaces: {e}")).ok()
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +92,8 @@ pub enum Msg {
     TopbarScrimOpacityDone,
     WorkspaceLimit(f32),
     WorkspaceSwipe(bool),
+    WorkspaceDirection(WorkspaceLayout),
+    WorkspaceWrap(bool),
     PreserveSplit(bool),
     ForceSplit(usize),
     DimSpecial(f32),
@@ -216,6 +230,7 @@ impl Page {
             topbar_scrim_opacity: None,
             pin_gen: 0,
             pending_pins: Vec::new(),
+            workspaces: read_workspaces(),
         };
         let pinned = ctx.store.strings(mt::PINNED_APPS_KEY);
         let stored = ctx.store.object(mt::SETTINGS_KEY).cloned();
@@ -223,7 +238,23 @@ impl Page {
     }
 
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
+        self.workspaces = read_workspaces();
         read(ctx.store.object(mt::SETTINGS_KEY).cloned(), ctx.store.strings(mt::PINNED_APPS_KEY))
+    }
+
+    /// Writes the compositor's key (re-read first, the other fields kept);
+    /// lume-comp picks it up at once.
+    fn write_workspaces(&mut self, change: impl FnOnce(&mut WorkspaceConfig)) {
+        if self.workspaces.is_none() {
+            return;
+        }
+        match ws::write_with(change) {
+            Ok(w) => self.workspaces = Some(w),
+            Err(e) => {
+                log::warn!("workspaces: {e}");
+                self.workspaces = read_workspaces();
+            }
+        }
     }
 
     fn icon_view<'a>(&self, cls: &str) -> Element<'a, Msg> {
@@ -310,6 +341,8 @@ impl Page {
                     return apply_hypr(mt::eval_workspace_swipe(on), "workspace_swipe");
                 }
             }
+            Msg::WorkspaceDirection(layout) => self.write_workspaces(|w| w.workspace_layout = layout),
+            Msg::WorkspaceWrap(on) => self.write_workspaces(|w| w.workspace_wraparound = on),
             Msg::PreserveSplit(on) => {
                 if on != self.state.preserve_split {
                     self.state.preserve_split = on;
@@ -547,19 +580,34 @@ impl Page {
             Msg::WorkspaceLimit,
             look,
         );
-        let workspaces_card = card(
-            vec![
-                row("Number of workspaces", None, limit_stepper, look),
-                switch_row(
-                    "Workspace swipe",
-                    Some("Swipe between workspaces with three fingers".into()),
-                    self.state.workspace_swipe,
-                    Msg::WorkspaceSwipe,
-                    look,
-                ),
-            ],
-            look,
-        );
+        let mut workspace_rows = vec![
+            row("Number of workspaces", None, limit_stepper, look),
+            switch_row(
+                "Workspace swipe",
+                Some("Swipe between workspaces with three fingers".into()),
+                self.state.workspace_swipe,
+                Msg::WorkspaceSwipe,
+                look,
+            ),
+        ];
+        if let Some(w) = self.workspaces {
+            const DIRECTIONS: [(WorkspaceLayout, &str); 2] =
+                [(WorkspaceLayout::Horizontal, "Horizontal"), (WorkspaceLayout::Vertical, "Vertical")];
+            workspace_rows.push(row(
+                "Switching direction",
+                Some("Which way workspaces slide when you switch".into()),
+                segmented_control(&DIRECTIONS, w.workspace_layout, Msg::WorkspaceDirection, false, look),
+                look,
+            ));
+            workspace_rows.push(switch_row(
+                "Wrap around",
+                Some("Swiping past the last workspace leads back to the first".into()),
+                w.workspace_wraparound,
+                Msg::WorkspaceWrap,
+                look,
+            ));
+        }
+        let workspaces_card = card(workspace_rows, look);
 
         // ---- LAYOUT
         let force_select: Element<'a, Msg> =
