@@ -51,6 +51,9 @@ pub struct DaemonState {
     pending_rpc: Arc<RwLock<HashMap<String, oneshot::Sender<Message>>>>,
     next_conn_id: Arc<AtomicU64>,
     clipboard: Arc<ClipboardManager>,
+    /// The last broadcast of where the Sidecar listens: a device that comes online later gets it
+    /// too, without waiting for the Sidecar to say it again.
+    sidecar_hosts: Arc<RwLock<Option<Message>>>,
 }
 
 impl DaemonState {
@@ -69,6 +72,7 @@ impl DaemonState {
             pending_rpc: Arc::new(RwLock::new(HashMap::new())),
             next_conn_id: Arc::new(AtomicU64::new(1)),
             clipboard: Arc::new(ClipboardManager::new(rt_dir, self_device_id)),
+            sidecar_hosts: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -197,6 +201,29 @@ impl DaemonState {
         }
     }
 
+    /// Hands the last [`lume_protocol::SIDECAR_HOSTS_TOPIC`] broadcast to `device`, which just came
+    /// online.
+    async fn tell_sidecar_hosts(&self, device: &str) {
+        let Some(Message::Bus {
+            from,
+            topic,
+            payload,
+            ..
+        }) = self.sidecar_hosts.read().await.clone()
+        else {
+            return;
+        };
+        let msg = Message::Bus {
+            from,
+            to: Some(device.to_string()),
+            topic,
+            payload,
+        };
+        if let Err(e) = self.send_message(msg).await {
+            debug!(%device, error = %e, "could not tell where the Sidecar listens");
+        }
+    }
+
     async fn handle_incoming_message(&self, msg: Message) {
         if let Some(rid) = msg.request_id()
             && matches!(
@@ -218,14 +245,23 @@ impl DaemonState {
         match msg {
             Message::Devices { online } => {
                 let mut rp = self.relay_peers.write().await;
+                let before: std::collections::HashSet<String> = rp.keys().cloned().collect();
                 rp.clear();
                 for p in online {
                     if p.device_id != self.cfg.device_id {
                         rp.insert(p.device_id.clone(), p);
                     }
                 }
+                let arrived: Vec<String> = rp
+                    .values()
+                    .filter(|p| p.role == DeviceRole::Android && !before.contains(&p.device_id))
+                    .map(|p| p.device_id.clone())
+                    .collect();
                 drop(rp);
                 self.persist_state_file().await;
+                for device in arrived {
+                    self.tell_sidecar_hosts(&device).await;
+                }
             }
             Message::ClipIncoming {
                 from, kind, size, ..
@@ -554,6 +590,11 @@ impl DaemonState {
                     topic,
                     payload,
                 };
+                if let Message::Bus { topic, to: None, .. } = &msg
+                    && topic == lume_protocol::SIDECAR_HOSTS_TOPIC
+                {
+                    *self.sidecar_hosts.write().await = Some(msg.clone());
+                }
                 match self.send_message(msg).await {
                     Ok(()) => LocalResponse::ok(json!({ "published": true })),
                     Err(e) => LocalResponse::err(e),
@@ -732,6 +773,7 @@ async fn handle_direct_ws(
         online: state.online_devices().await,
     };
     let _ = tx.send(WsMessage::Text(serde_json::to_string(&welcome)?.into()));
+    state.tell_sidecar_hosts(&device_id).await;
 
     let write_task = tokio::spawn(async move {
         let mut ticker = interval(Duration::from_secs(PING_INTERVAL_SECS));
@@ -1026,6 +1068,83 @@ mod tests {
         android_task.abort();
         daemon_task.abort();
         relay_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// F49: a device that connects after the Sidecar said where it listens still hears it, at once.
+    #[tokio::test]
+    async fn a_device_that_comes_online_later_hears_where_the_sidecar_listens() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let tmp_dir = std::env::temp_dir().join(format!("lume-test-{}", Uuid::new_v4()));
+        let sock = tmp_dir.join("lume.sock");
+        let cfg = DaemonConfig {
+            device_id: "desktop".into(),
+            device_name: "Desktop".into(),
+            token: "tok".into(),
+            direct_bind: Some(format!("127.0.0.1:{port}")),
+            relay_url: None,
+            socket_path: sock.clone(),
+            state_file: tmp_dir.join("lume-devices.json"),
+            headset_mac: None,
+            enable_clipboard_watcher: false,
+        };
+        let daemon_task = tokio::spawn(async move {
+            let _ = run_daemon(cfg).await;
+        });
+        for _ in 0..80 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        // No device online yet: the broadcast goes nowhere, and is kept.
+        let payload = json!({ "host_ips": ["192.168.0.10"], "port": 4785, "protocol": 3 });
+        let _ = send_local_request(
+            &sock,
+            &LocalRequest::BusPublish {
+                topic: lume_protocol::SIDECAR_HOSTS_TOPIC.into(),
+                payload: payload.clone(),
+                to: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        let (mut atx, mut arx) = ws.split();
+        let hello = Message::Hello {
+            token: "tok".into(),
+            device_id: "tab".into(),
+            name: "Tab".into(),
+            role: DeviceRole::Android,
+            capabilities: vec![],
+            version: 1,
+        };
+        atx.send(WsMessage::Text(serde_json::to_string(&hello).unwrap().into()))
+            .await
+            .unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(Ok(WsMessage::Text(t))) = arx.next().await {
+                if let Ok(Message::Bus { topic, payload, to, from }) = serde_json::from_str(&t) {
+                    return Some((topic, payload, to, from));
+                }
+            }
+            None
+        })
+        .await
+        .expect("the hosts never came")
+        .unwrap();
+        assert_eq!(got.0, lume_protocol::SIDECAR_HOSTS_TOPIC);
+        assert_eq!(got.1, payload);
+        assert_eq!(got.2.as_deref(), Some("tab"));
+        assert_eq!(got.3, "desktop");
+
+        daemon_task.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

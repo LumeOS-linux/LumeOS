@@ -140,7 +140,7 @@ pub async fn discover_host_ips(include_loopback: bool) -> Vec<String> {
 }
 
 /// Topic of the Lume Connect bus that tells the paired devices where the Sidecar listens.
-pub const HOSTS_TOPIC: &str = "sidecar_hosts";
+pub const HOSTS_TOPIC: &str = lume_protocol::SIDECAR_HOSTS_TOPIC;
 
 /// The addresses to tell for a listener on `bind`: all the discovered ones when it listens on
 /// every interface, only its own when it listens on one, none when it listens only on loopback
