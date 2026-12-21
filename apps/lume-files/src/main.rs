@@ -4620,6 +4620,19 @@ impl Application for App {
         Task::batch([task, menu_task])
     }
 
+    /// The surfaces are cleared to nothing: the window paints its own opaque
+    /// ground (`view`), and the menus' popups let lume-comp's glass through.
+    /// Without this, `is_maximized` (set in `update`) makes libcosmic clear
+    /// every surface, the popups too, to the theme's opaque background.
+    fn style(&self) -> Option<cosmic::iced::theme::Style> {
+        let fg: cosmic::iced::Color = cosmic::theme::active().cosmic().on_bg_color().into();
+        Some(cosmic::iced::theme::Style {
+            background_color: cosmic::iced::Color::TRANSPARENT,
+            text_color: fg,
+            icon_color: fg,
+        })
+    }
+
     fn view_window(&self, id: window::Id) -> Element<'_, Message> {
         let allow_new_window = self.chooser.is_none();
         if self.menu_popup == Some(id) {
