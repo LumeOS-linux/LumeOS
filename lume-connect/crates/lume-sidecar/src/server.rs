@@ -117,6 +117,7 @@ async fn send_json<W: AsyncWrite + Unpin, T: serde::Serialize>(
 /// How long the whole handshake may take: preambles, challenge, `ClientHello` and proof. A
 /// connection that sends nothing, or reads nothing, lets go of its task and descriptor by then.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const PREAMBLE_FAILED: &str = "preamble failed";
 
 /// Protocol 3 up to an authenticated `ClientHello` (see [`crate::auth`]): the server's preamble
 /// and challenge, the client's proof, and the server's own proof; then the keys of the sealed
@@ -149,7 +150,7 @@ async fn handshake_steps<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 ) -> Result<(ClientHello, SessionKeys), String> {
     let version = read_preamble_version(reader)
         .await
-        .map_err(|e| format!("preamble failed: {e}"))?;
+        .map_err(|e| format!("{PREAMBLE_FAILED}: {e}"))?;
     if version != STREAM_VERSION {
         if version == 1 {
             // In the old framing, so the old app shows it.
@@ -311,6 +312,11 @@ pub async fn run_server(listener: TcpListener, auth: ServerAuth) -> std::io::Res
         tokio::spawn(async move {
             info!(%peer, "Sidecar client connected");
             if let Err(e) = handle_client(stream, peer, auth, active_cancel, active_input).await {
+                if e.starts_with(PREAMBLE_FAILED) && e.contains("eof") {
+                    // The app dials every address at once and closes the ones it does not keep.
+                    debug!(%peer, "connection closed before its preamble");
+                    return;
+                }
                 warn!(%peer, error = %e, "Sidecar session ended with error");
             } else {
                 info!(%peer, "Sidecar session ended cleanly");
