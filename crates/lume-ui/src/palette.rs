@@ -460,9 +460,14 @@ pub fn is_popup_namespace(namespace: &str) -> bool {
 pub const WIDGET_NAMESPACE: &str = "lume_desktop_widget";
 
 /// The layer surfaces lume-comp tints like the popups and tells a tone
-/// (`popup_tone` of its IPC): the popups and the desktop's widgets.
+/// (`popup_tone` of its IPC): the popups, the desktop's widgets, and the
+/// parts of the material in a surface of its own glass (the Dock's menu, the
+/// launchpad's folders: `lume_surface_motion_v1.set_material_region`), whose
+/// tone is `<namespace>/part`.
 pub fn is_tinted_namespace(namespace: &str) -> bool {
-    namespace == WIDGET_NAMESPACE || is_popup_namespace(namespace)
+    namespace == WIDGET_NAMESPACE
+        || is_popup_namespace(namespace)
+        || namespace.strip_suffix("/part").is_some_and(|of| of.starts_with("lume_") && !of.contains('/'))
 }
 
 /// `a` to `b` by `t`, every channel (straight alpha).

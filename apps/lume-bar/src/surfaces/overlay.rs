@@ -15,6 +15,7 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{IcedMargin, IcedOutput, SctkLayerSurfaceSettings};
 use cosmic::iced::platform_specific::shell::commands::blur::blur as set_blur_region;
+use cosmic::iced::platform_specific::shell::commands::motion::material_region as set_material_region;
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_anchor, set_input_zone,
     set_keyboard_interactivity, set_margin, set_opaque_zone, set_size,
@@ -87,11 +88,20 @@ pub trait Overlay: Default + 'static {
     fn blur_region(&self, _output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
         None
     }
-    /// A summary of [`Overlay::blur_region`] on `output`: while it stays the
-    /// same, the region is neither asked for nor built again (a layer synced
-    /// on every frame under the pointer). `None`: asked for every time.
+    /// A summary of [`Overlay::blur_region`] and [`Overlay::material_region`]
+    /// on `output`: while it stays the same, the regions are neither asked
+    /// for nor built again (a layer synced on every frame under the pointer).
+    /// `None`: asked for every time.
     fn blur_key(&self, _output: &str) -> Option<u64> {
         None
+    }
+    /// The parts of its layer on `output` made of the popups' material
+    /// (`lume_surface_motion_v1.set_material_region`, F70): lume-comp gives
+    /// them the popups' glass, tint and tone (`<namespace>/part`), and its
+    /// own glass to the rest of [`Overlay::blur_region`]. Empty: none, as
+    /// under a compositor without it.
+    fn material_region(&self, _output: &str) -> Vec<Rectangle> {
+        Vec::new()
     }
     /// Keyboard interactivity of its layer on `output` (None by default).
     /// Whether its layer on `output` is opaque edge to edge: the compositor
@@ -153,6 +163,8 @@ pub(super) struct OWin {
     blur: Option<Vec<Rectangle>>,
     /// The [`Overlay::blur_key`] `blur` was made at, and whether hidden.
     blur_key: Option<(u64, bool)>,
+    /// The [`Overlay::material_region`] sent.
+    material: Vec<Rectangle>,
     keyboard: KeyboardInteractivity,
     opaque: bool,
     pub(super) hidden: bool,
@@ -168,6 +180,7 @@ impl OWin {
             input: Vec::new(),
             blur: None,
             blur_key: None,
+            material: Vec::new(),
             keyboard: KeyboardInteractivity::None,
             opaque: false,
             hidden,
@@ -260,6 +273,8 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                     other => other,
                 }
             };
+            // Made with the glass, at the same key; none while hidden.
+            let material = if known || hidden { Vec::new() } else { self.overlay.material_region(name) };
             let keyboard = if hidden { KeyboardInteractivity::None } else { self.overlay.keyboard(name) };
             let opaque = !hidden && self.overlay.opaque(name);
             let whole = || {
@@ -284,6 +299,10 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                     if !known && w.blur != blur {
                         tasks.push(set_blur_region(w.id, blur.clone()).discard());
                         w.blur = blur;
+                    }
+                    if !known && w.material != material {
+                        tasks.push(set_material_region(w.id, material.clone()).discard());
+                        w.material = material;
                     }
                     w.blur_key = blur_key;
                     if w.keyboard != keyboard {
@@ -324,6 +343,9 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                     if blur.is_some() {
                         tasks.push(set_blur_region(id, blur.clone()).discard());
                     }
+                    if !material.is_empty() {
+                        tasks.push(set_material_region(id, material.clone()).discard());
+                    }
                     if opaque {
                         tasks.push(set_opaque_zone(id, whole()));
                     }
@@ -334,6 +356,7 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                         input,
                         blur,
                         blur_key,
+                        material,
                         keyboard,
                         opaque,
                         hidden,
