@@ -3064,6 +3064,36 @@ impl Dock {
 mod tests {
     use super::*;
 
+    /// Pushing on a device's stretch of the Dock's edge crosses to the device:
+    /// the hidden Dock's wake strip leaves it out and keeps the rest.
+    #[test]
+    fn the_dock_does_not_wake_on_a_device_stretch() {
+        let mut dock = Dock::default();
+        dock.hypr_monitors = vec![hypr::Monitor {
+            name: "DP-1".into(),
+            width: 1920,
+            height: 1080,
+            scale: 1.0,
+            ..Default::default()
+        }];
+        let spans = |dock: &Dock| -> Vec<(f32, f32)> { dock.input("DP-1").iter().map(|r| (r.x, r.x + r.width)).collect() };
+        assert_eq!(spans(&dock), vec![(0.0, 1920.0)]);
+        let cfg = |raw: &str| serde_json::from_str::<lume_shell_core::universal::Config>(raw).unwrap();
+        dock.universal = cfg(r#"{"devices":[{"serial":"S22","output":"DP-1","edge":"bottom","end":40}]}"#);
+        assert_eq!(spans(&dock), vec![(768.0, 1920.0)]);
+        dock.universal = cfg(r#"{"devices":[{"serial":"TAB","output":"DP-1","edge":"bottom","start":25,"end":75}]}"#);
+        assert_eq!(spans(&dock), vec![(0.0, 480.0), (1440.0, 1920.0)]);
+        // Another edge, another display, or a device turned off: the whole edge is the Dock's.
+        for raw in [
+            r#"{"devices":[{"serial":"S22","output":"DP-1","edge":"right","end":40}]}"#,
+            r#"{"devices":[{"serial":"S22","output":"HDMI-A-1","edge":"bottom","end":40}]}"#,
+            r#"{"devices":[{"serial":"S22","output":"DP-1","edge":"bottom","end":40,"mode":"off"}]}"#,
+        ] {
+            dock.universal = cfg(raw);
+            assert_eq!(spans(&dock), vec![(0.0, 1920.0)], "{raw}");
+        }
+    }
+
     #[test]
     fn glass_span_holds_the_plate_and_rarely_changes() {
         let mut spans = Vec::new();
