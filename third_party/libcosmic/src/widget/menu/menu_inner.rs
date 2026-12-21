@@ -768,11 +768,12 @@ impl<'b, Message: Clone + 'static> Menu<'b, Message> {
             };
 
             let mut styling = theme.appearance(&self.style, self.is_overlay);
-            // lume: on a surface of its own, the compositor's glass is behind the menu.
+            // lume: on a surface of its own, the compositor's glass is behind the menu, and the
+            // menu is exactly as opaque as the shell's: fully with Blur off, whatever the theme.
             if !self.is_overlay
                 && let Some(alpha) = crate::theme::glass_menus::menu_alpha()
             {
-                styling.background.a = styling.background.a.min(alpha);
+                styling.background.a = alpha;
             }
             let roots = active_root.iter().skip(1).fold(
                 &self.menu_roots[active_root[0]].children,

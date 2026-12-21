@@ -29,9 +29,14 @@ pub fn set_app_id(app_id: &str) {
     GLASS.store(app_id.starts_with("org.lumeos."), Ordering::Relaxed);
 }
 
+/// Whether the application is one of LumeOS, whose popups lume-comp gives glass to.
+pub fn is_glass_app() -> bool {
+    GLASS.load(Ordering::Relaxed)
+}
+
 /// The opacity of a menu on a surface of its own, `None` when it keeps the theme's.
 pub fn menu_alpha() -> Option<f32> {
-    if !GLASS.load(Ordering::Relaxed) {
+    if !is_glass_app() {
         return None;
     }
     let (shell_opacity, blur) = settings();

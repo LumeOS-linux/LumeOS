@@ -4918,6 +4918,11 @@ impl Application for ChooserApp {
         self.0.dialog()
     }
 
+    /// The same clear as the Files window: the chooser's menus are popups too.
+    fn style(&self) -> Option<cosmic::iced::theme::Style> {
+        self.0.style()
+    }
+
     fn on_escape(&mut self) -> Task<Message> {
         self.0.on_escape()
     }

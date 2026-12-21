@@ -784,7 +784,8 @@ impl App {
             self.pane_model.panes.maximized().is_some(),
             self.zoom_percent(),
             focused_item,
-            cosmic::theme::glass_menus::menu_alpha().unwrap_or(1.0),
+            // The shell's menus' opacity, kept live by `lume_ui::theme::subscription`.
+            self.look.card.bg.a,
         );
 
         // When `lume_surface_motion_v1` is available, the card stays static at
