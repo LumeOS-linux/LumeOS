@@ -82,7 +82,7 @@ pub(crate) struct LastCaptureBounds {
     logical_y: f64,
     logical_w: f64,
     logical_h: f64,
-    captured_at: Instant,
+    pub(crate) captured_at: Instant,
 }
 
 impl LastCaptureBounds {
@@ -211,6 +211,8 @@ pub(crate) struct SharedState {
     /// that names no place is for it.
     pub(crate) looked: Option<String>,
     lease_before_turn: u64,
+    /// When a menu that is open was opened by a step: a picture of before does not show it.
+    pub(crate) menu_came: Option<Instant>,
     /// The turn that runs, as lume-comp knows it. `None` with a lume-comp of before `dive_turn`.
     comp_turn: Option<CompTurn>,
     /// Wakes the overlay sweeper when an overlay with a new deadline arrives.
@@ -298,6 +300,7 @@ impl SharedState {
             windows_news: 0,
             looked: None,
             lease_before_turn: 0,
+            menu_came: None,
             comp_turn: None,
             overlay_wake: Arc::new(tokio::sync::Notify::new()),
             awake: Arc::new(watch::Sender::new(true)),
@@ -2941,6 +2944,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (LOOK_AGAIN, ALWAYS_ANOTHER),
     (PICTURE_OLD, ALWAYS_ANOTHER),
     (crate::actions::BUTTON_HELD, "você ficou com o botão do mouse apertado, então o Dive não mexeu ali"),
+    (crate::actions::MENU_OPEN, "há um menu aberto; o Esc o fecha"),
     (crate::actions::MENU_OPENED, "um menu abriu, e o que vinha depois foi escolhido antes de ele aparecer"),
     (crate::actions::TWO_ENTRIES, "há mais de uma opção com esse nome no menu; diga qual delas"),
     (crate::actions::MENU_ELSEWHERE, "não dá para escolher neste menu; escolha você, e o Dive continua"),
@@ -3832,17 +3836,25 @@ struct Waiting {
     site: bool,
     /// What a window was asked to do, and the windows of before.
     window: Option<(lume_wm::WmAction, WmState)>,
+    /// The windows of before, and their processes.
+    there: Vec<(String, u32)>,
 }
 
 /// Whether a press that showed nothing did work after all, from a later look.
 async fn settle(shared: &Arc<Mutex<SharedState>>, waiting: &mut Option<Waiting>, now: &Scene) -> bool {
-    let Some(Waiting { before, app, site, window }) = waiting else { return false };
+    let Some(Waiting { before, app, site, window, there }) = waiting else { return false };
     let settled = if let Some((action, was)) = window {
         // Full screen and floating leave the same window in front: its state tells, and not the screen.
         let st = &mut *shared.lock().await;
         is_as_asked(&st.wm_state, action, was) && st.proof.came()
     } else {
         if app.as_ref().is_some_and(|bin| if *site { !may_show_site(&now.app_id, bin) } else { !may_be_of(&now.app_id, bin) }) {
+            return false;
+        }
+        // A menu that closed meanwhile proves nothing.
+        let by_key = shared.lock().await.proof.awaited() == Some(Kind::Key);
+        let in_menu = app.is_none() && !by_key && (before.menu_open() || before.window_id.is_empty());
+        if in_menu && crate::actions::only_the_menu(before, now, there) {
             return false;
         }
         let changed = now.change_since(before);
@@ -4726,7 +4738,7 @@ async fn run_claude_skydive_loop(
             let launch = open.and_then(|o| crate::open::plan(o.app.as_deref(), o.url.as_deref(), &[], config, &command_exists).ok());
             let site = open.is_some_and(|open| open.url.is_some());
             let window = log.slow_window.take().filter(|_| kind == Kind::Window);
-            Waiting { before: Arc::clone(&scene), app: launch.map(|launch| launch.bin), site, window }
+            Waiting { before: Arc::clone(&scene), app: launch.map(|launch| launch.bin), site, window, there: wm_state.windows.iter().map(|w| (w.id.clone(), w.pid)).collect() }
         });
         match result {
             Err(Halted::End(error)) => {
@@ -14079,7 +14091,7 @@ sys.stdin.read()
             // what the last look adds to the end of the turn, and only where it would say that it does not know
             let (sock, _) = fake_comp("fast-late-cost", "ok");
             let shared = acting(&sock);
-            let mut waiting = Some(Waiting { before: refresh_scene(&shared, "test").await, app: None, site: false, window: None });
+            let mut waiting = Some(Waiting { before: refresh_scene(&shared, "test").await, app: None, site: false, window: None, there: vec![] });
             let began = Instant::now();
             let now = refresh_scene(&shared, "test").await;
             settle(&shared, &mut waiting, &now).await;
@@ -14722,7 +14734,7 @@ sys.stdin.read()
             let calc = "lume-calc".to_string();
             let before = refresh_scene(&shared, "test").await;
             shared.lock().await.proof.add(Act::new(Kind::Open, "abrir o app".into(), Some(Fate::Ran)));
-            let mut waiting = Some(Waiting { before: Arc::clone(&before), app: Some(calc), site: false, window: None });
+            let mut waiting = Some(Waiting { before: Arc::clone(&before), app: Some(calc), site: false, window: None, there: vec![] });
             for (app_id, settles) in [("org.telegram.desktop", false), ("org.lumeos.Calc", true)] {
                 let mut now = Scene::empty(2, None, "");
                 (now.window_id, now.app_id) = ("9".into(), app_id.into());
@@ -14735,7 +14747,7 @@ sys.stdin.read()
             let shared = acting(Path::new("/dev/null/none"));
             let was = shared.lock().await.wm_state.clone();
             let before = refresh_scene(&shared, "test").await;
-            let opened = |app: &str, site| Waiting { before: Arc::clone(&before), app: Some(app.into()), site, window: None };
+            let opened = |app: &str, site| Waiting { before: Arc::clone(&before), app: Some(app.into()), site, window: None, there: vec![] };
             let titled = |app: &str| {
                 let mut now = Scene::empty(2, Some(&was.windows[0]), "");
                 (now.title, now.app_id) = ("Outra página".into(), app.into());
@@ -14763,7 +14775,7 @@ sys.stdin.read()
             let action = A::ToggleFullscreen { id: "1".into() };
             shared.lock().await.proof = Proof::default();
             shared.lock().await.proof.add(Act::new(Kind::Window, "pôr em tela cheia".into(), Some(Fate::Ran)));
-            let mut waiting = Some(Waiting { before: Arc::clone(&before), app: None, site: false, window: Some((action, was.clone())) });
+            let mut waiting = Some(Waiting { before: Arc::clone(&before), app: None, site: false, window: Some((action, was.clone())), there: vec![] });
             assert!(!settle(&shared, &mut waiting, &other).await, "another title is not full screen");
             shared.lock().await.wm_state.windows[0].fullscreen = true;
             assert!(settle(&shared, &mut waiting, &before).await && shared.lock().await.proof.standing() == Fate::Seen);

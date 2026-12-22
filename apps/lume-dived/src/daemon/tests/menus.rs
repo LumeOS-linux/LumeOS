@@ -3,7 +3,7 @@
 //! the window is the one of something else (F89: "Reload" at 24,88, wrong 10 times out of 10).
 
 use super::*;
-use crate::actions::{BUTTON_HELD, MENU_OPENED};
+use crate::actions::{BUTTON_HELD, MENU_OPEN, MENU_OPENED};
 use crate::actions::tests::{TOUCHED, WHILE_READING, describe_screen};
 use crate::scene::tests::{element, entry};
 use crate::scene::{Element, Scene, WindowMapping};
@@ -397,6 +397,38 @@ async fn steps_of(shared: &Arc<Mutex<SharedState>>, steps: Vec<Value>) -> Daemon
     dispatch_request(ClientRequest::McpSteps { steps, reason: None, coord_space: Some("capture".into()) }, shared).await
 }
 
+/// The menu of the right button takes the first key, and most apps do not list it in time.
+#[tokio::test]
+async fn no_key_follows_the_right_button_in_the_same_batch() {
+    let right = || json!({ "type": "click", "x": 200, "y": 200, "button": "right" });
+    let more = || Element { states: 1 << 42 | 1 << 25, ..element("Mais", 190.0, 190.0, false) };
+    let page = || listed(vec![more()]);
+    let left = || json!({ "type": "click", "x": 200, "y": 200 });
+    let key = |key: &str| json!({ "type": "key", "key": key });
+    let text = || json!({ "type": "type_text", "text": "r" });
+    for (name, steps, opens, sends) in [
+        ("key", vec![right(), key("Down"), key("Return")], false, 1),
+        ("text", vec![right(), text()], false, 1),
+        ("escape", vec![right(), key("Escape"), key("Down")], false, 3),
+        // a button that says that it opens one is looked at
+        ("button", vec![left(), key("Down")], true, 1),
+        ("button-nothing", vec![left(), key("Down")], false, 2),
+    ] {
+        let (sock, seen) = fake_comp_showing(&format!("menu-right-{name}"), "ok", vec![Some(here())]);
+        let shared = acting(&sock);
+        a_picture();
+        describe_screen(Some(page()));
+        assert!(dispatch_request(a_look(), &shared).await.ok);
+        if opens {
+            once_sent(Arc::clone(&seen), with_menu());
+        }
+        let reply = steps_of(&shared, steps).await;
+        assert_eq!((inputs(&seen), reply.error.as_deref()), (sends, (sends == 1).then_some(MENU_OPEN)), "{name}");
+        WHILE_READING.set(None);
+        describe_screen(None);
+    }
+}
+
 #[tokio::test]
 async fn an_ordinary_click_costs_no_look_and_the_keys_after_a_menu_go_at_once() {
     let click = |x: u32, button: &str| json!({ "type": "click", "x": x, "y": 200, "button": button });
@@ -484,4 +516,192 @@ async fn a_scroll_without_a_place_needs_a_picture_of_windows_that_stand_still() 
     let ended = interrupted_by("scroll-restless", &[scrolls, scrolls, r#"{"done":true}"#], restless(), vec![here()]).await;
     assert_eq!(ended.2, 3, "{}: it looks again, and then scrolls", ended.1);
     assert!(!ended.3.is_empty());
+}
+
+/// With the menu of most apps open no window has the keyboard: that it is back in the window is that the menu closed.
+#[tokio::test]
+async fn the_keyboard_that_a_menu_gives_back_is_no_proof_that_the_entry_was_chosen() {
+    let of = |id: &str, elements| {
+        let mut screen = listed(elements);
+        screen.window_id = id.into();
+        screen
+    };
+    let nobody = || of("", vec![]);
+    let shown_by = |id: &str| of(id, vec![element("Imprimir", 300.0, 300.0, false)]);
+    let dialog = || {
+        let mut now = here();
+        now.windows[0].focused = false;
+        now.windows.push(window("9", "gtk", PLACE, true));
+        now.focused_window = Some("9".into());
+        now
+    };
+    for (name, after, now, seen_to_work) in [("closed", shown_by("1"), here(), false), ("dialog", shown_by("9"), dialog(), true), ("submenu", nobody(), in_a_menu(), false)] {
+        let (sock, seen) = fake_comp_showing(&format!("menu-back-{name}"), "ok", vec![Some(in_a_menu())]);
+        let shared = acting(&sock);
+        a_picture();
+        describe_screen(Some(nobody()));
+        assert!(dispatch_request(a_look(), &shared).await.ok);
+        after_inputs(&sock, 1, now);
+        once_sent(Arc::clone(&seen), after.clone());
+        let steps = [json!({ "type": "click", "x": 200, "y": 200 })];
+        let report = run_steps(&shared, &steps, None, Some("capture"), Actor::Voice, None).await;
+        assert!(report.ok() && report.unseen != seen_to_work, "{name}: {report:?}");
+        assert_eq!(report.fates, [if seen_to_work { Fate::Seen } else { Fate::Ran }], "{name}");
+        // nor is it one when a later look finds it so
+        let there = in_a_menu().windows.iter().map(|w| (w.id.clone(), w.pid)).collect();
+        let mut waiting = Some(Waiting { before: Arc::new(nobody()), app: None, site: false, window: None, there });
+        shared.lock().await.proof.add(crate::proof::Act::new(crate::proof::Kind::Click, "clicar".into(), Some(Fate::Ran)));
+        assert_eq!(settle(&shared, &mut waiting, &after).await, seen_to_work, "{name}");
+        WHILE_READING.set(None);
+        describe_screen(None);
+    }
+}
+
+/// F89 and R-MENUS, N2: lume-comp takes a point of the window under a menu and a key for the menu itself.
+#[tokio::test]
+async fn with_a_menu_open_nothing_but_an_entry_or_escape_goes_out() {
+    let page = || listed(vec![element("Apagar tudo", 20.0, 80.0, false)]);
+    let global = |step: Value| ClientRequest::McpSteps { steps: vec![step], reason: None, coord_space: Some("global".into()) };
+    let key = |keys: Value| json!({ "type": "key_combo", "keys": keys });
+    let click = |target: Value| {
+        let mut click = json!({ "type": "click" });
+        click.as_object_mut().unwrap().extend(target.as_object().unwrap().clone());
+        click
+    };
+    for (name, asked, goes) in [
+        ("button", click(json!({ "target": "Apagar tudo" })), false),
+        ("button-id", click(json!({ "element": 1 })), false),
+        ("button-right", click(json!({ "target": "Apagar tudo", "button": "right" })), false),
+        ("point", click(json!({ "x": 400, "y": 300 })), false),
+        ("arrow", key(json!(["Down"])), false),
+        ("enter", key(json!(["Return"])), false),
+        ("shortcut", key(json!(["ctrl", "c"])), false),
+        ("shift-escape", key(json!(["shift", "Escape"])), false),
+        ("text", json!({ "type": "type_text", "text": "r" }), false),
+        ("text-at", json!({ "type": "type_text", "text": "r", "target": "Apagar tudo" }), false),
+        ("escape", key(json!(["Escape"])), true),
+        ("esc", json!({ "type": "key", "key": "esc" }), true),
+    ] {
+        for open in [true, false] {
+            let screen = if open { with_menu() } else { page() };
+            let (sock, seen) = fake_comp_showing(&format!("menu-lock-{name}-{open}"), "ok", vec![Some(here())]);
+            let shared = acting(&sock);
+            shared.lock().await.scene_client.remember(screen.clone()).await;
+            describe_screen(Some(screen));
+            let reply = dispatch_request(global(asked.clone()), &shared).await;
+            if open && !goes {
+                assert_eq!((reply.error.as_deref(), inputs(&seen)), (Some(MENU_OPEN), 0), "{name}");
+            } else {
+                assert!(inputs(&seen) > 0 && reply.error.as_deref() != Some(MENU_OPEN), "{name} {open}: {reply:?}");
+            }
+            let _ = TOUCHED.take();
+            describe_screen(None);
+        }
+    }
+    // it says what is wrong and what helps, and the request goes on
+    assert!(MENU_OPEN.contains("a menu is open") && MENU_OPEN.contains("Escape, which closes it"));
+    assert_eq!(proof::fate_of_failure(MENU_OPEN, false), Fate::Nothing);
+    assert!(in_plain_words(MENU_OPEN).contains("menu aberto"));
+}
+
+/// The suggestions of the address bar are a list and no menu, and so is what a page draws by itself.
+#[tokio::test]
+async fn a_list_that_is_no_menu_holds_nothing_back() {
+    for role in ["item", "combo", "menuitem", "menu"] {
+        let screen = || listed(vec![element("Endereço", 100.0, 20.0, true), Element { role, ..element("mercadolivre.com.br", 100.0, 60.0, false) }]);
+        for asked in [json!({ "type": "key", "key": "Down" }), json!({ "type": "click", "target": "mercadolivre.com.br" })] {
+            let (sock, seen) = fake_comp_showing(&format!("menu-list-{role}"), "ok", vec![Some(here())]);
+            describe_screen(Some(screen()));
+            let reply = dispatch_request(step(asked), &acting(&sock)).await;
+            assert!(reply.ok && inputs(&seen) == 1, "{role}: {reply:?}");
+            let _ = TOUCHED.take();
+            describe_screen(None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn escape_closes_the_menu_and_the_rest_of_the_batch_goes_on() {
+    let page = || listed(vec![element("Apagar tudo", 20.0, 80.0, false)]);
+    for (name, closes, sends) in [("closes", true, 2), ("stays", false, 1)] {
+        for last in [json!({ "type": "click", "target": "Apagar tudo" }), json!({ "type": "key", "key": "Down" })] {
+            let (sock, seen) = fake_comp_showing(&format!("menu-escape-{name}"), "ok", vec![Some(here())]);
+            let shared = acting(&sock);
+            describe_screen(Some(with_menu()));
+            once_sent(Arc::clone(&seen), if closes { page() } else { with_menu() });
+            let reply = steps_of(&shared, vec![json!({ "type": "key", "key": "Escape" }), last.clone()]).await;
+            assert_eq!((inputs(&seen), reply.error.as_deref()), (sends, (!closes).then_some(MENU_OPEN)), "{name} {last}");
+            WHILE_READING.set(None);
+            let _ = TOUCHED.take();
+            describe_screen(None);
+        }
+    }
+}
+
+/// Where the picture shows the menu there is something else once it is closed.
+#[tokio::test]
+async fn a_picture_of_a_menu_is_not_clicked_by_once_escape_closed_it() {
+    let (sock, seen) = fake_comp_showing("menu-escape-point", "ok", vec![Some(here())]);
+    let shared = acting(&sock);
+    a_picture();
+    describe_screen(Some(with_menu()));
+    assert!(dispatch_request(a_look(), &shared).await.ok);
+    once_sent(Arc::clone(&seen), listed(vec![element("Apagar tudo", 20.0, 80.0, false)]));
+    let steps = vec![json!({ "type": "key", "key": "Escape" }), json!({ "type": "click", "x": 200, "y": 200 })];
+    let reply = steps_of(&shared, steps).await;
+    assert_eq!((inputs(&seen), reply.error.as_deref()), (1, Some(PICTURE_OLD)));
+    WHILE_READING.set(None);
+    describe_screen(None);
+}
+
+/// A picture of before the menu shows what is under it.
+#[tokio::test]
+async fn a_picture_from_before_the_menu_opened_is_not_clicked_by() {
+    let page = || listed(vec![element("Apagar tudo", 20.0, 80.0, false)]);
+    let (sock, seen) = fake_comp_showing("menu-older-picture", "ok", vec![Some(here())]);
+    let shared = acting(&sock);
+    a_picture();
+    describe_screen(Some(page()));
+    assert!(dispatch_request(a_look(), &shared).await.ok);
+    once_sent(Arc::clone(&seen), with_menu());
+    let right = json!({ "type": "click", "x": 200, "y": 200, "button": "right" });
+    assert!(steps_of(&shared, vec![right]).await.ok);
+    WHILE_READING.set(None);
+    describe_screen(Some(with_menu()));
+    shared.lock().await.scene_client.remember(with_menu()).await;
+    assert_eq!((dispatch_request(at_200("capture"), &shared).await.error.as_deref(), inputs(&seen)), (Some(MENU_OPENED), 1));
+    // another look shows it
+    assert!(dispatch_request(a_look(), &shared).await.ok);
+    let reply = dispatch_request(at_200("capture"), &shared).await;
+    assert!(reply.ok && inputs(&seen) == 2, "{reply:?}");
+    describe_screen(None);
+}
+
+/// The app of an open menu says nothing of it, and the widget under the point has a place of its own.
+#[tokio::test]
+async fn a_point_in_a_menu_that_nobody_lists_is_not_moved_to_the_widget_under_it() {
+    for (name, windows, at, touched) in [("gtk", in_a_menu(), (200.0, 200.0), 0), ("none", here(), (205.0, 195.0), 1)] {
+        let name = format!("menu-snap-silent-{name}");
+        let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(windows)]);
+        let shared = acting(&sock);
+        let cli = sees(&name, &json!({ "found": true, "x": 200, "y": 200 }));
+        shared.lock().await.config.claude_bin = Some(cli.bin.clone());
+        a_picture();
+        describe_screen(Some(listed(vec![element("Apagar tudo", 185.0, 185.0, false)])));
+        let reply = dispatch_request(step(json!({ "type": "click", "target": "Recarregar" })), &shared).await;
+        assert_eq!((points(&seen), TOUCHED.take().len()), (vec![at], touched), "{name}: {:?}", reply.error);
+        describe_screen(None);
+    }
+}
+
+/// R-MENUS, I5: with the menu of most apps open no window is in front, and nobody knows whose the element is.
+#[tokio::test]
+async fn an_element_is_not_touched_while_no_window_has_the_keyboard() {
+    let (sock, _) = fake_comp_showing("menu-element", "ok", vec![Some(in_a_menu())]);
+    let shared = acting(&sock);
+    let field = element("Nome", 100.0, 100.0, true);
+    for touch in [crate::brake::Touch::Focus, crate::brake::Touch::Reveal] {
+        let action = Action::Element { element: &field, on: "1", touch };
+        assert_eq!(Brake::admit(&shared, &action).await.err().as_deref(), Some(NO_FRONT), "{touch:?}");
+    }
 }
