@@ -80,8 +80,14 @@ const ICON_SIZE: f32 = 22.0;
 const ICON_RADIUS: f32 = 6.0;
 const PILL_H: f32 = 36.0;
 const PILL_INSET: f32 = 9.0;
-const BOTTOM_PAD: f32 = 54.0;
-const FADE_H: f32 = 60.0;
+/// The footer's own band at the bottom of the body (the macOS Tahoe way):
+/// the pills `PILL_INSET` in from its edges. The list ends above it, so no
+/// row ever shows through the pills.
+const FOOTER_H: f32 = PILL_INSET + PILL_H + PILL_INSET; // 54.0
+/// The list's viewport: the body above the footer's band.
+const LIST_CLIP_H: f32 = BODY_H - FOOTER_H; // 359.0
+/// The soft veil where rows leave the list's viewport at its bottom edge.
+const FADE_H: f32 = 14.0;
 const FAVORITES_SPLIT: usize = 6;
 const BLEED_X: f32 = 32.0;
 const BLEED_TOP: f32 = 32.0;
@@ -1190,17 +1196,17 @@ impl cosmic::iced::core::Widget<Message, cosmic::Theme, cosmic::Renderer> for Po
         // Soft top & bottom fade veils matching Raycast Tahoe:
         // - Top veil activates smoothly as the list scrolls so rows dissolve cleanly
         //   under the search header without dimming the first section title at rest.
-        // - Bottom veil only renders when rows actually reach into the bottom pill zone,
-        //   skipping the gradient shader completely on short search results.
+        // - Bottom veil only renders when rows run on past the list's viewport,
+        //   over the last few pixels above the footer's band, skipping the
+        //   gradient shader completely on short search results.
         // Drawn in a single layer above the rows layer so both gradients sit over
-        // text and icons while still sitting beneath the floating bottom pills.
+        // text and icons.
         let top_veil_strength = ((scroll - 4.0) / 14.0).clamp(0.0, 1.0);
-        let needs_bottom_veil = self.content_bottom - scroll > self.height - FADE_H;
+        let needs_bottom_veil = self.content_bottom - scroll > self.clip_h;
         if (top_veil_strength > 0.01 || needs_bottom_veil)
             && let Some(body_clip) = bounds.intersection(viewport)
         {
             let fade_plate = self.fade_plate;
-            let inner_r = RADIUS_OUTER - 1.0;
             renderer.with_layer(body_clip, |renderer| {
                 if top_veil_strength > 0.01 {
                     let top_a = fade_plate.a * 0.88 * top_veil_strength;
@@ -1232,13 +1238,9 @@ impl cosmic::iced::core::Widget<Message, cosmic::Theme, cosmic::Renderer> for Po
                         cosmic::iced::core::renderer::Quad {
                             bounds: Rectangle {
                                 x: bounds.x + 1.0,
-                                y: bounds.y + self.height - 1.0 - FADE_H,
+                                y: bounds.y + self.clip_h - FADE_H,
                                 width: (bounds.width - 2.0).max(0.0),
                                 height: FADE_H,
-                            },
-                            border: Border {
-                                radius: [0.0, 0.0, inner_r, inner_r].into(),
-                                ..Default::default()
                             },
                             ..cosmic::iced::core::renderer::Quad::default()
                         },
@@ -2326,9 +2328,8 @@ impl Application for Launcher {
 
         let list_area: Element<'_, Message> = if !rows.is_empty() || calc_val.is_some() {
             let s = self.scale.max(0.5);
-            // Clip list 10 px above the bottom edge so no row ever reaches the
-            // outer 27 px corner arc (at y = 10 px from bottom, arc x = 6.0 px < ROW_INSET 8 px).
-            let list_clip_h = BODY_H - 10.0;
+            // The list ends at the footer's band: no row ever runs under the pills.
+            let list_clip_h = LIST_CLIP_H;
             let max_scroll = self.max_scroll();
             let content_bottom = if !rows.is_empty() {
                 calc_h + self.row_y(rows.len() - 1) + ROW_H
@@ -2546,6 +2547,15 @@ impl Application for Launcher {
                 ..Default::default()
             })));
 
+        // The footer's band starts at a hairline like the header's.
+        let footer_rule = column![
+            widget::Space::new().height(LIST_CLIP_H),
+            container(widget::Space::new())
+                .width(Length::Fill)
+                .height(1.0)
+                .class(fill(header_rule, 0.0)),
+        ];
+
         // Anchor bottom-left circle and bottom-right capsule concentrically at 9px inset
         let bottom_overlay = container(
             row![circle_btn, widget::Space::new().width(Length::Fill), action_capsule].align_y(Alignment::End),
@@ -2555,7 +2565,7 @@ impl Application for Launcher {
         .padding(Padding { top: 0.0, right: PILL_INSET, bottom: PILL_INSET, left: PILL_INSET })
         .align_y(Alignment::End);
 
-        let mut body_layers: Vec<Element<'_, Message>> = vec![list_area, bottom_overlay.into()];
+        let mut body_layers: Vec<Element<'_, Message>> = vec![list_area, footer_rule.into(), bottom_overlay.into()];
 
         // Optional Popovers (Modes on bottom-left, Actions on bottom-right)
         match self.popover {
@@ -2775,11 +2785,12 @@ impl Launcher {
         if n == 0 {
             return calc_h;
         }
-        calc_h + self.row_y(n - 1) + ROW_H + BOTTOM_PAD
+        calc_h + self.row_y(n - 1) + ROW_H
     }
 
+    /// Scrolled to the end, the last row sits right on the footer's band.
     fn max_scroll(&self) -> f32 {
-        (self.content_height() - BODY_H).max(0.0)
+        (self.content_height() - LIST_CLIP_H).max(0.0)
     }
 
     fn primary_action_label(&self) -> &'static str {
@@ -3293,11 +3304,11 @@ impl Launcher {
         let calc_h = if self.calc_val.is_some() { ROW_H + 6.0 } else { 0.0 };
         let top = calc_h + self.row_y(s);
         let bottom = top + ROW_H;
-        // Keep selected row clear of top section header and bottom floating pills
+        // Keep selected row clear of top section header and of the footer's band
         if top < next_scroll_target + SECTION_H {
             next_scroll_target = (top - SECTION_H).max(0.0);
-        } else if bottom > next_scroll_target + BODY_H - BOTTOM_PAD {
-            next_scroll_target = (bottom - (BODY_H - BOTTOM_PAD)).clamp(0.0, self.max_scroll());
+        } else if bottom > next_scroll_target + LIST_CLIP_H {
+            next_scroll_target = (bottom - LIST_CLIP_H).clamp(0.0, self.max_scroll());
         }
         let target_y = self.target_plate_y();
         if next_scroll_target > 0.0 {
@@ -3810,6 +3821,79 @@ mod tests {
         assert!(dark.dark);
     }
 
+    /// The footer has its own band: the list's viewport ends above it, the
+    /// pills sit inside it, and scrolled to the end (by wheel or by keys)
+    /// the last row lands right on its edge, never under the pills.
+    #[test]
+    fn the_list_never_runs_into_the_footer() {
+        assert_eq!(LIST_CLIP_H + FOOTER_H, BODY_H);
+        assert!(BODY_H - PILL_INSET - PILL_H >= LIST_CLIP_H, "the pills start inside the footer's band");
+        for n in [1, 5, 7, 9, 10, 12, 40, 150] {
+            let (mut app, _) = populated_launcher(n, true);
+            let last_bottom = app.row_y(n - 1) + ROW_H;
+            let max = app.max_scroll();
+            assert!(last_bottom - max <= LIST_CLIP_H + 1e-3, "{n} rows: the last row runs into the footer");
+            if max > 0.0 {
+                assert!((last_bottom - max - LIST_CLIP_H).abs() < 1e-3, "{n} rows: the last row is reachable");
+            }
+            for _ in 0..n {
+                let _ = app.update(Message::Key(
+                    keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+                    keyboard::Modifiers::empty(),
+                    event::Status::Ignored,
+                ));
+                let sel = app.selected;
+                let bottom = app.row_y(sel) + ROW_H - app.scroll_anim.target();
+                assert!(bottom <= LIST_CLIP_H + 1e-3, "{n} rows: row {sel} selected under the footer ({bottom})");
+            }
+        }
+    }
+
+    /// Between the pills, the footer's band is no row's: the pointer there
+    /// neither hovers nor opens the row the list would have had there.
+    #[test]
+    fn the_footer_band_takes_no_row_under_the_pills() {
+        use cosmic::iced::core::clipboard;
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+
+        let (app, id) = populated_launcher(40, true);
+        let mut renderer = headless_renderer();
+        let size = Size::new(WIDTH as f32, HEIGHT as f32);
+        let press = |ui: &mut UserInterface<'_, Message, cosmic::Theme, cosmic::Renderer>,
+                     renderer: &mut cosmic::Renderer,
+                     at: mouse::Cursor| {
+            let mut msgs = Vec::new();
+            let _ = ui.update(
+                &[
+                    Event::Mouse(mouse::Event::CursorMoved { position: at.position().unwrap() }),
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                ],
+                at,
+                renderer,
+                &mut clipboard::Null,
+                &mut msgs,
+            );
+            msgs
+        };
+        let mut ui = UserInterface::build(app.view_window(id), size, Cache::default(), &mut renderer);
+        // A row sits across the band's edge at rest (the list has 40).
+        let edge_row = (0..40).find(|&i| app.row_y(i) + ROW_H > LIST_CLIP_H).unwrap();
+        assert!(app.row_y(edge_row) < LIST_CLIP_H);
+        for y in [LIST_CLIP_H + 2.0, LIST_CLIP_H + FOOTER_H / 2.0, BODY_H - 3.0] {
+            let msgs = press(&mut ui, &mut renderer, list_cursor(CARD_W / 2.0, y));
+            assert!(
+                !msgs.iter().any(|m| matches!(m, Message::Activate(_) | Message::Hover(_))),
+                "the footer's band at y {y} reached a row: {msgs:?}"
+            );
+        }
+        let msgs = press(&mut ui, &mut renderer, list_cursor(CARD_W / 2.0, LIST_CLIP_H - 4.0));
+        assert!(
+            msgs.iter().any(|m| matches!(m, Message::Activate(i) if *i == edge_row)),
+            "just above the band the row is the list's: {msgs:?}"
+        );
+    }
+
     #[test]
     fn open_anim_disabled_is_immediately_settled() {
         let anim = OpenAnim::new(false);
@@ -4313,7 +4397,7 @@ mod tests {
         use cosmic::iced::runtime::user_interface::{Cache, State, UserInterface};
 
         let (mut app, id) = populated_launcher(150, true);
-        let list_clip_h = BODY_H - 10.0;
+        let list_clip_h = LIST_CLIP_H;
         let max_scroll = app.max_scroll();
         let content_bottom = app.row_y(app.rows.rows.len() - 1) + ROW_H;
 
@@ -4536,7 +4620,7 @@ mod tests {
             assert!(!app.needs_frame_ticks(), "keyboard navigation must not enable Message::Frame");
         }
         assert_eq!(app.selected, 15);
-        let expected_scroll = (app.row_y(15) + ROW_H - (BODY_H - BOTTOM_PAD)).clamp(0.0, app.max_scroll());
+        let expected_scroll = (app.row_y(15) + ROW_H - LIST_CLIP_H).clamp(0.0, app.max_scroll());
         assert!((app.scroll_anim.target() - expected_scroll).abs() < 1e-3);
         assert!(!app.scroll_anim.is_settled());
 
@@ -4653,7 +4737,7 @@ mod tests {
         assert_eq!(small.first_row_at_or_after(0.0, 0.0), 0);
         assert_eq!(huge.first_row_at_or_after(0.0, 0.0), 0);
 
-        let list_clip_h = BODY_H - 10.0;
+        let list_clip_h = LIST_CLIP_H;
         let count_in_window = |app: &Launcher, anchor: f32| {
             let wt = (anchor - OVERSCAN_PX).max(0.0);
             let wb = anchor + list_clip_h + OVERSCAN_PX;
