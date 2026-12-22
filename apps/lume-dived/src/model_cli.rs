@@ -23,7 +23,8 @@ pub enum Reach {
     /// Nothing: it answers, and Dive acts.
     Nothing,
     /// Dive's own MCP tools.
-    DiveTools,
+    /// They work only while the turn that began with this generation runs.
+    DiveTools { turn: u64 },
 }
 
 /// The MCP tools a model may call. A new one is out until it is added here.
@@ -59,7 +60,7 @@ const ENVIRONMENT: [&str; 18] = [
     "NODE_EXTRA_CA_CERTS",
 ];
 
-/// Marks a model process and everything it starts (see `peer.rs`).
+/// Marks a model process and everything it starts, with the turn it may act in (see `peer.rs`).
 pub const MARK: &str = "LUME_DIVE_MODEL";
 
 /// The `claude` of the user's settings.
@@ -74,9 +75,9 @@ pub fn claude(bin: &str, reach: Reach) -> Result<Command, String> {
     let mut cmd = Command::new(bin);
     let servers = match reach {
         Reach::Nothing => json!({}),
-        Reach::DiveTools => {
+        Reach::DiveTools { turn } => {
             let exe = crate::peer::own_exe().ok_or("cannot find lume-dived")?;
-            json!({ "lume-dive": { "command": exe.to_string_lossy(), "args": ["--mcp"], "env": mcp_environment() } })
+            json!({ "lume-dive": { "command": exe.to_string_lossy(), "args": ["--mcp"], "env": mcp_environment(turn) } })
         }
     };
     cmd.args(["--print", "--strict-mcp-config", "--mcp-config", &json!({ "mcpServers": servers }).to_string()])
@@ -85,13 +86,13 @@ pub fn claude(bin: &str, reach: Reach) -> Result<Command, String> {
         .arg("--restricted")
         // Whatever is not allowed is refused at once: nobody is there to answer a question.
         .args(["--no-session-persistence", "--permission-mode", "dontAsk"]);
-    if reach == Reach::DiveTools {
+    if reach != Reach::Nothing {
         let allowed = DIVE_TOOLS.map(|tool| format!("mcp__lume-dive__{tool}")).join(",");
         cmd.arg(format!("--allowedTools={allowed}"));
     }
     cmd.env_clear()
         .envs(ENVIRONMENT.iter().filter_map(|name| Some((name, std::env::var_os(name)?))))
-        .env(MARK, "1")
+        .env(MARK, mark(reach))
         // The seven tools go to the model as they are, not behind a search it does not have.
         .env("ENABLE_TOOL_SEARCH", "false")
         .current_dir(empty_dir()?)
@@ -102,10 +103,17 @@ pub fn claude(bin: &str, reach: Reach) -> Result<Command, String> {
     Ok(cmd)
 }
 
+fn mark(reach: Reach) -> String {
+    match reach {
+        Reach::Nothing => "none".into(),
+        Reach::DiveTools { turn } => turn.to_string(),
+    }
+}
+
 /// What `lume-dived --mcp` needs to find the daemon.
-fn mcp_environment() -> serde_json::Value {
+fn mcp_environment(turn: u64) -> serde_json::Value {
     let mut env = serde_json::Map::new();
-    env.insert(MARK.into(), json!("1"));
+    env.insert(MARK.into(), json!(turn.to_string()));
     for name in ["XDG_RUNTIME_DIR", "LUME_DIVE_SOCK"] {
         if let Ok(value) = std::env::var(name) {
             env.insert(name.into(), json!(value));
@@ -146,6 +154,7 @@ fn empty_dir_at(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::sources::{code_in, without_tests};
     use std::time::Duration;
 
     /// A CLI that writes down how it was started and answers "ok".
@@ -182,7 +191,7 @@ pub(crate) mod tests {
             false
         }
 
-        fn saying(name: &str, answer: &str) -> Self {
+        pub(crate) fn saying(name: &str, answer: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
             let dir = std::env::temp_dir().join(format!("lume-dived-cli-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -258,7 +267,8 @@ pub(crate) mod tests {
                 assert!(servers.is_empty());
                 assert_eq!(allowed, None);
             }
-            Reach::DiveTools => {
+            Reach::DiveTools { turn } => {
+                assert_eq!(servers["lume-dive"]["env"][MARK], turn.to_string());
                 assert_eq!(servers.keys().collect::<Vec<_>>(), ["lume-dive"]);
                 assert_eq!(servers["lume-dive"]["args"], json!(["--mcp"]));
                 assert_eq!(
@@ -271,7 +281,7 @@ pub(crate) mod tests {
         }
         assert_eq!(std::fs::read_dir(&call.cwd).unwrap().count(), 0, "{} is empty", call.cwd);
         assert!(call.cwd.contains("/lume-dive-model"));
-        assert!(call.env.contains(&format!("{MARK}=1")));
+        assert!(call.env.contains(&format!("{MARK}={}", mark(reach))));
         for var in &call.env {
             let name = var.split('=').next().unwrap();
             assert!(matches!(name, MARK | "ENABLE_TOOL_SEARCH") || ENVIRONMENT.contains(&name), "the model got {name}");
@@ -314,10 +324,11 @@ pub(crate) mod tests {
             lume_wm::WmState::default(),
             "x".into(),
             cancelled,
+            7,
             tx,
         )
         .await;
-        deep.calls(1).await.iter().for_each(|c| check(c, Reach::DiveTools));
+        deep.calls(1).await.iter().for_each(|c| check(c, Reach::DiveTools { turn: 7 }));
         let mut done = false;
         while let Some(event) = rx.recv().await {
             done |= matches!(event, crate::engine::TurnEvent::Finished { ok: true, .. });
@@ -325,42 +336,63 @@ pub(crate) mod tests {
         assert!(done, "the turn ends by itself");
     }
 
+    /// Every program Dive starts, by file; a new one must be looked at before it is added here.
+    const PROGRAMS: [(&str, &str); 10] = [
+        ("model_cli.rs", "bin"),
+        ("capture.rs", "\"grim\""),
+        ("daemon.rs", "bin"), // an app, chosen by `open::plan`
+        ("daemon.rs", "\"systemd-run\""),
+        ("ears.rs", "\"pw-record\""),
+        ("ears.rs", "\"pipewire\""),
+        ("ears.rs", "\"pw-dump\""),
+        ("speaker.rs", "\"pw-play\""),
+        ("tray.rs", "\"systemctl\""),
+        ("hud/main.rs", "\"systemctl\""), // the daemon: start and quit
+    ];
+
+    /// The programs `code` starts, or what it may not do.
+    fn programs_of(name: &str, code: &str) -> Result<Vec<String>, String> {
+        if code.contains(&["--dangerously", "-skip-permissions"].concat()) {
+            return Err(format!("{name} skips the permission checks"));
+        }
+        if name != "model_cli.rs" && code.contains("resolved_bin(") {
+            return Err(format!("{name} looks for a model CLI by itself"));
+        }
+        let programs = code.split("Command::new(").skip(1).map(|call| call.split(')').next().unwrap().to_string());
+        programs
+            .map(|program| {
+                let known = PROGRAMS.contains(&(name, program.as_str()));
+                if known { Ok(program) } else { Err(format!("{name} starts {program}")) }
+            })
+            .collect()
+    }
+
     #[test]
     fn nothing_else_in_dive_starts_a_model() {
-        // every program Dive starts, by file; a new one must be looked at before it is added here
-        const PROGRAMS: [(&str, &str); 11] = [
-            ("model_cli.rs", "bin"),
-            ("capture.rs", "\"grim\""),
-            ("daemon.rs", "bin"), // an app, chosen by `open::plan`
-            ("daemon.rs", "\"systemd-run\""),
-            ("ears.rs", "\"pw-record\""),
-            ("ears.rs", "\"pipewire\""),
-            ("ears.rs", "\"pw-dump\""),
-            ("input_fallback.rs", "\"wtype\""),
-            ("speaker.rs", "\"pw-play\""),
-            ("tray.rs", "\"systemctl\""),
-            ("main.rs", "\"systemctl\""), // the HUD: quit
-        ];
-        let forbidden = ["--dangerously", "-skip-permissions"].concat();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut seen = 0;
-        for dir in [root.join("src"), root.join("../lume-dive/src")] {
-            for entry in std::fs::read_dir(dir).unwrap().flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let text = std::fs::read_to_string(entry.path()).unwrap();
-                let code = text.split("#[cfg(test)]\n").next().unwrap();
-                assert!(!code.contains(&forbidden), "{name} skips the permission checks");
-                if name != "model_cli.rs" {
-                    assert!(!code.contains("resolved_bin("), "{name} looks for a model CLI by itself");
-                }
-                for call in code.split("Command::new(").skip(1) {
-                    let program = call.split(')').next().unwrap();
-                    assert!(PROGRAMS.contains(&(name.as_str(), program)), "{name} starts {program}");
-                    seen += 1;
-                }
-            }
+        let mut seen = Vec::new();
+        let hud = code_in("../lume-dive/src").into_iter().map(|(name, code)| (format!("hud/{name}"), code));
+        for (name, code) in code_in("src").into_iter().chain(hud) {
+            seen.extend(programs_of(&name, &code).unwrap().into_iter().map(|program| (name.clone(), program)));
         }
-        assert!(seen >= 10, "the search found {seen} programs");
+        for (file, program) in PROGRAMS {
+            assert!(seen.iter().any(|(f, p)| f == file && p == program), "{program} was not found in {file}: is it read?");
+        }
+        for (name, code) in code_in("../../crates/lume-dive-core/src") {
+            // where `resolved_bin` is written, and no more than that
+            let code = code.replace("pub fn resolved_bin(", "");
+            assert_eq!(programs_of(&name, &code), Ok(vec![]), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_model_started_after_code_only_tests_have_is_found() {
+        let flag = ["--dangerously", "-skip-permissions"].concat();
+        for bad in ["Command::new(\"claude\")", "resolved_bin(x)", flag.as_str()] {
+            let text = format!("#[cfg(test)]\nuse x;\n#[cfg(test)]\nmod tests {{\n    {bad};\n}}\n");
+            assert_eq!(programs_of("daemon.rs", &without_tests(&text)), Ok(vec![]), "a test may");
+            let text = format!("{text}fn f() {{\n    {bad};\n}}\n");
+            assert!(programs_of("daemon.rs", &without_tests(&text)).is_err(), "{bad}");
+        }
     }
 
     #[test]

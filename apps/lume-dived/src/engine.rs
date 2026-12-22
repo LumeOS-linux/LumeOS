@@ -147,11 +147,12 @@ pub async fn run_subscription_turn(
     wm_state: WmState,
     user_prompt: String,
     mut cancel_rx: watch::Receiver<bool>,
+    turn: u64,
     tx: mpsc::Sender<TurnEvent>,
 ) {
     let full_prompt = build_prompt_envelope(&user_prompt, mode, tier, &config, &wm_state);
     let bin = claude_bin(&config);
-    let mut cmd = match claude(&bin, Reach::DiveTools) {
+    let mut cmd = match claude(&bin, Reach::DiveTools { turn }) {
         Ok(cmd) => cmd,
         Err(summary) => {
             let _ = tx.send(TurnEvent::Finished { ok: false, summary }).await;
@@ -203,7 +204,12 @@ pub async fn run_subscription_turn(
     });
     let mut payload = serde_json::to_string(&input_msg).unwrap_or_default();
     payload.push('\n');
-    let sent = tokio::time::timeout(SILENCE, stdin.write_all(payload.as_bytes())).await;
+    let ends_at = tokio::time::Instant::now() + LONGEST;
+    let sent = tokio::time::timeout(SILENCE, async {
+        stdin.write_all(payload.as_bytes()).await?;
+        stdin.flush().await
+    })
+    .await;
     if let Err(err) = sent.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())) {
         let _ = child.kill().await;
         let _ = tx
@@ -214,7 +220,6 @@ pub async fn run_subscription_turn(
             .await;
         return;
     }
-    let _ = stdin.flush().await;
     drop(stdin);
 
     let stdout = match child.stdout.take() {
@@ -244,7 +249,6 @@ pub async fn run_subscription_turn(
     let mut final_text = String::new();
     let mut stream_error: Option<String> = None;
     let mut aborted = false;
-    let ends_at = tokio::time::Instant::now() + LONGEST;
 
     loop {
         let quiet_until = tokio::time::Instant::now() + SILENCE;
@@ -433,7 +437,7 @@ mod tests {
         let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
         let (tx, mut rx) = mpsc::channel(8);
         let (_keep, cancel) = watch::channel(false);
-        run_subscription_turn(config, DiveMode::Act, ExecutionTier::Deep, WmState::default(), "x".into(), cancel, tx).await;
+        run_subscription_turn(config, DiveMode::Act, ExecutionTier::Deep, WmState::default(), "x".into(), cancel, 7, tx).await;
         let mut end = None;
         while let Some(event) = rx.recv().await {
             if let TurnEvent::Finished { ok, summary } = event {

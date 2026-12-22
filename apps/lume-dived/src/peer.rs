@@ -62,6 +62,17 @@ impl Peer {
     }
 }
 
+/// The turn the model that started `pid` belongs to, by the mark it was given. `None` for a model
+/// that only answers.
+pub fn turn_of(pid: u32) -> Option<u64> {
+    let named = |at: u32| -> Option<String> {
+        let environ = std::fs::read(format!("/proc/{at}/environ")).ok()?;
+        let var = environ.split(|b| *b == 0).find_map(|var| var.strip_prefix(format!("{MARK}=").as_bytes()))?;
+        Some(String::from_utf8_lossy(var).into_owned())
+    };
+    std::iter::successors(Some(pid), |at| parent(*at)).take(64).take_while(|at| *at > 1).find_map(named)?.parse().ok()
+}
+
 /// This binary, also after an update replaced it on disk.
 pub fn own_exe() -> Option<PathBuf> {
     exe_of(std::process::id())
@@ -172,6 +183,28 @@ mod tests {
         let _ = child.wait();
         assert_eq!(Peer::of(None), Peer::Model, "unknown counts as a model");
         assert_eq!(Peer::of(Some(i32::MAX)), Peer::Model, "gone already counts as one too");
+    }
+
+    #[test]
+    fn what_a_model_starts_belongs_to_its_turn() {
+        use std::io::{BufRead, BufReader};
+        for (mark, turn) in [("42", Some(42)), ("none", None)] {
+            let mut model = std::process::Command::new("sh")
+                .args(["-c", "env -i sleep 20 & echo $!; wait"])
+                .env(MARK, mark)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(model.stdout.take().unwrap()).read_line(&mut line).unwrap();
+            let child: u32 = line.trim().parse().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert_eq!((turn_of(model.id()), turn_of(child)), (turn, turn));
+            let _ = std::process::Command::new("kill").arg(child.to_string()).status();
+            let _ = model.kill();
+            let _ = model.wait();
+        }
+        assert_eq!(turn_of(std::process::id()), None);
     }
 
     #[test]

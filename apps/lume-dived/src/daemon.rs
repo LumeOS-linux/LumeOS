@@ -44,7 +44,6 @@ use crate::actions::{
 use crate::aim::VisionAimer;
 use crate::capture::{CapturedFrame, ScreenCache, capture_screen, still_shareable};
 use crate::engine::{ExecutionTier, TurnEvent, run_subscription_turn};
-use crate::input_fallback::execute_fallback_batch;
 use crate::eleven_realtime::{
     LiveVoiceEvent, RealtimeToolCall, RealtimeToolResult, SessionInput, View, run_eleven_realtime_loop,
 };
@@ -59,6 +58,7 @@ use crate::scribe;
 use crate::voice::{
     MicGate, VoiceEvent, is_voice_stop_command, speak_reply_elevenlabs,
 };
+use crate::brake::{Action, Brake, HeldLease};
 use crate::peer::Peer;
 use crate::worker_pool::WarmWorkerPool;
 
@@ -112,8 +112,12 @@ pub(crate) struct SharedState {
     /// The user already read why another engine answers.
     pub(crate) engine_notice_given: bool,
     /// Prompts so far, and the one that asked to only look, while it runs.
-    turns: u64,
+    pub(crate) turns: u64,
     only_looks: Option<u64>,
+    /// The generation the turn began with, for what its model asks through the socket.
+    turn_gen: u64,
+    /// The end of the turn was not said yet.
+    turn_open: bool,
     pub(crate) active_cancel: Option<watch::Sender<bool>>,
     pub(crate) voice_stop: Option<watch::Sender<bool>>,
     /// The mind of the Scribe + Claude voice, while it runs: told when the user takes the controls back.
@@ -175,6 +179,8 @@ impl SharedState {
             engine_notice_given: false,
             turns: 0,
             only_looks: None,
+            turn_gen: 0,
+            turn_open: false,
             active_cancel: None,
             voice_stop: None,
             brain_tx: None,
@@ -258,6 +264,18 @@ impl SharedState {
         }
         self.agent_guard_at = Instant::now();
         &mut self.agent_guard
+    }
+
+    /// What the HUD lets the Dive do. When that is to act no more, what is under way loses the
+    /// controls now, not at its next step.
+    fn allow(&mut self, mode: DiveMode, enabled: bool) {
+        self.status.mode = mode;
+        self.config.enabled = enabled;
+        if mode == DiveMode::Guide || !enabled {
+            self.halt_motion();
+            self.lease = None;
+            self.status.lease_active = false;
+        }
     }
 
     fn halt_motion(&self) {
@@ -444,7 +462,7 @@ fn on_lease_aborted(st: &mut SharedState, lease_id: u64, reason: DiveAbortReason
         st.clear_overlays();
         let _ = st.events_tx.send(DaemonEvent::Aborted { reason: reason_str });
     } else {
-        // The lease is kept open between steps (`native_input`), so Esc twice to close two dialogs
+        // The lease is kept open between steps (`arm_kill_switch`), so Esc twice to close two dialogs
         // revokes it while nothing runs: what moves stops, without a word.
         st.halt_motion();
         st.stops += 1;
@@ -485,10 +503,15 @@ fn spawn_overlay_sweeper(shared: Arc<Mutex<SharedState>>) {
     });
 }
 
-/// The process on the other end, if it is the user's.
-fn same_uid_peer(stream: &UnixStream) -> Option<Peer> {
+/// The process on the other end, if it is the user's, and for a model the turn it acts in.
+fn same_uid_peer(stream: &UnixStream) -> Option<(Peer, Option<u64>)> {
     let cred = stream.peer_cred().ok()?;
-    (cred.uid() == current_uid()).then(|| Peer::of(cred.pid()))
+    if cred.uid() != current_uid() {
+        return None;
+    }
+    let peer = Peer::of(cred.pid());
+    let pid = cred.pid().and_then(|pid| u32::try_from(pid).ok()).filter(|_| peer == Peer::Model);
+    Some((peer, pid.and_then(crate::peer::turn_of)))
 }
 
 pub(crate) fn current_uid() -> u32 {
@@ -499,7 +522,7 @@ pub(crate) fn current_uid() -> u32 {
 }
 
 async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> io::Result<()> {
-    let Some(peer) = same_uid_peer(&stream) else {
+    let Some((peer, turn)) = same_uid_peer(&stream) else {
         log::warn!("Rejected lume-dive IPC client with mismatched UID");
         return Ok(());
     };
@@ -528,10 +551,13 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
             continue;
         }
 
-        // What the model of a finished turn still had to ask.
+        // What the model of a turn that ended, or that another one replaced, still had to ask.
         if peer == Peer::Model
             && !matches!(req, ClientRequest::GetStatus | ClientRequest::Stop)
-            && shared.lock().await.active_cancel.is_none()
+            && {
+                let st = shared.lock().await;
+                st.active_cancel.is_none() || turn != Some(st.turn_gen)
+            }
         {
             send_reply(&mut write_half, &DaemonReply::err("refused: that task is over")).await?;
             continue;
@@ -574,7 +600,12 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
             }
         }
 
-        let reply = dispatch_request(req, &shared).await;
+        let reply = if let Some(epoch) = turn {
+            // The turn may stop, or be replaced, before this request gets to act.
+            in_task(epoch, dispatch_request(req, &shared)).await
+        } else {
+            dispatch_request(req, &shared).await
+        };
         send_reply(&mut write_half, &reply).await?;
     }
 
@@ -599,14 +630,8 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                 st.engine_notice_given = false;
             }
             st.status.engine = config.engine.answering().0;
-            st.status.mode = config.default_mode;
             st.status.voice_reply = config.voice_reply;
-            if config.default_mode == DiveMode::Guide || !config.enabled {
-                // What was under way loses the controls now, as with `SetMode`.
-                st.halt_motion();
-                st.lease = None;
-                st.status.lease_active = false;
-            }
+            st.allow(config.default_mode, config.enabled);
             if !config.voice_reply
                 && let Some(tts) = st.tts_cancel.take()
             {
@@ -630,13 +655,8 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         }
         ClientRequest::SetMode { mode } => {
             let mut st = shared.lock().await;
-            st.status.mode = mode;
-            if mode == DiveMode::Guide {
-                // What was under way loses the controls now, not at its next step.
-                st.halt_motion();
-                st.lease = None;
-                st.status.lease_active = false;
-            }
+            let enabled = st.config.enabled;
+            st.allow(mode, enabled);
             st.broadcast_status();
             DaemonReply::ok_status(st.status.clone())
         }
@@ -861,34 +881,47 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             let payload = report_payload(&report, true);
             DaemonReply { ok: report.ok(), error: report.error, status: None, payload: Some(payload) }
         }
-        ClientRequest::McpWindowAction { action } => {
-            let comp = {
-                let st = shared.lock().await;
-                if !st.config.enabled {
-                    // "Off: only looks" holds for windows too (R3-D1).
-                    return DaemonReply::err(DIVE_OFF);
-                }
-                if st.mode() != DiveMode::Act {
-                    return DaemonReply::err("window actions need Act mode: Guide only looks");
-                }
-                st.comp.clone()
-            };
-            refresh_windows(shared).await;
-            if let Some(why) = shows_a_terminal(&shared.lock().await.wm_state, &action) {
-                return DaemonReply::err(why);
-            }
-            if !is_allowed_window_action(&action) {
-                trace::emit("window.refused", json!({ "action": format!("{action:?}").chars().take(80).collect::<String>() }));
-                return DaemonReply::err("the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows");
-            }
-            match comp.send_action(action).await {
-                Ok(()) => DaemonReply::ok(),
-                Err(err) => DaemonReply::err(format!("lume-comp window action failed: {err}")),
-            }
-        }
+        ClientRequest::McpWindowAction { action } => execute_window_action(shared, action).await,
         ClientRequest::McpOpen { url, app, args } => {
             execute_mcp_open(shared, url, app, args).await
         }
+    }
+}
+
+async fn execute_window_action(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmAction) -> DaemonReply {
+    let epoch = task_gen(shared).await;
+    let comp = {
+        let st = shared.lock().await;
+        if !st.config.enabled {
+            // "Off: only looks" holds for windows too (R3-D1).
+            return DaemonReply::err(DIVE_OFF);
+        }
+        if st.mode() != DiveMode::Act {
+            return DaemonReply::err("window actions need Act mode: Guide only looks");
+        }
+        st.comp.clone()
+    };
+    if !is_allowed_window_action(&action) {
+        trace::emit("window.refused", json!({ "action": format!("{action:?}").chars().take(80).collect::<String>() }));
+    }
+    refresh_windows(shared).await;
+    match window_action(shared, epoch, &comp, Action::Window(&action)).await {
+        Ok(()) => DaemonReply::ok(),
+        Err(err) => DaemonReply::err(err),
+    }
+}
+
+/// Sends `action` for the task of `epoch`.
+async fn window_action(
+    shared: &Arc<Mutex<SharedState>>,
+    epoch: u64,
+    comp: &LumeCompBackend,
+    action: Action<'_>,
+) -> Result<(), String> {
+    let admitted = in_task(epoch, Brake::admit(shared, &action)).await?;
+    match action {
+        Action::Window(action) | Action::Shortcut(action) => admitted.brake.window(comp, action.clone()).await,
+        _ => Err("not a window action".into()),
     }
 }
 
@@ -950,19 +983,20 @@ async fn execute_mcp_open(
         return DaemonReply::err(format!("'{bin}' is not installed"));
     }
     // A stop while the app was looked up: it does not open.
-    if !shared.lock().await.may_act(epoch) {
-        return DaemonReply::err(STOPPED);
-    }
     let mut cmd = match app_command(&bin) {
         Ok(cmd) => cmd,
         Err(err) => return DaemonReply::err(err),
+    };
+    let brake = match in_task(epoch, Brake::admit(shared, &Action::Open)).await {
+        Ok(admitted) => admitted.brake,
+        Err(why) => return DaemonReply::err(why),
     };
     cmd.args(&final_args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
-    match cmd.spawn() {
+    match brake.start(&mut cmd) {
         Ok(_child) => {
             let desc = format!("Opened {bin} {}", final_args.join(" ")).trim().to_string();
             let mut st = shared.lock().await;
@@ -988,6 +1022,7 @@ async fn execute_mcp_open(
             cache.invalidate().await;
             DaemonReply::ok_payload(json!({ "launched": desc }))
         }
+        Err(err) if err == STOPPED => DaemonReply::err(err),
         Err(err) => DaemonReply::err(format!("failed to launch '{bin}': {err}")),
     }
 }
@@ -1177,7 +1212,7 @@ fn open_window<'a>(wm: &'a WmState, names: &[String]) -> Option<&'a lume_wm::WmW
 
 /// Why a window action is refused when it would bring up a terminal, or what may be one. Putting
 /// one away is fine.
-fn shows_a_terminal(wm: &WmState, action: &lume_wm::WmAction) -> Option<&'static str> {
+pub(crate) fn shows_a_terminal(wm: &WmState, action: &lume_wm::WmAction) -> Option<&'static str> {
     use lume_wm::WmAction as A;
     let (A::FocusWindow { id }
     | A::RestoreWindow { id }
@@ -1251,35 +1286,60 @@ pub(crate) async fn spawn_tts_if_enabled(shared: &Arc<Mutex<SharedState>>, text:
     }
 }
 
+/// Ends the turn, unless it ended already or another prompt took its place: then the controls and the HUD are of that
+/// one, and nothing is said. What is still on the screen stops, and the lease does not stay.
+fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> bool {
+    if st.turns != turn || !std::mem::take(&mut st.turn_open) {
+        return false;
+    }
+    st.halt_motion();
+    st.active_cancel = None;
+    st.lease = None;
+    st.only_looks = None;
+    st.status.lease_active = false;
+    st.status.phase = if ok { DivePhase::Idle } else { DivePhase::Error };
+    st.status.last_message = Some(summary.to_string());
+    st.broadcast_status();
+    let _ = st.events_tx.send(DaemonEvent::TurnFinished { ok, summary: summary.to_string() });
+    true
+}
+
 async fn finish_reflex_turn(
     shared: &Arc<Mutex<SharedState>>,
+    turn: u64,
     ok: bool,
     summary: String,
     already_spoke: bool,
 ) -> DaemonReply {
-    {
-        let mut st = shared.lock().await;
-        st.status.phase = if ok { DivePhase::Idle } else { DivePhase::Error };
-        st.status.last_message = Some(summary.clone());
-        st.broadcast_status();
-        let _ = st.events_tx.send(DaemonEvent::TurnFinished {
-            ok,
-            summary: summary.clone(),
-        });
-    }
-    if ok && !already_spoke {
+    let ended = end_turn(&mut *shared.lock().await, turn, ok, &summary);
+    if ended && ok && !already_spoke {
         spawn_tts_if_enabled(shared, summary).await;
     }
     let st = shared.lock().await;
     DaemonReply::ok_status(st.status.clone())
 }
 
-/// What a prompt asked to only look at ends with it, unless another prompt took its place.
-async fn end_of_turn(shared: &Arc<Mutex<SharedState>>, turn: u64) {
-    let mut st = shared.lock().await;
-    if st.only_looks == Some(turn) {
-        st.only_looks = None;
+/// Speaks the confirmation of a shortcut while it is carried out, unless it was stopped already.
+async fn say_ahead(shared: &Arc<Mutex<SharedState>>, epoch: u64, reply: &str) {
+    if shared.lock().await.may_act(epoch) {
+        spawn_tts_if_enabled(shared, reply.to_string()).await;
     }
+}
+
+/// Runs a turn in the background. Whatever way it breaks off, a panic included, the user reads that
+/// it ended and the controls go back.
+fn spawn_turn(
+    shared: &Arc<Mutex<SharedState>>,
+    turn: u64,
+    epoch: u64,
+    work: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let work = tokio::spawn(in_task(epoch, work));
+    let shared = Arc::clone(shared);
+    tokio::spawn(async move {
+        let _ = work.await;
+        end_turn(&mut *shared.lock().await, turn, false, "The task broke off before its end.");
+    });
 }
 
 async fn start_prompt_turn(
@@ -1288,24 +1348,44 @@ async fn start_prompt_turn(
     mode_override: Option<DiveMode>,
     engine_override: Option<DiveEngine>,
 ) -> DaemonReply {
-    trace::begin_turn("prompt");
-    trace::emit("prompt.received", json!({ "text": prompt }));
-    shared.lock().await.turn_guard = TurnGuard::default();
+    let (turn, stops) = {
+        let mut st = shared.lock().await;
+        // What the turn before still does ends here, before this one is allowed anything.
+        st.halt_motion();
+        if let Some(prev) = st.active_cancel.take() {
+            let _ = prev.send(true);
+        }
+        st.turns += 1;
+        st.turn_open = true;
+        // A prompt may ask for less than the HUD allows, never for more, and only for itself.
+        st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
+        st.turn_guard = TurnGuard::default();
+        trace::begin_turn("prompt");
+        trace::emit("prompt.received", json!({ "text": prompt }));
+        (st.turns, st.stops)
+    };
     // Refresh live WmState before routing so Tier 0 Reflex and <desktop_state> are up to date.
-    let (config, mode, turn, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
+    let (config, mode, epoch, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
         let comp = { shared.lock().await.comp.clone() };
         let fresh = comp.snapshot().await;
         let mut st = shared.lock().await;
         if let Ok(snap) = fresh {
             update_wm_state(&mut st, snap);
         }
-        st.halt_motion();
-        if let Some(prev) = st.active_cancel.take() {
-            let _ = prev.send(true);
+        if st.turns != turn {
+            // Another prompt took over while the windows were read.
+            return DaemonReply::ok_status(st.status.clone());
         }
-        // A prompt may ask for less than the HUD allows, never for more, and only for itself.
-        st.turns += 1;
-        st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
+        if st.stops != stops {
+            // Stopped while the windows were read, before the turn had anything to cancel.
+            drop(st);
+            return finish_reflex_turn(shared, turn, false, STOPPED.into(), true).await;
+        }
+        st.halt_motion();
+        // The generation of this turn, read before the lock goes: a stop from here on, even one
+        // that comes before the next line runs, refuses whatever the turn does.
+        let epoch = st.halt.load(Ordering::Acquire);
+        st.turn_gen = epoch;
 
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
 
@@ -1331,16 +1411,16 @@ async fn start_prompt_turn(
                 }
                 drop(st);
                 // Start voice confirmation IN PARALLEL with executing the input batch!
-                spawn_tts_if_enabled(shared, reply.clone()).await;
+                say_ahead(shared, epoch, &reply).await;
                 let exec_res =
-                    execute_mcp_act_batch(shared, ops, Some(badge), Some("global".into())).await;
+                    in_task(epoch, execute_mcp_act_batch(shared, ops, Some(badge), Some("global".into()))).await;
                 let ok = exec_res.ok;
                 let summary = if ok {
                     reply
                 } else {
                     exec_res.error.unwrap_or_else(|| "Action failed".into())
                 };
-                return finish_reflex_turn(shared, ok, summary, true).await;
+                return finish_reflex_turn(shared, turn, ok, summary, true).await;
             }
             RouteDecision::Reflex(ReflexAction::Steps { steps, badge, reply }) => {
                 st.status.phase = DivePhase::Acting;
@@ -1348,11 +1428,12 @@ async fn start_prompt_turn(
                 let status = st.status.clone();
                 drop(st);
                 // A slow scroll takes a while, so the caller does not wait for it.
-                let shared = Arc::clone(shared);
-                tokio::spawn(async move {
-                    let report = run_steps(&shared, &steps, Some(badge), None, Actor::Voice).await;
+                let owned = Arc::clone(shared);
+                spawn_turn(shared, turn, epoch, async move {
+                    arm_kill_switch(&owned).await;
+                    let report = run_steps(&owned, &steps, Some(badge), None, Actor::Voice).await;
                     let summary = report.error.clone().unwrap_or(reply);
-                    finish_reflex_turn(&shared, report.ok(), summary, false).await;
+                    finish_reflex_turn(&owned, turn, report.ok(), summary, false).await;
                 });
                 return DaemonReply::ok_status(status);
             }
@@ -1380,17 +1461,13 @@ async fn start_prompt_turn(
                 drop(st);
 
                 // Speak confirmation in parallel while focusing or launching the app!
-                spawn_tts_if_enabled(shared, reply.clone()).await;
-                let (ok, err_msg) = if let Some(wid) = existing_id {
-                    match comp
-                        .send_action(lume_wm::WmAction::FocusWindow { id: wid })
-                        .await
-                    {
-                        Ok(()) => (true, None),
-                        Err(err) => (false, Some(err.to_string())),
-                    }
+                say_ahead(shared, epoch, &reply).await;
+                let (ok, err_msg) = if let Some(id) = existing_id {
+                    let focus = lume_wm::WmAction::FocusWindow { id };
+                    let done = window_action(shared, epoch, &comp, Action::Shortcut(&focus)).await;
+                    (done.is_ok(), done.err())
                 } else {
-                    let r = execute_mcp_open(shared, None, Some(command), Vec::new()).await;
+                    let r = in_task(epoch, execute_mcp_open(shared, None, Some(command), Vec::new())).await;
                     (r.ok, r.error)
                 };
                 let summary = if ok {
@@ -1398,7 +1475,7 @@ async fn start_prompt_turn(
                 } else {
                     err_msg.unwrap_or_else(|| format!("Failed to open {display_name}"))
                 };
-                return finish_reflex_turn(shared, ok, summary, true).await;
+                return finish_reflex_turn(shared, turn, ok, summary, true).await;
             }
             RouteDecision::Reflex(ReflexAction::FocusedWindow { kind, badge, reply }) => {
                 let comp = st.comp.clone();
@@ -1428,6 +1505,7 @@ async fn start_prompt_turn(
                 let Some(id) = focused_id else {
                     return finish_reflex_turn(
                         shared,
+                        turn,
                         false,
                         "No focused window.".into(),
                         false,
@@ -1439,13 +1517,12 @@ async fn start_prompt_turn(
                     FocusedWindowKind::Minimize => lume_wm::WmAction::MinimizeWindow { id },
                     FocusedWindowKind::Close => lume_wm::WmAction::CloseWindow { id },
                 };
-                spawn_tts_if_enabled(shared, reply.clone()).await;
-                let res = comp.send_action(action).await;
-                let (ok, summary) = match res {
+                say_ahead(shared, epoch, &reply).await;
+                let (ok, summary) = match window_action(shared, epoch, &comp, Action::Shortcut(&action)).await {
                     Ok(()) => (true, reply),
-                    Err(err) => (false, format!("Window action failed: {err}")),
+                    Err(err) => (false, err),
                 };
-                return finish_reflex_turn(shared, ok, summary, true).await;
+                return finish_reflex_turn(shared, turn, ok, summary, true).await;
             }
             _ => {}
         }
@@ -1501,7 +1578,7 @@ async fn start_prompt_turn(
         (
             st.config.clone(),
             st.mode(),
-            st.turns,
+            epoch,
             st.wm_state.clone(),
             route,
             cancel_rx,
@@ -1516,9 +1593,8 @@ async fn start_prompt_turn(
     };
 
     let shared_clone = Arc::clone(shared);
-    // The turn runs under the generation it starts with: a stop from now on refuses what it asks.
-    let epoch = shared.lock().await.halt.load(Ordering::Acquire);
-    tokio::spawn(in_task(epoch, async move {
+    // The turn runs under the generation it started with: a stop refuses what it asks.
+    spawn_turn(shared, turn, epoch, async move {
         arm_kill_switch(&shared_clone).await;
         // Fast: one plan per look at the screen, from the warm worker.
         if tier == ExecutionTier::Fast {
@@ -1533,16 +1609,19 @@ async fn start_prompt_turn(
                 cancel_rx,
             )
             .await;
-            end_of_turn(&shared_clone, turn).await;
             return;
         }
 
         // Deep: the model works through Dive's MCP tools.
         let (tx, mut rx) = mpsc::channel::<TurnEvent>(64);
-        tokio::spawn(run_subscription_turn(config, mode, tier, wm_state, prompt, cancel_rx, tx));
+        tokio::spawn(run_subscription_turn(config, mode, tier, wm_state, prompt, cancel_rx, epoch, tx));
 
         while let Some(ev) = rx.recv().await {
             let mut st = shared_clone.lock().await;
+            if st.turns != turn {
+                // Another prompt took over: the controls and the HUD are of that one.
+                break;
+            }
             match ev {
                 TurnEvent::Delta(text) => {
                     let _ = st.events_tx.send(DaemonEvent::AssistantDelta { text });
@@ -1550,31 +1629,17 @@ async fn start_prompt_turn(
                 TurnEvent::Step(step) => {
                     let _ = st.events_tx.send(DaemonEvent::StepLog { step });
                 }
-                // Another prompt took over: the controls and the HUD are of that one.
-                TurnEvent::Finished { .. } if st.turns != turn => break,
                 TurnEvent::Finished { ok, summary } => {
-                    if !ok {
-                        // A tool call of the model may be on the screen right now: it ends too, and
-                        // the lease it holds does not come back.
-                        st.halt_motion();
-                    }
-                    st.active_cancel = None;
-                    st.lease = None;
-                    st.status.lease_active = false;
-                    st.status.phase = if ok { DivePhase::Idle } else { DivePhase::Error };
-                    st.status.last_message = Some(summary.clone());
-                    st.broadcast_status();
-                    let _ = st.events_tx.send(DaemonEvent::TurnFinished { ok, summary: summary.clone() });
+                    let ended = end_turn(&mut st, turn, ok, &summary);
                     drop(st);
-                    if ok {
+                    if ended && ok {
                         spawn_tts_if_enabled(&shared_clone, summary).await;
                     }
                     break;
                 }
             }
         }
-        end_of_turn(&shared_clone, turn).await;
-    }));
+    });
 
     let st = shared.lock().await;
     DaemonReply::ok_status(st.status.clone())
@@ -1720,21 +1785,14 @@ async fn run_claude_skydive_loop(
             }
             if let Some(ref win_val) = plan.window
                 && let Ok(act) = serde_json::from_value::<lume_wm::WmAction>(win_val.clone())
-                && is_allowed_window_action(&act)
-                && shared.lock().await.may_act(epoch)
             {
-                refresh_windows(&shared).await;
-                let (comp, terminal) = {
-                    let st = shared.lock().await;
-                    (st.comp.clone(), shows_a_terminal(&st.wm_state, &act))
-                };
-                if let Some(why) = terminal {
+                let done = execute_window_action(&shared, act).await;
+                mutated_ui = true;
+                if let Some(err) = done.error {
                     overall_ok = false;
-                    final_say = why.into();
+                    final_say = err;
                     break;
                 }
-                let _ = comp.send_action(act).await;
-                mutated_ui = true;
             }
             if !plan.ops.is_empty() {
                 let res =
@@ -1767,26 +1825,8 @@ async fn run_claude_skydive_loop(
         };
     }
 
-    {
-        let mut st = shared.lock().await;
-        if st.turns != turn {
-            // Another prompt took over: the controls and the HUD are of that one.
-            return;
-        }
-        if !overall_ok {
-            st.halt_motion();
-        }
-        st.active_cancel = None;
-        st.lease = None;
-        st.status.lease_active = false;
-        st.status.phase = if overall_ok {
-            DivePhase::Idle
-        } else {
-            DivePhase::Error
-        };
-        st.status.last_message = Some(final_say.clone());
-        st.broadcast_status();
-        let _ = st.events_tx.send(DaemonEvent::TurnFinished { ok: overall_ok, summary: final_say.clone() });
+    if !end_turn(&mut *shared.lock().await, turn, overall_ok, &final_say) {
+        return;
     }
 
     if overall_ok && !spoke_early {
@@ -1800,9 +1840,10 @@ async fn execute_mcp_act_batch(
     reason: Option<String>,
     coord_space: Option<String>,
 ) -> DaemonReply {
+    let turn = { shared.lock().await.turns };
     let reply = as_task(shared, act_batch_now(shared, ops, reason, coord_space)).await;
     let mut st = shared.lock().await;
-    if st.status.phase == DivePhase::Acting {
+    if st.status.phase == DivePhase::Acting && st.turns == turn {
         st.status.phase = DivePhase::Idle;
         st.broadcast_status();
     }
@@ -1815,6 +1856,7 @@ async fn act_batch_now(
     reason: Option<String>,
     coord_space: Option<String>,
 ) -> DaemonReply {
+    let epoch = task_gen(shared).await;
     // 1. Verify Act mode, refresh WmState, and check sensitive-window blocklist.
     let last_capture = {
         let comp = { shared.lock().await.comp.clone() };
@@ -1823,10 +1865,16 @@ async fn act_batch_now(
             update_wm_state(&mut st, snap);
         }
         let st = shared.lock().await;
+        if !st.config.enabled {
+            return DaemonReply::err(DIVE_OFF);
+        }
         if st.mode() != DiveMode::Act {
             return DaemonReply::err(
                 "dive_act_batch denied: currently in Guide mode. Switch HUD to Act mode to allow desktop control.",
             );
+        }
+        if !st.may_act(epoch) {
+            return DaemonReply::err(STOPPED);
         }
         if let Some(win) = st
             .wm_state
@@ -1996,6 +2044,10 @@ tokio::task_local! {
 /// What a task stopped by the user gets when it still tries to act.
 pub(crate) const STOPPED: &str = "refused: stopped by the user";
 
+/// What the Dive gets where no compositor can carry out its input. There is no other way: only
+/// lume-comp knows on which window it lands, and lets go of everything when the user stops it.
+pub(crate) const OLD_SESSION: &str = "refused: this session cannot carry out what Dive does; the user has to sign out and in again";
+
 /// What the Dive gets while the user has not turned it on (it comes off).
 pub(crate) const DIVE_OFF: &str =
     "refused: the Dive is off; the user turns it on in the HUD settings (Control)";
@@ -2022,38 +2074,27 @@ pub(crate) async fn in_task<F: std::future::Future>(epoch: u64, task: F) -> F::O
     TASK_GEN.scope(epoch, task).await
 }
 
-/// Whether the input goes through `lume-comp`: false only when no compositor with `dive_*` runs.
-/// Keeps the lease it had to open to find out. A refusal still says true, so that the caller sends
-/// the input and gets the refusal instead of trying another way.
-pub(crate) async fn native_input(shared: &Arc<Mutex<SharedState>>) -> bool {
+/// Holds the lease from the start of a task in Act, so Esc twice stops it while the model thinks
+/// or looks, and not only after its first input: lume-comp watches for it only under a lease.
+/// Nothing happens in Guide, with the Dive off, after a stop, or without a compositor.
+pub(crate) async fn arm_kill_switch(shared: &Arc<Mutex<SharedState>>) {
     let epoch = task_gen(shared).await;
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
     let socket = {
         let st = shared.lock().await;
         if st.lease.is_some() || !st.may_act(epoch) || !st.config.enabled {
-            return true;
+            return;
         }
         st.comp.socket_path().to_path_buf()
     };
-    match DiveLeaseClient::acquire_at(&socket, DiveMode::Act, "lume-dived").await {
-        Ok(client) => {
-            let mut st = shared.lock().await;
-            if st.may_act(epoch) {
-                st.lease = Some(client);
-                st.set_lease_active(true);
-            }
-            true
+    if let Ok(client) = DiveLeaseClient::acquire_at(&socket, DiveMode::Act, "lume-dived").await {
+        let mut st = shared.lock().await;
+        if st.may_act(epoch) {
+            st.lease = Some(client);
+            st.set_lease_active(true);
         }
-        Err(err) => !matches!(classify_dive_error(&err), DiveFailure::NoDiveProtocol),
     }
-}
-
-/// Holds the lease from the start of a task in Act, so Esc twice stops it while the model thinks
-/// or looks, and not only after its first input: lume-comp watches for it only under a lease.
-/// Nothing happens in Guide, with the Dive off, after a stop, or without a compositor.
-pub(crate) async fn arm_kill_switch(shared: &Arc<Mutex<SharedState>>) {
-    let _ = native_input(shared).await;
 }
 
 /// [`arm_kill_switch`] in a task of its own, under the generation of now: a stop that comes before
@@ -2066,16 +2107,11 @@ pub(crate) async fn arm_kill_switch_soon(shared: &Arc<Mutex<SharedState>>) -> to
 
 /// Takes the control lease out of the shared state, or asks the compositor for one. Refuses once
 /// the task was stopped (see [`TASK_GEN`]), before and after asking. Call it holding `lease_gate`.
-pub(crate) async fn take_lease(shared: &Arc<Mutex<SharedState>>) -> io::Result<DiveLeaseClient> {
+pub(crate) async fn take_lease(shared: &Arc<Mutex<SharedState>>) -> io::Result<HeldLease> {
     let epoch = task_gen(shared).await;
+    let brake = Brake::admit(shared, &Action::Lease).await.map_err(io::Error::other)?.brake;
     let (held, socket) = {
         let mut st = shared.lock().await;
-        if !st.config.enabled {
-            return Err(io::Error::other(DIVE_OFF));
-        }
-        if !st.may_act(epoch) {
-            return Err(io::Error::other(STOPPED));
-        }
         (st.lease.take(), st.comp.socket_path().to_path_buf())
     };
     let client = match held {
@@ -2089,70 +2125,54 @@ pub(crate) async fn take_lease(shared: &Arc<Mutex<SharedState>>) -> io::Result<D
         return Err(io::Error::other(STOPPED));
     }
     st.status.lease_active = true;
-    Ok(client)
+    Ok(HeldLease::new(client, brake))
 }
 
 /// Gives the lease back, or drops it (`None`): after an error it may have been revoked, and after
 /// a stop it must not outlive the task.
-pub(crate) async fn return_lease(shared: &Arc<Mutex<SharedState>>, client: Option<DiveLeaseClient>) {
+pub(crate) async fn return_lease(shared: &Arc<Mutex<SharedState>>, lease: Option<HeldLease>) {
     let epoch = task_gen(shared).await;
     let mut st = shared.lock().await;
-    let client = client.filter(|_| st.may_act(epoch));
+    let client = lease.filter(|_| st.may_act(epoch)).map(HeldLease::into_client);
     let active = client.is_some();
     st.lease = client;
     st.set_lease_active(active);
 }
 
-/// Sends raw input through the native `lume-comp` lease, or through uinput + `wtype` when there is
-/// no compositor with `dive_*` at all. A refusal from `lume-comp` is final. Returns the backend.
+/// Sends raw input through the `lume-comp` lease. A refusal is final. Returns the backend.
 pub(crate) async fn dispatch_ops(
     shared: &Arc<Mutex<SharedState>>,
     ops: &[DiveInputOp],
 ) -> Result<&'static str, String> {
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
-    let (target, wm) = {
-        let st = shared.lock().await;
-        (input_target(&st.wm_state, &st.config, ops)?, st.wm_state.clone())
-    };
-    let mut client = match take_lease(shared).await {
-        Ok(client) => client,
+    let target = Brake::admit(shared, &Action::Input(ops)).await?.target;
+    let mut lease = match take_lease(shared).await {
+        Ok(lease) => lease,
         Err(err) => {
             let own = err.to_string();
             if own == DIVE_OFF || own == STOPPED {
                 // The daemon's own refusal: lume-comp was never asked.
                 return Err(own);
             }
-            if classify_dive_error(&err) != DiveFailure::NoDiveProtocol {
-                return Err(format!("lume-comp refused the input: {err}"));
+            if classify_dive_error(&err) == DiveFailure::NoDiveProtocol {
+                shared.lock().await.set_lease_active(false);
+                return Err(OLD_SESSION.into());
             }
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| {
-                log::warn!("native input unavailable ({err}); using uinput + wtype this session");
-                trace::emit("input.fallback", json!({ "reason": err.to_string() }));
-            });
-            shared.lock().await.set_lease_active(false);
-            // Here no compositor checks where the input lands, so such a window must not even be there.
-            if !ops.is_empty()
-                && let Some(why) = wm.windows.iter().filter(|w| !w.minimized).find_map(hands_off)
-            {
-                return Err(why.into());
-            }
-            return execute_fallback_batch(ops, &wm)
-                .await
-                .map(|()| "uinput")
-                .map_err(|err| format!("input fallback failed: {err}"));
+            return Err(format!("lume-comp refused the input: {err}"));
         }
     };
-    let result = client.send_input_to(ops.to_vec(), target).await;
+    let result = lease.send(ops.to_vec(), target).await;
     let keep = match &result {
         Ok(()) => true,
-        Err(err) => lease_survives(err),
+        // Cut in the middle of a batch: what comes next on that socket is the answer to it.
+        Err(err) => lease_survives(err) && err.to_string() != STOPPED,
     };
-    return_lease(shared, keep.then_some(client)).await;
-    result
-        .map(|_| "lume-comp")
-        .map_err(|err| format!("lume-comp input batch rejected: {err}"))
+    return_lease(shared, keep.then_some(lease)).await;
+    result.map(|()| "lume-comp").map_err(|err| match err.to_string() {
+        own if own == STOPPED => own,
+        err => format!("lume-comp input batch rejected: {err}"),
+    })
 }
 
 /// The window a batch is for, checked against the blocklist where it lands: a pointer op on a
@@ -2258,7 +2278,14 @@ async fn send_event(writer: &mut tokio::net::unix::OwnedWriteHalf, event: &Daemo
     writer.flush().await
 }
 
+/// The voice does not start for now: the Dive works by text until all of this is checked for it too.
+const VOICE_READY: bool = false;
+const VOICE_OFF: &str = "Voice is off for now: type to the Dive instead.";
+
 async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
+    if !VOICE_READY {
+        return DaemonReply::err(VOICE_OFF);
+    }
     let (config, mic_gate, stop_rx, realtime) = {
         let mut st = shared.lock().await;
         st.status.elevenlabs_ready = resolve_elevenlabs_key().is_some();
@@ -2681,6 +2708,7 @@ async fn show_looking(shared: &Arc<Mutex<SharedState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::brake::Touch;
     use crate::model_cli::tests::FakeCli;
     use lume_dive_core::config::GEMINI_OFF;
     use lume_wm::{WmWindow, WmWorkspace};
@@ -2749,7 +2777,8 @@ mod tests {
         let refused = dispatch_ops(&shared, &key()).await.unwrap_err();
         assert_eq!(refused, DIVE_OFF, "the daemon refuses, not lume-comp");
         assert!(seen.lock().unwrap().is_empty(), "nothing reached the compositor");
-        assert!(native_input(&shared).await, "AT-SPI is not a way around it");
+        arm_kill_switch(&shared).await;
+        assert!(seen.lock().unwrap().is_empty() && shared.lock().await.lease.is_none());
     }
 
     #[tokio::test]
@@ -2962,6 +2991,286 @@ mod tests {
         assert!(shared.lock().await.lease.is_some());
     }
 
+    async fn finished(events: &mut broadcast::Receiver<DaemonEvent>) -> (bool, String) {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(20), events.recv()).await;
+            if let DaemonEvent::TurnFinished { ok, summary } = event.expect("the turn ends").unwrap() {
+                return (ok, summary);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shortcut_gives_the_controls_back_when_it_ends() {
+        let (sock, seen) = fake_comp("shortcut-ends", "ok");
+        let shared = acting(&sock);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        assert!(start_prompt_turn(&shared, "rola pra baixo".into(), None, None).await.ok);
+        let (ok, summary) = finished(&mut events).await;
+        assert!(ok, "{summary}");
+        assert!(inputs(&seen) > 0, "it did scroll");
+        let st = shared.lock().await;
+        assert!(st.lease.is_none() && !st.status.lease_active && st.status.phase == DivePhase::Idle);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_breaks_off_gives_the_controls_back_and_says_so() {
+        let (sock, _) = fake_comp("breaks", "ok");
+        let shared = acting(&sock);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        let (turn, epoch) = {
+            let mut st = shared.lock().await;
+            st.turns += 1;
+            st.turn_open = true;
+            st.active_cancel = Some(watch::channel(false).0);
+            (st.turns, st.halt.load(Ordering::Acquire))
+        };
+        let owned = Arc::clone(&shared);
+        spawn_turn(&shared, turn, epoch, async move {
+            arm_kill_switch(&owned).await;
+            assert!(owned.lock().await.lease.is_none(), "breaks off here, with the lease held");
+        });
+        let (ok, summary) = finished(&mut events).await;
+        assert!(!ok && summary.contains("broke off"), "{summary}");
+        {
+            let st = shared.lock().await;
+            assert!(st.lease.is_none() && !st.status.lease_active && st.active_cancel.is_none());
+        }
+        assert!(!end_turn(&mut *shared.lock().await, turn, true, "again"), "its end is said once");
+    }
+
+    #[tokio::test]
+    async fn a_scroll_gives_the_controls_back_the_moment_it_is_stopped() {
+        let (sock, seen) = fake_comp("scroll-stop", "ok");
+        let shared = acting(&sock);
+        assert!(start_prompt_turn(&shared, "rola pra baixo devagar".into(), None, None).await.ok);
+        while inputs(&seen) < 5 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let gate = Arc::clone(&shared.lock().await.lease_gate);
+        assert!(gate.try_lock().is_err(), "the scroll has the controls");
+        shared.lock().await.cancel_turn_and_drop_lease(DivePhase::Idle, None);
+        let free = tokio::time::timeout(Duration::from_millis(100), gate.lock()).await;
+        assert!(free.is_ok(), "not after it looked at how far the page went");
+        assert!(shared.lock().await.lease.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_voice_does_not_start_for_now() {
+        let (sock, _) = fake_comp("no-voice", "ok");
+        let shared = acting(&sock);
+        for ask in [ClientRequest::VoiceStart, ClientRequest::VoiceToggle] {
+            assert_eq!(dispatch_request(ask, &shared).await.error.as_deref(), Some(VOICE_OFF));
+        }
+        assert!(!shared.lock().await.status.voice_listening);
+    }
+
+    #[tokio::test]
+    async fn an_older_shortcut_says_nothing_over_a_newer_prompt() {
+        let (sock, _) = fake_comp("shortcut-old", "ok");
+        let shared = acting(&sock);
+        let claude = FakeCli::mute("shortcut-old");
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        assert!(start_prompt_turn(&shared, "rola pra baixo".into(), None, None).await.ok);
+        while shared.lock().await.lease.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        {
+            let st = shared.lock().await;
+            assert_eq!(st.status.phase, DivePhase::Thinking, "the new prompt is still at work");
+            assert!(st.active_cancel.is_some());
+        }
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, DaemonEvent::TurnFinished { .. }), "{event:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_password_manager_that_takes_the_focus_between_two_steps_is_left_alone() {
+        let (sock, seen) = fake_comp("passwords", "ok");
+        let shared = acting(&sock);
+        let field = crate::scene::tests::element("Senha", 0.0, 0.0, false);
+        let touch = |touch| Action::Element { element: &field, touch };
+        // The whole batch runs in one task: its second step meets the new window.
+        let (first, second) = as_task(&shared, async {
+            let first = dispatch_ops(&shared, &key()).await;
+            {
+                let mut st = shared.lock().await;
+                st.wm_state.windows = vec![window("2", "org.keepassxc.KeePassXC", (0, 0, 800, 600), true)];
+                st.wm_state.focused_window = Some("2".into());
+            }
+            let mut second = Vec::new();
+            for action in [touch(Touch::Focus), touch(Touch::Reveal), Action::Input(&key())] {
+                second.push(Brake::admit(&shared, &action).await.unwrap_err());
+            }
+            (first, second)
+        })
+        .await;
+        assert_eq!((first, inputs(&seen)), (Ok("lume-comp"), 1));
+        assert!(second.iter().all(|why| why.contains("sensitive-app blocklist")), "{second:?}");
+    }
+
+    #[tokio::test]
+    async fn an_off_dive_does_nothing_whatever_the_way() {
+        use lume_wm::WmAction as A;
+        let (sock, seen) = fake_comp("all-off", "ok");
+        let shared = acting(&sock);
+        {
+            let mut st = shared.lock().await;
+            // the mode still says that it may act: the switch comes first
+            st.config.enabled = false;
+            st.config.claude_bin = Some("/bin/false".into());
+        }
+        let id = || "1".to_string();
+        let windows = [
+            A::CloseWindow { id: id() },
+            A::MinimizeWindow { id: id() },
+            A::RestoreWindow { id: id() },
+            A::FocusWindow { id: id() },
+            A::ToggleFloat { id: id() },
+            A::ToggleFullscreen { id: id() },
+            A::MoveWindowToWorkspace { id: id(), workspace: 2 },
+            A::FocusWorkspace { id: 2 },
+        ];
+        let click = [DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
+        let keys = key();
+        let button = crate::scene::tests::element("Excluir conta", 0.0, 0.0, false);
+        let mut actions = vec![Action::Lease, Action::Open, Action::Input(&click), Action::Input(&keys)];
+        actions.extend([Touch::Focus, Touch::Reveal].map(|touch| Action::Element { element: &button, touch }));
+        actions.extend(windows.iter().flat_map(|a| [Action::Window(a), Action::Shortcut(a)]));
+        for action in actions {
+            assert_eq!(Brake::admit(&shared, &action).await.unwrap_err(), DIVE_OFF, "{action:?}");
+        }
+        let mut requests: Vec<ClientRequest> =
+            windows.iter().map(|a| ClientRequest::McpWindowAction { action: a.clone() }).collect();
+        requests.push(ClientRequest::McpActBatch { ops: key(), reason: None, coord_space: None });
+        requests.push(ClientRequest::McpOpen { url: None, app: Some("firefox".into()), args: vec![] });
+        for step in [
+            json!({ "type": "click", "x": 5, "y": 5 }),
+            json!({ "type": "type_text", "text": "x" }),
+            json!({ "type": "key_combo", "keys": ["Tab"] }),
+            json!({ "type": "scroll", "dy": 100 }),
+        ] {
+            let coord_space = Some("global".to_string());
+            requests.push(ClientRequest::McpSteps { steps: vec![step], reason: None, coord_space });
+        }
+        for request in requests {
+            let reply = dispatch_request(request.clone(), &shared).await;
+            assert_eq!(reply.error.as_deref(), Some(DIVE_OFF), "{request:?}");
+        }
+        {
+            let st = shared.lock().await;
+            assert!(st.overlays.is_empty() && st.status.phase == DivePhase::Idle, "it does not even look like acting");
+        }
+        let mut events = shared.lock().await.events_tx.subscribe();
+        for shortcut in ["rola pra baixo", "fecha a janela", "minimiza", "tela cheia", "abre o firefox", "copia"] {
+            assert!(start_prompt_turn(&shared, shortcut.into(), None, None).await.ok);
+            finished(&mut events).await;
+        }
+        let acted: Vec<Value> = seen.lock().unwrap().iter().filter(|r| r["op"] != "snapshot").cloned().collect();
+        assert!(acted.is_empty(), "{acted:?}");
+        assert!(shared.lock().await.lease.is_none());
+    }
+
+    /// A quick answer of the model that closes a window. Returns what the user reads.
+    async fn plan_that_closes_a_window(name: &str, enabled: bool) -> (bool, String, usize) {
+        let (sock, seen) = fake_comp(name, "ok");
+        let shared = acting(&sock);
+        let plan = json!({ "say": "Fechei.", "window": { "type": "close_window", "id": "1" } }).to_string();
+        let answer = format!("echo '{}'", json!({ "type": "result", "result": plan }));
+        let claude = FakeCli::saying(name, &answer);
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.config.enabled = enabled;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        // the picture of the screen, which nobody can take here
+        let screen = crate::capture::CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..Default::default() };
+        shared.lock().await.screen_cache.clone().store(screen).await;
+        assert!(start_prompt_turn(&shared, "o que tem nessa tela?".into(), None, None).await.ok);
+        let (ok, summary) = finished(&mut events).await;
+        let closed = seen.lock().unwrap().iter().filter(|r| r["op"] == "action").count();
+        (ok, summary, closed)
+    }
+
+    #[tokio::test]
+    async fn the_plan_of_the_model_moves_no_window_while_the_dive_is_off() {
+        let (ok, summary, closed) = plan_that_closes_a_window("plan-off", false).await;
+        assert_eq!((ok, summary.as_str(), closed), (false, DIVE_OFF, 0));
+        // the same plan does close it when the Dive is on, so the test looks at the right thing
+        let (ok, summary, closed) = plan_that_closes_a_window("plan-on", true).await;
+        assert_eq!((ok, summary.as_str(), closed), (true, "Fechei.", 1));
+    }
+
+    #[tokio::test]
+    async fn turning_the_dive_off_in_the_middle_stops_what_passed_the_door() {
+        let (sock, _) = fake_comp("midway", "ok");
+        let shared = acting(&sock);
+        let admitted = || async { Brake::admit(&shared, &Action::Lease).await.map(|a| a.brake) };
+        let brake = admitted().await.unwrap();
+        // what `UpdateConfig` does with the switch of the HUD
+        shared.lock().await.allow(DiveMode::Act, false);
+        assert_eq!(brake.check(), Err(STOPPED.into()));
+        assert_eq!(admitted().await.unwrap_err(), DIVE_OFF);
+        shared.lock().await.allow(DiveMode::Act, true);
+        assert!(brake.check().is_err(), "on again: the old task does not go on");
+        let brake = admitted().await.unwrap();
+        assert!(dispatch_request(ClientRequest::SetMode { mode: DiveMode::Guide }, &shared).await.ok);
+        assert_eq!(brake.check(), Err(STOPPED.into()));
+        assert!(admitted().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_brake_holds_whatever_comes_after_a_wait() {
+        let (sock, seen) = fake_comp("brake", "ok");
+        let shared = acting(&sock);
+        let epoch = task_gen(&shared).await;
+        let (brake, mut lease) = (Brake::admit(&shared, &Action::Lease).await.unwrap().brake, take_lease(&shared).await.unwrap());
+        let comp = shared.lock().await.comp.clone();
+        let asked = seen.lock().unwrap().len();
+        // the stop comes while the step reads the screen, looks for its target or waits for the page
+        shared.lock().await.halt_motion();
+        let focus = || lume_wm::WmAction::FocusWindow { id: "10".into() };
+        assert_eq!(brake.window(&comp, focus()).await, Err(STOPPED.into()));
+        assert_eq!(window_action(&shared, epoch, &comp, Action::Window(&focus())).await, Err(STOPPED.into()));
+        assert_eq!(in_task(epoch, execute_window_action(&shared, focus())).await.error.as_deref(), Some(STOPPED));
+        assert_eq!(lease.send(key(), None).await.unwrap_err().to_string(), STOPPED);
+        assert!(brake.start(&mut tokio::process::Command::new("true")).is_err());
+        in_task(epoch, return_lease(&shared, Some(lease))).await;
+        assert!(shared.lock().await.lease.is_none(), "a stopped task gives no lease back");
+        let after: Vec<Value> = seen.lock().unwrap()[asked..].iter().filter(|r| r["op"] != "snapshot").cloned().collect();
+        assert!(after.is_empty(), "{after:?}");
+        assert!(Brake::admit(&shared, &Action::Lease).await.is_ok(), "the next task may act");
+    }
+
+    #[tokio::test]
+    async fn a_stop_before_a_shortcut_runs_moves_nothing() {
+        let (sock, seen) = fake_comp("shortcut", "ok");
+        let shared = acting(&sock);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        // "rola pra baixo" is answered at once and scrolls in a task of its own, which has not run
+        // yet when the stop comes (the test has a single thread)
+        assert!(start_prompt_turn(&shared, "rola pra baixo".into(), None, None).await.ok);
+        shared.lock().await.cancel_turn_and_drop_lease(DivePhase::Idle, None);
+        let summary = loop {
+            if let DaemonEvent::TurnFinished { ok, summary } = events.recv().await.unwrap() {
+                assert!(!ok, "{summary}");
+                break summary;
+            }
+        };
+        assert!(summary.contains("stopped"), "{summary}");
+        assert!(shared.lock().await.lease.is_none());
+        let asked: Vec<Value> = seen.lock().unwrap().iter().filter(|r| r["op"] != "snapshot").cloned().collect();
+        assert!(asked.is_empty(), "nothing reached the compositor: {asked:?}");
+    }
+
     #[tokio::test]
     async fn a_turned_down_op_keeps_the_lease_and_only_the_user_stops() {
         // B4
@@ -2992,16 +3301,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn another_input_path_only_without_lume_comp() {
-        // B3: a refusal from lume-comp is final; only a missing compositor allows uinput/wtype
+    async fn without_lume_comp_nothing_goes_out() {
         let (sock, _seen) = fake_comp("locked", "refused: session locked");
         let shared = acting(&sock);
-        let refused = dispatch_ops(&shared, &[]).await.unwrap_err();
+        let refused = dispatch_ops(&shared, &key()).await.unwrap_err();
         assert!(refused.contains("refused the input") && refused.contains("session locked"), "{refused}");
         let old = fake_comp("old", "invalid request: unknown variant `dive_acquire`").0;
-        assert_eq!(dispatch_ops(&acting(&old), &[]).await, Ok("uinput"));
+        assert_eq!(dispatch_ops(&acting(&old), &key()).await, Err(OLD_SESSION.into()));
         let none = std::env::temp_dir().join("lume-dived-test-no-such.sock");
-        assert_eq!(dispatch_ops(&acting(&none), &[]).await, Ok("uinput"));
+        assert_eq!(dispatch_ops(&acting(&none), &key()).await, Err(OLD_SESSION.into()));
     }
 
     fn window(id: &str, app: &str, rect: (i32, i32, i32, i32), focused: bool) -> WmWindow {

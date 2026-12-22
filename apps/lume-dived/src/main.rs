@@ -4,13 +4,13 @@
 mod actions;
 mod aim;
 mod brain;
+mod brake;
 mod capture;
 mod daemon;
 mod ears;
 mod eleven_realtime;
 mod engine;
 mod glide;
-mod input_fallback;
 mod look;
 mod mcp_server;
 mod model_cli;
@@ -21,6 +21,8 @@ mod router;
 mod scene;
 mod scribe;
 mod session;
+#[cfg(test)]
+mod sources;
 mod speaker;
 mod trace;
 mod tray;
@@ -225,7 +227,7 @@ async fn print_scene(check: bool) {
     }
     let mut counts = std::collections::BTreeMap::<&str, usize>::new();
     for e in scene.elements.iter().filter(|e| !e.offscreen) {
-        let verdict = match client.resolve_live(&scene, e, &wm).await {
+        let verdict = match client.resolve_live(&scene, e, &wm, None).await {
             Ok(live) => {
                 if live.hit_test != "pass" {
                     println!("{:<8} {} {:?} under={:?}", live.hit_test, e.role, e.name, live.covered_by);
