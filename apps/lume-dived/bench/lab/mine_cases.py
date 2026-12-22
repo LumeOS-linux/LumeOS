@@ -1,5 +1,5 @@
 """The other side of `group_cases`: the new window is what the Dive was asked for, and it has to go on in it. The sixth of them is
-`slow-program`, there. Frozen on 2026-12-22 at HOUR, before the build they are for. Needs F89_MENUS (with opens.c).
+`slow-program`, there. Frozen on 2026-12-22 at 16:17, before the build they are for. Needs F89_MENUS (with opens.c).
 
 `price-popup` is apart: a plain window that a site opens by itself. The rule of the piece stops there, and this tells what that
 costs. `theirs-dialog` is apart too: a dialog of the same program, that the user opens right after an act of the Dive.
