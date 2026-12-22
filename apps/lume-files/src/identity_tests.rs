@@ -1,0 +1,787 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! What is dragged, dropped onto, selected or opened stays the file the user
+//! pointed at when the listing changes in the middle. The real app without a
+//! window: events and frames go through its widgets as iced's loop sends them.
+
+use cosmic::Application;
+use cosmic::iced::advanced::clipboard::DynIconSurface;
+use cosmic::iced::advanced::widget::{Id, Operation, operation};
+use cosmic::iced::clipboard::dnd::{DndAction, DndEvent, OfferEvent, SourceEvent};
+use cosmic::iced::core::renderer::Headless;
+use cosmic::iced::core::{clipboard, mouse, window as core_window};
+use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+use cosmic::iced::{Event, Point, Rectangle, Size, Vector};
+
+use super::*;
+
+/// The files of the drags started, by name.
+#[derive(Default)]
+struct Board(Vec<Vec<String>>);
+
+impl clipboard::Clipboard for Board {
+    fn read(&self, _: clipboard::Kind) -> Option<String> {
+        None
+    }
+    fn write(&mut self, _: clipboard::Kind, _: String) {}
+    fn start_dnd(
+        &mut self,
+        _internal: bool,
+        _source: Option<clipboard::DndSource>,
+        _icon: Option<DynIconSurface>,
+        content: Box<dyn cosmic::iced::clipboard::mime::AsMimeTypes + Send + 'static>,
+        _actions: DndAction,
+    ) {
+        let uris = content.as_bytes("text/uri-list").expect("the files").into_owned();
+        let uris = String::from_utf8(uris).unwrap();
+        self.0.push(uris.lines().map(|l| l.rsplit('/').next().unwrap().replace("%20", " ")).collect());
+    }
+}
+
+/// The names laid out in the listing and where they are in the window.
+#[derive(Default)]
+struct Look {
+    pane: Option<(Rectangle, Vector)>,
+    names: Vec<(String, Rectangle)>,
+    /// The groups' headers.
+    heads: Vec<(String, Rectangle)>,
+}
+
+struct Reader<'l>(&'l mut Look, Id);
+
+impl Operation for Reader<'_> {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+        operate(self);
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        _content: Rectangle,
+        translation: Vector,
+        _state: &mut dyn operation::Scrollable,
+    ) {
+        if id == Some(&self.1) {
+            self.0.pane = Some((bounds, translation));
+        }
+    }
+
+    fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
+        // The names the tests give: "Item 012", or "A 1" in the group "A".
+        let letter = text.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+        if text.starts_with("Item ") || (letter && text.len() == 3 && text.as_bytes()[1] == b' ') {
+            self.0.names.push((text.to_string(), bounds));
+        } else if letter && text.len() == 1 {
+            self.0.heads.push((text.to_string(), bounds));
+        }
+    }
+}
+
+struct Sim {
+    app: App,
+    cache: Cache,
+    renderer: cosmic::Renderer,
+    at: Point,
+    board: Board,
+    /// Where the last drop went (it is not carried out).
+    dropped: Option<dnd::DropTo>,
+    dir: PathBuf,
+    folders: bool,
+    _tokio: tokio::runtime::Runtime,
+    _turn: std::sync::MutexGuard<'static, ()>,
+}
+
+const SIZE: Size = Size::new(1000.0, 1000.0);
+
+impl Drop for Sim {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Sim {
+    /// A scratch folder of 200 files (or folders), open.
+    fn new(view: View, folders: bool) -> Self {
+        let turn = icons::PACE_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("lume-files-identity-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let flags = Flags {
+            layout: Layout::default(),
+            layout_from_settings: false,
+            paths: vec![target::Target::Path(dir.clone())],
+            settings: gsettings::Settings::default(),
+            chooser: None,
+        };
+        let (mut app, _) = <App as cosmic::Application>::init(Core::default(), flags);
+        (app.window_w, app.window_h) = (SIZE.width, SIZE.height);
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        app.tab_mut().view = view;
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut sim = Self {
+            app,
+            cache: Cache::default(),
+            renderer: cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer"),
+            at: Point::ORIGIN,
+            board: Board::default(),
+            dropped: None,
+            dir,
+            folders,
+            _tokio: tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap(),
+            _turn: turn,
+        };
+        let names: Vec<String> = (0..200).map(name).collect();
+        for name in &names {
+            let path = sim.dir.join(name);
+            if folders { std::fs::create_dir(path).unwrap() } else { std::fs::write(path, b"x").unwrap() }
+        }
+        sim.scan(&names);
+        sim.frame();
+        sim
+    }
+
+    /// The folder is read, with `names` in it.
+    fn scan(&mut self, names: &[String]) {
+        let (n, mime) = (names.len(), if self.folders { "inode/directory" } else { "text/plain" });
+        let item = |name: &String| {
+            tab::tests::fake_item(self.dir.join(name).to_str().unwrap(), name, self.folders, 1, mime)
+        };
+        let scan = tab::Scan {
+            tab: self.app.tab().id,
+            scan_gen: self.app.tab().scan_gen,
+            items: names.iter().map(item).collect(),
+            modified: vec![String::new(); n],
+            modified_full: vec![String::new(); n],
+            free: None,
+        };
+        self.app.tab_mut().scanned(scan, viewprefs::Columns::default());
+        self.app.tab_mut().motion = motion::TabMotion::default();
+    }
+
+    /// The listing the other way around, as a sort or a rescan moves it.
+    fn turn_around(&mut self) {
+        let mut sort = self.app.tab().sort;
+        sort.ascending = !sort.ascending;
+        self.app.tab_mut().set_sort(sort);
+    }
+
+    fn ui<T>(&mut self, with: impl FnOnce(&mut UserInterface<'_, Message, cosmic::Theme, cosmic::Renderer>, &mut cosmic::Renderer, &mut Board) -> T) -> T {
+        let mut ui =
+            UserInterface::build(Application::view(&self.app), SIZE, std::mem::take(&mut self.cache), &mut self.renderer);
+        let out = with(&mut ui, &mut self.renderer, &mut self.board);
+        self.cache = ui.into_cache();
+        out
+    }
+
+    fn send(&mut self, message: Message) {
+        let _in = self._tokio.enter();
+        let _ = Application::update(&mut self.app, message);
+    }
+
+    fn event(&mut self, event: Event) {
+        let cursor = mouse::Cursor::Available(self.at);
+        let messages = self.ui(|ui, renderer, board| {
+            let mut messages = Vec::new();
+            let _ = ui.update(&[event], cursor, renderer, board, &mut messages);
+            messages
+        });
+        for message in messages {
+            match message {
+                Message::FileDrop(to, ..) => self.dropped = Some(to),
+                message => self.send(message),
+            }
+        }
+    }
+
+    fn frame(&mut self) {
+        self.event(Event::Window(core_window::Event::RedrawRequested(Instant::now())));
+    }
+
+    fn point(&mut self, at: Point) {
+        self.at = at;
+        self.event(Event::Mouse(mouse::Event::CursorMoved { position: at }));
+    }
+
+    fn press(&mut self, at: Point) {
+        self.point(at);
+        self.event(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+    }
+
+    fn look(&mut self) -> Look {
+        let (mut look, id) = (Look::default(), self.app.tab().scroll_id.clone());
+        self.ui(|ui, renderer, _| ui.operate(renderer, &mut Reader(&mut look, id)));
+        look
+    }
+
+    /// The items wholly in sight, each with a point on its name.
+    fn shown(&mut self) -> Vec<(String, Point)> {
+        let look = self.look();
+        let (pane, offset) = look.pane.expect("the listing");
+        let top = pane.y + self.app.header_h() + 40.0;
+        look.names
+            .into_iter()
+            .map(|(name, b)| (name, Point::new(b.x + 10.0, b.y + b.height / 2.0 - offset.y)))
+            .filter(|(_, p)| (top..pane.y + pane.height - 40.0).contains(&p.y))
+            .collect()
+    }
+
+    fn middle(&mut self) -> (String, Point) {
+        let shown = self.shown();
+        shown[shown.len() / 2].clone()
+    }
+
+    /// The item at `at`, which one of `shown` is at.
+    fn there(&mut self, at: Point) -> String {
+        let shown = self.shown();
+        shown.into_iter().find(|(_, p)| (p.x - at.x).abs() < 2.0 && (p.y - at.y).abs() < 2.0).expect("an item there").0
+    }
+
+    fn pos(&self, name: &str) -> usize {
+        let tab = self.app.tab();
+        (0..tab.visible.len()).find(|&pos| tab.item_at(pos).unwrap().display_name == name).unwrap()
+    }
+
+    fn selected(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.app.tab().selected_items().map(|item| item.display_name.clone()).collect();
+        names.sort();
+        names
+    }
+
+    fn folder(&self, name: &str) -> Option<dnd::DropTo> {
+        Some(dnd::DropTo::Folder(self.dir.join(name)))
+    }
+}
+
+fn name(i: usize) -> String {
+    format!("Item {i:03}")
+}
+
+/// A drag over the pane, from another window or our own.
+struct Over(u128);
+
+impl Over {
+    fn new(sim: &mut Sim) -> Self {
+        let rects = sim.ui(|ui, renderer, _| ui.dnd_rectangles(0, renderer).into_rectangles());
+        Self(rects.iter().map(|r| r.id).find(|id| id >> 100 == 1).expect("the pane's"))
+    }
+
+    fn offer(&self, sim: &mut Sim, event: OfferEvent<cosmic::iced::clipboard::dnd::DndSurface>) {
+        sim.event(Event::Dnd(DndEvent::Offer(Some(self.0), event)));
+    }
+
+    fn at(&self, sim: &mut Sim, at: Point) {
+        self.offer(sim, OfferEvent::Motion { x: at.x.into(), y: at.y.into() });
+    }
+
+    /// Off the pane and on it again at `at`, as when its rectangles change.
+    fn again(&self, sim: &mut Sim, at: Point) {
+        self.offer(sim, OfferEvent::LeaveDestination);
+        self.at(sim, at);
+    }
+
+    fn let_go(&self, sim: &mut Sim) {
+        self.offer(sim, OfferEvent::SelectedAction(DndAction::Move));
+        self.offer(sim, OfferEvent::Drop);
+    }
+
+    /// The files come: where they go.
+    fn data(&self, sim: &mut Sim) -> Option<dnd::DropTo> {
+        self.offer(sim, OfferEvent::Data { data: b"file:///x/a\r\n".to_vec(), mime_type: "text/uri-list".into() });
+        sim.dropped.take()
+    }
+}
+
+#[test]
+fn a_drag_takes_the_file_pressed() {
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, false);
+        let (name, at) = sim.middle();
+        sim.press(at);
+        sim.turn_around();
+        sim.frame();
+        assert_ne!(sim.there(at), name);
+        sim.point(Point::new(at.x + 20.0, at.y));
+        assert_eq!(sim.board.0, [vec![name.clone()]], "{view:?}");
+        assert_eq!(sim.selected(), [name], "{view:?}");
+        assert!(sim.app.own_drag);
+        sim.event(Event::Dnd(DndEvent::Source(SourceEvent::Finished)));
+        assert!(!sim.app.own_drag);
+    }
+}
+
+#[test]
+fn a_drag_takes_the_selection_wherever_it_went() {
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, false);
+        let (pressed, at) = sim.middle();
+        for (k, name) in [name(0), pressed.clone(), name(199)].iter().enumerate() {
+            let pos = sim.pos(name);
+            sim.app.tab_mut().click(pos, k > 0, false);
+        }
+        sim.press(at);
+        sim.turn_around();
+        sim.frame();
+        sim.point(Point::new(at.x + 20.0, at.y));
+        assert_eq!(sim.board.0.len(), 1, "{view:?}");
+        let mut files = sim.board.0[0].clone();
+        assert_eq!(files[0], pressed, "{view:?}: the one pressed is in front");
+        files.sort();
+        assert_eq!(files, [name(0), pressed, name(199)], "{view:?}");
+    }
+}
+
+#[test]
+fn a_file_that_went_away_is_not_dragged() {
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, false);
+        let (gone, at) = sim.middle();
+        sim.press(at);
+        let rest: Vec<String> = (0..200).map(name).filter(|n| *n != gone).collect();
+        sim.scan(&rest);
+        sim.frame();
+        sim.point(Point::new(at.x + 20.0, at.y));
+        assert!(sim.board.0.is_empty(), "{view:?}: {:?} went for {gone}", sim.board.0);
+        assert!(!sim.app.own_drag && sim.selected().is_empty());
+    }
+}
+
+/// The files come some time after the button is let go.
+#[test]
+fn a_drop_goes_into_the_folder_it_was_let_go_on() {
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, true);
+        let over = Over::new(&mut sim);
+        let (folder, at) = sim.middle();
+        over.at(&mut sim, at);
+        over.let_go(&mut sim);
+        sim.turn_around();
+        sim.frame();
+        assert_eq!(over.data(&mut sim), sim.folder(&folder), "{view:?}");
+    }
+}
+
+/// Another folder comes under a drag that stands still: a drop does nothing
+/// until the drag moves.
+#[test]
+fn a_drop_does_not_go_into_a_folder_that_came_under_it() {
+    for view in [View::List, View::Grid] {
+        for frame in [true, false] {
+            let mut sim = Sim::new(view, true);
+            let over = Over::new(&mut sim);
+            let (_, at) = sim.middle();
+            over.at(&mut sim, at);
+            sim.turn_around();
+            if frame {
+                sim.frame();
+            }
+            over.let_go(&mut sim);
+            assert_eq!(over.data(&mut sim), None, "{view:?}, a frame between: {frame}");
+            // Nor when the compositor tells the same place again.
+            for (again, moves) in [(true, 0), (false, 1), (true, 3)] {
+                over.at(&mut sim, Point::new(at.x + 40.0, at.y));
+                over.at(&mut sim, at);
+                sim.turn_around();
+                sim.frame();
+                if again {
+                    over.again(&mut sim, at);
+                }
+                for _ in 0..moves {
+                    over.at(&mut sim, at);
+                    sim.frame();
+                }
+                over.let_go(&mut sim);
+                assert_eq!(over.data(&mut sim), None, "{view:?}, told again: off and on {again}, {moves} motions");
+            }
+
+            let there = sim.there(at);
+            over.at(&mut sim, Point::new(at.x + 1.0, at.y));
+            over.let_go(&mut sim);
+            assert_eq!(over.data(&mut sim), sim.folder(&there), "{view:?}");
+        }
+    }
+}
+
+/// A drag that left the window, or that never told how it ended, says nothing
+/// of the next one: it is dropped on what it came to, at the same place too.
+#[test]
+fn a_new_drag_at_the_same_place_is_a_movement() {
+    for view in [View::List, View::Grid] {
+        for pressed in [false, true] {
+            let mut sim = Sim::new(view, true);
+            let over = Over::new(&mut sim);
+            let (_, at) = sim.middle();
+            over.at(&mut sim, at);
+            if pressed {
+                over.offer(&mut sim, OfferEvent::LeaveDestination);
+                sim.press(at);
+                sim.event(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+            } else {
+                sim.event(Event::Dnd(DndEvent::Offer(None, OfferEvent::Leave)));
+            }
+            sim.turn_around();
+            sim.frame();
+            let there = sim.there(at);
+            over.at(&mut sim, at);
+            over.let_go(&mut sim);
+            assert_eq!(over.data(&mut sim), sim.folder(&there), "{view:?}, a press between: {pressed}");
+        }
+    }
+}
+
+/// Nor does another button pressed in the middle of a drag, or something that
+/// opens over the window and closes in the middle of our own, make it move.
+#[test]
+fn a_drag_that_goes_on_at_the_same_place_is_no_movement() {
+    for view in [View::List, View::Grid] {
+        for (own, button) in [(false, true), (true, true), (true, false)] {
+            let mut sim = Sim::new(view, true);
+            let over = Over::new(&mut sim);
+            let shown = sim.shown();
+            let (dragged, from) = shown.last().unwrap().clone();
+            let (_, at) = sim.middle();
+            if own {
+                sim.press(from);
+                sim.point(Point::new(from.x + 20.0, from.y));
+                assert_eq!(sim.board.0, [vec![dragged]]);
+            }
+            over.at(&mut sim, at);
+            sim.turn_around();
+            sim.frame();
+            if button {
+                sim.event(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)));
+                sim.event(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)));
+            } else {
+                sim.event(Event::Dnd(DndEvent::Offer(None, OfferEvent::Leave)));
+            }
+            over.at(&mut sim, at);
+            sim.frame();
+            over.let_go(&mut sim);
+            assert_eq!(over.data(&mut sim), None, "{view:?}, our own: {own}, a button: {button}");
+        }
+    }
+}
+
+/// A slow drag goes less than a pixel at a time: it is on what it got to.
+#[test]
+fn a_slow_drag_gets_to_the_next_folder() {
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, true);
+        let over = Over::new(&mut sim);
+        let (from, at) = sim.middle();
+        let (to, end) = sim.shown().into_iter().find(|(_, p)| p.y > at.y + 5.0).unwrap();
+        over.at(&mut sim, at);
+        let steps = ((end.y - at.y) / 0.3).ceil();
+        for k in 1..=steps as i32 {
+            let k = k as f32 / steps;
+            over.at(&mut sim, Point::new(at.x + (end.x - at.x) * k, at.y + (end.y - at.y) * k));
+        }
+        over.let_go(&mut sim);
+        assert_eq!(over.data(&mut sim), sim.folder(&to), "{view:?}: from {from}");
+        // Not so slow that it stays behind: a pixel on, and it is there.
+        over.at(&mut sim, at);
+        sim.turn_around();
+        sim.frame();
+        for k in 1..=4 {
+            over.at(&mut sim, Point::new(at.x + 0.3 * k as f32, at.y));
+        }
+        let there = sim.there(at);
+        over.let_go(&mut sim);
+        assert_eq!(over.data(&mut sim), sim.folder(&there), "{view:?}");
+    }
+}
+
+/// A folder dragged is never where it is dropped, wherever the listing moves
+/// it; the one that took its place is.
+#[test]
+fn our_own_drag_knows_its_folder_wherever_it_goes() {
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, true);
+        let over = Over::new(&mut sim);
+        let (dragged, at) = sim.middle();
+        sim.press(at);
+        sim.point(Point::new(at.x + 20.0, at.y));
+        assert_eq!(sim.board.0, [vec![dragged]]);
+        let pane = Some(dnd::DropTo::Folder(sim.dir.clone()));
+        over.at(&mut sim, at);
+        over.let_go(&mut sim);
+        assert_eq!(over.data(&mut sim), pane, "{view:?}");
+
+        sim.turn_around();
+        sim.frame();
+        let there = sim.there(at);
+        over.at(&mut sim, at);
+        over.let_go(&mut sim);
+        assert_eq!(over.data(&mut sim), sim.folder(&there), "{view:?}");
+    }
+}
+
+#[test]
+fn nothing_goes_where_the_folder_is_gone_or_a_file() {
+    let sim = Sim::new(View::List, false);
+    let (d, from) = (sim.dir.clone(), sim.dir.join("from"));
+    std::fs::create_dir(&from).unwrap();
+    std::fs::write(from.join("a"), b"a").unwrap();
+    let plan = |to: &str| {
+        let dropped = dnd::Dropped { paths: vec![from.join("a")], mods: None };
+        dnd::plan(&dnd::DropTo::Folder(d.join(to)), dropped, DndAction::Move)
+    };
+    std::fs::create_dir(d.join("to")).unwrap();
+    assert!(plan("to").is_some());
+    assert!(plan("gone").is_none());
+    assert!(plan(&name(3)).is_none(), "into a file");
+}
+
+/// Ctrl and Shift add to what was selected; Esc brings it back.
+#[test]
+fn a_rubber_band_keeps_the_files_selected_before_it() {
+    for view in [View::List, View::Grid] {
+        // Over the empty space at the top: it catches nothing itself.
+        let nothing = Rectangle::new(Point::ORIGIN, Size::new(2.0, 2.0));
+        let mut sim = Sim::new(view, false);
+        let was = [name(2), name(5), name(190)];
+        for (k, name) in was.iter().enumerate() {
+            let pos = sim.pos(name);
+            sim.app.tab_mut().click(pos, k > 0, false);
+        }
+        for modifiers in [Modifiers::CTRL, Modifiers::SHIFT] {
+            sim.app.modifiers = modifiers;
+            sim.send(Message::MarqueeStart(nothing));
+            sim.turn_around();
+            sim.send(Message::MarqueeMove(nothing));
+            assert_eq!(sim.selected(), was, "{view:?} {modifiers:?}");
+            // The listing shrinks.
+            let few: Vec<String> = (0..20).map(name).collect();
+            sim.scan(&few);
+            sim.send(Message::MarqueeMove(nothing));
+            assert_eq!(sim.selected(), was[..2], "{view:?} {modifiers:?}");
+            assert!(sim.app.tab().selected.iter().all(|&pos| pos < 20));
+            let all: Vec<String> = (0..200).map(name).collect();
+            sim.scan(&all);
+            sim.send(Message::MarqueeMove(nothing));
+            assert_eq!(sim.selected(), was, "{view:?} {modifiers:?}");
+            sim.send(Message::MarqueeEnd);
+        }
+        sim.app.modifiers = Modifiers::empty();
+        sim.send(Message::MarqueeStart(nothing));
+        assert!(sim.selected().is_empty());
+        sim.turn_around();
+        sim.send(Message::MarqueeCancel);
+        assert_eq!(sim.selected(), was, "{view:?}: Esc");
+    }
+}
+
+/// Two clicks in one place open a file only if both were on it.
+#[test]
+fn a_double_click_is_on_one_file() {
+    let clicked = |sim: &mut Sim, name: &str| {
+        let pos = sim.pos(name);
+        sim.send(Message::Click(pos));
+        pos
+    };
+    let mut sim = Sim::new(View::List, true);
+    let here = sim.app.tab().location.clone();
+    let first = clicked(&mut sim, &name(10));
+    sim.turn_around();
+    // Another folder is where the first click was: selected, not opened, and
+    // neither is the first.
+    let second = sim.app.tab().item_at(first).unwrap().display_name.clone();
+    assert_eq!(clicked(&mut sim, &second), first);
+    assert_eq!(sim.app.tab().location, here, "it opened {:?}", sim.app.tab().location);
+    assert_eq!(sim.selected(), [second]);
+
+    // The same one, that moved in between, opens.
+    clicked(&mut sim, &name(10));
+    sim.turn_around();
+    clicked(&mut sim, &name(10));
+    assert_eq!(sim.app.tab().location.path_opt(), Some(&sim.dir.join(name(10))));
+}
+
+/// Four groups of two, as they are drawn: the pane, the headers and the names.
+fn grouped(view: View, folders: bool) -> (Sim, Look) {
+    let mut sim = Sim::new(view, folders);
+    sim.app.tab_mut().set_group(groups::GroupBy::Name);
+    let few: Vec<String> = ["A 1", "A 2", "B 1", "B 2", "C 1", "C 2", "D 1", "D 2"].map(String::from).to_vec();
+    sim.scan(&few);
+    sim.frame();
+    let look = sim.look();
+    let heads: Vec<&str> = look.heads.iter().map(|(head, _)| head.as_str()).collect();
+    assert_eq!((heads, look.names.len()), (vec!["A", "B", "C", "D"], 8), "{view:?}");
+    let (pane, offset) = look.pane.unwrap();
+    assert_eq!(offset.y, 0.0);
+    assert!(look.names.iter().all(|(_, b)| b.y + b.height < pane.y + pane.height), "{view:?}: not all in sight");
+    (sim, look)
+}
+
+/// A rubber band over a group's header alone catches none of the rows around
+/// it, and over a name that one: where they are drawn, not where they are
+/// worked out to be.
+#[test]
+fn a_rubber_band_over_a_header_selects_nothing() {
+    for view in [View::List, View::Grid] {
+        let (sim, look) = grouped(view, false);
+        let pane = look.pane.unwrap().0;
+        let (eff, w, inset) = (sim.app.effective_layout(), sim.app.content_w(), sim.app.header_h());
+        let over = |b: &Rectangle| {
+            // All of the header's height but its edges.
+            let y = b.y + b.height / 2.0 - pane.y;
+            let strip = Rectangle::new(Point::new(0.0, y - 11.0), Size::new(w, 22.0));
+            view::items_in_rect(sim.app.tab(), &eff, w, inset, strip)
+        };
+        let caught: Vec<_> = look.heads.iter().map(|(head, b)| (head.as_str(), over(b))).collect();
+        assert_eq!(caught, ["A", "B", "C", "D"].map(|head| (head, vec![])), "{view:?}");
+        for (name, b) in &look.names {
+            let at = Point::new(b.x + 10.0 - pane.x, b.y + b.height / 2.0 - pane.y);
+            let hit = view::items_in_rect(sim.app.tab(), &eff, w, inset, Rectangle::new(at, Size::new(1.0, 1.0)));
+            assert_eq!(hit, [sim.pos(name)], "{view:?}: {name}");
+        }
+    }
+}
+
+/// In every group, what is dragged is the item under the pointer.
+#[test]
+fn a_drag_in_any_group_takes_what_is_under_it() {
+    for view in [View::List, View::Grid] {
+        let (mut sim, look) = grouped(view, false);
+        let mut taken = Vec::new();
+        for (name, b) in &look.names {
+            let at = Point::new(b.x + 10.0, b.y + b.height / 2.0);
+            sim.press(at);
+            sim.point(Point::new(at.x + 20.0, at.y));
+            taken.push((name.clone(), std::mem::take(&mut sim.board.0)));
+            sim.event(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+            sim.event(Event::Dnd(DndEvent::Source(SourceEvent::Finished)));
+        }
+        let want: Vec<_> = look.names.iter().map(|(name, _)| (name.clone(), vec![vec![name.clone()]])).collect();
+        assert_eq!(taken, want, "{view:?}");
+    }
+}
+
+/// And what is dropped goes into the folder under the pointer.
+#[test]
+fn a_drop_in_any_group_goes_into_what_is_under_it() {
+    for view in [View::List, View::Grid] {
+        let (mut sim, look) = grouped(view, true);
+        let over = Over::new(&mut sim);
+        let mut went = Vec::new();
+        for (name, b) in &look.names {
+            over.at(&mut sim, Point::new(b.x + 10.0, b.y + b.height / 2.0));
+            over.let_go(&mut sim);
+            went.push((name.clone(), over.data(&mut sim)));
+        }
+        let want: Vec<_> = look.names.iter().map(|(name, _)| (name.clone(), sim.folder(name))).collect();
+        assert_eq!(went, want, "{view:?}");
+    }
+}
+
+/// Another tab, of the same folder, comes between the press and the motion:
+/// the press was not on it.
+#[test]
+fn a_press_in_one_tab_drags_nothing_in_another() {
+    let mut sim = Sim::new(View::List, false);
+    let (_, at) = sim.middle();
+    sim.press(at);
+    let _ = {
+        let _in = sim._tokio.enter();
+        sim.app.new_tab(Location::Path(sim.dir.clone()), Vec::new())
+    };
+    sim.app.tab_mut().view = View::List;
+    let all: Vec<String> = (0..200).map(name).collect();
+    sim.scan(&all);
+    sim.frame();
+    sim.point(Point::new(at.x + 20.0, at.y));
+    assert!(sim.board.0.is_empty(), "{:?}", sim.board.0);
+}
+
+/// The tab goes to another folder under a drag that stands still.
+#[test]
+fn a_drop_does_nothing_when_the_place_changed_under_it() {
+    for view in [View::List, View::Grid] {
+        for on_folder in [true, false] {
+            let mut sim = Sim::new(view, true);
+            let over = Over::new(&mut sim);
+            let (inside, at) = sim.middle();
+            // Onto a folder, or beside the names: into the folder shown.
+            let at = if on_folder { at } else { Point::new(996.0, at.y) };
+            over.at(&mut sim, at);
+            let there = sim.dir.join(&inside);
+            let _ = sim.app.tab_mut().go(Location::Path(there));
+            let others: Vec<String> = (200..400).map(name).collect();
+            sim.scan(&others);
+            sim.frame();
+            over.let_go(&mut sim);
+            assert_eq!(over.data(&mut sim), None, "{view:?}, on a folder: {on_folder}");
+        }
+    }
+}
+
+/// Two names that show alike, and differ in bytes that are no text.
+#[test]
+fn names_that_differ_in_bytes_alone_are_two_files() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut sim = Sim::new(View::List, false);
+    let odd = |byte: u8| std::ffi::OsStr::from_bytes(&[b'I', b't', b'e', b'm', b' ', byte]).to_owned();
+    let mut listing = vec![name(0), name(1)];
+    listing.extend(["Item \u{fffd}".to_string(), "Item \u{fffd}".to_string()]);
+    sim.scan(&listing);
+    let dir = sim.dir.clone();
+    for (item, byte) in sim.app.tab_mut().items[2..].iter_mut().zip([0xfe, 0xff]) {
+        item.location_opt = Some(Location::Path(dir.join(odd(byte))));
+    }
+    sim.frame();
+    let at: Vec<Point> = sim.look().names.iter().filter(|(n, _)| n.contains('\u{fffd}')).map(|(_, b)| {
+        Point::new(b.x + 10.0, b.y + b.height / 2.0)
+    }).collect();
+    assert_eq!(at.len(), 2);
+    let path_at = |sim: &Sim, k: usize| {
+        let tab = sim.app.tab();
+        let odd: Vec<PathBuf> = (0..4).filter_map(|p| tab.path_at(p)).filter(|p| p.to_str().is_none()).collect();
+        odd[k].clone()
+    };
+    for (k, at) in at.iter().enumerate() {
+        let path = path_at(&sim, k);
+        sim.press(*at);
+        sim.point(Point::new(at.x + 20.0, at.y));
+        let byte = *path.as_os_str().as_bytes().last().unwrap();
+        assert_eq!(sim.board.0, [vec![format!("Item %{byte:02X}")]]);
+        sim.board.0.clear();
+        sim.event(Event::Dnd(DndEvent::Source(SourceEvent::Finished)));
+        assert_eq!(sim.app.tab().selected_paths(), [path]);
+        // The first click of a double click on the other one is not one.
+        sim.app.last_click = None;
+    }
+}
+
+/// Links are followed to where they lead, and what is gone stays behind.
+#[test]
+fn a_drop_on_a_link_goes_where_the_link_leads() {
+    use std::os::unix::fs::symlink;
+    let sim = Sim::new(View::List, false);
+    let d = sim.dir.clone();
+    for folder in ["from", "to"] {
+        std::fs::create_dir(d.join(folder)).unwrap();
+    }
+    for file in ["a", "b"] {
+        std::fs::write(d.join("from").join(file), b"x").unwrap();
+    }
+    symlink(d.join("to"), d.join("to-folder")).unwrap();
+    symlink(d.join(name(0)), d.join("to-file")).unwrap();
+    symlink(d.join("nowhere"), d.join("broken")).unwrap();
+    symlink(d.join("from"), d.join("home")).unwrap();
+    let plan = |to: &str, files: &[&str]| {
+        let paths = files.iter().map(|f| d.join("from").join(f)).collect();
+        match dnd::plan(&dnd::DropTo::Folder(d.join(to)), dnd::Dropped { paths, mods: None }, DndAction::Move) {
+            None => Vec::new(),
+            Some(dnd::Plan::Op(cosmic_files::operation::Operation::Move { paths, .. })) => paths,
+            Some(other) => panic!("{other:?}"),
+        }
+    };
+    let from = |f: &str| d.join("from").join(f);
+    assert_eq!(plan("to-folder", &["a", "b"]), [from("a"), from("b")]);
+    // One of them is gone by now: the other goes.
+    assert_eq!(plan("to-folder", &["a", "gone"]), [from("a")]);
+    assert!(plan("to-folder", &["gone"]).is_empty());
+    for to in ["to-file", "broken", "home"] {
+        assert!(plan(to, &["a", "b"]).is_empty(), "{to}");
+    }
+}

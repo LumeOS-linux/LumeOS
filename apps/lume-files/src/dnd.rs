@@ -190,7 +190,8 @@ pub enum Plan {
 /// subfolder, moved to the folder it is in, or nothing of it still there.
 /// Touches the disk (it resolves the paths): not on the UI's thread.
 pub fn plan(to: &DropTo, dropped: Dropped, action: DndAction) -> Option<Plan> {
-    plan_in(to, dropped, action, real_path, |p| std::fs::canonicalize(p).ok())
+    // The folder may have gone, or be a file by now: nothing goes there.
+    plan_in(to, dropped, action, real_path, |p| std::fs::canonicalize(p).ok().filter(|p| p.is_dir()))
 }
 
 /// Where `p` really is: its folder resolved (symlinks, `..`), its own name
@@ -254,10 +255,9 @@ fn plan_in(
 }
 
 /// A drag's payload: the paths, the icon under the pointer and where it sits
-/// from the pointer, the positions dragged.
+/// from the pointer.
 pub struct Payload {
     pub paths: Vec<PathBuf>,
-    pub positions: Vec<usize>,
     pub icon: Element<'static, ()>,
     pub offset: Vector,
 }

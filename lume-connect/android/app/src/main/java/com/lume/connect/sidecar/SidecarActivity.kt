@@ -151,6 +151,13 @@ class SidecarActivity : ComponentActivity() {
                 return
             }
         }
+        // Opened from the question: the desktop hears a yes only now.
+        val asked = intent.getIntExtra(SidecarAsk.EXTRA_ASK, 0)
+        if (savedInstanceState == null && asked != 0 && !(application as LumeApp).sidecarAsk.answered(asked, true)) {
+            // Too late: the question was over.
+            finish()
+            return
+        }
         connectParams = params
         streamLongEdge = SidecarResolution.longEdgeOf(params.width, params.height, physLongEdge())
         onBackPressedDispatcher.addCallback(this, lockBack)
@@ -480,6 +487,20 @@ class SidecarActivity : ComponentActivity() {
         return super.dispatchGenericMotionEvent(ev)
     }
 
+    /**
+     * "Abrir" on an offer, with this screen already the top one, maybe left behind with a session
+     * long over: a new one takes its place. Any other intent leaves what is here alone, and so
+     * does an offer that is no more.
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (!(application as LumeApp).sidecarAsk.isOpen(intent.getIntExtra(SidecarAsk.EXTRA_ASK, 0))) return
+        // Now, not in onDestroy: that comes after the new one is up, and there is one session at a time.
+        client?.close()
+        finish()
+        startActivity(intent)
+    }
+
     override fun onStop() {
         // Home, recents, the screen off: the pen doesn't stay near on the desktop meanwhile,
         // and Samsung gets its system keys back until the Sidecar is in front again.
@@ -596,7 +617,7 @@ class SidecarActivity : ComponentActivity() {
 
         fun extractHostFromUrl(wsUrl: String): String? = SidecarTargets.hostOfUrl(wsUrl)
 
-        fun launch(
+        fun intent(
             context: Context,
             hostIps: List<String>? = null,
             port: Int? = null,
@@ -607,20 +628,21 @@ class SidecarActivity : ComponentActivity() {
             height: Int? = null,
             fps: Int? = null,
             bitrateKbps: Int = 20_000
-        ) {
-            val intent = Intent(context, SidecarActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                if (hostIps != null) putStringArrayListExtra(EXTRA_HOST_IPS, ArrayList(hostIps))
-                if (port != null) putExtra(EXTRA_PORT, port)
-                if (!token.isNullOrBlank()) putExtra(EXTRA_TOKEN, token)
-                putExtra(EXTRA_MODE, mode)
-                putExtra(EXTRA_PLACEMENT, placement)
-                if (width != null && width > 0) putExtra(EXTRA_WIDTH, width)
-                if (height != null && height > 0) putExtra(EXTRA_HEIGHT, height)
-                if (fps != null && fps > 0) putExtra(EXTRA_FPS, fps)
-                putExtra(EXTRA_BITRATE_KBPS, bitrateKbps)
-            }
-            context.startActivity(intent)
+        ): Intent = Intent(context, SidecarActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            if (hostIps != null) putStringArrayListExtra(EXTRA_HOST_IPS, ArrayList(hostIps))
+            if (port != null) putExtra(EXTRA_PORT, port)
+            if (!token.isNullOrBlank()) putExtra(EXTRA_TOKEN, token)
+            putExtra(EXTRA_MODE, mode)
+            putExtra(EXTRA_PLACEMENT, placement)
+            if (width != null && width > 0) putExtra(EXTRA_WIDTH, width)
+            if (height != null && height > 0) putExtra(EXTRA_HEIGHT, height)
+            if (fps != null && fps > 0) putExtra(EXTRA_FPS, fps)
+            putExtra(EXTRA_BITRATE_KBPS, bitrateKbps)
+        }
+
+        fun launch(context: Context, mode: String = "extend", placement: String = "right") {
+            context.startActivity(intent(context, mode = mode, placement = placement))
         }
     }
 }

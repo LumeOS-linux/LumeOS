@@ -265,8 +265,8 @@ impl Tile {
         if self.serial.is_none() {
             return s(
                 tr(
-                    "Pareado · ligue no cabo uma vez",
-                    "Paired · plug it in once",
+                    "Pareado · por enquanto, só no cabo",
+                    "Paired · cable only for now",
                 )
                 .into(),
                 tr("Pareado", "Paired"),
@@ -1323,8 +1323,8 @@ impl Devices {
                 tr("Nenhum aparelho Android", "No Android device found"),
                 Some(
                     tr(
-                        "Ligue o celular ou o tablet no cabo USB (com a depuração USB ligada) ou pareie em Aparelhos conectados.",
-                        "Plug the phone or the tablet in by USB (with USB debugging on) or pair it in Connected Devices.",
+                        "Ligue o celular ou o tablet no cabo USB (com a depuração USB ligada). Por enquanto, só funciona com o cabo.",
+                        "Plug the phone or the tablet in by USB (with USB debugging on). For now, this works over the cable only.",
                     )
                     .into(),
                 ),
@@ -2593,7 +2593,7 @@ impl Arrange {
                 Horizontal::Left,
             );
             let hint = if t.serial.is_none() {
-                tr("Ligue no cabo uma vez", "Plug it in once")
+                tr("Por enquanto, só no cabo", "Cable only for now")
             } else {
                 tr("Arraste até uma borda", "Drag it to an edge")
             };

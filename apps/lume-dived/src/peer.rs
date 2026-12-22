@@ -31,9 +31,14 @@ impl Peer {
             return Self::Model;
         }
         match (exe_of(pid), own_exe()) {
-            (Some(exe), Some(own)) if exe == own.with_file_name("lume-dive") => Self::Hud,
+            (Some(exe), Some(own)) => Self::by_name(&exe, &own),
             _ => Self::Other,
         }
+    }
+
+    /// Who the program `exe` is to the daemon `own`, once it is known that no model started it.
+    fn by_name(exe: &Path, own: &Path) -> Self {
+        if exe == own.with_file_name("lume-dive") { Self::Hud } else { Self::Other }
     }
 
     /// Why this peer may not ask for `req`, if it may not.
@@ -55,7 +60,7 @@ impl Peer {
             (Self::Model, _) => Some(NOT_FOR_MODELS),
             (
                 Self::Other,
-                R::UpdateConfig { .. } | R::SetMode { .. } | R::SetEngine { .. } | R::SetVoiceReply { .. },
+                R::UpdateConfig { .. } | R::SetControl { .. } | R::SetMode { .. } | R::SetEngine { .. } | R::SetVoiceReply { .. },
             ) => Some(ONLY_THE_HUD),
             _ => None,
         }
@@ -186,6 +191,37 @@ mod tests {
     }
 
     #[test]
+    fn nobody_turns_the_dive_on_by_passing_for_the_hud() {
+        let turn_on = ClientRequest::SetControl { on: true };
+        // by name: only the HUD installed next to the daemon
+        let own = Path::new("/opt/lume/lume-dived");
+        assert_eq!(Peer::by_name(Path::new("/opt/lume/lume-dive"), own).refusal(&turn_on), None);
+        // the last one but one is `lume-dived --mcp`, for the agents of the user
+        for exe in ["/tmp/lume-dive", "/opt/lume/bin/lume-dive", "/opt/lume/lume-dived", "/usr/bin/python3"] {
+            assert_eq!(Peer::by_name(Path::new(exe), own).refusal(&turn_on), Some(ONLY_THE_HUD), "{exe}");
+        }
+
+        // the very file of the HUD, but a model started it, or it left the daemon behind
+        let hud = own_exe().unwrap().with_file_name("lume-dive");
+        std::fs::copy("/bin/sh", &hud).unwrap();
+        for mark in [Some("7"), Some("none"), None] {
+            let mut run = std::process::Command::new(&hud);
+            run.args(["-c", "read wait"]).stdin(std::process::Stdio::piped());
+            if let Some(mark) = mark {
+                run.env(MARK, mark);
+            }
+            let mut run = run.spawn().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let (exe, peer) = (exe_of(run.id()), Peer::of(Some(run.id() as i32)));
+            let _ = run.kill();
+            let _ = run.wait();
+            assert_eq!(exe.as_ref(), Some(&hud), "it does look like the HUD");
+            assert_eq!(peer.refusal(&turn_on), Some(NOT_FOR_MODELS), "{mark:?}");
+        }
+        let _ = std::fs::remove_file(&hud);
+    }
+
+    #[test]
     fn what_a_model_starts_belongs_to_its_turn() {
         use std::io::{BufRead, BufReader};
         for (mark, turn) in [("42", Some(42)), ("none", None)] {
@@ -214,6 +250,8 @@ mod tests {
         assert_eq!(Peer::Hud.refusal(&settings), None);
         assert_eq!(Peer::Other.refusal(&settings), Some(ONLY_THE_HUD));
         for req in [
+            R::SetControl { on: true },
+            R::SetControl { on: false },
             R::SetMode { mode: DiveMode::Act },
             R::SetMode { mode: DiveMode::Guide },
             R::SetEngine { engine: DiveEngine::Claude },
@@ -225,6 +263,7 @@ mod tests {
         assert_eq!(Peer::Other.refusal(&ask), None, "the command line still asks");
         for req in [
             settings,
+            R::SetControl { on: true },
             R::Subscribe,
             R::GetConfig,
             R::SetMode { mode: DiveMode::Act },

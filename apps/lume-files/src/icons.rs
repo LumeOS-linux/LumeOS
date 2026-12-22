@@ -39,6 +39,10 @@ struct Pace {
 
 static PACED: Mutex<Pace> = Mutex::new(Pace { left: PACE, behind: false });
 
+/// The tests that build views, or count on the pace, take turns.
+#[cfg(test)]
+pub static PACE_TURN: Mutex<()> = Mutex::new(());
+
 /// Before a view draws its items; `zooming`: their size is changing.
 pub fn begin_view(zooming: bool) {
     let left = if zooming { Duration::ZERO } else { PACE };
@@ -555,6 +559,7 @@ mod tests {
 
     #[test]
     fn a_zoom_decodes_a_thumbnail_once_and_waits_for_the_zoom_to_settle() {
+        let _turn = PACE_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let file = std::env::temp_dir().join(format!("lume-files-zoom-{}.png", std::process::id()));
         let mut image = Pixmap::new(128, 64).unwrap();
         image.fill(tiny_skia::Color::from_rgba8(10, 200, 10, 255));

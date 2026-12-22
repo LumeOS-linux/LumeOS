@@ -51,8 +51,11 @@ static TOS: libc::c_int = 0xb8;
 
 #[derive(Clone)]
 pub struct Options {
-    /// The pairing token; without one nothing listens.
-    pub token: Option<String>,
+    /// What only this desktop and the device know. Without it nothing listens and nobody is told
+    /// where to dial. Never the pairing token: the relay has that one too, and whoever has it
+    /// could be the desktop to the device, from anywhere. Nothing makes this key yet, so for now
+    /// Universal Control goes over the cable only.
+    pub pair_key: Option<String>,
     pub port: u16,
     /// Only this address, whatever the network (`LUME_UNIVERSAL_NET_BIND`; test benches).
     pub bind: Option<IpAddr>,
@@ -68,7 +71,7 @@ pub struct Options {
 impl std::fmt::Debug for Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Options")
-            .field("paired", &self.token.is_some())
+            .field("pair_key", &self.pair_key.is_some())
             .field("port", &self.port)
             .field("bind", &self.bind)
             .field("announce", &self.announce)
@@ -81,7 +84,7 @@ impl Options {
     pub fn from_env() -> Self {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         Self {
-            token: None,
+            pair_key: None,
             port: var("LUME_UNIVERSAL_NET_PORT").and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_PORT),
             bind: var("LUME_UNIVERSAL_NET_BIND").and_then(|v| v.parse().ok()),
             announce: var("LUME_UNIVERSAL_NET_ANNOUNCE").and_then(|v| v.parse().ok()),
@@ -105,12 +108,12 @@ pub enum Event {
 
 /// Listens for the devices named on `peers`, until every receiver of `events` is gone.
 pub async fn serve(opts: Options, mut peers: watch::Receiver<BTreeSet<String>>, events: mpsc::Sender<Event>) {
-    let Some(token) = opts.token.clone().filter(|t| !t.is_empty()) else {
-        info!("not paired: Universal Control only over the cable");
+    let Some(key) = opts.pair_key.clone().filter(|k| !k.is_empty()) else {
+        info!("no key shared with a device: Universal Control only over the cable");
         return;
     };
     let shared = Arc::new(Shared {
-        token,
+        key,
         peers: peers.clone(),
         events: events.clone(),
         pending: Semaphore::new(MAX_PENDING),
@@ -289,7 +292,7 @@ async fn watch_network(tx: mpsc::Sender<()>) {
 }
 
 struct Shared {
-    token: String,
+    key: String,
     peers: watch::Receiver<BTreeSet<String>>,
     events: mpsc::Sender<Event>,
     pending: Semaphore,
@@ -324,7 +327,7 @@ async fn connection(mut s: TcpStream, addr: SocketAddr, shared: &Shared) -> Resu
     let keys_of = async {
         let _slot = shared.pending.try_acquire().map_err(|_| "too many at once".to_string())?;
         let wanted = |who: &channel::Hello| shared.peers.borrow().contains(&who.device_id);
-        tokio::time::timeout(HANDSHAKE_WAIT, channel::accept(&mut s, &shared.token, wanted))
+        tokio::time::timeout(HANDSHAKE_WAIT, channel::accept(&mut s, &shared.key, wanted))
             .await
             .map_err(|_| "handshake not done in time".to_string())?
             .map_err(|e| e.to_string())
@@ -535,7 +538,7 @@ mod tests {
         let (peers, prx) = watch::channel(BTreeSet::from(["phone".to_string()]));
         let (etx, events) = mpsc::channel(16);
         let opts = Options {
-            token: Some(token.into()),
+            pair_key: Some(token.into()),
             port,
             bind: Some("127.0.0.1".parse().unwrap()),
             announce: None,
@@ -586,6 +589,21 @@ mod tests {
         // The same record again: the connection ends.
         w.write_all(&out).await.unwrap();
         assert!(matches!(b.event().await, Event::Down { id: i, .. } if i == id));
+    }
+
+    /// As `lumed` starts it: nothing listens, and no device is told anything.
+    #[tokio::test]
+    async fn without_a_key_of_their_own_nothing_listens() {
+        assert!(Options::from_env().pair_key.is_none());
+        for pair_key in [None, Some(String::new())] {
+            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let (_peers, prx) = watch::channel(BTreeSet::from(["phone".to_string()]));
+            let (etx, _events) = mpsc::channel(16);
+            let bind = Some("127.0.0.1".parse().unwrap());
+            let opts = Options { pair_key, port, bind, ..Options::from_env() };
+            tokio::time::timeout(Duration::from_secs(1), serve(opts, prx, etx)).await.expect("over at once");
+            assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+        }
     }
 
     #[tokio::test]

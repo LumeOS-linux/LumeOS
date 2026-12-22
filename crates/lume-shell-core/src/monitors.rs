@@ -1289,10 +1289,35 @@ pub fn specs_to_wm_outputs(current: &[Monitor], specs: &[Spec]) -> Vec<lume_wm::
         .collect()
 }
 
+/// Asks for the refresh rates `live` advertises instead of the ones of the mode strings, which
+/// are rounded to two decimals: `60.00Hz` may be 60003 mHz, and no output has 60000 then.
+fn use_exact_refresh(outputs: &mut [lume_wm::protocol::WmOutputSpec], live: &[lume_wm::WmOutput]) {
+    let shown = |mhz: u32| format!("{:.2}", f64::from(mhz) / 1000.0);
+    for spec in outputs {
+        let Some(output) = live.iter().find(|o| o.name == spec.name) else { continue };
+        let current = (output.refresh_hz * 1000.0).round() as u32;
+        let exact = output
+            .modes
+            .iter()
+            .filter(|m| m.width == spec.width && m.height == spec.height)
+            .map(|m| m.refresh_mhz)
+            .filter(|&mhz| shown(mhz) == shown(spec.refresh_mhz))
+            // Of two that read the same, the one in use.
+            .min_by_key(|mhz| (mhz.abs_diff(current), mhz.abs_diff(spec.refresh_mhz)));
+        if let Some(exact) = exact {
+            spec.refresh_mhz = exact;
+        }
+    }
+}
+
 async fn apply_with_current(current: &[Monitor], specs: Vec<Spec>, persist: bool) -> Result<(), String> {
     let specs = pack_specs(current, specs);
     if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp {
-        let outputs = specs_to_wm_outputs(current, &specs);
+        let mut outputs = specs_to_wm_outputs(current, &specs);
+        match lume_wm::lume_comp::snapshot().await {
+            Ok(state) => use_exact_refresh(&mut outputs, &state.outputs),
+            Err(err) => log::warn!("monitors: applying rounded refresh rates: {err}"),
+        }
         lume_wm::lume_comp::send_action(lume_wm::WmAction::SetOutputs { outputs })
             .await
             .map_err(|e| format!("lume-comp set_outputs failed: {e}"))?;
@@ -2230,6 +2255,46 @@ mod tests {
         assert_eq!(homes.get("DP-1"), Some(&(0, 0)));
         assert_eq!(homes.get("eDP-1"), Some(&(2560, 0)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rounded_refresh_rates_are_applied_exactly() {
+        let mode = |refresh_mhz| lume_wm::WmOutputMode { width: 1920, height: 1200, refresh_mhz };
+        let wm = lume_wm::WmState {
+            compositor: "lume-comp".into(),
+            outputs: vec![lume_wm::WmOutput {
+                id: 0,
+                name: "eDP-1".into(),
+                make: String::new(),
+                model: String::new(),
+                serial: String::new(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1200,
+                refresh_hz: 60.003,
+                scale: 1.0,
+                transform: 0,
+                focused: true,
+                active_workspace: 1,
+                modes: vec![mode(60_003), mode(59_940), mode(48_002)],
+            }],
+            ..Default::default()
+        };
+        let current = monitors_from_wm(&wm);
+        // What is shown stays rounded.
+        let shown = ["1920x1200@60.00Hz", "1920x1200@59.94Hz", "1920x1200@48.00Hz"];
+        assert_eq!(current[0].modes, shown);
+
+        let ask = |mode: &str| {
+            let specs = [Spec { mode: mode.into(), ..current[0].to_spec() }];
+            let mut outputs = specs_to_wm_outputs(&current, &specs);
+            use_exact_refresh(&mut outputs, &wm.outputs);
+            outputs[0].refresh_mhz
+        };
+        assert_eq!(shown.map(ask), [60_003, 59_940, 48_002]);
+        // One it doesn't have is up to the compositor.
+        assert_eq!(ask("1920x1200@75.00Hz"), 75_000);
     }
 
     #[test]

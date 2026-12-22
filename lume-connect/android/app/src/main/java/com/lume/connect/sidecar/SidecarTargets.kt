@@ -1,5 +1,6 @@
 package com.lume.connect.sidecar
 
+import com.lume.connect.connection.HomeAddress
 import java.net.URI
 
 /**
@@ -51,6 +52,9 @@ object SidecarTargets {
         val asked = askedHosts.orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
         val given = givenToken?.trim().orEmpty()
         if (given.isNotEmpty()) {
+            // Its own token proves nothing of who asks: never out of the home network.
+            val out = asked.filter { it != USB_HOST && HomeAddress.of(it, tailnet = true) == null }
+            if (out.isNotEmpty()) return Plan.Refuse("Endereço fora da rede de casa recusado: ${out.joinToString()}")
             return Plan.Go(asked.ifEmpty { known }, askedPort ?: SidecarProtocol.DEFAULT_PORT, given)
         }
         val token = storedToken.trim()

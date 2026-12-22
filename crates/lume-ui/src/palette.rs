@@ -898,6 +898,31 @@ pub const ACCENT_TEXT_CONTRAST: f64 = 3.0;
 pub const GLASS_DARK_Y: f64 = 0.06;
 pub const GLASS_LIGHT_Y: f64 = 0.512;
 
+/// The least contrast (WCAG, 1 to 21) a label keeps on an accent fill (a
+/// button's): under it, it no longer reads. 2.5 is under white's on every
+/// factory swatch (the least, #FF7043, 2.74) and on the obsidian island's
+/// coral (2.79), which keep their white; a light accent (#FFD60A, 1.41) is
+/// over it with the dark text (11.9).
+pub const ON_ACCENT_CONTRAST: f64 = 2.5;
+
+/// WCAG's contrast between two colours, their alphas aside: 1 to 21.
+pub fn contrast(a: Color, b: Color) -> f64 {
+    let y = |c: Color| luminance([c.r, c.g, c.b].map(|v| decode(f64::from(v))));
+    let (a, b) = (y(a), y(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// What is written on an `accent` fill: white, as ever, unless it falls
+/// under [`ON_ACCENT_CONTRAST`] there and the light theme's dark text reads
+/// better (a light accent). The other side of [`accent_text`], the accent
+/// written with: each leaves a colour that reads as it is. Only the island
+/// and its pill take it for now; [`Palette::fg_on_accent`] stays white, as
+/// it is also what is written on the danger red and on dark toolbars.
+pub fn on_accent(accent: Color) -> Color {
+    let white = contrast(Color::WHITE, accent);
+    if white < ON_ACCENT_CONTRAST && contrast(LIGHT_FG, accent) > white { LIGHT_FG } else { Color::WHITE }
+}
+
 /// `accent` as the colour of text (a «Scan», a link) on the popups' glass,
 /// the dark tone's (`dark`) or the light one's: its hue and its chroma in
 /// OKLCH, its lightness raised (dark) or lowered (light) as far as it takes
@@ -1385,6 +1410,31 @@ mod popup_material {
             assert_eq!(light.bg, Color::from_rgba(246.0 / 255.0, 246.0 / 255.0, 246.0 / 255.0, 0.335));
             let dark = PopupSurface::new(true, shell, true).under_material(Some(0.335));
             assert_eq!(dark.bg, Color::from_rgba(34.0 / 255.0, 34.0 / 255.0, 34.0 / 255.0, 0.335));
+        }
+    }
+
+    /// White stays on every factory swatch and on the obsidian coral; a light
+    /// accent takes the dark text, which reads. The palettes' fg_on_accent is
+    /// not this rule: it stays white, whatever the accent (it is written on
+    /// the danger red and on dark toolbars too).
+    #[test]
+    fn what_is_written_on_the_accent_reads_and_white_stays_where_it_did() {
+        let hex = |h: u32| Color::from_rgb8((h >> 16) as u8, (h >> 8) as u8, h as u8);
+        let factory = [0x0088FF, 0x3E86BE, 0x009688, 0x4CAF50, 0xFF7043, 0xE53935, 0xE91E63, 0x7E57C2, 0x607D8B];
+        for h in factory.into_iter().chain([0xFF6B63, 0x077EE4, 0x4A2C82, 0x000000]) {
+            assert_eq!(on_accent(hex(h)), Color::WHITE, "#{h:06X}");
+        }
+        for h in [0xFFD60A, 0xFFEB3B, 0x5AC8FA, 0xFFFFFF] {
+            let ink = on_accent(hex(h));
+            assert_eq!(ink, LIGHT_FG, "#{h:06X}");
+            assert!(contrast(ink, hex(h)) >= ON_ACCENT_CONTRAST, "#{h:06X}");
+        }
+        assert!((contrast(Color::WHITE, Color::BLACK) - 21.0).abs() < 1e-3);
+        assert!((contrast(Color::WHITE, hex(0xFF7043)) - 2.74).abs() < 0.01);
+        for dark in [false, true] {
+            for h in [0xFFD60A, 0x077EE4, 0xFFFFFF] {
+                assert_eq!(Palette::new(dark, hex(h), 1.0).fg_on_accent, Color::WHITE, "#{h:06X}");
+            }
         }
     }
 }

@@ -3,35 +3,69 @@
 //! syntax highlighting, load and save) plus what the header and the tab
 //! strip show, recomputed by `refresh` after every change, never in `view`.
 
+use std::fs::Metadata;
+use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use cosmic_edit::Config;
-use cosmic_edit::tab::EditorTab;
-use cosmic_text::Edit;
+use cosmic_edit::tab::{EditorTab, Save};
+use cosmic_edit::write::{self, Refusal, refusal};
+use cosmic_text::{Edit, LineEnding};
+use serde::{Deserialize, Serialize};
 
 /// Last-seen file metadata on disk, used to tell our own saves apart from
 /// external edits without re-reading the file on every inotify event.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DiskStamp {
-    modified: Option<SystemTime>,
+    /// Seconds and nanoseconds since 1970, below zero before it.
+    modified: (i64, i64),
     len: u64,
-    #[cfg(unix)]
+    /// Not kept in the session: some file systems give another one on each mount.
+    #[serde(skip)]
     ino: u64,
+}
+
+impl From<&Metadata> for DiskStamp {
+    fn from(meta: &Metadata) -> Self {
+        Self { modified: (meta.mtime(), meta.mtime_nsec()), len: meta.len(), ino: meta.ino() }
+    }
+}
+
+/// A save under way, and what was asked for meanwhile.
+#[derive(Debug, Default)]
+pub struct Saving {
+    /// Where to: the file of the tab, if it goes well.
+    pub path: PathBuf,
+    /// To be saved next: the text as it was when that was asked for.
+    pub next: Option<Save>,
+    /// To close the tab once it is saved.
+    pub close: bool,
+}
+
+/// What became of a text to be saved: where it is, and as what.
+pub type Written = Result<(PathBuf, DiskStamp), Arc<io::Error>>;
+
+/// Takes as long as the disk, or who types a password, does.
+pub fn write(save: &Save) -> Written {
+    save.write().map(|(path, meta)| (path, DiskStamp::from(&meta))).map_err(Arc::new)
 }
 
 impl DiskStamp {
     pub fn read(path: &Path) -> Option<Self> {
-        let meta = std::fs::metadata(path).ok()?;
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Some(Self {
-            modified: meta.modified().ok(),
-            len: meta.len(),
-            #[cfg(unix)]
-            ino: meta.ino(),
-        })
+        std::fs::metadata(path).ok().as_ref().map(Self::from)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Whether the file is as it was when a session kept `kept`.
+    pub fn is_as_kept(&self, kept: &Self) -> bool {
+        (self.modified, self.len) == (kept.modified, kept.len)
     }
 }
 
@@ -50,18 +84,30 @@ pub struct Doc {
     pub draft_id: String,
     /// The file name, or "Untitled".
     pub title: String,
-    /// The tab strip's label: the title, with a dot when unsaved.
-    pub label: String,
     /// The folder, home as "~", for the header's subtitle.
     pub folder: String,
+    /// For the footer: the language the text is highlighted as, and how its
+    /// lines end.
+    pub language: String,
+    pub line_ending: &'static str,
     pub dirty: bool,
     /// Metadata recorded on open, save or reload, to ignore our own writes.
     pub disk_stamp: Option<DiskStamp>,
     /// True when the file changed on disk while this tab had unsaved edits.
     pub disk_changed: bool,
-    /// A cursor from the saved session, set on the tab's first frame: the
-    /// text box shapes once before it knows its width, and a cursor set
-    /// then scrolls the text sideways.
+    /// It changed to this, first at that time, and is read again once it stops
+    /// changing (`watch.rs`).
+    pub settling: Option<(DiskStamp, Instant)>,
+    /// Saving was asked for with the file changed on disk: nothing is written
+    /// until the notice is told to.
+    pub save_over: bool,
+    /// Its text is being written.
+    pub saving: Option<Saving>,
+    /// A copy of what the file had, of a save that was cut half way.
+    pub kept: Option<PathBuf>,
+    /// A cursor from the saved session, set once the tab was drawn: only then
+    /// is it known what the window holds, and the frame it asks for goes on
+    /// with the highlighting of what is above.
     pub pending_cursor: Option<cosmic_text::Cursor>,
 }
 
@@ -71,51 +117,161 @@ impl Doc {
             tab: EditorTab::new(config),
             draft_id: next_draft_id(),
             title: String::new(),
-            label: String::new(),
             folder: String::new(),
+            language: String::new(),
+            line_ending: "LF",
             dirty: false,
             disk_stamp: None,
             disk_changed: false,
+            settling: None,
+            save_over: false,
+            saving: None,
+            kept: None,
             pending_cursor: None,
         };
         doc.refresh();
         doc
     }
 
-    pub fn open(config: &Config, path: PathBuf) -> Self {
+    /// A file that is not there yet is a new one of that name.
+    pub fn open(config: &Config, path: PathBuf) -> io::Result<Self> {
         let mut doc = Doc::new(config);
-        doc.tab.open(path);
-        doc.disk_stamp = doc.path().and_then(DiskStamp::read);
+        // Looked at first: changed while it is read, it is not as it was.
+        let stamp = DiskStamp::read(&path);
+        doc.kept = write::kept(&path);
+        let near = path.clone();
+        std::thread::spawn(move || write::tidy(&near));
+        if let Err(e) = doc.tab.open(path.clone()) {
+            // Cut within a letter, maybe: the copy is shown in its place then.
+            let copy = doc.kept.as_ref().filter(|_| e.kind() == io::ErrorKind::InvalidData);
+            let Some(text) = copy.and_then(|copy| std::fs::read_to_string(copy).ok()) else { return Err(e) };
+            doc.tab.show(&text);
+            doc.tab.editor.lock().unwrap().set_changed(true);
+            doc.tab.path_opt = Some(path);
+            doc.disk_changed = true;
+        }
+        doc.disk_stamp = stamp;
         doc.refresh();
-        doc
+        Ok(doc)
     }
 
-    /// Saves to `tab.path_opt`, updating the disk stamp if the write succeeded.
-    /// Returns true when the buffer is now clean.
-    pub fn save(&mut self) -> bool {
-        self.tab.save();
-        if !self.tab.changed() {
-            if let Some(path) = self.tab.path_opt.as_ref()
-                && let Ok(canon) = std::fs::canonicalize(path)
-            {
-                self.tab.path_opt = Some(canon);
-            }
-            self.disk_stamp = self.path().and_then(DiskStamp::read);
-            self.disk_changed = false;
-            true
-        } else {
-            false
+    /// Whether saving would write over what another program left in the file
+    /// since it was read, or told of; the notice asks then. The file itself
+    /// is looked at, as the watcher may not have said it yet.
+    pub fn asks_to_save(&mut self) -> bool {
+        if let Some(stamp) = self.path().and_then(DiskStamp::read)
+            && self.disk_stamp != Some(stamp)
+        {
+            self.disk_stamp = Some(stamp);
+            self.disk_changed = true;
+            self.settling = None;
         }
+        self.save_over = self.disk_changed;
+        self.save_over
     }
 
-    /// Reloads from disk (preserving cursor and scroll) and clears the disk notice.
-    pub fn reload(&mut self) {
-        self.tab.reload();
-        if let Some(path) = self.tab.path_opt.as_deref() {
-            self.disk_stamp = DiskStamp::read(path);
-        }
+    /// The text here is the one to keep: the notice goes.
+    pub fn ignore_disk(&mut self) {
+        self.settling = None;
         self.disk_changed = false;
+        self.save_over = false;
+    }
+
+    /// Takes the text to be saved, to `to` or to the file of the tab. It is
+    /// written elsewhere, and [`Self::end_save`] is to be told how that went;
+    /// until then the file is not looked at.
+    /// None if one is under way: this one is next then, and the last asked for
+    /// is the one that counts.
+    pub fn begin_save(&mut self, to: Option<PathBuf>) -> Option<Save> {
+        let path = match &self.saving {
+            Some(saving) => Some(saving.next.as_ref().map_or(&saving.path, |next| &next.path).clone()),
+            None => self.path().map(Path::to_path_buf),
+        };
+        let save = self.tab.to_save(to.or(path).unwrap_or_default());
+        if let Some(saving) = &mut self.saving {
+            saving.next = Some(save);
+            return None;
+        }
+        self.settling = None;
+        self.saving = Some(Saving { path: save.path.clone(), ..Saving::default() });
+        Some(save)
+    }
+
+    /// What was saved is the file of this tab from then on; on an error it
+    /// stays with the one it had.
+    pub fn end_save(&mut self, save: &Save, done: Written) -> Result<(), Arc<io::Error>> {
+        self.saving = None;
+        match done {
+            Ok((path, stamp)) => {
+                self.tab.saved(save);
+                self.tab.path_opt = Some(path);
+                self.disk_stamp = Some(stamp);
+                self.disk_changed = false;
+                self.save_over = false;
+                Ok(())
+            }
+            Err(e) if self.path() != Some(save.path.as_path()) => Err(e),
+            Err(e) => {
+                let now = self.path().and_then(DiskStamp::read);
+                match refusal(&e) {
+                    Some(Refusal::Changed) => {
+                        self.asks_to_save();
+                    }
+                    // What is here is all there is of it: not to be taken for
+                    // saved, nor read again over.
+                    kept if now.is_none() && self.disk_stamp.is_some() || matches!(kept, Some(Refusal::Kept(_))) => {
+                        self.disk_stamp = now;
+                        self.tab.editor.lock().unwrap().set_changed(true);
+                    }
+                    _ => {}
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Both at once, waiting for the disk.
+    #[cfg(test)]
+    pub fn save(&mut self) -> Result<(), Arc<io::Error>> {
+        let save = self.begin_save(None).unwrap();
+        self.end_save(&save, write(&save))
+    }
+
+    #[cfg(test)]
+    pub fn save_as(&mut self, path: PathBuf) -> Result<(), Arc<io::Error>> {
+        let save = self.begin_save(Some(path)).unwrap();
+        self.end_save(&save, write(&save))
+    }
+
+    /// Reloads from disk (preserving cursor and scroll) and clears the disk
+    /// notice; it is given instead when what is there now cannot be read, as
+    /// saving would write over it.
+    pub fn reload(&mut self) -> io::Result<()> {
+        // Looked at first: changed while it is read, it is not as it was.
+        self.disk_stamp = self.path().and_then(DiskStamp::read);
+        let done = self.tab.reload();
+        self.reloaded(done)
+    }
+
+    /// The same, unless the file is not `seen` any more once it was read:
+    /// then nothing is done, and it says so with None.
+    pub fn reload_whole(&mut self, seen: DiskStamp) -> Option<io::Result<()>> {
+        let path = self.path()?;
+        let text = std::fs::read_to_string(path);
+        if DiskStamp::read(path) != Some(seen) {
+            return None;
+        }
+        self.disk_stamp = Some(seen);
+        let done = text.map(|text| self.tab.show(&text));
+        Some(self.reloaded(done))
+    }
+
+    fn reloaded(&mut self, done: io::Result<()>) -> io::Result<()> {
+        self.settling = None;
+        self.disk_changed = done.is_err();
+        self.save_over = false;
         self.tab.editor.lock().unwrap().set_redraw(true);
+        done
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -130,16 +286,43 @@ impl Doc {
     /// Full buffer contents, exactly what `EditorTab::save` writes to disk
     /// (with the implicit final newline).
     pub fn text(&self) -> String {
-        cosmic_edit::tab::editor_text(&self.tab.editor.lock().unwrap())
+        cosmic_edit::tab::editor_text(&self.tab.editor.lock().unwrap(), self.tab.last_ending)
+    }
+
+    /// Prose: no line numbers, no current line, wider margins.
+    pub fn is_text(&self) -> bool {
+        self.language == "Plain Text"
+    }
+
+    /// The caret's line and column, counted from 1, the column in characters.
+    pub fn position(&self) -> (usize, usize) {
+        let editor = self.tab.editor.lock().unwrap();
+        let cursor = editor.cursor();
+        let before = editor.with_buffer(|buffer| {
+            let text = buffer.lines.get(cursor.line).map_or("", |line| line.text());
+            text.char_indices().take_while(|&(i, _)| i < cursor.index).count()
+        });
+        (cursor.line + 1, before + 1)
     }
 
     pub fn refresh(&mut self) {
         self.dirty = self.tab.changed();
+        {
+            let editor = self.tab.editor.lock().unwrap();
+            if self.language != editor.syntax_name() {
+                self.language = editor.syntax_name().to_string();
+            }
+            self.line_ending = match editor.new_line() {
+                LineEnding::CrLf => "CRLF",
+                LineEnding::Cr => "CR",
+                LineEnding::LfCr => "LFCR",
+                LineEnding::Lf | LineEnding::None => "LF",
+            };
+        }
         self.title = match self.path().and_then(|p| p.file_name()) {
             Some(name) => name.to_string_lossy().into_owned(),
             None => "Untitled".to_string(),
         };
-        self.label = if self.dirty { format!("\u{2022} {}", self.title) } else { self.title.clone() };
         self.folder = self.path().and_then(Path::parent).map(tilde).unwrap_or_default();
     }
 }
@@ -177,13 +360,13 @@ mod tests {
         let config = Config::default();
         let (dir, path) = temp_file("undo-reload", "first\nsecond\n");
 
-        let mut doc = Doc::open(&config, path.clone());
+        let mut doc = Doc::open(&config, path.clone()).unwrap();
         assert!(!doc.dirty);
         assert!(!close::State::default().request_tab(std::slice::from_ref(&doc), 0));
 
         // External write on disk followed by reload updates the buffer cleanly.
         std::fs::write(&path, "first\nupdated\n").unwrap();
-        doc.reload();
+        doc.reload().unwrap();
         doc.refresh();
         assert_eq!(doc.text(), "first\nupdated\n");
         assert!(!doc.dirty);
@@ -218,12 +401,12 @@ mod tests {
         }
         doc.refresh();
         assert!(doc.dirty);
-        assert!(doc.save());
+        doc.save().unwrap();
         doc.refresh();
         assert!(!doc.dirty);
 
         std::fs::write(&path, "disk-v3\n").unwrap();
-        doc.reload();
+        doc.reload().unwrap();
         doc.refresh();
         assert_eq!(doc.text(), "disk-v3\n");
         assert!(!doc.dirty);
@@ -243,9 +426,9 @@ mod tests {
         let config = Config::default();
         let (dir, path) = temp_file("clean-pivot", "hello\n");
 
-        let mut doc = Doc::open(&config, path.clone());
+        let mut doc = Doc::open(&config, path.clone()).unwrap();
         // Reloading unchanged content calls save_point() while commands is empty.
-        doc.reload();
+        doc.reload().unwrap();
         doc.refresh();
         assert!(!doc.dirty);
 
@@ -282,13 +465,13 @@ mod tests {
         assert!(base_len >= 90_000);
 
         let (dir, path) = temp_file("reload-diff", &base_text);
-        let mut doc = Doc::open(&config, path.clone());
+        let mut doc = Doc::open(&config, path.clone()).unwrap();
         let mut versions = vec![base_text];
 
         let mut apply_version = |doc: &mut Doc, lines: &[String]| {
             let next: String = lines.concat();
             std::fs::write(&path, &next).unwrap();
-            doc.reload();
+            doc.reload().unwrap();
             doc.refresh();
             assert_eq!(doc.text(), next);
             assert!(!doc.dirty);
@@ -356,13 +539,13 @@ mod tests {
         // Also test shrinking all the way to empty and growing back from empty.
         let non_empty_before_clear = doc.text();
         std::fs::write(&path, "").unwrap();
-        doc.reload();
+        doc.reload().unwrap();
         doc.refresh();
         assert_eq!(doc.text(), "");
         assert!(!doc.dirty);
 
         std::fs::write(&path, "reborn\nline2\n").unwrap();
-        doc.reload();
+        doc.reload().unwrap();
         doc.refresh();
         assert_eq!(doc.text(), "reborn\nline2\n");
         assert!(!doc.dirty);
@@ -425,7 +608,7 @@ mod tests {
         let rust_code: String = (0..1_000).map(|i| format!("fn f_{i}() {{ let x = {i}; }}\n")).collect();
         std::fs::write(&path, &rust_code).unwrap();
 
-        let doc = Doc::open(&config, path);
+        let doc = Doc::open(&config, path).unwrap();
         let mut editor = doc.tab.editor.lock().unwrap();
         let mut font_system = font_system().write().unwrap();
 
@@ -454,5 +637,231 @@ mod tests {
         drop(font_system);
         drop(editor);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_text_of_crlf_lines_stays_one_and_a_mixed_one_is_as_it_was() {
+        use crate::lines;
+        use cosmic::iced::advanced::graphics::text::font_system;
+        use cosmic_edit::tab::editor_text;
+        use cosmic_text::Action;
+        cosmic_edit::init();
+        let dir = std::env::temp_dir().join(format!("lume-edit-crlf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        let open = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            Doc::open(&Config::default(), path.clone()).unwrap()
+        };
+        let text = |doc: &Doc| editor_text(&doc.tab.editor.lock().unwrap(), doc.tab.last_ending);
+        let enter = |doc: &Doc| {
+            let (mut editor, mut fonts) = (doc.tab.editor.lock().unwrap(), font_system().write().unwrap());
+            editor.start_change();
+            editor.action(fonts.raw(), Action::Enter);
+            editor.finish_change();
+        };
+        let undo = |doc: &Doc| {
+            doc.tab.editor.lock().unwrap().undo();
+        };
+
+        // One line says it too.
+        let doc = open("ola\r\n");
+        assert_eq!((doc.line_ending, text(&doc).as_str()), ("CRLF", "ola\r\n"));
+        enter(&doc);
+        assert_eq!(text(&doc), "\r\nola\r\n");
+        undo(&doc);
+        assert_eq!(text(&doc), "ola\r\n");
+
+        let doc = open("a\r\nb\r\n");
+        assert!(lines::move_lines(&doc.tab, false));
+        assert_eq!(text(&doc), "b\r\na\r\n");
+        lines::duplicate(&doc.tab);
+        assert_eq!(text(&doc), "b\r\na\r\na\r\n");
+        doc.tab.editor.lock().unwrap().insert_string("x\ny", None);
+        assert_eq!(text(&doc).matches('\n').count(), text(&doc).matches("\r\n").count());
+
+        // Mixed: an undo, and the file read again, give back what was there.
+        let doc = open("a\r\nb\nc\n");
+        {
+            let mut editor = doc.tab.editor.lock().unwrap();
+            editor.start_change();
+            editor.delete_range(Cursor::new(1, 0), Cursor::new(2, 0));
+            editor.finish_change();
+        }
+        assert_eq!(text(&doc), "a\r\nc\n");
+        undo(&doc);
+        assert_eq!(text(&doc), "a\r\nb\nc\n");
+        let mut doc = open("a\r\nb\r\nc\r\n");
+        std::fs::write(&path, "a\r\nb\nc\r\n").unwrap();
+        doc.tab.reload().unwrap();
+        assert_eq!(text(&doc), "a\r\nb\nc\r\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_told_and_not_written_over() {
+        cosmic_edit::init();
+        let config = Config::default();
+        let (dir, path) = temp_file("latin1", "ol\u{e1}\n");
+        let latin1 = b"ol\xe1\n";
+
+        // Changed to that while open: the text stays, and the notice says so.
+        let mut doc = Doc::open(&config, path.clone()).unwrap();
+        std::fs::write(&path, latin1).unwrap();
+        let docs = std::slice::from_mut(&mut doc);
+        let wait = crate::watch::handle_changed(docs, std::slice::from_ref(&path), Instant::now()).pop().unwrap();
+        assert!(crate::watch::settle(docs, &wait, Instant::now()).is_none());
+        assert!(doc.disk_changed);
+        assert_eq!(doc.text(), "ol\u{e1}\n");
+        assert_eq!(doc.reload().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(doc.disk_changed);
+        assert!(doc.asks_to_save() && doc.save_over);
+        assert_eq!(std::fs::read(&path).unwrap(), latin1);
+        std::fs::write(&path, "ola\n").unwrap();
+        doc.reload().unwrap();
+        assert!(!doc.disk_changed && !doc.save_over);
+        // Nothing left to ask, until it changes again: the watcher need not
+        // have told, and closing the tab asks as well.
+        assert!(!doc.asks_to_save());
+        doc.tab.editor.lock().unwrap().insert_string("x", None);
+        doc.tab.editor.lock().unwrap().set_changed(true);
+        doc.refresh();
+        std::fs::write(&path, b"outro \xe1\n").unwrap();
+        let mut close = close::State::default();
+        let docs = std::slice::from_mut(&mut doc);
+        assert!(close.request_tab(docs, 0));
+        assert!(matches!(close.update(close::Msg::Save, docs, None), close::Outcome::UpdateTitle));
+        assert!(doc.save_over && doc.dirty);
+        assert_eq!(std::fs::read(&path).unwrap(), b"outro \xe1\n");
+        // Told to keep the text here, it is saved.
+        doc.ignore_disk();
+        assert!(!doc.asks_to_save());
+        doc.save().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"xola\n");
+        // Taken away, there is nothing to write over.
+        std::fs::remove_file(&path).unwrap();
+        assert!(!doc.asks_to_save());
+
+        std::fs::write(&path, latin1).unwrap();
+        assert_eq!(Doc::open(&config, path.clone()).err().unwrap().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), latin1);
+        assert_eq!(Doc::open(&config, dir.join("new.txt")).unwrap().path(), Some(dir.join("new.txt").as_path()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_was_not_saved_is_told_and_the_tab_keeps_its_file() {
+        cosmic_edit::init();
+        let config = Config::default();
+        let (dir, path) = temp_file("unsaved", "one\n");
+        // A folder is there, no folder is there: neither asks for a password.
+        for (to, kind) in [(dir.clone(), io::ErrorKind::IsADirectory), (dir.join("no/a.txt"), io::ErrorKind::NotFound)] {
+            // With nothing changed too: it was taken for saved then.
+            for typed in [false, true] {
+                let mut doc = Doc::open(&config, path.clone()).unwrap();
+                if typed {
+                    doc.tab.editor.lock().unwrap().insert_string("x", None);
+                    doc.tab.editor.lock().unwrap().set_changed(true);
+                }
+                doc.refresh();
+                let stamp = doc.disk_stamp;
+                assert_eq!(doc.save_as(to.clone()).unwrap_err().kind(), kind);
+                doc.refresh();
+                assert_eq!((doc.path(), doc.disk_stamp, doc.dirty), (Some(path.as_path()), stamp, typed));
+                assert_eq!(std::fs::read(&path).unwrap(), b"one\n");
+            }
+            let mut doc = Doc::new(&config);
+            assert!(doc.save_as(to).is_err());
+            assert_eq!(doc.path(), None);
+        }
+
+        // Saved elsewhere, that is its file.
+        let mut doc = Doc::open(&config, path.clone()).unwrap();
+        doc.save_as(dir.join("b.txt")).unwrap();
+        assert_eq!(doc.path(), Some(dir.join("b.txt").as_path()));
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"one\n");
+
+        // Its folder taken away: closing the tab with Save keeps it open.
+        std::fs::create_dir(dir.join("gone")).unwrap();
+        doc.save_as(dir.join("gone/c.txt")).unwrap();
+        std::fs::remove_dir_all(dir.join("gone")).unwrap();
+        doc.tab.editor.lock().unwrap().set_changed(true);
+        doc.refresh();
+        let mut close = close::State::default();
+        assert!(close.request_tab(std::slice::from_ref(&doc), 0));
+        let outcome = close.update(close::Msg::Save, std::slice::from_mut(&mut doc), None);
+        assert!(matches!(outcome, close::Outcome::Save(0)));
+        assert_eq!(doc.save().unwrap_err().kind(), io::ErrorKind::NotFound);
+        doc.refresh();
+        assert!(doc.dirty);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_is_done_while_it_is_saved_is_not_taken_for_saved() {
+        cosmic_edit::init();
+        let config = Config::default();
+        let (dir, path) = temp_file("meanwhile", "one\n");
+        let mut doc = Doc::open(&config, path.clone()).unwrap();
+        let mut close = close::State::default();
+        let type_in = |doc: &mut Doc, text: &str| {
+            let mut editor = doc.tab.editor.lock().unwrap();
+            editor.start_change();
+            editor.insert_string(text, None);
+            editor.finish_change();
+            drop(editor);
+            doc.refresh();
+        };
+        type_in(&mut doc, "a");
+        let save = doc.begin_save(None).unwrap();
+        type_in(&mut doc, "b");
+        let done = write(&save);
+        assert_eq!(std::fs::read(&path).unwrap(), b"aone\n");
+        // Its own writing is not another program's.
+        let now = Instant::now();
+        assert!(crate::watch::handle_changed(std::slice::from_mut(&mut doc), std::slice::from_ref(&path), now).is_empty());
+        assert!(!doc.disk_changed);
+        doc.end_save(&save, done).unwrap();
+        doc.refresh();
+        assert!(doc.dirty && !doc.asks_to_save());
+        assert!(close.request_tab(std::slice::from_ref(&doc), 0));
+        // Back to what was saved, it is as saved.
+        doc.tab.editor.lock().unwrap().undo();
+        doc.refresh();
+        assert!(!doc.dirty);
+
+        // Asked for again and again: each in its turn, with the text of then.
+        type_in(&mut doc, "1");
+        let first = doc.begin_save(None).unwrap();
+        type_in(&mut doc, "2");
+        assert!(doc.begin_save(None).is_none());
+        type_in(&mut doc, "3");
+        assert!(doc.begin_save(None).is_none());
+        type_in(&mut doc, "4");
+        let next = doc.saving.take().unwrap().next.unwrap();
+        assert!(!next.is(&first));
+        let done = write(&first);
+        doc.end_save(&first, done).unwrap();
+        doc.saving = Some(Saving::default());
+        let done = write(&next);
+        doc.end_save(&next, done).unwrap();
+        doc.refresh();
+        assert_eq!(std::fs::read(&path).unwrap(), b"a123one\n");
+        assert!(doc.dirty);
+        // While it is saved as another file, that is the one saved again.
+        let other = dir.join("other.txt");
+        doc.begin_save(Some(other.clone())).unwrap();
+        doc.begin_save(None);
+        assert_eq!(doc.saving.take().unwrap().next.unwrap().path, other);
+
+        // Another program was faster: nothing is written, and it asks.
+        type_in(&mut doc, "c");
+        let save = doc.begin_save(None).unwrap();
+        std::fs::write(&path, "theirs\n").unwrap();
+        let changed = Arc::new(io::Error::from(Refusal::Changed));
+        assert!(doc.end_save(&save, Err(changed)).is_err());
+        assert!(doc.save_over && doc.disk_changed);
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs\n");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
