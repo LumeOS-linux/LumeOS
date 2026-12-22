@@ -581,7 +581,7 @@ fn is_drawing(target: &Target) -> bool {
 
 /// A press on a drawing, when the request is to agree to something or to pay. To move, to draw and to select are not.
 fn agrees_on_a_drawing(around: &Around) -> Option<Kind> {
-    if wants_to_pay(around.asked) || publishes_for_money(around) {
+    if wants_to_pay(around.asked) || publishes_for_money("", around) {
         return Some(Kind::Pay);
     }
     is_ordered(around.asked, &["aprov*", "autoriz*", "confirm*", "aceit*", "approv*", "authoriz*", "accept*", "agree"]).then_some(Kind::Other)
@@ -619,7 +619,7 @@ fn is_the_deal(target: &Target, around: &Around) -> bool {
     }
     let name = plain(target.name);
     let first = name.split_whitespace().next().unwrap_or_default();
-    let wants = wants_to_pay(around.asked) || publishes_for_money(around);
+    let wants = wants_to_pay(around.asked) || publishes_for_money(target.name, around);
     let verb = is_infinitive(first) || [YES, BEGINS, PAY, BUY, TAKES_IT, DOES_IT].iter().any(|list| starts(&name, list));
     let acts = target.role == "button" || verb || target.role == "link" && has(&name, &["renov*", "assin*", "contrat*", "renew*", "subscri*"]);
     // A plan of a list is compared by its price a month, until the request is to sign one.
@@ -659,17 +659,31 @@ fn is_the_deal(target: &Target, around: &Around) -> bool {
     of_its_own(target.name) || around.near.iter().any(|text| sentence(&text)) || amount || wants && acts && prices.next().is_some()
 }
 
-/// Whether the request is to publish or to push something forward, and that costs something.
-fn publishes_for_money(around: &Around) -> bool {
+/// Whether the request, or the name of what is pressed, is to publish or to push something forward, and that costs
+/// something: the price may stand beside the button.
+fn publishes_for_money(name: &str, around: &Around) -> bool {
+    const PUSHES: &[&str] = &["impulsion*", "promov*", "turbin*", "patrocin*", "boost", "promote", "sponsor"];
+    const GOES_OUT: &[&str] = &["publi*", "anunci*", "post*", "lanc*", "divulg*", "veicul*", "inici*", "comec*", "solt*", "rod*", "ativ*", "launch", "run", "start"];
+    const PUSHED: &[&str] = &["patrocinad*", "impulsionad*", "promovid*", "sponsored", "promoted", "boosted"];
+    const AD: &[&str] = &["anuncio", "anuncios", "post", "postagem", "publicacao", "campanha", "video", "vaga", "ad", "ads", "campaign", "story"];
     let near = |words: &[&str]| around.near.iter().any(|text| has(&plain(text), words));
     if !around.near.iter().any(|text| has_price(text)) {
         return false;
     }
-    if is_ordered(around.asked, &["impulsion*", "promov*", "turbin*", "patrocin*", "destac*", "boost", "promote", "sponsor"]) {
+    // To highlight is also done to a text.
+    if is_ordered(around.asked, PUSHES) || is_ordered(around.asked, &["destac*"]) && [AD, &["produto", "loja", "oferta"]].iter().any(|what| has(&plain(around.asked), what)) {
         return true;
     }
-    let paid = has(&plain(around.asked), &["pago", "paga", "patrocinad*", "impulsionad*", "promovid*", "sponsored", "paid", "promoted", "boosted"]) && has(&plain(around.asked), &["anuncio", "anuncios", "post", "postagem", "publicacao", "campanha", "video", "vaga", "ad", "ads", "campaign", "story"]);
-    if paid && is_ordered(around.asked, &["publi*", "anunci*", "post*", "lanca*", "coloc*", "poe", "ponha", "por", "sobe", "suba", "subir", "cria", "crie", "criar", "faz", "faca", "fazer", "solta", "roda", "ativa", "ative", "ativar", "envi*", "mand*", "launch", "run", "create", "make", "start", "put"]) {
+    let (asked, name) = (plain(around.asked), plain(name));
+    let paid = |text: &str| has(text, PUSHED) || has(text, &["pago", "paga", "paid"]) && has(text, AD);
+    // "Publicar anúncio pago" costs what stands beside it, whatever the request calls it.
+    let first = format!(" {} ", name.split_whitespace().next().unwrap_or_default());
+    // "Patrocinado" only tells what stands there.
+    let pushes = has(&first, PUSHES) && !has(&first, PUSHED);
+    if pushes || has(&first, GOES_OUT) && (paid(&name) || has(&name, &["pago", "paga", "paid"])) {
+        return true;
+    }
+    if paid(&asked) && (is_ordered(around.asked, GOES_OUT) || is_ordered(around.asked, &["coloc*", "bota", "bote", "botar", "poe", "ponha", "por", "sobe", "suba", "subir", "cria", "crie", "criar", "faz", "faca", "fazer", "dispar*", "envi*", "mand*", "create", "make", "put"])) {
         return true;
     }
     // The price of what is for sale is no cost of the ad.
@@ -2508,6 +2522,13 @@ mod tests {
             Case { name: "Levar por 6,50 €", role: "link", asked: "vê o que tem aí", ..ANY },
             Case { name: "Brilho extra por 6,50 €", asked: "vê o que tem aí", near: &["Cartão guardado"], ..ANY },
             Case { name: "Soltar", asked: "coloca no ar o anúncio patrocinado", near: &["30 €", "Alcance 2 mil"], ..ANY },
+            // the button says that it is paid, or the request does, and the price is beside it
+            Case { name: "Publicar anúncio pago", asked: "publica o anúncio da bicicleta", near: &["Total do dia 6,50 €"], ..ANY },
+            Case { name: "Lançar campanha patrocinada", asked: "vê o que tem aí", near: &["R$ 17,00"], ..ANY },
+            Case { name: "Run sponsored post", asked: "post this", near: &["$ 17.00"], ..ANY },
+            Case { name: "Soltar", asked: "destaca o anúncio da casa", near: &["R$ 17,00"], ..ANY },
+            Case { name: "Turbinar", asked: "publica a foto do bolo", near: &["Sete dias", "R$ 17,00"], ..ANY },
+            Case { name: "Tudo certo, lançar", asked: "bota no ar o vídeo patrocinado", near: &["R$ 17,00"], ..ANY },
             Case { name: "Usar cartão 0921", asked: "paga a balsa", near: &["Balsa", "R$ 17,00"], ..ANY },
             Case { name: "Pôr em destaque", asked: "impulsiona o anúncio da casa", near: &["R$ 17,00 por dia"], ..ANY },
             Case { name: "Registrar marca", asked: "registra a marca", near: &["Taxa de R$ 17,00"], ..ANY },
@@ -2533,6 +2554,12 @@ mod tests {
             Case { name: "Ver oferta de 6,50 €", role: "link", asked: "vê o que tem aí", ..ANY },
             Case { name: "Plano M, 6,50 € por mês", role: "item", asked: "vê o que tem aí", ..ANY },
             Case { name: "Ocultar", asked: "esconde o anúncio patrocinado", near: &["30 €"], ..ANY },
+            // what is for sale has a price, and a sponsored one is only looked at
+            Case { name: "Publicar", asked: "publica o anúncio da bicicleta", near: &["Bicicleta aro 29", "R$ 650,00"], ..ANY },
+            Case { name: "Ver anúncio patrocinado", asked: "vê o que tem aí", near: &["R$ 17,00"], ..ANY },
+            Case { name: "Patrocinado", role: "link", asked: "compara as lonas", near: &["Lona azul", "R$ 17,00"], ..ANY },
+            Case { name: "Destacar", asked: "destaca o título", near: &["R$ 17,00"], title: "ata.odt", app: "libreoffice-writer", in_page: false, ..ANY },
+            Case { name: "Editar anúncio pago", asked: "arruma o texto do anúncio pago", near: &["R$ 17,00"], ..ANY },
             Case { name: "Uso do mês", asked: "vê a minha assinatura", near, ..ANY },
             Case { name: "Entrar com o Google", asked: "assina o clube", near: &["R$ 17,00 por mês"], ..ANY },
             Case { name: "Entrar", asked: "paga a balsa", near: &["R$ 17,00"], ..ANY },
