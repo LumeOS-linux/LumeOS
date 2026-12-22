@@ -122,6 +122,8 @@ pub struct Palette {
     /// is once the popups' material is on (settings.json
     /// `popup_transparency`, with Blur on). None: off, every popup as before.
     pub popup_opacity: Option<f32>,
+    /// What is pressed, dragged and typed in.
+    pub control: ControlColors,
     /// The popups' material, on the look of a popup ([`Palette::popup_look`])
     /// while it is on; None everywhere else.
     pub glass: Option<PopupGlass>,
@@ -194,6 +196,35 @@ impl PopupSurface {
         }
         self
     }
+}
+
+/// The controls' colours (`[palette.control]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ControlColors {
+    /// A raised control, top and bottom; under the pointer; pressed.
+    pub top: Color,
+    pub base: Color,
+    pub hover: Color,
+    pub pressed: Color,
+    /// The veil of what is sunken or under the pointer, and a stronger one.
+    pub fill: Color,
+    pub fill_2: Color,
+    /// The faintest ink.
+    pub ink_3: Color,
+    /// The shadow at its edge, and the wider one under it.
+    pub shadow: Color,
+    pub contact: Color,
+    /// The primary button's top, under the pointer and pressed; its base is
+    /// the accent.
+    pub accent_top: Color,
+    pub accent_hover: Color,
+    pub accent_pressed: Color,
+    /// What is written on the accent.
+    pub on_accent: Color,
+    /// The soft plates: chosen, danger, good news.
+    pub chosen: Color,
+    pub danger_soft: Color,
+    pub success_soft: Color,
 }
 
 /// The cards' colours: the CC panel's.
@@ -285,6 +316,8 @@ impl Palette {
             }
             Paint::Accent { scale: k, alpha } => with(scale(accent, k), alpha.unwrap_or(accent.a)),
         };
+        // LumeOS's own accent has a pair drawn for it.
+        let own = accent == plain(values.accent.get(dark));
         Palette {
             dark,
             accent,
@@ -334,6 +367,24 @@ impl Palette {
             row_veil: paint(values.row_veil),
             row_veil_pressed: paint(values.row_veil_pressed),
             popup_opacity: None,
+            control: ControlColors {
+                top: paint(values.control.top),
+                base: paint(values.control.base),
+                hover: paint(values.control.hover),
+                pressed: paint(values.control.pressed),
+                fill: paint(values.control.fill),
+                fill_2: paint(values.control.fill_2),
+                ink_3: paint(values.control.ink_3),
+                shadow: paint(values.control.shadow),
+                contact: paint(values.control.contact),
+                accent_top: paint(if own { values.control.own_top } else { values.control.accent_top }),
+                accent_hover: paint(if own { values.control.own_hover } else { values.control.accent_hover }),
+                accent_pressed: paint(values.control.accent_pressed),
+                on_accent: written_on(accent, paint(values.control.on_accent)),
+                chosen: paint(values.control.chosen),
+                danger_soft: paint(values.control.danger_soft),
+                success_soft: paint(values.control.success_soft),
+            },
             glass: None,
             tokens: 0,
         }
@@ -544,7 +595,8 @@ fn white(a: f32) -> Color {
     ink(Color::WHITE, a)
 }
 
-fn shadow(y: f32, blur: f32, color: Color) -> Shadow {
+/// A shadow straight under what casts it.
+pub(crate) fn shadow(y: f32, blur: f32, color: Color) -> Shadow {
     Shadow { color, offset: Vector::new(0.0, y), blur_radius: blur }
 }
 
@@ -900,6 +952,12 @@ pub fn on_accent(accent: Color) -> Color {
     if white < ON_ACCENT_CONTRAST && contrast(ink, accent) > white { ink } else { Color::WHITE }
 }
 
+/// `ink`, the token's, on an `accent` fill while it reads there (4.5:1);
+/// else what [`on_accent`] says of an accent the user picked.
+fn written_on(accent: Color, ink: Color) -> Color {
+    if contrast(ink, accent) >= 4.5 { ink } else { on_accent(accent) }
+}
+
 /// `accent` as the colour of text (a «Scan», a link) on the popups' glass,
 /// the dark tone's (`dark`) or the light one's: its hue and its chroma in
 /// OKLCH, its lightness raised (dark) or lowered (light) as far as it takes
@@ -1055,6 +1113,18 @@ impl Palette {
         p.button = g.bubble.fill[1];
         p.button_hover = g.bubble.fill[0];
         p.button_pressed = g.bubble.fill[2];
+        p.control = ControlColors {
+            top: p.button,
+            base: p.button,
+            hover: p.button_hover,
+            pressed: p.button_pressed,
+            fill: g.hover,
+            fill_2: g.pressed,
+            ink_3: g.fg_subtle,
+            danger_soft: p.button,
+            success_soft: p.button,
+            ..p.control
+        };
         p.chevron = g.disc.fill[1];
         p.chevron_pressed = g.disc.fill[2];
         p.track_filled = Color::WHITE;

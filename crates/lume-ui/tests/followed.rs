@@ -20,10 +20,10 @@ fn the_popups_of_the_glass_material_keep_what_the_log_says() {
     let looks = |tuning: &str| {
         let set = tried(tuning).unwrap_or_else(|e| panic!("{tuning}: {e}")).set;
         // Everything a popup draws, on both tones, the card's frame too.
-        [true, false].map(|dark| {
-            // Without a choice in Settings.
+        [(true, false), (false, false), (true, true), (false, true)].map(|(dark, chosen)| {
+            // Without a choice in Settings, and with one.
             let lume_tokens::Paint::Color { opaque: a, .. } = set.palette.accent.get(dark) else { panic!() };
-            let accent = Color::from_rgb(a.r, a.g, a.b);
+            let accent = if chosen { Color::from_rgb8(0x33, 0x74, 0xEE) } else { Color::from_rgb(a.r, a.g, a.b) };
             let p = Palette::of(&set, dark, accent, 0.8, true);
             let mut glass = p;
             glass.popup_opacity = Some(0.55);
@@ -33,16 +33,21 @@ fn the_popups_of_the_glass_material_keep_what_the_log_says() {
     let built = looks("");
     for path in paths().iter().filter(|p| p.starts_with("palette.")) {
         let (table, name) = path.rsplit_once('.').unwrap();
-        let value = if name == "rim" { "{ dark = 0.77, light = 0.77 }" } else { "{ dark = \"#13579B\", light = \"#13579B\" }" };
+        let value = match name {
+            "rim" => "{ dark = 0.77, light = 0.77 }",
+            // One that reads on both accents: it gives way to another if not.
+            "on_accent" => "{ dark = \"#000000\", light = \"#000000\" }",
+            _ => "{ dark = \"#13579B\", light = \"#13579B\" }",
+        };
         let now = looks(&format!("[tokens.{table}]\n{name} = {value}\n"));
-        let glass_follows = (0..2).any(|i| now[i].1 != built[i].1);
+        let glass_follows = (0..4).any(|i| now[i].1 != built[i].1);
         // `popup` is another surface's (PopupSurface).
         let says = kept(path).is_some_and(|n| n.contains(GLASS));
         if path == "palette.popup.edge" {
             assert!(!says, "{path}");
             continue;
         }
-        assert!((0..2).any(|i| now[i].0 != built[i].0), "{path} changes nothing in the palette");
+        assert!((0..4).any(|i| now[i].0 != built[i].0), "{path} changes nothing in the palette");
         assert_eq!(says, !glass_follows, "{path}: the log {} it stays in the popups", if says { "says" } else { "does not say" });
     }
 }

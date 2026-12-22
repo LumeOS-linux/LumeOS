@@ -2,6 +2,7 @@
 //! Settings controls), drawn with [`crate::palette::Palette`] and timed by
 //! [`crate::anim`]. Each file is one widget family.
 
+pub mod button;
 pub mod card;
 pub mod edge_fade;
 pub mod fast_wheel;

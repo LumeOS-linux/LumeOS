@@ -8,7 +8,7 @@ const FILE: &str = include_str!("../tokens.toml");
 
 /// The tables a program reads from `now()`; the rest it takes from the
 /// constants, built in, until its widgets are written again.
-const FOLLOWED: [&str; 2] = ["palette.", "text.style."];
+const FOLLOWED: [&str; 3] = ["palette.", "text.style.", "control."];
 
 /// Agreed with the compositor, which was built with them too: never one side
 /// alone.
@@ -26,6 +26,9 @@ const EXCEPT: [(&str, &[&str]); 4] = [
             "palette.selection", "palette.glyph_bg", "palette.separator", "palette.row_veil", "palette.row_veil_pressed",
             "palette.card.bg", "palette.card.edge", "palette.card.shadow", "palette.card.divider", "palette.card.track",
             "palette.card.row_hover", "palette.card.row_pressed", "palette.frame.line", "palette.frame.rim",
+            "palette.control.top", "palette.control.base", "palette.control.hover", "palette.control.pressed",
+            "palette.control.fill", "palette.control.fill_2", "palette.control.ink_3",
+            "palette.control.danger_soft", "palette.control.success_soft",
         ],
     ),
     ("in Settings", &["palette.fg"]),

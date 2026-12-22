@@ -265,6 +265,41 @@ plate_pad = [15.0, 18.0]
 # A section title's height (`section_title`).
 section_title_h = 18.0
 
+# The button (`shell::button`), the only one there is to be: Settings' row
+# button until the other set. Its sizes: a row's or a toolbar's, a dense one,
+# the smallest, a dialog's.
+[control]
+height = 28.0
+height_small = 22.0
+height_tiny = 22.0
+height_large = 34.0
+# The label's side inset, and its size at the scale 1 of Text size.
+pad_x = 12.0
+pad_x_small = 9.0
+pad_x_tiny = 9.0
+pad_x_large = 12.0
+text = 12.5
+text_small = 11.5
+text_tiny = 11.5
+text_large = 12.5
+radius = 9.0
+radius_small = 9.0
+radius_tiny = 9.0
+radius_large = 9.0
+# Between the icon and the label, and the icon's size.
+gap = 4.0
+icon = 12.0
+# The two short shadows of a raised control (`palette.control.shadow`, `contact`).
+shadow_y = 1.0
+shadow_blur = 2.0
+contact_y = 2.0
+contact_blur = 6.0
+# The keyboard's focus: a ring of the accent this wide, this far out.
+focus_w = 2.5
+focus_gap = 2.0
+# What is off, of its own opacity.
+disabled = 0.4
+
 # Popover rows (`shell::row`, `PopoverRow.qml`).
 [row]
 # Default row height (`Theme.qml`: `popoverRowH: 32`).
@@ -626,6 +661,35 @@ track = { dark = { over = "card", with = "white", amount = 0.16 }, light = { ove
 row_hover = { dark = { color = "fg", alpha = 0.08 }, light = { color = "fg", alpha = 0.08 } }
 row_pressed = { dark = { color = "fg", alpha = 0.12 }, light = { color = "fg", alpha = 0.12 } }
 
+# What is pressed, dragged and typed in (`shell::button` and the rest of the
+# controls). A raised one goes from `top` to `base`; `fill` and `fill_2` are
+# the veils of what is sunken or under the pointer.
+[palette.control]
+top = { dark = "button", light = "button" }
+base = { dark = "button", light = "button" }
+hover = { dark = "button_hover", light = "button_hover" }
+pressed = { dark = "button_pressed", light = "button_pressed" }
+fill = { dark = { color = "white", alpha = 0.06 }, light = { color = "black", alpha = 0.055 } }
+fill_2 = { dark = { color = "white", alpha = 0.11 }, light = { color = "black", alpha = 0.10 } }
+# The faintest ink that is still read.
+ink_3 = { dark = "fg_subtle", light = "fg_subtle" }
+shadow = { dark = { color = "black", alpha = 0.0 }, light = { color = "black", alpha = 0.0 } }
+contact = { dark = { color = "black", alpha = 0.0 }, light = { color = "black", alpha = 0.0 } }
+# The primary button's top, over the accent; its base is the accent.
+accent_top = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
+# Under the pointer and pressed.
+accent_hover = { dark = { accent = 1.06 }, light = { accent = 1.06 } }
+accent_pressed = { dark = { accent = 0.89285713 }, light = { accent = 0.89285713 } }
+# The same top and hover on `palette.accent` itself, as drawn for it.
+own_top = { dark = "#4DA7F5", light = "#4DA7F5" }
+own_hover = { dark = "#52B1FF", light = "#52B1FF" }
+# What is written on the accent, if it reads there; else white or the dark ink.
+on_accent = { dark = "white", light = "white" }
+# The soft plates, whose label has the colour itself: chosen, danger, good.
+chosen = { dark = { accent = 1.0, alpha = 0.22 }, light = { accent = 1.0, alpha = 0.10 } }
+danger_soft = { dark = "button", light = "button" }
+success_soft = { dark = "button", light = "button" }
+
 # The frame of a card: its line, and the rim inside it, this much of the way
 # from the card made opaque to white.
 [palette.frame]
@@ -695,6 +759,25 @@ ink-light = "#1A1B1E"
 ink-2-light = "#4C4E54"
 ink-bar-light = "#1A1B1E"
 
+[nevoa.control]
+height = 30.0
+height_small = 26.0
+height_large = 36.0
+pad_x = 13.0
+pad_x_small = 10.0
+pad_x_tiny = 8.0
+pad_x_large = 17.0
+text = 12.0
+text_small = 11.0
+text_tiny = 10.0
+text_large = 13.0
+radius = 12.0
+radius_small = 10.0
+radius_tiny = 8.0
+radius_large = 12.0
+gap = 6.0
+disabled = 0.5
+
 [nevoa.palette]
 accent = { dark = "#ABB1FF", light = "#4149BE" }
 danger = { dark = "#FFB4AC", light = "#A8201A" }
@@ -705,6 +788,26 @@ separator = { dark = { over = "card", with = "white", amount = 0.13 }, light = {
 row_veil = { dark = { color = "white", alpha = 0.07 }, light = { color = "#14161E", alpha = 0.06 } }
 glyph_bg = { dark = { color = "white", alpha = 0.07 }, light = { color = "#14161E", alpha = 0.06 } }
 row_veil_pressed = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.11 } }
+
+[nevoa.palette.control]
+top = { dark = { color = "white", alpha = 0.15 }, light = "white" }
+base = { dark = { color = "white", alpha = 0.10 }, light = "#F3F3F5" }
+hover = { dark = { color = "white", alpha = 0.19 }, light = "white" }
+pressed = { dark = { color = "white", alpha = 0.10 }, light = "#F3F3F5" }
+fill = { dark = { color = "white", alpha = 0.07 }, light = { color = "#14161E", alpha = 0.06 } }
+fill_2 = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.11 } }
+ink_3 = { dark = "#C0C3C9", light = "#62656C" }
+shadow = { dark = { color = "black", alpha = 0.28 }, light = { color = "#14161E", alpha = 0.15 } }
+contact = { dark = { color = "black", alpha = 0.16 }, light = { color = "#14161E", alpha = 0.08 } }
+accent_top = { dark = { over = "accent", with = "white", amount = 0.155 }, light = { over = "accent", with = "white", amount = 0.085 } }
+accent_hover = { dark = { over = "accent", with = "white", amount = 0.155 }, light = { over = "accent", with = "white", amount = 0.085 } }
+accent_pressed = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
+own_top = { dark = "#B8BDFF", light = "#5159C8" }
+own_hover = { dark = "#B8BDFF", light = "#5159C8" }
+on_accent = { dark = "#14163A", light = "white" }
+chosen = { dark = { accent = 1.0, alpha = 0.17 }, light = { accent = 1.0, alpha = 0.13 } }
+danger_soft = { dark = { color = "#FF786C", alpha = 0.17 }, light = { color = "#A8201A", alpha = 0.12 } }
+success_soft = { dark = { color = "#6ED28C", alpha = 0.16 }, light = { color = "#1E6B34", alpha = 0.13 } }
 
 [nevoa.palette.card]
 divider = { dark = { over = "card", with = "white", amount = 0.13 }, light = { over = "card", with = "#14161E", amount = 0.13 } }
