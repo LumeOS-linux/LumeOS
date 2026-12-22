@@ -15,7 +15,7 @@ use std::time::Duration;
 use lume_wm::DiveInputOp;
 use serde_json::{Value, json};
 
-use crate::clipboard::{Borrowed, Program, WhyNot, in_a_hurry};
+use crate::clipboard::{Borrowed, Program, Unkept, WhyNot, in_a_hurry};
 use crate::diagram::{Form, Placed, Shape};
 
 /// How far an arrow stays from the shape it is tied to, as when it is drawn by hand.
@@ -311,10 +311,11 @@ pub(crate) struct Lent {
 
 fn words(why: WhyNot) -> String {
     match why {
-        WhyNot::UserCopied => "something else was copied meanwhile".into(),
+        WhyNot::UserCopied => "something else was copied, or the clipboard was emptied, meanwhile".into(),
         WhyNot::Secret => "there is a password on the clipboard".into(),
         WhyNot::ConnectUnsafe => "Lume Connect could send the clipboard to the phone".into(),
-        WhyNot::CannotKeep(why) | WhyNot::Stopped(why) | WhyNot::Failed(why) => why,
+        WhyNot::CannotKeep(Unkept::TooBig) => "what is on the clipboard is too big to be kept".into(),
+        WhyNot::CannotKeep(Unkept::Other(why)) | WhyNot::Stopped(why) | WhyNot::Failed(why) => why,
     }
 }
 
