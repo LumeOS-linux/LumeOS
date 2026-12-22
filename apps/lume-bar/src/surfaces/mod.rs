@@ -359,8 +359,9 @@ pub enum Event {
     ScrimIdle(u64),
     /// Time to make the surfaces, parked (the preload).
     Warm,
-    /// A mouse button went down (true) or up (false) on one of the bar's
-    /// surfaces.
+    /// A mouse button or a finger went down (true) or up (false) on one of
+    /// the bar's surfaces. A finger's lift is its release: without it a tap
+    /// on the scrim held every surface for `PRESS_TIMEOUT` (F85).
     Button(bool),
     /// A press seen this long ago never got its release: settle anyway.
     PressTimeout(u64),
@@ -2053,8 +2054,12 @@ impl Registry {
             return Task::batch([keys, clicks, self.scrim_release(), gone]);
         }
         s.host_mut().popover_anim = None;
+        // Its layer may wait for a release (`unmap_when_up`): it takes no
+        // press meanwhile, invisible over what is under it.
+        let keys = keys_off(s).unwrap_or_else(Task::none);
+        let clicks = Task::batch(no_input(s.host()));
         let release = self.scrim_release();
-        self.unmap_when_up(name).chain(release)
+        Task::batch([keys, clicks, release, self.unmap_when_up(name)])
     }
 
     /// The card that came out of another one is on screen: it goes to its
@@ -2337,8 +2342,13 @@ impl Registry {
 
     /// Nothing open any more: all scrims go click-through at once and destroy
     /// cleanly after the grace period (avoiding 1×1 re-stretch quirks).
+    ///
+    /// At once even with a press down (the one that closed them): the next
+    /// press is for what is under them. Only their destruction waits for the
+    /// release (`scrim_park`). Held until the release, a tap took every touch
+    /// and pen press after it for `PRESS_TIMEOUT` (F85).
     fn scrim_release(&mut self) -> Task<Message> {
-        if self.any_open() || self.press.down {
+        if self.any_open() {
             return Task::none();
         }
         if self.scrims.is_empty() || !self.scrims.iter().any(|s| s.active) {
@@ -2550,16 +2560,8 @@ impl Registry {
             } else {
                 Subscription::none()
             },
-            // Every button down and up on the bar's surfaces (`Press`).
-            cosmic::iced::event::listen_with(|event, _, _| match event {
-                cosmic::iced::Event::Mouse(cosmic::iced::mouse::Event::ButtonPressed(_)) => {
-                    Some(Message::Surfaces(Event::Button(true)))
-                }
-                cosmic::iced::Event::Mouse(cosmic::iced::mouse::Event::ButtonReleased(_)) => {
-                    Some(Message::Surfaces(Event::Button(false)))
-                }
-                _ => None,
-            }),
+            // Every button and finger down and up on the bar's surfaces (`Press`).
+            cosmic::iced::event::listen_with(|event, _, _| press_of(&event).map(|down| Message::Surfaces(Event::Button(down)))),
         ])
     }
 }
@@ -2604,14 +2606,30 @@ fn shortcut_stream(list: &ShortcutList) -> impl cosmic::iced::futures::Stream<It
     })
 }
 
+/// Whether `event` puts a press down (true) or lets it go (false), for
+/// [`Press`]: a mouse button, or a finger, whose lift (or loss) is its
+/// release. A pen comes as the mouse (lume-comp emulates the pointer for a
+/// client without tablets).
+fn press_of(event: &cosmic::iced::Event) -> Option<bool> {
+    use cosmic::iced::{Event as E, mouse, touch};
+    match event {
+        E::Mouse(mouse::Event::ButtonPressed(_)) | E::Touch(touch::Event::FingerPressed { .. }) => Some(true),
+        E::Mouse(mouse::Event::ButtonReleased(_))
+        | E::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => Some(false),
+        _ => None,
+    }
+}
+
 /// How long a press may wait for its release before the host settles.
 const PRESS_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A mouse button held on one of the bar's surfaces. While it is down no
-/// surface shrinks its input, parks or goes away, and the overlays keep
-/// their layers: a pointer whose surface loses its input mid-press stays
-/// grabbed by it in Hyprland (clicks dead everywhere, the bar's cursor),
-/// so all of that waits for the release (`Registry::settle`).
+/// A mouse button or a finger held on one of the bar's surfaces. While it
+/// is down no surface parks or goes away, and the overlays keep their
+/// layers: a pointer whose surface went away mid-press stays grabbed by it
+/// in Hyprland (clicks dead everywhere, the bar's cursor), so all of that
+/// waits for the release (`Registry::settle`). What is closing takes no
+/// press at once all the same (its card's and the scrims' input regions go
+/// empty): the next press is for what is under it (F85).
 #[derive(Default)]
 struct Press {
     down: bool,
@@ -3615,6 +3633,77 @@ mod popover_tests {
         assert_eq!(reg.scrims.len(), 1);
         assert!(reg.scrims[0].active);
         assert_eq!(reg.press.scrims, None);
+    }
+
+    /// The popups a tap outside closes (the Control Center, the pills'
+    /// cards, the Notification Center, the Spotlight-placed pickers and the
+    /// bar's menus).
+    const TAPPED_AWAY: &[&str] =
+        &["cc", "wifi", "bluetooth", "sound", "battery", "notifications", "clipboard", "emoji", "app_menu", "system_menu"];
+
+    /// F85: a tap outside takes the scrims and the card off the input in the
+    /// task it is handled with, the tap still down, with an exit and without
+    /// one: the next press, a finger's, a pen's or the mouse's, is for what
+    /// is under them, not for a card on its way out nor for the scrim.
+    #[test]
+    fn a_tap_outside_leaves_no_input_behind_at_once() {
+        for moves in [true, false] {
+            for exit in [true, false] {
+                for &name in TAPPED_AWAY {
+                    let b = Bench::new();
+                    let _runtime = b.rt.enter();
+                    TEST_MOVES.set(Some(moves));
+                    let mut reg = Registry::default();
+                    let _ = asked(reg.open(name, None, None, false, &b.shared(), b.env()));
+                    assert!(reg.is_open(name), "{name} did not open");
+                    if !exit {
+                        reg.slot_mut(name).unwrap().host_mut().popover_anim = None;
+                    }
+                    let card = reg.slot(name).unwrap().host().window_ids();
+                    let scrims: Vec<_> = reg.scrims.iter().map(|s| s.id).collect();
+                    assert!(!card.is_empty() && !scrims.is_empty(), "{name}");
+                    let tap = asked(reg.event(Event::Scrim, &b.shared(), b.env()));
+                    assert!(reg.press.down, "the tap is still down");
+                    assert!(!reg.is_open(name));
+                    for id in card.iter().chain(&scrims) {
+                        assert!(
+                            tap.zones.contains(&(*id, Some(Vec::new()))),
+                            "{name} (moves {moves}, exit {exit}): {id:?} still takes presses: {:?}",
+                            tap.zones
+                        );
+                    }
+                    TEST_MOVES.set(None);
+                }
+            }
+        }
+    }
+
+    /// F85: a finger's lift is a release, as a button's: the tap that closed
+    /// a popup lets its layer go when it lifts, not `PRESS_TIMEOUT` later.
+    #[test]
+    fn a_lifted_finger_releases_the_press() {
+        use cosmic::iced::{Event as E, mouse, touch};
+        let (id, position) = (touch::Finger(3), Point::ORIGIN);
+        assert_eq!(press_of(&E::Touch(touch::Event::FingerPressed { id, position })), Some(true));
+        assert_eq!(press_of(&E::Touch(touch::Event::FingerLifted { id, position })), Some(false));
+        assert_eq!(press_of(&E::Touch(touch::Event::FingerLost { id, position })), Some(false));
+        assert_eq!(press_of(&E::Touch(touch::Event::FingerMoved { id, position })), None);
+        assert_eq!(press_of(&E::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))), Some(true));
+        assert_eq!(press_of(&E::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))), Some(false));
+
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let mut reg = Registry::default();
+        let _ = asked(reg.open("sound", None, None, false, &b.shared(), b.env()));
+        // No exit of its own: its layer goes with the release.
+        reg.sound.host.popover_anim = None;
+        let _ = asked(reg.event(Event::Scrim, &b.shared(), b.env()));
+        assert_eq!(reg.press.waiting, vec!["sound"]);
+        assert!(reg.sound.host.id().is_some(), "kept while the finger is down");
+        let lift = press_of(&E::Touch(touch::Event::FingerLifted { id, position })).unwrap();
+        let _ = asked(reg.event(Event::Button(lift), &b.shared(), b.env()));
+        assert!(!reg.press.down);
+        assert!(reg.sound.host.id().is_none(), "its layer goes with the lift");
     }
 
     #[test]
