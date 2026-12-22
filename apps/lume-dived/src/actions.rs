@@ -77,7 +77,16 @@ struct LastBatch {
     intent: Vec<String>,
     /// Signature of the screen it left behind.
     screen: u64,
+    /// It went on to another page of the same window.
+    moved_on: bool,
     error: Option<String>,
+}
+
+/// Whether a step only goes on to the next page of something, by the name of what it presses.
+fn goes_on(step: &str) -> bool {
+    const NEXT: &[&str] = &["proximo", "proxima", "proxima pagina", "proxima etapa", "proximo passo", "avancar", "seguinte", "next", "next page", "next step"];
+    let name = step.strip_prefix("click Leftx1 ").and_then(|step| step.split_once('"')?.1.strip_suffix('"'));
+    name.is_some_and(|name| NEXT.contains(&normalize_pt(name).as_str()))
 }
 
 /// Who acts: the voice model, or another program through MCP, which sees for itself what happened.
@@ -118,6 +127,8 @@ impl TurnGuard {
             && let Some(last) = &self.last
             && last.intent == intent
             && last.screen == screen
+            // The screen it left behind is another page, whose "Next" was not pressed yet.
+            && !(last.moved_on && intent.iter().all(|step| goes_on(step)))
         {
             // Telling a failure apart matters: "already done" made the assistant announce a
             // search that never happened.
@@ -1958,6 +1969,7 @@ async fn steps_now(
     if let Some(last) = steps[..report.done.len()].iter().rposition(presses) {
         report.fates[last] = proof::fate_of_change(&changed);
     }
+    let before_window = before.window_id.clone();
     trace::emit("action.effect", json!({ "intent": intent, "changed": changed, "title": after.title }));
     let mut st = shared.lock().await;
     st.looked = Some(after.window_id.clone());
@@ -1970,6 +1982,7 @@ async fn steps_now(
         st.guard(actor).record(LastBatch {
             intent,
             screen: after.signature(),
+            moved_on: after.window_id == before_window && changed.starts_with("the page changed"),
             error: report.error.clone(),
         });
     }
@@ -2559,7 +2572,7 @@ pub(crate) mod tests {
         let mut guard = TurnGuard::default();
         assert!(guard.admit(&click, 1).is_ok());
         let ran = |error: Option<&str>| {
-            Some(LastBatch { intent: click.clone(), screen: 2, error: error.map(String::from) })
+            Some(LastBatch { intent: click.clone(), screen: 2, moved_on: false, error: error.map(String::from) })
         };
         guard.last = ran(Some("covered by a dialog"));
         let refusal = guard.admit(&click, 2).unwrap_err();
@@ -2567,11 +2580,19 @@ pub(crate) mod tests {
         guard.last = ran(None);
         assert!(guard.admit(&click, 2).unwrap_err().contains("already done"));
         let scroll = vec!["scroll By { dx: 0.0, dy: 600.0 } Normal ".to_string()];
-        guard.last = Some(LastBatch { intent: scroll.clone(), screen: 2, error: None });
+        guard.last = Some(LastBatch { intent: scroll.clone(), screen: 2, moved_on: false, error: None });
         assert!(guard.admit(&scroll, 2).is_ok());
         // "Next page" pressed again after the page really changed is legitimate.
         assert!(guard.admit(&click, 3).is_ok());
         assert!(guard.admit(&["keys Return".to_string()], 2).is_ok());
+        // Three pages in a row, each with its own. What sends or buys is not pressed again for that.
+        for (step, moved_on, goes) in [
+            ("click Leftx1 button \"Próximo\"", true, true), ("click Leftx1 button \"Próximo\"", false, false), ("click Leftx1 button \"Enviar\"", true, false),
+            ("click Leftx1 button \"Continuar\"", true, false), ("click Leftx1 button \"\"", true, false), ("click Leftx1 button \"Próximo e pagar\"", true, false),
+        ] {
+            guard.last = Some(LastBatch { intent: vec![step.into()], screen: 2, moved_on, error: None });
+            assert_eq!(guard.admit(&[step.to_string()], 2).is_ok(), goes, "{step} {moved_on}");
+        }
     }
 
     #[test]
@@ -2580,6 +2601,7 @@ pub(crate) mod tests {
         let failed = |i: usize, error: Option<&str>| LastBatch {
             intent: vec![format!("click {i}")],
             screen: 7,
+            moved_on: false,
             error: error.map(String::from),
         };
         for i in 0..MAX_FAILURES {
