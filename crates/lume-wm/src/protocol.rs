@@ -63,6 +63,8 @@ pub enum WmEvent {
         lease: DiveLeaseSnapshot,
     },
     DiveAborted {
+        /// 0 when it is of no lease.
+        #[serde(default)]
         lease_id: u64,
         reason: DiveAbortReason,
     },

@@ -926,7 +926,7 @@ impl Application for DiveApp {
                 }
                 DaemonEvent::Aborted { reason } => {
                     self.active_task = None;
-                    self.bubble_text = format!("Stopped ({reason})");
+                    self.bubble_text = reason;
                     self.bubble_updated_at = Some(Instant::now());
                     return self.sync_panel();
                 }

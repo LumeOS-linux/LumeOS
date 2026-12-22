@@ -21,7 +21,7 @@ use crate::model_cli::{Reach, claude, claude_bin};
 const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 300 });
 const LONGEST: Duration = Duration::from_secs(600);
 const LEAVE: Duration = Duration::from_secs(5);
-pub const NO_ANSWER: &str = "Claude took too long to answer, so Dive stopped the task.";
+pub const NO_ANSWER: &str = "Parei: o modelo demorou demais para responder.";
 
 /// Execution tier selected by the complexity router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
