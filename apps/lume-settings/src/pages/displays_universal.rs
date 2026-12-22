@@ -19,10 +19,11 @@
 //! overlap with another area), written to `~/.config/lume-connect/universal.json`
 //! at once and `lumed` is told (SIGHUP).
 //!
-//! Devices come from the file, the USB cable (`adb devices`, the only
-//! transport Universal Control drives today) and the paired Lume Connect
-//! peers (`lume-devices.json`). A device in the file is matched to its peer
-//! by the peer's id (`peer`, written the first time cable and pairing meet),
+//! Devices come from the file, the USB cable (`adb devices`) and the paired Lume Connect
+//! peers (`lume-devices.json`). Off the cable, one that is linked goes on over
+//! Wi-Fi, through the Lume app (`link` in the state file). A device in the file is matched to its peer
+//! by the peer's id (`peer`, written the first time cable and pairing meet, or
+//! found by `lumed`, which says it in its state),
 //! then by serial, and by name only as a last resort. The state of each
 //! session (paused while the device is a Sidecar screen, …) comes from
 //! lume-universal's `state.json`.
@@ -134,6 +135,8 @@ pub struct Status {
     pub short: String,
     pub glyph: Glyph,
     pub tone: Tone,
+    /// What does not work this way, for the list (too long for a label).
+    pub limits: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +164,8 @@ pub struct Tile {
     /// lume-universal's word on it.
     state: Option<UniState>,
     detail: String,
+    /// The way `lumed` has to it: `usb`, `wifi` or empty.
+    via: String,
 }
 
 impl Tile {
@@ -182,6 +187,7 @@ impl Tile {
             short: short.into(),
             glyph,
             tone,
+            limits: None,
         };
         if self.state == Some(UniState::PausedSidecar) {
             return s(
@@ -225,6 +231,33 @@ impl Tile {
                 tr("Controle universal desligado", "Universal Control off").into(),
                 tr("Desligado", "Off"),
                 Glyph::Off,
+                Tone::Subtle,
+            );
+        }
+        if !self.on_cable && self.via == "wifi" {
+            let on = |text: &str, tone| s(format!("Wi-Fi · {text}"), "Wi-Fi", Glyph::Wifi, tone);
+            return match (self.state, self.detail.as_str()) {
+                (Some(UniState::Active), "touch only") => Status {
+                    limits: Some(tr(
+                        "Sem passar por cima nem botão direito; as teclas só funcionam em campos de texto. Para tudo, use o cabo ou ative o Shizuku no aparelho.",
+                        "No hover, no right button, and keys only work in text fields. For everything, use the cable or start Shizuku on the device.",
+                    )),
+                    ..on(tr("pronto, toque e texto", "ready, touch and text"), Tone::Accent)
+                },
+                (Some(UniState::Active), _) => on(tr("pronto", "ready"), Tone::Accent),
+                (_, "not allowed in the app") => on(
+                    tr("permita no app Lume do aparelho", "allow it in the device's Lume app"),
+                    Tone::Warn,
+                ),
+                _ if self.links.is_empty() => on(tr("arraste até uma borda", "drag it to an edge"), Tone::Accent),
+                _ => on(tr("conectando…", "connecting…"), Tone::Subtle),
+            };
+        }
+        if !self.on_cable && self.detail == "not reachable" {
+            return s(
+                tr("Fora de alcance", "Not reachable").into(),
+                tr("Fora de alcance", "Not reachable"),
+                Glyph::Wifi,
                 Tone::Subtle,
             );
         }
@@ -709,7 +742,9 @@ impl Devices {
             if let Some(u) = usb {
                 names.extend([u.name.as_str(), u.model.as_str()]);
             }
-            let peer = match d.peer() {
+            let st = state_of(&d.serial);
+            let known = d.peer().or(st.and_then(|s| s.peer.as_deref()));
+            let peer = match known {
                 Some(id) => by_id(id, &claimed),
                 None => by_name(&names, &claimed),
             };
@@ -730,12 +765,11 @@ impl Devices {
             let panel = usb
                 .and_then(|u| u.panel)
                 .unwrap_or_else(|| panel_of(usb.map_or("", |u| u.model.as_str()), hint));
-            let st = state_of(&d.serial);
             tiles.push(Tile {
                 serial: Some(d.serial.clone()),
                 peer: peer
                     .map(|p| p.id.clone())
-                    .or_else(|| d.peer().map(str::to_string)),
+                    .or_else(|| known.map(str::to_string)),
                 name,
                 kind: kind_of(panel, hint),
                 panel,
@@ -745,6 +779,7 @@ impl Devices {
                 enabled: d.mode == Mode::Universal,
                 state: st.map(|s| s.state),
                 detail: st.map(|s| s.detail.clone()).unwrap_or_default(),
+                via: st.map(|s| s.link.clone()).unwrap_or_default(),
             });
         }
         for u in &self.usb {
@@ -772,6 +807,7 @@ impl Devices {
                 enabled: true,
                 state: None,
                 detail: String::new(),
+                via: String::new(),
             });
         }
         for p in &self.peers {
@@ -792,6 +828,7 @@ impl Devices {
                 enabled: false,
                 state: None,
                 detail: String::new(),
+                via: String::new(),
             });
         }
         tiles
@@ -1186,7 +1223,11 @@ impl Devices {
                     .collect::<Vec<_>>()
                     .join(" · ")
             };
-            let subtitle = format!("{} — {place}", st.text);
+            let mut subtitle = format!("{} — {place}", st.text);
+            if let Some(limits) = st.limits {
+                subtitle.push('\n');
+                subtitle.push_str(limits);
+            }
             let mut right: Vec<Element<'a, Msg>> = Vec::new();
             if !t.links.is_empty() {
                 let n = t.links.len();
@@ -2985,6 +3026,39 @@ mod tests {
             tiles[1].links,
             [("HDMI-A-1".to_string(), Edge::Right, 0.0, 0.6)]
         );
+    }
+
+    /// Off the cable, the card says how the device is reached over Wi-Fi, and
+    /// what that way cannot do.
+    #[test]
+    fn off_the_cable_the_card_says_what_wifi_can_do() {
+        let mut d = Devices::new();
+        d.cfg = serde_json::from_str(
+            r#"{"devices":[{"serial":"RXCT","name":"S22 de Gabriel","links":[{"output":"eDP-1","edge":"left"}]}]}"#,
+        )
+        .unwrap();
+        d.peers = vec![Peer {
+            id: "s22".into(),
+            name: "Galaxy S22 Ultra".into(),
+            tablet: false,
+        }];
+        let mut look = |state: &str, link: &str, detail: &str| {
+            d.state = serde_json::from_str(&format!(
+                r#"{{"v":1,"pid":1,"devices":[{{"serial":"RXCT","state":"{state}","link":"{link}","detail":"{detail}","peer":"s22"}}]}}"#
+            ))
+            .unwrap();
+            let tiles = d.tiles();
+            // One tile, the paired one, though the names have nothing in common.
+            assert_eq!((tiles.len(), tiles[0].name.as_str()), (1, "Galaxy S22 Ultra"));
+            tiles[0].status()
+        };
+        let st = look("active", "wifi", "");
+        assert!(st.text.starts_with("Wi-Fi · ") && st.limits.is_none() && st.tone == Tone::Accent);
+        let st = look("active", "wifi", "touch only");
+        assert!(st.text.starts_with("Wi-Fi · ") && st.limits.is_some());
+        assert_eq!(look("idle", "wifi", "not allowed in the app").tone, Tone::Warn);
+        assert_ne!(look("idle", "", "not reachable").text, tr("Fora do cabo", "Not on the cable"));
+        assert_eq!(look("idle", "", "not on the cable").text, tr("Fora do cabo", "Not on the cable"));
     }
 
     /// Stretching an area at its shortest, against the edge of its room:
