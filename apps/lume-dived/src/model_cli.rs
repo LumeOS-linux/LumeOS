@@ -297,7 +297,7 @@ pub(crate) mod tests {
         };
 
         let (aim, config) = cli("aim");
-        let aimer = crate::aim::VisionAimer::new();
+        let aimer = crate::aim::VisionAimer::new(crate::switch::Switch::new(true));
         aimer.prewarm(&config, false).await;
         aim.calls(2).await.iter().for_each(|c| check(c, Reach::Nothing));
 
@@ -310,7 +310,7 @@ pub(crate) mod tests {
         review.calls(1).await.iter().for_each(|c| check(c, Reach::Nothing));
 
         let (fast, config) = cli("fast");
-        let pool = crate::worker_pool::WarmWorkerPool::new();
+        let pool = crate::worker_pool::WarmWorkerPool::new(crate::switch::Switch::new(true));
         pool.prewarm_in_background(config);
         fast.calls(1).await.iter().for_each(|c| check(c, Reach::Nothing));
 

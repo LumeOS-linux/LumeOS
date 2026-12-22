@@ -180,8 +180,9 @@ pub struct DiveConfig {
     /// Keep those pictures next to the trace for as long as the trace is kept (14 days).
     #[serde(default = "yes")]
     pub keep_pictures: bool,
-    /// The Dive may control the desktop. It comes off: only the user turns it on, in the HUD
-    /// settings ("Control"), and `lume-comp` refuses it any control unless this is `true`.
+    /// The Dive is on. It comes off: only the user turns it on, in the HUD settings ("Control").
+    /// Off, it reads and sends nothing (`lume-dived/src/switch.rs`), and `lume-comp` refuses it any
+    /// control unless this is `true`.
     #[serde(default)]
     pub enabled: bool,
     /// The [`SAFETY_VERSION`] the user turned it on in. `enabled` counts only for that one.
@@ -385,15 +386,17 @@ impl DiveConfig {
     pub fn switch(&mut self, on: bool) {
         self.enabled = on;
         self.off_since_update = false;
-        if on {
-            self.enabled_for = Some(SAFETY_VERSION);
+        // At first it only looks: to let it act is a second choice.
+        if on && self.enabled_for.replace(SAFETY_VERSION) != Some(SAFETY_VERSION) {
+            self.default_mode = DiveMode::Guide;
         }
     }
 
-    /// Saves only the switch. The rest of the file stays as it is.
+    /// Saves only the switch and the mode that goes with it. The rest of the file stays as it is.
     pub fn save_switch_to(&self, path: &Path) -> io::Result<()> {
         let Some(mut file) = object_in(path) else { return self.save_to(path) };
         file.insert("enabled".into(), json!(self.enabled));
+        file.insert("default_mode".into(), json!(self.default_mode));
         file.remove("off_since_update");
         if let Some(version) = self.enabled_for {
             file.insert("enabled_for".into(), json!(version));
@@ -514,10 +517,16 @@ mod tests {
         let mut config = DiveConfig::load_from(&path);
         config.switch(true);
         config.save_switch_to(&path).unwrap();
-        let now = json!({"enabled": true, "enabled_for": SAFETY_VERSION, "voice_language": "en", "of_the_future": {"a": [1, 2]}});
+        let now = json!({"enabled": true, "enabled_for": SAFETY_VERSION, "default_mode": "guide", "voice_language": "en", "of_the_future": {"a": [1, 2]}});
         assert_eq!(on_disk(&path), now);
         let again = DiveConfig::load_from(&path);
         assert!(again.enabled && !again.off_since_update);
+        // to act is a second choice, and one that stays
+        assert_eq!(again.default_mode, DiveMode::Guide);
+        config.default_mode = DiveMode::Act;
+        config.switch(false);
+        config.switch(true);
+        assert_eq!(config.default_mode, DiveMode::Act);
     }
 
     #[test]

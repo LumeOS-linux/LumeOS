@@ -10,17 +10,17 @@ use std::path::PathBuf;
 
 use lume_dive_core::config::DiveConfig;
 use lume_ui::theme::Inputs;
-use lume_wm::WmState;
+use lume_wm::lume_comp::Monitors;
 
 /// Whether the session may be used.
 pub(crate) fn reach() -> Result<(), String> {
     if cfg!(test) { Err("no session in tests".into()) } else { Ok(()) }
 }
 
-/// The windows and the monitors `lume-comp` has now.
-pub(crate) fn snapshot() -> std::io::Result<WmState> {
+/// The monitors `lume-comp` has now. The HUD never gets the windows, whether the Dive is on or off.
+pub(crate) fn monitors() -> std::io::Result<Monitors> {
     reach().map_err(std::io::Error::other)?;
-    lume_wm::lume_comp::snapshot_blocking()
+    lume_wm::lume_comp::monitors_blocking()
 }
 
 /// The socket of `lume-dived`. A test gets one that can never exist.
@@ -49,13 +49,14 @@ mod tests {
 
     #[test]
     fn a_test_gets_nothing_of_the_session() {
-        assert!(snapshot().is_err());
+        assert!(monitors().is_err());
         assert_ne!(daemon_socket(), lume_dive_core::paths::socket_path());
         assert!(!daemon_socket().exists());
     }
 
     /// Asked for outside this file, these lead to the session with nothing to stop a test.
-    const ONLY_HERE: [&str; 9] = [
+    const ONLY_HERE: [&str; 10] = [
+        "monitors_blocking",
         "snapshot_blocking",
         "lume_comp::",
         "LumeCompBackend",

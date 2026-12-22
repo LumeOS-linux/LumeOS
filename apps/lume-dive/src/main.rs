@@ -45,7 +45,7 @@ use panel::{Drag, HoldCursor, Panel};
 
 const PILL_H: f32 = 40.0;
 const SETTINGS_W: f32 = 468.0;
-const SETTINGS_H: f32 = 550.0;
+const SETTINGS_H: f32 = 582.0;
 const BUBBLE_MAX_W: f32 = 420.0;
 const BUBBLE_TTL: Duration = Duration::from_secs(9);
 /// On top of that, the time it takes to read a longer answer.
@@ -342,7 +342,7 @@ impl DiveApp {
     }
 
     fn refresh_output_geometries(&mut self) {
-        if let Ok(snap) = session::snapshot() {
+        if let Ok(snap) = session::monitors() {
             for out in &mut self.outputs {
                 if let Some(wm_out) = snap.outputs.iter().find(|m| m.name == out.name) {
                     let (lw, lh) = wm_out.logical_size();
@@ -359,8 +359,8 @@ impl DiveApp {
 
     fn snap_hud_to_focused_output(&mut self) {
         self.refresh_output_geometries();
-        if let Ok(snap) = session::snapshot()
-            && let Some(focused) = snap.focused_output_ref()
+        if let Ok(snap) = session::monitors()
+            && let Some(focused) = snap.focused()
             && let Some(out) = self.outputs.iter().find(|o| o.name == focused.name)
         {
             let switched = self.hud_output.as_deref() != Some(out.name.as_str());
@@ -697,6 +697,9 @@ impl DiveApp {
         if !self.daemon_connected {
             return "Offline".into();
         }
+        if !self.config.enabled {
+            return "Dive is off".into();
+        }
         "Lume Dive".into()
     }
 
@@ -723,14 +726,23 @@ impl DiveApp {
         answer_height(&said) + if self.offers_control() { TURN_ON_H } else { 0.0 }
     }
 
-    /// The bubble says that the Dive came up off, and has the button that turns it on.
-    fn offers_control(&self) -> bool {
-        self.status.off_notice.is_some() && self.current_bubble() == self.status.off_notice
+    /// What the user reads while the Dive is off, and why it is when they did not turn it off.
+    fn off_text(&self) -> Option<String> {
+        let off = self.daemon_connected && !self.config.enabled;
+        off.then(|| match &self.status.off_notice {
+            Some(why) => format!("{DIVE_OFF}\n{why}"),
+            None => DIVE_OFF.into(),
+        })
     }
 
-    fn tell_off_notice(&mut self) {
-        if let Some(notice) = &self.status.off_notice {
-            self.bubble_text = notice.clone();
+    /// Whatever the bubble says while the Dive is off, the button that turns it on is under it.
+    fn offers_control(&self) -> bool {
+        self.off_text().is_some() && self.current_bubble().is_some()
+    }
+
+    fn tell_off(&mut self) {
+        if let Some(off) = self.off_text() {
+            self.bubble_text = off;
             self.bubble_updated_at = Some(Instant::now());
         }
     }
@@ -742,6 +754,8 @@ impl DiveApp {
         })
     }
 }
+
+const DIVE_OFF: &str = "Dive is off. Nothing on your screen is read or sent.";
 
 /// The button under the notice that the Dive is off, with the space above it.
 const TURN_ON_H: f32 = 46.0;
@@ -816,11 +830,11 @@ impl Application for DiveApp {
         );
 
         // Prefer the currently focused monitor (or largest non-virtual monitor, e.g. 4K HDMI-A-1).
-        let (initial_output, initial_w) = session::snapshot()
+        let (initial_output, initial_w) = session::monitors()
             .ok()
             .and_then(|s| {
                 let chosen = s
-                    .focused_output_ref()
+                    .focused()
                     .filter(|o| !o.name.starts_with("Virtual"))
                     .or_else(|| {
                         s.outputs
@@ -898,10 +912,7 @@ impl Application for DiveApp {
                     let was_busy = self.is_busy();
                     let told = std::mem::replace(&mut self.status, status).off_notice;
                     if self.status.off_notice != told {
-                        if told.as_ref() == Some(&self.bubble_text) {
-                            self.bubble_text.clear();
-                        }
-                        self.tell_off_notice();
+                        self.tell_off();
                     }
                     if !self.is_busy() && was_busy {
                         self.active_task = None;
@@ -909,7 +920,13 @@ impl Application for DiveApp {
                     return self.sync_panel();
                 }
                 DaemonEvent::ConfigUpdated { config } => {
-                    self.config = config;
+                    let was_on = std::mem::replace(&mut self.config, config).enabled;
+                    if self.config.enabled && !was_on {
+                        self.bubble_text.clear();
+                    } else if was_on {
+                        self.tell_off();
+                    }
+                    return self.sync_panel();
                 }
                 DaemonEvent::OverlayUpdated { items } => {
                     if let Some(target) = items.iter().find_map(|it| match it {
@@ -962,7 +979,7 @@ impl Application for DiveApp {
                 DaemonEvent::HudVisibility { visible } => {
                     self.hud_visible = visible;
                     if visible {
-                        self.tell_off_notice();
+                        self.tell_off();
                         self.snap_hud_to_focused_output();
                     } else {
                         self.settings_open = false;
@@ -1124,7 +1141,7 @@ impl Application for DiveApp {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| format!("output-{}", self.outputs.len() + 1));
 
-                let wm_match = session::snapshot()
+                let wm_match = session::monitors()
                     .ok()
                     .and_then(|s| {
                         s.outputs
@@ -1370,6 +1387,7 @@ impl Application for DiveApp {
                 }
             }
             Msg::RequestResult(Err(err)) => {
+                self.active_task = None;
                 self.bubble_text = err;
                 self.bubble_updated_at = Some(Instant::now());
             }
@@ -1640,7 +1658,7 @@ impl DiveApp {
                     .class(cosmic::theme::Text::Color(Color::from_rgba(0.95, 0.97, 1.0, alpha)))
             };
             let note = self.engine_note.clone().map(|note| words(note, 0.72));
-            let turn_on = self.offers_control().then(|| chip("Ligar o Dive", true, Msg::ToggleEnabled));
+            let turn_on = self.offers_control().then(|| chip("Turn on", true, Msg::ToggleEnabled));
             let speech = container(cosmic::widget::scrollable(
                 container(column![words(bubble, 0.96)].push_maybe(note).push_maybe(turn_on).spacing(ANSWER_LINE_H))
                     .padding(Padding::from([ANSWER_PAD * 0.5, 14.0])),
@@ -1800,12 +1818,12 @@ impl DiveApp {
         .spacing(5)
         .align_y(Alignment::Center);
 
-        // Only the user turns control on: the Dive comes off, and nothing the model can call
-        // writes `enabled`.
+        // Only the user turns it on: the Dive comes off, and nothing the model can call writes
+        // `enabled`. Off is the daemon's to keep; here it is only shown.
         let control_row = row![
             section_label("Control"),
             chip(
-                if self.config.enabled { "Dive may act" } else { "Off: only looks" },
+                if self.config.enabled { "On" } else { "Turn on" },
                 self.config.enabled,
                 Msg::ToggleEnabled,
             ),
@@ -1813,7 +1831,7 @@ impl DiveApp {
         .spacing(5)
         .align_y(Alignment::Center);
 
-        let off_notice = self.status.off_notice.clone().map(|why| text(why).size(11.5).class(cosmic::theme::Text::Color(muted)));
+        let off_notice = self.off_text().map(|why| text(why).size(11.5).class(cosmic::theme::Text::Color(muted)));
 
         let pictures_row = row![
             section_label("Picture"),
@@ -2102,28 +2120,34 @@ mod tests {
     }
 
     #[test]
-    fn a_dive_that_came_up_off_says_why_with_the_button_that_turns_it_on() {
+    fn a_dive_that_is_off_says_so_with_the_button_that_turns_it_on() {
         let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
-        let status = |notice: Option<&str>| {
-            let status = DiveStatus { off_notice: notice.map(Into::into), ..DiveStatus::default() };
-            Msg::Daemon(DaemonSignal::Event(DaemonEvent::Status { status }))
+        let event = |event| Msg::Daemon(DaemonSignal::Event(event));
+        let status = |notice: Option<&str>| DaemonEvent::Status {
+            status: DiveStatus { off_notice: notice.map(Into::into), ..DiveStatus::default() },
         };
+        let config = |enabled| DaemonEvent::ConfigUpdated { config: DiveConfig { enabled, ..DiveConfig::default() } };
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
         let pill_only = hud.interactive_rects().len();
-        let _ = hud.update(status(Some("why")));
-        assert_eq!(hud.current_bubble().as_deref(), Some("why"));
+        assert_eq!((hud.capsule_label().as_str(), hud.current_bubble()), ("Dive is off", None), "no word at every login");
+        // it was on before the update
+        let _ = hud.update(event(status(Some("why"))));
+        assert_eq!(hud.current_bubble(), Some(format!("{DIVE_OFF}\nwhy")));
         assert!(hud.offers_control());
         assert_eq!(hud.interactive_rects().len(), pill_only + 1, "the button takes the click");
         assert!(panel::size(false, hud.bubble_height()).height >= panel::TOP + PILL_H + 8.0 + hud.bubble_height());
         // the click asks; only the daemon turns it on
         let _ = hud.update(Msg::ToggleEnabled);
         assert!(!hud.config.enabled);
-        // said once, and again when the user opens the HUD
-        hud.bubble_text = "an answer".into();
-        let _ = hud.update(status(Some("why")));
-        assert!(!hud.offers_control());
-        let _ = hud.update(Msg::Daemon(DaemonSignal::Event(DaemonEvent::HudVisibility { visible: true })));
+        let _ = hud.update(event(status(None)));
+        let _ = hud.update(event(config(true)));
+        assert_eq!((hud.current_bubble(), hud.offers_control(), hud.off_text()), (None, false, None));
+        // turned off, asked for something, or opened: it says so again
+        let _ = hud.update(event(config(false)));
+        assert_eq!(hud.current_bubble().as_deref(), Some(DIVE_OFF));
+        let _ = hud.update(Msg::RequestResult(Err("desligado".into())));
         assert!(hud.offers_control());
-        let _ = hud.update(status(None));
-        assert_eq!((hud.current_bubble(), hud.interactive_rects().len()), (None, pill_only));
+        let _ = hud.update(event(DaemonEvent::HudVisibility { visible: true }));
+        assert_eq!(hud.current_bubble().as_deref(), Some(DIVE_OFF));
     }
 }
