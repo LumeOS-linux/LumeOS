@@ -88,6 +88,9 @@ pub struct Page {
 
     // Active modal state + smooth Tahoe sheet animation.
     modal: Option<ModalKind>,
+    /// The window has its private title (`private_title`): until then the pairing dialog is
+    /// drawn without its code.
+    pub secret_allowed: bool,
     modal_born: Option<Instant>,
     modal_closing: Option<Instant>,
 
@@ -248,6 +251,7 @@ impl Page {
             status: None,
             status_gen: 0,
             modal: None,
+            secret_allowed: false,
             modal_born: None,
             modal_closing: None,
             folder_label: String::new(),
@@ -269,6 +273,15 @@ impl Page {
     pub fn left(&mut self) {
         self.close_modal_immediately();
         buds::set_watching(false);
+    }
+
+    pub fn wants_secret(&self) -> bool {
+        self.modal == Some(ModalKind::PairDevice)
+    }
+
+    /// Whether the pairing code is drawn.
+    pub(crate) fn draws_secret(&self) -> bool {
+        self.secret_allowed && self.wants_secret()
     }
 
     pub fn modal_open(&self) -> bool {
@@ -1271,14 +1284,15 @@ impl Page {
         } else {
             self.connect.pairing_pin.trim()
         };
-        let formatted_pin = format_pin(pin);
-        let seed_payload = format!("{}|{}", pin, self.connect.relay_url);
+        let formatted_pin = if self.draws_secret() { format_pin(pin) } else { "••• •••".into() };
+        let code: Element<'a, Msg> = if self.draws_secret() {
+            let seed_payload = format!("{}|{}", pin, self.connect.relay_url);
+            Canvas::new(QrMatrixProgram::new(&seed_payload)).width(156.0).height(156.0).into()
+        } else {
+            widget::Space::new().width(156.0).height(156.0).into()
+        };
 
-        let qr_plate = widget::container(
-            Canvas::new(QrMatrixProgram::new(&seed_payload))
-                .width(156.0)
-                .height(156.0),
-        )
+        let qr_plate = widget::container(code)
         .padding(12)
         .class(cosmic::style::Container::Custom(Box::new(|_| {
             cosmic::iced::widget::container::Style {

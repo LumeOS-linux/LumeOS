@@ -22,6 +22,7 @@ mod icons;
 mod instance;
 mod lang;
 mod look;
+mod private_title;
 mod profile;
 mod pages;
 mod sections;
@@ -184,6 +185,10 @@ enum Message {
     /// A window went into full screen, or not.
     Fullscreen(window::Id, bool),
     Frame,
+    /// The title last asked for (`private_title`) is the window's.
+    Titled(window::Id),
+    /// The window was drawn, told while `private_title` waits for it.
+    Drawn(window::Id),
     Demo(Demo),
     Nop,
 }
@@ -210,6 +215,8 @@ struct App {
     /// The account row: the user's name (passwd) and initials.
     account: (String, String),
     lights: lume_ui::lights::State,
+    /// What the window is called, and whether a secret may be drawn in it.
+    title: private_title::Title,
 }
 
 static PAGE_SCROLL: std::sync::LazyLock<widget::Id> = std::sync::LazyLock::new(|| widget::Id::new("settings-page"));
@@ -430,16 +437,36 @@ impl App {
             ..Default::default()
         });
         self.win = Some(id);
+        self.title = private_title::Title::default();
+        let title = self.name_window(id, private_title::PLAIN);
         lume_ui::sidebar::set_fullscreen(false);
         self.set_status();
         Task::batch([
             opened.map(|_| cosmic::Action::App(Message::Nop)),
             window::scale_factor(id).map(|s| cosmic::Action::App(Message::Scale(s))),
-            self.set_window_title("Settings".into(), id),
+            title,
             self.show_page(),
             focus_kick(),
             read_refresh(),
         ])
+    }
+
+    fn name_window(&mut self, id: window::Id, title: &str) -> Task<Message> {
+        self.set_window_title(title.into(), id).chain(cosmic::task::message(Message::Titled(id)))
+    }
+
+    /// After every message: the title goes before a secret is drawn, and comes back after it is
+    /// gone, whatever took it away (its button, another page, the window).
+    fn guard_secret(&mut self, event: private_title::Event) -> Task<Message> {
+        let title = match self.win {
+            Some(id) => self
+                .title
+                .next(event, self.pages.wants_secret(self.section))
+                .map_or_else(Task::none, |title| self.name_window(id, title)),
+            None => Task::none(),
+        };
+        self.pages.allow_secret(self.win.is_some() && self.title.shows());
+        title
     }
 
     fn close_select_popup(&mut self) -> Task<Message> {
@@ -928,91 +955,8 @@ impl App {
             })))
             .into()
     }
-}
 
-impl Application for App {
-    type Executor = executor::Default;
-    type Flags = Flags;
-    type Message = Message;
-    const APP_ID: &'static str = APP_ID;
-
-    fn core(&self) -> &Core {
-        &self.core
-    }
-
-    fn core_mut(&mut self) -> &mut Core {
-        &mut self.core
-    }
-
-    fn init(mut core: Core, flags: Flags) -> (Self, Task<Message>) {
-        let section = flags.section;
-        // The sidebar's glass is ours (`lume_ui::sidebar`), one per surface.
-        core.set_auto_blur(Default::default());
-        core.window.content_container = false;
-        core.window.show_headerbar = false;
-        let mut store = Store::open(store::default_path());
-        store.allow_create();
-        let accent = store.get("accent").and_then(|v| v.as_str()).map(str::to_string);
-        let look = Look::read(accent.as_deref());
-        let mut app = App {
-            core,
-            win: None,
-            select_popup: None,
-            select_flush: 0,
-            shortcut_recording: None,
-            ctx: Ctx { store, look, goto: None, page_scroll: pages::PageScroll::default() },
-            pages: Pages::default(),
-            section,
-            // A page inside General opened by name (deep link) goes back to
-            // General, as General › About.
-            back: section.parent().into_iter().collect(),
-            forward: Vec::new(),
-            query: String::new(),
-            demo_scroll: None,
-            account: account(),
-            lights: lume_ui::lights::State::default(),
-        };
-        app.set_status();
-        let start = if flags.hidden {
-            // Every page built and read once, so the first open shows one
-            // ready (each refreshes itself when shown).
-            let tasks: Vec<_> = sections::ALL
-                .iter()
-                .map(|i| app.pages.show(i.section, &app.ctx).map(|m| cosmic::Action::App(Message::Page(m))))
-                .collect();
-            Task::batch(tasks)
-        } else {
-            app.show(Some(section))
-        };
-        let demo = if profile::demo() { later(1500, Message::Demo(Demo::Page(0))) } else { Task::none() };
-        (app, Task::batch([start, demo]))
-    }
-
-    /// Light/dark (COSMIC's mode file, written by toggle-theme, or the
-    /// portal's color-scheme) and theme edits: repainted live.
-    fn system_theme_update(&mut self, _keys: &[&'static str], theme: &cosmic::cosmic_theme::Theme) -> Task<Message> {
-        let accent = self.ctx.store.get("accent").and_then(|v| v.as_str()).map(str::to_string);
-        self.ctx.look = Look::from_theme(theme, accent.as_deref());
-        Task::none()
-    }
-
-    /// Transparent surface clear color so Wayland `xdg_popup` dropdowns keep
-    /// clean rounded corners for Hyprland Kawase blur while the main window
-    /// paints its own `look.content_bg`.
-    fn style(&self) -> Option<iced::theme::Style> {
-        Some(iced::theme::Style {
-            background_color: Color::TRANSPARENT,
-            text_color: self.ctx.look.fg,
-            icon_color: self.ctx.look.fg,
-        })
-    }
-
-    /// The window's surface ended (libcosmic calls this): the state follows.
-    fn on_close_requested(&self, id: window::Id) -> Option<Message> {
-        Some(Message::CloseRequested(id))
-    }
-
-    fn update(&mut self, message: Message) -> Task<Message> {
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Select(s) => {
                 // Picking a result ends the search (the Mac keeps the field
@@ -1283,9 +1227,103 @@ impl Application for App {
                     return iced::exit();
                 }
             },
-            Message::Nop => {}
+            Message::Nop | Message::Titled(_) | Message::Drawn(_) => {}
         }
         Task::none()
+    }
+}
+
+impl Application for App {
+    type Executor = executor::Default;
+    type Flags = Flags;
+    type Message = Message;
+    const APP_ID: &'static str = APP_ID;
+
+    fn core(&self) -> &Core {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+
+    fn init(mut core: Core, flags: Flags) -> (Self, Task<Message>) {
+        let section = flags.section;
+        // The sidebar's glass is ours (`lume_ui::sidebar`), one per surface.
+        core.set_auto_blur(Default::default());
+        core.window.content_container = false;
+        core.window.show_headerbar = false;
+        let mut store = Store::open(store::default_path());
+        store.allow_create();
+        let accent = store.get("accent").and_then(|v| v.as_str()).map(str::to_string);
+        let look = Look::read(accent.as_deref());
+        let mut app = App {
+            core,
+            win: None,
+            select_popup: None,
+            select_flush: 0,
+            shortcut_recording: None,
+            ctx: Ctx { store, look, goto: None, page_scroll: pages::PageScroll::default() },
+            pages: Pages::default(),
+            section,
+            // A page inside General opened by name (deep link) goes back to
+            // General, as General › About.
+            back: section.parent().into_iter().collect(),
+            forward: Vec::new(),
+            query: String::new(),
+            demo_scroll: None,
+            account: account(),
+            lights: lume_ui::lights::State::default(),
+            title: private_title::Title::default(),
+        };
+        app.set_status();
+        let start = if flags.hidden {
+            // Every page built and read once, so the first open shows one
+            // ready (each refreshes itself when shown).
+            let tasks: Vec<_> = sections::ALL
+                .iter()
+                .map(|i| app.pages.show(i.section, &app.ctx).map(|m| cosmic::Action::App(Message::Page(m))))
+                .collect();
+            Task::batch(tasks)
+        } else {
+            app.show(Some(section))
+        };
+        let demo = if profile::demo() { later(1500, Message::Demo(Demo::Page(0))) } else { Task::none() };
+        (app, Task::batch([start, demo]))
+    }
+
+    /// Light/dark (COSMIC's mode file, written by toggle-theme, or the
+    /// portal's color-scheme) and theme edits: repainted live.
+    fn system_theme_update(&mut self, _keys: &[&'static str], theme: &cosmic::cosmic_theme::Theme) -> Task<Message> {
+        let accent = self.ctx.store.get("accent").and_then(|v| v.as_str()).map(str::to_string);
+        self.ctx.look = Look::from_theme(theme, accent.as_deref());
+        Task::none()
+    }
+
+    /// Transparent surface clear color so Wayland `xdg_popup` dropdowns keep
+    /// clean rounded corners for Hyprland Kawase blur while the main window
+    /// paints its own `look.content_bg`.
+    fn style(&self) -> Option<iced::theme::Style> {
+        Some(iced::theme::Style {
+            background_color: Color::TRANSPARENT,
+            text_color: self.ctx.look.fg,
+            icon_color: self.ctx.look.fg,
+        })
+    }
+
+    /// The window's surface ended (libcosmic calls this): the state follows.
+    fn on_close_requested(&self, id: window::Id) -> Option<Message> {
+        Some(Message::CloseRequested(id))
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        let event = match &message {
+            Message::Titled(id) if self.win == Some(*id) => private_title::Event::Titled,
+            Message::Drawn(id) if self.win == Some(*id) => private_title::Event::Frame,
+            _ => private_title::Event::Changed,
+        };
+        let task = self.handle(message);
+        Task::batch([task, self.guard_secret(event)])
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -1404,6 +1442,11 @@ impl Application for App {
                 event => lume_ui::sidebar::fullscreen_event(&event).map(|on| Message::Fullscreen(id, on)),
             }),
             if self.animating() { lume_ui::anim::frames().map(|_| Message::Frame) } else { Subscription::none() },
+            if self.win.is_some() && self.title.waits_for_a_frame() {
+                window::frames().map(|(id, _)| Message::Drawn(id))
+            } else {
+                Subscription::none()
+            },
             // Hidden, the pages cost nothing.
             if self.win.is_some() { self.pages.subscription(self.section).map(Message::Page) } else { Subscription::none() },
             if self.win.is_some() { Subscription::run(select::requests).map(Message::SelectOpen) } else { Subscription::none() },
