@@ -4,6 +4,10 @@
 //! lume-comp's steps 1 to 10). lume-comp reads both (`lume::glass`); the bar
 //! draws its popups' cards at that opacity (`lume_ui::palette::PopupGlass`).
 //!
+//! The Spotlight is of the same material, at Popup transparency, with a blur
+//! of its own: Spotlight blur (`spotlight_blur_strength`, the same steps),
+//! stronger than the popups' unless Settings says otherwise (22/12).
+//!
 //! The material is on by default: [`seed`] writes the approved opacity once
 //! the key is missing (a new account, or one from before F70), when the bar
 //! hears the running lume-comp has the material (its `popup_tones` answers
@@ -26,6 +30,11 @@ pub const TRANSPARENCY_MIN: f32 = 0.2;
 /// (sigma 8.0), and the range Settings offers.
 pub const BLUR_STRENGTH_DEFAULT: u8 = 3;
 pub const BLUR_STRENGTH_MAX: u8 = 10;
+pub const SPOTLIGHT_BLUR_KEY: &str = "spotlight_blur_strength";
+/// lume-comp's own blur for the Spotlight unless Settings says otherwise
+/// (sigma 24.0): over a window full of text and controls the list does not
+/// compete with what is behind.
+pub const SPOTLIGHT_BLUR_STRENGTH_DEFAULT: u8 = 7;
 
 /// What Settings > Appearance says about the popups.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,6 +42,8 @@ pub struct PopupGlassConfig {
     /// How opaque a popup's card is; None: the material is off (no key).
     pub transparency: Option<f32>,
     pub blur_strength: u8,
+    /// The Spotlight's, apart from the popups'.
+    pub spotlight_blur_strength: u8,
 }
 
 impl PopupGlassConfig {
@@ -45,6 +56,9 @@ impl PopupGlassConfig {
                 .map(|v| (v as f32).clamp(TRANSPARENCY_MIN, 1.0)),
             blur_strength: s
                 .i64(BLUR_KEY, i64::from(BLUR_STRENGTH_DEFAULT))
+                .clamp(1, i64::from(BLUR_STRENGTH_MAX)) as u8,
+            spotlight_blur_strength: s
+                .i64(SPOTLIGHT_BLUR_KEY, i64::from(SPOTLIGHT_BLUR_STRENGTH_DEFAULT))
                 .clamp(1, i64::from(BLUR_STRENGTH_MAX)) as u8,
         }
     }
@@ -107,6 +121,24 @@ mod tests {
         assert_eq!(read(r#"{"popup_transparency":3,"popup_blur_strength":99}"#), (Some(1.0), BLUR_STRENGTH_MAX));
         assert_eq!(read(r#"{"popup_transparency":"x"}"#), (None, BLUR_STRENGTH_DEFAULT));
         assert_eq!((TRANSPARENCY_DEFAULT, BLUR_STRENGTH_DEFAULT), (0.335, 3));
+    }
+
+    /// The Spotlight's blur is its own key, 7 unless it says otherwise, in
+    /// the same steps; the popups' does not move it, nor it theirs.
+    #[test]
+    fn the_spotlight_blur_is_its_own() {
+        let read = |json: &str| {
+            let path = tmp("spotlight", Some(json));
+            let c = PopupGlassConfig::from_store(&Store::open(&path));
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+            (c.blur_strength, c.spotlight_blur_strength)
+        };
+        assert_eq!((SPOTLIGHT_BLUR_KEY, SPOTLIGHT_BLUR_STRENGTH_DEFAULT), ("spotlight_blur_strength", 7));
+        assert_eq!(read("{}"), (3, 7));
+        assert_eq!(read(r#"{"popup_transparency":0.53,"popup_blur_strength":3}"#), (3, 7));
+        assert_eq!(read(r#"{"spotlight_blur_strength":9}"#), (3, 9));
+        assert_eq!(read(r#"{"popup_blur_strength":5,"spotlight_blur_strength":0}"#), (5, 1));
+        assert_eq!(read(r#"{"spotlight_blur_strength":99}"#), (3, BLUR_STRENGTH_MAX));
     }
 
     /// On by default: a new account's seed (or one from before F70) gets the
