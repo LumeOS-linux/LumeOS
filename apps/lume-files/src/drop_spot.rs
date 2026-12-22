@@ -48,7 +48,7 @@ impl<'a> DropSpot<'a> {
     }
 
     fn on_dnd(&self, state: &mut State, event: &DndEvent<wdnd::DndSurface>, layout: Layout<'_>, shell: &mut Shell<'_, Message>) {
-        crate::aim::heard(event);
+        crate::aim::heard(event, layout.virtual_offset());
         let my_id = state.drop_id;
         let mine = |id: &Option<u128>| *id == Some(my_id);
         match event {
@@ -289,9 +289,13 @@ mod tests {
         }
 
         fn ui<T>(&mut self, with: impl FnOnce(&mut UserInterface<'_, Message, cosmic::Theme, cosmic::Renderer>, &mut cosmic::Renderer) -> T) -> T {
+            // One with no name takes nothing.
             let spots = self.spots.iter().enumerate().map(|(i, (name, w))| {
                 let (w, h) = if self.pin.is_some() { (300.0, *w) } else { (*w, 30.0) };
                 let space = cosmic::widget::Space::new().width(w).height(h);
+                if name.is_empty() {
+                    return space.into();
+                }
                 crate::view::drop_target(space.into(), to(name), DropHover::Tab(i), self.lit == Some(DropHover::Tab(i)), 8.0)
             });
             let spots: Vec<_> = spots.collect();
@@ -393,6 +397,44 @@ assert_eq!(row.drop(), None, "{after:?}, frame {frame}, told again {again}");
                 assert_eq!(row.lit, Some(DropHover::Tab(i)), "{after:?}");
                 assert_eq!(row.drop(), Some(to(after[i].0)), "{after:?}");
             }
+        }
+    }
+
+    /// It stands still where nothing takes a drop, and the Trash comes there;
+    /// or that place leaves it on nothing, and another comes.
+    #[test]
+    fn a_place_that_came_where_nothing_was_takes_nothing() {
+        let places = [("a", 40.0), ("", 40.0), ("trash", 40.0), ("", 40.0), ("e", 40.0)];
+        for (scrolls, again) in [(false, 0), (false, 2), (true, 0), (true, 2)] {
+            let mut row = Row::new(&places);
+            if scrolls {
+                row.pin = Some(Pin::default());
+            }
+            row.at(20.0);
+            row.at(60.0);
+            assert_eq!(row.lit, None);
+            if scrolls {
+                row.pin = Some(Pin { run: 1, step: 1, y: 40.0 });
+            } else {
+                row.spots.remove(0);
+            }
+            row.frame();
+            row.at(60.0);
+            for _ in 0..again {
+                row.at(60.0);
+            }
+            assert_eq!((row.lit, row.drop()), (None, None), "scrolls: {scrolls}, told again {again}");
+            row.at(61.0);
+            assert_eq!(row.drop(), Some(to("trash")));
+
+            // Off it, on nothing, and back under a drag that stands still.
+            row.at(60.0);
+            assert!(row.lit.is_some());
+            let was = std::mem::take(&mut row.spots);
+            row.spots = vec![("", 200.0)];
+            row.at(60.0);
+            assert_eq!(row.drop(), None);
+            row.spots = was;
         }
     }
 

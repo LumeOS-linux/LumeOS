@@ -527,7 +527,7 @@ impl<M> Marquee<'_, M> {
     /// A drag-and-drop event: our own drag's end, or a drag over the pane.
     /// Motion only redraws when what is under the drag changes.
     fn on_dnd(&self, state: &mut State, event: &DndEvent<wdnd::DndSurface>, bounds: Rectangle, shell: &mut Shell<'_, M>) {
-        crate::aim::heard(event);
+        crate::aim::heard(event, Vector::ZERO);
         let my_id = state.drop_id;
         let mine = |id: &Option<u128>| *id == Some(my_id);
         match event {

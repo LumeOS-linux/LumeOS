@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 
-use cosmic::iced::Point;
+use cosmic::iced::{Point, Vector};
 use cosmic::iced::clipboard::dnd::{DndEvent, DndSurface, OfferEvent, SourceEvent};
 
 use crate::dnd::DropTo;
@@ -35,14 +35,21 @@ thread_local! {
 pub fn at(on: u128, at: Point, to: Option<&DropTo>) -> bool {
     DRAG.with_borrow_mut(|drag| {
         drag.on = Some(on);
-        match &drag.aimed {
+        drag.moved(at, to)
+    })
+}
+
+impl Drag {
+    /// It is told at `at`, over what drops `to`. Whether it may be dropped.
+    fn moved(&mut self, at: Point, to: Option<&DropTo>) -> bool {
+        match &self.aimed {
             Some((from, meant)) if from.distance(at) < STILL => meant.as_ref() == to,
             _ => {
-                drag.aimed = Some((at, to.cloned()));
+                self.aimed = Some((at, to.cloned()));
                 true
             }
         }
-    })
+    }
 }
 
 /// A drag of our own starts.
@@ -50,8 +57,9 @@ pub fn own_starts() {
     DRAG.set(Drag { own: true, ..Drag::default() });
 }
 
-/// What takes drops tells every drag event here, before its own part.
-pub fn heard(event: &DndEvent<DndSurface>) {
+/// What takes drops tells every drag event here, before its own part, and how
+/// far what it is in has scrolled (the event is told in it).
+pub fn heard(event: &DndEvent<DndSurface>, scrolled: Vector) {
     DRAG.with_borrow_mut(|drag| match event {
         DndEvent::Source(SourceEvent::Finished | SourceEvent::Cancelled) => *drag = Drag::default(),
         DndEvent::Offer(_, OfferEvent::Leave) => {
@@ -64,6 +72,11 @@ pub fn heard(event: &DndEvent<DndSurface>) {
         }
         DndEvent::Offer(id, OfferEvent::LeaveDestination | OfferEvent::Drop) if *id == drag.on => drag.on = None,
         DndEvent::Offer(_, OfferEvent::Data { .. }) => drag.aimed = None,
+        // Over nothing that takes a drop: nor does what comes there.
+        DndEvent::Offer(None, OfferEvent::Enter { x, y, .. } | OfferEvent::Motion { x, y }) => {
+            drag.on = None;
+            drag.moved(Point::new(*x as f32, *y as f32) - scrolled, None);
+        }
         _ => {}
     });
 }
