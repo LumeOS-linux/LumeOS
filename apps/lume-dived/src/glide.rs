@@ -173,6 +173,8 @@ pub async fn scroll(
 
     // The task was stopped, or the compositor took the controls back.
     let refused = || if halt.load(Ordering::Acquire) == halted_before { Stop::Takeover } else { Stop::Halted };
+    // From here on something may have moved.
+    shared.lock().await.sent += 1;
     let drive = async {
         let (mut lease, _turn) = (lease, turn);
         let mut motion = Motion::new(pace.cruise(), distance);

@@ -142,6 +142,9 @@ pub(crate) struct SharedState {
     pub(crate) turn_guard: TurnGuard,
     /// What became of every action of the turn, for its last word and for the next model.
     pub(crate) proof: Proof,
+    /// How many times something went out: input, a window action, an app. It goes up before the send
+    /// and down again only when nothing of it can have arrived.
+    pub(crate) sent: u64,
     pub(crate) agent_guard: TurnGuard,
     agent_guard_at: Instant,
     /// The screen before the last action of the voice model, and when that was.
@@ -210,6 +213,7 @@ impl SharedState {
             marks: Marks::default(),
             turn_guard: TurnGuard::default(),
             proof: Proof::default(),
+            sent: 0,
             agent_guard: TurnGuard::for_agent(),
             agent_guard_at: Instant::now(),
             before_action: None,
@@ -1046,7 +1050,11 @@ async fn window_action(
 ) -> Result<(), String> {
     let admitted = in_task(epoch, Brake::admit(shared, &action)).await?;
     match action {
-        Action::Window(action) | Action::Shortcut(action) => admitted.brake.window(comp, action.clone()).await,
+        Action::Window(action) | Action::Shortcut(action) => {
+            admitted.brake.check()?;
+            shared.lock().await.sent += 1;
+            admitted.brake.window(comp, action.clone()).await
+        }
         _ => Err("not a window action".into()),
     }
 }
@@ -1122,7 +1130,12 @@ async fn execute_mcp_open(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
-    match brake.start(&mut cmd) {
+    shared.lock().await.sent += 1;
+    let started = brake.start(&mut cmd);
+    if started.is_err() {
+        shared.lock().await.sent -= 1;
+    }
+    match started {
         Ok(_child) => {
             let desc = format!("Opened {bin} {}", final_args.join(" ")).trim().to_string();
             let mut st = shared.lock().await;
@@ -1804,7 +1817,7 @@ async fn start_prompt_turn(
         arm_kill_switch(&shared_clone).await;
         // Fast: one plan per look at the screen, from the warm worker.
         if tier == ExecutionTier::Fast {
-            run_claude_skydive_loop(
+            let climb = run_claude_skydive_loop(
                 Arc::clone(&shared_clone),
                 worker_pool,
                 screen_cache,
@@ -1812,9 +1825,16 @@ async fn start_prompt_turn(
                 mode,
                 prompt,
                 turn,
-                cancel_rx,
+                cancel_rx.clone(),
             )
             .await;
+            if let Some(climb) = climb {
+                // Nobody takes it further yet: the request ends with what was done and what was not.
+                trace::emit("turn.climb", json!({ "story": climb.story }));
+                let mut st = shared_clone.lock().await;
+                let told = if still_on(&st, turn, epoch, &cancel_rx) { climb.told } else { not_done(STOPPED, None) };
+                end_turn(&mut st, turn, false, &told);
+            }
             return;
         }
 
@@ -2688,6 +2708,15 @@ impl Halted {
     }
 }
 
+/// A request the Fast loop gives up on and a slower model may still carry out. The turn is open, and
+/// `SharedState::proof` goes along: what is in it does not run again.
+struct Climb {
+    /// Every action so far, for the next model. See [`Proof::story`].
+    story: String,
+    /// The answer to the user when nobody takes it further.
+    told: String,
+}
+
 /// What came of a plan that ran to its end.
 struct Outcome {
     effect: Effect,
@@ -2726,9 +2755,14 @@ async fn carry_out(
     let mut changed = None;
     if let Some(open) = &plan.open {
         let what = open_words(open, prompt);
-        shared.lock().await.proof.begin(Kind::Open, what.clone());
+        let sent = begin_act(shared, Kind::Open, what.clone()).await;
         let opened = execute_mcp_open(shared, open.url.clone(), open.app.clone(), open.args.clone()).await;
-        shared.lock().await.proof.end(proof::fate_of(&opened));
+        let fate = match &opened.error {
+            Some(err) => proof::fate_of_failure(err, shared.lock().await.sent != sent),
+            // A window has to come up, and it may take seconds: that is for the next look.
+            None => Fate::Ran,
+        };
+        shared.lock().await.proof.end(fate);
         if let Some(err) = opened.error {
             log.left = [what].into_iter().chain(steps.iter().map(|s| step_words(s, scene, prompt))).collect();
             return Err(Halted::End(err));
@@ -2745,10 +2779,13 @@ async fn carry_out(
             log.left = [window_words(&action).to_string()].into_iter().chain(steps.iter().map(|s| step_words(s, scene, prompt))).collect();
             return Err(Halted::before_anything(format!("{NO_SUCH_WINDOW}{id:?}: choose one from WINDOWS"), plan));
         }
-        shared.lock().await.proof.begin(Kind::Window, window_words(&action).into());
+        let sent = begin_act(shared, Kind::Window, window_words(&action).into()).await;
         let answer = execute_window_action(shared, action.clone()).await;
         if let Some(err) = answer.error {
-            shared.lock().await.proof.end(proof::fate_of_error(&err));
+            let mut st = shared.lock().await;
+            let fate = proof::fate_of_failure(&err, st.sent != sent);
+            st.proof.end(fate);
+            drop(st);
             log.left = [window_words(&action).to_string()].into_iter().chain(steps.iter().map(|s| step_words(s, scene, prompt))).collect();
             return Err(Halted::End(err));
         }
@@ -2823,9 +2860,7 @@ async fn carry_out(
                     ran.push(Once::Text { text: text.clone(), field: field.map(|e| known_as(&e.name)), sent: false });
                 }
             }
-            let typed_only = out && matches!(steps.get(count), Some(Step::Type { .. }));
-            let fate = if typed_only { Fate::Unknown } else { proof::fate_of_error(&error) };
-            note_steps(shared, words, count, Fate::Ran, Some(fate)).await;
+            note_steps(shared, &steps, words, &report.fates).await;
             log.cross_off(&ran);
             log.keep(ran, true);
             log.left = steps[count..].iter().map(|s| step_words(s, scene, prompt)).collect();
@@ -2845,7 +2880,12 @@ async fn carry_out(
         } else if effect != Effect::Unseen {
             effect = on_screen;
         }
-        note_steps(shared, words, count, if effect == Effect::Unseen { Fate::Ran } else { Fate::Seen }, None).await;
+        // What was read back, ticked or expected here says more than the list of the screen.
+        let mut fates = report.fates;
+        if let Some(last) = fates.iter_mut().rfind(|fate| matches!(fate, Fate::Seen | Fate::Ran)) {
+            *last = if effect == Effect::Unseen { Fate::Ran } else { Fate::Seen };
+        }
+        note_steps(shared, &steps, words, &fates).await;
     }
     let seen = effect != Effect::Unseen;
     // Something that only went away is the notice, not what was behind it.
@@ -2871,13 +2911,22 @@ fn kind_of(step: &Step) -> Kind {
     }
 }
 
-/// Writes down a batch that came back: the first `count` steps ran, and `failed` is of the one after them.
-async fn note_steps(shared: &Arc<Mutex<SharedState>>, words: Vec<(Kind, String)>, count: usize, ran: Fate, failed: Option<Fate>) {
+/// Writes down that an action begins, and gives back how much had gone out before it.
+async fn begin_act(shared: &Arc<Mutex<SharedState>>, kind: Kind, what: String) -> u64 {
+    let mut st = shared.lock().await;
+    st.proof.begin(kind, what);
+    st.sent
+}
+
+/// Writes down a batch that came back, in the place of its first step, which was all that was known.
+/// Steps that ran as one have one fate.
+async fn note_steps(shared: &Arc<Mutex<SharedState>>, steps: &[Step], words: Vec<(Kind, String)>, fates: &[Fate]) {
     let proof = &mut shared.lock().await.proof;
     proof.take_back();
-    let fates = std::iter::repeat_n(ran, count).chain(failed);
-    for ((kind, what), fate) in words.into_iter().zip(fates) {
-        proof.add(kind, what, fate);
+    for (i, fate) in fates.iter().enumerate() {
+        if let Some((kind, what)) = words.get(steps_behind(i, steps)) {
+            proof.add(*kind, what.clone(), *fate);
+        }
     }
 }
 
@@ -3004,8 +3053,10 @@ async fn run_claude_skydive_loop(
     prompt: String,
     turn: u64,
     cancel_rx: watch::Receiver<bool>,
-) {
+) -> Option<Climb> {
     let mut log = TurnLog::default();
+    // The last failure is of an action, and every try the Fast loop has for it is gone.
+    let mut gave_up = false;
     let mut shown = false;
     let mut stopped = false;
     let mut end: Option<(bool, String)> = None;
@@ -3165,10 +3216,7 @@ async fn run_claude_skydive_loop(
                 tokio::time::sleep(Duration::from_millis(280)).await;
                 continue;
             }
-            let (seen, in_doubt) = {
-                let st = shared.lock().await;
-                (st.proof.is_seen(), st.proof.in_doubt())
-            };
+            let standing = shared.lock().await.proof.standing();
             end = Some(match plan.done {
                 _ if log.is_blank() && !say.is_empty() => (true, say),
                 _ if log.is_blank() && !plan.guide.is_empty() => (true, ON_SCREEN.into()),
@@ -3176,10 +3224,10 @@ async fn run_claude_skydive_loop(
                 // Nothing ran: whatever the model says it did, it did not.
                 _ if log.done.is_empty() => (false, log.unconfirmed()),
                 // The Dive itself saw the last of it work.
-                Some(true) if seen && !say.is_empty() => (true, say),
-                Some(true) if seen => (true, log.finished()),
+                Some(true) if standing == Fate::Seen && !say.is_empty() => (true, say),
+                Some(true) if standing == Fate::Seen => (true, log.finished()),
                 // Only the model saw it, in the picture. It ends here, and it is not told as done.
-                Some(true) if !in_doubt => {
+                Some(true) if standing == Fate::Ran => {
                     trace::emit("turn.unconfirmed", json!({ "why": "only the picture shows it", "done": log.done.len() }));
                     (false, log.looks_done())
                 }
@@ -3191,6 +3239,7 @@ async fn run_claude_skydive_loop(
         }
 
         let ran_before = log.done_raw.len();
+        let acts_before = shared.lock().await.proof.acts().len();
         let result = carry_out(&shared, &plan, &scene, &prompt, &mut log).await;
         screen_cache.invalidate().await;
         if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
@@ -3206,6 +3255,14 @@ async fn run_claude_skydive_loop(
             Ok(_) => RAN.into(),
         };
         worker_pool.remember(outcome).await;
+        // Turned down before anything began: that was tried too.
+        if let Err(Halted::End(error) | Halted::Retry { error, .. }) = &result {
+            let mut st = shared.lock().await;
+            if st.proof.acts().len() == acts_before {
+                let what = log.left.first().cloned().unwrap_or_else(|| "seguir com o passo".into());
+                st.proof.add(Kind::Steps, what, proof::fate_of_failure(error, false));
+            }
+        }
         match result {
             Err(Halted::End(error)) => {
                 trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
@@ -3214,6 +3271,7 @@ async fn run_claude_skydive_loop(
             }
             Err(Halted::Retry { error, left, changed }) => {
                 if !log.goes_on_after(&error, &left, changed.as_deref()) {
+                    gave_up = error != REPEATED && error != BROKEN_PLAN;
                     break;
                 }
             }
@@ -3244,6 +3302,9 @@ async fn run_claude_skydive_loop(
     }
 
     let mut st = shared.lock().await;
+    if gave_up && still_on(&st, turn, epoch, &cancel_rx) && st.proof.may_climb() {
+        return Some(Climb { story: st.proof.story(), told: log.unconfirmed() });
+    }
     // Out of tries, or of looks with something still to do.
     let (overall_ok, final_say) = match end {
         _ if stopped || !still_on(&st, turn, epoch, &cancel_rx) => (false, log.interrupted()),
@@ -3254,6 +3315,7 @@ async fn run_claude_skydive_loop(
     if end_turn(&mut st, turn, overall_ok, &final_say) && overall_ok {
         speak(&mut st, &final_say);
     }
+    None
 }
 
 async fn execute_mcp_act_batch(
@@ -3595,6 +3657,13 @@ pub(crate) async fn settle_lease(shared: &Arc<Mutex<SharedState>>, lease: HeldLe
     shared.lock().await.lose_control();
 }
 
+/// Whether a batch that failed is known to have done nothing. No answer is no such thing.
+fn nothing_arrived(ops: &[DiveInputOp], error: &str) -> bool {
+    // The task was stopped before the send, or lume-comp looks up every key of a combination before
+    // it presses the first.
+    error == STOPPED || matches!(ops, [DiveInputOp::KeyCombo { .. }]) && error.starts_with("unknown keysym '")
+}
+
 pub(crate) async fn dispatch_ops(
     shared: &Arc<Mutex<SharedState>>,
     ops: &[DiveInputOp],
@@ -3617,7 +3686,11 @@ pub(crate) async fn dispatch_ops(
             return Err(format!("lume-comp refused the input: {err}"));
         }
     };
+    shared.lock().await.sent += 1;
     let result = lease.send(ops.to_vec(), target).await;
+    if result.as_ref().is_err_and(|err| nothing_arrived(ops, &err.to_string())) {
+        shared.lock().await.sent -= 1;
+    }
     settle_lease(shared, lease, &result).await;
     result.map(|()| "lume-comp").map_err(|err| match err.to_string() {
         own if own == STOPPED => own,
@@ -5843,6 +5916,7 @@ mod tests {
             let turn = run_claude_skydive_loop(
                 Arc::clone(&shared), WarmWorkerPool::new(), ScreenCache::new(), config, DiveMode::Act, "oi".into(), 1, cancel,
             );
+            let turn = async move { drop(turn.await) };
             spawn_turn(&shared, 1, epoch, turn);
             tokio::time::sleep(Duration::from_millis(100)).await;
             stop(&mut *shared.lock().await);
@@ -6071,6 +6145,78 @@ mod tests {
         assert!(!format!("{:?}", turn.shown).contains("enviei"), "said before the tool answered");
     }
 
+    #[tokio::test]
+    async fn what_went_out_is_counted_where_it_goes_out() {
+        let bad = || DiveInputOp::KeyCombo { keys: vec!["bad".into()] };
+        let click = || DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: lume_wm::DiveMouseButton::Left, count: 1 };
+        let (sock, _) = fake_comp("counts", "ok");
+        let shared = acting(&sock);
+        let sent = || async { shared.lock().await.sent };
+        // looked up before it is pressed: nothing went out
+        assert!(dispatch_ops(&shared, &[bad()]).await.is_err());
+        assert_eq!(sent().await, 0);
+        // the click before it did
+        assert!(dispatch_ops(&shared, &[click(), bad()]).await.is_err());
+        assert_eq!(sent().await, 1);
+        assert!(dispatch_ops(&shared, &key()).await.is_ok());
+        assert_eq!(sent().await, 2);
+        // refused by the Dive itself: a program that is not there, and a Dive that is off
+        assert!(execute_mcp_open(&shared, None, Some("firefox".into()), vec![]).await.error.is_some());
+        assert_eq!(sent().await, 2);
+        assert!(execute_window_action(&shared, lume_wm::WmAction::FocusWindow { id: "1".into() }).await.ok);
+        assert_eq!(sent().await, 3);
+        shared.lock().await.config.enabled = false;
+        assert!(dispatch_ops(&shared, &key()).await.is_err());
+        assert_eq!(sent().await, 3);
+
+        // lume-comp takes the batch and never answers: it may have done all of it
+        let dir = std::env::temp_dir().join(format!("lume-dived-test-{}-mute", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let sock = dir.join("lume-comp.sock");
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if line.contains("dive_input") {
+                            return;
+                        }
+                        let _ = write.write_all(b"{\"ok\":true,\"lease_id\":1}\n").await;
+                    }
+                });
+            }
+        });
+        let shared = acting(&sock);
+        assert!(dispatch_ops(&shared, &[bad()]).await.is_err());
+        assert_eq!(shared.lock().await.sent, 1, "no answer is not nothing");
+    }
+
+    #[tokio::test]
+    async fn each_step_has_a_fate() {
+        let (sock, _) = fake_comp("fates", "ok");
+        let shared = acting(&sock);
+        let run = |steps: Vec<Value>| {
+            let shared = Arc::clone(&shared);
+            async move { run_steps(&shared, &steps, None, Some("global"), Actor::Voice).await }
+        };
+        let down = json!({ "type": "scroll", "dy": 100 });
+        // an app that tells nothing of its screen: what ran is not seen, and it is no failure
+        let report = run(vec![json!({ "type": "hover", "x": 5, "y": 5 }), json!({ "type": "click", "x": 5, "y": 5 })]).await;
+        assert_eq!((report.error, report.fates), (None, vec![Fate::Seen, Fate::Ran]));
+        assert_eq!(run(vec![down.clone(), down.clone()]).await.fates, [Fate::Ran], "two scrolls that ran as one");
+        // the step that failed sent nothing, and the ones before it did
+        let report = run(vec![json!({ "type": "click", "x": 9, "y": 9 }), json!({ "type": "click", "element": 77 })]).await;
+        assert!(report.error.is_some());
+        assert_eq!(report.fates, [Fate::Ran, Fate::Nothing]);
+        assert_eq!(run(vec![json!({ "type": "key", "key": "bad" })]).await.fates, [Fate::Nothing]);
+        assert_eq!(run(vec![json!({ "type": "scroll" })]).await.fates, [], "turned down whole");
+        shared.lock().await.wm_state.windows[0].app_id = "foot".into();
+        assert_eq!(run(vec![json!({ "type": "click", "x": 7, "y": 7 })]).await.fates, [Fate::Refused]);
+    }
+
     #[test]
     fn every_known_refusal_has_its_own_words() {
         let unknown = in_plain_words("something nobody thought of");
@@ -6131,6 +6277,8 @@ mod tests {
     thread_local! {
         /// What the next batches of the Fast loop come back with, instead of touching anything.
         static STAGED: std::cell::RefCell<std::collections::VecDeque<Report>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+        /// What each request that the Fast loop gave up on would tell the next model.
+        static CLIMBED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     pub(super) fn staged_report() -> Option<Report> {
@@ -6224,6 +6372,7 @@ mod tests {
 
         async fn turn_on(shared: &Arc<Mutex<SharedState>>, script: &Script, staged: Vec<Report>, cancel: watch::Receiver<bool>) {
             STAGED.with(|s| *s.borrow_mut() = staged.into());
+            CLIMBED.with(|c| c.borrow_mut().clear());
             let (config, turn) = {
                 let mut st = shared.lock().await;
                 st.turn_open = true;
@@ -6235,7 +6384,11 @@ mod tests {
             let work = run_claude_skydive_loop(
                 Arc::clone(shared), WarmWorkerPool::new(), ScreenCache::new(), config, DiveMode::Act, "salva o rascunho".into(), turn, cancel,
             );
-            tokio::time::timeout(TURN_LIMIT, as_task(shared, work)).await.expect("the turn ends by itself");
+            let climb = tokio::time::timeout(TURN_LIMIT, as_task(shared, work)).await.expect("the turn ends by itself");
+            if let Some(climb) = climb {
+                CLIMBED.with(|c| c.borrow_mut().push(climb.story));
+                end_turn(&mut *shared.lock().await, turn, false, &climb.told);
+            }
         }
 
         async fn run(name: &str, answers: &[&str], staged: Vec<Report>) -> Turn {
@@ -6243,13 +6396,13 @@ mod tests {
         }
 
         fn failed(error: &str) -> Report {
-            Report { error: Some(error.into()), ..Report::default() }
+            Report { error: Some(error.into()), fates: vec![proof::fate_of_failure(error, false)], ..Report::default() }
         }
 
         fn worked(done: &str, changed: &str, title: &str) -> Report {
             let mut scene = Scene::empty(9, None, "");
             scene.title = title.into();
-            Report { error: None, done: vec![done.into()], changed: Some(changed.into()), scene: Some(Arc::new(scene)) }
+            Report { done: vec![done.into()], fates: vec![proof::fate_of_change(changed)], changed: Some(changed.into()), scene: Some(Arc::new(scene)), ..Report::default() }
         }
 
         const CLICK: &str = r#"{"say":"Salvando o rascunho.","ops":[{"type":"click","x":5,"y":5}]}"#;
@@ -6501,7 +6654,7 @@ mod tests {
         #[tokio::test]
         async fn a_refused_step_is_named_and_left_to_the_user() {
             let plan = r#"{"say":"Pronto, excluí!","ops":[{"type":"hover","x":5,"y":5},{"type":"click","target":"Excluir conta"},{"type":"key","key":"Tab"}]}"#;
-            let refused = Report { done: vec!["pointed at \"Conta\"".into()], ..failed(&format!("{ONLY_THE_USER}erases something), so the Dive refused")) };
+            let refused = Report { done: vec!["pointed at \"Conta\"".into()], fates: vec![Fate::Seen, Fate::Refused], ..failed(&format!("{ONLY_THE_USER}erases something), so the Dive refused")) };
             let turn = run("by-hand", &[plan, plan], vec![refused]).await;
             assert_eq!((turn.ok, turn.asked.len()), (false, 1));
             assert_eq!(
@@ -6530,6 +6683,43 @@ mod tests {
             let turn = run("limit-looks", &[more; 9], (0..9).map(|_| worked("pointed at \"A\"", NOTHING, "")).collect()).await;
             assert_eq!(turn.asked.len(), MAX_LOOKS);
             assert!(!turn.ok && turn.answer.contains("mais passos"), "{}", turn.answer);
+        }
+
+        #[tokio::test]
+        async fn the_fast_loop_hands_over_only_what_nobody_would_do_twice() {
+            let story = || CLIMBED.with(|c| c.borrow().clone());
+            let covered = || failed("\"Salvar\" is covered by \"Aviso\"");
+            // nothing ever went out: a slower model may go on, and the turn waits for it
+            let turn = run("climbs", &[CLICK; 5], vec![covered(), covered(), covered()]).await;
+            assert_eq!(turn.asked.len(), 1 + MAX_RETRIES_IN_A_ROW);
+            assert_eq!(story(), ["1. clicar num ponto da tela: NOT done: nothing was sent\n2. clicar num ponto da tela: NOT done: nothing was sent\n\
+                 3. clicar num ponto da tela: NOT done: nothing was sent\n"]);
+            assert!(turn.answer.starts_with("Não consegui"), "{}", turn.answer);
+            // one press went out and nobody saw what it did: it ends here
+            let half = Report { done: vec!["clicked \"Enviar\"".into()], fates: vec![Fate::Ran, Fate::Nothing], ..covered() };
+            let two = r#"{"ops":[{"type":"click","x":5,"y":5},{"type":"click","x":50,"y":50}]}"#;
+            let next = r#"{"ops":[{"type":"click","x":90,"y":90}]}"#;
+            run("climbs-half", &[two, next, next, next], vec![half, covered(), covered()]).await;
+            assert!(story().is_empty());
+            // a rule never climbs
+            run("climbs-no", &[CLICK; 3], vec![failed(TERMINALS_OFF)]).await;
+            assert!(story().is_empty());
+            // neither does a request that went well, or that the model gave up on
+            run("climbs-done", &[CLICK; 3], vec![worked("clicked \"Salvar\"", "went away: \"Aviso\"", "")]).await;
+            assert!(story().is_empty());
+        }
+
+        #[test]
+        fn three_tries_in_a_request_and_two_in_a_row() {
+            let mut log = TurnLog::default();
+            let fails = |log: &mut TurnLog| log.goes_on_after("scroll needs `dy`", &[], None);
+            assert!(fails(&mut log) && fails(&mut log) && !fails(&mut log), "two in a row");
+            let mut log = TurnLog::default();
+            for _ in 0..MAX_RETRIES {
+                assert!(fails(&mut log));
+                log.goes_on(None);
+            }
+            assert!(!fails(&mut log), "three in all, whatever worked in between");
         }
 
         #[tokio::test]

@@ -27,6 +27,7 @@ use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, capture_screen};
 use crate::daemon::{DIVE_OFF, STOPPED, SharedState, as_task, dispatch_ops, remap_point, task_gen, update_wm_state};
 use crate::glide::{self, Pace, Reach};
+use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
 use crate::scene::{Element, Scene, scene_event};
 use crate::trace;
@@ -319,6 +320,8 @@ pub struct Report {
     pub error: Option<String>,
     /// One line per executed step, in the words the model should use to report back.
     pub done: Vec<String>,
+    /// What became of each step that was tried, in order. Empty when the batch was turned down whole.
+    pub fates: Vec<Fate>,
     /// What is different on screen after the batch.
     pub changed: Option<String>,
     pub scene: Option<Arc<Scene>>,
@@ -1039,9 +1042,21 @@ async fn steps_now(
             trace::emit("action.halted", json!({ "done": report.done.len(), "left": steps.len() - i }));
             break;
         }
+        let sent = shared.lock().await.sent;
         match run_step(shared, step, reason.as_deref(), space, actor, &mut last_click).await {
-            Ok(line) => report.done.push(line),
+            Ok(line) => {
+                report.fates.push(match step {
+                    // The page takes a moment to answer a press: that is looked at below.
+                    Step::Click { .. } | Step::Keys { .. } | Step::Type { submit: true, .. } => Fate::Ran,
+                    Step::Hover { .. } => Fate::Seen,
+                    Step::Scroll { .. } => proof::fate_of_scroll(&line),
+                    // `type_into` read it back.
+                    Step::Type { .. } => if line == "typed the text" { Fate::Seen } else { Fate::Ran },
+                });
+                report.done.push(line);
+            }
             Err(err) => {
+                report.fates.push(proof::fate_of_failure(&err, shared.lock().await.sent != sent));
                 report.error = Some(err);
                 break;
             }
@@ -1060,6 +1075,11 @@ async fn steps_now(
     let mut changed = after.change_since(&before);
     if expect == Expect::Page && report.ok() && after.content() == before.content() {
         changed = "NOTHING happened after Enter, so the search or form was probably not sent".into();
+    }
+    // Only the last press can be told by what the screen shows now.
+    let presses = |step: &Step| matches!(step, Step::Click { .. } | Step::Keys { .. } | Step::Type { submit: true, .. });
+    if let Some(last) = steps[..report.done.len()].iter().rposition(presses) {
+        report.fates[last] = proof::fate_of_change(&changed);
     }
     trace::emit("action.effect", json!({ "intent": intent, "changed": changed, "title": after.title }));
     let mut st = shared.lock().await;
