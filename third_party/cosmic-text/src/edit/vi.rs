@@ -295,6 +295,18 @@ impl<'syntax_system, 'buffer> ViEditor<'syntax_system, 'buffer> {
         self.changed = false;
     }
 
+    /// The current change, for [`Self::set_save_point`].
+    pub fn change_index(&self) -> Option<usize> {
+        self.commands.current_command_index()
+    }
+
+    /// Sets the save point to where the text was when [`Self::change_index`]
+    /// gave `index`: that is what was saved, whatever was typed since.
+    pub fn set_save_point(&mut self, index: Option<usize>) {
+        self.save_pivot = index;
+        self.changed = self.commands.current_command_index() != index;
+    }
+
     /// Set passthrough mode (true will turn off vi features)
     pub fn set_passthrough(&mut self, passthrough: bool) {
         if passthrough != self.passthrough {

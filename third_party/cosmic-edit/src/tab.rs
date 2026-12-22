@@ -54,6 +54,31 @@ fn new_line(text: &str) -> LineEnding {
     }
 }
 
+/// A text on its way to a file.
+pub struct Save {
+    pub path: PathBuf,
+    text: String,
+    index: Option<usize>,
+}
+
+impl std::fmt::Debug for Save {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Save").field("path", &self.path).finish_non_exhaustive()
+    }
+}
+
+impl Save {
+    /// Takes as long as the disk, or who types a password, does.
+    pub fn write(&self) -> io::Result<(PathBuf, fs::Metadata)> {
+        let done = write::write(&self.path, self.text.as_bytes());
+        match &done {
+            Ok(_) => log::info!("saved {:?}", self.path),
+            Err(err) => log::error!("failed to save {:?}: {}", self.path, err),
+        }
+        done
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 pub enum Tab {
     Editor(EditorTab),
@@ -258,23 +283,29 @@ impl EditorTab {
         editor.with_buffer_mut(|buffer| buffer.set_scroll(scroll));
     }
 
-    /// On an error what the file had is there still, and the text is not, whether it was changed or not.
+    /// On an error what the file had is there still, and the text is not, whether
+    /// it was changed or not.
     pub fn save(&mut self) -> io::Result<()> {
-        let Some(path) = &self.path_opt else {
+        let Some(path) = self.path_opt.clone() else {
             log::warn!("tab has no path yet");
             return Err(io::ErrorKind::InvalidInput.into());
         };
-        let mut editor = self.editor.lock().unwrap();
-        let text = editor_text(&editor, self.last_ending);
-        let done = write::write(path, text.as_bytes());
-        match &done {
-            Ok(()) => {
-                editor.save_point();
-                log::info!("saved {:?}", path);
-            }
-            Err(err) => log::error!("failed to save {:?}: {}", path, err),
-        }
-        done
+        let save = self.to_save(path);
+        save.write()?;
+        self.saved(&save);
+        Ok(())
+    }
+
+    /// The text as it is now, to be written to `path` on another thread.
+    pub fn to_save(&self, path: PathBuf) -> Save {
+        let editor = self.editor.lock().unwrap();
+        Save { path, text: editor_text(&editor, self.last_ending), index: editor.change_index() }
+    }
+
+    /// `save` was written: the text is unchanged since, or only what was done
+    /// after it was taken.
+    pub fn saved(&mut self, save: &Save) {
+        self.editor.lock().unwrap().set_save_point(save.index);
     }
 
     /// Takes how the lines of `text` end for the ones to be written, and for

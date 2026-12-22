@@ -31,7 +31,7 @@ pub mod project;
 pub mod search;
 pub mod tab;
 pub mod text_box;
-mod write;
+pub mod write;
 
 pub static ICON_CACHE: OnceLock<Mutex<IconCache>> = OnceLock::new();
 pub static LINE_NUMBER_CACHE: OnceLock<Mutex<LineNumberCache>> = OnceLock::new();

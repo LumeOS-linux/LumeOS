@@ -3,64 +3,143 @@
 //! Writing a file so that what it had is there, whole, until what it will
 //! have is: a full disk, or a process killed half way, takes nothing away.
 //!
-//! The text goes to a file with no name in the same folder, which takes the
-//! place of the other once it is on the disk. The owner, the permissions, the
-//! ACL and the attributes go along, and a link still leads to it. A file of
-//! more than one name, or whose owner cannot be given to another, is written
-//! where it is, with a copy of what it had kept meanwhile.
+//! The text goes to a new file in the same folder, which takes the place of
+//! the other once it is on the disk. The owner, the permissions, the ACL and
+//! the attributes go along, and a link still leads to it. A file of more than
+//! one name, or that no other can take the place of (its folder is not ours,
+//! something is mounted on it), is written where it is, with a copy of what it
+//! had kept meanwhile ([`kept`] finds the one a crash left).
+//!
+//! Only a file that may not be written itself asks for a password, and only
+//! where nobody but the administrator could change what is written meanwhile.
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
+    fmt,
     fs::{self, File, Metadata, OpenOptions},
-    hash::{DefaultHasher, Hash, Hasher},
     io::{self, Read, Seek, Write},
     os::{
         fd::{AsFd, AsRawFd},
-        unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::{MetadataExt, OpenOptionsExt},
+        },
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use rustix::fs::{
-    AtFlags, CWD, FallocateFlags, Gid, IFlags, Mode, OFlags, Uid, XattrFlags, fallocate, fchmod,
-    fchown, fgetxattr, flistxattr, fremovexattr, fsetxattr, fstatvfs, ioctl_getflags,
-    ioctl_setflags, linkat, open,
+    AtFlags, CWD, FallocateFlags, FlockOperation, Gid, IFlags, Mode, OFlags, Uid, XattrFlags,
+    fallocate, fchmod, fchown, fgetxattr, flistxattr, flock, fremovexattr, fsetxattr, fstatvfs,
+    ioctl_getflags, ioctl_setflags, linkat, open,
 };
 
-/// Puts `text` in `path`. On an error what was there is there still.
-pub fn write(path: &Path, text: &[u8]) -> io::Result<()> {
-    let path = &target(path)?;
-    match write_as_user(path, text) {
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            log::warn!("Permission denied. Attempting to save with pkexec.");
-            let mut pkexec = Command::new("pkexec");
-            pkexec.arg("/bin/sh");
-            write_elevated(pkexec, path, text)
+/// Why a text is not written where the system itself would say nothing of it.
+#[derive(Debug)]
+pub enum Refusal {
+    /// Another program wrote the file as it was being saved.
+    Changed,
+    /// A pipe, a socket or a device.
+    Special,
+    /// It may be written and not read: nothing of it could be kept.
+    Unreadable,
+    /// Only the administrator may write it, and others may change its folder.
+    Shared,
+    /// It is not whole, and what it had is in this file.
+    Kept(PathBuf),
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Changed => write!(f, "another program changed it meanwhile"),
+            Self::Special => write!(f, "it’s a pipe or a device, not a file"),
+            Self::Unreadable => write!(f, "it can’t be read, so what it has couldn’t be kept"),
+            Self::Shared => write!(f, "only the administrator may write it, and it isn’t in a folder of the system"),
+            Self::Kept(copy) => write!(f, "it’s only partly written. What it had is in {}", copy.display()),
         }
-        done => done,
     }
 }
 
-fn write_as_user(path: &Path, text: &[u8]) -> io::Result<()> {
+impl std::error::Error for Refusal {}
+
+impl From<Refusal> for io::Error {
+    fn from(refusal: Refusal) -> Self {
+        Self::other(refusal)
+    }
+}
+
+/// The refusal `err` stands for, if one.
+pub fn refusal(err: &io::Error) -> Option<&Refusal> {
+    err.get_ref()?.downcast_ref()
+}
+
+/// Puts `text` in `path`; what was written is where the links of it lead, and
+/// as is said. On an error what was there is there still.
+pub fn write(path: &Path, text: &[u8]) -> io::Result<(PathBuf, Metadata)> {
+    let path = target(path)?;
+    let meta = match write_as_user(&path, text) {
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            let old = safe_as_root(&path)?;
+            log::warn!("Permission denied. Attempting to save with pkexec.");
+            let mut pkexec = Command::new("pkexec");
+            pkexec.arg("/bin/sh");
+            write_elevated(pkexec, &path, old.as_ref(), text)?;
+            fs::symlink_metadata(&path)?
+        }
+        done => done?,
+    };
+    Ok((path, meta))
+}
+
+fn write_as_user(path: &Path, text: &[u8]) -> io::Result<Metadata> {
+    let Some(meta) = plain(path)? else {
+        return replace(path, None, text, true)?.ok_or_else(|| io::ErrorKind::PermissionDenied.into());
+    };
     // Opened to be written, and left as it is: whether it may be is asked of
     // the file itself, as putting another in its place asks only the folder.
-    let old = match OpenOptions::new().read(true).write(true).open(path) {
-        Ok(old) => Some(old),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        // It may be written and not read: nothing could be kept of it.
-        Err(err) => return Err(err),
+    // Never through a link or waiting for a pipe that took its place.
+    let flags = (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32;
+    let open = |read| OpenOptions::new().read(read).write(true).custom_flags(flags).open(path);
+    let (old, readable) = match open(true) {
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => (open(false)?, false),
+        old => (old?, true),
     };
-    let Some(old) = old else { return replace(path, None, text, true).map(drop) };
-    let meta = old.metadata()?;
-    if !meta.is_file() {
-        // A pipe or a device: there is nothing in it to lose.
-        return (&old).write_all(text);
+    let now = old.metadata()?;
+    if !same(&meta, &now) {
+        return Err(Refusal::Changed.into());
     }
-    if meta.nlink() == 1 && replace(path, Some((&old, &meta)), text, true)? {
-        return Ok(());
+    if meta.nlink() == 1
+        && let Some(meta) = replace(path, Some((&old, &meta)), text, true)?
+    {
+        return Ok(meta);
     }
-    write_in_place(path, &old, text)
+    // It may be written: whatever the folder says, no password is asked for.
+    if !readable {
+        return Err(Refusal::Unreadable.into());
+    }
+    write_in_place(path, &old, text)?;
+    old.metadata()
+}
+
+/// What is said of the file at `path`, if there is one.
+fn plain(path: &Path) -> io::Result<Option<Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(meta)),
+        Ok(meta) if meta.is_dir() => Err(io::ErrorKind::IsADirectory.into()),
+        Ok(_) => Err(Refusal::Special.into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Whether nothing was written between the two.
+fn same(a: &Metadata, b: &Metadata) -> bool {
+    let of = |m: &Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+    of(a) == of(b)
 }
 
 /// Where the links lead, to a file that may not be there yet.
@@ -84,12 +163,24 @@ fn target(path: &Path) -> io::Result<PathBuf> {
 /// Syncthing passes over files of this name, and takes away the old ones.
 const TEMPORARY: &str = ".syncthing.lume-edit.";
 
-/// The name the new file has for a moment, always the same one for `path`:
-/// what a crash leaves is taken away the next time.
-fn temporary(path: &Path) -> PathBuf {
-    let mut hasher = DefaultHasher::new();
-    path.hash(&mut hasher);
-    path.with_file_name(format!("{TEMPORARY}{:016x}.tmp", hasher.finish()))
+/// A name nobody else takes, here or in another process.
+fn unique() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_nanos());
+    format!("{time:x}-{:x}-{:x}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// What a process killed at the wrong moment left in `folder`, a day ago or
+/// more: not what another one is writing now.
+fn take_leftovers(folder: &Path) {
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let ours = name.as_bytes().starts_with(TEMPORARY.as_bytes()) && name.as_bytes().ends_with(b".tmp");
+        let old = |meta: Metadata| meta.modified().ok()?.elapsed().ok();
+        if ours && entry.metadata().ok().and_then(old).is_some_and(|age| age > Duration::from_secs(24 * 3600)) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Takes a file away when it goes, unless it was moved by then.
@@ -101,55 +192,85 @@ impl Drop for Named {
     }
 }
 
-/// Puts a new file in the place of `old`. False, with nothing done, if it
-/// could not be made like the old one.
-fn replace(path: &Path, old: Option<(&File, &Metadata)>, text: &[u8], unnamed: bool) -> io::Result<bool> {
+/// Puts a new file in the place of `old`. None, with nothing done, if there is
+/// an old one and no other can take its place.
+fn replace(path: &Path, old: Option<(&File, &Metadata)>, text: &[u8], unnamed: bool) -> io::Result<Option<Metadata>> {
     let folder = path.parent().unwrap_or(Path::new("/"));
-    let name = temporary(path);
+    let in_place = |what: &str, err: io::Error| match old {
+        Some(_) => {
+            log::info!("{path:?} is written where it is, {what}: {err}");
+            Ok(None)
+        }
+        None => Err(err),
+    };
+    let name = || folder.join(format!("{TEMPORARY}{}.tmp", unique()));
     // Without a name, nothing is left of it when the process is killed. Not
     // every file system has these.
     let mode = Mode::from_raw_mode(if old.is_some() { 0o600 } else { 0o666 });
-    let unnamed = unnamed.then_some(()).and_then(|()| open(folder, OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC, mode).ok()).map(File::from);
-    let (new, mut named) = match unnamed {
+    let flags = OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC;
+    let new = if unnamed { open(folder, flags, mode).ok().map(File::from) } else { None };
+    let (new, mut named) = match new {
         Some(new) => (new, None),
         None => {
-            let _ = fs::remove_file(&name);
-            let new = OpenOptions::new().write(true).read(true).create_new(true).mode(mode.as_raw_mode()).open(&name)?;
-            (new, Some(Named(name.clone())))
+            let name = name();
+            match OpenOptions::new().write(true).read(true).create_new(true).mode(mode.as_raw_mode()).open(&name) {
+                Ok(new) => (new, Some(Named(name))),
+                Err(err) => return in_place("no other can be made", err),
+            }
         }
     };
+    if let Some((old, _)) = old {
+        keep_flags(&new, old);
+    }
+    (&new).write_all(text)?;
     if let Some((old, meta)) = old
         && let Err(err) = make_like(&new, old, meta)
     {
-        log::info!("{path:?} is written where it is: {err}");
-        return Ok(false);
+        return in_place("another cannot be like it", err);
     }
-    (&new).write_all(text)?;
     new.sync_all()?;
     if named.is_none() {
-        let _ = fs::remove_file(&name);
+        let name = name();
         let unnamed = format!("/proc/self/fd/{}", new.as_raw_fd());
         if linkat(CWD, unnamed.as_str(), CWD, &name, AtFlags::SYMLINK_FOLLOW).is_err() {
             return replace(path, old, text, false);
         }
-        named = Some(Named(name.clone()));
+        named = Some(Named(name));
     }
-    fs::rename(&name, path)?;
-    std::mem::forget(named);
+    let unchanged = match (plain(path)?, old) {
+        (None, None) => true,
+        (Some(now), Some((_, meta))) => same(&now, meta),
+        _ => false,
+    };
+    if !unchanged {
+        return Err(Refusal::Changed.into());
+    }
+    if let Some(name) = named {
+        if let Err(err) = fs::rename(&name.0, path) {
+            return in_place("no other can take its place", err);
+        }
+        std::mem::forget(name);
+    }
     // It is there; that it stays after a power cut is up to the folder.
     let _ = File::open(folder).and_then(|folder| folder.sync_all());
-    Ok(true)
+    take_leftovers(folder);
+    new.metadata().map(Some)
 }
 
-/// Gives `new`, still empty, all that `old` has but what is in it.
-fn make_like(new: &File, old: &File, meta: &Metadata) -> io::Result<()> {
-    // Of the file system's own flags, those that say how it is kept.
+/// The file system's own flags that say how a file is kept: they count for
+/// what is written after them.
+fn keep_flags(new: &File, old: &File) {
     let kept = IFlags::COMPRESSED | IFlags::NOCOW | IFlags::NODUMP | IFlags::NOATIME | IFlags::SYNC;
     if let (Ok(from), Ok(to)) = (ioctl_getflags(old), ioctl_getflags(new))
         && (from ^ to).intersects(kept)
     {
         let _ = ioctl_setflags(new, (to - kept) | (from & kept));
     }
+}
+
+/// Gives `new` all that `old` has but what is in it, and the bits that run a
+/// program as its owner: another text is another program.
+fn make_like(new: &File, old: &File, meta: &Metadata) -> io::Result<()> {
     let ours = new.metadata()?;
     if (ours.uid(), ours.gid()) != (meta.uid(), meta.gid()) {
         fchown(new, Some(Uid::from_raw(meta.uid())), Some(Gid::from_raw(meta.gid())))?;
@@ -164,7 +285,7 @@ fn make_like(new: &File, old: &File, meta: &Metadata) -> io::Result<()> {
             }
         }
     }
-    fchmod(new, Mode::from_raw_mode(meta.mode() & 0o7777))?;
+    fchmod(new, Mode::from_raw_mode(meta.mode() & 0o1777))?;
     for (name, value) in attributes {
         // Writing to a file takes its capabilities away, in any case.
         if name == "security.capability" {
@@ -179,7 +300,6 @@ fn make_like(new: &File, old: &File, meta: &Metadata) -> io::Result<()> {
 }
 
 fn attributes(file: &File) -> io::Result<Vec<(OsString, Vec<u8>)>> {
-    use std::os::unix::ffi::OsStringExt;
     let mut names = vec![0; 64 * 1024];
     let len = match flistxattr(file, &mut names[..]) {
         Ok(len) => len,
@@ -197,9 +317,9 @@ fn attributes(file: &File) -> io::Result<Vec<(OsString, Vec<u8>)>> {
         .collect()
 }
 
-fn fgetxattr_all(file: &File, name: &OsString) -> io::Result<Vec<u8>> {
+fn fgetxattr_all(file: &File, name: &OsStr) -> io::Result<Vec<u8>> {
     let mut value = vec![0; 64 * 1024];
-    let len = fgetxattr(file, name.as_os_str(), &mut value[..])?;
+    let len = fgetxattr(file, name, &mut value[..])?;
     value.truncate(len);
     Ok(value)
 }
@@ -208,100 +328,202 @@ fn fgetxattr_all(file: &File, name: &OsString) -> io::Result<Vec<u8>> {
 /// all of it and a copy of what was there is on the disk; that is put back if
 /// it fails, and stays if even that does, or the process is killed half way.
 fn write_in_place(path: &Path, file: &File, text: &[u8]) -> io::Result<()> {
+    // Another process may be here too: one after the other.
+    let _ = flock(file, FlockOperation::LockExclusive);
     let mut old = Vec::new();
     (&*file).rewind()?;
     (&*file).read_to_end(&mut old)?;
     let copy = keep_copy(path, &old)?;
-    let done = room_for(file, text.len() as u64)
-        .map_err(|err| (err, true))
-        .and_then(|()| {
-            overwrite(file, text).map_err(|err| {
-                let back = overwrite(file, &old);
-                if let Err(err) = &back {
-                    log::error!("{path:?} is not whole, what it had is in {:?}: {err}", copy.0);
-                }
-                (err, back.is_ok())
-            })
-        });
-    match done {
-        Ok(()) => Ok(()),
-        Err((err, whole)) => {
-            if !whole {
-                std::mem::forget(copy);
-            }
-            Err(err)
-        }
+    room_for(file, text.len() as u64)?;
+    let Err(err) = overwrite(file, text) else { return Ok(()) };
+    if let Err(back) = overwrite(file, &old) {
+        log::error!("{path:?} is not whole, what it had is in {:?}: {err}, {back}", copy.copy);
+        let kept = copy.copy.clone();
+        std::mem::forget(copy);
+        return Err(Refusal::Kept(kept).into());
     }
+    Err(err)
 }
 
-fn overwrite(file: &File, text: &[u8]) -> io::Result<()> {
-    file.write_all_at(text, 0)?;
-    file.set_len(text.len() as u64)?;
-    file.sync_all()
+fn overwrite(mut file: &File, text: &[u8]) -> io::Result<()> {
+    file.rewind()?;
+    file.write_all(text)?;
+    // The files of /proc and /sys have no length to set, nor a disk.
+    if file.metadata()?.len() > text.len() as u64
+        && let Err(err) = file.set_len(text.len() as u64)
+        && fstatvfs(file)?.f_blocks > 0
+    {
+        return Err(err);
+    }
+    match file.sync_all() {
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        done => done,
+    }
 }
 
 /// Room for `len` bytes in the file, and as many again, for the file systems
 /// that write elsewhere what is written over.
 fn room_for(file: &File, len: u64) -> io::Result<()> {
     let disk = fstatvfs(file)?;
-    if disk.f_bavail.saturating_mul(disk.f_frsize) < len {
+    // Some do not say how large they are.
+    if disk.f_blocks > 0 && disk.f_bavail.saturating_mul(disk.f_frsize) < len {
         return Err(io::ErrorKind::StorageFull.into());
     }
-    match fallocate(file.as_fd(), FallocateFlags::KEEP_SIZE, 0, len.max(1)) {
-        Ok(()) | Err(rustix::io::Errno::NOTSUP | rustix::io::Errno::NOSYS) => Ok(()),
-        Err(err) => Err(err.into()),
+    match fallocate(file.as_fd(), FallocateFlags::KEEP_SIZE, 0, len.max(1)).map_err(io::Error::from) {
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded | io::ErrorKind::FileTooLarge
+            ) =>
+        {
+            Err(err)
+        }
+        // Or cannot tell.
+        _ => Ok(()),
     }
 }
 
-/// Out of the folder, which may be shared or not be ours to write in.
-fn keep_copy(path: &Path, old: &[u8]) -> io::Result<Named> {
-    let folder = dirs::state_dir().unwrap_or_else(std::env::temp_dir).join("lume-edit/kept");
-    fs::create_dir_all(&folder)?;
-    let mut name = temporary(path).file_name().unwrap_or_default().to_string_lossy().replace(TEMPORARY, "");
-    name.truncate(16);
-    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_nanos());
-    let name = folder.join(format!("{name}-{time:x}"));
-    let mut copy = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&name)?;
-    let named = Named(name);
-    copy.write_all(old)?;
-    copy.sync_all()?;
-    Ok(named)
+/// What a file had, kept while it is written over: the copy, and beside it a
+/// file with the path it is of. Locked while the one who made it is there.
+struct Copy {
+    copy: PathBuf,
+    of: PathBuf,
+    _lock: File,
 }
 
-/// The same as above, by who may: `$1` the file, `$2` how long the text is.
-/// What comes shorter, as when the editor is killed, is not taken.
+impl Drop for Copy {
+    fn drop(&mut self) {
+        discard(&self.copy);
+    }
+}
+
+/// Out of the folder of the file, which may be shared or not be ours to write in.
+fn copies() -> PathBuf {
+    dirs::state_dir().unwrap_or_else(std::env::temp_dir).join("lume-edit/kept")
+}
+
+fn path_of(copy: &Path) -> PathBuf {
+    copy.with_extension("path")
+}
+
+fn keep_copy(path: &Path, old: &[u8]) -> io::Result<Copy> {
+    let folder = copies();
+    fs::create_dir_all(&folder)?;
+    let new = |path: &Path| OpenOptions::new().write(true).create_new(true).mode(0o600).open(path);
+    let name = folder.join(unique());
+    let mut lock = new(&name)?;
+    let copy = Copy { of: path_of(&name), copy: name, _lock: lock.try_clone()? };
+    let _ = flock(&lock, FlockOperation::LockExclusive);
+    lock.write_all(old)?;
+    lock.sync_all()?;
+    let mut of = new(&copy.of)?;
+    of.write_all(path.as_os_str().as_bytes())?;
+    of.sync_all()?;
+    File::open(folder)?.sync_all()?;
+    Ok(copy)
+}
+
+/// The newest copy of what `path` had, of a write that was cut half way. One
+/// that says the same as the file is of no use, and is taken away.
+pub fn kept(path: &Path) -> Option<PathBuf> {
+    let path = target(path).ok()?;
+    let mut copies: Vec<_> = fs::read_dir(copies())
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|of| of.extension().is_some_and(|e| e == "path"))
+        .filter(|of| fs::read(of).is_ok_and(|kept| OsString::from_vec(kept) == path.as_os_str()))
+        .map(|of| of.with_extension(""))
+        // Who made it is writing still.
+        .filter(|copy| {
+            File::open(copy).is_ok_and(|file| flock(&file, FlockOperation::NonBlockingLockShared).is_ok())
+        })
+        .collect();
+    copies.sort();
+    let has = fs::read(&path).ok();
+    while let Some(copy) = copies.pop() {
+        if fs::read(&copy).ok() != has {
+            return Some(copy);
+        }
+        discard(&copy);
+    }
+    None
+}
+
+/// Takes a copy away.
+pub fn discard(copy: &Path) {
+    let _ = fs::remove_file(copy);
+    let _ = fs::remove_file(path_of(copy));
+}
+
+/// Whether `path` may be written as root: a file of one name, or none, in
+/// folders that are root's from the top on, and that no one else may write in.
+/// Then nobody can put something else there meanwhile. What is there is said.
+fn safe_as_root(path: &Path) -> io::Result<Option<Metadata>> {
+    let theirs = |folder: &Path| {
+        fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
+    };
+    let old = plain(path)?;
+    if !path.is_absolute() || !path.ancestors().skip(1).all(theirs) || old.as_ref().is_some_and(|m| m.nlink() > 1) {
+        return Err(Refusal::Shared.into());
+    }
+    Ok(old)
+}
+
+/// The same again, by root and after the password was given: `$1` the file,
+/// `$2` how long the text is, `$3` what the file was like. The text goes to a
+/// file that is root's alone, and is that until it is all there; what comes
+/// shorter, as when the editor is killed, is not taken.
 const ELEVATED: &str = r#"
 set -eu
+umask 077
 export LC_ALL=C PATH=/usr/bin:/bin
-f=$1 len=$2 t= b=
-trap '[ -z "$t" ] || rm -f -- "$t"; [ -z "$b" ] || rm -f -- "$b"' EXIT
+f=$1 len=$2 was=$3 t=
+trap '[ -z "$t" ] || rm -f -- "$t"' EXIT
 trap 'exit 1' HUP INT TERM
-new() { mktemp --suffix=.tmp -- "$(dirname -- "$f")/.syncthing.lume-edit.XXXXXXXXXX"; }
-t=$(new)
-# The folder may give new files an ACL the old one does not have.
-setfacl -b -- "$t" 2>/dev/null || true
-if [ -e "$f" ]; then cp --attributes-only --preserve=all -- "$f" "$t"; else chmod 644 -- "$t"; fi
-cat > "$t"
-[ "$(stat -c %s -- "$t")" = "$len" ] || { echo "cut short" >&2; exit 1; }
-sync -- "$t"
-if [ -e "$f" ] && [ "$(stat -c %h -- "$f")" -gt 1 ]; then
-    b=$(new)
-    cp --preserve=all -- "$f" "$b"
-    sync -- "$b"
-    fallocate --keep-size --length "$((len + 1))" -- "$f"
-    put() { dd if="$1" of="$f" bs=1M conv=notrunc,fsync status=none && truncate -s "$(stat -c %s -- "$1")" -- "$f"; }
-    put "$t" || { put "$b" || { echo "what it had is in $b" >&2; b=; }; exit 1; }
+no() { echo "$2" >&2; exit "$1"; }
+theirs() {
+    [ ! -L "$1" ] && [ -d "$1" ] && [ "$(stat -c %u -- "$1")" = 0 ] || no 3 "not root's alone: $1"
+    case $(stat -c %A -- "$1") in ?????w*|????????w*) no 3 "others may write in $1";; esac
+}
+case $f in /*) ;; *) no 3 "not a whole path";; esac
+d= rest=${f#/}
+theirs /
+while [ "$rest" != "${rest#*/}" ]; do
+    d=$d/${rest%%/*} rest=${rest#*/}
+    theirs "$d"
+done
+[ ! -L "$f" ] || no 3 "a link"
+if [ -e "$f" ]; then
+    [ -f "$f" ] && [ "$(stat -c %h -- "$f")" = 1 ] || no 3 "not a file of one name"
+    [ "$(stat -c '%i %s %.9Y' -- "$f")" = "$was" ] || no 4 "changed"
 else
-    mv -fT -- "$t" "$f"
-    t=
+    [ -z "$was" ] || no 4 "gone"
 fi
+t=$(mktemp --suffix=.tmp -- "$d/.syncthing.lume-edit.XXXXXXXXXX")
+cat > "$t"
+[ "$(stat -c %s -- "$t")" = "$len" ] || no 5 "cut short"
+setfacl -b -- "$t" 2>/dev/null || true
+if [ -n "$was" ]; then
+    cp --attributes-only --no-dereference --preserve=all -- "$f" "$t"
+    chmod ug-s -- "$t"
+    touch -- "$t"
+else
+    chmod 644 -- "$t"
+fi
+sync -- "$t"
+mv -fT -- "$t" "$f"
+t=
+sync -- "$d/" || true
 "#;
 
-fn write_elevated(mut shell: Command, path: &Path, text: &[u8]) -> io::Result<()> {
+fn write_elevated(mut shell: Command, path: &Path, old: Option<&Metadata>, text: &[u8]) -> io::Result<()> {
+    let was = old.map_or(String::new(), |m| format!("{} {} {}.{:09}", m.ino(), m.len(), m.mtime(), m.mtime_nsec()));
     let mut child = shell
         .args(["-c", ELEVATED, "lume-edit-save"])
         .arg(path)
         .arg(text.len().to_string())
+        .arg(was)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -317,6 +539,8 @@ fn write_elevated(mut shell: Command, path: &Path, text: &[u8]) -> io::Result<()
     Err(match out.status.code() {
         // Dismissed, or not allowed.
         Some(126 | 127) => io::ErrorKind::PermissionDenied.into(),
+        Some(3) => Refusal::Shared.into(),
+        Some(4) => Refusal::Changed.into(),
         _ if said.contains("No space left") => io::ErrorKind::StorageFull.into(),
         _ if said.contains("quota exceeded") => io::ErrorKind::QuotaExceeded.into(),
         _ if said.contains("Read-only file system") => io::ErrorKind::ReadOnlyFilesystem.into(),
@@ -343,22 +567,39 @@ mod tests {
         names
     }
 
-    /// Both ways, the second without who may more: it does the same.
-    fn both(each: impl Fn(&str, fn(&Path, &[u8]) -> io::Result<()>)) {
-        each("user", |path, text| write_as_user(&target(path)?, text));
-        each("shell", |path, text| write_elevated(Command::new("/bin/sh"), &target(path)?, text));
+    fn write(path: &Path, text: &[u8]) -> io::Result<()> {
+        write_as_user(&target(path)?, text).map(drop)
+    }
+
+    fn mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn root() -> bool {
+        // Who may write everything.
+        rustix::process::geteuid().is_root()
+    }
+
+    /// The copies left of `path`, which none should be.
+    fn copies_of(path: &Path) -> usize {
+        fs::read_dir(copies())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| fs::read(e.path()).is_ok_and(|p| p == path.as_os_str().as_bytes()))
+            .count()
     }
 
     #[test]
     fn a_file_is_replaced_whole_and_keeps_all_it_had() {
-        both(|way, write| {
-            let dir = folder(&format!("whole-{way}"));
+        {
+            let dir = folder("whole");
             let path = dir.join("a b'\".txt");
             write(&path, b"new\n").unwrap();
             assert_eq!(fs::read(&path).unwrap(), b"new\n");
             assert_eq!(fs::metadata(&path).unwrap().mode() & 0o600, 0o600);
 
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o6640)).unwrap();
             let file = File::open(&path).unwrap();
             // Not every file system the tests run on has these.
             let tagged = fsetxattr(&file, "user.tag", b"kept", XattrFlags::empty()).is_ok();
@@ -378,27 +619,27 @@ mod tests {
             let after = (file.metadata().unwrap(), attributes(&file).unwrap());
             assert_eq!(fs::read(&path).unwrap(), b"other");
             assert_ne!(after.0.ino(), before.0.ino());
-            let kept = |m: &Metadata| (m.mode(), m.uid(), m.gid());
-            assert_eq!(kept(&after.0), kept(&before.0));
+            // But not what runs it as its owner.
+            assert_eq!(after.0.mode() & 0o7777, before.0.mode() & 0o777);
+            assert_eq!((after.0.uid(), after.0.gid()), (before.0.uid(), before.0.gid()));
             assert_eq!(after.1, before.1);
 
             // A folder that gives an ACL to what is made in it: not to this.
             let plain = dir.join("plain");
             fs::write(&plain, "").unwrap();
-            let able = way == "user" || Command::new("setfacl").arg("--version").output().is_ok();
-            if able && fsetxattr(File::open(&dir).unwrap(), "system.posix_acl_default", &acl, XattrFlags::empty()).is_ok() {
+            if fsetxattr(File::open(&dir).unwrap(), "system.posix_acl_default", &acl, XattrFlags::empty()).is_ok() {
                 write(&plain, b"x").unwrap();
-                assert_eq!(attributes(&File::open(&plain).unwrap()).unwrap(), [], "{way}");
+                assert_eq!(attributes(&File::open(&plain).unwrap()).unwrap(), []);
             }
             assert_eq!(names(&dir), ["a b'\".txt", "plain"]);
             fs::remove_dir_all(dir).unwrap();
-        });
+        }
     }
 
     #[test]
     fn links_stay_links() {
-        both(|way, write| {
-            let dir = folder(&format!("links-{way}"));
+        {
+            let dir = folder("links");
             fs::create_dir(dir.join("in")).unwrap();
             let (real, link, far) = (dir.join("in/real"), dir.join("link"), dir.join("far"));
             fs::write(&real, "old").unwrap();
@@ -425,44 +666,185 @@ mod tests {
             assert_eq!(names(&dir), ["far", "in", "link", "lost", "other", "round"]);
             assert_eq!(names(&dir.join("in")), ["later", "real"]);
             fs::remove_dir_all(dir).unwrap();
-        });
+        }
     }
 
     #[test]
     fn what_may_not_be_written_is_left_as_it_is() {
         let dir = folder("may-not");
         let path = dir.join("a");
-        assert_eq!(write_as_user(&dir, b"x").unwrap_err().kind(), io::ErrorKind::IsADirectory);
+        assert_eq!(write(&dir, b"x").unwrap_err().kind(), io::ErrorKind::IsADirectory);
         assert_eq!(write(&dir.join("no/a"), b"x").unwrap_err().kind(), io::ErrorKind::NotFound);
         fs::write(&path, "old").unwrap();
-        // Everything may be written by root.
-        if !rustix::process::geteuid().is_root() {
-            let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-            // Its folder may be, but the file may not.
+        if !root() {
+            // Its folder may be written, but the file may not: refused, as
+            // anyone could change what is there while a password is typed.
             mode(&path, 0o444);
-            assert_eq!(write_as_user(&path, b"x").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert!(matches!(refusal(&super::write(&path, b"x").unwrap_err()), Some(Refusal::Shared)));
+            // It may, and not be read.
+            mode(&path, 0o200);
+            write(&path, b"new").unwrap();
             mode(&path, 0o644);
-            mode(&dir, 0o555);
-            assert_eq!(write_as_user(&path, b"x").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-            mode(&dir, 0o755);
+            assert_eq!(fs::read(&path).unwrap(), b"new");
         }
-        // Half a text, as when the editor is gone: not taken.
-        let mut cut = Command::new("/bin/sh")
-            .args(["-c", ELEVATED, "save"])
-            .arg(&path)
-            .arg("100")
-            .stdin(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        cut.stdin.take().unwrap().write_all(b"half").unwrap();
-        assert!(!cut.wait().unwrap().success());
+        fs::write(&path, "old").unwrap();
+        // By root it is told again: here others may write, and links lead on.
+        symlink(&path, dir.join("link")).unwrap();
+        for path in [&path, &dir.join("link"), &dir.join("new")] {
+            let old = fs::metadata(path).ok();
+            let err = write_elevated(Command::new("/bin/sh"), path, old.as_ref(), b"x").unwrap_err();
+            assert!(matches!(refusal(&err), Some(Refusal::Shared)), "{err}");
+        }
         assert_eq!(fs::read(&path).unwrap(), b"old");
-        assert_eq!(names(&dir), ["a"]);
-        // What a crash left is taken away.
-        fs::write(temporary(&path), "left").unwrap();
-        write_as_user(&path, b"new").unwrap();
-        assert_eq!((fs::read(&path).unwrap().as_slice(), names(&dir)), (&b"new"[..], vec!["a".to_string()]));
+        assert_eq!(names(&dir), ["a", "link"]);
+        assert!(safe_as_root(Path::new("/etc/not-there")).unwrap().is_none());
+        assert!(safe_as_root(Path::new("/tmp/not-there")).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_may_be_written_asks_for_no_password() {
+        let dir = folder("may");
+        let path = dir.join("a");
+        // The folder is not ours to write in: where it is, and nothing left.
+        for text in [&b"longer than it was"[..], b"short", b""] {
+            fs::write(&path, "old text").unwrap();
+            let ino = fs::metadata(&path).unwrap().ino();
+            mode(&dir, 0o555);
+            let done = write(&path, text);
+            mode(&dir, 0o755);
+            done.unwrap();
+            assert_eq!(fs::read(&path).unwrap(), text);
+            assert!(root() || fs::metadata(&path).unwrap().ino() == ino);
+        }
+        assert_eq!((names(&dir), copies_of(&path)), (vec!["a".to_string()], 0));
+        // No file can be made there, nor has it a length or a disk.
+        let name = Path::new("/proc/self/comm");
+        let was = fs::read(name).unwrap();
+        write(name, b"lume-edit-test").unwrap();
+        assert_eq!(fs::read(name).unwrap(), b"lume-edit-test\n");
+        fs::write(name, was).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_pipe_is_refused_at_once() {
+        let dir = folder("pipe");
+        let path = dir.join("pipe");
+        assert!(Command::new("mkfifo").arg(&path).status().unwrap().success());
+        let _socket = std::os::unix::net::UnixListener::bind(dir.join("socket")).unwrap();
+        for path in [path, dir.join("socket"), "/dev/null".into()] {
+            let (done, wait) = std::sync::mpsc::channel();
+            // More than a pipe holds.
+            std::thread::spawn(move || done.send(super::write(&path, &[b'x'; 1 << 20])));
+            let err = wait.recv_timeout(Duration::from_secs(10)).expect("it waits for a reader").unwrap_err();
+            assert!(matches!(refusal(&err), Some(Refusal::Special)), "{err}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn two_at_once_leave_one_whole_text() {
+        // With files of no name, and as where there are none.
+        for unnamed in [true, false] {
+            let dir = folder(&format!("two-{unnamed}"));
+            let path = dir.join("a");
+            fs::write(&path, "").unwrap();
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let (saved, whole) = std::thread::scope(|s| {
+                let writers: Vec<_> = (b'a'..b'e')
+                    .map(|letter| {
+                        let (path, text) = (&path, vec![letter; 300_000 + letter as usize]);
+                        s.spawn(move || {
+                            let mut saved = 0;
+                            for _ in 0..100 {
+                                let old = File::open(path).unwrap();
+                                let meta = old.metadata().unwrap();
+                                match replace(path, Some((&old, &meta)), &text, unnamed) {
+                                    Ok(done) => saved += usize::from(done.is_some()),
+                                    // The other was first.
+                                    Err(err) => assert!(matches!(refusal(&err), Some(Refusal::Changed)), "{err}"),
+                                }
+                            }
+                            saved
+                        })
+                    })
+                    .collect();
+                let reader = s.spawn(|| {
+                    let mut whole = true;
+                    while !stop.load(Ordering::Relaxed) {
+                        let text = fs::read(&path).unwrap();
+                        whole &= text.is_empty()
+                            || text.len() == 300_000 + text[0] as usize && text.iter().all(|&b| b == text[0]);
+                    }
+                    whole
+                });
+                let saved: usize = writers.into_iter().map(|w| w.join().unwrap()).sum();
+                stop.store(true, Ordering::Relaxed);
+                (saved, reader.join().unwrap())
+            });
+            assert!(whole && saved > 0, "{unnamed}: {saved}");
+            assert_eq!(names(&dir), ["a"]);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_written_meanwhile_is_not_written_over() {
+        let dir = folder("meanwhile");
+        let path = dir.join("a");
+        fs::write(&path, "old").unwrap();
+        let (old, meta) = (File::open(&path).unwrap(), fs::metadata(&path).unwrap());
+        fs::write(&path, "theirs").unwrap();
+        let err = replace(&path, Some((&old, &meta)), b"x", true).unwrap_err();
+        assert!(matches!(refusal(&err), Some(Refusal::Changed)));
+        // Or made, where there was none; or a link put in its place.
+        let err = replace(&path, None, b"x", true).unwrap_err();
+        assert!(matches!(refusal(&err), Some(Refusal::Changed)));
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        let meta = fs::metadata(&path).unwrap();
+        fs::rename(&path, dir.join("b")).unwrap();
+        symlink("b", &path).unwrap();
+        assert!(replace(&path, Some((&old, &meta)), b"x", true).is_err());
+        assert_eq!((fs::read(dir.join("b")).unwrap().as_slice(), names(&dir).len()), (&b"theirs"[..], 2));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_copy_left_by_a_crash_is_found_until_taken_away() {
+        let dir = folder("kept");
+        let (path, link) = (dir.join("a"), dir.join("link"));
+        fs::write(&path, "half").unwrap();
+        symlink("a", &link).unwrap();
+        assert_eq!(kept(&path), None);
+        let copy = keep_copy(&path, b"what it had").unwrap();
+        // Not while it is being written.
+        assert_eq!(kept(&path), None);
+        let left = copy.copy.clone();
+        // As if killed: the lock goes, the files stay.
+        let Copy { _lock, .. } = &copy;
+        flock(_lock, FlockOperation::Unlock).unwrap();
+        std::mem::forget(copy);
+        assert_eq!((kept(&path), kept(&link)), (Some(left.clone()), Some(left.clone())));
+        assert_eq!(fs::read(&left).unwrap(), b"what it had");
+        // The file has the same: nothing was lost.
+        fs::write(&path, "what it had").unwrap();
+        assert_eq!((kept(&path), left.exists(), copies_of(&path)), (None, false, 0));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_old_leftovers_are_taken_away() {
+        let dir = folder("leftovers");
+        let made = |name: &str, hours: u64| {
+            let file = File::create(dir.join(name)).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(hours * 3600)).unwrap();
+        };
+        made(".syncthing.lume-edit.1.tmp", 30);
+        made(".syncthing.lume-edit.2.tmp", 1);
+        made(".syncthing.other.tmp", 30);
+        write(&dir.join("a"), b"x").unwrap();
+        assert_eq!(names(&dir), [".syncthing.lume-edit.2.tmp", ".syncthing.other.tmp", "a"]);
         fs::remove_dir_all(dir).unwrap();
     }
 }
