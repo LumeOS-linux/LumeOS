@@ -2310,11 +2310,6 @@ fn other_locations<'a>(other: &'a crate::other::OtherLocations) -> Element<'a, M
         .into()
 }
 
-/// Scrolls the tab shown to `y`.
-pub fn scroll_task(y: f32) -> cosmic::app::Task<Message> {
-    cosmic::iced::widget::scrollable::scroll_to(listing_id(), AbsoluteOffset { x: None, y: Some(y) })
-}
-
 /// The breadcrumb: one flat button per folder from home (or /) down to the
 /// current one, the current one in bold. Recents and Trash: their name.
 pub fn breadcrumb<'a>(location: &Location, compact: bool) -> Element<'a, Message> {
