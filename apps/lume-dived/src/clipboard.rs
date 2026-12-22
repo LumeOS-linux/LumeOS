@@ -14,13 +14,14 @@
 //! given back until somebody copies something else.
 
 use std::io::{Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::Interest;
-use tokio::io::unix::AsyncFd;
+use tokio::net::UnixStream;
 use tokio::sync::{mpsc, oneshot};
+use wayland_client::backend::WaylandError;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, event_created_child};
@@ -216,15 +217,15 @@ impl Desk {
     /// Carries out orders until there is nobody to give any, and then gives `was` back.
     async fn lend(mut self, mut orders: mpsc::UnboundedReceiver<Order>, was: Formats) {
         let Ok(fd) = self.conn.as_fd().try_clone_to_owned() else { return };
-        // SAFETY: the `AsyncFd` owns this copy, so it stays open and is nobody else's for as long as it lives.
-        let Ok(fd) = (unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }) else { return };
+        let line = std::os::unix::net::UnixStream::from(fd);
+        let Ok(line) = line.set_nonblocking(true).and_then(|()| UnixStream::from_std(line)) else { return };
         let mut asked: Option<Asked> = None;
         // The user copied something: from then on the clipboard is not ours to touch.
         let mut theirs = false;
         loop {
             tokio::select! {
                 biased;
-                more = self.wait(&fd) => if !more { return },
+                more = self.wait(&line) => if !more { return },
                 order = orders.recv() => match order {
                     Some(Order::Offer(text)) if !theirs => {
                         let text: Arc<[u8]> = text.into_bytes().into();
@@ -249,7 +250,7 @@ impl Desk {
             return;
         }
         self.put(was, false);
-        while self.state.ours.is_some() && self.wait(&fd).await {}
+        while self.state.ours.is_some() && self.wait(&line).await {}
     }
 
     /// Whether something else than ours is on the clipboard now, that nobody asked for.
@@ -274,7 +275,7 @@ impl Desk {
     }
 
     /// Handles what the compositor says, and returns after it said something. `false` when it is gone.
-    async fn wait(&mut self, fd: &AsyncFd<OwnedFd>) -> bool {
+    async fn wait(&mut self, line: &UnixStream) -> bool {
         match self.queue.dispatch_pending(&mut self.state) {
             Ok(0) => {}
             Ok(_) => return !self.state.over,
@@ -284,12 +285,16 @@ impl Desk {
             return false;
         }
         let Some(guard) = self.queue.prepare_read() else { return true };
-        let Ok(mut ready) = fd.readable().await else { return false };
-        ready.clear_ready();
+        if line.readable().await.is_err() {
+            return false;
+        }
+        let read = line.try_io(Interest::READABLE, || match guard.read() {
+            Ok(_) => Ok(()),
+            Err(WaylandError::Io(err)) => Err(err),
+            Err(err) => Err(std::io::Error::other(err)),
+        });
         // nothing to read after all is no error
-        if let Err(wayland_client::backend::WaylandError::Io(err)) = guard.read()
-            && err.kind() != std::io::ErrorKind::WouldBlock
-        {
+        if read.is_err_and(|err| err.kind() != std::io::ErrorKind::WouldBlock) {
             return false;
         }
         self.queue.dispatch_pending(&mut self.state).is_ok() && !self.state.over
@@ -369,7 +374,7 @@ impl Dispatch<Source, Handout> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixStream;
+    use std::os::unix::net::UnixStream as Line;
     use std::sync::mpsc as std_mpsc;
     use std::time::Instant;
     use wayland_protocols::ext::data_control::v1::server::{
@@ -509,12 +514,12 @@ mod tests {
     /// socket with a name, and nobody looks at `WAYLAND_DISPLAY`.
     struct Fake {
         work: std_mpsc::Sender<Work>,
-        end: Option<UnixStream>,
+        end: Option<Line>,
     }
 
     impl Fake {
         fn with(content: Content) -> Self {
-            let (ours, end) = UnixStream::pair().unwrap();
+            let (ours, end) = Line::pair().unwrap();
             let (work, todo) = std_mpsc::channel::<Work>();
             std::thread::spawn(move || {
                 let mut display = Display::<World>::new().unwrap();
@@ -713,7 +718,7 @@ mod tests {
     async fn without_a_compositor_of_its_own_a_test_borrows_nothing() {
         // whatever WAYLAND_DISPLAY says
         assert_eq!(Borrowed::take().await.err().as_deref(), Some("no clipboard in tests"));
-        let (end, other) = UnixStream::pair().unwrap();
+        let (end, other) = Line::pair().unwrap();
         drop(other);
         assert!(Borrowed::take_from(move || Connection::from_socket(end).map_err(|e| e.to_string())).await.is_err());
     }
