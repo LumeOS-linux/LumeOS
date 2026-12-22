@@ -785,16 +785,30 @@ rewrite_exec_prefix() {
     "$src" > "$dst"
 }
 
+_install_binary() {
+  local src="${BIN_SRC_DIR}/$1" dst="${BIN_DIR}/$1"
+  # Already in place.
+  if [[ "${BIN_SRC_DIR}" -ef "${BIN_DIR}" ]]; then
+    return 0
+  fi
+  # A link left by a development setup: Dive only trusts a regular file here.
+  if [[ -L "$dst" ]]; then
+    rm -f "$dst"
+  elif [[ "$src" -ef "$dst" ]]; then
+    return 0
+  fi
+  install -Dm755 "$src" "$dst"
+}
+
 install_binaries() {
   step "Installing binaries to ${BIN_DIR}"
-  mkdir -p "${BIN_DIR}"
+  # 0755 whatever the umask is, and only for the folders that are not there yet.
+  _mkdir_owned "${BIN_DIR}" ""
 
   local installed=0
   for bin in "${BINARIES[@]}"; do
     if [[ -x "${BIN_SRC_DIR}/${bin}" ]]; then
-      if [[ ! "${BIN_SRC_DIR}/${bin}" -ef "${BIN_DIR}/${bin}" ]]; then
-        install -Dm755 "${BIN_SRC_DIR}/${bin}" "${BIN_DIR}/${bin}"
-      fi
+      _install_binary "${bin}"
       ok "${bin}"
       installed=$((installed + 1))
     else
@@ -804,9 +818,7 @@ install_binaries() {
 
   for bin in "${OPTIONAL_BINARIES[@]}"; do
     if [[ -x "${BIN_SRC_DIR}/${bin}" ]]; then
-      if [[ ! "${BIN_SRC_DIR}/${bin}" -ef "${BIN_DIR}/${bin}" ]]; then
-        install -Dm755 "${BIN_SRC_DIR}/${bin}" "${BIN_DIR}/${bin}"
-      fi
+      _install_binary "${bin}"
       ok "${bin}"
       installed=$((installed + 1))
     fi
