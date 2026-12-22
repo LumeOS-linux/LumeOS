@@ -347,7 +347,7 @@ pub fn swap_audio(which: Which) {
     send_cmd(which, DevCmd::SwapAudio);
 }
 
-/// Launches the configured scrcpy mirror command detached.
+/// Shows its screen here: `lume-mirror`, or the command configured for it, detached.
 pub fn mirror(which: Which) {
     send_cmd(which, DevCmd::Mirror);
 }

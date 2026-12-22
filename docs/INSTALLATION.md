@@ -47,7 +47,7 @@ sudo dnf install -y \
   mesa-libEGL-devel mesa-vulkan-drivers vulkan-loader-devel \
   gtk3-devel gtk4 libadwaita qt6-qtbase qt6ct kvantum xsettingsd \
   glib2-devel gvfs gstreamer1-devel gstreamer1-plugins-base-devel \
-  gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-libav libheif-devel turbojpeg-devel libzstd-devel \
+  gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-openh264 libheif-devel turbojpeg-devel libzstd-devel \
   dbus-devel systemd-devel fontconfig-devel freetype-devel openssl-devel \
   qalc pipewire wireplumber playerctl brightnessctl \
   wl-clipboard grim slurp jq python3

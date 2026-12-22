@@ -53,7 +53,8 @@ flowchart TB
     SET --> UI & SETC & SC & RES
     MON --> UI & SC & RES
 
-    FILES & TERM & EDIT & PLAY & VIEW & CALC & MIRR --> UI & RES
+    FILES & TERM & EDIT & PLAY & VIEW & CALC --> UI & RES
+    MIRR --> UI
     FILES & TERM & EDIT & PLAY & VIEW & CALC --> CB
 
     UI --> LC
