@@ -87,6 +87,33 @@ def opening(rounds, more, kind_right):
     return hand
 
 
+def pictures(box, rounds=12):
+    """What a picture costs, with the menu open: of the whole screen, as the quick way takes it, of the window, and of the
+    menu alone. By the same program and options as the daemon, one of each by turns. `box` is the menu, in points."""
+    def hand(here, run):
+        lab.until(lambda: run.ears.ended, 15)
+        time.sleep(1)
+        w = next(w for w in here.state()["windows"] if w["focused"] or "Menu de prova" in w["title"])
+        places = {"screen": (0, 0, 1600, 1000), "window": (w["x"], w["y"], w["width"], w["height"]), "menu": box}
+        run.times, file = [], here.root / "one.jpg"
+        for _ in range(rounds):
+            one = {"load": float(open("/proc/loadavg").read().split()[0])}
+            for name, (x, y, wide, high) in places.items():
+                scale = min(1536 / max(wide, high), here.scale)
+                started = time.monotonic()
+                done = subprocess.run(["grim", "-t", "jpeg", "-q", "80", "-s", f"{scale:.3f}", "-g", f"{x},{y} {wide}x{high}", str(file)], env=here.env, capture_output=True)
+                one[name], one[f"{name}_kb"] = round((time.monotonic() - started) * 1000), done.returncode == 0 and round(file.stat().st_size / 1024)
+                time.sleep(.15)
+            run.times.append(one)
+    return hand
+
+
+def priced(run):
+    seen = {k: sorted(o[k] for o in run.times if o[k] is not False) for k in run.times[0]}
+    run.grade = [f"{k}: {len(v)} times, middle {v[len(v) // 2]}, from {v[0]} to {v[-1]}" for k, v in seen.items() if v]
+    return ""
+
+
 def timed(run):
     seen = {k: sorted(o[k] for o in run.times if o.get(k) is not None) for k in ("focus", "shown", "submenu", "right_focus", "right_shown")}
     run.grade = [f"{k}: {len(v)} times, middle {v[len(v) // 2]}, worst {v[-1]} ms" for k, v in seen.items() if v]
@@ -207,6 +234,10 @@ for kind in ("gtk", "qt", "gtk4"):
         **menu(kind, "low", "-", [[top]], "a menu that the edge of the screen pushes away", hand=entries, windows=[(f"menu-{kind}", "low")]),
         **menu(kind, "sub-look", "Dentro", [[top], [small(1230, MORE[kind], "hover")]], "the menu in the menu, opened by resting on it, and who gets the keys of the user", hand=entries_and_keys),
     }
+CASES |= {
+    "menu-page-photo-times": Case(priced, ["page.html?p=receita"], [{"act": [RIGHT]}], scale=1.5, seconds=60, hand=pictures((560, 561, 458, 428)), about="what a picture of the menu costs against one of the screen: only on a machine that is good for times"),
+    "menu-gtk-photo-times": Case(priced, ["page.html?p=receita"], [{"act": [click("Lista")]}], scale=1.5, seconds=60, windows=[("menu-gtk", "")], writes=("menu.log",), hand=pictures((937, 232, 231, 433)), about="the same with the small program"),
+}
 for kind, y, downs in (("gtk", MORE["gtk"], (3,)), ("qt", MORE["qt"], (2, 3)), ("gtk4", MORE["gtk4"], (1,))):
     top = click("Lista")
     why = lambda name, turns, about, **more: {f"why-{kind}-{name}": replace(menu(kind, "x", "-", turns, about, **more)[f"menu-{kind}-x"], check=nested, settled=True)}
