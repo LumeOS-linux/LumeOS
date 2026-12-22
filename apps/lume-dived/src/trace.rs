@@ -56,6 +56,8 @@ struct TurnState {
     first_tool: Option<Instant>,
     first_input: Option<Instant>,
     first_reply: Option<Instant>,
+    /// How long the user was waited for at a question. It is in `total_ms`, and no work of Dive.
+    user_wait: Duration,
     tools: Vec<String>,
     aims: Vec<Value>,
     errors: Vec<String>,
@@ -207,6 +209,7 @@ pub fn end_turn(outcome: &str) {
             "to_first_tool_ms": since_speech(turn.first_tool),
             "to_first_input_ms": since_speech(turn.first_input),
             "to_first_reply_ms": since_speech(turn.first_reply),
+            "user_wait_ms": turn.user_wait.as_millis() as u64,
             "responses": turn.responses,
             "tools": turn.tools,
             "aims": turn.aims,
@@ -217,6 +220,15 @@ pub fn end_turn(outcome: &str) {
         })
     };
     emit("turn.summary", summary);
+}
+
+/// The time a question to the user took, apart from what Dive and the model take.
+pub fn user_waited(time: Duration) {
+    if let Some(tracer) = TRACER.get()
+        && let Ok(mut turn) = tracer.turn.lock()
+    {
+        turn.user_wait += time;
+    }
 }
 
 /// Writes one event. `fields` must be a JSON object; its keys are merged into the envelope.

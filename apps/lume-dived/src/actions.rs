@@ -27,6 +27,7 @@ use tokio::sync::Mutex;
 use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, capture_screen};
 use crate::daemon::{DIVE_OFF, STOPPED, SharedState, as_task, dispatch_ops, input_target, remap_point, task_gen, update_wm_state};
+use crate::confirm::{self, Subject};
 use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
 use lume_dive_core::keys;
@@ -129,6 +130,8 @@ impl TurnGuard {
                 None => "already done: this exact action ran a moment ago and the screen is the same. \
                          Do not repeat it; tell the user what was done"
                     .into(),
+                // An answer of the user is not something to try another way.
+                Some(error) if confirm::is_final(error) => error.clone(),
                 Some(error) => format!(
                     "NOT done: this exact action failed a moment ago ({error}) and the screen is the same. \
                      Try a different way, or tell the user it did not work and why"
@@ -832,7 +835,7 @@ async fn press(
     presses_once(&click)?;
     tokio::time::sleep(until_apart(shared, Some(aimed.point)).await).await;
     // What is refused does not even move the pointer.
-    gate(shared, &click).await?;
+    gate(shared, &click, false).await?;
     // A page can change when the pointer comes: it comes first, and the look that counts is after it.
     send(shared, &[DiveInputOp::PointerMoveAbs { x: aimed.point.0, y: aimed.point.1 }]).await?;
     tokio::time::sleep(PAGE_REACTS).await;
@@ -840,8 +843,16 @@ async fn press(
     meaning(Meant { pointer_came: true, ..meant }, send(shared, &click)).await
 }
 
+/// The move that brings the pointer to where `ops` click, when that is all they do.
+pub(crate) fn pointer_first(ops: &[DiveInputOp]) -> Option<[DiveInputOp; 1]> {
+    match ops {
+        [DiveInputOp::PointerClick { x: Some(x), y: Some(y), .. }] => Some([DiveInputOp::PointerMoveAbs { x: *x, y: *y }]),
+        _ => None,
+    }
+}
+
 /// How long a page gets to answer the pointer, a few frames.
-const PAGE_REACTS: Duration = Duration::from_millis(60);
+pub(crate) const PAGE_REACTS: Duration = Duration::from_millis(60);
 
 fn click_op((x, y): (f64, f64), button: DiveMouseButton, count: u8) -> DiveInputOp {
     DiveInputOp::PointerClick { x: Some(x), y: Some(y), button, count }
@@ -1337,7 +1348,7 @@ pub const ONLY_THE_USER: &str = "refused: this is for the user to press";
 /// - no other key goes to a button, a link, a menu or a box that has the focus,
 /// - a click lands on something known, where the app describes itself,
 /// - and nothing of it is the user's to press, see [`risk::judge`].
-pub(crate) async fn gate(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) -> Result<Seen, String> {
+pub(crate) async fn gate(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], _again: bool) -> Result<Seen, String> {
     let meant = MEANT.try_with(Clone::clone).unwrap_or_default();
     // Taken before the look: a window that comes to the front during it does not count as looked at.
     let window = focused_window(&shared.lock().await.wm_state).map(|w| w.id.clone());
@@ -1346,7 +1357,7 @@ pub(crate) async fn gate(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) 
     if let Err(why) = &outcome {
         trace::emit("input.refused", json!({ "why": why }));
     }
-    outcome.map(|told| Seen { window, moves: only_moves(ops), told, looked: Instant::now() })
+    outcome.map(|told| Seen { window, moves: only_moves(ops), asks: None, told, looked: Instant::now() })
 }
 
 /// Whether a click at `point` hits `element` and nothing else. An app that does not say what is there is
@@ -1372,6 +1383,8 @@ async fn still_there(shared: &Arc<Mutex<SharedState>>, wm: &WmState, client: &Sc
 pub(crate) struct Seen {
     window: Option<String>,
     moves: bool,
+    /// What the user has to say yes to first.
+    pub(crate) asks: Option<Subject>,
     /// Buttons that go out because the user named them, which counts once.
     pub(crate) told: Vec<String>,
     /// When the last look ended.
@@ -2016,9 +2029,9 @@ async fn run_step(
                     ensure_focus(shared, &element).await?;
                     let work = async {
                         // Before anything is typed or erased: a refusal leaves nothing half done.
-                        gate(shared, &[DiveInputOp::TypeText { text: String::new() }]).await?;
+                        gate(shared, &[DiveInputOp::TypeText { text: String::new() }], false).await?;
                         if *submit {
-                            gate(shared, std::slice::from_ref(&enter)).await?;
+                            gate(shared, std::slice::from_ref(&enter), false).await?;
                         }
                         let known = type_into(shared, &element, text, *submit, typed).await?;
                         if *submit {
@@ -2888,15 +2901,15 @@ mod tests {
         fn what_was_looked_at_holds_only_for_the_window_it_was_in() {
             on("what_was_looked_at_holds_only_for_the_window_it_was_in", Desk::new(Some(1), page()), async |shared, _desk| {
                 let ops = [DiveInputOp::TypeText { text: "a".into() }];
-                let seen = gate(&shared, &ops).await.unwrap();
-                assert!(Brake::admit(&shared, &Action::Seen(&ops, &seen)).await.is_ok());
+                let seen = gate(&shared, &ops, false).await.unwrap();
+                assert!(Brake::admit(&shared, &Action::Seen(&ops, &seen, None)).await.is_ok());
                 shared.lock().await.wm_state = windows("2", "org.example.form");
-                assert_eq!(Brake::admit(&shared, &Action::Seen(&ops, &seen)).await.err().as_deref(), Some(ANOTHER_WINDOW));
+                assert_eq!(Brake::admit(&shared, &Action::Seen(&ops, &seen, None)).await.err().as_deref(), Some(ANOTHER_WINDOW));
                 // what nobody looked at does not go out, and what is off or stopped is not looked at
                 let blind = Brake::admit(&shared, &Action::Input(&ops)).await.err();
                 assert!(blind.unwrap().contains("nobody looked"));
                 shared.lock().await.config.enabled = false;
-                assert_eq!(gate(&shared, &ops).await.err().as_deref(), Some(DIVE_OFF));
+                assert_eq!(gate(&shared, &ops, false).await.err().as_deref(), Some(DIVE_OFF));
             });
         }
 

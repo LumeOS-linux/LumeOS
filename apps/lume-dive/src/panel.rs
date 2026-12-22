@@ -32,6 +32,9 @@ pub fn size(settings_open: bool, bubble: f32) -> Size {
         EXPANDED
     } else if TOP + PILL_H + 8.0 + bubble <= COMPACT.height {
         COMPACT
+    } else if bubble > ANSWER_MAX_H {
+        // A question is shown whole, whatever it takes.
+        Size::new(WIDTH, TOP + PILL_H + 8.0 + bubble + SHADOW)
     } else {
         // One height for all, so an answer that is still coming does not resize at every word.
         TALK
