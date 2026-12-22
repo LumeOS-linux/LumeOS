@@ -898,6 +898,11 @@ async fn whole_loop(name: &str, plan: Value, first: Scene, later: Vec<(usize, Sc
 
 /// The same with what is asked and what the model says each time.
 async fn loop_of(name: &str, prompt: &str, says: &[&str], first: Scene, later: Vec<(usize, Scene)>) -> (bool, String, usize) {
+    loop_over(name, prompt, says, first, later, None).await
+}
+
+/// And with the windows as lume-comp tells them once that much was sent.
+async fn loop_over(name: &str, prompt: &str, says: &[&str], first: Scene, later: Vec<(usize, Scene)>, turns: Option<(usize, WmState)>) -> (bool, String, usize) {
     fn follows(seen: Arc<std::sync::Mutex<Vec<Value>>>, mut later: Vec<(usize, Scene)>) {
         WHILE_READING.set(Some(Box::new(move || {
             while later.first().is_some_and(|(sent, _)| inputs(&seen) >= *sent) {
@@ -907,6 +912,9 @@ async fn loop_of(name: &str, prompt: &str, says: &[&str], first: Scene, later: V
         })));
     }
     let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(here())]);
+    if let Some((sent, state)) = turns {
+        TURNS.lock().unwrap().push((sock.clone(), sent, state));
+    }
     let shared = acting(&sock);
     a_picture();
     describe_screen(Some(first));
@@ -982,8 +990,8 @@ async fn a_click_that_only_opens_a_menu_gets_another_look() {
 #[test]
 fn only_who_asks_for_the_menu_gets_no_more_than_that() {
     use OfMenu::{More, Open, Told};
-    let button = |name: &str| Opener { right: false, name: Some(name.into()) };
-    let right = || Opener { right: true, name: None };
+    let button = |name: &str| Opener { typed: false, right: false, name: Some(name.into()) };
+    let right = || Opener { typed: false, right: true, name: None };
     // a point of the picture, or something that the list does not call a menu
     let point = Opener::default;
     let table = [
@@ -1050,6 +1058,26 @@ fn only_who_asks_for_the_menu_gets_no_more_than_that() {
         ("no menu exporta", point(), More),
         ("clica com o botão direito na foto e apaga", right(), More),
         ("clica com o botão direito na foto, apaga", right(), More),
+        // an entry that is called like a verb of the menu
+        ("clica em Abrir no menu Arquivo", button("Arquivo"), More),
+        ("clica em Abrir no menu Arquivo", point(), More),
+        ("abre o menu Arquivo, clica em Abrir", button("Arquivo"), More),
+        ("abre o menu Arquivo e clica em Abrir", button("Arquivo"), More),
+        ("clica com o botão direito no relatório, abre", right(), More),
+        ("clica com o botão direito no relatório e abre", right(), More),
+        ("clica com o botão direito no arquivo, mostra na pasta", right(), More),
+        ("clica com o botão direito no arquivo e mostra na pasta", right(), More),
+        ("vai no menu Arquivo e abre ele", button("Arquivo"), More),
+        ("abre o menu e mostra as opções", point(), Told),
+        ("abre o menu Arquivo e mostra o que tem", button("Arquivo"), Told),
+        // the name of a button that is a verb
+        ("share this", button("Share"), More),
+        ("download it", button("Download"), More),
+        ("pode baixar?", button("Baixar"), More),
+        ("quero compartilhar", button("Compartilhar"), More),
+        ("clica em Compartilhar", button("Compartilhar"), Open),
+        ("clica em Abrir", button("Abrir"), Open),
+        ("open Share", button("Share"), Open),
         // verbs that nobody knows
         ("abre o menu Arquivo e formata isso", button("Arquivo"), More),
         ("abre o menu Arquivo e plimba", button("Arquivo"), More),
@@ -1069,10 +1097,10 @@ fn only_the_list_of_the_screen_names_the_button_of_a_menu() {
         entry("Exportar", 24.0, 88.0),
     ]);
     let click = |raw: Value| vec![parse_step(&raw).unwrap()];
-    let plain = |right| Some(Opener { right, name: None });
+    let plain = |right| Some(Opener { typed: false, right, name: None });
     for (name, steps, opener) in [
-        ("menu", click(json!({ "type": "click", "target": "Arquivo" })), Some(Opener { right: false, name: Some("Arquivo".into()) })),
-        ("menu-id", click(json!({ "type": "click", "element": 1 })), Some(Opener { right: false, name: Some("Arquivo".into()) })),
+        ("menu", click(json!({ "type": "click", "target": "Arquivo" })), Some(Opener { typed: false, right: false, name: Some("Arquivo".into()) })),
+        ("menu-id", click(json!({ "type": "click", "element": 1 })), Some(Opener { typed: false, right: false, name: Some("Arquivo".into()) })),
         ("item", click(json!({ "type": "click", "target": "relatório" })), plain(false)),
         ("item-right", click(json!({ "type": "click", "target": "relatório", "button": "right" })), plain(true)),
         ("menu-right", click(json!({ "type": "click", "target": "Arquivo", "button": "right" })), plain(true)),
@@ -1080,6 +1108,7 @@ fn only_the_list_of_the_screen_names_the_button_of_a_menu() {
         ("point", click(json!({ "type": "click", "x": 10, "y": 10 })), plain(false)),
         ("entry", click(json!({ "type": "click", "target": "Exportar" })), None),
         ("hover", click(json!({ "type": "hover", "target": "Arquivo" })), None),
+        ("text", click(json!({ "type": "type_text", "text": "sapato", "target": "Arquivo" })), Some(Opener { typed: true, right: false, name: None })),
     ] {
         assert_eq!(Opener::of(&steps, &screen), opener, "{name}");
     }
@@ -1128,8 +1157,35 @@ fn whether_a_menu_is_open_is_told_by_the_list_or_by_lume_comp() {
         ("hidden-old-comp", hidden(), in_a_menu(), MenuNow::Maybe),
         ("closed", hidden(), gone, MenuNow::No),
         ("nothing", page(), here(), MenuNow::No),
+        // lume-comp tells of no menu that leaves the keyboard to its window
+        ("listed-untold", with_menu(), WmState { popup_window: Some(None), ..here() }, MenuNow::Open),
     ] {
         assert_eq!(menu_now(&screen, "1", &now), is, "{name}");
+        // a menu that was open before the request began: nobody saw the window under it
+        assert_eq!(menu_now(&screen, "", &now), if is == MenuNow::Maybe { MenuNow::No } else { is }, "{name}, from before");
+        // what comes up while the Dive types are suggestions, unless the app lists a menu
+        let by = |typed| Opener { typed, ..Opener::default() };
+        assert_eq!(leaves_a_menu(&screen, "1", &now, &by(false)), is != MenuNow::No, "{name}");
+        assert_eq!(leaves_a_menu(&screen, "1", &now, &by(true)), screen.menu_open(), "{name}, typed");
+    }
+}
+
+/// R-INSTALA on 866c3580, J1: lume-comp tells of the menu of GTK, and that it opened is not that "Abrir" was chosen.
+#[tokio::test]
+async fn an_entry_of_a_menu_that_nobody_lists_is_still_to_be_chosen() {
+    let page = || listed(vec![element("Arquivo", 20.0, 80.0, false)]);
+    let hidden = || {
+        let mut screen = listed(vec![]);
+        screen.window_id.clear();
+        screen
+    };
+    let opens = json!({ "say": "Pronto.", "ops": [{ "type": "click", "target": "Arquivo" }], "continue_loop": false }).to_string();
+    for (name, prompt, works, looks) in [("entry", "clica em Abrir no menu Arquivo", false, 2), ("menu", "abre o menu Arquivo", true, 1)] {
+        let name = format!("menu-gtk-{name}");
+        let menu = WmState { popup_window: Some(Some("1".into())), ..in_a_menu() };
+        let (ok, answer, asked) = loop_over(&name, prompt, &[&opens, r#"{"say":"Abri.","done":true}"#], page(), vec![(1, hidden())], Some((1, menu))).await;
+        assert_eq!((ok, asked), (works, looks), "{name}: {answer}");
+        assert_eq!(answer.contains("menu ficou aberto"), !works, "{name}: {answer}");
     }
 }
 

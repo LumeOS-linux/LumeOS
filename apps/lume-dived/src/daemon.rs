@@ -4000,20 +4000,25 @@ enum MenuNow {
     Open,
 }
 
-/// By the list of the screen or by lume-comp. `under` is the window that was in front before it.
+/// By the list of the screen or by lume-comp, which only tells who has the keyboard: that nothing of an app has it is no
+/// proof that no menu is open, so the list comes first. `under` is the window that was in front before it.
 fn menu_now(screen: &Scene, under: &str, now: &WmState) -> MenuNow {
     match &now.popup_window {
         _ if screen.menu_open() => MenuNow::Open,
-        _ if !screen.window_id.is_empty() || !now.windows.iter().any(|w| w.id == under && !w.minimized) => MenuNow::No,
+        _ if !screen.window_id.is_empty() => MenuNow::No,
         Some(Some(_)) => MenuNow::Open,
         Some(None) => MenuNow::No,
+        None if !now.windows.iter().any(|w| w.id == under && !w.minimized) => MenuNow::No,
         None => MenuNow::Maybe,
     }
 }
 
-/// The click that opened the menu.
+/// What opened the menu: a click, or a text.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Opener {
+    /// The Dive typed after its last click. What takes the keyboard then is a list of suggestions, unless the screen
+    /// lists it as a menu.
+    typed: bool,
     /// It was of the right button, so the menu is about what was clicked, and what was clicked is not the menu.
     right: bool,
     /// What the list of the screen calls it, when it says as well that this opens a menu. Never the words of the model.
@@ -4023,12 +4028,20 @@ struct Opener {
 impl Opener {
     /// The last click of `steps`. One in the menu itself opened no other, unless the list says so.
     fn of(steps: &[Step], scene: &Scene) -> Option<Self> {
-        let (at, button) = steps.iter().rev().find_map(|step| if let Step::Click { at, button, .. } = step { Some((at, *button)) } else { None })?;
+        let (at, button) = match steps.iter().rev().find(|step| matches!(step, Step::Click { .. } | Step::Type { .. }))? {
+            Step::Click { at, button, .. } => (at, *button),
+            _ => return Some(Self { typed: true, ..Self::default() }),
+        };
         let element = element_of(at, scene);
         let right = button == lume_wm::DiveMouseButton::Right;
         let name = element.filter(|e| !right && e.may_open_a_menu()).map(|e| e.name.clone());
-        if name.is_none() && element.is_some_and(|e| e.menu) { None } else { Some(Self { right, name }) }
+        if name.is_none() && element.is_some_and(|e| e.menu) { None } else { Some(Self { typed: false, right, name }) }
     }
+}
+
+/// Whether the plan leaves a menu open.
+fn leaves_a_menu(after: &Scene, under: &str, now: &WmState, by: &Opener) -> bool {
+    after.menu_open() || !by.typed && menu_now(after, under, now) != MenuNow::No
 }
 
 /// How much of the request an open menu is.
@@ -4092,7 +4105,19 @@ fn asked_of_the_menu(prompt: &str, by: &Opener) -> OfMenu {
         Some(name) => crate::router::fold_accents(name).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect(),
         None => Vec::new(),
     };
-    if !speaks && !of_right && (by.right || name.is_empty()) {
+    let listed = |word: &str| name.iter().any(|n| n == word);
+    // "Share this" is no request for the menu of the button "Share", and "clica em Share" is.
+    let presses_it = words.iter().position(|w| listed(w)).is_some_and(|at| words[..at].iter().any(|w| has(PRESS, w)));
+    if !speaks && !of_right && (by.right || !presses_it) {
+        return OfMenu::More;
+    }
+    // The entries of a menu are called "Abrir" and "Mostrar" too, so a second verb is one, unless it is for the menu.
+    let is_verb = |at: usize| has(PRESS, words[at]) || has(BRING, words[at]) && (at == 0 || !has(LITTLE, words[at]));
+    let for_the_menu = |at: usize| {
+        words[at + 1..].iter().find(|w| !has(&["o", "a", "os", "as", "um", "uma", "the"], w)).is_some_and(|w| has(MENU, w) || has(&["que", "quais", "what"], w))
+    };
+    let mut verbs = (0..words.len()).filter(|at| is_verb(*at) && !listed(words[*at]));
+    if verbs.next().is_some() && verbs.any(|at| !for_the_menu(at)) {
         return OfMenu::More;
     }
     // The name of the menu, whatever the screen calls it, and what the right button was used on: one word, and one more
@@ -4110,8 +4135,7 @@ fn asked_of_the_menu(prompt: &str, by: &Opener) -> OfMenu {
     let mut last = usize::MAX;
     let mut told = false;
     for (at, word) in words.iter().enumerate() {
-        let listed = name.iter().any(|n| n == word);
-        let known = *word == STOP || listed || has(MENU, word) || has(PRESS, word) || has(LITTLE, word) || has(POLITE, word) || (speaks || of_right) && has(BRING, word);
+        let known = *word == STOP || listed(word) || has(MENU, word) || has(PRESS, word) || has(LITTLE, word) || has(POLITE, word) || (speaks || of_right) && has(BRING, word);
         if known {
             // A menu in a menu is the second click.
             told |= has(&["submenu", "submenus"], word);
@@ -4667,7 +4691,11 @@ async fn run_plan(
         let mut on_screen = if astray { Effect::Unseen } else { effect_of(&steps, &report, scene, plan.expect.as_deref(), prompt) };
         // The menu of GTK and Qt is not listed, and lume-comp knows of it.
         let hidden = report.scene.as_ref().is_some_and(|after| after.window_id.is_empty()) && !scene.window_id.is_empty();
-        if !astray && hidden && asked == OfMenu::Open && menu_now(report.scene.as_deref().unwrap_or(scene), &log.under, &shared.lock().await.wm_state) == MenuNow::Open {
+        if hidden {
+            // Its news may come later than the menu.
+            refresh_windows(shared).await;
+        }
+        if !astray && hidden && !log.opener.typed && asked == OfMenu::Open && menu_now(report.scene.as_deref().unwrap_or(scene), &log.under, &shared.lock().await.wm_state) == MenuNow::Open {
             on_screen = Effect::Seen("O menu abriu.".into());
         }
         if effect != Effect::Unseen {
@@ -4685,7 +4713,7 @@ async fn run_plan(
     }
     if let Some(after) = &after {
         // What counts is the menu that is open in the end, whoever opened it: pointing at an entry chooses nothing.
-        let left = menu_now(after, &log.under, &shared.lock().await.wm_state) != MenuNow::No;
+        let left = leaves_a_menu(after, &log.under, &shared.lock().await.wm_state, &log.opener);
         (log.left_menu, log.owes_an_entry) = (left && asked != OfMenu::Open, left && asked == OfMenu::More);
     }
     let left_menu = log.left_menu;
@@ -5262,6 +5290,9 @@ async fn run_claude_skydive_loop(
                 if settle(&shared, &mut waiting, &now).await {
                     log.showed();
                 }
+            }
+            if log.owes_an_entry && scene.window_id.is_empty() {
+                refresh_windows(&shared).await;
             }
             let st = shared.lock().await;
             let (proof, standing, unread_only) = (&st.proof, st.proof.standing(), st.proof.is_only_unread());
