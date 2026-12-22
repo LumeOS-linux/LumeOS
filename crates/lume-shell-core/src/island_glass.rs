@@ -3,7 +3,8 @@
 //! (`island_transparency`, an OPACITY of the island's card from 0.2 to 1, as
 //! `popup_transparency`; `island_blur_strength`, lume-comp's steps 1 to 10).
 //!
-//! The island (its pill in the bar, the open island and its banners) is a lens
+//! The island (its pill in the bar and the open island; its banners stay opaque
+//! until F73b) is a lens
 //! of lume-comp's: what is behind bends near its rounded edge and its bevel
 //! catches the light, under a card the bar draws this opaque. lume-comp reads
 //! both keys (`lume::glass`), and works out the lens from the opacity: the

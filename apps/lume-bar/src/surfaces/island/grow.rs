@@ -25,7 +25,12 @@ pub(crate) struct PillCoat {
     pub bg: Color,
     pub border: Border,
     pub shadow: Shadow,
+    /// Its border is a physical pixel, whatever the scale: the glass's rim.
+    pub hairline: bool,
 }
+
+/// The dormant handle's fill (`idle_pill.rs`): opaque.
+const HANDLE_BG: Color = Color { r: 0.020, g: 0.024, b: 0.035, a: 1.0 };
 
 pub(crate) struct PillGrow<'a, M> {
     pub id: Id,
@@ -177,12 +182,17 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
         let (bounds, r, p, shown) = self.drawn(state, at);
         let moving = state.morph.is_some_and(|m| m.is_moving());
         let coat = self.coat;
+        let width = if coat.hairline { lume_ui::frame::physical_px(style.scale_factor as f32) } else { coat.border.width };
         let border = if self.notch {
             let radius = cosmic::iced::border::Radius { top_left: 0.0, top_right: 0.0, bottom_right: r, bottom_left: r };
-            Border { radius, ..coat.border }
+            Border { radius, width, ..coat.border }
         } else {
-            Border { radius: r.into(), ..coat.border }
+            Border { radius: r.into(), width, ..coat.border }
         };
+        // Glass, it grows out of the opaque handle and goes back into it: the
+        // handle's fill while it is one, the card's once grown, so that
+        // neither takes the other's place at once.
+        let bg = if self.lens { super::glass::mix(HANDLE_BG, coat.bg, p) } else { coat.bg };
         // The handle has no shadow; the pill's comes with it.
         let shadow = Shadow {
             color: Color { a: coat.shadow.color.a * p, ..coat.shadow.color },
@@ -190,11 +200,12 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
             blur_radius: coat.shadow.blur_radius * p,
         };
         let rest = renderer::Quad::default();
-        renderer.fill_quad(renderer::Quad { bounds, border, shadow, snap: rest.snap && !moving }, Background::Color(coat.bg));
+        renderer.fill_quad(renderer::Quad { bounds, border, shadow, snap: rest.snap && !moving }, Background::Color(bg));
         if self.lens {
-            // Where it may go: as laid out at rest, and a little more for the
-            // spring's stretch. It stays put while the pill grows inside it.
-            super::glass::set_lens(at.expand(8.0), bounds, r, self.notch);
+            // Captured in a band of the bar that stays as it is while the pill
+            // grows, swells and says another thing inside it.
+            super::glass::set_lens(super::glass::pill_area(at, self.notch), bounds, r, self.notch);
+            super::glass::pill_drawn();
         }
         let Some(content) = layout.children().next().filter(|_| shown > 0.0) else { return };
         if state.morph.is_none() {
@@ -296,7 +307,7 @@ mod tests {
         PillGrow {
             id: Id::unique(),
             content: cosmic::widget::Space::new().into(),
-            coat: PillCoat { bg: Color::BLACK, border: Border::default(), shadow: Shadow::default() },
+            coat: PillCoat { bg: Color::BLACK, border: Border::default(), shadow: Shadow::default(), hairline: false },
             lens: false,
             notch: true,
             grow_at,
