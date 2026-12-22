@@ -2,23 +2,25 @@
 //! Finds the file or folder the user named, so that it opens without a click nobody can check.
 //!
 //! The name comes from what the user wrote or said, see [`is_named`]; a page and the model cannot
-//! start a search alone. It looks only in the folders every user has, never at anything hidden, at
-//! settings or at keys, and gives up after [`PATIENCE`]: a network disk that hangs holds one thread
-//! and not the Dive. Only names and kinds of file leave here, and never what a file says.
+//! start a search alone. It looks in the folders every user has and then in the rest of the home, never
+//! at anything hidden, at settings or at keys, and gives up after [`PATIENCE`] with what it has: a
+//! network disk that hangs holds one thread and not the Dive. Only names and kinds of file leave here,
+//! and never what a file says.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 const PATIENCE: Duration = Duration::from_millis(300);
-/// How many folders down from one of the roots.
-const DEPTH: usize = 6;
-/// More than the question shows, to say how many there are.
+/// Of each: more than a question shows, to say how many there are.
 const MOST: usize = 50;
+/// Folders that a program filled. They open by their own name, and nothing is looked for inside.
+const FILLED: [&str; 5] = ["node_modules", "target", "dist", "build", "vendor"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wanted {
@@ -46,12 +48,42 @@ pub(crate) struct Found {
     print: (u64, u64, u64, u32, i64, i64),
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Search {
-    /// What has that name, the last changed first. Empty: there is none.
-    Done(Vec<Found>),
-    /// The time was over before all was seen. Not the same as finding nothing.
-    Unfinished,
+/// Where it looks, one after the other: the folders every user has, then the rest of the home.
+const COMMON: usize = 0;
+const REST: usize = 1;
+
+/// What was seen until now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Search {
+    /// With exactly that name, and in which part.
+    exact: Vec<(usize, Found)>,
+    /// With a name like it. Never opens without a question.
+    alike: Vec<Found>,
+    /// The parts that were seen whole.
+    whole: [bool; 2],
+}
+
+impl Search {
+    /// The only one with exactly that name, when nothing that comes before it, and nothing beside it,
+    /// is still unseen.
+    fn only(&self) -> Option<&Found> {
+        let [(part, found)] = self.exact.as_slice() else { return None };
+        self.whole[..=*part].iter().all(|whole| *whole).then_some(found)
+    }
+
+    fn is_whole(&self) -> bool {
+        self.whole == [true; 2]
+    }
+
+    /// The ones in a folder called `shown`, which Files shows and tells only by its name, then part by
+    /// part, the last changed first.
+    fn sort(&mut self, shown: &str) {
+        let shown = low(shown);
+        let first = |f: &Found| shown.is_empty() || f.folder().file_name().is_none_or(|n| low(&n.to_string_lossy()) != shown);
+        let newest = |a: &Found, b: &Found| b.changed.cmp(&a.changed).then_with(|| a.path.cmp(&b.path));
+        self.exact.sort_by(|(p, a), (q, b)| first(a).cmp(&first(b)).then(p.cmp(q)).then_with(|| newest(a, b)));
+        self.alike.sort_by(|a, b| first(a).cmp(&first(b)).then_with(|| newest(a, b)));
+    }
 }
 
 /// Whether the user's own words have this name, as whole words.
@@ -82,47 +114,53 @@ pub(crate) fn roots(home: &Path, user_dirs: Option<&str>) -> Vec<PathBuf> {
         let root = set(key).unwrap_or_else(|| home.join(name));
         // A folder that is turned off points at the home, where the settings and the keys are.
         let whole = home.starts_with(&root);
-        if root.is_absolute() && !whole && !root.components().any(|c| is_closed(&c.as_os_str().to_string_lossy())) && !roots.contains(&root) {
+        if root.is_absolute() && !whole && !root.components().any(|c| is_closed(&low(&c.as_os_str().to_string_lossy()))) && !roots.contains(&root) {
             roots.push(root);
         }
     }
     roots
 }
 
-/// Names that are never looked at, nor anything in them.
+/// Names that are never looked at, nor anything in them. In the form of [`low`].
 fn is_closed(name: &str) -> bool {
     const FOLDERS: [&str; 9] = ["keyrings", "keys", "chaves", "senhas", "passwords", "secrets", "segredos", "credentials", "credenciais"];
     const ENDS: [&str; 12] = ["kdbx", "kdb", "key", "pem", "p12", "pfx", "gpg", "asc", "pgp", "jks", "keystore", "ovpn"];
-    let name = low(name);
-    name.starts_with('.') || FOLDERS.contains(&name.as_str()) || name.rsplit_once('.').is_some_and(|(_, end)| ENDS.contains(&end))
+    name.starts_with('.') || FOLDERS.contains(&name) || name.rsplit_once('.').is_some_and(|(_, end)| ENDS.contains(&end))
 }
 
 /// Looks for `name` on a thread of its own, one search at a time: one that hangs on a disk does not
-/// gather others behind it.
-pub(crate) fn search(name: &str, wanted: Wanted, roots: Vec<PathBuf>) -> Search {
+/// gather others behind it. `shown` is the title of the window of Files, empty without one.
+pub(crate) fn search(name: &str, wanted: Wanted, roots: Vec<PathBuf>, home: PathBuf, shown: &str) -> Search {
     static BUSY: AtomicBool = AtomicBool::new(false);
     if BUSY.swap(true, Ordering::AcqRel) {
-        return Search::Unfinished;
+        return Search::default();
     }
     let until = Instant::now() + PATIENCE;
     let name = name.to_string();
-    timed(until, move || find(&name, wanted, &roots, until), || BUSY.store(false, Ordering::Release))
+    let look = move |seen: &Mutex<Search>| {
+        find(&name, wanted, &roots, &home, until, seen);
+        BUSY.store(false, Ordering::Release);
+    };
+    let mut seen = timed(until, look);
+    seen.sort(shown);
+    seen
 }
 
-fn timed(until: Instant, look: impl FnOnce() -> Option<Vec<Found>> + Send + 'static, over: impl FnOnce() + Send + 'static) -> Search {
+/// What `look` has seen when it ends or when the time is over.
+fn timed(until: Instant, look: impl FnOnce(&Mutex<Search>) + Send + 'static) -> Search {
+    let seen = Arc::new(Mutex::new(Search::default()));
     let (tx, rx) = mpsc::sync_channel(1);
+    let for_thread = Arc::clone(&seen);
     let thread = std::thread::Builder::new().name("dive-named".into()).spawn(move || {
-        let found = look();
-        over();
-        let _ = tx.send(found);
+        look(&for_thread);
+        let _ = tx.send(());
     });
-    if thread.is_err() {
-        return Search::Unfinished;
+    if thread.is_ok() {
+        let _ = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
     }
-    match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-        Ok(Some(found)) => Search::Done(found),
-        _ => Search::Unfinished,
-    }
+    // The lock is held only to add something, never while a disk is asked.
+    let now = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    now
 }
 
 /// A path the user wrote whole, from the root or from `~`. Only inside their home, and never what is
@@ -134,7 +172,10 @@ pub(crate) fn at(path: &str, home: &Path) -> Search {
         None => PathBuf::from(path),
     };
     let homes = vec![home.to_path_buf()];
-    timed(Instant::now() + PATIENCE, move || Some(at_now(&whole, &homes)), || {})
+    timed(Instant::now() + PATIENCE, move |seen| {
+        let exact = at_now(&whole, &homes).into_iter().map(|found| (COMMON, found)).collect();
+        *seen.lock().unwrap_or_else(|e| e.into_inner()) = Search { exact, alike: Vec::new(), whole: [true; 2] };
+    })
 }
 
 fn at_now(path: &Path, homes: &[PathBuf]) -> Vec<Found> {
@@ -142,7 +183,7 @@ fn at_now(path: &Path, homes: &[PathBuf]) -> Vec<Found> {
     // What was written counts too: a path through a closed folder does not come back by a link.
     let open = path.is_absolute() && homes.iter().chain(&real).any(|home| {
         path.strip_prefix(home).is_ok_and(|rest| {
-            rest.components().all(|c| matches!(c, std::path::Component::Normal(name) if !is_closed(&name.to_string_lossy())))
+            rest.components().all(|c| matches!(c, std::path::Component::Normal(name) if !is_closed(&low(&name.to_string_lossy()))))
         })
     });
     open.then(|| inside(path, &real)).flatten().and_then(|real| look(&real)).into_iter().collect()
@@ -168,65 +209,82 @@ impl NameAsked {
     }
 }
 
-/// `None` when the time was over first.
-fn find(name: &str, wanted: Wanted, roots: &[PathBuf], until: Instant) -> Option<Vec<Found>> {
+fn find(name: &str, wanted: Wanted, roots: &[PathBuf], home: &Path, until: Instant, seen: &Mutex<Search>) {
     let name = low(name);
+    let add = |change: &dyn Fn(&mut Search)| change(&mut seen.lock().unwrap_or_else(|e| e.into_inner()));
     if name.is_empty() || name.contains('/') || is_closed(&name) {
-        return Some(Vec::new());
+        return add(&|seen| seen.whole = [true; 2]);
     }
     let real: Vec<PathBuf> = roots.iter().filter_map(|r| fs::canonicalize(r).ok()).collect();
-    let mut found: Vec<Found> = Vec::new();
-    let mut folders: Vec<(PathBuf, usize)> = real.iter().map(|r| (r.clone(), 0)).collect();
-    // A root is a folder with a name too: "abre a pasta Downloads".
-    let named_roots = folders.iter().filter(|(path, _)| is_called(path, &name)).map(|(path, _)| path.clone());
-    let mut hits: Vec<PathBuf> = named_roots.collect();
-    while let Some((folder, depth)) = folders.pop() {
-        let Ok(entries) = fs::read_dir(&folder) else { continue };
-        for entry in entries.flatten() {
-            if Instant::now() >= until {
-                return None;
-            }
-            if is_closed(&entry.file_name().to_string_lossy()) {
-                continue;
-            }
-            let path = entry.path();
-            if is_called(&path, &name) {
-                hits.push(path.clone());
-            }
-            // Never through a link: it may lead anywhere.
-            if depth < DEPTH && entry.file_type().is_ok_and(|t| t.is_dir()) {
-                folders.push((path, depth + 1));
-            }
+    let home: Vec<PathBuf> = fs::canonicalize(home).into_iter().collect();
+    let all: Vec<PathBuf> = real.iter().chain(&home).cloned().collect();
+    let hit = |part: usize, path: &Path, called: &str| {
+        let exact = is_called(called, &name);
+        if !exact && !is_like(called, &name) {
+            return;
         }
-    }
-    for hit in hits {
-        let Some(real_path) = inside(&hit, &real) else { continue };
-        let Some(file) = look(&real_path) else { continue };
+        let Some(found) = inside(path, &all).and_then(|real| look(&real)) else { return };
         let fits = match wanted {
             Wanted::Either => true,
-            Wanted::Folder => file.kind == Kind::Folder,
-            Wanted::File => file.kind != Kind::Folder,
+            Wanted::Folder => found.kind == Kind::Folder,
+            Wanted::File => found.kind != Kind::Folder,
         };
-        if fits && !found.iter().any(|f| f.path == file.path) {
-            found.push(file);
-        }
+        add(&|seen| {
+            let known = seen.exact.iter().map(|(_, f)| f).chain(&seen.alike).any(|f| f.path == found.path);
+            if fits && !known && exact && seen.exact.len() < MOST {
+                seen.exact.push((part, found.clone()));
+            } else if fits && !known && !exact && seen.alike.len() < MOST {
+                seen.alike.push(found.clone());
+            }
+        });
+    };
+    // A root is a folder with a name too: "abre a pasta Downloads".
+    for root in &real {
+        hit(COMMON, root, &low(&root.file_name().unwrap_or_default().to_string_lossy()));
     }
-    found.sort_by(|a, b| b.changed.cmp(&a.changed).then_with(|| a.path.cmp(&b.path)));
-    found.truncate(MOST);
-    Some(found)
+    for (part, from) in [(COMMON, &real), (REST, &home)] {
+        // Level by level: what is near comes first when the time ends.
+        let mut folders: VecDeque<PathBuf> = from.iter().cloned().collect();
+        while let Some(folder) = folders.pop_front() {
+            let Ok(entries) = fs::read_dir(&folder) else { continue };
+            for entry in entries.flatten() {
+                if Instant::now() >= until {
+                    return;
+                }
+                let called = low(&entry.file_name().to_string_lossy());
+                if is_closed(&called) {
+                    continue;
+                }
+                let path = entry.path();
+                if part == REST && real.contains(&path) {
+                    continue;
+                }
+                hit(part, &path, &called);
+                // Never through a link: it may lead anywhere.
+                if entry.file_type().is_ok_and(|t| t.is_dir()) && !FILLED.contains(&called.as_str()) {
+                    folders.push_back(path);
+                }
+            }
+        }
+        add(&|seen| seen.whole[part] = true);
+    }
 }
 
 /// Where `path` leads, when that is still inside one of the roots and not closed on the way.
 fn inside(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     let real = fs::canonicalize(path).ok()?;
     let rest = roots.iter().find_map(|root| real.strip_prefix(root).ok())?;
-    (!rest.components().any(|c| is_closed(&c.as_os_str().to_string_lossy()))).then_some(real.clone())
+    (!rest.components().any(|c| is_closed(&low(&c.as_os_str().to_string_lossy())))).then_some(real.clone())
 }
 
-/// The whole name, or the name without its ending. Nothing that is only alike.
-fn is_called(path: &Path, name: &str) -> bool {
-    let of = |part: Option<&std::ffi::OsStr>| part.is_some_and(|p| low(&p.to_string_lossy()) == name);
-    of(path.file_name()) || of(path.file_stem())
+/// The whole name, or the name without its ending. Both in the form of [`low`].
+fn is_called(called: &str, name: &str) -> bool {
+    called == name || called.rsplit_once('.').is_some_and(|(stem, _)| stem == name)
+}
+
+/// All the words of `name` are in it.
+fn is_like(called: &str, name: &str) -> bool {
+    name.chars().count() >= 3 && name.split_whitespace().all(|word| called.contains(word))
 }
 
 /// What is at `path` right now. The file is opened once, and all that is said of it is of that one.
@@ -305,26 +363,35 @@ pub(crate) fn next(name: &str, search: &Search, home: &Path) -> Next {
         folder.strip_prefix(home).map_or_else(|_| folder.display().to_string(), |rest| format!("~/{}", rest.display()))
     };
     let called = |file: &Found| shown(&file.path.file_name().unwrap_or_default().to_string_lossy());
-    match search {
-        Search::Unfinished => Next::Say(format!("Não terminei de procurar \"{}\" a tempo. Ele pode existir.", shown(name))),
-        Search::Done(found) => match found.as_slice() {
-            [] => Next::Say(format!("Não achei \"{}\" nas suas pastas.", shown(name))),
-            [one] if one.kind == Kind::Program => Next::Ask(format!("Abro {}, de {}? Ele pode rodar como programa.", called(one), shown(&place(one)))),
-            [one] => Next::Open(one.clone()),
-            many => {
-                let list: Vec<String> = many.iter().take(3).map(|f| format!("{} em {}", called(f), shown(&place(f)))).collect();
-                Next::Ask(format!("Achei {}. Qual abro? {}", many.len(), list.join("; ")))
-            }
-        },
+    let program = |f: &Found| f.kind == Kind::Program;
+    if let Some(one) = search.only().filter(|f| !program(f)) {
+        return Next::Open(one.clone());
+    }
+    let exact = !search.exact.is_empty();
+    let found: Vec<&Found> = if exact { search.exact.iter().map(|(_, f)| f).collect() } else { search.alike.iter().collect() };
+    let whole = search.is_whole();
+    match found.as_slice() {
+        [] if whole => Next::Say(format!("Não achei \"{}\" nas suas pastas.", shown(name))),
+        [] => Next::Say(format!("Não terminei de procurar \"{}\" a tempo. Ele pode existir.", shown(name))),
+        [one] if exact && program(one) => Next::Ask(format!("Abro {}, de {}? Ele pode rodar como programa.", called(one), shown(&place(one)))),
+        many => {
+            let list: Vec<String> = many.iter().take(3).map(|f| format!("{} em {}", called(f), shown(&place(f)))).collect();
+            let until_now = if whole { "" } else { " até agora" };
+            let how = if exact { "" } else { " com nome parecido" };
+            Next::Ask(format!("Achei {}{how}{until_now}. Qual abro? {}", many.len(), list.join("; ")))
+        }
     }
 }
 
 /// What the model hears: never a path.
 pub(crate) fn told(name: &str, next: &Next, search: &Search) -> String {
-    match (next, search) {
-        (Next::Open(_), _) => format!("abri {}", shown(name)),
-        (Next::Ask(_), Search::Done(found)) => format!("achei {}, e perguntei ao usuário", found.len()),
-        (Next::Say(why), _) | (Next::Ask(why), Search::Unfinished) => why.clone(),
+    match next {
+        Next::Open(_) => format!("abri {}", shown(name)),
+        Next::Ask(_) => {
+            let count = if search.exact.is_empty() { search.alike.len() } else { search.exact.len() };
+            format!("achei {count}, e perguntei ao usuário")
+        }
+        Next::Say(why) => why.clone(),
     }
 }
 
@@ -374,14 +441,20 @@ mod tests {
             path
         }
         /// With time enough: the machine of the tests may be slow.
-        fn all(&self, name: &str, wanted: Wanted) -> Vec<Found> {
-            find(name, wanted, &roots(&self.0, None), Instant::now() + Duration::from_secs(60)).unwrap()
+        fn all(&self, name: &str, wanted: Wanted) -> Search {
+            let seen = Mutex::default();
+            find(name, wanted, &roots(&self.0, None), &self.0, Instant::now() + Duration::from_secs(60), &seen);
+            let mut seen = seen.into_inner().unwrap();
+            assert!(seen.is_whole());
+            seen.sort("");
+            seen
         }
         fn paths(&self, name: &str) -> Vec<PathBuf> {
-            self.all(name, Wanted::Either).into_iter().map(|f| f.path).collect()
+            let seen = self.all(name, Wanted::Either);
+            seen.exact.into_iter().map(|(_, f)| f).chain(seen.alike).map(|f| f.path).collect()
         }
         fn next(&self, name: &str) -> Next {
-            next(name, &Search::Done(self.all(name, Wanted::Either)), &self.0)
+            next(name, &self.all(name, Wanted::Either), &self.0)
         }
     }
     impl Drop for Home {
@@ -407,14 +480,44 @@ mod tests {
         for name in ["relatorio.pdf", "Relatório"] {
             assert!(matches!(home.next(name), Next::Open(f) if f.path == file && f.kind == Kind::Document("application/pdf")), "{name}");
         }
-        assert!(home.all("fotos", Wanted::File).is_empty() && home.all("relatorio", Wanted::Folder).is_empty());
+        assert_eq!(home.all("fotos", Wanted::File).exact, []);
+        assert_eq!(home.all("relatorio", Wanted::Folder).exact, []);
+        // and in the rest of the home
+        let file = home.put("Development/app/plano.md", b"x", 1);
+        assert!(matches!(home.next("plano.md"), Next::Open(f) if f.path == file));
     }
 
     #[test]
-    fn nothing_alike_opens_when_there_is_none() {
-        let home = Home::new("none");
-        home.put("Documents/relatorio-antigo.pdf", b"%PDF", 1);
+    fn what_is_only_alike_is_asked_and_never_beside_an_exact_one() {
+        let home = Home::new("alike");
         assert_eq!(home.next("relatorio"), Next::Say("Não achei \"relatorio\" nas suas pastas.".into()));
+        home.put("Documents/Relatório antigo.pdf", b"%PDF", 1);
+        for name in ["relatorio", "antigo relatorio"] {
+            assert!(matches!(home.next(name), Next::Ask(q) if q.contains("parecido") && q.contains("Relatório antigo.pdf")), "{name}");
+        }
+        let exact = home.put("Development/relatorio.pdf", b"%PDF", 900);
+        assert!(matches!(home.next("relatorio"), Next::Open(f) if f.path == exact));
+    }
+
+    #[test]
+    fn what_a_program_filled_opens_by_its_name_and_is_not_looked_into() {
+        let home = Home::new("filled");
+        for folder in FILLED {
+            home.put(&format!("Development/app/{folder}/sub/nota.txt"), b"x", 1);
+            assert!(matches!(home.next(folder), Next::Open(f) if f.path == home.0.join("Development/app").join(folder)), "{folder}");
+        }
+        assert_eq!(home.paths("nota.txt"), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn half_a_search_opens_only_what_nothing_unseen_can_match() {
+        let home = Home::new("half");
+        let file = look(&home.put("Documents/a/nota.txt", b"x", 1)).unwrap();
+        let of = |part, whole| next("nota.txt", &Search { exact: vec![(part, file.clone())], alike: Vec::new(), whole }, &home.0);
+        assert!(matches!(of(COMMON, [true, false]), Next::Open(_)) && matches!(of(REST, [true, true]), Next::Open(_)));
+        for (part, whole) in [(COMMON, [false, false]), (REST, [true, false]), (REST, [false, true])] {
+            assert!(matches!(of(part, whole), Next::Ask(q) if q.contains("até agora")), "{part} {whole:?}");
+        }
     }
 
     #[test]
@@ -438,7 +541,7 @@ mod tests {
     fn hidden_things_settings_and_keys_are_never_found() {
         let home = Home::new("closed");
         for path in [
-            ".config/lumeos/dive.json", ".local/bin/nota.txt", "nota.txt", "Documents/.oculto/nota.txt", "Documents/.nota.txt", "Documents/Chaves/nota.txt",
+            ".config/lumeos/dive.json", ".local/bin/nota.txt", "Documents/.oculto/nota.txt", "Documents/.nota.txt", "Documents/Chaves/nota.txt",
             "Documents/keyrings/nota.txt", "Documents/cofre.kdbx", "Documents/id.pem",
         ] {
             home.put(path, b"x", 1);
@@ -455,11 +558,12 @@ mod tests {
     #[test]
     fn no_link_leads_out_of_the_folders() {
         let home = Home::new("links");
-        let out = home.put("fora/segredo.txt", b"x", 1);
+        let other = Home::new("links-out");
+        let out = other.put("fora/segredo.txt", b"x", 1);
         let hidden = home.put(".config/a.txt", b"x", 1);
         symlink(&out, home.0.join("Documents/segredo.txt")).unwrap();
         symlink(&hidden, home.0.join("Documents/a.txt")).unwrap();
-        symlink(home.0.join("fora"), home.0.join("Documents/fora")).unwrap();
+        symlink(other.0.join("fora"), home.0.join("Documents/fora")).unwrap();
         for name in ["segredo.txt", "a.txt", "fora"] {
             assert_eq!(home.paths(name), Vec::<PathBuf>::new(), "{name}");
         }
@@ -474,28 +578,62 @@ mod tests {
         for (folder, age) in [("a", 400), ("b", 100), ("c", 300), ("d", 200)] {
             home.put(&format!("Documents/{folder}/nota.txt"), b"x", age);
         }
-        let search = Search::Done(home.all("nota.txt", Wanted::Either));
+        // newer, but in the rest of the home, and one older in the folder that Files shows
+        home.put("Development/nota.txt", b"x", 1);
+        let mut search = home.all("nota.txt", Wanted::Either);
+        search.sort("a");
+        assert!(search.exact[0].1.path.ends_with("a/nota.txt") && search.exact[4].0 == REST);
+        search.sort("");
         let next = next("nota.txt", &search, &home.0);
         let Next::Ask(question) = &next else { panic!("{next:?}") };
         let at = |folder: &str| question.find(&format!("~/Documents/{folder}"));
-        assert!(question.contains("Achei 4") && at("b") < at("d") && at("d") < at("c") && at("b").is_some() && at("a").is_none(), "{question}");
+        assert!(question.contains("Achei 5") && at("b") < at("d") && at("d") < at("c") && at("b").is_some() && at("a").is_none(), "{question}");
         // the model hears how many, and no folder
         let heard = told("nota.txt", &next, &search);
-        assert!(heard.contains("achei 4") && !heard.contains("Documents") && !heard.contains('/'), "{heard}");
+        assert!(heard.contains("achei 5") && !heard.contains("Documents") && !heard.contains('/'), "{heard}");
     }
 
     #[test]
     fn a_search_that_hangs_says_so_in_time() {
         let began = Instant::now();
         let (free, stuck) = mpsc::channel::<()>();
-        let said = timed(began + PATIENCE, move || stuck.recv().ok().map(|()| Vec::new()), || {});
-        assert_eq!(said, Search::Unfinished);
+        let said = timed(began + PATIENCE, move |_| {
+            let _ = stuck.recv();
+        });
+        assert_eq!(said, Search::default());
         assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
         drop(free);
         let Next::Say(why) = next("nota", &said, Path::new("/home/a")) else { panic!() };
         assert!(why.contains("Não terminei") && !why.contains("Não achei"), "{why}");
-        let home = Home::new("late");
-        assert_eq!(find("fotos", Wanted::Either, &roots(&home.0, None), Instant::now()), None, "it stops by itself too");
+        let (home, seen) = (Home::new("late"), Mutex::default());
+        find("fotos", Wanted::Either, &roots(&home.0, None), &home.0, Instant::now(), &seen);
+        assert_eq!(seen.into_inner().unwrap().whole, [false; 2], "it stops by itself too");
+    }
+
+    /// How long a home of many folders takes. Run it alone: `--ignored --nocapture how_long`.
+    #[test]
+    #[ignore = "measures"]
+    fn how_long_a_large_home_takes() {
+        for folders in [1_000, 5_000, 20_000] {
+            let home = Home::new("large");
+            for n in 0..folders {
+                let dir = home.0.join(format!("Development/p{}/d{}/s{n}", n % 40, n % 400));
+                fs::create_dir_all(&dir).unwrap();
+                for file in 0..5 {
+                    fs::write(dir.join(format!("arquivo-{file}.txt")), b"x").unwrap();
+                }
+            }
+            home.put("Documents/a/alvo.pdf", b"%PDF", 1);
+            for round in 0..3 {
+                let (began, seen) = (Instant::now(), Mutex::default());
+                find("alvo.pdf", Wanted::Either, &roots(&home.0, None), &home.0, began + Duration::from_secs(60), &seen);
+                let whole = began.elapsed();
+                let began = Instant::now();
+                let real = search("alvo.pdf", Wanted::Either, roots(&home.0, None), home.0.clone(), "");
+                println!("{folders} folders, round {round}: whole {whole:?}; with the limit {:?}, seen {:?}, opens {}", began.elapsed(), real.whole, real.only().is_some());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
     }
 
     #[test]
@@ -521,7 +659,7 @@ mod tests {
         let home = Home::new("path");
         let file = home.put("Development/app/nota.txt", b"x", 1);
         for path in ["~/Development/app/nota.txt".to_string(), file.display().to_string()] {
-            assert!(matches!(at(&path, &home.0), Search::Done(f) if f.len() == 1 && f[0].path == file), "{path}");
+            assert!(matches!(next("nota", &at(&path, &home.0), &home.0), Next::Open(f) if f.path == file), "{path}");
         }
         home.put(".config/a.txt", b"x", 1);
         home.put("Development/id.pem", b"x", 1);
@@ -530,7 +668,7 @@ mod tests {
             "~/.config/a.txt", "~/Development/id.pem", "~/Development/a.txt", "~/Development/../.config/a.txt", "/etc/passwd", "/etc", "nota.txt",
             "~/nada.txt", "",
         ] {
-            assert_eq!(at(path, &home.0), Search::Done(Vec::new()), "{path}");
+            assert_eq!(at(path, &home.0).exact, [], "{path}");
         }
     }
 
