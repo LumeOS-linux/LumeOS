@@ -24,11 +24,11 @@ use crate::scene::SceneClient;
 use crate::trace;
 
 pub(crate) const DIVE_IS_ON: &str = "Dive needs accessibility while it is on. Turn Dive off first.";
-pub(crate) const READER_IS_ON: &str = "The screen reader is on and needs accessibility, so it stays on.";
-pub(crate) const NOT_BACK: &str = "Accessibility could not be turned off. It is still on.";
 
 /// No answer of the bus or of the settings is waited for longer.
 const WITHIN: Duration = Duration::from_secs(2);
+/// The user waits for the whole of it, with the button gone.
+const BACK_WITHIN: Duration = Duration::from_secs(4);
 
 /// What accessibility is like. `None`: the settings of the desktop do not say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,8 +47,14 @@ impl State {
 
     async fn now() -> Result<Self, String> {
         #[cfg(test)]
-        if let Some(fake) = tests::NOW.get() {
-            return Ok(fake);
+        {
+            tests::READS.set(tests::READS.get() + 1);
+            if tests::HANGS.get() {
+                std::future::pending::<()>().await;
+            }
+            if let Some(fake) = tests::NOW.get() {
+                return Ok(fake);
+            }
         }
         // The apps that open with the session wait for nobody: both at once.
         let (enabled, setting) = tokio::join!(
@@ -59,13 +65,13 @@ impl State {
     }
 }
 
-/// Whether the screen reader is on: then somebody needs it.
-async fn reader() -> bool {
+/// Whether the screen reader is on: then somebody needs it. `None`: nobody knows, and it counts as if it were.
+async fn reader() -> Option<bool> {
     #[cfg(test)]
-    if tests::READER.get() {
-        return true;
+    if tests::NOW.get().is_some() {
+        return tests::READER.get();
     }
-    setting("org.gnome.desktop.a11y.applications", "screen-reader-enabled").await == Some(true)
+    setting("org.gnome.desktop.a11y.applications", "screen-reader-enabled").await
 }
 
 async fn setting(schema: &str, key: &str) -> Option<bool> {
@@ -122,25 +128,55 @@ fn write_down(note: &Path, was: State) -> io::Result<()> {
     note.parent().map_or(Ok(()), |dir| fs::File::open(dir)?.sync_all())
 }
 
-/// A note that cannot be read stays where it is: what is on now may be the Dive's own.
-fn is_noted(note: &Path) -> bool {
-    note.try_exists().unwrap_or(true)
+/// What stands in the note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Noted {
+    Nothing,
+    /// It was all off: what is on is the Dive's own.
+    Ours,
+    /// It was on already. Nothing is ever offered for it.
+    Theirs,
+    /// It is there, or may be, and says nothing: whose it is nobody knows.
+    Unreadable,
 }
 
-/// For an app to say where its buttons are. What it was like is on the disk before anything changes, if the disk takes it, and
-/// a note that is there stays: after a crash, what is on now is the Dive's own.
-pub(crate) async fn light_up(shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
+fn noted(note: &Path) -> Noted {
+    match fs::read(note) {
+        Ok(text) => match serde_json::from_slice::<State>(&text) {
+            Ok(was) if was.is_off() => Noted::Ours,
+            Ok(_) => Noted::Theirs,
+            Err(_) => Noted::Unreadable,
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Noted::Nothing,
+        Err(_) => Noted::Unreadable,
+    }
+}
+
+/// For an app to say where its buttons are. What it was like is on the disk before anything changes, if the disk takes
+/// it, and a note that is there stays: after a crash, what is on now is the Dive's own.
+///
+/// `clicked`: the user turned the Dive on just now. Otherwise the session begins, and an app that opens with it asks once
+/// only whether to describe itself: with a note nothing is read before it is turned on.
+pub(crate) async fn light_up(shared: &Arc<Mutex<SharedState>>, clicked: bool) -> Result<(), String> {
     let (gate, note) = { let st = shared.lock().await; (Arc::clone(&st.a11y_gate), st.a11y_note()) };
     let _turn = gate.lock().await;
-    // A bus that does not say what it was like is not likely to take the change; if it does, the Dive works.
-    let mut noted = Ok(());
-    if !is_noted(&note) && let Ok(was) = State::now().await && was.is_off() {
-        noted = write_down(&note, was);
-        trace::emit("a11y.noted", json!({ "setting": was.setting, "error": noted.as_ref().err().map(ToString::to_string) }));
+    let was = noted(&note);
+    let mut way_back = true;
+    if clicked || matches!(was, Noted::Nothing | Noted::Unreadable) {
+        match State::now().await {
+            // Whoever turned all of it off since then began anew.
+            Ok(now) if matches!(was, Noted::Nothing) || now.is_off() => {
+                let written = write_down(&note, now);
+                trace::emit("a11y.noted", json!({ "enabled": now.enabled, "setting": now.setting, "error": written.as_ref().err().map(ToString::to_string) }));
+                way_back = written.is_ok() || !now.is_off();
+            }
+            Ok(_) => way_back = was != Noted::Unreadable,
+            Err(_) => way_back = matches!(was, Noted::Ours | Noted::Theirs),
+        }
     }
     // The user read what it means and clicked: without a note it is turned on too, and they are told what is lost.
     set(true).await?;
-    say(shared, noted.is_err().then_some(Accessibility::NoWayBack)).await;
+    say(shared, (!way_back).then_some(Accessibility::NoWayBack)).await;
     Ok(())
 }
 
@@ -152,56 +188,94 @@ async fn say(shared: &Arc<Mutex<SharedState>>, what: Option<Accessibility>) {
     }
 }
 
+/// Removes the note. One that stays goes the next time that all is seen to be off.
+fn forget(note: &Path) {
+    if let Err(err) = fs::remove_file(note) {
+        log::warn!("lume-dived: cannot remove {}: {err}", note.display());
+    }
+}
+
 /// With the Dive off: whether to ask the user if it goes off as well.
 pub(crate) async fn offer(shared: &Arc<Mutex<SharedState>>) {
-    let (gate, note) = { let st = shared.lock().await; (Arc::clone(&st.a11y_gate), st.a11y_note()) };
+    let (gate, note) = {
+        let st = shared.lock().await;
+        // A Dive that is on turns it on at this moment, and that waits for nobody.
+        if st.config.enabled {
+            return;
+        }
+        (Arc::clone(&st.a11y_gate), st.a11y_note())
+    };
     let _turn = gate.lock().await;
-    let ours = is_noted(&note) && State::now().await.is_ok_and(|now| !now.is_off()) && !reader().await;
-    let mut st = shared.lock().await;
-    if st.config.enabled {
-        return;
+    let was = noted(&note);
+    let mut what = None;
+    if matches!(was, Noted::Ours | Noted::Theirs)
+        && let Ok(now) = State::now().await
+    {
+        if now.is_off() {
+            // Somebody turned it off by hand. Who turns it on from here on is not the Dive.
+            forget(&note);
+        } else if was == Noted::Ours {
+            what = match reader().await {
+                Some(false) => Some(if now.enabled { Accessibility::StillOn } else { Accessibility::SettingOn }),
+                Some(true) => None,
+                None => Some(Accessibility::ReaderUnknown),
+            };
+        }
     }
-    let what = ours.then_some(Accessibility::StillOn);
-    if st.status.accessibility != what {
+    let mut st = shared.lock().await;
+    if !st.config.enabled && st.status.accessibility != what {
         st.status.accessibility = what;
         st.broadcast_status();
     }
 }
 
-/// The user said yes to that.
+/// The user said yes to that. The window does not wait for the answer: it reads in the status how it ended.
 pub(crate) async fn give_back(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
-    let (gate, note) = { let st = shared.lock().await; (Arc::clone(&st.a11y_gate), st.a11y_note()) };
-    // Whoever turns the Dive on meanwhile waits here, and then turns it on again.
-    let _turn = gate.lock().await;
     if shared.lock().await.config.enabled {
         return DaemonReply::err(DIVE_IS_ON);
     }
-    if is_noted(&note) {
-        if reader().await {
-            say(shared, None).await;
-            return DaemonReply::err(READER_IS_ON);
+    say(shared, Some(Accessibility::GoingOff)).await;
+    let ended = tokio::time::timeout(BACK_WITHIN, take_back(shared)).await.unwrap_or(Some(Accessibility::NotOff));
+    let mut st = shared.lock().await;
+    if st.config.enabled {
+        // The user turned the Dive on meanwhile, and that one says how it stands.
+        if st.status.accessibility == Some(Accessibility::GoingOff) {
+            st.status.accessibility = None;
+            st.broadcast_status();
         }
-        match State::now().await {
-            Ok(now) if now.is_off() => {}
-            _ => {
-                let done = set(false).await;
-                if State::now().await.is_ok_and(|now| now.setting == Some(true)) {
-                    unset().await;
-                }
-                let off = done.is_ok() && State::now().await.is_ok_and(State::is_off);
-                trace::emit("a11y.given_back", json!({ "off": off, "error": done.err() }));
-                if !off {
-                    return DaemonReply::err(NOT_BACK);
-                }
-            }
+        return DaemonReply::err(DIVE_IS_ON);
+    }
+    st.status.accessibility = ended;
+    st.broadcast_status();
+    ended.map_or_else(|| DaemonReply::ok_status(st.status.clone()), |why| DaemonReply::err(format!("accessibility stays as it is: {why:?}")))
+}
+
+/// `None`: it is off, seen to be so.
+async fn take_back(shared: &Arc<Mutex<SharedState>>) -> Option<Accessibility> {
+    let (gate, note) = { let st = shared.lock().await; (Arc::clone(&st.a11y_gate), st.a11y_note()) };
+    // Whoever turns the Dive on meanwhile waits here, and then turns it on again.
+    let _turn = gate.lock().await;
+    if shared.lock().await.config.enabled || noted(&note) != Noted::Ours {
+        return None;
+    }
+    match reader().await {
+        Some(false) => {}
+        Some(true) => return Some(Accessibility::ReaderOn),
+        None => return Some(Accessibility::ReaderUnknown),
+    }
+    if !State::now().await.is_ok_and(State::is_off) {
+        let done = set(false).await;
+        if State::now().await.is_ok_and(|now| now.setting == Some(true)) {
+            unset().await;
         }
-        // One that stays is no harm: with all of it off nothing is offered.
-        if let Err(err) = fs::remove_file(&note) {
-            log::warn!("lume-dived: cannot remove {}: {err}", note.display());
+        let off = done.is_ok() && State::now().await.is_ok_and(State::is_off);
+        trace::emit("a11y.given_back", json!({ "off": off, "error": done.err() }));
+        if !off {
+            return Some(Accessibility::NotOff);
         }
     }
-    say(shared, None).await;
-    DaemonReply::ok_status(shared.lock().await.status.clone())
+    forget(&note);
+    None
 }
 
 #[cfg(test)]
@@ -211,8 +285,12 @@ pub(crate) mod tests {
     thread_local! {
         /// The accessibility of the session of a test. `None`: nobody answers.
         pub(crate) static NOW: std::cell::Cell<Option<State>> = const { std::cell::Cell::new(None) };
-        pub(crate) static READER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// `None`: the settings do not say.
+        pub(crate) static READER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(Some(false)) };
         /// Turning it off is not obeyed.
         pub(crate) static STUCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// How often it was read, and whether that never ends.
+        pub(crate) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(crate) static HANGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 }
