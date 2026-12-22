@@ -223,7 +223,8 @@ fn same(a: &str, b: &str) -> bool {
 /// How the keys and the pointer get to the window of the drawing. Whoever has it has checked that window
 /// and asks the brake before each one; an error, a stop among them, ends it all.
 pub(crate) trait Hands {
-    async fn send(&mut self, op: DiveInputOp) -> Result<(), String>;
+    /// All of `ops` in one request: when it ends the pointer goes back to where the user has it.
+    async fn send(&mut self, ops: Vec<DiveInputOp>) -> Result<(), String>;
     /// Where a key would go now.
     async fn focus(&mut self) -> Result<Focus, String>;
 }
@@ -263,8 +264,16 @@ impl Key {
 
 /// The only way out for a key of the drawing: one of the five, with the canvas seen in focus right before it.
 async fn press<H: Hands>(hands: &mut H, key: Key) -> Result<(), String> {
+    press_at(hands, None, key).await
+}
+
+/// The same with the pointer at `place` while the key goes down.
+async fn press_at<H: Hands>(hands: &mut H, place: Option<(f64, f64)>, key: Key) -> Result<(), String> {
     match hands.focus().await? {
-        Focus::Canvas => hands.send(DiveInputOp::KeyCombo { keys: key.chord().iter().map(ToString::to_string).collect() }).await,
+        Focus::Canvas => {
+            let key = DiveInputOp::KeyCombo { keys: key.chord().iter().map(ToString::to_string).collect() };
+            hands.send(place.map(|(x, y)| DiveInputOp::PointerMoveAbs { x, y }).into_iter().chain([key]).collect()).await
+        }
         Focus::Nowhere | Focus::Elsewhere => Err("the canvas of Excalidraw is not what has the focus, so no more keys were sent".into()),
     }
 }
@@ -361,9 +370,8 @@ pub(crate) async fn draw<H: Hands, B: Board>(hands: &mut H, board: &mut B, middl
 
 async fn drawing<H: Hands, B: Board>(hands: &mut H, board: &mut B, middle: (f64, f64), placed: &Placed, left: &mut Left) -> Result<(), String> {
     let started = tokio::time::Instant::now();
-    point(hands, middle).await?;
     if matches!(hands.focus().await?, Focus::Nowhere) {
-        hands.send(DiveInputOp::PointerClick { x: Some(middle.0), y: Some(middle.1), button: lume_wm::DiveMouseButton::Left, count: 1 }).await?;
+        hands.send(vec![DiveInputOp::PointerClick { x: Some(middle.0), y: Some(middle.1), button: lume_wm::DiveMouseButton::Left, count: 1 }]).await?;
     }
     let before = look(hands, board).await?.ok_or("Excalidraw did not hand out its drawing, so nothing was drawn")?;
     let (mut asked, mut missing) = ((0.0, 0.0), None::<(f64, f64)>);
@@ -375,7 +383,8 @@ async fn drawing<H: Hands, B: Board>(hands: &mut H, board: &mut B, middle: (f64,
         board.pressing().await?;
         // From here on it may be there, even when the hands say that the key did not go out.
         *left = Left::Unknown;
-        press(hands, Key::Paste).await?;
+        // Excalidraw pastes where it saw the pointer last, and not at all when that is over one of its panels.
+        press_at(hands, Some(middle), Key::Paste).await?;
         board.was_read(patience()).await;
         let (after, outcome) = settled(hands, board, &before, placed).await?;
         match outcome {
@@ -395,21 +404,14 @@ async fn drawing<H: Hands, B: Board>(hands: &mut H, board: &mut B, middle: (f64,
                     if asked.abs() < 1.0 || went.abs() < 1.0 { 1.0 } else { (asked / went).clamp(0.05, 20.0) }
                 };
                 let by = (right * scale(asked.0, missing.map(|m| m.0), right), down * scale(asked.1, missing.map(|m| m.1), down));
-                point(hands, middle).await?;
-                hands.send(DiveInputOp::PointerScroll { dx: by.0, dy: by.1 }).await?;
+                let (x, y) = middle;
+                hands.send(vec![DiveInputOp::PointerMoveAbs { x, y }, DiveInputOp::PointerScroll { dx: by.0, dy: by.1 }]).await?;
                 tokio::time::sleep(moment() * 2).await;
                 (asked, missing) = (by, Some((right, down)));
             }
         }
     }
     Err("there was no free room on the canvas for the diagram. It was taken back".into())
-}
-
-/// Excalidraw pastes where it saw the pointer move last, and in the corner when it never did: a pointer that is
-/// there already has to move all the same.
-async fn point<H: Hands>(hands: &mut H, (x, y): (f64, f64)) -> Result<(), String> {
-    hands.send(DiveInputOp::PointerMoveAbs { x: x - 9.0, y: y - 9.0 }).await?;
-    hands.send(DiveInputOp::PointerMoveAbs { x, y }).await
 }
 
 /// What is on the canvas now, or `None` when Excalidraw does not say.
@@ -639,9 +641,10 @@ pub(crate) mod tests {
         copied: Option<String>,
         /// The place in the drawing under the pointer.
         under: (f64, f64),
-        /// Where the pointer is, and whether the page saw it move.
-        pointer: Option<(f64, f64)>,
-        saw_it: bool,
+        /// Where the pointer is, and where the user has it: there it goes when a request ends, by the code of the
+        /// compositor.
+        pointer: (f64, f64),
+        user: (f64, f64),
         zoom: f64,
         pastes: usize,
         sent: Vec<DiveInputOp>,
@@ -692,73 +695,77 @@ pub(crate) mod tests {
         }
     }
 
+    const MIDDLE: (f64, f64) = (500.0, 400.0);
+
     struct Hand(Arc<Mutex<Canvas>>);
     struct Shelf(Arc<Mutex<Canvas>>);
 
     impl Hands for Hand {
-        async fn send(&mut self, op: DiveInputOp) -> Result<(), String> {
+        async fn send(&mut self, ops: Vec<DiveInputOp>) -> Result<(), String> {
             let mut canvas = self.0.lock().unwrap();
             canvas.batches += 1;
             if canvas.stops_after.is_some_and(|after| canvas.batches > after) {
                 return Err("stopped".into());
             }
-            assert!(may_send(&op), "{op:?}");
-            canvas.sent.push(op.clone());
-            match op {
-                DiveInputOp::PointerMoveAbs { x, y } => {
-                    canvas.saw_it |= canvas.pointer != Some((x, y));
-                    canvas.pointer = Some((x, y));
-                }
-                DiveInputOp::PointerClick { .. } => canvas.needs_click = false,
-                DiveInputOp::PointerScroll { dx, dy } => canvas.under = (canvas.under.0 + dx / canvas.zoom, canvas.under.1 + dy / canvas.zoom),
-                DiveInputOp::KeyCombo { .. } if canvas.needs_click || canvas.deaf => {}
-                DiveInputOp::KeyCombo { keys } if keys.len() == 3 => {
-                    assert_eq!(keys, ["ctrl", "shift", "z"]);
-                    if let Some((now, selected)) = canvas.redo.pop() {
-                        canvas.now.elements.extend(now.elements);
-                        canvas.selected = selected;
+            for op in ops {
+                assert!(may_send(&op), "{op:?}");
+                canvas.sent.push(op.clone());
+                match op {
+                    DiveInputOp::PointerMoveAbs { x, y } => canvas.pointer = (x, y),
+                    DiveInputOp::PointerClick { .. } => canvas.needs_click = false,
+                    DiveInputOp::PointerScroll { dx, dy } => {
+                        assert_eq!(canvas.pointer, MIDDLE, "over the canvas");
+                        canvas.under = (canvas.under.0 + dx / canvas.zoom, canvas.under.1 + dy / canvas.zoom);
                     }
-                }
-                DiveInputOp::KeyCombo { keys } => match keys[1].as_str() {
-                    "a" => {
-                        let all = canvas.select(|_| true);
-                        if all != canvas.selected {
-                            let before = std::mem::replace(&mut canvas.selected, all);
-                            if !canvas.undo_takes_theirs {
-                                canvas.undo.push(Step::Selected(before));
+                    DiveInputOp::KeyCombo { .. } if canvas.needs_click || canvas.deaf => {}
+                    DiveInputOp::KeyCombo { keys } if keys.len() == 3 => {
+                        assert_eq!(keys, ["ctrl", "shift", "z"]);
+                        if let Some((now, selected)) = canvas.redo.pop() {
+                            canvas.now.elements.extend(now.elements);
+                            canvas.selected = selected;
+                        }
+                    }
+                    DiveInputOp::KeyCombo { keys } => match keys[1].as_str() {
+                        "a" => {
+                            let all = canvas.select(|_| true);
+                            if all != canvas.selected {
+                                let before = std::mem::replace(&mut canvas.selected, all);
+                                if !canvas.undo_takes_theirs {
+                                    canvas.undo.push(Step::Selected(before));
+                                }
                             }
                         }
-                    }
-                    "c" => {
-                        let mut now = canvas.now.clone();
-                        now.elements.retain(|id, e| canvas.selected.contains(e["containerId"].as_str().unwrap_or(id)));
-                        canvas.copied = Some(copied(&now));
-                    }
-                    "v" => {
-                        canvas.pastes += 1;
-                        let before = canvas.now.clone();
-                        let v: Value = serde_json::from_str(&canvas.offered).unwrap();
-                        // all goes in the middle of the pointer
-                        let far = |key: &str, size: &str| v["elements"].as_array().unwrap().iter().map(|e| e[key].as_f64().unwrap() + e[size].as_f64().unwrap_or(0.0)).fold(0.0, f64::max);
-                        // what it did not see move is in the corner
-                        let corner = if canvas.saw_it { 0.0 } else { -5000.0 };
-                        let at = (corner + canvas.under.0 - far("x", "width") / 2.0, canvas.under.1 - far("y", "height") / 2.0);
-                        let mut now = pasted(&before, &canvas.offered, at, canvas.pastes);
-                        if let Some(spoil) = canvas.spoils {
-                            spoil(&mut now);
+                        "c" => {
+                            let mut now = canvas.now.clone();
+                            now.elements.retain(|id, e| canvas.selected.contains(e["containerId"].as_str().unwrap_or(id)));
+                            canvas.copied = Some(copied(&now));
                         }
-                        let ids: Vec<String> = now.elements.keys().filter(|id| !before.elements.contains_key(*id)).cloned().collect();
-                        canvas.now = now;
-                        let ours = canvas.select(|id| ids.contains(id));
-                        let selected = std::mem::replace(&mut canvas.selected, ours);
-                        canvas.undo.push(Step::Pasted(ids, before, selected));
-                        canvas.redo.clear();
-                    }
-                    "z" => canvas.undo(),
+                        "v" => {
+                            canvas.pastes += 1;
+                            let before = canvas.now.clone();
+                            let v: Value = serde_json::from_str(&canvas.offered).unwrap();
+                            // all goes in the middle of the pointer
+                            let far = |key: &str, size: &str| v["elements"].as_array().unwrap().iter().map(|e| e[key].as_f64().unwrap() + e[size].as_f64().unwrap_or(0.0)).fold(0.0, f64::max);
+                            let off = (canvas.pointer.0 - MIDDLE.0, canvas.pointer.1 - MIDDLE.1);
+                            let at = (off.0 + canvas.under.0 - far("x", "width") / 2.0, off.1 + canvas.under.1 - far("y", "height") / 2.0);
+                            let mut now = pasted(&before, &canvas.offered, at, canvas.pastes);
+                            if let Some(spoil) = canvas.spoils {
+                                spoil(&mut now);
+                            }
+                            let ids: Vec<String> = now.elements.keys().filter(|id| !before.elements.contains_key(*id)).cloned().collect();
+                            canvas.now = now;
+                            let ours = canvas.select(|id| ids.contains(id));
+                            let selected = std::mem::replace(&mut canvas.selected, ours);
+                            canvas.undo.push(Step::Pasted(ids, before, selected));
+                            canvas.redo.clear();
+                        }
+                        "z" => canvas.undo(),
+                        _ => {}
+                    },
                     _ => {}
-                },
-                _ => {}
+                }
             }
+            canvas.pointer = canvas.user;
             if canvas.draws_after.is_some_and(|after| canvas.batches == after) {
                 canvas.now.elements.insert("theirs".into(), json!({ "id": "theirs", "type": "freedraw", "x": 0, "y": 0, "width": 9, "height": 9 }));
             }
@@ -809,7 +816,7 @@ pub(crate) mod tests {
     async fn drawn(canvas: Canvas, placed: &Placed) -> (Result<(), Failed>, Canvas) {
         let canvas = Arc::new(Mutex::new(Canvas { zoom: if canvas.zoom == 0.0 { 1.0 } else { canvas.zoom }, ..canvas }));
         let (mut hands, mut board) = (Hand(Arc::clone(&canvas)), Shelf(Arc::clone(&canvas)));
-        let done = tokio::time::timeout(Duration::from_secs(10), draw(&mut hands, &mut board, (500.0, 400.0), placed)).await.unwrap();
+        let done = tokio::time::timeout(Duration::from_secs(10), draw(&mut hands, &mut board, MIDDLE, placed)).await.unwrap();
         drop((hands, board));
         (done, Arc::into_inner(canvas).unwrap().into_inner().unwrap())
     }
@@ -819,19 +826,22 @@ pub(crate) mod tests {
         for placed in [order(), talk()] {
             let (done, canvas) = drawn(Canvas::default(), &placed).await;
             assert_eq!((done, canvas.pastes), (Ok(()), 1));
-            assert!(matches!(canvas.sent[0], DiveInputOp::PointerMoveAbs { .. }), "the pointer first");
             assert!(!canvas.sent.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. })));
             assert_eq!(compare(&Drawing::default(), &canvas.now, &placed), Outcome::Done);
         }
     }
 
     #[tokio::test]
-    async fn it_is_not_in_the_corner_when_the_pointer_was_there_already() {
-        let left = |canvas: &Canvas| canvas.now.elements.values().filter_map(|e| e["x"].as_f64()).fold(f64::MAX, f64::min);
-        let (done, usual) = drawn(Canvas::default(), &order()).await;
-        assert_eq!(done, Ok(()));
-        let (done, there) = drawn(Canvas { pointer: Some((500.0, 400.0)), ..Canvas::default() }, &order()).await;
-        assert_eq!((done, left(&there)), (Ok(()), left(&usual)));
+    async fn it_goes_to_the_middle_wherever_the_user_has_the_pointer() {
+        let before = pasted(&Drawing::default(), &paste(&talk()), (-200.0, -150.0), 90);
+        for old in [Drawing::default(), before] {
+            let place = async |user| {
+                let (done, canvas) = drawn(Canvas { user, now: old.clone(), ..Canvas::default() }, &order()).await;
+                assert_eq!(done, Ok(()));
+                canvas.now
+            };
+            assert_eq!(place((0.0, 0.0)).await, place(MIDDLE).await);
+        }
     }
 
     #[tokio::test]
@@ -982,10 +992,10 @@ pub(crate) mod tests {
     }
 
     impl Hands for Real {
-        async fn send(&mut self, op: DiveInputOp) -> Result<(), String> {
-            assert!(may_send(&op), "{op:?}");
+        async fn send(&mut self, ops: Vec<DiveInputOp>) -> Result<(), String> {
+            assert!(ops.iter().all(may_send), "{ops:?}");
             self.sent += 1;
-            let request = json!({ "op": "dive_input", "lease_id": self.lease, "ops": [op], "target_window_id": self.window, "target_pinned": true });
+            let request = json!({ "op": "dive_input", "lease_id": self.lease, "ops": ops, "target_window_id": self.window, "target_pinned": true });
             ask(&mut self.line, request).await.map(drop)
         }
 
@@ -1088,11 +1098,10 @@ pub(crate) mod tests {
                 for theirs in ["nobody", "before the last look", "without a look"] {
                     page(if old { "old" } else { "clear" }).await;
                     let (mut hands, mut board, middle) = hands().await;
-                    point(&mut hands, middle).await.unwrap();
                     let before = look(&mut hands, &board).await.unwrap().expect("the drawing before");
                     board.offer(&paste(&order())).await.unwrap();
                     board.pressing().await.unwrap();
-                    press(&mut hands, Key::Paste).await.unwrap();
+                    press_at(&mut hands, Some(middle), Key::Paste).await.unwrap();
                     let read = board.was_read(patience()).await;
                     let (after, _) = settled(&mut hands, &board, &before, &order()).await.unwrap();
                     let ids_in = |scene: &Value| -> Vec<String> {
