@@ -1633,7 +1633,7 @@ pub(crate) async fn spawn_tts_if_enabled(shared: &Arc<Mutex<SharedState>>, text:
 /// user's settings say. Whoever checks first that nothing was stopped does both under one lock: a stop then
 /// comes before the check, or finds the voice in `tts_cancel` and cuts it.
 fn speak(st: &mut SharedState, text: &str) {
-    let clean = privacy::without_addresses(text.trim());
+    let clean = to_the_voice(text);
     if !st.voice_ready || !st.status.voice_reply || clean.is_empty() {
         return;
     }
@@ -1647,11 +1647,16 @@ fn speak(st: &mut SharedState, text: &str) {
             st.config.elevenlabs_voice_id.clone(),
             st.config.elevenlabs_tts_model.clone(),
             st.config.voice_language.clone(),
-            clean.to_string(),
+            clean,
             Arc::clone(&st.mic_gate),
             tts_rx,
         ));
     }
+}
+
+/// `text` as the voice service may have it. It is somebody else, so it never reads why the Dive looked away.
+fn to_the_voice(text: &str) -> String {
+    privacy::outside(json!(text.trim()), false).as_str().unwrap_or_default().to_string()
 }
 
 /// Ends the turn, unless it ended already or another prompt took its place: then the controls and the HUD are of that
@@ -5817,6 +5822,16 @@ sys.stdin.read()
             assert_eq!((read(), claude.alive()), (before, 0));
         };
         tokio::time::timeout(Duration::from_secs(20), test).await.unwrap();
+    }
+
+    #[test]
+    fn the_voice_service_never_reads_that_something_is_private() {
+        // R-SAIDAS2 S4
+        for why in [privacy::PRIVATE, privacy::NOT_SURE, privacy::OPEN_AGAIN, lume_dive_core::safety::UNKNOWN_PROGRAM] {
+            let said = to_the_voice(&format!(" Não deu: {why}. "));
+            assert_eq!(said, format!("Não deu: {}.", privacy::NEUTRAL));
+        }
+        assert_eq!(to_the_voice("Abri https://a.banco.com.br/segredo agora"), "Abri banco.com.br agora");
     }
 
     #[tokio::test]
