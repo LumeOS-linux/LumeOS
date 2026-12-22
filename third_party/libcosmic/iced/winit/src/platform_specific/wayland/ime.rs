@@ -12,7 +12,9 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 use winit::event::Ime;
-use winit::window::ImePurpose;
+use winit::window::{
+    ImeCapabilities, ImePurpose, ImeRequest, ImeRequestData, ImeRequestError,
+};
 
 /// Position and size of the cursor, in logical pixels of the surface.
 pub(crate) type Area = (i32, i32, i32, i32);
@@ -53,6 +55,49 @@ pub(crate) enum Request {
         area: Option<Area>,
     },
     Disable,
+}
+
+/// What a surface asks for with a request of winit, `enabled` being what it
+/// enabled the input method with so far. `None` is nothing to tell.
+pub(crate) fn translate(
+    enabled: &mut Option<ImeCapabilities>,
+    request: ImeRequest,
+    scale: f64,
+) -> Result<Option<Request>, ImeRequestError> {
+    // The hint is left out: iced never gives one, and what it is for a
+    // password follows from the purpose.
+    let read = |data: &ImeRequestData| {
+        let area = data.cursor_area.map(|(position, size)| {
+            let position = position.to_logical::<i32>(scale);
+            let size = size.to_logical::<i32>(scale);
+            (position.x, position.y, size.width, size.height)
+        });
+        (data.hint_and_purpose.map(|(_, purpose)| purpose), area)
+    };
+
+    match request {
+        ImeRequest::Enable(_) if enabled.is_some() => {
+            Err(ImeRequestError::AlreadyEnabled)
+        }
+        ImeRequest::Enable(enable) => {
+            let (capabilities, data) = enable.into_raw();
+            *enabled = Some(capabilities);
+
+            let (purpose, area) = read(&data);
+            Ok(Some(Request::Enable(Field {
+                purpose: purpose.unwrap_or_default(),
+                area,
+            })))
+        }
+        ImeRequest::Update(_) if enabled.is_none() => {
+            Err(ImeRequestError::NotEnabled)
+        }
+        ImeRequest::Update(data) => {
+            let (purpose, area) = read(&data);
+            Ok(Some(Request::Update { purpose, area }))
+        }
+        ImeRequest::Disable => Ok(enabled.take().map(|_| Request::Disable)),
+    }
 }
 
 /// The requests of a single `commit`.
@@ -292,6 +337,66 @@ impl<S: Clone + Eq + Hash> TextInputState<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use winit::dpi::{
+        LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize,
+    };
+    use winit::window::{ImeEnableRequest, ImeHint};
+
+    #[test]
+    fn a_window_enables_changes_and_disables_in_that_order() {
+        let data = ImeRequestData::default()
+            .with_hint_and_purpose(ImeHint::NONE, ImePurpose::Password)
+            .with_cursor_area(
+                LogicalPosition::new(10, 60).into(),
+                LogicalSize::new(1, 16).into(),
+            );
+        let capabilities = ImeCapabilities::new()
+            .with_hint_and_purpose()
+            .with_cursor_area();
+        let enable = ImeRequest::Enable(
+            ImeEnableRequest::new(capabilities, data.clone()).unwrap(),
+        );
+        let mut enabled = None;
+
+        // Not enabled: nothing to change, nor to disable.
+        assert_eq!(
+            translate(&mut enabled, ImeRequest::Update(data.clone()), 2.0),
+            Err(ImeRequestError::NotEnabled)
+        );
+        assert_eq!(translate(&mut enabled, ImeRequest::Disable, 2.0), Ok(None));
+
+        // A password from the first request, in logical pixels.
+        assert_eq!(
+            translate(&mut enabled, enable.clone(), 2.0),
+            Ok(Some(Request::Enable(SECRET)))
+        );
+        assert_eq!(enabled, Some(capabilities));
+        assert_eq!(
+            translate(&mut enabled, enable.clone(), 2.0),
+            Err(ImeRequestError::AlreadyEnabled)
+        );
+
+        // Only the place, in physical pixels.
+        let moved = ImeRequestData::default().with_cursor_area(
+            PhysicalPosition::new(40, 80).into(),
+            PhysicalSize::new(2, 32).into(),
+        );
+        assert_eq!(
+            translate(&mut enabled, ImeRequest::Update(moved), 2.0),
+            Ok(Some(Request::Update {
+                purpose: None,
+                area: Some((20, 40, 1, 16)),
+            }))
+        );
+
+        assert_eq!(
+            translate(&mut enabled, ImeRequest::Disable, 2.0),
+            Ok(Some(Request::Disable))
+        );
+        assert_eq!(enabled, None);
+        assert!(translate(&mut enabled, enable, 2.0).is_ok());
+    }
 
     const LAYER: u8 = 1;
     const POPUP: u8 = 2;

@@ -12,8 +12,7 @@ use winit::{
     dpi::{LogicalSize, PhysicalPosition},
     error::{NotSupportedError, RequestError},
     window::{
-        ImeCapabilities, ImePurpose, ImeRequest, ImeRequestData,
-        ImeRequestError, WindowButtons,
+        ImeCapabilities, ImeRequest, ImeRequestError, WindowButtons,
     },
 };
 
@@ -452,62 +451,19 @@ impl winit::window::Window for SctkWinitWindow {
         &self,
         request: ImeRequest,
     ) -> Result<(), ImeRequestError> {
-        let mut capabilities = self.ime.lock().unwrap();
+        let scale = self.scale_factor();
+        let mut enabled = self.ime.lock().unwrap();
 
-        let request = match request {
-            ImeRequest::Enable(enable) => {
-                if capabilities.is_some() {
-                    return Err(ImeRequestError::AlreadyEnabled);
-                }
-                let (asked, data) = enable.into_raw();
-                *capabilities = Some(asked);
-
-                let (purpose, area) = self.ime_data(&data);
-                ime::Request::Enable(ime::Field {
-                    purpose: purpose.unwrap_or_default(),
-                    area,
-                })
-            }
-            ImeRequest::Update(data) => {
-                if capabilities.is_none() {
-                    return Err(ImeRequestError::NotEnabled);
-                }
-                let (purpose, area) = self.ime_data(&data);
-                ime::Request::Update { purpose, area }
-            }
-            ImeRequest::Disable => {
-                if capabilities.take().is_none() {
-                    return Ok(());
-                }
-                ime::Request::Disable
-            }
-        };
-
-        _ = self
-            .tx
-            .send(Action::Ime(self.surface.wl_surface().id(), request));
+        if let Some(request) = ime::translate(&mut enabled, request, scale)? {
+            _ = self
+                .tx
+                .send(Action::Ime(self.surface.wl_surface().id(), request));
+        }
         Ok(())
     }
 
     fn ime_capabilities(&self) -> Option<ImeCapabilities> {
         *self.ime.lock().unwrap()
-    }
-}
-
-impl SctkWinitWindow {
-    /// The hint is left out: iced never gives one, and what it is for a
-    /// password follows from the purpose.
-    fn ime_data(
-        &self,
-        data: &ImeRequestData,
-    ) -> (Option<ImePurpose>, Option<ime::Area>) {
-        let area = data.cursor_area.map(|(position, size)| {
-            let scale = winit::window::Window::scale_factor(self);
-            let position = position.to_logical::<i32>(scale);
-            let size = size.to_logical::<i32>(scale);
-            (position.x, position.y, size.width, size.height)
-        });
-        (data.hint_and_purpose.map(|(_, purpose)| purpose), area)
     }
 }
 
