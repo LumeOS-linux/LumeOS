@@ -137,6 +137,8 @@ impl Doc {
         // Looked at first: changed while it is read, it is not as it was.
         let stamp = DiskStamp::read(&path);
         doc.kept = write::kept(&path);
+        let near = path.clone();
+        std::thread::spawn(move || write::tidy(&near));
         if let Err(e) = doc.tab.open(path.clone()) {
             // Cut within a letter, maybe: the copy is shown in its place then.
             let copy = doc.kept.as_ref().filter(|_| e.kind() == io::ErrorKind::InvalidData);

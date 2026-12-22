@@ -162,6 +162,8 @@ fn target(path: &Path) -> io::Result<PathBuf> {
 
 /// Syncthing passes over files of this name, and takes away the old ones.
 const TEMPORARY: &str = ".syncthing.lume-edit.";
+/// And then this, where a file cannot be made without a name.
+const NAMED: &str = "n-";
 
 /// A name nobody else takes, here or in another process.
 fn unique() -> String {
@@ -170,14 +172,19 @@ fn unique() -> String {
     format!("{time:x}-{:x}-{:x}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-/// What a process killed at the wrong moment left in `folder`, a day ago or
-/// more: not what another one is writing now.
-fn take_leftovers(folder: &Path) {
-    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+/// Takes away the new files that who made them left behind in the folder of
+/// `path`, killed at the wrong moment. Those being written are locked.
+pub fn tidy(path: &Path) {
+    for entry in path.parent().and_then(|folder| fs::read_dir(folder).ok()).into_iter().flatten().flatten() {
         let name = entry.file_name();
-        let ours = name.as_bytes().starts_with(TEMPORARY.as_bytes()) && name.as_bytes().ends_with(b".tmp");
-        let old = |meta: Metadata| meta.modified().ok()?.elapsed().ok();
-        if ours && entry.metadata().ok().and_then(old).is_some_and(|age| age > Duration::from_secs(24 * 3600)) {
+        let Some(name) = name.as_bytes().strip_prefix(TEMPORARY.as_bytes()) else { continue };
+        let Ok(file) = File::open(entry.path()) else { continue };
+        // Some had their name before they were locked.
+        let age = || file.metadata().ok()?.modified().ok()?.elapsed().ok();
+        if name.starts_with(NAMED.as_bytes()) && age().is_none_or(|age| age < Duration::from_secs(5)) {
+            continue;
+        }
+        if name.ends_with(b".tmp") && flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok() {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -203,7 +210,7 @@ fn replace(path: &Path, old: Option<(&File, &Metadata)>, text: &[u8], unnamed: b
         }
         None => Err(err),
     };
-    let name = || folder.join(format!("{TEMPORARY}{}.tmp", unique()));
+    let name = |kind| folder.join(format!("{TEMPORARY}{kind}{}.tmp", unique()));
     // Without a name, nothing is left of it when the process is killed. Not
     // every file system has these.
     let mode = Mode::from_raw_mode(if old.is_some() { 0o600 } else { 0o666 });
@@ -212,13 +219,14 @@ fn replace(path: &Path, old: Option<(&File, &Metadata)>, text: &[u8], unnamed: b
     let (new, mut named) = match new {
         Some(new) => (new, None),
         None => {
-            let name = name();
+            let name = name(NAMED);
             match OpenOptions::new().write(true).read(true).create_new(true).mode(mode.as_raw_mode()).open(&name) {
                 Ok(new) => (new, Some(Named(name))),
                 Err(err) => return in_place("no other can be made", err),
             }
         }
     };
+    let _ = flock(&new, FlockOperation::LockExclusive);
     if let Some((old, _)) = old {
         keep_flags(&new, old);
     }
@@ -230,7 +238,7 @@ fn replace(path: &Path, old: Option<(&File, &Metadata)>, text: &[u8], unnamed: b
     }
     new.sync_all()?;
     if named.is_none() {
-        let name = name();
+        let name = name("");
         let unnamed = format!("/proc/self/fd/{}", new.as_raw_fd());
         if linkat(CWD, unnamed.as_str(), CWD, &name, AtFlags::SYMLINK_FOLLOW).is_err() {
             return replace(path, old, text, false);
@@ -253,7 +261,7 @@ fn replace(path: &Path, old: Option<(&File, &Metadata)>, text: &[u8], unnamed: b
     }
     // It is there; that it stays after a power cut is up to the folder.
     let _ = File::open(folder).and_then(|folder| folder.sync_all());
-    take_leftovers(folder);
+    tidy(path);
     new.metadata().map(Some)
 }
 
@@ -505,6 +513,7 @@ if [ -e "$f" ]; then
 else
     [ -z "$was" ] || no 4 "gone"
 fi
+find "$d/" -maxdepth 1 -type f -name '.syncthing.lume-edit.*.tmp' -mmin +60 -delete || true
 t=$(mktemp --suffix=.tmp -- "$d/.syncthing.lume-edit.XXXXXXXXXX")
 cat > "$t"
 [ "$(stat -c %s -- "$t")" = "$len" ] || no 5 "cut short"
@@ -843,17 +852,23 @@ mod tests {
     }
 
     #[test]
-    fn only_old_leftovers_are_taken_away() {
+    fn what_a_killed_editor_left_is_taken_away_and_nothing_else() {
         let dir = folder("leftovers");
-        let made = |name: &str, hours: u64| {
+        let made = |name: &str, seconds: u64| {
             let file = File::create(dir.join(name)).unwrap();
-            file.set_modified(SystemTime::now() - Duration::from_secs(hours * 3600)).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(seconds)).unwrap();
+            file
         };
-        made(".syncthing.lume-edit.1.tmp", 30);
-        made(".syncthing.lume-edit.2.tmp", 1);
-        made(".syncthing.other.tmp", 30);
+        drop(made(".syncthing.lume-edit.1.tmp", 0));
+        drop(made(".syncthing.lume-edit.n-1.tmp", 9));
+        // Another one is writing these, or may be; and these are not ours.
+        let writing = made(".syncthing.lume-edit.2.tmp", 9);
+        flock(&writing, FlockOperation::LockExclusive).unwrap();
+        drop(made(".syncthing.lume-edit.n-2.tmp", 0));
+        drop(made(".syncthing.other.tmp", 9));
         write(&dir.join("a"), b"x").unwrap();
-        assert_eq!(names(&dir), [".syncthing.lume-edit.2.tmp", ".syncthing.other.tmp", "a"]);
+        let left = [".syncthing.lume-edit.2.tmp", ".syncthing.lume-edit.n-2.tmp", ".syncthing.other.tmp", "a"];
+        assert_eq!(names(&dir), left);
         fs::remove_dir_all(dir).unwrap();
     }
 }
