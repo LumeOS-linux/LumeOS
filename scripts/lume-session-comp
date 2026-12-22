@@ -838,8 +838,9 @@ mv -f "$_inner_tmp" "$INNER"
 
 # Ended without a word (a crash, a signal), lume-comp left the script and what it runs behind,
 # for the next session to find. TERM has the script take it all down.
-# exec keeps the pid: this one is lume-comp's.
-export _LUME_COMP_PID="$$"
+# The script is given lume-comp's pid, this one, which exec keeps; lume-comp is not: every app it
+# starts would inherit it, and the script would refuse to run under another lume-comp among them.
+unset _LUME_COMP_PID
 SETPRIV="$(command -v setpriv 2>/dev/null || true)"
-[[ -n "$SETPRIV" ]] && exec "$COMP_BIN" "$SETPRIV" --pdeathsig=TERM -- "$INNER"
-exec "$COMP_BIN" "$INNER"
+[[ -n "$SETPRIV" ]] && exec "$COMP_BIN" "$SETPRIV" --pdeathsig=TERM -- /usr/bin/env "_LUME_COMP_PID=$$" "$INNER"
+exec "$COMP_BIN" /usr/bin/env "_LUME_COMP_PID=$$" "$INNER"

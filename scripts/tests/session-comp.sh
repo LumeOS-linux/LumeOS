@@ -1223,17 +1223,25 @@ exit 0
         assert_all_dead([(p, "what it waits with") for p in waiting] + [(keeper, "keeper")], name)
         if other:
             other.kill(); other.wait()
-    # lume-comp killed: the script is told, and nothing of the session is left behind.
+    # lume-comp killed: the script is told, and nothing of the session is left behind. It opens with
+    # a _LUME_COMP_PID of another session around, and only the script gets this one's.
     _, env, rec, fbin = setup_ui_slice("comp_killed", srun_ok)
     (fbin / "lume-comp").write_text('#!/usr/bin/env bash\n"$@" &\nwait\n')
-    env["WAYLAND_DISPLAY"] = "wayland-t"
+    env["WAYLAND_DISPLAY"] = "wayland-t"; env["_LUME_COMP_PID"] = "1"
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.bind(str(Path(env["XDG_RUNTIME_DIR"]) / "wayland-t")); wl_socks.append(s)
     proc = subprocess.Popen([str(script)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=reset_signals)
     pids = wait_for_pids(rec / "pids.log", 8)
     keeper = ppid_of(next(p for p, desc in pids if desc.startswith("lume-bar")))
     script_pid = ppid_of(keeper)
+    extra_pids.extend([proc.pid, script_pid, keeper])
     assert ppid_of(script_pid) == proc.pid
+    def comp_pid_of(pid: int):
+        env_of = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        return [v.split(b"=")[1].decode() for v in env_of if v.startswith(b"_LUME_COMP_PID=")]
+    assert comp_pid_of(script_pid) == [str(proc.pid)], comp_pid_of(script_pid)
+    for p, desc in [(proc.pid, "lume-comp"), (keeper, "keeper")] + list(pids):
+        assert comp_pid_of(p) == [], f"_LUME_COMP_PID leaked to {desc}: {comp_pid_of(p)}"
     proc.kill(); proc.wait()
     assert_all_dead(list(pids) + [(keeper, "keeper"), (script_pid, "session script")], "comp_killed")
 
@@ -1252,13 +1260,16 @@ wait
         proc = subprocess.Popen([str(script)], env=env, stdout=err, stderr=err, preexec_fn=reset_signals)
     deadline = time.monotonic() + 5.0
     while not early.exists() and time.monotonic() < deadline: time.sleep(0.02)
+    assert early.exists(), "comp_early: the stub lume-comp never ran: " + (rec / "early.err").read_text()
     script_pid = int(early.read_text()); extra_pids.append(script_pid)
     proc.kill(); proc.wait()
     try:
         assert_all_dead([(script_pid, "session script")], "comp_early")
     except AssertionError:
-        os.kill(script_pid, signal.SIGTERM)  # it takes down what it started
-        time.sleep(1.0)
+        try:
+            os.kill(script_pid, signal.SIGTERM)  # it takes down what it started
+            time.sleep(1.0)
+        except ProcessLookupError: pass
         raise
     assert "is gone" in (rec / "early.err").read_text(), (rec / "early.err").read_text()
     log = rec / "pids.log"
@@ -1310,7 +1321,7 @@ exit 1
     (fb_bin / "lume-comp").write_text(
         f"""#!/usr/bin/env bash
 printf "lume-comp\\n" >> "{fb_rec}/order.log"
-printf "%s\\n" "$1"
+printf "%s\\n" "${{@: -1}}"
 """
     )
     (fb_bin / "lume-comp").chmod(0o755)
@@ -1447,7 +1458,7 @@ printf "%s\\n" "$1"
     (sd_bin / "gsettings").write_text("#!/usr/bin/env bash\nexit 0\n")
     (sd_bin / "gsettings").chmod(0o755)
     (sd_bin / "lume-comp").write_text(
-        f'#!/usr/bin/env bash\nprintf "%s\\n" "${{LUMEOS_SCRIPTS_DIR:-}}" > "{sd_rec}/env.out"\nprintf "%s\\n" "$1"\n'
+        f'#!/usr/bin/env bash\nprintf "%s\\n" "${{LUMEOS_SCRIPTS_DIR:-}}" > "{sd_rec}/env.out"\nprintf "%s\\n" "${{@: -1}}"\n'
     )
     (sd_bin / "lume-comp").chmod(0o755)
     sd_env = {
