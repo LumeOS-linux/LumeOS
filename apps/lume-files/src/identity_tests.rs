@@ -402,6 +402,33 @@ fn a_drop_does_not_go_into_a_folder_that_came_under_it() {
     }
 }
 
+/// A drag that left the window, or that never told how it ended, says nothing
+/// of the next one: it is dropped on what it came to, at the same place too.
+#[test]
+fn a_new_drag_at_the_same_place_is_a_movement() {
+    for view in [View::List, View::Grid] {
+        for pressed in [false, true] {
+            let mut sim = Sim::new(view, true);
+            let over = Over::new(&mut sim);
+            let (_, at) = sim.middle();
+            over.at(&mut sim, at);
+            if pressed {
+                over.offer(&mut sim, OfferEvent::LeaveDestination);
+                sim.press(at);
+                sim.event(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+            } else {
+                sim.event(Event::Dnd(DndEvent::Offer(None, OfferEvent::Leave)));
+            }
+            sim.turn_around();
+            sim.frame();
+            let there = sim.there(at);
+            over.at(&mut sim, at);
+            over.let_go(&mut sim);
+            assert_eq!(over.data(&mut sim), sim.folder(&there), "{view:?}, a press between: {pressed}");
+        }
+    }
+}
+
 /// A slow drag goes less than a pixel at a time: it is on what it got to.
 #[test]
 fn a_slow_drag_gets_to_the_next_folder() {
