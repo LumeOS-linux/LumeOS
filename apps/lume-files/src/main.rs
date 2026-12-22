@@ -542,12 +542,16 @@ fn wheel_step(acc: &mut f32, delta: iced::mouse::ScrollDelta) -> i8 {
 const PINCH_GAP: Duration = Duration::from_millis(300);
 
 /// The zoom step a pinch makes: one per 20 % the fingers spread or close,
-/// about what a step grows the icons, so these follow the fingers.
-fn pinch_step(acc: &mut f32, delta: f32) -> i8 {
-    if !delta.is_finite() || delta <= -1.0 {
+/// about what a step grows the icons, so these follow the fingers. `delta` is
+/// what `scale`, the fingers' spread since they came down (1 there), changed
+/// by: 1 to 2 and 1 to 0.5 go as far, though by 1 and by 0.5.
+fn pinch_step(acc: &mut f32, scale: &mut f32, delta: f32) -> i8 {
+    let now = *scale + delta;
+    if !now.is_finite() || now <= 0.0 {
         return 0;
     }
-    let turned = delta.ln_1p();
+    let turned = (now / *scale).ln();
+    *scale = now;
     if *acc * turned < 0.0 {
         *acc = 0.0;
     }
@@ -1067,6 +1071,8 @@ pub struct App {
     /// A pinch's change of scale (its logarithm) not yet a step, and when the
     /// fingers last moved.
     pinch_acc: f32,
+    /// How far apart the fingers are, against where they started.
+    pinch_scale: f32,
     pinched: Option<Instant>,
     /// The layout a zoom grows from, and when it started.
     zoom_from: Option<(Layout, Instant)>,
@@ -1837,9 +1843,10 @@ impl App {
                 // Pinches have no start here: a pause makes another one.
                 if self.pinched.is_none_or(|t| self.clock.saturating_duration_since(t) > PINCH_GAP) {
                     self.pinch_acc = 0.0;
+                    self.pinch_scale = 1.0;
                 }
                 self.pinched = Some(self.clock);
-                let step = pinch_step(&mut self.pinch_acc, delta);
+                let step = pinch_step(&mut self.pinch_acc, &mut self.pinch_scale, delta);
                 return self.zoom_at(step, Some((at, scroll_y)));
             }
             Message::Thumbnail(ready) => {
@@ -4852,6 +4859,7 @@ impl Application for App {
             prefs,
             wheel_zoom_acc: 0.0,
             pinch_acc: 0.0,
+            pinch_scale: 1.0,
             pinched: None,
             zoom_from: None,
             zoom_hold: None,
@@ -5633,16 +5641,27 @@ mod args_tests {
 
     #[test]
     fn a_pinch_zooms_as_far_as_the_fingers_go() {
-        // Twice as wide in 2 % moves: ln 2 / ln 1.2 = 3.8 steps.
-        let mut acc = 0.0;
-        let steps: i32 = (0..35).map(|_| i32::from(pinch_step(&mut acc, 0.02))).sum();
-        assert_eq!(steps, 3);
-        // Back: what was left the other way is gone.
-        let steps: i32 = (0..35).map(|_| i32::from(pinch_step(&mut acc, -0.0196))).sum();
-        assert_eq!(steps, -3);
-        let mut acc = 0.0;
-        assert_eq!((pinch_step(&mut acc, 5.0), pinch_step(&mut acc, 0.0), pinch_step(&mut acc, f32::NAN)), (1, 0, 0));
-        assert_eq!(pinch_step(&mut acc, -2.0), 0);
+        // From one spread to another in 60 moves, as the compositor tells it:
+        // the difference from the last one.
+        let pinch = |to: f32| -> i32 {
+            let (mut acc, mut scale) = (0.0, 1.0);
+            let at = |k: i32| 1.0 + (to - 1.0) * k as f32 / 60.0;
+            (1..=60).map(|k| i32::from(pinch_step(&mut acc, &mut scale, at(k) - at(k - 1)))).sum()
+        };
+        // ln 2.2 / ln 1.2 = 4.3, spreading and closing alike.
+        assert_eq!((pinch(2.2), pinch(1.0 / 2.2)), (4, -4));
+        assert_eq!((pinch(1.15), pinch(1.0 / 1.15)), (0, 0));
+        // Turned back, what was left the other way is gone.
+        let (mut acc, mut scale) = (0.0, 1.0);
+        assert_eq!(pinch_step(&mut acc, &mut scale, 0.19), 0);
+        assert_eq!(pinch_step(&mut acc, &mut scale, -0.19), 0);
+        assert_eq!(pinch_step(&mut acc, &mut scale, -0.05), -1);
+        // One step at a time, and nonsense is none.
+        let (mut acc, mut scale) = (0.0, 1.0);
+        assert_eq!(pinch_step(&mut acc, &mut scale, 5.0), 1);
+        assert_eq!(pinch_step(&mut acc, &mut scale, 0.0), 0);
+        assert_eq!(pinch_step(&mut acc, &mut scale, f32::NAN), 0);
+        assert_eq!(pinch_step(&mut acc, &mut scale, -9.0), 0);
     }
 
     #[test]
