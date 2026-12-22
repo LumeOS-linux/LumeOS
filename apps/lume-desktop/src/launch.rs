@@ -32,6 +32,8 @@ use cosmic_files::mime_app::{Mime, MimeAppCache};
 use cosmic_files::spawn_detached::spawn_detached;
 use rustix::fs::{Mode, OFlags};
 
+use lume_shell_core::monitors::lume_wm::{self, lume_comp};
+
 use crate::entry::{self, DesktopFile};
 
 /// A `.desktop` larger than this is not one anyone wrote by hand.
@@ -380,10 +382,33 @@ pub fn entry_commands(
         .collect())
 }
 
+/// `command` as a line of shell for lume-comp, in its folder. None: no such
+/// program (lume-comp would not say), or something in it is not UTF-8.
+fn comp_line(command: &std::process::Command) -> Option<String> {
+    let program = entry::find_program(command.get_program().to_str()?)?;
+    let run = lume_comp::shell_command(program.to_str()?, command.get_args())?;
+    match command.get_current_dir() {
+        Some(dir) => Some(format!("cd {} && {run}", lume_comp::shell_quote_arg(dir.to_str()?)?)),
+        None => Some(run),
+    }
+}
+
+/// By lume-comp, which gives each app a systemd scope of its own, as it does
+/// for the bar and the launcher; from here only when it did not take it.
+fn start(command: &mut std::process::Command) -> std::io::Result<()> {
+    if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp
+        && let Some(line) = comp_line(command)
+        && lume_comp::try_exec_at(&lume_comp::socket_path(), &line).handled()
+    {
+        return Ok(());
+    }
+    spawn_detached(command)
+}
+
 fn spawn_all(commands: Vec<std::process::Command>) -> bool {
     let mut ok = false;
     for mut command in commands {
-        match spawn_detached(&mut command) {
+        match start(&mut command) {
             Ok(()) => ok = true,
             Err(e) => log::warn!("starting {:?}: {e}", command.get_program()),
         }
@@ -487,6 +512,17 @@ fn open_folder(dir: &Path) -> Result<(), Refusal> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn an_app_is_handed_over_in_its_folder_with_its_arguments_as_given() {
+        let mut c = std::process::Command::new("/bin/sh");
+        c.args(["-c", "it's $HOME"]).current_dir("/tmp/a b");
+        assert_eq!(comp_line(&c).as_deref(), Some(r"cd '/tmp/a b' && exec '/bin/sh' '-c' 'it'\''s $HOME'"));
+        assert_eq!(comp_line(&std::process::Command::new("/nowhere/app")), None);
+        let mut odd = std::process::Command::new("/bin/sh");
+        odd.arg(std::os::unix::ffi::OsStrExt::from_bytes(b"\xff") as &OsStr);
+        assert_eq!(comp_line(&odd), None);
+    }
 
     /// A piece of shared-mime-info's hierarchy, as on the machine
     /// (`/usr/share/mime/subclasses` and `aliases`).
