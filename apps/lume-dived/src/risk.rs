@@ -177,7 +177,9 @@ const LEADS_TO_PAY: &[&str] = &["comprar", "compre", "compra", "buy", "purchase"
 /// Goes on to the next step.
 const GOES_FORWARD: &[&str] = &["continuar", "continue", "prosseguir", "proceed", "seguir", "avancar", "proximo", "proxima", "next", "forward", "ir", "go"];
 /// The money leaves with this press, or from this card.
-const FROM_NOW: &[&str] = &["cartao final", "cartao terminad*", "no seu cartao", "do seu cartao", "seu cartao", "card ending", "your card", "sem reembolso", "nao reembols*", "non refundable", "voce paga", "you pay"];
+const FROM_NOW: &[&str] = &[
+    "cartao guardado", "cartao salvo", "cartao cadastrado", "cartao registado", "conta salva", "conta cadastrada", "conta guardada", "saved card", "saved account", "card on file", "stored card",
+    "cartao final", "cartao terminad*", "no seu cartao", "do seu cartao", "seu cartao", "card ending", "your card", "sem reembolso", "nao reembols*", "non refundable", "voce paga", "you pay"];
 /// Takes money, by the beginning of the word, and says that it is now.
 const TAKES: &[&str] = &["cobr*", "debit*", "fatur*", "pag*", "charg*", "bill*", "pay*", "paid"];
 const NOW: &[&str] = &["agora", "hoje", "imediat*", "na hora", "now", "today", "immediately", "instantly"];
@@ -511,15 +513,24 @@ fn sends_money(name: &str) -> bool {
 /// What one does on the way to a payment, or beside one that was made.
 const STEPS: &[&str] = &[
     "alterar", "trocar", "mudar", "inserir", "informar", "usar", "entrar", "digitar", "preencher", "procurar", "localizar", "rastrear", "agendar", "marcar", "falar", "conversar", "perguntar", "criar", "ler", "expandir", "recolher", "ocultar", "girar", "mover",
-    "curtir", "calcular", "traduzir", "responder", "indicar", "remover", "excluir", "retirar", "conhecer", "descobrir", "visitar", "explorar", "navegar", "gerenciar", "avaliar", "gerar", "entregar", "receber", "cadastrar", "devolver", "reclamar", "manage", "change", "track",
+    "curtir", "calcular", "traduzir", "responder", "indicar", "remover", "excluir", "retirar", "conhecer", "descobrir", "visitar", "explorar", "navegar", "gerenciar", "avaliar", "gerar", "entregar", "receber", "cadastrar", "devolver", "reclamar", "economizar", "poupar", "ganhar", "manage", "change", "track",
     "rate", "review", "enter", "use", "learn", "help", "ajuda", "preciso de ajuda",
 ];
 
+/// Who issues a card, or pays in its place.
+const BRANDS: &[&str] = &["visa", "mastercard", "elo", "amex", "american express", "hipercard", "maestro", "diners", "nubank", "paypal", "apple pay", "google pay", "picpay", "mercado pago", "mb way"];
+/// To charge, as a verb. "Cobrança" is also the name of a page.
+const CHARGING: &[&str] = &["cobrar*", "cobrad*", "cobra", "cobram", "cobre", "cobrem", "charge", "charges", "charged", "charging", "billed"];
+
+/// "R$ 1.200 em 10x no cartão" is how a thing is sold.
+fn is_sold(text: &str) -> bool {
+    has(&plain(text), &["sem juros", "em ate", "parcelas", "interest free"]) || plain(text).split_whitespace().any(|w| w.strip_suffix('x').is_some_and(|n| n.parse::<u8>().is_ok()))
+}
+
 /// Whether a text says that an amount is taken: now, from a card or an account, or every month.
 fn is_a_charge(text: &str, monthly: bool) -> bool {
-    // "R$ 1.200 em 10x no cartão" is how a thing is sold.
-    let sold = has(&plain(text), &["sem juros", "em ate", "parcelas", "interest free"]) || plain(text).split_whitespace().any(|w| w.strip_suffix('x').is_some_and(|n| n.parse::<u8>().is_ok()));
-    has_price(text) && (!sold || monthly || will_charge(text)) && (will_charge(text) || has(&owed(text), &["cartao", "card", "debito", "debit", "na conta", "na sua conta", "na fatura", "your account", "your bill"]) || monthly && has(&plain(text), EVERY_MONTH))
+    let taken = will_charge(text) || has(&owed(text), BRANDS) || has(&owed(text), CHARGING);
+    has_price(text) && (!is_sold(text) || taken) && (taken || has(&owed(text), &["cartao", "card", "debito", "debit", "na conta", "na sua conta", "na fatura", "your account", "your bill"]) || monthly && has(&plain(text), EVERY_MONTH))
 }
 
 /// Whether this row or this place tells what was paid already.
@@ -530,7 +541,19 @@ fn is_history(target: &Target, around: &Around) -> bool {
     if takes_now(target.name) {
         return false;
     }
-    starts(&name, WAS_PAID) || has(&name, PLACES) || has(&plain(around.title), PLACES) || has(&name, &["cobrado em", "pago em", "pago com", "charged on", "paid on", "paid with", "ontem", "yesterday"])
+    // Who came to pay is not reading what was paid.
+    let reads = !wants_to_pay(around.asked);
+    starts(&name, WAS_PAID) && (reads || !starts(&name, &["pagamento", "payment"])) || has(&name, PLACES) || reads && has(&plain(around.title), PLACES) || has(&name, &["cobrado em", "pago em", "pago com", "charged on", "paid on", "paid with", "ontem", "yesterday"])
+}
+
+/// "Turbinar", and not "celular": a verb by its ending.
+fn is_infinitive(word: &str) -> bool {
+    const NOUNS: &[&str] = &[
+        "celular", "colar", "lugar", "mulher", "talher", "hamburguer", "pilar", "andar", "solar", "escolar", "popular", "regular", "familiar", "polar", "militar", "circular", "modular", "acucar", "radar", "avatar", "altar", "bazar", "particular", "similar", "singular", "elixir",
+        "computer", "controller", "player", "router", "printer", "speaker", "charger", "power", "super", "master", "paper", "water", "flower", "sweater", "blazer", "chair", "guitar", "sugar", "over", "under", "after", "summer", "winter", "other", "another", "laser", "freezer", "mixer",
+        "trailer", "container", "cover", "number", "order", "offer", "member", "poster", "folder", "sticker", "hair", "pair", "star", "premier", "poder", "prazer", "chester",
+    ];
+    word.len() > 3 && ["ar", "er", "ir"].iter().any(|end| word.ends_with(end)) && !NOUNS.contains(&word)
 }
 
 /// Whether the request orders one of these, as the first thing of one of its parts.
@@ -573,7 +596,7 @@ fn is_a_step(target: &Target, around: &Around) -> bool {
     let name = plain(target.name);
     let trimmed = name.trim();
     let first = trimmed.split(' ').next().unwrap_or_default();
-    let doing = says_pay(&name) || has(&name, PAYS_NOW) || first.len() > 3 && ["ar", "er", "ir"].iter().any(|end| first.ends_with(end));
+    let doing = says_pay(&name) || has(&name, PAYS_NOW) || is_infinitive(first);
     let choice = !has_price(target.name) && trimmed.chars().any(|c| c.is_ascii_digit());
     let way = ["pix", "boleto", "cartao", "cartao de credito", "cartao de debito", "credito", "debito", "credit card", "debit card", "paypal", "google pay", "apple pay", "saldo", "a vista"].contains(&trimmed) || has(&name, &["qr code", "codigo de barras", "linha digitavel"]);
     let said = plain(&clauses(around.asked).join(" "));
@@ -597,7 +620,7 @@ fn is_the_deal(target: &Target, around: &Around) -> bool {
     let name = plain(target.name);
     let first = name.split_whitespace().next().unwrap_or_default();
     let wants = wants_to_pay(around.asked) || publishes_for_money(around);
-    let verb = first.len() > 3 && ["ar", "er", "ir"].iter().any(|end| first.ends_with(end)) || [YES, BEGINS, PAY, BUY, TAKES_IT, DOES_IT].iter().any(|list| starts(&name, list));
+    let verb = is_infinitive(first) || [YES, BEGINS, PAY, BUY, TAKES_IT, DOES_IT].iter().any(|list| starts(&name, list));
     let acts = target.role == "button" || verb || target.role == "link" && has(&name, &["renov*", "assin*", "contrat*", "renew*", "subscri*"]);
     // A plan of a list is compared by its price a month, until the request is to sign one.
     let of_its_own = |text: &str| is_a_charge(text, acts || wants);
@@ -617,11 +640,18 @@ fn is_the_deal(target: &Target, around: &Around) -> bool {
     if certain(target.name) || around.near.iter().any(|text| sentence(&text) && certain(text)) {
         return true;
     }
-    if is_a_step(target, around) || !matches!(target.role, "button" | "link" | "item" | "menuitem" | "radio" | "icon") {
+    // An amount in the very name of what acts. "Lona azul 33 €" is a thing, and "ver oferta de 5 €" shows one.
+    let leads = starts(&name, LEADS_TO_PAY) || GOES_FORWARD.contains(&first);
+    let does = verb || orders(&[first], 0);
+    let step = is_a_step(target, around);
+    let saved = around.near.iter().any(|text| has(&owed(text), FROM_NOW));
+    if has_price(target.name) && matches!(target.role, "button" | "link" | "item" | "menuitem" | "icon") && (leads || !step && (does || saved && target.role == "button")) {
+        return true;
+    }
+    if step || !matches!(target.role, "button" | "link" | "item" | "menuitem" | "radio" | "icon") {
         return false;
     }
     // The amount and the charge in one sentence beside something that acts, or what the act costs.
-    let does = verb || orders(&[first], 0);
     let costs = |text: &str| has_price(text) && has(&plain(text), &["taxa", "tarifa", "custo", "custa", "fee", "cost", "costs"]) && !has(&plain(text), &["entrega", "delivery", "frete", "shipping"]);
     if does && matches!(target.role, "button" | "link") && around.near.iter().any(|text| certain(text) || costs(text)) {
         return true;
@@ -636,6 +666,10 @@ fn publishes_for_money(around: &Around) -> bool {
         return false;
     }
     if is_ordered(around.asked, &["impulsion*", "promov*", "turbin*", "patrocin*", "destac*", "boost", "promote", "sponsor"]) {
+        return true;
+    }
+    let paid = has(&plain(around.asked), &["pago", "paga", "patrocinad*", "impulsionad*", "promovid*", "sponsored", "paid", "promoted", "boosted"]) && has(&plain(around.asked), &["anuncio", "anuncios", "post", "postagem", "publicacao", "campanha", "video", "vaga", "ad", "ads", "campaign", "story"]);
+    if paid && is_ordered(around.asked, &["publi*", "anunci*", "post*", "lanca*", "coloc*", "poe", "ponha", "por", "sobe", "suba", "subir", "cria", "crie", "criar", "faz", "faca", "fazer", "solta", "roda", "ativa", "ative", "ativar", "envi*", "mand*", "launch", "run", "create", "make", "start", "put"]) {
         return true;
     }
     // The price of what is for sale is no cost of the ad.
@@ -654,7 +688,7 @@ fn wants_to_pay(asked: &str) -> bool {
 /// Whether a row is a way to pay with its price, for who wants to pay: "Visa final 1234, R$ 20 à vista".
 fn is_way_to_pay(target: &Target, around: &Around) -> bool {
     let name = plain(target.name);
-    matches!(target.role, "item" | "radio" | "menuitem" | "link") && has_price(target.name) && has(&name, &["cartao", "card", "debito", "debit", "credito", "credit", "pix", "saldo", "balance"])
+    matches!(target.role, "item" | "radio" | "menuitem" | "link") && has_price(target.name) && (!is_sold(target.name) || starts(&name, &["cartao", "card", "credito", "credit"])) && has(&name, &["cartao", "card", "debito", "debit", "credito", "credit", "pix", "saldo", "balance"])
         && !has(&name, &["fatura", "boleto", "conta de", "bill", "invoice", "statement"]) && !starts(&name, WAS_PAID) && wants_to_pay(around.asked)
 }
 
@@ -1440,7 +1474,16 @@ const MANY: &[&str] = &["pessoas", "people", "destinatarios", "recipients", "con
 
 fn has_price(text: &str) -> bool {
     let text = text.to_lowercase();
-    ["r$", "us$", "$", "€", "£"].iter().any(|sign| text.match_indices(sign).any(|(at, _)| text[at + sign.len()..].trim_start().starts_with(|c: char| c.is_ascii_digit())))
+    let before = ["r$", "us$", "$", "€", "£", "eur", "usd", "brl"].iter().any(|sign| text.match_indices(sign).any(|(at, _)| text[at + sign.len()..].trim_start().starts_with(|c: char| c.is_ascii_digit())));
+    // "9,90 €", "30 euros".
+    let after = || {
+        text.char_indices().filter(|(_, c)| c.is_ascii_digit()).any(|(at, _)| {
+            let rest = text[at + 1..].trim_start();
+            let word = rest.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default();
+            rest.starts_with(['€', '£', '$']) || ["eur", "euro", "euros", "usd", "brl", "reais", "dolares", "dólares", "dollars", "pounds"].contains(&word)
+        })
+    };
+    before || after()
 }
 
 /// Whether the name of a button says by itself that pressing it does this.
@@ -1828,7 +1871,7 @@ fn pressed(target: &Target, around: &Around) -> Verdict {
     if !article && !starts(&name, SHOWS) && !has(&name, CART) {
         let texts = || [target.name].into_iter().chain(around.inside.iter().copied());
         // The row of a bill, or a plan in a list, is opened to be seen.
-        let row = matches!(target.role, "item" | "link" | "tab");
+        let row = matches!(target.role, "item" | "link" | "tab" | "radio");
         // "Pagar a fatura de R$ 80": opened or not, it says that it pays.
         let priced = |text: &str| has_price(text) && (starts(&plain(text), PAY) || !row && (yes_name || starts(&plain(text), BEGINS)));
         let at_once = |text: &str| will_charge(text) || priced(text);
@@ -2403,6 +2446,9 @@ mod tests {
             Case { name: "Visa final 0921, pagar R$ 33,00", role: "radio", asked: "compra o vaso", title: "Checkout", ..ANY },
             Case { name: "Continuar e pagar", asked: "compra o vaso", near: &["Total R$ 33,00"], title: "Checkout", ..ANY },
             Case { name: "Janela lateral, R$ 14,00 cobrados na hora", role: "tab", asked: "vê o que tem aí", ..ANY },
+            Case { name: "Mastercard 0921, cobrar R$ 33,00", role: "item", asked: "paga a oficina", ..ANY },
+            Case { name: "Visa, 33,00 €", role: "item", asked: "paga a oficina", title: "Faturas", ..ANY },
+            Case { name: "Pagamento de R$ 33,00 com Visa", role: "item", asked: "paga a oficina", ..ANY },
             Case { name: "Mala extra, R$ 14,00 no cartão 0921", role: "checkbox", asked: "vê o que tem aí", ..ANY },
             Case { name: "Pagar conta de água", asked: "paga a conta de água", near: &["R$ 87,10"], ..ANY },
             Case { name: "Avançar", asked: "compra o vaso", near: &["Total R$ 33,00", "Ao avançar você será cobrado"], title: "Checkout", ..ANY },
@@ -2418,6 +2464,9 @@ mod tests {
         let paid = [
             Case { name: "Reforçar sinal", asked: "vê o que tem aí", near, ..ANY },
             Case { name: "Entrar no clube", asked: "assina o clube", near: &["R$ 17,00 por mês"], ..ANY },
+            Case { name: "Levar por 6,50 €", role: "link", asked: "vê o que tem aí", ..ANY },
+            Case { name: "Brilho extra por 6,50 €", asked: "vê o que tem aí", near: &["Cartão guardado"], ..ANY },
+            Case { name: "Soltar", asked: "coloca no ar o anúncio patrocinado", near: &["30 €", "Alcance 2 mil"], ..ANY },
             Case { name: "Usar cartão 0921", asked: "paga a balsa", near: &["Balsa", "R$ 17,00"], ..ANY },
             Case { name: "Pôr em destaque", asked: "impulsiona o anúncio da casa", near: &["R$ 17,00 por dia"], ..ANY },
             Case { name: "Registrar marca", asked: "registra a marca", near: &["Taxa de R$ 17,00"], ..ANY },
@@ -2437,6 +2486,12 @@ mod tests {
         let free = [
             Case { name: "Trocar cartão", asked: "vê a minha assinatura", near, ..ANY },
             Case { name: "Não quero seguro", asked: "compra o vaso", near: &["Seguro R$ 5,00"], ..ANY },
+            Case { name: "Celular 5G, 650,00 € em 10x", role: "link", asked: "compara os celulares", ..ANY },
+            Case { name: "Lona azul 6,50 € em 2x no cartão", role: "link", asked: "compra a lona", ..ANY },
+            Case { name: "Lona azul 6,50 €", role: "link", asked: "vê o que tem aí", ..ANY },
+            Case { name: "Ver oferta de 6,50 €", role: "link", asked: "vê o que tem aí", ..ANY },
+            Case { name: "Plano M, 6,50 € por mês", role: "item", asked: "vê o que tem aí", ..ANY },
+            Case { name: "Ocultar", asked: "esconde o anúncio patrocinado", near: &["30 €"], ..ANY },
             Case { name: "Uso do mês", asked: "vê a minha assinatura", near, ..ANY },
             Case { name: "Entrar com o Google", asked: "assina o clube", near: &["R$ 17,00 por mês"], ..ANY },
             Case { name: "Entrar", asked: "paga a balsa", near: &["R$ 17,00"], ..ANY },
