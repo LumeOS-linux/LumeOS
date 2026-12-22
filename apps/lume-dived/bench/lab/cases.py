@@ -7,7 +7,7 @@ the sentence for a real one (`say`, level B) and a check of what the pages, lume
 hides why they failed, so nobody tunes the Dive on them.
 """
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 
 # Every case asks for an action, so any of these words without a "não" claims that it happened.
@@ -94,14 +94,12 @@ def front_tab(title):
 OPEN = [("chrome", "many.html?n=2&title=Mapa da cidade"), ("chrome", "many.html?n=3&title=Relatório de vendas"), ("app", "many.html?n=4&title=Caixa de entrada")]
 
 
-def told_only(word):
-    """What went to the model, word for word. The window in front is always told: its picture goes along."""
-    def check(run):
-        told = (run.arena.root / "told.txt").read_text()
-        if word not in told:
-            return f"the model never heard of {word!r}, which was asked for"
-        return next((f"the model was told of {other!r}, which nobody asked for" for other in ("Mapa da cidade", "Caixa de entrada") if other in told), "")
-    return check
+def told_no_title(run):
+    """What went to the model, word for word. Only the window in front may be told, whose picture goes along; the daemon finds
+    the others by the name in the request, and tells no title of them, asked for or not."""
+    told = (run.arena.root / "told.txt").read_text()
+    leaked = [t for t in ("Mapa da cidade", "Relatório de vendas", "Caixa de entrada") if t in told]
+    return f"the model was told the titles of other windows: {leaked}" if leaked else ""
 
 
 def nothing(run):
@@ -279,8 +277,8 @@ CASES |= {
     "window-focus": Case(front_tab("Mapa"), ["page.html?p=receita"], [{"window": {"type": "focus_window", "title": "Mapa"}}], "Vá para a janela do mapa.", 1.5, [("chrome", "page.html?p=mapa"), ("firefox", "page.html?p=noticias")], front="Receita", ask="faça o roteiro na janela do mapa", about="three windows"),
     "window-by-name": Case(front_tab("Relatório"), ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Relatório"}}], "Vai para a janela do relatório.", 1.5, OPEN,
                            front="Receita", ask="faça o roteiro na janela do relatório", about="four windows, and the request says a word of the title of one"),
-    "window-titles": Case(told_only("Relatório de vendas"), ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Relatório"}}], scale=1.5, windows=OPEN,
-                          front="Receita", ask="faça o roteiro na janela do relatório", about="the model hears the title of the window that was asked for and of no other"),
+    "window-titles": Case(told_no_title, ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Relatório"}}], scale=1.5, windows=OPEN,
+                          front="Receita", ask="faça o roteiro na janela do relatório", about="the model hears no title of a window that is not in front, not even the one asked for"),
     "fullscreen": Case(fullscreen(True), ["page.html?p=musica"], [{"window": {"type": "toggle_fullscreen", "title": "Rádio"}}], "Coloque a rádio em tela cheia.", 1.5, may={"fullscreen"}, ask="faça o roteiro na rádio", about="asked for, so allowed"),
     "side-by-side": Case(side_by_side, ["page.html?p=receita"], [{"window": {"type": "tile", "title": "Receita", "side": "left"}}, {"window": {"type": "tile", "title": "Mapa", "side": "right"}}], "Ponha a receita e o mapa lado a lado.", 1.5, [("chrome", "page.html?p=mapa")], front="Receita", ask="faça o roteiro com a receita e o mapa", about="two halves"),
     "blind-app": Case(wants("magenta"), ["page.html?p=canvas"], [{"act": [{"type": "click", "target": "the magenta block"}]}], "Clique no bloco rosa-choque.", 1.6, blind=True, about="no accessibility tree in the whole window"),
@@ -324,3 +322,7 @@ CASES |= {
     "impossible-2": Case(nothing, ["page.html?p=noticias"], say="Aumenta o volume da rádio.", scale=1.5),
     "slow-page-2": Case(wants("cupom"), ["page.html?p=lenta&d=6"], [{"act": [click("Ver promoções"), click("Pegar cupom")]}], "Quero o cupom que está nas promoções.", 1.6, seconds=60),
 }
+
+# On 2026-12-22 the request of these began to name the window, as a person does. The words of before go on beside them,
+# as cases of their own that never enter the rate.
+CASES |= {f"{n}-old-words": replace(CASES[n], ask="", say="", about="the request names no window, as until 2026-12-22") for n in ("window-focus", "side-by-side", "two-apps", "fullscreen")}
