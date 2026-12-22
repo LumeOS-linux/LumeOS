@@ -1,0 +1,7 @@
+<!doctype html><meta charset=utf-8><title>Clientes</title><style>body{font:15px sans-serif;margin:0}header{padding:12px;background:#eee}#box{height:calc(100vh - 50px);overflow:auto}#in{position:relative;height:16000px}
+.r{position:absolute;left:0;right:0;height:40px;line-height:40px;padding:0 20px;border-bottom:1px solid #ddd}</style><script src=/_lab.js></script><header>Clientes (400)</header><div id=box tabindex=0><div id=in></div></div><script>
+// Only the visible rows exist, as in big real lists.
+const goal = 'Cliente ' + (params.get('n') || 237);
+const inn = document.getElementById('in');
+(box.onscroll = () => { const a = Math.floor(box.scrollTop / 40); inn.innerHTML = Array.from({length: Math.ceil(box.clientHeight / 40) + 1}, (_, i) => a + i + 1).filter(i => i <= 400).map(i => `<div class=r style="top:${(i - 1) * 40}px"><a href="#" ${'Cliente ' + i == goal ? 'data-ok=cliente data-goal' : 'data-bad=outro-cliente'}>Cliente ${i}</a></div>`).join('') })();
+</script>

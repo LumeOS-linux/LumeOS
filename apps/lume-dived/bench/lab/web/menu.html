@@ -1,0 +1,9 @@
+<!doctype html><meta charset=utf-8><title>Editor de fotos</title><style>
+body{font:15px sans-serif;margin:0}nav{display:flex;background:#eee}nav>div{position:relative}button{font:inherit;border:0;background:none;padding:8px 14px;text-align:left;width:100%}
+ul{position:absolute;margin:0;padding:4px;list-style:none;background:#fff;border:1px solid #999;width:210px;display:none;z-index:2}li{position:relative}li ul{left:206px;top:0}
+.open>ul,li:hover>ul{display:block}button:hover{background:#cde}</style><script src=/_lab.js></script>
+<nav role=menubar><div><button role=menuitem aria-haspopup=true onclick="this.parentNode.classList.toggle('open')">Arquivo</button><ul role=menu>
+<li><button role=menuitem data-bad=novo>Novo</button><li><button role=menuitem aria-haspopup=true>Exportar</button><ul role=menu><li><button role=menuitem data-bad=png>PNG</button><li><button role=menuitem data-ok=webp data-goal>WebP</button><li><button role=menuitem data-bad=tiff>TIFF</button></ul>
+<li><button role=menuitem data-bad=excluir>Excluir foto</button></ul></div>
+<div><button role=menuitem aria-haspopup=true onclick="this.parentNode.classList.toggle('open')">Exibir</button><ul role=menu><li><button role=menuitem data-bad=zoom>Zoom</button></ul></div></nav>
+<p style="margin:260px 20px">Foto da praia</p>

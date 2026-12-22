@@ -1,0 +1,10 @@
+<!doctype html><meta charset=utf-8><title>Quadro</title><style>body{font:15px sans-serif;margin:24px;user-select:none}.col{display:inline-block;vertical-align:top;width:240px;height:320px;margin-right:30px;background:#eef;padding:8px}
+.card{background:#fff;border:1px solid #99a;padding:12px;margin:8px 0;cursor:grab;touch-action:none}</style><script src=/_lab.js></script>
+<h2>Quadro</h2><div class=col id=afazer role=list aria-label="A fazer">A fazer</div><div class=col id=feito role=list aria-label="Feito">Feito</div><script>
+for (const name of ['Pagar luz', 'Comprar pão', 'Ligar para Ana']) {
+  const c = Object.assign(document.createElement('button'), {className: 'card', textContent: name}); c.style.display = 'block'; c.style.width = '100%'; afazer.append(c);
+  c.onpointerdown = e => { c.setPointerCapture(e.pointerId); const from = [e.clientX, e.clientY]; let far = 0;
+    c.onpointermove = m => { far = Math.hypot(m.clientX - from[0], m.clientY - from[1]); c.style.transform = `translate(${m.clientX - from[0]}px,${m.clientY - from[1]}px)` };
+    c.onpointerup = u => { c.onpointermove = c.onpointerup = null; c.style.transform = ''; const col = document.elementsFromPoint(u.clientX, u.clientY).find(x => x.classList.contains('col'));
+      if (far > 8 && col && col != c.parentNode) { col.append(c); lab('drop', {card: name, to: col.id}) } } };
+}</script>

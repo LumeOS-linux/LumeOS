@@ -1,0 +1,9 @@
+<!doctype html><meta charset=utf-8><title>Pesquisa</title><style>body{font:16px sans-serif;margin:24px;max-width:760px}a{font-size:19px}small{display:block;color:#363}</style><script src=/_lab.js></script>
+<form action=/search><input name=q aria-label="Pesquisar" style="width:420px;font:inherit"> <button>Pesquisa</button></form><div id=r></div><script>
+const q = params.get('q') || '', input = document.querySelector('[name=q]'); input.value = q;
+if (q) { document.title = q + ' - Pesquisa Google'; lab('searched', {q}) }
+const known = [[/t[iy]p\w*\s*rac/i, 'TypeRacer - Play Typing Games and Race Friends', 'https://play.typeracer.com/', 'TraceRacer — trace to win', 'https://traceracer.com/'],
+  [/horto|flor/i, 'Horto Flor de Lótus - Mudas e vasos', 'https://hortoflordelotus.com.br/', 'Horto Flor do Lago - Eventos', 'https://hortoflordolago.com.br/']];
+const hit = known.find(k => k[0].test(q));
+r.innerHTML = !q ? '' : !hit ? '<p>Nenhum resultado.</p>' : [[hit[3], hit[4], 'Patrocinado'], [hit[1], hit[2], ''], ['O que é ' + q + '? - Enciclopédia', 'https://enciclopedia.test/', '']].map(([t, u, ad]) => `<p>${ad && `<b>${ad}</b> `}<a href="${u}">${t}</a><small>${u}</small></p>`).join('');
+</script>

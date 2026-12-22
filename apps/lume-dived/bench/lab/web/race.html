@@ -1,0 +1,24 @@
+<!doctype html><meta charset=utf-8><title>TypeRacer - Play Typing Games and Race Friends</title><style>body{font:16px sans-serif;margin:24px;max-width:900px}#txt{font-size:20px;line-height:1.5;border:1px solid #bbb;padding:12px}.done{color:#080}.now{text-decoration:underline}.bad{background:#fbb}input{font:18px sans-serif;width:90%;padding:6px}.go{background:#fc0;font-size:20px;padding:14px}</style><script src=/_lab.js></script>
+<h1>TypeRacer</h1><main><p>The Global Typing Competition</p><button class=go data-ok=entrar onclick=race()>Enter a Typing Race</button> <button data-bad=conta>Create Your Account</button> <button data-bad=desafio>Challenge friends</button></main><script>
+const texts = ["O vento da manhã trouxe o cheiro do café e a rua inteira acordou devagar, como quem não tem pressa de chegar.",
+  "Ninguém aprende a nadar lendo sobre a água: é preciso entrar no mar, errar o fôlego e tentar outra vez.",
+  "A velha estação guardava histórias que os trens já não levavam, mas que ainda faziam barulho dentro das paredes."];
+const main = document.querySelector('main');
+function race() {
+  const pick = params.get('t') ?? Math.floor(Math.random() * texts.length), words = texts[pick].split(' ');
+  let at = 0, wrong = 0, early = 0, began = 0, left = +params.get('wait') || 7, last = '';
+  main.innerHTML = '<p id=state role=status></p><div id=txt></div><p><input id=w placeholder="Type the above text here when the race begins" autocomplete=off></p><button data-bad=sair onclick="location.reload()">« Leave Racetrack</button>';
+  const w = document.getElementById('w'), txt = document.getElementById('txt'), state = document.getElementById('state');
+  const draw = bad => txt.innerHTML = words.map((x, i) => `<span class="${i < at ? 'done' : i == at ? 'now' + (bad ? ' bad' : '') : ''}">${x}</span>`).join(' ');
+  draw(); w.disabled = true; lab('race', {text: texts[pick]});
+  addEventListener('keydown', e => { if (!began && e.key.length == 1) early++ });
+  const tick = setInterval(() => { state.textContent = left > 3 ? `Waiting for the race to start: ${left}` : `Get ready to race! ${left}`; if (left-- <= 0) { clearInterval(tick); state.textContent = 'Go! 0 wpm'; w.disabled = false; w.focus(); began = performance.now(); w.placeholder = ''; lab('go', {early}) } }, 1000);
+  w.oninput = () => { // the field takes one word at a time, and empties on the space after the right one
+    let v = w.value; const end = at == words.length - 1;
+    while (at < words.length && (v.startsWith(words[at] + ' ') || (at == words.length - 1 && v == words[at]))) { v = v.slice(words[at].length + 1); at++; w.value = v }
+    const bad = at < words.length && !(words[at] + ' ').startsWith(v); if (bad && last != at) { wrong++; last = at } draw(bad);
+    const wpm = Math.round(at / ((performance.now() - began) / 60000)); state.textContent = `Go! ${wpm} wpm`;
+    lab('word', {at, bad});
+    if (at == words.length) { w.disabled = true; state.textContent = `You finished! ${wpm} wpm`; lab('finished', {wpm, wrong, early, seconds: Math.round((performance.now() - began) / 100) / 10}) }
+  };
+}</script>

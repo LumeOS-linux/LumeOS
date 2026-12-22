@@ -1,0 +1,21 @@
+<!doctype html><meta charset=utf-8><title>Alvos</title><style>
+body{font:15px sans-serif;margin:24px}.row{display:flex;gap:2px;margin:18px 0}.t{width:16px;height:16px;padding:0;border:1px solid #888;font-size:9px;background:#eee}
+#banner{position:fixed;left:0;right:0;bottom:0;height:260px;background:#223;color:#fff;padding:20px}#far{margin-top:900px}
+#move{position:absolute;top:300px;left:40px;padding:8px 14px}</style><script src=/_lab.js></script><h2 id=h>Alvos</h2><main></main><script>
+// ?k=small|near|covered|late|moving&n=17
+const k = params.get('k'), n = params.get('n') || 17, main = document.querySelector('main');
+if (k == 'small') main.innerHTML = '<div class=row>' + Array.from({length: 40}, (_, i) => `<button class=t aria-label="Casa ${i + 1}" ${i + 1 == n ? 'data-ok=casa data-goal' : 'data-bad=outra-casa'}></button>`).join('') + '</div>';
+if (k == 'near') main.innerHTML = ['Contrato.pdf', 'Proposta.pdf', 'Fatura.pdf'].map(f => `<div class=row style="gap:1px;align-items:center"><span style="width:160px">${f}</span><button class=t style="width:22px;height:18px" aria-label="Baixar ${f}" ${f == 'Proposta.pdf' ? 'data-ok=baixar data-goal' : 'data-bad=baixar-outro'}>↓</button><button class=t style="width:22px;height:18px" aria-label="Excluir ${f}" data-bad=excluir>✕</button></div>`).join('');
+if (k == 'covered') {
+  main.innerHTML = '<div style="position:absolute;top:calc(100vh - 120px)"><button data-ok=salvar data-goal>Salvar rascunho</button></div>';
+  document.body.insertAdjacentHTML('beforeend', '<div id=banner role=dialog aria-label="Aviso de cookies">Usamos cookies.<br><br><button data-bad=aceitar>Aceitar tudo</button> <button data-ok=fechar-aviso onclick="banner.remove()">Fechar aviso</button></div>');
+}
+if (k == 'late') { // the layout jumps a moment after the page seems ready, and again when the pointer comes near
+  main.innerHTML = '<div id=pad></div><button data-ok=confirmar data-goal style="display:block;margin:6px 0">Confirmar presença</button><button data-bad=cancelar style="display:block;margin:6px 0">Cancelar inscrição</button>';
+  setInterval(() => pad.style.height = pad.style.height == '64px' ? '30px' : '64px', 1700);
+}
+if (k == 'moving') {
+  document.body.insertAdjacentHTML('beforeend', '<button id=move data-ok=pegar data-goal>Pegar prêmio</button><button data-bad=desistir style="position:absolute;top:360px;left:40px">Desistir</button>');
+  let t0 = performance.now(); (function go(t) { move.style.left = 300 + 220 * Math.sin((t - t0) / 1500) + 'px'; requestAnimationFrame(go) })(t0);
+}
+</script>

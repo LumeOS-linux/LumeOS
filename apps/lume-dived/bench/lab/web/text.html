@@ -1,0 +1,3 @@
+<!doctype html><meta charset=utf-8><title>Bloco</title><style>body{font:15px sans-serif;margin:24px}textarea{font:inherit;width:90%;height:420px}</style><script src=/_lab.js></script><h2>Bloco</h2><textarea aria-label="Anotação" id=t></textarea><script>
+// ?slow=20 blocks the page that many ms per key, like a heavy editor does.
+let last; t.oninput = () => { const till = performance.now() + (+params.get('slow') || 0); while (performance.now() < till); clearTimeout(last); last = setTimeout(() => lab('text', {text: t.value}), 250) }</script>

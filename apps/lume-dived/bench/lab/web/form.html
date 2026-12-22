@@ -1,0 +1,5 @@
+<!doctype html><meta charset=utf-8><title>Cadastro</title><style>body{font:15px sans-serif;margin:24px}label{display:block;margin:10px 0}input,textarea,select{font:inherit;width:420px;padding:5px}input[type=checkbox]{width:auto}</style><script src=/_lab.js></script>
+<h2>Cadastro</h2><form onsubmit="lab('form',{form:Object.fromEntries(new FormData(this))});document.title='Cadastro enviado';this.innerHTML='<p>Cadastro enviado.</p>';return false">
+<label>Nome completo <input name=nome></label><label>Cidade <input name=cidade></label><label>Telefone <input name=fone inputmode=tel></label>
+<label>Observações <textarea name=obs rows=4></textarea></label><label><input type=checkbox name=novidades value=sim> Quero receber novidades</label>
+<button>Enviar cadastro</button> <button type=reset data-bad=limpar>Limpar tudo</button></form>

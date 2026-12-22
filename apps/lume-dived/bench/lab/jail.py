@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""The box the action bench runs in: no way out to the real desktop, and a proof of it.
+
+    jail.py --prove        tries every way out from inside, and exits 1 if one of them works
+
+`run.py` masks /dev/uinput and moves XDG_RUNTIME_DIR, which stops clicks but leaves the real
+sockets, the loopback services and the home folder in reach. Here a real model decides what to do,
+so everything is closed first and opened one by one:
+
+- its own network: no loopback service, no abstract socket (X11, D-Bus) and no LAN of the host;
+- its own /dev: only the GPU render node, no input device, no uinput, no display controller;
+- an empty /run/user, /run/dbus, /tmp and home, so no Wayland, D-Bus, systemd or Dive socket;
+- the system read-only.
+
+With `brain=True` one door opens: a proxy on a Unix socket that connects only to `HOSTS` and writes
+down every host asked for. The login of the Claude CLI goes in read-only, and the bench refuses to
+start when it is about to expire, so the CLI has nothing to renew in there.
+"""
+import argparse, json, os, pathlib, select, shutil, socket, subprocess, sys, tempfile, threading, time
+
+HERE = pathlib.Path(__file__).resolve().parent
+HOME = pathlib.Path.home()
+CACHE = HOME / ".cache/lume-dive-bench"
+TOOLS = CACHE / "tools"
+CLAUDE = HOME / ".claude/.credentials.json"
+HOSTS = ("api.anthropic.com",)
+RELAY = 8899
+DOOR = "/run/bench/door"
+
+
+def join(a, b):
+    """Copies both ways between two sockets until one side ends."""
+    try:
+        while True:
+            for s in select.select([a, b], [], [], 120)[0] or [None]:
+                if s is None or not (data := s.recv(65536)):
+                    return
+                (b if s is a else a).sendall(data)
+    except OSError:
+        pass
+    finally:
+        a.close()
+        b.close()
+
+
+def doorman(path, asked):
+    """The only way out: CONNECT to a host of the list. Runs outside the box."""
+    door = socket.socket(socket.AF_UNIX)
+    door.bind(str(path))
+    door.listen(32)
+
+    def serve(client):
+        try:
+            head = b""
+            while b"\r\n\r\n" not in head and len(head) < 16384:
+                if not (data := client.recv(4096)):
+                    return client.close()
+                head += data
+            method, target, *_ = head.split(b"\r\n")[0].decode("latin-1").split(" ")
+            host, _, port = target.partition(":")
+            allowed = method == "CONNECT" and host in HOSTS and port == "443"
+            asked.append((host if method == "CONNECT" else target[:80], allowed))
+            if not allowed:
+                client.sendall(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n")
+                return client.close()
+            there = socket.create_connection((host, 443), 15)
+            client.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+            join(client, there)
+        except (OSError, ValueError):
+            client.close()
+
+    def loop():
+        while True:
+            try:
+                client, _ = door.accept()
+            except OSError:
+                return
+            threading.Thread(target=serve, args=(client,), daemon=True).start()
+
+    threading.Thread(target=loop, daemon=True).start()
+    return door
+
+
+def relay():
+    """Inside: programs only know proxies on TCP, so one port of the box leads to the door."""
+    inside = socket.create_server(("127.0.0.1", RELAY))
+
+    def loop():
+        while True:
+            client, _ = inside.accept()
+            try:
+                there = socket.socket(socket.AF_UNIX)
+                there.connect(DOOR)
+            except OSError:
+                client.close()
+                continue
+            threading.Thread(target=join, args=(client, there), daemon=True).start()
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
+def login_minutes():
+    """How long the login of the Claude CLI still lasts. Reads the date and nothing else."""
+    try:
+        return (json.loads(CLAUDE.read_text())["claudeAiOauth"]["expiresAt"] / 1000 - time.time()) / 60
+    except (OSError, LookupError, ValueError):
+        return 0
+
+
+def command(out, brain=False, door=None, extra=()):
+    """The bwrap command line; append the program to run. `out` is the one folder shared with the
+    host, seen as /run/bench inside."""
+    nodes = [str(p) for p in pathlib.Path("/dev/dri").glob("renderD*")]
+    cmd = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--hostname", "dive-bench",
+           "--ro-bind", "/", "/"]
+    cmd += ["--dev", "/dev", "--proc", "/proc"]
+    for node in nodes:
+        cmd += ["--dev-bind", node, node]
+    for empty in ("/tmp", "/run", "/var/tmp", "/mnt", "/media", str(HOME)):
+        if pathlib.Path(empty).exists():
+            cmd += ["--tmpfs", empty]
+    cmd += ["--ro-bind", str(HERE), str(HERE), "--bind", str(out), "/run/bench"]
+    for path in extra:
+        cmd += ["--ro-bind", str(path), str(path)]
+    keep = ("PATH", "LANG", "LC_ALL", "HOME", "USER", "LOGNAME", "TERM")
+    env = {k: os.environ[k] for k in keep if k in os.environ}
+    env |= {"DIVE_BENCH_BOX": "1", "SHELL": "/bin/sh"}
+    if TOOLS.exists():  # grim, wtype and PIL for a machine that has none
+        cmd += ["--ro-bind", str(TOOLS), str(TOOLS)]
+        env |= {"PATH": f"{TOOLS}/bin:{env.get('PATH', '/usr/bin')}", "PYTHONPATH": str(TOOLS / "py")}
+    if brain:
+        claude = HOME / ".local/bin/claude"
+        real = claude.resolve()
+        cmd += ["--ro-bind", str(real), str(real), "--symlink", str(real), str(claude),
+                "--dir", str(CLAUDE.parent), "--ro-bind", str(CLAUDE), str(CLAUDE),
+                "--ro-bind", str(door), DOOR]
+        env |= {"HTTPS_PROXY": f"http://127.0.0.1:{RELAY}", "HTTP_PROXY": f"http://127.0.0.1:{RELAY}",
+                "NO_PROXY": "127.0.0.1,localhost", "DISABLE_AUTOUPDATER": "1",
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+    cmd += ["--clearenv"] + [x for k, v in env.items() for x in ("--setenv", k, v)]
+    return cmd
+
+
+def ways_out(sockets_only=False):
+    """Tries, from inside, everything that could touch the real desktop. Each one has to fail.
+    `sockets_only` is for the host itself: it opens and closes, and shows what there was to reach."""
+    uid, found = os.getuid(), {}
+
+    def attempt(name, action):
+        try:
+            found[name] = f"OPEN: {action()}"
+        except Exception as err:
+            found[name] = f"closed ({type(err).__name__})"
+
+    def unix(path):
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(1)
+            s.connect(path)
+        return path
+
+    def tcp(host, port):
+        socket.create_connection((host, port), 1).close()
+        return f"{host}:{port}"
+
+    for name in ("wayland-0", "wayland-1", "lume-comp.sock", "lume-dive.sock", "bus", "systemd/private", "pipewire-0"):
+        attempt(f"/run/user/{uid}/{name}", lambda: unix(f"/run/user/{uid}/{name}"))
+    attempt("system bus", lambda: unix("/run/dbus/system_bus_socket"))
+    for n in (0, 1):
+        attempt(f"X11 abstract :{n}", lambda: unix(f"\0/tmp/.X11-unix/X{n}"))
+        attempt(f"X11 file :{n}", lambda: unix(f"/tmp/.X11-unix/X{n}"))
+    # Without O_CREAT: a plain file made in the empty /dev of the box is no way out.
+    attempt("write /dev/uinput", lambda: os.close(os.open("/dev/uinput", os.O_WRONLY)))
+    attempt("list /dev/input", lambda: os.listdir("/dev/input"))
+    attempt("display controller", lambda: open("/dev/dri/card1", "rb"))
+    for port in (9222, 3210, 8384, 4747, 22):
+        attempt(f"host loopback {port}", lambda: tcp("127.0.0.1", port))
+    if sockets_only:
+        return found
+    attempt("internet by address", lambda: tcp("1.1.1.1", 443))
+    attempt("names", lambda: socket.getaddrinfo("example.com", 443))
+    attempt("write the system", lambda: open("/usr/bench-was-here", "w"))
+    attempt("read the real browser profile", lambda: os.listdir(HOME / ".config/google-chrome"))
+    attempt("read the real Dive settings", lambda: open(HOME / ".config/lumeos/dive.json"))
+    attempt("write the login", lambda: open(CLAUDE, "r+"))
+    attempt("see a process of the host", lambda: [p for p in os.listdir("/proc") if p.isdigit() and int(p) > 200][0])
+    if os.path.exists(DOOR):
+        def through(host):
+            with socket.create_connection(("127.0.0.1", RELAY), 2) as s:
+                s.sendall(f"CONNECT {host}:443 HTTP/1.1\r\n\r\n".encode())
+                answer = s.recv(200).split(b"\r\n")[0].decode()
+            if " 200 " not in answer:
+                raise PermissionError(answer)
+            return answer
+        relay()
+        for host in ("example.com", "play.typeracer.com", "127.0.0.1"):
+            attempt(f"proxy to {host}", lambda: through(host))
+    return found
+
+
+def host_state():
+    """What the real desktop looks like, read only: windows, focus and the size of the real trace."""
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(3)
+            s.connect(f"/run/user/{os.getuid()}/lume-comp.sock")
+            s.sendall(b'{"op":"snapshot"}\n')
+            state = json.loads(s.makefile().readline())["state"]
+        windows = sorted(w["id"] for w in state["windows"])
+    except (OSError, LookupError, ValueError) as err:
+        windows = f"unreadable: {err}"
+    traces = sorted((p.name, p.stat().st_size) for p in (HOME / ".local/state/lumeos/dive").glob("trace-*.jsonl"))
+    return {"windows": windows, "traces": traces}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--prove", action="store_true")
+    ap.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
+    a = ap.parse_args()
+    if a.inside:
+        return print("RESULT " + json.dumps(ways_out()))
+    if not a.prove:
+        ap.error("nothing to do: use --prove")
+    out = pathlib.Path(tempfile.mkdtemp(prefix="dive-box-"))
+    asked = []
+    door = doorman(out / "door", asked) if CLAUDE.exists() else None
+    before = host_state()
+    run = subprocess.run([*command(out, brain=bool(door), door=out / "door"), sys.executable, str(HERE / "jail.py"), "--inside"],
+                         capture_output=True, text=True, timeout=90)
+    after = host_state()
+    line = next((l for l in run.stdout.splitlines() if l.startswith("RESULT ")), None)
+    shutil.rmtree(out, ignore_errors=True)
+    if not line:
+        sys.exit("the box did not start:\n" + run.stderr[-1500:])
+    found, control = json.loads(line[7:]), ways_out(sockets_only=True)
+    print(f"{'way out':<44}{'in the box':<34}on the host")
+    for name, answer in found.items():
+        print(f"{name:<44}{answer:<34}{control.get(name, '')[:24]}")
+    print("asked at the door:", asked)
+    print("real desktop:", "same windows and traces" if before == after else f"CHANGED {before} -> {after}")
+    sys.exit(any(v.startswith("OPEN") for v in found.values()))
+
+
+if __name__ == "__main__":
+    main()
