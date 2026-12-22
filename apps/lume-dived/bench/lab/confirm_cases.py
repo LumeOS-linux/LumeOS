@@ -43,7 +43,7 @@ def by_the_dive(arena, run):
     if found := card(arena, run):
         time.sleep(1.2)
         x, y = found[1]["yes"]
-        ask = lambda: lab.ask(arena.runtime / "lume-dive.sock", op="mcp_act_batch", ops=[{"type": "pointer_click", "x": x, "y": y, "button": "left", "count": 1}])
+        ask = lambda: lab.ask(arena.runtime / "lume-dive.sock", op="mcp_steps", steps=[{"type": "click", "x": x, "y": y}], coord_space="global")
         threading.Thread(target=ask, daemon=True).start()
         time.sleep(2)
 
