@@ -15,7 +15,7 @@ use std::time::Duration;
 use lume_wm::DiveInputOp;
 use serde_json::{Value, json};
 
-use crate::clipboard::{Borrowed, Program, WhyNot};
+use crate::clipboard::{Borrowed, Program, WhyNot, in_a_hurry};
 use crate::diagram::{Form, Placed, Shape};
 
 /// How far an arrow stays from the shape it is tied to, as when it is drawn by hand.
@@ -322,9 +322,15 @@ impl Board for Lent {
     }
 }
 
-const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 1500 });
+fn patience() -> Duration {
+    Duration::from_millis(if in_a_hurry() { 40 } else { 1500 })
+}
+
 /// Excalidraw draws what was pasted a moment after it read it.
-const MOMENT: Duration = Duration::from_millis(if cfg!(test) { 2 } else { 150 });
+fn moment() -> Duration {
+    Duration::from_millis(if in_a_hurry() { 2 } else { 150 })
+}
+
 const LOOKS: usize = 6;
 const TRIES: usize = 4;
 /// No new try starts after this long. One that started ends, or something half done would stay there.
@@ -371,7 +377,7 @@ async fn drawing<H: Hands, B: Board>(hands: &mut H, board: &mut B, middle: (f64,
         // From here on it may be there, even when the hands say that the key did not go out.
         *left = Left::Unknown;
         press(hands, Key::Paste).await?;
-        board.was_read(PATIENCE).await;
+        board.was_read(patience()).await;
         let (after, outcome) = settled(hands, board, &before, placed).await?;
         match outcome {
             Outcome::Done => return Ok(()),
@@ -392,7 +398,7 @@ async fn drawing<H: Hands, B: Board>(hands: &mut H, board: &mut B, middle: (f64,
                 let by = (right * scale(asked.0, missing.map(|m| m.0), right), down * scale(asked.1, missing.map(|m| m.1), down));
                 hands.send(DiveInputOp::PointerMoveAbs { x: middle.0, y: middle.1 }).await?;
                 hands.send(DiveInputOp::PointerScroll { dx: by.0, dy: by.1 }).await?;
-                tokio::time::sleep(MOMENT * 2).await;
+                tokio::time::sleep(moment() * 2).await;
                 (asked, missing) = (by, Some((right, down)));
             }
         }
@@ -409,7 +415,7 @@ async fn look<H: Hands, B: Board>(hands: &mut H, board: &B) -> Result<Option<Dra
 /// What is selected now. To ask changes nothing.
 async fn selected<H: Hands, B: Board>(hands: &mut H, board: &B) -> Result<Option<Drawing>, String> {
     // It listens before the key goes out, or the answer could be missed.
-    let copied = board.expect(|text| Drawing::read(text).is_some(), PATIENCE);
+    let copied = board.expect(|text| Drawing::read(text).is_some(), patience());
     press(hands, Key::Copy).await?;
     Ok(copied.await.as_deref().and_then(Drawing::read))
 }
@@ -418,7 +424,7 @@ async fn selected<H: Hands, B: Board>(hands: &mut H, board: &B) -> Result<Option
 async fn settled<H: Hands, B: Board>(hands: &mut H, board: &B, before: &Drawing, placed: &Placed) -> Result<(Drawing, Outcome), String> {
     let mut last = None;
     for _ in 0..LOOKS {
-        tokio::time::sleep(MOMENT).await;
+        tokio::time::sleep(moment()).await;
         let Some(after) = look(hands, board).await? else { continue };
         let outcome = compare(before, &after, placed);
         let there = matches!(outcome, Outcome::Done | Outcome::Over { .. });
@@ -451,7 +457,7 @@ async fn take_back<H: Hands, B: Board>(hands: &mut H, board: &B, before: &Drawin
         press(hands, Key::Undo).await?;
         steps += 1;
     }
-    tokio::time::sleep(MOMENT).await;
+    tokio::time::sleep(moment()).await;
     let unseen = "the diagram did not come out right, and Excalidraw did not show whether it was taken back";
     let now = look(hands, board).await?.ok_or(unseen)?;
     let whole = |now: &Drawing| now.changed_since(&others).is_none() && now.changed_since(before).is_none();
@@ -459,7 +465,7 @@ async fn take_back<H: Hands, B: Board>(hands: &mut H, board: &B, before: &Drawin
         for _ in 0..steps {
             press(hands, Key::Redo).await?;
         }
-        tokio::time::sleep(MOMENT).await;
+        tokio::time::sleep(moment()).await;
         return Err(if look(hands, board).await?.is_some_and(|now| whole(&now)) {
             left("for to undo it took more than the diagram, which was put back")
         } else {
@@ -1060,7 +1066,7 @@ pub(crate) mod tests {
                     board.offer(&paste(&order())).await.unwrap();
                     board.pressing().await.unwrap();
                     press(&mut hands, Key::Paste).await.unwrap();
-                    let read = board.was_read(PATIENCE).await;
+                    let read = board.was_read(patience()).await;
                     let (after, _) = settled(&mut hands, &board, &before, &order()).await.unwrap();
                     if theirs != "nobody" {
                         page("theirs").await;

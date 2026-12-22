@@ -8,7 +8,7 @@
 //! by the pipe it reads from: another program gets nothing, and does not count as the window having read. Nor
 //! does a helper of the window, which is not known from here. The text is marked as a secret too.
 //!
-//! Once Ctrl+V may be out, the text stays for [`HOLD`] or until that program read it, whatever becomes of the
+//! Once Ctrl+V may be out, the text stays for [`hold`] or until that program read it, whatever becomes of the
 //! request: a window that reads late would get what the user had there, and write it in the document. What the
 //! user copies in the meantime is theirs, and nothing goes over it.
 //!
@@ -51,7 +51,15 @@ use wayland_protocols::ext::data_control::v1::client::{
 const PATIENCE: Duration = Duration::from_secs(2);
 const MOST_BYTES: usize = 64 << 20;
 /// How long the window has to read after Ctrl+V.
-const HOLD: Duration = Duration::from_millis(if cfg!(test) { 600 } else { 3000 });
+fn hold() -> Duration {
+    Duration::from_millis(if in_a_hurry() { 600 } else { 3000 })
+}
+
+/// A test with a compositor of its own waits less. One by hand, on a real one, waits as the Dive does.
+pub(crate) fn in_a_hurry() -> bool {
+    cfg!(test) && std::env::var_os("DIVE_AREA_SOCKET").is_none()
+}
+
 const TEXTS: [&str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"];
 /// What password managers put beside a secret. Its being there is what counts, for `wl-paste` and `lumed` too.
 const SECRET: (&str, &str) = ("x-kde-passwordManagerHint", "secret");
@@ -240,7 +248,7 @@ impl Borrowed {
             self.not_pressed();
             return Went::Not(WhyNot::Failed(why));
         }
-        if self.was_read(HOLD).await { Went::Read } else { Went::Unsure }
+        if self.was_read(hold()).await { Went::Read } else { Went::Unsure }
     }
 
     /// Puts `text` on the clipboard for the program `to`. When this returns it is there.
@@ -255,7 +263,7 @@ impl Borrowed {
     }
 
     /// Said before Ctrl+V goes out, for whoever sends it may be dropped while it does: from here on the text stays
-    /// until it is read, or for [`HOLD`].
+    /// until it is read, or for [`hold`].
     pub(crate) async fn pressing(&mut self) -> Result<(), WhyNot> {
         let (tell, heard) = oneshot::channel();
         let _ = self.orders.send(Order::Pressed(tell));
@@ -288,7 +296,7 @@ impl Borrowed {
 
     pub(crate) async fn give_back(self) -> Back {
         drop(self.orders);
-        match tokio::time::timeout(HOLD + PATIENCE, self.back).await {
+        match tokio::time::timeout(hold() + PATIENCE, self.back).await {
             Ok(Ok(back)) => back,
             _ => Back::Failed,
         }
@@ -539,7 +547,7 @@ impl Desk {
                         let _ = there.send(free && !self.look(&mut asked));
                     }
                     Some(Order::Pressed(heard)) => {
-                        stays = Some(tokio::time::Instant::now() + HOLD);
+                        stays = Some(tokio::time::Instant::now() + hold());
                         // what was read before Ctrl+V was not read because of it
                         self.seen.send_if_modified(|fate| *fate == Fate::Read && { *fate = Fate::Waits; true });
                         let _ = heard.send(());
@@ -1120,7 +1128,7 @@ mod tests {
                 Ok(())
             }).await;
             assert_eq!(pasted, Pasted { went: Went::Unsure, back: Back::Restored });
-            assert!(start.elapsed() >= HOLD);
+            assert!(start.elapsed() >= hold());
             fake.comes_back(&old()).await;
         })
         .await;
@@ -1280,7 +1288,7 @@ mod tests {
                 if dropped {
                     task.abort();
                 }
-                tokio::time::sleep(HOLD / 2).await;
+                tokio::time::sleep(hold() / 2).await;
                 assert_eq!(fake.window_reads(), TEXT.as_bytes());
                 fake.comes_back(&old()).await;
                 if !dropped {
@@ -1302,7 +1310,7 @@ mod tests {
                 let start = Instant::now();
                 let pasted = paste_through(connect, TEXT, me(), still, press(&fake, &pressed)).await;
                 assert_eq!(pasted, Pasted { went: Went::Not(WhyNot::Stopped("stopped".into())), back });
-                assert!(start.elapsed() < HOLD, "nothing to wait for");
+                assert!(start.elapsed() < hold(), "nothing to wait for");
                 assert_eq!(pressed.into_inner(), 0);
                 if back == Back::Restored {
                     fake.comes_back(&old()).await;
@@ -1321,7 +1329,7 @@ mod tests {
             let (connect, start) = (fake.connect(), Instant::now());
             let pasted = paste_through(connect, TEXT, me(), || Ok(()), async { Err("the brake said no".into()) }).await;
             assert_eq!(pasted, Pasted { went: Went::Not(WhyNot::Failed("the brake said no".into())), back: Back::Restored });
-            assert!(start.elapsed() < HOLD);
+            assert!(start.elapsed() < hold());
             fake.comes_back(&old()).await;
         })
         .await;
@@ -1353,7 +1361,7 @@ mod tests {
                 let went = if before { Went::Not(WhyNot::UserCopied) } else { Went::Unsure };
                 assert_eq!(pasted, Pasted { went, back: Back::UserCopied });
                 assert_eq!(pressed.into_inner(), usize::from(!before), "their text is never pasted for ours");
-                assert!(start.elapsed() < HOLD, "nothing to wait for");
+                assert!(start.elapsed() < hold(), "nothing to wait for");
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 assert!(fake.pasted() == theirs && fake.puts() == 1);
             })
@@ -1378,7 +1386,7 @@ mod tests {
                 lent.offer(TEXT, me()).await.unwrap();
                 lent.pressing().await.unwrap();
                 assert_eq!(fake.window_reads(), TEXT.as_bytes());
-                assert!(lent.was_read(HOLD).await);
+                assert!(lent.was_read(hold()).await);
                 assert_eq!(lent.give_back().await, Back::Restored);
                 fake.comes_back(&old()).await;
             })
