@@ -691,10 +691,16 @@ mod tests {
         }
     }
 
+    /// Empty when the connection is dropped without one.
     async fn answer(s: UnixStream) -> String {
         let mut line = String::new();
-        BufReader::new(s).read_line(&mut line).await.unwrap();
-        line.trim_end().to_string()
+        let _ = BufReader::new(s).read_line(&mut line).await;
+        if line.is_empty() {
+            return line;
+        }
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["v"], 1);
+        v["answer"].as_str().unwrap().to_string()
     }
 
     #[tokio::test]
@@ -705,9 +711,9 @@ mod tests {
         let s = b.dial().await;
         let q = b.card().await;
         assert_eq!(q.name, "Tab");
-        assert_eq!(answer(b.dial().await).await, r#"{"answer":"busy","v":1}"#, "one at a time");
+        assert_eq!(answer(b.dial().await).await, "busy", "one at a time");
         q.say(Answer::Allow);
-        assert_eq!(answer(s).await, r#"{"answer":"allow","v":1}"#);
+        assert_eq!(answer(s).await, "allow");
         b.over().await;
         // Whoever asked gave up: the card goes.
         let s = b.dial().await;
@@ -720,8 +726,8 @@ mod tests {
     async fn no_card_for_another_program_a_lock_or_another_compositor() {
         let cases: [(&str, fn(&mut Desk), &str); 3] = [
             ("who", |d| d.asker = "/nowhere/lume-sidecar".into(), ""),
-            ("lock", |d| d.locked = || true, r#"{"answer":"locked","v":1}"#),
-            ("comp", |d| d.on_lume_comp = false, r#"{"answer":"cannot_ask","v":1}"#),
+            ("lock", |d| d.locked = || true, "locked"),
+            ("comp", |d| d.on_lume_comp = false, "cannot_ask"),
         ];
         for (tag, change, said) in cases {
             let mut b = bench(tag, change).await;
