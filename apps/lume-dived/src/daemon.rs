@@ -221,6 +221,8 @@ pub(crate) struct SharedState {
     ear: Option<Ear>,
     /// How many of those there were.
     ears: u64,
+    /// [`OUTSIDE_MAY_ACT`]; only a test changes it.
+    outside_may_act: bool,
     /// [`HEARS_OUTSIDE_FOR`]; only a test changes it.
     hears_outside_for: Duration,
     /// A program outside asked for the turn that runs, and [`SharedState::sent`] as it began.
@@ -315,6 +317,7 @@ impl SharedState {
             menu_came: None,
             ear: None,
             ears: 0,
+            outside_may_act: OUTSIDE_MAY_ACT,
             hears_outside_for: HEARS_OUTSIDE_FOR,
             turn_of_outside: None,
             overlay_wake: Arc::new(tokio::sync::Notify::new()),
@@ -547,6 +550,10 @@ impl SharedState {
             // It stopped everything there was to stop.
             self.ear = None;
         }
+        if !self.outside_may_act {
+            // There is nobody to stop, and nothing for the window to say.
+            return;
+        }
         self.write_esc_mark(shut);
         if self.status.outside_shut != shut {
             trace::emit("outside", json!({ "shut": shut }));
@@ -586,7 +593,7 @@ impl SharedState {
     fn let_go_of_turn(&mut self) {
         let acted = self.outside_acted();
         self.turn_of_outside = None;
-        if let Some(turn) = self.comp_turn.take().filter(|_| acted && !self.status.outside_shut && self.config.enabled) {
+        if let Some(turn) = self.comp_turn.take().filter(|_| acted && self.outside_may_act && !self.status.outside_shut && self.config.enabled) {
             self.hear_outside(turn);
         }
     }
@@ -800,7 +807,8 @@ pub async fn run_daemon() -> io::Result<()> {
     let (events_tx, _) = broadcast::channel::<DaemonEvent>(256);
     let mut state = SharedState::new(config, events_tx);
     state.status.off_notice = off_notice;
-    state.status.outside_shut = comes_up_shut(&state.esc_mark);
+    state.status.outside_shut = state.outside_may_act && comes_up_shut(&state.esc_mark);
+    crate::peer::know_the_hud();
     let shared = Arc::new(Mutex::new(state));
 
     // The HUD connects at once; what needs the windows waits for them (`awake`).
@@ -1242,6 +1250,10 @@ struct CompTurn {
     wake: Arc<tokio::sync::Notify>,
 }
 
+/// In this version no program outside acts. No setting and no request changes that, or a program could let itself. What
+/// is here for Esc twice between two of their batches waits for the version that gives them a turn of their own.
+const OUTSIDE_MAY_ACT: bool = false;
+
 /// How long Esc twice is listened for after a program outside acted. The Dive lets go of the controls after each batch
 /// of theirs, and lume-comp hears nothing without a lease or a turn: pressed between two, it would stop neither.
 const HEARS_OUTSIDE_FOR: Duration = Duration::from_secs(60);
@@ -1346,7 +1358,7 @@ fn hold(shared: &Arc<Mutex<SharedState>>, mut client: DiveTurnClient, number: u6
 async fn listen_after_outside(shared: &Arc<Mutex<SharedState>>) {
     let (socket, number) = {
         let mut st = shared.lock().await;
-        if st.status.outside_shut || !st.config.enabled {
+        if !st.outside_may_act || st.status.outside_shut || !st.config.enabled {
             return;
         }
         let until = Instant::now() + st.hears_outside_for;
@@ -1554,10 +1566,16 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
         let outside = peer != Peer::Model && crate::peer::acts(&req);
         let epoch = {
             let st = shared.lock().await;
-            if outside && st.status.outside_shut {
+            let why = match peer {
+                _ if !outside => None,
+                Peer::Other if !st.outside_may_act => Some(("outside", crate::peer::NOT_FROM_OUTSIDE)),
+                _ if st.status.outside_shut => Some(("esc", crate::peer::OUTSIDE_SHUT)),
+                _ => None,
+            };
+            if let Some((short, why)) = why {
                 drop(st);
-                trace::emit("client.refused", json!({ "peer": format!("{peer:?}"), "why": "esc" }));
-                send_reply(&mut write_half, &DaemonReply::err(crate::peer::OUTSIDE_SHUT)).await?;
+                trace::emit("client.refused", json!({ "peer": format!("{peer:?}"), "why": short }));
+                send_reply(&mut write_half, &DaemonReply::err(why)).await?;
                 continue;
             }
             st.halt.load(Ordering::Acquire)
@@ -6297,6 +6315,8 @@ pub(crate) mod tests {
 
     mod esc_between;
 
+    mod outside;
+
     /// The sockets of compositors that press an Enter and never answer to it.
     static SILENT_ENTER: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
@@ -8941,6 +8961,7 @@ pub(crate) mod tests {
         {
             let mut st = shared.try_lock().unwrap();
             st.esc_mark = mark.clone();
+            st.outside_may_act = true;
             on_aborted(&mut st, 0, DiveAbortReason::DoubleEscape, None);
         }
         (shared, seen, mark)
@@ -9048,6 +9069,7 @@ pub(crate) mod tests {
     async fn a_batch_that_waits_when_esc_comes_does_not_go_after_it() {
         let (sock, seen) = fake_comp_showing("esc-waits", "ok", vec![Some(alone("1", "firefox", PLACE))]);
         let shared = acting(&sock);
+        shared.lock().await.outside_may_act = true;
         let gate = { Arc::clone(&shared.lock().await.lease_gate) };
         let held = gate.lock().await;
         let (mut lines, mut write) = connect_as(&shared, Peer::Other);
@@ -9560,6 +9582,7 @@ pub(crate) mod tests {
     async fn a_client_outside_a_turn_keeps_no_controls() {
         let (sock, seen) = fake_comp("outside", "ok");
         let shared = acting(&sock);
+        shared.lock().await.outside_may_act = true;
         let (client, server) = UnixStream::pair().unwrap();
         tokio::spawn(handle_client(server, Arc::clone(&shared)));
         let (read, mut write) = client.into_split();
@@ -9746,6 +9769,7 @@ pub(crate) mod tests {
     async fn a_client_that_goes_away_stops_what_it_asked_for() {
         let (sock, seen) = fake_comp("goes-away", "ok");
         let shared = acting(&sock);
+        shared.lock().await.outside_may_act = true;
         let (lines, mut write) = connect(&shared);
         send_line(&mut write, &slow_scroll()).await;
         until_sent(&seen, 5).await;
@@ -9777,6 +9801,7 @@ pub(crate) mod tests {
     async fn a_client_that_goes_away_with_the_lease_of_a_turn_ends_the_turn() {
         let (sock, seen) = fake_comp("away-in-turn", "ok");
         let shared = acting(&sock);
+        shared.lock().await.outside_may_act = true;
         shared.lock().await.config.claude_bin = Some(FakeCli::mute("away-in-turn").bin);
         let mut events = shared.lock().await.events_tx.subscribe();
         turn_that_waits(&shared).await;
@@ -10148,6 +10173,7 @@ pub(crate) mod tests {
     async fn too_much_at_once_while_esc_is_listened_for_turns_programs_outside_down() {
         let (sock, seen) = fake_comp_showing("turn-missed-all", "ok", vec![Some(shows_one())]);
         let shared = acting(&sock);
+        shared.lock().await.outside_may_act = true;
         let mut stream = watched(&shared, &sock).await;
         assert!(asks_as(&shared, Peer::Other, &a_key()).await.ok);
         assert!(shared.lock().await.ear.is_some());
@@ -10764,6 +10790,7 @@ pub(crate) mod tests {
         for client in [false, true] {
             let (sock, seen) = fake_comp("late-lease", "slow at first");
             let shared = acting(&sock);
+            shared.lock().await.outside_may_act = true;
             shared.lock().await.config.claude_bin = Some(FakeCli::mute("late-lease").bin);
             let (mut lines, mut write) = connect(&shared);
             if client {
@@ -10934,6 +10961,7 @@ pub(crate) mod tests {
     async fn a_window_action_from_outside_gives_the_controls_back() {
         let (sock, seen) = fake_comp("outside-window", "ok");
         let shared = acting(&sock);
+        shared.lock().await.outside_may_act = true;
         let (mut lines, mut write) = connect(&shared);
         send_line(&mut write, &focus_on("1")).await;
         assert!(answer(&mut lines).await.contains("\"ok\":true"));
@@ -10951,6 +10979,7 @@ pub(crate) mod tests {
     async fn an_app_opened_from_outside_stays_and_the_controls_do_not() {
         let (sock, seen) = fake_comp("outside-open", "ok");
         let shared = acting(&sock);
+        shared.lock().await.outside_may_act = true;
         let (open, pid) = an_app(&shared, "answered").await;
         let (mut lines, mut write) = connect(&shared);
         send_line(&mut write, &open).await;
@@ -10980,6 +11009,7 @@ pub(crate) mod tests {
     async fn a_client_that_goes_away_leaves_the_controls_of_the_turn() {
         let (sock, _seen) = fake_comp("outside-turn", "ok");
         let shared = acting(&sock);
+        shared.lock().await.outside_may_act = true;
         shared.lock().await.config.claude_bin = Some(FakeCli::mute("outside-turn").bin);
         let of_the_turn = turn_that_waits(&shared).await;
         let held = || async { shared.lock().await.lease.as_ref().map(DiveLeaseClient::lease_id) };
