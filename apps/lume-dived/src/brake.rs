@@ -19,7 +19,7 @@ use lume_wm::lume_comp::{DiveLeaseClient, LumeCompBackend};
 use lume_wm::{DiveInputOp, WmAction};
 use tokio::sync::Mutex;
 
-use crate::daemon::{DIVE_OFF, STOPPED, SharedState, end_without_controls, hands_off, input_target, is_allowed_window_action, may_be_shown, shows_a_terminal, task_gen};
+use crate::daemon::{DEAF, DIVE_OFF, STOPPED, SharedState, end_without_controls, hands_off, input_target, is_allowed_window_action, may_be_shown, shows_a_terminal, task_gen};
 use crate::glide::Halt;
 use crate::scene::Element;
 
@@ -79,6 +79,10 @@ impl Brake {
         // 2. It may act, and nobody stopped the task.
         if !st.may_act(epoch) {
             return Err(STOPPED.into());
+        }
+        // And Esc twice would be heard.
+        if st.deaf {
+            return Err(DEAF.into());
         }
         // 3. The window and its program.
         let target = window_of(&st, action)?;

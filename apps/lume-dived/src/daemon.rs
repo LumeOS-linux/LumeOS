@@ -159,6 +159,9 @@ pub(crate) struct SharedState {
     lent_to: Option<(u64, u64)>,
     /// The last turn that had a lease: it gets no other.
     leased_turn: Option<u64>,
+    /// lume-comp is not telling the daemon anything: Esc twice would not be heard. So from the start of
+    /// the daemon, and whenever the connection is lost, until the first word on the next one.
+    pub(crate) deaf: bool,
     /// Why the turn that runs was stopped, as the user reads it.
     stopped_by: Option<&'static str>,
     /// The newest lease so far, and the newest that was over for good when the turn began: what is
@@ -222,6 +225,7 @@ impl SharedState {
             stops: 0,
             holders: 0,
             lent_to: None,
+            deaf: true,
             leased_turn: None,
             stopped_by: None,
             newest_lease: 0,
@@ -488,7 +492,12 @@ fn spawn_compositor_watcher(shared: Arc<Mutex<SharedState>>, socket: std::path::
     tokio::spawn(async move {
         let mut rx = subscribe_dive_events_at(socket);
         loop {
-            match rx.recv().await {
+            let news = rx.recv().await;
+            if let Ok(DiveStreamEvent::State(_) | DiveStreamEvent::Lease(_) | DiveStreamEvent::Aborted { .. }) = news {
+                // Whatever was left of the connection before came ahead of its end.
+                shared.lock().await.deaf = false;
+            }
+            match news {
                 Ok(DiveStreamEvent::State(wm)) => {
                     // Every frame of a moving window sends a state: the clients hear only of a change.
                     let mut st = shared.lock().await;
@@ -517,9 +526,10 @@ fn spawn_compositor_watcher(shared: Arc<Mutex<SharedState>>, socket: std::path::
 }
 
 /// lume-comp went away, or said more than the daemon heard: Esc twice may be in what was missed. Whoever
-/// has the controls ends here, for the lease may be gone too.
+/// has the controls, or is about to, ends here, and nobody begins until lume-comp speaks again.
 fn unheard(st: &mut SharedState) {
-    if st.lease.is_some() || st.lent().is_some() {
+    st.deaf = true;
+    if st.turn_open || st.lease.is_some() || st.lent().is_some() {
         st.lose_control();
         st.set_lease_active(false);
     }
@@ -530,6 +540,8 @@ const ESCAPED: &str = "Parei: você apertou Esc duas vezes.";
 const LOCKED: &str = "Parei: a tela foi bloqueada.";
 const ASKED: &str = "Parei, como você pediu.";
 const LOST: &str = "Parei: perdi o controle da tela.";
+/// Asked for something while nobody would hear Esc.
+pub(crate) const DEAF: &str = "Perdi o contato com a tela. Tente de novo em alguns segundos.";
 const HIDDEN: &str = "Parei: você fechou o Dive.";
 const TURNED_OFF: &str = "Parei: o Dive foi desligado.";
 const LOOKS_ONLY: &str = "Parei: agora o Dive só olha.";
@@ -775,7 +787,47 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
     Ok(())
 }
 
+/// Whether the request begins work of the Dive, or looks at the screen for it.
+fn begins_work(req: &ClientRequest, listening: bool) -> bool {
+    match req {
+        ClientRequest::Prompt { .. }
+        | ClientRequest::VoiceStart
+        | ClientRequest::McpContext { .. }
+        | ClientRequest::McpCapture { .. }
+        | ClientRequest::McpSteps { .. }
+        | ClientRequest::McpWindowAction { .. }
+        | ClientRequest::McpOpen { .. } => true,
+        ClientRequest::VoiceToggle => !listening,
+        ClientRequest::Subscribe
+        | ClientRequest::GetStatus
+        | ClientRequest::GetConfig
+        | ClientRequest::UpdateConfig { .. }
+        | ClientRequest::SetMode { .. }
+        | ClientRequest::SetEngine { .. }
+        | ClientRequest::VoiceStop
+        | ClientRequest::SetVoiceReply { .. }
+        | ClientRequest::HudToggle
+        | ClientRequest::HudShow
+        | ClientRequest::HudSettings
+        | ClientRequest::HudHide
+        | ClientRequest::Stop
+        | ClientRequest::OverlayAdd { .. }
+        | ClientRequest::OverlayClear => false,
+    }
+}
+
 async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
+    {
+        let st = shared.lock().await;
+        if st.deaf && begins_work(&req, st.status.voice_listening) {
+            trace::emit("request.deaf", json!({ "op": serde_json::to_value(&req).map(|v| v["op"].clone()).unwrap_or_default() }));
+            if matches!(req, ClientRequest::Prompt { .. }) && !st.turn_open {
+                // The HUD shows how a prompt ended, and not what it was answered.
+                let _ = st.events_tx.send(DaemonEvent::TurnFinished { ok: false, summary: DEAF.into() });
+            }
+            return DaemonReply::err(DEAF);
+        }
+    }
     match req {
         ClientRequest::Subscribe => DaemonReply::ok(),
         ClientRequest::GetStatus => {
@@ -3192,6 +3244,7 @@ pub(crate) mod tests {
         st.comp = LumeCompBackend::with_socket(socket);
         st.status.mode = DiveMode::Act;
         st.config.enabled = true;
+        st.deaf = false;
         // a focused window, which keys need (R2-B6b)
         st.wm_state = WmState {
             windows: vec![window("1", "firefox", (0, 0, 800, 600), true)],
@@ -4148,6 +4201,8 @@ pub(crate) mod tests {
         shared.lock().await.config.claude_bin = Some(FakeCli::mute("went-away").bin);
         let mut events = shared.lock().await.events_tx.subscribe();
         for (round, lent) in [(1, false), (2, true)] {
+            // it spoke again
+            shared.lock().await.deaf = false;
             turn_that_waits(&shared).await;
             let epoch = shared.lock().await.turn_gen;
             let held = if lent { Some(in_task(epoch, take_lease(&shared)).await.unwrap()) } else { None };
@@ -4197,6 +4252,129 @@ pub(crate) mod tests {
         drop(stream);
         let end = tokio::time::timeout(Duration::from_secs(5), finished(&mut events)).await;
         assert_eq!(end.expect("it ends"), (false, LOST.to_string()));
+    }
+
+    #[tokio::test]
+    async fn nothing_begins_while_nobody_would_hear_esc() {
+        let (sock, seen) = fake_comp("deaf", "ok");
+        let shared = acting(&sock);
+        let claude = FakeCli::new("deaf");
+        {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.deaf = true;
+        }
+        let mut events = shared.lock().await.events_tx.subscribe();
+        let prompt = |text: &str, mode| ClientRequest::Prompt { text: text.into(), mode, engine: None };
+        let key = vec![json!({ "type": "key_combo", "keys": ["Tab"] })];
+        for ask in [
+            prompt("compara os dois projetos", None),
+            prompt("rola pra baixo", None),
+            prompt("o que tem na tela?", Some(DiveMode::Guide)),
+            ClientRequest::VoiceStart,
+            ClientRequest::VoiceToggle,
+            ClientRequest::McpContext { include_a11y: false },
+            ClientRequest::McpCapture { window_id: None, max_dim: None },
+            ClientRequest::McpSteps { steps: key, reason: None, coord_space: None },
+            ClientRequest::McpWindowAction { action: lume_wm::WmAction::FocusWindow { id: "1".into() } },
+            ClientRequest::McpOpen { url: None, app: Some("firefox".into()), args: vec![] },
+        ] {
+            let began = Instant::now();
+            let reply = dispatch_request(ask.clone(), &shared).await;
+            assert_eq!((reply.ok, reply.error.as_deref()), (false, Some(DEAF)), "{ask:?}");
+            assert!(began.elapsed() < Duration::from_millis(50), "{ask:?}: at once");
+            if matches!(ask, ClientRequest::Prompt { .. }) {
+                assert_eq!(finished(&mut events).await, (false, DEAF.to_string()), "the HUD says it");
+            }
+        }
+        // by any other way: the door itself
+        let action = Action::Input(&[]);
+        assert_eq!(Brake::admit(&shared, &action).await.map(|_| ()), Err(DEAF.into()));
+        assert!(seen.lock().unwrap().is_empty() && claude.count() == 0, "no lease, no model, not even a question");
+        // and stopping, or closing the HUD, works as ever
+        for ask in [ClientRequest::Stop, ClientRequest::HudHide, ClientRequest::GetStatus] {
+            assert!(dispatch_request(ask, &shared).await.ok);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_daemon_hears_from_the_first_word_of_the_lume_comp_of_now() {
+        async fn until(shared: &Arc<Mutex<SharedState>>, deaf: bool, what: &str) {
+            let waits = async {
+                while shared.lock().await.deaf != deaf {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), waits).await.expect(what);
+        }
+        let (sock, _seen) = fake_comp("hears", "ok");
+        let shared = acting(&sock);
+        {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(FakeCli::mute("hears").bin);
+            // as the daemon begins
+            st.deaf = SharedState::new(DiveConfig::default(), st.events_tx.clone()).deaf;
+            assert!(st.deaf);
+        }
+        let news = sock.with_file_name("news.sock");
+        let _ = fs::remove_file(&news);
+        // the daemon is up before lume-comp
+        spawn_compositor_watcher(Arc::clone(&shared), news.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(shared.lock().await.deaf);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        for round in 1..=2 {
+            let listener = UnixListener::bind(&news).unwrap();
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.expect("it asks again").unwrap();
+            let (read, mut write) = stream.into_split();
+            let asked = BufReader::new(read).lines().next_line().await.unwrap().unwrap();
+            assert!(asked.contains("subscribe"));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(shared.lock().await.deaf, "{round}: connected is not yet heard");
+            // lume-comp answers with where everything is, once, also when nothing moves
+            write.write_all(format!("{}\n", json!({ "event": "state", "state": WmState::default() })).as_bytes()).await.unwrap();
+            until(&shared, false, "the first word").await;
+            shared.lock().await.wm_state = shows_one();
+            // it goes away in the middle of a turn: that one ends, and not only the next
+            turn_that_waits(&shared).await;
+            drop((write, listener));
+            let _ = fs::remove_file(&news);
+            until(&shared, true, "the end is noticed").await;
+            assert_eq!(finished(&mut events).await, (false, LOST.to_string()), "{round}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_without_a_lease_yet_ends_too_when_lume_comp_goes_away() {
+        let (sock, seen) = fake_comp("deaf-early", "slow at first");
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("deaf-early").bin);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        for mode in [None, Some(DiveMode::Guide)] {
+            shared.lock().await.deaf = false;
+            assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), mode, None).await.ok);
+            if mode.is_none() {
+                let asked = async {
+                    while acquired(&seen) == 0 {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(5), asked).await.expect("it asks for a lease");
+            }
+            assert!(shared.lock().await.lease.is_none());
+            unheard(&mut *shared.lock().await);
+            let end = tokio::time::timeout(Duration::from_secs(2), finished(&mut events)).await;
+            assert_eq!(end.expect("it ends"), (false, LOST.to_string()), "{mode:?}");
+            assert!(shared.lock().await.lease.is_none());
+        }
+    }
+
+    fn shows_one() -> WmState {
+        WmState {
+            windows: vec![window("1", "firefox", (0, 0, 800, 600), true)],
+            focused_window: Some("1".into()),
+            ..WmState::default()
+        }
     }
 
     #[tokio::test]
