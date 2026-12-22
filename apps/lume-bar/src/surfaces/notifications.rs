@@ -948,7 +948,7 @@ impl NotificationCenter {
         )
         .and_shadow(look.glass.map_or(Shadow::default(), |g| g.contact[1]))
         .lens(look.glass.map(|g| g.tone))
-                .edge(look.glass.map_or(lume_ui::relief::Edge::Widget, |g| g.card_edge))
+        .edge(look.glass.map_or(lume_ui::relief::Edge::Widget, |g| g.card_edge))
         .into()
     }
 }
