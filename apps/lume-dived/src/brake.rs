@@ -17,10 +17,11 @@ use std::time::{Duration, Instant};
 
 use lume_dive_core::safety::is_window_blocked;
 use lume_wm::lume_comp::{DiveFailure, DiveLeaseClient, LumeCompBackend, classify_dive_error};
-use lume_wm::{DiveInputOp, WmAction};
+use lume_wm::{DiveInputOp, WmAction, WmState, WmWindow};
 use serde_json::json;
 use tokio::sync::Mutex;
 
+use crate::actions::{MENU_OPEN, MENU_STAYED, lists_a_menu};
 use crate::daemon::{
     ask_what_opened, Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, LOOK_AGAIN, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
     first_point, hands_off, in_front, input_lands, is_allowed_window_action, left_alone, may_be_shown, only_scrolls, shifted, shows_a_terminal, task_gen,
@@ -33,6 +34,37 @@ use crate::trace;
 
 /// How long `lume-comp` has to say which windows there are. Without an answer nothing goes out.
 const WINDOWS_WITHIN: Duration = Duration::from_secs(1);
+
+/// How long an open menu has to go after an Escape. A click that comes sooner is taken by the menu, and lume-comp says
+/// that all went well. Without a menu nobody waits.
+pub(crate) const MENU_GONE_WITHIN: Duration = Duration::from_millis(300);
+
+/// What became of the menu that the last Escape went to, as lume-comp tells it. An Escape that found none is none of
+/// these: the menu that opens after it is somebody else's doing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Escaped {
+    /// Something else went out since, the menu is gone, or another request began.
+    #[default]
+    No,
+    /// It went out just now.
+    Just,
+    /// A menu is still open. Only another Escape goes out until none is: lume-comp does not say where the menu is, so
+    /// nobody knows of a click that it is on it.
+    Stayed,
+}
+
+/// Whether a window whose menu has the keyboard, and whose app lists no menu, gets a click, a key or a text
+/// (`false`: it does, and the trace says that a menu had the keyboard). Off until the menus are measured, and only if a
+/// wrong click goes unnoticed without it: in Qt the list of suggestions under a field has the keyboard too, and the Dive
+/// would stop in the middle of a text. Off, the app is not asked for its menus either, for that takes up to 300 ms at
+/// each click, key or text. No setting and no request turns it on.
+pub(crate) const POPUP_RULE: bool = false;
+
+#[cfg(test)]
+thread_local! {
+    /// What the trace was told of the menus: whether one has the keyboard, and what went to its window.
+    pub(crate) static MENUS_TOLD: std::cell::RefCell<Vec<(Option<bool>, Option<&'static str>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// What is about to be done.
 #[derive(Debug)]
@@ -78,6 +110,25 @@ pub(crate) struct Admitted {
     pub(crate) brake: Brake,
     /// The input, with its points where the window is now.
     pub(crate) ops: Vec<DiveInputOp>,
+    /// It is an Escape for an open menu.
+    pub(crate) closes_menu: bool,
+}
+
+/// The window whose menu has the keyboard. No window has it then, so only `popup_window` says where a key goes; a
+/// lume-comp that does not tell, and a menu that leaves the keyboard to its window (Chrome), give none.
+pub(crate) fn menu_owner(wm: &WmState) -> Option<&WmWindow> {
+    let of = wm.popup_window.as_ref()?.as_ref()?;
+    if in_front(wm).is_some() { None } else { wm.windows.iter().find(|w| w.id == *of) }
+}
+
+/// Why what is for the window `id` stays in while a menu has the keyboard.
+pub(crate) fn held_by_a_menu(st: &mut SharedState, id: Option<&str>) -> Option<&'static str> {
+    let owner = menu_owner(&st.wm_state)?.id.clone();
+    Some(match st.escaped {
+        _ if Some(owner.as_str()) != id => st.meets_menu_of(&owner),
+        Escaped::No => MENU_OPEN,
+        Escaped::Just | Escaped::Stayed => MENU_STAYED,
+    })
 }
 
 impl Brake {
@@ -106,6 +157,8 @@ impl Brake {
             return brake.decide(&mut *shared.lock().await, action, &[]);
         }
         let mut asked = Instant::now();
+        // Since when a menu is waited for that an Escape is to close.
+        let mut closing: Option<Instant> = None;
         loop {
             let (comp, news) = {
                 let st = shared.lock().await;
@@ -130,6 +183,8 @@ impl Brake {
                 continue;
             }
             let windows = now.windows.len();
+            // `null`: this lume-comp does not tell.
+            let menu = now.popup_window.as_ref().map(Option::is_some);
             update_wm_state(&mut st, now);
             ask_what_opened(shared, &mut st);
             // Whether the user went to another window is known a moment later, and then this may go on or it is over.
@@ -139,17 +194,73 @@ impl Brake {
                 asked = Instant::now();
                 continue;
             }
+            if st.escaped != Escaped::No
+                && let Action::Input { ops, only } = action
+                && !escapes(ops)
+                && may_go(&st, epoch).is_ok()
+            {
+                // Only as lume-comp tells it. One that does not tell, and the menus of Chrome, are left to the list of
+                // the app (`left_menu` in `steps_now`), which has looked by now where there was one to look at.
+                let open = st.wm_state.popup_window.clone().flatten();
+                let since = *closing.get_or_insert_with(Instant::now);
+                let why = |st: &mut SharedState, of: &String| if *of == only.id { MENU_STAYED } else { st.meets_menu_of(of) };
+                match open {
+                    Some(of) if st.escaped == Escaped::Stayed => return Err(why(&mut st, &of).into()),
+                    Some(_) if since.elapsed() < MENU_GONE_WITHIN => {
+                        drop(st);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        asked = Instant::now();
+                        continue;
+                    }
+                    Some(of) => {
+                        trace::emit("escape.waited", json!({ "ms": since.elapsed().as_millis() as u64, "gone": false }));
+                        // Whatever is sent now goes into that menu, and lume-comp says that all went well.
+                        st.escaped = Escaped::Stayed;
+                        return Err(why(&mut st, &of).into());
+                    }
+                    // The menu is gone before its window has the keyboard back.
+                    None if st.wm_state.popup_window.is_some() && in_front(&st.wm_state).is_none() && since.elapsed() < MENU_GONE_WITHIN => {
+                        drop(st);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        asked = Instant::now();
+                        continue;
+                    }
+                    None => {
+                        if since.elapsed() >= Duration::from_millis(10) {
+                            trace::emit("escape.waited", json!({ "ms": since.elapsed().as_millis() as u64, "gone": true }));
+                        }
+                        st.escaped = Escaped::No;
+                    }
+                }
+            }
             let (took, misses) = (asked.elapsed(), st.misses);
             // The programs that would get a click or a key, `None` when nothing goes out anyway.
             let programs = may_go(&st, epoch).ok().and_then(|()| window_of(&st, action).ok()).map(|(_, programs)| programs);
+            let under = programs.as_ref().and_then(|_| under_a_popup(&st, action));
+            let into = under.and_then(|_| kind_of(action));
+            let popup = under.filter(|_| st.popup_rule).map(|w| (w.clone(), st.wm_state.clone(), st.scene_client.clone()));
             let decided = match &programs {
-                Some(programs) if !programs.is_empty() => None,
+                Some(programs) if !programs.is_empty() || popup.is_some() => None,
                 _ => Some(brake.decide(&mut st, action, &[])),
             };
             drop(st);
-            trace::emit("windows.read", json!({ "us": took.as_micros() as u64, "windows": windows }));
+            trace::emit("windows.read", json!({ "us": took.as_micros() as u64, "windows": windows, "popup": menu, "into_popup": into }));
+            #[cfg(test)]
+            MENUS_TOLD.with_borrow_mut(|all| all.push((menu, into)));
             if let Some(decided) = decided {
                 return decided;
+            }
+            if let Some((window, wm, client)) = popup {
+                // Asked with the state free, as the files of the programs are.
+                let lists = tokio::select! {
+                    biased;
+                    () = brake.pulled() => return Err(STOPPED.into()),
+                    lists = lists_a_menu(&client, &window, &wm) => lists,
+                };
+                if lists != Some(true) {
+                    trace::emit("popup.refused", json!({ "told": lists.is_some(), "into_popup": into }));
+                    return Err(MENU_OPEN.into());
+                }
             }
             // Their open files are read with the state free, and 3 refuses any other program. What is heard
             // meanwhile is newer than what was read.
@@ -210,7 +321,8 @@ impl Brake {
             Action::Window(_) | Action::Shortcut(_) => st.acts(Brings::Any),
             Action::Open => st.acts(Brings::Opened { bin: String::new(), site: None }),
         }
-        Ok(Admitted { brake: self.clone(), ops })
+        let closes_menu = escapes(&ops) && menu_owner(&st.wm_state).is_some();
+        Ok(Admitted { brake: self.clone(), ops, closes_menu })
     }
 
     /// Call it right before the action, with nothing to wait for in between.
@@ -290,6 +402,36 @@ fn may_go(st: &SharedState, epoch: u64) -> Result<(), String> {
     if st.deaf { Err(DEAF.into()) } else { Ok(()) }
 }
 
+/// The window of `action` when a menu of it has the keyboard, for what the menu would take: a click, a key or a text.
+/// Escape alone only closes it.
+fn under_a_popup<'a>(st: &'a SharedState, action: &Action<'_>) -> Option<&'a WmWindow> {
+    let Action::Input { ops, only } = action else { return None };
+    // As in the snapshot that was asked for right before. A lume-comp that does not tell leaves it to the list of the app.
+    if st.wm_state.popup_window.as_ref().and_then(Option::as_ref) != Some(&only.id) || kind_of(action).is_none() {
+        return None;
+    }
+    if escapes(ops) {
+        return None;
+    }
+    st.wm_state.windows.iter().find(|w| w.id == only.id)
+}
+
+/// Whether `ops` are an Escape and nothing else.
+pub(crate) fn escapes(ops: &[DiveInputOp]) -> bool {
+    matches!(ops, [DiveInputOp::KeyCombo { keys }] if matches!(&keys[..], [key] if ["esc", "escape"].contains(&key.trim().to_lowercase().as_str())))
+}
+
+/// The first thing in `action` that a menu would take.
+fn kind_of(action: &Action<'_>) -> Option<&'static str> {
+    let Action::Input { ops, .. } = action else { return None };
+    ops.iter().find_map(|op| match op {
+        DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => Some("click"),
+        DiveInputOp::KeySym { .. } | DiveInputOp::KeyCombo { .. } => Some("key"),
+        DiveInputOp::TypeText { .. } => Some("text"),
+        DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. } => None,
+    })
+}
+
 /// The input of `action`, with its points where its window is now, and the programs that would get a click, a key
 /// or the keyboard of it; or why the Dive leaves that window alone.
 fn window_of(st: &SharedState, action: &Action<'_>) -> Result<(Vec<DiveInputOp>, BTreeSet<u32>), String> {
@@ -299,8 +441,10 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<(Vec<DiveInputOp>,
             if first_point(ops).is_some() && only.outdated(st) {
                 return Err(PICTURE_OLD.into());
             }
+            // An Escape for its menu, which has the keyboard now.
+            let closes_menu = escapes(ops) && menu_owner(&st.wm_state).is_some_and(|w| w.id == only.id);
             // Before the reasons of the window that is there now, which may name its app.
-            let ops = shifted(ops, only.moved(&st.wm_state)?);
+            let ops = if closes_menu { ops.to_vec() } else { shifted(ops, only.moved(&st.wm_state)?) };
             let (target, mut programs) = input_lands(&st.wm_state, &st.config, &ops)?;
             // A menu of the window in front may go over its edge, on another window. Whether it is one is for
             // lume-comp to say, which takes a point outside only on a popup of the window.

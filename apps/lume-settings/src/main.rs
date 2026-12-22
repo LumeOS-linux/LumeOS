@@ -1297,16 +1297,11 @@ impl Application for App {
         if let Some(pop) = &self.select_popup
             && pop.id == id
         {
-            let shell_opacity = self.ctx.store.f64("shell_opacity", 1.0).clamp(0.5, 1.0) as f32;
+            let shell_opacity = self.ctx.store.f64("shell_opacity", f64::from(lume_ui::tokens::shell::OPACITY)).clamp(0.5, 1.0) as f32;
             let blur_enabled = self.ctx.store.bool("blur_enabled", false);
             // The popups' material, only where lume-comp has it (B3 of R-F70).
-            let popup_opacity = self
-                .ctx
-                .store
-                .get(lume_ui::palette::POPUP_TRANSPARENCY_KEY)
-                .and_then(serde_json::Value::as_f64)
-                .map(|o| (o as f32).clamp(lume_ui::palette::POPUP_OPACITY_MIN, 1.0))
-                .filter(|_| blur_enabled && lume_ui::tone::material_confirmed());
+            let popup_opacity =
+                lume_ui::tone::popup_opacity(self.ctx.store.get(lume_ui::palette::POPUP_TRANSPARENCY_KEY), blur_enabled);
             return select::popup_view(
                 pop,
                 &self.ctx.look,

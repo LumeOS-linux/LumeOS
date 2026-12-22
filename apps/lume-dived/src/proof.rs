@@ -84,12 +84,14 @@ pub struct Act {
     /// by the page, so it goes in through [`of_the_page`], and it goes to that model only: not to the
     /// user, and not to the trace.
     pub target: Option<String>,
+    /// It is the press that a menu opened after.
+    opened_a_menu: bool,
 }
 
 impl Act {
     pub fn new(kind: Kind, what: String, fate: Option<Fate>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), kind, what, fate, why: None, target: None }
+        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), kind, what, fate, why: None, target: None, opened_a_menu: false }
     }
 
     /// What it was, as the last thing before the request broke off, and whether that is certain.
@@ -245,6 +247,25 @@ impl Proof {
         }
     }
 
+    /// A menu came up after the last press.
+    pub fn opened_a_menu(&mut self) {
+        if let Some(act) = self.acts.iter_mut().rfind(|act| act.kind.presses() && act.fate != Some(Fate::Nothing)) {
+            act.opened_a_menu = true;
+        }
+    }
+
+    /// What was done but to open a menu, told as in [`Proof::line`], and whether all of that was seen to work. A scroll
+    /// that nobody saw is no doubt.
+    pub fn beside_the_menu(&self) -> (Option<String>, bool) {
+        let other = |act: &Act| !act.opened_a_menu;
+        let sure = |act: &Act| match act.fate {
+            Some(Fate::Seen | Fate::Nothing) => true,
+            Some(Fate::Ran) => matches!(act.kind, Kind::Hover | Kind::Scroll),
+            _ => false,
+        };
+        (self.line_of(other), self.acts.iter().filter(|act| other(act)).all(sure))
+    }
+
     pub fn acts(&self) -> &[Act] {
         &self.acts
     }
@@ -328,8 +349,12 @@ impl Proof {
     /// What was done, for the user to read under an answer of the model. What was seen to work comes
     /// first. `None` when nothing went out.
     pub fn line(&self) -> Option<String> {
+        self.line_of(|_| true)
+    }
+
+    fn line_of(&self, told: fn(&Act) -> bool) -> Option<String> {
         let list = |wanted: fn(Option<Fate>) -> bool| {
-            let mut all: Vec<&str> = self.acts.iter().filter(|act| wanted(act.fate)).map(|act| act.what.as_str()).collect();
+            let mut all: Vec<&str> = self.acts.iter().filter(|act| told(act) && wanted(act.fate)).map(|act| act.what.as_str()).collect();
             all.dedup();
             let skipped = all.len().saturating_sub(6);
             let list = all[skipped..].join("; ");
@@ -396,7 +421,7 @@ pub fn acts(request: &ClientRequest) -> bool {
 /// about how it was tried is closed, and it holds the fixed beginnings of what the Dive writes. A
 /// reason nobody put here is a rule.
 pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
-    const ABOUT_THE_WAY: [&str; 44] = [
+    const ABOUT_THE_WAY: [&str; 45] = [
         // the step as the model wrote it
         "ops must have ",
         "click needs ",
@@ -439,9 +464,10 @@ pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
         "the windows are not the ones of the picture",
         "the window changed its size since",
         "the click was done, but another window came in front",
+        "the pointer was over something else than the window of this step",
         // a menu that is open: the point of the entry is another way
         "the click opened a menu, and what comes next",
-        "a menu is open over the window",
+        "a menu or a list is open over the window",
         "the open menu has more than one entry with that name",
         "a step of this plan already ran for this request",
         "NOT done: ",

@@ -1372,15 +1372,6 @@ impl Application for Bar {
                 // lume-comp came or went: it tells every tone again.
                 surfaces::tone::forget_all();
                 surfaces::tone::confirm(has);
-                // The material is on by default (F70), only where lume-comp has
-                // it (B3 of R-F70): the approved opacity is written once where
-                // settings.json has none yet; never under another compositor.
-                if has {
-                    use lume_shell_core::popup_glass::{TRANSPARENCY_DEFAULT, TRANSPARENCY_KEY, seed};
-                    if seed(&lume_settings_core::store::default_path()) {
-                        log::info!("lume-bar: popup material on ({TRANSPARENCY_KEY} = {TRANSPARENCY_DEFAULT})");
-                    }
-                }
                 let again = self.ask_lens_tones_again();
                 return Task::batch([again, self.update(Message::Look(read_look()))]);
             }

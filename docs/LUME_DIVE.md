@@ -176,7 +176,14 @@ The model that decides never points: asked for coordinates, a realtime voice mod
 - If the canceller is missing or not working, the microphone stays muted during replies.
 - "Para", "pode parar", "espera" and the like stop what is moving, cancel the answer and refuse any tool the model still asks for, until the user talks again.
 
-**Which apps publish a tree:** Firefox and GTK/Qt/libcosmic apps once `org.a11y.Status IsEnabled` is on (the daemon sets it for the session; apps already open need a restart). Chrome and Electron apps need `--force-renderer-accessibility=basic`. Use `basic`, not the full mode: both publish the same elements, but on a deliberately heavy page the full mode dropped Chrome from 60 to 25 frames per second and `basic` to 44 (no measurable cost on an ordinary page). Everything else uses the visual specialist.
+**Which apps publish a tree:** Firefox and GTK/Qt/libcosmic apps once `org.a11y.Status IsEnabled` is on (the daemon sets it; apps already open need a restart). Chrome and Electron apps need `--force-renderer-accessibility=basic`. Use `basic`, not the full mode: both publish the same elements, but on a deliberately heavy page the full mode dropped Chrome from 60 to 25 frames per second and `basic` to 44 (no measurable cost on an ordinary page). Everything else uses the visual specialist.
+
+**Accessibility stays on after the Dive.** `at-spi-bus-launcher` also writes it into `org.gnome.desktop.interface toolkit-accessibility`, so neither turning the Dive off nor signing out takes that setting back; a new session comes up without telling the apps, until something turns it on again. While it is on, every program of the account can read what the windows describe. When the user clicks Turn on, the daemon writes down what it was like before it changes anything (`dive-accessibility.json`, beside `dive.json`). At a login with the Dive on it turns accessibility on first and reads nothing, for an app that opens with the session asks once only; with no note from before, it then says once that it cannot tell what it was like and will not offer to take it back. Turned off, the Dive offers to take it back, and never does so by itself. A note is made too when accessibility was already on, and then nothing is offered (somebody else may need it). Nor is it while the screen reader is on, or when nobody can tell whether it is. Once all of it is seen to be off, the note goes. Turned off and on again by hand between two looks of the Dive, it still counts as the Dive's own. A Dive that was on already when it was updated turns accessibility on without the notice of the button. A Dive older than this left no such note, so there it looks as if it had always been on. By hand:
+
+```sh
+gsettings set org.gnome.desktop.interface toolkit-accessibility false
+busctl --user set-property org.a11y.Bus /org/a11y/bus org.a11y.Status IsEnabled b false
+```
 
 ---
 
