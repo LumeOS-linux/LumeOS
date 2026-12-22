@@ -436,11 +436,26 @@ _polkit_own="$(command -v lume-polkit-agent 2>/dev/null || true)"
 # exits first, does not get there in time, or exits later, <fallback> takes
 # its place (exec, keeping this process's parent-death signal).
 _polkit_supervise() {
-    local own=$1 fallback=$2 ready=$3 sp=$4 ticks=$5 pid i rc
+    local own=$1 fallback=$2 ready=$3 sp=$4 ticks=$5 pid i rc sock
+    sock=${WAYLAND_DISPLAY:-wayland-0}
+    [[ $sock == /* ]] || sock=${XDG_RUNTIME_DIR:-}/$sock
     _fall() {
+        # Without the compositor's socket the session is ending (the agent
+        # lost its display): no other agent then.
+        if [[ ! -S $sock ]]; then
+            echo "lume-session: lume-polkit-agent $1; the session is ending" >&2
+            exit 0
+        fi
         echo "lume-session: lume-polkit-agent $1; starting ${fallback:-no other agent}" >&2
         [[ -n "$fallback" ]] && exec "$fallback"
         exit 1
+    }
+    # TERM, and KILL if it is still there 2 s later.
+    _stop() {
+        kill "$pid" 2>/dev/null
+        for (( i = 0; i < 20; i++ )); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        kill -KILL "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
     }
     rm -f "$ready" 2>/dev/null || true
     if [[ -n "$sp" ]]; then "$sp" --pdeathsig=TERM -- "$own" & else "$own" & fi
@@ -455,7 +470,7 @@ _polkit_supervise() {
         sleep 0.1
     done
     if [[ "$(cat "$ready" 2>/dev/null)" != "$pid" ]]; then
-        kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        _stop
         _fall "did not register in time"
     fi
     wait "$pid"; rc=$?

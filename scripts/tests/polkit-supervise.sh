@@ -15,11 +15,15 @@ src=$(sed -n '/^_polkit_supervise() {/,/^}/p' "$here/lume-session-comp")
 fake() { printf '#!/usr/bin/env bash\n%s\n' "$2" > "$t/$1"; chmod +x "$t/$1"; }
 fake fallback 'echo $$ > "$T/fallback.ran"; exec sleep 30'
 
+# The compositor's socket: the session is alive while it is there.
+socket() { python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$1"; }
+socket "$t/wl"
+
 pass=0
 P=
 run() { # run <name> <ticks> [fallback]: the supervisor in the background, its pid in $P
     rm -f "$t/fallback.ran" "$t/ready"
-    T=$t "${BASH:-bash}" -c "$src; _polkit_supervise \"\$@\"" _ "$t/$1" "${3-$t/fallback}" "$t/ready" "" "$2" \
+    T=$t WAYLAND_DISPLAY=${W:-$t/wl} "${BASH:-bash}" -c "$src; _polkit_supervise \"\$@\"" _ "$t/$1" "${3-$t/fallback}" "$t/ready" "" "$2" \
         >"$t/$1.log" 2>&1 &
     P=$!
 }
@@ -83,5 +87,24 @@ ok "ending the session stops the agent without a fallback"
 run dies 30 ""; p=$P
 wait "$p" && { echo "FAIL 7: status 0"; exit 1; } || true
 ok "without a fallback it says so"
+
+# 8. Never registers and ignores TERM: killed for good, fallback.
+fake stubborn 'trap "" TERM; echo $$ > "$T/stubborn.pid"; while :; do sleep 0.2; done'
+run stubborn 5; p=$P
+until_file "$t/fallback.ran" 60 || { echo "FAIL 8: no fallback"; cat "$t/stubborn.log"; exit 1; }
+sp=$(cat "$t/stubborn.pid")
+! kill -0 "$sp" 2>/dev/null || { echo "FAIL 8: the stubborn agent still runs"; exit 1; }
+stop "$p"
+ok "an agent that ignores TERM is killed and replaced"
+
+# 9. The session ends (the compositor's socket goes, the agent with it): no fallback.
+socket "$t/wl2"
+fake ending 'echo $$ > "$T/ready"; sleep 0.5; rm -f "$T/wl2"; exit 1'
+W=$t/wl2 run ending 30; p=$P
+rc=0; wait "$p" || rc=$?
+[[ ! -e $t/fallback.ran ]] || { echo "FAIL 9: fallback at logout"; cat "$t/ending.log"; exit 1; }
+grep -q 'the session is ending' "$t/ending.log" || { echo "FAIL 9: log"; cat "$t/ending.log"; exit 1; }
+(( rc == 0 )) || { echo "FAIL 9: status $rc"; exit 1; }
+ok "at logout no fallback starts"
 
 echo "polkit-supervise: $pass passed"
