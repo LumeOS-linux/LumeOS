@@ -4130,6 +4130,18 @@ mod tests {
                     let (report, _) = tokio::join!(clicks(&shared, "Excluir"), user(&mut hud, vec![(true, away)]));
                     assert_eq!((report.error, desk.lock().unwrap().front), (None, "1"));
                     assert_eq!(desk.lock().unwrap().acted, ["clicked Excluir"]);
+
+                    // one that comes after the answer was not there to be asked about
+                    new_request(&shared).await;
+                    let user = async {
+                        let asked = user(&mut hud, vec![(true, nothing())]).await;
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        desk.lock().unwrap().front = "2";
+                        asked
+                    };
+                    let (report, _) = tokio::join!(clicks(&shared, "Excluir"), user);
+                    assert_eq!((report.error.as_deref(), desk.lock().unwrap().front), (Some(confirm::CHANGED), "2"));
+                    assert_eq!(desk.lock().unwrap().acted.len(), 1);
                 });
             }
 

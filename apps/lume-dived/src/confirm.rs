@@ -34,7 +34,7 @@ use crate::trace;
 const TTL: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// A click that was already on its way when the question came up is no answer. The HUD waits longer.
 const TOO_SOON: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 500 });
-/// Looks, [`CHECK_EVERY`] apart, for the window to be in front by itself.
+/// Looks, [`CHECK_EVERY`] apart, for the window to be in front.
 const WINDOW_COMES_BACK: usize = 6;
 const CHECK_EVERY: Duration = Duration::from_millis(50);
 /// Time for the question to leave the screen before the action.
@@ -450,12 +450,13 @@ where
                 // What stands around it may be all that changed, and the same words again would not tell.
                 now.alike = true;
             }
-            yes = Some(ask(shared, &now).await?);
+            let (said, front) = ask(shared, &now).await?;
+            yes = Some(said);
             questions += 1;
             tokio::time::sleep(QUESTION_LEAVES).await;
             // A window that closes needs no front, and one behind stays behind.
             if now.role != "window" {
-                bring_back(shared, &now).await;
+                bring_back(shared, &now, front).await?;
             }
             asked = Some(now);
         }
@@ -491,19 +492,24 @@ pub fn closing(st: &SharedState, action: &WmAction, by_user: bool) -> Result<Opt
     }))
 }
 
-/// The answer may have taken the keyboard to the HUD, or the user somewhere else. The window it was about comes
-/// back to the front, and the next try looks at everything again: when it did not come, that one refuses.
-async fn bring_back(shared: &Arc<Mutex<SharedState>>, asked: &Subject) {
-    let front = async || {
-        refresh_windows(shared).await;
-        shared.lock().await.wm_state.focused_window.clone()
+/// What the compositor says is in front now.
+async fn in_front(shared: &Arc<Mutex<SharedState>>) -> Option<String> {
+    refresh_windows(shared).await;
+    shared.lock().await.wm_state.focused_window.clone()
+}
+
+/// The answer may have taken the keyboard to the HUD, or the user somewhere else before it: `front` is what was
+/// in front when they gave it. From there the window it was about comes back, and the next try looks at
+/// everything again. A window that comes to the front after the answer ends it: the user moved on, or a program
+/// took the focus, and neither was asked about.
+async fn bring_back(shared: &Arc<Mutex<SharedState>>, asked: &Subject, front: Option<String>) -> Result<(), String> {
+    // `true` when it is there. A compositor that does not say who is in front gets no order about it.
+    let there = async || match in_front(shared).await {
+        Some(id) if id != asked.window => if Some(&id) == front.as_ref() { Ok(false) } else { Err(CHANGED.to_string()) },
+        _ => Ok(true),
     };
-    for _ in 0..WINDOW_COMES_BACK {
-        // A compositor that does not say who is in front gets no order about it.
-        if front().await.is_none_or(|id| id == asked.window) {
-            return;
-        }
-        tokio::time::sleep(CHECK_EVERY).await;
+    if there().await? {
+        return Ok(());
     }
     let focus = WmAction::FocusWindow { id: asked.window.clone() };
     let comp = shared.lock().await.comp.clone();
@@ -513,25 +519,30 @@ async fn bring_back(shared: &Arc<Mutex<SharedState>>, asked: &Subject) {
     };
     trace::emit("confirm.window_back", json!({ "error": done.err() }));
     for _ in 0..WINDOW_COMES_BACK {
-        if front().await.is_none_or(|id| id == asked.window) {
-            return;
+        if there().await? {
+            return Ok(());
         }
         tokio::time::sleep(CHECK_EVERY).await;
     }
+    Err(CHANGED.into())
 }
 
-/// Asks and waits. `Ok` only after the user's yes.
-async fn ask(shared: &Arc<Mutex<SharedState>>, subject: &Subject) -> Result<Yes, String> {
+/// Asks and waits. `Ok` only after the user's yes, with the window that was in front then.
+async fn ask(shared: &Arc<Mutex<SharedState>>, subject: &Subject) -> Result<(Yes, Option<String>), String> {
     let epoch = task_gen(shared).await;
     // Esc twice and the lock screen are only seen under a lease.
     arm_kill_switch(shared).await;
     let (asked, mut answer) = open(shared, epoch, subject).await?;
     let started = Instant::now();
+    let mut front = None;
     let outcome = loop {
         tokio::select! {
             biased;
             said = &mut answer => break match said {
-                Ok(true) => Ok(()),
+                Ok(true) => {
+                    front = in_front(shared).await;
+                    Ok(())
+                }
                 Ok(false) => Err(SAID_NO),
                 Err(_) => Err(TAKEN_BACK),
             },
@@ -564,7 +575,7 @@ async fn ask(shared: &Arc<Mutex<SharedState>>, subject: &Subject) -> Result<Yes,
     trace::user_waited(started.elapsed());
     // `user.waited` is the one to take off the time of a turn, see `user_wait_ms` in its summary.
     trace::emit("user.waited", json!({ "ms": started.elapsed().as_millis() as u64, "refused": outcome.err() }));
-    outcome.map(|()| Yes(subject.clone())).map_err(String::from)
+    outcome.map(|()| (Yes(subject.clone()), front)).map_err(String::from)
 }
 
 /// Whether a question may stand: the task runs, the lease watches for Esc twice, the HUD is there.
