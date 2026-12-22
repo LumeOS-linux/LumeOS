@@ -61,6 +61,13 @@ pub struct Month {
     uncounted_nanodollars: u64,
 }
 
+/// The month it is here, like 202612.
+pub fn this_month() -> u32 {
+    use chrono::Datelike;
+    let today = chrono::Local::now();
+    u32::try_from(today.year()).unwrap_or_default() * 100 + today.month()
+}
+
 /// Whether there is room for one more question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Room {
@@ -189,6 +196,7 @@ mod tests {
         let kept = Spend::load(path.clone(), 202_612).now;
         assert_eq!((kept.nanodollars, kept.asked, kept.uncounted()), (20_250_000, 4, 1));
         assert_eq!(kept.uncounted_nanodollars, 6_750_000);
+        assert!((202_600..210_000).contains(&this_month()));
         assert_eq!(kept.cents(), 3, "rounded up");
         assert_eq!(spend.month(202_611), kept, "a clock set back wipes nothing");
         assert_eq!(spend.month(202_701), Month { month: 202_701, ..Month::default() });

@@ -50,12 +50,20 @@ pub const MODELS: [(&str, Effort, Effort); 5] = [
     ("gemini-4-carbon", Effort::Low, Effort::High),
 ];
 
+/// What Dive wrote by itself in every file, before Helium: nobody chose it. Chosen now, Hydrogen is
+/// saved as `gemini-4-hydrogen:low` and stays.
+const OLD_DEFAULT: &str = "gemini-4-hydrogen-low";
+
+/// Whether `saved` names a model that another one took the place of, which the user is told.
+pub fn is_replaced(saved: &str) -> bool {
+    saved.trim() == OLD_DEFAULT
+}
+
 /// What a saved name stands for. `None` when Dive does not know it: the user is told, and no other
 /// model takes its place.
 pub fn named(saved: &str) -> Option<GeminiModel> {
     let saved = saved.trim();
-    // What Dive wrote by itself in every file, before Helium: nobody chose it.
-    if saved == "gemini-4-hydrogen-low" {
+    if is_replaced(saved) {
         return Some(FAST);
     }
     let (id, effort) = saved.rsplit_once(':').or_else(|| saved.rsplit_once('-'))?;

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use cosmic::iced::Subscription;
 use cosmic::iced::futures::SinkExt;
-use lume_dive_core::protocol::{ClientRequest, DaemonEvent};
+use lume_dive_core::protocol::{ClientRequest, DaemonEvent, DaemonReply};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
@@ -63,6 +63,21 @@ pub fn daemon_subscription() -> Subscription<DaemonSignal> {
 
 /// Sends a one-shot [`ClientRequest`] to `lume-dived`.
 pub async fn send_request(req: ClientRequest) -> Result<(), String> {
+    send(req).await.map(drop)
+}
+
+/// The same, and waits to hear that it was done.
+pub async fn ask_daemon(req: ClientRequest) -> Result<(), String> {
+    let mut lines = BufReader::new(send(req).await?).lines();
+    let reply = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await;
+    let line = reply.map_err(|_| "Lume Dive did not answer.")?.map_err(|e| e.to_string())?;
+    let line = line.ok_or("Lume Dive did not answer.")?;
+    // Not the error of the parser: it may repeat a part of what it read.
+    let reply: DaemonReply = serde_json::from_str(&line).map_err(|_| "Lume Dive did not answer.")?;
+    if reply.ok { Ok(()) } else { Err(reply.error.unwrap_or_default()) }
+}
+
+async fn send(req: ClientRequest) -> Result<UnixStream, String> {
     let sock = daemon_socket();
     let mut stream = UnixStream::connect(&sock)
         .await
@@ -74,5 +89,5 @@ pub async fn send_request(req: ClientRequest) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     stream.flush().await.map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(stream)
 }

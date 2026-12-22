@@ -53,6 +53,7 @@ use crate::router::{FocusedWindowKind, ReflexAction, RouteDecision, route_prompt
 use crate::scene::{Element, Rect, Scene, SceneClient};
 use crate::session;
 use crate::trace;
+use crate::spend::{self, Spend};
 use crate::usage::credits;
 use crate::brain::{self, BrainInput};
 use crate::scribe;
@@ -134,6 +135,8 @@ pub(crate) struct SharedState {
     pub(crate) screen_cache: ScreenCache,
     pub(crate) scene_client: SceneClient,
     pub(crate) scene_built_at: Option<Instant>,
+    /// What the Gemini API cost this month.
+    pub(crate) spend: Spend,
     pub(crate) aimer: VisionAimer,
     /// Answers the voice model about the picture of the window (`dive_look`).
     pub(crate) eyes: VisionAimer,
@@ -170,6 +173,8 @@ pub(crate) struct SharedState {
 
 impl SharedState {
     pub(crate) fn new(config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
+        let mut spend = Spend::load(session::gemini_spend_path(), spend::this_month());
+        let spent = spend.month(spend::this_month());
         let status = DiveStatus {
             phase: DivePhase::Idle,
             engine: config.engine.answering().0,
@@ -180,6 +185,8 @@ impl SharedState {
             voice_reply: config.voice_reply,
             elevenlabs_ready: session::voice_key().is_some(),
             gemini_ready: crate::gemini_key::load(&session::gemini_key_path()).is_ok(),
+            gemini_spent_cents: spent.cents(),
+            gemini_uncounted: spent.uncounted(),
             active_window_title: None,
             last_message: None,
         };
@@ -209,6 +216,7 @@ impl SharedState {
             screen_cache: ScreenCache::new(),
             scene_client: SceneClient::default(),
             scene_built_at: None,
+            spend,
             aimer: VisionAimer::new(),
             eyes: VisionAimer::with(look::INSTRUCTIONS),
             marks: Marks::default(),

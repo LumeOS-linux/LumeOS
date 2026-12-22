@@ -46,6 +46,11 @@ pub(crate) fn gemini_key_path() -> PathBuf {
     if cfg!(test) { "/dev/null/no-gemini-key-in-tests".into() } else { lume_dive_core::paths::gemini_key_path() }
 }
 
+/// Where what the Gemini API cost is kept.
+pub(crate) fn gemini_spend_path() -> PathBuf {
+    if cfg!(test) { "/dev/null/no-gemini-spend-in-tests".into() } else { crate::trace::trace_dir().join("gemini-spend.json") }
+}
+
 /// The key of the voice service, which costs the user money.
 pub(crate) fn voice_key() -> Option<String> {
     reach("voice key").ok().and_then(|()| resolve_elevenlabs_key())

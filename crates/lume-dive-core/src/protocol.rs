@@ -53,6 +53,12 @@ pub struct DiveStatus {
     /// A key for the Gemini API is kept. The key itself never leaves the daemon.
     #[serde(default)]
     pub gemini_ready: bool,
+    /// What the Gemini API cost this month, by Dive's own estimate.
+    #[serde(default)]
+    pub gemini_spent_cents: u64,
+    /// Questions Google never told the cost of: with one, the estimate is the least it can be.
+    #[serde(default)]
+    pub gemini_uncounted: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_window_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

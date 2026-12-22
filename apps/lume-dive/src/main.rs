@@ -3,6 +3,7 @@
 //! Black Speech Bubble, Click-Through GPU Guide Canvas, and Model/Voice Settings App Card.
 
 mod canvas;
+mod gemini_settings;
 mod ipc;
 mod orb;
 mod panel;
@@ -31,6 +32,7 @@ use cosmic::iced::{
 use cosmic::widget::{Canvas, mouse_area, svg, text_input};
 use cosmic::{Application, Element, executor};
 use lume_dive_core::config::{AppAlias, DiveConfig, DiveEngine, REALTIME_MODELS, VoiceProvider};
+use lume_dive_core::Secret;
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
 use lume_dive_core::protocol::{ClientRequest, DaemonEvent, DivePhase, DiveStatus};
 use lume_ui::palette::Palette;
@@ -39,7 +41,7 @@ use lume_wm::DiveMode;
 type WlOutput = cosmic::cctk::wayland_client::protocol::wl_output::WlOutput;
 
 use canvas::GuideCanvas;
-use ipc::{DaemonSignal, daemon_subscription, send_request};
+use ipc::{DaemonSignal, ask_daemon, daemon_subscription, send_request};
 use orb::{PillIconKind, VoiceWave, svg_handle};
 use panel::{Drag, HoldCursor, Panel};
 
@@ -73,18 +75,6 @@ const ELEVENLABS_TTS_MODELS: &[(&str, &str)] = &[
     ("v4", "eleven_v4"),
     ("v3 Conv", "eleven_v3_conversational"),
     ("Flash 2.5", "eleven_flash_v2_5"),
-];
-
-const GEMINI_FAST_MODELS: &[(&str, &str)] = &[
-    ("Hydrogen Low", "gemini-4-hydrogen-low"),
-    ("Carbon Low", "gemini-4-carbon-low"),
-    ("Neon Low", "gemini-4-neon-low"),
-];
-
-const GEMINI_DEEP_MODELS: &[(&str, &str)] = &[
-    ("Neon Med", "gemini-4-neon-medium"),
-    ("Neon High", "gemini-4-neon-high"),
-    ("Carbon High", "gemini-4-carbon-high"),
 ];
 
 const CLAUDE_FAST_MODELS: &[(&str, &str)] = &[("Haiku", "haiku"), ("Sonnet", "sonnet")];
@@ -192,6 +182,10 @@ enum Msg {
     SelectMode(DiveMode),
     SelectFastModel(String),
     SelectDeepModel(String),
+    GeminiKeyTyped(Secret),
+    SaveGeminiKey,
+    RemoveGeminiKey,
+    SelectGeminiLimit(Option<u32>),
     SelectLanguage(String),
     SelectVoiceProvider(VoiceProvider),
     SelectVoiceId(String),
@@ -271,6 +265,8 @@ struct DiveApp {
     prompt: String,
     alias_spoken_input: String,
     alias_cmd_input: String,
+    /// The key being pasted, until it is sent.
+    gemini_key_input: String,
     active_task: Option<String>,
     bubble_text: String,
     bubble_updated_at: Option<Instant>,
@@ -442,6 +438,10 @@ impl DiveApp {
     /// Brings the pill's surface in line with the state: where it is, how big, what it takes.
     /// Sends only what changed, because each request is a commit the compositor has to draw.
     fn sync_panel(&mut self) -> Task<Msg> {
+        if !self.settings_open {
+            // A key that was typed and not saved does not wait there.
+            self.gemini_key_input.clear();
+        }
         let Some(monitor) = self.hud_monitor().cloned() else {
             self.drag = None;
             let all = self.panel.take().into_iter().chain(self.ghost.take());
@@ -842,6 +842,7 @@ impl Application for DiveApp {
             prompt: String::new(),
             alias_spoken_input: String::new(),
             alias_cmd_input: String::new(),
+            gemini_key_input: String::new(),
             active_task: None,
             bubble_text: String::new(),
             bubble_updated_at: None,
@@ -1005,6 +1006,22 @@ impl Application for DiveApp {
                     DiveEngine::Gemini => self.config.gemini_smart_model = Some(model),
                     DiveEngine::Claude => self.config.claude_smart_model = Some(model),
                 }
+                return self.push_config_update();
+            }
+            Msg::GeminiKeyTyped(typed) => self.gemini_key_input = typed.reveal().into(),
+            Msg::SaveGeminiKey => {
+                let key = std::mem::take(&mut self.gemini_key_input);
+                if !key.trim().is_empty() {
+                    let req = ClientRequest::SetGeminiKey { key: Some(Secret::new(key.trim())) };
+                    return cosmic::task::future(async move { Msg::RequestResult(ask_daemon(req).await) });
+                }
+            }
+            Msg::RemoveGeminiKey => {
+                let req = ClientRequest::SetGeminiKey { key: None };
+                return cosmic::task::future(async move { Msg::RequestResult(ask_daemon(req).await) });
+            }
+            Msg::SelectGeminiLimit(limit) => {
+                self.config.gemini_month_limit = limit;
                 return self.push_config_update();
             }
             Msg::SelectLanguage(lang) => {
@@ -1654,7 +1671,7 @@ impl DiveApp {
         let engine_row = row![
             section_label("Engine"),
             chip(
-                "Gemini (agy)",
+                "Gemini",
                 self.config.engine == DiveEngine::Gemini,
                 Msg::SelectEngine(DiveEngine::Gemini),
             ),
@@ -1690,7 +1707,7 @@ impl DiveApp {
         // Fast Model (Tier 1)
         let (fast_choices, current_fast) = match self.config.engine {
             DiveEngine::Gemini => (
-                GEMINI_FAST_MODELS,
+                gemini_settings::FAST_MODELS,
                 self.config.gemini_model.as_deref().unwrap_or(""),
             ),
             DiveEngine::Claude => (
@@ -1702,7 +1719,10 @@ impl DiveApp {
         for &(label, id) in fast_choices {
             fast_row = fast_row.push(chip(
                 label,
-                current_fast == id,
+                match self.config.engine {
+                    DiveEngine::Gemini => gemini_settings::runs(id, self.config.gemini(false)),
+                    DiveEngine::Claude => current_fast == id,
+                },
                 Msg::SelectFastModel(id.to_string()),
             ));
         }
@@ -1710,7 +1730,7 @@ impl DiveApp {
         // Deep Model (Tier 2)
         let (deep_choices, current_deep) = match self.config.engine {
             DiveEngine::Gemini => (
-                GEMINI_DEEP_MODELS,
+                gemini_settings::DEEP_MODELS,
                 self.config.gemini_smart_model.as_deref().unwrap_or(""),
             ),
             DiveEngine::Claude => (
@@ -1722,7 +1742,10 @@ impl DiveApp {
         for &(label, id) in deep_choices {
             deep_row = deep_row.push(chip(
                 label,
-                current_deep == id,
+                match self.config.engine {
+                    DiveEngine::Gemini => gemini_settings::runs(id, self.config.gemini(true)),
+                    DiveEngine::Claude => current_deep == id,
+                },
                 Msg::SelectDeepModel(id.to_string()),
             ));
         }
@@ -1897,12 +1920,15 @@ impl DiveApp {
             ));
         }
 
+        let gemini = (self.config.engine == DiveEngine::Gemini)
+            .then(|| gemini_settings::view(&self.config, &self.status, &self.gemini_key_input));
+
         let mut content = column![
             prompt_bar,
             column![engine_row].push_maybe(engine_note).spacing(4),
             mode_row,
             fast_row,
-            deep_row,
+            column![deep_row].push_maybe(gemini).spacing(9),
             voice_provider_row,
             voice_row,
             control_row,

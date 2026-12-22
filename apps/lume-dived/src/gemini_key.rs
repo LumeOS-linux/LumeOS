@@ -52,9 +52,9 @@ pub fn load(path: &Path) -> Result<Secret, NoKey> {
 pub fn save(path: &Path, key: &Secret) -> Result<(), String> {
     let key = key.reveal().trim();
     if !is_a_key(key) {
-        return Err("Isso não parece uma chave do Gemini.".into());
+        return Err("That does not look like a Gemini API key.".into());
     }
-    write(path, key).map_err(|e| format!("Não consegui guardar a chave: {}.", e.kind()))
+    write(path, key).map_err(|e| format!("The Gemini key was not saved: {}.", e.kind()))
 }
 
 fn write(path: &Path, key: &str) -> std::io::Result<()> {
@@ -81,7 +81,7 @@ fn write(path: &Path, key: &str) -> std::io::Result<()> {
 
 pub fn remove(path: &Path) -> Result<(), String> {
     match fs::remove_file(path) {
-        Err(e) if e.kind() != ErrorKind::NotFound => Err(format!("Não consegui apagar a chave: {}.", e.kind())),
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(format!("The Gemini key was not removed: {}.", e.kind())),
         _ => Ok(()),
     }
 }
