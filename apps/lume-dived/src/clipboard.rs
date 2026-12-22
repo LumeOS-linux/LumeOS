@@ -1682,6 +1682,8 @@ mod tests {
             for n in 1..=2 {
                 let copied = lent.expect(|text| text.starts_with("cena"), Duration::from_secs(2));
                 assert!(told().lines().last().unwrap().starts_with("asks "), "before the keys: {}", told());
+                // the keys take their time, and the thread hears of it meanwhile
+                tokio::time::sleep(Duration::from_millis(30)).await;
                 fake.copy(Content::App(formats(&[("text/plain;charset=utf-8", format!("cena {n}").as_bytes())])));
                 assert_eq!(copied.await, Some(format!("cena {n}")));
                 assert_eq!((told().lines().count(), told().contains("asks")), (n, false), "{}", told());
@@ -1698,6 +1700,7 @@ mod tests {
             assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
             // a copy of the user is never told of
             let copied = lent.expect(|text| text.starts_with("cena"), Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(30)).await;
             fake.copy(Content::App(formats(&[("text/plain;charset=utf-8", b"do usuario")])));
             assert_eq!(copied.await, None);
             assert!(!told().contains(&sum("do usuario")));
