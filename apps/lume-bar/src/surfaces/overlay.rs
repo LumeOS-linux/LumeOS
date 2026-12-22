@@ -22,8 +22,8 @@ use cosmic::iced::platform_specific::shell::commands::layer_surface::{
 };
 use cosmic::iced::{Limits, Point, Rectangle, Size, Subscription, window};
 
-use super::{Event, Shared, chain};
-use crate::{Message, WlOutput};
+use super::{Event, Shared, chain, tone};
+use crate::{Look, Message, WlOutput};
 
 /// A monitor as an overlay sees it, in logical px. `name` is the output's
 /// connector, the same name Hyprland gives (DP-1, eDP-1).
@@ -148,6 +148,12 @@ pub trait Overlay: Default + 'static {
     fn on_services(&mut self, _changed: &'static str, _cx: &mut OverlayCx<'_, '_>) -> Task<Self::Msg> {
         Task::none()
     }
+    /// The look changed (the theme, Popup transparency or Blur in Settings,
+    /// lume-comp's material come or gone): what it keeps worked out from the
+    /// look is worked out again, and the host syncs its layers after it
+    /// ([`Overlay::blur_region`], [`Overlay::material_region`]). Only on those
+    /// messages, never on a frame.
+    fn on_look(&mut self, _look: &Look) {}
     /// A request from the socket it answers (`lume-bar msg <verb> <arg>`).
     fn ipc(&self, _verb: &str, _arg: &str) -> Option<Self::Msg> {
         None
@@ -247,6 +253,7 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
     }
 
     fn sync(&mut self, screens: &[(Screen, WlOutput)], open: &[&'static str], live: bool) -> (Task<Message>, bool) {
+        let had_part = has_part(&self.windows);
         let wanted = if live { self.overlay.outputs() } else { Vec::new() };
         let hidden = O::HIDE_UNDER.iter().any(|n| open.contains(n));
         let mut tasks = Vec::new();
@@ -364,8 +371,29 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                 }
             }
         }
+        part_closed(O::NAMESPACE, had_part, &self.windows);
         (chain(tasks), flipped)
     }
+}
+
+/// Whether any of `windows` has a part of the popups' material.
+fn has_part(windows: &[OWin]) -> bool {
+    windows.iter().any(|w| !w.material.is_empty())
+}
+
+/// The part of the popups' material of `namespace`'s layers is gone (sent
+/// empty, hidden, or its layer destroyed) when it was there before the sync
+/// (`had`): lume-comp drops its glass and its tone (`PartsState`), and its
+/// tone here (`<namespace>/part`) goes too, so that the next part opens in the
+/// shell's tone, in step with lume-comp's, as
+/// [`super::Registry::forget_closed_tones`] does for whole layers. Whether it
+/// was forgotten.
+fn part_closed(namespace: &str, had: bool, windows: &[OWin]) -> bool {
+    if !had || has_part(windows) {
+        return false;
+    }
+    tone::forget(&format!("{namespace}/part"));
+    true
 }
 
 /// Approximates a rounded rectangle as a compact list of axis-aligned
@@ -475,4 +503,35 @@ pub(super) fn snug_blur_rects(rect: Rectangle, radius: f32) -> Vec<Rectangle> {
 /// Lifts an overlay's task into the bar's.
 pub(super) fn lift<M: Send + 'static>(task: Task<M>, wrap: fn(M) -> super::OverlayMsg) -> Task<Message> {
     task.map(move |a| a.map(move |m| Message::Surfaces(Event::Overlay(wrap(m)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// A part of the popups' material that closes takes its tone with it, as
+    /// lume-comp's does: the next one opens in the shell's tone. One still
+    /// there, or none before, keeps it.
+    #[test]
+    fn a_closed_part_forgets_its_tone() {
+        const NS: &str = "lume_test_overlay";
+        const PART: &str = "lume_test_overlay/part";
+        let card = Rectangle::new(Point::new(10.0, 10.0), Size::new(100.0, 40.0));
+        let mut a = OWin::dummy_for_test(window::Id::unique(), "DP-1", false);
+        let b = OWin::dummy_for_test(window::Id::unique(), "HDMI-A-1", false);
+        a.material = vec![card];
+        let mut windows = vec![a, b];
+        tone::set(PART, true, Duration::ZERO);
+        assert!(!part_closed(NS, true, &windows), "still there on DP-1");
+        assert!(!part_closed(NS, false, &windows), "nothing was there before");
+        windows[0].material.clear();
+        assert!(part_closed(NS, true, &windows), "emptied");
+        assert!(!tone::forget(PART), "its tone is gone");
+        tone::set(PART, true, Duration::ZERO);
+        windows.clear();
+        assert!(part_closed(NS, true, &windows), "its layer destroyed");
+        assert!(!tone::forget(PART));
+    }
 }

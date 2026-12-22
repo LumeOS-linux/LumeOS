@@ -685,10 +685,15 @@ impl Preview {
         Self::HIDE_UNDER.iter().any(|n| cx.is_open(n))
     }
 
+    /// Whether the card is of the popups' material in `look` ([`Preview::glass`]).
+    fn sync_glass(&mut self, look: &Look) {
+        self.glass = super::tone::look_for(<Self as Overlay>::NAMESPACE, look).is_some();
+    }
+
     /// Syncs bar monitor name, logical width, scale, and animations setting.
     fn sync_env(&mut self, shared: &Shared<'_>) {
         self.animations = shared.animations;
-        self.glass = super::tone::look_for(<Self as Overlay>::NAMESPACE, &shared.look).is_some();
+        self.sync_glass(&shared.look);
         let monitors = &shared.sv.hypr.monitors;
         if monitors.is_empty() {
             return;
@@ -1499,6 +1504,12 @@ impl Overlay for Preview {
             return self.card_rect();
         }
         self.card_input()
+    }
+
+    /// The material on or off: the card's glass follows at once, not at the
+    /// preview's next message.
+    fn on_look(&mut self, look: &Look) {
+        self.sync_glass(look);
     }
 
     fn blur_region(&self, _output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
@@ -3022,6 +3033,13 @@ mod tests {
         assert_eq!(p.blur_region("x", at), Some(Vec::new()));
         p.glass = true;
         assert_eq!(p.blur_region("x", at), None);
+        // The material turned off in Settings: the card follows the new look
+        // at once (`Overlay::on_look`), not at its next message.
+        p.on_look(&base);
+        assert!(!p.glass);
+        assert_eq!(p.blur_region("x", at), Some(Vec::new()));
+        p.on_look(&base.with_popup_material(Some(0.335)));
+        assert!(p.glass, "and back on");
     }
 
     #[test]

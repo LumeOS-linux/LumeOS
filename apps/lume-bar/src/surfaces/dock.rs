@@ -1628,6 +1628,14 @@ impl Overlay for Dock {
         self.part_region(up)
     }
 
+    /// The material on or off, or lume-comp's come or gone: the cards follow
+    /// at once, not at the Dock's next message. Off, the key changes with
+    /// [`Dock::part`], the sync sends the part empty and the cards paint
+    /// opaque with no material region left under them.
+    fn on_look(&mut self, look: &Look) {
+        self.part = part_on(look);
+    }
+
     fn on_services(&mut self, changed: &'static str, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
         if changed != "hypr" {
             return Task::none();
@@ -4065,11 +4073,15 @@ mod tests {
         dock.up = Some(up);
         assert_eq!(dock.material_region("DP-1"), vec![card]);
         assert!(dock.material_region("HDMI-A-1").is_empty(), "not up there");
-        let mut up = dock.up.take().expect("up");
 
         // Without the material (an older lume-comp, or the material off): the
-        // menu's glass is the plate's, as before, and there is no part.
-        dock.part = false;
+        // menu's glass is the plate's, as before, and there is no part. The
+        // new look says so at once (`Overlay::on_look`), with the Dock still:
+        // the part goes out empty, its key with it.
+        dock.on_look(&Look::new_with_blur(false, Color::from_rgb(0.24, 0.52, 0.75), 1.0, true));
+        assert!(!dock.part, "the cards paint opaque: no part");
+        assert!(dock.material_region("DP-1").is_empty(), "no material region left under them");
+        let mut up = dock.up.take().expect("up");
         assert!(dock.part_region(&up).is_empty());
         let mine = dock.glass_region(&up);
         assert!(mine.starts_with(&snug) && mine.len() > snug.len(), "the menu in the plate's glass");
