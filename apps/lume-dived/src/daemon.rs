@@ -3068,7 +3068,7 @@ async fn window_did(shared: &Arc<Mutex<SharedState>>, action: &lume_wm::WmAction
 }
 
 /// Returns once the task of `epoch` is stopped.
-async fn halted(shared: &Arc<Mutex<SharedState>>, epoch: u64) {
+pub(crate) async fn halted(shared: &Arc<Mutex<SharedState>>, epoch: u64) {
     let halt = Arc::clone(&shared.lock().await.halt);
     while halt.load(Ordering::Acquire) == epoch {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -4471,6 +4471,41 @@ mod tests {
         // Claude has it in its conversation
         assert_eq!(so_far(&shared, &DiveConfig { engine: DiveEngine::Claude, ..config }, "NOTE").await, "NOTE");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_stop_cuts_the_search_for_a_target() {
+        let (shared, fake, _others, dir) = with_gemini("aim-stop", vec![Does::Nothing, Does::Nothing]).await;
+        for stop in ["esc twice", "the button"] {
+            let (config, aimer) = { let st = shared.lock().await; (st.config.clone(), st.aimer.clone()) };
+            let of_the_task = Arc::clone(&shared);
+            let before = fake.questions();
+            let search = tokio::spawn(async move {
+                let frame = crate::capture::CapturedFrame { width: 800, height: 600, ..Default::default() };
+                crate::actions::find_unless_stopped(&of_the_task, &aimer, &config, &frame, "o botão azul").await
+            });
+            wait_until(|| fake.questions() > before).await;
+            let stopped_at = Instant::now();
+            if stop == "the button" {
+                assert!(dispatch_request(ClientRequest::Stop, &shared).await.ok);
+            } else {
+                shared.lock().await.cancel_turn_and_drop_lease(DivePhase::Aborted, None);
+            }
+            assert_eq!(search.await.unwrap().unwrap_err(), STOPPED);
+            assert!(stopped_at.elapsed() < Duration::from_millis(500), "{stop}: {:?}", stopped_at.elapsed());
+            wait_until(|| fake.hung_up() > before).await;
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    async fn wait_until(mut done: impl FnMut() -> bool) {
+        for _ in 0..400 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("it never came");
     }
 
     #[tokio::test]

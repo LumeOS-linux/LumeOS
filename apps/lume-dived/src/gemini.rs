@@ -602,6 +602,11 @@ pub(crate) mod tests {
             Gemini::to(&self.address, Client::builder().no_proxy()).unwrap()
         }
 
+        /// Connections the other side closed.
+        pub(crate) fn hung_up(&self) -> usize {
+            *self.closed.lock().unwrap()
+        }
+
         pub(crate) fn questions(&self) -> usize {
             self.seen.lock().unwrap().iter().filter(|s| s.head.starts_with("POST ")).count()
         }

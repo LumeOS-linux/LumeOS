@@ -25,7 +25,8 @@ use tokio::sync::Mutex;
 
 use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, capture_screen};
-use crate::daemon::{DIVE_OFF, STOPPED, SharedState, as_task, dispatch_ops, remap_point, task_gen, update_wm_state};
+use crate::aim::{Aim, VisionAimer};
+use crate::daemon::{DIVE_OFF, STOPPED, SharedState, as_task, dispatch_ops, halted, remap_point, task_gen, update_wm_state};
 use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
@@ -561,6 +562,22 @@ async fn aim_at_element(
     })
 }
 
+/// Asks where something is, and stops asking when the user stops the task: dropped, the question hangs
+/// up on the model.
+pub(crate) async fn find_unless_stopped(
+    shared: &Arc<Mutex<SharedState>>,
+    aimer: &VisionAimer,
+    config: &DiveConfig,
+    frame: &CapturedFrame,
+    description: &str,
+) -> Result<Aim, String> {
+    let epoch = task_gen(shared).await;
+    tokio::select! {
+        aim = aimer.locate(config, frame, description) => aim,
+        () = halted(shared, epoch) => Err(STOPPED.into()),
+    }
+}
+
 async fn aim_visually(
     shared: &Arc<Mutex<SharedState>>,
     scene: &Scene,
@@ -583,7 +600,7 @@ async fn aim_visually(
     }
     let frame = capture_screen(wm, &config, window_id.as_deref(), Some(AIM_CAPTURE_DIM)).await?;
     let capture_ms = started.elapsed().as_millis() as u64;
-    let aim = aimer.locate(&config, &frame, description).await;
+    let aim = find_unless_stopped(shared, &aimer, &config, &frame, description).await;
     trace::emit(
         "aim.vision",
         json!({
