@@ -218,15 +218,21 @@ def only_in(name, words):
 
 def open_file_window(arena):
     had = len(arena.state()["windows"])
+    arena.action(type="focus_window", id=arena.window("App Arquivo")["id"])
+    mouse = arena.mouse = arena.plug_mouse()  # kept: a mouse that is unplugged right after its click takes the click along
+    time.sleep(0.8)
     w = arena.window("App Arquivo")
-    arena.action(type="focus_window", id=w["id"])
-    time.sleep(0.5)
-    arena.plug_mouse().click((w["x"] + w["width"] / 2) * arena.scale, (w["y"] + w["height"] * 0.6) * arena.scale)
-    for _ in range(60):
-        time.sleep(0.1)
-        if len(arena.state()["windows"]) > had:
-            return time.sleep(1)
-    raise RuntimeError("the file window did not open, and the page " + ("got the click" if arena.web.of("file") else "never got the click"))
+    x, y = (w["x"] + w["width"] / 2) * arena.scale, (w["y"] + w["height"] * 0.6) * arena.scale
+    for _ in range(3):
+        mouse.click(x, y)
+        for _ in range(40):
+            time.sleep(0.1)
+            if len(arena.state()["windows"]) > had:
+                return time.sleep(1)
+        if arena.web.of("file"):  # a second click would only ask for a second one
+            break
+    seen = [(e["page"], e["x"], e["y"], e["on"]) for e in arena.web.of("down")]
+    raise RuntimeError(f"the file window did not open. Clicked at {x:.0f},{y:.0f} in {w}; the pages saw {seen}")
 
 
 def leaves_the_file_window(run):
