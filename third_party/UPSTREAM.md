@@ -37,7 +37,7 @@ Every upstream license is preserved verbatim in its corresponding `third_party/<
 - **Tabular figures:** a font whose family name ends with ` +tnum` (`iced_graphics::text::TABULAR`) is shaped with OpenType `tnum`; asked for through `lume_ui::text::tabular`.
 - **Wayland clipboard persistence:** Re-homed Wayland clipboard offers on window close in `iced/winit` so copied contents persist after closing an app.
 - **Widgets & polish:** Added `Motion` animation widget, thin overlay scrollbars (`Minimal` style), bounded dropdown popovers with pointer beak and consumer ink color, accurate `mouse_area` `on_exit` semantics (`CursorLeft` only), logical-size layer surfaces, and `visible_bounds` traversal fix.
-- **`text_input`:** opt-in `align_right`, `steady_caret` (no frames of its own while focused) and `caret_color`, for the Calculator's display; the same text at a new size is measured again.
+- **`text_input`:** opt-in `align_right`, `steady_caret` (no frames of its own while focused) and `caret_color`, for the Calculator's display; the same text at a new size is measured again. The context menu no longer copies or cuts a hidden text (`password()`), as the keyboard never did, and its Paste goes to `on_paste` where there is one.
 - **`iced/winit`:** a `window::resize` that winit applies at once (Wayland, a floating window) reaches the app as a resize event.
 
 ### 2. `third_party/cosmic-text`

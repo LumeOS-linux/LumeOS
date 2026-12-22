@@ -1085,7 +1085,9 @@ where
                 let selected_text = state
                     .cursor()
                     .selection(&state.tracked_value)
-                    .map(|(start, end)| state.tracked_value.select(start, end).to_string());
+                    .map(|(start, end)| state.tracked_value.select(start, end).to_string())
+                    // A hidden text is not copied, as with the keyboard.
+                    .filter(|_| !self.is_secure);
                 let has_selection = selected_text.is_some();
                 let has_text = !state.tracked_value.is_empty();
                 let clipboard_has_text = state.clipboard_has_text;
@@ -1133,8 +1135,10 @@ where
                         let filtered: String =
                             content.chars().filter(|c| !c.is_control()).collect();
                         let contents = state.paste_text(&filtered);
+                        // As with the keyboard: a field may have its own way to take a paste.
                         if let Some(on_input) = self.on_input.as_deref() {
-                            shell.publish((on_input)(contents));
+                            let on_paste = self.on_paste.as_deref().unwrap_or(on_input);
+                            shell.publish((on_paste)(contents));
                         }
                     }
                     crate::widget::text_context_menu::TextCtxAction::SelectAll => {
@@ -3609,6 +3613,10 @@ impl<Message: Clone + 'static> iced_core::widget::text::HasSelectableText
     for TextInput<'_, Message>
 {
     fn selected_text(&self, tree: &WidgetTree) -> Option<String> {
+        // The menu writes this on the clipboard itself.
+        if self.is_secure {
+            return None;
+        }
         let state = tree.state.downcast_ref::<State>();
         let (start, end) = state.cursor().selection(&state.tracked_value)?;
         Some(state.tracked_value.select(start, end).to_string())
