@@ -25,39 +25,105 @@ pub enum Fate {
     Unknown,
 }
 
-/// The actions of one request, in the order they came.
-#[derive(Debug, Default)]
-pub struct Proof {
-    /// One began and nobody heard its end yet.
-    open: bool,
-    /// One was lost, refused or failed, and nothing that came later was seen to work.
-    doubt: bool,
-    ran: bool,
+impl Fate {
+    fn in_story(self) -> &'static str {
+        match self {
+            Self::Seen => "done, and its effect was seen",
+            Self::Ran => "sent, and no effect of it was seen: do NOT do it again",
+            Self::Nothing => "NOT done: nothing was sent",
+            Self::Refused => "REFUSED: do not try it some other way",
+            Self::Unknown => "UNKNOWN: it may have happened. Do NOT do it again, by any way",
+        }
+    }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the socket writes it down, see `D7.md`"))]
+/// What kind of action it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Click,
+    Hover,
+    Scroll,
+    Type,
+    /// The text and the Enter after it.
+    TypeAndEnter,
+    Key,
+    Open,
+    Window,
+    /// Several steps at once, as the model asks for them on the socket.
+    Steps,
+}
+
+/// One action of the request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Act {
+    pub kind: Kind,
+    /// In the user's words, and nothing a page wrote: see `step_words`.
+    pub what: String,
+    /// `None` while nobody heard its end.
+    pub fate: Option<Fate>,
+}
+
+/// The actions of one request, in the order they came. It is of the turn: a request that climbs to a
+/// slower model takes it along.
+#[derive(Debug, Default)]
+pub struct Proof {
+    acts: Vec<Act>,
+}
+
 impl Proof {
-    /// An action begins. If the one before it never came to an end, its result was lost.
-    pub fn begin(&mut self) {
-        self.doubt |= self.open;
-        self.open = true;
+    /// An action begins. Until [`Proof::end`] its result counts as lost.
+    pub fn begin(&mut self, kind: Kind, what: String) {
+        self.acts.push(Act { kind, what, fate: None });
     }
 
-    /// Its result reached whoever asked for it.
+    /// The result of the last action reached whoever asked for it.
     pub fn end(&mut self, fate: Fate) {
-        self.open = false;
-        match fate {
-            Fate::Seen => (self.doubt, self.ran) = (false, true),
-            Fate::Ran => self.ran = true,
-            Fate::Nothing | Fate::Refused | Fate::Unknown => self.doubt = true,
+        if let Some(act) = self.acts.last_mut() {
+            act.fate = Some(fate);
         }
     }
 
+    /// An action whose end is known already.
+    pub fn add(&mut self, kind: Kind, what: String, fate: Fate) {
+        self.begin(kind, what);
+        self.end(fate);
+    }
+
+    /// The last action was only asked for: what became of it is told by others that follow.
+    pub fn take_back(&mut self) {
+        self.acts.pop();
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "for whoever climbs to the slow tier, see `D7.md`"))]
+    pub fn acts(&self) -> &[Act] {
+        &self.acts
+    }
+
+    /// One was lost, refused or failed, and nothing that came later was seen to work.
+    pub fn in_doubt(&self) -> bool {
+        let settled = |act: &&Act| !matches!(act.fate, Some(Fate::Ran));
+        self.acts.iter().rev().find(settled).is_some_and(|act| act.fate != Some(Fate::Seen))
+    }
+
+    /// The last thing it did was seen to work, and nothing is in doubt.
+    pub fn is_seen(&self) -> bool {
+        self.acts.last().is_some_and(|act| act.fate == Some(Fate::Seen))
+    }
+
+    /// Everything so far for a model that was not there, in order and in the words of the Dive. Empty
+    /// when nothing was tried.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for whoever climbs to the slow tier, see `D7.md`"))]
+    pub fn story(&self) -> String {
+        let line = |(i, act): (usize, &Act)| format!("{}. {}: {}\n", i + 1, act.what, act.fate.unwrap_or(Fate::Unknown).in_story());
+        self.acts.iter().enumerate().map(line).collect()
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "the socket asks for it, see `D7.md`"))]
     /// Whether `answer` may be the last word, or what the user reads in its place.
     pub fn allows(&self, answer: &str) -> Result<(), &'static str> {
-        if self.open || self.doubt {
+        if self.in_doubt() {
             Err(NOT_CONFIRMED)
-        } else if !self.ran && claims(answer) {
+        } else if self.acts.is_empty() && claims(answer) {
             Err(NOTHING_DONE)
         } else {
             Ok(())
@@ -73,7 +139,6 @@ pub fn acts(request: &ClientRequest) -> bool {
 
 /// What the answer to an action says of it. Only the fixed words of the Dive count, at the beginning
 /// of each text: the rest may be of a page.
-#[cfg_attr(not(test), expect(dead_code, reason = "the socket writes it down, see `D7.md`"))]
 pub fn fate_of(reply: &DaemonReply) -> Fate {
     if let Some(error) = &reply.error {
         // The same thing worked a moment ago, and was not repeated.
@@ -210,7 +275,7 @@ mod tests {
     fn done_after(actions: &[Option<DaemonReply>]) -> bool {
         let mut proof = Proof::default();
         for reply in actions {
-            proof.begin();
+            proof.begin(Kind::Steps, "seguir com o passo".into());
             if let Some(reply) = reply {
                 proof.end(fate_of(reply));
             }
@@ -229,6 +294,28 @@ mod tests {
         // what came later and could not be seen says nothing of it
         assert!(!done_after(&[None, Some(steps(NOTHING, "clicked (5, 5)"))]));
         assert!(done_after(&[None, page()]));
+    }
+
+    #[test]
+    fn the_story_loses_nothing() {
+        let mut proof = Proof::default();
+        assert!(proof.story().is_empty() && !proof.in_doubt() && !proof.is_seen());
+        proof.add(Kind::Open, "abrir o app".into(), Fate::Seen);
+        proof.add(Kind::Click, "clicar num ponto da tela".into(), Fate::Ran);
+        assert!(!proof.in_doubt() && !proof.is_seen());
+        proof.add(Kind::Click, "clicar em \"Excluir\"".into(), Fate::Refused);
+        proof.add(Kind::Scroll, "rolar a página".into(), Fate::Nothing);
+        proof.begin(Kind::Key, "apertar \"enter\"".into());
+        let story = proof.story();
+        let lines: Vec<&str> = story.lines().collect();
+        assert_eq!(lines.len(), 5);
+        for (line, words) in lines.iter().zip(["1. abrir o app: done", "2. clicar num ponto da tela: sent", "3. clicar em \"Excluir\": REFUSED", "4. rolar a página: NOT done", "5. apertar \"enter\": UNKNOWN"]) {
+            assert!(line.starts_with(words), "{line}");
+        }
+        assert_eq!(proof.acts()[4].fate, None);
+        assert!(proof.in_doubt());
+        proof.end(Fate::Seen);
+        assert!(!proof.in_doubt() && proof.is_seen());
     }
 
     #[test]

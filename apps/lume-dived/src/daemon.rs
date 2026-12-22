@@ -61,6 +61,7 @@ use crate::voice::{
 };
 use crate::brake::{Action, Brake, HeldLease};
 use crate::peer::Peer;
+use crate::proof::{self, Fate, Kind, Proof};
 use crate::worker_pool::{FastOpenSpec, FastVisionPlan, WarmWorkerPool};
 
 
@@ -139,6 +140,8 @@ pub(crate) struct SharedState {
     /// What the last look marked to click.
     pub(crate) marks: Marks,
     pub(crate) turn_guard: TurnGuard,
+    /// What became of every action of the turn, for its last word and for the next model.
+    pub(crate) proof: Proof,
     pub(crate) agent_guard: TurnGuard,
     agent_guard_at: Instant,
     /// The screen before the last action of the voice model, and when that was.
@@ -206,6 +209,7 @@ impl SharedState {
             eyes: VisionAimer::with(look::INSTRUCTIONS),
             marks: Marks::default(),
             turn_guard: TurnGuard::default(),
+            proof: Proof::default(),
             agent_guard: TurnGuard::for_agent(),
             agent_guard_at: Instant::now(),
             before_action: None,
@@ -1560,6 +1564,7 @@ async fn start_prompt_turn(
         st.lease = None;
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
+        st.proof = Proof::default();
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
@@ -2592,10 +2597,7 @@ impl TurnLog {
     }
 
     fn finished(&self) -> String {
-        let list = self.did();
-        let mut letters = list.chars();
-        let first = letters.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
-        format!("{first}{}. {}", letters.as_str(), self.effect).trim_end().to_string()
+        format!("{}. {}", first_up(&self.did()), self.effect).trim_end().to_string()
     }
 
     fn failed(&self, why: &str) -> String {
@@ -2625,6 +2627,12 @@ impl TurnLog {
         out
     }
 
+    fn looks_done(&self) -> String {
+        let mut out = first_up(&self.did());
+        out.push_str(". Pela imagem parece feito, mas não consegui confirmar.");
+        out
+    }
+
     fn unconfirmed(&self) -> String {
         match self.trouble {
             Some(why) => self.failed(why),
@@ -2640,6 +2648,12 @@ impl TurnLog {
             format!("O pedido foi interrompido. O que já tinha feito: {}.", self.did())
         }
     }
+}
+
+fn first_up(text: &str) -> String {
+    let mut letters = text.chars();
+    let first = letters.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+    first + letters.as_str()
 }
 
 /// The part of a line that goes to the model: a page can have very long names.
@@ -2712,7 +2726,9 @@ async fn carry_out(
     let mut changed = None;
     if let Some(open) = &plan.open {
         let what = open_words(open, prompt);
+        shared.lock().await.proof.begin(Kind::Open, what.clone());
         let opened = execute_mcp_open(shared, open.url.clone(), open.app.clone(), open.args.clone()).await;
+        shared.lock().await.proof.end(proof::fate_of(&opened));
         if let Some(err) = opened.error {
             log.left = [what].into_iter().chain(steps.iter().map(|s| step_words(s, scene, prompt))).collect();
             return Err(Halted::End(err));
@@ -2729,14 +2745,19 @@ async fn carry_out(
             log.left = [window_words(&action).to_string()].into_iter().chain(steps.iter().map(|s| step_words(s, scene, prompt))).collect();
             return Err(Halted::before_anything(format!("{NO_SUCH_WINDOW}{id:?}: choose one from WINDOWS"), plan));
         }
-        if let Some(err) = execute_window_action(shared, action.clone()).await.error {
+        shared.lock().await.proof.begin(Kind::Window, window_words(&action).into());
+        let answer = execute_window_action(shared, action.clone()).await;
+        if let Some(err) = answer.error {
+            shared.lock().await.proof.end(proof::fate_of_error(&err));
             log.left = [window_words(&action).to_string()].into_iter().chain(steps.iter().map(|s| step_words(s, scene, prompt))).collect();
             return Err(Halted::End(err));
         }
         let asked = format!("pedi para {}", window_words(&action));
         let verb = serde_json::to_value(&action).ok().and_then(|a| a["type"].as_str().map(String::from)).unwrap_or_default();
         ran.extend(window_key);
-        if window_did(shared, &action, &before).await {
+        let did = window_did(shared, &action, &before).await;
+        shared.lock().await.proof.end(if did { Fate::Seen } else { Fate::Ran });
+        if did {
             log.done.push(asked);
             log.done_raw.push(format!("{verb}: it worked"));
         } else {
@@ -2752,6 +2773,9 @@ async fn carry_out(
         }
     }
     if !steps.is_empty() {
+        // If this never comes back, the first of them is what nobody knows the end of.
+        let words: Vec<(Kind, String)> = steps.iter().map(|s| (kind_of(s), step_words(s, scene, prompt))).collect();
+        shared.lock().await.proof.begin(words[0].0, words[0].1.clone());
         let report = run_plan_steps(shared, &plan.ops).await;
         let count = steps_behind(report.done.len(), &steps);
         let typed = read_back(shared, &steps[..count], scene, &report).await;
@@ -2799,6 +2823,9 @@ async fn carry_out(
                     ran.push(Once::Text { text: text.clone(), field: field.map(|e| known_as(&e.name)), sent: false });
                 }
             }
+            let typed_only = out && matches!(steps.get(count), Some(Step::Type { .. }));
+            let fate = if typed_only { Fate::Unknown } else { proof::fate_of_error(&error) };
+            note_steps(shared, words, count, Fate::Ran, Some(fate)).await;
             log.cross_off(&ran);
             log.keep(ran, true);
             log.left = steps[count..].iter().map(|s| step_words(s, scene, prompt)).collect();
@@ -2818,6 +2845,7 @@ async fn carry_out(
         } else if effect != Effect::Unseen {
             effect = on_screen;
         }
+        note_steps(shared, words, count, if effect == Effect::Unseen { Fate::Ran } else { Fate::Seen }, None).await;
     }
     let seen = effect != Effect::Unseen;
     // Something that only went away is the notice, not what was behind it.
@@ -2830,6 +2858,27 @@ async fn carry_out(
         log.spent.retain(|once| !matches!(once, Once::Click { .. }));
     }
     Ok(Outcome { effect, changed })
+}
+
+fn kind_of(step: &Step) -> Kind {
+    match step {
+        Step::Click { .. } => Kind::Click,
+        Step::Hover { .. } => Kind::Hover,
+        Step::Scroll { .. } => Kind::Scroll,
+        Step::Type { submit: true, .. } => Kind::TypeAndEnter,
+        Step::Type { .. } => Kind::Type,
+        Step::Keys { .. } => Kind::Key,
+    }
+}
+
+/// Writes down a batch that came back: the first `count` steps ran, and `failed` is of the one after them.
+async fn note_steps(shared: &Arc<Mutex<SharedState>>, words: Vec<(Kind, String)>, count: usize, ran: Fate, failed: Option<Fate>) {
+    let proof = &mut shared.lock().await.proof;
+    proof.take_back();
+    let fates = std::iter::repeat_n(ran, count).chain(failed);
+    for ((kind, what), fate) in words.into_iter().zip(fates) {
+        proof.add(kind, what, fate);
+    }
 }
 
 /// What the fields hold for each finished `Type`. A field that no longer holds the text says nothing
@@ -3116,14 +3165,24 @@ async fn run_claude_skydive_loop(
                 tokio::time::sleep(Duration::from_millis(280)).await;
                 continue;
             }
+            let (seen, in_doubt) = {
+                let st = shared.lock().await;
+                (st.proof.is_seen(), st.proof.in_doubt())
+            };
             end = Some(match plan.done {
                 _ if log.is_blank() && !say.is_empty() => (true, say),
                 _ if log.is_blank() && !plan.guide.is_empty() => (true, ON_SCREEN.into()),
                 Some(false) if !say.is_empty() => (false, format!("{} {say}", log.unconfirmed())),
                 // Nothing ran: whatever the model says it did, it did not.
                 _ if log.done.is_empty() => (false, log.unconfirmed()),
-                Some(true) if !say.is_empty() => (true, say),
-                Some(true) => (true, log.finished()),
+                // The Dive itself saw the last of it work.
+                Some(true) if seen && !say.is_empty() => (true, say),
+                Some(true) if seen => (true, log.finished()),
+                // Only the model saw it, in the picture. It ends here, and it is not told as done.
+                Some(true) if !in_doubt => {
+                    trace::emit("turn.unconfirmed", json!({ "why": "only the picture shows it", "done": log.done.len() }));
+                    (false, log.looks_done())
+                }
                 // It forgot the verdict. What was seen stands, when nothing is in doubt.
                 None if !log.doubt && log.trouble.is_none() => (true, log.finished()),
                 _ => (false, log.unconfirmed()),
@@ -5824,7 +5883,7 @@ mod tests {
         let bad = json!({ "say": CLAIM, "ops": [{ "type": "key", "key": "bad" }] }).to_string();
         for (i, second) in [bad.as_str(), r#"{"say":"Pronto, enviei!","actions":[{"type":"click"}]}"#].into_iter().enumerate() {
             let turn = told_for(&format!("second{i}"), "o que tem embaixo?", &answering(&[&scroll, second]), None, |_| ()).await;
-            assert!(!turn.ok && turn.summary.contains("O que fiz: rolei para baixo."), "{second}: {}", turn.summary);
+            assert!(!turn.ok && turn.summary.contains("O que fiz: rolei para baixo"), "{second}: {}", turn.summary);
             assert!(!turn.summary.contains("enviei") && turn.spoken.is_empty(), "{second}");
         }
         let turn = told_for("long", "o que tem embaixo?", &answering(&[&scroll, r#"{"say":"Olhando.","continue_loop":true}"#]), None, |_| ()).await;
@@ -5939,7 +5998,9 @@ mod tests {
             }
             let asked = fs::read_to_string(&asked).unwrap();
             let lines: Vec<&str> = asked.lines().collect();
-            assert_eq!(lines.len(), 2, "{name}: {asked}");
+            // what can be fixed is asked again in the same request
+            let asks_again = ["whole", "partly", "broken"].contains(&name);
+            assert_eq!(lines.len(), if asks_again { 3 } else { 2 }, "{name}: {asked}");
             let same = lines[0].split(' ').next() == lines[1].split(' ').next();
             let let_go = ["broken", "halted", "stopped"].contains(&name);
             assert_eq!(same, !let_go, "{name}: the same process");
@@ -6493,7 +6554,8 @@ mod tests {
             let page = || worked("clicked \"Salvar rascunho\"", NOTHING, "Editor");
             // the model saw the page: that is an answer
             let turn = run("seen", &[CLICK, r#"{"say":"O rascunho está salvo.","done":true}"#], vec![page()]).await;
-            assert_eq!((turn.ok, turn.answer.as_str(), turn.asked.len()), (true, "O rascunho está salvo.", 2));
+            let looks = "Cliquei em um item da tela. Pela imagem parece feito, mas não consegui confirmar.";
+            assert_eq!((turn.ok, turn.answer.as_str(), turn.asked.len()), (false, looks, 2));
             // it says so without having looked for it, or saw that it did not work
             for (i, verdict) in [r#"{"say":"Salvei o rascunho."}"#, r#"{"say":"O aviso cobre o botão.","done":false}"#, "Salvei o rascunho."].iter().enumerate() {
                 let turn = run(&format!("unseen{i}"), &[CLICK, verdict], vec![page()]).await;
