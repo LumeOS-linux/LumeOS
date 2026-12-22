@@ -12,10 +12,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use cosmic::Element;
 use cosmic::iced::futures::{SinkExt, channel::mpsc as futures_mpsc, executor};
-use cosmic::iced::{self, Alignment, Background, Color, Length, Subscription, stream};
-use cosmic::widget;
+use cosmic::iced::{Subscription, stream};
 use notify::{RecursiveMode, Watcher as _};
 
 use crate::doc::{DiskStamp, Doc};
@@ -182,7 +180,8 @@ pub fn handle_changed(docs: &mut [Doc], active: usize, paths: &[PathBuf]) -> boo
             doc.disk_changed = true;
         } else {
             let was = doc.dirty;
-            doc.reload();
+            // Not read: it is marked as changed on disk, and stays so.
+            let _ = doc.reload();
             doc.refresh();
             if i == active && doc.dirty != was {
                 title_changed = true;
@@ -190,37 +189,4 @@ pub fn handle_changed(docs: &mut [Doc], active: usize, paths: &[PathBuf]) -> boo
         }
     }
     title_changed
-}
-
-/// Warning bar shown at the top of a tab's text pane when a dirty file changed on disk.
-pub fn banner<'a, M: Clone + 'static>(on_reload: M, on_ignore: M) -> Element<'a, M> {
-    let icon = widget::container(widget::icon::from_name("dialog-warning-symbolic").size(16)).class(
-        cosmic::style::Container::Custom(Box::new(|theme: &cosmic::Theme| iced::widget::container::Style {
-            icon_color: Some(theme.cosmic().warning_color().into()),
-            ..Default::default()
-        })),
-    );
-    let row = widget::row::with_children(vec![
-        icon.into(),
-        widget::text::body("The file has changed on disk.").width(Length::Fill).into(),
-        widget::button::standard("Reload").on_press(on_reload).into(),
-        widget::button::standard("Ignore").on_press(on_ignore).into(),
-    ])
-    .spacing(8)
-    .align_y(Alignment::Center);
-    let body = widget::container(row).padding([6, 12]).width(Length::Fill).class(cosmic::style::Container::Custom(
-        Box::new(|theme: &cosmic::Theme| {
-            let c = theme.cosmic();
-            iced::widget::container::Style {
-                // Opaque: transparency comes from the compositor, never the app.
-                background: Some(Background::Color(Color { a: 1.0, ..c.primary(theme.transparent).base.into() })),
-                text_color: Some(c.on_bg_color().into()),
-                icon_color: Some(c.on_bg_color().into()),
-                ..Default::default()
-            }
-        }),
-    ));
-    widget::column::with_children(vec![body.into(), widget::divider::horizontal::light().into()])
-        .width(Length::Fill)
-        .into()
 }

@@ -268,16 +268,13 @@ fn restore_tab(config: &Config, drafts_dir: &Path, entry: TabEntry) -> Option<Do
                 log::info!("skipping missing session file {}", path.display());
                 return None;
             }
-            let doc = Doc::open(config, path);
-            if doc.path().is_none() {
-                return None;
-            }
-            doc
+            Doc::open(config, path).ok()?
         }
         // File with unsaved draft: open the file first (for path, syntax,
         // disk stamp and undo baseline), then replace its contents in one change.
         (Some(path), Some((draft_id, text))) => {
-            let mut doc = Doc::open(config, path);
+            // What was typed is kept, untitled, if its file cannot be read now.
+            let mut doc = Doc::open(config, path).unwrap_or_else(|_| Doc::new(config));
             doc.draft_id = draft_id;
             apply_draft(&mut doc, &text);
             doc
@@ -551,10 +548,10 @@ mod tests {
         std::fs::write(&dirty_path, "orig 1\norig 2\n").unwrap();
 
         let pristine = Doc::new(&config);
-        let clean_doc = Doc::open(&config, clean_path.clone());
+        let clean_doc = Doc::open(&config, clean_path.clone()).unwrap();
         clean_doc.tab.editor.lock().unwrap().set_cursor(Cursor::new(1, 2));
 
-        let mut dirty_doc = Doc::open(&config, dirty_path.clone());
+        let mut dirty_doc = Doc::open(&config, dirty_path.clone()).unwrap();
         let dirty_id = dirty_doc.draft_id.clone();
         apply_draft(&mut dirty_doc, "edited\nção\n");
         // In "ção", 'ç' is 2 bytes and 'ã' is 2 bytes, so byte 4 is before 'o'.

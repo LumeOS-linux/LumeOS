@@ -3,6 +3,7 @@
 //! syntax highlighting, load and save) plus what the header and the tab
 //! strip show, recomputed by `refresh` after every change, never in `view`.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -85,12 +86,13 @@ impl Doc {
         doc
     }
 
-    pub fn open(config: &Config, path: PathBuf) -> Self {
+    /// A file that is not there yet is a new one of that name.
+    pub fn open(config: &Config, path: PathBuf) -> io::Result<Self> {
         let mut doc = Doc::new(config);
-        doc.tab.open(path);
+        doc.tab.open(path)?;
         doc.disk_stamp = doc.path().and_then(DiskStamp::read);
         doc.refresh();
-        doc
+        Ok(doc)
     }
 
     /// Saves to `tab.path_opt`, updating the disk stamp if the write succeeded.
@@ -111,14 +113,17 @@ impl Doc {
         }
     }
 
-    /// Reloads from disk (preserving cursor and scroll) and clears the disk notice.
-    pub fn reload(&mut self) {
-        self.tab.reload();
+    /// Reloads from disk (preserving cursor and scroll) and clears the disk
+    /// notice; it is given instead when what is there now cannot be read, as
+    /// saving would write over it.
+    pub fn reload(&mut self) -> io::Result<()> {
+        let done = self.tab.reload();
         if let Some(path) = self.tab.path_opt.as_deref() {
             self.disk_stamp = DiskStamp::read(path);
         }
-        self.disk_changed = false;
+        self.disk_changed = done.is_err();
         self.tab.editor.lock().unwrap().set_redraw(true);
+        done
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -207,13 +212,13 @@ mod tests {
         let config = Config::default();
         let (dir, path) = temp_file("undo-reload", "first\nsecond\n");
 
-        let mut doc = Doc::open(&config, path.clone());
+        let mut doc = Doc::open(&config, path.clone()).unwrap();
         assert!(!doc.dirty);
         assert!(!close::State::default().request_tab(std::slice::from_ref(&doc), 0));
 
         // External write on disk followed by reload updates the buffer cleanly.
         std::fs::write(&path, "first\nupdated\n").unwrap();
-        doc.reload();
+        doc.reload().unwrap();
         doc.refresh();
         assert_eq!(doc.text(), "first\nupdated\n");
         assert!(!doc.dirty);
@@ -253,7 +258,7 @@ mod tests {
         assert!(!doc.dirty);
 
         std::fs::write(&path, "disk-v3\n").unwrap();
-        doc.reload();
+        doc.reload().unwrap();
         doc.refresh();
         assert_eq!(doc.text(), "disk-v3\n");
         assert!(!doc.dirty);
@@ -273,9 +278,9 @@ mod tests {
         let config = Config::default();
         let (dir, path) = temp_file("clean-pivot", "hello\n");
 
-        let mut doc = Doc::open(&config, path.clone());
+        let mut doc = Doc::open(&config, path.clone()).unwrap();
         // Reloading unchanged content calls save_point() while commands is empty.
-        doc.reload();
+        doc.reload().unwrap();
         doc.refresh();
         assert!(!doc.dirty);
 
@@ -312,13 +317,13 @@ mod tests {
         assert!(base_len >= 90_000);
 
         let (dir, path) = temp_file("reload-diff", &base_text);
-        let mut doc = Doc::open(&config, path.clone());
+        let mut doc = Doc::open(&config, path.clone()).unwrap();
         let mut versions = vec![base_text];
 
         let mut apply_version = |doc: &mut Doc, lines: &[String]| {
             let next: String = lines.concat();
             std::fs::write(&path, &next).unwrap();
-            doc.reload();
+            doc.reload().unwrap();
             doc.refresh();
             assert_eq!(doc.text(), next);
             assert!(!doc.dirty);
@@ -386,13 +391,13 @@ mod tests {
         // Also test shrinking all the way to empty and growing back from empty.
         let non_empty_before_clear = doc.text();
         std::fs::write(&path, "").unwrap();
-        doc.reload();
+        doc.reload().unwrap();
         doc.refresh();
         assert_eq!(doc.text(), "");
         assert!(!doc.dirty);
 
         std::fs::write(&path, "reborn\nline2\n").unwrap();
-        doc.reload();
+        doc.reload().unwrap();
         doc.refresh();
         assert_eq!(doc.text(), "reborn\nline2\n");
         assert!(!doc.dirty);
@@ -455,7 +460,7 @@ mod tests {
         let rust_code: String = (0..1_000).map(|i| format!("fn f_{i}() {{ let x = {i}; }}\n")).collect();
         std::fs::write(&path, &rust_code).unwrap();
 
-        let doc = Doc::open(&config, path);
+        let doc = Doc::open(&config, path).unwrap();
         let mut editor = doc.tab.editor.lock().unwrap();
         let mut font_system = font_system().write().unwrap();
 
@@ -498,7 +503,7 @@ mod tests {
         let path = dir.join("a.txt");
         let open = |text: &str| {
             std::fs::write(&path, text).unwrap();
-            Doc::open(&Config::default(), path.clone())
+            Doc::open(&Config::default(), path.clone()).unwrap()
         };
         let text = |doc: &Doc| editor_text(&doc.tab.editor.lock().unwrap(), doc.tab.last_ending);
         let enter = |doc: &Doc| {
@@ -540,8 +545,34 @@ mod tests {
         assert_eq!(text(&doc), "a\r\nb\nc\n");
         let mut doc = open("a\r\nb\r\nc\r\n");
         std::fs::write(&path, "a\r\nb\nc\r\n").unwrap();
-        doc.tab.reload();
+        doc.tab.reload().unwrap();
         assert_eq!(text(&doc), "a\r\nb\nc\r\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_told_and_not_written_over() {
+        cosmic_edit::init();
+        let config = Config::default();
+        let (dir, path) = temp_file("latin1", "ol\u{e1}\n");
+        let latin1 = b"ol\xe1\n";
+
+        // Changed to that while open: the text stays, and the notice says so.
+        let mut doc = Doc::open(&config, path.clone()).unwrap();
+        std::fs::write(&path, latin1).unwrap();
+        crate::watch::handle_changed(std::slice::from_mut(&mut doc), 0, std::slice::from_ref(&path));
+        assert!(doc.disk_changed);
+        assert_eq!(doc.text(), "ol\u{e1}\n");
+        assert_eq!(doc.reload().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(doc.disk_changed);
+        std::fs::write(&path, "ola\n").unwrap();
+        doc.reload().unwrap();
+        assert!(!doc.disk_changed);
+
+        std::fs::write(&path, latin1).unwrap();
+        assert_eq!(Doc::open(&config, path.clone()).err().unwrap().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), latin1);
+        assert_eq!(Doc::open(&config, dir.join("new.txt")).unwrap().path(), Some(dir.join("new.txt").as_path()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
