@@ -150,8 +150,17 @@ impl Sight {
 
     /// Whether a point of the picture may be of a window that was dragged as it was taken: it is back since, with
     /// the same id or another, wherever it was let go.
+    ///
+    /// Or of a menu that is gone: while one of GTK is open no window has the keyboard, and then one has.
     pub fn outdated(&self, wm: &WmState, arrivals: &Arrivals) -> bool {
-        !self.confirmed.load(Ordering::Acquire) && (wm.windows.iter().any(|w| !self.knows(&w.id)) || self.missed_one(arrivals))
+        let front = |wm: &WmState| wm.focused_window.is_some() || wm.windows.iter().any(|w| w.focused);
+        !self.confirmed()
+            && (wm.windows.iter().any(|w| !self.knows(&w.id)) || self.missed_one(arrivals) || !front(&self.windows) && front(wm))
+    }
+
+    /// Whether input went out by it.
+    pub fn confirmed(&self) -> bool {
+        self.confirmed.load(Ordering::Acquire)
     }
 
     pub fn confirm(&self) {

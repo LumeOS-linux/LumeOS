@@ -2948,6 +2948,9 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("the text was typed, and it is not known whether Enter was pressed", proof::ENTER_SENT),
     (LOOK_AGAIN, ALWAYS_ANOTHER),
     (PICTURE_OLD, ALWAYS_ANOTHER),
+    (crate::actions::MENU_OPENED, "um menu abriu, e o que vinha depois foi escolhido antes de ele aparecer"),
+    (crate::actions::TWO_ENTRIES, "há mais de uma opção com esse nome no menu; diga qual delas"),
+    (crate::actions::MENU_ELSEWHERE, "não dá para escolher neste menu; escolha você, e o Dive continua"),
     (RESIZED, "a janela mudou de tamanho toda vez que o Dive ia agir"),
     ("refused: another window came to the front during this step", "outra janela apareceu na frente no meio do passo; parte do texto pode ter ido para ela"),
     ("refused: outside a text field this key erases what is selected", "fora de um campo de texto, essa tecla apaga o que está selecionado"),
@@ -4696,7 +4699,10 @@ async fn run_claude_skydive_loop(
         }
 
         // What it saw in front. A scroll that says no place was decided by the picture as well.
-        let began = in_front(&wm_state).map(|w| Pinned { seen: frame.sight.clone(), ..Pinned::at(w) });
+        // Without a sight the windows were moving, and that is as good as an old picture.
+        let sight = frame.sight.clone().unwrap_or_default();
+        let front = in_front(if frame.sight.is_some() { &sight.windows } else { &wm_state });
+        let began = front.map(|w| Pinned { seen: Some(Arc::clone(&sight)), ..Pinned::at(w) });
         let acts_before = shared.lock().await.proof.acts().len();
         let result = run_plan(&shared, &plan, &scene, prompt, turn, began, &mut log).await;
         screen_cache.invalidate().await;
@@ -7951,6 +7957,8 @@ pub(crate) mod tests {
         let (reply, to) = look_then_click("beside-raised", held, raised).await;
         assert!(!reply.ok && to.is_empty(), "{reply:?} {to:?}");
     }
+
+    mod menus;
 
     #[tokio::test]
     async fn a_window_that_our_own_click_opened_does_not_hold_the_next_one() {
