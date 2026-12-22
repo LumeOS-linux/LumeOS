@@ -4,7 +4,7 @@ use modit::{Event, Key, Parser, TextObject, WordIter};
 
 use crate::{
     Action, AttrsList, BorrowedWithFontSystem, BufferRef, Change, Color, Cursor, Edit, FontSystem,
-    HighlightJob, Highlights, Motion, Renderer, Selection, SyntaxEditor, SyntaxTheme,
+    Motion, Renderer, Selection, SyntaxEditor, SyntaxTheme,
 };
 
 pub use modit::{ViMode, ViParser};
@@ -189,15 +189,11 @@ pub struct ViEditor<'syntax_system, 'buffer> {
     save_pivot: Option<usize>,
 }
 
+#[cfg(feature = "std")]
 impl ViEditor<'static, '_> {
-    /// [`SyntaxEditor::highlight_job`].
-    pub fn highlight_job(&self, most: usize) -> Option<HighlightJob> {
-        self.editor.highlight_job(most)
-    }
-
-    /// [`SyntaxEditor::finish_highlight`].
-    pub fn finish_highlight(&mut self, done: Highlights) {
-        self.editor.finish_highlight(done);
+    /// [`SyntaxEditor::highlight_on_thread`].
+    pub fn highlight_on_thread(&mut self, most: usize) -> bool {
+        self.editor.highlight_on_thread(most)
     }
 }
 

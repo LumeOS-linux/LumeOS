@@ -137,7 +137,9 @@ fn main() {
     each(&cold, "Ctrl+End, first time", 1, |_| go(&cold, Cursor::new(lines - 1, 0)));
     let t = Instant::now();
     let mut frames = Vec::new();
-    while cold.editor.lock().unwrap().highlight_pending() {
+    // As the text box does, thread and all.
+    while cold.editor.lock().unwrap().highlight_on_thread(2_500) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
         let t = Instant::now();
         frame(&cold);
         frames.push(ms(t));

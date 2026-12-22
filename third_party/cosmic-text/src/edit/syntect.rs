@@ -2,7 +2,14 @@
 use alloc::{string::String, vec::Vec};
 use alloc::sync::Arc;
 #[cfg(feature = "std")]
-use std::{fs, io, path::Path};
+use std::{
+    fs, io,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+};
 use syntect::highlighting::{
     FontStyle, HighlightState, Highlighter, RangedHighlightIterator, ThemeSet,
 };
@@ -36,15 +43,12 @@ impl SyntaxSystem {
 #[derive(Clone, Debug, PartialEq)]
 struct Between(ParseState, ScopeStack);
 
-// SAFETY: all that keeps these from being so is the captures of a match in
-// `ParseState`: an `onig::Region`, whose raw pointers are to arrays of
-// integers of its own on the heap. A clone copies them, a drop frees them,
-// neither has anything to do with a thread, and nothing here changes one
-// that is shared.
-unsafe impl Send for Between {}
-unsafe impl Sync for Between {}
-
 type LineState = Arc<Between>;
+
+/// Whether what follows `a` is coloured as what follows `b`.
+fn same(a: &LineState, b: &LineState) -> bool {
+    Arc::ptr_eq(a, b) || a == b
+}
 
 /// How a line was highlighted: from this state, up to that one. It stands
 /// for as long as the line above it ends in the state it started from,
@@ -55,42 +59,59 @@ struct Highlighted {
     to: LineState,
 }
 
-/// Lines to highlight away from the editor, on a thread of the host's: see
-/// [`SyntaxEditor::highlight_job`].
+/// A highlighted line: its text, the attributes that gave it, and from and
+/// to where.
+#[cfg(feature = "std")]
+type Done = (String, AttrsList, Highlighted);
+
+/// The lines above the ones in view being highlighted on a thread. It is the
+/// editor's own, so that no other document sees it, and the thread stops when
+/// this is let go: another state or line to start from, another syntax or
+/// theme, the view back above it, the document closed.
+#[cfg(feature = "std")]
 #[derive(Debug)]
-pub struct HighlightJob {
+struct Job {
     first: usize,
     from: LineState,
-    lines: Vec<BufferLine>,
-    syntax_system: &'static SyntaxSystem,
-    syntax: &'static SyntaxReference,
-    theme: &'static SyntaxTheme,
+    done: mpsc::Receiver<Vec<Done>>,
+    stop: Arc<AtomicBool>,
 }
 
-/// A [`HighlightJob`] done, for [`SyntaxEditor::finish_highlight`].
-#[derive(Debug)]
-pub struct Highlights {
-    first: usize,
-    lines: Vec<(String, AttrsList, Highlighted)>,
-    syntax: &'static SyntaxReference,
-    theme: &'static SyntaxTheme,
+#[cfg(feature = "std")]
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
-impl HighlightJob {
-    pub fn run(self) -> Highlights {
-        let highlighter = Highlighter::new(self.theme);
-        let mut state = self.from;
-        let lines = self
-            .lines
-            .into_iter()
-            .map(|mut line| {
-                let entry = Highlighted::of(&mut line, &state, self.syntax_system, &highlighter);
+#[cfg(feature = "std")]
+impl Job {
+    /// Highlights `lines`, that are at `first`, from the state `from`.
+    fn start(
+        (first, from): (usize, LineState),
+        lines: Vec<BufferLine>,
+        syntax_system: &'static SyntaxSystem,
+        theme: &'static SyntaxTheme,
+    ) -> io::Result<Self> {
+        let (send, done) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (mut state, stopped) = (Arc::clone(&from), Arc::clone(&stop));
+        std::thread::Builder::new().name("lume-highlight".into()).spawn(move || {
+            let highlighter = Highlighter::new(theme);
+            let mut all = Vec::with_capacity(lines.len());
+            for mut line in lines {
+                if stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+                let entry = Highlighted::of(&mut line, &state, syntax_system, &highlighter);
                 state = Arc::clone(&entry.to);
                 let (text, attrs_list) = line.into_parts();
-                (text, attrs_list, entry)
-            })
-            .collect();
-        Highlights { first: self.first, lines, syntax: self.syntax, theme: self.theme }
+                all.push((text, attrs_list, entry));
+            }
+            // The editor may be gone.
+            let _ = send.send(all);
+        })?;
+        Ok(Self { first, from, done, stop })
     }
 }
 
@@ -128,48 +149,37 @@ pub struct SyntaxEditor<'syntax_system, 'buffer> {
     /// Where the lines above the ones in view are highlighted to, while
     /// they are not all: the next line, and the state it starts from.
     pending: Option<(usize, LineState)>,
+    #[cfg(feature = "std")]
+    job: Option<Job>,
 }
 
+#[cfg(feature = "std")]
 impl SyntaxEditor<'static, '_> {
-    /// The next lines to highlight above the ones in view, `most` of them,
-    /// while there are any ([`Self::highlight_pending`]).
-    pub fn highlight_job(&self, most: usize) -> Option<HighlightJob> {
-        let (first, from) = self.pending.as_ref()?;
-        let lines = self.with_buffer(|buffer| {
-            let copy = |line: &BufferLine| {
-                let attrs = AttrsList::new(&line.attrs_list().defaults());
-                BufferLine::new(line.text(), line.ending(), attrs, Shaping::Advanced)
-            };
-            buffer.lines.iter().skip(*first).take(most).map(copy).collect()
-        });
-        Some(HighlightJob {
-            first: *first,
-            from: Arc::clone(from),
-            lines,
-            syntax_system: self.syntax_system,
-            syntax: self.syntax,
-            theme: self.theme,
-        })
-    }
-
-    /// Takes in what a job of this editor did, up to the first line edited
-    /// since; the next [`Edit::shape_as_needed`] goes on from there.
-    pub fn finish_highlight(&mut self, done: Highlights) {
-        if !core::ptr::eq(done.syntax, self.syntax) || !core::ptr::eq(done.theme, self.theme) {
-            return;
+    /// While lines above the ones in view are still to be highlighted
+    /// ([`Self::highlight_pending`], what this returns), has a thread do it,
+    /// `most` lines at a time. What it did comes in with an
+    /// [`Edit::shape_as_needed`], and only if those lines, and the state they
+    /// start from, are still as they were; so call one, then this, until it
+    /// returns false.
+    pub fn highlight_on_thread(&mut self, most: usize) -> bool {
+        let Some((first, from)) = self.pending.as_ref() else { return false };
+        if self.job.is_none() {
+            let (first, from) = (*first, Arc::clone(from));
+            let lines: Vec<_> = self.with_buffer(|buffer| {
+                let copy = |line: &BufferLine| {
+                    let attrs = AttrsList::new(&line.attrs_list().defaults());
+                    BufferLine::new(line.text(), line.ending(), attrs, Shaping::Advanced)
+                };
+                // Those in view are the editor's to do.
+                let most = most.min(buffer.scroll().line.saturating_sub(first));
+                buffer.lines.iter().skip(first).take(most).map(copy).collect()
+            });
+            // Without a thread the editor goes on by itself, a little a call.
+            self.job = Job::start((first, from), lines, self.syntax_system, self.theme)
+                .inspect_err(|err| log::warn!("no thread to highlight on: {err}"))
+                .ok();
         }
-        let Self { editor, highlighted, base, .. } = self;
-        editor.with_buffer_mut(|buffer| {
-            let lines = buffer.lines.iter_mut().skip(done.first);
-            for (line, (text, attrs_list, entry)) in lines.zip(done.lines) {
-                if line.text() != text {
-                    break;
-                }
-                line.set_attrs_list(attrs_list);
-                line.set_metadata(*base + highlighted.len());
-                highlighted.push(entry);
-            }
-        });
+        true
     }
 }
 
@@ -198,6 +208,8 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
             highlighted: Vec::new(),
             base: 0,
             pending: None,
+            #[cfg(feature = "std")]
+            job: None,
         })
     }
 
@@ -366,6 +378,11 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
     fn forget(&mut self) {
         self.base += self.highlighted.len();
         self.highlighted.clear();
+        self.pending = None;
+        #[cfg(feature = "std")]
+        {
+            self.job = None;
+        }
     }
 
     /// Lets go of what lines since edited or removed left behind.
@@ -394,7 +411,8 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
     /// Highlights the lines in view, and lays them out, after those above
     /// them. These are given [`ABOVE_BUDGET`]; past it, the lines in view are
     /// highlighted from the state they last were, or as if a file started
-    /// there. Returns whether a line in view changed.
+    /// there. While a thread is at those above, they are left to it. Returns
+    /// whether a line in view changed.
     fn highlight(&mut self, font_system: &mut FontSystem) -> bool {
         self.compact();
         #[cfg(feature = "std")]
@@ -402,6 +420,8 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
         let first: LineState = Arc::new(Between(ParseState::new(self.syntax), ScopeStack::new()));
         let Self { editor, syntax_system, highlighter, highlighted, base, pending, .. } = self;
         *pending = None;
+        #[cfg(feature = "std")]
+        let (job, mut worked) = (&mut self.job, false);
         let mut in_view = false;
         editor.with_buffer_mut(|buffer| {
             let metrics = buffer.metrics();
@@ -424,9 +444,8 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
                 let state = above.map_or(&start_state, |i| &highlighted[i].to);
                 let (stands, moved) = place.map_or((false, false), |i| {
                     let from = &highlighted[i].from;
-                    let same = Arc::ptr_eq(from, state);
-                    let equal = same || from == state;
-                    (equal, equal && !same)
+                    let equal = same(from, state);
+                    (equal, equal && !Arc::ptr_eq(from, state))
                 });
                 if let Some(i) = place.filter(|_| stands) {
                     if moved {
@@ -434,19 +453,55 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
                     }
                     above = Some(i);
                 } else {
+                    let state = &Arc::clone(state);
                     #[cfg(feature = "std")]
-                    if !visible && start.elapsed() >= ABOVE_BUDGET {
-                        *pending = Some((line_i, Arc::clone(state)));
-                        line_i = scroll.line;
-                        above = None;
-                        start_state = buffer
-                            .lines
-                            .get(line_i)
-                            .and_then(BufferLine::metadata)
-                            .and_then(|m| m.checked_sub(*base))
-                            .and_then(|i| highlighted.get(i))
-                            .map_or_else(|| Arc::clone(&first), |entry| Arc::clone(&entry.from));
-                        continue;
+                    if !visible {
+                        // The colours of a line follow from its text and the
+                        // state it starts from alone, so what the thread did
+                        // stands as far as these are what it was given.
+                        drop(job.take_if(|j| j.first != line_i || !same(&j.from, state)));
+                        let mut busy = false;
+                        match job.as_ref().map(|job| job.done.try_recv()) {
+                            None => (),
+                            Some(Err(mpsc::TryRecvError::Empty)) => busy = true,
+                            Some(Err(mpsc::TryRecvError::Disconnected)) => *job = None,
+                            Some(Ok(done)) => {
+                                *job = None;
+                                let before = line_i;
+                                let lines = buffer.lines[..scroll.line].iter_mut().skip(line_i);
+                                for (line, (text, attrs_list, entry)) in lines.zip(done) {
+                                    if line.text() != text {
+                                        break;
+                                    }
+                                    line.set_attrs_list(attrs_list);
+                                    line.set_metadata(*base + highlighted.len());
+                                    above = Some(highlighted.len());
+                                    highlighted.push(entry);
+                                    line_i += 1;
+                                }
+                                if line_i > before {
+                                    worked = true;
+                                    continue;
+                                }
+                            }
+                        }
+                        // One line at least, or a slow walk down to here
+                        // would leave no time for any, ever.
+                        if busy || (worked && start.elapsed() >= ABOVE_BUDGET) {
+                            *pending = Some((line_i, Arc::clone(state)));
+                            line_i = scroll.line;
+                            above = None;
+                            let entry = |i: usize| {
+                                let place = buffer.lines.get(i)?.metadata()?.checked_sub(*base)?;
+                                highlighted.get(place)
+                            };
+                            start_state = entry(line_i)
+                                .map(|entry| &entry.from)
+                                .or_else(|| Some(&entry(line_i.checked_sub(1)?)?.to))
+                                .map_or_else(|| Arc::clone(&first), Arc::clone);
+                            continue;
+                        }
+                        worked = true;
                     }
                     let line = &mut buffer.lines[line_i];
                     let entry = Highlighted::of(line, state, syntax_system, highlighter);
@@ -474,6 +529,10 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
                 buffer.set_redraw(true);
             }
         });
+        #[cfg(feature = "std")]
+        if self.pending.is_none() {
+            self.job = None;
+        }
         in_view
     }
 
@@ -532,7 +591,8 @@ fn highlight_line(
     let mut highlight_state = HighlightState::new(highlighter, scope_stack);
     let ops = parse_state
         .parse_line(line.text(), &syntax_system.syntax_set)
-        .expect("failed to parse syntax");
+        .inspect_err(|err| log::warn!("a line could not be parsed: {err}"))
+        .unwrap_or_default();
     let ranges =
         RangedHighlightIterator::new(&mut highlight_state, &ops, line.text(), highlighter);
 
@@ -722,15 +782,33 @@ mod tests {
         editor.with_buffer(|b| b.lines[lines].iter().map(|l| l.attrs_list().clone()).collect())
     }
 
-    /// As [`settle`], with the lines above the view done by jobs.
-    fn settle_by_jobs(editor: &mut SyntaxEditor<'static, '_>, fonts: &mut FontSystem) -> usize {
-        for jobs in 0..100 {
+    /// As [`settle`], with the lines above the view done on threads.
+    fn settle_on_threads(editor: &mut SyntaxEditor<'static, '_>, fonts: &mut FontSystem) {
+        for _ in 0..10_000 {
             editor.shape_as_needed(fonts, true);
-            let Some(job) = editor.highlight_job(5_000) else { return jobs };
-            let done = std::thread::spawn(|| job.run()).join().unwrap();
-            editor.finish_highlight(done);
+            if !editor.highlight_on_thread(5_000) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         panic!("the highlighting never ends");
+    }
+
+    /// Waits for the thread at work, and leaves what it did in the channel.
+    fn thread_done(editor: &mut SyntaxEditor) {
+        let job = editor.job.as_mut().unwrap();
+        let done = job.done.recv().unwrap();
+        let (send, again) = mpsc::channel();
+        send.send(done).unwrap();
+        job.done = again;
+    }
+
+    fn scroll_to(editor: &mut SyntaxEditor, line: usize) {
+        editor.with_buffer_mut(|b| b.set_scroll(Scroll::new(line, 0.0, 0.0)));
+    }
+
+    fn system() -> &'static SyntaxSystem {
+        Box::leak(Box::new(SyntaxSystem::new()))
     }
 
     /// The lines in view are as those of the same text just opened.
@@ -813,28 +891,122 @@ mod tests {
     }
 
     #[test]
-    fn jobs_do_as_the_editor_does_whatever_is_edited_meanwhile() {
-        let system: &'static SyntaxSystem = Box::leak(Box::new(SyntaxSystem::new()));
-        let mut fonts = fonts();
-        let mut e = editor(system, &mut fonts, &CODE.repeat(4000));
-        e.with_buffer_mut(|b| b.set_scroll(Scroll::new(20_000, 0.0, 0.0)));
-        e.shape_as_needed(&mut fonts, true);
-        // Edited while a job runs: what is before the edit still counts.
-        let job = e.highlight_job(15_000).unwrap();
-        let first = job.first;
-        e.insert_at(Cursor::new(10_000, 0), "/* open\n", None);
-        e.finish_highlight(job.run());
-        let done = e.with_buffer(|b| b.lines.iter().position(|l| l.metadata().is_none()));
-        assert_eq!(done, Some(10_000), "from {first}");
-        assert!(settle_by_jobs(&mut e, &mut fonts) <= 5);
-        as_new(system, &mut fonts, &e);
-        // Another language: a job of the old one is nothing to it.
-        e.insert_at(Cursor::new(1, 0), "x", None);
-        e.shape_as_needed(&mut fonts, true);
-        e.pending = Some((0, Arc::new(Between(ParseState::new(e.syntax), ScopeStack::new()))));
-        let job = e.highlight_job(100).unwrap();
-        e.syntax_by_extension("py");
-        e.finish_highlight(job.run());
-        assert!(e.highlighted.is_empty());
+    fn threads_do_as_the_editor_does_whatever_is_edited_meanwhile() {
+        let (system, mut fonts) = (system(), fonts());
+        let comment = ["/* open", "b */", ""];
+        // Where, relative to the first line of the job; and lines taken out.
+        for (at, taken) in [(5_000, 0), (0, 0), (-1, 0), (-1, 1), (-300, 0), (-300, 7), (0, 6)] {
+            for text in comment {
+                let mut e = editor(system, &mut fonts, &CODE.repeat(4000));
+                scroll_to(&mut e, 20_000);
+                e.shape_as_needed(&mut fonts, true);
+                assert!(e.highlight_on_thread(15_000));
+                let first = e.job.as_ref().unwrap().first;
+                thread_done(&mut e);
+                let line = first.saturating_add_signed(at);
+                e.delete_range(Cursor::new(line, 0), Cursor::new(line + taken, 0));
+                e.insert_at(Cursor::new(line, 0), &format!("{text}\n"), None);
+                settle_on_threads(&mut e, &mut fonts);
+                as_new(system, &mut fonts, &e);
+                assert!(!e.highlight(&mut fonts), "{at} {taken} {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_job_is_let_go_when_it_is_no_use() {
+        let (system, mut fonts) = (system(), fonts());
+        let start = |fonts: &mut FontSystem| {
+            let mut e = editor(system, fonts, &CODE.repeat(4000));
+            scroll_to(&mut e, 20_000);
+            e.shape_as_needed(fonts, true);
+            assert!(e.highlight_on_thread(15_000));
+            let stop = Arc::clone(&e.job.as_ref().unwrap().stop);
+            assert!(!stop.load(Ordering::Relaxed));
+            (e, stop)
+        };
+        type With = fn(&mut SyntaxEditor<'static, '_>, &mut FontSystem);
+        let ends: [With; 5] = [
+            |e, _| e.syntax_by_extension("py"),
+            |e, _| assert!(e.update_theme("base16-ocean.light")),
+            |e, fonts| {
+                let path = std::env::temp_dir().join(format!("f82-{}.rs", std::process::id()));
+                fs::write(&path, "}\n").unwrap();
+                e.load_text(fonts, &path, Attrs::new()).unwrap();
+                fs::remove_file(path).unwrap();
+            },
+            // Back at the top, nothing above is to be done.
+            |e, fonts| {
+                scroll_to(e, 0);
+                e.shape_as_needed(fonts, true);
+            },
+            // An edit above it: the lines below start from another state.
+            |e, fonts| {
+                e.insert_at(Cursor::new(0, 0), "\"", None);
+                e.shape_as_needed(fonts, true);
+            },
+        ];
+        for (i, end) in ends.into_iter().enumerate() {
+            let (mut e, stop) = start(&mut fonts);
+            end(&mut e, &mut fonts);
+            assert!(stop.load(Ordering::Relaxed), "{i}");
+            assert!(e.job.is_none(), "{i}");
+            assert_eq!(e.highlight_pending(), i == 4, "{i}");
+            settle_on_threads(&mut e, &mut fonts);
+        }
+        let (e, stop) = start(&mut fonts);
+        drop(e);
+        assert!(stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_job_is_of_its_editor_and_leaves_the_view_to_it() {
+        let (system, mut fonts) = (system(), fonts());
+        // The same text but for the first line, a comment never closed.
+        let code = "let x = 1;\n}\n".repeat(12_000);
+        let mut a = editor(system, &mut fonts, &format!("/*\n{code}"));
+        let mut b = editor(system, &mut fonts, &format!("//\n{code}"));
+        for e in [&mut a, &mut b] {
+            scroll_to(e, 20_000);
+            e.shape_as_needed(&mut fonts, true);
+            assert!(e.highlight_on_thread(50_000));
+            let first = e.job.as_ref().unwrap().first;
+            let done = e.job.as_ref().unwrap().done.recv().unwrap();
+            assert_eq!(first + done.len(), 20_000, "none in view");
+            e.job = None;
+        }
+        // The guess, that no comment is open, is wrong for `a`: the right
+        // colours come, and say so.
+        let guessed = colours(&a, 20_000..20_010);
+        assert_eq!(guessed, colours(&b, 20_000..20_010));
+        a.with_buffer_mut(|b| b.set_redraw(false));
+        settle_on_threads(&mut a, &mut fonts);
+        assert!(a.with_buffer(Buffer::redraw));
+        assert_ne!(guessed, colours(&a, 20_000..20_010));
+        settle_on_threads(&mut b, &mut fonts);
+        for e in [&a, &b] {
+            as_new(system, &mut fonts, e);
+        }
+    }
+
+    #[test]
+    fn an_edit_in_a_raw_string_leaves_the_lines_after_it_be() {
+        let (system, mut fonts) = (SyntaxSystem::new(), fonts());
+        // Its end is found by what its start captured.
+        let text = format!("let a = r#\"\n{}\"#;\n{CODE}", "text\n".repeat(20));
+        let mut e = editor(&system, &mut fonts, &text);
+        e.with_buffer_mut(|b| b.set_size(Some(800.0), Some(1000.0)));
+        settle(&mut e, &mut fonts);
+        let states = |e: &SyntaxEditor| -> Vec<_> {
+            let place = |l: &BufferLine| Some(Arc::clone(&e.highlighted[l.metadata()? - e.base].to));
+            e.with_buffer(|b| b.lines.iter().filter_map(place).collect())
+        };
+        let before = states(&e);
+        assert!(Arc::ptr_eq(&before[2], &before[15]), "one state for them all");
+        e.insert_at(Cursor::new(5, 2), "x", None);
+        settle(&mut e, &mut fonts);
+        let after = states(&e);
+        assert!((6..before.len()).all(|i| Arc::ptr_eq(&before[i], &after[i])));
+        as_new(&system, &mut fonts, &e);
     }
 }
