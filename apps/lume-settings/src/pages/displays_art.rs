@@ -537,30 +537,58 @@ pub fn menu_bar_h(r: Rectangle) -> f32 {
 /// a whole physical row with a one-pixel hairline, as the top bar's; three
 /// dots stand for its items (the system chip left, the status and the clock
 /// right) where there is room for them.
-fn menu_bar(frame: &mut Frame<cosmic::Renderer>, inner: Rectangle, mb: f32, corner: f32, pal: &Palette) {
-    let scale = lume_ui::scroll::display_scale().max(1.0);
+/// Where the menu bar goes in `inner` at `scale`: its foot (on a whole
+/// physical row, inside `inner`), the radius of its top corners, the hairline's
+/// height and, where there is room, the dots' centres and radius. None when the
+/// thumbnail is too small to hold a bar at all.
+#[derive(Debug, Clone, PartialEq)]
+struct MenuBar {
+    foot: f32,
+    radius: f32,
+    px: f32,
+    dots: Option<([f32; 3], f32, f32)>,
+}
+
+fn menu_bar_geometry(inner: Rectangle, mb: f32, corner: f32, scale: f32) -> Option<MenuBar> {
+    let px = 1.0 / scale;
+    if !(inner.width > 0.0 && inner.height >= px && mb > 0.0) {
+        return None;
+    }
     let (x, y, w) = (inner.x, inner.y, inner.width);
-    let foot = (((y + mb) * scale).round() / scale).max(y + 1.0 / scale);
-    let r = corner.min(foot - y).min(w / 2.0);
+    let foot = (((y + mb.min(inner.height)) * scale).round() / scale).clamp(y + px, y + inner.height);
+    let radius = corner.min(foot - y).min(w / 2.0).max(0.0);
+    let h = foot - y;
+    let dots = (h >= 4.0 && w >= 60.0).then(|| {
+        let d = (h * 0.2).clamp(0.8, 1.5);
+        ([x + 6.0 + d, x + w - 6.0 - d, x + w - 6.0 - 4.5 * d], y + (h - px) / 2.0, d)
+    });
+    Some(MenuBar { foot, radius, px, dots })
+}
+
+fn menu_bar(frame: &mut Frame<cosmic::Renderer>, inner: Rectangle, mb: f32, corner: f32, pal: &Palette) {
+    // The same scale as the table's image (`Raster::draw`).
+    let Some(g) = menu_bar_geometry(inner, mb, corner, lume_ui::scroll::display_scale()) else {
+        return;
+    };
+    let (x, y, w, r) = (inner.x, inner.y, inner.width, g.radius);
     let bar = Path::new(|b| {
-        b.move_to(Point::new(x, foot));
+        b.move_to(Point::new(x, g.foot));
         b.line_to(Point::new(x, y + r));
         b.arc_to(Point::new(x, y), Point::new(x + r, y), r);
         b.line_to(Point::new(x + w - r, y));
         b.arc_to(Point::new(x + w, y), Point::new(x + w, y + r), r);
-        b.line_to(Point::new(x + w, foot));
+        b.line_to(Point::new(x + w, g.foot));
         b.close();
     });
     frame.fill(&bar, pal.menu_bar());
-    let px = 1.0 / scale;
-    frame.fill_rectangle(Point::new(x, foot - px), Size::new(w, px), pal.menu_bar_rule());
-    let h = foot - y;
-    if h >= 4.0 && w >= 60.0 {
-        let d = (h * 0.2).clamp(0.8, 1.5);
-        let cy = y + (h - px) / 2.0;
-        for cx in [x + 6.0 + d, x + w - 6.0 - d, x + w - 6.0 - 4.5 * d] {
-            frame.fill(&Path::circle(Point::new(cx, cy), d), pal.menu_bar_ink());
-        }
+    frame.fill_rectangle(Point::new(x, g.foot - g.px), Size::new(w, g.px), pal.menu_bar_rule());
+    if let Some((xs, cy, d)) = g.dots {
+        let dots = Path::new(|b| {
+            for cx in xs {
+                b.circle(Point::new(cx, cy), d);
+            }
+        });
+        frame.fill(&dots, pal.menu_bar_ink());
     }
 }
 
@@ -1480,6 +1508,52 @@ fn pretty(model: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The thumbnail of a screen `w`×`h`, as `screen` makes it: the inner
+    /// rectangle, the menu bar's height and its corner.
+    fn bar_of(w: f32, h: f32, scale: f32) -> Option<MenuBar> {
+        let r = Rectangle::new(Point::new(10.25, 20.75), Size::new(w, h));
+        let inner = Rectangle::new(
+            Point::new(r.x + BEZEL, r.y + BEZEL),
+            Size::new(r.width - 2.0 * BEZEL, r.height - 2.0 * BEZEL),
+        );
+        let radius = (r.height * 0.09).min(7.0);
+        menu_bar_geometry(inner, menu_bar_h(r), (radius - BEZEL).max(1.5), scale)
+    }
+
+    #[test]
+    fn the_menu_bar_stays_inside_its_screen_at_any_size() {
+        for scale in [1.0, 1.25, 1.5, 1.6, 2.0] {
+            for w in [0.0, 1.0, 5.2, 5.3, 6.0, 8.0, 20.0, 59.0, 61.0, 240.0] {
+                for h in [0.0, 1.0, 5.2, 5.6, 6.0, 8.2, 12.0, 60.0, 103.0, 160.0] {
+                    let (iw, ih) = (w - 2.0 * BEZEL, h - 2.0 * BEZEL);
+                    let Some(g) = bar_of(w, h, scale) else {
+                        assert!(iw <= 0.0 || ih < 1.0 / scale, "no bar in {w}×{h} at {scale}");
+                        continue;
+                    };
+                    let (y, x) = (20.75 + BEZEL, 10.25 + BEZEL);
+                    assert!(iw > 0.0 && g.radius >= 0.0 && g.radius <= iw / 2.0, "{w}×{h} at {scale}: {g:?}");
+                    assert!(g.foot >= y + g.px - 1e-4 && g.foot <= y + ih + 1e-4, "{w}×{h} at {scale}: {g:?}");
+                    if let Some((xs, cy, d)) = g.dots {
+                        for cx in xs {
+                            assert!(cx - d >= x && cx + d <= x + iw, "{w}×{h} at {scale}: {g:?}");
+                        }
+                        assert!(cy - d >= y && cy + d <= g.foot - g.px + 1e-4, "{w}×{h} at {scale}: {g:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_menu_bar_foot_is_on_a_whole_physical_row() {
+        for scale in [1.0, 1.25, 1.5, 1.6, 2.0] {
+            let g = bar_of(240.0, 150.0, scale).expect("a bar on a normal screen");
+            let row = g.foot * scale;
+            assert!((row - row.round()).abs() < 1e-3, "foot {} at {scale}", g.foot);
+            assert!(g.dots.is_some());
+        }
+    }
 
     #[test]
     fn screens_are_named_from_the_edid() {
