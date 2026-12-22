@@ -344,6 +344,8 @@ pub struct FolderMotion {
     dissolve: Cell<bool>,
     frame: Cell<FolderFrame>,
     animate: bool,
+    /// It came to rest open, and the app was not told yet.
+    rested: Cell<bool>,
 }
 
 impl FolderMotion {
@@ -360,6 +362,7 @@ impl FolderMotion {
             dissolve: Cell::new(false),
             frame: Cell::new(FolderFrame { progress: glide.value(), origin: nowhere, card: nowhere }),
             animate,
+            rested: Cell::new(!glide.moving()),
         })
     }
 
@@ -395,6 +398,16 @@ impl FolderMotion {
         !self.leaving.get() && self.progress() >= POINTABLE_FROM
     }
 
+    /// Open and still, where the card stays.
+    pub fn is_at_rest(&self) -> bool {
+        !self.leaving.get() && !self.glide.get().moving()
+    }
+
+    /// Whether it came to rest open since last asked: once.
+    pub fn take_rested(&self) -> bool {
+        self.rested.replace(false) && self.is_at_rest()
+    }
+
     /// Closed for good: nothing of it is on screen.
     pub fn is_gone(&self) -> bool {
         self.gone.get()
@@ -415,8 +428,12 @@ impl FolderMotion {
         let was_moving = glide.moving();
         let moving = glide.tick(now);
         self.glide.set(glide);
-        if was_moving && !moving && self.leaving.get() {
-            self.gone.set(true);
+        if was_moving && !moving {
+            if self.leaving.get() {
+                self.gone.set(true);
+            } else {
+                self.rested.set(true);
+            }
         }
         moving
     }

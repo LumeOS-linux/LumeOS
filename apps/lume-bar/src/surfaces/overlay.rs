@@ -15,14 +15,15 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{IcedMargin, IcedOutput, SctkLayerSurfaceSettings};
 use cosmic::iced::platform_specific::shell::commands::blur::blur as set_blur_region;
+use cosmic::iced::platform_specific::shell::commands::motion::material_region as set_material_region;
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_anchor, set_input_zone,
     set_keyboard_interactivity, set_margin, set_opaque_zone, set_size,
 };
 use cosmic::iced::{Limits, Point, Rectangle, Size, Subscription, window};
 
-use super::{Event, Shared, chain};
-use crate::{Message, WlOutput};
+use super::{Event, Shared, chain, tone};
+use crate::{Look, Message, WlOutput};
 
 /// A monitor as an overlay sees it, in logical px. `name` is the output's
 /// connector, the same name Hyprland gives (DP-1, eDP-1).
@@ -87,11 +88,20 @@ pub trait Overlay: Default + 'static {
     fn blur_region(&self, _output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
         None
     }
-    /// A summary of [`Overlay::blur_region`] on `output`: while it stays the
-    /// same, the region is neither asked for nor built again (a layer synced
-    /// on every frame under the pointer). `None`: asked for every time.
+    /// A summary of [`Overlay::blur_region`] and [`Overlay::material_region`]
+    /// on `output`: while it stays the same, the regions are neither asked
+    /// for nor built again (a layer synced on every frame under the pointer).
+    /// `None`: asked for every time.
     fn blur_key(&self, _output: &str) -> Option<u64> {
         None
+    }
+    /// The parts of its layer on `output` made of the popups' material
+    /// (`lume_surface_motion_v1.set_material_region`, F70): lume-comp gives
+    /// them the popups' glass, tint and tone (`<namespace>/part`), and its
+    /// own glass to the rest of [`Overlay::blur_region`]. Empty: none, as
+    /// under a compositor without it.
+    fn material_region(&self, _output: &str) -> Vec<Rectangle> {
+        Vec::new()
     }
     /// Keyboard interactivity of its layer on `output` (None by default).
     /// Whether its layer on `output` is opaque edge to edge: the compositor
@@ -138,6 +148,12 @@ pub trait Overlay: Default + 'static {
     fn on_services(&mut self, _changed: &'static str, _cx: &mut OverlayCx<'_, '_>) -> Task<Self::Msg> {
         Task::none()
     }
+    /// The look changed (the theme, Popup transparency or Blur in Settings,
+    /// lume-comp's material come or gone): what it keeps worked out from the
+    /// look is worked out again, and the host syncs its layers after it
+    /// ([`Overlay::blur_region`], [`Overlay::material_region`]). Only on those
+    /// messages, never on a frame.
+    fn on_look(&mut self, _look: &Look) {}
     /// A request from the socket it answers (`lume-bar msg <verb> <arg>`).
     fn ipc(&self, _verb: &str, _arg: &str) -> Option<Self::Msg> {
         None
@@ -153,6 +169,8 @@ pub(super) struct OWin {
     blur: Option<Vec<Rectangle>>,
     /// The [`Overlay::blur_key`] `blur` was made at, and whether hidden.
     blur_key: Option<(u64, bool)>,
+    /// The [`Overlay::material_region`] sent.
+    material: Vec<Rectangle>,
     keyboard: KeyboardInteractivity,
     opaque: bool,
     pub(super) hidden: bool,
@@ -168,6 +186,7 @@ impl OWin {
             input: Vec::new(),
             blur: None,
             blur_key: None,
+            material: Vec::new(),
             keyboard: KeyboardInteractivity::None,
             opaque: false,
             hidden,
@@ -234,6 +253,7 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
     }
 
     fn sync(&mut self, screens: &[(Screen, WlOutput)], open: &[&'static str], live: bool) -> (Task<Message>, bool) {
+        let had_part = has_part(&self.windows);
         let wanted = if live { self.overlay.outputs() } else { Vec::new() };
         let hidden = O::HIDE_UNDER.iter().any(|n| open.contains(n));
         let mut tasks = Vec::new();
@@ -260,6 +280,8 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                     other => other,
                 }
             };
+            // Made with the glass, at the same key; none while hidden.
+            let material = if known || hidden { Vec::new() } else { self.overlay.material_region(name) };
             let keyboard = if hidden { KeyboardInteractivity::None } else { self.overlay.keyboard(name) };
             let opaque = !hidden && self.overlay.opaque(name);
             let whole = || {
@@ -284,6 +306,10 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                     if !known && w.blur != blur {
                         tasks.push(set_blur_region(w.id, blur.clone()).discard());
                         w.blur = blur;
+                    }
+                    if !known && w.material != material {
+                        tasks.push(set_material_region(w.id, material.clone()).discard());
+                        w.material = material;
                     }
                     w.blur_key = blur_key;
                     if w.keyboard != keyboard {
@@ -324,6 +350,9 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                     if blur.is_some() {
                         tasks.push(set_blur_region(id, blur.clone()).discard());
                     }
+                    if !material.is_empty() {
+                        tasks.push(set_material_region(id, material.clone()).discard());
+                    }
                     if opaque {
                         tasks.push(set_opaque_zone(id, whole()));
                     }
@@ -334,6 +363,7 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                         input,
                         blur,
                         blur_key,
+                        material,
                         keyboard,
                         opaque,
                         hidden,
@@ -341,8 +371,29 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                 }
             }
         }
+        part_closed(O::NAMESPACE, had_part, &self.windows);
         (chain(tasks), flipped)
     }
+}
+
+/// Whether any of `windows` has a part of the popups' material.
+fn has_part(windows: &[OWin]) -> bool {
+    windows.iter().any(|w| !w.material.is_empty())
+}
+
+/// The part of the popups' material of `namespace`'s layers is gone (sent
+/// empty, hidden, or its layer destroyed) when it was there before the sync
+/// (`had`): lume-comp drops its glass and its tone (`PartsState`), and its
+/// tone here (`<namespace>/part`) goes too, so that the next part opens in the
+/// shell's tone, in step with lume-comp's, as
+/// [`super::Registry::forget_closed_tones`] does for whole layers. Whether it
+/// was forgotten.
+fn part_closed(namespace: &str, had: bool, windows: &[OWin]) -> bool {
+    if !had || has_part(windows) {
+        return false;
+    }
+    tone::forget(&format!("{namespace}/part"));
+    true
 }
 
 /// Approximates a rounded rectangle as a compact list of axis-aligned
@@ -452,4 +503,35 @@ pub(super) fn snug_blur_rects(rect: Rectangle, radius: f32) -> Vec<Rectangle> {
 /// Lifts an overlay's task into the bar's.
 pub(super) fn lift<M: Send + 'static>(task: Task<M>, wrap: fn(M) -> super::OverlayMsg) -> Task<Message> {
     task.map(move |a| a.map(move |m| Message::Surfaces(Event::Overlay(wrap(m)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// A part of the popups' material that closes takes its tone with it, as
+    /// lume-comp's does: the next one opens in the shell's tone. One still
+    /// there, or none before, keeps it.
+    #[test]
+    fn a_closed_part_forgets_its_tone() {
+        const NS: &str = "lume_test_overlay";
+        const PART: &str = "lume_test_overlay/part";
+        let card = Rectangle::new(Point::new(10.0, 10.0), Size::new(100.0, 40.0));
+        let mut a = OWin::dummy_for_test(window::Id::unique(), "DP-1", false);
+        let b = OWin::dummy_for_test(window::Id::unique(), "HDMI-A-1", false);
+        a.material = vec![card];
+        let mut windows = vec![a, b];
+        tone::set(PART, true, Duration::ZERO);
+        assert!(!part_closed(NS, true, &windows), "still there on DP-1");
+        assert!(!part_closed(NS, false, &windows), "nothing was there before");
+        windows[0].material.clear();
+        assert!(part_closed(NS, true, &windows), "emptied");
+        assert!(!tone::forget(PART), "its tone is gone");
+        tone::set(PART, true, Duration::ZERO);
+        windows.clear();
+        assert!(part_closed(NS, true, &windows), "its layer destroyed");
+        assert!(!tone::forget(PART));
+    }
 }

@@ -13,7 +13,7 @@ Lume Connect links your Linux Wayland desktop with your Android phone and tablet
                               │ WSS          │ WSS
                               │ (outbound)   │ (outbound)
   ┌───────────────────────────┴───┐      ┌───┴──────────────────────────────┐
-  │  lume-desktop (Linux, Rust)   │◄────►│  Lume Connect (Android, Kotlin)  │
+  │  lume-desktop (Linux, Rust)   │◄────►│  Lume (Android, Kotlin)          │
   │  • lumed (hub + WS :4780)     │ LAN /│  • LumeShellService (uid=2000)   │
   │  • Wayland ClipSync (wl-copy) │ BT   │    - exec(), IClipboard, BtCtl   │
   │  • Unix sock ($XDG_RUNTIME)   │      │    - PhoneStatus & radio control │
@@ -25,7 +25,6 @@ Lume Connect links your Linux Wayland desktop with your Android phone and tablet
                                                          │ (shared release keystore)
                                          ┌───────────────┴──────────────────┐
                                          │   Satellite Apps (lume-sdk)      │
-                                         │   • Lume Routines & Widgets      │
                                          │   • Custom AIDL satellites       │
                                          └──────────────────────────────────┘
 ```
@@ -36,8 +35,10 @@ Lume Connect links your Linux Wayland desktop with your Android phone and tablet
 - **`crates/lume-relay/`** — Lightweight WebSocket relay server (`lume-relay`) for self-hosting behind Caddy/Nginx TLS. Automatically evicts stale sessions when a `device_id` reconnects.
 - **`crates/lume-desktop/`** — Desktop daemon (`lumed`) and instant CLI client (`lume-ctl`) communicating over `$XDG_RUNTIME_DIR/lume-connect.sock`, with native Wayland clipboard watching (`wl-paste` / `wl-copy`).
 - **`android/sdk/`** — `lume-sdk` Android library (AIDL + Kotlin coroutines/Flow `LumeClient`) allowing signature-matched satellite apps to reuse Lume Connect's `uid=2000` Shizuku session and desktop event bus.
-- **`android/app/`** — Core Android companion (`com.lume.connect`): persistent WebSocket client, Shizuku `UserService`, ClipSync, Bluetooth headset handoff, instant phone status, health diagnostics, and home-screen widgets.
-- **`android/widgets/`** — Companion satellite app `Lume Routines` (`com.lume.widgets`) built on `lume-sdk`, providing 6 glassmorphic home-screen widgets, local device automations, and a floating quick-controls blur panel.
+- **`android/app/`** — `Lume`, the Android app (`com.lume.connect`), with three tabs, home, routines and settings: persistent WebSocket client, Shizuku `UserService`, ClipSync, Bluetooth headset handoff, instant phone status, health diagnostics, and home-screen widgets.
+- **`android/routines/`** — The routines (screen off, display, animations, network, wireless ADB, wallpaper), their 6 home-screen widgets, the Quick Settings tile and the floating panel. A library of the app: they run in its one foreground service.
+- **`android/brand/`** — Lume's mark, section icons, typeface, palette and Compose parts. The drawables come from `tools/brand.py`.
+- **`android/widgets/`** — The last version of the former `Lume Routines` app (`com.lume.widgets`): it runs nothing and only hands its routines over to Lume (`HandoverProvider`, behind the `BRIDGE` signature permission). Install it over the old one, open Lume, then uninstall it.
 - **`systemd/`** — Ready-to-use systemd units for the desktop user daemon (`lumed.service`) and optional relay server (`lume-relay.service`).
 - **`docs/protocol.md`** — Wire protocol and AIDL bridge specification.
 

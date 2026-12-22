@@ -14,7 +14,7 @@
     one frame instead of one per refresh.
   </description>
 
-  <interface name="lume_surface_motion_manager_v1" version="1">
+  <interface name="lume_surface_motion_manager_v1" version="3">
     <description summary="gives surfaces a motion object"/>
 
     <enum name="error">
@@ -38,7 +38,7 @@
     </request>
   </interface>
 
-  <interface name="lume_surface_motion_v1" version="1">
+  <interface name="lume_surface_motion_v1" version="3">
     <description summary="how a surface is presented, and how it gets there">
       All of this is double-buffered: it takes effect with the next
       wl_surface.commit, together with the rest of the surface's state.
@@ -79,7 +79,7 @@
     <request name="destroy" type="destructor">
       <description summary="back to the surface as it is">
         With the next commit the surface is shown at opacity 1, scale 1 and
-        offset 0, at once.
+        offset 0, at once, and has no material part.
       </description>
     </request>
 
@@ -124,5 +124,58 @@
     <event name="done">
       <arg name="serial" type="uint"/>
     </event>
+
+    <request name="set_material_region" since="2">
+      <description summary="the part of the surface made of the popups' material">
+        Double-buffered: it takes effect with the next wl_surface.commit. The
+        region is in surface-local logical coordinates. A null region takes
+        the part away; a surface starts without one.
+
+        The compositor draws the surface's own glass in the surface's blur
+        region minus this part. The part gets the glass of the popups exactly
+        in its rectangles: the popups' blur strength, tint and automatic tone,
+        probed behind the rectangle that bounds the part. Its tone is named
+        "namespace/part" after the surface's namespace.
+
+        The region is copied: it can be destroyed right after the request.
+      </description>
+      <arg name="region" type="object" interface="wl_region" allow-null="true"/>
+    </request>
+
+    <request name="set_lens" since="3">
+      <description summary="a part of the surface that is a lens (Liquid Glass)">
+        Double-buffered: it takes effect with the next wl_surface.commit. All
+        of it in surface-local logical coordinates. A surface starts without a
+        lens; a width, a height, an area_width or an area_height of 0 takes it
+        away, and so does destroying this object, with the next commit. A
+        width, a height, a radius, an area_width or an area_height below 0, or
+        an area whose right or bottom edge is past what an int holds, is an
+        invalid_value error.
+
+        The compositor captures and blurs what is behind the area (the
+        rectangle area_x, area_y, area_width, area_height) and draws, under the
+        surface, a lens in the shape of the rectangle x, y, width, height with
+        corners of the radius: what is behind bends near its rounded edge, and
+        the edge catches the light. The shape may move and change size inside
+        the area on every commit: as long as the area stays as it is and so
+        does what is behind it, nothing is captured again. The lens is only
+        drawn inside the area and the surface: the shape may go past them (a
+        notch hanging from the screen's edge leaves its top corners above the
+        area).
+
+        Only the compositor's own shell surfaces are made lenses; for the
+        others it does nothing. Its tone is named "namespace/lens" after the
+        surface's namespace.
+      </description>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+      <arg name="width" type="fixed"/>
+      <arg name="height" type="fixed"/>
+      <arg name="radius" type="fixed"/>
+      <arg name="area_x" type="int"/>
+      <arg name="area_y" type="int"/>
+      <arg name="area_width" type="int"/>
+      <arg name="area_height" type="int"/>
+    </request>
   </interface>
 </protocol>

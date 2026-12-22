@@ -2,7 +2,9 @@
 //! The text's right-click menu: Undo, Redo, Cut, Copy, Paste, Select All,
 //! as the GNOME Text Editor's. libcosmic's context menu places and draws it
 //! (a popup surface, themed by the lume COSMIC theme); the key bindings
-//! here only label the items, the keys themselves are `App::on_key`'s.
+//! here only label the items, the keys themselves are `App::on_key`'s. On
+//! the popups' material (F70) the app's own popup draws it instead, on the
+//! material's card (`popup.rs`).
 
 use std::collections::HashMap;
 

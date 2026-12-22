@@ -393,6 +393,9 @@ pub struct TopbarConfig {
     pub island_dual_orb: bool,
     pub island_actionable_toasts: bool,
     pub island_huds: bool,
+    /// The island's Liquid Glass (F73) as Settings has it; `None` without blur,
+    /// when it stays opaque.
+    pub island_glass: Option<lume_shell_core::island_glass::IslandGlassConfig>,
     pub topbar_show_app: bool,
     pub topbar_show_tray: bool,
     pub topbar_battery_pct: bool,
@@ -425,6 +428,7 @@ impl Default for TopbarConfig {
             island_dual_orb: true,
             island_actionable_toasts: true,
             island_huds: true,
+            island_glass: Some(lume_shell_core::island_glass::IslandGlassConfig::default()),
             topbar_show_app: true,
             topbar_show_tray: true,
             topbar_battery_pct: true,
@@ -499,6 +503,8 @@ impl TopbarConfig {
             topbar_margin: num("topbar_margin", 6.0, 0.0, 16.0),
             island_dual_orb,
             island_actionable_toasts: flag("island_actionable_toasts", true),
+            island_glass: flag("blur_enabled", true)
+                .then(|| lume_shell_core::island_glass::IslandGlassConfig::from_json(v)),
             island_huds: flag("island_huds", true),
             topbar_show_app: flag("topbar_show_app", true),
             topbar_show_tray: flag("topbar_show_tray", true),
@@ -1109,6 +1115,26 @@ impl Topbar {
             )
         };
 
+        // The island's Liquid Glass (F73): a card of its opacity over lume-comp's
+        // lens, in the gray of the tone lume-comp chose for it, and what is
+        // written on it in that tone's colors.
+        let glass = surfaces::island::glass::IslandGlass::now(
+            s.config.island_glass,
+            surfaces::island::glass::BAR_LENS,
+            pill_look.dark,
+        );
+        let (bg, edge, fg, fg_muted, eq_color) = match glass {
+            Some(g) => (
+                g.card(if hovered { 0.06 } else { 0.0 }),
+                g.rim(),
+                g.fg(),
+                g.fg_muted(),
+                g.mix(Color::from_rgb8(0xC9, 0x36, 0x2C), Color::from_rgb8(0xFF, 0x6B, 0x63)),
+            ),
+            None => (bg, edge, fg, fg_muted, eq_color),
+        };
+        let dark = glass.map_or(dark, |g| g.dark());
+
         let accent = pill_look.accent;
         let good = Color::from_rgb8(0x30, 0xD1, 0x58);
         let amber = Color::from_rgb8(0xF5, 0x9E, 0x0B);
@@ -1385,7 +1411,13 @@ impl Topbar {
             offset: Vector::new(0.0, 0.5),
             blur_radius: 3.5,
         };
-        let border_w = if is_notch { 0.0 } else { 0.5 };
+        // A glass pill's rim is a physical pixel (`PillCoat::hairline`), the
+        // notch's too.
+        let border_w = match glass {
+            Some(_) => 1.0,
+            None if is_notch => 0.0,
+            None => 0.5,
+        };
 
         let radius = if is_notch {
             cosmic::iced::border::Radius {
@@ -1425,10 +1457,12 @@ impl Topbar {
                     border: Border {
                         radius,
                         width: border_w,
-                        color: if is_notch { Color::TRANSPARENT } else { pill_edge },
+                        color: if is_notch && glass.is_none() { Color::TRANSPARENT } else { pill_edge },
                     },
                     shadow: capsule_shadow,
+                    hairline: glass.is_some(),
                 },
+                lens: glass.is_some() && !s.island_open,
                 notch: is_notch,
                 grow_at,
                 leaving: shrinking,

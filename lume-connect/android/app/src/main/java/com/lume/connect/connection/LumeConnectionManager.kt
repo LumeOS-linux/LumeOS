@@ -155,7 +155,7 @@ class LumeConnectionManager(
                 if (cfg.token.isBlank()) {
                     _connectionState.value = ConnectionUiState(
                         connected = false,
-                        statusLabel = "Token não configurado",
+                        statusLabel = "Ainda não pareado",
                         transport = "none"
                     )
                     delay(3_000)
@@ -166,7 +166,7 @@ class LumeConnectionManager(
                 if (candidates.isEmpty()) {
                     _connectionState.value = ConnectionUiState(
                         connected = false,
-                        statusLabel = "Sem endpoint configurado",
+                        statusLabel = "Ainda não pareado",
                         transport = "none"
                     )
                     delay(3_000)
@@ -341,7 +341,7 @@ class LumeConnectionManager(
                     if (activeSocket === webSocket) activeSocket = null
                     _connectionState.value = _connectionState.value.copy(
                         connected = false,
-                        statusLabel = "Offline",
+                        statusLabel = "Sem conexão",
                         lastError = t.message
                     )
                     if (!closed.isCompleted) closed.complete(welcomed)

@@ -180,8 +180,9 @@ enum Message {
     SelectHover(Option<usize>),
     SelectPick(usize),
     SelectClose,
-    Resized(window::Id, Size),
     Scale(f32),
+    /// A window went into full screen, or not.
+    Fullscreen(window::Id, bool),
     Frame,
     Demo(Demo),
     Nop,
@@ -191,11 +192,6 @@ struct App {
     core: Core,
     /// The window, while it is up.
     win: Option<window::Id>,
-    /// Current logical window size, used to clip `ext-background-effect` blur
-    /// strictly to the sidebar column.
-    win_size: Size,
-    /// Last `(blur_enabled, height_px)` sent via `ext-background-effect`.
-    applied_blur: Option<(bool, u32)>,
     /// Currently open Wayland `xdg_popup` for a LumeSelect dropdown.
     select_popup: Option<select::PopupState>,
     /// Drives 3 `RedrawRequested` frames after `SelectPick` so `LumeSelect::update`
@@ -400,14 +396,6 @@ impl App {
         *instance::STATUS.lock().unwrap() = format!("{state} {}", self.section.info().id);
     }
 
-    /// Clips compositor blur (`ext-background-effect`) strictly to the sidebar
-    /// column when `blur_enabled` is on. Temporarily a no-op while blur &
-    /// transparency are locked OFF (window is opaque, `transparent: false`).
-    fn sync_sidebar_blur(&mut self) -> Task<Message> {
-        self.applied_blur = None;
-        Task::none()
-    }
-
     /// Maps the window over the warm process, on `section` when given. A
     /// fresh opening starts as a cold start would: no history, no search.
     fn show(&mut self, section: Option<Section>) -> Task<Message> {
@@ -431,9 +419,8 @@ impl App {
             min_size: Some(WINDOW_MIN),
             // No frame of our own: Hyprland's title bar (hyprbars) is the window's.
             decorations: false,
-            // Keep `transparent: false` while blur & transparency are locked OFF so
-            // winit sets a full-window wl_surface opaque_region and Hyprland can
-            // occlusion-cull windows behind Settings.
+            // Opaque all over: the compositor leaves out what is behind. With a
+            // glass sidebar, `view_window` says what is left of that.
             transparent: false,
             exit_on_close_request: false,
             platform_specific: window::settings::PlatformSpecific {
@@ -443,13 +430,10 @@ impl App {
             ..Default::default()
         });
         self.win = Some(id);
-        self.win_size = WINDOW_SIZE;
-        self.applied_blur = None;
+        lume_ui::sidebar::set_fullscreen(false);
         self.set_status();
-        let blur_task = self.sync_sidebar_blur();
         Task::batch([
             opened.map(|_| cosmic::Action::App(Message::Nop)),
-            blur_task,
             window::scale_factor(id).map(|s| cosmic::Action::App(Message::Scale(s))),
             self.set_window_title("Settings".into(), id),
             self.show_page(),
@@ -473,7 +457,7 @@ impl App {
         let Some(id) = self.win.take() else {
             return popup_close;
         };
-        self.applied_blur = None;
+        lume_ui::sidebar::set_fullscreen(false);
         self.ctx.page_scroll.reset();
         self.pages.left(self.section);
         self.pages.before_exit();
@@ -686,10 +670,7 @@ impl App {
         let inner = widget::row::with_children(vec![avatar.into(), names.into(), chev.into()])
             .spacing(10)
             .align_y(Alignment::Center);
-        // Window uses `transparent: false` (opaque swapchain), so sidebar
-        // controls must remain fully opaque (`alpha = 1.0`) to avoid exposing
-        // cycling uninitialized swapchain buffers (flicker).
-        let bg = look.card_bg;
+        let bg = lume_ui::sidebar::plate(look.card_bg, self.lights.active);
         let edge = look.card_edge;
         let card = widget::container(inner)
             .width(Length::Fill)
@@ -737,7 +718,7 @@ impl App {
                     .on_press(Message::Query(String::new())),
             );
         }
-        let bg = look.sidebar_search;
+        let bg = lume_ui::sidebar::plate(look.sidebar_search, self.lights.active);
         let edge = look.card_edge;
         let capsule = widget::container(row)
             .height(SEARCH_H)
@@ -797,10 +778,8 @@ impl App {
                 nav = nav.push(self.sidebar_item(item, active_listed));
             }
         }
-        // Keep the sidebar fully opaque (`alpha = 1.0`) while the window uses
-        // `transparent: false` (opaque swapchain) so `wgpu` never blends
-        // semi-transparent pixels over cycling swapchain garbage.
-        let bg = Color { a: 1.0, ..look.sidebar_bg };
+        // The window's only see-through part, over the compositor's blur.
+        let bg = lume_ui::sidebar::plate(look.sidebar_bg, self.lights.active);
 
         let faded_list = widgets::edge_fade_scroll(
             widget::container(nav).padding([4.0, NAV_PAD_X, 12.0, NAV_PAD_X]).width(Length::Fill),
@@ -967,6 +946,8 @@ impl Application for App {
 
     fn init(mut core: Core, flags: Flags) -> (Self, Task<Message>) {
         let section = flags.section;
+        // The sidebar's glass is ours (`lume_ui::sidebar`), one per surface.
+        core.set_auto_blur(Default::default());
         core.window.content_container = false;
         core.window.show_headerbar = false;
         let mut store = Store::open(store::default_path());
@@ -976,8 +957,6 @@ impl Application for App {
         let mut app = App {
             core,
             win: None,
-            win_size: WINDOW_SIZE,
-            applied_blur: None,
             select_popup: None,
             select_flush: 0,
             shortcut_recording: None,
@@ -1176,14 +1155,13 @@ impl Application for App {
                     self.track_shortcut_recording(sm);
                 }
                 let task = self.pages.update(m, &mut self.ctx).map(|m| cosmic::Action::App(Message::Page(m)));
-                let blur_task = self.sync_sidebar_blur();
                 // A Displays picture drawn anew, or dragged (drawn as paths):
                 // the image let go of leaves the GPU now, not a minute of
                 // frames later.
                 let task = Task::batch([task, iced::runtime::image::evict(pages::displays::art::stale_images())]);
                 return match self.ctx.goto.take() {
-                    Some(s) => Task::batch([task, blur_task, self.go(s, true)]),
-                    None => Task::batch([task, blur_task]),
+                    Some(s) => Task::batch([task, self.go(s, true)]),
+                    None => task,
                 };
             }
             Message::Instance(req) => match req {
@@ -1204,7 +1182,6 @@ impl Application for App {
                     log::warn!("{e}");
                 }
                 self.refresh_look();
-                return self.sync_sidebar_blur();
             }
             Message::Lights(e) => match self.lights.update(e) {
                 Some(lume_ui::lights::Light::Close) => return self.hide(),
@@ -1260,10 +1237,9 @@ impl Application for App {
             Message::SelectClose => {
                 return self.close_select_popup();
             }
-            Message::Resized(id, size) => {
+            Message::Fullscreen(id, on) => {
                 if self.win == Some(id) {
-                    self.win_size = size;
-                    return self.sync_sidebar_blur();
+                    lume_ui::sidebar::set_fullscreen(on);
                 }
             }
             Message::Scale(scale) => {
@@ -1346,6 +1322,8 @@ impl Application for App {
         }
         profile::mark("view");
         let look = self.ctx.look;
+        lume_ui::sidebar::apply(APP_ID, |key| self.ctx.store.get(key));
+        lume_ui::sidebar::declare(id, SIDEBAR_W, self.lights.active);
         let main: Element<'_, Message> = widget::container(
             widget::row::with_children(vec![self.sidebar(), self.content()]).width(Length::Fill).height(Length::Fill),
         )
@@ -1422,9 +1400,8 @@ impl Application for App {
             // only the surface's end, never this request.
             event::listen_with(|event, _, id| match event {
                 Event::Window(window::Event::CloseRequested | window::Event::Closed) => Some(Message::CloseRequested(id)),
-                Event::Window(window::Event::Resized(size)) => Some(Message::Resized(id, size)),
                 Event::Window(window::Event::Rescaled(scale)) => Some(Message::Scale(scale)),
-                _ => None,
+                event => lume_ui::sidebar::fullscreen_event(&event).map(|on| Message::Fullscreen(id, on)),
             }),
             if self.animating() { lume_ui::anim::frames().map(|_| Message::Frame) } else { Subscription::none() },
             // Hidden, the pages cost nothing.

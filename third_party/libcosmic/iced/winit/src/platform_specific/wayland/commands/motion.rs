@@ -27,3 +27,23 @@ pub fn surface_motion(id: window::Id, motion: Motion) -> Task<()> {
         ))
     })
 }
+
+/// Whether the compositor gives a part of a surface the popups' material (see
+/// [`material_region`]). `false` until the program is connected to it.
+pub fn is_material_supported() -> bool {
+    crate::platform_specific::wayland::motion::is_material_supported()
+}
+
+/// Makes these rectangles of a surface, in logical px, of the popups'
+/// material; the rest keeps the surface's own glass. Empty takes the part
+/// away. It goes with the surface's next frame, and only if it differs from
+/// what the compositor has. Without the compositor's support it does nothing.
+pub fn material_region(
+    id: window::Id,
+    rectangles: Vec<iced_runtime::core::Rectangle>,
+) -> Task<()> {
+    task::effect(Action::<std::convert::Infallible>::PlatformSpecific(
+        platform_specific::Action::Wayland(
+        wayland::Action::MaterialRegion(id, rectangles),
+    )))
+}

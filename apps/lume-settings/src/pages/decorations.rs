@@ -288,6 +288,10 @@ impl Page {
     }
 
     fn queue_lua(&mut self, stmt: String) -> Task<Msg> {
+        // Nobody there runs it.
+        if hypr::is_lume_comp() {
+            return Task::none();
+        }
         self.pending_lua.push(stmt);
         self.lua_gen += 1;
         later(80, Msg::FlushLua(self.lua_gen))
@@ -833,6 +837,8 @@ impl Page {
                 look,
             ));
             items.push(group("OPACITY EXCEPTIONS", self.exceptions_card(ctx), look));
+        } else {
+            items.push(group("OPACITY", Self::sidebars_card(ctx), look));
         }
 
         let mode = if look.dark { "dark" } else { "light" };
@@ -874,7 +880,7 @@ impl Page {
 
         if !Self::overrides(ctx).is_empty() || !self.staged.is_empty() {
             let reset_sub = if is_lume {
-                "Discards this page's tweaks and restores LumeOS defaults"
+                "Discards this page's tweaks and restores LumeOS defaults, but for the sidebars' opacity"
             } else {
                 "Discards this page's tweaks and returns to defaults"
             };
@@ -889,6 +895,40 @@ impl Page {
             ));
         }
         items
+    }
+
+    /// lume-comp: the windows are opaque but for the sidebars of these apps,
+    /// by their exceptions (`lume_ui::sidebar`).
+    fn sidebars_card<'a>(ctx: &'a Ctx) -> Element<'a, Msg> {
+        let look: &Look = &ctx.look;
+        // On unless it says otherwise, as for lume-comp.
+        let blur = ctx.store.bool("blur_enabled", true);
+        let list = Self::exceptions(ctx);
+        let rows = deco::SIDEBARS
+            .iter()
+            .map(|&(class, title)| {
+                let (active, inactive) = deco::sidebar_opacity(&list, &Self::overrides(ctx), class);
+                let pct = |v: f64| (v * 100.0).round() as f32;
+                let (act, inact) = (pct(active), pct(inactive));
+                let suffix = widget::row::with_children(vec![
+                    label("Focused", 11.0, look.fg_subtle),
+                    stepper(act, 50.0..=100.0, 5.0, move |v| Msg::Exception(class.to_string(), v, inact), look)
+                        .suffix("%")
+                        .enabled(blur)
+                        .view(),
+                    label("Unfocused", 11.0, look.fg_subtle),
+                    stepper(inact, 50.0..=100.0, 5.0, move |v| Msg::Exception(class.to_string(), act, v), look)
+                        .suffix("%")
+                        .enabled(blur)
+                        .view(),
+                ])
+                .spacing(8)
+                .align_y(Alignment::Center);
+                let sub = if blur { "Below 100%, what is behind shows through, blurred" } else { "Needs Blur, in Appearance" };
+                row(title, Some(sub.into()), suffix, look)
+            })
+            .collect();
+        card(rows, look)
     }
 
     fn exceptions_card<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {

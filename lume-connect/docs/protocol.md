@@ -81,7 +81,7 @@ Controls bonded Bluetooth devices (`list`, `state`, `connect`, `disconnect`, `re
 ```
 
 ### 6. Generic Satellite Event Bus (`bus`)
-Any companion Android app built with `lume-sdk` (such as `Lume Routines` or custom automation satellites) can publish and subscribe to events without changing the core protocol:
+Any companion Android app built with `lume-sdk` (a custom automation satellite, for one) can publish and subscribe to events without changing the core protocol:
 ```json
 {"t": "bus", "from": "phone", "to": "desktop", "topic": "notif.mirror", "payload": {"app": "com.example.chat", "title": "..."}}
 ```

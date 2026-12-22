@@ -590,6 +590,13 @@ impl Morph {
         self.stage == Stage::Open
     }
 
+    /// Past the frame that tells it is on screen ([`Told::Seen`]), or on its
+    /// way back: the island's glass is drawn from then on (F73). Before, the
+    /// bar's pill under it is all there is.
+    pub(super) fn is_seen(&self) -> bool {
+        self.stage != Stage::Open || self.frames >= SEEN
+    }
+
     pub(super) fn is_closed(&self) -> bool {
         self.stage == Stage::Closed
     }

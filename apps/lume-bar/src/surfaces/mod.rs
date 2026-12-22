@@ -357,6 +357,10 @@ pub enum Event {
     /// A service's new state was applied (its field in services.rs): the
     /// overlays that watch it react (an OSD to the volume).
     Services(&'static str),
+    /// The look changed (the theme, the popups' material on or off, lume-comp's
+    /// material come or gone): the overlays work out again what they keep of
+    /// it (`Overlay::on_look`) and their layers are synced after them.
+    Look,
 }
 
 /// What the bar hands the host on each event.
@@ -1218,6 +1222,8 @@ impl Registry {
         for namespace in closed {
             if !open.contains(&namespace) {
                 tone::forget(namespace);
+                // Its lens's (the island's, F73), as lume-comp's goes with it.
+                tone::forget(&format!("{namespace}/lens"));
             }
         }
     }
@@ -1444,6 +1450,12 @@ impl Registry {
                 }
             }
             Event::Sync | Event::ToneFrame => Task::none(),
+            // Every window draws again (the reach stays `Everything`), as for
+            // any new look; `handle` syncs the overlays' layers after this.
+            Event::Look => {
+                self.overlays.look(shared);
+                Task::none()
+            }
             Event::Services(changed) => {
                 if changed == "pieces" || changed == "settings" {
                     // The pieces Rust runs or global settings changed: a surface
@@ -2810,6 +2822,12 @@ macro_rules! overlays {
                 Task::batch([
                     $(overlay::lift(self.$name.overlay.on_services(changed, &mut cx), OverlayMsg::$name),)*
                 ])
+            }
+
+            /// The look changed: each overlay works out again what it keeps of it.
+            #[allow(unused_variables)]
+            fn look(&mut self, shared: &Shared) {
+                $(self.$name.overlay.on_look(&shared.look);)*
             }
 
             /// A service changed: runs `on_services` and returns the names of

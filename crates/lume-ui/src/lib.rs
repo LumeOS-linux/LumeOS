@@ -17,6 +17,7 @@ pub mod relief;
 pub mod scroll;
 pub mod symbol;
 pub mod shell;
+pub mod sidebar;
 pub mod tab_motion;
 pub mod text;
 pub mod theme;

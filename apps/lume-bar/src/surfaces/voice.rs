@@ -487,7 +487,12 @@ fn action_button<'a>(
         });
     }
 
-    let (bg_active, bg_hover, bg_pressed, border_color) = if filled {
+    // On the popups' material (F70) a neutral button is a bubble of the
+    // glass, the material's veils over it under the pointer and pressed.
+    let glass = !filled && look.glass.is_some();
+    let (bg_active, bg_hover, bg_pressed, border_color) = if glass {
+        (Color::TRANSPARENT, look.card.row_hover, look.card.row_pressed, Color::TRANSPARENT)
+    } else if filled {
         let base = look.accent;
         (
             base,
@@ -517,7 +522,7 @@ fn action_button<'a>(
         let mut s = widget::button::Style::new();
         s.background = Some(Background::Color(bg));
         s.border_radius = 7.0.into();
-        s.border_width = 1.0;
+        s.border_width = if glass { 0.0 } else { 1.0 };
         s.border_color = border_color;
         s.text_color = Some(fg);
         s.icon_color = Some(fg);
@@ -535,7 +540,7 @@ fn action_button<'a>(
     ])
     .align_x(Alignment::Center);
 
-    widget::button::custom(content)
+    let button = widget::button::custom(content)
         .width(Length::Shrink)
         .height(24)
         .padding(0)
@@ -545,8 +550,8 @@ fn action_button<'a>(
             hovered: Box::new(move |_, _| make_style(bg_hover)),
             pressed: Box::new(move |_, _| make_style(bg_pressed)),
         })
-        .on_press(on_press)
-        .into()
+        .on_press(on_press);
+    if glass { kit::bubble(look, 7.0, button) } else { button.into() }
 }
 
 fn full_divider<'a>(look: &Look) -> Element<'a, Msg> {

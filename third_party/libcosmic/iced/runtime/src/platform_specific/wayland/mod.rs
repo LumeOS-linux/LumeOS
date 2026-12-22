@@ -11,6 +11,8 @@ pub mod activation;
 
 /// layer surface actions
 pub mod layer_surface;
+/// lume: a part of a surface that is a lens of the compositor's
+pub mod lens;
 /// motion of whole surfaces
 pub mod motion;
 /// popup actions
@@ -44,6 +46,10 @@ pub enum Action {
     /// lume: motion of a surface, run by the compositor. Told when it ends;
     /// dropped when another one takes its place or the compositor cannot.
     Motion(Id, motion::Motion, oneshot::Sender<()>),
+    /// lume: the part of a surface made of the popups' material, in logical
+    /// px. Empty is none. Goes with the surface's next frame; does nothing
+    /// where the compositor cannot do it.
+    MaterialRegion(Id, Vec<Rectangle>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -87,6 +93,11 @@ impl Debug for Action {
             Action::Motion(id, motion, _) => {
                 f.debug_tuple("Motion").field(id).field(motion).finish()
             }
+            Action::MaterialRegion(id, rectangles) => f
+                .debug_tuple("MaterialRegion")
+                .field(id)
+                .field(rectangles)
+                .finish(),
         }
     }
 }

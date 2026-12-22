@@ -52,6 +52,7 @@ pub mod procmon;
 pub mod proctable;
 pub mod shell;
 pub mod pieces;
+pub mod island_glass;
 pub mod popup_glass;
 pub mod shortcuts;
 pub mod shot;

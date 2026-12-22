@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Lume Connect</string>
-    <string name="perm_bridge_label">Lume Connect Modular Bridge</string>
-    <string name="widget_buds_desc">Quick Bluetooth headset switching between Desktop, Phone, and Tablet</string>
-    <string name="widget_clipsync_desc">WebSocket connection status and quick ClipSync toggle</string>
+    <string name="app_name">Lume</string>
+    <string name="perm_bridge_label">Ponte do Lume</string>
+    <string name="widget_buds_desc">Passa o fone entre computador, celular e tablet</string>
+    <string name="widget_clipsync_desc">Conexão com o computador e a chave da área de transferência</string>
 </resources>

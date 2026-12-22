@@ -26,7 +26,7 @@ android {
         versionCode = appVersionCode
         versionName = appVersionName
         if (appIdSuffix.isNotEmpty()) {
-            resValue("string", "app_name", "Lume Sidecar Dev")
+            resValue("string", "app_name", "Lume Dev")
         }
     }
 
@@ -72,6 +72,8 @@ android {
 dependencies {
     implementation(project(":sdk"))
     implementation(project(":universal"))
+    implementation(project(":brand"))
+    implementation(project(":routines"))
 
     val composeBom = platform("androidx.compose:compose-bom:2025.02.00")
     implementation(composeBom)

@@ -1347,6 +1347,10 @@ async fn run_instance<P>(
                 let frame_updated = Instant::now();
 
                 let draw_span = debug::draw(id);
+                // lume: what the window says its lens is while it is drawn
+                // goes with this frame (F73).
+                #[cfg(wayland_platform)]
+                iced_runtime::platform_specific::wayland::lens::begin(id);
                 interface.draw(
                     &mut window.renderer,
                     window.state.theme(),
@@ -1357,6 +1361,12 @@ async fn run_instance<P>(
                     },
                     cursor,
                 );
+                #[cfg(wayland_platform)]
+                if let Some((drawn, lens)) =
+                    iced_runtime::platform_specific::wayland::lens::end()
+                {
+                    platform_specific_handler.set_lens(drawn, lens);
+                }
                 platform_specific_handler
                     .update_subsurfaces(id, window.raw.rwh_06_window_handle());
                 draw_span.finish();
@@ -1388,6 +1398,12 @@ async fn run_instance<P>(
                     window.raw.rwh_06_window_handle(),
                     window.state.logical_size(),
                 );
+                #[cfg(wayland_platform)]
+                if platform_specific_handler
+                    .glass_before_commit(id, window.raw.as_ref())
+                {
+                    window.raw.request_redraw();
+                }
 
                 // lume: the frame on screen is this very one. The surface is
                 // committed all the same: the frame callback that paces the
@@ -2430,6 +2446,7 @@ where
                         platform_specific::Action::RemoveWindow(id),
                     );
                     platform_specific.window_closed(id);
+                    platform_specific::commands::glass::set_glass(id, None);
                 }
                 if let Some(window) = window_manager.remove(id) {
                     clipboard.register_dnd_destination(
@@ -2940,6 +2957,22 @@ where
                 if draw_now {
                     platform_specific.draw_now(id, raw.rwh_06_window_handle());
                 }
+            }
+        }
+        #[cfg(wayland_platform)]
+        Action::PlatformSpecific(
+            iced_runtime::platform_specific::Action::Wayland(
+                iced_runtime::platform_specific::wayland::Action::MaterialRegion(
+                    id,
+                    rectangles,
+                ),
+            ),
+        ) => {
+            // With the next frame, the one that draws the part.
+            if platform_specific.set_material(id, &rectangles)
+                && let Some(window) = window_manager.get(id)
+            {
+                window.raw.request_redraw();
             }
         }
         Action::PlatformSpecific(a) => {

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The home-screen widgets: the launcher resolves these in its own light or dark. -->
+<resources>
+    <color name="wgt_card_top">#DE191D26</color>
+    <color name="wgt_card_bottom">#EB12151D</color>
+    <color name="wgt_rim">#22FFFFFF</color>
+    <color name="wgt_text">#F3F6FC</color>
+    <color name="wgt_sub">#B8E2E8F0</color>
+    <color name="wgt_fill">#1AFFFFFF</color>
+    <color name="wgt_line">#1EFFFFFF</color>
+    <color name="wgt_ok">#4ED496</color>
+    <color name="wgt_ok_fill">#264ED496</color>
+    <color name="wgt_accent">#7DBBFF</color>
+    <color name="wgt_accent_fill">#332F8BFF</color>
+</resources>

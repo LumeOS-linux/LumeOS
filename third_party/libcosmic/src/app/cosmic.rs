@@ -1057,12 +1057,15 @@ impl<T: Application> Cosmic<T> {
                                 iced::window::disable_blur
                             };
 
-                            cmds.push(blur(
-                                self.app
-                                    .core()
-                                    .main_window_id()
-                                    .unwrap_or(window::Id::RESERVED),
-                            ));
+                            // lume: nothing for an app whose blur is its own.
+                            if self.app.core().blur(&cosmic_theme, None) {
+                                cmds.push(blur(
+                                    self.app
+                                        .core()
+                                        .main_window_id()
+                                        .unwrap_or(window::Id::RESERVED),
+                                ));
+                            }
 
                             for (id, wrapper, ..) in &self.surface_views {
                                 let overriden = wrapper.2(&self.app);

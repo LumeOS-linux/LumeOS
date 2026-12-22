@@ -194,6 +194,7 @@ impl SctkEventLoop {
                 let qh = event_queue.handle();
                 let registry_state = RegistryState::new(&globals);
                 crate::platform_specific::wayland::motion::bind(&globals, &qh);
+                crate::platform_specific::wayland::glass::bind(&globals, &qh);
 
                 let no_more_actions = is_over.clone();
                 _ = loop_handle

@@ -5695,6 +5695,7 @@ dependencies = [
  "log",
  "lume-settings-core",
  "lume-ui",
+ "lume-wm",
  "notify",
  "open",
  "resvg 0.45.1",
@@ -5750,6 +5751,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "libcosmic",
+ "lume-settings-core",
  "lume-shell-core",
  "lume-ui",
  "lume-wm",
@@ -5764,6 +5766,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "libcosmic",
+ "lume-settings-core",
  "lume-shell-core",
  "lume-ui",
  "lume-wm",

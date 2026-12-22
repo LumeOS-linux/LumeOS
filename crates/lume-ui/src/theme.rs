@@ -192,8 +192,10 @@ fn stream_watching(mode: PathBuf, settings: PathBuf) -> impl cosmic::iced::futur
                 crate::text::set_scale(s);
                 cosmic::font::set_text_scale(s * 13.0 / 14.0);
             }
+            // The app's sidebar follows it too, without a watch of its own.
+            let sidebar_changed = crate::sidebar::is_outdated();
             let now = current();
-            if now != last || scale_changed {
+            if now != last || scale_changed || sidebar_changed {
                 last = now;
                 if out.send(now).await.is_err() {
                     return;

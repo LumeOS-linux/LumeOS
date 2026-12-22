@@ -93,6 +93,7 @@ impl PlatformSpecific {
             self.wayland
                 .motions
                 .retain(|id, motions| keep(*id) || motions.outlive_window());
+            self.wayland.panes.retain(&keep);
             self.wayland.retain_subsurfaces(keep);
         }
     }
@@ -152,10 +153,70 @@ impl PlatformSpecific {
         (false, false)
     }
 
+    /// lume: the part of a surface made of the popups' material. Returns
+    /// `true` if it waits for the window's next frame, which is to be asked
+    /// for.
+    #[cfg(wayland_platform)]
+    pub(crate) fn set_material(
+        &mut self,
+        id: window::Id,
+        rectangles: &[crate::core::Rectangle],
+    ) -> bool {
+        // Nothing is sent where it cannot be had: the surface stays as it is.
+        if !wayland::motion::is_material_supported() {
+            return false;
+        }
+        let rects = wayland::motion::material_rects(rectangles);
+        let motions = self.wayland.motions.entry(id).or_default();
+        motions.set_material(rects)
+    }
+
+    /// lume: the lens the window `id` drew (F73), sent with its frame where the
+    /// compositor can make it. A window that never had one is left alone.
+    #[cfg(wayland_platform)]
+    pub(crate) fn set_lens(
+        &mut self,
+        id: window::Id,
+        lens: Option<iced_runtime::platform_specific::wayland::lens::Lens>,
+    ) {
+        if !wayland::motion::is_lens_supported()
+            || (lens.is_none() && !self.wayland.motions.contains_key(&id))
+        {
+            return;
+        }
+        let _ = self.wayland.motions.entry(id).or_default().set_lens(lens);
+    }
+
     /// lume: the program closes a window, a popup or a layer surface.
     #[cfg(wayland_platform)]
     pub(crate) fn window_closed(&mut self, id: window::Id) {
         wayland::motion::window_closed(&mut self.wayland.motions, id);
+    }
+
+    /// lume: the glass of a window ([`wayland::commands::glass`]), for the
+    /// commit about to be made. Returns `true` if it has to wait for another
+    /// frame.
+    #[cfg(wayland_platform)]
+    pub(crate) fn glass_before_commit(
+        &mut self,
+        id: window::Id,
+        window: &dyn winit::window::Window,
+    ) -> bool {
+        let wants = wayland::commands::glass::glass(id);
+        if wants.is_none() && !self.wayland.panes.contains(id) {
+            return false;
+        }
+        let Some(surface) =
+            self.wl_surface(id, window.rwh_06_window_handle())
+        else {
+            return false;
+        };
+        !self.wayland.panes.before_commit(
+            id,
+            &surface,
+            wants.as_ref(),
+            |transparent| window.set_transparent(transparent),
+        )
     }
 
     /// lume: what is to reach the compositor together with the frame about to
