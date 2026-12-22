@@ -49,6 +49,7 @@ pub mod overview;
 pub mod phones;
 pub mod power;
 pub mod procmon;
+pub mod proctable;
 pub mod shell;
 pub mod pieces;
 pub mod island_glass;

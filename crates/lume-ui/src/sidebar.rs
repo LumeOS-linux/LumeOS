@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! The glass sidebar of Files and Settings: the compositor's own blur
-//! (`ext-background-effect`) under the sidebar's column, and only there. The
-//! rest of the window stays opaque, and declared so, so that what is behind it
+//! The glass sidebar of Files and Settings, and the Monitor's glass toolbar:
+//! the compositor's own blur (`ext-background-effect`) under the sidebar's
+//! column or the toolbar's strip, and only there. The rest of the window stays opaque, and declared so, so that what is behind it
 //! is still left out.
 //!
 //! How clear it is comes from Settings > Window Decorations > Opacity and
@@ -146,6 +146,19 @@ pub fn declare(id: window::Id, width: f32, focused: bool) {
     set_glass(id, (alpha(focused) < 1.0).then(|| regions(width)));
 }
 
+/// The same of a toolbar, `height` high along the window's top.
+pub fn declare_top(id: window::Id, height: f32, focused: bool) {
+    set_glass(id, (alpha(focused) < 1.0).then(|| regions_top(height)));
+}
+
+fn regions_top(height: f32) -> Glass {
+    let height = height.ceil();
+    Glass {
+        blur: vec![Rectangle { x: 0.0, y: 0.0, width: FAR, height }],
+        opaque: vec![Rectangle { x: 0.0, y: height, width: FAR, height: FAR }],
+    }
+}
+
 /// Where the glass is and where the window is opaque. Neither ends where the
 /// window does: past it there is nothing.
 fn regions(width: f32) -> Glass {
@@ -223,6 +236,15 @@ mod tests {
             assert_eq!(blur.x + blur.width, opaque.x);
             assert!(opaque.x >= width && opaque.x - width < 1.0 && opaque.x.fract() == 0.0);
             assert!(blur.height >= 16384.0 && opaque.width >= 16384.0);
+        }
+    }
+
+    #[test]
+    fn a_toolbar_s_glass_ends_where_the_page_begins() {
+        for height in [51.875, 52.0] {
+            let Glass { blur, opaque } = regions_top(height);
+            assert_eq!((blur[0].height, opaque[0].y), (52.0, 52.0));
+            assert!(blur[0].width >= 16384.0 && opaque[0].height >= 16384.0);
         }
     }
 
