@@ -385,6 +385,7 @@ impl SharedState {
         // Dropping `DiveLeaseClient` immediately closes the lease socket, causing
         // `lume-comp` to revoke the lease and release any synthetically held inputs.
         self.lease = None;
+        self.status.engine = self.config.engine;
         self.status.lease_active = false;
         self.status.phase = phase;
         if let Some(msg) = message {
@@ -1541,6 +1542,8 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> bool {
     st.active_cancel = None;
     st.lease = None;
     st.only_looks = None;
+    // `--engine` was for that request alone.
+    st.status.engine = st.config.engine;
     st.status.lease_active = false;
     st.status.phase = if ok { DivePhase::Idle } else { DivePhase::Error };
     st.status.last_message = Some(summary.to_string());
@@ -1798,7 +1801,7 @@ async fn start_prompt_turn(
         config.engine = st.status.engine;
         if config.engine == DiveEngine::Gemini && tier == ExecutionTier::Deep {
             // The same plans, from the model for long tasks: Gemini has no tools to work with.
-            config.gemini_model = Some(config.gemini_smart_model.clone().unwrap_or_default()).filter(|m| !m.is_empty()).or_else(|| {
+            config.gemini_model = Some(config.gemini_smart_model.clone().unwrap_or_default()).filter(|m| !m.trim().is_empty()).or_else(|| {
                 Some(format!("{}:{}", lume_dive_core::gemini::DEEP.id, lume_dive_core::gemini::DEEP.effort.name()))
             });
         }
@@ -4605,6 +4608,29 @@ mod tests {
         assert_eq!(files_with(&trace::trace_dir(), key), Vec::<std::path::PathBuf>::new());
         assert_eq!(files_with(&dir, key), [dir.join("key")], "beside it only the spend");
         assert_eq!(files_with(Path::new(&others[0].bin).parent().unwrap(), key), Vec::<std::path::PathBuf>::new());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_engine_asked_for_once_is_for_that_request_alone() {
+        let (shared, fake, others, dir) = with_gemini("once", vec![crate::gemini::tests::answer(r#"{"say":"Oi.","continue_loop":false}"#)]).await;
+        let screen = || crate::capture::CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..Default::default() };
+        shared.lock().await.screen_cache.clone().store(screen()).await;
+        let mut events = shared.lock().await.events_tx.subscribe();
+        assert!(start_prompt_turn(&shared, "o que tem nessa tela?".into(), None, Some(DiveEngine::Claude)).await.ok);
+        assert_eq!(shared.lock().await.status.engine, DiveEngine::Claude, "that one is of Claude");
+        finished(&mut events).await;
+        assert_eq!((others[0].count() > 0, fake.questions()), (true, 0));
+        assert_eq!(shared.lock().await.status.engine, DiveEngine::Gemini);
+        let calls = others[0].count();
+        assert_eq!(ask(&shared, "o que tem nessa tela?").await, (true, "Oi.".into()));
+        assert_eq!((others[0].count(), fake.questions()), (calls, 1));
+        // stopped half way, it goes back too
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("once-mute").bin);
+        shared.lock().await.screen_cache.clone().store(screen()).await;
+        assert!(start_prompt_turn(&shared, "o que tem nessa tela?".into(), None, Some(DiveEngine::Claude)).await.ok);
+        assert!(dispatch_request(ClientRequest::Stop, &shared).await.ok);
+        assert_eq!(shared.lock().await.status.engine, DiveEngine::Gemini);
         let _ = std::fs::remove_dir_all(dir);
     }
 

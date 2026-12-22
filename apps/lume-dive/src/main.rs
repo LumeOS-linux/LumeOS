@@ -970,7 +970,6 @@ impl Application for DiveApp {
                 self.active_task = Some(prompt.clone());
                 self.settings_open = false;
                 let mode = self.status.mode;
-                let engine = self.status.engine;
                 return Task::batch([
                     self.sync_panel(),
                     cosmic::task::future(async move {
@@ -978,7 +977,8 @@ impl Application for DiveApp {
                             send_request(ClientRequest::Prompt {
                                 text: prompt,
                                 mode: Some(mode),
-                                engine: Some(engine),
+                                // The one chosen in the settings: the daemon knows it.
+                                engine: None,
                             })
                             .await,
                         )
