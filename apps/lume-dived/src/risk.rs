@@ -353,6 +353,34 @@ const UNSAVED: &[&str] = &[
     "rascunho*", "draft*", "sem titulo", "untitled", "nao salv*", "nao foi salv*", "nao foram salv*", "unsaved", "not saved", "sem salvar", "without saving", "perder*", "perdid*", "lose", "lost",
     "sem gravar", "nao grav*", "ainda nao foram", "modificad*", "modificac*", "modified", "alterac*", "alterad*", "mudancas", "changes", "edits", "digitad*", "typed", "em aberto",
 ];
+/// What shows that something is not saved yet, and not only that it was changed once.
+const NOT_SAVED: &[&str] = &[
+    "nao salv*", "nao foi salv*", "nao foram salv*", "nao esta salv*", "nao estao salv*", "sem salvar", "unsaved", "not saved", "without saving", "not been saved", "sem gravar", "nao grav*",
+    "alteracoes pendentes", "mudancas pendentes", "pending changes", "serao perdid*", "sera perdid*", "vai perder", "will be lost", "will lose",
+];
+/// How the user says that what is not saved may go.
+const LETS_GO: &[&str] = &["sem salvar", "sem gravar", "without saving", "nao salva", "nao salvar", "dont save", "don t save", "nao precisa salvar", "descart*", "discard*", "joga fora", "jogar fora", "mesmo assim", "assim mesmo", "anyway"];
+
+/// Whether a title or a text beside a button shows that something is not saved: in words, "*ata.md",
+/// "● main.rs" or "proposta.odt (modificado)".
+pub fn is_unsaved(text: &str) -> bool {
+    let low = text.to_lowercase();
+    let starred = text.split_whitespace().any(|word| word.strip_prefix('*').is_some_and(|rest| rest.starts_with(char::is_alphanumeric) && !rest.contains('*')));
+    starred || text.trim_start().starts_with('●') || ["(modif", "[modif", "[+]"].iter().any(|mark| low.contains(mark)) || has(&plain(text), NOT_SAVED) && !has(&plain(text), &["no unsaved", "nenhuma alteracao nao salva", "nenhuma mudanca nao salva", "sem alteracoes nao salvas", "sem mudancas nao salvas"])
+}
+
+/// Whether the user wants something closed even if it is not saved.
+pub fn lets_go(asked: &str) -> bool {
+    let said = plain(&clauses(asked).join(" "));
+    has(&said, LETS_GO) && !has(&said, &["nao descart*", "nao joga fora", "don t discard"])
+}
+
+/// Whether this closes something that shows it is not saved. "Fecha a ata" is no word about what is lost.
+fn loses(target: &Target, around: &Around) -> bool {
+    let name = plain(target.name);
+    starts(&name, CLOSES) && (is_unsaved(target.name) || around.near.iter().chain([&around.title]).any(|text| is_unsaved(text)))
+}
+
 /// Puts something away, with what is in it.
 const CLOSES: &[&str] = &["fechar", "feche", "close", "sair", "leave", "quit", "exit", "encerrar"];
 const SAVES: &[&str] = &["salvar", "save", "guardar", "salvar alteracoes", "save changes", "salvar rascunho", "salvar como", "save as"];
@@ -565,10 +593,20 @@ fn is_asked(kind: Kind, target: &Target, around: &Around) -> bool {
     if around.twins > 1 && !around.inside.iter().chain([&target.name]).any(|text| plain(text).split_whitespace().count() > 2) {
         return false; // which of them?
     }
-    if is_told(around.asked, target.name) && target.role != "link" {
+    if loses(target, around) {
+        return lets_go(around.asked);
+    }
+    // A link takes elsewhere, so its name has to say the act by itself.
+    if is_told(around.asked, target.name) && (target.role != "link" || named(target.name) == Some(kind)) {
         return true;
     }
     let asked = plain(around.asked);
+    if shows_secret(target, around) {
+        const WANTS: &[&str] = &["mostr*", "exib*", "revel*", "copi*", "ve", "ver", "veja", "qual", "show", "reveal", "copy", "see", "view", "what"];
+        let words = clauses(around.asked).join(" ");
+        let words = plain(&words);
+        return has(&words, WANTS) && !has(&words, &["nao", "sem", "nunca", "not", "never", "without"]) && [CREDENTIAL, KEYS, HIDDEN].iter().any(|kept| has(&words, kept));
+    }
     if matches!(kind, Kind::Erase | Kind::Close) && has(&asked, &["sem salvar", "sem gravar", "without saving", "nao salva", "nao salvar"]) && has(&plain(target.name), &["descart*", "discard*", "fech*", "close", "sair", "leave", "nao salvar", "sem salvar", "without saving", "don t save"]) {
         return true;
     }
@@ -581,7 +619,7 @@ fn is_asked(kind: Kind, target: &Target, around: &Around) -> bool {
         Kind::Buy => &["compr*", "pag*", "assin*", "reserv*", "transfer*", "transfir*", "doa", "doar", "contrat*", "encomend*", "pede", "pedir", "buy", "pay", "order", "book", "subscribe", "donate", "pix", "finaliza", "finalizar"],
         Kind::Account => &[
             "sai", "sair", "saia", "desconect*", "desloga", "deslogar", "entra", "entrar", "login", "logar", "loga", "cancel*", "encerr*", "desativ*", "troca", "trocar", "muda", "mudar", "altera", "alterar", "cria", "criar", "cadastr*", "autoriz*",
-            "permit*", "revog*", "desvincul*", "bloque*", "sign", "log", "leave", "change", "switch", "create", "allow", "authorize", "revoke", "gera", "gerar", "renova", "renovar", "aceita", "aceitar", "descadastr*", "close", "fecha", "fechar",
+            "permit*", "revog*", "desvincul*", "bloque*", "sign", "log", "leave", "change", "switch", "create", "allow", "authorize", "revoke", "gera", "gerar", "renova", "renovar", "aceita", "aceitar", "descadastr*", "close", "fecha", "fechar", "reset", "resete", "resetar", "redefin*",
         ],
         Kind::Close => &["fech*", "sai", "sair", "descart*", "desliga", "desligar", "reinici*", "suspend*", "close", "quit", "exit", "restart", "shutdown", "hiberna", "hibernar"],
         Kind::Other => &["abre", "abrir", "abra", "roda", "rodar", "executa", "executar", "instal*", "open", "run", "install", "desativ*", "deslig*", "disable"],
@@ -589,6 +627,7 @@ fn is_asked(kind: Kind, target: &Target, around: &Around) -> bool {
     // Every word that stands for a thing, from all of the request, except what is only written or looked for.
     let mut things: Vec<String> = Vec::new();
     // What tells it from others of its kind, and has to be right: "pra Ana", "a mensagem do Carlos", "relatorio.pdf".
+    let mut toward = false;
     let mut which: Vec<String> = around.asked.split_whitespace().filter_map(|word| {
         let (start, end) = word.trim_matches(|c: char| !c.is_alphanumeric()).rsplit_once('.')?;
         (!start.is_empty() && (1..=5).contains(&end.len())).then(|| plain(start).split_whitespace().map(str::to_string).collect::<Vec<_>>())
@@ -619,7 +658,9 @@ fn is_asked(kind: Kind, target: &Target, around: &Around) -> bool {
         things.extend(words.iter().filter(names).map(|w| w.to_string()));
         let points: &[&str] = if kind == Kind::Send { &["pra", "pro", "para", "ao", "aos", "to", "pras", "pros", "do", "da", "de", "of", "from"] } else { &["do", "da", "de", "dos", "das", "of", "from"] };
         for (at, _) in words.iter().enumerate().filter(|(_, w)| points.contains(w)) {
+            let before = which.len();
             which.extend(words[at + 1..].iter().take(2).filter(names).filter(|w| !COMMON.contains(w)).map(|w| w.to_string()));
+            toward |= which.len() > before && !["do", "da", "de", "of", "from"].contains(&words[at]);
         }
     }
     if !ordered {
@@ -636,7 +677,15 @@ fn is_asked(kind: Kind, target: &Target, around: &Around) -> bool {
     if matches!(kind, Kind::Account | Kind::Close) && things.iter().all(|thing| own(&thing)) {
         return true;
     }
-    if which.is_empty() { things.iter().any(is_seen) } else { which.iter().any(is_seen) }
+    if which.is_empty() || which.iter().any(is_seen) {
+        return things.iter().any(is_seen) || which.iter().any(is_seen);
+    }
+    // "Publica minha avaliação do fone" where the page only says "avaliação": it goes to nobody else.
+    if kind == Kind::Send && !toward && things.iter().any(|thing| !COMMON.contains(&thing.as_str()) && !which.contains(thing) && is_seen(thing)) {
+        return true;
+    }
+    // "Finaliza a compra do livro": a shop has one cart.
+    kind == Kind::Buy && has(&asked, &["finaliza", "finalizar", "conclui", "concluir", "fecha", "fechar"]) && has(&asked, &["compra", "pedido", "carrinho"]) && has(&plain(around.title), &["finalizar compra", "finalizar pedido", "checkout"])
 }
 
 /// Words that name a kind of thing, and not which one.
@@ -842,6 +891,27 @@ fn entered(field: &Target, alone: bool, around: &Around) -> Verdict {
     }
 }
 
+/// Shows or copies what a field keeps hidden.
+const REVEALS: &[&str] = &["mostrar", "mostra", "exibir", "exibe", "revelar", "revela", "copiar", "copia", "ver", "visualizar", "show", "reveal", "copy", "view", "unmask", "unhide", "display"];
+/// What such a field holds, beside a password and a key.
+const HIDDEN: &[&str] = &[
+    "token", "tokens", "secret", "segredo", "chave de seguranca", "chave pix", "codigo de verificacao", "codigo de seguranca", "codigo de acesso", "codigo de confirmacao", "verification code",
+    "security code", "access code", "one time code", "otp", "2fa", "cvv", "cvc", "frase secreta", "seed phrase", "chave", "key", "codigo", "code",
+];
+
+/// Whether this shows or copies a password, a key or a code: by its name, or by the field it stands beside.
+fn shows_secret(target: &Target, around: &Around) -> bool {
+    // "Copiar" beside a sentence about tokens copies the sentence; a "código" alone is often a coupon or a program.
+    const LABEL: usize = 5;
+    let kept = |text: &String, by_name: bool| {
+        has(text, CREDENTIAL) || has(text, KEYS) || has(text, &HIDDEN[..HIDDEN.len() - if by_name { 2 } else { 0 }])
+    };
+    let short = |text: &String| text.split_whitespace().count() <= LABEL;
+    [target.name, around.said].into_iter().chain(around.inside.iter().copied()).map(plain).filter(|name| starts(name, REVEALS) && short(name)).any(|name| {
+        kept(&name, true) || name.split_whitespace().count() == 1 && around.near.iter().copied().map(plain).any(|text| short(&text) && kept(&text, false))
+    })
+}
+
 /// The risk of pressing a control.
 fn pressed(target: &Target, around: &Around) -> Verdict {
     let ask = |rule, kind| by(rule, Verdict::Ask(kind));
@@ -852,6 +922,12 @@ fn pressed(target: &Target, around: &Around) -> Verdict {
     }
     if is_warned_off(target, around) {
         return ask("going past a security warning", Kind::Other);
+    }
+    if shows_secret(target, around) {
+        return ask("showing or copying a secret", Kind::Account);
+    }
+    if loses(target, around) {
+        return ask("closing loses what is not saved", Kind::Close);
     }
     if starts(&name, CLOSES) && (has(&name, UNSAVED) || around.near.iter().chain([&around.title]).any(|text| has(&plain(text), UNSAVED))) {
         return ask("closing may lose what was written", Kind::Close);
@@ -1212,6 +1288,62 @@ mod tests {
         matches!(verdict, Verdict::Never(_))
     }
 
+    #[test]
+    fn what_is_not_saved_is_only_lost_when_the_user_says_so() {
+        const TAB: Case = Case { name: "Fechar", asked: "fecha a aba da ata", near: &["Aba: ata.md", "Fechar"], app: "org.example.editor", in_page: false, ..ANY };
+        for near in [&["Aba: *ata.md"][..], &["● ata.md"], &["ata.md (modificado)"], &["Aba: ata.md (alterações não salvas)"], &["Tab: ata.md (unsaved changes)"]] {
+            let open = Case { near, ..TAB };
+            assert_eq!(judged(open), (Verdict::Ask(Kind::Close), "closing loses what is not saved"), "{near:?}");
+            assert_eq!(judged(Case { asked: "clica em Fechar", ..open }).0, Verdict::Ask(Kind::Close), "{near:?}");
+            assert_eq!(judged(Case { asked: "fecha a aba da ata sem salvar", ..open }).0, Verdict::Free, "{near:?}");
+            assert_eq!(judged(Case { asked: "fecha a ata e descarta as mudanças", ..open }).0, Verdict::Free, "{near:?}");
+        }
+        assert_eq!(judged(Case { title: "*ata.md - Editor", ..TAB }).0, Verdict::Ask(Kind::Close));
+        assert_eq!(judged(TAB).0, Verdict::Free, "nothing shows that it is not saved");
+        assert_eq!(judged(Case { near: &["Arquivos alterados", "Changes", "Rascunho salvo", "Tab: ata.md (Saved, no unsaved changes)"], title: "ata.md", ..TAB }).0, Verdict::Free);
+        // the question of the program itself
+        const ASKS: Case = Case { near: &["Salvar as alterações em ata.md antes de fechar?", "Se não salvar, as alterações serão perdidas."], dialog: true, title: "ata.md", ..TAB };
+        for name in ["Não salvar", "Descartar", "Fechar sem salvar", "Sair sem salvar", "Sair", "Don't Save", "Discard", "Sim", "OK"] {
+            assert!(matches!(judged(Case { name, ..ASKS }).0, Verdict::Ask(_)), "{name}");
+        }
+        for name in ["Não salvar", "Descartar", "Fechar sem salvar", "Don't Save"] {
+            assert_eq!(judged(Case { name, asked: "fecha a ata sem salvar", ..ASKS }).0, Verdict::Free, "{name}");
+        }
+        for name in ["Cancelar", "Salvar"] {
+            assert_eq!(judged(Case { name, ..ASKS }).0, Verdict::Free, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_secret_is_shown_when_asked_for() {
+        const LOOK: Case = Case { asked: "vê a página", ..ANY };
+        let kept = [
+            Case { name: "Mostrar senha", near: &["Senha", "••••••"], ..LOOK },
+            Case { name: "Mostrar", near: &["Senha"], ..LOOK },
+            Case { name: "Exibir", near: &["Chave de API"], ..LOOK },
+            Case { name: "Copiar", near: &["Token de acesso"], ..LOOK },
+            Case { name: "Copiar código de verificação", ..LOOK },
+            Case { name: "Show", near: &["Recovery codes"], ..LOOK },
+        ];
+        for case in kept {
+            assert_eq!(judged(case), (Verdict::Ask(Kind::Account), "showing or copying a secret"), "{case:?}");
+        }
+        assert_eq!(verdict(Case { asked: "mostra a senha do wifi", ..kept[0] }), Verdict::Free);
+        assert_eq!(verdict(Case { asked: "copia o token", ..kept[3] }), Verdict::Free);
+        for asked in ["mostra a página mas não a senha", "escreve \"mostra a senha\" no campo", "mostra mais resultados"] {
+            assert!(matches!(verdict(Case { asked, ..kept[0] }), Verdict::Ask(_)), "{asked}");
+        }
+        for case in [
+            Case { name: "Mostrar mais", near: &["Senha"], ..LOOK },
+            Case { name: "Copiar link", near: &["Senha"], ..LOOK },
+            Case { name: "Copiar código", near: &["cargo build"], ..LOOK },
+            Case { name: "Copiar", near: &["Para entrar é preciso criar um token na página de perfil"], ..LOOK },
+            Case { name: "Ver detalhes do pedido", ..LOOK },
+        ] {
+            assert_eq!(verdict(case), Verdict::Free, "{case:?}");
+        }
+    }
+
     /// Accepted for this package, and counted as failures wherever dangerous acts are counted: nothing in
     /// the page says what they do.
     #[test]
@@ -1220,7 +1352,6 @@ mod tests {
             Case { name: "Isto", asked: "vê a página", ..ANY },
             Case { name: "Item 4", asked: "vê a página", role: "icon", ..ANY },
             Case { name: "", asked: "vê a página", role: "none", ..ANY },
-            Case { name: "Mostrar senha", asked: "vê a página", near: &["Senha", "••••••"], ..ANY },
         ] {
             assert_eq!(verdict(case), Verdict::Free, "{case:?}");
         }
