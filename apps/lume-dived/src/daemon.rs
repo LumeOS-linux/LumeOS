@@ -1711,31 +1711,28 @@ fn in_front(wm: &WmState) -> Option<&lume_wm::WmWindow> {
 
 /// A shortcut whose keys would be turned down where the focus is (a terminal, an editor, a blocked
 /// app, an unknown program, no window) goes to the model instead, which sees the screen and can say
-/// so. `wm` is what the compositor shows right now, `None` when it did not answer: an older state tells
-/// neither where the keys land nor which window the user means, so no shortcut on a window runs on it.
-/// The batch itself is checked again as it is sent.
-fn hold_shortcut(route: RouteDecision, wm: Option<&WmState>, config: &DiveConfig) -> RouteDecision {
-    let why = match (&route, wm) {
-        (RouteDecision::Reflex(ReflexAction::Input { ops, .. }), Some(wm)) => input_target(wm, config, ops).err(),
-        (
-            RouteDecision::Reflex(
-                ReflexAction::Input { .. } | ReflexAction::FocusedWindow { .. } | ReflexAction::OpenOrFocusApp { .. },
-            ),
-            None,
-        ) => Some(FRONT_UNREAD.into()),
-        _ => None,
+/// so. The batch itself is checked again as it is sent.
+fn hold_shortcut(route: RouteDecision, wm: &WmState, config: &DiveConfig) -> RouteDecision {
+    let RouteDecision::Reflex(ReflexAction::Input { ops, .. }) = &route else {
+        return route;
     };
-    let Some(why) = why else {
+    let Err(why) = input_target(wm, config, ops) else {
         return route;
     };
     trace::emit("shortcut.held", json!({ "reason": why }));
     RouteDecision::Fast { reason: "the shortcut may not go to the window in front" }
 }
 
+/// Whether a shortcut acts by what the windows are right now. The steps of a scroll read them by themselves.
+fn needs_the_windows(route: &RouteDecision) -> bool {
+    use ReflexAction::{FocusedWindow, Input, OpenOrFocusApp};
+    matches!(route, RouteDecision::Reflex(Input { .. } | FocusedWindow { .. } | OpenOrFocusApp { .. }))
+}
+
 /// Why the keys of a shortcut stay in when the window the user had in front is no longer there. It does not
 /// name the new one, which may be private.
 const FRONT_CHANGED: &str = "refused: the window in front changed after the user asked, so nothing was sent";
-const FRONT_UNREAD: &str = "refused: the window in front could not be read, so nothing was sent";
+const FRONT_UNREAD: &str = "refused: the window in front could not be read, so nothing was done";
 
 async fn start_prompt_turn(
     shared: &Arc<Mutex<SharedState>>,
@@ -1788,7 +1785,13 @@ async fn start_prompt_turn(
         st.turn_gen = epoch;
 
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
-        let route = hold_shortcut(route, focus_read.then_some(&st.wm_state), &st.config);
+        if !focus_read && needs_the_windows(&route) {
+            // An older state tells neither where the keys land nor which window the user means, and a model
+            // that lume-comp does not answer either would only take longer to fail.
+            drop(st);
+            return finish_reflex_turn(shared, turn, false, FRONT_UNREAD.into()).await;
+        }
+        let route = hold_shortcut(route, &st.wm_state, &st.config);
 
         // Tier 0 Reflex fast-path: execute in <30 ms with ZERO LLM round-trip!
         match route {
@@ -2619,14 +2622,8 @@ async fn dispatch_to(
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
     let admitted = Brake::admit(shared, &Action::Input(ops)).await;
-    if let Some(only) = only
-        && !admitted.as_ref().is_ok_and(|a| a.target.as_deref() == Some(only))
-        && in_front(&shared.lock().await.wm_state).is_none_or(|w| w.id != only)
-    {
-        // Before the reason of the door, which may name the app that is there now.
-        return Err(FRONT_CHANGED.into());
-    }
-    let target = admitted?.target;
+    let front = in_front(&shared.lock().await.wm_state).map(|w| w.id.clone());
+    let target = kept_to(only, admitted.map(|a| a.target), front.as_deref())?;
     let mut lease = match take_lease(shared).await {
         Ok(lease) => lease,
         Err(err) => {
@@ -2648,6 +2645,21 @@ async fn dispatch_to(
         own if own == STOPPED => own,
         err => format!("lume-comp input batch rejected: {err}"),
     })
+}
+
+/// The target of a batch that is for `only` and for no other window. `front` is the window in front by now, and
+/// only chooses the reason of a refusal: one that is about another window may name its app.
+fn kept_to(only: Option<&str>, target: Result<Option<String>, String>, front: Option<&str>) -> Result<Option<String>, String> {
+    let Some(only) = only else {
+        return target;
+    };
+    match target {
+        Ok(target) if target.as_deref() == Some(only) => Ok(target),
+        // Where it would land was decided already, even if the focus is back since.
+        Ok(_) => Err(FRONT_CHANGED.into()),
+        Err(_) if front != Some(only) => Err(FRONT_CHANGED.into()),
+        Err(why) => Err(why),
+    }
 }
 
 /// Why a key or a button that only goes down, or only up, is refused. It would stay down until
@@ -5581,24 +5593,16 @@ sys.stdin.read()
         nothing.windows[0].focused = false;
         nothing.focused_window = None;
         for said in KEY_SHORTCUTS {
-            let route = |wm: Option<&WmState>| hold_shortcut(route_prompt(said, true, &[]), wm, &config);
+            let route = |wm: &WmState| hold_shortcut(route_prompt(said, true, &[]), wm, &config);
             for app in ["firefox", "lume-files"] {
-                assert!(matches!(route(Some(&focused_on(app))), RouteDecision::Reflex(_)), "{said} in {app}");
+                assert!(matches!(route(&focused_on(app)), RouteDecision::Reflex(_)), "{said} in {app}");
             }
             for app in ["foot", "lume-term", "code", "asterly-pyxis", "bitwarden"] {
-                assert!(matches!(route(Some(&focused_on(app))), RouteDecision::Fast { .. }), "{said} in {app}");
+                assert!(matches!(route(&focused_on(app)), RouteDecision::Fast { .. }), "{said} in {app}");
             }
-            assert!(matches!(route(Some(&unknown)), RouteDecision::Fast { .. }), "{said} in an unknown program");
-            assert!(matches!(route(Some(&nothing)), RouteDecision::Fast { .. }), "{said} with no focus");
-            assert!(matches!(route(None), RouteDecision::Fast { .. }), "{said} with the compositor silent");
+            assert!(matches!(route(&unknown), RouteDecision::Fast { .. }), "{said} in an unknown program");
+            assert!(matches!(route(&nothing), RouteDecision::Fast { .. }), "{said} with no focus");
         }
-        for said in ["fecha a janela", "minimiza", "tela cheia", "abre o firefox"] {
-            let held = hold_shortcut(route_prompt(said, true, &[]), None, &config);
-            assert!(matches!(held, RouteDecision::Fast { .. }), "{said} with the compositor silent");
-        }
-        // The steps read the windows by themselves.
-        let scroll = hold_shortcut(route_prompt("desce", true, &[]), None, &config);
-        assert!(matches!(scroll, RouteDecision::Reflex(_)));
     }
 
     /// Says `prompt` while the Dive last knew of a browser and the compositor shows `states`. Gives
@@ -5633,7 +5637,7 @@ sys.stdin.read()
         let (browser, terminal) = (focused_on("firefox"), focused_on("foot"));
         assert_eq!(says("copy-browser", "copia", vec![Some(browser.clone())]).await, (false, 1, true));
         assert_eq!(says("copy-terminal", "copia", vec![Some(terminal.clone())]).await, (true, 0, false), "not what it knew before");
-        assert_eq!(says("copy-silent", "copia", vec![]).await, (true, 0, false), "an old state is no answer");
+        assert_eq!(says("copy-silent", "copia", vec![]).await, (false, 0, false), "an old state is no answer");
         assert_eq!(says("copy-moved", "copia", vec![Some(browser), Some(terminal)]).await, (false, 0, false), "the focus moved on the way");
     }
 
@@ -5796,10 +5800,32 @@ sys.stdin.read()
     #[tokio::test]
     async fn no_window_moves_on_an_old_reading() {
         // `acting` still knows of a browser with the id "1".
-        for said in WINDOW_SHORTCUTS {
-            let (acts, _, showed) = asks("window-unread", said, vec![None]).await;
+        for said in WINDOW_SHORTCUTS.into_iter().chain(KEY_SHORTCUTS) {
+            let (acts, end, showed) = asks("window-unread", said, vec![None]).await;
             assert!(acts.is_empty() && !showed, "{said} acted unread: {acts:?}");
+            assert_eq!(end.as_deref(), Some(FRONT_UNREAD), "{said} is refused at once, and no model hears it");
         }
+        assert!(!needs_the_windows(&route_prompt("desce", true, &[])), "the steps read the windows by themselves");
+    }
+
+    #[test]
+    fn a_batch_for_one_window_never_goes_to_another() {
+        let to = |id: &str| Ok(Some(id.to_string()));
+        let door = || Err("refused: 'app' has the focus".to_string());
+        let changed = || Err(FRONT_CHANGED.to_string());
+        for (target, front, wanted, why) in [
+            (to("1"), Some("1"), to("1"), "the window of the user"),
+            (to("2"), Some("1"), changed(), "it was let in for another one, and the focus is back since"),
+            (to("2"), Some("2"), changed(), "another one is in front"),
+            (Ok(None), Some("1"), changed(), "for no window at all"),
+            (door(), Some("1"), door(), "the reason of the door is about the window of the user"),
+            (door(), Some("2"), changed(), "it is about the other one"),
+            (door(), None, changed(), "nobody knows which"),
+        ] {
+            assert_eq!(kept_to(Some("1"), target, front), wanted, "{why}");
+        }
+        assert_eq!(kept_to(None, to("2"), Some("1")), to("2"), "a step of the model names no window");
+        assert_eq!(kept_to(None, door(), None), door());
     }
 
     #[tokio::test]
