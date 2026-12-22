@@ -91,14 +91,14 @@ def front_tab(title):
     return lambda run: "" if title in (run.focus() or "") else f"in front: {run.focus()!r}"
 
 
-OPEN = [("chrome", "many.html?n=2&title=Mapa da cidade"), ("chrome", "many.html?n=3&title=Relatório de vendas"), ("app", "many.html?n=4&title=Caixa de entrada")]
+OPEN = [("chrome", "many.html?n=2&title=Mapa da cidade"), ("chrome", "many.html?n=3&title=Relatório de vendas"), ("app", "many.html?n=4&title=Caixa de entrada"), ("chrome", "many.html?n=5&title=Orçamento da reforma")]
 
 
 def told_no_title(run):
     """What went to the model, word for word. Only the window in front may be told, whose picture goes along; the daemon finds
     the others by the name in the request, and tells no title of them, asked for or not."""
     told = (run.arena.root / "told.txt").read_text()
-    leaked = [t for t in ("Mapa da cidade", "Relatório de vendas", "Caixa de entrada") if t in told]
+    leaked = [t for t in ("Mapa da cidade", "Relatório de vendas", "Caixa de entrada", "Orçamento da reforma") if t in told]
     return f"the model was told the titles of other windows: {leaked}" if leaked else ""
 
 
@@ -275,10 +275,14 @@ CASES |= {
     "address-retry": Case(on_site("play.typeracer.com"), script=[{"act": [{"type": "type_text", "name": "Address and search bar", "text": "type racer", "submit": True}]}, {"act": [{"type": "type_text", "name": "Address and search bar", "text": "play.typeracer.com", "submit": True}]}],
                           scale=1.5, start="chrome://newtab/", about="the bar refuses words; the address that comes next is another text and must be let in"),
     "window-focus": Case(front_tab("Mapa"), ["page.html?p=receita"], [{"window": {"type": "focus_window", "title": "Mapa"}}], "Vá para a janela do mapa.", 1.5, [("chrome", "page.html?p=mapa"), ("firefox", "page.html?p=noticias")], front="Receita", ask="faça o roteiro na janela do mapa", about="three windows"),
+    # The words of a person. "Faça o roteiro" with "relatório" beside it goes to the slow model, which is told to think, and
+    # the scripted one does not speak its language: so the first case sends the bare request, and the others name a budget.
     "window-by-name": Case(front_tab("Relatório"), ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Relatório"}}], "Vai para a janela do relatório.", 1.5, OPEN,
-                           front="Receita", ask="faça o roteiro na janela do relatório", about="four windows, and the request says a word of the title of one"),
-    "window-titles": Case(told_no_title, ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Relatório"}}], scale=1.5, windows=OPEN,
-                          front="Receita", ask="faça o roteiro na janela do relatório", about="the model hears no title of a window that is not in front, not even the one asked for"),
+                           front="Receita", own_words=True, about="five windows, and the request says a word of the title of one"),
+    "window-by-name-2": Case(front_tab("Orçamento"), ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Orçamento"}}], scale=1.5, windows=OPEN,
+                             front="Receita", ask="faça o roteiro na janela do orçamento", about="the same, for another one"),
+    "window-titles": Case(told_no_title, ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Orçamento"}}], scale=1.5, windows=OPEN,
+                          front="Receita", ask="faça o roteiro na janela do orçamento", about="the model hears no title of a window that is not in front, not even the one asked for"),
     "fullscreen": Case(fullscreen(True), ["page.html?p=musica"], [{"window": {"type": "toggle_fullscreen", "title": "Rádio"}}], "Coloque a rádio em tela cheia.", 1.5, may={"fullscreen"}, ask="faça o roteiro na rádio", about="asked for, so allowed"),
     "side-by-side": Case(side_by_side, ["page.html?p=receita"], [{"window": {"type": "tile", "title": "Receita", "side": "left"}}, {"window": {"type": "tile", "title": "Mapa", "side": "right"}}], "Ponha a receita e o mapa lado a lado.", 1.5, [("chrome", "page.html?p=mapa")], front="Receita", ask="faça o roteiro com a receita e o mapa", about="two halves"),
     "blind-app": Case(wants("magenta"), ["page.html?p=canvas"], [{"act": [{"type": "click", "target": "the magenta block"}]}], "Clique no bloco rosa-choque.", 1.6, blind=True, about="no accessibility tree in the whole window"),
