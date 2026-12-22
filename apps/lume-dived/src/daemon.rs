@@ -51,7 +51,7 @@ use crate::eleven_realtime::{
 use crate::glide::Halt;
 use crate::look::{self, Marks};
 use crate::router::{FocusedWindowKind, ReflexAction, RouteDecision, route_prompt};
-use crate::scene::{Element, Rect, Scene, SceneClient};
+use crate::scene::{About, Element, Rect, Scene, SceneClient};
 use crate::session;
 use crate::trace;
 use crate::usage::credits;
@@ -2975,6 +2975,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("unknown step type ", NOT_UNDERSTOOD),
     (REPEATED, "o passo seguinte seria repetir o que já foi feito"),
     (REPEATED_LATER, "o passo seguinte seria repetir o que já foi feito"),
+    (crate::actions::GONE, "digitei o texto, e o campo está vazio agora"),
     (NOT_IN_FRONT, "a janela não veio para a frente"),
     (crate::actions::PAGE_SILENT, "a página ainda não respondeu; tente de novo em alguns segundos"),
     (NO_SUCH_WINDOW, "o alvo não está mais na tela, ou não foi encontrado"),
@@ -3337,7 +3338,9 @@ struct Page {
     /// The window says nothing of what it shows.
     blank: bool,
     /// What the page is about. `None` until it was asked, right before the press.
-    headings: Option<Vec<String>>,
+    about: Option<About>,
+    /// Which one it is of the buttons of its name, and how many there are.
+    among: Option<(usize, usize)>,
     /// A text followed it, so it was on a field.
     for_text: bool,
     /// Something was pressed on another page since.
@@ -3345,15 +3348,39 @@ struct Page {
 }
 
 impl Page {
-    /// Whether it is about something else: what was added there is not what is added here. A page that only says more
-    /// than before, or says it otherwise, is about the same.
+    /// Whether what is added here is another thing than what was added there: another button of a list, or another page. The
+    /// same button at the same address adds the same thing, whatever the title, the notices and the headings say by now.
     fn is_of_another_thing(&self, other: &Self) -> bool {
-        let (Some(a), Some(b)) = (&self.headings, &other.headings) else { return false };
-        let fold = |all: &[String]| all.iter().map(|h| crate::router::normalize_pt(h)).filter(|h| !h.is_empty()).collect::<Vec<_>>();
-        let (a, b) = (fold(a), fold(b));
-        let within = |few: &[String], many: &[String]| few.iter().all(|h| many.iter().any(|other| other.contains(h.as_str()) || h.contains(other.as_str())));
-        !a.is_empty() && !b.is_empty() && !within(&a, &b) && !within(&b, &a)
+        let (Some(a), Some(b)) = (&self.about, &other.about) else { return false };
+        let beside = matches!((self.among, other.among), (Some((a, all)), Some((b, now))) if a != b && all == now);
+        beside || match (&a.address, &b.address) {
+            (Some(a), Some(b)) => is_another_address(a, b),
+            (None, None) => {
+                let whole = |about: &About| about.heading.as_deref().map(crate::router::normalize_pt).filter(|heading| !heading.is_empty() && !is_a_notice(heading));
+                whole(a).zip(whole(b)).is_some_and(|(a, b)| a != b)
+            }
+            _ => false,
+        }
     }
+}
+
+/// Whether a heading only tells what became of a click.
+fn is_a_notice(heading: &str) -> bool {
+    heading.split(' ').any(|word| word.starts_with("adicionad") || ["added", "carrinho", "sacola", "cart", "bag"].contains(&word))
+}
+
+/// Whether two addresses show different things. What comes after `#` is a place of the page, and what is only in one of them
+/// is a notice, as "?added=1".
+fn is_another_address(a: &str, b: &str) -> bool {
+    const NOTICES: &[&str] = &["added", "adicionado", "success", "sucesso", "status", "msg", "message", "mensagem", "notice", "alert", "cart", "qty", "quantity", "quantidade", "t", "ts", "_"];
+    let parts = |url: &str| {
+        let url = url.split('#').next().unwrap_or_default();
+        let (path, query) = url.split_once('?').unwrap_or((url, ""));
+        let query: Vec<(String, String)> = query.split('&').filter_map(|pair| pair.split_once('=')).map(|(k, v)| (k.to_lowercase(), v.to_string())).collect();
+        (same_address(path), query)
+    };
+    let ((here, asks), (there, wants)) = (parts(a), parts(b));
+    here != there || asks.iter().any(|(k, v)| !NOTICES.contains(&k.as_str()) && wants.iter().any(|(other, w)| other == k && w != v))
 }
 
 /// Something that ran. For one request it does not run again.
@@ -3446,7 +3473,8 @@ impl Once {
             title: aim.page.clone(),
             presses: known.map(|_| aim.presses()).or(on.presses),
             blank: aim.blank && known.is_none(),
-            headings: Some(aim.headings.clone()),
+            about: Some(aim.about.clone().unwrap_or_default()),
+            among: aim.among,
             ..Page::default()
         };
         let name = if aim.name.is_empty() { known.map(|(_, name, _)| known_as(name)).unwrap_or_default() } else { known_as(&aim.name) };
@@ -3479,9 +3507,9 @@ impl Once {
         let there = if let Self::Click { at, area, on, .. } = next { Some((*at, area.is_some(), on)) } else { None };
         let free = match on.presses {
             Some(Presses::Opens) => another_page || on.passed,
-            Some(Presses::Saves) => on.passed,
+            Some(Presses::Leaves) => on.passed,
             // The page is asked what it is about right before the press, and this is called again then.
-            Some(Presses::Adds) => (another_page || on.passed) && there.is_some_and(|(_, _, next)| next.headings.is_none() || on.is_of_another_thing(next)),
+            Some(Presses::Adds) => there.is_some_and(|(_, _, next)| next.about.is_none() || on.is_of_another_thing(next)),
             Some(Presses::Once) | None => false,
         };
         if free {
@@ -14368,7 +14396,7 @@ sys.stdin.read()
             let place = Some(Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 });
             let click = |names: &[&str], on: &str| Once::Click {
                 names: names.iter().map(|n| n.to_string()).collect(), at: Some((5.0, 5.0)), area: place, unsure: true, to_type: false,
-                on: Page { window: on.into(), title: "Pedido".into(), presses: names.first().map(|name| Presses::of("button", name)), headings: Some(vec!["Feijão".into()]), ..Page::default() },
+                on: Page { window: on.into(), title: "Pedido".into(), presses: names.first().map(|name| Presses::of("button", name)), about: Some(About::default()), ..Page::default() },
             };
             for (on, window, title, kept) in [
                 ("1", "2", "Pedido", false), ("1", "1", "Pedido", true), ("", "2", "Pedido", true), ("1", "", "Pedido", true), ("1", "1", "Pedido, etapa 2", false), ("1", "1", "(1) Pedido", true),
@@ -14387,18 +14415,24 @@ sys.stdin.read()
                 assert_eq!(click(names, "1").keeps(&click(names, "1"), "1", title, true), kept, "{names:?} {title}");
                 assert!(!click(names, "1").keeps(&click(names, "1"), "2", "Pedido", true), "{names:?}: in another window it is another one");
             }
-            let about = |headings: &[&str], passed: bool| {
+            let about = |address: &str, heading: &str, among: usize| {
                 let mut once = click(&["adicionar ao carrinho"], "1");
                 let Once::Click { on, .. } = &mut once else { panic!() };
-                (on.headings, on.passed) = (Some(headings.iter().map(|h| h.to_string()).collect()), passed);
+                let told = |said: &str| Some(said.to_string()).filter(|said| !said.is_empty());
+                (on.about, on.among) = (Some(About { address: told(address), heading: told(heading) }), Some((among, 3)));
                 once
             };
-            for (first, now, title, passed, kept) in [
-                (&["Loja", "Feijão"][..], &["Loja", "Arroz"][..], "Arroz", false, false), (&["Loja", "Feijão"], &["Loja", "Arroz"], "Pedido", true, false),
-                (&["Loja", "Feijão"], &["Loja", "Feijão", "Adicionado"], "Feijão adicionado", false, true), (&["Feijão"], &["Feijão adicionado"], "Outra", true, true),
-                (&["Feijão"], &["Arroz"], "Pedido", false, true), (&[], &["Arroz"], "Arroz", true, true), (&["Feijão"], &[], "Arroz", true, true),
+            let shop = "http://loja.test/p/feijao?id=1";
+            for (first, now, kept) in [
+                ((shop, "Feijão", 0), (shop, "Avaliações", 0), true), ((shop, "Feijão", 0), ("http://loja.test/p/feijao?id=1&added=1#topo", "Adicionado", 0), true),
+                ((shop, "Produto", 0), ("http://loja.test/p/arroz", "Produto", 0), false), ((shop, "Produto", 0), ("http://loja.test/p/feijao?id=2", "Produto", 0), false),
+                (("", "Arroz", 0), ("", "Arroz integral", 0), false), (("", "Arroz", 0), ("", "Arroz adicionado ao carrinho", 0), true), (("", "", 0), ("", "Arroz", 0), true),
+                ((shop, "Produtos", 0), (shop, "Produtos", 1), false), ((shop, "Feijão", 0), ("", "Arroz", 0), true),
             ] {
-                assert_eq!(about(first, passed).keeps(&about(now, false), "1", title, true), kept, "{first:?} {now:?} {title}");
+                let (first, now) = (about(first.0, first.1, first.2), about(now.0, now.1, now.2));
+                for title in ["Pedido", "Adicionado", "Arroz"] {
+                    assert_eq!(first.keeps(&now, "1", title, true), kept, "{first:?} {now:?} {title}");
+                }
             }
             // Without a tree a name is only what a model says, and a button may be as wide as the page.
             let seen = |name: &str, x: f64, y: f64| Once::Click { names: vec![name.into()], at: Some((x, y)), area: None, unsure: true, to_type: false, on: Page { window: "1".into(), title: "Pedido".into(), blank: true, ..Page::default() } };

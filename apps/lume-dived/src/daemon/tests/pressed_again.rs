@@ -4,8 +4,8 @@
 
 use super::*;
 use crate::actions::tests::describe_screen;
-use crate::scene::tests::{WORDS, element, says};
-use crate::scene::{Element, Scene};
+use crate::scene::tests::{ABOUT, WORDS, element, says};
+use crate::scene::{About, Element, Scene};
 
 const PLACE: (i32, i32, i32, i32) = (0, 0, 800, 600);
 
@@ -23,6 +23,13 @@ fn scene_of((title, parts): &Page) -> Scene {
     scene
 }
 
+/// What tells the pages apart: a title that says that something was done is of the same one.
+fn shows(page: &Page) {
+    let about = [" adicionado", " enviado"].iter().find_map(|done| page.0.split_once(done)).map_or(page.0, |(about, _)| about);
+    ABOUT.set(Some(About { address: Some(format!("http://loja.test/{about}")), heading: Some(about.into()) }));
+    describe_screen(Some(scene_of(page)));
+}
+
 fn presses(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<(f64, f64)> {
     let seen = seen.lock().unwrap();
     let ops = seen.iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().unwrap());
@@ -37,7 +44,7 @@ async fn clicks(name: &str, prompt: &str, pages: Vec<Page>, steps: &[Value]) -> 
     for (n, page) in pages.iter().enumerate().skip(1) {
         after_inputs(&sock, n, showing_page(page.0));
     }
-    describe_screen(Some(scene_of(&pages[0])));
+    shows(&pages[0]);
     WORDS.set(Some(Box::new(|| vec![says("Loja", false)])));
     let log = Arc::clone(&seen);
     let turns = tokio::spawn(async move {
@@ -46,7 +53,7 @@ async fn clicks(name: &str, prompt: &str, pages: Vec<Page>, steps: &[Value]) -> 
             let now = presses(&log).len().min(pages.len() - 1);
             if now != at {
                 at = now;
-                describe_screen(Some(scene_of(&pages[at])));
+                shows(&pages[at]);
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -69,6 +76,7 @@ async fn clicks(name: &str, prompt: &str, pages: Vec<Page>, steps: &[Value]) -> 
     let (_, said) = finished(&mut events).await;
     turns.abort();
     describe_screen(None);
+    ABOUT.set(None);
     WORDS.set(None);
     (presses(&seen), said)
 }

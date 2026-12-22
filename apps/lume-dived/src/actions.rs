@@ -31,7 +31,7 @@ use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
 use crate::router::normalize_pt;
-use crate::scene::{Element, Rect, Scene, Words, WordsShown, scene_event};
+use crate::scene::{About, Element, Rect, Scene, Words, WordsShown, scene_event};
 use crate::times::{self, Part};
 use crate::titles::same_title;
 use crate::trace;
@@ -93,8 +93,9 @@ fn bare(name: &str) -> String {
 pub(crate) enum Presses {
     /// It looks, goes on, opens or closes. On another page of the same window it is another button.
     Opens,
-    /// It keeps what was edited: once for each page, and again when something was pressed elsewhere meanwhile.
-    Saves,
+    /// It keeps what was edited, puts something away, or is a link of whatever name: again only when something was
+    /// pressed on another page meanwhile. A title that changed may be its own doing.
+    Leaves,
     /// It adds one more of a thing: once for each thing, whatever the title says.
     Adds,
     /// It may send, buy or erase, or nobody knows: once for each request.
@@ -109,20 +110,23 @@ impl Presses {
             "expandir", "recolher", "next", "next page", "next step", "previous", "previous page", "back", "search", "home", "view", "show more", "show less", "see more", "load more", "details", "view details",
             "read more", "open", "close", "edit", "skip", "expand", "collapse",
         ];
-        const SAVES: &[&str] = &["salvar", "salvar alteracoes", "save", "save changes"];
-        const ADDS: &[&str] = &["adicionar", "adicionar ao carrinho", "adicionar a sacola", "colocar no carrinho", "por no carrinho", "add", "add to cart", "add to bag"];
+        const LEAVES: &[&str] = &["salvar", "salvar alteracoes", "save", "save changes", "arquivar", "archive"];
+        /// How these begin: the name of the thing may follow.
+        const ADDS: &[&str] = &["adicionar ", "add ", "colocar no ", "colocar na ", "por no ", "por na "];
         /// Links whose name says too little, or that change something without a word of it.
-        const UNSURE: &[&str] = &["ok", "okay", "sim", "yes", "continuar", "continue", "prosseguir", "proceed", "aplicar", "apply", "curtir", "like", "seguir", "follow", "arquivar", "archive"];
+        const UNSURE: &[&str] = &["ok", "okay", "sim", "yes", "continuar", "continue", "prosseguir", "proceed", "aplicar", "apply", "curtir", "like", "seguir", "follow"];
+        /// In the name of a link these are what it leads to.
+        const THINGS: &[&str] = &["pedido", "pedidos", "agenda", "assinatura", "pagamento", "pagamentos", "transferencia", "payment", "order"];
         let name = bare(name);
         let is = |names: &[&str]| names.contains(&name.as_str());
         if is(OPENS) {
             Self::Opens
-        } else if is(SAVES) {
-            Self::Saves
-        } else if is(ADDS) {
+        } else if is(LEAVES) {
+            Self::Leaves
+        } else if ADDS.iter().any(|begins| format!("{name} ").starts_with(begins)) {
             Self::Adds
-        } else if role == "link" && !name.is_empty() && !is(UNSURE) && !asks_for_a_deed(&name) {
-            Self::Opens
+        } else if role == "link" && !name.is_empty() && !is(UNSURE) && !asks_for_a_deed(&name.split(' ').filter(|word| !THINGS.contains(word)).collect::<Vec<_>>().join(" ")) {
+            Self::Leaves
         } else {
             Self::Once
         }
@@ -433,8 +437,11 @@ pub struct Aim {
     pub under: Option<(&'static str, String, Rect)>,
     /// Nobody knows what that window shows.
     pub blank: bool,
-    /// What the page is about, read only for what [`Presses::Adds`].
-    pub headings: Vec<String>,
+    /// What is there takes a text.
+    pub editable: bool,
+    /// What the page is about, and which one it is of how many of the same name. Read only for what [`Presses::Adds`].
+    pub about: Option<About>,
+    pub among: Option<(usize, usize)>,
 }
 
 impl Aim {
@@ -522,7 +529,9 @@ impl Hand {
             page: wm.windows.iter().find(|w| w.id == aimed.window.id).map(|w| w.title.clone()).unwrap_or_default(),
             under: under.map(|e| (e.role, e.name.clone(), e.rect)),
             blank: element.is_none() && scene.is_none_or(|scene| scene.elements.is_empty()),
-            headings: Vec::new(),
+            editable: element.or(under).is_some_and(Element::is_editable),
+            about: None,
+            among: None,
         });
     }
 }
@@ -1471,6 +1480,8 @@ enum Field {
     Holds(String),
     /// It stopped growing with something else in it.
     Differs(String),
+    /// It is empty, or shows less of the text than it did: the page took it, or lost it.
+    Gone,
     /// The time ran out while it still grew, or while it did not answer.
     Growing,
     /// It does not say.
@@ -1498,10 +1509,13 @@ async fn watch_field<F: Future<Output = Option<String>>>(
     patience: &Patience,
     // It was read before the text went in: silence is an app that is busy with it.
     reads: bool,
+    text: &str,
 ) -> Field {
     let began = Instant::now();
     let mut grew = began;
     let mut length = None;
+    let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let (typed, mut most) = (letters(text), 0);
     loop {
         if stopped() {
             return Field::Stopped;
@@ -1521,6 +1535,11 @@ async fn watch_field<F: Future<Output = Option<String>>>(
             return Field::Holds(shown);
         }
         let now = shown.chars().count();
+        let part = letters(&shown);
+        let fewer = part.chars().count() < most;
+        if typed.contains(&part) {
+            most = most.max(part.chars().count());
+        }
         if length.is_some_and(|before| now > before) {
             grew = Instant::now();
         }
@@ -1528,7 +1547,8 @@ async fn watch_field<F: Future<Output = Option<String>>>(
         let same = length.replace(now) == Some(now);
         // A short text has one limit for both, and is judged by what it holds.
         if same && grew.elapsed() >= patience.still || began.elapsed() >= patience.most && patience.most == patience.still {
-            return Field::Differs(shown);
+            let gone = !text.trim().is_empty() && (shown.trim().is_empty() || fewer && typed.contains(&part));
+            return if gone { Field::Gone } else { Field::Differs(shown) };
         }
         if began.elapsed() >= patience.most {
             return Field::Growing;
@@ -1658,12 +1678,18 @@ async fn type_into(
     };
     let holds = |shown: &String| holds_text(shown, text, replace);
     let shown = loop {
-        match watch_field(&read, &holds, &stopped, &patience, before.is_some()).await {
+        match watch_field(&read, &holds, &stopped, &patience, before.is_some(), text).await {
             Field::Stopped => return Err(STOPPED.into()),
             // It is still coming in: nobody can say yet, and typing again would double it.
             Field::Growing => {
                 trace::emit("text.checked", json!({ "element": element.name, "verified": null, "growing": true, "ms": started.elapsed().as_millis() as u64 }));
                 return Ok(None);
+            }
+            // Typed again, it would be in the conversation twice, or in the race.
+            Field::Gone => {
+                trace::emit("text.checked", json!({ "element": element.name, "verified": null, "gone": true, "retried": retried, "ms": started.elapsed().as_millis() as u64 }));
+                shared.lock().await.text_is_unsure(true);
+                return Err(GONE.into());
             }
             Field::Unread => break None,
             Field::Holds(shown) => break Some(shown),
@@ -1719,9 +1745,13 @@ fn has_lines(text: &str) -> bool {
 /// Whether nothing of `text` was sent when its step failed with `err`. With lines nobody knows: each of them may
 /// have been an Enter.
 fn only_enter_is_missing(err: &str, text: &str) -> bool {
-    let left = [CHECK_BEFORE_ENTER, ENTER_LEFT].iter().any(|left| err.starts_with(left)) || err.starts_with('"') && (err.ends_with(NOT_PRESSED) || err.ends_with(THERE));
+    let left = [CHECK_BEFORE_ENTER, ENTER_LEFT, GONE].iter().any(|left| err.starts_with(left)) || err.starts_with('"') && (err.ends_with(NOT_PRESSED) || err.ends_with(THERE));
     left && !has_lines(text)
 }
+
+/// The text went out and its field is empty. It says neither that it worked nor that it failed.
+pub(crate) const GONE: &str = "the text was typed, and its field is empty now: the page may have taken it, or lost it. Look at what the \
+     screen says of it, and do not type it again; Enter was not pressed";
 
 /// The end of an error after which nobody has to ask whether the Enter went out.
 const NOT_PRESSED: &str = "; Enter was not pressed";
@@ -2152,7 +2182,12 @@ async fn aims_again(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, aimed: &A
     hand.aims(aimed, &shared.lock().await.wm_state, scene.as_deref());
     let Some(aim) = &mut hand.saw.aim else { return false };
     if let Some(scene) = scene.filter(|_| aim.presses() == Presses::Adds) {
-        aim.headings = client.headings(&scene).await;
+        aim.about = Some(client.about(&scene).await);
+        if let Some((role, name, area)) = aim.known() {
+            let same: Vec<&Element> = scene.elements.iter().filter(|e| e.role == role && e.name == name).collect();
+            let at = same.iter().position(|e| e.rect.contains(area.center().0, area.center().1));
+            aim.among = at.map(|at| (at, same.len()));
+        }
     }
     shared.lock().await.was_pressed(aim)
 }
@@ -2225,7 +2260,7 @@ async fn run_step(
             if !at.is_empty() {
                 let mut aimed = resolve(shared, at, space).await?;
                 let pressed = aims_again(shared, hand, &aimed).await;
-                if pressed && !aimed.element.as_ref().is_some_and(Element::is_editable) {
+                if pressed && !hand.saw.aim.as_ref().is_some_and(|aim| aim.editable) {
                     return Err(REPEATED.into());
                 }
                 if actor == Actor::Voice && !is_address(text) && in_address_bar(shared, &aimed).await {
@@ -2396,7 +2431,7 @@ pub(crate) mod tests {
             async move { Some(shown) }
         };
         let began = Instant::now();
-        let field = watch_field(&read, &|s: &String| holds_text(s, text, false), &|| reads.get() >= stops_after, &patience, false).await;
+        let field = watch_field(&read, &|s: &String| holds_text(s, text, false), &|| reads.get() >= stops_after, &patience, false, "bom dia").await;
         (field, reads.get(), began.elapsed())
     }
 
@@ -2424,11 +2459,11 @@ pub(crate) mod tests {
             }
         };
         let patience = Patience { still: Duration::from_millis(60), most: Duration::from_secs(5), between: Duration::from_millis(5) };
-        assert!(matches!(watch_field(&slow, &|s: &String| holds_text(s, &long, false), &|| false, &patience, false).await, Field::Holds(_)));
+        assert!(matches!(watch_field(&slow, &|s: &String| holds_text(s, &long, false), &|| false, &patience, false, "bom dia").await, Field::Holds(_)));
         // a stop is not kept waiting
         let (field, reads, _) = watch(&long, 1, usize::MAX, 3).await;
         assert_eq!((field, reads), (Field::Stopped, 3));
-        assert_eq!(watch_field(&|| async { None }, &|_: &String| false, &|| false, &Patience::of("x"), false).await, Field::Unread);
+        assert_eq!(watch_field(&|| async { None }, &|_: &String| false, &|| false, &Patience::of("x"), false, "bom dia").await, Field::Unread);
     }
 
     #[tokio::test]
@@ -2442,9 +2477,9 @@ pub(crate) mod tests {
             let shown = match reads.get() { 1 => Some("a".to_string()), 2..=10 => None, _ => Some(whole.clone()) };
             async move { shown }
         };
-        assert!(matches!(watch_field(&lags, &|s: &String| *s == whole, &|| false, &patience, false).await, Field::Holds(_)));
+        assert!(matches!(watch_field(&lags, &|s: &String| *s == whole, &|| false, &patience, false, "bom dia").await, Field::Holds(_)));
         // it could be read before the text, and not after it: nobody knows, and that is no "cannot be read"
-        assert_eq!(watch_field(&|| async { None }, &|_: &String| false, &|| false, &patience, true).await, Field::Growing);
+        assert_eq!(watch_field(&|| async { None }, &|_: &String| false, &|| false, &patience, true, "bom dia").await, Field::Growing);
         // and no text is waited for longer than half a minute
         assert_eq!(Patience::of(&"x".repeat(1_000_000)).most, Duration::from_secs(30));
     }
@@ -2474,8 +2509,8 @@ pub(crate) mod tests {
         let stopped = || began.elapsed() > Duration::from_millis(50);
         let patience = Patience { still: Duration::from_secs(9), most: Duration::from_secs(9), between: Duration::from_secs(5) };
         // between two readings, and in one that does not come back
-        assert_eq!(watch_field(&|| async { Some(String::new()) }, &|_: &String| false, &stopped, &patience, true).await, Field::Stopped);
-        assert_eq!(watch_field(&std::future::pending, &|_: &String| false, &stopped, &patience, true).await, Field::Stopped);
+        assert_eq!(watch_field(&|| async { Some(String::new()) }, &|_: &String| false, &stopped, &patience, true, "bom dia").await, Field::Stopped);
+        assert_eq!(watch_field(&std::future::pending, &|_: &String| false, &stopped, &patience, true, "bom dia").await, Field::Stopped);
         assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
     }
 
@@ -2485,7 +2520,7 @@ pub(crate) mod tests {
         assert_eq!((short.still, short.most), (TEXT_TIMEOUT, TEXT_TIMEOUT));
         // it is there at once
         let began = Instant::now();
-        assert!(matches!(watch_field(&|| async { Some("bom dia".to_string()) }, &|s: &String| s == "bom dia", &|| false, &short, false).await, Field::Holds(_)));
+        assert!(matches!(watch_field(&|| async { Some("bom dia".to_string()) }, &|s: &String| s == "bom dia", &|| false, &short, false, "bom dia").await, Field::Holds(_)));
         assert!(began.elapsed() < Duration::from_millis(15));
         // it grows for ever: the limit is the one it had, and what it holds is wrong
         let reads = std::cell::Cell::new(0);
@@ -2495,7 +2530,7 @@ pub(crate) mod tests {
             async move { Some(shown) }
         };
         let began = Instant::now();
-        assert!(matches!(watch_field(&grows, &|_: &String| false, &|| false, &short, false).await, Field::Differs(_)));
+        assert!(matches!(watch_field(&grows, &|_: &String| false, &|| false, &short, false, "bom dia").await, Field::Differs(_)));
         assert!(began.elapsed() < TEXT_TIMEOUT + Duration::from_millis(100), "{:?}", began.elapsed());
         // 20 000 characters took up to seven seconds, and no limit goes on for minutes
         let long = Patience::of(&"x".repeat(20_000));
@@ -2601,7 +2636,7 @@ pub(crate) mod tests {
             }
         };
         let patience = Patience::of(&text);
-        assert!(matches!(watch_field(&field(2200), &|s: &String| *s == text, &|| false, &patience, true).await, Field::Holds(_)));
+        assert!(matches!(watch_field(&field(2200), &|s: &String| *s == text, &|| false, &patience, true, "bom dia").await, Field::Holds(_)));
         for letters in [500, 5000, 20_000, 1_000_000] {
             let patience = Patience::of(&"x".repeat(letters));
             assert!(patience.still <= Duration::from_secs(10) && patience.most > patience.still, "{letters}");
@@ -2695,10 +2730,11 @@ pub(crate) mod tests {
 
     #[test]
     fn what_a_button_is_comes_from_its_name_and_a_link_says_more() {
-        use Presses::{Adds, Once, Opens, Saves};
+        use Presses::{Adds, Leaves, Once, Opens};
         for (role, name, presses) in [
-            ("button", "Próximo", Opens), ("button", "Leia mais", Opens), ("button", "Editar", Opens), ("button", "Fechar", Opens), ("button", "Salvar", Saves), ("link", "Salvar", Saves),
-            ("button", "Adicionar", Adds), ("link", "Adicionar ao carrinho", Adds), ("link", "Produtos", Opens), ("link", "Caixa de entrada", Opens), ("link", "Página 3", Opens),
+            ("button", "Próximo", Opens), ("button", "Leia mais", Opens), ("button", "Editar", Opens), ("button", "Fechar", Opens), ("button", "Salvar", Leaves), ("link", "Salvar", Leaves), ("button", "Arquivar", Leaves), ("link", "Archive", Leaves),
+            ("button", "Adicionar", Adds), ("link", "Adicionar ao carrinho", Adds), ("link", "Adicionar “Feijão” ao carrinho", Adds), ("button", "Adicionar à cesta", Adds), ("link", "Produtos", Leaves), ("link", "Página 3", Leaves), ("link", "Reenviar convite", Leaves), ("link", "Candidatar-se", Leaves),
+            ("link", "Meus pedidos", Leaves), ("link", "Agenda", Leaves), ("link", "Assinatura", Leaves), ("link", "Agende agora", Once), ("button", "Fazer pedido", Once),
             ("button", "Produtos", Once), ("button", "", Once), ("link", "", Once), ("button", "Próximo e pagar", Once), ("link", "Enviar mensagem", Once), ("link", "Curtir", Once),
         ].into_iter().chain(["Enviar", "Pagar", "Confirmar", "Excluir", "OK", "Continuar"].into_iter().flat_map(|name| [("button", name, Once), ("link", name, Once)])) {
             assert_eq!(Presses::of(role, name), presses, "{role} {name}");
