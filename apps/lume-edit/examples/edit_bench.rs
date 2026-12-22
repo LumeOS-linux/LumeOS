@@ -47,7 +47,7 @@ fn act(tab: &EditorTab, action: Action) {
 
 fn open(config: &Config, path: &PathBuf) -> EditorTab {
     let mut tab = EditorTab::new(config);
-    tab.open(path.clone());
+    tab.open(path.clone()).unwrap();
     tab
 }
 
