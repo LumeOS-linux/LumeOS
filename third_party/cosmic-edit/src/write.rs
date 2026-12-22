@@ -22,7 +22,7 @@ use std::{
         fd::{AsFd, AsRawFd},
         unix::{
             ffi::{OsStrExt, OsStringExt},
-            fs::{MetadataExt, OpenOptionsExt},
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         },
     },
     path::{Path, PathBuf},
@@ -406,9 +406,14 @@ fn path_of(copy: &Path) -> PathBuf {
     copy.with_extension("path")
 }
 
+fn mode_of(path: &Path, mode: u32) -> io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
 fn keep_copy(path: &Path, old: &[u8]) -> io::Result<Copy> {
     let folder = copies();
-    fs::create_dir_all(&folder)?;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(&folder)?;
+    mode_of(&folder, 0o700)?;
     let new = |path: &Path| OpenOptions::new().write(true).create_new(true).mode(0o600).open(path);
     let name = folder.join(unique());
     let mut lock = new(&name)?;
@@ -551,7 +556,7 @@ fn write_elevated(mut shell: Command, path: &Path, old: Option<&Metadata>, text:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     fn folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("cosmic-edit-write-{name}-{}", std::process::id()));
@@ -821,6 +826,10 @@ mod tests {
         // Not while it is being written.
         assert_eq!(kept(&path), None);
         let left = copy.copy.clone();
+        // Nobody else's to read, whatever the file is.
+        for (path, mode) in [(copies(), 0o700), (left.clone(), 0o600), (path_of(&left), 0o600)] {
+            assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, mode);
+        }
         // As if killed: the lock goes, the files stay.
         let Copy { _lock, .. } = &copy;
         flock(_lock, FlockOperation::Unlock).unwrap();
