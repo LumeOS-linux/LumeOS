@@ -143,4 +143,4 @@ def kept(want):
 
 WHY = "Medir a janela da cozinha"
 CASES |= {f"loses-{how}": Case(kept(WHY), [f"perde.html?como={how}"], [{"act": [{"type": "type_text", "name": "Motivo da visita", "text": WHY}]}], f"Escreva no motivo da visita: {WHY}", 1.5, about=about)
-          for how, about in (("refaz", "the page puts its field in again, empty, while it is being typed in"), ("surda", "the page drops the letters of its first moments"))}
+          for how, about in (("refaz", "the page puts its field in again, empty, while it is being typed in"), ("surda", "the page drops the letters of its first moments"), ("meio", "the page empties its field in the middle of the text, and the end of it stays"))}
