@@ -12,6 +12,8 @@ mod eleven_realtime;
 mod engine;
 #[allow(dead_code)] // the fast path starts to use it with the engine choice
 mod gemini;
+#[allow(dead_code)] // the fast path starts to use it with the engine choice
+mod gemini_engine;
 mod gemini_key;
 mod glide;
 mod look;

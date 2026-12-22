@@ -53,7 +53,7 @@ use crate::router::{FocusedWindowKind, ReflexAction, RouteDecision, route_prompt
 use crate::scene::{Element, Rect, Scene, SceneClient};
 use crate::session;
 use crate::trace;
-use crate::spend::{self, Spend};
+use crate::gemini_engine::Engine;
 use crate::usage::credits;
 use crate::brain::{self, BrainInput};
 use crate::scribe;
@@ -135,8 +135,7 @@ pub(crate) struct SharedState {
     pub(crate) screen_cache: ScreenCache,
     pub(crate) scene_client: SceneClient,
     pub(crate) scene_built_at: Option<Instant>,
-    /// What the Gemini API cost this month.
-    pub(crate) spend: Spend,
+    pub(crate) gemini: Engine,
     pub(crate) aimer: VisionAimer,
     /// Answers the voice model about the picture of the window (`dive_look`).
     pub(crate) eyes: VisionAimer,
@@ -173,8 +172,8 @@ pub(crate) struct SharedState {
 
 impl SharedState {
     pub(crate) fn new(config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
-        let mut spend = Spend::load(session::gemini_spend_path(), spend::this_month());
-        let spent = spend.month(spend::this_month());
+        let gemini = Engine::new();
+        let spent = gemini.month();
         let status = DiveStatus {
             phase: DivePhase::Idle,
             engine: config.engine.answering().0,
@@ -184,7 +183,7 @@ impl SharedState {
             voice_listening: false,
             voice_reply: config.voice_reply,
             elevenlabs_ready: session::voice_key().is_some(),
-            gemini_ready: crate::gemini_key::load(&session::gemini_key_path()).is_ok(),
+            gemini_ready: gemini.has_key(),
             gemini_spent_cents: spent.cents(),
             gemini_uncounted: spent.uncounted(),
             active_window_title: None,
@@ -216,7 +215,7 @@ impl SharedState {
             screen_cache: ScreenCache::new(),
             scene_client: SceneClient::default(),
             scene_built_at: None,
-            spend,
+            gemini,
             aimer: VisionAimer::new(),
             eyes: VisionAimer::with(look::INSTRUCTIONS),
             marks: Marks::default(),
@@ -822,7 +821,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                 None => crate::gemini_key::remove(&path),
             };
             let mut st = shared.lock().await;
-            st.status.gemini_ready = crate::gemini_key::load(&path).is_ok();
+            st.status.gemini_ready = st.gemini.has_key();
             st.broadcast_status();
             match done {
                 Ok(()) => DaemonReply::ok_status(st.status.clone()),

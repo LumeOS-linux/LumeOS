@@ -143,6 +143,8 @@ pub struct Took {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     Key(NoKey),
+    /// The limit the user set for the month, by Dive's own count.
+    MonthSpent,
     KeyRefused,
     NoCredit,
     Limit,
@@ -166,6 +168,7 @@ impl Fault {
             Self::Key(NoKey::Missing) => "Falta a chave do Gemini. Cole-a nos ajustes do Dive.",
             Self::Key(NoKey::Unsafe) => "A chave do Gemini está num arquivo aberto a outros. Cole-a de novo nos ajustes.",
             Self::Key(NoKey::Unreadable) => "Não consegui ler a chave do Gemini. Cole-a de novo nos ajustes.",
+            Self::MonthSpent => "O Gemini chegou ao teto de gasto do mês. Mude o teto nos ajustes do Dive.",
             Self::KeyRefused => "O Google recusou a chave do Gemini.",
             Self::NoCredit => "O Gemini está sem saldo ou sem cobrança ativa.",
             Self::Limit => "O Gemini chegou ao limite de uso.",
