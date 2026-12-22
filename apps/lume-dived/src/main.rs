@@ -26,6 +26,7 @@ mod sources;
 mod speaker;
 mod terminals;
 mod times;
+mod switch;
 mod trace;
 mod tray;
 mod usage;
@@ -71,6 +72,11 @@ async fn main() {
     if let Some(days) = number_after("--times", 7) {
         print!("{}", times::table(&trace::read_events(days)));
         return;
+    }
+    // `--review` sends turns to a model and `--scene` reads the screen, without the daemon.
+    if args.iter().any(|a| a == "--review" || a == "--scene") && !session::config().enabled {
+        eprintln!("{}", switch::OFF);
+        std::process::exit(1);
     }
     if let Some(turns) = number_after("--review", 10) {
         if let Err(err) = review::review_recent(turns).await {

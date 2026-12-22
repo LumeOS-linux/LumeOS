@@ -297,7 +297,7 @@ pub(crate) mod tests {
         };
 
         let (aim, config) = cli("aim");
-        let aimer = crate::aim::VisionAimer::new();
+        let aimer = crate::aim::VisionAimer::new(crate::switch::Switch::new(true));
         aimer.prewarm(&config, false).await;
         aim.calls(2).await.iter().for_each(|c| check(c, Reach::Nothing));
 
@@ -310,7 +310,7 @@ pub(crate) mod tests {
         review.calls(1).await.iter().for_each(|c| check(c, Reach::Nothing));
 
         let (fast, config) = cli("fast");
-        let pool = crate::worker_pool::WarmWorkerPool::new();
+        let pool = crate::worker_pool::WarmWorkerPool::new(crate::switch::Switch::new(true));
         pool.prewarm_in_background(config);
         fast.calls(1).await.iter().for_each(|c| check(c, Reach::Nothing));
 
@@ -337,7 +337,7 @@ pub(crate) mod tests {
     }
 
     /// Every program Dive starts, by file; a new one must be looked at before it is added here.
-    const PROGRAMS: [(&str, &str); 10] = [
+    const PROGRAMS: [(&str, &str); 11] = [
         ("model_cli.rs", "bin"),
         ("capture.rs", "\"grim\""),
         ("daemon.rs", "bin"), // an app, chosen by `open::plan`
@@ -348,6 +348,7 @@ pub(crate) mod tests {
         ("speaker.rs", "\"pw-play\""),
         ("tray.rs", "\"systemctl\""),
         ("hud/main.rs", "\"systemctl\""), // the daemon: start and quit
+        ("hud/main.rs", "\"notify-send\""), // why it did not start
     ];
 
     /// The programs `code` starts, or what it may not do.

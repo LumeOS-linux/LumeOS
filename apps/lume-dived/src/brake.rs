@@ -72,6 +72,19 @@ impl Brake {
     /// generation is the one of now, so whoever has to wait before the action reads it first and
     /// calls this with `in_task`.
     pub(crate) async fn admit(shared: &Arc<Mutex<SharedState>>, action: &Action<'_>) -> Result<Admitted, String> {
+        let admitted = Self::rules(shared, action).await?;
+        if matches!(action, Action::Lease | Action::Input(_)) {
+            // It takes the controls next.
+            return Ok(admitted);
+        }
+        // What is no input needs them as well: without them Esc twice stops nothing, and only whoever
+        // asks for them learns whether this lume-comp can do all that the Dive needs.
+        crate::daemon::arm_kill_switch(shared).await?;
+        // Things may have changed while it asked.
+        Self::rules(shared, action).await
+    }
+
+    async fn rules(shared: &Arc<Mutex<SharedState>>, action: &Action<'_>) -> Result<Admitted, String> {
         let epoch = task_gen(shared).await;
         read_windows_again(shared, epoch).await;
         // The programs that would get a click or a key are read before 1, with the state free, and 3
