@@ -34,8 +34,8 @@ pub enum Outcome {
     SaveAs(usize),
     /// Nothing was written: the tab stays, with a notice that asks.
     UpdateTitle,
-    /// Tell why this tab could not be saved; it stays.
-    NotSaved(usize, std::io::ErrorKind),
+    /// Save this tab, and close it then.
+    Save(usize),
     /// Exit the application immediately.
     Exit,
 }
@@ -51,10 +51,6 @@ pub struct State {
 impl State {
     pub fn is_open(&self) -> bool {
         self.prompt.is_some()
-    }
-
-    pub fn has_pending(&self) -> bool {
-        self.pending.is_some()
     }
 
     pub fn abort_pending(&mut self) {
@@ -123,12 +119,7 @@ impl State {
                     // The tab stays, with the notice that asks.
                     Outcome::UpdateTitle
                 } else if doc.path().is_some() {
-                    let saved = doc.save();
-                    doc.refresh();
-                    match saved {
-                        Ok(()) => Outcome::CloseTab(index),
-                        Err(e) => Outcome::NotSaved(index, e.kind()),
-                    }
+                    Outcome::Save(index)
                 } else {
                     self.pending = Some(index);
                     Outcome::SaveAs(index)
@@ -137,13 +128,9 @@ impl State {
         }
     }
 
-    /// Continues closing a tab after its Save As dialog finishes.
-    /// If the user cancelled or saving failed, the close is aborted.
-    pub fn after_save_as(&mut self, saved: bool) -> Outcome {
-        let Some(index) = self.pending.take() else {
-            return Outcome::None;
-        };
-        if saved { Outcome::CloseTab(index) } else { Outcome::Focus }
+    /// The Save As dialog is done: whether a tab was waiting for it to close.
+    pub fn take_pending(&mut self) -> bool {
+        self.pending.take().is_some()
     }
 
     /// Modal confirmation dialog rendered through `Application::dialog`.

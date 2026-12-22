@@ -188,7 +188,8 @@ impl Wait {
 /// stops changing: what to wait for is returned, one for each at a time.
 pub fn handle_changed(docs: &mut [Doc], paths: &[PathBuf], now: Instant) -> Vec<Wait> {
     docs.iter_mut()
-        .filter(|doc| doc.path().is_some_and(|path| paths.iter().any(|p| p == path)))
+        // What is being saved changes by our own hand.
+        .filter(|doc| doc.saving.is_none() && doc.path().is_some_and(|path| paths.iter().any(|p| p == path)))
         .filter_map(|doc| {
             let Some((seen, since)) = doc.settling else { return look(doc, now) };
             // Waited for already; but no longer than that once it has something.

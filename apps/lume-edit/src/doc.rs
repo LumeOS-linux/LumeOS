@@ -3,14 +3,17 @@
 //! syntax highlighting, load and save) plus what the header and the tab
 //! strip show, recomputed by `refresh` after every change, never in `view`.
 
+use std::fs::Metadata;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use cosmic_edit::Config;
-use cosmic_edit::tab::EditorTab;
+use cosmic_edit::tab::{EditorTab, Save};
+use cosmic_edit::write::{self, Refusal, refusal};
 use cosmic_text::{Edit, LineEnding};
 use serde::{Deserialize, Serialize};
 
@@ -26,10 +29,32 @@ pub struct DiskStamp {
     ino: u64,
 }
 
+impl From<&Metadata> for DiskStamp {
+    fn from(meta: &Metadata) -> Self {
+        Self { modified: (meta.mtime(), meta.mtime_nsec()), len: meta.len(), ino: meta.ino() }
+    }
+}
+
+/// A save under way, and what was asked for meanwhile.
+#[derive(Debug, Default)]
+pub struct Saving {
+    /// To save again: what was typed since, or to this other file.
+    pub again: Option<Option<PathBuf>>,
+    /// To close the tab once it is saved.
+    pub close: bool,
+}
+
+/// What became of a text to be saved: where it is, and as what.
+pub type Written = Result<(PathBuf, DiskStamp), Arc<io::Error>>;
+
+/// Takes as long as the disk, or who types a password, does.
+pub fn write(save: &Save) -> Written {
+    save.write().map(|(path, meta)| (path, DiskStamp::from(&meta))).map_err(Arc::new)
+}
+
 impl DiskStamp {
     pub fn read(path: &Path) -> Option<Self> {
-        let meta = std::fs::metadata(path).ok()?;
-        Some(Self { modified: (meta.mtime(), meta.mtime_nsec()), len: meta.len(), ino: meta.ino() })
+        std::fs::metadata(path).ok().as_ref().map(Self::from)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -74,6 +99,10 @@ pub struct Doc {
     /// Saving was asked for with the file changed on disk: nothing is written
     /// until the notice is told to.
     pub save_over: bool,
+    /// Its text is being written.
+    pub saving: Option<Saving>,
+    /// A copy of what the file had, of a save that was cut half way.
+    pub kept: Option<PathBuf>,
     /// A cursor from the saved session, set once the tab was drawn: only then
     /// is it known what the window holds, and the frame it asks for goes on
     /// with the highlighting of what is above.
@@ -94,6 +123,8 @@ impl Doc {
             disk_changed: false,
             settling: None,
             save_over: false,
+            saving: None,
+            kept: None,
             pending_cursor: None,
         };
         doc.refresh();
@@ -105,7 +136,16 @@ impl Doc {
         let mut doc = Doc::new(config);
         // Looked at first: changed while it is read, it is not as it was.
         let stamp = DiskStamp::read(&path);
-        doc.tab.open(path)?;
+        doc.kept = write::kept(&path);
+        if let Err(e) = doc.tab.open(path.clone()) {
+            // Cut within a letter, maybe: the copy is shown in its place then.
+            let copy = doc.kept.as_ref().filter(|_| e.kind() == io::ErrorKind::InvalidData);
+            let Some(text) = copy.and_then(|copy| std::fs::read_to_string(copy).ok()) else { return Err(e) };
+            doc.tab.show(&text);
+            doc.tab.editor.lock().unwrap().set_changed(true);
+            doc.tab.path_opt = Some(path);
+            doc.disk_changed = true;
+        }
         doc.disk_stamp = stamp;
         doc.refresh();
         Ok(doc)
@@ -133,47 +173,59 @@ impl Doc {
         self.save_over = false;
     }
 
-    /// Saves to `tab.path_opt`. On an error the text is not on the disk.
-    pub fn save(&mut self) -> io::Result<()> {
-        if let Err(e) = self.tab.save() {
-            // The file may have been cut short: what is here is all there is of
-            // it then, not to be taken for saved nor read again over.
-            let now = self.path().and_then(DiskStamp::read);
-            if now != self.disk_stamp {
-                self.disk_stamp = now;
-                self.tab.editor.lock().unwrap().set_changed(true);
-            }
-            return Err(e);
-        }
-        self.saved();
-        Ok(())
-    }
-
-    fn saved(&mut self) {
-        if let Some(path) = self.tab.path_opt.as_ref()
-            && let Ok(canon) = std::fs::canonicalize(path)
-        {
-            self.tab.path_opt = Some(canon);
-        }
-        self.disk_stamp = self.path().and_then(DiskStamp::read);
+    /// Takes the text to be saved, to `to` or to the file of the tab. It is
+    /// written elsewhere, and [`Self::end_save`] is to be told how that went;
+    /// until then the file is not looked at.
+    pub fn begin_save(&mut self, to: Option<PathBuf>) -> Save {
         self.settling = None;
-        self.disk_changed = false;
-        self.save_over = false;
+        self.saving = Some(Saving::default());
+        self.tab.to_save(to.or_else(|| self.path().map(Path::to_path_buf)).unwrap_or_default())
     }
 
-    /// Saves to `path`, the file of this tab from then on; on an error it
-    /// stays with the one it had, as it was.
-    pub fn save_as(&mut self, path: PathBuf) -> io::Result<()> {
-        if self.path() == Some(path.as_path()) {
-            return self.save();
+    /// What was saved is the file of this tab from then on; on an error it
+    /// stays with the one it had.
+    pub fn end_save(&mut self, save: &Save, done: Written) -> Result<(), Arc<io::Error>> {
+        self.saving = None;
+        match done {
+            Ok((path, stamp)) => {
+                self.tab.saved(save);
+                self.tab.path_opt = Some(path);
+                self.disk_stamp = Some(stamp);
+                self.disk_changed = false;
+                self.save_over = false;
+                Ok(())
+            }
+            Err(e) if self.path() != Some(save.path.as_path()) => Err(e),
+            Err(e) => {
+                let now = self.path().and_then(DiskStamp::read);
+                match refusal(&e) {
+                    Some(Refusal::Changed) => {
+                        self.asks_to_save();
+                    }
+                    // What is here is all there is of it: not to be taken for
+                    // saved, nor read again over.
+                    kept if now.is_none() && self.disk_stamp.is_some() || matches!(kept, Some(Refusal::Kept(_))) => {
+                        self.disk_stamp = now;
+                        self.tab.editor.lock().unwrap().set_changed(true);
+                    }
+                    _ => {}
+                }
+                Err(e)
+            }
         }
-        let before = self.tab.path_opt.replace(path);
-        if let Err(e) = self.tab.save() {
-            self.tab.path_opt = before;
-            return Err(e);
-        }
-        self.saved();
-        Ok(())
+    }
+
+    /// Both at once, waiting for the disk.
+    #[cfg(test)]
+    pub fn save(&mut self) -> Result<(), Arc<io::Error>> {
+        let save = self.begin_save(None);
+        self.end_save(&save, write(&save))
+    }
+
+    #[cfg(test)]
+    pub fn save_as(&mut self, path: PathBuf) -> Result<(), Arc<io::Error>> {
+        let save = self.begin_save(Some(path));
+        self.end_save(&save, write(&save))
     }
 
     /// Reloads from disk (preserving cursor and scroll) and clears the disk
@@ -723,8 +775,54 @@ mod tests {
         let mut close = close::State::default();
         assert!(close.request_tab(std::slice::from_ref(&doc), 0));
         let outcome = close.update(close::Msg::Save, std::slice::from_mut(&mut doc), None);
-        assert!(matches!(outcome, close::Outcome::NotSaved(0, io::ErrorKind::NotFound)));
+        assert!(matches!(outcome, close::Outcome::Save(0)));
+        assert_eq!(doc.save().unwrap_err().kind(), io::ErrorKind::NotFound);
+        doc.refresh();
         assert!(doc.dirty);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_is_done_while_it_is_saved_is_not_taken_for_saved() {
+        cosmic_edit::init();
+        let config = Config::default();
+        let (dir, path) = temp_file("meanwhile", "one\n");
+        let mut doc = Doc::open(&config, path.clone()).unwrap();
+        let mut close = close::State::default();
+        let type_in = |doc: &mut Doc, text: &str| {
+            let mut editor = doc.tab.editor.lock().unwrap();
+            editor.start_change();
+            editor.insert_string(text, None);
+            editor.finish_change();
+            drop(editor);
+            doc.refresh();
+        };
+        type_in(&mut doc, "a");
+        let save = doc.begin_save(None);
+        type_in(&mut doc, "b");
+        let done = write(&save);
+        assert_eq!(std::fs::read(&path).unwrap(), b"aone\n");
+        // Its own writing is not another program's.
+        let now = Instant::now();
+        assert!(crate::watch::handle_changed(std::slice::from_mut(&mut doc), std::slice::from_ref(&path), now).is_empty());
+        assert!(!doc.disk_changed);
+        doc.end_save(&save, done).unwrap();
+        doc.refresh();
+        assert!(doc.dirty && !doc.asks_to_save());
+        assert!(close.request_tab(std::slice::from_ref(&doc), 0));
+        // Back to what was saved, it is as saved.
+        doc.tab.editor.lock().unwrap().undo();
+        doc.refresh();
+        assert!(!doc.dirty);
+
+        // Another program was faster: nothing is written, and it asks.
+        type_in(&mut doc, "c");
+        let save = doc.begin_save(None);
+        std::fs::write(&path, "theirs\n").unwrap();
+        let changed = Arc::new(io::Error::from(Refusal::Changed));
+        assert!(doc.end_save(&save, Err(changed)).is_err());
+        assert!(doc.save_over && doc.disk_changed);
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs\n");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

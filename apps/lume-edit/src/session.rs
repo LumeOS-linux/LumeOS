@@ -93,6 +93,13 @@ impl State {
         .discard()
     }
 
+    /// Flushes drafts and session at once, with the app staying a while.
+    pub fn save_now(&mut self, docs: &[Doc], active: usize, zoom: i8) {
+        let snapshot = Snapshot::capture(docs, active, zoom);
+        let seq = LATEST_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        write_blocking(snapshot, seq);
+    }
+
     /// Synchronously flushes drafts and session right before exiting.
     pub fn save_sync(&mut self, docs: &[Doc], active: usize, zoom: i8) {
         if self.quitting {

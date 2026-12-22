@@ -42,6 +42,7 @@ mod watch;
 use std::any::TypeId;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cosmic::app::{Core, Settings, Task};
@@ -51,11 +52,13 @@ use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers, key::Named};
 use cosmic::iced::{self, Event, Length, Limits, Subscription, clipboard, event, window};
 use cosmic::widget;
 use cosmic::{Application, ApplicationExt, Element, action, executor};
+use cosmic_edit::tab::Save;
 use cosmic_edit::text_box::text_box;
+use cosmic_edit::write::{Refusal, refusal};
 use cosmic_edit::{AppTheme, Config};
 use cosmic_text::{Cursor, Edit, Selection};
 
-use crate::doc::Doc;
+use crate::doc::{Doc, Saving};
 
 /// Zoom steps, each one font_size_zoom_step (1 px) on the configured size.
 const ZOOM_MIN: i8 = -8;
@@ -182,6 +185,11 @@ pub enum Message {
     UnreadSeen,
     /// And the one of a file that could not be saved.
     UnsavedSeen,
+    /// The text of the tab of this id was written, or not.
+    Saved(String, Arc<Save>, doc::Written),
+    /// The copy a cut save left: shown in a tab of its own, or taken away.
+    OpenKept,
+    DiscardKept,
     Drag,
     /// The window's traffic lights (`lume_ui::lights`): the pointer over
     /// them, the window's focus, a light pressed.
@@ -245,7 +253,9 @@ pub struct App {
     /// pressed or others are asked for.
     unread: Vec<(PathBuf, std::io::ErrorKind)>,
     /// What could not be saved, until the notice of it is closed.
-    unsaved: Option<(PathBuf, std::io::ErrorKind)>,
+    unsaved: Option<(PathBuf, Arc<std::io::Error>)>,
+    /// The app goes once what is being saved is.
+    leaving: bool,
     /// Something is on its way, as of the last message: the frame that shows
     /// it where it stops is asked for by the one before.
     moving: bool,
@@ -379,6 +389,10 @@ impl App {
     }
 
     fn close_tab(&mut self, index: usize) -> Task<Message> {
+        if let Some(saving) = self.docs.get_mut(index).and_then(|doc| doc.saving.as_mut()) {
+            saving.close = true;
+            return Task::none();
+        }
         if self.close.request_tab(&self.docs, index) {
             return self.activate(index);
         }
@@ -410,21 +424,91 @@ impl App {
     }
 
     fn save(&mut self) -> Task<Message> {
-        let Some(path) = self.doc().path().map(PathBuf::from) else {
+        if self.doc().path().is_none() {
             return self.update(Message::SaveAsDialog);
-        };
-        if self.doc_mut().asks_to_save() {
+        }
+        if self.doc().saving.is_none() && self.doc_mut().asks_to_save() {
             return Task::none();
         }
-        let was = self.doc().dirty;
-        let done = self.doc_mut().save();
-        let mut tasks = vec![self.changed()];
-        self.unsaved = done.err().map(|e| (path.clone(), e.kind()));
-        if self.unsaved.is_none() {
-            tasks.push(recent::record(path));
-            if !was {
+        self.start_save(self.active, None, false)
+    }
+
+    /// Writes the text of tab `index` on a thread, to `to` or to its file:
+    /// the window goes on meanwhile. `close` closes the tab once it is saved.
+    fn start_save(&mut self, index: usize, to: Option<PathBuf>, close: bool) -> Task<Message> {
+        let Some(doc) = self.docs.get_mut(index) else {
+            return Task::none();
+        };
+        if let Some(saving) = &mut doc.saving {
+            saving.again = Some(to.or_else(|| saving.again.take().flatten()));
+            saving.close |= close;
+            return Task::none();
+        }
+        let save = Arc::new(doc.begin_save(to));
+        doc.saving = Some(Saving { again: None, close });
+        let id = doc.draft_id.clone();
+        cosmic::task::future(async move {
+            let writing = save.clone();
+            let done = tokio::task::spawn_blocking(move || doc::write(&writing)).await;
+            let done = done.unwrap_or_else(|e| Err(Arc::new(std::io::Error::other(e))));
+            Message::Saved(id, save, done)
+        })
+    }
+
+    fn saved(&mut self, id: &str, save: &Save, done: doc::Written) -> Task<Message> {
+        // The tab may have moved, or be gone.
+        let Some(index) = self.docs.iter().position(|doc| doc.draft_id == id) else {
+            self.unsaved = done.err().map(|e| (save.path.clone(), e));
+            return Task::none();
+        };
+        let doc = &mut self.docs[index];
+        let saving = doc.saving.take().unwrap_or_default();
+        let before = doc.path().map(Path::to_path_buf);
+        let done = doc.end_save(save, done);
+        doc.refresh();
+        let (path, dirty) = (doc.path().map(Path::to_path_buf), doc.dirty);
+        // What another program did to it meanwhile was not looked at.
+        let waits = watch::handle_changed(std::slice::from_mut(doc), path.as_slice(), Instant::now());
+        let mut tasks: Vec<_> = waits.into_iter().map(settle_later).collect();
+        if path != before {
+            self.watcher.sync(&self.docs);
+        }
+        let ok = done.is_ok();
+        self.unsaved = None;
+        match done {
+            Ok(()) => {
+                tasks.extend(path.clone().map(recent::record));
                 tasks.push(self.save_session());
             }
+            // The tab asks what to do.
+            Err(e) if matches!(refusal(&e), Some(Refusal::Changed)) => tasks.push(self.activate(index)),
+            Err(e) => {
+                self.unsaved = Some((save.path.clone(), e));
+                if dirty {
+                    tasks.push(self.session.schedule_draft());
+                }
+            }
+        }
+        if index == self.active {
+            tasks.push(self.update_title());
+            tasks.push(self.sidebar.follow(path.as_deref()));
+        }
+        if self.leaving {
+            if !self.docs.iter().any(|doc| doc.saving.is_some()) {
+                tasks.push(self.finish_close(close::Outcome::Exit));
+            }
+            return Task::batch(tasks);
+        }
+        match saving.again {
+            Some(Some(to)) => tasks.push(self.start_save(index, Some(to), saving.close)),
+            Some(None) if ok && dirty => {
+                if !self.docs[index].asks_to_save() {
+                    tasks.push(self.start_save(index, None, saving.close));
+                }
+            }
+            // Typed in since: that is asked about.
+            _ if ok && saving.close => tasks.push(self.close_tab(index)),
+            _ => {}
         }
         Task::batch(tasks)
     }
@@ -456,9 +540,12 @@ impl App {
                 }
             }
             close::Outcome::UpdateTitle => self.update_title(),
-            close::Outcome::NotSaved(index, kind) => {
-                self.unsaved = self.docs.get(index).and_then(Doc::path).map(|path| (path.to_path_buf(), kind));
-                self.update_title()
+            close::Outcome::Save(index) => self.start_save(index, None, true),
+            // What is being saved is, first; asked twice, not even that.
+            close::Outcome::Exit if !self.leaving && self.docs.iter().any(|doc| doc.saving.is_some()) => {
+                self.leaving = true;
+                self.session.save_now(&self.docs, self.active, self.zoom);
+                Task::none()
             }
             close::Outcome::Exit => {
                 self.session.save_sync(&self.docs, self.active, self.zoom);
@@ -575,14 +662,16 @@ fn quoted(path: &Path) -> String {
 }
 
 /// What to say of a file that could not be saved.
-fn unsaved_notice(path: &Path, kind: std::io::ErrorKind) -> String {
+fn unsaved_notice(path: &Path, e: &std::io::Error) -> String {
     use std::io::ErrorKind;
-    let why = match kind {
+    let why = match e.kind() {
         ErrorKind::PermissionDenied => "you don’t have permission to write it".to_string(),
         ErrorKind::ReadOnlyFilesystem => "the disk is read-only".to_string(),
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "there’s no space left on the disk".to_string(),
         ErrorKind::NotFound => "its folder isn’t there".to_string(),
         ErrorKind::IsADirectory => "a folder has that name".to_string(),
+        // Those of our own, and of who wrote it as root, say it themselves.
+        ErrorKind::Other => e.to_string().trim_end_matches('.').to_string(),
         kind => kind.to_string(),
     };
     format!("{} wasn’t saved: {why}.", quoted(path))
@@ -658,6 +747,7 @@ impl Application for App {
             sidebar,
             unread: Vec::new(),
             unsaved: None,
+            leaving: false,
             moving: false,
             auto_scroll: None,
             find: find::Find::new(),
@@ -767,10 +857,17 @@ impl Application for App {
                 ("Save Anyway", Message::Watch(watch::Msg::SaveOver)),
             ];
             chrome::notice("The file has changed on disk. Save over it?", buttons, &look)
-        } else if let Some((path, kind)) = &self.unsaved {
-            chrome::notice(unsaved_notice(path, *kind), vec![("OK", Message::UnsavedSeen)], &look)
+        } else if let Some((path, e)) = &self.unsaved {
+            let mut buttons = vec![("OK", Message::UnsavedSeen)];
+            if doc.path().is_none_or(|own| own == path) {
+                buttons.insert(0, ("Save As…", Message::SaveAsDialog));
+            }
+            chrome::notice(unsaved_notice(path, e), buttons, &look)
         } else if !self.unread.is_empty() {
             chrome::notice(unread_notice(&self.unread), vec![("OK", Message::UnreadSeen)], &look)
+        } else if doc.kept.is_some() {
+            let buttons = vec![("Discard Copy", Message::DiscardKept), ("Open Copy", Message::OpenKept)];
+            chrome::notice("Saving this file was cut short once. A copy of what it had was kept.", buttons, &look)
         } else if doc.disk_changed {
             let buttons = vec![
                 ("Reload", Message::Watch(watch::Msg::Reload)),
@@ -953,31 +1050,36 @@ impl App {
             Message::SaveAsDialog => return self.open_save_as(self.active).unwrap_or_else(Task::none),
             Message::SaveAsResult(index, path) => {
                 self.dialog_open = false;
-                let mut recorded = None;
-                let saved = if let Some(path) = path
-                    && let Some(doc) = self.docs.get_mut(index)
-                {
-                    let done = doc.save_as(path.clone());
-                    let ok = done.is_ok();
-                    self.unsaved = done.err().map(|e| (path.clone(), e.kind()));
-                    recorded = ok.then_some(path);
-                    doc.refresh();
-                    self.watcher.sync(&self.docs);
-                    ok
-                } else {
-                    false
+                let close = self.close.take_pending();
+                return match path {
+                    Some(path) => self.start_save(index, Some(path), close),
+                    None => widget::text_input::focus(self.text_box_id.clone()),
                 };
-                let record = recorded.map(recent::record).unwrap_or_else(Task::none);
-                if self.close.has_pending() {
-                    let outcome = self.close.after_save_as(saved);
-                    return Task::batch([record, self.finish_close(outcome)]);
+            }
+            Message::Saved(id, save, done) => return self.saved(&id, &save, done),
+            Message::OpenKept => {
+                let Some(copy) = self.doc().kept.clone() else { return Task::none() };
+                return match std::fs::read_to_string(&copy) {
+                    Ok(text) => {
+                        let mut doc = self.new_doc();
+                        doc.tab.show(&text);
+                        doc.tab.editor.lock().unwrap().set_changed(true);
+                        doc.refresh();
+                        self.docs.push(doc);
+                        self.active = self.docs.len() - 1;
+                        Task::batch([self.after_switch(), self.save_session()])
+                    }
+                    Err(e) => {
+                        self.unread = vec![(copy, e.kind())];
+                        Task::none()
+                    }
+                };
+            }
+            Message::DiscardKept => {
+                if let Some(copy) = self.doc_mut().kept.take() {
+                    cosmic_edit::write::discard(&copy);
                 }
-                if saved {
-                    let title = if index == self.active { self.update_title() } else { Task::none() };
-                    let path = self.doc().path().map(PathBuf::from);
-                    let sidebar = self.sidebar.follow(path.as_deref());
-                    return Task::batch([record, title, sidebar, self.save_session()]);
-                }
+                return widget::text_input::focus(self.text_box_id.clone());
             }
             Message::Copy => {
                 if let Some(text) = self.doc().tab.editor.lock().unwrap().copy_selection() {
@@ -1082,6 +1184,7 @@ impl App {
                         return Task::batch([self.update_title(), self.save_session()]);
                     }
                 }
+                watch::Msg::Reload if self.doc().saving.is_some() => {}
                 watch::Msg::Reload => {
                     if let Err(e) = self.doc_mut().reload() {
                         self.unread = self.doc().path().map(|path| (path.to_path_buf(), e.kind())).into_iter().collect();
@@ -1250,7 +1353,7 @@ mod tests {
         assert_eq!(unread_notice(&one), "“a.png” can’t be opened: it isn’t UTF-8 text.");
         let five: Vec<_> = ["a", "b", "c", "d", "e"].map(|n| file(n, ErrorKind::InvalidData)).into();
         assert_eq!(unread_notice(&five), "5 files can’t be opened: “a”, “b”, “c” and 2 more.");
-        let unsaved = |kind| unsaved_notice(Path::new("/etc/hosts"), kind);
+        let unsaved = |kind| unsaved_notice(Path::new("/etc/hosts"), &std::io::Error::from(kind));
         assert_eq!(unsaved(ErrorKind::PermissionDenied), "“hosts” wasn’t saved: you don’t have permission to write it.");
         assert_eq!(unsaved(ErrorKind::StorageFull), "“hosts” wasn’t saved: there’s no space left on the disk.");
     }
