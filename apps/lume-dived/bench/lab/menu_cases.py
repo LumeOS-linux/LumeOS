@@ -34,7 +34,7 @@ def entries(here, run):
             state = ask(who, path, "org.a11y.atspi.Accessible.GetState")
             bits = [int(n) for n in re.findall(r"\d+", state.replace("uint32", ""))] or [0]
             box = re.findall(r"-?\d+", ask(who, path, "org.a11y.atspi.Component.GetExtents", "1"))
-            found.append(f"{' > '.join(way)} > {role} {name!r} {'showing' if bits[0] >> 25 & 1 else 'hidden'} {box[-4:]}")
+            found.append(f"{' > '.join(way)} > {role} {name!r} {'showing' if bits[0] >> 25 & 1 else 'hidden'}{' FOCUSED' if bits[0] >> 12 & 1 else ''}{' SELECTED' if bits[0] >> 23 & 1 else ''} {box[-4:]}")
         todo += [(w, p, (*way, f"{role} {name[:20]!r}")) for w, p in kids(who, path)]
     run.tree = {"entries": found[:40], "seen": seen}
 
@@ -152,11 +152,57 @@ def by_user(how, y, downs=0):
     return hand
 
 
+def marked(downs):
+    """The user presses the arrow down that many times: does the tree say which entry is marked?"""
+    def hand(here, run):
+        lab.until(lambda: run.ears.ended, 15)
+        time.sleep(1)
+        for _ in range(downs):
+            here.keyboard.tap(108)
+            time.sleep(.25)
+        entries(here, run)
+        run.grade = [e for e in run.tree["entries"] if "FOCUSED" in e or "SELECTED" in e] or ["nothing is marked"]
+    return hand
+
+
+def arrows(here, run, many=8, rounds=8):
+    """What the arrows cost on lume-comp itself: all of them in one batch, against one batch for each. The bench asks for
+    the controls as the daemon does, once the daemon gave them back; only the arrow down goes, so nothing is chosen."""
+    lab.until(lambda: run.ears.ended, 15)
+    time.sleep(1)
+    window = next(w["id"] for w in here.state()["windows"] if w["focused"])
+    with lab.socket.socket(lab.socket.AF_UNIX) as s:
+        s.settimeout(10)
+        s.connect(str(here.runtime / "lume-comp.sock"))
+        lines = s.makefile()
+
+        def ask(**what):
+            s.sendall((lab.json.dumps(what) + "\n").encode())
+            return lab.json.loads(lines.readline())
+
+        lease = ask(op="dive_acquire", mode="act", holder="bench")
+        if not lease.get("ok"):
+            raise RuntimeError(f"no controls for the bench: {lease}")
+        send = lambda n: ask(op="dive_input", lease_id=lease["lease_id"], target_window_id=window, target_pinned=True, ops=[{"type": "key_combo", "keys": ["Down"]}] * n)
+        run.times = []
+        for _ in range(rounds):
+            one = {}
+            for name, batches in (("one_batch", [many]), ("one_each", [1] * many)):
+                started = time.monotonic()
+                for n in batches:
+                    if not (said := send(n)).get("ok"):
+                        raise RuntimeError(f"refused: {said}")
+                one[name] = round((time.monotonic() - started) * 1000)
+                time.sleep(.2)
+            run.times.append(one)
+        ask(op="dive_release", lease_id=lease["lease_id"])
+
+
 def chose(name):
     def check(run):
         log = lab.HOME / "menu.log"
         got = [l.split(" ", 1)[1] for l in log.read_text().splitlines()] if log.exists() else []
-        run.grade = got
+        run.grade = getattr(run, "grade", None) or got
         picked = [g for g in got if not g.startswith("(")]
         return "" if picked == [name] else f"chose {picked or 'nothing'}, wanted {name}" + ("" if "(aberto)" in got or name == "Simples" else "; the menu never opened")
     return check
@@ -237,6 +283,12 @@ for kind in ("gtk", "qt", "gtk4"):
 CASES |= {
     "menu-page-photo-times": Case(priced, ["page.html?p=receita"], [{"act": [RIGHT]}], scale=1.5, seconds=60, hand=pictures((560, 561, 458, 428)), about="what a picture of the menu costs against one of the screen: only on a machine that is good for times"),
     "menu-gtk-photo-times": Case(priced, ["page.html?p=receita"], [{"act": [click("Lista")]}], scale=1.5, seconds=60, windows=[("menu-gtk", "")], writes=("menu.log",), hand=pictures((937, 232, 231, 433)), about="the same with the small program"),
+}
+for kind in ("gtk", "qt", "gtk4"):
+    CASES |= menu(kind, "marked", "-", [[click("Lista")]], "after two arrows, does the tree say which entry is marked?", hand=marked(2), settled=True)
+CASES |= {
+    "menu-page-marked": Case(lambda run: "", ["page.html?p=receita"], [{"act": [RIGHT]}], scale=1.5, seconds=30, hand=marked(3), about="the same in Chromium"),
+    "menu-page-arrows": Case(priced, ["page.html?p=receita"], [{"act": [RIGHT]}], scale=1.5, seconds=60, hand=arrows, about="8 arrows in one batch against 8 batches of one: only on a machine that is good for times"),
 }
 for kind, y, downs in (("gtk", MORE["gtk"], (3,)), ("qt", MORE["qt"], (2, 3)), ("gtk4", MORE["gtk4"], (1,))):
     top = click("Lista")
