@@ -352,8 +352,9 @@ pub(crate) mod tests {
     }
 
     /// Every program Dive starts, by file; a new one must be looked at before it is added here.
-    const PROGRAMS: [(&str, &str); 11] = [
+    const PROGRAMS: [(&str, &str); 12] = [
         ("model_cli.rs", "bin"),
+        ("a11y.rs", "\"gsettings\""), // reads two settings, and takes one back
         ("capture.rs", "\"grim\""),
         ("daemon.rs", "bin"), // an app, chosen by `open::plan`
         ("daemon.rs", "\"systemd-run\""),

@@ -112,6 +112,8 @@ pub(crate) struct SharedState {
     pub(crate) switch: Switch,
     /// Where `config` is saved.
     settings_file: PathBuf,
+    /// One at a time turns the accessibility of the session on or off.
+    pub(crate) a11y_gate: Arc<Mutex<()>>,
     /// Where it stands that the user stopped the programs outside: see `shut_outside`.
     esc_mark: PathBuf,
     pub(crate) status: DiveStatus,
@@ -267,11 +269,13 @@ impl SharedState {
             last_message: None,
             off_notice: None,
             outside_shut: false,
+            accessibility: None,
         };
         let switch = Switch::new(config.enabled);
         Self {
             config,
             settings_file: session::settings_file(),
+            a11y_gate: Arc::default(),
             esc_mark: session::esc_mark(),
             status,
             wm_state: WmState::default(),
@@ -435,6 +439,11 @@ impl SharedState {
         if !enabled {
             self.go_dark();
         }
+    }
+
+    /// Where it stands what the accessibility of the session was like before the Dive.
+    pub(crate) fn a11y_note(&self) -> PathBuf {
+        crate::a11y::note_beside(&self.settings_file)
     }
 
     /// Writes down whether the Dive is on.
@@ -927,6 +936,7 @@ async fn start_from(settings: &Path, with: impl FnOnce(&mut SharedState)) -> Arc
 
     // The HUD connects at once; what needs the windows waits for them (`awake`).
     wake_soon(&shared).await;
+    offer_soon(&shared);
 
     // Background task: live lume-comp event stream (WmState + DiveLease + hardware DiveAborted).
     spawn_compositor_watcher(Arc::clone(&shared), socket);
@@ -973,10 +983,12 @@ async fn awake(shared: &Arc<Mutex<SharedState>>, req: &ClientRequest, at_most: D
 }
 
 async fn get_ready(shared: &Arc<Mutex<SharedState>>) {
-    // Without this flag no app publishes where its buttons are. Session-scoped, never persisted.
+    // Without this flag no app publishes where its buttons are. It outlives the Dive (`a11y.rs`).
+    let came_on = shared.lock().await.came_on;
     let flag = async {
-        match SceneClient::enable_session_accessibility().await {
-            Ok(()) => trace::emit("a11y.enabled", json!({})),
+        match crate::a11y::light_up(shared).await {
+            // How long an app that opened with the session had to ask in vain.
+            Ok(()) => trace::emit("a11y.enabled", json!({ "ms": came_on.map(|at| at.elapsed().as_millis() as u64) })),
             Err(err) => {
                 log::warn!("cannot enable session accessibility: {err}");
                 trace::emit("a11y.enabled", json!({ "error": err }));
@@ -997,6 +1009,12 @@ async fn get_ready(shared: &Arc<Mutex<SharedState>>) {
     if flagged.is_err() {
         flag.await;
     }
+}
+
+/// Asks the user about the accessibility that a Dive that is off left on. Nobody waits for it.
+fn offer_soon(shared: &Arc<Mutex<SharedState>>) {
+    let shared = Arc::clone(shared);
+    tokio::spawn(async move { crate::a11y::offer(&shared).await });
 }
 
 /// Ends the models that wait for the next turn, once the Dive is off.
@@ -1163,6 +1181,7 @@ async fn turn_off_for_update(shared: &Arc<Mutex<SharedState>>) {
         st.turn(config, Some(if saved.is_ok() { NEEDS_UPDATE.into() } else { format!("{NEEDS_UPDATE} {OFF_NOT_SAVED}") }));
     }
     // Whoever called this ends with the Dive.
+    offer_soon(shared);
     let shared = Arc::clone(shared);
     tokio::spawn(async move { rest(&shared).await });
 }
@@ -1611,6 +1630,7 @@ fn takes_controls(req: &ClientRequest) -> bool {
         | R::GetConfig
         | R::UpdateConfig { .. }
         | R::SetControl { .. }
+        | R::GiveAccessibilityBack
         | R::SetMode { .. }
         | R::SetEngine { .. }
         | R::SetVoiceReply { .. }
@@ -1829,6 +1849,7 @@ fn begins_work(req: &ClientRequest, st: &SharedState) -> bool {
         | ClientRequest::GetConfig
         | ClientRequest::UpdateConfig { .. }
         | ClientRequest::SetControl { .. }
+        | ClientRequest::GiveAccessibilityBack
         | ClientRequest::SetMode { .. }
         | ClientRequest::SetEngine { .. }
         | ClientRequest::VoiceStop
@@ -1906,6 +1927,7 @@ async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply 
     if on {
         wake_soon(shared).await;
     } else {
+        offer_soon(shared);
         rest(shared).await;
     }
     match saved {
@@ -1998,10 +2020,14 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                 .events_tx
                 .send(DaemonEvent::ConfigUpdated { config: config.clone() });
             drop(st);
+            if !config.enabled {
+                offer_soon(shared);
+            }
             rest(shared).await;
             DaemonReply::ok_payload(serde_json::to_value(&config).unwrap_or_default())
         }
         ClientRequest::SetControl { on } => set_control(shared, on).await,
+        ClientRequest::GiveAccessibilityBack => crate::a11y::give_back(shared).await,
         ClientRequest::SetMode { mode } => {
             let mut st = shared.lock().await;
             let enabled = st.config.enabled;
@@ -6533,6 +6559,8 @@ pub(crate) mod tests {
     mod hidden_menu;
 
     mod at_the_start;
+
+    mod accessibility;
 
     /// The sockets of compositors that press an Enter and never answer to it.
     static SILENT_ENTER: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());

@@ -176,7 +176,14 @@ The model that decides never points: asked for coordinates, a realtime voice mod
 - If the canceller is missing or not working, the microphone stays muted during replies.
 - "Para", "pode parar", "espera" and the like stop what is moving, cancel the answer and refuse any tool the model still asks for, until the user talks again.
 
-**Which apps publish a tree:** Firefox and GTK/Qt/libcosmic apps once `org.a11y.Status IsEnabled` is on (the daemon sets it for the session; apps already open need a restart). Chrome and Electron apps need `--force-renderer-accessibility=basic`. Use `basic`, not the full mode: both publish the same elements, but on a deliberately heavy page the full mode dropped Chrome from 60 to 25 frames per second and `basic` to 44 (no measurable cost on an ordinary page). Everything else uses the visual specialist.
+**Which apps publish a tree:** Firefox and GTK/Qt/libcosmic apps once `org.a11y.Status IsEnabled` is on (the daemon sets it; apps already open need a restart). Chrome and Electron apps need `--force-renderer-accessibility=basic`. Use `basic`, not the full mode: both publish the same elements, but on a deliberately heavy page the full mode dropped Chrome from 60 to 25 frames per second and `basic` to 44 (no measurable cost on an ordinary page). Everything else uses the visual specialist.
+
+**Accessibility stays on after the Dive.** `at-spi-bus-launcher` also writes it into `org.gnome.desktop.interface toolkit-accessibility`, so neither turning the Dive off nor signing out takes it back. While it is on, every program of the account can read what the windows describe. Before it changes anything the daemon writes down what it was like (`dive-accessibility.json`, beside `dive.json`); turned off, the Dive offers to take it back, and never does so by itself. It offers nothing when accessibility was already on before (somebody else may need it) or while the screen reader is on. A Dive older than this left no such note, so there it looks as if it had always been on. By hand:
+
+```sh
+gsettings set org.gnome.desktop.interface toolkit-accessibility false
+busctl --user set-property org.a11y.Bus /org/a11y/bus org.a11y.Status IsEnabled b false
+```
 
 ---
 
