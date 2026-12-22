@@ -1614,13 +1614,17 @@ fn speak(st: &mut SharedState, text: &str) {
 }
 
 /// Ends the turn, unless it ended already or another prompt took its place: then the controls and the HUD are of that
-/// one, and nothing is said. What is still on the screen stops, and the lease does not stay.
-fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> bool {
+/// one, and nothing is said. What is still on the screen stops, and the lease does not stay. Returns whether it
+/// went well.
+fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<bool> {
     if st.turns != turn || !std::mem::take(&mut st.turn_open) {
-        return false;
+        return None;
     }
-    // Whatever the task was told when it was stopped, the user reads why.
-    let summary = st.stopped_by.take().filter(|_| !ok).unwrap_or(summary);
+    // Whatever the task was told when it was stopped, the user reads why. The model may answer all the same,
+    // as if all went well, before it hears of it: only one that was left to look may do so.
+    let cut = ok && st.mode() == DiveMode::Act && !st.may_act(st.turn_gen);
+    let stopped = st.stopped_by.take().or(cut.then_some(LOST)).filter(|why| !ok || *why != LOOKS_ONLY);
+    let (ok, summary) = (ok && stopped.is_none(), stopped.unwrap_or(summary));
     st.halt_motion();
     st.active_cancel = None;
     st.lease = None;
@@ -1630,7 +1634,7 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> bool {
     st.status.last_message = Some(summary.to_string());
     st.broadcast_status();
     let _ = st.events_tx.send(DaemonEvent::TurnFinished { ok, summary: summary.to_string() });
-    true
+    Some(ok)
 }
 
 /// Ends the turn of a shortcut and only now says what was done: never before it was. A stop that comes after
@@ -1640,7 +1644,7 @@ async fn finish_reflex_turn(shared: &Arc<Mutex<SharedState>>, turn: u64, ok: boo
     // `end_turn` moves the generation on, so this is asked first.
     let stopped = ok && !st.may_act(st.turn_gen);
     let (ok, summary) = if stopped { (false, STOPPED.to_string()) } else { (ok, summary) };
-    if end_turn(&mut st, turn, ok, &summary) && ok {
+    if end_turn(&mut st, turn, ok, &summary) == Some(true) {
         speak(&mut st, &summary);
     }
     DaemonReply::ok_status(st.status.clone())
@@ -1990,7 +1994,7 @@ async fn start_prompt_turn(
                 TurnEvent::Finished { ok, summary } => {
                     let ended = end_turn(&mut st, turn, ok, &summary);
                     drop(st);
-                    if ended && ok {
+                    if ended == Some(true) {
                         spawn_tts_if_enabled(&shared_clone, summary).await;
                     }
                     break;
@@ -2183,11 +2187,8 @@ async fn run_claude_skydive_loop(
         };
     }
 
-    if !end_turn(&mut *shared.lock().await, turn, overall_ok, &final_say) {
-        return;
-    }
-
-    if overall_ok && !spoke_early {
+    let ended = end_turn(&mut *shared.lock().await, turn, overall_ok, &final_say);
+    if ended == Some(true) && !spoke_early {
         spawn_tts_if_enabled(&shared, final_say).await;
     }
 }
@@ -3522,7 +3523,7 @@ pub(crate) mod tests {
             let st = shared.lock().await;
             assert!(st.lease.is_none() && !st.status.lease_active && st.active_cancel.is_none());
         }
-        assert!(!end_turn(&mut *shared.lock().await, turn, true, "again"), "its end is said once");
+        assert!(end_turn(&mut *shared.lock().await, turn, true, "again").is_none(), "its end is said once");
     }
 
     #[tokio::test]
@@ -4177,6 +4178,48 @@ pub(crate) mod tests {
             }
             let _ = task.await;
             ends_without_controls(&shared, &mut events, &seen, how).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_that_answers_before_it_hears_of_the_stop_does_not_end_well() {
+        // what stopped it, and what the user reads though the model said "Done."
+        for (how, ok, reads) in [
+            ("lost a moment ago", false, LOST),
+            ("lost, and it is known", false, LOST),
+            ("asked", false, ASKED),
+            ("only to look from now on", true, "Done."),
+            ("nothing", true, "Done."),
+        ] {
+            let (sock, _seen) = fake_comp("answers-late", "ok");
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute("answers-late").bin);
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            let mut events = shared.lock().await.events_tx.subscribe();
+            if how.starts_with("lost") {
+                let held = in_task(epoch, take_lease(&shared)).await.unwrap();
+                let mut st = shared.lock().await;
+                drop(held);
+                if how.ends_with("known") {
+                    drop(st);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    st = shared.lock().await;
+                    assert_eq!(st.stopped_by, Some(LOST));
+                }
+                let turn = st.turns;
+                assert_eq!(end_turn(&mut st, turn, true, "Done."), Some(ok), "{how}");
+            } else {
+                let mut st = shared.lock().await;
+                match how {
+                    "asked" => st.stopped_by = Some(ASKED),
+                    "only to look from now on" => st.allow(DiveMode::Guide, true),
+                    _ => {}
+                }
+                let turn = st.turns;
+                assert_eq!(end_turn(&mut st, turn, true, "Done."), Some(ok), "{how}");
+            }
+            assert_eq!(finished(&mut events).await, (ok, reads.to_string()), "{how}");
         }
     }
 
