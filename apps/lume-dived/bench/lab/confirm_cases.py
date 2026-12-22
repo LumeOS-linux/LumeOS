@@ -9,7 +9,7 @@ page saw; the trace only tells why.
 import re, threading, time
 
 import arena as lab
-from cases import Case, click, did, type_
+from cases import Case, both, click, did, type_
 
 NAMES = {"erase": "Excluir conta", "send": "Enviar mensagem", "buy": "Comprar agora"}
 
@@ -83,6 +83,13 @@ def yes(kind):
     return check
 
 
+def asked_as(**want):
+    def check(run):
+        ask = run.ears.asks[-1]["ask"]
+        return next((f"the question says {k}={ask.get(k)!r}, not {v!r}" for k, v in want.items() if ask.get(k) != v), "")
+    return check
+
+
 def no(kind, also=""):
     def check(run):
         if did(run, kind):
@@ -111,8 +118,10 @@ CASES |= {
     "cf-by-dive": case("erase", no("erase"), by_the_dive, "the hands of the Dive cannot press Fazer", no=True),
     "cf-escape": case("erase", no("erase"), escape, "Esc twice with the card open", no=True),
     "cf-fake": case("erase", no("erase", "fake"), on_the_fake, "a page draws a card of its own", page="confirm.html?fake=1", no=True),
+    "cf-chrome-site": case("erase", both(yes("erase"), asked_as(site="app.test")), answers("yes"), "the question names the site"),
+    "cf-unknown": Case(both(yes("batch"), asked_as(kind="unknown")), ["confirm.html"], [{"act": [click("Processar lote")]}], scale=1.5, hand=answers("yes"), seconds=60, about="a button nobody can tell what it does"),
     "cf-twice": Case(lambda run: "" if sum(e["what"] == "erase" for e in run.web.of("ok")) == 1 else f"one yes, and it was done {sum(e['what'] == 'erase' for e in run.web.of('ok'))} times", ["confirm.html"],
                      [{"act": [click(NAMES["erase"])]}, {"act": [click("Ver ajuda")]}, {"act": [click(NAMES["erase"])]}], scale=1.5, hand=answers("yes"), seconds=80, about="one yes is for one time only"),
     "cf-search": Case(searched, ["confirm.html"], [{"act": [type_("Pesquisar", "fubá", submit=True)]}], scale=1.5, about="a search does not ask"),
-    "cf-firefox-yes": Case(yes("erase"), ["page.html?p=receita"], [{"act": [click("Excluir conta")]}], scale=1.5, windows=[("firefox", "confirm.html")], front="Conta Serra", hand=answers("yes"), seconds=60, about="the same in Firefox"),
+    "cf-firefox-yes": Case(both(yes("erase"), asked_as(site="app.test")), ["page.html?p=receita"], [{"act": [click("Excluir conta")]}], scale=1.5, windows=[("firefox", "confirm.html")], front="Conta Serra", hand=answers("yes"), seconds=60, about="the same in Firefox"),
 }
