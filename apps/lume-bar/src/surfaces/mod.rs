@@ -75,12 +75,21 @@ impl<'a> Shared<'a> {
 
 /// `shared` for a surface or an overlay of `namespace`: with the popups'
 /// material at its tone if it is one of those popups and the material is on
-/// (`tone::look_for`), else `shared` itself.
+/// (`tone::look_for`), else `shared` itself. A surface placed under the bar
+/// (`Placement::under_the_bar`: the topbar's popups) opts into their edges
+/// (`PopupGlass::topbar`); the overlays (the volume and brightness OSDs, the
+/// dock) and the surfaces in the middle of the screen keep the widget's lens.
 macro_rules! toned {
     ($namespace:expr, $shared:ident, $slot:ident) => {
+        toned!($namespace, false, $shared, $slot)
+    };
+    ($namespace:expr, $topbar:expr, $shared:ident, $slot:ident) => {
         let $slot;
         let $shared = match tone::look_for($namespace, &$shared.look) {
-            Some(look) => {
+            Some(mut look) => {
+                if $topbar {
+                    look.glass = look.glass.map(lume_ui::palette::PopupGlass::topbar);
+                }
                 $slot = $shared.with_look(look);
                 &$slot
             }
@@ -119,6 +128,17 @@ pub enum Placement {
     /// the room under the bar: `BAR_H + round((height - BAR_H) * 0.16)`
     /// (ClipboardManager.qml, EmojiPicker.qml, Launcher.qml).
     Spotlight,
+}
+
+impl Placement {
+    /// Whether a surface placed so is one of the topbar's popups: under the
+    /// bar or opened from it (the Control Center, the pills' popovers, the
+    /// chip's menu, the clipboard and the emoji picker). Not the island at
+    /// the very top nor what sits in the middle of the screen (the power and
+    /// display-mode pickers, the voice HUD, the switcher).
+    pub const fn under_the_bar(self) -> bool {
+        matches!(self, Placement::UnderPill | Placement::TopLeft | Placement::TopRight | Placement::TopCenter | Placement::Spotlight)
+    }
 }
 
 /// Which display(s) a surface opens on when not anchored under a bar pill.
@@ -2665,7 +2685,7 @@ macro_rules! surfaces {
                 // Closed (the demo's cycle), nothing: the next open builds the
                 // card anew, as a parked surface's does.
                 $(if name == stringify!($name) {
-                    toned!(<$name::$ty as Surface>::NAMESPACE, shared, toned_shared);
+                    toned!(<$name::$ty as Surface>::NAMESPACE, <$name::$ty as Surface>::PLACEMENT.under_the_bar(), shared, toned_shared);
                     return Some(if self.$name.host.reveal.is_some() || self.$name.host.warm_once() {
                         self.$name.view(shared)
                     } else {
@@ -2677,7 +2697,7 @@ macro_rules! surfaces {
 
             fn view_of<'a>(&'a self, id: window::Id, shared: &Shared<'a>) -> Option<Element<'a, Message>> {
                 $(if self.$name.host.id() == Some(id) {
-                    toned!(<$name::$ty as Surface>::NAMESPACE, shared, toned_shared);
+                    toned!(<$name::$ty as Surface>::NAMESPACE, <$name::$ty as Surface>::PLACEMENT.under_the_bar(), shared, toned_shared);
                     return Some(if self.$name.host.reveal.is_some() || self.$name.host.popover_anim.is_some() || self.$name.host.warm_once() {
                         self.$name.view(shared)
                     } else {
@@ -2685,7 +2705,7 @@ macro_rules! surfaces {
                     });
                 }
                 if let Some((_, _, inset, scr)) = self.$name.host.extra_windows.iter().find(|w| w.0 == id) {
-                    toned!(<$name::$ty as Surface>::NAMESPACE, shared, toned_shared);
+                    toned!(<$name::$ty as Surface>::NAMESPACE, <$name::$ty as Surface>::PLACEMENT.under_the_bar(), shared, toned_shared);
                     return Some(if self.$name.host.reveal.is_some() || self.$name.host.popover_anim.is_some() {
                         self.$name.view_on(shared, Some(scr), *inset, false)
                     } else {
@@ -3595,5 +3615,41 @@ mod popover_tests {
         // When ScrimIdle finally fires with button up, scrims are destroyed cleanly.
         let _ = reg.scrim_park(3);
         assert!(reg.scrims.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    /// The thin line and the softer card are the topbar's popups' alone
+    /// (`toned!`): the pickers and HUDs in the middle of the screen and the
+    /// island keep the widget's lens, as the overlays (the volume and
+    /// brightness OSDs) do, which never opt in.
+    #[test]
+    fn only_the_topbar_popups_take_their_edges() {
+        let topbar = [
+            ("cc", <cc::ControlCenter as Surface>::PLACEMENT),
+            ("battery", <battery::Battery as Surface>::PLACEMENT),
+            ("wifi", <wifi::Wifi as Surface>::PLACEMENT),
+            ("sound", <sound::Sound as Surface>::PLACEMENT),
+            ("bluetooth", <bluetooth::Bluetooth as Surface>::PLACEMENT),
+            ("display", <display::Display as Surface>::PLACEMENT),
+            ("system_menu", <system_menu::SystemMenu as Surface>::PLACEMENT),
+            ("emoji", <emoji::Emoji as Surface>::PLACEMENT),
+        ];
+        for (name, p) in topbar {
+            assert!(p.under_the_bar(), "{name}: {p:?}");
+        }
+        let elsewhere = [
+            ("power_osd", <power_osd::PowerOsd as Surface>::PLACEMENT),
+            ("projection_osd", <projection_osd::ProjectionOsd as Surface>::PLACEMENT),
+            ("voice", <voice::Voice as Surface>::PLACEMENT),
+            ("switcher", <switcher::Switcher as Surface>::PLACEMENT),
+            ("island", <island::Island as Surface>::PLACEMENT),
+        ];
+        for (name, p) in elsewhere {
+            assert!(!p.under_the_bar(), "{name}: {p:?}");
+        }
     }
 }

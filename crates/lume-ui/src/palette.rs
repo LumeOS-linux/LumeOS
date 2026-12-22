@@ -10,7 +10,7 @@
 
 use cosmic::iced::{Color, Shadow, Vector};
 
-pub use crate::relief::{Lens, Relief};
+pub use crate::relief::{Edge, Lens, Relief};
 
 /// Canonical text ink colors shared across every LumeOS desktop app.
 pub const LIGHT_FG: Color = Color::from_rgb8(0x1D, 0x1D, 0x1F);
@@ -512,7 +512,7 @@ fn mix_relief(a: Relief, b: Relief, t: f32) -> Relief {
         wire: mix(a.wire, b.wire, t),
         shadows: [mix_shadow(a.shadows[0], b.shadows[0], t), mix_shadow(a.shadows[1], b.shadows[1], t)],
         lens: match (a.lens, b.lens) {
-            (Some(x), Some(y)) => Some(Lens { sunken: x.sunken, tone: x.tone + (y.tone - x.tone) * t }),
+            (Some(x), Some(y)) => Some(Lens { tone: x.tone + (y.tone - x.tone) * t, ..x }),
             (x, y) => {
                 if t < 0.5 {
                     x
@@ -598,6 +598,9 @@ pub struct PopupGlass {
     /// The veils of a row or a bubble under the pointer, and pressed.
     pub hover: Color,
     pub pressed: Color,
+    /// How the card's lens is drawn (`Framed::edge`): the widget's, or a
+    /// topbar popup's softer one ([`PopupGlass::topbar`]).
+    pub card_edge: Edge,
 }
 
 /// On the light tone, the veil under a bubble's, a segmented control's and a
@@ -641,6 +644,7 @@ impl PopupGlass {
             pill: mix_relief(light.pill, dark.pill, t),
             hover: c(black(0.06), white(0.08)),
             pressed: c(black(0.10), white(0.13)),
+            card_edge: Edge::Widget,
         }
     }
 
@@ -749,6 +753,7 @@ impl PopupGlass {
             },
             hover: Color::TRANSPARENT,
             pressed: Color::TRANSPARENT,
+            card_edge: Edge::Widget,
         }
     }
 
@@ -807,6 +812,22 @@ impl PopupGlass {
             },
             ..PopupGlass::light(opacity, _ceiling)
         }
+    }
+
+    /// The material of a topbar popup (the Control Center, Battery, Wi-Fi,
+    /// Sound, Bluetooth, the chip's menu…; approved 21/12, `aro_fino`): the
+    /// lens of every plate on it (the bubbles, the pill, the well, the
+    /// segmented control) a line one physical pixel wide ([`Edge::Line`]),
+    /// the card's lens softer ([`Edge::Soft`]). Opt-in where such a popup
+    /// takes its look: the OSDs and the desktop's widgets keep the widget's
+    /// lens.
+    #[must_use]
+    pub fn topbar(mut self) -> PopupGlass {
+        for r in [&mut self.bubble, &mut self.disc, &mut self.track, &mut self.fill, &mut self.well, &mut self.segment, &mut self.pill] {
+            r.lens = r.lens.map(|l| l.with_edge(Edge::Line));
+        }
+        self.card_edge = Edge::Soft;
+        self
     }
 
     /// A disc lit in `color` (the accent, or Always Active's orange): its
@@ -999,6 +1020,28 @@ mod popup_material {
         let half = PopupGlass::new(0.335, 0.3);
         assert!(half.bubble.lens.is_some_and(|l| (l.tone - 0.3).abs() < 1e-6 && !l.sunken));
         assert!(half.segment.lens.is_some_and(|l| (l.tone - 0.3).abs() < 1e-6 && l.sunken));
+    }
+
+    /// The widget's lens unless a topbar popup opts in: then its plates' lens
+    /// is the thin line and its card's the softer one, turning or not.
+    #[test]
+    fn a_topbar_popup_opts_into_its_own_edges() {
+        for tone in [0.0f32, 0.3, 1.0] {
+            let g = PopupGlass::new(0.335, tone);
+            assert_eq!(g.card_edge, Edge::Widget);
+            for r in [g.bubble, g.well, g.segment, g.pill] {
+                assert_eq!(r.lens.unwrap().edge, Edge::Widget, "{tone}: the default stays");
+            }
+            let t = g.topbar();
+            assert_eq!(t.card_edge, Edge::Soft);
+            for (r, was) in [(t.bubble, g.bubble), (t.well, g.well), (t.segment, g.segment), (t.pill, g.pill)] {
+                let (l, w) = (r.lens.unwrap(), was.lens.unwrap());
+                assert_eq!(l, w.with_edge(Edge::Line), "{tone}: only the edge");
+                assert_eq!(Relief { lens: was.lens, ..r }, was);
+            }
+            assert_eq!((t.disc.lens, t.track.lens, t.fill.lens), (None, None, None));
+            assert_eq!(PopupGlass { card_edge: Edge::Widget, ..t }.disc, g.disc);
+        }
     }
 
     /// On the light tone the bubbles, the segmented control and the field

@@ -40,6 +40,7 @@ use cosmic::iced::{
 };
 
 use crate::palette::FrameColors;
+use crate::relief::{Edge, Lens};
 
 /// The width of one physical pixel in logical pixels at `scale`.
 pub fn physical_px(scale: f32) -> f32 {
@@ -184,9 +185,9 @@ pub fn draw_lines<R: renderer::Renderer>(renderer: &mut R, g: &FrameGeometry, co
 }
 
 /// Draws a card's line and, inside it instead of the rim, the light of a
-/// raised lens at `tone` (the popups' material), over what the card holds,
-/// in the window's logical pixels.
-pub fn draw_line_and_lens<R>(renderer: &mut R, g: &FrameGeometry, line: Color, tone: f32, scale: f32)
+/// raised lens at `tone` drawn as `edge` (the popups' material), over what
+/// the card holds, in the window's logical pixels.
+pub fn draw_line_and_lens<R>(renderer: &mut R, g: &FrameGeometry, line: Color, tone: f32, edge: Edge, scale: f32)
 where
     R: renderer::Renderer + image::Renderer<Handle = image::Handle>,
 {
@@ -200,7 +201,7 @@ where
             },
             Background::Color(Color::TRANSPARENT),
         );
-        crate::relief::draw_lens(renderer, g.inner, g.inner_radius, tone, scale);
+        crate::relief::draw_lens(renderer, g.inner, g.inner_radius, Lens::raised(tone).with_edge(edge), scale);
     });
 }
 
@@ -216,6 +217,8 @@ pub struct Framed<'a, Message, Theme = cosmic::Theme, R = cosmic::Renderer> {
     also: Option<Shadow>,
     /// The lens's light at this tone instead of the rim (the popups' material).
     lens: Option<f32>,
+    /// How that light is drawn: the widget's lens unless opted out.
+    edge: Edge,
 }
 
 /// `content` drawn as a card: a panel of `background` with corners of
@@ -239,7 +242,7 @@ impl<'a, Message, Theme, R> Framed<'a, Message, Theme, R> {
         colors: FrameColors,
         shadow: Shadow,
     ) -> Self {
-        Self { content: content.into(), background, radius, colors, shadow, also: None, lens: None }
+        Self { content: content.into(), background, radius, colors, shadow, also: None, lens: None, edge: Edge::Widget }
     }
 
     /// A second shadow, drawn with the first: the popups' material's contact
@@ -252,13 +255,19 @@ impl<'a, Message, Theme, R> Framed<'a, Message, Theme, R> {
 
     /// The light of lume-comp's lens on a widget, at `tone` (0 light, 1
     /// dark), inside the line instead of the rim: a card of the popups'
-    /// material (approved 21/12, `#bordas`), with the brightness and the
-    /// bezel of the widget's times 0.78 (approved 21/12, `aro_ext`). The
-    /// line keeps to its pixel.
+    /// material (approved 21/12, `#bordas`). The line keeps to its pixel.
     /// None: the rim, as without the material.
     #[must_use]
     pub fn lens(mut self, tone: impl Into<Option<f32>>) -> Self {
         self.lens = tone.into();
+        self
+    }
+
+    /// That light drawn as `edge` instead of the widget's lens: a topbar
+    /// popup's card is [`Edge::Soft`] (`PopupGlass::card_edge`).
+    #[must_use]
+    pub fn edge(mut self, edge: Edge) -> Self {
+        self.edge = edge;
         self
     }
 }
@@ -358,7 +367,7 @@ where
         self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
         in_window(renderer, transformation, |renderer| match self.lens {
             None => draw_lines(renderer, &g, self.colors),
-            Some(tone) => draw_line_and_lens(renderer, &g, self.colors.outer, tone, style.scale_factor as f32),
+            Some(tone) => draw_line_and_lens(renderer, &g, self.colors.outer, tone, self.edge, style.scale_factor as f32),
         });
     }
 
