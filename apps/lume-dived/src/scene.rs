@@ -463,10 +463,14 @@ impl Scene {
         self.elements.iter().any(|e| e.menu && !e.offscreen)
     }
 
-    /// The entries of the open menu with this name.
+    /// The entries of the open menu with this name, with or without the shortcut that the app writes in it.
     pub fn entries_called(&self, name: &str) -> impl Iterator<Item = &Element> {
-        let wanted = normalize(name);
-        self.elements.iter().filter(move |e| e.menu && !e.offscreen && normalize(&e.name) == wanted)
+        let (wanted, plain) = (normalize(name), entry_name(name));
+        // Who says the shortcut too means that one only.
+        let whole = shortcut_at(&wanted).is_some();
+        self.elements.iter().filter(move |e| {
+            e.menu && !e.offscreen && if whole { normalize(&e.name) == wanted } else { entry_name(&e.name) == plain }
+        })
     }
 
     /// Whether something other than a menu that came or went tells this screen from `before`.
@@ -610,6 +614,31 @@ fn names(elements: &[&Element], with_ids: bool) -> String {
 
 fn normalize(s: &str) -> String {
     s.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The name of a menu entry as people say it: "Save as… Ctrl+S" is "save as".
+fn entry_name(name: &str) -> String {
+    let name = normalize(name);
+    let said = shortcut_at(&name).map_or(name.as_str(), |at| &name[..at]);
+    let plain = said.trim_end_matches(['…', '.']).trim_end();
+    if plain.is_empty() { said.into() } else { plain.into() }
+}
+
+/// Where the key combination at the end of a normalized name starts.
+fn shortcut_at(name: &str) -> Option<usize> {
+    name.match_indices(' ').map(|(at, _)| at).find(|at| is_shortcut(&name[at + 1..].split(' ').collect::<Vec<_>>()))
+}
+
+/// Whether these words are one key combination and nothing else, as "alt+shift+r" or "alt+left arrow".
+fn is_shortcut(words: &[&str]) -> bool {
+    const HELD: [&str; 9] = ["ctrl", "control", "alt", "altgr", "shift", "super", "meta", "cmd", "command"];
+    // The keys whose name has more than one word.
+    const LONG: [&str; 6] = ["left", "right", "up", "down", "page", "seta"];
+    let mut key = words[0];
+    while let Some((_, rest)) = key.split_once('+').filter(|(held, rest)| HELD.contains(held) && !rest.is_empty()) {
+        key = rest;
+    }
+    key.len() < words[0].len() && (words.len() == 1 || LONG.contains(&key) && words.len() <= 4)
 }
 
 /// Outcome of re-checking an element right before the click.
@@ -1961,6 +1990,39 @@ pub(crate) mod tests {
         assert!(button.is_called("") && !button.is_called("Nova pasta"));
         let icon = element("🔍", 0.0, 0.0, false);
         assert!(icon.is_called("lupa"), "a name without letters proves nothing");
+    }
+
+    /// Chromium writes the shortcut in the name of the entry, and nobody says it.
+    #[test]
+    fn a_menu_entry_answers_to_its_name_without_the_shortcut() {
+        let mut scene = Scene::empty(1, None, "");
+        let names = ["Back Alt+Left Arrow", "Reload Ctrl+R", "Save as… Ctrl+S", "Open in reading mode Alt+Shift+R", "Zoom in Ctrl++",
+            "Voltar Alt+Seta para a esquerda", "Close", "Close Ctrl+W", "Paste Ctrl+V as text", "Notes C+R", "Alt+Tab", "Cast…"];
+        scene.elements = names.iter().map(|name| entry(name, 0.0, 0.0)).collect();
+        scene.elements.push(element("Reload", 10.0, 10.0, false));
+        for (said, found) in [
+            ("Reload", vec!["Reload Ctrl+R"]),
+            ("reload ctrl+r", vec!["Reload Ctrl+R"]),
+            ("Save as…", vec!["Save as… Ctrl+S"]),
+            ("Save as...", vec!["Save as… Ctrl+S"]),
+            ("save as", vec!["Save as… Ctrl+S"]),
+            ("Back", vec!["Back Alt+Left Arrow"]),
+            ("Voltar", vec!["Voltar Alt+Seta para a esquerda"]),
+            ("Open in reading mode", vec!["Open in reading mode Alt+Shift+R"]),
+            ("Zoom in", vec!["Zoom in Ctrl++"]),
+            ("Cast", vec!["Cast…"]),
+            ("Alt+Tab", vec!["Alt+Tab"]),
+            // Two of them, so nobody knows which.
+            ("Close", vec!["Close", "Close Ctrl+W"]),
+            ("Close Ctrl+W", vec!["Close Ctrl+W"]),
+            // Any other word at the end is part of the name.
+            ("Paste", vec![]),
+            ("Notes", vec![]),
+            ("Open", vec![]),
+            ("Save", vec![]),
+        ] {
+            assert_eq!(scene.entries_called(said).map(|e| e.name.as_str()).collect::<Vec<_>>(), found, "{said}");
+        }
     }
 
     #[test]
