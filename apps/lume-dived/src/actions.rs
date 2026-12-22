@@ -82,11 +82,24 @@ struct LastBatch {
     error: Option<String>,
 }
 
-/// Whether a step only goes on to the next page of something, by the name of what it presses.
+/// What may be pressed again on another page of the same window, by its name: it looks, goes on, or adds one more thing.
+/// Everything else, also what has no name, may send, buy or erase, and is pressed once for each request. A page that
+/// says "Mensagem enviada (1)" in its title is another page too, with the same button.
+pub(crate) fn is_harmless(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "proximo", "proxima", "proxima pagina", "proxima etapa", "proximo passo", "avancar", "seguinte", "anterior", "pagina anterior", "voltar", "buscar", "pesquisar", "procurar", "menu", "inicio",
+        "ver", "ver mais", "ver tudo", "mostrar mais", "carregar mais", "detalhes", "ver detalhes", "mais detalhes", "adicionar", "adicionar ao carrinho", "adicionar a sacola", "colocar no carrinho",
+        "next", "next page", "next step", "previous", "previous page", "back", "search", "home", "view", "show more", "see more", "load more", "details", "view details", "add", "add to cart", "add to bag",
+    ];
+    let name = normalize_pt(name);
+    let name = ["botao ", "link ", "o botao ", "o link "].iter().find_map(|what| name.strip_prefix(what)).unwrap_or(&name);
+    NAMES.contains(&name)
+}
+
+/// The same for a step, by what it means.
 fn goes_on(step: &str) -> bool {
-    const NEXT: &[&str] = &["proximo", "proxima", "proxima pagina", "proxima etapa", "proximo passo", "avancar", "seguinte", "next", "next page", "next step"];
     let name = step.strip_prefix("click Leftx1 ").and_then(|step| step.split_once('"')?.1.strip_suffix('"'));
-    name.is_some_and(|name| NEXT.contains(&normalize_pt(name).as_str()))
+    name.is_some_and(is_harmless)
 }
 
 /// Who acts: the voice model, or another program through MCP, which sees for itself what happened.

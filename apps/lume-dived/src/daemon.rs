@@ -39,7 +39,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
 use crate::actions::{
-    Actor, Aim, MAX_STEPS, Report, Saw, Step, Target, TurnGuard, after_opening, parse_step, private_tab, refresh_scene, run_steps,
+    Actor, Aim, MAX_STEPS, is_harmless, Report, Saw, Step, Target, TurnGuard, after_opening, parse_step, private_tab, refresh_scene, run_steps,
     scene_for_lookup, scene_now, shortcut,
 };
 use crate::aim::VisionAimer;
@@ -168,6 +168,8 @@ pub(crate) struct SharedState {
     sent: Arc<AtomicU64>,
     /// What ran in this turn and may not run again, for every model of it.
     ran_once: Vec<Once>,
+    /// The user asked for something that is not undone: see [`asks_for_a_deed`].
+    sends: bool,
     /// The last text of the turn may not be whole where it went: no Enter follows it.
     unsure_text: bool,
     /// What may have happened in the request before, which lost the controls. The next one begins with it.
@@ -277,6 +279,7 @@ impl SharedState {
             proof: Proof::default(),
             sent: Arc::default(),
             ran_once: Vec::new(),
+            sends: false,
             unsure_text: false,
             unsettled: None,
             given: None,
@@ -439,7 +442,7 @@ impl SharedState {
     /// Whether this request clicked there already, on the same page.
     pub(crate) fn was_pressed(&self, aim: &Aim) -> bool {
         let click = Once::clicked(aim);
-        self.ran_once.iter().any(|old| matches!(old, Once::Click { .. }) && !old.is_of_another(&aim.window, &aim.page) && old.is_again(&click))
+        self.ran_once.iter().any(|old| matches!(old, Once::Click { .. }) && old.keeps(&click, &aim.window, &aim.page, self.sends))
     }
 
     /// The lease a task has out of the state. One that was stopped since only has what is left of it.
@@ -2548,6 +2551,7 @@ async fn start_prompt_turn(
         st.proof = Proof::default();
         st.given = None;
         st.ran_once.clear();
+        st.sends = asks_for_a_deed(&prompt);
         st.unsure_text = false;
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
@@ -3410,10 +3414,32 @@ impl Once {
         Self::Open { app, url: open.url.as_deref().map(same_address) }
     }
 
-    /// Whether it may be done again in `window` with this title: "OK" of another window or page is another button. It is not
-    /// forgotten for that: back on the same page, from a window of the user or from "Enviando…", the same one is.
-    fn is_of_another(&self, window: &str, title: &str) -> bool {
-        matches!(self, Self::Click { on, page, .. } if is_other_window(on, window) || !page.is_empty() && !title.is_empty() && is_another_title(page, title))
+    /// Whether this one, which ran, keeps `next` from running in `window` with this title. A click is never forgotten: back on
+    /// the same page, from a window of the user or from "Enviando…", it still counts.
+    ///
+    /// "OK" of another window is another button. On another page only what the tree calls by a harmless name is: what a
+    /// model calls "próximo" may be any button. Without a tree nobody knows how wide a button is either, so for a request that
+    /// `sends` something any place as high as the first click may be the same one.
+    fn keeps(&self, next: &Self, window: &str, title: &str, sends: bool) -> bool {
+        let Self::Click { names, at, area, on, page, .. } = self else { return self.is_again(next) };
+        if is_other_window(on, window) {
+            return false;
+        }
+        let another_page = !page.is_empty() && !title.is_empty() && is_another_title(page, title);
+        let (there, known) = match next {
+            Self::Click { at: there, area: known, .. } => (*there, known.is_some()),
+            _ => (None, true),
+        };
+        let by_tree = area.is_some() && known;
+        let harmless = !names.is_empty() && names.iter().all(|name| is_harmless(name));
+        // A drawing or a game says nothing of its buttons, and a request that speaks of no such thing goes on there.
+        let plays = !by_tree && !sends && !names.iter().any(|name| asks_for_a_deed(name));
+        if another_page && (by_tree && harmless || plays) {
+            return false;
+        }
+        const AS_HIGH: f64 = 30.0;
+        let as_high = || at.zip(there).is_some_and(|(a, b)| (a.1 - b.1).abs() < AS_HIGH);
+        self.is_again(next) || sends && !by_tree && as_high()
     }
 
     /// Whether `next` would do once more what this one did.
@@ -3511,6 +3537,15 @@ fn asks_to_send(prompt: &str) -> bool {
     let prompt = crate::router::normalize_pt(prompt);
     let words: Vec<&str> = prompt.split(' ').collect();
     words.iter().any(|word| TELLS.contains(word)) || words.windows(2).any(|two| TO_SOMEBODY.contains(&two[0]) && WHOM.contains(&two[1]))
+}
+
+/// Whether the user spoke of something that is not undone: to send, to buy, to confirm or to erase.
+fn asks_for_a_deed(prompt: &str) -> bool {
+    const DEEDS: &[&str] = &[
+        "pag", "compr", "finaliz", "confirm", "conclu", "assin", "apag", "exclu", "delet", "remov", "cancel", "transf", "encomend", "reserv", "agend", "aprov", "aceit", "public", "post", "comparti",
+        "inscre", "cadastr", "pedid", "pedir", "pay", "buy", "order", "purchase", "checkout", "submit", "book", "sign", "erase", "remove", "approve", "accept", "share", "publish",
+    ];
+    asks_to_send(prompt) || crate::router::normalize_pt(prompt).split(' ').any(|word| DEEDS.iter().any(|begins| word.starts_with(begins)))
 }
 
 /// An e-mail address, which goes into the field for whom a message is for.
@@ -3897,10 +3932,9 @@ async fn run_plan(
     };
     let mut ops = plan.ops.clone();
     let mut steps: Vec<Step> = ops.iter().filter_map(|raw| parse_step(raw).ok()).collect();
-    let (capture, spent, config) = {
+    let (capture, spent, config, sends) = {
         let st = shared.lock().await;
-        let spent = st.ran_once.iter().filter(|once| !once.is_of_another(&scene.window_id, &scene.title)).cloned().collect::<Vec<_>>();
-        (st.last_capture, spent, st.config.clone())
+        (st.last_capture, st.ran_once.clone(), st.config.clone(), st.sends)
     };
     // Typing presses its target too. What was pressed is not pressed again, so the plan is turned down.
     // Only where the app describes nothing at all, "click the field, then type there" is one press: the click
@@ -3908,7 +3942,7 @@ async fn run_plan(
     for (raw, step) in ops.iter_mut().zip(&mut steps) {
         let Step::Type { at, text, submit } = step else { continue };
         let Some(click) = Once::click(at, scene, capture.as_ref()).filter(|_| !at.is_empty()) else { continue };
-        let before: Vec<&Once> = spent.iter().filter(|old| old.is_again(&click)).collect();
+        let before: Vec<&Once> = spent.iter().filter(|old| old.keeps(&click, &scene.window_id, &scene.title, sends)).collect();
         if before.is_empty() {
             continue;
         }
@@ -3934,7 +3968,7 @@ async fn run_plan(
     let enters = |step: &Step| matches!(step, Step::Type { text, submit, .. } if *submit || text.contains(['\n', '\r']));
     if steps.iter().take_while(|step| !goes_elsewhere(step)).any(enters) {
         let enter = Once::of(&Step::Keys { keys: vec!["enter".into()] }, scene, capture.as_ref());
-        if enter.is_some_and(|enter| spent.iter().any(|old| matches!(old, Once::Click { .. }) && old.is_again(&enter))) {
+        if enter.is_some_and(|enter| spent.iter().any(|old| matches!(old, Once::Click { .. }) && old.keeps(&enter, &scene.window_id, &scene.title, sends))) {
             turned_down(shared, Kind::Steps, "repetir um passo".into(), REPEATED).await;
             return Err(Halted::before_anything(REPEATED, plan));
         }
@@ -3942,7 +3976,7 @@ async fn run_plan(
     let open_key = plan.open.as_ref().map(|open| Once::opening(open, &config));
     let window_key = action.as_ref().filter(|a| !matches!(a, lume_wm::WmAction::FocusWindow { .. })).map(|a| Once::Window(format!("{a:?}")));
     let step_keys: Vec<Option<Once>> = steps.iter().map(|s| Once::of(s, scene, capture.as_ref())).collect();
-    let again = |key: &Once| spent.iter().any(|old| old.is_again(key));
+    let again = |key: &Once| spent.iter().any(|old| old.keeps(key, &scene.window_id, &scene.title, sends));
     if open_key.iter().chain(&window_key).chain(step_keys.iter().flatten()).any(again) {
         turned_down(shared, Kind::Steps, "repetir um passo".into(), REPEATED).await;
         return Err(Halted::before_anything(REPEATED, plan));
@@ -14245,20 +14279,48 @@ sys.stdin.read()
             next.scene = Some(Arc::new(scene));
             let turn = run("next-page", &[click, r#"{"ops":[{"type":"click","x":5,"y":5}]}"#], vec![next, worked("clicked \"Avançar\"", "the page changed from \"2\" to \"3\"", "3")]).await;
             assert!(turn.ok, "{}", turn.answer);
-            let once = |on: &str| Once::Click { names: vec!["ok".into()], at: None, area: None, unsure: true, to_type: false, on: on.into(), page: "Pedido".into() };
-            for (on, window, title, another) in [
-                ("1", "2", "Pedido", true), ("1", "1", "Pedido", false), ("", "2", "Pedido", false), ("1", "", "Pedido", false), ("1", "1", "Pedido, etapa 2", true), ("1", "1", "(1) Pedido", false),
-                ("1", "1", "", false),
+            let place = Some(Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 });
+            let click = |names: &[&str], on: &str| Once::Click {
+                names: names.iter().map(|n| n.to_string()).collect(), at: Some((5.0, 5.0)), area: place, unsure: true, to_type: false, on: on.into(), page: "Pedido".into(),
+            };
+            for (on, window, title, kept) in [
+                ("1", "2", "Pedido", false), ("1", "1", "Pedido", true), ("", "2", "Pedido", true), ("1", "", "Pedido", true), ("1", "1", "Pedido, etapa 2", false), ("1", "1", "(1) Pedido", true),
+                ("1", "1", "", true),
             ] {
-                assert_eq!(once(on).is_of_another(window, title), another, "{on:?} {window:?} {title:?}");
+                let next = click(&["próximo"], on);
+                assert_eq!(next.keeps(&next, window, title, true), kept, "{on:?} {window:?} {title:?}");
             }
-            assert!(!Once::Window("close 1".into()).is_of_another("2", "Pedido"));
+            // What may send or buy is not pressed again for another title, however the page calls itself then. "Adicionar" is only
+            // let through by another title, with "ao carrinho" or without.
+            for (names, title, kept) in [
+                (&["enviar"][..], "Mensagem enviada (1)", true), (&["continuar"], "Mensagem enviada (1)", true), (&["ok"], "Mensagem enviada (1)", true), (&[], "Mensagem enviada (1)", true),
+                (&["próximo", "enviar"], "Outra", true), (&["adicionar ao carrinho"], "Feijão", false), (&["adicionar"], "Feijão", false), (&["adicionar ao carrinho"], "Pedido", true),
+                (&["adicionar"], "Pedido", true), (&["avançar", "botão avançar"], "Outra", false),
+            ] {
+                assert_eq!(click(names, "1").keeps(&click(names, "1"), "1", title, true), kept, "{names:?} {title}");
+                assert!(!click(names, "1").keeps(&click(names, "1"), "2", "Pedido", true), "{names:?}: in another window it is another one");
+            }
+            // Without a tree a name is only what a model says, and a button may be as wide as the page.
+            let seen = |name: &str, x: f64, y: f64| Once::Click { names: vec![name.into()], at: Some((x, y)), area: None, unsure: true, to_type: false, on: "1".into(), page: "Pedido".into() };
+            let first = seen("próximo", 100.0, 500.0);
+            for (next, title, sends, kept) in [
+                (seen("próximo", 100.0, 900.0), "Outra", true, true), (seen("botão azul", 700.0, 512.0), "Pedido", true, true), (seen("botão azul", 700.0, 512.0), "Outra", true, true),
+                (seen("botão azul", 700.0, 512.0), "Pedido", false, false), (seen("próximo", 100.0, 500.0), "Outra", false, false), (seen("próximo", 100.0, 500.0), "Pedido", false, true),
+                (seen("campo do nome", 100.0, 300.0), "Pedido", true, false),
+            ] {
+                assert_eq!(first.keeps(&next, "1", title, sends), kept, "{next:?} {title} {sends}");
+            }
+            let sent = seen("enviar", 100.0, 500.0);
+            assert!(sent.keeps(&sent, "1", "Outra", false), "the name may hold it back");
+            for (prompt, deed) in [("envie o pedido", true), ("paga a conta de luz", true), ("apaga a foto", true), ("confirma a compra", true), ("joga xadrez comigo", false), ("abre o menu", false)] {
+                assert_eq!(asks_for_a_deed(prompt), deed, "{prompt}");
+            }
             // The model decided while the window of the user was in front, and they are back when the button is found.
             let shared = acting(Path::new("/dev/null/none"));
-            let aim = |window: &str, page: &str| Aim { point: (5.0, 5.0), role: "button", name: "Ok".into(), area: None, window: window.into(), page: page.into() };
+            let aim = |window: &str, page: &str| Aim { point: (5.0, 5.0), role: "button", name: "Próximo".into(), area: place, window: window.into(), page: page.into() };
             let mut st = shared.lock().await;
             assert!(!st.was_pressed(&aim("1", "Pedido")));
-            st.ran_once.push(once("1"));
+            st.ran_once.push(click(&["próximo"], "1"));
             assert!(st.was_pressed(&aim("1", "Pedido")) && st.was_pressed(&aim("1", "(2) Pedido")));
             assert!(!st.was_pressed(&aim("2", "Pedido")) && !st.was_pressed(&aim("1", "Enviando…")));
         }
