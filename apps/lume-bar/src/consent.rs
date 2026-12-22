@@ -523,10 +523,16 @@ pub fn card(name: &str, size: Size, look: &Look, open: bool) -> Element<'static,
     Element::from(container(card).padding(BLEED).width(Length::Fill).height(Length::Fill)).map(Message::Consent)
 }
 
-/// `--preview consent`.
-pub fn sample(look: &Look) -> Element<'static, Message> {
-    let name = "Galaxy Tab S7";
-    card(name, size_of(name), look, true)
+/// `--preview consent`, with the longest name, before a click counts, and with no name.
+pub fn sample(preview: &str, look: &Look) -> Option<Element<'static, Message>> {
+    let (name, open) = match preview {
+        "consent" => ("Galaxy Tab S7", true),
+        "consent-long" => ("Galaxy Tab S10 Ultra de Maria Fernanda C", true),
+        "consent-wait" => ("Galaxy Tab S7", false),
+        "consent-unnamed" => ("", true),
+        _ => return None,
+    };
+    Some(card(name, size_of(name), look, open))
 }
 
 /// Answers only pressed and let go on it; paler while a click does not count yet.
