@@ -22,6 +22,9 @@ use crate::runtime::window::raw_window_handle;
 
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::monitor::MonitorHandle;
+use winit::window::{
+    ImeCapabilities, ImeEnableRequest, ImeHint, ImeRequest, ImeRequestData,
+};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -345,7 +348,7 @@ where
     /// lume: what becomes of a frame that could not be presented.
     pub(crate) retry: Retry,
     preedit: Option<Preedit<P::Renderer>>,
-    ime_state: Option<(Rectangle, input_method::Purpose)>,
+    ime_state: Option<Ime>,
     pub(crate) redraw_requested: bool,
     /// lume: whether its contents ask for the size they need.
     pub autosize: Autosize,
@@ -433,14 +436,15 @@ where
     pub fn request_input_method(&mut self, input_method: InputMethod) {
         match input_method {
             InputMethod::Disabled => {
-                self.disable_ime();
+                self.set_ime(None);
+                self.preedit = None;
             }
             InputMethod::Enabled {
                 cursor,
                 purpose,
                 preedit,
             } => {
-                self.enable_ime(cursor, purpose);
+                self.set_ime(Some(Ime::new(cursor, purpose)));
 
                 if let Some(preedit) = preedit {
                     if preedit.content.is_empty() {
@@ -508,34 +512,63 @@ where
         }
     }
 
-    fn enable_ime(
-        &mut self,
-        cursor: Rectangle,
-        purpose: input_method::Purpose,
-    ) {
-        if self.ime_state.is_none() {
-            self.raw.set_ime_allowed(true);
-        }
-
-        if self.ime_state != Some((cursor, purpose)) {
-            self.raw.set_ime_cursor_area(
-                LogicalPosition::new(cursor.x, cursor.y).into(),
-                LogicalSize::new(cursor.width, cursor.height).into(),
-            );
-            self.raw.set_ime_purpose(conversion::ime_purpose(purpose));
-
-            self.ime_state = Some((cursor, purpose));
+    /// lume: all of it in one request, or the compositor would hear of a
+    /// password as of any other text first.
+    fn set_ime(&mut self, ime: Option<Ime>) {
+        if let Some(request) = ime_request(self.ime_state, ime) {
+            // What cannot be asked for now cannot be the next frame either.
+            _ = self.raw.request_ime_update(request);
+            self.ime_state = ime;
         }
     }
+}
 
-    fn disable_ime(&mut self) {
-        if self.ime_state.is_some() {
-            self.raw.set_ime_allowed(false);
-            self.ime_state = None;
+/// lume: what the input method was told of the focused text field. In whole
+/// pixels, as it gets it: less than one is no change to tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ime {
+    position: (i32, i32),
+    size: (i32, i32),
+    purpose: input_method::Purpose,
+}
+
+impl Ime {
+    fn new(cursor: Rectangle, purpose: input_method::Purpose) -> Self {
+        Self {
+            position: (cursor.x as i32, cursor.y as i32),
+            size: (cursor.width as i32, cursor.height as i32),
+            purpose,
         }
-
-        self.preedit = None;
     }
+}
+
+fn ime_request(old: Option<Ime>, new: Option<Ime>) -> Option<ImeRequest> {
+    if old == new {
+        return None;
+    }
+    let Some(ime) = new else {
+        return Some(ImeRequest::Disable);
+    };
+
+    let (x, y) = ime.position;
+    let (width, height) = ime.size;
+    let data = ImeRequestData::default()
+        .with_hint_and_purpose(
+            ImeHint::NONE,
+            conversion::ime_purpose(ime.purpose),
+        )
+        .with_cursor_area(
+            LogicalPosition::new(x, y).into(),
+            LogicalSize::new(width, height).into(),
+        );
+    if old.is_some() {
+        return Some(ImeRequest::Update(data));
+    }
+
+    let capabilities = ImeCapabilities::new()
+        .with_hint_and_purpose()
+        .with_cursor_area();
+    ImeEnableRequest::new(capabilities, data).map(ImeRequest::Enable)
 }
 
 impl<P, C> raw_window_handle::HasWindowHandle for Window<P, C>
@@ -722,6 +755,58 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cursor(x: f32) -> Rectangle {
+        Rectangle::new(Point::new(x, 20.0), Size::new(1.0, 16.0))
+    }
+
+    #[test]
+    fn a_password_field_is_one_from_the_first_request() {
+        let ime = Ime::new(cursor(10.0), input_method::Purpose::Secure);
+        let Some(ImeRequest::Enable(enable)) = ime_request(None, Some(ime))
+        else {
+            panic!("not enabled");
+        };
+
+        let data = enable.request_data();
+        assert_eq!(
+            data.hint_and_purpose.map(|(_, purpose)| purpose),
+            Some(winit::window::ImePurpose::Password)
+        );
+        assert_eq!(
+            data.cursor_area,
+            Some((
+                LogicalPosition::new(10, 20).into(),
+                LogicalSize::new(1, 16).into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_text_field_is_told_of_again_only_when_it_changes() {
+        let purpose = input_method::Purpose::Terminal;
+        let ime = Some(Ime::new(cursor(10.0), purpose));
+
+        assert_eq!(ime_request(None, None), None);
+        assert_eq!(ime_request(ime, ime), None);
+        assert_eq!(
+            ime_request(ime, Some(Ime::new(cursor(10.4), purpose))),
+            None
+        );
+        // Not a number is a place like any other, or it would be told of in
+        // every frame.
+        let nowhere = Some(Ime::new(cursor(f32::NAN), purpose));
+        assert_eq!(
+            ime_request(nowhere, Some(Ime::new(cursor(f32::NAN), purpose))),
+            None
+        );
+
+        assert!(matches!(
+            ime_request(ime, Some(Ime::new(cursor(11.0), purpose))),
+            Some(ImeRequest::Update(_))
+        ));
+        assert_eq!(ime_request(ime, None), Some(ImeRequest::Disable));
+    }
 
     #[test]
     fn contents_are_asked_for_their_size_once_each_time_they_are_laid_out() {
