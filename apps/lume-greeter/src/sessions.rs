@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Display server kind for a desktop session entry.
@@ -348,9 +349,20 @@ pub fn load_last_session() -> Option<String> {
     load_last_session_at(&last_session_state_path())
 }
 
-/// Loads the last selected session ID from a specific path.
+/// More than any account or session is called.
+const MAX_NAME_BYTES: u64 = 256;
+
+/// Loads the last selected session ID from a specific path. What is damaged counts as nothing.
 pub fn load_last_session_at(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
+    // Not a pipe, which would hold the login screen.
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut raw = String::new();
+    let file = fs::File::open(path).ok()?;
+    if file.take(MAX_NAME_BYTES + 1).read_to_string(&mut raw).ok()? as u64 > MAX_NAME_BYTES {
+        return None;
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         None
@@ -374,12 +386,14 @@ pub fn save_last_user(username: &str) {
     let _ = save_last_session_at(&last_session_state_path().with_file_name("last-user"), username);
 }
 
-/// Persists the selected session ID to a specific path.
+/// Persists the selected session ID to a specific path, whole or not at all.
 pub fn save_last_session_at(path: &Path, session_id: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, format!("{session_id}\n"))
+    let new = path.with_extension("new");
+    fs::write(&new, format!("{session_id}\n"))?;
+    fs::rename(&new, path)
 }
 
 #[cfg(test)]
@@ -482,6 +496,14 @@ Type=Application
         ));
         save_last_session_at(&path, "lumeos-comp").unwrap();
         assert_eq!(load_last_session_at(&path).as_deref(), Some("lumeos-comp"));
+        assert!(!path.with_extension("new").exists());
+
+        // Damaged: too long, not text, not a file.
+        std::fs::write(&path, "a".repeat(1 << 20)).unwrap();
+        assert_eq!(load_last_session_at(&path), None);
+        std::fs::write(&path, [0xff, 0xfe, 0]).unwrap();
+        assert_eq!(load_last_session_at(&path), None);
+        assert_eq!(load_last_session_at(path.parent().unwrap()), None);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
