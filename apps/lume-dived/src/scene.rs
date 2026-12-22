@@ -628,7 +628,7 @@ impl SceneClient {
             .or_else(|| wm.windows.iter().find(|w| w.focused));
         let mut scene = match win {
             None => Scene::empty(rev, None, "no focused window"),
-            Some(win) => match tokio::time::timeout(BUILD_TIMEOUT, self.build_for(rev, win, output_scale(wm, win))).await {
+            Some(win) => match tokio::time::timeout(BUILD_TIMEOUT, self.build_for(rev, win, wm, output_scale(wm, win))).await {
                 Ok(Ok(scene)) => scene,
                 Ok(Err(note)) => {
                     let no_tree = note.ends_with(NO_TREE);
@@ -664,9 +664,9 @@ impl SceneClient {
             .find_map(|s| s.find(id).map(|e| (Arc::clone(s), e.clone())))
     }
 
-    async fn build_for(&self, rev: u32, win: &WmWindow, output_scale: f64) -> Result<Scene, String> {
+    async fn build_for(&self, rev: u32, win: &WmWindow, wm: &WmState, output_scale: f64) -> Result<Scene, String> {
         let conn = self.connection().await?;
-        let frame = find_frame(&conn, win)
+        let frame = find_frame(&conn, win, wm)
             .await?
             .ok_or_else(|| format!("'{}' {NO_TREE}", win.app_id))?;
         let outer = extents(&conn, &frame)
@@ -716,6 +716,10 @@ impl SceneClient {
     pub async fn element_under(&self, scene: &Scene, wm: &WmState, (x, y): (f64, f64)) -> Option<Element> {
         let under = scene.elements_at(x, y);
         let smallest = under.first().copied()?.clone();
+        // There is no app to ask, see `connection`.
+        if cfg!(test) {
+            return Some(smallest);
+        }
         let conn = self.connection().await.ok()?;
         let win = wm.windows.iter().find(|w| w.id == scene.window_id)?;
         let frame = scene.frame.as_ref()?;
@@ -993,8 +997,59 @@ async fn read_role(conn: &zbus::Connection, obj: &ObjRef) -> Option<u32> {
     call(conn, obj, ACCESSIBLE, "GetRole", &()).await?.body().deserialize().ok()
 }
 
-/// Finds the toplevel whose title is the compositor's window title.
-async fn find_frame(conn: &zbus::Connection, win: &WmWindow) -> Result<Option<ObjRef>, String> {
+/// One of several toplevels with the title of a window.
+#[derive(Debug, Clone, Default)]
+struct Twin {
+    name: String,
+    pid: Option<u32>,
+    /// It has the size of the window.
+    fits: bool,
+    /// It says that it is the one in use.
+    active: bool,
+}
+
+/// Whether a toplevel of `other` may have the size of one of `win` (see [`WindowMapping::derive`]).
+fn may_be_taken_for(other: &WmWindow, win: &WmWindow) -> bool {
+    (other.width - win.width).abs() <= 162 && (other.height - win.height).abs() <= 244
+}
+
+/// Which of `found` is `win`, the window in front. `None` while it may be another one: nothing is read then.
+/// `same` says of a title whether it counts as the one of `win`.
+fn the_one_in_front(found: &[Twin], win: &WmWindow, wm: &WmState, same: impl Fn(&str) -> bool) -> Option<usize> {
+    let elsewhere: Vec<&WmWindow> = wm.windows.iter().filter(|w| w.id != win.id).collect();
+    let others: Vec<&&WmWindow> = elsewhere.iter().filter(|w| same(w.title.trim())).collect();
+    // The process of another window has a tree of that one, whatever it says about being in use.
+    let foreign = |pid: u32| pid != win.pid && elsewhere.iter().any(|w| w.pid == pid);
+    let mut left: Vec<usize> = (0..found.len())
+        .filter(|i| found[*i].fits && !(win.pid != 0 && found[*i].pid.is_some_and(foreign)))
+        .collect();
+    if win.pid != 0 && left.iter().any(|i| found[*i].pid == Some(win.pid)) {
+        left.retain(|i| found[*i].pid == Some(win.pid));
+        let rival = others.iter().any(|w| w.pid == win.pid && may_be_taken_for(w, win));
+        if left.len() == 1 && !rival {
+            return Some(left[0]);
+        }
+    } else if left.len() == 1 && others.is_empty() {
+        // A sandbox may answer for its app, and then no process is the one of the window.
+        return Some(left[0]);
+    }
+    // One of the windows has no tree, and it may be this one.
+    if found.len() <= others.len() {
+        return None;
+    }
+    left.retain(|i| found[*i].active);
+    if left.len() == 1 { Some(left[0]) } else { None }
+}
+
+/// The process behind a name of the accessibility bus.
+async fn process_of(conn: &zbus::Connection, bus: &str) -> Option<u32> {
+    let daemon = ObjRef { bus: "org.freedesktop.DBus".into(), path: "/org/freedesktop/DBus".into() };
+    call(conn, &daemon, "org.freedesktop.DBus", "GetConnectionUnixProcessID", &bus).await?.body().deserialize().ok()
+}
+
+/// Finds the toplevel of `win`, the window in front, by its title. Only when another window or toplevel has the
+/// same one is anything else asked.
+async fn find_frame(conn: &zbus::Connection, win: &WmWindow, wm: &WmState) -> Result<Option<ObjRef>, String> {
     let root = ObjRef { bus: REGISTRY.into(), path: ROOT.into() };
     let apps = children(conn, &root).await;
     if apps.is_empty() {
@@ -1017,17 +1072,27 @@ async fn find_frame(conn: &zbus::Connection, win: &WmWindow) -> Result<Option<Ob
         .flat_map(stream::iter)
         .collect()
         .await;
-    if let Some((f, _)) = frames.iter().find(|(_, n)| !n.is_empty() && *n == wanted) {
-        return Ok(Some(f.clone()));
+    let exact: Vec<&(ObjRef, String)> = frames.iter().filter(|(_, n)| !n.is_empty() && *n == wanted).collect();
+    let alone = !wm.windows.iter().any(|w| w.id != win.id && w.title.trim() == wanted);
+    if exact.len() == 1 && alone {
+        return Ok(Some(exact[0].0.clone()));
     }
-    // Titles update a beat apart on each side (`Loading…`), so accept a single containment match.
-    let mut close = frames
-        .iter()
-        .filter(|(_, n)| n.len() > 3 && (wanted.contains(n.as_str()) || n.contains(&wanted)));
-    Ok(match (close.next(), close.next()) {
-        (Some((f, _)), None) if !wanted.is_empty() => Some(f.clone()),
-        _ => None,
-    })
+    if wanted.is_empty() {
+        return Ok(None);
+    }
+    // Titles update a beat apart on each side (`Loading…`), so without the same one a part of it counts.
+    let close = |title: &str| title.len() > 3 && (wanted.contains(title) || title.contains(&wanted));
+    let whole = !exact.is_empty();
+    let asked = if whole { exact } else { frames.iter().filter(|(_, n)| close(n)).collect() };
+    const STATE_ACTIVE: u32 = 1;
+    let looks = asked.iter().map(|(f, name)| async move {
+        let (pid, outer, states) = tokio::join!(process_of(conn, &f.bus), extents(conn, f), read_states(conn, f));
+        let fits = outer.and_then(|outer| WindowMapping::derive(win, outer)).is_some();
+        Twin { name: name.clone(), pid, fits, active: states.is_some_and(|states| states >> STATE_ACTIVE & 1 == 1) }
+    });
+    let found = join_all(looks).await;
+    let same = |title: &str| title == wanted || !whole && (close(title) || found.iter().any(|twin| twin.name == title));
+    Ok(the_one_in_front(&found, win, wm, same).map(|i| asked[i].0.clone()))
 }
 
 type MatchRule<'a> = (
@@ -1483,6 +1548,73 @@ pub(crate) mod tests {
             obj: ObjRef { bus: ":1.1".into(), path: format!("/{name}/{x}") },
             page: None,
         }
+    }
+
+    /// A screen with `win` in front and others behind it: process, title and size.
+    fn behind(others: &[(u32, &str, i32, i32)]) -> (WmWindow, WmState) {
+        let of = |id: String, (pid, title, w, h): (u32, &str, i32, i32)| WmWindow { id, pid, title: title.into(), ..window(0, 0, w, h) };
+        let win = of("front".into(), (7, "Notas", 960, 1048));
+        let mut windows = vec![win.clone()];
+        windows.extend(others.iter().enumerate().map(|(i, other)| of(format!("b{i}"), *other)));
+        (win, WmState { windows, focused_window: Some("front".into()), ..WmState::default() })
+    }
+
+    fn twin(pid: u32, fits: bool, active: bool) -> Twin {
+        Twin { name: "Notas".into(), pid: Some(pid), fits, active }
+    }
+
+    fn picks(found: &[Twin], others: &[(u32, &str, i32, i32)]) -> Option<usize> {
+        let (win, wm) = behind(others);
+        the_one_in_front(found, &win, &wm, |title| title == "Notas" || title.contains("Notas"))
+    }
+
+    const SAME: (u32, &str, i32, i32) = (7, "Notas", 960, 1048);
+    const OTHER: (u32, &str, i32, i32) = (8, "Notas", 960, 1048);
+
+    #[test]
+    fn of_two_windows_with_one_title_only_the_one_in_front_is_read() {
+        // two windows of one process: the one in use, in any order
+        assert_eq!(picks(&[twin(7, true, false), twin(7, true, true)], &[SAME]), Some(1));
+        assert_eq!(picks(&[twin(7, true, true), twin(7, true, false)], &[SAME]), Some(0));
+        // two processes, and two sizes
+        assert_eq!(picks(&[twin(8, true, false), twin(7, true, false)], &[OTHER]), Some(1));
+        assert_eq!(picks(&[twin(7, false, true), twin(7, true, true)], &[SAME]), Some(1));
+        // only the other one has a tree
+        assert_eq!(picks(&[twin(8, true, false)], &[OTHER]), None);
+        assert_eq!(picks(&[twin(7, true, false)], &[SAME]), None);
+        // nothing tells them apart
+        assert_eq!(picks(&[twin(7, true, false), twin(7, true, false)], &[SAME]), None);
+        assert_eq!(picks(&[twin(7, true, true), twin(7, true, true)], &[SAME]), None);
+        // a sandbox answers for both
+        assert_eq!(picks(&[twin(90, true, false), twin(90, true, true)], &[OTHER]), Some(1));
+        assert_eq!(picks(&[twin(90, true, true)], &[]), Some(0));
+    }
+
+    #[test]
+    fn a_window_behind_that_says_it_is_in_use_is_not_read() {
+        // the one in front has no tree, and the focus moved a moment ago
+        assert_eq!(picks(&[twin(8, true, true)], &[OTHER]), None);
+        assert_eq!(picks(&[twin(7, true, true)], &[SAME]), None);
+        assert_eq!(picks(&[twin(90, true, true)], &[OTHER]), None);
+    }
+
+    #[test]
+    fn a_part_of_the_title_is_not_enough() {
+        let firefox = Twin { name: "Notas - Mozilla Firefox".into(), ..twin(8, true, false) };
+        assert_eq!(picks(std::slice::from_ref(&firefox), &[(8, "Notas - Mozilla Firefox", 960, 1048)]), None);
+        // its title went on meanwhile, and it is still the one of another process
+        assert_eq!(picks(std::slice::from_ref(&firefox), &[(8, "Outra página", 960, 1048)]), None);
+        // the title of its own window that comes a beat later
+        let late = Twin { name: "Notas - carregando".into(), ..twin(7, true, false) };
+        assert_eq!(picks(&[late], &[(8, "Outra página", 960, 1048)]), Some(0));
+    }
+
+    #[test]
+    fn windows_of_two_sizes_are_told_apart_without_more() {
+        assert_eq!(picks(&[twin(7, true, false), twin(7, false, false)], &[(7, "Notas", 600, 400)]), Some(0));
+        assert_eq!(picks(&[twin(7, true, false)], &[(7, "Notas", 600, 400)]), Some(0));
+        // only the one of the other size has a tree
+        assert_eq!(picks(&[twin(7, false, true)], &[(7, "Notas", 600, 400)]), None);
     }
 
     /// Values measured on `lume-comp`: Chrome draws a 10 px shadow and gets a 32 px titlebar.

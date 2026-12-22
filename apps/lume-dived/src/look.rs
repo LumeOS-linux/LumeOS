@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::actions::eyes_picture;
-use crate::capture::CapturedFrame;
-use crate::daemon::SharedState;
+use crate::capture::{CapturedFrame, Sight};
+use crate::daemon::{Pinned, SharedState};
 use crate::trace;
 
 /// Ids from here on are marks of `dive_look`, not elements of the scene.
@@ -68,21 +68,30 @@ pub struct Grid {
 #[derive(Debug, Default)]
 pub struct Marks {
     window_id: String,
+    /// Where the window was.
+    rect: [i32; 4],
     at: Option<Instant>,
     marks: Vec<Mark>,
     grids: Vec<Grid>,
     next: u32,
+    /// Of the picture they were found in.
+    sight: Option<Arc<Sight>>,
 }
 
 impl Marks {
-    fn replace(&mut self, window_id: String, marks: Vec<Mark>, grids: Vec<Grid>) {
-        *self = Self { window_id, at: Some(Instant::now()), marks, grids, next: self.next };
+    fn replace(&mut self, window_id: String, sight: Option<Arc<Sight>>, rect: [i32; 4], marks: Vec<Mark>, grids: Vec<Grid>) {
+        *self = Self { window_id, rect, at: Some(Instant::now()), marks, grids, next: self.next, sight };
     }
 
     /// A fresh id. Ids never come back, so an old one cannot click a new mark.
     fn id(&mut self) -> u32 {
         self.next += 1;
         MARK_BASE + self.next
+    }
+
+    /// The window they are on, where it was then.
+    pub(crate) fn window(&self) -> Pinned {
+        Pinned { id: self.window_id.clone(), place: Some(self.rect), in_front: true, menu: false, seen: self.sight.clone() }
     }
 
     /// Where to click for mark `id`, or for cell `cell` (row, column from 1) of grid `id`.
@@ -216,7 +225,7 @@ fn place(answer: Answer, frame: &CapturedFrame, marks: &mut Marks, window_id: St
     if !moves.is_empty() {
         out["moves"] = json!(moves);
     }
-    marks.replace(window_id, found, grids);
+    marks.replace(window_id, frame.sight.clone(), [frame.logical_x, frame.logical_y, frame.logical_width, frame.logical_height], found, grids);
     out
 }
 
@@ -242,7 +251,11 @@ pub async fn look(shared: &Arc<Mutex<SharedState>>, question: &str, careful: boo
         Err(_) => Err("looking took too long".into()),
     };
     let out = match answer {
-        Ok(answer) => place(answer, &frame, &mut shared.lock().await.marks, window_id),
+        Ok(answer) => {
+            let mut st = shared.lock().await;
+            st.looked = Some(window_id.clone());
+            place(answer, &frame, &mut st.marks, window_id)
+        }
         Err(error) => json!({ "ok": false, "error": error }),
     };
     trace::emit(
@@ -274,6 +287,7 @@ mod tests {
             logical_width: 1600,
             logical_height: 1200,
             target: "window".into(),
+            sight: None,
         }
     }
 
