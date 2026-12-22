@@ -127,6 +127,8 @@ pub(crate) struct SharedState {
     pub(crate) asked_in: Option<String>,
     /// What the Dive waits for: the name of a file, or which one of those it found.
     pub(crate) name_asked: crate::named::NameAsked,
+    /// The title of that window then: the picture that "essa foto" is.
+    pub(crate) asked_with: String,
     /// What went out as text to the window that has it, see `lumeos_apps.rs`.
     pub(crate) typed: crate::lumeos_apps::Typed,
     pub(crate) active_cancel: Option<watch::Sender<bool>>,
@@ -179,10 +181,16 @@ pub(crate) struct SharedState {
 }
 
 impl SharedState {
+    /// What the apps of LumeOS are judged by besides the input, for this task.
+    pub(crate) fn typed_now(&self, task: u64) -> crate::lumeos_apps::Typed {
+        self.typed.clone().during(task).asked_with(&self.asked_with)
+    }
+
     /// The user said something, with this window in front.
     fn heard(&mut self, text: &str) {
         self.asked = text.into();
         self.asked_in = in_front(&self.wm_state).map(|w| w.id.clone());
+        self.asked_with = in_front(&self.wm_state).map(|w| w.title.clone()).unwrap_or_default();
     }
 
     pub(crate) fn new(config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
@@ -213,6 +221,7 @@ impl SharedState {
             turn_gen: 0,
             turn_open: false,
             asked: String::new(),
+            asked_with: String::new(),
             asked_in: None,
             name_asked: crate::named::NameAsked::default(),
             typed: crate::lumeos_apps::Typed::default(),
@@ -1786,7 +1795,7 @@ fn spawn_turn(
 }
 
 /// The window with the focus.
-fn in_front(wm: &WmState) -> Option<&lume_wm::WmWindow> {
+pub(crate) fn in_front(wm: &WmState) -> Option<&lume_wm::WmWindow> {
     let named = wm.focused_window.as_deref().and_then(|id| wm.windows.iter().find(|w| w.id == id));
     named.or_else(|| wm.windows.iter().find(|w| w.focused))
 }
@@ -1842,6 +1851,7 @@ pub(crate) async fn start_prompt_turn(
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
         st.asked = prompt.clone();
         st.asked_in = None;
+        st.asked_with.clear();
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
@@ -1873,6 +1883,7 @@ pub(crate) async fn start_prompt_turn(
             return finish_reflex_turn(shared, turn, false, STOPPED.into()).await;
         }
         st.asked_in = in_front(&st.wm_state).map(|w| w.id.clone());
+        st.asked_with = in_front(&st.wm_state).map(|w| w.title.clone()).unwrap_or_default();
         st.halt_motion();
         // The generation of this turn, read before the lock goes: a stop from here on, even one
         // that comes before the next line runs, refuses whatever the turn does.
@@ -2776,7 +2787,7 @@ async fn dispatch_once(
         }
         // Before it goes out: what may have been written counts as written.
         if let Some(front) = in_front(&st.wm_state).cloned() {
-            st.typed = st.typed.and(&front, ops, task).trashes(&front, ops, &crate::actions::said(), task);
+            st.typed = st.typed.and(&front, ops, task);
         }
     }
     let before = looked.elapsed();

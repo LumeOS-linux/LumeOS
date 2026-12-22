@@ -825,6 +825,16 @@ pub(crate) mod tests {
 
     type Shared = Arc<Mutex<SharedState>>;
 
+    #[test]
+    fn the_yes_to_one_picture_is_for_no_other() {
+        let front = WmWindow::default();
+        let of = |name: &str| {
+            let asks = crate::lumeos_apps::Asks { does: Does::Trash, what: name.into(), keys: None, text: None };
+            Subject::of_app(Kind::Erase, &front, asks, &[DiveInputOp::KeyCombo { keys: vec!["Delete".into()] }])
+        };
+        assert!(of("praia.jpg").is_still(&of("praia.jpg")) && !of("gato.jpg").is_still(&of("praia.jpg")));
+    }
+
     fn delete_album() -> Subject {
         Subject {
             kind: Kind::Erase,

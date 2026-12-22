@@ -21,10 +21,13 @@ use tokio::sync::Mutex;
 
 use crate::actions::{Seen, only_moves};
 use crate::confirm::{self, ASKING, Yes};
-use crate::daemon::{DIVE_OFF, STOPPED, SharedState, hands_off, input_target, is_allowed_window_action, may_be_shown, shows_a_terminal, task_gen};
+use crate::daemon::{DIVE_OFF, STOPPED, SharedState, hands_off, in_front, input_target, is_allowed_window_action, may_be_shown, shows_a_terminal, task_gen};
 use crate::glide::Halt;
+use crate::lumeos_apps::is_same_picture;
 use crate::risk::{is_unsaved, is_window_asked_for, lets_go};
 use crate::scene::Element;
+
+const ANOTHER_PICTURE: &str = "refused: the viewer shows another picture now, so nothing was erased. Look again";
 
 /// What is about to be done.
 #[derive(Debug)]
@@ -97,8 +100,12 @@ impl Brake {
         // target. What a model asks to close may not be saved.
         match action {
             Action::Input(ops) if !only_moves(ops) => return Err("refused: nobody looked at what this would press".into()),
-            Action::Seen(_, seen, yes) => {
+            Action::Seen(ops, seen, yes) => {
                 seen.holds(&st.wm_state)?;
+                let agreed = seen.asks.as_ref().map(|subject| subject.name.as_str());
+                if in_front(&st.wm_state).is_some_and(|front| !is_same_picture(front, ops, &st.asked, &st.typed_now(epoch), agreed)) {
+                    return Err(ANOTHER_PICTURE.into());
+                }
                 confirm::allows(seen.asks.as_ref(), *yes)?;
             }
             Action::Window(action, yes) => confirm::allows(confirm::closing(&st, action, false)?.as_ref(), *yes)?,

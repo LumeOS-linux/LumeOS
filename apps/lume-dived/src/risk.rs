@@ -741,7 +741,7 @@ fn is_asked(kind: Kind, target: &Target, around: &Around) -> bool {
     kind == Kind::Buy && has(&asked, &["finaliza", "finalizar", "conclui", "concluir", "fecha", "fechar"]) && has(&asked, &["compra", "pedido", "carrinho"]) && has(&plain(around.title), &["finalizar compra", "finalizar pedido", "checkout"])
 }
 
-/// Whether the user asked to erase the one file that a window shows. `called` is all it may be called, beside
+/// Whether the user asked to erase the file that a window shows. `called` is all it may be called, beside
 /// the title.
 pub fn asks_to_erase(asked: &str, called: &str, title: &str) -> bool {
     let target = Target { name: called, role: "button", ..Target::default() };

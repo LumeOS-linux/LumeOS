@@ -1334,11 +1334,6 @@ impl Meant {
     }
 }
 
-/// What the model calls the target of the step that runs now.
-pub(crate) fn said() -> String {
-    MEANT.try_with(|meant| meant.said.clone()).unwrap_or_default()
-}
-
 async fn meaning<F: Future>(meant: Meant, work: F) -> F::Output {
     MEANT.scope(meant, work).await
 }
@@ -1460,7 +1455,8 @@ impl Seen {
     }
 }
 
-/// How long the editor may take to show the title of the file that a press brought up.
+/// How long the editor may take to show the title of the file that a press brought up, and the viewer that
+/// of a picture.
 const TITLE_COMES: Duration = Duration::from_millis(400);
 /// How long Files may take to make a new folder and open the field of its name.
 const FOLDER_COMES: Duration = Duration::from_millis(500);
@@ -1684,7 +1680,14 @@ async fn gated(
         tokio::time::sleep(early).await;
         wm = fresh_wm(shared).await;
     }
-    let before = { shared.lock().await.typed.clone() }.during(task);
+    let before = { shared.lock().await.typed_now(task) };
+    // A key that brought another picture may still be on its way, and the title comes after it.
+    if let Some(early) = before.since().and_then(|since| TITLE_COMES.checked_sub(since)).filter(|early| !early.is_zero())
+        && focused_window(&wm).is_some_and(|front| crate::lumeos_apps::erases_a_picture(front, ops))
+    {
+        tokio::time::sleep(early).await;
+        wm = fresh_wm(shared).await;
+    }
     if before.waits_for_a_name() && ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { .. })) {
         let until = Instant::now() + FOLDER_COMES;
         while Instant::now() < until {
@@ -4083,16 +4086,40 @@ mod tests {
                 let _ = (editor.kill(), editor.wait());
 
                 let mut viewer = open("lume-viewer", "praia.jpg", "gira a foto").await;
+                shared.lock().await.asked_with = "praia.jpg".into();
                 assert_eq!(run(&shared, &[json!({ "type": "key", "keys": ["ctrl", "r"] })]).await.error, None);
                 assert_eq!(dispatch_ops(&shared, &[combo("Right")]).await.err(), None);
                 assert_eq!(sent(), 2);
                 let why = refused(&[combo("Delete")]).await;
                 assert!(why.starts_with(ONLY_THE_USER) && why.contains("erases"), "{why}");
-                assert!(run_at(&shared, &[says_at(1, "Set as Wallpaper")]).await.error.unwrap().starts_with(ONLY_THE_USER));
+                assert!(run_at(&shared, &[says_at(1, "Set as Wallpaper")]).await.error.unwrap().contains("Abra o menu"));
+                assert_eq!(sent(), 2);
                 shared.lock().await.asked = "apaga essa foto".into();
                 assert_eq!(dispatch_ops(&shared, &[combo("Delete")]).await.err(), None);
                 assert_eq!(sent(), 3);
                 assert!(refused(&[combo("Delete")]).await.contains("erases"), "one request, one picture");
+                // another picture came after the request: nothing goes out
+                let _ = (viewer.kill(), viewer.wait());
+                let mut viewer = open("lume-viewer", "gato.jpg", "apaga essa foto").await;
+                shared.lock().await.typed = crate::lumeos_apps::Typed::default();
+                assert!(refused(&[combo("Delete")]).await.contains("erases"));
+                // and after the last look, right before it is sent
+                shared.lock().await.asked_with = "gato.jpg".into();
+                let ops = [combo("Delete")];
+                let seen = gate(&shared, &ops, false).await.unwrap();
+                assert!(Brake::admit(&shared, &Action::Seen(&ops, &seen, None)).await.is_ok());
+                shared.lock().await.wm_state.windows.iter_mut().for_each(|w| w.title = "praia.jpg".into());
+                assert!(Brake::admit(&shared, &Action::Seen(&ops, &seen, None)).await.unwrap_err().contains("another picture"));
+                // the title comes a moment after the key that brought the picture
+                desk.lock().unwrap().title = "gato.jpg";
+                assert_eq!(dispatch_ops(&shared, &[combo("Left")]).await.err(), None);
+                let next = async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    desk.lock().unwrap().title = "praia.jpg";
+                };
+                let (late, ()) = tokio::join!(dispatch_ops(&shared, &ops), next);
+                assert!(late.unwrap_err().contains("erases"));
+                assert_eq!(sent(), 1);
                 let _ = (viewer.kill(), viewer.wait());
 
                 // the shortcuts of the editor, also as a step of the model, which has no others
