@@ -81,6 +81,8 @@ pub struct Subject {
     pub role: String,
     pub name: String,
     pub text: Text,
+    /// Typing in this window until the request ends, and not one act.
+    pub blind: bool,
 }
 
 impl Subject {
@@ -148,6 +150,7 @@ pub async fn subject(client: &SceneClient, at: Setting<'_>) -> Result<Subject, S
         near: at.near,
         alike: at.alike,
         text,
+        blind: false,
     })
 }
 
@@ -271,6 +274,18 @@ struct Inner {
     denied: Option<(u64, Instant, &'static str)>,
     /// The task that was asked last, when, and how many questions it had.
     shown: Option<(u64, Instant, usize)>,
+    /// Where the user let the request type without Dive seeing where the cursor is.
+    typing: Option<Typing>,
+}
+
+/// The one yes that is good for more than one act. It is for text and keys that move around: what sends,
+/// erases, closes or is a password goes by its own rule, whoever has this.
+struct Typing {
+    task: u64,
+    since: Instant,
+    window: String,
+    title: String,
+    page: Page,
 }
 
 /// The question that is open, if any, and who may answer it.
@@ -323,6 +338,23 @@ impl Desk {
         let inner = self.inner();
         let denied = inner.denied.filter(|(of, at, _)| holds(*of, *at)).map(|(.., why)| why);
         denied.or_else(|| inner.shown.filter(|(of, at, asked)| holds(*of, *at) && *asked >= MOST_QUESTIONS).map(|_| ENOUGH))
+    }
+
+    /// Whether the user let `task` type blindly in this very window. Ends with the request, with a stop, and
+    /// when the window shows another title or page.
+    pub fn may_type(&self, task: u64, in_turn: bool, window: &WmWindow, page: &Page) -> bool {
+        self.inner().typing.as_ref().is_some_and(|given| {
+            given.task == task
+                && (in_turn || given.since.elapsed() < NO_LASTS)
+                && given.window == window.id
+                && given.title == window.title
+                && given.page == *page
+        })
+    }
+
+    /// Something there may be a terminal.
+    pub fn no_more_typing(&self) {
+        self.inner().typing = None;
     }
 
     fn has_hud(&self) -> bool {
@@ -455,6 +487,7 @@ pub fn closing(st: &SharedState, action: &WmAction, by_user: bool) -> Result<Opt
         near: Vec::new(),
         alike: false,
         text: Text::None,
+        blind: false,
     }))
 }
 
@@ -518,6 +551,15 @@ async fn ask(shared: &Arc<Mutex<SharedState>>, subject: &Subject) -> Result<Yes,
     };
     if let Err(why) = outcome {
         asked.desk.inner().denied = Some((epoch, Instant::now(), why));
+    }
+    if outcome.is_ok() && subject.blind {
+        asked.desk.inner().typing = Some(Typing {
+            task: epoch,
+            since: Instant::now(),
+            window: subject.window.clone(),
+            title: subject.title.clone(),
+            page: subject.page.clone(),
+        });
     }
     trace::user_waited(started.elapsed());
     // `user.waited` is the one to take off the time of a turn, see `user_wait_ms` in its summary.
@@ -585,10 +627,11 @@ async fn open(
 }
 
 fn question(id: u64, subject: &Subject) -> Question {
-    let window = subject.kind == Kind::Close && subject.keys.is_none();
+    let window = subject.blind || subject.kind == Kind::Close && subject.keys.is_none();
     Question {
         id,
         does: match subject.kind {
+            _ if subject.blind => Does::TypeBlind,
             Kind::Close => Does::Close,
             Kind::Send => Does::Send,
             _ => Does::Press,
@@ -680,6 +723,7 @@ pub(crate) mod tests {
             keys: None,
             near: Vec::new(),
             alike: false,
+            blind: false,
         }
     }
 
@@ -818,6 +862,43 @@ pub(crate) mod tests {
         };
         let (done, ()) = tokio::join!(act(&shared, vec![Some(delete_album())]), others);
         assert_eq!((done, room.sent()), (Err(NO_ANSWER.into()), 0));
+    }
+
+    #[tokio::test]
+    async fn a_yes_to_the_keyboard_is_for_one_window_of_one_request() {
+        let mut room = room("blind").await;
+        let shared = Arc::clone(&room.shared);
+        let blind = Subject { blind: true, keys: Some("a".into()), page: Page::None, object: None, ..delete_album() };
+        let window = |id: &str, title: &str| WmWindow { id: id.into(), title: title.into(), ..WmWindow::default() };
+        let here = window(&blind.window, &blind.title);
+        let task = task_gen(&shared).await;
+        for go in [false, true] {
+            // a no is for the request, so the yes comes in another one
+            let asks = Subject { ..blind.clone() };
+            let user = async {
+                let (question, answer) = room.asked().await;
+                assert!(question.line().starts_with("Uso o teclado em «") && question.line().contains("até o fim deste pedido"));
+                answer.send(go).unwrap();
+            };
+            assert!(!shared.lock().await.confirm.may_type(task, true, &here, &Page::None));
+            if go {
+                shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+            }
+            let (done, ()) = tokio::join!(act(&shared, vec![Some(asks)]), user);
+            assert_eq!(done.is_ok(), go, "{done:?}");
+        }
+        let desk = shared.lock().await.confirm.clone();
+        let task = task + 1;
+        assert!(desk.may_type(task, true, &here, &Page::None));
+        // a new request, Esc twice and a stop all move the task on
+        assert!(!desk.may_type(task + 1, true, &here, &Page::None));
+        assert!(!desk.may_type(task, true, &window("other", &blind.title), &Page::None));
+        assert!(!desk.may_type(task, true, &window(&blind.window, "bash"), &Page::None));
+        assert!(!desk.may_type(task, true, &here, &Page::Unknown), "another page");
+        // it lets nothing else out: the door still wants a yes of its own for an act
+        assert!(allows(Some(&delete_album()), None).is_err());
+        desk.no_more_typing();
+        assert!(!desk.may_type(task, true, &here, &Page::None), "a terminal showed up");
     }
 
     #[tokio::test]

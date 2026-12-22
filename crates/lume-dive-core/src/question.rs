@@ -21,6 +21,8 @@ pub enum Does {
     Close,
     /// A press, whatever comes of it.
     Press,
+    /// Typing until the end of the request, in a window that does not say where the cursor is.
+    TypeBlind,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +64,10 @@ impl Question {
     /// The one line the user reads.
     pub fn line(&self) -> String {
         let what = quoted(&self.what, NAME_MAX);
+        if self.does == Does::TypeBlind {
+            let site = self.site.last().map(|host| format!(" · {}", quoted(host, usize::MAX))).unwrap_or_default();
+            return format!("Uso o teclado em «{what}» até o fim deste pedido? Não consigo ver onde está o cursor.{site}");
+        }
         let named = |none: &str| if what.is_empty() { none.to_string() } else { format!("«{what}»") };
         let keys = self.keys.as_deref().map(|keys| quoted(keys, TITLE_MAX));
         let act = match (self.does, &keys) {
@@ -147,6 +153,8 @@ mod tests {
         assert_eq!(Question { text: Some(String::new()), ..send }.line(), "Envio o que está em «Mensagem»? · loja.exemplo.com");
         let close = Question { does: Does::Close, in_page: false, site: Vec::new(), ..press("Conta") };
         assert_eq!(close.line(), "Fecho a janela «Conta»?");
+        let blind = Question { does: Does::TypeBlind, ..close.clone() };
+        assert_eq!(blind.line(), "Uso o teclado em «Conta» até o fim deste pedido? Não consigo ver onde está o cursor.");
         assert_eq!(Question { keys: Some("ctrl+w".into()), ..close }.line(), "Aperto ctrl+w e fecho o que está na frente?");
     }
 
