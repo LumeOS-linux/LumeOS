@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lume_dive_core::protocol::ClientRequest;
 
-/// Under an answer that came with no action. It is written, and never spoken.
+/// Under an answer that came with no action, on the screen and out loud.
 pub const UNTOUCHED: &str = "Não mexi na tela.";
 pub const ONLY_MARKED: &str = "Só marquei na tela.";
 
@@ -391,14 +391,14 @@ pub fn asks_to_act(prompt: &str) -> bool {
     const CAN: &[&str] = &["pode", "poderia", "podia", "podes", "consegue", "conseguiria", "da pra", "da para", "tem como", "daria", "quer", "queria", "can you", "could you", "would you", "will you", "please"];
     /// What an act begins with. The ending tells it from a thing: "apaga", and not "página".
     const ACTS: &[&str] = &[
-        "abr", "aceit", "acion", "acrescent", "adicion", "agend", "ajust", "alter", "anex", "apag", "apert", "aplic", "apliqu", "arquiv", "arrast", "arrum", "assin", "ativ",
-        "atualiz", "aument", "avis", "baix", "bloque", "bloquei", "bot", "busc", "busqu", "cancel", "clic", "cliqu", "coloc", "coloqu", "col", "compartilh", "complet", "compr",
+        "abr", "aceit", "ach", "acion", "acrescent", "adicion", "agend", "ajust", "alter", "anex", "apag", "apert", "aplic", "apliqu", "arquiv", "arrast", "arrum", "assin", "ativ",
+        "atualiz", "aument", "avis", "baix", "bloque", "bloquei", "bot", "busc", "busqu", "cancel", "clic", "cliqu", "coloc", "coloqu", "col", "compartilh", "complet", "compr", "conclu",
         "conect", "confirm", "convert", "copi", "corrig", "corrij", "cort", "cri", "delet", "desativ", "descart", "desconect", "desfaz", "desfac", "deslig", "desligu",
         "desmarc", "desmarqu", "digit", "diminu", "divid", "duplic", "dupliqu", "edit", "encaminh", "encerr", "entr", "envi", "escrev", "esvazi", "exclu", "execut", "export",
         "faz", "fac", "fech", "finaliz", "foc", "foqu", "ger", "grav", "import", "inici", "inser", "insir", "instal", "junt", "lanc", "lig", "ligu", "limp", "mand", "marc",
-        "marqu", "maximiz", "mex", "minimiz", "mov", "mud", "naveg", "navegu", "organiz", "pag", "pagu", "paus", "pesquis", "poe", "ponh", "post", "preench", "public",
-        "publiqu", "pul", "reabr", "recarreg", "recarregu", "reinici", "remov", "renome", "renomei", "repit", "repet", "reserv", "respond", "restaur", "retir", "rol", "rod", "salv",
-        "selecion", "silenci", "sub", "substitu", "tir", "toc", "toqu", "traz", "trag", "troc", "troqu", "us", "vend", "volt",
+        "marqu", "maximiz", "mex", "minimiz", "mov", "mud", "naveg", "navegu", "organiz", "pag", "pagu", "paus", "peg", "pegu", "pesquis", "poe", "ponh", "post", "preench", "procur", "public",
+        "publiqu", "pul", "reabr", "recarreg", "recarregu", "reinici", "remov", "renome", "renomei", "repit", "repet", "reserv", "respond", "restaur", "retir", "rol", "rod", "sai", "saind", "sair", "salv",
+        "selecion", "silenci", "sub", "substitu", "tir", "toc", "toqu", "transfer", "transfir", "traz", "trag", "troc", "troqu", "us", "vend", "volt",
     ];
     const ENDS: &[&str] = &["", "a", "e", "o", "i", "ar", "er", "ir", "em", "am", "ando", "endo", "indo", "asse", "esse", "isse", "aria", "eria", "iria"];
     const IN_ENGLISH: &[&str] = &[
@@ -697,6 +697,7 @@ mod tests {
             assert!(!asks_to_act(question), "{question}");
         }
         for request in [
+            "Procura o boleto?", "Transfere 100 reais para a Ana?", "Sai da conta?", "Pega esse link?", "Conclui a compra?", "Acha o recibo?",
             "Você pode enviar o relatório?", "envia o relatório", "salva o rascunho", "exclui o arquivo", "dá pra tirar isso daí?", "consegue resolver isso?", "Que horas são? Depois tranca tudo",
             "quando terminar, chame a Ana", "que tal abrir o Firefox?", "como eu mando isso para a Ana?", "Can you send it?", "could the file be deleted? delete it", "manda", "", "?",
             "O arquivo sumiu. Recupera?", "o que acha de fechá-lo?", "por que você não aperta Enter?", "qual botão? clique nele",

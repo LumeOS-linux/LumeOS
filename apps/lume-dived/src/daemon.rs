@@ -2950,6 +2950,8 @@ pub(crate) const CHECK_BEFORE_ENTER: &str = "the text was typed but not read bac
 const NOWHERE: &str = "nenhum campo de texto estava com o teclado";
 const NO_WINDOW: &str = ", mas não vi a janela";
 const NO_REACTION: &str = ", mas não vi a janela responder";
+/// After a scroll nobody could follow: the page may be where it was.
+const UNMEASURED: &str = ", mas não deu para medir se a página andou";
 /// After a text that was sent where nothing can be read.
 const BLIND: &str = ", mas não consegui conferir na tela";
 const UNREAD: &str = ", mas não consegui conferir o que ficou no campo";
@@ -2988,12 +2990,10 @@ fn told(line: &str, read: bool, prompt: &str) -> String {
         key_words(&keys).map_or("apertei uma tecla".into(), |k| format!("apertei {k}"))
     } else if line.starts_with("nothing moved") {
         "tentei rolar, mas nada se mexeu".into()
-    } else if line.starts_with("scrolled up") {
-        "rolei para cima".into()
-    } else if line.starts_with("scrolled down") {
-        "rolei para baixo".into()
     } else if line.starts_with("scrolled") {
-        "rolei a página".into()
+        let way = if line.starts_with("scrolled up") { "para cima" } else if line.starts_with("scrolled down") { "para baixo" } else { "a página" };
+        let unseen = if proof::fate_of_scroll(line) == Fate::Seen { "" } else { UNMEASURED };
+        format!("rolei {way}{unseen}")
     } else {
         "fiz mais um passo".into()
     }
@@ -4010,7 +4010,7 @@ async fn run_claude_skydive_loop(
     let mut gave_up = false;
     let mut shown = false;
     let mut marked = false;
-    // A line under the answer that is only for the eyes.
+    // A line under the answer: what the Dive did not do.
     let mut quiet: Option<&str> = None;
     // The screen before a press whose effect was not seen yet.
     let mut waiting: Option<Waiting> = None;
@@ -4236,8 +4236,10 @@ async fn run_claude_skydive_loop(
                 Some(true) if standing == Fate::Seen && !say.is_empty() => (true, with_acts(say)),
                 // It went out whole, and where the app does not show it nobody can look: no error.
                 Some(true) | None if unread_only && (say.is_empty() || proof.has_unread_text()) => (true, log.finished()),
-                // It scrolled an app that does not describe its screen: the answer stands, with that under it.
-                Some(true) | None if unread_only => (true, with_acts(say)),
+                // It scrolled an app that does not describe its screen. A question is answered, with that under it.
+                // A request was not seen to be done, whatever the model says: "Pronto, excluí a conta!".
+                Some(true) | None if unread_only && !crate::proof::asks_to_act(prompt) => (true, with_acts(say)),
+                Some(true) | None if unread_only => (false, log.unconfirmed(proof)),
                 Some(true) if standing == Fate::Seen => (true, log.finished()),
                 // Only the model saw it, in the picture. It ends here, and it is not told as done.
                 Some(true) if standing == Fate::Ran => {
@@ -4340,11 +4342,11 @@ async fn run_claude_skydive_loop(
     };
     let written = match quiet.filter(|_| overall_ok) {
         Some(line) if final_say != ON_SCREEN => format!("{final_say}\n{line}"),
-        _ => final_say.clone(),
+        _ => final_say,
     };
     // A refusal is only shown. What was done is spoken once it is over, and never after a stop.
     if end_turn(&mut st, turn, overall_ok, &written) == Some(true) {
-        speak(&mut st, &final_say);
+        speak(&mut st, &written);
     }
     None
 }
@@ -9656,7 +9658,7 @@ sys.stdin.read()
                 for prompt in ["envia a mensagem", "Você pode enviar a mensagem?"] {
                     let turn = told_for(&format!("claim{i}{j}{}", prompt.len()), prompt, &answering(&[plan]), mode, |_| ()).await;
                     assert_eq!((turn.ok, turn.summary, turn.inputs), (true, format!("{CLAIM}\n{line}"), 0), "{prompt}");
-                    assert_eq!(turn.spoken, [CLAIM], "the line is not spoken");
+                    assert_eq!(turn.spoken, [format!("{CLAIM}\n{line}")], "who only listens hears it too");
                 }
                 // only the user's words decide, and nothing of the answer is thrown away
                 let turn = told_for(&format!("asks{i}{j}"), "que horas são?", &answering(&[plan]), mode, |_| ()).await;
@@ -9679,8 +9681,16 @@ sys.stdin.read()
         let scroll = json!({ "ops": [{ "type": "scroll", "dy": 100 }], "continue_loop": true }).to_string();
         let claim = json!({ "say": "Pronto, excluí a conta!", "done": true }).to_string();
         let turn = told_for("vouch", "exclui a conta", &answering(&[&scroll, &claim]), None, |_| ()).await;
-        assert!(turn.summary.starts_with("Pronto, excluí a conta!\n") && turn.summary.ends_with("rolar a página.") && !turn.summary.contains("clicar"), "{}", turn.summary);
+        assert_eq!(turn.summary, "Não consegui confirmar na tela que funcionou. O que fiz: rolei para baixo, mas não deu para medir se a página andou.");
+        assert!(!turn.ok && turn.spoken.is_empty());
+        // a question is answered from the picture, over what the Dive did
+        let says = json!({ "say": "O total é 40.", "done": true }).to_string();
+        let turn = told_for("vouch-asks", "qual é o total?", &answering(&[&scroll, &says]), None, |_| ()).await;
+        assert_eq!((turn.ok, turn.summary.as_str()), (true, "O total é 40.\nFiz, sem ver o efeito: rolar a página."));
         assert_eq!(turn.spoken, [turn.summary], "what is heard has it too");
+        // the scroll was the whole plan
+        let turn = told_for("vouch-one", "desce a página", &answering(&[&json!({ "ops": [{ "type": "scroll", "dy": 100 }] }).to_string()]), None, |_| ()).await;
+        assert!(turn.summary.contains("mas não deu para medir se a página andou"), "{}", turn.summary);
     }
 
     #[tokio::test]
