@@ -65,6 +65,13 @@ impl Logind {
             .ok()
     }
 
+    /// How long logind waits for a delay lock before it sleeps anyway.
+    pub async fn delay_max(&self) -> Option<std::time::Duration> {
+        let mgr = self.manager().await.ok()?;
+        let us = mgr.get_property::<u64>("InhibitDelayMaxUSec").await.ok()?;
+        Some(std::time::Duration::from_micros(us))
+    }
+
     /// Always Active: the lid does not suspend while the fd is held.
     pub async fn lid_block(&self) -> Option<OwnedFd> {
         let mgr = self.manager().await.ok()?;
