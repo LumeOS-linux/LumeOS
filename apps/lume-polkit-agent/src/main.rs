@@ -28,7 +28,7 @@ use cosmic::app::{Core, Settings, Task};
 use cosmic::cctk::wayland_client::protocol::wl_output::WlOutput;
 use cosmic::iced::core::event::PlatformSpecific;
 use cosmic::iced::core::event::wayland::{Event as WlEvent, OutputEvent};
-use cosmic::iced::keyboard::{self, Key, key::Named};
+use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{
     IcedMargin, IcedOutput, SctkLayerSurfaceSettings,
 };
@@ -43,8 +43,9 @@ use cosmic::{Application, Element, executor};
 use lume_ui::palette::Palette;
 use tokio::sync::mpsc;
 
-use crate::dialog::{Dialog, Msg, Note, PASSWORD_ID};
+use crate::dialog::{Dialog, Msg, Note};
 use crate::manager::{FromUi, Manager, Timeouts, ToUi};
+use crate::secret::Secret;
 
 /// lume-comp gives `_popover` layers the popups' glass and tone (F70).
 const NAMESPACE: &str = "lume_polkit_popover";
@@ -64,10 +65,17 @@ enum Message {
     Manager(ToUi),
     ManagerGone,
     Dialog(Msg),
+    /// A key on a surface of ours (only the dialog's count).
+    Key(window::Id, dialog::Key),
+    /// The clipboard's text for the field.
+    Pasted(Option<Secret>),
     Escape,
     Theme(Box<Palette>),
     Tone(lume_wm::ToneNews),
-    Output { output: WlOutput, alive: bool },
+    Output {
+        output: WlOutput,
+        alive: bool,
+    },
     Frame,
     FadedOut(window::Id),
 }
@@ -79,6 +87,8 @@ struct App {
     outputs: Vec<WlOutput>,
     dialog: Option<Dialog>,
     dialog_id: Option<window::Id>,
+    /// The dialog that dissolves, drawn until its surface goes.
+    leaving: Option<(window::Id, Dialog)>,
     scrims: Vec<window::Id>,
     /// The shake drawn by the app, when lume-comp cannot move the surface.
     shake_from: Option<Instant>,
@@ -93,19 +103,15 @@ impl App {
         let _ = self.to_manager.send(m);
     }
 
-    fn focus() -> Task<Message> {
-        cosmic::widget::text_input::focus(PASSWORD_ID.clone())
-    }
-
     /// The scrims (first, so they are under it) and the dialog.
     fn open(&mut self) -> Task<Message> {
         let mut tasks: Vec<Task<Message>> = Vec::new();
-        tasks.extend(self.close_surfaces(false));
-        let big = Limits::NONE
-            .min_width(1.0)
-            .min_height(1.0)
-            .max_width(16384.0)
-            .max_height(16384.0);
+        tasks.extend(self.close_surfaces(false, None));
+        // A dialog still dissolving goes now: never two exclusive surfaces.
+        if let Some((id, mut old)) = self.leaving.take() {
+            old.password.wipe();
+            tasks.push(destroy_layer_surface(id));
+        }
         let outputs: Vec<IcedOutput> = if self.outputs.is_empty() {
             vec![IcedOutput::Active]
         } else {
@@ -116,21 +122,7 @@ impl App {
                 .collect()
         };
         for output in outputs {
-            let id = window::Id::unique();
-            self.scrims.push(id);
-            tasks.push(get_layer_surface(SctkLayerSurfaceSettings {
-                id,
-                layer: Layer::Overlay,
-                keyboard_interactivity: KeyboardInteractivity::None,
-                anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-                output,
-                namespace: SCRIM_NAMESPACE.to_string(),
-                margin: IcedMargin::default(),
-                size: Some((None, None)),
-                exclusive_zone: -1,
-                size_limits: big,
-                ..Default::default()
-            }));
+            tasks.push(self.scrim(output));
         }
         let id = window::Id::unique();
         self.dialog_id = Some(id);
@@ -164,19 +156,48 @@ impl App {
                 .discard(),
             );
         }
-        tasks.push(Self::focus());
         tasks
             .into_iter()
             .reduce(Task::chain)
             .unwrap_or_else(Task::none)
     }
 
-    /// Takes the surfaces away: the dialog dissolves when `fade`.
-    fn close_surfaces(&mut self, fade: bool) -> Vec<Task<Message>> {
+    /// A transparent layer over `output` that takes the clicks.
+    fn scrim(&mut self, output: IcedOutput) -> Task<Message> {
+        let id = window::Id::unique();
+        self.scrims.push(id);
+        get_layer_surface(SctkLayerSurfaceSettings {
+            id,
+            layer: Layer::Overlay,
+            keyboard_interactivity: KeyboardInteractivity::None,
+            anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+            output,
+            namespace: SCRIM_NAMESPACE.to_string(),
+            margin: IcedMargin::default(),
+            size: Some((None, None)),
+            exclusive_zone: -1,
+            size_limits: Limits::NONE
+                .min_width(1.0)
+                .min_height(1.0)
+                .max_width(16384.0)
+                .max_height(16384.0),
+            ..Default::default()
+        })
+    }
+
+    /// Takes the surfaces away: `leaving` (the dialog that was up) dissolves
+    /// when `fade`.
+    fn close_surfaces(&mut self, fade: bool, leaving: Option<Dialog>) -> Vec<Task<Message>> {
         let mut tasks: Vec<Task<Message>> =
             self.scrims.drain(..).map(destroy_layer_surface).collect();
         if let Some(id) = self.dialog_id.take() {
             if fade && motion::is_supported() {
+                // Drawn while it dissolves, with nothing typed left in it.
+                self.leaving = leaving.map(|mut d| {
+                    d.password.wipe();
+                    d.busy = true;
+                    (id, d)
+                });
                 tasks.push(
                     motion::surface_motion(id, Motion::to(GONE).over(FADE, Curve::Linear))
                         .discard(),
@@ -243,6 +264,7 @@ impl App {
             | ToUi::Refused { serial, .. }
             | ToUi::Note { serial, .. }
             | ToUi::Unavailable { serial }
+            | ToUi::Retry { serial }
             | ToUi::Close { serial }
             | ToUi::Show { serial, .. } => *serial,
         };
@@ -252,7 +274,7 @@ impl App {
         match m {
             ToUi::Prompt { text, echo, .. } => {
                 d.ask(&text, echo);
-                Self::focus()
+                Task::none()
             }
             ToUi::Busy { .. } => {
                 d.busy = true;
@@ -260,9 +282,16 @@ impl App {
             }
             ToUi::Refused { note, .. } => {
                 d.busy = false;
+                d.checking = 0;
                 d.password.wipe();
                 d.note = Some(Note::Refused(note));
-                self.shake().chain(Self::focus())
+                self.shake()
+            }
+            ToUi::Retry { .. } => {
+                d.busy = false;
+                d.checking = 0;
+                d.password.wipe();
+                Task::none()
             }
             ToUi::Note { text, error, .. } => {
                 if !matches!(d.note, Some(Note::Refused(_))) || error {
@@ -272,12 +301,14 @@ impl App {
             }
             ToUi::Unavailable { .. } => {
                 d.busy = false;
+                d.checking = 0;
+                d.password.wipe();
                 d.note = Some(Note::Unavailable);
                 Task::none()
             }
             ToUi::Close { .. } => {
-                self.dialog = None;
-                Task::batch(self.close_surfaces(true))
+                let leaving = self.dialog.take();
+                Task::batch(self.close_surfaces(true, leaving))
             }
             ToUi::Show { .. } => Task::none(),
         }
@@ -289,20 +320,14 @@ impl App {
         };
         let serial = d.serial;
         match m {
-            Msg::Typed(s) => {
-                if !d.busy {
-                    d.password = s;
-                    if matches!(d.note, Some(Note::Refused(_))) {
-                        d.note = None;
-                    }
-                }
-            }
             Msg::Submit => {
                 if !d.busy && !d.password.is_empty() {
-                    // The field keeps its bullets while the helper checks (wiped
-                    // on a refusal, and with the dialog).
-                    let answer = d.password.clone();
+                    // The password itself goes (moved, not copied); the field
+                    // keeps only how many bullets to show while it is checked.
+                    let answer = std::mem::replace(&mut d.password, Secret::field());
+                    d.checking = answer.chars();
                     d.busy = true;
+                    d.users_open = false;
                     self.send(FromUi::Submit { serial, answer });
                 }
             }
@@ -319,7 +344,6 @@ impl App {
                         serial,
                         identity: i,
                     });
-                    return Self::focus();
                 }
             }
         }
@@ -355,6 +379,7 @@ impl Application for App {
             outputs: Vec::new(),
             dialog: None,
             dialog_id: None,
+            leaving: None,
             scrims: Vec::new(),
             shake_from: None,
         };
@@ -366,7 +391,7 @@ impl Application for App {
             Subscription::run(inbox_stream),
             Subscription::run(tone_stream),
             lume_ui::theme::subscription().map(|p| Message::Theme(Box::new(p))),
-            event::listen_with(|ev, _, _| match ev {
+            event::listen_with(|ev, _, id| match ev {
                 Event::PlatformSpecific(PlatformSpecific::Wayland(WlEvent::Output(e, output))) => {
                     match e {
                         OutputEvent::Created(_) | OutputEvent::InfoUpdate(_) => {
@@ -382,9 +407,11 @@ impl Application for App {
                     }
                 }
                 Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: Key::Named(Named::Escape),
+                    key,
+                    modifiers,
+                    text,
                     ..
-                }) => Some(Message::Escape),
+                }) => key_message(key, modifiers, text.as_deref(), id),
                 _ => None,
             }),
         ];
@@ -402,6 +429,35 @@ impl Application for App {
                 std::process::exit(1);
             }
             Message::Dialog(m) => self.on_dialog(m),
+            Message::Key(id, key) => {
+                if self.dialog_id != Some(id) {
+                    return Task::none();
+                }
+                match key {
+                    dialog::Key::Submit => self.on_dialog(Msg::Submit),
+                    dialog::Key::Paste => {
+                        if self.dialog.as_ref().is_some_and(|d| !d.busy) {
+                            cosmic::iced::clipboard::read().map(|text| {
+                                cosmic::Action::App(Message::Pasted(text.map(Secret::new)))
+                            })
+                        } else {
+                            Task::none()
+                        }
+                    }
+                    key => {
+                        if let Some(d) = self.dialog.as_mut() {
+                            d.edit(&key);
+                        }
+                        Task::none()
+                    }
+                }
+            }
+            Message::Pasted(text) => {
+                if let (Some(d), Some(t)) = (self.dialog.as_mut(), text) {
+                    d.edit(&dialog::Key::Text(t));
+                }
+                Task::none()
+            }
             Message::Escape => {
                 if let Some(d) = self.dialog.as_mut() {
                     if d.users_open {
@@ -428,9 +484,14 @@ impl Application for App {
                 Task::none()
             }
             Message::Output { output, alive } => {
+                let new = !self.outputs.contains(&output);
                 self.outputs.retain(|o| o != &output);
                 if alive {
-                    self.outputs.push(output);
+                    self.outputs.push(output.clone());
+                    // Plugged in while a dialog is up: it takes the clicks too.
+                    if new && self.dialog_id.is_some() {
+                        return self.scrim(IcedOutput::Output(output));
+                    }
                 }
                 Task::none()
             }
@@ -443,7 +504,16 @@ impl Application for App {
                 }
                 Task::none()
             }
-            Message::FadedOut(id) => destroy_layer_surface(id),
+            Message::FadedOut(id) => {
+                if let Some((leaving, mut d)) = self.leaving.take() {
+                    if leaving == id {
+                        d.password.wipe();
+                    } else {
+                        self.leaving = Some((leaving, d));
+                    }
+                }
+                destroy_layer_surface(id)
+            }
         }
     }
 
@@ -460,6 +530,11 @@ impl Application for App {
                     .unwrap_or(0.0);
                 d.view(&self.look(), dx).map(Message::Dialog)
             }
+            _ if self.leaving.as_ref().is_some_and(|(l, _)| *l == id) => match &self.leaving {
+                // Dissolving: drawn as it was, nothing in it answers.
+                Some((_, d)) => d.view(&self.look(), 0.0).map(|_| Message::Frame),
+                None => cosmic::iced::widget::Space::new().into(),
+            },
             // A scrim, or a dialog on its way out: nothing drawn, clicks taken.
             _ => cosmic::iced::widget::Space::new().into(),
         }
@@ -481,6 +556,35 @@ impl Application for App {
     ) -> Task<Message> {
         Task::none()
     }
+}
+
+/// A key pressed on surface `id`, for the field (`update` keeps only the
+/// dialog's). What a key typed travels as a [`Secret`].
+fn key_message(
+    key: Key,
+    modifiers: Modifiers,
+    text: Option<&str>,
+    id: window::Id,
+) -> Option<Message> {
+    use dialog::Key as K;
+    let ctrl = modifiers.control();
+    let is = |c: &str, want: &str| c.eq_ignore_ascii_case(want);
+    let k = match key.as_ref() {
+        Key::Named(Named::Escape) => return Some(Message::Escape),
+        Key::Named(Named::Enter) => K::Submit,
+        Key::Named(Named::Backspace) if ctrl || modifiers.alt() => K::EraseAll,
+        Key::Named(Named::Backspace) => K::Erase,
+        Key::Named(Named::Insert) if modifiers.shift() => K::Paste,
+        Key::Character(c) if ctrl && is(c, "v") => K::Paste,
+        Key::Character(c) if ctrl && is(c, "u") => K::EraseAll,
+        _ => {
+            let t = text.filter(|t| {
+                !ctrl && !modifiers.logo() && !t.is_empty() && !t.chars().any(char::is_control)
+            })?;
+            K::Text(Secret::new(t.to_string()))
+        }
+    };
+    Some(Message::Key(id, k))
 }
 
 fn inbox_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
@@ -519,7 +623,35 @@ fn ready_path() -> Option<std::path::PathBuf> {
         .map(|d| std::path::PathBuf::from(d).join("lume-polkit-agent.ready"))
 }
 
+/// No core dump (it would hold what was typed) and no reading of this
+/// process's memory by other processes of the user (`/proc/<pid>/mem`,
+/// ptrace): not dumpable.
+fn harden() {
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    unsafe {
+        if libc::setrlimit(libc::RLIMIT_CORE, &none) != 0 {
+            log::warn!("could not turn core dumps off");
+        }
+        if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+            log::warn!("could not make the process undumpable");
+        }
+    }
+}
+
+/// Writes the ready file whole or not at all (a temporary file renamed).
+fn write_ready(path: &std::path::Path) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("ready.{}", std::process::id()));
+    std::fs::write(&tmp, format!("{}\n", std::process::id()))?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 fn main() -> cosmic::iced::Result {
+    harden();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("lume-polkit-agent {}", env!("CARGO_PKG_VERSION"));
@@ -544,12 +676,14 @@ fn main() -> cosmic::iced::Result {
 
     // On the bus and registered first: without it there is no point in a UI,
     // and the session must know (status 1) to start polkit-gnome instead.
+    let gate = Arc::new(agent::Gate::default());
     let setup = rt.block_on(async {
         let iface = agent::AgentIface {
-            to_manager: bus_tx,
+            to_manager: bus_tx.clone(),
+            gate: gate.clone(),
             callers: agent::Callers::Polkitd,
             apps: Arc::new(|| {
-                Box::new(request::DesktopApps::load()) as Box<dyn request::AppLookup>
+                request::DesktopApps::cached() as Arc<dyn request::AppLookup + Send + Sync>
             }),
             me,
         };
@@ -582,8 +716,24 @@ fn main() -> cosmic::iced::Result {
     *INBOX
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(inbox);
-    if let Some(p) = ready_path() {
-        let _ = std::fs::write(&p, format!("{}\n", std::process::id()));
+    {
+        // polkitd restarting forgets its agents: register again, or exit for
+        // the session to start another agent.
+        let system = system.clone();
+        let session = session.clone();
+        rt.spawn(async move {
+            let why = agent::keep_registered(&system, &session, &gate, &bus_tx).await;
+            log::error!("no longer polkit's agent ({why}); exiting");
+            if let Some(p) = ready_path() {
+                let _ = std::fs::remove_file(p);
+            }
+            std::process::exit(1);
+        });
+    }
+    if let Some(p) = ready_path()
+        && let Err(e) = write_ready(&p)
+    {
+        log::warn!("cannot write {}: {e}", p.display());
     }
 
     let settings = lume_ui::settings(

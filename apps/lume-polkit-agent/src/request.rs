@@ -3,10 +3,19 @@
 //! One authentication request as the dialog shows it: who asks (read by the
 //! agent from /proc, not taken from the asking program), the action, polkit's
 //! sentence and the users that may answer.
+//!
+//! An app is named in the title (with its icon) only when that is certain:
+//! the real executable of the process (`/proc/<pid>/exe`) is the very file a
+//! desktop entry of the system runs, in places only root can write. Anything
+//! else, a program in /tmp named like an app, an entry in the user's own
+//! ~/.local/share/applications, is shown neutrally, by its full path.
 
 use std::collections::HashMap;
 use std::ffi::CStr;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 /// A user polkit accepts for this request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +45,9 @@ impl Identity {
                 return None;
             }
             break;
+        }
+        if pwd.pw_name.is_null() {
+            return None;
         }
         let name = unsafe { CStr::from_ptr(pwd.pw_name) }
             .to_string_lossy()
@@ -157,7 +169,7 @@ impl Process {
         let stat = std::fs::read_to_string(dir.join("stat")).ok()?;
         // "pid (comm) state ppid ...": comm may hold spaces and parentheses.
         let open = stat.find('(')?;
-        let close = stat.rfind(')')?;
+        let close = stat.rfind(')').filter(|&c| c > open)?;
         let comm = clean(&stat[open + 1..close], 32);
         let ppid = stat[close + 1..]
             .split_whitespace()
@@ -172,17 +184,28 @@ impl Process {
         })
     }
 
-    /// The executable's file name, else the kernel's name.
-    pub fn program(&self) -> String {
+    /// How Details shows it: the executable's full path (a copy in /tmp
+    /// does not pass for the real one), else the kernel's name for it.
+    pub fn shown(&self) -> String {
+        self.exe
+            .as_deref()
+            .map(|p| clean(&p.to_string_lossy(), 120))
+            .unwrap_or_else(|| self.comm.clone())
+    }
+
+    /// The executable's file name, when it is readable.
+    fn file_name(&self) -> Option<String> {
         self.exe
             .as_deref()
             .and_then(Path::file_name)
-            .map(|n| clean(&n.to_string_lossy(), 48))
-            .unwrap_or_else(|| self.comm.clone())
+            .map(|n| n.to_string_lossy().into_owned())
     }
 }
 
-/// Programs that stand between an app and polkit: the app is above them.
+/// Programs that only stand between an app and polkit (a shell, a launcher):
+/// the app is above them. They count only as the system's own files (see
+/// [`AppLookup::is_system`]). Interpreters are not here: a script asks for
+/// itself, not for whoever started it.
 const GO_BETWEENS: &[&str] = &[
     "sh",
     "bash",
@@ -197,15 +220,9 @@ const GO_BETWEENS: &[&str] = &[
     "pkexec",
     "systemd-run",
     "flatpak-spawn",
-    "python3",
-    "python",
-    "perl",
-    "node",
     "timeout",
     "nohup",
     "setsid",
-    "script",
-    "xargs",
     "lume-update-helper",
 ];
 
@@ -213,18 +230,24 @@ const GO_BETWEENS: &[&str] = &[
 /// listed in Details.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Requester {
-    /// The app's name ("Settings", "Terminal") or the program's.
+    /// The app's name ("Settings", "Foot"), only when it is certain (see the
+    /// module); empty otherwise, and the title says "An application".
     pub name: String,
-    /// The app's icon (theme name or path), when an app was found.
+    /// The app's icon (theme name or path), with the name.
     pub icon: Option<String>,
-    /// "lume-settings (pid 4312)", and for pkexec "pkexec (pid 9), from zsh (pid 8)".
+    /// "/usr/bin/lume-settings (pid 4312)", and for pkexec
+    /// "pkexec (pid 9), from /usr/bin/zsh (pid 8)".
     pub chain: String,
 }
 
-/// An app known by its executable.
+/// The apps of the system, known by their executable.
 pub trait AppLookup {
-    /// (name, icon) of the desktop entry that runs `program`.
-    fn app_for(&self, program: &str) -> Option<(String, String)>;
+    /// (name, icon) of the system desktop entry that runs exactly `exe` (a
+    /// real path, as /proc gives it), when `exe` is a file of the system.
+    fn app_for(&self, exe: &Path) -> Option<(String, String)>;
+    /// Whether `exe` is the system's: it and every directory above it are
+    /// root's and nobody else can write them.
+    fn is_system(&self, exe: &Path) -> bool;
 }
 
 impl Requester {
@@ -248,7 +271,7 @@ impl Requester {
         };
         let subject = pid("polkit.subject-pid").and_then(read);
         let caller = pid("polkit.caller-pid").and_then(read);
-        let label = |p: &Process| format!("{} (pid {})", p.program(), p.pid);
+        let label = |p: &Process| format!("{} (pid {})", p.shown(), p.pid);
 
         let chain = match (&caller, &subject) {
             (Some(c), Some(s)) if c.pid != s.pid => format!("{}, from {}", label(c), label(s)),
@@ -257,27 +280,26 @@ impl Requester {
             (None, None) => String::new(),
         };
 
-        // The app: the subject or its nearest ancestor that has a desktop entry.
-        let mut seen = subject.clone().or_else(|| caller.clone());
+        // The app: the subject, or above it through go-betweens of the system
+        // only. The first process that is neither ends the search unnamed.
+        let mut seen = subject.or(caller);
         let mut found = None;
         for _ in 0..8 {
             let Some(p) = seen.take() else { break };
-            let program = p.program();
-            if let Some((name, icon)) = apps.app_for(&program) {
+            let Some(exe) = p.exe.as_deref() else { break };
+            if let Some((name, icon)) = apps.app_for(exe) {
                 found = Some((clean(&name, 40), icon));
                 break;
             }
-            if !GO_BETWEENS.contains(&program.as_str()) && found.is_none() && p.pid > 1 {
-                // An unknown program that is not a go-between: it is who asks.
+            let go_between = p
+                .file_name()
+                .is_some_and(|n| GO_BETWEENS.contains(&n.as_str()))
+                && apps.is_system(exe);
+            if !go_between || p.pid <= 1 {
                 break;
             }
             seen = p.ppid.filter(|&pp| pp > 1).and_then(read);
         }
-        let fallback = subject
-            .as_ref()
-            .or(caller.as_ref())
-            .map(Process::program)
-            .unwrap_or_default();
         match found {
             Some((name, icon)) => Requester {
                 name,
@@ -285,7 +307,7 @@ impl Requester {
                 chain,
             },
             None => Requester {
-                name: fallback,
+                name: String::new(),
                 icon: None,
                 chain,
             },
@@ -293,39 +315,135 @@ impl Requester {
     }
 }
 
-/// The desktop entries, matched on the program their `Exec=` runs.
-pub struct DesktopApps(lume_shell_core::notifications::apps::Index);
+/// Where the system's desktop entries are: root's directories only, never
+/// the user's (~/.local/share/applications) nor `$XDG_DATA_DIRS`.
+const SYSTEM_APPLICATIONS: &[&str] = &["/usr/share/applications", "/usr/local/share/applications"];
+/// Where an `Exec=` without a path is looked for: the system's own `PATH`.
+const SYSTEM_PATH: &[&str] = &[
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "/sbin",
+    "/bin",
+];
+
+/// Whether `path` and every directory above it belong to root and only root
+/// may write them (a group or world writable directory lets others swap
+/// what is inside).
+pub fn system_owned(path: &Path) -> bool {
+    let mut at = Some(path);
+    while let Some(p) = at {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) if m.uid() == 0 && m.mode() & 0o022 == 0 => {}
+            _ => return false,
+        }
+        at = p.parent();
+    }
+    true
+}
+
+/// The system's desktop entries, by the real path of what their `Exec=`
+/// runs.
+pub struct DesktopApps {
+    by_exe: HashMap<PathBuf, (String, String)>,
+}
 
 impl DesktopApps {
     pub fn load() -> DesktopApps {
-        DesktopApps(lume_shell_core::notifications::apps::Index::load())
+        let dirs: Vec<PathBuf> = SYSTEM_APPLICATIONS
+            .iter()
+            .map(PathBuf::from)
+            .filter(|d| system_owned(d))
+            .collect();
+        let index = lume_shell_core::notifications::apps::Index::load_from(&dirs);
+        let mut by_exe = HashMap::new();
+        // Visible entries win over hidden ones for the same program.
+        let mut entries: Vec<_> = index.entries().iter().collect();
+        entries.sort_by_key(|e| e.no_display);
+        for e in entries {
+            if let Some(exe) = exec_path(&e.exec) {
+                by_exe
+                    .entry(exe)
+                    .or_insert_with(|| (e.name.clone(), e.icon.clone()));
+            }
+        }
+        DesktopApps { by_exe }
+    }
+
+    /// Loaded once, and again only when an applications directory changed
+    /// (a package added or removed an entry).
+    pub fn cached() -> Arc<DesktopApps> {
+        type Cache = Option<(Vec<Option<SystemTime>>, Arc<DesktopApps>)>;
+        static CACHE: Mutex<Cache> = Mutex::new(None);
+        let stamps: Vec<Option<SystemTime>> = SYSTEM_APPLICATIONS
+            .iter()
+            .map(|d| std::fs::metadata(d).and_then(|m| m.modified()).ok())
+            .collect();
+        let mut cache = CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, apps)) = cache.as_ref()
+            && *at == stamps
+        {
+            return apps.clone();
+        }
+        let apps = Arc::new(DesktopApps::load());
+        *cache = Some((stamps, apps.clone()));
+        apps
     }
 }
 
 impl AppLookup for DesktopApps {
-    fn app_for(&self, program: &str) -> Option<(String, String)> {
-        if program.is_empty() {
-            return None;
-        }
-        self.0
-            .entries()
-            .iter()
-            .filter(|e| exec_program(&e.exec) == Some(program))
-            .min_by_key(|e| e.no_display)
-            .map(|e| (e.name.clone(), e.icon.clone()))
+    fn app_for(&self, exe: &Path) -> Option<(String, String)> {
+        let app = self.by_exe.get(exe)?;
+        self.is_system(exe).then(|| app.clone())
+    }
+
+    fn is_system(&self, exe: &Path) -> bool {
+        system_owned(exe)
     }
 }
 
-/// The program an `Exec=` line runs (its first word's file name), skipping
-/// `env VAR=x` prefixes.
-pub fn exec_program(exec: &str) -> Option<&str> {
+/// The word an `Exec=` line runs (unquoted), skipping `env VAR=x` prefixes.
+fn exec_word(exec: &str) -> Option<&str> {
     let mut words = exec.split_whitespace().map(|w| w.trim_matches('"'));
     let mut w = words.next()?;
     if w.rsplit('/').next() == Some("env") {
         w = words.find(|w| !w.contains('=') && !w.starts_with('-'))?;
     }
-    w.rsplit('/').next().filter(|s| !s.is_empty())
+    (!w.is_empty()).then_some(w)
 }
+
+/// The program an `Exec=` line runs (its file name).
+#[cfg(test)]
+fn exec_program(exec: &str) -> Option<&str> {
+    exec_word(exec)?
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+}
+
+/// The real path of what an `Exec=` line runs: an absolute path as it is,
+/// a bare name through the system's `PATH`; symlinks resolved, as
+/// `/proc/<pid>/exe` shows them.
+pub fn exec_path(exec: &str) -> Option<PathBuf> {
+    let w = exec_word(exec)?;
+    let p = if w.starts_with('/') {
+        PathBuf::from(w)
+    } else if w.contains('/') {
+        return None;
+    } else {
+        SYSTEM_PATH
+            .iter()
+            .map(|d| Path::new(d).join(w))
+            .find(|p| p.is_file())?
+    };
+    std::fs::canonicalize(p).ok()
+}
+
+/// pkexec's action.
+pub const PKEXEC_ACTION: &str = "org.freedesktop.policykit.exec";
 
 /// What the dialog shows of one request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -353,9 +471,16 @@ impl Shown {
         identities: Vec<Identity>,
         requester: Requester,
     ) -> Shown {
-        let program = details
-            .get("command_line")
-            .or_else(|| details.get("program"))
+        // pkexec's own details. Any caller may send details with these
+        // names for other actions (only "polkit."-prefixed ones are polkitd's
+        // to write), so they are not shown as what runs there.
+        let program = (action_id == PKEXEC_ACTION)
+            .then(|| {
+                details
+                    .get("command_line")
+                    .or_else(|| details.get("program"))
+            })
+            .flatten()
             .map(|s| clean(s, 200))
             .filter(|s| !s.is_empty());
         Shown {
@@ -379,10 +504,9 @@ impl Shown {
     }
 }
 
-/// The `<vendor>` of the policy file that declares `action_id`.
+/// The vendor of `action_id`, from the policy file that declares it.
 fn vendor_of(action_id: &str) -> Option<String> {
     let dirs = ["/usr/share/polkit-1/actions", "/etc/polkit-1/actions"];
-    let needle = format!("id=\"{action_id}\"");
     for dir in dirs {
         let Ok(rd) = std::fs::read_dir(dir) else {
             continue;
@@ -395,12 +519,34 @@ fn vendor_of(action_id: &str) -> Option<String> {
             let Ok(text) = std::fs::read_to_string(&p) else {
                 continue;
             };
-            if !text.contains(&needle) {
-                continue;
+            if let Some(v) = vendor_in(&text, action_id) {
+                return Some(v);
             }
-            let v = text.split("<vendor>").nth(1)?.split("</vendor>").next()?;
-            let v = clean(v, 60);
-            return (!v.is_empty()).then_some(v);
+        }
+    }
+    None
+}
+
+/// In a policy file: the `<vendor>` of the `<action>` with `action_id`, else
+/// the file's own (the one before its first action). None when the file
+/// does not declare that action.
+fn vendor_in(policy: &str, action_id: &str) -> Option<String> {
+    let tag = |s: &str| -> Option<String> {
+        let v = s.split("<vendor>").nth(1)?.split("</vendor>").next()?;
+        let v = clean(v, 60);
+        (!v.is_empty()).then_some(v)
+    };
+    let head = policy.split("<action").next().unwrap_or("");
+    for block in policy.split("<action").skip(1) {
+        let block = block.split("</action>").next().unwrap_or("");
+        let attrs = block.split('>').next().unwrap_or("");
+        let id = attrs
+            .split("id=")
+            .nth(1)
+            .and_then(|r| r.trim_start().strip_prefix('"'))
+            .and_then(|r| r.split('"').next());
+        if id == Some(action_id) {
+            return tag(block).or_else(|| tag(head));
         }
     }
     None
@@ -454,14 +600,19 @@ mod tests {
         assert_eq!(exec_program(""), None);
     }
 
+    /// The system's apps: Settings and Terminal; the system's files are
+    /// those under /usr.
     struct Apps;
     impl AppLookup for Apps {
-        fn app_for(&self, program: &str) -> Option<(String, String)> {
-            match program {
-                "lume-settings" => Some(("Settings".into(), "preferences-system".into())),
-                "lume-term" => Some(("Terminal".into(), "utilities-terminal".into())),
+        fn app_for(&self, exe: &Path) -> Option<(String, String)> {
+            match exe.to_str()? {
+                "/usr/bin/lume-settings" => Some(("Settings".into(), "preferences-system".into())),
+                "/usr/bin/lume-term" => Some(("Terminal".into(), "utilities-terminal".into())),
                 _ => None,
             }
+        }
+        fn is_system(&self, exe: &Path) -> bool {
+            exe.starts_with("/usr")
         }
     }
 
@@ -469,41 +620,84 @@ mod tests {
         move |pid| {
             list.iter().find(|p| p.0 == pid).map(|p| Process {
                 pid: p.0,
-                exe: Some(PathBuf::from(format!("/usr/bin/{}", p.1))),
-                comm: p.1.into(),
+                exe: Some(PathBuf::from(p.1)),
+                comm: p.1.rsplit('/').next().unwrap_or("").into(),
                 ppid: p.2,
             })
         }
     }
 
-    #[test]
-    fn pkexec_from_a_terminal_names_the_terminal() {
-        let procs = [
-            (2210, "lume-term", Some(1000)),
-            (8, "zsh", Some(2210)),
-            (9, "pkexec", Some(8)),
-        ];
-        let read = table(&procs);
-        let d = HashMap::from([
-            ("polkit.subject-pid".into(), "8".into()),
-            ("polkit.caller-pid".into(), "9".into()),
-        ]);
-        let r = Requester::find_with(&d, &Apps, &read);
-        assert_eq!(r.name, "Terminal");
-        assert_eq!(r.icon.as_deref(), Some("utilities-terminal"));
-        assert_eq!(r.chain, "pkexec (pid 9), from zsh (pid 8)");
+    fn asked_by(
+        procs: &[(u32, &str, Option<u32>)],
+        subject: u32,
+        caller: Option<u32>,
+    ) -> Requester {
+        let read = table(procs);
+        let mut d = HashMap::from([("polkit.subject-pid".to_string(), subject.to_string())]);
+        if let Some(c) = caller {
+            d.insert("polkit.caller-pid".into(), c.to_string());
+        }
+        Requester::find_with(&d, &Apps, &read)
     }
 
     #[test]
-    fn an_unknown_program_is_named_as_it_is() {
-        let procs = [(2210, "lume-term", Some(1)), (50, "mystery", Some(2210))];
-        let read = table(&procs);
-        let d = HashMap::from([("polkit.subject-pid".into(), "50".into())]);
-        let r = Requester::find_with(&d, &Apps, &read);
-        // Not the terminal above it: the program itself asks.
-        assert_eq!(r.name, "mystery");
+    fn pkexec_from_a_terminal_names_the_terminal() {
+        let procs = [
+            (2210, "/usr/bin/lume-term", Some(1000)),
+            (8, "/usr/bin/zsh", Some(2210)),
+            (9, "/usr/bin/pkexec", Some(8)),
+        ];
+        let r = asked_by(&procs, 8, Some(9));
+        assert_eq!(r.name, "Terminal");
+        assert_eq!(r.icon.as_deref(), Some("utilities-terminal"));
+        assert_eq!(
+            r.chain,
+            "/usr/bin/pkexec (pid 9), from /usr/bin/zsh (pid 8)"
+        );
+    }
+
+    #[test]
+    fn a_copy_named_like_an_app_is_not_the_app() {
+        // R-F74: /tmp/lume-settings passed for Settings by its file name.
+        let r = asked_by(&[(50, "/tmp/lume-settings", Some(1))], 50, None);
+        assert_eq!(r.name, "");
         assert_eq!(r.icon, None);
-        assert_eq!(r.chain, "mystery (pid 50)");
+        assert_eq!(r.chain, "/tmp/lume-settings (pid 50)");
+        let s = Shown::new("a.b", "msg", "", &HashMap::new(), vec![], r);
+        assert_eq!(s.title(), "An application wants to make changes.");
+    }
+
+    #[test]
+    fn only_the_systems_go_betweens_lead_up_to_the_app() {
+        let term = (2210, "/usr/bin/lume-term", Some(1));
+        // A "bash" of the user's under a terminal: it asks, not the terminal.
+        let r = asked_by(&[term, (60, "/home/u/bin/bash", Some(2210))], 60, None);
+        assert_eq!(r.name, "");
+        // An interpreter runs a script that asks for itself.
+        let r = asked_by(&[term, (70, "/usr/bin/python3", Some(2210))], 70, None);
+        assert_eq!(r.name, "");
+        // An unknown program of the system is not the terminal above it.
+        let r = asked_by(&[term, (80, "/usr/bin/mystery", Some(2210))], 80, None);
+        assert_eq!(r.name, "");
+        // The system's shell is.
+        let r = asked_by(&[term, (90, "/usr/bin/bash", Some(2210))], 90, None);
+        assert_eq!(r.name, "Terminal");
+    }
+
+    #[test]
+    fn an_unreadable_executable_is_not_named() {
+        let read = |pid: u32| {
+            (pid == 5).then(|| Process {
+                pid: 5,
+                exe: None,
+                comm: "lume-settings".into(),
+                ppid: Some(1),
+            })
+        };
+        let d = HashMap::from([("polkit.subject-pid".to_string(), "5".to_string())]);
+        let r = Requester::find_with(&d, &Apps, &read);
+        assert_eq!(r.name, "");
+        assert_eq!(r.chain, "lume-settings (pid 5)");
     }
 
     #[test]
@@ -513,6 +707,55 @@ mod tests {
         assert_eq!(r, Requester::default());
         let s = Shown::new("a.b", "msg", "", &HashMap::new(), vec![], r);
         assert_eq!(s.title(), "An application wants to make changes.");
+    }
+
+    #[test]
+    fn what_runs_is_shown_for_pkexec_only() {
+        let d = HashMap::from([("command_line".to_string(), "/usr/bin/true".to_string())]);
+        let s = Shown::new(PKEXEC_ACTION, "m", "", &d, vec![], Requester::default());
+        assert_eq!(s.program.as_deref(), Some("/usr/bin/true"));
+        let s = Shown::new(
+            "org.example.other",
+            "m",
+            "",
+            &d,
+            vec![],
+            Requester::default(),
+        );
+        assert_eq!(s.program, None);
+    }
+
+    #[test]
+    fn the_vendor_of_the_action_itself() {
+        let policy = r#"<policyconfig>
+  <vendor>The Project</vendor>
+  <action id="org.example.one">
+    <description>One</description>
+  </action>
+  <action id="org.example.two">
+    <vendor>Someone Else</vendor>
+  </action>
+  <action id="org.example.one.more"/>
+</policyconfig>"#;
+        assert_eq!(
+            vendor_in(policy, "org.example.one").as_deref(),
+            Some("The Project")
+        );
+        assert_eq!(
+            vendor_in(policy, "org.example.two").as_deref(),
+            Some("Someone Else")
+        );
+        assert_eq!(vendor_in(policy, "org.example"), None);
+        assert_eq!(vendor_in(policy, "org.example.three"), None);
+    }
+
+    #[test]
+    fn exec_paths_are_real_paths_of_the_system() {
+        assert!(!system_owned(Path::new("/tmp")));
+        let sh = exec_path("sh -c 'x'").expect("sh is on the system PATH");
+        assert!(sh.is_absolute() && sh.is_file());
+        assert_eq!(exec_path("bin/relative --x"), None);
+        assert_eq!(exec_path("no-such-program-anywhere"), None);
     }
 
     #[test]

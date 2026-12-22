@@ -46,6 +46,8 @@ pub enum FromBus {
     Cancel {
         cookie: String,
     },
+    /// polkitd went away: none of its requests can be answered any more.
+    Reset,
 }
 
 /// From the dialog: always about the request with `serial`.
@@ -83,6 +85,10 @@ pub enum ToUi {
     },
     /// The helper cannot be started (polkit broken or missing).
     Unavailable { serial: u64 },
+    /// What was typed early was not used (the helper did not ask for a
+    /// password in time, or asked something else): the field takes input
+    /// again, empty.
+    Retry { serial: u64 },
     /// Done with this request: dissolve the dialog.
     Close { serial: u64 },
 }
@@ -122,6 +128,8 @@ struct Active {
 enum TalkMsg {
     Event(Event),
     End(End),
+    /// The helper did not ask in time for what was typed early.
+    EarlyExpired,
 }
 
 /// The timeouts of a helper conversation.
@@ -264,6 +272,12 @@ impl Manager {
                     self.next();
                 }
             }
+            FromBus::Reset => {
+                while let Some(p) = self.queue.pop_front() {
+                    let _ = p.reply.send(Outcome::Cancelled);
+                }
+                self.finish(Outcome::Cancelled);
+            }
             FromBus::Cancel { cookie } => {
                 log::info!("polkitd cancelled a request");
                 if self
@@ -307,6 +321,8 @@ impl Manager {
                     let _ = self.to_ui.send(ToUi::Busy { serial });
                     return;
                 }
+                // Typed before the helper asked: kept for its first prompt,
+                // for a while.
                 if let Some(mut old) = a.early.replace(answer) {
                     old.wipe();
                 }
@@ -314,6 +330,19 @@ impl Manager {
                 if a.talk.is_none() {
                     a.broken_runs = 0;
                     self.start_talk();
+                }
+                if let Some(generation) = self
+                    .active
+                    .as_ref()
+                    .and_then(|a| a.talk.as_ref())
+                    .map(|t| t.generation)
+                {
+                    let tx = self.talk_tx.clone();
+                    let wait = self.timeouts.connect;
+                    tokio::spawn(async move {
+                        tokio::time::sleep(wait).await;
+                        let _ = tx.send((generation, TalkMsg::EarlyExpired));
+                    });
                 }
             }
             FromUi::Pick { identity, .. } => {
@@ -342,10 +371,14 @@ impl Manager {
             TalkMsg::Event(Event::Prompt { text, echo }) => {
                 a.broken_runs = 0;
                 match (a.early.take(), &a.talk) {
-                    (Some(answer), Some(t)) => {
+                    // Only a hidden prompt gets what was typed (hidden) early.
+                    (Some(answer), Some(t)) if !echo => {
                         let _ = t.answers.send(answer);
                     }
-                    _ => {
+                    (early, _) => {
+                        if let Some(mut s) = early {
+                            s.wipe();
+                        }
                         a.prompt_open = true;
                         let _ = self.to_ui.send(ToUi::Prompt {
                             serial,
@@ -370,6 +403,18 @@ impl Manager {
                     text: clean(&s, 200),
                     error: false,
                 });
+            }
+            TalkMsg::EarlyExpired => {
+                if let Some(mut s) = a.early.take() {
+                    s.wipe();
+                    log::warn!("request {serial}: the helper did not ask in time");
+                    let _ = self.to_ui.send(ToUi::Note {
+                        serial,
+                        text: "Not ready for the password yet. Try again.".into(),
+                        error: true,
+                    });
+                    let _ = self.to_ui.send(ToUi::Retry { serial });
+                }
             }
             TalkMsg::End(End::Success) => self.finish(Outcome::Authenticated),
             TalkMsg::End(End::Refused) => {

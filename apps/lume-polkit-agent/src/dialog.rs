@@ -7,14 +7,13 @@
 
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use cosmic::Element;
-use cosmic::iced::core::widget::Id as WidgetId;
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::widget::{Space, stack};
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
-use cosmic::widget::{self, button, column, container, image, row, svg, text, text_input};
+use cosmic::widget::{self, button, column, container, image, row, svg, text};
 use lume_ui::palette::{self, Palette};
 
 use crate::request::Shown;
@@ -29,8 +28,8 @@ pub const AIR: f32 = 24.0;
 /// The surface: the card centered in it, room to grow (Details, a note).
 pub const SURFACE: (u32, u32) = ((CARD_WIDTH + 2.0 * AIR) as u32, 640);
 
-pub static PASSWORD_ID: LazyLock<WidgetId> =
-    LazyLock::new(|| WidgetId::new("lume-polkit-password"));
+/// The most bullets (or echoed characters) the field shows: what fits.
+const FIELD_SHOWS: usize = 32;
 
 const LOCK_SVG: &[u8] = include_bytes!("../assets/lock_fill.svg");
 const CHEVRON_RIGHT_SVG: &[u8] = include_bytes!("../assets/chevron_right.svg");
@@ -40,12 +39,28 @@ const ALERT_SVG: &[u8] = include_bytes!("../assets/exclamationmark_circle_fill.s
 
 #[derive(Debug, Clone)]
 pub enum Msg {
-    Typed(Secret),
     Submit,
     Cancel,
     ToggleDetails,
     ToggleUsers,
     Pick(usize),
+}
+
+/// A key for the field. The field is drawn here and fed from the keyboard
+/// (the surface has it exclusively), not a `text_input`: there is no
+/// selection, so nothing to copy, cut, drag or export as the primary
+/// selection, and no context menu.
+#[derive(Debug, Clone)]
+pub enum Key {
+    /// What a key typed (a character, or a composed one).
+    Text(Secret),
+    /// Backspace: the last character.
+    Erase,
+    /// Ctrl+Backspace, Ctrl+U: everything.
+    EraseAll,
+    /// Ctrl+V, Shift+Insert: the clipboard's text goes in (nothing comes out).
+    Paste,
+    Submit,
 }
 
 /// What the dialog says under the field.
@@ -63,7 +78,11 @@ pub struct Dialog {
     pub picked: usize,
     pub users_open: bool,
     pub details_open: bool,
+    /// What is typed: a fixed buffer, wiped on every way out.
     pub password: Secret,
+    /// The bullets shown while the helper checks (the password itself has
+    /// gone to it).
+    pub checking: usize,
     /// The helper's question when it is not the usual password prompt.
     pub prompt: Option<String>,
     pub echo: bool,
@@ -88,7 +107,8 @@ impl Dialog {
             picked,
             users_open: false,
             details_open: false,
-            password: Secret::default(),
+            password: Secret::field(),
+            checking: 0,
             prompt: None,
             echo: false,
             busy: false,
@@ -224,11 +244,14 @@ impl Dialog {
     }
 
     fn user_row<'a>(&'a self, look: &Palette) -> Element<'a, Msg> {
-        let id = &self.shown.identities[self
-            .picked
-            .min(self.shown.identities.len().saturating_sub(1))];
+        // The manager never shows a request without users, and `picked` is
+        // always one of them; nothing is drawn rather than trusting that.
+        let Some(id) = self.shown.identities.get(self.picked) else {
+            return Space::new().into();
+        };
         let several = self.shown.identities.len() > 1;
-        let mut r: Vec<Element<'a, Msg>> = vec![avatar(look, &id.initial(), 0), names(look, id)];
+        let mut r: Vec<Element<'a, Msg>> =
+            vec![avatar(look, &id.initial(), self.picked), names(look, id)];
         if several {
             r.push(glyph(
                 if self.users_open {
@@ -290,23 +313,89 @@ impl Dialog {
         )
     }
 
+    /// Applies a key to the field; true when it changed.
+    pub fn edit(&mut self, key: &Key) -> bool {
+        if self.busy {
+            return false;
+        }
+        let before = self.password.chars();
+        match key {
+            Key::Text(t) => {
+                self.password.push_str(t.as_str());
+            }
+            Key::Erase => self.password.pop(),
+            Key::EraseAll => self.password.wipe(),
+            Key::Paste | Key::Submit => return false,
+        }
+        let changed = self.password.chars() != before;
+        if changed && matches!(self.note, Some(Note::Refused(_))) {
+            self.note = None;
+        }
+        changed
+    }
+
     fn field<'a>(&'a self, look: &Palette) -> Element<'a, Msg> {
-        let placeholder = if self.echo { "Answer" } else { "Password" };
-        let mut input = text_input(placeholder, self.password.as_str())
-            .id(PASSWORD_ID.clone())
+        let typed = if self.busy {
+            self.checking
+        } else {
+            self.password.chars()
+        };
+        // What it shows: bullets (only their number comes from the password),
+        // or the answer itself when the helper asked for an echoed one.
+        let (shown, color) = if typed == 0 {
+            (
+                if self.echo { "Answer" } else { "Password" }.to_string(),
+                look.fg_subtle,
+            )
+        } else if self.echo && !self.busy {
+            let s = self.password.as_str();
+            let skip = s.chars().count().saturating_sub(FIELD_SHOWS);
+            (s.chars().skip(skip).collect(), look.fg)
+        } else {
+            ("\u{2022}".repeat(typed.min(FIELD_SHOWS)), look.fg)
+        };
+        let caret: Element<'a, Msg> = if self.busy {
+            Space::new().width(1.5).into()
+        } else {
+            let accent = look.accent;
+            container(Space::new().width(1.5).height(16))
+                .class(cosmic::style::Container::custom(move |_| {
+                    container::Style {
+                        background: Some(Background::Color(accent)),
+                        border: Border {
+                            radius: 1.0.into(),
+                            ..Border::default()
+                        },
+                        ..container::Style::default()
+                    }
+                }))
+                .into()
+        };
+        let mut parts: Vec<Element<'a, Msg>> = Vec::new();
+        let words = text(shown)
             .size(lume_ui::text::px(13.0))
-            .padding([7, 12])
-            .width(Length::Fill)
-            .style(input_style(look));
-        if !self.echo {
-            input = input.password();
+            .wrapping(Wrapping::None)
+            .class(cosmic::style::Text::Color(color));
+        if typed == 0 {
+            // The caret before the placeholder, as in a text field.
+            parts.push(caret);
+            parts.push(Space::new().width(1).into());
+            parts.push(words.into());
+        } else {
+            parts.push(words.into());
+            parts.push(Space::new().width(1).into());
+            parts.push(caret);
         }
-        if !self.busy {
-            input = input
-                .on_input(|v| Msg::Typed(Secret::new(v)))
-                .on_paste(|v| Msg::Typed(Secret::new(v)))
-                .on_submit(|_| Msg::Submit);
-        }
+        let input = container(
+            row::with_children(parts)
+                .align_y(Alignment::Center)
+                .height(Length::Fill),
+        )
+        .padding([0, 12])
+        .height(32)
+        .width(Length::Fill)
+        .align_y(Alignment::Center)
+        .clip(true);
         let well: Element<'a, Msg> = match look.glass {
             Some(g) => lume_ui::relief::relief(input, g.track, 12.0).into(),
             None => container(input)
@@ -780,34 +869,6 @@ fn accent_button<'a>(
         // The lit relief of the glass around it: specular top, contact shadow.
         Some(g) if enabled => lume_ui::relief::relief(b, g.lit_disc(accent), 16.0).into(),
         _ => b.into(),
-    }
-}
-
-fn input_style(look: &Palette) -> cosmic::theme::TextInput {
-    let fg = look.fg;
-    let subtle = look.fg_subtle;
-    let accent = look.accent;
-    let state = move || {
-        Box::new(move |_: &cosmic::Theme| text_input::Appearance {
-            background: Background::Color(Color::TRANSPARENT),
-            border_radius: 12.0.into(),
-            border_offset: None,
-            border_width: 0.0,
-            border_color: Color::TRANSPARENT,
-            label_color: subtle,
-            placeholder_color: subtle,
-            selected_text_color: Color::WHITE,
-            icon_color: Some(subtle),
-            text_color: Some(fg),
-            selected_fill: Color { a: 0.55, ..accent },
-        }) as Box<dyn Fn(&cosmic::Theme) -> text_input::Appearance>
-    };
-    cosmic::theme::TextInput::Custom {
-        active: state(),
-        error: state(),
-        hovered: state(),
-        focused: state(),
-        disabled: state(),
     }
 }
 
