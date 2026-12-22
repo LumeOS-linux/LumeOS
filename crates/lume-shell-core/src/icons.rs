@@ -104,7 +104,7 @@ fn resolve(class: &str) -> Option<PathBuf> {
     if let Some(p) = lookup(class) {
         return Some(p);
     }
-    if let Some(icon) = entries().get(&lower) {
+    if let Some(Entry { icon, .. }) = entries().get(&lower) {
         if icon.starts_with('/') {
             return Some(PathBuf::from(icon));
         }
@@ -136,10 +136,21 @@ fn pwa(lower: &str) -> Option<PathBuf> {
         .find(|p| p.exists())
 }
 
+/// The name an app gives itself in its desktop entry, by class or app id.
+pub fn app_name(class: &str) -> Option<&'static str> {
+    entries().get(&class.to_lowercase()).map(|e| e.name.as_str()).filter(|n| !n.is_empty())
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    icon: String,
+    name: String,
+}
+
 /// Desktop entries: StartupWMClass, the file id and its last dotted part
-/// (all lowercase) to the entry's Icon.
-fn entries() -> &'static HashMap<String, String> {
-    static ENTRIES: OnceLock<HashMap<String, String>> = OnceLock::new();
+/// (all lowercase) to the entry's Icon and Name.
+fn entries() -> &'static HashMap<String, Entry> {
+    static ENTRIES: OnceLock<HashMap<String, Entry>> = OnceLock::new();
     ENTRIES.get_or_init(|| {
         let mut out = HashMap::new();
         let mut dirs = vec![format!("{}/.local/share/applications", home())];
@@ -156,7 +167,7 @@ fn entries() -> &'static HashMap<String, String> {
                     continue;
                 }
                 let Ok(text) = std::fs::read_to_string(&path) else { continue };
-                let (mut icon, mut wm) = (None, None);
+                let (mut icon, mut wm, mut name) = (None, None, String::new());
                 let mut in_main = false;
                 for line in text.lines() {
                     let line = line.trim();
@@ -171,15 +182,18 @@ fn entries() -> &'static HashMap<String, String> {
                         icon = Some(v.trim().to_string());
                     } else if let Some(v) = line.strip_prefix("StartupWMClass=") {
                         wm = Some(v.trim().to_lowercase());
+                    } else if let Some(v) = line.strip_prefix("Name=") {
+                        name = v.trim().to_string();
                     }
                 }
                 let Some(icon) = icon.filter(|i| !i.is_empty()) else { continue };
+                let entry = Entry { icon, name };
                 let stem = path.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
                 let last = stem.rsplit('.').next().unwrap_or(&stem).to_string();
-                out.insert(last, icon.clone());
-                out.insert(stem, icon.clone());
+                out.insert(last, entry.clone());
+                out.insert(stem, entry.clone());
                 if let Some(wm) = wm {
-                    out.insert(wm, icon);
+                    out.insert(wm, entry);
                 }
             }
         }

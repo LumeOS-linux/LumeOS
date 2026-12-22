@@ -1,0 +1,787 @@
+//! Every process of the machine, in apps, with the numbers a table shows: what
+//! the Monitor's window reads. The bar's island keeps its own sampler
+//! ([`crate::procmon`], scripts/procmon.py), which is also the one that ends
+//! processes; this one only reads.
+//!
+//! - It reads what is looked at: a column nobody sees costs nothing
+//!   ([`Look`]). The machine's own numbers, a handful of small files, are read
+//!   each time: their graphs go on under every tab.
+//! - Paused it sleeps on its channel: no reading and no timer.
+//! - What the kernel does not let this user read is `None`, never 0.
+
+mod group;
+mod machine;
+mod names;
+mod quit;
+mod read;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::{Duration, Instant};
+
+pub use machine::{Battery, Gpu, Interface, Link, System, sleep_blockers};
+pub use quit::{What, quit};
+pub use read::{Disk, Traffic};
+
+use crate::procmon::GroupKind;
+use group::Node;
+use read::Reader;
+
+/// Between two readings.
+pub const INTERVAL: Duration = Duration::from_secs(2);
+/// Between the first two: a rate needs a pair.
+const FIRST: Duration = Duration::from_millis(400);
+/// Kernel threads are read this many readings apart: a third of the
+/// processes, and most of them asleep.
+const KERNEL_EVERY: u64 = 4;
+/// The processes are searched for open graphics cards in turns, this many
+/// readings to go round. A new one is searched at once.
+const CARD_TURNS: u32 = 10;
+/// How long a process may still move to a unit of its own.
+const SETTLING: f64 = 10.0;
+
+/// One process, for good: a pid is given again, with another start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct Id {
+    pub pid: u32,
+    /// Clock ticks after the boot.
+    pub start: u64,
+}
+
+impl Id {
+    /// As scripts/procmon.py names the group that starts at it.
+    pub fn key(self) -> String {
+        format!("{}:{}", self.pid, self.start)
+    }
+}
+
+/// What the window shows, and so what is worth reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Look {
+    pub processes: bool,
+    /// Private memory, swap and wake-ups.
+    pub memory: bool,
+    pub gpu: bool,
+    pub disk: bool,
+    pub network: bool,
+}
+
+/// The numbers of a process, or of an app: the sum of what is known.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Usage {
+    /// Percent of one core.
+    pub cpu: f32,
+    /// Seconds it has run, in all.
+    pub cpu_time: f64,
+    pub threads: u32,
+    /// A second, of its first thread only.
+    pub wakeups: Option<f32>,
+    /// Private memory, its own part of the graphics card's included.
+    pub memory: Option<u64>,
+    pub swap: Option<u64>,
+    /// Percent of the busiest engine.
+    pub gpu: Option<f32>,
+    pub gpu_memory: Option<u64>,
+    /// Bytes from and to disks since it started.
+    pub read: Option<u64>,
+    pub written: Option<u64>,
+}
+
+fn sum<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a + b),
+        (a, b) => a.or(b),
+    }
+}
+
+impl std::ops::AddAssign for Usage {
+    fn add_assign(&mut self, o: Self) {
+        self.cpu += o.cpu;
+        self.cpu_time += o.cpu_time;
+        self.threads += o.threads;
+        self.wakeups = sum(self.wakeups, o.wakeups);
+        self.memory = sum(self.memory, o.memory);
+        self.swap = sum(self.swap, o.swap);
+        self.gpu = sum(self.gpu, o.gpu).map(|g| g.min(100.0));
+        self.gpu_memory = sum(self.gpu_memory, o.gpu_memory);
+        self.read = sum(self.read, o.read);
+        self.written = sum(self.written, o.written);
+    }
+}
+
+impl Usage {
+    /// How much of the battery it takes, next to the others. An estimate of
+    /// ours: nothing in the machine measures a process's energy.
+    pub fn impact(&self) -> f32 {
+        self.cpu * 0.9 + self.gpu.unwrap_or(0.0) * 1.2 + self.wakeups.unwrap_or(0.0).min(2000.0) / 90.0
+    }
+}
+
+/// Whether it may be asked to quit.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Guard {
+    #[default]
+    Free,
+    /// The session ends with it.
+    Session,
+    Kernel,
+    /// Another user's.
+    Foreign(Arc<str>),
+}
+
+impl Guard {
+    pub fn is_free(&self) -> bool {
+        *self == Guard::Free
+    }
+
+    /// Why not, in words.
+    pub fn reason(&self) -> Option<String> {
+        match self {
+            Guard::Free => None,
+            Guard::Session => Some("Keeps your session running".into()),
+            Guard::Kernel => Some("Part of the kernel".into()),
+            Guard::Foreign(user) => Some(format!("Owned by {user}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Process {
+    pub id: Id,
+    pub name: Arc<str>,
+    pub user: Arc<str>,
+    pub mine: bool,
+    pub usage: Usage,
+    pub guard: Guard,
+    /// Its app's place in [`Sample::groups`].
+    pub group: usize,
+}
+
+/// One app: every process of it, under one name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Group {
+    /// What it is across readings.
+    pub name: Arc<str>,
+    /// Whose icon it has: an app id. None: its kind's.
+    pub icon: Option<Arc<str>>,
+    pub kind: GroupKind,
+    /// The main one, for the columns that tell of one process.
+    pub main: Id,
+    pub user: Arc<str>,
+    pub usage: Usage,
+    /// Free when a part of it may quit.
+    pub guard: Guard,
+    /// Where each of its trees starts and whether that one may quit.
+    pub roots: Vec<(Id, Guard)>,
+    /// Places in [`Sample::processes`].
+    pub members: Vec<usize>,
+}
+
+/// One reading.
+#[derive(Debug, Clone, Default)]
+pub struct Sample {
+    pub look: Look,
+    pub processes: Vec<Process>,
+    pub groups: Vec<Group>,
+    pub system: System,
+}
+
+enum Ask {
+    Look(Look),
+    Paused(bool),
+    Now,
+}
+
+/// A sampler that runs until this is dropped.
+#[derive(Debug)]
+pub struct Handle(Sender<Ask>);
+
+impl Handle {
+    /// What is looked at from now on. New columns have their numbers at once,
+    /// the rates among them after a moment.
+    pub fn look(&self, look: Look) {
+        let _ = self.0.send(Ask::Look(look));
+    }
+
+    pub fn pause(&self, paused: bool) {
+        let _ = self.0.send(Ask::Paused(paused));
+    }
+
+    /// Something has just changed: a process was ended.
+    pub fn now(&self) {
+        let _ = self.0.send(Ask::Now);
+    }
+}
+
+/// Reads on a thread of its own and hands each reading to `out`, which says
+/// whether anyone still listens.
+pub fn start(look: Look, paused: bool, out: impl FnMut(Arc<Sample>) -> bool + Send + 'static) -> std::io::Result<Handle> {
+    let (tx, rx) = channel();
+    std::thread::Builder::new().name("proctable".into()).spawn(move || run(rx, look, paused, out))?;
+    Ok(Handle(tx))
+}
+
+fn run(rx: Receiver<Ask>, mut look: Look, mut paused: bool, mut out: impl FnMut(Arc<Sample>) -> bool) {
+    let mut sampler = Sampler::new();
+    if !paused {
+        sampler.sample(look);
+    }
+    let mut next = Instant::now() + FIRST;
+    loop {
+        let ask = if paused {
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            rx.recv_timeout(next.saturating_duration_since(Instant::now()))
+        };
+        match ask {
+            Ok(Ask::Look(new)) => {
+                if look == new {
+                    continue;
+                }
+                look = new;
+                if paused {
+                    continue;
+                }
+                if !out(Arc::new(sampler.sample(look))) {
+                    return;
+                }
+                next = Instant::now() + FIRST;
+            }
+            Ok(Ask::Paused(to)) => {
+                if std::mem::replace(&mut paused, to) && !to {
+                    // The time away is no part of the next reading.
+                    sampler.sample(look);
+                    next = Instant::now() + FIRST;
+                }
+            }
+            Ok(Ask::Now) => next = Instant::now(),
+            Err(RecvTimeoutError::Timeout) => {
+                if !out(Arc::new(sampler.sample(look))) {
+                    return;
+                }
+                next = Instant::now() + INTERVAL;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// What is kept of a process between two readings.
+struct Known {
+    comm: String,
+    name: Arc<str>,
+    /// Its executable's app, when the name says one.
+    icon: Option<Arc<str>>,
+    wrapper: bool,
+    shell: bool,
+    unit: Unit,
+    uid: Option<u32>,
+    kernel: bool,
+    ticks: u64,
+    ticks_at: f64,
+    switches: Option<(u64, f64)>,
+    /// Descriptors open on a graphics card. None: not looked for yet.
+    cards: Option<Vec<u32>>,
+    usage: Usage,
+    ppid: u32,
+    seen: u64,
+}
+
+/// The systemd unit it runs in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Unit {
+    name: String,
+    /// Of the machine, not of a login.
+    system: bool,
+}
+
+/// The two readings a rate is made of are kept here.
+pub struct Sampler {
+    reader: Reader,
+    known: HashMap<Id, Known>,
+    users: HashMap<u32, Arc<str>>,
+    /// Nanoseconds by client and engine, and when.
+    engines: HashMap<(u32, u64, String), (u64, f64)>,
+    machine: machine::Machine,
+    count: u64,
+    me: u32,
+    tick: f64,
+}
+
+impl Default for Sampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sampler {
+    pub fn new() -> Self {
+        // SAFETY: plain questions to the C library.
+        let (me, tick) = unsafe { (libc::getuid(), libc::sysconf(libc::_SC_CLK_TCK)) };
+        Self {
+            reader: Reader::default(),
+            known: HashMap::new(),
+            users: HashMap::new(),
+            engines: HashMap::new(),
+            machine: machine::Machine::new(),
+            count: 0,
+            me,
+            tick: tick.max(1) as f64,
+        }
+    }
+
+    pub fn sample(&mut self, look: Look) -> Sample {
+        self.count += 1;
+        let now = uptime();
+        let mut out = Sample { look, ..Default::default() };
+        let mut threads = 0;
+        if look.processes {
+            let ids = self.read_processes(look, now);
+            threads = ids.iter().map(|id| self.known[id].usage.threads).sum();
+            (out.processes, out.groups) = self.gather(ids);
+        }
+        out.system = self.machine.read(now, look);
+        out.system.processes = out.processes.len() as u32;
+        out.system.threads = threads;
+        out
+    }
+
+    fn read_processes(&mut self, look: Look, now: f64) -> Vec<Id> {
+        let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+        let mut pids: Vec<u32> = dir.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
+        pids.sort_unstable();
+        let kernel_turn = self.count % KERNEL_EVERY == 1;
+        // The kernel's threads left for another turn, as they were.
+        let mut ids: Vec<Id> = Vec::with_capacity(pids.len());
+        let resting: HashMap<u32, Id> = if kernel_turn {
+            HashMap::new()
+        } else {
+            self.known.iter().filter(|(_, k)| k.kernel).map(|(id, _)| (id.pid, *id)).collect()
+        };
+        for pid in pids {
+            if let Some(id) = resting.get(&pid) {
+                ids.push(*id);
+                continue;
+            }
+            if let Some(id) = self.read_process(pid, look, now) {
+                ids.push(id);
+            }
+        }
+        if look.gpu {
+            self.read_cards(&ids, now);
+        }
+        for id in &ids {
+            if let Some(k) = self.known.get_mut(id) {
+                k.seen = self.count;
+            }
+        }
+        let count = self.count;
+        self.known.retain(|_, k| k.seen == count);
+        ids
+    }
+
+    fn read_process(&mut self, pid: u32, look: Look, now: f64) -> Option<Id> {
+        let raw = self.reader.of(pid, "stat").ok()?;
+        let s = read::stat(raw)?;
+        if s.dead() {
+            return None;
+        }
+        let id = Id { pid, start: s.start };
+        let comm = String::from_utf8_lossy(s.comm);
+        let started = s.start as f64 / self.tick;
+        // A process that becomes another program keeps its id.
+        let same = self.known.get(&id).is_some_and(|k| k.comm == comm);
+        let settled = now - started > SETTLING;
+        let (comm, ticks, threads, ppid, kernel) = (comm.into_owned(), s.ticks, s.threads, s.ppid, s.kernel);
+        if !same || !settled {
+            self.meet(id, comm, kernel, ticks, now, started);
+        }
+        let tick = self.tick;
+        let k = self.known.get_mut(&id)?;
+        k.ppid = ppid;
+        let span = now - k.ticks_at;
+        if span > 0.0 {
+            k.usage.cpu = (ticks.saturating_sub(k.ticks) as f64 / tick / span * 100.0) as f32;
+            (k.ticks, k.ticks_at) = (ticks, now);
+        }
+        k.usage.cpu_time = ticks as f64 / tick;
+        k.usage.threads = threads;
+        if kernel {
+            return Some(id);
+        }
+        if look.memory || k.uid.is_none() {
+            let st = self.reader.of(pid, "status").map(read::status).unwrap_or_default();
+            k.uid = st.uid.or(k.uid);
+            k.usage.wakeups = match k.switches {
+                Some((before, at)) if now > at => Some((st.switches.saturating_sub(before) as f64 / (now - at)) as f32),
+                _ => None,
+            };
+            k.switches = look.memory.then_some((st.switches, now));
+            k.usage.memory = Some(st.anon);
+            k.usage.swap = Some(st.swap);
+        } else {
+            k.switches = None;
+        }
+        if look.disk {
+            let io = self.reader.of(pid, "io").ok().and_then(read::io);
+            (k.usage.read, k.usage.written) = (io.map(|v| v.0), io.map(|v| v.1));
+        }
+        if !look.gpu {
+            (k.usage.gpu, k.usage.gpu_memory) = (None, None);
+        }
+        Some(id)
+    }
+
+    /// Who a process is: read once, and again while it may still change.
+    fn meet(&mut self, id: Id, comm: String, kernel: bool, ticks: u64, now: f64, started: f64) {
+        let argv = if kernel { Vec::new() } else { self.reader.of(id.pid, "cmdline").map(names::words).unwrap_or_default() };
+        let unit = if kernel {
+            Unit::default()
+        } else {
+            self.reader.of(id.pid, "cgroup").ok().and_then(|raw| std::str::from_utf8(raw).ok()).map(unit).unwrap_or_default()
+        };
+        let exe = argv.first().map_or("", |a| names::base(a));
+        let icon = if names::is_guest(exe) {
+            Some("virt-manager".into())
+        } else {
+            names::known(exe).map(|(_, icon)| icon).filter(|i| !i.is_empty()).map(Arc::from)
+        };
+        let name: Arc<str> = names::pretty(&comm, &argv).into();
+        let (wrapper, shell) = (names::is_wrapper(&comm, &argv), names::is_shell(&comm, &argv));
+        if let Some(k) = self.known.get_mut(&id) {
+            (k.comm, k.name, k.icon, k.wrapper, k.shell, k.unit) = (comm, name, icon, wrapper, shell, unit);
+            // Another program may be another user's.
+            k.uid = None;
+            return;
+        }
+        // Since the last reading all of its time is new.
+        let new = self.machine.last().is_some_and(|last| started >= last);
+        let (ticks, ticks_at) = if new { (0, started.min(now - 0.01)) } else { (ticks, now) };
+        self.known.insert(
+            id,
+            Known {
+                comm,
+                name,
+                icon,
+                wrapper,
+                shell,
+                unit,
+                uid: None,
+                kernel,
+                ticks,
+                ticks_at,
+                switches: None,
+                cards: None,
+                usage: Usage::default(),
+                ppid: 0,
+                seen: 0,
+            },
+        );
+    }
+
+    /// The graphics card's share of each process of this user: of the others
+    /// nothing can be read.
+    fn read_cards(&mut self, ids: &[Id], now: f64) {
+        let turn = self.count as u32 % CARD_TURNS;
+        let mut clients = HashSet::new();
+        for id in ids {
+            let Some(k) = self.known.get_mut(id) else { continue };
+            if k.kernel || k.uid != Some(self.me) {
+                (k.usage.gpu, k.usage.gpu_memory) = (None, None);
+                continue;
+            }
+            if k.cards.is_none() || id.pid % CARD_TURNS == turn {
+                k.cards = cards(id.pid);
+            }
+            // Its own, and still not readable: it may not be dumped.
+            let Some(cards) = &k.cards else {
+                (k.usage.gpu, k.usage.gpu_memory) = (None, None);
+                continue;
+            };
+            let (mut busy, mut memory, mut paired) = (0.0f64, 0, cards.is_empty());
+            for fd in cards {
+                let Some(d) = self.reader.of(id.pid, &format!("fdinfo/{fd}")).ok().and_then(read::drm) else { continue };
+                // One client may be open in many descriptors, and in many processes.
+                if !clients.insert(d.client) {
+                    paired = true;
+                    continue;
+                }
+                memory += d.memory;
+                let mut most = 0.0f64;
+                for (engine, ns) in d.engines {
+                    let before = self.engines.insert((id.pid, d.client, engine), (ns, now));
+                    if let Some((was, at)) = before
+                        && now > at
+                    {
+                        paired = true;
+                        most = most.max(ns.saturating_sub(was) as f64 / ((now - at) * 1e9));
+                    }
+                }
+                busy += most;
+            }
+            k.usage.gpu = paired.then_some((busy * 100.0).min(100.0) as f32);
+            k.usage.gpu_memory = Some(memory);
+        }
+        self.engines.retain(|_, (_, at)| *at == now);
+    }
+
+    fn user(&mut self, uid: Option<u32>) -> Arc<str> {
+        let Some(uid) = uid else { return "—".into() };
+        self.users.entry(uid).or_insert_with(|| user_name(uid).map_or_else(|| uid.to_string().into(), Into::into)).clone()
+    }
+
+    fn gather(&mut self, ids: Vec<Id>) -> (Vec<Process>, Vec<Group>) {
+        let nodes: Vec<Node<'_>> = ids
+            .iter()
+            .map(|id| {
+                let k = &self.known[id];
+                Node { id: *id, ppid: k.ppid, comm: &k.comm, kernel: k.kernel, mine: k.uid == Some(self.me) }
+            })
+            .collect();
+        let forest = group::plant(&nodes);
+        let at: HashMap<u32, usize> = nodes.iter().enumerate().map(|(i, n)| (n.id.pid, i)).collect();
+        let job: Vec<bool> = nodes
+            .iter()
+            .map(|n| {
+                let parent = at.get(&n.ppid).map(|i| &nodes[*i]);
+                group::is_job(parent, parent.and_then(|p| at.get(&p.ppid)).map(|i| &nodes[*i]))
+            })
+            .collect();
+        drop(nodes);
+
+        // The trees, each with its processes.
+        let mut trees: HashMap<Option<usize>, Vec<usize>> = HashMap::new();
+        for (i, id) in ids.iter().enumerate() {
+            let root = forest.root.get(&id.pid).and_then(|r| at.get(r)).copied();
+            trees.entry(root).or_default().push(i);
+        }
+        let mut order: Vec<(Option<usize>, Vec<usize>)> = trees.into_iter().collect();
+        order.sort_unstable_by_key(|(root, _)| *root);
+
+        let mut processes: Vec<Option<Process>> = vec![None; ids.len()];
+        let mut groups: Vec<Group> = Vec::new();
+        let mut by_name: HashMap<Arc<str>, usize> = HashMap::new();
+        for (root, members) in order {
+            let main = root.unwrap_or(members[0]);
+            let (name, icon, kind) = match root {
+                None => ("Kernel".into(), None, GroupKind::Kernel),
+                Some(root) => self.describe(&ids, root, &members, &forest, job[root]),
+            };
+            let guard = match root {
+                None => Guard::Kernel,
+                Some(root) => self.guard(ids[root], &forest),
+            };
+            let place = *by_name.entry(name.clone()).or_insert_with(|| {
+                groups.push(Group {
+                    name,
+                    icon: None,
+                    kind,
+                    main: ids[main],
+                    user: "".into(),
+                    usage: Usage::default(),
+                    guard: guard.clone(),
+                    roots: Vec::new(),
+                    members: Vec::new(),
+                });
+                groups.len() - 1
+            });
+            for i in members {
+                let k = &self.known[&ids[i]];
+                let (uid, name, mut usage, kernel) = (k.uid, k.name.clone(), k.usage, k.kernel);
+                usage.memory = sum(usage.memory, usage.gpu_memory);
+                let own = if kernel { Guard::Kernel } else { self.guard(ids[i], &forest) };
+                // The app decides for all of it.
+                let own = if own.is_free() && !guard.is_free() { guard.clone() } else { own };
+                let user = if kernel { self.user(Some(0)) } else { self.user(uid) };
+                processes[i] =
+                    Some(Process { id: ids[i], name, user, mine: uid == Some(self.me), usage, guard: own, group: place });
+                groups[place].members.push(i);
+                groups[place].usage += usage;
+            }
+            let g = &mut groups[place];
+            g.icon = g.icon.take().or(icon);
+            // The part that may quit speaks for the app.
+            if guard.is_free() && !g.guard.is_free() {
+                (g.guard, g.main, g.kind) = (Guard::Free, ids[main], kind);
+            }
+            if root.is_some() {
+                g.roots.push((ids[main], guard));
+            }
+            let main = at[&g.main.pid];
+            g.user = processes[main].as_ref().map_or_else(|| "—".into(), |p| p.user.clone());
+        }
+        (processes.into_iter().flatten().collect(), groups)
+    }
+
+    /// An app's name, its icon and what kind of thing it is.
+    fn describe(
+        &self,
+        ids: &[Id],
+        root: usize,
+        members: &[usize],
+        forest: &group::Forest,
+        job: bool,
+    ) -> (Arc<str>, Option<Arc<str>>, GroupKind) {
+        let r = &self.known[&ids[root]];
+        let pid = ids[root].pid;
+        let app_unit = r.unit.name.starts_with("app-");
+        let kind = if forest.launchers.contains(&pid) {
+            GroupKind::Session
+        } else if job {
+            GroupKind::Job
+        } else if names::TERMINALS.contains(&r.comm.as_str()) {
+            GroupKind::Terminal
+        } else if r.unit.system
+            || (r.unit.name.ends_with(".service") && !app_unit && !r.unit.name.starts_with("wayland-wm"))
+        {
+            GroupKind::Service
+        } else {
+            GroupKind::App
+        };
+        // The app it was opened as knows its name best.
+        if matches!(kind, GroupKind::App | GroupKind::Terminal)
+            && let Some(app) = names::app_of_unit(&r.unit.name)
+            && names::known(&app).is_none()
+            && let Some(name) = crate::icons::app_name(&app)
+        {
+            return (name.into(), Some(app.into()), kind);
+        }
+        if r.comm == "systemd" {
+            return (if pid == 1 { "systemd" } else { "User Services" }.into(), None, kind);
+        }
+        if forest.compositor != Some(pid) && matches!(r.comm.as_str(), "lume-comp" | "Hyprland") {
+            return (format!("{} (nested)", r.name).into(), None, kind);
+        }
+        // A service that is a script goes by its unit, not by what it waits on.
+        if kind == GroupKind::Service && r.shell {
+            let unit = r.unit.name.rsplit_once('.').map_or(r.unit.name.as_str(), |(n, _)| n);
+            return (unit.split('@').next().unwrap_or(unit).into(), r.icon.clone(), kind);
+        }
+        let heavy = if r.wrapper {
+            let weight = |k: &Known| (k.usage.memory.unwrap_or(0), k.usage.cpu_time as u64);
+            members.iter().map(|i| &self.known[&ids[*i]]).filter(|k| !k.wrapper).max_by_key(|k| weight(k))
+        } else {
+            None
+        };
+        let named = heavy.unwrap_or(r);
+        (names::plain(&named.name).into(), named.icon.clone(), kind)
+    }
+
+    fn guard(&self, id: Id, forest: &group::Forest) -> Guard {
+        let k = &self.known[&id];
+        if k.kernel {
+            return Guard::Kernel;
+        }
+        if forest.launchers.contains(&id.pid) || names::is_session_comm(&k.comm) || names::is_session_unit(&k.unit.name) {
+            return Guard::Session;
+        }
+        match k.uid {
+            Some(uid) if uid == self.me => Guard::Free,
+            Some(uid) => Guard::Foreign(self.users.get(&uid).cloned().unwrap_or_else(|| {
+                user_name(uid).map_or_else(|| "another user".into(), Into::into)
+            })),
+            None => Guard::Foreign("another user".into()),
+        }
+    }
+}
+
+fn unit(cgroup: &str) -> Unit {
+    let path = cgroup.lines().last().and_then(|l| l.split_once("::")).map_or("", |(_, p)| p);
+    Unit { name: path.rsplit('/').next().unwrap_or("").to_string(), system: path.starts_with("/system.slice/") }
+}
+
+/// The descriptors of `pid` open on a graphics card.
+fn cards(pid: u32) -> Option<Vec<u32>> {
+    let dir = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    let card = |e: &std::fs::DirEntry| std::fs::read_link(e.path()).is_ok_and(|to| to.starts_with("/dev/dri"));
+    Some(dir.flatten().filter(card).filter_map(|e| e.file_name().to_str()?.parse().ok()).collect())
+}
+
+fn uptime() -> f64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+    t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
+}
+
+fn user_name(uid: u32) -> Option<String> {
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = [0 as libc::c_char; 4096];
+    let mut found = std::ptr::null_mut();
+    // SAFETY: the entry's strings live in `buf`, read before it goes.
+    unsafe {
+        if libc::getpwuid_r(uid, entry.as_mut_ptr(), buf.as_mut_ptr(), buf.len(), &mut found) != 0 || found.is_null() {
+            return None;
+        }
+        Some(std::ffi::CStr::from_ptr((*found).pw_name).to_string_lossy().into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: Look = Look { processes: true, memory: true, gpu: true, disk: true, network: true };
+
+    #[test]
+    fn what_is_not_known_stays_unknown_in_a_sum() {
+        let mut all = Usage { cpu: 1.0, memory: Some(5), ..Default::default() };
+        all += Usage { cpu: 2.0, memory: None, gpu: Some(70.0), ..Default::default() };
+        all += Usage { gpu: Some(60.0), ..Default::default() };
+        assert_eq!((all.cpu, all.memory, all.gpu, all.read), (3.0, Some(5), Some(100.0), None));
+    }
+
+    #[test]
+    fn a_unit_is_the_last_part_of_the_path() {
+        assert_eq!(unit("0::/system.slice/docker.service\n"), Unit { name: "docker.service".into(), system: true });
+        assert_eq!(unit("0::/user.slice/x/app.slice/app-a-1.scope\n").name, "app-a-1.scope");
+        assert_eq!(unit(""), Unit::default());
+    }
+
+    #[test]
+    fn this_machine_s_processes_add_up() {
+        let mut s = Sampler::new();
+        s.sample(ALL);
+        // Work for this process to be seen at.
+        let until = Instant::now() + Duration::from_millis(120);
+        let mut n = 0u64;
+        while Instant::now() < until {
+            n = std::hint::black_box(n + 1);
+        }
+        let out = s.sample(ALL);
+        let pid = std::process::id();
+        let me = out.processes.iter().find(|p| p.id.pid == pid).expect("this process");
+        assert!(me.mine && me.usage.cpu > 20.0, "{:?}", me.usage);
+        assert!(me.usage.memory.unwrap() > 0 && me.usage.threads > 0);
+        assert!(me.usage.written.is_some() && me.usage.wakeups.is_some());
+        let g = &out.groups[me.group];
+        assert!(g.members.iter().any(|i| out.processes[*i].id == me.id));
+        // Every process is in one app, and every app has a root or is the kernel.
+        assert_eq!(out.groups.iter().map(|g| g.members.len()).sum::<usize>(), out.processes.len());
+        assert!(out.groups.iter().all(|g| !g.roots.is_empty() || g.guard == Guard::Kernel));
+        let names: HashSet<_> = out.groups.iter().map(|g| &g.name).collect();
+        assert_eq!(names.len(), out.groups.len(), "a name is one row");
+        assert!(out.system.memory.total > 0 && !out.system.cores.is_empty());
+    }
+
+    #[test]
+    fn a_column_nobody_sees_is_not_read() {
+        let mut s = Sampler::new();
+        s.sample(Look { processes: true, ..Default::default() });
+        let out = s.sample(Look { processes: true, ..Default::default() });
+        assert!(out.processes.iter().all(|p| p.usage.wakeups.is_none() && p.usage.read.is_none() && p.usage.gpu.is_none()));
+        let out = s.sample(Look { network: true, ..Default::default() });
+        assert!(out.processes.is_empty() && out.groups.is_empty());
+    }
+
+    #[test]
+    fn paused_it_reads_nothing_and_it_ends_with_its_handle() {
+        let (tx, rx) = channel();
+        let handle = start(Look::default(), true, move |s| tx.send(s).is_ok()).unwrap();
+        handle.now();
+        assert!(rx.recv_timeout(Duration::from_millis(700)).is_err());
+        handle.pause(false);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        drop(handle);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).err(), Some(RecvTimeoutError::Disconnected));
+    }
+}
