@@ -1274,11 +1274,15 @@ impl Daemon {
         let now = self.now();
         let serials: Vec<String> = self.devs.keys().cloned().collect();
         for s in serials {
-            let outs = match self.devs.get_mut(&s).and_then(|d| d.ctl.as_mut()) {
-                Some(c) => c.leave(now),
+            let (visited, outs) = match self.devs.get_mut(&s).and_then(|d| d.ctl.as_mut()) {
+                Some(c) => (c.visiting(), c.leave(now)),
                 None => continue,
             };
-            self.apply(&s, outs).await;
+            if visited {
+                self.visit_ended(&s, outs).await;
+            } else {
+                self.apply(&s, outs).await;
+            }
         }
         if !self.devs.is_empty() {
             self.comp_retry = Some(Instant::now() + COMP_RETRY);
@@ -2834,6 +2838,27 @@ mod tests {
         d.net_event(net::Event::Down { peer: "s22".into(), id: 1 }).await;
         settle(&mut d).await;
         assert!(matches!(d.devs["RXCT"].via, Via::Wifi { id: 2, .. }));
+    }
+
+    /// The compositor went in the middle of a visit: the phone hears that it
+    /// is over (its arrow goes), not only that the button is up.
+    #[tokio::test]
+    async fn a_visit_ends_on_the_phone_too_when_the_compositor_goes() {
+        let (mut d, _path, mut rx) = unit_daemon("compgone", PHONE);
+        let mut phone = phone_up(&mut d, 1, Inject::Touch).await;
+        let Some(Internal::Size { serial, size, speed }) = rx.recv().await else { panic!() };
+        d.size_known(&serial, size, speed).await;
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        d.comp = Some((1, ours.into_split().1));
+        d.from_comp(FromComp::Enter { link: 1, frac: 0.5 }).await;
+        d.from_comp(FromComp::Button { code: 0x110, pressed: true }).await;
+        d.comp_closed().await;
+        let mut heard = Vec::new();
+        while let Ok(m) = phone.try_recv() {
+            heard.push(m);
+        }
+        assert_eq!(heard.last(), Some(&ToDevice::Leave), "{heard:?}");
+        assert!(matches!(heard[heard.len() - 2], ToDevice::Pointer { buttons: 0, .. }), "{heard:?}");
     }
 
     /// With Shizuku there, the phone gets the same mouse as over the cable.
