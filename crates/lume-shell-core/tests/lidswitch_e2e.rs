@@ -119,6 +119,11 @@ async fn lid_closes_and_opens_with_an_external_lit() {
         std::env::set_var("XDG_RUNTIME_DIR", t.join("run"));
         std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", "sig");
         std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", &addr);
+        // Of the session of whoever runs it, nothing: its lume-comp comes before the fake Hyprland,
+        // and closing the lid here would turn its panel off.
+        std::env::set_var("DBUS_SESSION_BUS_ADDRESS", &addr);
+        std::env::remove_var("LUME_COMP_SOCK");
+        std::env::remove_var("WAYLAND_DISPLAY");
         std::env::set_var("PATH", format!("{}:{}", t.join("bin").display(), std::env::var("PATH").unwrap_or_default()));
     }
 
