@@ -527,7 +527,7 @@ async fn what_a_menu_holds_back_has_an_end_only_while_the_menu_is_there() {
                     a_picture();
                     assert!(dispatch_request(a_look(), &shared).await.ok);
                 } else {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    shared.lock().await.guard(Actor::Agent).a_while_later();
                 }
                 let reply = dispatch_request(act(vec![step.clone()]), &shared).await;
                 assert!(!reply.ok, "{name}");

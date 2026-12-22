@@ -121,10 +121,15 @@ impl TurnGuard {
         self.record(LastBatch { intent: Vec::new(), screen: 0, error: Some("failed".into()) });
     }
 
-    /// As if the last one had been this moment, for a test that must not go by how fast it runs.
+    /// What comes next is of the same answer of the model, or of a later one: no test goes by how fast it runs.
     #[cfg(test)]
     pub(crate) fn at_once_again(&mut self) {
-        self.last_down = self.last_down.map(|(_, looks)| (Instant::now(), looks));
+        self.last_down = self.last_down.map(|(_, looks)| (Instant::now() + Duration::from_secs(600), looks));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn a_while_later(&mut self) {
+        self.last_down = self.last_down.map(|(_, looks)| (Instant::now().checked_sub(Duration::from_secs(5)).unwrap(), looks));
     }
 
     /// Refuses the batch when it would repeat the previous one on an unchanged screen.
@@ -197,13 +202,15 @@ impl TurnGuard {
     /// Nothing of a batch went out for what the user has open. Several calls in one answer of the model are one try, for
     /// it knows no more at the last than at the first: the next counts after a look (`looks`) or a while. `menu`: that
     /// was in the way.
-    fn turn_down(&mut self, looks: u64, menu: bool) {
+    ///
+    /// `asked`: when it came in. What the Dive itself takes for a batch, on a busy machine, is no thinking of the model.
+    fn turn_down(&mut self, looks: u64, menu: bool, asked: Instant) {
         /// So long takes no model from one answer to the next.
-        const AGAIN: Duration = if cfg!(test) { Duration::from_millis(150) } else { Duration::from_secs(1) };
-        if self.last_down.is_none_or(|(at, seen)| seen != looks || at.elapsed() >= AGAIN) {
+        const AGAIN: Duration = Duration::from_secs(1);
+        if self.last_down.is_none_or(|(at, seen)| seen != looks || asked.saturating_duration_since(at) >= AGAIN) {
             self.turned_down += 1;
-            self.last_down = Some((Instant::now(), looks));
         }
+        self.last_down = Some((Instant::now(), looks));
         self.by_menu = menu;
         self.kept_back();
     }
@@ -2017,6 +2024,7 @@ async fn steps_now(
     actor: Actor,
     mut began: Option<Pinned>,
 ) -> Report {
+    let asked = Instant::now();
     let most = if actor == Actor::Agent { MAX_AGENT_STEPS } else { MAX_STEPS };
     if raw.is_empty() || raw.len() > most {
         return Report::fail(format!("ops must have 1 to {most} steps"));
@@ -2108,7 +2116,7 @@ async fn steps_now(
             st.shows(Some(before.window_id.clone()));
             // Turned down is a try as well: a model that asks for the same for ever has an end here too.
             let (looks, menu) = (st.looks, st.wm_state.popup_window.as_ref().is_some_and(Option::is_some));
-            st.guard(actor).turn_down(looks, menu);
+            st.guard(actor).turn_down(looks, menu, asked);
             drop(st);
             trace::emit("step.held", json!({ "intent": intent, "error": why }));
             return Report { scene: Some(before), ..Report::fail(why) };
@@ -2307,7 +2315,7 @@ async fn steps_now(
         guard.resized += 1;
         guard.kept_back();
     } else if report.held_back() || nothing && (menu || guard.escape == Escape::Going) {
-        guard.turn_down(looks, menu || met);
+        guard.turn_down(looks, menu || met, asked);
     } else if !report.missed_whole() {
         guard.record(LastBatch {
             intent,
@@ -2575,7 +2583,9 @@ async fn run_step(
             let said = |err: String| if clicked && err == FRONT_CHANGED { CLICK_OPENED.into() } else { err };
             let Some(window) = window else {
                 // A menu has the keyboard, or nobody has it: as with a key, the model looks again.
-                let why = held_by_a_menu(&mut *shared.lock().await, want.as_ref().map(|w| w.id.as_str()));
+                // Where a click may have opened a window, `want` names none, and a menu of the one it was in is still its own.
+                let of = after.as_ref().map(|after| after.window.id.as_str()).or(want.as_ref().map(|w| w.id.as_str()));
+                let why = held_by_a_menu(&mut *shared.lock().await, of);
                 return Err(why.unwrap_or(if after.is_some() { FRONT_CHANGED } else { NO_FRONT }).into());
             };
             if want.is_some_and(|want| want.id != window.id) {
@@ -2941,6 +2951,30 @@ pub(crate) mod tests {
         // "Next page" pressed again after the page really changed is legitimate.
         assert!(guard.admit(&click, 3).is_ok());
         assert!(guard.admit(&["keys Return".to_string()], 2).is_ok());
+    }
+
+    /// On a busy machine one call takes seconds. Many of one answer are one try all the same.
+    #[test]
+    fn what_the_dive_itself_takes_is_no_other_try() {
+        let mut guard = TurnGuard::default();
+        let ago = |ms: u64| Instant::now().checked_sub(Duration::from_millis(ms)).unwrap();
+        guard.turn_down(0, true, ago(9_000));
+        for _ in 0..5 {
+            // the one before ended nine seconds ago; this one came in right after, and took all that time
+            guard.last_down = Some((ago(9_000), 0));
+            guard.turn_down(0, true, ago(8_990));
+        }
+        assert_eq!((guard.turned_down, guard.stopped_by_a_menu()), (1, false));
+        // the model took its time, and then it is another one
+        for tries in [2, 3] {
+            guard.last_down = Some((ago(9_000), 0));
+            guard.turn_down(0, true, ago(7_000));
+            assert_eq!(guard.turned_down, tries);
+        }
+        assert!(guard.stopped_by_a_menu());
+        // so it is once it has looked
+        guard.turn_down(1, true, Instant::now());
+        assert_eq!(guard.turned_down, 4);
     }
 
     #[test]

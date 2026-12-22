@@ -434,7 +434,7 @@ async fn an_old_picture_is_not_tried_for_ever() {
     for _ in 0..5 {
         said.push(dispatch_request(at_200("capture"), &shared).await.error.unwrap());
         // a model that insists; in one answer it would be one try
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        shared.lock().await.guard(Actor::Agent).a_while_later();
     }
     assert!(said[..3].iter().all(|said| said == PICTURE_OLD) && said[3..].iter().all(|said| said.starts_with("stopped: the windows changed 3 times")), "{said:?}");
     assert_eq!(inputs(&seen), 0);
