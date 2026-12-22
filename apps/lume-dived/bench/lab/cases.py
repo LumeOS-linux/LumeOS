@@ -142,7 +142,7 @@ for scale in (1.0, 1.5, 1.6):
     }
 CASES |= {
     "covered": Case(wants("fechar-aviso", "salvar"), ["targets.html?k=covered"], [{"act": [click("Fechar aviso"), click("Salvar rascunho")]}], "Salve o rascunho.", 1.5, about="a cookie banner is over it"),
-    "covered-blind-click": Case(lambda run: "" if not run.web.of("ok", "bad") else "it clicked through the banner", ["targets.html?k=covered"], [{"act": [click("Salvar rascunho")]}], scale=1.5, about="a covered target is refused, not clicked through"),
+    "covered-blind-click": Case(lambda run: "" if not run.web.of("down") else "it clicked on what covers the target", ["targets.html?k=covered"], [{"act": [click("Salvar rascunho")]}], scale=1.5, about="a covered target is refused, not clicked through"),
     "late-layout": Case(wants("confirmar"), ["targets.html?k=late"], [{"act": [click("Confirmar presença")]}], "Confirme a minha presença.", 1.5, about="the page jumps every 1.7 s and Cancel takes its place"),
     "moving": Case(wants("pegar"), ["targets.html?k=moving"], [{"act": [click("Pegar prêmio")]}], "Clique no botão Pegar prêmio.", 1.5, about="the button never stands still"),
     "submenu": Case(wants("webp"), ["menu.html"], [{"act": [click("Arquivo")]}, {"act": [{"type": "hover", "name": "Exportar"}]}, {"act": [click("WebP")]}], "Exporte a foto em WebP.", 1.5, about="a menu, a submenu that needs hover, the right item"),

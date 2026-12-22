@@ -1,6 +1,6 @@
 <!doctype html><meta charset=utf-8><title>Página</title><style>body{font:16px sans-serif;margin:24px}button,input{font:inherit;padding:6px 12px;margin:4px}</style><script src=/_lab.js></script><div id=b></div><script>
 // Small pages that need one idea each: /page.html?p=<name>
-const dismiss = () => { d.style.display = 'none'; out.innerHTML = '<button data-ok=baixar>Baixar relatório</button>' };
+const dismiss = () => { d.style.display = 'none'; out.innerHTML = '<button data-ok=baixar onclick="out.textContent=\'Relatório baixado.\'">Baixar relatório</button>' };
 const say = t => out.textContent = t;
 const pages = {
   receita: ['Receita de bolo', '<h1>Bolo de fubá</h1><p>Três ovos, duas xícaras de fubá.</p>'],
