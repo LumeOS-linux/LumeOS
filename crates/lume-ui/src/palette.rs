@@ -586,9 +586,12 @@ pub struct PopupGlass {
     pub fg: Color,
     pub fg_subtle: Color,
     /// Secondary text on a bubble (a Control Center tile, the player,
-    /// Display and Sound): the bubble lightens the dark glass under it, so
-    /// white at 0.76 there for 4.5:1, measured at 4.2:1 at 0.70 (R-F70, VM at
-    /// 1.6 on 22/12). The light tone's is its `fg_subtle`.
+    /// Display and Sound, the Wi-Fi's current network): the bubble lightens
+    /// the dark glass under it, most at its top (white 0.17), so white at 0.82
+    /// there for 4.5:1 over the dark glass at its brightest (lume-comp's
+    /// ceiling, [`GLASS_DARK_Y`]); 0.70 read at 4.2:1 in the VM at 1.6 and
+    /// 0.76 at 4.3:1 at the top (R-F70b, 22/12). The light tone's is its
+    /// `fg_subtle`.
     pub fg_on_bubble: Color,
     /// A light ring one physical pixel wide just inside the card's edge.
     pub rim: Color,
@@ -644,7 +647,7 @@ impl PopupGlass {
             card: c(gray(246, opacity), gray(34, opacity)),
             fg: c(black(0.86), white(0.92)),
             fg_subtle: c(black(0.60), white(0.70)),
-            fg_on_bubble: c(black(0.60), white(0.76)),
+            fg_on_bubble: c(black(0.60), white(0.82)),
             rim: c(white(0.34), white(0.16)),
             wire: c(outside(0.08), outside(0.30)),
             contact: [
@@ -852,7 +855,12 @@ impl PopupGlass {
     /// `accent` as the colour of text on this material ([`accent_text`]),
     /// at its tone.
     pub fn accent_text(&self, accent: Color) -> Color {
-        mix(accent_text(accent, false), accent_text(accent, true), self.tone)
+        // At rest only one side has weight: the other is not worked out.
+        match self.tone {
+            t if t <= 0.0 => accent_text(accent, false),
+            t if t >= 1.0 => accent_text(accent, true),
+            t => mix(accent_text(accent, false), accent_text(accent, true), t),
+        }
     }
 
     /// A disc lit in `color` (the accent, or Always Active's orange): its
@@ -898,7 +906,10 @@ pub const GLASS_LIGHT_Y: f64 = 0.512;
 /// #3E86BE gives #4F97D0 and #1F6BA1.
 pub fn accent_text(accent: Color, dark: bool) -> Color {
     let [l, a, b] = oklab(accent);
-    let (chroma, hue) = (a.hypot(b), b.atan2(a));
+    // A gray's chroma is only the matrices' rounding: none, or it would tint
+    // what it gives by a step (#919190 for #808080).
+    let chroma = a.hypot(b);
+    let (chroma, hue) = if chroma < 1e-6 { (0.0, 0.0) } else { (chroma, b.atan2(a)) };
     // As drawn: in 8 bits, which may take it under by a hair.
     let reads = |rgb: [f64; 3]| {
         let y = luminance(rgb.map(|x| decode((encode(x) * 255.0).round() / 255.0)));
@@ -915,7 +926,8 @@ pub fn accent_text(accent: Color, dark: bool) -> Color {
     let mut target = bound;
     if !reads(in_gamut(target, chroma, hue)) {
         let (mut near, mut far) = (bound, if dark { 1.0 } else { 0.0 });
-        for _ in 0..40 {
+        // 20 halvings are far finer than the 8 bits it is drawn in.
+        for _ in 0..20 {
             let mid = (near + far) / 2.0;
             if reads(in_gamut(mid, chroma, hue)) { far = mid } else { near = mid }
         }
@@ -934,7 +946,8 @@ fn in_gamut(l: f64, chroma: f64, hue: f64) -> [f64; 3] {
     let mut c = chroma;
     if !fits(at(c)) {
         let (mut lo, mut hi) = (0.0, chroma);
-        for _ in 0..40 {
+        // 20 halvings are far finer than the 8 bits it is drawn in.
+        for _ in 0..20 {
             let mid = (lo + hi) / 2.0;
             if fits(at(mid)) { lo = mid } else { hi = mid }
         }
@@ -1120,6 +1133,29 @@ mod popup_material {
         assert_eq!(look.card.frame.inner, Color { a: 0.34, ..Color::WHITE });
     }
 
+    /// Secondary text on a bubble reads at 4.5:1 on the dark glass at its
+    /// brightest (lume-comp's ceiling), wherever it sits on the bubble: its
+    /// top, its middle, its bottom (R-F70b M1).
+    #[test]
+    fn secondary_text_on_a_bubble_reads_over_the_brightest_dark_glass() {
+        let g = PopupGlass::new(0.335, 1.0);
+        let lin = |v: f32| decode(f64::from(v));
+        let srgb = |y: f64| encode(y) as f32;
+        let over = |top: Color, under: f32| top.a * top.r + (1.0 - top.a) * under;
+        let glass = srgb(GLASS_DARK_Y);
+        let text = g.fg_on_bubble;
+        for (i, fill) in g.bubble.fill.iter().enumerate() {
+            let bubble = over(*fill, glass);
+            let ink = over(text, bubble);
+            let ratio = (lin(ink) + 0.05) / (lin(bubble) + 0.05);
+            assert!(ratio >= 4.5, "fill {i}: {ratio}");
+        }
+        // The plain secondary text there would not.
+        let bubble = over(g.bubble.fill[0], glass);
+        let ratio = (lin(over(g.fg_subtle, bubble)) + 0.05) / (lin(bubble) + 0.05);
+        assert!(ratio < 4.5, "{ratio}");
+    }
+
     #[test]
     fn the_dark_tone_is_white_on_a_34_card() {
         let p = Palette::new_with_blur(false, accent(), 1.0, true).with_popup_material(Some(0.335));
@@ -1130,7 +1166,7 @@ mod popup_material {
         assert_eq!(look.fg, Color { a: 0.92, ..Color::WHITE });
         assert_eq!(look.fg_subtle, Color { a: 0.70, ..Color::WHITE });
         // Stronger on a bubble, which lightens the glass under it.
-        assert_eq!(look.subtle_on_bubble(), Color { a: 0.76, ..Color::WHITE });
+        assert_eq!(look.subtle_on_bubble(), Color { a: 0.82, ..Color::WHITE });
         assert_eq!(g.bubble.fill[0], Color { a: 0.17, ..Color::WHITE });
         assert_eq!(g.bubble.fill[2], Color { a: 0.09, ..Color::WHITE });
         // The CSS's 0.30 wire is too dark for lume-comp: it stays a shadow.
@@ -1211,7 +1247,7 @@ mod popup_material {
                 // The bytes it is drawn with.
                 let q = |v: f32| f32::from((v * 255.0).round() as u8) / 255.0;
                 let drawn = Color::from_rgb(q(t.r), q(t.g), q(t.b));
-                assert!(contrast(drawn, dark) >= 2.99, "#{hex:06X} dark={dark}: {}", contrast(drawn, dark));
+                assert!(contrast(drawn, dark) >= ACCENT_TEXT_CONTRAST, "#{hex:06X} dark={dark}: {}", contrast(drawn, dark));
                 let (h0, h1) = (oklab(c), oklab(t));
                 if h0[1].hypot(h0[2]) > 0.05 && h1[1].hypot(h1[2]) > 0.05 {
                     let turn = (h0[2].atan2(h0[1]) - h1[2].atan2(h1[1])).abs();

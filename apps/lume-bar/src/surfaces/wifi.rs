@@ -628,7 +628,8 @@ fn network_row<'a>(
         text(sub)
             .size(lume_ui::text::px(11.0))
             .wrapping(Wrapping::None)
-            .class(cosmic::style::Text::Color(look.fg_subtle))
+            // The current network sits on a bubble on the glass (R-F70b M2).
+            .class(cosmic::style::Text::Color(if ap.in_use { look.subtle_on_bubble() } else { look.fg_subtle }))
             .into(),
     ];
     let ssid_label = container(widget::column::with_children(label_lines).spacing(1))
