@@ -441,6 +441,24 @@ pub fn exceptions(stored: Option<&Value>) -> Vec<Exception> {
         .collect()
 }
 
+/// The apps whose sidebar is glass in lume-comp, by their opacity exception:
+/// its class and what the Settings call it.
+pub const SIDEBARS: [(&str, &str); 2] =
+    [("org.lumeos.Files", "Files sidebar"), ("org.lumeos.Settings", "Settings sidebar")];
+
+/// How opaque the sidebar of `class` is, focused and not: its exception, else
+/// what the stored `hypr_decorations` say of every window.
+pub fn sidebar_opacity(list: &[Exception], stored: &Map<String, Value>, class: &str) -> (f64, f64) {
+    let (active, inactive) = match list.iter().find(|e| e.class == class) {
+        Some(e) => (e.active, e.inactive),
+        None => {
+            let every = |key: &str| stored.get(key).and_then(Value::as_f64).unwrap_or(1.0);
+            (every("activeOpacity"), every("inactiveOpacity"))
+        }
+    };
+    (clamp_opacity(active), clamp_opacity(inactive))
+}
+
 pub fn exceptions_value(list: &[Exception]) -> Value {
     Value::Array(list.iter().map(|e| json!({ "class": e.class, "active": e.active, "inactive": e.inactive })).collect())
 }
@@ -483,6 +501,16 @@ pub fn open_classes(json: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sidebar_is_as_opaque_as_its_exception_says() {
+        let mut every = Map::new();
+        every.insert("activeOpacity".into(), json!(0.9));
+        let list = [Exception { class: "org.lumeos.Files".into(), active: 0.7, inactive: 0.2 }];
+        assert_eq!(sidebar_opacity(&list, &every, "org.lumeos.Files"), (0.7, 0.5));
+        assert_eq!(sidebar_opacity(&list, &every, "org.lumeos.Settings"), (0.9, 1.0));
+        assert_eq!(sidebar_opacity(&[], &Map::new(), "org.lumeos.Files"), (1.0, 1.0));
+    }
 
     #[test]
     fn one_eval_with_dark_shadow() {

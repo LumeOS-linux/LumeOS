@@ -93,6 +93,7 @@ impl PlatformSpecific {
             self.wayland
                 .motions
                 .retain(|id, motions| keep(*id) || motions.outlive_window());
+            self.wayland.panes.retain(&keep);
             self.wayland.retain_subsurfaces(keep);
         }
     }
@@ -174,6 +175,32 @@ impl PlatformSpecific {
     #[cfg(wayland_platform)]
     pub(crate) fn window_closed(&mut self, id: window::Id) {
         wayland::motion::window_closed(&mut self.wayland.motions, id);
+    }
+
+    /// lume: the glass of a window ([`wayland::commands::glass`]), for the
+    /// commit about to be made. Returns `true` if it has to wait for another
+    /// frame.
+    #[cfg(wayland_platform)]
+    pub(crate) fn glass_before_commit(
+        &mut self,
+        id: window::Id,
+        window: &dyn winit::window::Window,
+    ) -> bool {
+        let wants = wayland::commands::glass::glass(id);
+        if wants.is_none() && !self.wayland.panes.contains(id) {
+            return false;
+        }
+        let Some(surface) =
+            self.wl_surface(id, window.rwh_06_window_handle())
+        else {
+            return false;
+        };
+        !self.wayland.panes.before_commit(
+            id,
+            &surface,
+            wants.as_ref(),
+            |transparent| window.set_transparent(transparent),
+        )
     }
 
     /// lume: what is to reach the compositor together with the frame about to

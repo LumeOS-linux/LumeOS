@@ -35,7 +35,7 @@ Every writer in LumeOS reads `settings.json` before writing, preserves unknown k
 | `gapsIn` | `integer` | `5` | Inner window gap (`general:gaps_in`) |
 | `gapsOut` | `integer` | `10` | Outer screen gap (`general:gaps_out`) |
 | `rounding` | `integer` | `12` | Window corner radius (`decoration:rounding`) |
-| `opacity_exceptions` | `array` | `[]` | Window classes exempted from inactive opacity dimming |
+| `opacity_exceptions` | `array` | `[]` | Window classes with an opacity of their own (`class`, `active`, `inactive`). In `lume-comp`, how opaque the sidebars of `org.lumeos.Files` and `org.lumeos.Settings` are over the compositor blur (needs `blur_enabled`) |
 | `idle_lock` | `integer` (minutes) | `5` | Inactivity timeout before locking the session (`0` disables) |
 | `idle_dpms` | `integer` (minutes) | `6` | Inactivity timeout before turning displays off (`0` disables) |
 | `idle_suspend_battery` | `integer` (minutes) | `15` | Auto-suspend timeout on battery (`0` disables) |

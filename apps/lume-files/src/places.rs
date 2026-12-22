@@ -437,6 +437,7 @@ pub fn view<'a>(
     locked: bool,
     droppable: bool,
     drop_hover: Option<usize>,
+    focused: bool,
 ) -> Element<'a, Message> {
     let mut column = widget::column::with_capacity(sections.len() * 8).spacing(2);
     let mut first = true;
@@ -496,9 +497,10 @@ pub fn view<'a>(
     )
     .width(width)
     .height(Length::Fill)
-    .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
+    .class(cosmic::style::Container::Custom(Box::new(move |t: &cosmic::Theme| {
         cosmic::iced::widget::container::Style {
-            background: Some(Background::Color(crate::chrome::sidebar_bg(t))),
+            // Over the compositor's blur when it is not solid.
+            background: Some(Background::Color(lume_ui::sidebar::plate(crate::chrome::sidebar_bg(t), focused))),
             ..Default::default()
         }
     })));

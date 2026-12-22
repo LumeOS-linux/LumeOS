@@ -167,7 +167,40 @@ pub fn material_confirmed() -> bool {
 }
 
 fn ask_comp() -> bool {
-    let Some(path) = crate::lights::lume_comp_socket() else { return false };
+    let Some(line) = ask_tones() else { return false };
+    WINDOW_GLASS.store(if has_window_glass(&line) { HAS } else { HAS_NOT }, Ordering::Relaxed);
+    has_material(&line)
+}
+
+static WINDOW_GLASS: AtomicU8 = AtomicU8::new(UNKNOWN);
+
+/// Whether the lume-comp running puts its glass under the region a window of
+/// the shell asks for (`crate::sidebar`), whatever the theme says of windows:
+/// `window_glass` in its answer to `popup_tones`. An older one would leave
+/// what is behind sharp. Asked until it answers, at most every 10 s, then never
+/// again: with another lume-comp comes another session.
+pub fn window_glass_confirmed() -> bool {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if WINDOW_GLASS.load(Ordering::Relaxed) == UNKNOWN {
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_none_or(|at| at.elapsed() >= ASK_AGAIN) {
+            if let Some(line) = ask_tones() {
+                WINDOW_GLASS.store(if has_window_glass(&line) { HAS } else { HAS_NOT }, Ordering::Relaxed);
+            }
+            *last = Some(Instant::now());
+        }
+    }
+    WINDOW_GLASS.load(Ordering::Relaxed) == HAS
+}
+
+fn has_window_glass(answer: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(answer.trim())
+        .is_ok_and(|v| v.get("window_glass").and_then(serde_json::Value::as_bool) == Some(true))
+}
+
+/// lume-comp's answer to `popup_tones`; None: there is none, or it did not.
+fn ask_tones() -> Option<String> {
+    let path = crate::lights::lume_comp_socket()?;
     let answer = || -> std::io::Result<String> {
         let mut stream = UnixStream::connect(&path)?;
         stream.set_read_timeout(Some(ASK_TIMEOUT))?;
@@ -177,7 +210,7 @@ fn ask_comp() -> bool {
         BufReader::new(stream).read_line(&mut line)?;
         Ok(line)
     };
-    answer().is_ok_and(|line| has_material(&line))
+    answer().ok()
 }
 
 /// Whether lume-comp's answer to `popup_tones` says it has the material: an
@@ -194,6 +227,14 @@ mod tests {
     use super::*;
     use crate::palette::TONE_TURN;
     use cosmic::iced::Color;
+
+    #[test]
+    fn only_a_lume_comp_that_says_so_has_glass_for_windows() {
+        assert!(has_window_glass("{\"ok\":true,\"window_glass\":true,\"tones\":[]}\n"));
+        assert!(!has_window_glass(r#"{"ok":true,"tones":[]}"#));
+        assert!(!has_window_glass(r#"{"ok":false,"error":"unknown op"}"#));
+        assert!(!has_window_glass(""));
+    }
 
     #[test]
     fn a_popup_turns_in_the_time_lume_comp_says() {

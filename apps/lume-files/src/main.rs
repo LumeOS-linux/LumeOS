@@ -167,8 +167,11 @@ fn main() -> cosmic::iced::Result {
                 return Ok(());
             }
             cosmic_files::localize::localize();
+            lume_ui::sidebar::init(<App as Application>::APP_ID);
             let settings = lume_ui::settings(
                 Settings::default()
+                    // Opaque all over, but for a glass sidebar (`view`).
+                    .transparent(false)
                     .size_limits(Limits::NONE.min_width(520.0).min_height(320.0))
                     .exit_on_close(false),
             );
@@ -730,6 +733,8 @@ pub enum Message {
     /// The window's state changed (or its size): libcosmic has just set
     /// its framed look back; take it away again once that has landed.
     Reframe,
+    /// A window went into full screen, or not.
+    Fullscreen(window::Id, bool),
     /// Shell theme or UI font scale changed (`lume_ui::theme::subscription`).
     ThemeChanged,
     /// File chooser sheet actions (`--chooser`).
@@ -1587,6 +1592,12 @@ impl App {
                 }
             }
             Message::Reframe => return unframe_later(),
+            Message::Fullscreen(id, on) => {
+                if self.core.main_window_id() == Some(id) {
+                    lume_ui::sidebar::set_fullscreen(on);
+                }
+                return unframe_later();
+            }
             Message::WindowScale(id, scale) => {
                 if self.core.main_window_id() != Some(id) {
                     return Task::none();
@@ -2784,7 +2795,8 @@ impl App {
                 }
             }
             Message::Frame => self.prune(Instant::now()),
-            Message::None | Message::ThemeChanged => {}
+            Message::ThemeChanged => lume_ui::sidebar::reload(),
+            Message::None => {}
         }
         Task::none()
     }
@@ -4346,7 +4358,13 @@ impl App {
     /// The sidebar card's width: a fifth of the window, 180 to 260 (the
     /// Finder's is 214 in a 980 window).
     fn sidebar_w(&self) -> f32 {
-        (self.window_w * 0.22).clamp(180.0, 260.0)
+        let w = (self.window_w * 0.22).clamp(180.0, 260.0);
+        if self.is_glass() { lume_ui::sidebar::whole(w, self.scale) } else { w }
+    }
+
+    /// The sidebar is see-through, over the compositor's blur.
+    fn is_glass(&self) -> bool {
+        self.chooser.is_none() && lume_ui::sidebar::alpha(self.focused) < 1.0
     }
 
     /// Where the content starts: past the floating sidebar and its insets.
@@ -4602,6 +4620,8 @@ impl Application for App {
         core.window.content_container = false;
         // The header is ours (view), libcosmic's is off.
         core.window.show_headerbar = false;
+        // The sidebar's glass is ours (`lume_ui::sidebar`), one per surface.
+        core.set_auto_blur(Default::default());
         let layout = flags.layout;
         let prefs = ViewPrefs::from_settings(&flags.settings);
         follow_icon_theme(&flags.settings);
@@ -4908,6 +4928,11 @@ impl Application for App {
             .height(Length::Fill)
             .class(view::fill(view::content_bg));
         let sidebar_w = self.sidebar_w();
+        if self.chooser.is_none()
+            && let Some(id) = self.core.main_window_id()
+        {
+            lume_ui::sidebar::declare(id, sidebar_w, self.focused);
+        }
         // The Finder's sidebar: full-bleed left column with matching Settings 8 px horizontal gap.
         let sidebar = places::view(
             &self.sections,
@@ -4922,7 +4947,12 @@ impl Application for App {
                 Some(DropHover::Sidebar(i)) => Some(i),
                 _ => None,
             },
+            self.focused,
         );
+        // Under everything, unless what is under the sidebar is the
+        // compositor's glass (the folder has its own ground).
+        let under: fn(&cosmic::Theme) -> cosmic::iced::Color =
+            if self.is_glass() { |_| cosmic::iced::Color::TRANSPARENT } else { view::content_bg };
         let content = widget::container(pane)
             .padding([0.0, 0.0, 0.0, self.content_x()])
             .width(Length::Fill)
@@ -4930,7 +4960,7 @@ impl Application for App {
         let ground = widget::container(widget::Space::new().width(Length::Fill).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
-            .class(view::fill(view::content_bg));
+            .class(view::fill(under));
         let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(5);
         layers.push(ground.into());
         layers.push(float::mute_cursor(content, popup_open));
@@ -5005,7 +5035,7 @@ impl Application for App {
         widget::container(stack)
             .width(Length::Fill)
             .height(Length::Fill)
-            .class(view::fill(view::content_bg))
+            .class(view::fill(under))
             .into()
     }
 
@@ -5031,10 +5061,7 @@ impl Application for App {
             Event::Window(window::Event::Focused) => Some(Message::WindowFocus(window, true)),
             Event::Window(window::Event::Unfocused) => Some(Message::WindowFocus(window, false)),
             Event::Window(window::Event::Rescaled(scale)) => Some(Message::WindowScale(window, scale)),
-            Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Window(
-                event::wayland::WindowEvent::WindowState(_),
-            ))) => Some(Message::Reframe),
-            _ => None,
+            event => lume_ui::sidebar::fullscreen_event(&event).map(|on| Message::Fullscreen(window, on)),
         }));
         for tab in &self.tabs {
             if let Some(active) = tab.search.as_ref().and_then(|s| s.active.as_ref()) {
