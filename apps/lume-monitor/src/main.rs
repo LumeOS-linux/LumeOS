@@ -415,14 +415,20 @@ impl cosmic::Application for App {
             },
             Message::Look(palette) => self.dress(&palette),
             Message::Sample(epoch, sample) => {
-                if epoch == self.epoch {
+                // One under way when the window went out of sight is not
+                // of the time it is back.
+                if epoch == self.epoch && self.seen {
                     return self.sampled(sample);
                 }
             }
             Message::Icons(found) => self.icons.put(found),
             Message::Awake(pids) => {
                 self.awake_asked = false;
-                self.table.set_awake(pids);
+                // Late for a window closed or for another tab, it would be old
+                // by the time it is seen.
+                if self.is_awake_in_sight() {
+                    self.table.set_awake(pids);
+                }
             }
             Message::WarmEnd(generation) => {
                 if generation == self.warm_gen && self.win.is_none() {
@@ -480,6 +486,7 @@ impl cosmic::Application for App {
                     self.dress(&lume_ui::theme::current());
                 } else {
                     self.table.forget_impact();
+                    self.table.set_awake(None);
                 }
                 self.hover = None;
                 if let Some(sampler) = &self.sampler {
@@ -902,13 +909,22 @@ impl App {
                 Message::Icons(tokio::task::spawn_blocking(move || icons::find(missing)).await.unwrap_or_default())
             }));
         }
-        if self.table.tab == Tab::Energy && self.win.is_some() && self.seen && !std::mem::replace(&mut self.awake_asked, true) {
-            tasks.push(cosmic::task::future(async {
-                let pids = proctable::sleep_blockers().await;
-                Message::Awake(pids.inspect_err(|err| log::debug!("lume-monitor: inhibitors: {err}")).ok())
-            }));
-        }
+        tasks.push(self.ask_awake());
         Task::batch(tasks)
+    }
+
+    fn is_awake_in_sight(&self) -> bool {
+        self.table.tab == Tab::Energy && self.win.is_some() && self.seen
+    }
+
+    fn ask_awake(&mut self) -> Task<Message> {
+        if !self.is_awake_in_sight() || std::mem::replace(&mut self.awake_asked, true) {
+            return Task::none();
+        }
+        cosmic::task::future(async {
+            let pids = proctable::sleep_blockers().await;
+            Message::Awake(pids.inspect_err(|err| log::debug!("lume-monitor: inhibitors: {err}")).ok())
+        })
     }
 
     /// Tells the sampler what is in sight.
@@ -927,9 +943,10 @@ impl App {
         }
         self.menu = None;
         self.hover = None;
+        self.table.set_awake(None);
         self.table.set_tab(tab);
         self.look_at();
-        self.to_top()
+        Task::batch([self.to_top(), self.ask_awake()])
     }
 
     fn to_top(&mut self) -> Task<Message> {
