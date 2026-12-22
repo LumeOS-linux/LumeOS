@@ -1,6 +1,10 @@
 //! A readable name for a process, as the task manager's sampler
 //! (scripts/procmon.py) gives them, and the app it belongs to.
 
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::LazyLock;
+
 pub(super) const SHELLS: [&str; 12] =
     ["zsh", "bash", "fish", "sh", "dash", "nu", "xonsh", "elvish", "ksh", "mksh", "tcsh", "csh"];
 
@@ -78,13 +82,15 @@ pub(super) fn base(path: &str) -> &str {
 }
 
 /// `/proc/<pid>/cmdline` in words. Some programs (Chrome, Electron) rewrite
-/// theirs into one string: split back when it starts with a path.
+/// theirs into one string: split back when it starts with a path, unless all
+/// of it is one.
 pub(super) fn words(raw: &[u8]) -> Vec<String> {
     let mut out: Vec<String> =
         raw.split(|b| *b == 0).filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned()).collect();
     if let [one] = out.as_slice()
         && one.starts_with('/')
         && one.contains(' ')
+        && !Path::new(one).exists()
     {
         out = one.split(' ').filter(|w| !w.is_empty()).map(str::to_owned).collect();
     }
@@ -116,7 +122,7 @@ fn is_interpreter(name: &str) -> bool {
 pub(super) fn pretty(comm: &str, argv: &[String]) -> String {
     let Some(a0) = argv.first() else { return comm.to_string() };
     // A title written in its place: "postgres: checkpointer".
-    if argv.len() == 1 && a0.contains(' ') {
+    if argv.len() == 1 && a0.contains(' ') && !a0.starts_with('/') {
         return cut(a0);
     }
     let exe = base(a0);
@@ -263,9 +269,45 @@ pub(super) fn is_session_unit(unit: &str) -> bool {
         || (unit.starts_with("wayland-") && !unit.starts_with("wayland-wm@"))
 }
 
-/// As the kernel cuts them, at 15 characters.
-pub(super) fn is_session_comm(comm: &str) -> bool {
-    matches!(comm, "dbus-broker" | "dbus-daemon" | "dbus-broker-lau" | "(sd-pam)" | "Xwayland")
+/// The pieces of the session (the bar, the desktop, the lock screen, the
+/// buses...), as the sampler that sends the signals lists them: read from it,
+/// so that there is one list.
+fn pieces() -> &'static HashSet<&'static str> {
+    static PIECES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+        let text = include_str!("../../../../scripts/procmon.py");
+        let list = text.split_once("SESSION_PIECES = set(\"\"\"").and_then(|(_, rest)| rest.split_once("\"\"\""));
+        list.map(|(list, _)| list.split_whitespace().collect()).unwrap_or_default()
+    });
+    &PIECES
+}
+
+/// Whether it is one of them, by its name or, run by a shell, by its
+/// script's (scripts/procmon.py `piece`).
+pub(super) fn is_piece(comm: &str, argv: &[String]) -> bool {
+    // As the kernel cuts them, at 15 characters.
+    if pieces().iter().any(|p| p.get(..15).unwrap_or(p) == comm) {
+        return true;
+    }
+    let mut words = argv.iter().map(|a| base(a));
+    let Some(mut word) = words.next() else { return false };
+    if SHELLS.contains(&word) {
+        word = words.next().unwrap_or(word);
+    }
+    pieces().contains(word.strip_suffix(".sh").unwrap_or(word))
+}
+
+/// Which program it is, for a person: None for what only serves another (a
+/// shell, a launcher, a browser's own processes).
+pub(super) fn program(comm: &str, argv: &[String]) -> Option<String> {
+    let exe = argv.first().map_or(comm, |a| base(a));
+    let helper = argv.iter().any(|a| a.starts_with("--type=")) || exe.contains("crashpad");
+    (!helper && !is_wrapper(comm, argv)).then(|| plain(&pretty(comm, argv)).to_string())
+}
+
+/// The process a unit was made for, when its name tells:
+/// `app-org.x.Y-23881.scope`.
+pub(super) fn pid_of_unit(unit: &str) -> Option<u32> {
+    unit.strip_suffix(".scope")?.rsplit_once('-')?.1.parse().ok()
 }
 
 #[cfg(test)]
@@ -303,6 +345,46 @@ mod tests {
         assert_eq!(words(b"/opt/x/chrome --type=zygote --y\0\0"), ["/opt/x/chrome", "--type=zygote", "--y"]);
         assert_eq!(words(b"next-server (v15)\0"), ["next-server (v15)"]);
         assert_eq!(words(b""), Vec::<String>::new());
+        // A program whose folder has a space, with nothing after it.
+        let dir = std::env::temp_dir().join(format!("proctable words {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = dir.join("tool").to_string_lossy().into_owned();
+        std::fs::write(&tool, "").unwrap();
+        let argv = words(format!("{tool}\0").as_bytes());
+        assert_eq!((argv.len(), pretty("tool", &argv).as_str()), (1, "tool"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_pieces_are_procmon_py_s() {
+        assert!(pieces().len() > 25, "the list is not where it was");
+        for (comm, line, piece) in [
+            ("lume-bar", "lume-bar", true),
+            ("lume-desktop", "/usr/bin/lume-desktop", true),
+            ("lume-lock", "lume-lock", true),
+            ("lume-lock-sessi", "/x/lume-lock-session", true),
+            ("bash", "bash|/x/lume-lock-session|--_supervise", true),
+            ("bash", "bash|/x/lock.sh", true),
+            ("dbus-broker-lau", "dbus-broker-launch", true),
+            ("bash", "bash|-c|lume-bar", false),
+            ("lume-settings", "lume-settings", false),
+            ("lume-monitor", "lume-monitor|prewarm", false),
+            ("nvim", "nvim|lume-bar", false),
+            ("lume-comp", "lume-comp", false),
+        ] {
+            assert_eq!(is_piece(comm, &argv(line)), piece, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_program_is_not_what_serves_another() {
+        let of = |comm: &str, line: &str| program(comm, &argv(line));
+        assert_eq!(of("code", "/opt/code/code|--x").as_deref(), Some("Visual Studio Code"));
+        assert_eq!(of("node", "node|/x/claude-code/cli.js").as_deref(), Some("claude-code"));
+        assert_eq!(of("chrome", "/opt/google/chrome/chrome|--type=renderer"), None);
+        assert_eq!(of("chrome_crashpad", "/opt/google/chrome/chrome_crashpad_handler|--x"), None);
+        assert_eq!(of("zsh", "-zsh"), None);
+        assert_eq!((pid_of_unit("app-lume\\x2dterm-812.scope"), pid_of_unit("app-kitty@a1b2.service")), (Some(812), None));
     }
 
     #[test]

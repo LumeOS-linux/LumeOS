@@ -128,6 +128,13 @@ pub fn dialog<'a, M: Clone + 'static>(dialog: &'a Dialog, icons: &Icons, look: &
             space(&mut items, 5.0);
             let many = target.ids.len();
             let words = match (*again, many) {
+                (again, _) if !target.others.is_empty() => {
+                    let first = if again { "It was asked to quit and is still running. " } else { "" };
+                    format!(
+                        "{first}{} may end with it. Unsaved changes may be lost if you force it to quit.",
+                        listed(&target.others)
+                    )
+                }
                 (true, _) => "It was asked to quit and is still running. Force Quit ends it now; unsaved changes are lost.".into(),
                 (false, 0 | 1) => "Unsaved changes may be lost if you force it to quit.".into(),
                 (false, many) => format!(
@@ -175,6 +182,20 @@ pub fn dialog<'a, M: Clone + 'static>(dialog: &'a Dialog, icons: &Icons, look: &
     relief(card, look.floating(), 18.0).into()
 }
 
+/// `A, B and C`, or the first ones and how many more.
+fn listed(names: &[std::sync::Arc<str>]) -> String {
+    const MOST: usize = 5;
+    let more = names.len().saturating_sub(MOST);
+    let mut parts: Vec<String> = names.iter().take(MOST).map(|n| n.to_string()).collect();
+    if more > 0 {
+        parts.push(format!("{more} more"));
+    }
+    match parts.pop() {
+        Some(last) if !parts.is_empty() => format!("{} and {last}", parts.join(", ")),
+        last => last.unwrap_or_default(),
+    }
+}
+
 fn heading() -> cosmic::iced::Font {
     cosmic::iced::Font { weight: Weight::Semibold, ..cosmic::font::default() }
 }
@@ -214,4 +235,15 @@ pub fn tip<'a, M: 'a>(
     let x = (at.x + 12.0).min(width - 160.0).max(8.0);
     let y = (at.y - height - 8.0).max(8.0);
     cosmic::iced::widget::pin(relief(card, floating, 8.0)).x(x.round()).y(y.round()).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_list_says_how_many_more() {
+        let of = |n: usize| listed(&["a", "b", "c", "d", "e", "f", "g"][..n].iter().map(|s| (*s).into()).collect::<Vec<_>>());
+        assert_eq!((of(1).as_str(), of(2).as_str(), of(7).as_str()), ("a", "a and b", "a, b, c, d, e and 2 more"));
+    }
 }

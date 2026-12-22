@@ -16,6 +16,10 @@ pub(super) struct Node<'a> {
     pub comm: &'a str,
     pub kernel: bool,
     pub mine: bool,
+    /// One of the session's (`names::is_piece`).
+    pub piece: bool,
+    /// The systemd unit it runs in.
+    pub unit: &'a str,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -60,29 +64,33 @@ pub(super) fn plant(nodes: &[Node<'_>], hyprland: bool) -> Forest {
     let terminal_shell =
         |n: &Node<'_>| SHELLS.contains(&n.comm) && by_pid.get(&n.ppid).is_some_and(|p| TERMINALS.contains(&p.comm));
     for n in nodes.iter().filter(|n| !n.kernel) {
-        let mut path = Vec::new();
-        let mut at = n;
-        let root = loop {
-            if let Some(root) = out.root.get(&at.id.pid) {
-                break *root;
+        let mut chain = vec![n];
+        while let Some(&at) = chain.last()
+            && !out.launchers.contains(&at.id.pid)
+            && let Some(&p) = by_pid.get(&at.ppid)
+            && !out.launchers.contains(&at.ppid)
+            && !terminal_shell(p)
+        {
+            // A table read while processes come and go may tie a knot: it
+            // starts at the same one for all of it.
+            if let Some(from) = chain.iter().position(|c| c.id.pid == p.id.pid) {
+                let first = (from..chain.len()).min_by_key(|i| chain[*i].id.pid).unwrap_or(from);
+                chain.truncate(first + 1);
+                break;
             }
-            // A table read while processes come and go may tie a knot.
-            if path.contains(&at.id.pid) {
-                break at.id.pid;
-            }
-            path.push(at.id.pid);
-            if out.launchers.contains(&at.id.pid) {
-                break at.id.pid;
-            }
-            match by_pid.get(&at.ppid) {
-                Some(p) if !out.launchers.contains(&at.ppid) && !terminal_shell(p) => at = p,
-                _ => break at.id.pid,
-            }
-        };
+            chain.push(p);
+        }
+        // Below a piece of the session a unit is an app of its own: Settings,
+        // which the bar started, is no part of the bar.
+        if chain.iter().any(|c| c.piece) {
+            let same = chain.iter().take_while(|c| c.unit == n.unit).count();
+            chain.truncate(same.max(1));
+        }
+        let root = chain.last().map_or(n.id.pid, |c| c.id.pid);
         // What starts the compositor goes with it.
         let starter = by_pid.get(&root).is_some_and(|r| STARTERS.contains(&r.comm));
         let root = if starter { out.compositor.unwrap_or(root) } else { root };
-        out.root.extend(path.into_iter().map(|pid| (pid, root)));
+        out.root.insert(n.id.pid, root);
     }
     out
 }
@@ -97,7 +105,7 @@ mod tests {
     use super::*;
 
     fn node(pid: u32, ppid: u32, comm: &'static str) -> Node<'static> {
-        Node { id: Id { pid, start: pid as u64 }, ppid, comm, kernel: false, mine: pid > 9 }
+        Node { id: Id { pid, start: pid as u64 }, ppid, comm, kernel: false, mine: pid > 9, piece: false, unit: "" }
     }
 
     #[test]
@@ -139,6 +147,27 @@ mod tests {
         assert_eq!(plant(&nodes, true).compositor, Some(13));
         assert_eq!(plant(&nodes[..2], true).compositor, Some(12));
         assert_eq!(plant(&nodes[2..], false).compositor, Some(13));
+    }
+
+    #[test]
+    fn what_a_piece_opens_in_a_unit_of_its_own_is_an_app() {
+        let of = |pid, ppid, comm, unit, piece| Node { piece, unit, ..node(pid, ppid, comm) };
+        let f = plant(
+            &[
+                node(12, 1, "lume-comp"),
+                of(13, 12, "bash", "session-2.scope", true),
+                of(14, 13, "lume-bar", "run-1.scope", true),
+                of(15, 14, "pactl", "run-1.scope", false),
+                of(16, 14, "lume-settings", "run-2.scope", false),
+                of(17, 16, "gjs", "run-2.scope", false),
+                // Not below a piece: its helper stays its own.
+                of(20, 12, "chrome", "app-a-20.scope", false),
+                of(21, 20, "chrome", "x.scope", false),
+            ],
+            false,
+        );
+        let root = |pid: u32| f.root[&pid];
+        assert_eq!([13, 14, 15, 16, 17, 20, 21].map(root), [13, 14, 14, 16, 16, 20, 20]);
     }
 
     #[test]

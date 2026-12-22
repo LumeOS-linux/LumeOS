@@ -79,8 +79,9 @@ pub async fn quit(what: What, force: bool) -> Result<(), String> {
         Ok::<_, std::io::Error>(replies)
     };
     match tokio::time::timeout(PATIENCE, work).await {
-        Ok(Ok(replies)) if !replies.is_empty() => verdict(&replies),
-        Ok(Ok(_)) => Err(failed(&"no answer")),
+        Ok(Ok(replies)) if replies.len() == requests.len() => verdict(&replies),
+        // It ended half way: what it did not answer for may not be done.
+        Ok(Ok(replies)) => Err(failed(&format!("{} of {} answers", replies.len(), requests.len()))),
         Ok(Err(err)) => Err(failed(&err)),
         Err(err) => Err(failed(&err)),
     }
@@ -98,7 +99,11 @@ fn reply(line: &str) -> Option<SignalReply> {
 /// may be another user's.
 fn verdict(replies: &[SignalReply]) -> Result<(), String> {
     let any = |f: fn(&SignalReply) -> bool| replies.iter().any(f);
-    if any(|r| !r.sent.is_empty()) || replies.iter().all(|r| !r.gone.is_empty()) {
+    // One gone and another refused is not an app that ended.
+    let over = |r: &SignalReply| {
+        !r.gone.is_empty() && r.denied.is_empty() && r.protected.is_empty() && r.failed.is_empty()
+    };
+    if any(|r| !r.sent.is_empty()) || replies.iter().all(over) {
         Ok(())
     } else if any(|r| !r.protected.is_empty()) {
         Err("Your session needs it to keep running.".into())
@@ -132,6 +137,9 @@ mod tests {
         };
         assert_eq!(of(&line("sent", "[9]")), Ok(()));
         assert_eq!(of(&line("gone", "[9]")), Ok(()));
+        let mut half: serde_json::Value = serde_json::from_str(&line("gone", "[9]")).unwrap();
+        half["denied"] = serde_json::json!([10]);
+        assert!(of(&half.to_string()).unwrap_err().contains("user"));
         assert!(of(&line("protected", "[9]")).unwrap_err().contains("session"));
         assert!(of(&line("denied", "[9]")).unwrap_err().contains("user"));
         assert!(of(&line("sent", "[]")).is_err());

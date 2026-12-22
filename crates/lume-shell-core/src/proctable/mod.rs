@@ -157,6 +157,8 @@ impl Guard {
 pub struct Process {
     pub id: Id,
     pub name: Arc<str>,
+    /// Which program it is. None: it only serves another.
+    pub program: Option<Arc<str>>,
     pub user: Arc<str>,
     pub mine: bool,
     pub usage: Usage,
@@ -183,6 +185,9 @@ pub struct Group {
     pub roots: Vec<(Id, Guard)>,
     /// Places in [`Sample::processes`].
     pub members: Vec<usize>,
+    /// The apps started from it that live as long as it does: a terminal's
+    /// jobs.
+    pub jobs: Vec<Arc<str>>,
 }
 
 /// One reading.
@@ -283,6 +288,12 @@ struct Known {
     icon: Option<Arc<str>>,
     wrapper: bool,
     shell: bool,
+    /// One of the session's.
+    piece: bool,
+    program: Option<Arc<str>>,
+    /// The app its unit was made for, when it is that app: what an app left
+    /// behind keeps its unit.
+    app: Option<Arc<str>>,
     unit: Unit,
     uid: Option<u32>,
     kernel: bool,
@@ -486,8 +497,12 @@ impl Sampler {
         };
         let name: Arc<str> = names::pretty(&comm, &argv).into();
         let (wrapper, shell) = (names::is_wrapper(&comm, &argv), names::is_shell(&comm, &argv));
+        let piece = names::is_piece(&comm, &argv);
+        let program = names::program(&comm, &argv).map(Arc::from);
+        let app = app_of(id.pid, &unit.name, &comm, &argv);
         if let Some(k) = self.known.get_mut(&id) {
             (k.comm, k.name, k.icon, k.wrapper, k.shell, k.unit) = (comm, name, icon, wrapper, shell, unit);
+            (k.piece, k.program, k.app) = (piece, program, app);
             // Another program may be another user's.
             k.uid = None;
             return;
@@ -504,6 +519,9 @@ impl Sampler {
                 icon,
                 wrapper,
                 shell,
+                piece,
+                program,
+                app,
                 unit,
                 uid: None,
                 kernel,
@@ -579,7 +597,15 @@ impl Sampler {
             .iter()
             .map(|id| {
                 let k = &self.known[id];
-                Node { id: *id, ppid: k.ppid, comm: &k.comm, kernel: k.kernel, mine: k.uid == Some(self.me) }
+                Node {
+                    id: *id,
+                    ppid: k.ppid,
+                    comm: &k.comm,
+                    kernel: k.kernel,
+                    mine: k.uid == Some(self.me),
+                    piece: k.piece,
+                    unit: &k.unit.name,
+                }
             })
             .collect();
         let forest = group::plant(&nodes, std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty()));
@@ -605,6 +631,8 @@ impl Sampler {
         let mut processes: Vec<Option<Process>> = vec![None; ids.len()];
         let mut groups: Vec<Group> = Vec::new();
         let mut by_name: HashMap<Arc<str>, usize> = HashMap::new();
+        // Each job's name, and the shell it was started from.
+        let mut jobs: Vec<(Arc<str>, usize)> = Vec::new();
         for (root, members) in order {
             let main = root.unwrap_or(members[0]);
             let (name, icon, kind) = match root {
@@ -613,8 +641,20 @@ impl Sampler {
             };
             let guard = match root {
                 None => Guard::Kernel,
+                // A shell that keeps a piece of the session running is a part
+                // of it.
+                Some(root) if !job[root] && self.known[&ids[root]].wrapper && {
+                    let pid = ids[root].pid;
+                    members.iter().map(|i| &self.known[&ids[*i]]).any(|k| k.ppid == pid && k.piece)
+                } =>
+                {
+                    Guard::Session
+                }
                 Some(root) => self.guard(ids[root], &forest),
             };
+            if let Some(shell) = root.filter(|r| job[*r]).and_then(|r| at.get(&self.known[&ids[r]].ppid)) {
+                jobs.push((name.clone(), *shell));
+            }
             let place = *by_name.entry(name.clone()).or_insert_with(|| {
                 groups.push(Group {
                     name,
@@ -626,12 +666,14 @@ impl Sampler {
                     guard: guard.clone(),
                     roots: Vec::new(),
                     members: Vec::new(),
+                    jobs: Vec::new(),
                 });
                 groups.len() - 1
             });
             for i in members {
                 let k = &self.known[&ids[i]];
                 let (uid, name, mut usage, kernel) = (k.uid, k.name.clone(), k.usage, k.kernel);
+                let program = k.program.clone();
                 // A card's own memory is none of the system's.
                 usage.memory = usage.memory.map(|m| m + k.gpu_shared.unwrap_or(0));
                 let own = if kernel { Guard::Kernel } else { self.guard(ids[i], &forest) };
@@ -639,7 +681,7 @@ impl Sampler {
                 let own = if own.is_free() && !guard.is_free() { guard.clone() } else { own };
                 let user = if kernel { self.user(Some(0)) } else { self.user(uid) };
                 processes[i] =
-                    Some(Process { id: ids[i], name, user, mine: uid == Some(self.me), usage, guard: own, group: place });
+                    Some(Process { id: ids[i], name, program, user, mine: uid == Some(self.me), usage, guard: own, group: place });
                 groups[place].members.push(i);
                 groups[place].usage += usage;
             }
@@ -654,6 +696,13 @@ impl Sampler {
             }
             let main = at[&g.main.pid];
             g.user = processes[main].as_ref().map_or_else(|| "—".into(), |p| p.user.clone());
+        }
+        for (name, shell) in jobs {
+            let Some(host) = processes[shell].as_ref().map(|p| p.group) else { continue };
+            let g = &mut groups[host];
+            if g.name != name && !g.jobs.contains(&name) {
+                g.jobs.push(name);
+            }
         }
         (processes.into_iter().flatten().collect(), groups)
     }
@@ -685,11 +734,11 @@ impl Sampler {
         };
         // The app it was opened as knows its name best.
         if matches!(kind, GroupKind::App | GroupKind::Terminal)
-            && let Some(app) = names::app_of_unit(&r.unit.name)
-            && names::known(&app).is_none()
-            && let Some(name) = crate::icons::app_name(&app)
+            && let Some(app) = &r.app
+            && names::known(app).is_none()
+            && let Some(name) = crate::icons::app_name(app)
         {
-            return (name.into(), Some(app.into()), kind);
+            return (name.into(), Some(app.clone()), kind);
         }
         if r.comm == "systemd" {
             return (if pid == 1 { "systemd" } else { "User Services" }.into(), None, kind);
@@ -717,7 +766,7 @@ impl Sampler {
         if k.kernel {
             return Guard::Kernel;
         }
-        if forest.launchers.contains(&id.pid) || names::is_session_comm(&k.comm) || names::is_session_unit(&k.unit.name) {
+        if forest.launchers.contains(&id.pid) || k.piece || names::is_session_unit(&k.unit.name) {
             return Guard::Session;
         }
         match k.uid {
@@ -728,6 +777,21 @@ impl Sampler {
             None => Guard::Foreign("another user".into()),
         }
     }
+}
+
+/// The app `unit` was made for, when this process is that app and not one it
+/// left behind: an editor opened from a terminal and let go keeps the
+/// terminal's unit.
+fn app_of(pid: u32, unit: &str, comm: &str, argv: &[String]) -> Option<Arc<str>> {
+    let app = names::app_of_unit(unit)?;
+    if names::pid_of_unit(unit) != Some(pid) {
+        let mut programs: Vec<&str> = argv.iter().take(2).map(|a| names::base(a)).collect();
+        programs.push(comm);
+        if !crate::icons::is_program_of(&app, &programs) {
+            return None;
+        }
+    }
+    Some(app.into())
 }
 
 fn unit(cgroup: &str) -> Unit {
@@ -815,6 +879,20 @@ mod tests {
         assert!(out.processes.iter().all(|p| p.usage.wakeups.is_none() && p.usage.read.is_none() && p.usage.gpu.is_none()));
         let out = s.sample(Look { network: true, ..Default::default() });
         assert!(out.processes.is_empty() && out.groups.is_empty());
+    }
+
+    #[test]
+    fn a_unit_s_app_is_the_one_it_was_made_for() {
+        let argv = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        let of = |pid, unit: &str, comm: &str, line: &str| app_of(pid, unit, comm, &argv(line));
+        assert_eq!(of(812, "app-org.x.Term-812.scope", "xterm", "xterm").as_deref(), Some("org.x.Term"));
+        // Let go by it, still in its unit.
+        assert_eq!(of(900, "app-org.x.Term-812.scope", "code", "/opt/code/code"), None);
+        assert_eq!(of(900, "app-org.x.Term-812.scope", "bash", "bash /x/run"), None);
+        // Started through a launcher, whose the number is.
+        assert_eq!(of(900, "app-org.x.Term-812.scope", "term", "/usr/bin/term").as_deref(), Some("org.x.Term"));
+        assert_eq!(of(900, "app-Hyprland-kitty@a1b2c3d4.service", "kitty", "kitty").as_deref(), Some("kitty"));
+        assert_eq!(of(900, "session-2.scope", "code", "code"), None);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lume_shell_core::procmon::GroupKind;
-use lume_shell_core::proctable::{Guard, Id, Interface, Link, Look, Process, Sample, Usage};
+use lume_shell_core::proctable::{Group, Guard, Id, Interface, Link, Look, Process, Sample, Usage};
 
 use crate::fmt;
 
@@ -267,8 +267,7 @@ impl Value<'_> {
 
 /// As a person sorts names: capitals do not matter.
 fn compare(a: &str, b: &str) -> Ordering {
-    let lower = |s: &str| s.chars().flat_map(char::to_lowercase).collect::<String>();
-    lower(a).cmp(&lower(b)).then_with(|| a.cmp(b))
+    a.chars().flat_map(char::to_lowercase).cmp(b.chars().flat_map(char::to_lowercase)).then_with(|| a.cmp(b))
 }
 
 impl<'a> Entry<'a> {
@@ -641,6 +640,7 @@ impl Table {
                     mark: Mark::App(g.icon.clone(), g.kind),
                     guard: g.guard.clone(),
                     ids: free.iter().map(|p| p.id).collect(),
+                    others: others(g, sample),
                     roots: g.roots.iter().filter(|(_, guard)| guard.is_free()).map(|(id, _)| *id).collect(),
                     pid: e.pid,
                     user: g.user.clone(),
@@ -656,6 +656,7 @@ impl Table {
                     mark: Mark::App(g.icon.clone(), g.kind),
                     guard: p.guard.clone(),
                     ids: vec![*id],
+                    others: Vec::new(),
                     roots: vec![*id],
                     pid: id.pid,
                     user: p.user.clone(),
@@ -676,12 +677,28 @@ pub struct Target {
     pub guard: Guard,
     /// The processes of it that may quit.
     pub ids: Vec<Id>,
+    /// The other programs that may end with it.
+    pub others: Vec<Arc<str>>,
     /// Where they start: an app's trees, or the process itself.
     pub roots: Vec<Id>,
     /// 0: of many, or the kernel's.
     pub pid: u32,
     pub user: Arc<str>,
     pub usage: Usage,
+}
+
+/// The programs of an app that are not itself: what runs in it, in its trees
+/// or as its jobs.
+fn others(g: &Group, sample: &Sample) -> Vec<Arc<str>> {
+    let members = || g.members.iter().map(|i| &sample.processes[*i]);
+    let own = members().find(|p| p.id == g.main).and_then(|p| p.program.clone());
+    let mut out: Vec<Arc<str>> = Vec::new();
+    for name in members().filter_map(|p| p.program.as_ref()).chain(&g.jobs) {
+        if Some(name) != own.as_ref() && *name != g.name && !out.contains(name) {
+            out.push(name.clone());
+        }
+    }
+    out
 }
 
 fn has(text: &str, query: &str) -> bool {
@@ -691,7 +708,6 @@ fn has(text: &str, query: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lume_shell_core::proctable::Group;
 
     fn id(pid: u32) -> Id {
         Id { pid, start: 7 }
@@ -711,6 +727,7 @@ mod tests {
                 guard: Guard::Free,
                 roots: vec![(id(processes[0].0), Guard::Free)],
                 members: Vec::new(),
+                jobs: Vec::new(),
             };
             for (pid, cpu) in *processes {
                 let usage = Usage { cpu: Some(*cpu), ..Default::default() };
@@ -719,6 +736,7 @@ mod tests {
                 out.processes.push(Process {
                     id: id(*pid),
                     name: format!("{name}-{pid}").into(),
+                    program: Some((*name).into()),
                     user: if *pid < 10 { "root" } else { "me" }.into(),
                     mine: *pid >= 10,
                     usage,
@@ -863,6 +881,19 @@ mod tests {
         assert_eq!(t.rows[0].cells[at], "No");
         t.set_awake(None);
         assert_eq!(t.rows[0].cells[at], "—");
+    }
+
+    #[test]
+    fn what_may_end_with_an_app_is_told() {
+        let mut s = (*sample(&[("Terminal", &[(10, 1.0), (11, 0.0), (12, 0.0), (13, 0.0)])])).clone();
+        s.processes[1].program = None;
+        s.processes[2].program = Some("Editor".into());
+        s.processes[3].program = Some("Editor".into());
+        s.groups[0].jobs = vec!["claude".into()];
+        let mut t = Table::default();
+        t.take(Arc::new(s), false, Instant::now());
+        t.selected = Some(Key::App("Terminal".into()));
+        assert_eq!(t.target().unwrap().others, ["Editor".into(), "claude".into()]);
     }
 
     #[test]

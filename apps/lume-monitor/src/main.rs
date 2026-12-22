@@ -1012,7 +1012,7 @@ impl App {
     }
 }
 
-/// Asks the windows of these processes to close: false when there are none.
+/// Asks the windows of these processes to close: false when none was asked.
 async fn close_windows(ids: &[Id]) -> bool {
     let windows = match procmon::read_windows().await {
         Ok(windows) => windows,
@@ -1028,11 +1028,11 @@ async fn close_windows(ids: &[Id]) -> bool {
         if !owner(w.pid.into(), ids).is_some_and(Id::is_running) {
             continue;
         }
-        any = true;
         if procmon::default_dry_run() {
             log::warn!("dry run: window {} not closed", w.address);
+            any = true;
         } else {
-            procmon::close_window(&w.address).await;
+            any |= procmon::close_window(&w.address).await;
         }
     }
     any

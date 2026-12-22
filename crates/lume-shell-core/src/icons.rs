@@ -141,10 +141,34 @@ pub fn app_name(class: &str) -> Option<&'static str> {
     entries().get(&class.to_lowercase()).map(|e| e.name.as_str()).filter(|n| !n.is_empty())
 }
 
+/// Whether one of `programs` (names of executables, one maybe cut at 15
+/// characters by the kernel) is what the app `class` runs: by its desktop
+/// entry, or by the last part of its id.
+pub fn is_program_of(class: &str, programs: &[&str]) -> bool {
+    let class = class.to_lowercase();
+    let last = class.rsplit('.').next().unwrap_or(&class);
+    let entry = entries().get(&class);
+    let runs = [Some(class.as_str()), Some(last), entry.and_then(|e| e.exec.as_deref()), entry.and_then(|e| e.wm.as_deref())];
+    let same = |name: &str, program: &str| {
+        !program.is_empty() && (name == program || (program.len() == 15 && name.starts_with(program)))
+    };
+    programs.iter().map(|p| p.to_lowercase()).any(|p| runs.iter().flatten().any(|name| same(name, &p)))
+}
+
+/// The program of an `Exec=` line, lowercase: past `env`, its variables and
+/// the path.
+fn program(exec: &str) -> Option<String> {
+    let mut words = exec.split_ascii_whitespace().map(|w| w.trim_matches('"'));
+    let word = words.find(|w| !w.contains('=') && w.rsplit('/').next() != Some("env"))?;
+    Some(word.rsplit('/').next()?.to_lowercase()).filter(|w| !w.is_empty())
+}
+
 #[derive(Debug, Clone)]
 struct Entry {
     icon: String,
     name: String,
+    exec: Option<String>,
+    wm: Option<String>,
 }
 
 /// Desktop entries: StartupWMClass, the file id and its last dotted part
@@ -167,7 +191,7 @@ fn entries() -> &'static HashMap<String, Entry> {
                     continue;
                 }
                 let Ok(text) = std::fs::read_to_string(&path) else { continue };
-                let (mut icon, mut wm, mut name) = (None, None, String::new());
+                let (mut icon, mut wm, mut name, mut exec) = (None, None, String::new(), None);
                 let mut in_main = false;
                 for line in text.lines() {
                     let line = line.trim();
@@ -184,10 +208,12 @@ fn entries() -> &'static HashMap<String, Entry> {
                         wm = Some(v.trim().to_lowercase());
                     } else if let Some(v) = line.strip_prefix("Name=") {
                         name = v.trim().to_string();
+                    } else if let Some(v) = line.strip_prefix("Exec=") {
+                        exec = program(v);
                     }
                 }
                 let Some(icon) = icon.filter(|i| !i.is_empty()) else { continue };
-                let entry = Entry { icon, name };
+                let entry = Entry { icon, name, exec, wm: wm.clone() };
                 let stem = path.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
                 let last = stem.rsplit('.').next().unwrap_or(&stem).to_string();
                 out.insert(last, entry.clone());
