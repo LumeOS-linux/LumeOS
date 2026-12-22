@@ -272,7 +272,7 @@ impl Borrowed {
                 if Phone::at(&desk.phone) == Phone::Unknown {
                     return drop(ready.send(Err(WhyNot::ConnectUnsafe)));
                 }
-                let was = match desk.save() {
+                let was = match desk.keep() {
                     Ok(was) => was,
                     Err(why) => return drop(ready.send(Err(why))),
                 };
@@ -531,7 +531,7 @@ impl Desk {
     }
 
     /// All that is on the clipboard, in every format and in the same order. A secret is not even read.
-    fn save(&mut self) -> Result<Formats, WhyNot> {
+    fn keep(&mut self) -> Result<Formats, WhyNot> {
         if self.state.has(OURS) {
             return Err(WhyNot::Failed("another text of the Dive is on the clipboard".into()));
         }
