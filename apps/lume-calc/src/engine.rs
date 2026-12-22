@@ -80,6 +80,62 @@ pub struct Answer {
     pub exact: String,
 }
 
+impl Answer {
+    /// The other sign, on what is shown and on the exact value alike. None
+    /// where there is none to give: 0, and a complex number.
+    pub fn negated(&self) -> Option<Answer> {
+        let digits = self.shown.trim_start_matches('−');
+        if number_start(digits) != Some(0) || !digits.contains(|c: char| ('1'..='9').contains(&c)) {
+            return None;
+        }
+        let shown = if digits.len() < self.shown.len() { digits.to_string() } else { format!("−{digits}") };
+        // Back again, it is what it was.
+        let inner = self.exact.strip_prefix("−(").and_then(|e| e.strip_suffix(')')).filter(|e| balanced(e));
+        let exact = inner.map_or_else(|| format!("−({})", self.exact), str::to_string);
+        Some(Answer { shown, exact })
+    }
+}
+
+/// No parenthesis in `s` closes one that is not opened in it.
+fn balanced(s: &str) -> bool {
+    let mut depth = 0i32;
+    s.chars().all(|c| {
+        depth += match c {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        depth >= 0
+    }) && depth == 0
+}
+
+/// Where the number `s` ends with starts, its exponent (1E−12) and qalc's
+/// digit groups included.
+fn number_start(s: &str) -> Option<usize> {
+    let digits = |s: &str| s.trim_end_matches(|c: char| c.is_ascii_digit() || ".,\u{2009}".contains(c)).len();
+    let start = digits(s);
+    if start == s.len() {
+        return None;
+    }
+    let power = s[..start].trim_end_matches(['−', '+']);
+    let mantissa = power.strip_suffix(['E', 'e']).filter(|m| m.ends_with(|c: char| c.is_ascii_digit()));
+    Some(mantissa.map_or(start, digits))
+}
+
+/// What ± makes of an expression: the number at its end with the other sign.
+pub fn toggle_sign(expression: &str) -> String {
+    let Some(at) = number_start(expression) else { return expression.to_string() };
+    let (before, number) = expression.split_at(at);
+    if let Some(rest) = before.strip_suffix('−') {
+        let left = rest.trim_end();
+        // A sign, not a subtraction: nothing to take from on its left.
+        if left.is_empty() || left.ends_with(['+', '−', '×', '÷', '^', '(', '√']) || left.ends_with("mod") {
+            return format!("{rest}{number}");
+        }
+    }
+    format!("{before}−{number}")
+}
+
 const MALFORMED: &str = "Malformed expression";
 const FAILED: &str = "Can't calculate this";
 /// qalc gives up after this long (a huge factorial).
@@ -340,6 +396,48 @@ mod tests {
         assert_eq!(chained("0,3333333334", Some(&last)), None);
         assert_eq!(chained("2×3", Some(&last)), None);
         assert_eq!(chained("0,333333333×3", None), None);
+    }
+
+    #[test]
+    fn the_sign_of_the_number_being_typed() {
+        for (plain, signed) in [
+            ("5", "−5"),
+            ("0", "−0"),
+            ("0,5", "−0,5"),
+            ("2×3", "2×−3"),
+            ("2−3", "2−−3"),
+            ("2^3", "2^−3"),
+            ("(4", "(−4"),
+            ("√(16", "√(−16"),
+            ("17 mod 5", "17 mod −5"),
+            ("1E−12", "−1E−12"),
+            ("3+2E5", "3+−2E5"),
+            // The % is the 5's: what follows takes from it.
+            ("5%−3", "5%−−3"),
+        ] {
+            assert_eq!(toggle_sign(plain), signed);
+            assert_eq!(toggle_sign(signed), plain);
+        }
+        for none in ["", "5+", "sin(30)", "5!", "50%", "π"] {
+            assert_eq!(toggle_sign(none), none);
+        }
+    }
+
+    #[test]
+    fn the_sign_of_a_result() {
+        let answer = |shown: &str, exact: &str| Answer { shown: shown.into(), exact: exact.into() };
+        let third = answer("0,333333333", "1/3");
+        let minus = third.negated().unwrap();
+        assert_eq!(minus, answer("−0,333333333", "−(1/3)"));
+        assert_eq!(minus.negated(), Some(third));
+        assert_eq!(in_place("−0,333333333×3", Some(&minus)).unwrap(), "(−(1/3))×3");
+        assert_eq!(answer("−2", "-2").negated(), Some(answer("2", "−(-2)")));
+        assert_eq!(answer("1E−12", "1/10^12").negated().unwrap().shown, "−1E−12");
+        // A sign of its own only on all of it.
+        assert_eq!(answer("−1", "−(1)+(0)").negated().unwrap().exact, "−(−(1)+(0))");
+        for none in ["0", "3 + 2i"] {
+            assert_eq!(answer(none, none).negated(), None);
+        }
     }
 
     /// Against the real qalc; `cargo test` runs where it is not installed.

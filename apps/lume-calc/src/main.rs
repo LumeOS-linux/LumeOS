@@ -448,12 +448,14 @@ impl App {
                 self.expression.push(self.prefs.point());
             }
             Key_::Negate => {
-                // The engine's rule (the trailing number changes sign) reads
-                // '-' as the sign; here it is '−'.
-                let mut calc = cosmic_ext_calculator::app::operations::Calculator::new();
-                calc.expression = self.expression.replace('−', "-");
-                calc.toggle_sign();
-                self.expression = self.normalize(&calc.expression);
+                if let Some(result) = self.last.as_ref().filter(|last| last.shown == self.expression) {
+                    // A result as it stands: all of it, not what is shown.
+                    let Some(negated) = result.negated() else { return Self::focus() };
+                    self.expression = negated.shown.clone();
+                    self.last = Some(negated);
+                } else {
+                    self.expression = engine::toggle_sign(&self.expression);
+                }
             }
             Key_::Back => self.expression.truncate(erased(&self.expression).len()),
             Key_::Clear => self.expression.clear(),
@@ -1252,6 +1254,65 @@ mod tests {
             tell(&mut app, Message::Press(Key_::Continue("×")));
             assert_eq!(app.last, None);
         }
+    }
+
+    /// Keys pressed one by one, = answered by the engine.
+    fn keys(app: &mut App, keys: &[Key_]) {
+        for &key in keys {
+            tell(app, Message::Press(key));
+            if key == Key_::Equals && app.busy {
+                let outcome = engine::evaluate(&app.expression, app.last.as_ref(), &app.prefs);
+                let error = match outcome {
+                    Outcome::Value(answer) => {
+                        // As `Evaluated` does, without the history's file.
+                        app.asked = std::mem::replace(&mut app.expression, answer.shown.clone());
+                        app.last = Some(answer);
+                        app.fresh = true;
+                        app.record();
+                        None
+                    }
+                    Outcome::Error(error) => Some(error),
+                };
+                app.busy = false;
+                app.error = error;
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs qalc"]
+    async fn the_sign_key_with_qalc() {
+        use Key_::{Clear, Continue as C, Equals, Negate, Start as S};
+        let gives = |all: &[&[Key_]], want: &str| {
+            let mut app = app();
+            all.iter().for_each(|k| keys(&mut app, k));
+            assert_eq!((app.expression.as_str(), &app.error), (want, &None), "{all:?}");
+        };
+        let third: &[Key_] = &[S("1"), C("÷"), S("3"), Equals];
+        let times: &[Key_] = &[C("×"), S("3"), Equals];
+        gives(&[third, &[Negate], times], "−1");
+        gives(&[third, &[Negate, Negate], times], "1");
+        gives(&[third, &[Negate, Equals], times], "−1");
+        // While typing, after the result too.
+        gives(&[third, &[C("×"), S("3"), Negate, Equals]], "−1");
+        gives(&[&[S("7"), C("−"), S("2"), Negate, Equals]], "9");
+        // 0 stays 0; typed, it may be the start of −0,5.
+        gives(&[&[S("5"), C("−"), S("5"), Equals, Negate]], "0");
+        gives(&[&[S("0"), Negate, Key_::Point, S("5"), C("×"), S("2"), Equals]], "−1");
+        // On what could not be computed: the error goes, the expression stays to be mended.
+        let mut app = app();
+        keys(&mut app, &[S("1"), C("÷"), S("0"), Equals]);
+        assert!(app.error.is_some());
+        keys(&mut app, &[Negate]);
+        assert_eq!((app.expression.as_str(), &app.error), ("1÷−0", &None));
+        keys(&mut app, &[Equals]);
+        assert!(app.error.is_some());
+        keys(&mut app, &[Clear]);
+        keys(&mut app, third);
+        keys(&mut app, &[C("÷"), S("0"), Equals]);
+        assert!(app.error.is_some());
+        keys(&mut app, &[Negate]);
+        assert_eq!((app.expression.as_str(), &app.error), ("0,333333333÷−0", &None));
     }
 
     #[tokio::test]
