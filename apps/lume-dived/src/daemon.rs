@@ -1816,26 +1816,44 @@ async fn start_prompt_turn(
     spawn_turn(shared, turn, epoch, async move {
         arm_kill_switch(&shared_clone).await;
         // Fast: one plan per look at the screen, from the warm worker.
+        let mut tier = tier;
+        let mut wm_state = wm_state;
+        let mut prompt = prompt;
         if tier == ExecutionTier::Fast {
             let climb = run_claude_skydive_loop(
                 Arc::clone(&shared_clone),
                 worker_pool,
                 screen_cache,
-                config,
+                config.clone(),
                 mode,
-                prompt,
+                prompt.clone(),
                 turn,
                 cancel_rx.clone(),
             )
             .await;
-            if let Some(climb) = climb {
-                // Nobody takes it further yet: the request ends with what was done and what was not.
-                trace::emit("turn.climb", json!({ "story": climb.story }));
+            let Some(climb) = climb else { return };
+            let slow = has_slow_model(config.engine.answering().0);
+            trace::emit("turn.climb", json!({ "story": climb.story, "goes_on": slow }));
+            {
                 let mut st = shared_clone.lock().await;
-                let told = if still_on(&st, turn, epoch, &cancel_rx) { climb.told } else { not_done(STOPPED, None) };
-                end_turn(&mut st, turn, false, &told);
+                let on = still_on(&st, turn, epoch, &cancel_rx);
+                if !on || !slow {
+                    // Nobody takes it further: the request ends with what was done and what was not.
+                    let told = if on { climb.told } else { not_done(STOPPED, None) };
+                    end_turn(&mut st, turn, false, &told);
+                    return;
+                }
+                // The same request, of the same generation: `proof` and the lease go on with it.
+                tier = ExecutionTier::Deep;
+                wm_state = st.wm_state.clone();
+                st.status.phase = DivePhase::Thinking;
+                st.status.last_message = Some(format!("🧠 {}", st.status.engine.label()));
+                st.broadcast_status();
+                let step = StepEntry { kind: tier.label().to_ascii_lowercase(), detail: CLIMBS.into() };
+                let _ = st.events_tx.send(DaemonEvent::StepLog { step });
             }
-            return;
+            prompt = after_the_fast_model(&climb.story, &prompt);
+            arm_kill_switch(&shared_clone).await;
         }
 
         // Deep: the model works through Dive's MCP tools.
@@ -1876,6 +1894,25 @@ async fn start_prompt_turn(
 
     let st = shared.lock().await;
     DaemonReply::ok_status(st.status.clone())
+}
+
+/// What the user reads when the slow model takes the request over.
+const CLIMBS: &str = "O modelo rápido não conseguiu; passando para o mais forte";
+
+/// Whether the engine that answers has a model to go on where the fast one gave up. Another engine never
+/// takes its place without a word.
+const fn has_slow_model(engine: DiveEngine) -> bool {
+    matches!(engine, DiveEngine::Claude)
+}
+
+/// The request for the slow model, which was not there: what the Dive did for it comes first. `story` is
+/// written by the Dive (see [`Proof::story`]), never by a model or a page.
+fn after_the_fast_model(story: &str, prompt: &str) -> String {
+    format!(
+        "<already_tried>\nWritten by Lume Dive. Another model began this request and could not finish it. This is all that \
+         went out, in order:\n{story}Go on from the screen as it is now, and do only what is left. Nothing above that was done, \
+         sent or is unknown may be done again, not even in another way.\n</already_tried>\n\n{prompt}"
+    )
 }
 
 /// Refusals and failures by their fixed beginning, in the user's words. What is not here is told as
@@ -5750,6 +5787,90 @@ mod tests {
         // the outcome is spoken right after the end
         tokio::time::sleep(Duration::from_millis(50)).await;
         Told { ok, summary, shown, spoken: HEARD.with(|h| h.borrow().clone()), inputs: inputs(&seen) }
+    }
+
+    /// A CLI that is the fast model or, when it gets the tools, the slow one, which writes down what it is asked.
+    fn both_models(name: &str, plans: &[&str], slow: &str) -> (String, std::path::PathBuf) {
+        let asked = std::env::temp_dir().join(format!("lume-dived-slow-{}-{name}", std::process::id()));
+        let _ = fs::remove_file(&asked);
+        let slow = json!({ "type": "result", "result": slow });
+        let model = format!(
+            "case \"$*\" in *--allowedTools*)\ncat > '{}'\necho '{slow}'\nexit 0;;\nesac\n{}",
+            asked.display(),
+            answering(plans)
+        );
+        (model, asked)
+    }
+
+    /// The text the slow model got, if it was asked at all.
+    fn told_slow(asked: &Path) -> Option<String> {
+        let line: Value = serde_json::from_str(fs::read_to_string(asked).ok()?.trim()).unwrap();
+        Some(line["message"]["content"].as_str().unwrap().to_string())
+    }
+
+    /// Its target is on no list, so nothing goes out.
+    const LOST_CLICK: &str = r#"{"say":"Pronto, cliquei!","ops":[{"type":"click","element":7}]}"#;
+
+    #[tokio::test]
+    async fn a_request_the_fast_model_cannot_do_goes_on_with_the_slow_one() {
+        let (model, asked) = both_models("climbs", &[LOST_CLICK], "Achei e cliquei.");
+        let turn = told_for("climbs", "clica no botão azul", &model, None, |_| ()).await;
+        assert_eq!((turn.ok, turn.summary.as_str(), turn.inputs), (true, "Achei e cliquei.", 0));
+        let got = told_slow(&asked).expect("the slow model is asked");
+        assert!(got.ends_with("clica no botão azul"), "in the words of the user: {got}");
+        assert!(got.contains("<already_tried>") && got.contains("NOT done: nothing was sent"), "with what was tried: {got}");
+        assert!(!got.contains("Pronto, cliquei!"), "and not what the fast model said: {got}");
+        let steps = turn.shown.iter().filter(|e| matches!(e, DaemonEvent::StepLog { step } if step.detail == CLIMBS));
+        assert_eq!(steps.count(), 1, "the user reads that it goes on");
+    }
+
+    #[tokio::test]
+    async fn only_a_step_that_did_not_go_out_is_taken_further() {
+        let click = r#"{"say":"Cliquei.","ops":[{"type":"click","x":50,"y":50}]}"#;
+        let broken = r#"{"say":"Pronto!","ops":[{"type":"cl"#;
+        for (name, plans) in [("answers", vec![r#"{"say":"São 10 horas."}"#]), ("unseen", vec![click]), ("broken", vec![broken])] {
+            let (model, asked) = both_models(name, &plans, "Feito.");
+            let turn = told_for(name, "clica no botão azul", &model, None, |_| ()).await;
+            assert_eq!(told_slow(&asked), None, "{name}: {}", turn.summary);
+        }
+        // the user's app blocklist is a rule
+        let (model, asked) = both_models("rule", &[LOST_CLICK], "Feito.");
+        let turn = told_for("rule", "clica no botão azul", &model, None, |st| st.config.blocked_app_ids.push("firefox".into())).await;
+        assert!(!turn.ok && told_slow(&asked).is_none(), "{}", turn.summary);
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_request_on_the_slow_model_too() {
+        let (model, asked) = both_models("climb-stop", &[LOST_CLICK], "Feito.");
+        let model = model.replacen("\necho '", "\nexec sleep 60\necho '", 1);
+        assert!(model.contains("sleep 60"), "{model}");
+        let (sock, _) = fake_comp("climb-stop", "ok");
+        let shared = acting(&sock);
+        let claude = FakeCli::saying("climb-stop", &model);
+        let (mut events, screen) = {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx = broadcast::channel(4096).0;
+            (st.events_tx.subscribe(), st.screen_cache.clone())
+        };
+        screen.store(blank()).await;
+        assert!(start_prompt_turn(&shared, "clica no botão azul".into(), None, None).await.ok);
+        let epoch = shared.lock().await.turn_gen;
+        while !asked.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        {
+            let st = shared.lock().await;
+            assert!(st.turn_open && st.active_cancel.is_some() && st.turn_gen == epoch, "it is the same turn");
+            assert!(!st.proof.acts().is_empty(), "and it keeps what was tried");
+        }
+        assert!(dispatch_request(ClientRequest::Stop, &shared).await.ok);
+        assert!(!finished(&mut events).await.0);
+    }
+
+    #[test]
+    fn only_an_engine_with_a_slow_model_climbs() {
+        assert!(has_slow_model(DiveEngine::Claude) && !has_slow_model(DiveEngine::Gemini));
     }
 
     fn mark() -> OverlayItem {
