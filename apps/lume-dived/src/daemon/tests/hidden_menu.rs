@@ -497,24 +497,119 @@ async fn a_menu_that_the_user_opens_in_the_middle_of_a_batch_costs_a_look_and_no
     assert_eq!((report.error.as_deref(), report.fates.last(), batches(&seen).len()), (Some(MENU_OPEN), Some(&Fate::Nothing), 1), "{report:?}");
 }
 
-/// R-INSTALA, E-M2: a model that asks for the same for ever, with a menu open that nobody closes.
+/// R-INSTALA, E-M2 and N1: a menu that stays has an end, and one that closes gives everything back.
 #[tokio::test]
-async fn what_a_menu_holds_back_is_a_try_like_any_other() {
-    for (name, now) in [("own", with_popup(Some(Some("1")))), ("another", with_popup(Some(Some("2")))), ("nowhere", between())] {
-        let (sock, seen) = fake_comp_showing(&format!("menu-tries-{name}"), "ok", vec![Some(with_popup(Some(None)))]);
-        let shared = opens_a_menu(&sock).await;
-        after_inputs(&sock, 1, now);
-        let mut tries = 0;
-        let last = loop {
-            let error = dispatch_request(act(vec![key("Down")]), &shared).await.error.expect("nothing goes out");
-            if error.starts_with("stopped: ") || tries == 10 {
-                break error;
+async fn what_a_menu_holds_back_has_an_end_only_while_the_menu_is_there() {
+    let click = json!({ "type": "click", "x": 200, "y": 200 });
+    let down = || key("Down");
+    let stopped = |reply: &DaemonReply| reply.error.as_deref().is_some_and(|why| why.starts_with("stopped: "));
+    for (name, now, step) in [
+        ("own", with_popup(Some(Some("1"))), down()),
+        ("another", with_popup(Some(Some("2"))), down()),
+        ("text", with_popup(Some(Some("2"))), json!({ "type": "type", "text": "oi" })),
+    ] {
+        for looks in [true, false] {
+            let name = format!("menu-tries-{name}-{looks}");
+            let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(with_popup(Some(None)))]);
+            let shared = opens_a_menu(&sock).await;
+            after_inputs(&sock, 1, now.clone());
+            // the same answer of a model may have many calls, and it saw nothing between them
+            for _ in 0..5 {
+                assert!(!stopped(&dispatch_request(act(vec![step.clone()]), &shared).await), "{name}: that is one try");
+                shared.lock().await.guard(Actor::Agent).at_once_again();
             }
-            tries += 1;
-        };
-        assert!(last.starts_with("stopped: ") && (3..=5).contains(&tries), "{name}: {tries} {last}");
-        assert_eq!(batches(&seen).len(), 1, "{name}");
+            let mut tries = 1;
+            loop {
+                if looks {
+                    a_picture();
+                    assert!(dispatch_request(a_look(), &shared).await.ok);
+                } else {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                let reply = dispatch_request(act(vec![step.clone()]), &shared).await;
+                assert!(!reply.ok, "{name}");
+                if stopped(&reply) || tries == 10 {
+                    break;
+                }
+                tries += 1;
+            }
+            assert_eq!((tries, batches(&seen).len()), (3, 1), "{name}: it stops, and nothing went out");
+            // the user closes it
+            after_inputs(&sock, 1, with_popup(Some(None)));
+            a_picture();
+            assert!(dispatch_request(a_look(), &shared).await.ok);
+            let reply = dispatch_request(act(vec![click.clone()]), &shared).await;
+            assert!(reply.ok && batches(&seen).len() == 2, "{name}: {:?}", reply.error);
+        }
     }
+    // two failures of its own, and one menu, are not three
+    let (sock, seen) = fake_comp_showing("menu-tries-mixed", "ok", vec![Some(with_popup(Some(None)))]);
+    let shared = opens_a_menu(&sock).await;
+    for _ in 0..2 {
+        shared.lock().await.guard(Actor::Agent).fails();
+    }
+    assert_eq!(dispatch_request(act(vec![down()]), &shared).await.error.as_deref(), Some(MENU_OPEN));
+    after_inputs(&sock, 1, with_popup(Some(None)));
+    let reply = dispatch_request(act(vec![click]), &shared).await;
+    assert!(reply.ok && batches(&seen).len() == 2, "{:?}", reply.error);
+}
+
+/// Three times turned down, and then the Escape: it goes out once more than the rest, and closes the menu.
+#[tokio::test]
+async fn after_three_times_turned_down_an_escape_still_closes_the_menu() {
+    let (sock, seen) = fake_comp_showing("menu-tries-escape", "ok", vec![Some(with_popup(Some(None)))]);
+    let shared = opens_a_menu(&sock).await;
+    for _ in 0..3 {
+        shared.lock().await.looks += 1;
+        assert_eq!(dispatch_request(act(vec![key("Down")]), &shared).await.error.as_deref(), Some(MENU_OPEN));
+    }
+    shared.lock().await.looks += 1;
+    assert!(dispatch_request(act(vec![key("Down")]), &shared).await.error.is_some_and(|why| why.starts_with("stopped: ")));
+    after_inputs(&sock, 2, with_popup(Some(None)));
+    assert!(dispatch_request(act(vec![key("Escape")]), &shared).await.ok);
+    let reply = dispatch_request(act(vec![key("Down")]), &shared).await;
+    assert!(reply.ok && batches(&seen).len() == 3, "{:?}", reply.error);
+}
+
+/// N2: whoever reads a menu of another app for a while does not lose the request, and nobody waits the first time.
+#[tokio::test]
+async fn a_menu_of_another_window_has_its_time_to_close_the_second_time() {
+    for closes in [true, false] {
+        let (sock, seen) = fake_comp_showing(&format!("menu-reads-{closes}"), "ok", vec![Some(with_popup(Some(Some("2"))))]);
+        let shared = acting(&sock);
+        let ask = || dispatch_request(act(vec![key("Down")]), &shared);
+        let began = Instant::now();
+        assert_eq!(ask().await.error.as_deref(), Some(LOOK_AGAIN));
+        assert!(began.elapsed() < Duration::from_millis(400), "{:?}", began.elapsed());
+        let user = async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if closes {
+                after_inputs(&sock, 0, with_popup(Some(None)));
+            }
+        };
+        let began = Instant::now();
+        let (reply, ()) = tokio::join!(ask(), user);
+        assert_eq!((reply.error.as_deref(), batches(&seen).len()), if closes { (None, 1) } else { (Some(MENU_OF_ANOTHER), 0) }, "{closes}");
+        if !closes {
+            assert!(began.elapsed() >= Duration::from_millis(600), "{:?}", began.elapsed());
+            // only once for each menu
+            let began = Instant::now();
+            assert_eq!(ask().await.error.as_deref(), Some(MENU_OF_ANOTHER));
+            assert!(began.elapsed() < Duration::from_millis(400), "{:?}", began.elapsed());
+        }
+    }
+    // a stop ends the wait
+    let (sock, _) = fake_comp_showing("menu-reads-stop", "ok", vec![Some(with_popup(Some(Some("2"))))]);
+    let shared = acting(&sock);
+    dispatch_request(act(vec![key("Down")]), &shared).await;
+    let began = Instant::now();
+    let asks = dispatch_request(act(vec![key("Down")]), &shared);
+    let stops = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        shared.lock().await.halt_motion();
+    };
+    let (reply, ()) = tokio::join!(asks, stops);
+    assert!(!reply.ok && began.elapsed() < Duration::from_millis(500), "{:?} {:?}", began.elapsed(), reply.error);
 }
 
 /// R-INSTALA, E-m3: after an app was opened, a menu that turns up is of whoever opened it.
