@@ -49,6 +49,8 @@ mod rows;
 mod search;
 mod starred;
 mod tab;
+#[cfg(test)]
+mod tab_scroll_tests;
 mod target;
 #[cfg(test)]
 mod test_home;
@@ -1929,11 +1931,9 @@ impl App {
                     return Task::none();
                 };
                 if tab.start_search(query, sizes) {
-                    let scroll = view::scroll_task(tab, 0.0);
                     if self.tab().id == tab_id {
-                        return Task::batch([self.update_title(), scroll]);
+                        return Task::batch([self.update_title(), view::scroll_task(0.0)]);
                     }
-                    return scroll;
                 }
             }
             Message::SearchSubmit => {
@@ -1947,7 +1947,7 @@ impl App {
                 if let Some(query) = pending_query {
                     let sizes = self.sizes;
                     if self.tab_mut().start_search(query, sizes) {
-                        let scroll = view::scroll_task(self.tab(), 0.0);
+                        let scroll = view::scroll_task(0.0);
                         return Task::batch([self.update_title(), scroll]);
                     }
                     return Task::none();
@@ -2200,8 +2200,8 @@ impl App {
                             tab.search_query().map(|q| q.trim().to_string()).filter(|q| !q.is_empty())
                     {
                         tab.start_search(query, sizes);
-                        tasks.push(view::scroll_task(tab, 0.0));
                         if tab.id == active_id {
+                            tasks.push(view::scroll_task(0.0));
                             active_search_restarted = true;
                         }
                         continue;
@@ -2706,7 +2706,7 @@ impl App {
                 self.zoom_hold = None;
                 self.apply_marquee_rect(rect);
                 if moved {
-                    return view::scroll_task(self.tab(), new_y);
+                    return view::scroll_task(new_y);
                 }
             }
             Message::MarqueeEnd => {
@@ -3475,7 +3475,7 @@ impl App {
         self.bookmark_rename = None;
         self.pending_rename = None;
         self.sync_watcher();
-        let top = view::scroll_task(self.tab(), 0.0);
+        let top = view::scroll_task(0.0);
         let scan_task = self.scan_task(scan);
         let tab = self.tab_mut();
         tab.folder_columns = None;
@@ -4203,7 +4203,7 @@ impl App {
             Some(y) => {
                 tab.scroll_y = y;
                 self.zoom_hold = None;
-                view::scroll_task(self.tab(), y)
+                view::scroll_task(y)
             }
             None => Task::none(),
         }
@@ -4984,7 +4984,12 @@ impl Application for App {
         self.prune(self.clock);
         let menu_before = self.menu;
         let bookmark_menu_before = self.bookmark_menu.clone();
-        let task = self.handle(message);
+        let tab_before = self.tab().id;
+        let mut task = self.handle(message);
+        if self.tab().id != tab_before {
+            // The widget is where the other tab was.
+            task = Task::batch([task, view::scroll_task(self.tab().scroll_y)]);
+        }
         self.hold_zoom();
         let task = Task::batch([task, self.quick_look_follow()]);
         if self.tab().group == groups::GroupBy::Application {
@@ -5608,7 +5613,7 @@ mod args_tests {
         );
     }
 
-    fn make_test_app() -> App {
+    pub(crate) fn make_test_app() -> App {
         let flags = Flags {
             layout: Layout::default(),
             layout_from_settings: false,

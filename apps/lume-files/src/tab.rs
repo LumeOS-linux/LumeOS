@@ -603,7 +603,6 @@ pub struct Tab {
     /// The selection a rubber band started over (Ctrl and Shift add to it,
     /// Esc brings it back).
     marquee_base: Option<MarqueeBase>,
-    pub scroll_id: widget::Id,
     /// Last scroll offset and viewport height (for keeping the cursor in view).
     pub scroll_y: f32,
     pub viewport_h: f32,
@@ -672,7 +671,6 @@ impl Tab {
             showing_search: false,
             select_after_scan: Vec::new(),
             marquee_base: None,
-            scroll_id: widget::Id::unique(),
             scroll_y: 0.0,
             viewport_h: 0.0,
             rename: None,
