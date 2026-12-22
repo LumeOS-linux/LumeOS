@@ -1047,14 +1047,14 @@ exit 0
     )
     assert srun_desk != srun_ok
 
-    def desktop_case(name: str, body: str, with_sock: bool = True, prog: str = "lume-desktop", short=()):
+    def desktop_case(name: str, body: str, with_sock: bool = True, prog: str = "lume-desktop", short=(), display: str = "wayland-t"):
         inner, env, rec, fbin = setup_ui_slice(name, srun_desk)
         runs = rec / "desktop_runs.log"
         (fbin / prog).write_text(
             f'#!/usr/bin/env bash\nprintf "%s\\n" "$$" >> "{runs}"\nmapfile -t r < "{runs}"; n=${{#r[@]}}\n{body}\n'
         )
         (fbin / prog).chmod(0o755)
-        env["WAYLAND_DISPLAY"] = "wayland-t"
+        env["WAYLAND_DISPLAY"] = display
         if short:
             text = inner.read_text()
             for a, b in short:
@@ -1063,7 +1063,7 @@ exit 0
             inner.write_text(text)
         if with_sock:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            s.bind(str(Path(env["XDG_RUNTIME_DIR"]) / "wayland-t")); wl_socks.append(s)
+            s.bind(str(Path(env["XDG_RUNTIME_DIR"]) / display)); wl_socks.append(s)
         proc = subprocess.Popen([str(inner)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=reset_signals)
         pids = wait_for_pids(rec / "pids.log", 8 if prog == "lume-desktop" else 7)
         return proc, pids, rec, runs, Path(env["XDG_RUNTIME_DIR"]) / "lume-session" / f"{prog.removeprefix('lume-')}.log"
@@ -1155,17 +1155,26 @@ exit 0
     except BlockingIOError:
         os.set_blocking(full_w, True)
 
-    def other_bar(run_dir: str, *args):
-        env = {"PATH": "/usr/bin", "WAYLAND_DISPLAY": "wayland-t", "XDG_RUNTIME_DIR": run_dir}
+    def other_bar(run_dir: str, *args, display="wayland-t"):
+        env = {"PATH": "/usr/bin", "XDG_RUNTIME_DIR": run_dir} | ({"WAYLAND_DISPLAY": display} if display else {})
         p = subprocess.Popen(["echo", *(args or ("bar",))], executable=str(real_bar), env=env, stdin=subprocess.DEVNULL, stdout=full_w)
         extra_procs.append(p)
         time.sleep(0.1)
         assert p.poll() is None and Path(f"/proc/{p.pid}/comm").read_text().strip() == "lume-bar"
         return p
-    for name, away, args, waits in (("bar_beside", False, (), True), ("bar_far", True, (), False), ("bar_preview", False, ("--preview",), False)):
-        proc, pids, rec, runs, blog = desktop_case(name, "exec sleep 60", prog="lume-bar")
+    # The socket is the same however it is named: {run} is the session's runtime dir.
+    for name, session, run_dir, display, args, waits in (
+        ("bar_beside", "wayland-t", "{run}", "wayland-t", (), True),
+        ("bar_whole", "wayland-t", "/elsewhere", "{run}/wayland-t", (), True),
+        ("bar_slash", "wayland-t", "{run}/", "wayland-t", (), True),
+        ("bar_unset", "wayland-0", "{run}", None, (), True),
+        ("bar_far", "wayland-t", "/elsewhere", "wayland-t", (), False),
+        ("bar_preview", "wayland-t", "{run}", "wayland-t", ("--preview",), False),
+    ):
+        proc, pids, rec, runs, blog = desktop_case(name, "exec sleep 60", prog="lume-bar", display=session)
         first = desktop_runs(runs, 1, 3.0)[0]
-        other = other_bar("/elsewhere" if away else str(blog.parent.parent), *args)
+        here = lambda t: t and t.replace("{run}", str(blog.parent.parent))
+        other = other_bar(here(run_dir), *args, display=here(display))
         os.kill(first, signal.SIGTERM)
         if waits:
             time.sleep(2.5)
@@ -1188,6 +1197,31 @@ exit 0
     assert time.monotonic() - t0 < 1.0, "the session's end waited for the other bar"
     assert other.poll() is None, "the other bar was killed"
     other.kill(); other.wait()
+    # Killed outright, or with a bar deaf to TERM: the bar, and what it waits with, go too.
+    def children_of(pid: int):
+        out = []
+        for d in Path("/proc").glob("[0-9]*"):
+            try:
+                if ppid_of(d.name) == pid: out.append(int(d.name))
+            except (OSError, StopIteration): pass
+        return out
+
+    proc, pids, rec, runs, blog = desktop_case("bar_deaf", "trap '' TERM\nwhile :; do sleep 0.2; done", prog="lume-bar")
+    deaf = desktop_runs(runs, 1, 3.0)[0]
+    proc.send_signal(signal.SIGTERM); proc.communicate(timeout=5)
+    assert_all_dead([(deaf, "a lume-bar deaf to TERM")], "bar_deaf")
+    for name, beside in (("bar_kill_wait", True), ("bar_kill_rest", False)):
+        proc, pids, rec, runs, blog = desktop_case(name, "exec sleep 60", prog="lume-bar", short=[] if beside else [("rest sleep 1\n        elif", "rest sleep 50\n        elif")])
+        first = desktop_runs(runs, 1, 3.0)[0]
+        keeper = ppid_of(first)
+        other = other_bar(str(blog.parent.parent)) if beside else None
+        os.kill(first, signal.SIGTERM); time.sleep(1.6)
+        waiting = children_of(keeper)
+        assert len(waiting) == 1, (name, waiting)
+        proc.send_signal(signal.SIGKILL); proc.wait(timeout=5)
+        assert_all_dead([(p, "what it waits with") for p in waiting] + [(keeper, "keeper")], name)
+        if other:
+            other.kill(); other.wait()
     for s in wl_socks: s.close()
     print("[OK] lume-bar: comes back from any exit, after 5 in a minute every 30 s, never beside another of this session, and does not hold its end")
 
