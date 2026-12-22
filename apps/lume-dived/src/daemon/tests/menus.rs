@@ -993,7 +993,7 @@ async fn an_open_menu_ends_every_request_in_the_same_way() {
         "abre o menu Arquivo e me diz o que tem",
         "abre o menu Arquivo e plimba",
         "no menu exporta",
-        "clica com o botão direito no relatório",
+        "clica com o botão direito no arquivo",
         "mostra as opções",
         "exporta o relatório",
         "open the File menu",
@@ -1066,7 +1066,7 @@ async fn a_menu_is_not_told_of_after_something_else_was_opened() {
     let opens = json!({ "say": "Pronto.", "ops": [{ "type": "click", "target": "Arquivo" }], "continue_loop": false }).to_string();
     for (name, plan) in [("app", json!({ "say": "Abrindo.", "open": { "app": "notas" } })), ("window", json!({ "say": "Indo.", "window": { "type": "focus_window", "id": "1" } }))] {
         let says = [&opens[..], &plan.to_string(), r#"{"say":"Abri.","done":true}"#];
-        let (_, answer, asked) = loop_of(&format!("menu-then-{name}"), "abre o notas", &says, page(vec![]), vec![(1, page(vec![entry("Abrir", 24.0, 88.0)]))]).await;
+        let (_, answer, asked) = loop_of(&format!("menu-then-{name}"), "exporta o relatório", &says, page(vec![]), vec![(1, page(vec![entry("Abrir", 24.0, 88.0)]))]).await;
         assert!(asked >= 2 && !answer.contains("menu"), "{name}: {asked} {answer}");
     }
 }
@@ -1076,15 +1076,19 @@ async fn a_menu_is_not_told_of_after_something_else_was_opened() {
 async fn the_menu_of_the_right_button_on_a_field_is_a_menu() {
     let plan = json!({ "say": "Pronto.", "ops": [{ "type": "click", "target": "Buscar", "button": "right" }], "continue_loop": false }).to_string();
     let says = [&plan[..], r#"{"say":"","done":true}"#];
-    let page = listed(vec![element("Buscar", 20.0, 80.0, true)]);
+    let page = listed(vec![field()]);
     let (ok, answer, asked) = loop_over("menu-right-field", "cola aqui com o botão direito", &says, page, vec![(1, hidden())], Some((1, gtk()))).await;
     assert_eq!((ok, asked, &answer[..]), (true, 2, OURS));
+}
+
+fn field() -> Element {
+    Element { role: "entry", ..element("Buscar", 20.0, 80.0, false) }
 }
 
 /// J2: what comes up under a field while the Dive types, or once it clicked there, is a list of suggestions.
 #[tokio::test]
 async fn suggestions_under_a_field_are_no_menu() {
-    let page = || listed(vec![element("Buscar", 20.0, 80.0, true)]);
+    let page = || listed(vec![field()]);
     for (name, op) in [("types", json!({ "type": "type_text", "text": "sapato", "target": "Buscar" })), ("clicks", json!({ "type": "click", "target": "Buscar" }))] {
         let plan = json!({ "say": "Pronto.", "ops": [op], "continue_loop": false }).to_string();
         let sent = if name == "types" { 2 } else { 1 };
@@ -1104,7 +1108,7 @@ async fn pointing_at_an_entry_or_scrolling_in_a_menu_carries_nothing_out() {
     let plan = |op: Value, more: bool| json!({ "say": "Pronto.", "ops": [op], "continue_loop": more }).to_string();
     let opens = plan(json!({ "type": "click", "target": "Arquivo" }), false);
     let hover = |more| plan(json!({ "type": "hover", "x": 200, "y": 200 }), more);
-    let scroll = plan(json!({ "type": "scroll", "x": 200, "y": 200, "direction": "down" }), false);
+    let scroll = plan(json!({ "type": "scroll", "x": 200, "y": 200, "dy": 100 }), false);
     let says_so = r#"{"say":"Exportei.","done":true}"#;
     for (name, says, first, later, looks) in [
         ("hover", vec![opens.clone(), hover(false), says_so.into()], page(), vec![(1, open()), (2, wider())], 2),
