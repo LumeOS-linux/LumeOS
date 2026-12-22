@@ -69,6 +69,7 @@ class SidecarHandshakeTest {
      */
     private fun honest(
         change: (ByteArray) -> ByteArray = { it },
+        answers: Boolean = true,
         after: (DataInputStream, DataOutputStream, SidecarCipher.Sealer, SidecarCipher.Reader) -> Unit = { _, _, _, _ -> Thread.sleep(1_000) }
     ) = host { sock ->
         val inp = DataInputStream(sock.getInputStream())
@@ -89,6 +90,10 @@ class SidecarHandshakeTest {
         }
         SidecarProtocol.writeFrame(out, SidecarProtocol.TYPE_AUTH_PROOF, 0,
             JSONObject().put("mac", SidecarAuth.serverMac(token, sn, cn, "video", digest)).toString().toByteArray())
+        if (!answers) {
+            out.flush()
+            return@host
+        }
         val keys = SidecarCipher.derive(token, sn, cn, "video", change(sent))
         val sealer = SidecarCipher.Sealer(keys.server)
         sealer.write(out, SidecarProtocol.TYPE_SERVER_HELLO, 0, JSONObject().put("ok", true).put("output_name", "HEADLESS-7").toString().toByteArray())
@@ -199,6 +204,28 @@ class SidecarHandshakeTest {
         val msg = r.exceptionOrNull()?.message ?: ""
         assertTrue("message: $msg", msg.contains("Invalid frame length"))
         s.close(); ss.close()
+    }
+
+    /** It proved the token and hung up: the person there is being asked. Not a refusal, nor a host gone. */
+    @Test(timeout = 5_000)
+    fun a_host_that_proves_itself_and_closes_is_asking() {
+        val ss = honest(answers = false)
+        val (s, r) = connect(ss, timeoutMs = 3_000)
+        assertTrue("${r.exceptionOrNull()}", r.exceptionOrNull() is SidecarProtocol.ClosedWhileAsking)
+        assertFalse(SidecarProtocol.isFinal(r.exceptionOrNull()))
+        s.close(); ss.close()
+        // Before the proof it is not: anybody on the port could keep the app there.
+        val any = host { sock ->
+            DataInputStream(sock.getInputStream()).readFully(ByteArray(5))
+            sock.getOutputStream().write(preamble(3)); sock.getOutputStream().flush()
+        }
+        val (s2, r2) = connect(any)
+        assertTrue(r2.isFailure)
+        assertFalse(r2.exceptionOrNull() is SidecarProtocol.ClosedWhileAsking)
+        s2.close(); any.close()
+        assertEquals(60_000L, SidecarClient.limitMs(everConnected = false, asked = true))
+        assertEquals(15_000L, SidecarClient.limitMs(everConnected = false, asked = false))
+        assertEquals(60, SidecarProtocol.buildClientHelloJson("t", "T", 1, 1, 60, 1, 1, "extend", "right").getInt("waits_s"))
     }
 
     /** F49: a host of protocol 2 would stream in the clear: the app does not go on. */
