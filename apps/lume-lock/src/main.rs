@@ -57,7 +57,7 @@ use cosmic::iced::platform_specific::shell::commands::session_lock::{
     unlock as request_session_unlock,
 };
 use cosmic::iced::widget::{column, row, stack};
-use cosmic::iced::{self, Alignment, ContentFit, Event, Length, Padding, Subscription, keyboard, mouse, window};
+use cosmic::iced::{self, Alignment, ContentFit, Event, Length, Padding, Subscription, keyboard, window};
 use cosmic::widget::{self, container, image, svg, text};
 use cosmic::{Application, Element, executor};
 use zeroize::{Zeroize, Zeroizing};
@@ -164,7 +164,6 @@ enum Message {
     AuthFinished(Result<(), String>),
     CapsLock(bool),
     ClearInput,
-    PointerOnSurface(window::Id),
     SurfaceOpened(window::Id),
     OutputCreated(WlOutput),
     OutputRemoved(WlOutput),
@@ -239,6 +238,10 @@ impl LockApp {
         self.layout = layout::label(&keymap, group);
     }
 
+    /// Moves the password field to the surface the compositor gave the keyboard
+    /// to, and only there. Never after the pointer: lume-comp leaves the
+    /// keyboard where it was until a click (unless the focus follows the
+    /// mouse), so a field that went ahead of it would take no keys.
     fn switch_active_surface(&mut self, target: window::Id) -> Task<Message> {
         if self.active_surface == Some(target) || !self.surface_to_output.contains_key(&target) {
             return Task::none();
@@ -581,9 +584,6 @@ impl Application for LockApp {
                     WaylandEvent::SessionLock(SessionLockEvent::Unlocked) => Some(Message::SessionUnlocked),
                     _ => None,
                 },
-                Event::Mouse(mouse::Event::CursorEntered | mouse::Event::CursorMoved { .. }) => {
-                    Some(Message::PointerOnSurface(id))
-                }
                 Event::Window(window::Event::Opened { .. }) => Some(Message::SurfaceOpened(id)),
                 Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
                     Some(Message::CapsLock(mods.contains(keyboard::Modifiers::CAPS_LOCK)))
@@ -663,7 +663,6 @@ impl Application for LockApp {
                 self.error_message = Some(err);
                 widget::text_input::focus(PASSWORD_INPUT_ID.clone())
             }
-            Message::PointerOnSurface(id) => self.switch_active_surface(id),
             Message::SurfaceOpened(id) => {
                 if self.active_surface == Some(id) {
                     widget::text_input::focus(PASSWORD_INPUT_ID.clone())
