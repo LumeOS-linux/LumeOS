@@ -16,7 +16,7 @@ const AGREED: &str = "popup_glass";
 
 /// Who keeps the value built in of a token that the rest of the screen
 /// follows. lume-ui's `tests/followed.rs` checks both lists against the code.
-const EXCEPT: [(&str, &[&str]); 3] = [
+const EXCEPT: [(&str, &[&str]); 4] = [
     (
         "in the popups of the glass material, which have their own",
         &[
@@ -28,7 +28,8 @@ const EXCEPT: [(&str, &[&str]); 3] = [
             "palette.card.row_hover", "palette.card.row_pressed", "palette.frame.line", "palette.frame.rim",
         ],
     ),
-    ("in Settings, the Calculator and the Editor", &["palette.fg", "palette.fg_subtle"]),
+    ("in Settings", &["palette.fg"]),
+    ("in Settings, the Calculator and the Editor", &["palette.fg_subtle"]),
     // lume-cosmic-theme writes theirs.
     ("in the apps of COSMIC, GTK and Qt", &["palette.accent"]),
 ];
