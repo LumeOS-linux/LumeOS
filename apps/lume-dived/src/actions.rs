@@ -5273,6 +5273,22 @@ pub(crate) mod tests {
                     why
                 };
 
+                // Which of them get clicks and keys without a tree: five, and neither the viewer nor the terminal.
+                for (name, one) in [
+                    ("lume-files", true),
+                    ("lume-edit", true),
+                    ("lume-settings", true),
+                    ("lume-calc", true),
+                    ("lume-player", true),
+                    ("lume-viewer", false),
+                    ("lume-term", false),
+                ] {
+                    let mut app = open(name, "x", "").await;
+                    let front = shared.lock().await.wm_state.windows[0].clone();
+                    assert_eq!(crate::lumeos_apps::is_one(&front), one, "{name}");
+                    let _ = (app.kill(), app.wait());
+                }
+
                 let mut files = open("lume-files", "Downloads", "renomeia para Viagem").await;
                 for ops in [&[combo("Return")][..], &[combo("space")]] {
                     assert!(refused(ops).await.contains("Diga o nome"), "{ops:?}");
