@@ -2621,7 +2621,7 @@ pub(crate) async fn start_prompt_turn(
             spawn_turn(shared, turn, epoch, async move {
                 let (ok, summary) = match crate::named::open(&owned, epoch, request).await {
                     Ok(done) => (true, done.user),
-                    Err(why) => (false, confirm::for_the_user(&why.user).map(str::to_string).unwrap_or(why.user)),
+                    Err(why) => (false, confirm::for_the_user(&why.user).unwrap_or(why.user)),
                 };
                 finish_reflex_turn(&owned, turn, ok, summary).await;
             });
