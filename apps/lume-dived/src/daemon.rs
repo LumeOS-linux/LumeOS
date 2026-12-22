@@ -57,9 +57,9 @@ use crate::scribe;
 use crate::voice::{
     MicGate, VoiceEvent, is_voice_stop_command, speak_reply_elevenlabs,
 };
+use crate::peer::Peer;
 use crate::worker_pool::WarmWorkerPool;
 
-const SESSION_IDLE_RESET: Duration = Duration::from_secs(600);
 
 pub(crate) struct TimedOverlay {
     item: OverlayItem,
@@ -107,8 +107,8 @@ pub(crate) struct SharedState {
     pub(crate) hud_visible: bool,
     pub(crate) agent_cursor_pos: (f32, f32),
     pub(crate) last_capture: Option<LastCaptureBounds>,
-    pub(crate) agy_conversation_id: Option<String>,
-    pub(crate) last_turn_at: Option<Instant>,
+    /// The user already read why another engine answers.
+    pub(crate) engine_notice_given: bool,
     pub(crate) active_cancel: Option<watch::Sender<bool>>,
     pub(crate) voice_stop: Option<watch::Sender<bool>>,
     /// The mind of the Scribe + Claude voice, while it runs: told when the user takes the controls back.
@@ -148,7 +148,7 @@ impl SharedState {
     pub(crate) fn new(config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
         let status = DiveStatus {
             phase: DivePhase::Idle,
-            engine: config.engine,
+            engine: config.engine.answering().0,
             mode: config.default_mode,
             compositor_connected: false,
             lease_active: false,
@@ -167,8 +167,7 @@ impl SharedState {
             hud_visible: true,
             agent_cursor_pos: (640.0, 420.0),
             last_capture: None,
-            agy_conversation_id: None,
-            last_turn_at: None,
+            engine_notice_given: false,
             active_cancel: None,
             voice_stop: None,
             brain_tx: None,
@@ -277,6 +276,14 @@ impl SharedState {
         }
     }
 
+    /// The answer as the HUD shows it: the first one also says why the chosen engine did not give it.
+    fn shown(&mut self, answer: &str) -> String {
+        match self.config.engine.answering().1 {
+            Some(why) if !std::mem::replace(&mut self.engine_notice_given, true) => format!("{answer}\n{why}"),
+            _ => answer.to_string(),
+        }
+    }
+
     fn cancel_turn_and_drop_lease(&mut self, phase: DivePhase, message: Option<String>) {
         self.halt_motion();
         self.stops += 1;
@@ -340,7 +347,7 @@ pub async fn run_daemon() -> io::Result<()> {
     {
         let st = shared.lock().await;
         st.worker_pool
-            .prewarm_in_background(st.config.clone(), st.config.engine);
+            .prewarm_in_background(st.config.clone());
         let (aimer, config) = (st.aimer.clone(), st.config.clone());
         tokio::spawn(async move { aimer.prewarm(&config, false).await });
     }
@@ -474,12 +481,10 @@ fn spawn_overlay_sweeper(shared: Arc<Mutex<SharedState>>) {
     });
 }
 
-fn verify_same_uid(stream: &UnixStream) -> bool {
-    let Ok(cred) = stream.peer_cred() else {
-        return false;
-    };
-    let my_uid = current_uid();
-    cred.uid() == my_uid
+/// The process on the other end, if it is the user's.
+fn same_uid_peer(stream: &UnixStream) -> Option<Peer> {
+    let cred = stream.peer_cred().ok()?;
+    (cred.uid() == current_uid()).then(|| Peer::of(cred.pid()))
 }
 
 fn current_uid() -> u32 {
@@ -490,10 +495,10 @@ fn current_uid() -> u32 {
 }
 
 async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> io::Result<()> {
-    if !verify_same_uid(&stream) {
+    let Some(peer) = same_uid_peer(&stream) else {
         log::warn!("Rejected lume-dive IPC client with mismatched UID");
         return Ok(());
-    }
+    };
 
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
@@ -510,6 +515,14 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
                 continue;
             }
         };
+
+        if let Some(why) = peer.refusal(&req) {
+            log::warn!("lume-dived: {why}");
+            let op = serde_json::to_value(&req).map(|v| v["op"].clone()).unwrap_or_default();
+            trace::emit("client.refused", json!({ "op": op, "peer": format!("{peer:?}"), "why": why }));
+            send_reply(&mut write_half, &DaemonReply::err(why)).await?;
+            continue;
+        }
 
         if matches!(req, ClientRequest::Subscribe) {
             // Stream live DaemonEvents until client disconnects.
@@ -568,11 +581,11 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         }
         ClientRequest::UpdateConfig { config } => {
             let mut st = shared.lock().await;
-            let worker_changed = st.config.engine != config.engine
-                || st.config.gemini_model != config.gemini_model
-                || st.config.claude_model != config.claude_model
-                || st.config.strict_mcp != config.strict_mcp;
-            st.status.engine = config.engine;
+            let worker_changed = st.config.claude_model != config.claude_model;
+            if st.config.engine != config.engine {
+                st.engine_notice_given = false;
+            }
+            st.status.engine = config.engine.answering().0;
             st.status.mode = config.default_mode;
             st.status.voice_reply = config.voice_reply;
             if config.default_mode == DiveMode::Guide || !config.enabled {
@@ -594,7 +607,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             let _ = st.config.save();
             if worker_changed {
                 st.worker_pool
-                    .recycle_and_prewarm(config.clone(), config.engine);
+                    .recycle_and_prewarm(config.clone());
             }
             st.broadcast_status();
             let _ = st
@@ -616,12 +629,13 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         }
         ClientRequest::SetEngine { engine } => {
             let mut st = shared.lock().await;
-            let changed = st.config.engine != engine;
-            st.status.engine = engine;
+            let (answers, why) = engine.answering();
+            st.status.engine = answers;
             st.config.engine = engine;
+            st.engine_notice_given = false;
             let _ = st.config.save();
-            if changed {
-                st.worker_pool.recycle_and_prewarm(st.config.clone(), engine);
+            if let Some(why) = why {
+                st.status.last_message = Some(why.into());
             }
             st.broadcast_status();
             DaemonReply::ok_status(st.status.clone())
@@ -1109,7 +1123,7 @@ async fn start_prompt_turn(
     trace::emit("prompt.received", json!({ "text": prompt }));
     shared.lock().await.turn_guard = TurnGuard::default();
     // Refresh live WmState before routing so Tier 0 Reflex and <desktop_state> are up to date.
-    let (config, engine, mode, wm_state, conv_id, route, cancel_rx, worker_pool, screen_cache) = {
+    let (config, mode, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
         let comp = { shared.lock().await.comp.clone() };
         let fresh = comp.snapshot().await;
         let mut st = shared.lock().await;
@@ -1124,16 +1138,8 @@ async fn start_prompt_turn(
             st.status.mode = m;
         }
         if let Some(e) = engine_override {
-            st.status.engine = e;
+            st.status.engine = e.answering().0;
         }
-        // Expire stale conversation context after 10 minutes idle.
-        if st
-            .last_turn_at
-            .is_some_and(|t| t.elapsed() > SESSION_IDLE_RESET)
-        {
-            st.agy_conversation_id = None;
-        }
-        st.last_turn_at = Some(Instant::now());
 
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
 
@@ -1325,12 +1331,14 @@ async fn start_prompt_turn(
                 detail: prompt.clone(),
             },
         });
+        if let Some(why) = st.config.engine.answering().1 {
+            let step = StepEntry { kind: "engine".into(), detail: why.into() };
+            let _ = st.events_tx.send(DaemonEvent::StepLog { step });
+        }
         (
             st.config.clone(),
-            st.status.engine,
             st.status.mode,
             st.wm_state.clone(),
-            st.agy_conversation_id.clone(),
             route,
             cancel_rx,
             st.worker_pool.clone(),
@@ -1348,8 +1356,8 @@ async fn start_prompt_turn(
     let epoch = shared.lock().await.halt.load(Ordering::Acquire);
     tokio::spawn(in_task(epoch, async move {
         arm_kill_switch(&shared_clone).await;
-        // FAST PATH A: Claude Inline Vision on persistent warm worker (~1.5–2.0 s single-roundtrip!)
-        if tier == ExecutionTier::Fast && engine == DiveEngine::Claude {
+        // Fast: one plan per look at the screen, from the warm worker.
+        if tier == ExecutionTier::Fast {
             run_claude_skydive_loop(
                 shared_clone,
                 worker_pool,
@@ -1363,26 +1371,13 @@ async fn start_prompt_turn(
             return;
         }
 
-        // FAST PATH B (Gemini warm persistent `agy`) or DEEP PATH (full MCPs)
+        // Deep: the model works through Dive's MCP tools.
         let (tx, mut rx) = mpsc::channel::<TurnEvent>(64);
-        if tier == ExecutionTier::Fast && engine == DiveEngine::Gemini {
-            let pool = worker_pool.clone();
-            tokio::spawn(async move {
-                pool.run_gemini_warm_turn(config, mode, wm_state, prompt, cancel_rx, tx)
-                    .await;
-            });
-        } else {
-            tokio::spawn(run_subscription_turn(
-                config, engine, mode, tier, conv_id, wm_state, prompt, cancel_rx, tx,
-            ));
-        }
+        tokio::spawn(run_subscription_turn(config, mode, tier, wm_state, prompt, cancel_rx, tx));
 
         while let Some(ev) = rx.recv().await {
             let mut st = shared_clone.lock().await;
             match ev {
-                TurnEvent::SessionId(cid) => {
-                    st.agy_conversation_id = Some(cid);
-                }
                 TurnEvent::Delta(text) => {
                     let _ = st.events_tx.send(DaemonEvent::AssistantDelta { text });
                 }
@@ -1394,12 +1389,10 @@ async fn start_prompt_turn(
                     st.lease = None;
                     st.status.lease_active = false;
                     st.status.phase = if ok { DivePhase::Idle } else { DivePhase::Error };
-                    st.status.last_message = Some(summary.clone());
+                    let shown = st.shown(&summary);
+                    st.status.last_message = Some(shown.clone());
                     st.broadcast_status();
-                    let _ = st.events_tx.send(DaemonEvent::TurnFinished {
-                        ok,
-                        summary: summary.clone(),
-                    });
+                    let _ = st.events_tx.send(DaemonEvent::TurnFinished { ok, summary: shown });
                     drop(st);
                     if ok {
                         spawn_tts_if_enabled(&shared_clone, summary).await;
@@ -1600,12 +1593,10 @@ async fn run_claude_skydive_loop(
         } else {
             DivePhase::Error
         };
-        st.status.last_message = Some(final_say.clone());
+        let shown = st.shown(&final_say);
+        st.status.last_message = Some(shown.clone());
         st.broadcast_status();
-        let _ = st.events_tx.send(DaemonEvent::TurnFinished {
-            ok: overall_ok,
-            summary: final_say.clone(),
-        });
+        let _ = st.events_tx.send(DaemonEvent::TurnFinished { ok: overall_ok, summary: shown });
     }
 
     if overall_ok && !spoke_early {
@@ -2478,6 +2469,8 @@ async fn show_looking(shared: &Arc<Mutex<SharedState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model_cli::tests::FakeCli;
+    use lume_dive_core::config::GEMINI_OFF;
     use lume_wm::{WmWindow, WmWorkspace};
     use serde_json::Value;
 
@@ -2545,6 +2538,56 @@ mod tests {
         assert_eq!(refused, DIVE_OFF, "the daemon refuses, not lume-comp");
         assert!(seen.lock().unwrap().is_empty(), "nothing reached the compositor");
         assert!(native_input(&shared).await, "AT-SPI is not a way around it");
+    }
+
+    #[tokio::test]
+    async fn a_dive_set_to_gemini_answers_with_claude_and_says_why_once() {
+        let (sock, _) = fake_comp("gemini", "ok");
+        let shared = acting(&sock);
+        let (claude, agy) = (FakeCli::new("answers"), FakeCli::new("agy"));
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.config.engine = DiveEngine::Gemini;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.config.agy_bin = Some(agy.bin.clone());
+            st.config.voice_reply = false;
+            st.events_tx.subscribe()
+        };
+        for (turn, expected) in [(1, format!("ok\n{GEMINI_OFF}")), (2, "ok".to_string())] {
+            let prompt = "pesquisa no jira e compara os dois projetos".to_string();
+            assert!(start_prompt_turn(&shared, prompt, None, Some(DiveEngine::Gemini)).await.ok);
+            let mut told = false;
+            let summary = loop {
+                match tokio::time::timeout(Duration::from_secs(20), events.recv()).await.unwrap().unwrap() {
+                    DaemonEvent::StepLog { step } => told |= step.detail == GEMINI_OFF,
+                    DaemonEvent::TurnFinished { summary, .. } => break summary,
+                    _ => {}
+                }
+            };
+            assert_eq!(summary, expected);
+            assert!(told, "the feed says it on every turn");
+            assert_eq!((claude.count(), agy.count()), (turn, 0));
+        }
+        let st = shared.lock().await;
+        assert_eq!(st.config.engine, DiveEngine::Gemini, "the user's choice stays");
+        assert_eq!(st.status.engine, DiveEngine::Claude);
+    }
+
+    #[tokio::test]
+    async fn the_socket_turns_down_settings_that_do_not_come_from_the_hud() {
+        let (sock, _) = fake_comp("settings", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.config.enabled = false;
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(handle_client(server, Arc::clone(&shared)));
+        let (read, mut write) = client.into_split();
+        let config = DiveConfig { enabled: true, ..DiveConfig::default() };
+        let req = serde_json::to_string(&ClientRequest::UpdateConfig { config }).unwrap();
+        write.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+        let line = BufReader::new(read).lines().next_line().await.unwrap().unwrap();
+        let reply: DaemonReply = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply.error.as_deref(), Some(crate::peer::ONLY_THE_HUD));
+        assert!(!shared.lock().await.config.enabled);
     }
 
     fn inputs(seen: &std::sync::Mutex<Vec<Value>>) -> usize {

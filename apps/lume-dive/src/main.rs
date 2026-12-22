@@ -202,7 +202,6 @@ enum Msg {
     ToggleSharePictures,
     ToggleEnabled,
     ToggleKeepPictures,
-    ToggleStrictMcp,
     ToggleSettings,
     Stop,
     HideHud,
@@ -940,7 +939,7 @@ impl Application for DiveApp {
             }
             Msg::SelectEngine(engine) => {
                 self.config.engine = engine;
-                self.status.engine = engine;
+                self.status.engine = engine.answering().0;
                 return self.push_config_update();
             }
             Msg::SelectMode(mode) => {
@@ -1150,10 +1149,6 @@ impl Application for DiveApp {
             }
             Msg::ToggleKeepPictures => {
                 self.config.keep_pictures = !self.config.keep_pictures;
-                return self.push_config_update();
-            }
-            Msg::ToggleStrictMcp => {
-                self.config.strict_mcp = !self.config.strict_mcp;
                 return self.push_config_update();
             }
             Msg::ToggleSettings => {
@@ -1613,6 +1608,9 @@ impl DiveApp {
         .spacing(6)
         .align_y(Alignment::Center);
 
+        // The chosen engine may not be the one that answers.
+        let engine_note = self.config.engine.answering().1.map(|why| text(why).size(11.5).class(cosmic::theme::Text::Color(muted)));
+
         // Mode row
         let mode_row = row![
             section_label("Mode"),
@@ -1767,23 +1765,6 @@ impl DiveApp {
             }
         }
 
-        // MCP isolation toggle
-        let mcp_row = row![
-            section_label("MCPs"),
-            chip(
-                "Fast: lume-dive only",
-                self.config.strict_mcp,
-                Msg::ToggleStrictMcp,
-            ),
-            chip(
-                "All MCPs",
-                !self.config.strict_mcp,
-                Msg::ToggleStrictMcp,
-            ),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
-
         // Spoken App Aliases ("graphee, grafi" -> "asterly-graphee")
         let mut aliases_col = column![
             text("App pronunciation aliases (how you speak -> command)")
@@ -1859,7 +1840,7 @@ impl DiveApp {
 
         let mut content = column![
             prompt_bar,
-            engine_row,
+            column![engine_row].push_maybe(engine_note).spacing(4),
             mode_row,
             fast_row,
             deep_row,
@@ -1869,7 +1850,6 @@ impl DiveApp {
             pictures_row,
             tts_voice_row,
             tts_model_row,
-            mcp_row,
         ]
         .spacing(9);
         if self.outputs.iter().filter(|o| !o.name.starts_with("Virtual")).count() > 1 {

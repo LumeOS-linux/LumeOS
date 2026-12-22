@@ -39,6 +39,9 @@ impl VoiceProvider {
 pub const REALTIME_MODELS: &[(&str, &str)] =
     &[("Mini", "eleven_realtime_v1_mini"), ("Max", "eleven_realtime_v1_max")];
 
+/// Why Gemini does not answer (`lume-dived/src/model_cli.rs`), for the user.
+pub const GEMINI_OFF: &str = "Gemini is off for now, because its app can't be kept from running commands and changing files on your computer. Claude answers instead.";
+
 /// Subscription-backed AI engine driven persistently over `stream-json`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +65,15 @@ impl DiveEngine {
         match self {
             Self::Gemini => "agy",
             Self::Claude => "claude",
+        }
+    }
+
+    /// The engine that answers when this one is chosen, and what to tell the user when it is
+    /// another one. The choice itself stays as it was saved.
+    pub const fn answering(self) -> (Self, Option<&'static str>) {
+        match self {
+            Self::Gemini => (Self::Claude, Some(GEMINI_OFF)),
+            Self::Claude => (Self::Claude, None),
         }
     }
 
