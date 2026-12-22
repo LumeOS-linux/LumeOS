@@ -1187,10 +1187,11 @@ pub(crate) mod tests {
                 let took = start.elapsed().as_millis();
                 let back = board.borrowed.give_back().await;
                 let gave = start.elapsed().as_millis();
+                let (sent, copies) = (hands.ops.len(), hands.pressed(Key::Copy));
                 drop(hands.line);
                 tokio::time::sleep(Duration::from_millis(700)).await;
                 println!("RODADA {}", json!({
-                    "case": name, "round": round, "old": old, "ms": took, "ms_back": gave, "sent": hands.ops.len(), "copies": hands.pressed(Key::Copy), "layout": layout, "back": format!("{back:?}"),
+                    "case": name, "round": round, "old": old, "ms": took, "ms_back": gave, "sent": sent, "copies": copies, "layout": layout, "back": format!("{back:?}"),
                     "done": if done == Ok(Shown::InView) { None } else { Some(format!("{done:?}")) }, "wanted": wanted(&placed), "was": was, "scene": page("scene").await,
                 }));
             }
