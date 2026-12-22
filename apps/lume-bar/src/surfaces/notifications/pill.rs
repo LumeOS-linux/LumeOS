@@ -52,11 +52,15 @@ pub fn radius(look: &Look) -> f32 {
 }
 
 /// `content` as a card of the popups' glass (`look.glass`): the material's
-/// card at Popup transparency, its rim and wire, its two contact shadows.
+/// card at Popup transparency, the lens's light inside its edge and the
+/// wire, its two contact shadows.
 /// Without the material, `content` as it is.
 pub fn glass_card<'a, M: 'a>(look: &Look, content: impl Into<Element<'a, M>>, radius: f32) -> Element<'a, M> {
     match look.glass {
-        Some(g) => lume_ui::frame::framed(content, g.card, radius, look.card.frame, g.contact[0]).and_shadow(g.contact[1]).into(),
+        Some(g) => lume_ui::frame::framed(content, g.card, radius, look.card.frame, g.contact[0])
+            .and_shadow(g.contact[1])
+            .lens(g.tone)
+            .into(),
         None => content.into(),
     }
 }
@@ -431,6 +435,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         // keeps the card's opacity (lume-comp reads it).
         Some(g) => lume_ui::frame::framed(container(card_body).width(Length::Fill), panel, GLASS_RADIUS, look.card.frame, g.contact[0])
             .and_shadow(g.contact[1])
+            .lens(g.tone)
             .into(),
         None => lume_ui::frame::framed(
             container(card_body).width(Length::Fill),

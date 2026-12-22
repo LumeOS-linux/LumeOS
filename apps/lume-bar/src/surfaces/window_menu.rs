@@ -488,7 +488,7 @@ impl Surface for WindowMenu {
         );
         // On the popups' material: its second contact shadow too.
         let card = match look.glass {
-            Some(g) => card.and_shadow(g.contact[1]),
+            Some(g) => card.and_shadow(g.contact[1]).lens(g.tone),
             None => card,
         };
         lume_ui::pace::paced(card, self.moving_at(now), |_| Msg::Frame)
