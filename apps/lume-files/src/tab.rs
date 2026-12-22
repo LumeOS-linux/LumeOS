@@ -593,7 +593,6 @@ pub struct Tab {
     showing_search: bool,
     /// Selected after the next scan (the folder we came up from, a revealed file).
     pub select_after_scan: Vec<PathBuf>,
-    pub scroll_id: widget::Id,
     /// Last scroll offset and viewport height (for keeping the cursor in view).
     pub scroll_y: f32,
     pub viewport_h: f32,
@@ -661,7 +660,6 @@ impl Tab {
             is_search_results: false,
             showing_search: false,
             select_after_scan: Vec::new(),
-            scroll_id: widget::Id::unique(),
             scroll_y: 0.0,
             viewport_h: 0.0,
             rename: None,

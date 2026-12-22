@@ -1610,6 +1610,13 @@ fn file_drag<'a>(
     }
 }
 
+/// The scrolled listing: one for all the tabs. (Under an id of its own each,
+/// the widget kept the first one's, and what was asked of the others was lost.)
+pub fn listing_id() -> widget::Id {
+    static ID: std::sync::LazyLock<widget::Id> = std::sync::LazyLock::new(widget::Id::unique);
+    ID.clone()
+}
+
 /// The items of `tab`, scrolling; list or grid. A press on the empty space
 /// clears the selection, dragging draws a rubber-band selection box, a right
 /// press opens the folder's menu, and Ctrl+wheel zooms in/out without scrolling.
@@ -1693,7 +1700,7 @@ pub fn items<'a>(
     };
     let tab_id = tab.id;
     let scroll = lume_ui::shell::fast_wheel::fast_wheel(body)
-        .id(tab.scroll_id.clone())
+        .id(listing_id())
         .locked(locked)
         .pin(pin)
         .on_scroll(move |v: lume_ui::shell::fast_wheel::Viewport| Message::Scrolled(tab_id, v.absolute_offset().y, v.bounds().height))
@@ -1982,8 +1989,9 @@ fn other_locations<'a>(other: &'a crate::other::OtherLocations) -> Element<'a, M
         .into()
 }
 
-pub fn scroll_task(tab: &Tab, y: f32) -> cosmic::app::Task<Message> {
-    cosmic::iced::widget::scrollable::scroll_to(tab.scroll_id.clone(), AbsoluteOffset { x: None, y: Some(y) })
+/// Scrolls the tab shown to `y`.
+pub fn scroll_task(y: f32) -> cosmic::app::Task<Message> {
+    cosmic::iced::widget::scrollable::scroll_to(listing_id(), AbsoluteOffset { x: None, y: Some(y) })
 }
 
 /// The breadcrumb: one flat button per folder from home (or /) down to the
