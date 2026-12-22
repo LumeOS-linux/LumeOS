@@ -312,7 +312,9 @@ fn apply_draft(doc: &mut Doc, text: &str) {
     editor.set_selection(Selection::Normal(end));
     editor.delete_selection();
     // A draft is saved as the file would be: its final newline is implicit.
-    editor.insert_string(cosmic_edit::tab::shown_text(text), None);
+    // To the letter, however its lines end.
+    let end = editor.insert_at(Cursor::new(0, 0), cosmic_edit::tab::shown_text(text), None);
+    editor.set_cursor(end);
     editor.set_selection(Selection::None);
     editor.finish_change();
     if !editor.changed() {
