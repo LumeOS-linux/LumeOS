@@ -17,6 +17,12 @@
 //!
 //! Nothing of it while nothing shows a secret: no layer, no frame.
 //!
+//! A mark lost on the way (lume-comp closed its layer, or its output went:
+//! a screen unplugged, or gone in a sleep) hides the secret at once, as if
+//! it had never drawn, and a new one is made: the secret is drawn again only
+//! once the new one drew. A mark lost [`LOSSES`] times in a row before it
+//! could draw is not made again while the secret stays wanted: it stays blank.
+//!
 //! That this bar has the mark at all is said by [`SIGNAL`] under
 //! `$XDG_RUNTIME_DIR`: the bar's PID, written as it starts. Without it (an
 //! older bar), Dive takes lume_island for one that may show a secret.
@@ -33,6 +39,10 @@ pub const SIGNAL: &str = "lumeos/bar-secret-mark";
 /// How long after the last frame with the secret (or its window's close)
 /// the mark stays, when no second frame without it comes.
 pub const GRACE: Duration = Duration::from_millis(150);
+
+/// Marks lost in a row, none of them drawn, after which no new one is made
+/// until the window that wants the secret stops wanting it.
+pub const LOSSES: u8 = 3;
 
 /// Whether the island would draw the clipboard's pieces now (its view says,
 /// every time it is built).
@@ -74,6 +84,8 @@ pub struct Mark {
     /// it stopped, and when the first one (or the close) was seen.
     clear: u8,
     clear_since: Option<Instant>,
+    /// Marks lost in a row before any of them drew.
+    losses: u8,
 }
 
 impl Mark {
@@ -85,6 +97,7 @@ impl Mark {
     pub fn mark_drawn(&mut self) -> Step {
         if self.made && !self.shown {
             self.shown = true;
+            self.losses = 0;
             SHOWN.store(true, Ordering::Relaxed);
             return Step::Shown;
         }
@@ -97,13 +110,14 @@ impl Mark {
         if wanted {
             self.clear = 0;
             self.clear_since = None;
-            if !self.made {
+            if !self.made && self.losses < LOSSES {
                 self.made = true;
                 return Step::Create;
             }
             return Step::Nothing;
         }
         if !self.made {
+            self.losses = 0;
             return Step::Nothing;
         }
         self.clear = self.clear.saturating_add(1);
@@ -123,6 +137,21 @@ impl Mark {
         }
         let since = *self.clear_since.get_or_insert(now);
         if now.saturating_duration_since(since) >= GRACE { self.destroy() } else { Step::Nothing }
+    }
+
+    /// The mark's layer is gone without the bar asking (lume-comp closed it,
+    /// or its output went): the secret is hidden now, and the next frame that
+    /// wants it makes a new mark. Returns whether there was one: then the
+    /// window that may show the secret must draw again, blank.
+    pub fn lost(&mut self) -> bool {
+        // First, as in `destroy`: from now on nothing draws the secret.
+        SHOWN.store(false, Ordering::Relaxed);
+        if !self.made {
+            return false;
+        }
+        let losses = if self.shown { 0 } else { self.losses.saturating_add(1) };
+        *self = Mark { losses, ..Mark::default() };
+        true
     }
 
     fn destroy(&mut self) -> Step {
@@ -226,6 +255,54 @@ mod tests {
         assert_eq!(mark.tick(false, true, now + GRACE / 2), Step::Nothing);
         assert_eq!(mark.tick(false, true, now + GRACE), Step::Destroy);
         assert!(!island_wants(true));
+    }
+
+    /// The mark lost while the secret shows (its screen unplugged, or gone in a
+    /// sleep): the secret is blank at once, a new mark is made, and the secret
+    /// shows again only once that one drew.
+    #[test]
+    fn a_lost_mark_hides_the_secret_until_a_new_one_draws() {
+        let _alone = alone();
+        let now = Instant::now();
+        let mut mark = Mark::default();
+        assert_eq!(mark.holder_drawn(true, now), Step::Create);
+        assert_eq!(mark.mark_drawn(), Step::Shown);
+        assert!(island_wants(true));
+        assert!(mark.lost());
+        assert!(!island_wants(true), "the secret is hidden as the mark goes");
+        assert!(!mark.made());
+        // The island draws again, blank, still wanting it: a new mark.
+        assert_eq!(mark.holder_drawn(true, now), Step::Create);
+        assert!(!island_wants(true));
+        assert_eq!(mark.mark_drawn(), Step::Shown);
+        assert!(island_wants(true));
+        // Lost again, then the island no longer wants it: no mark, nothing.
+        assert!(mark.lost());
+        assert_eq!(mark.holder_drawn(false, now), Step::Nothing);
+        assert_eq!(mark.tick(false, false, now + GRACE * 4), Step::Nothing);
+        assert!(!mark.made());
+        // Lost with none made (a stale close): nothing to redraw.
+        assert!(!mark.lost());
+    }
+
+    /// A mark that never gets to draw (its layer closed every time) is not
+    /// made again and again: the secret stays blank.
+    #[test]
+    fn a_mark_that_cannot_stay_is_not_made_again_and_again() {
+        let _alone = alone();
+        let now = Instant::now();
+        let mut mark = Mark::default();
+        for _ in 0..LOSSES {
+            assert_eq!(mark.holder_drawn(true, now), Step::Create);
+            assert!(mark.lost());
+        }
+        assert_eq!(mark.holder_drawn(true, now), Step::Nothing);
+        assert!(!island_wants(true));
+        // Once the secret is no longer wanted it may be tried again later.
+        assert_eq!(mark.holder_drawn(false, now), Step::Nothing);
+        assert_eq!(mark.holder_drawn(true, now), Step::Create);
+        assert_eq!(mark.mark_drawn(), Step::Shown);
+        assert!(island_wants(true));
     }
 
     /// The mark's frame before it is made (a stale one) shows nothing.

@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cosmic::app::{Core, Settings, Task};
-use cosmic::iced::core::event::wayland::{Event as WlEvent, OutputEvent};
+use cosmic::iced::core::event::wayland::{Event as WlEvent, LayerEvent, OutputEvent};
 use cosmic::iced::core::event::PlatformSpecific;
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{IcedOutput, SctkLayerSurfaceSettings};
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
@@ -238,6 +238,8 @@ pub enum Message {
     SecretFrame(window::Id),
     /// Now and then while the mark of a secret is there.
     SecretTick,
+    /// A layer of the bar's closed by lume-comp: the mark of a secret's, maybe.
+    LayerClosed(window::Id),
     /// Fires right after the bar's first frame commits to start deferred services,
     /// overlays, shortcuts, watchers, and staggered app prewarms.
     BootReady,
@@ -319,6 +321,8 @@ struct Bar {
     /// The mark of a secret on the screen (secret_mark.rs): its layer while it is made.
     secret: secret_mark::Mark,
     secret_surface: Option<window::Id>,
+    /// The output the mark is on: if it goes, the mark goes with it.
+    secret_output: Option<WlOutput>,
     outputs: Vec<(Option<String>, WlOutput)>,
     now: chrono::DateTime<chrono::Local>,
     look: Look,
@@ -428,6 +432,7 @@ impl Bar {
                 let Some((_, output)) = self.wanted_output().cloned() else { return Task::none() };
                 let id = window::Id::unique();
                 self.secret_surface = Some(id);
+                self.secret_output = Some(output.clone());
                 // Below the windows: invisible, it keeps no fullscreen window off the
                 // direct plane, and takes no pointer, no key and no room.
                 get_layer_surface(SctkLayerSurfaceSettings {
@@ -449,11 +454,30 @@ impl Bar {
                 window::changed(self.surfaces.window_ids_of("island"));
                 Task::none()
             }
-            secret_mark::Step::Destroy => match self.secret_surface.take() {
+            secret_mark::Step::Destroy => match self.secret_surface.take().inspect(|_| self.secret_output = None) {
                 Some(id) => destroy_layer_surface(id),
                 None => Task::none(),
             },
         }
+    }
+
+    /// The mark went without the bar asking: its layer closed by lume-comp
+    /// (`closed`, already gone) or its output removed. The secret is hidden
+    /// now, the island draws again blank, and its next frame makes a new mark.
+    fn secret_lost(&mut self, layer_closed: bool) -> Task<Message> {
+        let Some(id) = self.secret_surface.take() else { return Task::none() };
+        self.secret_output = None;
+        log::info!("secret mark: lost ({}); the secret is hidden until a new one draws",
+            if layer_closed { "its layer closed" } else { "its output went" });
+        if self.secret.lost() {
+            if layer_closed {
+                window::changed(self.surfaces.window_ids_of("island"));
+            } else {
+                // Amid an output change: every window, whatever else it says.
+                window::all_changed();
+            }
+        }
+        if layer_closed { Task::none() } else { destroy_layer_surface(id) }
     }
 
     /// Takes settings.json as last read (settings.rs): no disk here.
@@ -1046,6 +1070,7 @@ impl Application for Bar {
             scrim_surface: None,
             secret: secret_mark::Mark::default(),
             secret_surface: None,
+            secret_output: None,
             outputs: Vec::new(),
             now: chrono::Local::now(),
             look,
@@ -1130,6 +1155,9 @@ impl Application for Bar {
                     OutputEvent::InfoUpdate(info) => Some(Message::Output(info.name, output, true)),
                     OutputEvent::Removed => Some(Message::Output(None, output, false)),
                 },
+                Event::PlatformSpecific(PlatformSpecific::Wayland(WlEvent::Layer(LayerEvent::Done, _, id))) => {
+                    Some(Message::LayerClosed(id))
+                }
                 _ => None,
             }),
             if !self.first_frame_seen && self.surface.is_some() {
@@ -1339,15 +1367,28 @@ impl Application for Bar {
             }
             Message::Output(name, output, added) => {
                 self.outputs.retain(|(_, o)| *o != output);
+                // The mark's output gone: the mark with it, the secret hidden first.
+                let lost = if !added && self.secret_output.as_ref() == Some(&output) {
+                    self.secret_lost(false)
+                } else {
+                    Task::none()
+                };
                 if added {
                     self.outputs.push((name, output));
                 }
                 // The overlays' layers follow the outputs.
-                let sync = self.surfaces(surfaces::Event::Sync);
+                let sync = lost.chain(self.surfaces(surfaces::Event::Sync));
                 if self.surface.is_some() || self.should_place_now() {
                     return self.place().chain(sync);
                 }
                 return sync;
+            }
+            Message::LayerClosed(id) => {
+                if self.secret_surface == Some(id) {
+                    return self.secret_lost(true);
+                }
+                window::changed(None);
+                return Task::none();
             }
             Message::PickOutput => {
                 if self.surface.is_some() {
