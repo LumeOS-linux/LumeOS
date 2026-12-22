@@ -227,6 +227,7 @@ async fn what_cannot_be_read_offers_nothing_and_is_not_kept_quiet() {
         fs::write(&note, text).unwrap();
         turn(&shared, true).await;
         assert_eq!(told(&shared).await, Some(Accessibility::NoWayBack), "{text:?}");
+        assert_eq!(noted(&note)["enabled"], true, "{text:?}: it is told once, and no later login reads anything first");
         turn(&shared, false).await;
         assert_eq!(told(&shared).await, None, "{text:?}");
         dispatch_request(ClientRequest::GiveAccessibilityBack, &shared).await;
@@ -261,4 +262,36 @@ async fn giving_it_back_shows_that_it_works_and_does_not_take_for_ever() {
     // turned on meanwhile, it stays on
     turn(&shared, true).await;
     assert_eq!((NOW.get(), told(&shared).await), (Some(ALL_ON), None));
+}
+
+/// R-INSTALA, A-M1: the settings of the desktop fail or take too long. That is no "off".
+#[tokio::test]
+async fn settings_that_do_not_answer_are_not_off() {
+    const SILENT: State = State { enabled: false, setting: None };
+    const OURS: &str = r#"{"enabled": false, "setting": false}"#;
+    const THEIRS: &str = r#"{"enabled": false, "setting": true}"#;
+    // the first login: whose it is nobody knows, so nothing is written down and the user is told
+    session(SILENT);
+    let (shared, note) = session_starts("a11y-silent-first", true, None).await;
+    assert_eq!((A11Y_ASKED.get(), note.exists(), told(&shared).await), (1, false, Some(Accessibility::NoWayBack)));
+    // a click over a note, whatever it says, leaves it as it is
+    for (name, text) in [("ours", OURS), ("theirs", THEIRS)] {
+        session(SILENT);
+        let (shared, note) = off(&format!("a11y-silent-{name}"));
+        fs::write(&note, text).unwrap();
+        turn(&shared, true).await;
+        assert_eq!((fs::read_to_string(&note).unwrap().as_str(), told(&shared).await), (text, None), "{name}");
+    }
+    // off, it neither removes the note nor offers anything
+    session(SILENT);
+    let (shared, note) = session_starts("a11y-silent-off", false, Some(OURS)).await;
+    assert_eq!((note.exists(), told(&shared).await), (true, None));
+    // and it is not said to be back
+    shared.lock().await.status.accessibility = Some(Accessibility::StillOn);
+    let reply = dispatch_request(ClientRequest::GiveAccessibilityBack, &shared).await;
+    assert_eq!((reply.ok, note.exists(), told(&shared).await), (false, true, Some(Accessibility::NotOff)));
+    // a note of a Dive that took it for off
+    session(ALL_ON);
+    let (shared, _) = session_starts("a11y-silent-note", false, Some(r#"{"enabled": false, "setting": null}"#)).await;
+    assert_eq!(told(&shared).await, None);
 }
