@@ -893,6 +893,75 @@ async fn ensure_focus(
     error.map_or(Ok(()), Err)
 }
 
+/// How long to look at a field that is being typed into.
+struct Patience {
+    /// With nothing new in it for this long, what it holds is all there will be.
+    still: Duration,
+    /// In all, however it grows.
+    most: Duration,
+    between: Duration,
+}
+
+impl Patience {
+    /// A long text takes its app seconds to put on the screen: 20 000 characters took five to seven
+    /// (F89). A short one waits no longer than it ever did.
+    fn of(text: &str) -> Self {
+        const LONG: usize = 500;
+        let length = text.chars().count();
+        if length < LONG {
+            return Self { still: TEXT_TIMEOUT, most: TEXT_TIMEOUT, between: Duration::from_millis(15) };
+        }
+        let still = TEXT_TIMEOUT * 3;
+        Self { still, most: still + Duration::from_micros(600) * u32::try_from(length).unwrap_or(u32::MAX), between: Duration::from_millis(100) }
+    }
+}
+
+/// What a field holds once it was looked at for as long as it takes.
+#[derive(Debug, PartialEq, Eq)]
+enum Field {
+    Holds(String),
+    /// It stopped growing with something else in it.
+    Differs(String),
+    /// The time ran out while it still grew.
+    Growing,
+    /// It does not say.
+    Unread,
+    Stopped,
+}
+
+async fn watch_field<F: Future<Output = Option<String>>>(
+    read: &impl Fn() -> F,
+    holds: &impl Fn(&String) -> bool,
+    stopped: &impl Fn() -> bool,
+    patience: &Patience,
+) -> Field {
+    let began = Instant::now();
+    let mut grew = began;
+    let mut length = None;
+    loop {
+        if stopped() {
+            return Field::Stopped;
+        }
+        let Some(shown) = read().await else { return Field::Unread };
+        if holds(&shown) {
+            return Field::Holds(shown);
+        }
+        let now = shown.chars().count();
+        if length.is_some_and(|before| now > before) {
+            grew = Instant::now();
+        }
+        length = Some(now);
+        // In all first: a short text has one limit for both, and is judged by what it holds.
+        if grew.elapsed() >= patience.still || began.elapsed() >= patience.most && patience.most == patience.still {
+            return Field::Differs(shown);
+        }
+        if began.elapsed() >= patience.most {
+            return Field::Growing;
+        }
+        tokio::time::sleep(patience.between).await;
+    }
+}
+
 /// Types into a focused field and reads it back, so a wrong text is never submitted. Says whether that
 /// showed the text: a password is never read, and some fields cannot be.
 async fn type_into(
@@ -917,17 +986,26 @@ async fn type_into(
 
     let started = Instant::now();
     let mut retried = false;
+    let (halt, epoch) = ({ Arc::clone(&shared.lock().await.halt) }, task_gen(shared).await);
+    let stopped = || halt.load(Ordering::Acquire) != epoch;
+    let patience = Patience::of(text);
+    let read = || {
+        let (client, element) = (client.clone(), element.clone());
+        async move { client.read_text(&element).await }
+    };
+    let holds = |shown: &String| holds_text(shown, text, replace);
     let shown = loop {
-        let deadline = Instant::now() + TEXT_TIMEOUT;
-        let shown = loop {
-            let shown = client.read_text(element).await;
-            if shown.as_deref().is_none_or(|s| holds_text(s, text, replace)) || Instant::now() >= deadline {
-                break shown;
+        match watch_field(&read, &holds, &stopped, &patience).await {
+            Field::Stopped => return Err(STOPPED.into()),
+            // It is still coming in: nobody can say yet, and typing again would double it.
+            Field::Growing => {
+                trace::emit("text.checked", json!({ "element": element.name, "verified": null, "growing": true, "ms": started.elapsed().as_millis() as u64 }));
+                return Ok(false);
             }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        };
-        if shown.as_deref().is_none_or(|s| holds_text(s, text, replace)) || retried || !replace {
-            break shown;
+            Field::Unread => break None,
+            Field::Holds(shown) => break Some(shown),
+            Field::Differs(shown) if retried || !replace => break Some(shown),
+            Field::Differs(_) => {}
         }
         retried = true;
         send(shared, &[select_all(), typing()]).await?;
@@ -1339,6 +1417,62 @@ pub(crate) mod tests {
             let Step::Click { at, count, .. } = parse_step(&raw).unwrap() else { panic!() };
             assert_eq!((at.element, count), (Some(3042), 1));
         }
+    }
+
+    /// A field that shows `text` bit by bit, and stops after `most` characters.
+    async fn watch(text: &str, per_read: usize, most: usize, stops_after: usize) -> (Field, usize, Duration) {
+        let patience = Patience { still: Duration::from_millis(60), most: Duration::from_millis(600), between: Duration::from_millis(5) };
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            let shown = text.chars().take((reads.get() * per_read).min(most)).collect::<String>();
+            async move { Some(shown) }
+        };
+        let began = Instant::now();
+        let field = watch_field(&read, &|s: &String| holds_text(s, text, false), &|| reads.get() >= stops_after, &patience).await;
+        (field, reads.get(), began.elapsed())
+    }
+
+    #[tokio::test]
+    async fn a_long_text_is_read_when_all_of_it_is_there() {
+        let long = "a palavra ".repeat(100);
+        // it comes in for longer than a field that stands still is waited for
+        let (field, _, took) = watch(&long, 20, usize::MAX, usize::MAX).await;
+        assert!(matches!(field, Field::Holds(_)) && took > Duration::from_millis(60), "{took:?}");
+        // it stopped in the middle: that is an error
+        let (field, _, took) = watch(&long, 20, 400, usize::MAX).await;
+        assert!(matches!(field, Field::Differs(shown) if shown.chars().count() == 400), "{took:?}");
+        // it grows, and there is no end to it: nobody can say
+        let (field, _, took) = watch(&"x".repeat(1_000_000), 1, usize::MAX, usize::MAX).await;
+        assert_eq!(field, Field::Growing);
+        assert!(took >= Duration::from_millis(600) && took < Duration::from_millis(900), "{took:?}");
+        // a stop is not kept waiting
+        let (field, reads, _) = watch(&long, 1, usize::MAX, 3).await;
+        assert_eq!((field, reads), (Field::Stopped, 3));
+        assert_eq!(watch_field(&|| async { None }, &|_: &String| false, &|| false, &Patience::of("x")).await, Field::Unread);
+    }
+
+    #[tokio::test]
+    async fn a_short_text_waits_no_longer_than_before() {
+        let short = Patience::of("bom dia");
+        assert_eq!((short.still, short.most), (TEXT_TIMEOUT, TEXT_TIMEOUT));
+        // it is there at once
+        let began = Instant::now();
+        assert!(matches!(watch_field(&|| async { Some("bom dia".to_string()) }, &|s: &String| s == "bom dia", &|| false, &short).await, Field::Holds(_)));
+        assert!(began.elapsed() < Duration::from_millis(15));
+        // it grows for ever: the limit is the one it had, and what it holds is wrong
+        let reads = std::cell::Cell::new(0);
+        let grows = || {
+            reads.set(reads.get() + 1);
+            let shown = "x".repeat(reads.get());
+            async move { Some(shown) }
+        };
+        let began = Instant::now();
+        assert!(matches!(watch_field(&grows, &|_: &String| false, &|| false, &short).await, Field::Differs(_)));
+        assert!(began.elapsed() < TEXT_TIMEOUT + Duration::from_millis(100), "{:?}", began.elapsed());
+        // 20 000 characters took up to seven seconds, and no limit goes on for minutes
+        let long = Patience::of(&"x".repeat(20_000));
+        assert!(long.most > Duration::from_secs(10) && long.most < Duration::from_secs(20) && long.still > TEXT_TIMEOUT);
     }
 
     #[test]
