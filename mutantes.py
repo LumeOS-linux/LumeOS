@@ -32,6 +32,15 @@ def test(args, limit):
     except subprocess.TimeoutExpired as e:
         return None, (e.stdout or b"").decode(errors="replace"), limit
 ruim = 0
+# Uma rodada por pasta: outra viva mudaria os mesmos arquivos, e o resultado não valeria.
+import atexit, fcntl, signal
+trava = open("/tmp/d10-mutantes.trava", "w")
+try: fcntl.flock(trava, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError: print("OUTRA RODADA VIVA nesta pasta"); sys.exit(3)
+arquivos = sorted({f for _, f, *_ in M}); inicio = {f: open(f).read() for f in arquivos}
+def intactos(onde):
+    mudou = [f for f in arquivos if open(f).read() != inicio[f]]
+    if mudou: print("MEXERAM NA PASTA", onde, mudou); sys.exit(4)
 if "--ensaio" in sys.argv:
     for n, f, a, b, _ in M: print(open(f).read().count(a), n)
     sys.exit()
@@ -41,10 +50,13 @@ if rc: print(out[-6000:]); sys.exit(1)
 rc, out, s = test(["-p", D, "a_dive_turned_on_under_other_safety_rules_comes_up_off_until_the_click"], 900)
 print("PELO NOME", rc, *re.findall(r"^(?:running 1 test|test daemon.*)$", out, re.M), f"{s:.0f}s", flush=True); ruim += rc != 0
 for n, f, a, b, pk in M:
-    antes = open(f).read(); assert antes.count(a) == 1, (n, antes.count(a))
+    intactos(n); antes = inicio[f]; assert antes.count(a) == 1, (n, antes.count(a))
     open(f, "w").write(antes.replace(a, b))
     try: rc, out, s = test([x for p in pk for x in ("-p", p)], 480)
-    finally: open(f, "w").write(antes)
+    finally:
+        mexeram = open(f).read() != antes.replace(a, b)
+        open(f, "w").write(antes)
+    if mexeram: print("MEXERAM NA PASTA durante", n); sys.exit(4)
     caiu = sorted(set(re.findall(r"^test (\S+) \.\.\. FAILED", out, re.M)))
     como = "PEGO" if rc and caiu else "TEMPO" if rc is None else "NÃO COMPILOU" if rc else "SOBREVIVEU"
     ruim += como != "PEGO"
