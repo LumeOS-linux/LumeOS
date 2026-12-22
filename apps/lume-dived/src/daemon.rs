@@ -2948,6 +2948,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("the text was typed, and it is not known whether Enter was pressed", proof::ENTER_SENT),
     (LOOK_AGAIN, ALWAYS_ANOTHER),
     (PICTURE_OLD, ALWAYS_ANOTHER),
+    (crate::actions::BUTTON_HELD, "você ficou com o botão do mouse apertado, então o Dive não mexeu ali"),
     (crate::actions::MENU_OPENED, "um menu abriu, e o que vinha depois foi escolhido antes de ele aparecer"),
     (crate::actions::TWO_ENTRIES, "há mais de uma opção com esse nome no menu; diga qual delas"),
     (crate::actions::MENU_ELSEWHERE, "não dá para escolher neste menu; escolha você, e o Dive continua"),
@@ -6178,6 +6179,10 @@ pub(crate) mod tests {
                             Some("dive_input") if req["ops"].to_string().contains("bad") => {
                                 json!({ "ok": false, "error": "unknown keysym 'bad'" })
                             }
+                            // the user lets go of the button by the fourth
+                            Some("dive_input") if req["target_window_id"] == "lets-go" && inputs(&log) < 4 => {
+                                json!({ "ok": false, "error": "refused: pointer grabbed by the user", "reason": "pointer_grabbed", "ops_done": 0, "typed": 0 })
+                            }
                             Some("dive_input") if req["target_window_id"] == "grabbed" => {
                                 json!({ "ok": false, "error": "refused: pointer grabbed by the user", "reason": "pointer_grabbed", "ops_done": 0, "typed": 0 })
                             }
@@ -7596,7 +7601,7 @@ pub(crate) mod tests {
         // while the button is down lume-comp turns the click down (`pointer_grabbed`)
         let [_, out, _] = dragged("grabbed");
         let (reply, to) = look_then_click("drag-middle-still", out.clone(), out).await;
-        assert!(!reply.ok && to == ["grabbed"], "{reply:?} {to:?}");
+        assert!(!reply.ok && to.len() > 1 && to.iter().all(|to| to == "grabbed"), "{reply:?} {to:?}");
     }
 
     #[tokio::test]
