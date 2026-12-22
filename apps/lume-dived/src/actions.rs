@@ -1880,18 +1880,22 @@ pub(crate) fn only_moves(ops: &[DiveInputOp]) -> bool {
     ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. }))
 }
 
+fn as_target(e: &Element, in_page: bool) -> risk::Target<'_> {
+    risk::Target { opens: e.opens(), link: Link::Unknown, name: &e.name, role: e.role, editable: e.is_editable(), one_line: takes_one_line(e), in_page }
+}
+
+/// Whether a field stands in the row of a button, as the one for a message does.
+fn is_beside(field: &Element, button: &Element) -> bool {
+    const APART: f64 = 240.0;
+    let (field, button) = (field.rect, button.rect);
+    let row = field.y < button.y + button.h && button.y < field.y + field.h;
+    row && field.x - (button.x + button.w) < APART && button.x - (field.x + field.w) < APART
+}
+
 /// `element` goes with whether it is part of a page, see [`SceneClient::in_page`]. `true` when it is free
 /// only because the user asked for it.
 fn decide(press: Press, element: Option<(&Element, bool)>, link: Link, around: &Around) -> Result<bool, String> {
-    let target = element.map(|(e, in_page)| risk::Target {
-        opens: e.opens(),
-        link,
-        name: &e.name,
-        role: e.role,
-        editable: e.is_editable(),
-        one_line: takes_one_line(e),
-        in_page,
-    });
+    let target = element.map(|(e, in_page)| risk::Target { link, ..as_target(e, in_page) });
     only_the_user(risk::judge(press, target.as_ref(), around)).map_or_else(|| Ok(risk::is_agreed(press, target.as_ref(), around)), Err)
 }
 
@@ -2281,7 +2285,8 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 }
                 let name = risk::plain(&element.name);
                 let twins = scene.elements.iter().filter(|e| !e.offscreen && !e.is_editable() && risk::plain(&e.name) == name).count();
-                let around = Around { near: &near, dialog: text.dialog, form: text.form, menu: text.menu, inside: &inside, twins, ..around };
+                let writes = scene.elements.iter().any(|e| is_beside(e, &element) && risk::is_for_others(&as_target(e, true)));
+                let around = Around { near: &near, dialog: text.dialog, form: text.form, menu: text.menu, inside: &inside, twins, writes, ..around };
                 let spent = shared.lock().await.turn_guard.told.contains(&name);
                 let agreed = decide(Press::Click, Some((&element, in_page)), link, &Around { spent, ..around })?;
                 if agreed {
@@ -2326,7 +2331,12 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
             // To paste is to type what is in the clipboard.
             let press = if has_letter(keys, "v") { Press::Type } else { Press::Keys(keys) };
             if field.is_some() || !matches!(press, Press::Type) {
-                decide(press, field.map(|field| (field, field_in_page)), Link::Unknown, &around)?;
+                // What an order sends goes out once.
+                let once = format!("enter {}", field.map(|field| risk::plain(&field.name)).unwrap_or_default());
+                let spent = way == Use::Enter && shared.lock().await.turn_guard.told.contains(&once);
+                if decide(press, field.map(|field| (field, field_in_page)), Link::Unknown, &Around { spent, ..around })? && way == Use::Enter {
+                    spends.push(once);
+                }
             }
         }
         if moved {
@@ -4692,6 +4702,26 @@ pub(crate) mod tests {
                     let op = DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
                     assert!(dispatch_ops(&shared, &[op]).await.is_err(), "{keys:?}");
                 }
+            });
+        }
+
+        #[test]
+        fn an_order_to_send_presses_enter_once() {
+            let desk = Desk { paged: true, ..Desk::new(Some(0), vec![widget("Chat", ENTRY, "")]) };
+            on("an_order_to_send_presses_enter_once", desk, async |shared, desk| {
+                shared.lock().await.asked = "lê a conversa".into();
+                let error = run(&shared, &[sends("oi")]).await.error;
+                assert!(error.as_ref().is_some_and(|error| error.contains("sends something")), "{error:?}");
+                shared.lock().await.turn_guard = TurnGuard::default();
+                shared.lock().await.asked = "manda oi no chat".into();
+                assert_eq!(run(&shared, &[sends("oi")]).await.error, None);
+                assert_eq!(desk.lock().unwrap().acted, ["sent oi"]);
+                // another text of the same request, and not a step that is tried again
+                let told = std::mem::take(&mut shared.lock().await.turn_guard.told);
+                shared.lock().await.turn_guard = TurnGuard { told, ..TurnGuard::default() };
+                let error = run(&shared, &[sends("oi, tudo bem")]).await.error;
+                assert!(error.as_ref().is_some_and(|error| error.contains("sends something")), "{error:?}");
+                assert_eq!(desk.lock().unwrap().acted, ["sent oi"]);
             });
         }
 

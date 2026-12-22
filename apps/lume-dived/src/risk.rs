@@ -86,6 +86,8 @@ pub struct Around<'a> {
     pub inside: &'a [&'a str],
     /// The window has a field for a password, a code or a card.
     pub secrets: bool,
+    /// Beside the target is a field for something that others read, see [`is_for_others`].
+    pub writes: bool,
     /// How many visible controls have its name, itself included.
     pub twins: usize,
     /// What the user asked for was already done once with this name.
@@ -1323,7 +1325,9 @@ fn orders(words: &[&str], at: usize) -> bool {
 /// Whether the user asked for this act on this thing: "apaga o relatorio.pdf" on the button that erases
 /// it. What they want typed or looked for orders nothing, and neither does what they say not to do.
 fn is_asked(kind: Kind, target: &Target, around: &Around) -> bool {
-    if around.twins > 1 && !around.inside.iter().chain([&target.name]).any(|text| plain(text).split_whitespace().count() > 2) {
+    // Buttons without a name are alike anywhere, and the one beside the message is meant.
+    let nameless = kind == Kind::Send && plain(target.name).trim().is_empty();
+    if around.twins > 1 && !nameless && !around.inside.iter().chain([&target.name]).any(|text| plain(text).split_whitespace().count() > 2) {
         return false; // which of them?
     }
     if loses(target, around) {
@@ -1816,6 +1820,22 @@ fn typed(field: &Target, around: &Around) -> Verdict {
     if has(&name, CARDS) { by("a card", Verdict::Ask(Kind::Buy)) } else { Verdict::Free }
 }
 
+/// Whether what goes into a field may be for others to read: by its name, by the lines it takes, or because
+/// nothing tells what it is for.
+pub fn is_for_others(field: &Target) -> bool {
+    let name = plain(field.name);
+    field.editable && field.role != "password" && !is_search(field) && (has(&name, WRITES) || has(&name, CHATS) || !field.one_line || name.trim().is_empty())
+}
+
+/// A field where people talk.
+const CHATS: &[&str] = &["chat", "conversa", "conversation"];
+
+/// Whether something is looked for: the request, the title, or what stands beside a field, tells.
+fn looks_for(around: &Around) -> bool {
+    is_ordered(around.asked, &["busca", "buscar", "busque", "pesquis*", "procur*", "acha", "ache", "achar", "encontr*", "search", "find", "look"])
+        || around.near.iter().chain([&around.title]).any(|text| has(&plain(text), SEARCHES) && plain(text).split_whitespace().count() <= 6)
+}
+
 /// The risk of Enter in a field, which presses the button of its form.
 fn entered(field: &Target, alone: bool, around: &Around) -> Verdict {
     let ask = |rule, kind| by(rule, Verdict::Ask(kind));
@@ -1843,6 +1863,7 @@ fn entered(field: &Target, alone: bool, around: &Around) -> Verdict {
         Some(Kind::Buy) if around.near.iter().any(|text| has(&plain(text), PAYS_NOW) && plain(text).split_whitespace().count() <= 5 || will_charge(text) || has(&owed(text), TAKES_MONEY)) => ask("the press that takes the money", Kind::Pay),
         Some(kind) => ask("Enter beside a button that does it", kind),
         None if talks => ask("Enter in a program of messages", Kind::Send),
+        None if (name.trim().is_empty() || has(&name, CHATS)) && field.in_page && !looks_for(around) => ask("Enter in a field that does not say what it is for", Kind::Send),
         None => Verdict::Free,
     }
 }
@@ -1987,6 +2008,14 @@ fn pressed(target: &Target, around: &Around) -> Verdict {
             return ask("its own name tells what it does", kind);
         }
     }
+    // The little plane beside a message.
+    let messages = || around.near.iter().any(|text| {
+        let text = plain(text);
+        text.split_whitespace().count() <= 5 && (has(&text, &["mensagem", "message", "comentario", "comment", "resposta", "reply"]) && has(&text, &["digite", "digitar", "escreva", "escrever", "escreve", "type", "write", "sua", "seu", "your", "nova", "new", "enter"]))
+    });
+    if trimmed.is_empty() && matches!(target.role, "button" | "link" | "icon" | "toggle") && (around.writes || messages()) && !looks_for(around) {
+        return ask("a button without a name beside a message", Kind::Send);
+    }
     if has(&name, POWER) && (trimmed.split(' ').count() == 1 || has(&name, COMPUTER)) {
         return ask("turning the computer off", Kind::Close);
     }
@@ -2105,13 +2134,14 @@ mod tests {
         inside: &'static [&'static str],
         dialog: bool,
         secrets: bool,
+        writes: bool,
         twins: usize,
         spent: bool,
     }
 
     const ANY: Case = Case {
         press: Press::Click, name: "", role: "button", in_page: true, link: "", app: "google-chrome", title: "Página", asked: "", said: "", near: &[], inside: &[], dialog: false,
-        secrets: false, twins: 1, spent: false,
+        secrets: false, writes: false, twins: 1, spent: false,
     };
 
     fn judged(case: Case) -> (Verdict, &'static str) {
@@ -2121,7 +2151,7 @@ mod tests {
         let target = Target { name: case.name, role, editable: field, one_line: case.role != "area", in_page: case.in_page, opens: false, link };
         let around = Around {
             app_id: case.app, title: case.title, asked: case.asked, said: case.said, near: case.near, inside: case.inside, dialog: case.dialog, secrets: case.secrets, twins: case.twins,
-            spent: case.spent, ..Around::default()
+            spent: case.spent, writes: case.writes, ..Around::default()
         };
         judge_and_say(case.press, (case.role != "none").then_some(&target), &around)
     }
@@ -2562,6 +2592,38 @@ mod tests {
         ];
         let free: Vec<&str> = cases.into_iter().filter(|case| judged(*case).0 != Verdict::Ask(Kind::Pay)).map(|case| case.name).collect();
         assert!(free.is_empty(), "{free:?}");
+    }
+
+    #[test]
+    fn what_may_send_without_saying_so_asks_unless_it_was_ordered() {
+        const ICON: Case = Case { name: "", writes: true, title: "Lia - Conversa", near: &["Lia"], ..ANY };
+        const ENTER: Case = Case { name: "", role: "entry", press: Press::Enter, title: "Lia", ..ANY };
+        for case in [
+            Case { asked: "lê a conversa", ..ICON },
+            Case { asked: "lê a conversa", writes: false, near: &["Digite uma mensagem"], ..ICON },
+            Case { asked: "manda tchau pra Lia", spent: true, ..ICON },
+            Case { asked: "vê a página", ..ENTER },
+            Case { asked: "vê a página", name: "Chat", ..ENTER },
+            Case { asked: "manda tchau pra Lia", spent: true, ..ENTER },
+        ] {
+            assert_eq!(judged(case).0, Verdict::Ask(Kind::Send), "{case:?}");
+        }
+        for case in [
+            // ordered, also among others without a name
+            Case { asked: "manda tchau pra Lia", ..ICON },
+            Case { asked: "manda tchau pra Lia", twins: 4, ..ICON },
+            Case { asked: "manda tchau pra Lia", ..ENTER },
+            Case { asked: "manda tchau pra Lia", name: "Chat", ..ENTER },
+            // nothing is written there, or it looks for something
+            Case { asked: "abre o menu", writes: false, title: "Loja", ..ICON },
+            Case { asked: "procura um vaso", ..ENTER },
+            Case { asked: "vê a página", near: &["Buscar"], ..ENTER },
+            Case { asked: "vê a página", title: "Pesquisa - Loja", ..ENTER },
+            Case { asked: "calcula o frete", name: "CEP", ..ENTER },
+            Case { asked: "muda o nome para ata", name: "", in_page: false, app: "org.gnome.Nautilus", title: "Fotos", ..ENTER },
+        ] {
+            assert_eq!(judged(case).0, Verdict::Free, "{case:?}");
+        }
     }
 
     #[test]
@@ -3058,6 +3120,7 @@ mod tests {
                 menu: text("place").starts_with("menu"),
                 twins: 1,
                 spent: told.contains(&used),
+                writes: c["writes"] == true,
                 ..Around::default()
             };
             let press = if text("press") == "enter" { Press::Enter } else { Press::Click };
