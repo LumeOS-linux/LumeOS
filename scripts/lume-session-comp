@@ -366,15 +366,16 @@ _watch_ui_slice_fallbacks() {
     rm -f "${_UI_MARKS[@]}" 2>/dev/null || true
 }
 
-# Runs `<setpriv or ""> <once|always> <program>` and brings it back when it goes away: after
-# 1 s, at most 5 times a minute and only while the Wayland socket is there; TERM/HUP/INT stop
-# it with the session. `once`: an exit 0 is the end (a second copy), and so is one more fall in
+# Runs `<setpriv or ""> <lume-comp's pid> <once|always> <program>` and brings it back when it
+# goes away: after 1 s, at most 5 times a minute and only while this session's lume-comp and its
+# socket are there (killed, it leaves the socket behind, and this script running); TERM/HUP/INT
+# stop it with the session. `once`: an exit 0 is the end (a second copy), and so is one more fall in
 # that minute. `always`: any exit brings it back, after 5 in a minute every 30 s until it lasts
 # a minute; but not beside another copy in this session (one restarted by hand): it waits for
 # that one to end. No brace expansions in it: systemd-run replaces every one in its arguments
 # with the environment's value (or nothing) before bash sees it.
 _KEEP_UP='
-    setpriv=$1 how=$2 name=$3
+    setpriv=$1 comp=$2 how=$3 name=$4
     child=
     stop() {
         if [[ -n $child ]]; then kill -TERM "$child" 2>/dev/null; wait "$child" 2>/dev/null; fi
@@ -384,6 +385,13 @@ _KEEP_UP='
     sock=$WAYLAND_DISPLAY
     [[ -n $sock ]] || sock=wayland-0
     [[ $sock == /* ]] || sock=$XDG_RUNTIME_DIR/$sock
+    # This script is the child of lume-comp, and this bash is of the script. From stat, one line:
+    # read goes back over a longer file, which may have changed meanwhile.
+    session() {
+        local up=
+        { read -r _ _ _ up _ < "/proc/$PPID/stat"; } 2>/dev/null
+        [[ $up == "$comp" && -S $sock ]]
+    }
     # The pid of another copy on this display, however it names the socket; its --preview and
     # msg are not one.
     another() {
@@ -419,7 +427,7 @@ _KEEP_UP='
         wait "$child"; rc=$?
         child=
         [[ $rc == 0 && $how == once ]] && exit 0
-        [[ -S $sock ]] || exit "$rc"
+        session || exit "$rc"
         if (( SECONDS - since >= 60 )) && [[ -z $slow || $(( SECONDS - ran )) -ge 60 ]]; then
             since=$SECONDS falls=0 slow=
         fi
@@ -440,7 +448,7 @@ _KEEP_UP='
             rest tail --pid="$other" -s 1 -f /dev/null
             rest sleep 1
         done
-        [[ -S $sock ]] || exit "$rc"
+        session || exit "$rc"
     done
 '
 
@@ -449,7 +457,7 @@ _KEEP_UP='
 #    overlaps with the setup work below instead of adding ~15 ms to bar start.
 _BAR_UI_IDX=-1
 if command -v lume-bar >/dev/null 2>&1; then
-    _spawn_ui "$LOGDIR/bar.log" lume-bar "${BASH:-bash}" -c "$_KEEP_UP" _ "$SETPRIV" always lume-bar
+    _spawn_ui "$LOGDIR/bar.log" lume-bar "${BASH:-bash}" -c "$_KEEP_UP" _ "$SETPRIV" "$PPID" always lume-bar
     (( ${#_UI_PIDS[@]} > 0 )) && _BAR_UI_IDX=$(( ${#_UI_PIDS[@]} - 1 ))
 fi
 
@@ -779,7 +787,7 @@ fi
 # (desktop_enabled) it maps no surface and only watches the settings file, so
 # turning it on needs no restart. A second copy exits 0 ("already running").
 if command -v lume-desktop >/dev/null 2>&1; then
-    _spawn_ui "$LOGDIR/desktop.log" lume-desktop "${BASH:-bash}" -c "$_KEEP_UP" _ "$SETPRIV" once lume-desktop
+    _spawn_ui "$LOGDIR/desktop.log" lume-desktop "${BASH:-bash}" -c "$_KEEP_UP" _ "$SETPRIV" "$PPID" once lume-desktop
 fi
 
 # 5. Clipboard history watchers (Super+V via cliphist)
@@ -819,4 +827,8 @@ umask "$_old_umask"
 chmod 700 "$_inner_tmp"
 mv -f "$_inner_tmp" "$INNER"
 
+# Ended without a word (a crash, a signal), lume-comp left the script and what it runs behind,
+# for the next session to find. TERM has the script take it all down.
+SETPRIV="$(command -v setpriv 2>/dev/null || true)"
+[[ -n "$SETPRIV" ]] && exec "$COMP_BIN" "$SETPRIV" --pdeathsig=TERM -- "$INNER"
 exec "$COMP_BIN" "$INNER"

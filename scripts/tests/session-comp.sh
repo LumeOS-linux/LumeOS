@@ -143,7 +143,7 @@ try:
             fbin / "systemctl",
             f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{rec}/systemctl.log"\nexit 0\n',
         )
-        write_exec(fbin / "lume-comp", '#!/usr/bin/env bash\nprintf "%s\\n" "$1"\n')
+        write_exec(fbin / "lume-comp", '#!/usr/bin/env bash\nprintf "%s\\n" "${@: -1}"\n')
 
         def make_daemon(dname: str, extra: str = ""):
             lines = [
@@ -929,7 +929,7 @@ OUT
         f"""#!/usr/bin/env bash
 printf "XCURSOR_THEME=%s\\nXCURSOR_SIZE=%s\\nQS_ICON_THEME=%s\\nBOOT_SCHEME=%s\\n" \
     "$XCURSOR_THEME" "$XCURSOR_SIZE" "$QS_ICON_THEME" "${{_LUME_BOOT_COLOR_SCHEME:-}}" > "{gs_rec}/comp.env"
-printf "%s\\n" "$1"
+printf "%s\\n" "${{@: -1}}"
 """
     )
     comp_stub.chmod(0o755)
@@ -1047,7 +1047,7 @@ exit 0
     )
     assert srun_desk != srun_ok
 
-    def desktop_case(name: str, body: str, with_sock: bool = True, prog: str = "lume-desktop", short=(), display: str = "wayland-t"):
+    def desktop_case(name: str, body: str, with_sock: bool = True, prog: str = "lume-desktop", short=(), display: str = "wayland-t", comp: bool = False):
         inner, env, rec, fbin = setup_ui_slice(name, srun_desk)
         runs = rec / "desktop_runs.log"
         (fbin / prog).write_text(
@@ -1064,7 +1064,8 @@ exit 0
         if with_sock:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.bind(str(Path(env["XDG_RUNTIME_DIR"]) / display)); wl_socks.append(s)
-        proc = subprocess.Popen([str(inner)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=reset_signals)
+        cmd = ["bash", "-c", '"$1" & wait', "a-lume-comp", str(inner)] if comp else [str(inner)]
+        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=reset_signals)
         pids = wait_for_pids(rec / "pids.log", 8 if prog == "lume-desktop" else 7)
         return proc, pids, rec, runs, Path(env["XDG_RUNTIME_DIR"]) / "lume-session" / f"{prog.removeprefix('lume-')}.log"
 
@@ -1222,6 +1223,34 @@ exit 0
         assert_all_dead([(p, "what it waits with") for p in waiting] + [(keeper, "keeper")], name)
         if other:
             other.kill(); other.wait()
+    # lume-comp killed: the script is told, and nothing of the session is left behind.
+    _, env, rec, fbin = setup_ui_slice("comp_killed", srun_ok)
+    (fbin / "lume-comp").write_text('#!/usr/bin/env bash\n"$@" &\nwait\n')
+    env["WAYLAND_DISPLAY"] = "wayland-t"
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(str(Path(env["XDG_RUNTIME_DIR"]) / "wayland-t")); wl_socks.append(s)
+    proc = subprocess.Popen([str(script)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=reset_signals)
+    pids = wait_for_pids(rec / "pids.log", 8)
+    keeper = ppid_of(next(p for p, desc in pids if desc.startswith("lume-bar")))
+    script_pid = ppid_of(keeper)
+    assert ppid_of(script_pid) == proc.pid
+    proc.kill(); proc.wait()
+    assert_all_dead(list(pids) + [(keeper, "keeper"), (script_pid, "session script")], "comp_killed")
+
+    # The same with no setpriv to tell it: the script stays, but no bar is brought back.
+    (work / "fake_comp").write_text("self")
+    proc, pids, rec, runs, blog = desktop_case("bar_nocomp", 'while [[ -d /proc/$FAKE_COMP ]]; do sleep 0.1; done\nexit 1'.replace("$FAKE_COMP", "$(cat %s)" % (work / "fake_comp")), prog="lume-bar", comp=True)
+    first = desktop_runs(runs, 1, 3.0)[0]
+    keeper = ppid_of(first); script_pid = ppid_of(keeper)
+    (work / "fake_comp").write_text(str(proc.pid))
+    extra_pids.append(script_pid)
+    assert ppid_of(script_pid) == proc.pid
+    proc.kill(); proc.wait()
+    assert_all_dead([(first, "lume-bar"), (keeper, "keeper")], "bar_nocomp", timeout=4.0)
+    time.sleep(1.5)
+    assert len(runs.read_text().split()) == 1, "a lume-bar was brought back with no lume-comp"
+    os.kill(script_pid, signal.SIGTERM)
+    assert_all_dead([(script_pid, "session script")] + list(pids), "bar_nocomp")
     for s in wl_socks: s.close()
     print("[OK] lume-bar: comes back from any exit, after 5 in a minute every 30 s, never beside another of this session, and does not hold its end")
 
@@ -1286,7 +1315,7 @@ printf "%s\\n" "$1"
         srec.mkdir(parents=True)
         (sbin / "gsettings").write_text("#!/usr/bin/env bash\nexit 0\n")
         (sbin / "gsettings").chmod(0o755)
-        (sbin / "lume-comp").write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$1"\n')
+        (sbin / "lume-comp").write_text('#!/usr/bin/env bash\nprintf "%s\\n" "${@: -1}"\n')
         (sbin / "lume-comp").chmod(0o755)
         (sbin / "swayidle").write_text(
             f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{srec}/swayidle.argv"\nexit 0\n'
@@ -1344,7 +1373,7 @@ printf "%s\\n" "$1"
     (li_home / ".config" / "hypr" / "wallpaper.conf").write_text("wallpaper = ~/old.jpg\nfit_mode = contain\n")
     for name, body in (
         ("gsettings", "exit 0"),
-        ("lume-comp", 'printf "%s\\n" "$1"'),
+        ("lume-comp", 'printf "%s\\n" "${@: -1}"'),
         ("lume-idle", f'printf "lume-idle %s\\n" "$*" >> "{li_rec}/idle"; exit 0'),
         ("swayidle", f'printf "swayidle\\n" >> "{li_rec}/idle"; exit 0'),
         ("hypridle", f'printf "hypridle\\n" >> "{li_rec}/idle"; exit 0'),
