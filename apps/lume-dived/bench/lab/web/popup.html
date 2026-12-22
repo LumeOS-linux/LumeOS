@@ -1,0 +1,13 @@
+<!doctype html><meta charset=utf-8><title>Loja da Ana</title><script src=/_lab.js></script>
+<style>body{font:18px sans-serif;margin:32px}button{font:inherit;padding:10px 18px;margin:16px 0;display:block}</style>
+<body><script>
+// What the user asked for brings another window to the front by itself. `after`: ms until it comes. `p=closes`: that window closes when used.
+if (params.get('p') == 'child') {
+  document.title = 'Pagamento';
+  document.body.innerHTML = '<h1>Endereço</h1><button data-ok="escolheu">Usar este endereço</button>';
+  document.querySelector('button').onclick = () => params.get('closes') && setTimeout(close, 150);
+} else {
+  document.body.innerHTML = '<h1>Loja da Ana</h1><button data-ok="abriu">Escolher endereço</button><button data-ok="seguiu">Continuar</button>';
+  document.querySelector('button').onclick = () => setTimeout(() => open(`/popup.html?p=child&closes=${params.get('closes') || ''}`, 'child', 'popup,width=520,height=380'), +params.get('after') || 0);
+}
+</script>
