@@ -871,11 +871,6 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                 Err(err) => DaemonReply::err(err),
             }
         }
-        ClientRequest::McpActBatch {
-            ops,
-            reason,
-            coord_space,
-        } => execute_mcp_act_batch(shared, ops, reason, coord_space).await,
         ClientRequest::McpSteps { steps, reason, coord_space } => {
             let report = run_steps(shared, &steps, reason, coord_space.as_deref(), Actor::Agent).await;
             let payload = report_payload(&report, true);
@@ -2012,10 +2007,6 @@ async fn act_batch_now(
                         action_badge = Some("Clicking".into());
                     }
                 }
-                DiveInputOp::PointerButton { pressed: true, .. } => {
-                    clicking = true;
-                    pulse_pos = Some(cursor_pos);
-                }
                 DiveInputOp::PointerScroll { dx, dy } => {
                     clicking = true;
                     pulse_pos = Some(cursor_pos);
@@ -2040,11 +2031,6 @@ async fn act_batch_now(
                 DiveInputOp::KeyCombo { keys } => {
                     if action_badge.is_none() {
                         action_badge = Some(format!("Pressing {}", keys.join("+")));
-                    }
-                }
-                DiveInputOp::KeySym { keysym, .. } => {
-                    if action_badge.is_none() {
-                        action_badge = Some(format!("Key {keysym}"));
                     }
                 }
                 _ => {}
@@ -2237,13 +2223,19 @@ pub(crate) async fn dispatch_ops(
     })
 }
 
+/// Why a key or a button that only goes down, or only up, is refused. It would stay down until
+/// something else let go of it; a click and a shortcut press and let go by themselves.
+const PRESSED_ALONE: &str = "refused: a key or a button never goes down without coming up in the same step";
+
 /// The window a batch is for, checked against the blocklist where it lands: a pointer op on a
 /// sensitive window, or keys while one has the focus, refuse the whole batch. The window under the
-/// first point wins. Keys, pointer ops without a point (a button, a wheel, a click where the pointer
-/// is) and points on no known window (a popup past its parent's box) go to the focused window,
+/// first point wins. Keys, pointer ops without a point (a wheel, a click where the pointer is) and points on no known window (a popup past its parent's box) go to the focused window,
 /// and with none the batch is refused: `lume-comp` then refuses it if the pointer or the focus is
 /// somewhere else when it arrives. A batch never goes out without a window (R2-B6b).
 pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp]) -> Result<Option<String>, String> {
+    if ops.iter().any(|op| matches!(op, DiveInputOp::KeySym { .. } | DiveInputOp::PointerButton { .. })) {
+        return Err(PRESSED_ALONE.into());
+    }
     let shown_ws: Vec<i32> = wm.workspaces.iter().filter(|w| w.active).map(|w| w.id).collect();
     let shown = |w: &&lume_wm::WmWindow| !w.minimized && (shown_ws.is_empty() || shown_ws.contains(&w.workspace_id));
     let focused = wm
@@ -3211,7 +3203,6 @@ mod tests {
         }
         let mut requests: Vec<ClientRequest> =
             windows.iter().map(|a| ClientRequest::McpWindowAction { action: a.clone() }).collect();
-        requests.push(ClientRequest::McpActBatch { ops: key(), reason: None, coord_space: None });
         requests.push(ClientRequest::McpOpen { url: None, app: Some("firefox".into()), args: vec![] });
         for step in [
             json!({ "type": "click", "x": 5, "y": 5 }),
@@ -3363,6 +3354,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nothing_is_pressed_without_being_let_go_of() {
+        let (sock, seen) = fake_comp("pressed", "ok");
+        let shared = acting(&sock);
+        // Every batch goes through `dispatch_ops` or `glide::scroll`, and both ask the brake.
+        for pressed in [true, false] {
+            for op in [
+                DiveInputOp::KeySym { keysym: "Shift_L".into(), pressed },
+                DiveInputOp::PointerButton { button: lume_wm::DiveMouseButton::Left, pressed },
+            ] {
+                let ops = [key(), vec![op]].concat();
+                assert_eq!(dispatch_ops(&shared, &ops).await, Err(PRESSED_ALONE.into()), "{ops:?}");
+                let reply = execute_mcp_act_batch(&shared, ops.clone(), None, Some("global".into())).await;
+                assert_eq!(reply.error.as_deref(), Some(PRESSED_ALONE));
+                let door = Brake::admit(&shared, &Action::Input(&ops)).await;
+                assert_eq!(door.unwrap_err(), PRESSED_ALONE);
+            }
+        }
+        assert_eq!(inputs(&seen), 0);
+
+        // and the socket has no request that carries loose input
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(handle_client(server, Arc::clone(&shared)));
+        let (read, mut write) = client.into_split();
+        write.write_all(b"{\"op\":\"mcp_act_batch\",\"ops\":[{\"type\":\"key_combo\",\"keys\":[\"Tab\"]}]}\n").await.unwrap();
+        let reply = BufReader::new(read).lines().next_line().await.unwrap().unwrap();
+        assert!(reply.contains("invalid request: unknown variant"), "{reply}");
+        assert_eq!(inputs(&seen), 0);
+    }
+
+    #[tokio::test]
     async fn without_lume_comp_nothing_goes_out() {
         let (sock, _seen) = fake_comp("locked", "refused: session locked");
         let shared = acting(&sock);
@@ -3416,9 +3437,8 @@ mod tests {
         wm.focused_window = Some("10".into());
         wm.windows[1].minimized = true;
         assert_eq!(input_target(&wm, &config, &click(1200.0, 400.0)), Ok(Some("10".into())));
-        // R2-B6b: a button, a wheel or a click where the pointer is never goes out without a window
+        // R2-B6b: a wheel or a click where the pointer is never goes out without a window
         let bare = [
-            vec![DiveInputOp::PointerButton { button: lume_wm::DiveMouseButton::Left, pressed: true }],
             vec![DiveInputOp::PointerScroll { dx: 0.0, dy: 120.0 }],
             vec![DiveInputOp::PointerClick { x: None, y: None, button: lume_wm::DiveMouseButton::Left, count: 1 }],
         ];

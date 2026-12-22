@@ -233,7 +233,6 @@ mod tests {
             R::VoiceStart,
             R::VoiceToggle,
             R::SetVoiceReply { enabled: true },
-            R::McpActBatch { ops: vec![], reason: None, coord_space: None },
             R::HudToggle,
             R::HudShow,
             R::HudSettings,
