@@ -9136,6 +9136,34 @@ sys.stdin.read()
     }
 
     #[tokio::test]
+    async fn a_click_that_is_seen_to_work_leaves_its_times() {
+        use crate::actions::tests::describe_screen;
+        let page = |names: &[&str]| {
+            let mut scene = Scene::empty(1, None, "");
+            scene.elements = names.iter().enumerate().map(|(i, name)| Element { id: 7 + i as u32, ..crate::scene::tests::element(name, 40.0, 40.0 + 80.0 * i as f64, false) }).collect();
+            Some(scene)
+        };
+        let batch = json!({ "say": "Cliquei.", "ops": [{ "type": "click", "x": 50, "y": 50 }] }).to_string();
+        let (shared, _claude, mut events) = timed("times-click", &printing(&[last_word(&batch)])).await;
+        describe_screen(page(&["Seguir"]));
+        assert!(start_prompt_turn(&shared, "clica ali".into(), None, None).await.ok);
+        // the page answers to the click
+        while shared.lock().await.sent() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        describe_screen(page(&["Seguir", "Deixar de seguir"]));
+        let (ok, summary) = finished(&mut events).await;
+        describe_screen(None);
+        let told = std::mem::take(&mut shared.lock().await.told_times);
+        let event = &told[0];
+        assert!(ok, "{summary}");
+        let seen = numbers(event, ["path", "trips", "tokens_out", "acts", "end", "untold"]);
+        assert_eq!(seen, [Some(1), Some(1), Some(42), Some(1), Some(0), Some(0)], "{event}");
+        let [first, settle, hands, whole] = numbers(event, ["first_act_ms", "settle_ms", "hands_ms", "end_ms"]).map(Option::unwrap);
+        assert!(first < whole && settle >= 200 && settle <= hands && hands <= whole, "{event}");
+    }
+
+    #[tokio::test]
     async fn one_scroll_is_one_act() {
         let event = times_of("times-scroll", "rola pra baixo", &[]).await;
         assert_eq!(numbers(&event, ["path", "acts"]), [Some(0), Some(1)], "{event}");
