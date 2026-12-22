@@ -202,10 +202,20 @@ async fn at_a_login_it_is_turned_on_with_nothing_read_before() {
         assert_eq!((NOW.get(), A11Y_ASKED.get(), READS.get()), (Some(ALL_ON), 1, 0), "{name}");
         assert_eq!(told(&shared).await, None, "{name}");
     }
-    // the first one finds out, and writes it down for the next
-    session(State { enabled: false, setting: Some(true) });
-    let (_, note) = session_starts("a11y-login-first", true, None).await;
-    assert_eq!((NOW.get(), READS.get(), noted(&note)), (Some(ALL_ON), 1, json!({ "enabled": false, "setting": true })));
+    // with no note, or one that says nothing, it does not wait either: it says once that it cannot tell
+    for (name, note) in [("none", None), ("garbage", Some("{"))] {
+        session(State { enabled: false, setting: Some(true) });
+        HANGS.set(true);
+        let (shared, note) = session_starts(&format!("a11y-login-{name}"), true, note).await;
+        assert_eq!((NOW.get(), A11Y_ASKED.get(), READS.get(), told(&shared).await), (Some(ALL_ON), 1, 0, Some(Accessibility::NoWayBack)), "{name}");
+        // the next login says nothing, and off, it offers nothing
+        let kept = fs::read_to_string(&note).unwrap();
+        for on in [true, false] {
+            session(ALL_ON);
+            let (shared, _) = session_starts(&format!("a11y-login-{name}-{on}"), on, Some(&kept)).await;
+            assert_eq!(told(&shared).await, None, "{name} {on}");
+        }
+    }
     // off, it only looks
     session(State { enabled: false, setting: Some(true) });
     let (shared, _) = session_starts("a11y-login-off", false, Some(OURS)).await;
@@ -270,9 +280,10 @@ async fn settings_that_do_not_answer_are_not_off() {
     const SILENT: State = State { enabled: false, setting: None };
     const OURS: &str = r#"{"enabled": false, "setting": false}"#;
     const THEIRS: &str = r#"{"enabled": false, "setting": true}"#;
-    // the first login: whose it is nobody knows, so nothing is written down and the user is told
+    // the first click: whose it is nobody knows, so nothing is written down and the user is told
     session(SILENT);
-    let (shared, note) = session_starts("a11y-silent-first", true, None).await;
+    let (shared, note) = off("a11y-silent-first");
+    turn(&shared, true).await;
     assert_eq!((A11Y_ASKED.get(), note.exists(), told(&shared).await), (1, false, Some(Accessibility::NoWayBack)));
     // a click over a note, whatever it says, leaves it as it is
     for (name, text) in [("ours", OURS), ("theirs", THEIRS)] {

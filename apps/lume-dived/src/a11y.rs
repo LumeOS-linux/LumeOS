@@ -162,28 +162,36 @@ fn noted(note: &Path) -> Noted {
 /// it, and a note that is there stays: after a crash, what is on now is the Dive's own.
 ///
 /// `clicked`: the user turned the Dive on just now. Otherwise the session begins, and an app that opens with it asks once
-/// only whether to describe itself: with a note nothing is read before it is turned on.
+/// only whether to describe itself: it is turned on with nothing read before, however long the settings take to answer.
 pub(crate) async fn light_up(shared: &Arc<Mutex<SharedState>>, clicked: bool) -> Result<(), String> {
     let (gate, note) = { let st = shared.lock().await; (Arc::clone(&st.a11y_gate), st.a11y_note()) };
     let _turn = gate.lock().await;
     let was = noted(&note);
-    let mut way_back = true;
-    if clicked || matches!(was, Noted::Nothing | Noted::Unreadable) {
-        match State::now().await {
-            // Whoever turned all of it off since then began anew. One that says nothing is replaced: from the next login
-            // on it is told no more, and nobody waits.
-            Ok(now) if !now.is_unknown() && (now.is_off() || matches!(was, Noted::Nothing | Noted::Unreadable)) => {
-                let written = write_down(&note, now);
-                trace::emit("a11y.noted", json!({ "enabled": now.enabled, "setting": now.setting, "error": written.as_ref().err().map(ToString::to_string) }));
-                way_back = if now.is_off() { written.is_ok() } else { was != Noted::Unreadable };
-            }
-            _ => way_back = matches!(was, Noted::Ours | Noted::Theirs),
-        }
+    let mut way_back = matches!(was, Noted::Ours | Noted::Theirs);
+    // Whoever turned all of it off since the note began anew.
+    if clicked
+        && let Ok(now) = State::now().await
+        && !now.is_unknown()
+        && (now.is_off() || !way_back)
+    {
+        let written = write(&note, now);
+        way_back = if now.is_off() { written } else { was != Noted::Unreadable };
     }
     // The user read what it means and clicked: without a note it is turned on too, and they are told what is lost.
     set(true).await?;
+    if !clicked && !way_back {
+        // What it was like nobody can tell any more, so it is not the Dive's to take away. Told once, not at each login.
+        write(&note, State { enabled: true, setting: None });
+    }
     say(shared, (!way_back).then_some(Accessibility::NoWayBack)).await;
     Ok(())
+}
+
+/// Whether it stands on the disk.
+fn write(note: &Path, was: State) -> bool {
+    let written = write_down(note, was);
+    trace::emit("a11y.noted", json!({ "enabled": was.enabled, "setting": was.setting, "error": written.as_ref().err().map(ToString::to_string) }));
+    written.is_ok()
 }
 
 async fn say(shared: &Arc<Mutex<SharedState>>, what: Option<Accessibility>) {
