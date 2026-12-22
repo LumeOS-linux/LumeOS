@@ -48,13 +48,15 @@ impl Peer {
                 | R::OverlayClear
                 | R::McpContext { .. }
                 | R::McpCapture { .. }
-                | R::McpActBatch { .. }
                 | R::McpSteps { .. }
                 | R::McpWindowAction { .. }
                 | R::McpOpen { .. },
             ) => None,
             (Self::Model, _) => Some(NOT_FOR_MODELS),
-            (Self::Other, R::UpdateConfig { .. }) => Some(ONLY_THE_HUD),
+            (
+                Self::Other,
+                R::UpdateConfig { .. } | R::SetMode { .. } | R::SetEngine { .. } | R::SetVoiceReply { .. },
+            ) => Some(ONLY_THE_HUD),
             _ => None,
         }
     }
@@ -77,11 +79,7 @@ fn from_a_model(pid: u32) -> bool {
         Some(false) => {}
         _ => return true,
     }
-    // One that left its parent behind still is in the daemon's own service.
-    if pid != std::process::id()
-        && let Some(service) = cgroup(std::process::id()).filter(|c| c.ends_with("/lume-dived.service"))
-        && cgroup(pid).is_none_or(|c| c == service || c.starts_with(&format!("{service}/")))
-    {
+    if pid != std::process::id() && strayed(pid) {
         return true;
     }
     let mut at = pid;
@@ -97,6 +95,23 @@ fn from_a_model(pid: u32) -> bool {
         }
     }
     true
+}
+
+/// A process in the daemon's own cgroup that does not come from where the daemon came from: one that
+/// left a model behind. In `lume-dived.service` that is everything but the daemon itself; started by
+/// hand, whoever shares a parent with the daemon (its shell, a test) is let through.
+fn strayed(pid: u32) -> bool {
+    let me = std::process::id();
+    let Some(home) = cgroup(me) else { return true };
+    let inside = |pid: u32| cgroup(pid).is_some_and(|c| c == home || c.starts_with(&format!("{}/", home.trim_end_matches('/'))));
+    if !inside(pid) {
+        return false;
+    }
+    let line = |from: u32| -> Vec<u32> {
+        std::iter::successors(Some(from), |at| parent(*at)).take(64).take_while(|at| *at > 1 && inside(*at)).collect()
+    };
+    let theirs = line(pid);
+    theirs.contains(&me) || !line(me)[1..].iter().any(|up| theirs.contains(up))
 }
 
 fn marked(pid: u32) -> Option<bool> {
@@ -144,6 +159,17 @@ mod tests {
         let _ = model.wait();
 
         assert_eq!(Peer::of(Some(std::process::id() as i32)), Peer::Other, "a program of the user");
+        // a neighbour from the same shell is no stray; a child of the daemon that says nothing is
+        assert!(!strayed(parent(std::process::id()).unwrap()));
+        let mut child = std::process::Command::new("sleep").arg("20").spawn().unwrap();
+        assert_eq!(Peer::of(Some(child.id() as i32)), Peer::Model);
+        // and so is one that left its parent behind
+        let out = std::process::Command::new("sh").args(["-c", "setsid sleep 20 >/dev/null 2>&1 & echo $!"]).output().unwrap();
+        let orphan: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        assert_eq!(Peer::of(Some(orphan)), Peer::Model);
+        let _ = std::process::Command::new("kill").arg(orphan.to_string()).status();
+        let _ = child.kill();
+        let _ = child.wait();
         assert_eq!(Peer::of(None), Peer::Model, "unknown counts as a model");
         assert_eq!(Peer::of(Some(i32::MAX)), Peer::Model, "gone already counts as one too");
     }
@@ -155,6 +181,16 @@ mod tests {
         assert_eq!(Peer::Hud.refusal(&settings), None);
         assert_eq!(Peer::Other.refusal(&settings), Some(ONLY_THE_HUD));
         for req in [
+            R::SetMode { mode: DiveMode::Act },
+            R::SetMode { mode: DiveMode::Guide },
+            R::SetEngine { engine: DiveEngine::Claude },
+            R::SetVoiceReply { enabled: false },
+        ] {
+            assert_eq!(Peer::Other.refusal(&req), Some(ONLY_THE_HUD), "{req:?}");
+        }
+        let ask = R::Prompt { text: "x".into(), mode: None, engine: None };
+        assert_eq!(Peer::Other.refusal(&ask), None, "the command line still asks");
+        for req in [
             settings,
             R::Subscribe,
             R::GetConfig,
@@ -164,6 +200,7 @@ mod tests {
             R::VoiceStart,
             R::VoiceToggle,
             R::SetVoiceReply { enabled: true },
+            R::McpActBatch { ops: vec![], reason: None, coord_space: None },
             R::HudToggle,
             R::HudShow,
             R::HudSettings,

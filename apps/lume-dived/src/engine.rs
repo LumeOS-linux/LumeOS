@@ -4,6 +4,7 @@
 //! No paid API key is needed. The model gets Dive's own MCP tools and nothing else (`model_cli.rs`).
 
 use std::process::Stdio;
+use std::time::Duration;
 
 use lume_dive_core::config::DiveConfig;
 use lume_dive_core::protocol::StepEntry;
@@ -14,6 +15,13 @@ use tokio::process::Child;
 use tokio::sync::{mpsc, watch};
 
 use crate::model_cli::{Reach, claude, claude_bin};
+
+/// A turn whose model says nothing for this long, or that lasts longer than the second one, is over.
+/// A step on the screen counts as silence, and the longest scroll takes under a minute.
+const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 180 });
+const LONGEST: Duration = Duration::from_secs(600);
+const LEAVE: Duration = Duration::from_secs(5);
+pub const NO_ANSWER: &str = "Claude took too long to answer, so Dive stopped the task.";
 
 /// Execution tier selected by the complexity router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,7 +203,8 @@ pub async fn run_subscription_turn(
     });
     let mut payload = serde_json::to_string(&input_msg).unwrap_or_default();
     payload.push('\n');
-    if let Err(err) = stdin.write_all(payload.as_bytes()).await {
+    let sent = tokio::time::timeout(SILENCE, stdin.write_all(payload.as_bytes())).await;
+    if let Err(err) = sent.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())) {
         let _ = child.kill().await;
         let _ = tx
             .send(TurnEvent::Finished {
@@ -235,9 +244,16 @@ pub async fn run_subscription_turn(
     let mut final_text = String::new();
     let mut stream_error: Option<String> = None;
     let mut aborted = false;
+    let ends_at = tokio::time::Instant::now() + LONGEST;
 
     loop {
+        let quiet_until = tokio::time::Instant::now() + SILENCE;
         tokio::select! {
+            () = tokio::time::sleep_until(quiet_until.min(ends_at)) => {
+                stream_error = Some(NO_ANSWER.into());
+                let _ = child.kill().await;
+                break;
+            }
             _ = cancel_rx.changed() => {
                 if *cancel_rx.borrow() {
                     aborted = true;
@@ -262,6 +278,8 @@ pub async fn run_subscription_turn(
                             kind: "error".into(),
                             detail: format!("stream read error: {err}"),
                         })).await;
+                        stream_error = Some(format!("lost the answer of Claude: {err}"));
+                        let _ = child.kill().await;
                         break;
                     }
                 }
@@ -279,9 +297,17 @@ pub async fn run_subscription_turn(
         return;
     }
 
-    let status = child.wait().await;
+    // The answer is complete here: a process that will not leave, or one that kept its stderr open,
+    // must not hold the turn.
+    let status = match tokio::time::timeout(LEAVE, child.wait()).await {
+        Ok(status) => status,
+        Err(_) => {
+            let _ = child.kill().await;
+            child.wait().await
+        }
+    };
     let stderr_text = match stderr_handle {
-        Some(h) => h.await.unwrap_or_default(),
+        Some(h) => tokio::time::timeout(LEAVE, h).await.ok().and_then(Result::ok).unwrap_or_default(),
         None => String::new(),
     };
 
@@ -399,6 +425,24 @@ async fn process_stream_json_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model_cli::tests::FakeCli;
+
+    #[tokio::test]
+    async fn a_model_that_hangs_is_killed_and_the_turn_ends() {
+        let cli = FakeCli::mute("hang-deep");
+        let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+        let (tx, mut rx) = mpsc::channel(8);
+        let (_keep, cancel) = watch::channel(false);
+        run_subscription_turn(config, DiveMode::Act, ExecutionTier::Deep, WmState::default(), "x".into(), cancel, tx).await;
+        let mut end = None;
+        while let Some(event) = rx.recv().await {
+            if let TurnEvent::Finished { ok, summary } = event {
+                end = Some((ok, summary));
+            }
+        }
+        assert_eq!(end, Some((false, NO_ANSWER.to_string())));
+        assert!(cli.all_gone().await);
+    }
 
     #[tokio::test]
     async fn the_last_message_is_the_answer_and_an_error_is_an_error() {

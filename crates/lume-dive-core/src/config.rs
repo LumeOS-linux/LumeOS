@@ -40,7 +40,7 @@ pub const REALTIME_MODELS: &[(&str, &str)] =
     &[("Mini", "eleven_realtime_v1_mini"), ("Max", "eleven_realtime_v1_max")];
 
 /// Why Gemini does not answer (`lume-dived/src/model_cli.rs`), for the user.
-pub const GEMINI_OFF: &str = "Gemini is off for now, because its app can't be kept from running commands and changing files on your computer. Claude answers instead.";
+pub const GEMINI_OFF: &str = "Gemini is off: it can't be kept from running commands on your computer. Claude answers.";
 
 /// Subscription-backed AI engine driven persistently over `stream-json`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -113,9 +113,11 @@ fn mcp_environment() -> serde_json::Value {
 
 /// A folder of the daemon with nothing in it, so no project file reaches a model.
 fn empty_dir() -> Result<PathBuf, String> {
-    let base = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty());
-    let base = base.map_or_else(std::env::temp_dir, PathBuf::from);
-    let dir = base.join("lume-dive-model");
+    let dir = match std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        Some(runtime) => PathBuf::from(runtime).join("lume-dive-model"),
+        // shared with other users, so the name is ours
+        None => std::env::temp_dir().join(format!("lume-dive-model-{}", crate::daemon::current_uid())),
+    };
     empty_dir_at(&dir).map_err(|e| format!("cannot prepare {}: {e}", dir.display()))?;
     Ok(dir)
 }
@@ -157,6 +159,27 @@ pub(crate) mod tests {
 
     impl FakeCli {
         pub(crate) fn new(name: &str) -> Self {
+            Self::saying(name, r#"echo '{"type":"result","result":"ok"}'"#)
+        }
+
+        /// One that never answers.
+        pub(crate) fn mute(name: &str) -> Self {
+            Self::saying(name, "exec sleep 60")
+        }
+
+        /// Whether no process it started is left.
+        pub(crate) async fn all_gone(&self) -> bool {
+            let pids: Vec<_> = std::fs::read_dir(&self.calls).unwrap().flatten().map(|e| e.file_name()).collect();
+            for _ in 0..80 {
+                if !pids.is_empty() && pids.iter().all(|pid| !Path::new("/proc").join(pid).exists()) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            false
+        }
+
+        fn saying(name: &str, answer: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
             let dir = std::env::temp_dir().join(format!("lume-dived-cli-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -166,7 +189,7 @@ pub(crate) mod tests {
             let script = format!(
                 "#!/bin/sh\nd={}/$$\nmkdir $d.new\ncat /proc/$$/cmdline > $d.new/args\ncat /proc/$$/environ > $d.new/env\n\
                  readlink /proc/$$/cwd > $d.new/cwd\nmv $d.new $d\n\
-                 echo '{{\"type\":\"result\",\"result\":\"ok\"}}'\ncat > /dev/null\n",
+                 {answer}\ncat > /dev/null\n",
                 calls.display()
             );
             std::fs::write(&bin, script).unwrap();
@@ -244,7 +267,7 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(std::fs::read_dir(&call.cwd).unwrap().count(), 0, "{} is empty", call.cwd);
-        assert!(call.cwd.ends_with("/lume-dive-model"));
+        assert!(call.cwd.contains("/lume-dive-model"));
         assert!(call.env.contains(&format!("{MARK}=1")));
         for var in &call.env {
             let name = var.split('=').next().unwrap();

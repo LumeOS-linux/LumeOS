@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lume_dive_core::config::DiveConfig;
 use lume_dive_core::overlay::OverlayItem;
@@ -20,8 +20,12 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, watch};
 
 use crate::capture::CapturedFrame;
+use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
 use crate::scene::Scene;
+
+/// A step takes about 2 s, plus the boot of the CLI when no worker is warm.
+const STEP_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 
 /// Key identifying the exact worker configuration so config changes cleanly respawn the worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +176,29 @@ impl WarmWorkerPool {
     /// fresh warm worker in the background so the next turn stays instant.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_claude_inline_vision_step(
+        &self,
+        config: &DiveConfig,
+        mode: DiveMode,
+        wm_state: &WmState,
+        scene: &Scene,
+        frame: &CapturedFrame,
+        user_prompt: &str,
+        step_index: usize,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<FastVisionPlan, String> {
+        let step = self.ask_the_worker(config, mode, wm_state, scene, frame, user_prompt, step_index, cancel_rx);
+        match tokio::time::timeout(STEP_LIMIT, step).await {
+            Ok(plan) => plan,
+            Err(_) => {
+                // The worker went with the step, and its process with it (`kill_on_drop`).
+                self.prewarm_in_background(config.clone());
+                Err(NO_ANSWER.into())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_the_worker(
         &self,
         config: &DiveConfig,
         mode: DiveMode,
@@ -437,6 +464,33 @@ pub fn parse_fast_vision_plan(raw: &str) -> FastVisionPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model_cli::tests::FakeCli;
+
+    #[tokio::test]
+    async fn a_worker_that_hangs_is_killed_and_the_step_ends() {
+        let cli = FakeCli::mute("hang-fast");
+        let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+        let pool = WarmWorkerPool::new();
+        // no second worker, so what is left to count is the first one
+        pool.warming.store(true, Ordering::Release);
+        let (_keep, cancel) = watch::channel(false);
+        let frame = CapturedFrame {
+            mime_type: "image/jpeg".into(),
+            base64: "x".into(),
+            width: 1,
+            height: 1,
+            logical_x: 0,
+            logical_y: 0,
+            logical_width: 1,
+            logical_height: 1,
+            target: String::new(),
+        };
+        let step = pool
+            .run_claude_inline_vision_step(&config, DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &frame, "x", 0, cancel)
+            .await;
+        assert_eq!(step.unwrap_err(), NO_ANSWER);
+        assert!(cli.all_gone().await);
+    }
 
     #[test]
     fn parses_fenced_fast_vision_plan_json() {

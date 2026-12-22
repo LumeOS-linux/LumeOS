@@ -17,14 +17,14 @@ use std::time::{Duration, Instant};
 
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
 use lume_dive_core::protocol::{DaemonEvent, DivePhase, StepEntry};
-use lume_dive_core::safety::{TERMINALS_OFF, is_window_blocked};
+use lume_dive_core::safety::is_window_blocked;
 use lume_wm::{DiveInputOp, DiveMode, DiveMouseButton, WmState, WmWindow};
 use lume_dive_core::config::DiveConfig;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::capture::{CapturedFrame, capture_screen};
-use crate::daemon::{SharedState, as_task, dispatch_ops, is_terminal_window, native_input, remap_point, task_gen, update_wm_state};
+use crate::daemon::{SharedState, as_task, dispatch_ops, hands_off, native_input, remap_point, task_gen, update_wm_state};
 use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
 use crate::scene::{Element, Scene, scene_event};
@@ -797,8 +797,8 @@ async fn press(
     {
         let client = {
             let st = shared.lock().await;
-            if focused_window(&st.wm_state).is_some_and(is_terminal_window) {
-                return Err(TERMINALS_OFF.into());
+            if let Some(why) = focused_window(&st.wm_state).and_then(hands_off) {
+                return Err(why.into());
             }
             st.scene_client.clone()
         };
@@ -1010,7 +1010,7 @@ async fn steps_now(
     {
         let wm = fresh_wm(shared).await;
         let mut st = shared.lock().await;
-        if st.status.mode != DiveMode::Act {
+        if st.mode() != DiveMode::Act {
             return Report::fail("Guide mode is on: switch the HUD to Act mode to allow control");
         }
         if let Some(win) = focused_window(&wm)

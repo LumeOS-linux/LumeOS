@@ -65,6 +65,27 @@ pub fn is_terminal(name: &str) -> bool {
         || name.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))
 }
 
+/// Why the Dive keeps its hands off apps that command an agent or a shell, for the user.
+pub const AGENTS_OFF: &str = "Dive does not click or type in apps that run commands or AI agents, like Pyxis or VS Code: a page could trick it into giving them orders";
+
+/// Whether an `app_id`, an X11 class or a program name belongs to an app that runs AI agents or has a
+/// terminal inside. An order typed there is a command. Fixed for the same reason as [`is_terminal`];
+/// the Dive may still open and focus these.
+pub fn commands_agents(name: &str) -> bool {
+    const PARTS: [&str; 24] = [
+        "pyxis", "vscode", "vscodium", "visualstudio", "visual-studio", "windsurf", "antigravity", "claude", "codex",
+        "chatgpt", "opencode", "jetbrains", "intellij", "pycharm", "webstorm", "phpstorm", "rubymine", "rustrover",
+        "goland", "datagrip", "android-studio", "gnome.builder", "gnome-builder", "neovide",
+    ];
+    const WORDS: [&str; 20] = [
+        "code", "codium", "cursor", "zed", "zeditor", "idea", "clion", "rider", "fleet", "kiro", "trae", "void",
+        "positron", "theia", "lapce", "kate", "kdevelop", "emacs", "goose", "warp",
+    ];
+    let name = name.to_lowercase();
+    PARTS.iter().any(|part| name.contains(part))
+        || name.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,6 +114,20 @@ mod tests {
         }
         for name in ["", "firefox", "google-chrome", "lume-files", "lume-edit", "lume-calc", "asterly-pyxis", "org.gnome.TextEditor", "steam", "footage"] {
             assert!(!is_terminal(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn knows_the_apps_that_command_agents() {
+        for name in [
+            "asterly-pyxis", "Code", "code-oss", "com.visualstudio.code", "VSCodium", "cursor", "dev.zed.Zed", "zeditor",
+            "jetbrains-idea", "jetbrains-pycharm-ce", "com.jetbrains.IntelliJ-IDEA-Community", "Claude", "codex", "windsurf",
+            "org.kde.kate", "org.gnome.Builder", "emacs",
+        ] {
+            assert!(commands_agents(name), "{name}");
+        }
+        for name in ["", "firefox", "google-chrome", "asterly-graphee", "lume-files", "lume-edit", "steam", "org.gnome.TextEditor", "zoom"] {
+            assert!(!commands_agents(name), "{name}");
         }
     }
 

@@ -286,7 +286,7 @@ pub fn travel(
 }
 
 impl Scene {
-    fn empty(rev: u32, win: Option<&WmWindow>, note: impl Into<String>) -> Self {
+    pub(crate) fn empty(rev: u32, win: Option<&WmWindow>, note: impl Into<String>) -> Self {
         Self {
             rev,
             window_id: win.map(|w| w.id.clone()).unwrap_or_default(),
