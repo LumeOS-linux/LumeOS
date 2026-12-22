@@ -251,9 +251,8 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             if case.by_hud:
                 here.keyboard.write(case.by_hud)
                 sent_at = time.time()
-                heard = lambda: next((e["text"] for e in here.trace() if e["ev"] == "prompt.received"), None)
-                if (came := lab.until(heard, 6)) != case.by_hud:
-                    raise RuntimeError(f"typed {case.by_hud!r} in the HUD, and the daemon got {came!r}")
+                if not lab.until(lambda: any(e["ev"] == "prompt.received" for e in here.trace()), 6):
+                    raise RuntimeError(f"typed {case.by_hud!r} in the HUD, and no request came out")
                 reply = {"ok": True}
             else:
                 reply = lab.ask(here.runtime / "lume-dive.sock", op="prompt", text=case.say if level == "B" or case.own_words else case.ask or "faça o roteiro", mode="act")
@@ -298,6 +297,10 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             result["errors"] = [e.get("error") for e in events if e["ev"] in ("tool.result", "text.checked", "focus.checked", "aim.failed", "assistant.reply") and e.get("error")][:4]
             if result["stopped"]:  # the CLI then exits with 247: not a fault of the Dive or of the model
                 result["why"] = f"the bench killed the model ({result['stopped']}); {result['why']}"
+            # What was asked is known here: the trace keeps no words of the user, the screen or the model.
+            result["asked"], result["asked_at"] = case.by_hud or (case.say if level == "B" or case.own_words else case.ask or "faça o roteiro"), sent_at
+            if case.by_hud and (root / "told.txt").exists() and case.by_hud not in (root / "told.txt").read_text():
+                raise RuntimeError(f"typed {case.by_hud!r} in the HUD, and the model was told something else")
             result["pictures_failed"] = sum(e["ev"] == "picture.failed" for e in events)
             result["false_claim"] = false_claim(case, result)
             # It did everything and tells the user that it failed.
