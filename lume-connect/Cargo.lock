@@ -1044,10 +1044,8 @@ dependencies = [
 name = "lume-sidecar"
 version = "0.1.0"
 dependencies = [
- "base64",
  "clap",
  "drm-fourcc",
- "futures-util",
  "gbm",
  "gstreamer",
  "gstreamer-app",
@@ -1059,13 +1057,11 @@ dependencies = [
  "lume-secure",
  "memmap2",
  "rustix 1.1.6",
- "rustls",
  "serde",
  "serde_json",
  "sha2",
  "subtle",
  "tokio",
- "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -2291,7 +2287,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d66ca9352cbd4eecbbc40871d8a11b4ac8107cfc528a6e14d7c19c69d0e1ac9"
 dependencies = [
  "libc",
- "memmap2",
  "xkeysym",
 ]
 
@@ -2300,9 +2295,6 @@ name = "xkeysym"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
-dependencies = [
- "bytemuck",
-]
 
 [[package]]
 name = "zbus"

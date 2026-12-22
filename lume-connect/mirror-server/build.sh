@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Compiles the 100% native, zero-dependency Lume Mirror Android DEX server
-# and writes it into crates/lume-sidecar/assets/lume-mirror-server.dex for
-# embedding directly inside the `lume-sidecar` Rust binary.
+# and writes it into apps/lume-mirror/assets/lume-mirror-server.dex for
+# embedding inside the `lume-mirror` binary.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -23,7 +23,7 @@ javac --release 11 -cp "$ANDROID_JAR" -d "$BUILD_DIR" \
 "$D8_BIN" --release --min-api 29 --output "$BUILD_DIR" \
   "$BUILD_DIR"/com/lume/mirror/*.class
 
-OUT_DIR="$ROOT/../crates/lume-sidecar/assets"
+OUT_DIR="${OUT_DIR:-$ROOT/../../apps/lume-mirror/assets}"
 mkdir -p "$OUT_DIR"
 cp "$BUILD_DIR/classes.dex" "$OUT_DIR/lume-mirror-server.dex"
 ls -lh "$OUT_DIR/lume-mirror-server.dex"
