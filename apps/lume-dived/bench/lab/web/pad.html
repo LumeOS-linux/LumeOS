@@ -1,0 +1,8 @@
+<!doctype html><meta charset=utf-8><title>Campo de prova</title><style>body{margin:0;user-select:none}div{position:absolute;top:20px;height:380px;background:#cde;overflow:hidden;font:22px sans-serif}#esquerda{left:20px;width:350px}#direita{left:390px;width:290px}</style><script src=/_lab.js></script><div id=esquerda>esquerda</div><div id=direita>direita</div><script>
+// menus/pad.c as a page.
+for (const f of [esquerda, direita]) {
+  const say = (what, a, b) => lab('pad', {what: `${f.id} ${what} ${Math.round(a)} ${Math.round(b)}`});
+  f.oncontextmenu = e => e.preventDefault(); f.onpointerdown = e => say(e.button == 2 ? 'direito' : 'desce', e.offsetX, e.offsetY); f.onpointerup = e => say('sobe', e.offsetX, e.offsetY); f.ondblclick = e => say('duplo', e.offsetX, e.offsetY); f.addEventListener('wheel', e => say('rola', e.deltaX, e.deltaY));
+}
+lab('ready', {title: document.title});
+</script>
