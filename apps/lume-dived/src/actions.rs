@@ -4251,6 +4251,14 @@ mod tests {
                 let before = sent();
                 shared.lock().await.turn_guard = TurnGuard::default();
                 assert_eq!(run(&shared, &[step(&["ctrl", "shift", "n"]), types("Viagem")]).await.error, None);
+                // the folder is of this task, and of Files
+                let task = task_gen(&shared).await;
+                let of = async |task| crate::named::NewFolder::of(&shared, task).await.is_some();
+                assert_eq!((of(task).await, of(task + 1).await), (true, false));
+                let files_runs = { shared.lock().await.wm_state.windows[0].pid };
+                shared.lock().await.wm_state.windows[0].pid = crate::daemon::tests::installed_app();
+                assert!(!of(task).await, "another program is in front");
+                shared.lock().await.wm_state.windows[0].pid = files_runs;
                 for front in ["2", "1"] {
                     desk.lock().unwrap().front = front;
                     fresh_wm(&shared).await;

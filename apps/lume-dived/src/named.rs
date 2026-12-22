@@ -34,6 +34,10 @@ const MOST_FOLDERS: usize = 50_000;
 /// Folders that a program filled. They open by their own name, and nothing is looked for inside.
 const FILLED: [&str; 5] = ["node_modules", "target", "dist", "build", "vendor"];
 
+/// Folders of code, with more in them than all the rest of a home. In the form of [`low`].
+const CODE: [&str; 13] =
+    ["development", "desenvolvimento", "dev", "code", "codigo", "projects", "projetos", "src", "repos", "git", "github", "workspace", "go"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wanted {
     Folder,
@@ -76,10 +80,12 @@ pub(crate) struct Search {
 }
 
 impl Search {
-    /// The only one with exactly that name, when nothing is still unseen: another one may be there.
+    /// The only one with exactly that name, when nothing that comes before it, and nothing beside it, is
+    /// still unseen. Where the rest was not seen whole the user is told, see [`open`]: a large home would
+    /// be asked about each time otherwise.
     fn only(&self) -> Option<&Found> {
-        let [(_, found)] = self.exact.as_slice() else { return None };
-        self.is_whole().then_some(found)
+        let [(part, found)] = self.exact.as_slice() else { return None };
+        self.whole[..=*part].iter().all(|whole| *whole).then_some(found)
     }
 
     fn is_whole(&self) -> bool {
@@ -443,14 +449,14 @@ fn was_just_begun(folder: &Path) -> bool {
     fs::read_dir(folder).is_ok_and(|entries| entries.flatten().any(|entry| new(&entry)))
 }
 
-/// Why nothing opened: what the user reads, and what a model hears, which has no names of folders.
+/// What opened, or why nothing did: what the user reads, and what a model hears, which has no names of folders.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Unopened {
+pub(crate) struct Told {
     pub(crate) user: String,
     pub(crate) model: String,
 }
 
-impl From<String> for Unopened {
+impl From<String> for Told {
     fn from(why: String) -> Self {
         Self { user: why.clone(), model: why }
     }
@@ -468,7 +474,7 @@ async fn look_for(shared: &Arc<TokioMutex<SharedState>>, name: &str, wanted: Wan
 }
 
 /// Does what [`request`] found. The answer is what the user reads.
-pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, request: Request) -> Result<String, Unopened> {
+pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, request: Request) -> Result<Told, Told> {
     let home = crate::daemon::home();
     if home.as_os_str().is_empty() {
         return Err("Não sei qual é a sua pasta pessoal.".to_string().into());
@@ -476,7 +482,7 @@ pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, requ
     let (name, seen) = match request {
         Request::Page(page) => {
             launch(shared, epoch, "lume-settings", &[page.into()], || Ok(())).await?;
-            return Ok("Abri as configurações nessa página.".into());
+            return Ok("Abri as configurações nessa página.".to_string().into());
         }
         Request::This(found) => (found.path.display().to_string(), Search { exact: vec![(COMMON, found)], alike: Vec::new(), whole: [true; 2] }),
         Request::Path(path) => {
@@ -496,9 +502,12 @@ pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, requ
             shared.lock().await.name_asked.ask_which(Instant::now(), shown);
             let count = if seen.exact.is_empty() { seen.alike.len() } else { seen.exact.len() };
             let model = format!("found {count} with that name and asked the user which one, on the HUD. Stop here: the user answers there");
-            Err(Unopened { user: question, model })
+            Err(Told { user: question, model })
         }
-        Next::Open(found) => Ok(start(shared, epoch, &found, &way(&found).await?).await?),
+        Next::Open(found) => {
+            let done = start(shared, epoch, &found, &way(&found).await?).await?;
+            Ok(opened(done, &seen, &found, &home))
+        }
         Next::Ask(found) => {
             let (folder, way) = (place(&found, &home), way(&found).await?);
             let done = crate::confirm::until_done(shared, |yes| {
@@ -512,9 +521,18 @@ pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, requ
                     start(shared, epoch, found, way).await.map(Try::Done)
                 }
             });
-            Ok(done.await?)
+            Ok(done.await?.into())
         }
     }
+}
+
+/// What is said of `found`, which opened: also that another one may be where nobody looked yet.
+fn opened(done: String, seen: &Search, found: &Found, home: &Path) -> Told {
+    if seen.is_whole() {
+        return done.into();
+    }
+    let user = format!("Abri o de {}; não terminei de procurar no resto.", shown(&place(found, home)));
+    Told { user, model: format!("{done} Not all of the home was searched, and the user was told so") }
 }
 
 /// How something opens: the program, what it gets, and what the user reads that it opened with.
@@ -649,9 +667,10 @@ fn find_among(name: &str, wanted: Wanted, roots: &[PathBuf], home: &Path, until:
     }
     let mut read = 0;
     for (part, from) in [(COMMON, &real), (REST, &home)] {
-        // Level by level: what is near comes first when the time ends.
+        // Level by level: what is near comes first when the time ends, and code after all the rest.
         let mut folders: VecDeque<PathBuf> = from.iter().cloned().collect();
-        while let Some(folder) = folders.pop_front() {
+        let mut code = VecDeque::new();
+        while let Some(folder) = folders.pop_front().or_else(|| code.pop_front()) {
             if Instant::now() >= until {
                 return;
             }
@@ -677,7 +696,14 @@ fn find_among(name: &str, wanted: Wanted, roots: &[PathBuf], home: &Path, until:
                 enter(&folder);
                 // Never through a link: it may lead anywhere.
                 if entry.file_type().is_ok_and(|t| t.is_dir()) && !FILLED.contains(&called.as_str()) {
-                    if folders.len() < most_folders { folders.push_back(path) } else { unread[part] = true }
+                    let of_code = part == REST && CODE.contains(&called.as_str());
+                    if folders.len() + code.len() >= most_folders {
+                        unread[part] = true;
+                    } else if of_code {
+                        code.push_back(path);
+                    } else {
+                        folders.push_back(path);
+                    }
                 }
             }
         }
@@ -932,10 +958,67 @@ mod tests {
         let home = Home::new("half");
         let file = look(&home.put("Documents/a/nota.txt", b"x", 1)).unwrap();
         let of = |part, whole| next("nota.txt", &Search { exact: vec![(part, file.clone())], alike: Vec::new(), whole }, &home.0);
-        assert!(matches!(of(COMMON, [true, true]), Next::Open(_)) && matches!(of(REST, [true, true]), Next::Open(_)));
-        for (part, whole) in [(COMMON, [true, false]), (COMMON, [false, false]), (REST, [true, false]), (REST, [false, true])] {
+        assert!(matches!(of(COMMON, [true, false]), Next::Open(_)) && matches!(of(REST, [true, true]), Next::Open(_)));
+        for (part, whole) in [(COMMON, [false, false]), (REST, [true, false]), (REST, [false, true])] {
             assert!(matches!(of(part, whole), Next::Which(q, _) if q.contains("até agora")), "{part} {whole:?}");
         }
+    }
+
+    #[test]
+    fn a_document_of_the_common_folders_does_not_wait_for_the_rest() {
+        let home = Home::new("large-home");
+        let file = |path: &str, what: &[u8]| look(&home.put(path, what, 1)).unwrap();
+        let (one, other) = (file("Documents/a/nota.txt", b"x"), file("Downloads/nota.txt", b"x"));
+        let (code, program) = (file("Development/nota.txt", b"x"), file("Documents/nota.sh", b"x"));
+        let half = |exact: &[(usize, &Found)], alike: &[&Found]| Search {
+            exact: exact.iter().map(|(part, f)| (*part, (*f).clone())).collect(),
+            alike: alike.iter().map(|f| (*f).clone()).collect(),
+            whole: [true, false],
+        };
+        let seen = half(&[(COMMON, &one)], &[&other]);
+        assert_eq!(next("nota.txt", &seen, &home.0), Next::Open(one.clone()));
+        let told = opened("Abri nota.txt com Leitor.".into(), &seen, &one, &home.0);
+        assert_eq!(told.user, "Abri o de ~/Documents/a; não terminei de procurar no resto.");
+        assert!(told.model.contains("Not all") && !told.model.contains("Documents"), "{told:?}");
+        let whole = Search { whole: [true; 2], ..seen };
+        assert_eq!(opened("Abri nota.txt com Leitor.".into(), &whole, &one, &home.0), Told::from("Abri nota.txt com Leitor.".to_string()));
+        // two of them, one that is only alike, a program, and one that the common folders do not have
+        for seen in [half(&[(COMMON, &one), (COMMON, &other)], &[]), half(&[(COMMON, &one), (REST, &code)], &[]), half(&[], &[&one]), half(&[(COMMON, &program)], &[]), half(&[(REST, &code)], &[])] {
+            assert!(matches!(next("nota.txt", &seen, &home.0), Next::Which(why, _) if why.contains("até agora")), "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn code_is_looked_into_after_all_the_rest() {
+        let home = Home::new("code-last");
+        for n in 0..40 {
+            home.put(&format!("Development/app/{n}.txt"), b"x", 1);
+        }
+        home.put("Zebra/fundo/mais/alvo.txt", b"x", 1);
+        home.put("Development/app/so-aqui.txt", b"x", 1);
+        let look = |name: &str, most| {
+            let seen = Mutex::default();
+            find_among(name, Wanted::Either, &roots(&home.0, None), &home.0, Instant::now() + Duration::from_secs(60), &seen, (most, 1000));
+            seen.into_inner().unwrap()
+        };
+        let seen = look("alvo.txt", 25);
+        assert_eq!((seen.exact.len(), seen.whole), (1, [true, false]), "found before the code was read");
+        assert_eq!(look("so-aqui.txt", 1000).exact.len(), 1, "and the code is still looked into");
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait_for_a_new_folder() {
+        let home = Home::new("stop");
+        let st = SharedState::new(lume_dive_core::config::DiveConfig::default(), tokio::sync::broadcast::channel(16).0);
+        let shared = Arc::new(TokioMutex::new(st));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let folder = NewFolder { name: "Viagem".into(), inside: Some(home.0.clone()) };
+        let began = Instant::now();
+        // the task is over: another one runs by now
+        assert!(runtime.block_on(folder.confirm(&shared, 7)).contains("could not confirm"));
+        assert!(began.elapsed() < Duration::from_millis(500), "{:?}", began.elapsed());
+        fs::create_dir(home.0.join("Viagem")).unwrap();
+        assert!(runtime.block_on(folder.confirm(&shared, 7)).contains("is there now"));
     }
 
     #[test]

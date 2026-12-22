@@ -1182,9 +1182,15 @@ async fn execute_mcp_open(
         let asked = { shared.lock().await.asked.clone() };
         if let Some(request) = crate::named::in_request(&asked, name) {
             return match crate::named::open(shared, epoch, request).await {
-                Ok(done) => DaemonReply::ok_payload(json!({ "launched": done })),
+                // The names of the folders are for the HUD, and a model gets none.
+                Ok(done) => {
+                    if done.user != done.model {
+                        let step = StepEntry { kind: "open".into(), detail: done.user };
+                        let _ = shared.lock().await.events_tx.send(DaemonEvent::StepLog { step });
+                    }
+                    DaemonReply::ok_payload(json!({ "launched": done.model }))
+                }
                 Err(why) => {
-                    // The names of the folders are for the HUD, and a model gets none.
                     let step = StepEntry { kind: "open".into(), detail: why.user.clone() };
                     let _ = shared.lock().await.events_tx.send(DaemonEvent::StepLog { step });
                     DaemonReply { payload: Some(json!({ "for_user": why.user })), ..DaemonReply::err(why.model) }
@@ -1904,7 +1910,7 @@ pub(crate) async fn start_prompt_turn(
             // It may ask, and the caller does not wait for that.
             spawn_turn(shared, turn, epoch, async move {
                 let (ok, summary) = match crate::named::open(&owned, epoch, request).await {
-                    Ok(done) => (true, done),
+                    Ok(done) => (true, done.user),
                     Err(why) => (false, confirm::for_the_user(&why.user).map_or(why.user, str::to_string)),
                 };
                 finish_reflex_turn(&owned, turn, ok, summary).await;
