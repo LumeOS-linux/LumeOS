@@ -76,7 +76,7 @@ pub struct Question<'a> {
 impl Question<'_> {
     /// No answer to this can cost more: a token is at least one byte of text, and the thought is
     /// inside `most_tokens`.
-    fn most(&self) -> Tokens {
+    pub fn most(&self) -> Tokens {
         let text = self.rules.len() + self.text.len() + self.shape.to_string().len();
         let picture = if self.picture.is_some() { MOST_FOR_A_PICTURE } else { 0 };
         Tokens { sent: text as u64 + picture, answer: u64::from(self.most_tokens), ..Tokens::default() }
@@ -118,6 +118,12 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    pub fn twice(self) -> Self {
+        let mut all = self;
+        all.add(self);
+        all
+    }
+
     fn add(&mut self, more: Self) {
         self.sent += more.sent;
         self.cached += more.cached;
@@ -366,6 +372,10 @@ impl Gemini {
         };
         let status = reply.status();
         if status != StatusCode::OK {
+            // Turned down at the door: no model saw it. A 408 may have been under way.
+            if (300..500).contains(&status.as_u16()) && status != StatusCode::REQUEST_TIMEOUT {
+                took.told(most, Tokens::default());
+            }
             let said: Value = serde_json::from_slice(&start_of(reply).await).unwrap_or_default();
             return Err(Fault::of(Some(status), &said["error"]));
         }
@@ -617,6 +627,12 @@ pub(crate) mod tests {
         Does::Say(vec![data(&start).into(), data(&thought).into(), words(text).into(), end("completed").into()])
     }
 
+    /// An answer that took `sent` tokens to read.
+    pub(crate) fn answer_of(sent: u64) -> Does {
+        let whole = json!({ "interaction": { "status": "completed", "usage": { "total_input_tokens": sent, "total_output_tokens": 0 } }, "event_type": "interaction.completed" });
+        Does::Say(vec![words("{}").into(), data(&whole).into()])
+    }
+
     fn refusal(status: u16, code: &str) -> Does {
         // a service that repeats the key it was sent
         Does::Refuse(status, json!({ "error": { "code": code, "message": format!("no: {KEY}") } }).to_string())
@@ -709,7 +725,8 @@ pub(crate) mod tests {
             assert_eq!((took.untold, took.tokens), (1, COUNTED), "what the first one cost is not known");
             assert!(took.first_piece.unwrap() >= PAUSE, "counted from the first send");
             let fake = FakeGemini::that(vec![bad.clone(), bad]).await;
-            assert_eq!(ask(&fake.client()).await, Err(Fault::Down));
+            let (got, took) = ask_and_tell(&fake.client()).await;
+            assert_eq!((got, took.untold), (Err(Fault::Down), 2), "it may have worked on both");
             assert_eq!(fake.questions(), 2);
         }
         // Once there are words, asking again could give another plan.
@@ -734,9 +751,14 @@ pub(crate) mod tests {
             (Does::Say(vec![words("{").into(), end("incomplete").into()]), Fault::TooLong),
             (Does::Say(vec![b"data: no json\n".to_vec()]), Fault::Misfit),
         ] {
+            let refused = matches!(does, Does::Refuse(..));
             let fake = FakeGemini::that(vec![does]).await;
-            let got = ask(&fake.client()).await.unwrap_err();
+            let (got, took) = ask_and_tell(&fake.client()).await;
+            let got = got.unwrap_err();
             assert_eq!(got, fault);
+            if refused {
+                assert_eq!((took.sends, took.untold, took.most()), (1, 0, 0), "{fault:?} at the door costs nothing");
+            }
             assert_eq!(fake.questions(), 1, "{fault:?} is not asked again");
             assert!(!format!("{got:?} {}", got.say()).contains(KEY));
             assert_eq!(Fault::told(&got.say()), Some(got));

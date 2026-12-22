@@ -3,14 +3,19 @@
 //! question goes out without a look at the monthly limit, and none is left out of the count.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use lume_dive_core::Secret;
 
 use crate::gemini::{Fault, Gemini, Question, Took};
-use crate::spend::{Lost, Month, Room, Spend, this_month};
+use crate::spend::{Lost, Month, Spend, this_month};
 use crate::{gemini_key, session};
+
+/// Tokens one request of the user may take, all its looks and aims together: 25 cents or so on the
+/// fast model. It bounds what a request that goes round in circles can cost.
+const MOST_FOR_A_REQUEST: u64 = 150_000;
 
 /// Clones share the connection and the count.
 #[derive(Clone)]
@@ -18,6 +23,8 @@ pub struct Engine {
     gemini: Result<Gemini, Fault>,
     key_at: PathBuf,
     spend: Arc<Mutex<Spend>>,
+    /// Tokens of the request that is going on.
+    taken: Arc<AtomicU64>,
 }
 
 impl Engine {
@@ -27,7 +34,7 @@ impl Engine {
     }
 
     fn with(gemini: Result<Gemini, Fault>, key_at: PathBuf, spend: Spend) -> Self {
-        Self { gemini, key_at, spend: Arc::new(Mutex::new(spend)) }
+        Self { gemini, key_at, spend: Arc::new(Mutex::new(spend)), taken: Arc::default() }
     }
 
     fn spend(&self) -> MutexGuard<'_, Spend> {
@@ -50,6 +57,11 @@ impl Engine {
         self.spend().month(this_month())
     }
 
+    /// A request begins: it may take as much as any other.
+    pub fn begin_request(&self) {
+        self.taken.store(0, Ordering::Release);
+    }
+
     pub fn count_is_lost(&self) -> bool {
         self.spend().trusted(this_month()).is_err()
     }
@@ -68,7 +80,7 @@ impl Engine {
         }
     }
 
-    /// Asks, unless the month is spent. `month_limit` is in dollars. The question is counted also when
+    /// Asks, unless the month or the request is spent. `month_limit` is in dollars. The question is counted also when
     /// it fails, and when the future is dropped half way.
     pub async fn ask(
         &self,
@@ -77,13 +89,17 @@ impl Engine {
         time: Duration,
     ) -> Result<(String, Took), (Fault, Took)> {
         let none = |fault| (fault, Took::default());
-        let month = self.spend().trusted(this_month()).map_err(|Lost| none(Fault::CountLost))?;
-        if month.room(month_limit) == Room::Full {
-            return Err(none(Fault::MonthSpent));
+        if self.taken.load(Ordering::Acquire) >= MOST_FOR_A_REQUEST {
+            return Err(none(Fault::TooMuch));
         }
         let gemini = self.gemini.as_ref().map_err(|fault| none(*fault))?;
         let key = gemini_key::load(&self.key_at).map_err(|why| none(Fault::Key(why)))?;
-        let mut count = Count { engine: self, model: question.model.id, took: Took::default() };
+        let model = question.model.id;
+        // It may go out twice.
+        let most = question.most().twice();
+        let reserved = self.spend().reserve(this_month(), model, most, month_limit);
+        let reserved = reserved.map_err(|Lost| none(Fault::CountLost))?.ok_or(none(Fault::MonthSpent))?;
+        let mut count = Count { engine: self, model, reserved, took: Took::default() };
         let answer = gemini.ask(&key, question, time, &mut count.took).await;
         answer.map(|text| (text, count.took)).map_err(|fault| (fault, count.took))
     }
@@ -93,13 +109,17 @@ impl Engine {
 struct Count<'a> {
     engine: &'a Engine,
     model: &'static str,
+    reserved: u64,
     took: Took,
 }
 
 impl Drop for Count<'_> {
     fn drop(&mut self) {
+        self.engine.taken.fetch_add(self.took.most(), Ordering::AcqRel);
+        let mut spend = self.engine.spend();
+        spend.release(self.reserved);
         if self.took.sends > 0 {
-            self.engine.spend().add(this_month(), self.model, &self.took);
+            spend.add(this_month(), self.model, &self.took);
         }
     }
 }
@@ -107,8 +127,9 @@ impl Drop for Count<'_> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::gemini::tests::{Does, FakeGemini, KEY, answer};
+    use crate::gemini::tests::{Does, FakeGemini, KEY, answer, answer_of};
     use crate::gemini_key::NoKey;
+    use crate::spend::Room;
     use lume_dive_core::gemini::FAST;
     use serde_json::json;
 
@@ -124,8 +145,12 @@ pub(crate) mod tests {
     }
 
     async fn ask(engine: &Engine, limit: Option<u32>) -> Result<(String, Took), (Fault, Took)> {
+        ask_for(engine, limit, 300_000).await
+    }
+
+    async fn ask_for(engine: &Engine, limit: Option<u32>, most_tokens: u32) -> Result<(String, Took), (Fault, Took)> {
         let shape = json!({ "type": "object" });
-        let question = Question { model: FAST, rules: "", text: "x", picture: None, shape: &shape, most_tokens: 1_000_000 };
+        let question = Question { model: FAST, rules: "", text: "x", picture: None, shape: &shape, most_tokens };
         engine.ask(&question, limit, TIME).await
     }
 
@@ -170,6 +195,33 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn one_request_has_a_limit_and_the_next_begins_from_nothing() {
+        let fake = FakeGemini::that(vec![answer_of(100_000), answer_of(60_000), answer("{}")]).await;
+        let (engine, dir) = engine("budget", &fake);
+        for _ in 0..2 {
+            ask_for(&engine, None, 4_096).await.unwrap();
+        }
+        assert_eq!(ask(&engine, None).await.unwrap_err(), (Fault::TooMuch, Took::default()));
+        assert_eq!(fake.questions(), 2);
+        engine.begin_request();
+        ask(&engine, None).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_question_turned_down_leaves_the_month_as_it_was() {
+        let refuse = || Does::Refuse(429, json!({ "error": { "code": "rate_limit_exceeded" } }).to_string());
+        let fake = FakeGemini::that((0..20).map(|_| refuse()).chain([answer("{}")]).collect()).await;
+        let (engine, dir) = engine("refused", &fake);
+        for _ in 0..20 {
+            assert_eq!(ask(&engine, Some(5)).await.unwrap_err().0, Fault::Limit);
+        }
+        assert_eq!((engine.month().cents(), engine.month().uncounted()), (0, 0));
+        ask(&engine, Some(5)).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn a_question_that_was_dropped_counts_at_its_worst_and_can_fill_the_month() {
         let fake = FakeGemini::that(vec![Does::Nothing]).await;
         let (engine, dir) = engine("dropped", &fake);
@@ -183,13 +235,16 @@ pub(crate) mod tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        // up to 300,000 tokens of answer at $7.50 a million, twice: $4.50 of the $5
+        assert_eq!(ask_for(&engine, Some(5), 100_000).await.unwrap_err(), (Fault::MonthSpent, Took::default()), "two at once");
         asking.abort();
         let _ = asking.await;
-        // up to a million tokens of answer, at $7.50 a million
+        // one send of them, $2.25
         assert_eq!((engine.month().cents(), engine.month().uncounted()), (0, 1));
+        assert_eq!(engine.month().room(Some(2)), Room::Full);
+        engine.begin_request();
         assert_eq!(ask(&engine, Some(5)).await.unwrap_err(), (Fault::MonthSpent, Took::default()));
         assert_eq!(fake.questions(), 1, "nothing more goes out");
-        assert_eq!(engine.month().room(Some(20)), Room::Free);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

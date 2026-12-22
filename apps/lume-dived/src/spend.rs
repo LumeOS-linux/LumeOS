@@ -84,12 +84,16 @@ impl Month {
         self.uncounted
     }
 
-    /// `limit` in dollars; none is no limit of ours. What Google never told counts as the most it can
-    /// be, so this stops early and not late.
+    /// What Google never told counts as the most it can be, so the limit stops early and not late.
+    fn at_most(&self) -> u64 {
+        self.nanodollars.saturating_add(self.uncounted_nanodollars)
+    }
+
+    /// `limit` in dollars; none is no limit of ours.
     pub fn room(&self, limit: Option<u32>) -> Room {
         let Some(limit) = limit else { return Room::Free };
         let limit = u64::from(limit) * DOLLAR;
-        let spent = self.nanodollars.saturating_add(self.uncounted_nanodollars);
+        let spent = self.at_most();
         if spent >= limit {
             Room::Full
         } else if spent >= limit / 100 * NEAR_PERCENT {
@@ -109,6 +113,8 @@ pub struct Spend {
     path: PathBuf,
     now: Month,
     lost: bool,
+    /// Billionths of a dollar that the questions on their way may still cost.
+    on_the_way: u64,
 }
 
 impl Spend {
@@ -123,7 +129,7 @@ impl Spend {
         if lost {
             log::warn!("lume-dived: the Gemini spend file cannot be read, so Gemini is not asked");
         }
-        Self { path, now: read.unwrap_or_default(), lost }
+        Self { path, now: read.unwrap_or_default(), lost, on_the_way: 0 }
     }
 
     /// This month so far, as far as it is known; a new month starts from nothing.
@@ -139,6 +145,23 @@ impl Spend {
         let now = self.month(month);
         // A month ahead of the clock: one of the two is wrong.
         if self.lost || now.month > month { Err(Lost) } else { Ok(now) }
+    }
+
+    /// Sets aside the most a question can cost, `most`, before it goes out: two at once see each other.
+    /// `Ok(None)` when `limit` has no room for it. What it gives goes back to `release`.
+    pub fn reserve(&mut self, month: u32, model: &str, most: Tokens, limit: Option<u32>) -> Result<Option<u64>, Lost> {
+        let now = self.trusted(month)?;
+        let part = cost(model, most);
+        let all = now.at_most().saturating_add(self.on_the_way).saturating_add(part);
+        if limit.is_some_and(|limit| all > u64::from(limit) * DOLLAR) {
+            return Ok(None);
+        }
+        self.on_the_way = self.on_the_way.saturating_add(part);
+        Ok(Some(part))
+    }
+
+    pub fn release(&mut self, part: u64) {
+        self.on_the_way = self.on_the_way.saturating_sub(part);
     }
 
     /// The user says to count from nothing. Nobody else does.
@@ -280,6 +303,21 @@ mod tests {
         spend.add(202_612, "gemini-helium", &Took { sends: 1, tokens: SIMPLE, ..Took::default() });
         assert_eq!(spend.trusted(202_612), Err(Lost));
         assert_eq!(spend.month(202_612).cents(), 1, "what is known is still shown");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn what_is_on_its_way_takes_its_room() {
+        let path = file("on-the-way");
+        let mut spend = Spend::load(path.clone(), 202_612);
+        // $3 each
+        let most = Tokens { answer: 400_000, ..Tokens::default() };
+        let mut ask = || spend.reserve(202_612, "gemini-helium", most, Some(5)).unwrap();
+        let first = ask().unwrap();
+        assert_eq!(ask(), None, "with the first on its way there is no room for two");
+        spend.release(first);
+        assert!(spend.reserve(202_612, "gemini-helium", most, Some(5)).unwrap().is_some(), "and then there is");
+        assert!(spend.reserve(202_612, "gemini-helium", most, None).unwrap().is_some());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

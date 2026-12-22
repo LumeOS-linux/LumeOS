@@ -569,6 +569,10 @@ async fn aim_visually(
 ) -> Result<Aimed, String> {
     let (config, aimer) = {
         let st = shared.lock().await;
+        if !st.turn_open {
+            // Asked for on the socket, outside any request: it stands alone.
+            st.gemini.begin_request();
+        }
         // Whoever answers the request aims for it.
         (DiveConfig { engine: st.status.engine, ..st.config.clone() }, st.aimer.clone())
     };

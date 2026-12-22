@@ -122,7 +122,7 @@ pub(crate) struct SharedState {
     /// The generation the turn began with, for what its model asks through the socket.
     turn_gen: u64,
     /// The end of the turn was not said yet.
-    turn_open: bool,
+    pub(crate) turn_open: bool,
     pub(crate) active_cancel: Option<watch::Sender<bool>>,
     pub(crate) voice_stop: Option<watch::Sender<bool>>,
     /// The mind of the Scribe + Claude voice, while it runs: told when the user takes the controls back.
@@ -1611,6 +1611,7 @@ async fn start_prompt_turn(
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
         st.proof = Proof::default();
         st.turn_guard = TurnGuard::default();
+        st.gemini.begin_request();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
         (st.turns, st.stops)
