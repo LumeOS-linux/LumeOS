@@ -2442,23 +2442,27 @@ async fn dispatch_to(
     };
     // The controls are taken before the last look, so that nothing has to be waited for after it.
     let admitted = match crate::actions::gate(shared, ops).await {
-        Ok(seen) => Brake::admit(shared, &Action::Seen(ops, &seen)).await,
+        Ok(seen) => Brake::admit(shared, &Action::Seen(ops, &seen)).await.map(|admitted| (admitted.target, seen)),
         Err(why) => Err(why),
     };
-    let sent_there = |a: &crate::brake::Admitted| only.is_none() || a.target.as_deref() == only;
     let admitted = match admitted {
-        Ok(admitted) if sent_there(&admitted) => Ok(admitted),
+        Ok((target, seen)) if only.is_none() || target.as_deref() == only => Ok((target, seen)),
         Err(why) if !elsewhere(&*shared.lock().await) => Err(why),
         _ => Err(FRONT_CHANGED.to_string()),
     };
-    let target = match admitted {
-        Ok(admitted) => admitted.target,
+    let (target, mut seen) = match admitted {
+        Ok(admitted) => admitted,
         Err(why) => {
             return_lease(shared, Some(lease)).await;
             return Err(why);
         }
     };
+    let looked = seen.looked;
+    shared.lock().await.turn_guard.told.append(&mut seen.told);
+    let before = looked.elapsed();
     let result = lease.send(ops.to_vec(), target).await;
+    // How old the last look was when the batch left, and when lume-comp had it.
+    trace::emit("input.looked", json!({ "us_before": before.as_micros() as u64, "us_done": looked.elapsed().as_micros() as u64 }));
     settle_lease(shared, lease, &result).await;
     result.map(|()| "lume-comp").map_err(|err| match err.to_string() {
         own if own == STOPPED => own,
@@ -3062,8 +3066,8 @@ mod tests {
                             Some("dive_input") if req["target_window_id"] == "grabbed" => {
                                 json!({ "ok": false, "error": "refused: pointer grabbed by the user" })
                             }
-                            Some("dive_input") if req["ops"][0]["keys"][0].as_str().is_some_and(|k| k.starts_with("fails: ")) => {
-                                json!({ "ok": false, "error": req["ops"][0]["keys"][0].as_str().unwrap().replacen("fails: ", "", 1) })
+                            Some("dive_input") if req["ops"][0]["x"].as_f64().is_some_and(|x| x <= -1000.0) => {
+                                json!({ "ok": false, "error": FAILURES[(-1000.0 - req["ops"][0]["x"].as_f64().unwrap()) as usize] })
                             }
                             // the window "bad" takes nothing
                             _ if req.to_string().contains("\"bad\"") => json!({ "ok": false, "error": "turned down" }),
@@ -3607,12 +3611,19 @@ mod tests {
     #[tokio::test]
     async fn a_turned_down_op_keeps_the_lease_and_only_the_user_stops() {
         // B4
-        let (sock, _seen) = fake_comp("keep", "ok");
+        let (sock, seen) = fake_comp("keep", "ok");
         let shared = acting(&sock);
         dispatch_ops(&shared, &key()).await.unwrap();
         let id = shared.lock().await.lease.as_ref().unwrap().lease_id();
-        let bad = vec![DiveInputOp::KeySym { keysym: "bad".into(), pressed: false }];
-        assert!(dispatch_ops(&shared, &bad).await.is_err());
+        // the fake turns down what is for a window called "grabbed"
+        {
+            let mut st = shared.lock().await;
+            st.wm_state.windows[0].id = "grabbed".into();
+            st.wm_state.focused_window = Some("grabbed".into());
+        }
+        let turned_down = dispatch_ops(&shared, &key()).await.unwrap_err();
+        assert!(turned_down.contains("grabbed by the user"), "{turned_down}");
+        assert_eq!(inputs(&seen), 2, "it did reach the compositor");
         assert_eq!(shared.lock().await.lease.as_ref().map(DiveLeaseClient::lease_id), Some(id), "kept");
 
         let (cancel_tx, _cancel_rx) = watch::channel(false);
@@ -3660,9 +3671,11 @@ mod tests {
         assert_eq!(inputs(&seen), 0);
     }
 
-    /// A batch that `fake_comp` answers with `error`.
+    /// A batch that `fake_comp` answers with `error`, one of [`FAILURES`]. The pointer only moves, so
+    /// that nothing before the compositor refuses it.
     fn fails(error: &str) -> Vec<DiveInputOp> {
-        vec![DiveInputOp::KeyCombo { keys: vec![format!("fails: {error}")] }]
+        let at = FAILURES.iter().position(|e| *e == error).unwrap();
+        vec![DiveInputOp::PointerMoveAbs { x: -1000.0 - at as f64, y: 0.0 }]
     }
 
     /// What lume-comp says of a batch it turned down, or broke off between two ops: an unknown key
@@ -3672,6 +3685,7 @@ mod tests {
         "refused: target window mismatch",
         "refused: pointer grabbed by the user",
     ];
+    const FAILURES: [&str; 4] = [TURNED_DOWN[0], TURNED_DOWN[1], TURNED_DOWN[2], "refused: the dive lease was lost"];
 
     fn acquired(seen: &std::sync::Mutex<Vec<Value>>) -> usize {
         seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_acquire").count()
@@ -3735,7 +3749,7 @@ mod tests {
         let (sock, seen) = fake_comp("lost", "ok");
         let shared = acting(&sock);
         let after = as_task(&shared, async {
-            assert!(dispatch_ops(&shared, &fails("refused: the dive lease was lost")).await.is_err());
+            assert!(dispatch_ops(&shared, &fails(FAILURES[3])).await.is_err());
             assert!(shared.lock().await.lease.is_none());
             // nobody watches for Esc now, so the task gets no other lease
             arm_kill_switch(&shared).await;

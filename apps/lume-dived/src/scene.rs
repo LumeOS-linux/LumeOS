@@ -48,7 +48,7 @@ const PARALLEL_CALLS: usize = 48;
 const STATE_BUSY: u32 = 3;
 const STATE_CHECKED: u32 = 4;
 const STATE_DEFUNCT: u32 = 6;
-const STATE_EDITABLE: u32 = 7;
+pub const STATE_EDITABLE: u32 = 7;
 const STATE_EXPANDABLE: u32 = 9;
 const STATE_EXPANDED: u32 = 10;
 const STATE_FOCUSED: u32 = 12;
@@ -945,7 +945,29 @@ impl SceneClient {
     pub async fn read_again(&self, scene: &Scene, element: &Element) -> Option<Element> {
         let conn = self.connection().await.ok()?;
         let now = read_element(&conn, element.obj.clone(), element.page, scene.mapping?).await?;
-        Some(Element { id: element.id, rect: element.rect, ..now })
+        Some(Element { id: element.id, ..now })
+    }
+
+    /// Whether `element`, as [`read_again`](Self::read_again) gave it, is what a click at a global
+    /// point would hit now. When the app cannot tell, only a box that nothing else shares counts.
+    pub async fn is_under(&self, scene: &Scene, wm: &WmState, element: &Element, (x, y): (f64, f64)) -> bool {
+        if element.offscreen || !element.rect.contains(x, y) {
+            return false;
+        }
+        let look = async {
+            let conn = self.connection().await.ok()?;
+            let win = wm.windows.iter().find(|w| w.id == scene.window_id)?;
+            let frame = scene.frame.as_ref()?;
+            let mapping = WindowMapping::derive(win, extents(&conn, frame).await?)?;
+            let hit_scale = self.hit_scale(&conn, scene, output_scale(wm, win)).await;
+            let (sx, sy) = mapping.to_surface((x, y), hit_scale);
+            Some(match hit_test(&conn, frame, element, sx, sy).await {
+                HitTest::Same => true,
+                HitTest::Other(_) => false,
+                HitTest::Unknown => scene.elements_at(x, y).iter().all(|other| other.obj == element.obj),
+            })
+        };
+        tokio::time::timeout(AROUND_TIMEOUT, look).await.ok().flatten().unwrap_or(false)
     }
 
     /// Where a link goes, and whether that is on the site of the page it is in. `None` when it does
@@ -958,8 +980,8 @@ impl SceneClient {
             let mut up = parent(&conn, &element.obj).await?;
             for _ in 0..64 {
                 if DOCUMENT_ROLES.contains(&read_role(&conn, &up).await?) {
-                    let reply = call(&conn, &up, DOCUMENT, "GetAttributeValue", &("DocURL",)).await?;
-                    let from: String = reply.body().deserialize().ok()?;
+                    // Without the address of the page nobody knows which site it is.
+                    let from = address(&conn, &up).await?;
                     let Some(site) = site_of(&to) else { return Some((to, false)) };
                     let same = site_of(&from) == Some(site);
                     return Some((to, same));
@@ -1164,9 +1186,21 @@ fn output_scale(wm: &WmState, win: &WmWindow) -> f64 {
 
 /// Scheme and host of a web address: what a page and the links that stay on its site share.
 fn site_of(address: &str) -> Option<&str> {
-    let start = ["http://", "https://"].iter().find(|s| address.starts_with(*s))?.len();
+    let start = ["http://", "https://"].iter().find(|s| address.get(..s.len()).is_some_and(|a| a.eq_ignore_ascii_case(s)))?.len();
     let end = address[start..].find(['/', '?', '#']).map_or(address.len(), |at| start + at);
     (end > start).then_some(&address[..end])
+}
+
+/// Address of a document. Chromium knows it only as "URI" and Firefox only as "DocURL"; both answer
+/// the other name with an empty text.
+async fn address(conn: &zbus::Connection, page: &ObjRef) -> Option<String> {
+    for name in ["URI", "DocURL"] {
+        let reply = call(conn, page, DOCUMENT, "GetAttributeValue", &(name,)).await?;
+        if let Some(address) = reply.body().deserialize::<String>().ok().filter(|a| !a.is_empty()) {
+            return Some(address);
+        }
+    }
+    None
 }
 
 async fn text_around(conn: &zbus::Connection, element: &ObjRef) -> Option<Surroundings> {
@@ -1200,13 +1234,19 @@ async fn text_around(conn: &zbus::Connection, element: &ObjRef) -> Option<Surrou
         }
         below = up;
     }
-    let secret = read_role(conn, element).await? == ROLE_PASSWORD;
-    let mut inside = if secret { Vec::new() } else { texts_below(conn, children(conn, element).await, element).await };
+    let mut inside = if holds_input(conn, element).await { Vec::new() } else { texts_below(conn, children(conn, element).await, element).await };
     inside.extend(property(conn, element, "Description").await.filter(|text| !text.trim().is_empty()));
     Some(Surroundings { dialog, form, menu, near: texts_below(conn, level, element).await, inside })
 }
 
-/// Names and texts of `level` and of what is below, without `but`. Of a password only the name.
+/// Whether what an object holds is the user's: a field of any kind. One that does not say counts too.
+async fn holds_input(conn: &zbus::Connection, obj: &ObjRef) -> bool {
+    let (role, states) = tokio::join!(read_role(conn, obj), read_states(conn, obj));
+    let field = |role: u32| role == ROLE_PASSWORD || matches!(role_label(role), Some("entry" | "spin" | "password"));
+    role.is_none_or(field) || states.is_none_or(|states| states >> STATE_EDITABLE & 1 == 1)
+}
+
+/// Names and texts of `level` and of what is below, without `but`. Of a field only the name.
 async fn texts_below(conn: &zbus::Connection, mut level: Vec<ObjRef>, but: &ObjRef) -> Vec<String> {
     let mut out = Vec::new();
     let mut read = 0;
@@ -1217,8 +1257,7 @@ async fn texts_below(conn: &zbus::Connection, mut level: Vec<ObjRef>, but: &ObjR
         read += level.len();
         let found: Vec<_> = stream::iter(level)
             .map(|obj| async move {
-                // What does not say its role could be one.
-                if read_role(conn, &obj).await.is_none_or(|role| role == ROLE_PASSWORD) {
+                if holds_input(conn, &obj).await {
                     return (property(conn, &obj, "Name").await, None, Vec::new());
                 }
                 let (name, text, kids) =
@@ -1745,5 +1784,31 @@ pub(crate) mod tests {
         assert_eq!(scene.find_by_name("buscar  PRODUTOS").unwrap().name, "Buscar produtos");
         assert_eq!(scene.find_by_name("buscar").unwrap().name, "Buscar produtos");
         assert!(scene.find_by_name("comprar").is_none());
+    }
+
+    /// A page of a browser that knows its address by one name, and leaves the others empty.
+    struct Page(&'static str);
+
+    #[zbus::interface(name = "org.a11y.atspi.Document")]
+    impl Page {
+        fn get_attribute_value(&self, name: &str) -> String {
+            if name == self.0 { "http://app.test/a".into() } else { String::new() }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_address_of_a_page_is_read_in_chromium_and_in_firefox() {
+        for (known_as, expected) in [("URI", Some("http://app.test/a")), ("DocURL", Some("http://app.test/a")), ("Other", None)] {
+            // Two ends of a private socket: no bus of the session is involved.
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let guid = zbus::Guid::generate();
+            let app = zbus::connection::Builder::unix_stream(theirs).server(guid).unwrap().p2p();
+            let app = app.serve_at("/page", Page(known_as)).unwrap().build();
+            let dive = zbus::connection::Builder::unix_stream(ours).p2p().build();
+            let (app, dive) = tokio::join!(app, dive);
+            let (_app, dive) = (app.unwrap(), dive.unwrap());
+            let page = ObjRef { bus: ":1.1".into(), path: "/page".into() };
+            assert_eq!(address(&dive, &page).await.as_deref(), expected, "{known_as}");
+        }
     }
 }

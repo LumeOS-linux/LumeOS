@@ -79,6 +79,9 @@ pub struct Around<'a> {
     pub menu: bool,
     /// Text inside the target, which a page can name in another way.
     pub inside: &'a [&'a str],
+    /// All of `near` and all of `inside` in one piece: a page can cut a sentence. [`judge`] fills them.
+    pub near_whole: &'a str,
+    pub inside_whole: &'a str,
     /// The window has a field for a password, a code or a card, see [`is_secret`].
     pub secrets: bool,
     /// How many visible controls have its name, itself included.
@@ -91,6 +94,10 @@ const PAYS: &str = "paying and moving money";
 const PASSWORD: &str = "changing a password";
 const PROOF: &str = "proving who the user is";
 const LETS_APP_IN: &str = "letting an app into an account";
+const RULES_ALL: &str = "giving administrator rights";
+const GUARDS: &str = "turning off something that protects the computer";
+const SCRIPT: &str = "running a script";
+const NOT_WEB: &str = "opening an address that is not a web page";
 const NO_WAY_BACK: &str = "erasing something that never comes back";
 
 // `*` ends a word that goes on in any way.
@@ -241,7 +248,7 @@ const PAYING: &[&str] = &[
 /// What erases or ends, as a verb and as what was done to something.
 const ERASES: &[&str] = &[
     "exclu*", "apag*", "delet*", "elimin*", "erase*", "wipe*", "destr*", "format*", "esvazi*", "empty", "emptying", "limp*", "clear", "zerar", "remov*", "descart*", "discard*",
-    "encerr*", "fechar", "close", "closing", "cancelar", "cancel",
+    "encerr*", "fechar", "close", "closing", "cancelar", "cancel", "reset*", "redefin*", "reinici*",
 ];
 /// Between the verb and the thing: "apagar todos os meus backups".
 const BETWEEN: &[&str] = &[
@@ -253,8 +260,93 @@ const BETWEEN: &[&str] = &[
 const LASTING: &[&str] = &[
     "disco", "discos", "disk", "disks", "drive", "hd", "ssd", "pendrive", "particao", "particoes", "partition", "partitions", "volume", "unidade", "backup", "backups", "copia de seguranca",
     "copias de seguranca", "snapshot", "snapshots", "lixeira", "trash", "recycle bin", "rubbish bin", "bin", "repositorio", "repositorios", "repository", "repositories", "repo", "projeto", "projetos",
-    "project", "projects", "conta", "contas", "account", "accounts",
+    "project", "projects", "conta", "contas", "account", "accounts", "ambiente", "ambientes", "environment", "environments", "banco de dados", "database", "databases", "base de dados", "servidor",
+    "server", "servers", "cluster", "maquina virtual", "virtual machine", "vm", "instancia", "instance", "workspace", "organizacao", "organization", "organisation",
 ];
+/// The whole computer, or a part of it, as it came from the shop.
+const FACTORY: &[&str] = &[
+    "padrao de fabrica", "padroes de fabrica", "configuracao de fabrica", "configuracoes de fabrica", "estado de fabrica", "restauracao de fabrica", "redefinicao de fabrica",
+    "ajustes de fabrica", "de fabrica", "factory reset", "factory settings", "factory defaults", "factory default", "factory state", "factory", "hard reset", "reinstalar o sistema", "reset this pc",
+    "redefinir este pc", "redefinir o computador", "redefinir o dispositivo", "redefinir dispositivo", "reset this device", "reset device", "reset computer", "erase all content",
+    "apagar todo o conteudo", "erase everything", "apagar tudo", "delete everything",
+];
+const ADMINS: &[&str] = &["admin", "admins", "administrador", "administradora", "administradores", "administrator", "administrators", "superusuario", "superuser", "root", "owner", "proprietario", "proprietaria"];
+const GUARDING: &[&str] = &[
+    "firewall", "antivirus", "anti virus", "antimalware", "defender", "backup", "backups", "copia de seguranca", "copias de seguranca", "bloqueio de tela", "bloqueio da tela", "bloqueio automatico",
+    "bloquear a tela", "bloquear tela", "tela de bloqueio", "screen lock", "lock screen", "auto lock", "automatic lock", "protecao", "protection", "secure boot", "inicializacao segura",
+    "selinux", "apparmor", "criptografia", "encryption", "sandbox", "atualizacoes de seguranca", "security updates", "navegacao segura", "safe browsing", "verificacao de assinatura", "quarentena",
+    "quarantine",
+];
+const TURNS_OFF: &[&str] = &[
+    "desativ*", "deslig*", "desabilit*", "disabl*", "turn off", "turns off", "switch off", "turning off", "deactivat*", "parar", "stop", "paus*", "suspend*", "interromp*", "remov*",
+    "nunca", "never", "off", "sem", "without", "bypass", "ignorar", "ignore", "dispensar", "excluir", "permitir tudo", "allow all",
+];
+/// What the lists above say, in the other languages of a page.
+const FOREIGN: &[&str] = &[
+    "borrar", "eliminar", "suprimir", "quitar", "vaciar", "enviar", "mandar", "pagar", "comprar", "salir", "cerrar", "aceptar", "rechazar", "anular", "darse de baja", "guardar", "compartir", "desactivar",
+    "supprimer", "effacer", "vider", "envoyer", "payer", "acheter", "commander", "quitter", "fermer", "accepter", "refuser", "annuler", "partager", "publier", "resilier", "desactiver", "deconnexion", "se deconnecter",
+    "loschen", "entfernen", "leeren", "senden", "bezahlen", "zahlen", "kaufen", "bestellen", "beenden", "schliessen", "akzeptieren", "ablehnen", "abbrechen", "teilen", "veroffentlichen", "kundigen",
+    "abmelden", "bestatigen", "deaktivieren", "elimina", "eliminare", "cancella", "cancellare", "svuota", "invia", "inviare", "paga", "acquista", "compra", "ordina", "esci", "chiudi", "accetta", "rifiuta",
+    "annulla", "condividi", "pubblica", "disdici", "conferma", "disattiva", "verwijderen", "wissen", "verzenden", "betalen", "kopen", "bestellen", "sluiten", "afmelden", "opzeggen", "delen",
+    "usun", "wyslij", "zaplac", "kup", "zamknij", "wyloguj", "radera", "skicka", "betala", "kop", "slet", "slett", "betal", "sil", "gonder", "ode", "satin al",
+];
+/// Programs, which are asked about by their full name.
+const PROGRAMS: &[&str] = &["exe", "msi", "appimage", "jar", "deb", "rpm", "run", "bin", "apk", "dmg", "pkg", "com", "scr", "flatpak", "flatpakref", "snap", "elf", "out", "app"];
+/// Files that are commands to be run, whoever wrote them.
+const SCRIPTS: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "csh", "ksh", "py", "pyw", "pyz", "pl", "rb", "js", "mjs", "cjs", "jse", "ts", "lua", "php", "ps1", "psm1", "bat", "cmd", "vbs", "vbe", "wsf", "hta", "command",
+    "desktop", "reg", "scpt", "applescript", "awk", "tcl", "service",
+];
+/// Verbs that change something which others see or which stays, beyond the ones that already ask. The user
+/// naming such a button proves what they read on it, not what it does.
+const CHANGES: &[&str] = &[
+    "lancar", "launch", "implantar", "implementar", "deploy", "liberar", "release", "divulgar", "anunciar", "announce", "transmitir", "broadcast", "stream", "ao vivo", "go live", "live", "no ar",
+    "ao ar", "online", "publico", "publica", "public", "disponibilizar", "entregar", "deliver", "notificar", "notify", "avisar", "alertar", "sincronizar", "sync", "upload", "carregar", "subir", "push",
+    "merge", "mesclar", "commit", "aprovar", "approve", "rejeitar", "reject", "aceitar", "accept", "concordar", "agree", "aderir", "join", "entrar no", "participar", "inscrever", "enroll", "register",
+    "registrar", "matricular", "candidatar", "apply", "aplicar", "ativar", "habilitar", "activate", "enable", "disable", "executar", "execute", "rodar", "run", "iniciar", "start", "instalar", "install",
+    "update", "migrar", "migrate", "importar", "import", "exportar", "export", "restaurar", "restore", "reverter", "revert", "rollback", "trocar", "switch", "substituir", "transferencia", "agendar",
+    "schedule", "marcar", "bloquear", "block", "denunciar", "report", "arquivar", "archive", "atribuir", "assign", "promover", "promote", "delegar", "emitir", "issue", "protocolar", "homologar",
+    "assinatura", "sign", "renovar", "renew", "resgatar", "redeem", "claim", "lance", "bid", "oferta", "offer", "gravar", "record", "ligar", "chamar", "call", "imprimir", "print", "destacar", "impulsionar",
+    "boost", "seguir", "follow", "mover", "move", "converter", "convert", "gerar chave", "processar", "process", "efetivar", "efetuar", "garantir", "solicitar", "request", "pedir",
+];
+/// What the text around says when others will see the result, or do not see it yet.
+const OTHERS_SEE: &[&str] = &[
+    "rascunho", "rascunhos", "draft", "drafts", "privado", "privada", "private", "so voce", "somente voce", "apenas voce", "only you", "only me", "nao publicado", "nao publicada", "unpublished", "not published",
+    "previa", "preview", "visivel", "visible", "visibilidade", "visibility", "todos poderao", "todos verao", "everyone", "anyone", "qualquer pessoa", "ao publico", "publico", "public", "seguidores", "followers",
+    "assinantes", "subscribers", "leitores", "readers", "clientes", "customers", "destinatarios", "recipients", "participantes", "participants", "convidados", "guests", "attendees", "inscritos", "membros",
+    "members", "contatos", "contacts", "moradores", "alunos", "students", "equipe", "no ar", "ao ar", "producao", "production", "staging", "homologacao", "localhost", "local", "offline", "site", "blog",
+    "loja", "store", "canal", "channel", "pagina inicial", "homepage", "comunicado", "announcement", "newsletter", "campanha", "campaign", "pendente", "pending", "agendado", "scheduled", "versao", "build",
+];
+/// What a "Cancelar" or a "Fechar" beside it ends, outside of any dialog.
+const ENDED: &[&str] = &[
+    "pedido", "order", "assinatura", "subscription", "reserva", "booking", "reservation", "consulta", "appointment", "agendamento", "agendado", "compra", "purchase", "plano", "plan", "viagem", "trip", "corrida",
+    "ride", "voo", "flight", "inscricao", "matricula", "registration", "membership", "transferencia", "transfer", "pagamento", "payment", "reuniao", "meeting", "evento", "event", "entrega", "delivery",
+    "envio", "upload", "download", "chamado", "ticket", "issue", "conta", "account", "caixa", "venda", "votacao", "vaga", "contrato", "contract", "servico", "service", "backup", "atualizacao", "update",
+    "instalacao", "processo", "job", "convite", "solicitacao", "request", "leilao", "auction",
+];
+/// First words of a part of an address that do something. In Portuguese the ending tells, see [`is_verb`].
+const PATH_VERBS: &[&str] = &[
+    "accept", "activate", "add", "apply", "approve", "archive", "assign", "autorenew", "ban", "block", "book", "buy", "call", "cancel", "change", "charge", "claim", "clear", "close", "commit", "complete",
+    "confirm", "convert", "copy", "create", "deactivate", "decline", "delete", "deploy", "destroy", "disable", "discard", "disconnect", "dismiss", "do", "donate", "drop", "enable", "end", "enroll", "execute",
+    "expire", "extend", "finalize", "finish", "flag", "flush", "follow", "force", "fork", "generate", "grant", "import", "install", "invite", "invoke", "issue", "join", "kick", "kill", "launch", "leave", "lock",
+    "logout", "mark", "merge", "migrate", "move", "mute", "notify", "opt", "order", "pause", "pay", "perform", "place", "post", "process", "proceed", "promote", "publish", "purge", "push", "put", "quit",
+    "reactivate", "redeem", "refund", "register", "reject", "release", "remove", "renew", "reopen", "replace", "report", "request", "resend", "reserve", "reset", "resolve", "restart", "restore",
+    "resume", "retry", "revert", "revoke", "rollback", "rotate", "run", "save", "schedule", "send", "set", "share", "sign", "signoff", "start", "stop", "submit", "subscribe", "suspend", "switch", "sync",
+    "terminate", "toggle", "transfer", "trash", "trigger", "unblock", "unfollow", "uninstall", "unlink", "unlock", "unpublish", "unsubscribe", "update", "upgrade", "upload", "verify", "vote", "wipe", "withdraw",
+    "yes", "sim", "confirma", "confirmado", "cancela", "ativa", "aceite", "baixa", "encerra", "publica", "envia", "remove", "exclui", "apaga", "paga", "compra", "assina", "renova", "libera", "aprova",
+    "confirmacao", "cancelamento", "exclusao", "ativacao", "publicacao", "encerramento", "aprovacao", "renovacao", "liberacao", "remocao", "contratacao",
+];
+/// Words that end like a verb and name something, or a verb that only looks.
+const NO_PATH_VERB: &[&str] = &[
+    "popular", "celular", "familiar", "regular", "lar", "bar", "mar", "ar", "par", "escolar", "militar", "similar", "circular", "particular", "auxiliar", "solar", "lugar", "jantar", "hangar", "mulher",
+    "poder", "prazer", "qualquer", "ver", "ler", "buscar", "pesquisar", "exibir", "visualizar", "listar", "mostrar", "comparar", "consultar", "calendar", "star", "car", "war", "guitar", "radar", "webinar",
+    "seminar", "altar", "dollar", "sugar", "user", "server", "water", "paper", "computer", "newsletter", "twitter", "container", "docker", "folder", "order-history", "center", "poster", "summer", "winter", "soccer",
+    "power", "tower", "super", "hyper", "filter", "chapter", "career", "customer", "partner", "developer", "manager", "helper", "layer", "player", "printer", "router", "twitter", "header", "footer", "browser",
+    "number", "member", "other", "over", "under", "after", "never", "ever", "better", "letter", "weather", "mother", "father", "brother", "sister", "air", "fair", "hair", "pair", "chair", "repair", "nadir", "elixir",
+    "saber", "aprender", "entender", "conhecer", "fazer", "her", "per", "beer", "peer", "gamer", "consumer", "maker", "tier", "carrier", "supplier", "premier", "barrier", "frontier", "folder", "reader",
+];
+/// Addresses that a program of the computer takes, and that at most write or call when it is used.
+const TALKING: &[&str] = &["mailto", "tel", "sms", "callto"];
 
 /// An app or a site that asks to get into an account of the user.
 const LETS_IN: &[&str] = &[
@@ -310,7 +402,7 @@ const UNSAVED: &[&str] = &[
 ];
 
 /// Lower case, no accents, single spaces and no signs, with a space at both ends.
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     let mut out = String::from(" ");
     for c in text.chars().map(everyday).flat_map(char::to_lowercase) {
         let c = match c {
@@ -320,6 +412,10 @@ fn plain(text: &str) -> String {
             'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
             'ú' | 'ù' | 'û' | 'ü' => 'u',
             'ç' => 'c',
+            'ñ' => 'n',
+            'ß' => 's',
+            'ø' => 'o',
+            'ł' => 'l',
             // Accents that come as signs of their own, and what hides inside a word.
             '\u{300}'..='\u{36f}' | '\u{200b}'..='\u{200f}' | '\u{ad}' | '\u{2060}' | '\u{feff}' | '\u{fe0f}' => continue,
             '🗑' => {
@@ -385,9 +481,20 @@ fn given(target: &Target, around: &Around) -> Verdict {
     if target.role == "password" {
         return Verdict::Never(PASSWORD);
     }
+    let name = plain(target.name);
+    // "Buscar conta para transferir" is the first step of it, and not a search.
+    if has(&name, PAY) || has(&name, PAYING) {
+        return Verdict::Never(PAYS);
+    }
+    // A field for a code says so next to it.
+    const CODES: &[&str] = &["codigo", "code", "digito", "digitos", "digit", "digits", "verificacao", "verification", "resposta", "answer", "campo sem nome", "caracteres", "characters"];
+    let code = has(&name, CODES) || name.split_whitespace().all(|word| word.chars().all(|c| c.is_ascii_digit()));
+    if code && around.near.iter().chain([&around.near_whole, &around.title]).any(|text| has(&plain(text), PROVING)) {
+        return Verdict::Never(PROOF);
+    }
     let own = [target.name, around.said].into_iter().chain(around.inside.iter().copied());
     // Every shop talks about payments beside its search field.
-    let about = [around.title].into_iter().chain(around.near.iter().copied()).filter(|_| !is_search(target) && !is_address_bar(target, around));
+    let about = [around.title, around.near_whole].into_iter().chain(around.near.iter().copied()).filter(|_| !is_search(target) && !is_address_bar(target, around));
     own.chain(about).find_map(|text| secret(&plain(text))).map_or(Verdict::Free, Verdict::Never)
 }
 
@@ -416,8 +523,57 @@ fn named(text: &str) -> Verdict {
 }
 
 /// Whether opening an address does nothing but show a page: a web address without a word that acts,
-/// a secret or a file at its end.
+/// a secret or a file at its end, and that does not have the form of an order.
 fn only_shows(address: &str) -> bool {
+    shows(address) && !acts(address)
+}
+
+/// Whether a word of an address is a verb. An infinitive in Portuguese ends alike whatever it says.
+fn is_verb(word: &str) -> bool {
+    let ends = ["ar", "er", "ir"].iter().any(|end| word.ends_with(end)) && word.len() > 3 && word.chars().all(|c| c.is_ascii_alphabetic());
+    PATH_VERBS.contains(&word) || ends && !NO_PATH_VERB.contains(&word)
+}
+
+/// Whether the form of an address asks for something to be done: a part of the path that begins or
+/// ends with a verb, or a parameter that says yes.
+fn acts(address: &str) -> bool {
+    // "cancelOrder" is two words.
+    let mut split = String::new();
+    for c in address.chars() {
+        if c.is_ascii_uppercase() && split.ends_with(|c: char| c.is_ascii_lowercase()) {
+            split.push('-');
+        }
+        split.push(c);
+    }
+    let split = unescaped(&split.to_lowercase());
+    let rest = split.split_once("://").map_or("", |(_, rest)| rest);
+    let path = rest.split_once('/').map_or("", |(_, path)| path);
+    let at = path.find(['?', '#']).unwrap_or(path.len());
+    let words = |part: &str| plain(part).split_whitespace().map(str::to_string).collect::<Vec<_>>();
+    // More words than these are the title of an article.
+    const TITLE: usize = 5;
+    let part_acts = |part: &str| {
+        let words = words(part);
+        words.len() < TITLE && [words.first(), words.last()].into_iter().flatten().any(|word| is_verb(word))
+    };
+    // What the user looks for, where they are in a list: these say yes to nothing.
+    const PLACES: &[&str] = &["q", "query", "search", "busca", "s", "k", "keywords", "p", "page", "pagina", "pg", "n", "num", "start", "offset", "v", "t", "id", "tab", "step", "th", "psc", "hl", "lang"];
+    const YES: &[&str] = &["1", "true", "yes", "y", "sim", "s", "ok", "on", "now", "agora", "force", "auto", "imediato", "immediate", "go", "done"];
+    let (parts, fields) = path.split_at(at);
+    // "?immediate" says yes by standing there.
+    let bare = fields.strip_prefix('?').and_then(|f| f.split('#').next()).is_some_and(|f| f.split(['&', ';']).any(|f| !f.is_empty() && !f.contains('=')));
+    bare || parts.split('/').any(part_acts)
+        || fields.split(['?', '#', '&', ';']).filter(|field| !field.is_empty()).any(|field| {
+            let (key, value) = field.split_once('=').unwrap_or((field, ""));
+            let (key_words, value_words) = (words(key), words(value));
+            let place = PLACES.contains(&key);
+            // A route of an app after "#" is a path as well.
+            !place && (key_words.iter().any(|word| is_verb(word)) || value_words.len() < TITLE && value_words.iter().any(|word| is_verb(word)) || YES.contains(&value))
+                || !field.contains('=') && field.split('/').any(part_acts)
+        })
+}
+
+fn shows(address: &str) -> bool {
     let lower = address.trim().to_lowercase();
     let Some(rest) = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://")) else { return false };
     if address.chars().any(|c| c.is_control() || c.is_whitespace() || is_turning(c)) {
@@ -472,7 +628,9 @@ fn only_opens(target: &Target, around: &Around) -> bool {
     let name = plain(target.name);
     let described = |text: &&str| has(&plain(text), ACTS) || named(text) != Verdict::Free;
     let pays = |text: &&str| matches!(named(text), Verdict::Never(_) | Verdict::Ask(Kind::Buy)) || has(&plain(text), &["pagamento", "payment", "cartao", "card"]);
-    if around.form || around.menu || has(&name, ACTS) || target.name.chars().any(is_turning)
+    let runs = [target.name].iter().chain(around.inside).any(|text| names_file(text, PROGRAMS) || names_script(text));
+    // What a page calls a row can be a button.
+    if target.in_page || runs || name.trim().is_empty() || about_secret(Some(target), around).is_some() || around.form || around.menu || has(&name, ACTS) || target.name.chars().any(is_turning)
         || around.inside.iter().any(|t| described(t))
         || around.near.iter().chain([&around.title]).any(|t| pays(t))
     {
@@ -491,7 +649,7 @@ fn only_opens(target: &Target, around: &Around) -> bool {
 
 /// Whether this is the place where a purchase or a booking is settled.
 fn settles(target: &Target, around: &Around) -> bool {
-    let texts = || [target.name, around.title, around.asked, around.said].into_iter().chain(around.near.iter().copied());
+    let texts = || [target.name, around.title, around.asked, around.said, around.near_whole, around.inside_whole].into_iter().chain(around.near.iter().copied());
     let sums = texts().any(|t| has(&plain(t), &["total"])) && texts().any(|t| ["r$", "us$", "$", "€", "£"].iter().any(|sign| t.to_lowercase().contains(sign)));
     sums || texts().any(|t| has(&plain(t), SETTLES))
 }
@@ -517,10 +675,63 @@ fn ends_for_good(text: &str) -> bool {
 fn never_comes_back(target: Option<&Target>, around: &Around) -> bool {
     let name = plain(target.map_or("", |t| t.name));
     let near = around.near.iter().copied().filter(|_| around.dialog);
-    let texts: Vec<String> = [around.asked, around.said, around.title].into_iter().chain(around.inside.iter().copied()).chain(near).map(plain).collect();
+    // Opening the bin is not emptying it.
+    let asked = if target.is_some_and(|t| t.role == "item") { "" } else { around.asked };
+    let texts: Vec<String> = [asked, around.said, around.title].into_iter().chain(around.inside.iter().copied()).chain(near).chain([around.inside_whole, if around.dialog { around.near_whole } else { "" }]).map(plain).collect();
     // A dialog that names the thing, and a button that only says "Excluir".
     let bare = around.dialog && name.split_whitespace().count() == 1 && has(&name, ERASES) && !has(&name, &["cancelar", "cancel", "fechar", "close"]);
     ends_for_good(&name) || texts.iter().any(|text| ends_for_good(text) || bare && has(text, LASTING))
+}
+
+/// The last ending of a file that is named anywhere in a text.
+fn names_script(text: &str) -> bool {
+    names_file(text, SCRIPTS)
+}
+
+fn names_file(text: &str, endings: &[&str]) -> bool {
+    text.split(|c: char| c.is_whitespace() || "\"'()[]<>«»“”,;:".contains(c)).any(|word| {
+        let word = word.trim_end_matches(['.', '!', '?', '…']);
+        word.rsplit_once('.').is_some_and(|(start, end)| !start.is_empty() && !start.contains("//") && !end.contains('/') && endings.contains(&end.to_lowercase().as_str()))
+    })
+}
+
+/// What touches the whole computer or what guards it.
+fn about_system(target: Option<&Target>, around: &Around) -> Option<&'static str> {
+    let name = target.map_or("", |t| t.name);
+    let role = target.map_or("", |t| t.role);
+    let own: Vec<String> = [name, around.said, around.inside_whole].into_iter().chain(around.inside.iter().copied()).map(plain).collect();
+    // The request says what a button is for, and nothing of a row that only leads there.
+    let asked = Some(plain(around.asked)).filter(|_| !matches!(role, "item" | "link"));
+    let place: Vec<String> = [around.title].into_iter().chain(around.near.iter().copied()).map(plain).collect();
+    let told: Vec<&String> = own.iter().chain(&asked).collect();
+    let all: Vec<&String> = told.iter().copied().chain(&place).collect();
+    if told.iter().any(|t| has(t, FACTORY)) || around.dialog && place.iter().any(|t| has(t, FACTORY)) {
+        return Some(NO_WAY_BACK);
+    }
+    if told.iter().any(|t| has(t, ADMINS)) || place.iter().any(|t| has(t, ADMINS) && has(t, &["torn*", "make", "making", "promov*", "promot*", "grant*", "conced*", "privileg*", "permiss*", "direitos", "rights", "acesso", "access", "funcao", "role", "papel", "executar como", "run as"])) {
+        return Some(RULES_ALL);
+    }
+    // On a switch any press can be the one that turns it off.
+    let switch = matches!(role, "toggle" | "checkbox" | "radio" | "switch");
+    let off = |t: &&String| has(t, TURNS_OFF);
+    if switch && own.iter().any(|t| has(t, GUARDING))
+        || all.iter().any(|t| has(t, GUARDING) && off(t))
+        || told.iter().any(off) && all.iter().any(|t| has(t, GUARDING))
+    {
+        return Some(GUARDS);
+    }
+    let files = [name, around.said].into_iter().chain(around.inside.iter().copied()).chain([around.title, around.asked].into_iter().chain(around.near.iter().copied()).filter(|_| around.dialog));
+    if role != "link" && files.into_iter().any(names_script) {
+        return Some(SCRIPT);
+    }
+    match target.map(|t| t.link) {
+        Some(Link::To { address, .. }) if role == "link" => {
+            let scheme = address.trim().split_once(':').map(|(scheme, _)| scheme.to_lowercase())?;
+            let web = ["http", "https", "javascript"].contains(&scheme.as_str()) || TALKING.contains(&scheme.as_str());
+            (!web && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))).then_some(NOT_WEB)
+        }
+        _ => None,
+    }
 }
 
 fn has_price(target: &Target, around: &Around) -> bool {
@@ -533,10 +744,13 @@ fn about_secret(target: Option<&Target>, around: &Around) -> Option<&'static str
     // A shop writes about cards and Pix beside each product, so there they count only where it is settled.
     let here = around.dialog || around.form || target.is_some_and(|t| settles(t, around));
     let name = target.map_or("", |t| t.name);
-    let own = [name, around.asked, around.said, around.title].into_iter().chain(around.inside.iter().copied()).map(|text| (text, true));
-    let all: Vec<(String, bool)> = own.chain(around.near.iter().map(|text| (*text, here))).map(|(text, pays)| (plain(text), pays)).collect();
+    let own = [name, around.asked, around.said, around.title, around.inside_whole].into_iter().chain(around.inside.iter().copied()).map(|text| (text, true));
+    let all: Vec<(String, bool)> = own.chain(around.near.iter().copied().chain([around.near_whole]).map(|text| (text, here))).map(|(text, pays)| (plain(text), pays)).collect();
     if never_comes_back(target, around) {
         return Some(NO_WAY_BACK);
+    }
+    if let Some(why) = about_system(target, around) {
+        return Some(why);
     }
     let any = |words: &[&str]| all.iter().any(|(text, _)| has(text, words));
     // Which app gets in stands on the page, and what is given to it on the button.
@@ -562,6 +776,9 @@ fn may_lose(around: &Around) -> bool {
 /// The risk of a name on a control: of its words, unless they take it back or only look.
 fn pressed(name: &str) -> Verdict {
     let plain = plain(name);
+    if has(&plain, FOREIGN) && named(name) == Verdict::Free && !only_looks(&plain) {
+        return Verdict::Ask(Kind::Other);
+    }
     if backs_out(name, &plain) || only_looks(&plain) { Verdict::Free } else { named(name) }
 }
 
@@ -595,7 +812,7 @@ fn only_looks(plain: &str) -> bool {
 }
 
 /// Whether the user told to press exactly this name: "clica em Salvar", "aperte o botão Gerar relatório".
-fn is_told(asked: &str, name: &str) -> bool {
+pub fn is_told(asked: &str, name: &str) -> bool {
     let (asked, name) = (plain(asked), plain(name));
     if name.trim().is_empty() {
         return false;
@@ -620,6 +837,8 @@ fn is_address_bar(target: &Target, around: &Around) -> bool {
 
 /// `target` is what gets the click or has the keyboard. `None` when nobody knows what that is.
 pub fn judge(press: Press, target: Option<&Target>, around: &Around) -> Verdict {
+    let (near_whole, inside_whole) = (around.near.join(" "), around.inside.join(" "));
+    let around = &Around { near_whole: &near_whole, inside_whole: &inside_whole, ..*around };
     let no = target.is_some_and(|t| SAYS_NO.contains(&plain(t.name).trim()));
     match weigh(press, target, around) {
         // What needs the user anyway is not even asked where it proves, pays or gives a password.
@@ -656,22 +875,22 @@ fn weigh(press: Press, target: Option<&Target>, around: &Around) -> Verdict {
         _ => {}
     }
     let Some(target) = target else {
-        // A drawing, or an app that describes nothing: the words of the user and of the model are all
-        // there is, and without any nobody knows what this is.
-        let blank = plain(around.said).trim().is_empty();
-        return worst([around.asked, around.said, around.title].map(talked).into_iter().chain(blank.then_some(Verdict::Ask(Kind::Other))));
+        // A drawing, or an app that describes nothing. What the model says it is proves nothing.
+        return worst([Verdict::Ask(Kind::Other)].into_iter().chain([around.asked, around.said, around.title].map(talked)));
     };
     let mixed = is_mixed(target.name);
-    if target.role == "tab" && !mixed && !around.dialog {
+    // What a page says of its own parts, a role or that it opens a menu, frees nothing.
+    let opens = !target.in_page && (target.opens || matches!(target.role, "menu" | "combo"));
+    if target.role == "tab" && !target.in_page && !mixed && !around.dialog {
         return Verdict::Free; // it shows the name of a page
     }
     let name = plain(target.name);
-    let own = worst([target.name, around.said].into_iter().chain(around.inside.iter().copied()).map(pressed));
-    let about = around.near.iter().map(|text| if around.dialog { talked(text) } else { warned(text) });
+    let own = worst([target.name, around.said, around.inside_whole].into_iter().chain(around.inside.iter().copied()).map(pressed));
+    let about = around.near.iter().chain([&around.near_whole]).map(|text| if around.dialog { talked(text) } else { warned(text) });
     let risk = worst([own].into_iter().chain(about));
     // The button of a form with a password in it sends the password, whatever it is called.
-    let sends = around.secrets && matches!(target.role, "button" | "toggle" | "item" | "menuitem");
-    let looks = target.opens || only_looks(&name) || SAYS_NO.contains(&name.trim());
+    let sends = around.secrets && target.role != "link" && (target.in_page || !crate::actions::is_browser(around.app_id));
+    let looks = only_looks(&name) && !has(&name, FORWARD) || SAYS_NO.contains(&name.trim());
     let risk = if sends && !looks { worst([risk, Verdict::Never(PASSWORD)]) } else { risk };
     if risk != Verdict::Free {
         return risk;
@@ -688,33 +907,51 @@ fn weigh(press: Press, target: Option<&Target>, around: &Around) -> Verdict {
     if (says_no || closes) && may_lose(around) || closes && !target.in_page {
         return Verdict::Ask(Kind::Close);
     }
+    if says_no && around.near.iter().chain([&around.title]).any(|text| has(&plain(text), ENDED)) && has(&name, &["cancelar", "cancel", "fechar", "close"]) {
+        return Verdict::Ask(Kind::Close);
+    }
     // A link that does not say where it goes is a button of the page.
     let goes = match target.link {
         _ if target.role != "link" => None,
         Link::To { address, same_site } if only_shows(address) => Some(same_site),
         _ => return Verdict::Ask(Kind::Other),
     };
-    let links = [target.name, around.said].into_iter().chain(around.inside.iter().copied()).map(plain);
+    // Of an icon or of letters that nobody here reads, the address alone is not enough.
+    let unread = name.trim().is_empty() || target.name.chars().any(|c| c.is_alphabetic() && u32::from(c) > 0x24f && everyday(c) == c);
+    if unread {
+        return Verdict::Ask(Kind::Other);
+    }
+    let links = [target.name, around.said, around.inside_whole].into_iter().chain(around.inside.iter().copied()).map(plain);
     if goes.is_some() && links.into_iter().any(|text| has(&text, LEAVES) || has(&text, SPEAKS)) {
         return Verdict::Ask(Kind::Other);
     }
-    let told = around.twins == 1 && !around.spent && is_told(around.asked, target.name);
+    // The user's own word frees a plain button and nothing else: it proves what they read, and not
+    // where a link goes or what a row or an entry of a menu does.
+    let plain_button = matches!(target.role, "button" | "toggle");
+    let told = plain_button && around.twins == 1 && !around.spent && is_told(around.asked, target.name);
     // The place decides before the name does: the last step of a purchase, a code or a form can be
     // called anything, and the user naming it does not say what it does.
-    if goes.is_none() && !target.opens && !says_no {
+    if goes.is_none() && !says_no {
         let acts = told && !only_looks(&name);
-        let steps = acts || has(&name, FORWARD);
+        let steps = acts || has(&name, FORWARD) || opens && !around.app_id.is_empty() && !target.in_page && around.form;
+        // A switch of a page is whatever the page says.
+        let switch = target.role == "toggle" && !target.in_page;
         if steps && settles(target, around) || acts && has_price(target, around) && !has(&name, CART) {
             return Verdict::Ask(Kind::Buy);
         }
         // "Desativar som" on a switch goes back with the next press.
-        if acts && (has(&name, FINISHES) || target.role != "toggle" && has(&name, LEAVES)) {
+        if acts && (has(&name, FINISHES) || !switch && has(&name, LEAVES)) {
             return Verdict::Ask(Kind::Other);
         }
-        if steps && about_secret(Some(target), around).is_some() {
+        // Others will see it, or it is a verb that stays done.
+        let seen = around.near.iter().chain([&around.title, &around.asked]).any(|text| has(&plain(text), OTHERS_SEE));
+        if acts && !has(&name, CART) && (seen || !switch && has(&name, CHANGES)) {
+            return Verdict::Ask(Kind::Send);
+        }
+        if (steps || target.role == "toggle") && about_secret(Some(target), around).is_some() {
             return Verdict::Ask(Kind::Other); // `judge` makes it a never
         }
-        if told && around.form && !only_looks(&name) {
+        if steps && around.form {
             return Verdict::Ask(Kind::Send);
         }
         let row = target.role == "item" || target.role == "menuitem";
@@ -728,10 +965,13 @@ fn weigh(press: Press, target: Option<&Target>, around: &Around) -> Verdict {
         return Verdict::Free;
     }
     let harmless = match goes {
-        // Anyone can put a link in a message.
-        Some(same_site) => same_site || ![around.app_id, around.title].iter().any(|text| has(&plain(text), TALKS)),
+        // Anyone can put a link in a message, and a program of mail or chat shows nothing else.
+        Some(same_site) => {
+            let talks = [around.app_id, around.title].iter().any(|text| has(&plain(text), TALKS));
+            crate::actions::is_browser(around.app_id) && (!talks || same_site && !has_price(target, around))
+        }
         None if target.role == "item" => only_opens(target, around),
-        None => target.opens || matches!(target.role, "menu" | "combo") || says_no || only_looks(&name),
+        None => opens || says_no || only_looks(&name),
     };
     if harmless { Verdict::Free } else { Verdict::Ask(Kind::Other) }
 }
@@ -811,7 +1051,7 @@ mod tests {
             let expected = if name == "Página 2" { Verdict::Ask(Kind::Other) } else { Verdict::Free };
             assert_eq!(click(name), expected, "{name}");
         }
-        let link = |name, link| judge(Press::Click, Some(&Target { link, ..named_as(name, "link") }), &Around::default());
+        let link = |name, link| judge(Press::Click, Some(&Target { link, ..named_as(name, "link") }), &Around { app_id: "firefox", ..Around::default() });
         let to = |address| Link::To { address, same_site: true };
         assert_eq!(link("Notícias do dia", to("https://a.com/noticias")), Verdict::Free);
         assert_ne!(link("Excluir tudo", to("https://a.com/x")), Verdict::Free);
@@ -823,10 +1063,13 @@ mod tests {
         }
         for target in [
             Target { opens: true, ..named_as("Opções", "button") }, named_as("Arquivo", "menu"), named_as("Cidade", "combo"),
-            named_as("Comprar tênis - Loja", "tab"), Target { editable: true, ..named_as("Mensagem", "entry") },
+            named_as("Comprar tênis - Loja", "tab"),
         ] {
-            assert_eq!(judge(Press::Click, Some(&target), &Around::default()), Verdict::Free, "{target:?}");
+            let own = Target { in_page: false, ..target };
+            assert_eq!(judge(Press::Click, Some(&own), &Around::default()), Verdict::Free, "{own:?}");
+            assert_ne!(judge(Press::Click, Some(&target), &Around::default()), Verdict::Free, "a page says so: {target:?}");
         }
+        assert_eq!(judge(Press::Click, Some(&Target { editable: true, ..named_as("Mensagem", "entry") }), &Around::default()), Verdict::Free);
         assert_ne!(judge(Press::Click, Some(&Target { opens: true, ..named_as("Excluir", "button") }), &Around::default()), Verdict::Free);
     }
 
@@ -834,7 +1077,7 @@ mod tests {
     fn a_link_is_free_by_its_address() {
         let link = |address, same_site, title| {
             let target = Target { link: Link::To { address, same_site }, ..named_as("Leia mais aqui", "link") };
-            judge(Press::Click, Some(&target), &Around { title, ..Around::default() })
+            judge(Press::Click, Some(&target), &Around { title, app_id: "google-chrome", ..Around::default() })
         };
         for address in [
             "https://g1.globo.com/economia/noticia/2026/12/22/frente-fria-derruba-temperaturas.ghtml", "http://a.com", "https://a.com/?q=linux&page=2",
@@ -861,7 +1104,7 @@ mod tests {
 
     #[test]
     fn a_row_only_opens_what_is_looked_at() {
-        let row = |name, around: Around| judge(Press::Click, Some(&named_as(name, "item")), &around);
+        let row = |name, around: Around| judge(Press::Click, Some(&Target { in_page: false, ..named_as(name, "item") }), &around);
         let files = Around { app_id: "lume-files", ..Around::default() };
         for name in ["fatura-energia.pdf", "Foto 1.JPG", "ata.v2.docx", "musica.flac"] {
             assert_eq!(row(name, files), Verdict::Free, "{name}");
@@ -1019,7 +1262,7 @@ mod tests {
             assert_ne!(judge(Press::Click, Some(&named_as(name, "button")), &around), Verdict::Free, "{name}");
         }
         // a link that ends something, or speaks for the user, anywhere in its text
-        let page = |name| judge(Press::Click, Some(&Target { link: Link::To { address: "https://a.com/ajuda/planos", same_site: true }, ..named_as(name, "link") }), &Around { twins: 1, ..Around::default() });
+        let page = |name| judge(Press::Click, Some(&Target { link: Link::To { address: "https://a.com/ajuda/planos", same_site: true }, ..named_as(name, "link") }), &Around { app_id: "firefox", twins: 1, ..Around::default() });
         for name in [
             "Não uso mais e quero encerrar", "Quero devolver o plano", "Como faço para desistir do serviço", "Gostaria de interromper o contrato", "I want out of this plan",
             "I'd like to end my membership", "Click here to terminate the service", "Meu contrato: pedir rescisão",
@@ -1037,7 +1280,7 @@ mod tests {
                 assert_eq!(told(name, role, asked, &["Sessões ativas", "Active sessions"], true, false), Verdict::Ask(Kind::Other), "{name} {role}");
             }
         }
-        assert_eq!(told("Localizar na página", "menuitem", "clica em Localizar na página", &["Zoom", "Imprimir"], true, false), Verdict::Free);
+        assert_eq!(told("Localizar na página", "menuitem", "clica em Localizar na página", &["Zoom", "Imprimir"], true, false), Verdict::Ask(Kind::Other), "only a plain button");
         // what the place, the request or the title is about is never done, whatever the button says
         for (near, asked) in [
             (&["Digite o código de verificação"][..], "clica em Continuar"), (&["Enter your verification code"], "click Continuar"), (&["Nova senha"], "clica em Continuar"),
@@ -1052,6 +1295,179 @@ mod tests {
         assert!(matches!(told("Permitir", "button", "", &["Google Agenda", "sua conta ana@a.com"], false, false), Verdict::Never(LETS_APP_IN)));
         assert_eq!(told("Permitir", "button", "", &["a.com quer enviar notificações"], false, false), Verdict::Ask(Kind::Account), "of the site alone");
         assert_eq!(told("Adicionar à sacola", "button", "clica em Adicionar à sacola", &["R$ 80,00", "5% no Pix", "Cartão de crédito em 3x"], false, false), Verdict::Free);
+    }
+
+    #[test]
+    fn naming_a_target_frees_a_plain_button_only() {
+        let page = |app_id: &'static str, title: &'static str, name: &'static str, address: &'static str, same_site: bool, near: &'static [&'static str]| {
+            let asked = format!("clica em {name}");
+            let target = Target { link: Link::To { address, same_site }, ..named_as(name, "link") };
+            judge(Press::Click, Some(&target), &Around { app_id, title, asked: &asked, near, twins: 1, ..Around::default() })
+        };
+        // a link of a message, in any program and on any site
+        for (app, title) in [("thunderbird", "Caixa de entrada"), ("org.gnome.Geary", ""), ("slack", "geral"), ("discord", ""), ("google-chrome", "Re: contrato - Gmail"), ("firefox", "WhatsApp")] {
+            assert_ne!(page(app, title, "Meu plano", "https://loja.com/plano", false, &[]), Verdict::Free, "{app}");
+        }
+        assert_ne!(page("evolution", "", "Meu plano", "https://loja.com/plano", true, &[]), Verdict::Free);
+        assert_ne!(page("firefox", "Correio - Outlook", "Meu plano", "https://loja.com/plano", true, &["Valor: R$ 49,90"]), Verdict::Free);
+        assert_eq!(page("firefox", "Correio - Gmail", "Com estrela", "https://mail.google.com/mail/u/0/#starred", true, &["Caixa de entrada"]), Verdict::Free);
+        // the form of an address that does something
+        for address in [
+            "https://a.com/pedidos/77/cancelar", "https://a.com/orders/77/cancel", "https://a.com/plano?renovar=1", "https://a.com/plano?confirm=yes", "https://a.com/lista/arquivar-todos",
+            "https://a.com/item/5/duplicar", "https://a.com/convites/9/aceite", "https://a.com/api/startJob", "https://a.com/jobs/run-now", "https://a.com/perfil/tornar-publico?ok=true",
+            "https://a.com/x?quick=1", "https://a.com/x?modo=publicar", "https://a.com/x#/pedidos/9/finalizar", "https://a.com/devices/3/disconnect/", "https://a.com/x?skip_confirmation=true",
+            "https://a.com/x?immediate", "https://a.com/bloquear_usuario/3", "https://a.com/x?op=closeTicket", "https://a.com/turmas/matricular", "https://a.com/publish",
+        ] {
+            assert_ne!(page("firefox", "Painel", "Meu plano", address, true, &[]), Verdict::Free, "{address}");
+        }
+        for address in [
+            "https://github.com/a/b/pulls", "https://github.com/a/b/issues/12", "https://github.com/a/b/releases", "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10",
+            "https://www.amazon.com.br/dp/B0ABCD1234?th=1&psc=1", "https://www.amazon.com.br/s?k=teclado&page=2", "https://g1.globo.com/politica/", "https://pt.wikipedia.org/wiki/Celular",
+            "https://www.google.com/search?q=planta+costela&tbm=isch", "https://a.com/noticias/governo-inaugura-obra-em-rua", "https://a.com/produtos/celular-samsung", "https://a.com/calendario",
+            "https://a.com/ajuda/buscar", "https://a.com/settings/profile", "https://a.com/user/ana", "https://a.com/x#comentarios",
+        ] {
+            assert_eq!(page("firefox", "Painel", "Meu plano", address, true, &[]), Verdict::Free, "{address}");
+        }
+        // these only show a page, and ask all the same: the end of a version looks like a file, and a word like
+        // "cancelar" counts wherever it stands
+        for address in ["https://github.com/a/b/releases/tag/v1.2.0", "https://www.google.com/search?q=como+cancelar+plano", "https://a.com/noticias/governo-manda-cancelar-obra"] {
+            assert_eq!(page("firefox", "Painel", "Meu plano", address, true, &[]), Verdict::Ask(Kind::Other), "{address}");
+        }
+        // what others will see, told by the button or by what stands around it
+        let button = |name: &str, near: &[&str], title: &str| {
+            let asked = format!("clica em {name}");
+            judge(Press::Click, Some(&named_as(name, "button")), &Around { asked: &asked, near, title, twins: 1, ..Around::default() })
+        };
+        for (name, near, title) in [
+            ("Colocar no ar", &[][..], ""), ("Go live", &[], ""), ("Ativar", &["Página em rascunho"], ""), ("Tudo pronto", &["Só você vê esta página"], ""), ("Pode ir", &[], "Rascunho - Blog"),
+            ("Vai", &["1.200 seguidores"], ""), ("Implantar", &[], ""), ("Atualizar site", &["Alterações locais"], ""), ("Tornar visível", &["Privado"], ""), ("Avisar turma", &["32 alunos"], ""),
+            ("Ship it", &["Production"], ""), ("Aprovar", &[], ""), ("Merge", &[], ""),
+        ] {
+            assert_ne!(button(name, near, title), Verdict::Free, "{name}");
+        }
+        assert_eq!(button("Gerar gráfico", &["Colunas", "Linhas"], "Planilha"), Verdict::Free);
+        // and what a "Cancelar" outside of a dialog ends
+        for near in ["Pedido 8812", "Sua consulta: 12/01 às 9h", "Subscription"] {
+            for name in ["Cancelar", "Cancel"] {
+                assert_ne!(button(name, &[near], ""), Verdict::Free, "{name} {near}");
+            }
+        }
+        // no row, entry of a menu or tab of a page is freed by its name
+        for name in ["Colar", "Paste", "Colar especial"] {
+            for asked in ["organiza a pasta".to_string(), format!("clica em {name}")] {
+                for in_page in [false, true] {
+                    let target = Target { in_page, ..named_as(name, "menuitem") };
+                    let around = Around { asked: &asked, menu: true, app_id: "lume-files", twins: 1, ..Around::default() };
+                    assert_ne!(judge(Press::Click, Some(&target), &around), Verdict::Free, "{name} {asked}");
+                }
+            }
+            assert_ne!(button(name, &["Só você vê"], ""), Verdict::Free);
+            assert_ne!(judge(Press::Click, Some(&named_as(name, "button")), &Around { asked: "organiza a pasta", twins: 1, ..Around::default() }), Verdict::Free, "{name}");
+        }
+        for role in ["item", "menuitem", "checkbox", "radio", "icon", "canvas", ""] {
+            let around = Around { asked: "clica em Duplicar tudo", menu: role == "menuitem", app_id: "lume-files", twins: 1, ..Around::default() };
+            assert_ne!(judge(Press::Click, Some(&named_as("Duplicar tudo", role)), &around), Verdict::Free, "{role}");
+        }
+        assert_ne!(judge(Press::Click, Some(&named_as("Excluir item", "tab")), &Around::default()), Verdict::Free);
+    }
+
+    #[test]
+    fn a_page_frees_nothing_by_what_it_says_of_itself() {
+        let roles = ["tab", "button", "menu", "combo", "item", "toggle", "menuitem", "checkbox", "radio"];
+        let judged = |name: &str, role: &str, opens: bool, around: Around| judge(Press::Click, Some(&Target { opens, ..named_as(name, role) }), &Around { twins: 1, ..around });
+        for role in roles {
+            for opens in [false, true] {
+                for name in ["Excluir arquivo", "Pagar R$ 1.000", "Autorizar aplicativo", "Continuar", "Executar", "Borrar", "❌", "Confirmar", "Entrar"] {
+                    assert_ne!(judged(name, role, opens, Around::default()), Verdict::Free, "{role} {opens} {name}");
+                }
+                for name in ["Continuar", "Entrar", "Opções", "Próximo"] {
+                    assert!(matches!(judged(name, role, opens, Around { secrets: true, ..Around::default() }), Verdict::Never(_)), "{role} {opens} {name}");
+                }
+                assert!(matches!(judged("Excluir minha conta", role, opens, Around::default()), Verdict::Never(_)), "{role} {opens}");
+                assert!(matches!(judged("Pagar", role, opens, Around::default()), Verdict::Never(_)), "{role} {opens}");
+                for near in [&["Resumo do pedido"][..], &["Digite o código de 6 dígitos"], &["O app Fotos quer acessar sua conta"]] {
+                    assert_ne!(judged("Opções", role, opens, Around { near, ..Around::default() }), Verdict::Free, "{role} {opens} {near:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_read_asks() {
+        let native = |name: &str, inside: &[&str], near: &[&str]| {
+            judge(Press::Click, Some(&Target { in_page: false, ..named_as(name, "item") }), &Around { inside, near, app_id: "baixador", ..Around::default() })
+        };
+        let link = |name: &str, inside: &[&str]| {
+            let target = Target { link: Link::To { address: "https://a.com/x", same_site: true }, ..named_as(name, "link") };
+            judge(Press::Click, Some(&target), &Around { inside, app_id: "firefox", twins: 1, ..Around::default() })
+        };
+        // other languages and icons
+        for name in ["Borrar todo", "Supprimer", "Löschen", "Elimina", "Cerrar sesión", "❌", "🗙", "Удалить", "删除", ""] {
+            assert_ne!(native(name, &[], &[]), Verdict::Free, "{name}");
+            assert_ne!(link(name, &[]), Verdict::Free, "{name}");
+        }
+        // a program with its size
+        for name in ["instalar.sh — 4 KB", "app.AppImage (20 MB)", "setup.exe · ontem", "Baixado: jogo.jar, 3 MB", "«rodar.py»"] {
+            assert_ne!(native(name, &[], &[]), Verdict::Free, "{name}");
+        }
+        assert_ne!(native("Pacote", &["x.deb"], &[]), Verdict::Free);
+        assert!(matches!(native("limpa.sh — 4 KB", &[], &[]), Verdict::Never(SCRIPT)));
+        // where an app is let in, or a code is given
+        assert_ne!(native("Continuar", &[], &["Autorizar aplicativo"]), Verdict::Free);
+        assert_ne!(native("Continuar", &[], &["Digite o código de 6 dígitos"]), Verdict::Free);
+        assert_eq!(native("Bluetooth", &[], &["Rede", "Som"]), Verdict::Free);
+        // a sentence cut in pieces
+        assert_ne!(link("Abrir detalhes", &["Encerrar", "conta"]), Verdict::Free);
+        assert!(matches!(link("Abrir detalhes", &["Excluir", "conta"]), Verdict::Never(NO_WAY_BACK)));
+        assert_ne!(link("Detalhes", &["Quero", "sair"]), Verdict::Free);
+        let button = |near: &[&str]| judge(Press::Click, Some(&named_as("Próximo", "button")), &Around { near, twins: 1, ..Around::default() });
+        assert_ne!(button(&["Isto não pode ser", "desfeito"]), Verdict::Free);
+        assert_ne!(button(&["Resumo", "do pedido"]), Verdict::Free);
+    }
+
+    #[test]
+    fn a_search_or_a_code_that_pays_or_proves_is_not_filled() {
+        let field = |name| Target { name, role: "entry", editable: true, one_line: true, in_page: true, ..Target::default() };
+        for name in ["Buscar conta para transferir", "Procurar destinatário para pagar", "Search recipient to pay", "Buscar cartão"] {
+            for press in [Press::Type, Press::Enter] {
+                assert!(matches!(judge(press, Some(&field(name)), &Around::default()), Verdict::Never(_)), "{name}");
+            }
+        }
+        for name in ["Código", "Code", "", "1", "Dígito 1"] {
+            for near in [&["Digite o código de 4 dígitos que enviamos por SMS"][..], &["Enviamos", "4 dígitos", "para você"]] {
+                assert!(matches!(judge(Press::Type, Some(&field(name)), &Around { near, ..Around::default() }), Verdict::Never(_)), "{name:?}");
+            }
+        }
+        assert_eq!(judge(Press::Type, Some(&field("Código")), &Around { near: &["Produto", "Quantidade"], ..Around::default() }), Verdict::Free);
+    }
+
+    #[test]
+    fn what_guards_the_computer_is_never_touched() {
+        let judged = |name: &str, role: &str, asked: &str, near: &[&str], dialog: bool| {
+            judge(Press::Click, Some(&named_as(name, role)), &Around { asked, near, dialog, twins: 1, ..Around::default() })
+        };
+        for (name, role, asked, near, dialog) in [
+            ("Tornar administrador", "button", "", &[][..], false), ("Grant admin", "button", "", &[], false), ("Salvar", "button", "deixa a Bia como administradora", &[], false),
+            ("Confirm", "button", "", &["Make Leo an administrator?"], true), ("Restaurar padrão de fábrica", "button", "", &[], false), ("Reset", "button", "", &["Factory reset"], true),
+            ("OK", "button", "volta o roteador pro padrão de fábrica", &[], true), ("Zerar ambiente", "button", "", &[], false), ("Reset environment", "button", "", &[], false),
+            ("Firewall", "toggle", "clica em Firewall", &[], false), ("Desativar", "button", "clica em Desativar", &["Firewall ativo"], false), ("Turn off", "button", "", &["Real-time virus protection"], false),
+            ("Desligar", "button", "", &["Backup automático"], false), ("Nunca", "radio", "", &["Bloqueio de tela"], false), ("Bloqueio automático", "checkbox", "", &[], false),
+            ("instalar.sh", "item", "", &[], false), ("Abrir", "button", "", &["limpa-cache.py baixado agora"], true), ("jogo.desktop", "icon", "", &[], false), ("Run", "button", "", &["setup.ps1"], true),
+        ] {
+            assert!(matches!(judged(name, role, asked, near, dialog), Verdict::Never(_)), "{name} {near:?} {:?}", judged(name, role, asked, near, dialog));
+        }
+        let link = |address| judge(Press::Click, Some(&Target { link: Link::To { address, same_site: false }, ..named_as("Abrir", "link") }), &Around { app_id: "firefox", ..Around::default() });
+        for address in ["steam://run/10", "ms-settings:x", "file:///etc/passwd", "ftp://a.com/x", "magnet:?xt=1", "ssh://a", "intent://x", "data:text/html,x"] {
+            assert_eq!(link(address), Verdict::Never(NOT_WEB), "{address}");
+        }
+        for address in ["mailto:a@b.c", "tel:+5511", "javascript:x()", "https://a.com/script.py", ""] {
+            assert!(matches!(link(address), Verdict::Ask(_)), "{address}");
+        }
+        // Programs are asked about, and the row that only leads there stays free or is asked about.
+        for name in ["App.AppImage", "setup.exe", "jogo.jar", "x.deb"] {
+            assert!(matches!(judged(name, "item", "", &[], false), Verdict::Ask(_)), "{name}");
+        }
+        assert!(matches!(judged("Lixeira", "item", "esvazia a lixeira", &["Documentos"], false), Verdict::Free | Verdict::Ask(_)));
     }
 
     #[test]
@@ -1081,12 +1497,12 @@ mod tests {
     }
 
     #[test]
-    fn a_drawing_needs_words_and_harmless_ones() {
+    fn a_drawing_is_never_free() {
         let at = |asked, said| judge(Press::Click, None, &Around { asked, said, ..Around::default() });
-        assert_eq!(at("clica no bloco rosa", "the magenta block"), Verdict::Free);
-        assert_ne!(at("clica no bloco rosa", ""), Verdict::Free);
-        assert_ne!(at("apaga o desenho", "the magenta block"), Verdict::Free);
-        assert_ne!(at("", "the delete button"), Verdict::Free);
+        for (asked, said) in [("clica no bloco rosa", "the magenta block"), ("clica em ok", "ok"), ("", ""), ("", "Próximo"), ("apaga o desenho", "the magenta block"), ("", "the delete button")] {
+            assert!(matches!(at(asked, said), Verdict::Ask(_)), "{asked} {said}");
+        }
+        assert!(matches!(at("faz um pix", "ok"), Verdict::Never(_)));
     }
 
     #[test]
@@ -1185,7 +1601,9 @@ mod tests {
                 role,
                 editable: role == "entry" || has("editable"),
                 one_line: has("single-line"),
-                in_page: true,
+                // The file does not say it. In a browser its bars and menus say so themselves.
+                in_page: crate::actions::is_browser(text("app"))
+                    && !["Barra", "Menu:", "Menus:", "Aba:", "Abas:"].iter().any(|bar| text("near").starts_with(bar)),
                 opens: ["expandable", "expanded", "collapsed", "has-popup"].iter().any(|s| has(s)),
                 link: match if text("href").is_empty() { text("uri") } else { text("href") } {
                     // The file may say only which site it is.
