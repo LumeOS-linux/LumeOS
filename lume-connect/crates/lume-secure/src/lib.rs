@@ -2,6 +2,8 @@
 //! 3) and Universal Control's wireless channel (`lume-universal`). Each keeps its own handshake
 //! and labels, so a key of one is never a key of the other.
 
+pub mod listen;
+
 use std::io::{self, Read};
 
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};

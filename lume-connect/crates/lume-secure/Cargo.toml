@@ -9,3 +9,4 @@ description = "The primitives Lume Connect's sealed channels share: HMAC and HKD
 ring = "0.17"
 sha2.workspace = true
 subtle = "2.6"
+libc = "0.2"

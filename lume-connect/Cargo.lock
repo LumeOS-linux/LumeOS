@@ -1035,6 +1035,7 @@ dependencies = [
 name = "lume-secure"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "ring",
  "sha2",
  "subtle",
