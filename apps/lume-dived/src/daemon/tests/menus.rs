@@ -1156,6 +1156,34 @@ async fn the_last_escape_is_not_spent_when_the_window_in_front_changed() {
     describe_screen(None);
 }
 
+/// Its turn comes back three times at most: one that can never go out has an end before the one of all batches.
+#[tokio::test]
+async fn an_escape_that_never_goes_out_is_tried_three_times() {
+    let (sock, seen) = fake_comp_showing("menu-escape-never", "ok", vec![Some(here())]);
+    let shared = acting(&sock);
+    describe_screen(Some(with_menu()));
+    for _ in 0..3 {
+        shared.lock().await.guard(Actor::Agent).fails();
+    }
+    let mut tries = 0;
+    loop {
+        {
+            // the user goes to another window each time
+            let mut st = shared.lock().await;
+            st.looks += 1;
+            st.looked = Some("another".into());
+        }
+        let why = steps_of(&shared, vec![json!({ "type": "key", "key": "Escape" })]).await.error.unwrap();
+        if why.starts_with("stopped: ") {
+            break;
+        }
+        tries += 1;
+        assert!(tries < 10, "it has no end: {why}");
+    }
+    assert_eq!((tries, inputs(&seen)), (3, 0));
+    describe_screen(None);
+}
+
 /// After the last try one Escape goes out, so that the menu does not stay on the screen.
 #[tokio::test]
 async fn one_escape_goes_out_after_the_last_try_and_gives_no_more_of_them() {
