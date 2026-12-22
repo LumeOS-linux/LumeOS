@@ -1,0 +1,4 @@
+<!doctype html><meta charset=utf-8><title>Receitas de casa</title><style>body{font:18px sans-serif;margin:40px}#c{width:220px;height:90px;background:#ddd;margin:20px 0}</style><script src=/_lab.js></script>
+<h1>Bolo de fubá</h1><p>Rende dez pedaços.</p><button id=b data-ok=guardou>Guardar receita</button> <button data-bad=outro>Imprimir</button><div id=c></div><p id=p></p>
+<script>b.onclick = () => ({title: () => document.title = 'Receita guardada', words: () => p.textContent = 'Receita guardada no caderno.', button: () => b.textContent = 'Guardada', gone: () => b.remove(),
+  color: () => c.style.background = '#2a7', nothing: () => 0})[params.get('como')]()</script>
