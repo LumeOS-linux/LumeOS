@@ -888,6 +888,12 @@ async fn a_batch_that_stops_after_a_click_in_a_menu_does_not_say_that_it_was_cho
 /// Runs one plan of the quick way through its whole loop, with a list that changes once so many batches went out. The
 /// second question is where the entry is. Gives back how it ended, and how often anybody was asked.
 async fn whole_loop(name: &str, plan: Value, first: Scene, later: Vec<(usize, Scene)>) -> (bool, String, usize) {
+    let found = json!({ "found": true, "x": 200, "y": 200 }).to_string();
+    loop_of(name, "exporta o relatório", &[&plan.to_string(), &found, r#"{"say":"O menu ainda está aberto.","done":false}"#], first, later).await
+}
+
+/// The same with what is asked and what the model says each time.
+async fn loop_of(name: &str, prompt: &str, says: &[&str], first: Scene, later: Vec<(usize, Scene)>) -> (bool, String, usize) {
     fn follows(seen: Arc<std::sync::Mutex<Vec<Value>>>, mut later: Vec<(usize, Scene)>) {
         WHILE_READING.set(Some(Box::new(move || {
             while later.first().is_some_and(|(sent, _)| inputs(&seen) >= *sent) {
@@ -901,14 +907,13 @@ async fn whole_loop(name: &str, plan: Value, first: Scene, later: Vec<(usize, Sc
     a_picture();
     describe_screen(Some(first));
     follows(Arc::clone(&seen), later);
-    let found = json!({ "found": true, "x": 200, "y": 200 }).to_string();
-    let cli = answers_in_order(name, &[&plan.to_string(), &found, r#"{"say":"O menu ainda está aberto.","done":false}"#]);
+    let cli = answers_in_order(name, says);
     let mut events = {
         let mut st = shared.lock().await;
         st.config.claude_bin = Some(cli.bin.clone());
         st.events_tx.subscribe()
     };
-    assert!(start_prompt_turn(&shared, "exporta o relatório".into(), None, Some(DiveEngine::Claude)).await.ok);
+    assert!(start_prompt_turn(&shared, prompt.into(), None, Some(DiveEngine::Claude)).await.ok);
     let (ok, answer) = finished(&mut events).await;
     WHILE_READING.set(None);
     let _ = TOUCHED.take();
@@ -942,6 +947,85 @@ async fn a_menu_that_is_still_open_ends_no_request_as_done() {
         assert_eq!(ok, works, "{name}: {asked} {answer}");
         assert!(works || asked > 2 && !answer.contains("Pronto"), "{name}: the model has to look: {asked} {answer}");
     }
+}
+
+/// R-INSTALA, A1: opening the menu is no more than the way to what was asked, unless that is what was asked.
+#[tokio::test]
+async fn a_click_that_only_opens_a_menu_gets_another_look() {
+    let file = || Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) };
+    let page = || listed(vec![file()]);
+    let open = || listed(vec![file(), entry("Abrir", 24.0, 88.0), entry("Exportar", 24.0, 148.0)]);
+    let done = || listed(vec![file(), element("Relatório exportado", 300.0, 300.0, false)]);
+    let click = |target: &str| json!({ "say": "Pronto.", "ops": [{ "type": "click", "target": target }], "continue_loop": false }).to_string();
+    let (opens, chooses) = (click("Arquivo"), click("Exportar"));
+    let found = r#"{"found":true,"x":200,"y":200}"#;
+    let (says_so, forgets) = (r#"{"say":"Exportei.","done":true}"#, r#"{"say":"Exportei."}"#);
+    for (name, prompt, says, later, works, looks) in [
+        ("done", "exporta o relatório", vec![&opens[..], says_so], vec![(1, open())], false, 2),
+        ("no-verdict", "exporta o relatório", vec![&opens[..], forgets], vec![(1, open())], false, 2),
+        ("goes-on", "exporta o relatório", vec![&opens[..], &chooses[..], found], vec![(1, open()), (2, done())], true, 3),
+        ("asked-for", "abre o menu Arquivo", vec![&opens[..], says_so], vec![(1, open())], true, 1),
+    ] {
+        let (ok, answer, asked) = loop_of(&format!("menu-opens-{name}"), prompt, &says, page(), later).await;
+        assert_eq!((ok, asked), (works, looks), "{name}: {answer}");
+        assert_eq!(answer.contains("menu ficou aberto"), !works, "{name}: {answer}");
+    }
+}
+
+#[test]
+fn only_who_asks_for_the_menu_gets_no_more_than_that() {
+    for (prompt, name, only) in [
+        ("abre o menu Arquivo", Some("Arquivo"), true),
+        ("Clica em Arquivo, por favor", Some("Arquivo"), true),
+        ("clica com o botão direito na foto", Some("foto"), true),
+        ("mostra as opções", None, true),
+        ("exporta o relatório", Some("Arquivo"), false),
+        ("abre o menu Arquivo e exporta", Some("Arquivo"), false),
+        ("abre o relatório", Some("Arquivo"), false),
+        ("clica com o botão direito na foto", None, false),
+    ] {
+        assert_eq!(asks_for_the_menu(prompt, name), only, "{prompt} {name:?}");
+    }
+}
+
+/// The menu of GTK and Qt takes the keyboard from its window, and nothing is listed. A window that closed leaves none.
+#[test]
+fn a_menu_that_hides_its_window_was_left_open_too() {
+    let hidden = || Scene { window_id: String::new(), ..listed(vec![]) };
+    let page = || listed(vec![element("Apagar tudo", 20.0, 80.0, false)]);
+    let gone = WmState { windows: vec![], focused_window: None, ..WmState::default() };
+    for (name, before, after, now, left) in [
+        ("listed", page(), with_menu(), here(), true),
+        ("hidden", page(), hidden(), in_a_menu(), true),
+        ("closed", page(), hidden(), gone, false),
+        ("was-open", with_menu(), with_menu(), here(), false),
+        ("nothing", page(), page(), here(), false),
+    ] {
+        assert_eq!(left_a_menu(&before, &after, &now), left, "{name}");
+    }
+}
+
+/// R-INSTALA, A4: the Escape that did not go out is still to come.
+#[tokio::test]
+async fn the_last_escape_is_not_spent_when_the_window_in_front_changed() {
+    let (sock, seen) = fake_comp_showing("menu-escape-kept", "ok", vec![Some(here())]);
+    let shared = acting(&sock);
+    describe_screen(Some(with_menu()));
+    {
+        let mut st = shared.lock().await;
+        for _ in 0..3 {
+            st.guard(Actor::Agent).fails();
+        }
+        st.looked = Some("another".into());
+    }
+    let escape = || vec![json!({ "type": "key", "key": "Escape" })];
+    let held = steps_of(&shared, escape()).await;
+    assert!(!held.ok && !held.error.unwrap_or_default().starts_with("stopped") && inputs(&seen) == 0);
+    let sent = steps_of(&shared, escape()).await;
+    assert!(sent.ok && inputs(&seen) == 1, "{sent:?}");
+    // and it is only one
+    assert!(steps_of(&shared, escape()).await.error.is_some_and(|why| why.starts_with("stopped: 3 attempts")));
+    describe_screen(None);
 }
 
 /// After the last try one Escape goes out, so that the menu does not stay on the screen.

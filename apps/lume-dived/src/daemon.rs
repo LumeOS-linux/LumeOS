@@ -3706,6 +3706,7 @@ const WINDOW_PATIENCE: Duration = Duration::from_millis(400);
 /// The same for the window of an app that was started, which takes longer. Without it the steps for
 /// that app would land on the window of before.
 const APP_PATIENCE: Duration = Duration::from_millis(2500);
+const MENU_LEFT: &str = "Um menu ficou aberto na tela; o Esc o fecha.";
 const TOO_MANY_LOOKS: &str = "o pedido precisava de mais passos do que o Dive dá de uma vez";
 const NO_SUCH_WINDOW: &str = "no window has the id ";
 const NOT_IN_FRONT: &str = "the window did not come to the front, so no step ran";
@@ -3997,6 +3998,34 @@ fn effect_of(steps: &[Step], report: &Report, before: &Scene, expect: Option<&st
     }
 }
 
+/// Whether there is a menu on the screen now that was not there `before`. The one of most apps takes the keyboard from
+/// their window, which stays where it is.
+fn left_a_menu(before: &Scene, after: &Scene, now: &WmState) -> bool {
+    let hidden = |s: &Scene| s.window_id.is_empty();
+    after.menu_open() && !before.menu_open() && !hidden(before)
+        || hidden(after) && now.windows.iter().any(|w| w.id == before.window_id && !w.minimized)
+}
+
+/// What a click was on, by the list or by what the model calls it.
+fn clicked_name(step: &Step, scene: &Scene) -> Option<String> {
+    let Step::Click { at, .. } = step else { return None };
+    element_of(at, scene).map(|e| e.name.clone()).or_else(|| at.text.clone()).or_else(|| at.name.clone())
+}
+
+/// Whether the request is only to open the menu that the click on `name` opened: nothing else is said in it.
+fn asks_for_the_menu(prompt: &str, name: Option<&str>) -> bool {
+    const PLAIN: &[&str] = &[
+        "abre", "abra", "abrir", "clica", "clique", "clicar", "aperta", "aperte", "apertar", "toca", "toque", "mostra", "mostre", "mostrar", "open", "click", "press", "show",
+        "o", "a", "os", "as", "um", "uma", "no", "na", "nos", "nas", "em", "de", "do", "da", "dos", "das", "com", "the", "on", "of", "with", "me", "pra", "para", "mim", "por", "favor", "please",
+        "menu", "botao", "direito", "esquerdo", "button", "right", "left", "contexto", "context", "opcoes", "options", "dive", "lume",
+    ];
+    let words = |text: &str| -> Vec<String> {
+        crate::router::fold_accents(text).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+    };
+    let name = name.map(words).unwrap_or_default();
+    words(prompt).iter().all(|word| PLAIN.contains(&word.as_str()) || name.contains(word))
+}
+
 /// What really happened to a request so far: the only source of its final answer.
 #[derive(Default)]
 struct TurnLog {
@@ -4014,6 +4043,8 @@ struct TurnLog {
     slow_window: Option<(lume_wm::WmAction, WmState)>,
     /// See [`Waiting::in_menu`].
     in_menu: bool,
+    /// The last plan opened a menu, which is not what was asked, and left it open.
+    left_menu: bool,
     /// Why the last plan did not get to its end.
     trouble: Option<&'static str>,
     retries: usize,
@@ -4251,6 +4282,8 @@ fn climb_event(proof: &Proof, why: Option<&'static str>) -> serde_json::Value {
 struct Outcome {
     effect: Effect,
     changed: Option<String>,
+    /// See [`TurnLog::left_menu`].
+    left_menu: bool,
 }
 
 /// What was in front before a press or a start whose effect was not seen yet.
@@ -4531,6 +4564,9 @@ async fn run_plan(
         note_steps(shared, act, &steps, scene, words, &report, None).await;
         after = report.scene;
     }
+    let now = { shared.lock().await.wm_state.clone() };
+    let left_menu = after.as_ref().is_some_and(|after| left_a_menu(scene, after, &now))
+        && !asks_for_the_menu(prompt, steps.last().and_then(|step| clicked_name(step, scene)).as_deref());
     let seen = effect != Effect::Unseen;
     // Something that only went away is the notice, not what was behind it.
     if seen && !changed.as_deref().is_some_and(|c| c.starts_with("went away: ")) && !log.owed.is_empty() {
@@ -4545,7 +4581,7 @@ async fn run_plan(
             st.ran_once.retain(|once| !matches!(once, Once::Click { .. }));
         }
     }
-    Ok(Outcome { effect, changed })
+    Ok(Outcome { effect, changed, left_menu })
 }
 
 /// Remembers what ran, so that it does not run again in this turn, whatever model asks for it.
@@ -5115,6 +5151,11 @@ async fn run_claude_skydive_loop(
                 Some(false) if !say.is_empty() => (false, format!("{} {say}", log.unconfirmed(proof))),
                 // Nothing ran: whatever the model says it did, it did not.
                 _ if log.done.is_empty() => (false, log.unconfirmed(proof)),
+                // An open menu is not the request carried out, whatever the model says.
+                Some(true) | None if log.left_menu && (scene.menu_open() || scene.window_id.is_empty()) && crate::proof::asks_to_act(prompt) => {
+                    let said = if say.is_empty() { String::new() } else { format!(" O modelo respondeu: {say}") };
+                    (false, format!("{} {MENU_LEFT}{said}", log.unconfirmed(proof)))
+                }
                 // The Dive itself saw the last of it work.
                 Some(true) if standing == Fate::Seen && !say.is_empty() => (true, with_acts(say)),
                 // It went out whole, and where the app does not show it nobody can look: no error.
@@ -5187,13 +5228,20 @@ async fn run_claude_skydive_loop(
                     break;
                 }
             }
-            Ok(Outcome { effect, changed }) => {
+            Ok(Outcome { effect, changed, left_menu }) => {
+                log.left_menu = left_menu;
                 let seen = effect != Effect::Unseen;
                 if let Effect::Seen(words) = effect {
                     log.effect = words;
                 }
                 log.goes_on(changed.as_deref());
-                if !plan.continue_loop {
+                if seen && !log.doubt && left_menu && !plan.continue_loop {
+                    // Opening it did work, and the entry is still to be chosen.
+                    if step_idx + 1 == MAX_LOOKS {
+                        log.trouble = Some(TOO_MANY_LOOKS);
+                        gave_up = true;
+                    }
+                } else if !plan.continue_loop {
                     if seen && !log.doubt {
                         end = Some((true, log.finished()));
                         break;
