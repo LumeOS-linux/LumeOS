@@ -13631,8 +13631,8 @@ sys.stdin.read()
                 assert!(turn.inputs == 0 && turn.asked[2].contains(REPEATED), "{next}: {}", turn.answer);
             }
             // "Next" on the next page is another button
-            let page = || worked("clicked \"Avançar\"", "the page changed from \"1\" to \"2\"", "2");
-            let turn = run("wizard", &[goes_on, goes_on, CLICK], vec![page(), page(), page()]).await;
+            let page = |to: &str| worked("clicked \"Avançar\"", &format!("the page changed from \"antes\" to \"{to}\""), to);
+            let turn = run("wizard", &[goes_on, goes_on, CLICK], vec![page("2"), page("3"), page("4")]).await;
             assert_eq!((turn.ok, turn.asked.len()), (true, 3), "{}", turn.answer);
         }
 
