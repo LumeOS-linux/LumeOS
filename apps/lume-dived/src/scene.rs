@@ -269,8 +269,9 @@ pub struct Scene {
 /// no busy state, no other button, until the first byte arrives.
 #[derive(Debug, Clone)]
 pub struct Leaving {
-    /// Addresses of the documents that were on screen at the click, sorted.
-    from: Vec<String>,
+    /// The document the link is in, and its address at the click.
+    page: ObjRef,
+    from: String,
 }
 
 /// An element whose position shows how far a page went.
@@ -322,6 +323,23 @@ impl Scene {
     #[cfg(test)]
     pub fn blank(title: &str) -> Self {
         Self { title: title.into(), ..Self::empty(0, None, "test") }
+    }
+
+    /// A page of `window` whose elements are `(name, in the page)`.
+    #[cfg(test)]
+    pub fn listing(window: &str, page: &str, names: &[(&str, bool)]) -> Self {
+        let obj = |path: &str| ObjRef { bus: ":1.1".into(), path: path.into() };
+        let listed = names.iter().map(|(name, inside)| Element {
+            id: 0,
+            role: "button",
+            name: (*name).into(),
+            rect: Rect { x: 0.0, y: 0.0, w: 40.0, h: 20.0 },
+            offscreen: false,
+            states: 0,
+            obj: obj(&format!("{page}/{name}")),
+            page: inside.then_some(1.0),
+        });
+        Self { window_id: window.into(), pages: vec![obj(page)], elements: listed.collect(), ..Self::blank("") }
     }
 
     /// Whether the app described its window at all. Without it, a missing name means nothing.
@@ -780,15 +798,29 @@ impl SceneClient {
         let conn = self.connection().await.ok()?;
         let reply = call(&conn, &element.obj, HYPERLINK, "GetURI", &(0i32,)).await?;
         let to: String = reply.body().deserialize().ok()?;
-        let web = ["http:", "https:", "file:"].iter().any(|s| to.starts_with(s));
-        let from = addresses(&conn, &scene.pages).await;
-        (web && !from.is_empty() && !from.iter().any(|a| same_document(a, &to))).then_some(Leaving { from })
+        if !["http:", "https:", "file:"].iter().any(|s| to.starts_with(s)) {
+            return None;
+        }
+        // Other documents, such as an advertisement, come and go by themselves.
+        let mut up = parent(&conn, &element.obj).await;
+        for _ in 0..64 {
+            let obj = up?;
+            if scene.pages.contains(&obj) {
+                let from = address(&conn, &obj).await?;
+                return (!same_document(&from, &to)).then_some(Leaving { page: obj, from });
+            }
+            up = parent(&conn, &obj).await;
+        }
+        None
     }
 
-    /// Whether the page of the clicked link is still the one on screen.
+    /// Whether the page of the clicked link is still the one on screen. One that does not answer is.
     pub async fn still_leaving(&self, scene: &Scene, leaving: &Leaving) -> bool {
+        if !scene.pages.contains(&leaving.page) {
+            return false;
+        }
         let Ok(conn) = self.connection().await else { return false };
-        addresses(&conn, &scene.pages).await == leaving.from
+        address(&conn, &leaving.page).await.is_none_or(|now| now == leaving.from)
     }
 
     /// Whether the window shows `wanted`, in a control or in plain text such as a countdown. What
@@ -804,7 +836,9 @@ impl SceneClient {
         let found = join_all(roots.map(|root| matches(&conn, root, TEXT_ROLES.iter().copied(), STATE_SHOWING))).await;
         let holds = &holds;
         let conn = &conn;
-        let mut hits = stream::iter(found.into_iter().flatten().flatten())
+        // A page and the window around it may both list the same text.
+        let texts: HashSet<ObjRef> = found.into_iter().flatten().flatten().collect();
+        let mut hits = stream::iter(texts)
             .map(|obj| async move {
                 property(conn, &obj, "Name").await.is_some_and(|n| holds(&n))
                     || plain_text(conn, &obj).await.is_some_and(|t| holds(&t))
@@ -1069,15 +1103,10 @@ async fn plain_text(conn: &zbus::Connection, obj: &ObjRef) -> Option<String> {
     call(conn, obj, TEXT, "GetText", &(0i32, -1i32)).await?.body().deserialize().ok()
 }
 
-/// Addresses of the documents on screen, sorted.
-async fn addresses(conn: &zbus::Connection, pages: &[ObjRef]) -> Vec<String> {
-    let asked = pages.iter().map(|page| async move {
-        let reply = call(conn, page, DOCUMENT, "GetAttributeValue", &("DocURL",)).await?;
-        reply.body().deserialize::<String>().ok().filter(|a| !a.is_empty())
-    });
-    let mut found: Vec<String> = join_all(asked).await.into_iter().flatten().collect();
-    found.sort();
-    found
+/// Address of a document.
+async fn address(conn: &zbus::Connection, page: &ObjRef) -> Option<String> {
+    let reply = call(conn, page, DOCUMENT, "GetAttributeValue", &("DocURL",)).await?;
+    reply.body().deserialize::<String>().ok().filter(|a| !a.is_empty())
 }
 
 async fn action_count(conn: &zbus::Connection, obj: &ObjRef) -> i32 {

@@ -31,7 +31,7 @@ use crate::daemon::{
 };
 use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
-use crate::scene::{Element, Leaving, Scene, scene_event};
+use crate::scene::{Element, Leaving, Scene, SceneClient, scene_event};
 use crate::trace;
 
 /// Resolution sent to the visual specialist. Windows up to this size are sent 1:1.
@@ -60,7 +60,10 @@ const QUIET_MOVING: Duration = Duration::from_millis(2500);
 /// A page that keeps moving, as one with a clock does, is not watched for longer than this.
 const MOST_MOVING: Duration = Duration::from_secs(8);
 /// The same for a page that is still on its way.
-const MOST_LOADING: Duration = Duration::from_secs(15);
+const MOST_LOADING: Duration = Duration::from_secs(12);
+/// All the time one target may take: every look at the list and every picture. Then the user hears
+/// that it was not found, which is better than a screen where nothing happens.
+const MOST_PER_TARGET: Duration = Duration::from_secs(15);
 /// How long a page that loads holds back the picture: some never stop loading.
 const LOADING_BEFORE_PICTURE: Duration = Duration::from_secs(3);
 /// How long the user's stop may go unnoticed during a wait.
@@ -68,9 +71,13 @@ const STOP_EVERY: Duration = Duration::from_millis(20);
 /// The `wait` step.
 const WAIT_DEFAULT: Duration = Duration::from_secs(10);
 const WAIT_MOST: Duration = Duration::from_secs(30);
+/// All the waits of a batch together. A quick step of a typed prompt has 60 s for everything.
+const WAITS_PER_BATCH: Duration = Duration::from_secs(30);
 /// How long a window must stand still to count as ready.
 const WAIT_CALM: Duration = Duration::from_millis(700);
 const ELSEWHERE: &str = "another window or page came to the front while waiting, so nothing was done there";
+const STILL_LEAVING: &str = "the link was clicked and its page has not come yet, so nothing was done on the old one. \
+     If it is a download, go on in a new batch";
 const STOPPED_WAITING: &str = "stopped while waiting: the user spoke or took the controls back";
 /// Failures in a row after which the assistant must stop and tell the user.
 const MAX_FAILURES: usize = 3;
@@ -155,17 +162,20 @@ impl TurnGuard {
         Ok(())
     }
 
-    fn record(&mut self, mut batch: LastBatch) {
+    /// `in_vain`: the error is of a wait, and the steps of the batch were done.
+    fn record(&mut self, mut batch: LastBatch, in_vain: bool) {
         batch.intent = acts(&batch.intent);
         if let Some(error) = &batch.error {
             self.failures += 1;
             self.trouble = Some(error.clone());
         }
+        if in_vain {
+            batch.error = None;
+        } else if batch.error.is_none() && !batch.intent.is_empty() {
+            self.failures = 0;
+        }
         if batch.intent.is_empty() {
             return;
-        }
-        if batch.error.is_none() {
-            self.failures = 0;
         }
         self.last = Some(batch);
     }
@@ -600,6 +610,8 @@ struct Trail {
     leaving: Option<Leaving>,
     /// Another step comes after this one.
     more: bool,
+    /// Time spent in `wait` steps.
+    waited: Duration,
 }
 
 /// How long a target that is not there yet is worth waiting for. A window that stands still is given
@@ -702,11 +714,37 @@ enum Wanted<'a> {
     Named(&'a str),
 }
 
+/// Whether an element may be clicked while the page a link left is still there: only one of the window
+/// itself, such as a tab. The next page may have the same button.
+fn stays(element: &Element, leaving: bool) -> bool {
+    !leaving || element.page.is_none()
+}
+
+/// A target that was not found: whether it may still come.
+enum Missed {
+    NotYet(String),
+    /// Another look changes nothing: something private is open, no picture, no answer, covered.
+    Final(String),
+}
+
 impl Wanted<'_> {
     fn on(self, scene: &Scene) -> Option<&Element> {
         match self {
             Self::Again(old) => scene.find_exact(&old.name, Some(old.role)),
             Self::Named(name) => scene.find_exact(name, None),
+        }
+    }
+
+    /// Whether `now` is a place to look in, when the search began at `seen`. An id is a place on the
+    /// page it was listed on, whatever this batch opened since.
+    fn belongs(self, now: &Scene, seen: &Scene, before: &WmState, acted: bool) -> bool {
+        match self {
+            Self::Again(_) => !now.window_id.is_empty() && now.is_page_of(seen),
+            // Nothing of this batch asked for another page, unless one was already coming.
+            Self::Named(_) => {
+                is_meant(&now.window_id, &seen.window_id, before, acted)
+                    && (acted || seen.loading || now.is_page_of(seen))
+            }
         }
     }
 }
@@ -715,11 +753,13 @@ impl Wanted<'_> {
 /// windows of `wm`. The user may have gone to another one, where the same name is another thing:
 /// only a window that opened since then counts, and only when a step of this batch may have opened it.
 fn is_meant(window: &str, before: &str, wm: &WmState, acted: bool) -> bool {
-    window == before || acted && !window.is_empty() && !wm.windows.iter().any(|w| w.id == window)
+    // No window in front, or one that Dive must not read, is not a place to act on.
+    !window.is_empty() && (window == before || acted && !wm.windows.iter().any(|w| w.id == window))
 }
 
 /// Reads the list again until `wanted` is on it. With `picture_next` it only waits for a page that is
 /// on its way, because the picture may show what the list does not; without, until patience ends.
+/// `since` is when the search for this target began, however many times it comes here.
 async fn seek(
     shared: &Arc<Mutex<SharedState>>,
     wanted: Wanted<'_>,
@@ -727,11 +767,11 @@ async fn seek(
     before: &WmState,
     trail: &Trail,
     picture_next: bool,
+    since: Instant,
 ) -> Result<Sought, String> {
     let client = { shared.lock().await.scene_client.clone() };
     let started = Instant::now();
-    let acted = trail.acted.is_some();
-    let mut patience = Patience { started, moved: trail.acted };
+    let mut patience = Patience { started: since, moved: trail.acted };
     let mut content = seen.content();
     let mut looks = 0u32;
     let sought = async {
@@ -742,20 +782,21 @@ async fn seek(
                 content = scene.content();
                 patience.moved = Some(Instant::now());
             }
-            let meant = is_meant(&scene.window_id, &seen.window_id, before, acted)
-                // Nothing of this batch asked for another page, unless one was already coming.
-                && (acted || seen.loading || scene.is_page_of(seen));
-            let found = meant && wanted.on(&scene).is_some();
-            let leaving = match &trail.leaving {
-                Some(link) if !found => client.still_leaving(&scene, link).await,
-                _ => false,
-            };
+            let meant = wanted.belongs(&scene, seen, before, trail.acted.is_some());
+            if !meant && matches!(wanted, Wanted::Again(_)) {
+                return Err(ELSEWHERE.to_string());
+            }
+            let leaving = is_leaving(&client, &scene, trail).await;
+            let found = meant && wanted.on(&scene).is_some_and(|e| stays(e, leaving));
             let now = Instant::now();
-            let arriving = leaving || scene.loading && (!picture_next || now - started < LOADING_BEFORE_PICTURE);
+            let arriving = leaving || scene.loading && (!picture_next || now - since < LOADING_BEFORE_PICTURE);
             let enough = picture_next && meant && !arriving;
             if found || enough || patience.over(now, arriving) {
                 if !meant {
                     return Err(ELSEWHERE.to_string());
+                }
+                if leaving && !found {
+                    return Err(STILL_LEAVING.to_string());
                 }
                 let scene = keep(shared, scene).await;
                 let element = found.then(|| wanted.on(&scene).cloned()).flatten();
@@ -778,6 +819,13 @@ async fn seek(
     sought
 }
 
+async fn is_leaving(client: &SceneClient, scene: &Scene, trail: &Trail) -> bool {
+    match &trail.leaving {
+        Some(link) => client.still_leaving(scene, link).await,
+        None => false,
+    }
+}
+
 /// The `wait` step. Neither the words nor what the page says go to the trace or into an error.
 async fn wait_until(
     shared: &Arc<Mutex<SharedState>>,
@@ -787,7 +835,9 @@ async fn wait_until(
 ) -> Result<String, String> {
     let client = { shared.lock().await.scene_client.clone() };
     let started = Instant::now();
-    let outcome = unless_stopped(shared, async {
+    // The last whole look, and whether it was at the intended window.
+    let mut seen: Option<(Scene, bool)> = None;
+    let looks = async {
         let mut calm: Option<(u64, Instant)> = None;
         let mut absent = 0;
         let mut start: Option<(WmState, String)> = None;
@@ -807,44 +857,39 @@ async fn wait_until(
                     absent >= 2
                 }
                 Until::Calm => {
-                    let arriving = scene.loading
-                        || match &trail.leaving {
-                            Some(link) => client.still_leaving(&scene, link).await,
-                            None => false,
-                        };
+                    let arriving = scene.loading || is_leaving(&client, &scene, trail).await;
                     let (content, now) = (scene.content(), Instant::now());
                     let since = calm.filter(|(was, _)| *was == content && !arriving).map_or(now, |(_, at)| at);
                     calm = Some((content, since));
                     now - since >= WAIT_CALM
                 }
             };
-            let seconds = started.elapsed().as_secs_f64();
+            seen = Some((scene, meant));
             if ready {
-                keep(shared, scene).await;
-                return Ok(match until {
-                    Until::Shows(_) => format!("waited {seconds:.1} s until it showed up"),
-                    Until::Gone(_) => format!("waited {seconds:.1} s until it was gone"),
-                    Until::Calm => format!("waited {seconds:.1} s until the page was ready"),
-                });
+                return Ok::<(), String>(());
             }
-            if started.elapsed() >= limit {
-                if !meant {
-                    return Err(ELSEWHERE.to_string());
-                }
-                let described = scene.is_described();
-                keep(shared, scene).await;
-                let blind = if described { "" } else { " (this window does not describe what it shows)" };
-                return match until {
-                    Until::Shows(_) => Err(format!("waited {seconds:.1} s and it did not show up{blind}")),
-                    Until::Gone(_) => Err(format!("waited {seconds:.1} s and it is still there{blind}")),
-                    Until::Calm => Ok(format!("waited {seconds:.1} s and the page is still changing")),
-                };
-            }
-            tokio::time::sleep(LOOK_EVERY.min(limit.saturating_sub(started.elapsed()))).await;
+            tokio::time::sleep(LOOK_EVERY).await;
         }
-    })
-    .await
-    .and_then(|done| done);
+    };
+    // The limit holds in the middle of a look too: a long page takes seconds to read.
+    let ended = unless_stopped(shared, tokio::time::timeout(limit, looks)).await;
+    let seconds = started.elapsed().as_secs_f64();
+    let (described, meant) = seen.as_ref().map_or((false, true), |(scene, meant)| (scene.is_described(), *meant));
+    let blind = if described { "" } else { " (this window does not describe what it shows)" };
+    let outcome = match (ended, until) {
+        (Err(stopped), _) => Err(stopped),
+        (Ok(Ok(Err(refused))), _) => Err(refused),
+        (Ok(Ok(Ok(()))), Until::Shows(_)) => Ok(format!("waited {seconds:.1} s until it showed up")),
+        (Ok(Ok(Ok(()))), Until::Gone(_)) => Ok(format!("waited {seconds:.1} s until it was gone")),
+        (Ok(Ok(Ok(()))), Until::Calm) => Ok(format!("waited {seconds:.1} s until the page was ready")),
+        (Ok(Err(_)), _) if !meant => Err(ELSEWHERE.to_string()),
+        (Ok(Err(_)), Until::Shows(_)) => Err(format!("waited {seconds:.1} s and it did not show up{blind}")),
+        (Ok(Err(_)), Until::Gone(_)) => Err(format!("waited {seconds:.1} s and it is still there{blind}")),
+        (Ok(Err(_)), Until::Calm) => Ok(format!("waited {seconds:.1} s and the page is still changing")),
+    };
+    if let Some((scene, true)) = seen {
+        keep(shared, scene).await;
+    }
     trace::emit(
         "wait.done",
         json!({
@@ -899,7 +944,7 @@ async fn aim_visually(
     scene: &Scene,
     description: &str,
     wm: &WmState,
-) -> Result<Aimed, String> {
+) -> Result<Aimed, Missed> {
     let (config, aimer) = {
         let st = shared.lock().await;
         (st.config.clone(), st.aimer.clone())
@@ -908,9 +953,10 @@ async fn aim_visually(
     let window = focused_window(wm);
     let window_id = window.map(|w| w.id.clone());
     if private_tab(scene, &config) {
-        return Err("a private tab is open, so Dive does not look".into());
+        return Err(Missed::Final("a private tab is open, so Dive does not look".into()));
     }
-    let frame = capture_screen(wm, &config, window_id.as_deref(), Some(AIM_CAPTURE_DIM)).await?;
+    let frame =
+        capture_screen(wm, &config, window_id.as_deref(), Some(AIM_CAPTURE_DIM)).await.map_err(Missed::Final)?;
     let capture_ms = started.elapsed().as_millis() as u64;
     let aim = aimer.locate(&config, &frame, description).await;
     trace::emit(
@@ -926,9 +972,10 @@ async fn aim_visually(
             "error": aim.as_ref().err(),
         }),
     );
-    let aim = aim?;
-    let (ix, iy) =
-        aim.point.ok_or_else(|| format!("\"{description}\" is not visible on this window"))?;
+    let aim = aim.map_err(Missed::Final)?;
+    let (ix, iy) = aim
+        .point
+        .ok_or_else(|| Missed::NotYet(format!("\"{description}\" is not visible on this window")))?;
     let x = f64::from(frame.logical_x)
         + ix * f64::from(frame.logical_width) / f64::from(frame.width.max(1));
     let y = f64::from(frame.logical_y)
@@ -937,10 +984,10 @@ async fn aim_visually(
     let seen = scene;
     let scene = &read_scene(shared, wm).await;
     if !same_view(focused_window(wm), window) || !scene.is_page_of(seen) {
-        return Err("the window changed while it was looked at".into());
+        return Err(Missed::NotYet("the window changed while it was looked at".into()));
     }
     if let Some(element) = scene.find_exact(description, None).cloned() {
-        return aim_at_element(shared, scene, &element, wm, "name+late").await;
+        return aim_at_element(shared, scene, &element, wm, "name+late").await.map_err(Missed::Final);
     }
     // When the guess lands on a known widget, use the widget's exact geometry instead.
     let client = { shared.lock().await.scene_client.clone() };
@@ -974,7 +1021,12 @@ async fn resolve(
     let wm = fresh_wm(shared).await;
     let app = focused_window(&wm).map(|w| w.app_id.clone()).unwrap_or_default();
     // The picture, the look at the app and the scroll to the target all end with the user's stop.
-    let outcome = unless_stopped(shared, resolve_inner(shared, target, space, &wm, trail)).await.and_then(|found| found);
+    let outcome = unless_stopped(
+        shared,
+        tokio::time::timeout(MOST_PER_TARGET, resolve_inner(shared, target, space, &wm, trail)),
+    )
+    .await
+    .and_then(|found| found.unwrap_or_else(|_| Err("it did not show up in time".into())));
     let ms = started.elapsed().as_millis() as u64;
     match &outcome {
         Ok(a) => trace::emit(
@@ -1013,6 +1065,7 @@ async fn resolve_inner(
     wm: &WmState,
     trail: &Trail,
 ) -> Result<Aimed, String> {
+    let since = Instant::now();
     let client = { shared.lock().await.scene_client.clone() };
     if let Some(id) = target.element.filter(|id| *id > MARK_BASE) {
         let window = focused_window(wm).map(|w| w.id.as_str());
@@ -1044,13 +1097,20 @@ async fn resolve_inner(
                 };
                 return aim_at_element(shared, &scene, &meant, wm, "element+renamed").await;
             }
+            // The page it was listed on is on its way out.
+            Some((_, element))
+                if trail.leaving.is_some()
+                    && !stays(&element, is_leaving(&client, &*scene_for_lookup(shared, wm).await, trail).await) =>
+            {
+                return Err(STILL_LEAVING.into());
+            }
             Some((scene, element)) => {
                 match aim_at_element(shared, &scene, &element, wm, "element").await {
                     Ok(aimed) => return Ok(aimed),
                     Err(err) if err.contains("covered") || err.contains("closed") => return Err(err),
                     Err(err) => {
                         // The page re-rendered: the same label usually exists as a new object.
-                        let sought = seek(shared, Wanted::Again(&element), &scene, wm, trail, false).await?;
+                        let sought = seek(shared, Wanted::Again(&element), &scene, wm, trail, false, since).await?;
                         let Some(again) = sought.element else {
                             return Err(err);
                         };
@@ -1065,10 +1125,6 @@ async fn resolve_inner(
                     if let Some(meant) = scene.find_by_name(name).cloned() {
                         return aim_at_element(shared, &scene, &meant, wm, "name+old-id").await;
                     }
-                    let sought = seek(shared, Wanted::Named(name), &scene, wm, trail, false).await?;
-                    if let Some(meant) = sought.element {
-                        return aim_at_element(shared, &sought.scene, &meant, &sought.wm, "name+old-id").await;
-                    }
                 }
                 return Err(format!("element {id} is not in the current list"));
             }
@@ -1077,7 +1133,9 @@ async fn resolve_inner(
     }
     if let Some(text) = &target.text {
         let scene = scene_for_lookup(shared, wm).await;
-        if let Some(element) = scene.find_by_name(text).cloned() {
+        // Not on a page that is on its way out: the next one may have the same button.
+        let leaving = is_leaving(&client, &scene, trail).await;
+        if let Some(element) = scene.find_by_name(text).filter(|e| stays(e, leaving)).cloned() {
             match aim_at_element(shared, &scene, &element, wm, "name").await {
                 Err(err) if !err.contains("covered") => {
                     log::debug!("name match failed ({err}); reading the list again");
@@ -1086,7 +1144,7 @@ async fn resolve_inner(
             }
         }
         // The list may be older than the page: it is read again before a picture is asked for.
-        let first = seek(shared, Wanted::Named(text), &scene, wm, trail, true).await?;
+        let first = seek(shared, Wanted::Named(text), &scene, wm, trail, true, since).await?;
         if let Some(element) = &first.element {
             match aim_at_element(shared, &first.scene, element, &first.wm, "name+reread").await {
                 Err(err) if !err.contains("covered") => {
@@ -1096,10 +1154,11 @@ async fn resolve_inner(
             }
         }
         let missed = match aim_visually(shared, &first.scene, text, &first.wm).await {
-            Err(err) if !err.contains("covered") => err,
-            other => return other,
+            Ok(aimed) => return Ok(aimed),
+            Err(Missed::Final(err)) => return Err(err),
+            Err(Missed::NotYet(err)) => err,
         };
-        let last = seek(shared, Wanted::Named(text), &first.scene, &first.wm, trail, false).await?;
+        let last = seek(shared, Wanted::Named(text), &first.scene, &first.wm, trail, false, since).await?;
         if let Some(element) = &last.element {
             return aim_at_element(shared, &last.scene, element, &last.wm, "name+waited").await;
         }
@@ -1107,7 +1166,9 @@ async fn resolve_inner(
         if last.scene.content() == first.scene.content() {
             return Err(missed);
         }
-        return aim_visually(shared, &last.scene, text, &last.wm).await;
+        return aim_visually(shared, &last.scene, text, &last.wm).await.map_err(|missed| match missed {
+            Missed::NotYet(err) | Missed::Final(err) => err,
+        });
     }
     if let Some((mut x, mut y)) = target.point {
         let capture = { shared.lock().await.last_capture };
@@ -1435,6 +1496,7 @@ async fn steps_now(
     let mut trail = Trail::default();
     let mut now = Arc::clone(&before);
     let mut expect = Expect::Little;
+    let mut last_step = 0;
     for (i, step) in steps.iter().enumerate() {
         // The user talked: what they say now decides the next step.
         // The first step too: a stop can come while the screen is read.
@@ -1443,6 +1505,7 @@ async fn steps_now(
             trace::emit("action.halted", json!({ "done": report.done.len(), "left": steps.len() - i }));
             break;
         }
+        last_step = i;
         trail.more = i + 1 < steps.len();
         match run_step(shared, step, reason.as_deref(), space, actor, &mut trail).await {
             Ok(line) => report.done.push(line),
@@ -1463,7 +1526,13 @@ async fn steps_now(
     let cache = { shared.lock().await.screen_cache.clone() };
     cache.invalidate().await;
 
-    let looked = settle(shared, &now, expect).await;
+    let waited = matches!(steps.get(last_step), Some(Step::Wait { .. }));
+    let looked = if waited {
+        // It ended with a look at the window, and nothing was done since.
+        unless_stopped(shared, async { scene_for_lookup(shared, &fresh_wm(shared).await).await }).await.ok()
+    } else {
+        settle(shared, &now, expect).await
+    };
     let stopped = looked.is_none();
     let after = looked.unwrap_or(now);
     trace::emit("scene.built", scene_event(&after, "after_action"));
@@ -1478,11 +1547,13 @@ async fn steps_now(
     if actor == Actor::Voice {
         st.before_action = Some((before, Instant::now()));
     }
-    st.guard(actor).record(LastBatch {
-        intent,
-        screen: after.signature(),
-        error: report.error.clone(),
-    });
+    // A wait in vain undoes nothing of what ran before it, and what comes after it did not run.
+    let in_vain = waited && report.error.is_some();
+    if in_vain {
+        intent.truncate(last_step);
+    }
+    let batch = LastBatch { intent, screen: after.signature(), error: report.error.clone() };
+    st.guard(actor).record(batch, in_vain);
     drop(st);
     report.changed = Some(changed);
     report.scene = Some(after);
@@ -1639,7 +1710,13 @@ async fn run_step(
             send(shared, &[DiveInputOp::KeyCombo { keys: keys.clone() }]).await?;
             Ok(format!("pressed {}", keys.join("+")))
         }
-        Step::Wait { until, limit } => wait_until(shared, until, *limit, trail).await,
+        Step::Wait { until, limit } => {
+            let started = Instant::now();
+            let limit = (*limit).min(WAITS_PER_BATCH.saturating_sub(trail.waited));
+            let outcome = wait_until(shared, until, limit, trail).await;
+            trail.waited += started.elapsed();
+            outcome
+        }
     }
 }
 
@@ -1718,12 +1795,12 @@ mod tests {
         };
         for i in 0..MAX_FAILURES {
             assert!(guard.admit(&[format!("click {i}")], 7).is_ok());
-            guard.record(failed(i, Some("covered by a dialog")));
+            guard.record(failed(i, Some("covered by a dialog")), false);
         }
         let refusal = guard.admit(&["click something else".to_string()], 7).unwrap_err();
         assert!(refusal.contains("stopped") && refusal.contains("covered by a dialog"));
         // One success in between means it is getting somewhere.
-        guard.record(failed(9, None));
+        guard.record(failed(9, None), false);
         assert!(guard.admit(&["click something else".to_string()], 7).is_ok());
     }
 
@@ -1869,7 +1946,7 @@ mod tests {
         let at = |ms: u64| started + Duration::from_millis(ms);
         let still = Patience { started, moved: None };
         assert!(!still.over(at(600), false) && still.over(at(700), false), "a still window is given up soon");
-        assert!(!still.over(at(14_000), true) && still.over(at(15_000), true), "a page on its way gets longer");
+        assert!(!still.over(at(11_000), true) && still.over(at(12_000), true), "a page on its way gets longer");
         let moving = Patience { started, moved: Some(at(3000)) };
         assert!(!moving.over(at(5400), false) && moving.over(at(5500), false));
         // A page with a clock changes at every look and is given up all the same.
@@ -1895,6 +1972,7 @@ mod tests {
         assert!(is_meant("3", "1", &before, true), "a step of the batch opened it");
         assert!(!is_meant("3", "1", &before, false), "it opened by itself");
         assert!(!is_meant("", "1", &before, true), "no window in front");
+        assert!(!is_meant("", "", &before, false) && !is_meant("", "", &before, true));
     }
 
     /// A Dive in Act mode without compositor, screen or accessibility: every wait runs to its limit.
@@ -1905,6 +1983,11 @@ mod tests {
         st.comp = lume_wm::lume_comp::LumeCompBackend::with_socket(none);
         st.status.mode = DiveMode::Act;
         st.config.enabled = true;
+        st.wm_state = WmState {
+            windows: vec![WmWindow { id: "1".into(), app_id: "firefox".into(), focused: true, ..WmWindow::default() }],
+            focused_window: Some("1".into()),
+            ..WmState::default()
+        };
         Arc::new(Mutex::new(st))
     }
 
@@ -1971,9 +2054,9 @@ mod tests {
             error: error.map(String::from),
         };
         let mut guard = TurnGuard::default();
-        guard.record(ran(&["click Enviar"], None));
+        guard.record(ran(&["click Enviar"], None), false);
         assert!(guard.admit(&batch(&["wait until calm"]), 42).is_ok());
-        guard.record(ran(&["wait until calm"], None));
+        guard.record(ran(&["wait until calm"], None), false);
         assert!(guard.admit(&batch(&["wait until calm"]), 42).is_ok(), "waiting again is fine");
         assert!(guard.admit(&batch(&["click Enviar"]), 42).unwrap_err().contains("already done"));
         assert!(guard.admit(&batch(&["wait until calm", "click Enviar"]), 42).is_err());
@@ -1982,11 +2065,11 @@ mod tests {
 
         // A good wait is no progress, and a bad one counts.
         let mut guard = TurnGuard::default();
-        guard.record(ran(&["click A"], Some("covered by a dialog")));
-        guard.record(ran(&["click B"], Some("covered by a dialog")));
-        guard.record(ran(&["wait until calm"], None));
+        guard.record(ran(&["click A"], Some("covered by a dialog")), false);
+        guard.record(ran(&["click B"], Some("covered by a dialog")), false);
+        guard.record(ran(&["wait until calm"], None), false);
         assert!(guard.admit(&batch(&["click C"]), 42).is_ok());
-        guard.record(ran(&["wait for 3 characters"], Some("it did not show up")));
+        guard.record(ran(&["wait for 3 characters"], Some("it did not show up")), true);
         assert!(guard.admit(&batch(&["click C"]), 42).unwrap_err().contains("did not show up"));
     }
 
@@ -2031,15 +2114,7 @@ mod tests {
     async fn a_wait_on_a_locked_screen_ends_and_does_not_act_when_it_is_unlocked() {
         let (sock, inputs) = lockable_comp("locked-wait", Duration::from_millis(400));
         let shared = nowhere();
-        {
-            let mut st = shared.lock().await;
-            st.comp = lume_wm::lume_comp::LumeCompBackend::with_socket(&sock);
-            st.wm_state = WmState {
-                windows: vec![WmWindow { id: "1".into(), app_id: "firefox".into(), focused: true, ..WmWindow::default() }],
-                focused_window: Some("1".into()),
-                ..WmState::default()
-            };
-        }
+        shared.lock().await.comp = lume_wm::lume_comp::LumeCompBackend::with_socket(&sock);
         let started = Instant::now();
         // Calm comes 0.7 s in, when the screen is unlocked again.
         let steps = [json!({ "type": "wait", "seconds": 3 }), json!({ "type": "key", "key": "Return" })];
@@ -2076,5 +2151,73 @@ mod tests {
             assert!(!ran);
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn a_wait_without_a_window_in_front_is_not_ready() {
+        let shared = nowhere();
+        shared.lock().await.wm_state = WmState::default();
+        let report = run_steps(&shared, &[json!({ "type": "wait", "seconds": 1 })], None, None, Actor::Agent).await;
+        assert_eq!(report.error.as_deref(), Some(ELSEWHERE));
+        // A sensitive one is not read, so it cannot be ready either.
+        let shared = nowhere();
+        shared.lock().await.wm_state.windows[0].app_id = "1password".into();
+        let ready = wait_until(&shared, &Until::Calm, Duration::from_secs(1), &Trail::default()).await;
+        assert_eq!(ready, Err(ELSEWHERE.to_string()));
+    }
+
+    #[tokio::test]
+    async fn the_waits_of_a_batch_share_one_limit() {
+        let shared = nowhere();
+        let mut trail = Trail { waited: WAITS_PER_BATCH - Duration::from_millis(300), ..Trail::default() };
+        let never = Step::Wait { until: Until::Shows("never".into()), limit: Duration::from_secs(20) };
+        let started = Instant::now();
+        assert!(run_step(&shared, &never, None, None, Actor::Agent, &mut trail).await.is_err());
+        assert!(run_step(&shared, &never, None, None, Actor::Agent, &mut trail).await.is_err());
+        assert!(started.elapsed() < Duration::from_millis(900), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn an_absent_target_has_one_budget_for_all_its_looks() {
+        let began = Instant::now();
+        let at = |ms: u64| began + Duration::from_millis(ms);
+        // The second search, after the picture, goes on with the time of the first.
+        let second = Patience { started: began, moved: Some(at(0)) };
+        assert!(second.over(at(12_100), true) && second.over(at(8000), false));
+        assert!(MOST_LOADING < MOST_PER_TARGET);
+        assert!(WAITS_PER_BATCH + MOST_PER_TARGET < Duration::from_secs(60), "the daemon gives a quick step 60 s");
+    }
+
+    #[tokio::test]
+    async fn a_failed_wait_leaves_the_click_before_it_done() {
+        let mut guard = TurnGuard::default();
+        let click = vec!["click Enviar".to_string()];
+        let batch = LastBatch { intent: click.clone(), screen: 7, error: Some("it did not show up".into()) };
+        guard.record(batch, true);
+        let refusal = guard.admit(&click, 7).unwrap_err();
+        assert!(refusal.contains("already done") && !refusal.contains("NOT done"), "{refusal}");
+    }
+
+    #[test]
+    fn an_old_id_never_moves_to_another_page_or_window() {
+        let seen = Scene::listing("1", "/a", &[("Confirmar", true)]);
+        let id = &seen.elements[0];
+        let wm = WmState { windows: vec![WmWindow { id: "1".into(), ..WmWindow::default() }], ..WmState::default() };
+        let again = Scene::listing("1", "/a", &[("Confirmar", true)]);
+        let next_page = Scene::listing("1", "/b", &[("Confirmar", true)]);
+        let new_window = Scene::listing("2", "/a", &[("Confirmar", true)]);
+        // The batch clicked something before: a name may go on, an id may not.
+        for (now, name, old_id) in [(&again, true, true), (&next_page, true, false), (&new_window, true, false)] {
+            assert_eq!(Wanted::Named("Confirmar").belongs(now, &seen, &wm, true), name);
+            assert_eq!(Wanted::Again(id).belongs(now, &seen, &wm, true), old_id);
+        }
+        assert!(!Wanted::Named("Confirmar").belongs(&next_page, &seen, &wm, false));
+    }
+
+    #[test]
+    fn nothing_is_clicked_on_a_page_that_is_leaving() {
+        let scene = Scene::listing("1", "/a", &[("Continuar", true), ("Outra aba", false)]);
+        assert!(stays(&scene.elements[0], false) && !stays(&scene.elements[0], true));
+        assert!(stays(&scene.elements[1], true), "the tab of the window is not part of the page");
     }
 }
