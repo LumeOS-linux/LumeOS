@@ -60,6 +60,8 @@ enum AfterEnter {
     Says(&'static str, bool),
     /// The status bar, which was there, said the first and now says the second.
     Status(&'static str, &'static str),
+    /// The server refuses it a second later: the text comes back, or this is said.
+    Later(Option<&'static str>),
     /// A button of this name comes up.
     Button(&'static str),
 }
@@ -103,6 +105,8 @@ impl Typing {
                 let since = entered.get_or_insert_with(Instant::now).elapsed();
                 let mut now = scene.clone();
                 match app.after {
+                    AfterEnter::Later(None) if since > Duration::from_millis(1000) => return Some(all),
+                    AfterEnter::Later(Some(said)) if since > Duration::from_millis(1000) => WORDS.set(Some(Box::new(move || vec![says("Bom dia!", false), says(said, false)]))),
                     AfterEnter::ComesBack if since > Duration::from_millis(100) => return Some(all),
                     AfterEnter::AnotherBatch if first => _ = way_out.fetch_add(1, Ordering::AcqRel),
                     AfterEnter::FieldLeaves => now.elements.clear(),
@@ -505,4 +509,50 @@ async fn a_text_of_many_lines_is_not_sent_in_pieces() {
         assert!(typing.sent().is_empty(), "{i}: not a letter and not a click");
         assert_eq!(crate::proof::fate_of_failure(&error, false), Fate::Nothing, "the model may say it in one line, or that it cannot");
     }
+}
+
+/// What the user reads last, up to 3 s after the answer, and how long the answer took.
+async fn reads_last(name: &str, after: AfterEnter, then: impl AsyncFnOnce(&Arc<Mutex<SharedState>>)) -> (Vec<(bool, String)>, usize) {
+    let typing = Typing::into_an(App { after, ..SLOW }, name);
+    let plan = json!({ "ops": [{ "type": "type_text", "text": "bom dia", "submit": true }] }).to_string();
+    let claude = FakeCli::saying(name, &format!("while read -r l; do cat <<'END'\n{}\nEND\ndone", json!({ "type": "result", "result": plan })));
+    let mut events = {
+        let mut st = typing.shared.lock().await;
+        st.config.claude_bin = Some(claude.bin.clone());
+        st.events_tx = broadcast::channel(4096).0;
+        st.events_tx.subscribe()
+    };
+    picture_taken(&typing.shared).await;
+    assert!(start_prompt_turn(&typing.shared, "manda bom dia na conversa".into(), None, None).await.ok);
+    let mut said = vec![finished(&mut events).await];
+    assert!(!typing.shared.lock().await.turn_open, "the answer holds nobody");
+    then(&typing.shared).await;
+    let more = async {
+        loop {
+            if let DaemonEvent::TurnFinished { ok, summary } = events.recv().await.unwrap() {
+                said.push((ok, summary));
+            }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(3), more).await;
+    FIELD.set(None);
+    WORDS.set(None);
+    describe_screen(None);
+    (said, typing.enters())
+}
+
+#[tokio::test]
+async fn a_refusal_that_comes_after_the_answer_takes_it_back() {
+    let sent = (true, "Enviei o texto. O campo ficou vazio depois do Enter.".to_string());
+    let back = (false, "Parece que não foi enviado: confira na tela.".to_string());
+    for (name, after) in [("later-back", AfterEnter::Later(None)), ("later-says", AfterEnter::Later(Some("Falha ao enviar")))] {
+        assert_eq!(reads_last(name, after, async |_| {}).await, (vec![sent.clone(), back.clone()], 1), "{name}");
+    }
+    // nothing came of it, or only a message
+    for (name, after) in [("later-none", AfterEnter::Leaves), ("later-talk", AfterEnter::Later(Some("Lida às 10:32")))] {
+        assert_eq!(reads_last(name, after, async |_| {}).await, (vec![sent.clone()], 1), "{name}");
+    }
+    // the user stopped the Dive meanwhile: nobody looks at the screen for them
+    let stop = async |shared: &Arc<Mutex<SharedState>>| assert!(dispatch_request(ClientRequest::Stop, shared).await.ok);
+    assert_eq!(reads_last("later-stop", AfterEnter::Later(None), stop).await, (vec![sent], 1));
 }

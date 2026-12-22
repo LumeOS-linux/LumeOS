@@ -603,7 +603,7 @@ pub async fn scene_now(shared: &Arc<Mutex<SharedState>>) -> Arc<Scene> {
 }
 
 /// An Enter that ended a text, which its field held whole right before.
-struct Entered {
+pub(crate) struct Entered {
     field: Element,
     text: String,
     window: String,
@@ -622,6 +622,33 @@ enum Given {
     Sent,
     /// It did, and something came up that has to be read.
     Told,
+}
+
+/// How long after a text was given away another look may still find that it was not taken: the answer of a server
+/// takes that long.
+const LATE_LOOK: Duration = Duration::from_secs(2);
+
+/// Whether the page took back a text that it was seen to take, once, some time after the answer. It holds nobody.
+pub(crate) async fn was_taken_back(shared: &Arc<Mutex<SharedState>>, given: &GivenAway) -> bool {
+    tokio::time::sleep(LATE_LOOK).await;
+    let wm = fresh_wm(shared).await;
+    let now = read_scene(shared, &wm).await;
+    let (entered, before) = (&given.entered, &given.before);
+    if now.window_id != entered.window || now.title != entered.title {
+        // It went on to something else, and what is there now says nothing of this.
+        return false;
+    }
+    let client = { shared.lock().await.scene_client.clone() };
+    let same = now.elements.iter().any(|e| e.obj == entered.field.obj && e.is_editable() && !e.is_password());
+    let back = same && client.read_text(&entered.field).await.is_some_and(|shown| is_alone(&shown, &entered.text));
+    let alone = shared.lock().await.sent() == entered.sent;
+    alone && (back || entered.given(shared, before, &now).await == Given::Told)
+}
+
+/// An Enter whose text was seen to go, and the screen before it.
+pub(crate) struct GivenAway {
+    entered: Entered,
+    before: Arc<Scene>,
 }
 
 impl Entered {
@@ -1787,8 +1814,10 @@ async fn steps_now(
     if expect == Expect::Page && report.ok() && after.content() == before.content() {
         changed = "NOTHING happened after Enter, so the search or form was probably not sent".into();
     }
+    let mut given = Given::No;
     if let Some(entered) = &entered {
-        changed = match entered.given(shared, &now, &after).await {
+        given = entered.given(shared, &now, &after).await;
+        changed = match given {
             Given::Sent => proof::GIVEN.into(),
             Given::Told => proof::GIVEN_AND_TOLD.into(),
             Given::No => changed,
@@ -1802,6 +1831,7 @@ async fn steps_now(
     trace::emit("action.effect", json!({ "intent": intent, "changed": changed, "title": after.title }));
     let mut st = shared.lock().await;
     st.looked = Some(after.window_id.clone());
+    st.given = entered.filter(|_| given == Given::Sent && actor == Actor::Voice).map(|entered| GivenAway { entered, before: now });
     if actor == Actor::Voice {
         st.before_action = Some((before, Instant::now()));
     }

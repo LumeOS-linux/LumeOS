@@ -172,6 +172,8 @@ pub(crate) struct SharedState {
     unsure_text: bool,
     /// What may have happened in the request before, which lost the controls. The next one begins with it.
     unsettled: Option<(String, Instant)>,
+    /// The last batch ended with a text that its field gave away: one more look follows the answer.
+    pub(crate) given: Option<crate::actions::GivenAway>,
     pub(crate) agent_guard: TurnGuard,
     agent_guard_at: Instant,
     /// The screen before the last action of the voice model, and when that was.
@@ -277,6 +279,7 @@ impl SharedState {
             ran_once: Vec::new(),
             unsure_text: false,
             unsettled: None,
+            given: None,
             agent_guard: TurnGuard::for_agent(),
             agent_guard_at: Instant::now(),
             before_action: None,
@@ -2537,6 +2540,7 @@ async fn start_prompt_turn(
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
         st.proof = Proof::default();
+        st.given = None;
         st.ran_once.clear();
         st.unsure_text = false;
         st.turn_guard = TurnGuard::default();
@@ -4732,8 +4736,31 @@ async fn run_claude_skydive_loop(
     // A refusal is only shown. What was done is spoken once it is over, and never after a stop.
     if end_turn(&mut st, turn, overall_ok, &written) == Some(true) {
         speak(&mut st, &written);
+        if let Some(given) = st.given.take() {
+            tokio::spawn(corrects(Arc::clone(&shared), turn, given));
+        }
     }
     None
+}
+
+const TAKEN_BACK: &str = "Parece que não foi enviado: confira na tela.";
+
+/// Takes the answer back when the page refuses the text a moment after it. Only in writing, and not once the user
+/// asked for something else, stopped the Dive or turned it off.
+async fn corrects(shared: Arc<Mutex<SharedState>>, turn: u64, given: crate::actions::GivenAway) {
+    let stands = |st: &SharedState| (st.turns == turn && st.mode() == DiveMode::Act && st.config.enabled).then(|| (st.stops, st.halt.load(Ordering::Acquire)));
+    let Some(then) = stands(&*shared.lock().await) else { return };
+    if !crate::actions::was_taken_back(&shared, &given).await {
+        return;
+    }
+    let mut st = shared.lock().await;
+    if stands(&st) != Some(then) {
+        return;
+    }
+    trace::emit("turn.corrected", json!({}));
+    st.status.last_message = Some(TAKEN_BACK.into());
+    st.broadcast_status();
+    let _ = st.events_tx.send(DaemonEvent::TurnFinished { ok: false, summary: TAKEN_BACK.into() });
 }
 
 /// Sends the keys of a shortcut to `window`, the one the user had in front.
