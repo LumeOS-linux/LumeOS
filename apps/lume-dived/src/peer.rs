@@ -316,7 +316,7 @@ mod tests {
 
         // the very file of the HUD, but a model started it, or it left the daemon behind
         let hud = own_exe().unwrap().with_file_name("lume-dive");
-        std::fs::copy("/bin/sh", &hud).unwrap();
+        crate::model_cli::tests::program_at(&hud, "/bin/sh");
         for mark in [Some("7"), Some("none"), None] {
             let mut run = std::process::Command::new(&hud);
             run.args(["-c", "read wait"]).stdin(std::process::Stdio::piped());
@@ -427,7 +427,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lume-dived-hud-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let hud = dir.join("lume-dive");
-        std::fs::copy("/bin/sh", &hud).unwrap();
+        crate::model_cli::tests::program_at(&hud, "/bin/sh");
         let was = file_of(&hud);
         assert!(was.is_some() && was == file_of(&hud));
         // an update that puts a new one there, and one that writes over it; the one that runs is still the old one
