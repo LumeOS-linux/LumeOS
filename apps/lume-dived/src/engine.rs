@@ -436,7 +436,7 @@ mod tests {
     fn a_written_reply_is_not_asked_for_as_speech() {
         let mut config = DiveConfig::default();
         let ask = |c: &DiveConfig| {
-            build_prompt_envelope("oi", DiveMode::Act, ExecutionTier::Fast, c, &WmState::default(), false)
+            build_prompt_envelope("oi", DiveMode::Act, ExecutionTier::Fast, c, &WmState::default())
         };
         assert!(ask(&config).contains("reply to 1 short sentence in"));
         config.voice_reply = true;
