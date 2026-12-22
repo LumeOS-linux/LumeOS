@@ -7,6 +7,7 @@ cc -O1 twins.c -o "$out/bin/bench-menu-twins" $(pkg-config --cflags --libs gtk+-
 cc -O1 opens.c -o "$out/bin/bench-menu-opens" $(pkg-config --cflags --libs gtk+-3.0) -Wno-deprecated-declarations
 cc -O1 blind.c -o "$out/bin/bench-blind" $(pkg-config --cflags --libs gtk+-3.0) -Wno-deprecated-declarations
 c++ -std=c++17 -fPIC -O1 qt.cpp -o "$out/bin/bench-menu-qt" $(pkg-config --cflags --libs Qt6Widgets) -Wl,--disable-new-dtags,-rpath,/usr/local/lib
+c++ -std=c++17 -fPIC -O1 opens.cpp -o "$out/bin/bench-menu-opensqt" $(pkg-config --cflags --libs Qt6Widgets) -Wl,--disable-new-dtags,-rpath,/usr/local/lib
 q=$(pkg-config --variable=plugindir Qt6Core 2>/dev/null || true); [ -d "$q" ] || q=/usr/lib/qt6/plugins
 for p in platforms/libqwayland.so platforms/libqwayland-generic.so wayland-shell-integration/libxdg-shell.so; do [ -e "$q/$p" ] && install -D "$q/$p" "$out/plugins/$p"; done
 printf '[Paths]\nPrefix=/usr/local\nPlugins=plugins\n' > "$out/bin/qt.conf"
