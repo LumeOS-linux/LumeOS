@@ -221,9 +221,62 @@ fn same(a: &str, b: &str) -> bool {
 // ---- on the screen
 
 /// How the keys and the pointer get to the window of the drawing. Whoever has it has checked that window
-/// and asks the brake before each batch; an error, a stop among them, ends it all.
+/// and asks the brake before each one; an error, a stop among them, ends it all.
 pub(crate) trait Hands {
-    async fn send(&mut self, ops: Vec<DiveInputOp>) -> Result<(), String>;
+    async fn send(&mut self, op: DiveInputOp) -> Result<(), String>;
+    /// Where a key would go now.
+    async fn focus(&mut self) -> Result<Focus, String>;
+}
+
+pub(crate) enum Focus {
+    /// On the canvas, with no text of it being written.
+    Canvas,
+    /// On nothing in the page of the drawing, so that a click on the canvas takes it from nobody.
+    Nowhere,
+    /// On a text being written, another field or another tab, or it is not known.
+    Elsewhere,
+}
+
+/// All the Dive ever presses to draw. The model has none of them: it gives the diagram.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Key {
+    All,
+    Copy,
+    Paste,
+    Undo,
+    Redo,
+}
+
+impl Key {
+    const EVERY: [Self; 5] = [Self::All, Self::Copy, Self::Paste, Self::Undo, Self::Redo];
+
+    const fn chord(self) -> &'static [&'static str] {
+        match self {
+            Self::All => &["ctrl", "a"],
+            Self::Copy => &["ctrl", "c"],
+            Self::Paste => &["ctrl", "v"],
+            Self::Undo => &["ctrl", "z"],
+            Self::Redo => &["ctrl", "shift", "z"],
+        }
+    }
+}
+
+/// The only way out for a key of the drawing: one of the five, with the canvas seen in focus right before it.
+async fn press<H: Hands>(hands: &mut H, key: Key) -> Result<(), String> {
+    match hands.focus().await? {
+        Focus::Canvas => hands.send(DiveInputOp::KeyCombo { keys: key.chord().iter().map(ToString::to_string).collect() }).await,
+        Focus::Nowhere | Focus::Elsewhere => Err("the canvas of Excalidraw is not what has the focus, so no more keys were sent".into()),
+    }
+}
+
+/// Whether `op` is something the drawing sends. Whoever puts the hands to work refuses the rest.
+pub(crate) fn may_send(op: &DiveInputOp) -> bool {
+    match op {
+        DiveInputOp::KeyCombo { keys } => Key::EVERY.iter().any(|key| key.chord() == keys.as_slice()),
+        DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. } => true,
+        DiveInputOp::PointerClick { button, count, .. } => *button == lume_wm::DiveMouseButton::Left && *count == 1,
+        _ => false,
+    }
 }
 
 /// The clipboard, given back when it is dropped.
@@ -252,25 +305,49 @@ const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 150
 const MOMENT: Duration = Duration::from_millis(if cfg!(test) { 2 } else { 150 });
 const LOOKS: usize = 6;
 const TRIES: usize = 4;
+/// No new try starts after this long. One that started ends, or something half done would stay there.
+const LONGEST: Duration = Duration::from_secs(12);
 
-/// Puts `placed` on the canvas under `middle` and returns once it is there as it should be. On an error the
-/// words say what is on the canvas now.
-pub(crate) async fn draw<H: Hands, B: Board>(hands: &mut H, board: &mut B, middle: (f64, f64), placed: &Placed) -> Result<(), String> {
+/// What a drawing that failed left on the canvas.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Left {
+    /// Nothing was pasted.
+    Nothing,
+    /// It was pasted, taken back, and seen to be gone.
+    TakenBack,
+    /// It was pasted, and may be there.
+    Unknown,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Failed {
+    pub(crate) why: String,
+    pub(crate) left: Left,
+}
+
+/// Puts `placed` on the canvas under `middle` and returns once it is there as it should be.
+pub(crate) async fn draw<H: Hands, B: Board>(hands: &mut H, board: &mut B, middle: (f64, f64), placed: &Placed) -> Result<(), Failed> {
+    let mut left = Left::Nothing;
+    drawing(hands, board, middle, placed, &mut left).await.map_err(|why| Failed { why, left })
+}
+
+async fn drawing<H: Hands, B: Board>(hands: &mut H, board: &mut B, middle: (f64, f64), placed: &Placed, left: &mut Left) -> Result<(), String> {
+    let started = tokio::time::Instant::now();
     // Without the pointer on the canvas nothing is pasted.
-    hands.send(vec![DiveInputOp::PointerMoveAbs { x: middle.0, y: middle.1 }]).await?;
-    let before = match look(hands, board).await? {
-        Some(before) => before,
-        None => {
-            // The keys go somewhere else in the page: a click gives them to the canvas.
-            let click = DiveInputOp::PointerClick { x: Some(middle.0), y: Some(middle.1), button: lume_wm::DiveMouseButton::Left, count: 1 };
-            hands.send(vec![click]).await?;
-            look(hands, board).await?.ok_or("Excalidraw did not hand out its drawing, so nothing was drawn")?
-        }
-    };
+    hands.send(DiveInputOp::PointerMoveAbs { x: middle.0, y: middle.1 }).await?;
+    if matches!(hands.focus().await?, Focus::Nowhere) {
+        hands.send(DiveInputOp::PointerClick { x: Some(middle.0), y: Some(middle.1), button: lume_wm::DiveMouseButton::Left, count: 1 }).await?;
+    }
+    let before = look(hands, board).await?.ok_or("Excalidraw did not hand out its drawing, so nothing was drawn")?;
     let (mut asked, mut missing) = ((0.0, 0.0), None::<(f64, f64)>);
     for _ in 0..TRIES {
+        if started.elapsed() > LONGEST {
+            return Err("it took too long to find free room on the canvas for the diagram".into());
+        }
         board.offer(paste(placed));
-        hands.send(vec![keys("v")]).await?;
+        // From here on it may be there, even when the hands say that the key did not go out.
+        *left = Left::Unknown;
+        press(hands, Key::Paste).await?;
         board.was_read(PATIENCE).await;
         let (after, outcome) = settled(hands, board, &before, placed).await?;
         match outcome {
@@ -278,17 +355,20 @@ pub(crate) async fn draw<H: Hands, B: Board>(hands: &mut H, board: &mut B, middl
             Outcome::Wrong { why, ours: false } => return Err(format!("{why}. Nothing was taken back, for the drawing is not only ours")),
             Outcome::Wrong { why, ours: true } => {
                 take_back(hands, board, &before, &after).await?;
+                *left = Left::TakenBack;
                 return Err(format!("{why}. It was taken back"));
             }
             Outcome::Over { right, down } => {
                 take_back(hands, board, &before, &after).await?;
+                *left = Left::TakenBack;
                 // The first time the canvas is taken to be at 100%; how far it went then tells the rest.
                 let scale = |asked: f64, missing: Option<f64>, now: f64| {
                     let went = missing.map_or(0.0, |missing| missing - now);
                     if asked.abs() < 1.0 || went.abs() < 1.0 { 1.0 } else { (asked / went).clamp(0.05, 20.0) }
                 };
                 let by = (right * scale(asked.0, missing.map(|m| m.0), right), down * scale(asked.1, missing.map(|m| m.1), down));
-                hands.send(vec![DiveInputOp::PointerMoveAbs { x: middle.0, y: middle.1 }, DiveInputOp::PointerScroll { dx: by.0, dy: by.1 }]).await?;
+                hands.send(DiveInputOp::PointerMoveAbs { x: middle.0, y: middle.1 }).await?;
+                hands.send(DiveInputOp::PointerScroll { dx: by.0, dy: by.1 }).await?;
                 tokio::time::sleep(MOMENT * 2).await;
                 (asked, missing) = (by, Some((right, down)));
             }
@@ -297,15 +377,17 @@ pub(crate) async fn draw<H: Hands, B: Board>(hands: &mut H, board: &mut B, middl
     Err("there was no free room on the canvas for the diagram. It was taken back".into())
 }
 
-fn keys(key: &str) -> DiveInputOp {
-    DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), key.into()] }
-}
-
 /// What is on the canvas now, or `None` when Excalidraw does not say.
 async fn look<H: Hands, B: Board>(hands: &mut H, board: &B) -> Result<Option<Drawing>, String> {
-    // It listens before the keys go out, or the answer could be missed.
+    press(hands, Key::All).await?;
+    selected(hands, board).await
+}
+
+/// What is selected now. To ask changes nothing.
+async fn selected<H: Hands, B: Board>(hands: &mut H, board: &B) -> Result<Option<Drawing>, String> {
+    // It listens before the key goes out, or the answer could be missed.
     let copied = board.expect(|text| Drawing::read(text).is_some(), PATIENCE);
-    hands.send(vec![keys("a"), keys("c")]).await?;
+    press(hands, Key::Copy).await?;
     Ok(copied.await.as_deref().and_then(Drawing::read))
 }
 
@@ -333,28 +415,32 @@ async fn take_back<H: Hands, B: Board>(hands: &mut H, board: &B, before: &Drawin
     if look(hands, board).await?.as_ref() != Some(seen) {
         return Err(left("for somebody changed the drawing meanwhile"));
     }
-    // To select is a step of its own for Excalidraw. The paste selects itself, so our Ctrl+A after it was one
-    // more step whenever something else was there to select.
-    let steps = if before.is_empty() { 1 } else { 2 };
-    // The copy goes out with the undo, for somebody may have drawn since the look above.
-    let copied = board.expect(|text| Drawing::read(text).is_some(), PATIENCE);
-    let mut ops = vec![keys("a"), keys("c")];
-    ops.extend((0..steps).map(|_| keys("z")));
-    hands.send(ops).await?;
-    let mut others = copied.await.as_deref().and_then(Drawing::read).unwrap_or_else(|| before.clone());
     let ours = |id: &String| seen.elements.contains_key(id) && !before.elements.contains_key(id);
+    // Once more right before the undo, for somebody may have drawn since.
+    let Some(mut others) = look(hands, board).await? else { return Err(left("for Excalidraw stopped to show its drawing")) };
     others.elements.retain(|id, _| !ours(id));
+    press(hands, Key::Undo).await?;
+    let mut steps = 1;
+    // To select is a step of its own for Excalidraw, and our Ctrl+A after the paste was one whenever something
+    // else was there. What is selected now is then the diagram, as the paste left it: it is still there, and
+    // one more takes it back. Otherwise one more could take what is not ours.
+    if selected(hands, board).await?.is_some_and(|now| now.elements.keys().any(ours)) {
+        press(hands, Key::Undo).await?;
+        steps += 1;
+    }
     tokio::time::sleep(MOMENT).await;
     let unseen = "the diagram did not come out right, and Excalidraw did not show whether it was taken back";
     let now = look(hands, board).await?.ok_or(unseen)?;
-    if now.changed_since(&others).is_some() || now.changed_since(before).is_some() {
-        let redo = || DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "shift".into(), "z".into()] };
-        hands.send((0..steps).map(|_| redo()).collect()).await?;
+    let whole = |now: &Drawing| now.changed_since(&others).is_none() && now.changed_since(before).is_none();
+    if !whole(&now) {
+        for _ in 0..steps {
+            press(hands, Key::Redo).await?;
+        }
         tokio::time::sleep(MOMENT).await;
-        let back = look(hands, board).await?;
-        return Err(match back.filter(|now| now.changed_since(&others).is_none() && now.changed_since(before).is_none()) {
-            Some(_) => left("for to undo it took more than the diagram, which was put back"),
-            None => "the diagram did not come out right, and to undo it changed something that is not ours. Look at the drawing".into(),
+        return Err(if look(hands, board).await?.is_some_and(|now| whole(&now)) {
+            left("for to undo it took more than the diagram, which was put back")
+        } else {
+            "the diagram did not come out right, and to undo it changed something that is not ours. Look at the drawing".into()
         });
     }
     if now.elements.keys().any(ours) { Err(left("for to undo it did not work")) } else { Ok(()) }
@@ -529,6 +615,8 @@ pub(crate) mod tests {
         /// After so many batches the user stops it.
         stops_after: Option<usize>,
         batches: usize,
+        /// After so many batches a text is being written, or another field or tab has the focus.
+        looks_away_after: Option<usize>,
         /// Somebody draws along, from another computer, right after so many batches. The hand of the user at
         /// this one takes the controls away, which is a stop.
         draws_after: Option<usize>,
@@ -570,64 +658,76 @@ pub(crate) mod tests {
     struct Lent(Arc<Mutex<Canvas>>);
 
     impl Hands for Hand {
-        async fn send(&mut self, ops: Vec<DiveInputOp>) -> Result<(), String> {
+        async fn send(&mut self, op: DiveInputOp) -> Result<(), String> {
             let mut canvas = self.0.lock().unwrap();
             canvas.batches += 1;
             if canvas.stops_after.is_some_and(|after| canvas.batches > after) {
                 return Err("stopped".into());
             }
-            for op in ops {
-                canvas.sent.push(op.clone());
-                match op {
-                    DiveInputOp::PointerClick { .. } => canvas.needs_click = false,
-                    DiveInputOp::PointerScroll { dx, dy } => canvas.under = (canvas.under.0 + dx / canvas.zoom, canvas.under.1 + dy / canvas.zoom),
-                    DiveInputOp::KeyCombo { .. } if canvas.needs_click || canvas.deaf => {}
-                    DiveInputOp::KeyCombo { keys } if keys.len() == 3 => {
-                        assert_eq!(keys, ["ctrl", "shift", "z"]);
-                        if let Some((now, selected)) = canvas.redo.pop() {
-                            canvas.now.elements.extend(now.elements);
-                            canvas.selected = selected;
+            assert!(may_send(&op), "{op:?}");
+            canvas.sent.push(op.clone());
+            match op {
+                DiveInputOp::PointerClick { .. } => canvas.needs_click = false,
+                DiveInputOp::PointerScroll { dx, dy } => canvas.under = (canvas.under.0 + dx / canvas.zoom, canvas.under.1 + dy / canvas.zoom),
+                DiveInputOp::KeyCombo { .. } if canvas.needs_click || canvas.deaf => {}
+                DiveInputOp::KeyCombo { keys } if keys.len() == 3 => {
+                    assert_eq!(keys, ["ctrl", "shift", "z"]);
+                    if let Some((now, selected)) = canvas.redo.pop() {
+                        canvas.now.elements.extend(now.elements);
+                        canvas.selected = selected;
+                    }
+                }
+                DiveInputOp::KeyCombo { keys } => match keys[1].as_str() {
+                    "a" => {
+                        let all = canvas.select(|_| true);
+                        if all != canvas.selected {
+                            let before = std::mem::replace(&mut canvas.selected, all);
+                            if !canvas.undo_takes_theirs {
+                                canvas.undo.push(Step::Selected(before));
+                            }
                         }
                     }
-                    DiveInputOp::KeyCombo { keys } => match keys[1].as_str() {
-                        "a" => {
-                            let all = canvas.select(|_| true);
-                            if all != canvas.selected {
-                                let before = std::mem::replace(&mut canvas.selected, all);
-                                if !canvas.undo_takes_theirs {
-                                    canvas.undo.push(Step::Selected(before));
-                                }
-                            }
+                    "c" => {
+                        let mut now = canvas.now.clone();
+                        now.elements.retain(|id, e| canvas.selected.contains(e["containerId"].as_str().unwrap_or(id)));
+                        canvas.copied = Some(copied(&now));
+                    }
+                    "v" => {
+                        canvas.pastes += 1;
+                        let before = canvas.now.clone();
+                        let v: Value = serde_json::from_str(&canvas.offered).unwrap();
+                        // all goes in the middle of the pointer
+                        let far = |key: &str, size: &str| v["elements"].as_array().unwrap().iter().map(|e| e[key].as_f64().unwrap() + e[size].as_f64().unwrap_or(0.0)).fold(0.0, f64::max);
+                        let at = (canvas.under.0 - far("x", "width") / 2.0, canvas.under.1 - far("y", "height") / 2.0);
+                        let mut now = pasted(&before, &canvas.offered, at, canvas.pastes);
+                        if let Some(spoil) = canvas.spoils {
+                            spoil(&mut now);
                         }
-                        "c" => canvas.copied = Some(copied(&canvas.now)),
-                        "v" => {
-                            canvas.pastes += 1;
-                            let before = canvas.now.clone();
-                            let v: Value = serde_json::from_str(&canvas.offered).unwrap();
-                            // all goes in the middle of the pointer
-                            let far = |key: &str, size: &str| v["elements"].as_array().unwrap().iter().map(|e| e[key].as_f64().unwrap() + e[size].as_f64().unwrap_or(0.0)).fold(0.0, f64::max);
-                            let at = (canvas.under.0 - far("x", "width") / 2.0, canvas.under.1 - far("y", "height") / 2.0);
-                            let mut now = pasted(&before, &canvas.offered, at, canvas.pastes);
-                            if let Some(spoil) = canvas.spoils {
-                                spoil(&mut now);
-                            }
-                            let ids: Vec<String> = now.elements.keys().filter(|id| !before.elements.contains_key(*id)).cloned().collect();
-                            canvas.now = now;
-                            let ours = canvas.select(|id| ids.contains(id));
-                            let selected = std::mem::replace(&mut canvas.selected, ours);
-                            canvas.undo.push(Step::Pasted(ids, before, selected));
-                            canvas.redo.clear();
-                        }
-                        "z" => canvas.undo(),
-                        _ => {}
-                    },
+                        let ids: Vec<String> = now.elements.keys().filter(|id| !before.elements.contains_key(*id)).cloned().collect();
+                        canvas.now = now;
+                        let ours = canvas.select(|id| ids.contains(id));
+                        let selected = std::mem::replace(&mut canvas.selected, ours);
+                        canvas.undo.push(Step::Pasted(ids, before, selected));
+                        canvas.redo.clear();
+                    }
+                    "z" => canvas.undo(),
                     _ => {}
-                }
+                },
+                _ => {}
             }
             if canvas.draws_after.is_some_and(|after| canvas.batches == after) {
                 canvas.now.elements.insert("theirs".into(), json!({ "id": "theirs", "type": "freedraw", "x": 0, "y": 0, "width": 9, "height": 9 }));
             }
             Ok(())
+        }
+
+        async fn focus(&mut self) -> Result<Focus, String> {
+            let canvas = self.0.lock().unwrap();
+            Ok(match canvas.looks_away_after {
+                Some(after) if canvas.batches >= after => Focus::Elsewhere,
+                _ if canvas.needs_click => Focus::Nowhere,
+                _ => Focus::Canvas,
+            })
         }
     }
 
@@ -657,7 +757,7 @@ pub(crate) mod tests {
     }
 
     /// Draws `placed` on `canvas`: what came of it, and the canvas after it.
-    async fn drawn(canvas: Canvas, placed: &Placed) -> (Result<(), String>, Canvas) {
+    async fn drawn(canvas: Canvas, placed: &Placed) -> (Result<(), Failed>, Canvas) {
         let canvas = Arc::new(Mutex::new(Canvas { zoom: if canvas.zoom == 0.0 { 1.0 } else { canvas.zoom }, ..canvas }));
         let (mut hands, mut board) = (Hand(Arc::clone(&canvas)), Lent(Arc::clone(&canvas)));
         let done = tokio::time::timeout(Duration::from_secs(10), draw(&mut hands, &mut board, (500.0, 400.0), placed)).await.unwrap();
@@ -693,7 +793,9 @@ pub(crate) mod tests {
         let before = pasted(&Drawing::default(), &paste(&talk()), (9000.0, 0.0), 90);
         let spoils: fn(&mut Drawing) = |now| now.elements.retain(|id, _| !id.ends_with("a0") || id.starts_with("new-90"));
         let (done, canvas) = drawn(Canvas { now: before.clone(), spoils: Some(spoils), ..Canvas::default() }, &order()).await;
-        assert!(done.unwrap_err().ends_with("It was taken back"));
+        let failed = done.unwrap_err();
+        assert!(failed.why.ends_with("It was taken back"));
+        assert_eq!(failed.left, Left::TakenBack);
         assert_eq!((canvas.now, canvas.pastes), (before, 1));
     }
 
@@ -701,9 +803,9 @@ pub(crate) mod tests {
     async fn nothing_is_taken_back_once_somebody_else_drew() {
         let spoils: fn(&mut Drawing) = |now| now.elements.retain(|id, _| !id.ends_with("a0"));
         let mut kept = 0;
-        for after in 1..14 {
+        for after in 1..24 {
             let (done, canvas) = drawn(Canvas { spoils: Some(spoils), draws_after: Some(after), ..Canvas::default() }, &order()).await;
-            let err = done.unwrap_err();
+            let Failed { why: err, left } = done.unwrap_err();
             if canvas.batches < after {
                 continue;
             }
@@ -711,35 +813,43 @@ pub(crate) mod tests {
             // and what is said of ours is so
             let there = canvas.now.elements.keys().any(|id| id.starts_with("new-"));
             assert_eq!(err.ends_with("It was taken back"), !there, "after {after}: {err}");
+            assert_eq!(left == Left::TakenBack, !there, "after {after}: {err}");
             kept += usize::from(there);
         }
         assert!(kept > 0, "it was seen in time at least once");
     }
 
-    /// Whatever the undo of the real one does, what somebody else drew is there at the end.
+    /// Whatever the undo of the real one does, what somebody else drew is there at the end. What comes between
+    /// the last Ctrl+A and the undo is not seen: two places, a few milliseconds.
     #[tokio::test]
     async fn an_undo_that_takes_what_somebody_else_drew_is_undone_and_said() {
         let spoils: fn(&mut Drawing) = |now| now.elements.retain(|id, _| !id.ends_with("a0") || id.starts_with("new-90"));
         let old = pasted(&Drawing::default(), &paste(&talk()), (9000.0, 0.0), 90);
         let mut took = 0;
         for before in [Drawing::default(), old] {
-            for after in 1..16 {
+            let mut lost = Vec::new();
+            for after in 1..24 {
                 // what was there is a step of the user's own, and one undo too many would take it
                 let own = Step::Pasted(before.elements.keys().cloned().collect(), Drawing::default(), BTreeSet::new());
                 let undo = if before.is_empty() { Vec::new() } else { vec![own] };
                 let canvas = Canvas { now: before.clone(), undo, spoils: Some(spoils), draws_after: Some(after), undo_takes_theirs: true, ..Canvas::default() };
                 let (done, canvas) = drawn(canvas, &order()).await;
-                let err = done.unwrap_err();
+                let Failed { why: err, left } = done.unwrap_err();
                 if canvas.batches < after {
                     continue;
                 }
-                assert!(canvas.now.elements.contains_key("theirs"), "after {after}: {err}");
+                if !canvas.now.elements.contains_key("theirs") {
+                    lost.push(after);
+                    continue;
+                }
                 assert_eq!(canvas.now.changed_since(&before), None, "after {after}: {err}");
                 if canvas.took_theirs > 0 {
                     assert!(err.contains("which was put back"), "after {after}: {err}");
+                    assert_eq!(left, Left::Unknown);
                 }
                 took += canvas.took_theirs;
             }
+            assert!(lost.len() == 2 && lost[1] == lost[0] + 1, "{lost:?}");
         }
         assert!(took > 0, "the undo took it at least once");
     }
@@ -749,7 +859,9 @@ pub(crate) mod tests {
         let (_, whole) = drawn(Canvas::default(), &order()).await;
         for after in 0..whole.batches {
             let (done, canvas) = drawn(Canvas { stops_after: Some(after), ..Canvas::default() }, &order()).await;
-            assert_eq!(done, Err("stopped".into()));
+            // the fourth thing that goes out is the paste
+            let left = if after < 3 { Left::Nothing } else { Left::Unknown };
+            assert_eq!(done, Err(Failed { why: "stopped".into(), left }));
             assert_eq!(canvas.batches, after + 1, "nothing more was tried");
         }
     }
@@ -759,7 +871,43 @@ pub(crate) mod tests {
         let (done, canvas) = drawn(Canvas { needs_click: true, ..Canvas::default() }, &order()).await;
         assert_eq!((done, canvas.sent.iter().filter(|op| matches!(op, DiveInputOp::PointerClick { .. })).count()), (Ok(()), 1));
         let (done, canvas) = drawn(Canvas { deaf: true, ..Canvas::default() }, &order()).await;
-        assert!(done.unwrap_err().contains("nothing was drawn"));
-        assert_eq!(canvas.pastes, 0);
+        let failed = done.unwrap_err();
+        assert!(failed.why.contains("nothing was drawn"));
+        assert_eq!((failed.left, canvas.pastes), (Left::Nothing, 0));
+    }
+
+    #[tokio::test]
+    async fn no_key_goes_out_once_the_canvas_has_no_focus() {
+        let spoils: fn(&mut Drawing) = |now| now.elements.retain(|id, _| !id.ends_with("a0") || id.starts_with("new-90"));
+        let old = pasted(&Drawing::default(), &paste(&talk()), (9000.0, 0.0), 90);
+        // it comes out wrong, so the keys that take it back are among these
+        let (_, whole) = drawn(Canvas { now: old.clone(), spoils: Some(spoils), ..Canvas::default() }, &order()).await;
+        assert!(whole.sent.iter().any(|op| matches!(op, DiveInputOp::KeyCombo { keys } if keys == &["ctrl", "z"])));
+        for after in 0..whole.batches {
+            let (done, canvas) = drawn(Canvas { now: old.clone(), spoils: Some(spoils), looks_away_after: Some(after), ..Canvas::default() }, &order()).await;
+            assert!(done.unwrap_err().why.contains("no more keys were sent"));
+            // the pointer comes first and takes the focus from nobody
+            assert_eq!(canvas.batches, after.max(1));
+            assert!(!canvas.sent.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. })));
+        }
+    }
+
+    #[test]
+    fn only_the_five_keys_of_the_drawing_may_go_out() {
+        let combo = |keys: &[&str]| DiveInputOp::KeyCombo { keys: keys.iter().map(ToString::to_string).collect() };
+        for key in Key::EVERY {
+            assert!(may_send(&combo(key.chord())), "{key:?}");
+        }
+        let others: [&[&str]; 9] =
+            [&["ctrl", "x"], &["ctrl", "w"], &["ctrl", "y"], &["ctrl", "shift", "v"], &["ctrl", "z", "z"], &["super", "a"], &["v"], &["ctrl"], &[]];
+        for keys in others {
+            assert!(!may_send(&combo(keys)), "{keys:?}");
+        }
+        let click = |button, count| DiveInputOp::PointerClick { x: None, y: None, button, count };
+        assert!(may_send(&click(lume_wm::DiveMouseButton::Left, 1)));
+        assert!(!may_send(&click(lume_wm::DiveMouseButton::Left, 2)));
+        assert!(!may_send(&click(lume_wm::DiveMouseButton::Right, 1)));
+        assert!(!may_send(&DiveInputOp::TypeText { text: "a".into() }));
+        assert!(!may_send(&DiveInputOp::KeySym { keysym: "Delete".into(), pressed: true }));
     }
 }
