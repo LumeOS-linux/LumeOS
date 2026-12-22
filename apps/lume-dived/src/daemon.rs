@@ -148,7 +148,7 @@ pub(crate) struct SharedState {
     /// `brake.rs` that bans "DoAction" stops today, it has to be counted here too.
     sent: Arc<AtomicU64>,
     /// What ran in this turn and may not run again, for every model of it.
-    spent: Vec<Once>,
+    ran_once: Vec<Once>,
     pub(crate) agent_guard: TurnGuard,
     agent_guard_at: Instant,
     /// The screen before the last action of the voice model, and when that was.
@@ -218,7 +218,7 @@ impl SharedState {
             turn_guard: TurnGuard::default(),
             proof: Proof::default(),
             sent: Arc::default(),
-            spent: Vec::new(),
+            ran_once: Vec::new(),
             agent_guard: TurnGuard::for_agent(),
             agent_guard_at: Instant::now(),
             before_action: None,
@@ -1525,7 +1525,7 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> bool {
     // Whatever the task was told when it was stopped, the user reads why.
     let summary = st.stopped_by.take().filter(|_| !ok).unwrap_or(summary);
     st.halt_motion();
-    st.spent.clear();
+    st.ran_once.clear();
     st.active_cancel = None;
     st.lease = None;
     st.only_looks = None;
@@ -1598,7 +1598,7 @@ async fn start_prompt_turn(
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
         st.proof = Proof::default();
-        st.spent.clear();
+        st.ran_once.clear();
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
@@ -2808,7 +2808,7 @@ async fn carry_out(
     let mut steps: Vec<Step> = ops.iter().filter_map(|raw| parse_step(raw).ok()).collect();
     let (capture, spent, config) = {
         let st = shared.lock().await;
-        (st.last_capture, st.spent.clone(), st.config.clone())
+        (st.last_capture, st.ran_once.clone(), st.config.clone())
     };
     // Typing presses its target too. What was pressed is not pressed again, so the plan is turned down.
     // Only where the app describes nothing at all, "click the field, then type there" is one press: the click
@@ -2992,7 +2992,7 @@ async fn carry_out(
     if seen && other_page && after.is_some_and(|after| is_elsewhere(scene, &after)) {
         let mut st = shared.lock().await;
         if st.turns == turn {
-            st.spent.retain(|once| !matches!(once, Once::Click { .. }));
+            st.ran_once.retain(|once| !matches!(once, Once::Click { .. }));
         }
     }
     Ok(Outcome { effect, changed })
@@ -3005,7 +3005,7 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
         // Another request began meanwhile, and it has done nothing of this.
         return;
     }
-    st.spent.extend(ran.into_iter().map(|once| match once {
+    st.ran_once.extend(ran.into_iter().map(|once| match once {
         Once::Click { names, at, area, to_type, .. } => Once::Click { names, at, area, unsure: doubtful, to_type },
         other => other,
     }));
@@ -6753,7 +6753,7 @@ mod tests {
             let climb = tokio::time::timeout(TURN_LIMIT, as_task(shared, Box::pin(work))).await.expect("the turn ends by itself");
             if let Some(climb) = climb {
                 CLIMBED.with(|c| c.borrow_mut().push(climb.story));
-                let spent = shared.lock().await.spent.clone();
+                let spent = shared.lock().await.ran_once.clone();
                 ALONG.with(|a| *a.borrow_mut() = spent);
                 end_turn(&mut *shared.lock().await, turn, false, &climb.told);
             }
@@ -7597,12 +7597,12 @@ mod tests {
                 (st.turns, st.turn_open) = (2, true);
             }
             spend(&shared, 1, ran(), false).await;
-            assert!(shared.lock().await.spent.is_empty(), "a request that is over writes nothing in the next");
+            assert!(shared.lock().await.ran_once.is_empty(), "a request that is over writes nothing in the next");
             spend(&shared, 2, ran(), false).await;
             let mut st = shared.lock().await;
-            assert_eq!(st.spent.len(), 1);
-            assert!(!end_turn(&mut st, 1, true, "") && st.spent.len() == 1);
-            assert!(end_turn(&mut st, 2, true, "") && st.spent.is_empty());
+            assert_eq!(st.ran_once.len(), 1);
+            assert!(!end_turn(&mut st, 1, true, "") && st.ran_once.len() == 1);
+            assert!(end_turn(&mut st, 2, true, "") && st.ran_once.is_empty());
         }
 
         /// A Dive that may open "notas", a program that ends at once and shows nothing.
