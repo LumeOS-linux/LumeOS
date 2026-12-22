@@ -10,18 +10,20 @@
 //! action had to wait for. Checks spread over the callers were forgotten more than once;
 //! `nothing_acts_around_the_brake` fails when a new call goes around.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use lume_dive_core::safety::is_window_blocked;
 use lume_wm::lume_comp::{DiveLeaseClient, LumeCompBackend};
-use lume_wm::{DiveInputOp, WmAction};
+use lume_wm::{DiveInputOp, WmAction, WmWindow};
 use tokio::sync::Mutex;
 
-use crate::daemon::{DIVE_OFF, STOPPED, SharedState, hands_off, input_target, is_allowed_window_action, may_be_shown, shows_a_terminal, task_gen};
+use crate::daemon::{DEAF, DIVE_OFF, STOPPED, SharedState, end_without_controls, hands_off, input_lands, input_target, is_allowed_window_action, may_be_shown, shows_a_terminal, task_gen, update_wm_state};
 use crate::glide::Halt;
 use crate::scene::Element;
+use crate::terminals;
 
 /// What is about to be done.
 #[derive(Debug)]
@@ -71,6 +73,15 @@ impl Brake {
     /// calls this with `in_task`.
     pub(crate) async fn admit(shared: &Arc<Mutex<SharedState>>, action: &Action<'_>) -> Result<Admitted, String> {
         let epoch = task_gen(shared).await;
+        read_windows_again(shared).await;
+        // The programs that would get a click or a key are read before 1, with the state free, and 3
+        // refuses any other.
+        let (brake, programs) = {
+            let st = shared.lock().await;
+            let goes_on = st.config.enabled && st.may_act(epoch);
+            (Self { halt: Arc::clone(&st.halt), epoch }, if goes_on { programs_of(&st, action) } else { BTreeSet::new() })
+        };
+        let looked = terminals::look_at(programs, brake.pulled()).await;
         let st = shared.lock().await;
         // 1. The Dive is on.
         if !st.config.enabled {
@@ -80,8 +91,15 @@ impl Brake {
         if !st.may_act(epoch) {
             return Err(STOPPED.into());
         }
+        // And Esc twice would be heard, and the windows are the ones of now.
+        if st.deaf || st.stale {
+            return Err(DEAF.into());
+        }
         // 3. The window and its program.
         let target = window_of(&st, action)?;
+        if let Some(why) = terminals::refusal(&programs_of(&st, action), &looked) {
+            return Err(why.into());
+        }
         // 4. The focus and the field: `field_of(&st, action)?` goes here.
         // 5. The risk of the target: `risk_of(&st, action)?` goes here.
         //
@@ -89,7 +107,7 @@ impl Brake {
         // and 5 say. A rule that has to read the screen reads it before `admit` and hands the
         // result in with the action; it must never let go of the lock in the middle.
         // 6. It goes out: `check` is asked again right before.
-        Ok(Admitted { brake: Self { halt: Arc::clone(&st.halt), epoch }, target })
+        Ok(Admitted { brake, target })
     }
 
     /// Call it right before the action, with nothing to wait for in between.
@@ -117,6 +135,40 @@ impl Brake {
     }
 }
 
+/// Reads the windows again when something of what lume-comp said was missed. If it does not answer, the
+/// door stays shut.
+async fn read_windows_again(shared: &Arc<Mutex<SharedState>>) {
+    let comp = {
+        let st = shared.lock().await;
+        if !st.stale || st.deaf {
+            return;
+        }
+        st.comp.clone()
+    };
+    let read = tokio::time::timeout(Duration::from_secs(1), comp.snapshot()).await;
+    let mut st = shared.lock().await;
+    // An event may have said it meanwhile, and it is the newer one.
+    if let (Ok(Ok(now)), true) = (read, st.stale) {
+        update_wm_state(&mut st, now);
+    }
+}
+
+/// The programs `action` would give a click, a key or the keyboard. None when it is refused anyway.
+fn programs_of(st: &SharedState, action: &Action<'_>) -> BTreeSet<u32> {
+    match action {
+        Action::Input(ops) => input_lands(&st.wm_state, &st.config, ops).map(|(_, programs)| programs).unwrap_or_default(),
+        Action::Element { touch: Touch::Focus, .. } => front_of(st).map(|w| w.pid).into_iter().collect(),
+        _ => BTreeSet::new(),
+    }
+}
+
+/// The window that has the keyboard.
+fn front_of(st: &SharedState) -> Option<&WmWindow> {
+    let wm = &st.wm_state;
+    let named = wm.focused_window.as_deref().and_then(|id| wm.windows.iter().find(|w| w.id == id));
+    named.or_else(|| wm.windows.iter().find(|w| w.focused))
+}
+
 /// The window the input of `action` is for, or why the Dive leaves that window alone.
 fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<String>, String> {
     match action {
@@ -126,9 +178,7 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<String>, St
         }
         Action::Window(action) => shows_a_terminal(&st.wm_state, action).map_or(Ok(None), |why| Err(why.into())),
         Action::Element { touch, .. } => {
-            let wm = &st.wm_state;
-            let named = wm.focused_window.as_deref().and_then(|id| wm.windows.iter().find(|w| w.id == id));
-            let front = named.or_else(|| wm.windows.iter().find(|w| w.focused));
+            let front = front_of(st);
             if let Some(front) = front.filter(|w| is_window_blocked(&w.app_id, &w.title, &st.config)) {
                 return Err(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", front.app_id));
             }
@@ -140,15 +190,61 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<String>, St
     }
 }
 
+/// The debt of a task that takes the controls out of the state, or asks lume-comp for them. Without
+/// a lease Esc twice stops nothing, so there are two ways out of it: [`Loan::settle`], once the lease
+/// is back in the state, or the whole task ends. A client that goes away, a panic, a refusal and a
+/// future nobody waits for any more all take the second one, because it is what `drop` does.
+pub(crate) struct Loan {
+    shared: Arc<Mutex<SharedState>>,
+    brake: Brake,
+    runtime: tokio::runtime::Handle,
+    open: bool,
+}
+
+impl Loan {
+    pub(crate) fn new(shared: &Arc<Mutex<SharedState>>, brake: &Brake) -> Self {
+        Self { shared: Arc::clone(shared), brake: brake.clone(), runtime: tokio::runtime::Handle::current(), open: true }
+    }
+
+    pub(crate) fn settle(mut self) {
+        self.open = false;
+    }
+
+    /// Ends the task, and returns when the reason is known: Esc itself takes the lease too.
+    pub(crate) async fn lost(mut self) {
+        if let Some(told) = self.end() {
+            let _ = told.await;
+        }
+    }
+
+    /// From here on nothing of the task goes out, before anybody waits for a lock. `None`: it was
+    /// settled, or somebody stopped the task already and said why.
+    fn end(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let (halt, epoch) = (&self.brake.halt, self.brake.epoch);
+        if !std::mem::take(&mut self.open) || halt.compare_exchange(epoch, epoch + 1, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return None;
+        }
+        Some(self.runtime.spawn(end_without_controls(Arc::clone(&self.shared), epoch + 1)))
+    }
+}
+
+impl Drop for Loan {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
 /// The lease while one task has it: the only way to send input to the compositor.
 pub(crate) struct HeldLease {
+    /// First, so that nothing more of the task goes out by the time the lease is dropped.
+    loan: Loan,
     client: DiveLeaseClient,
     brake: Brake,
 }
 
 impl HeldLease {
-    pub(crate) fn new(client: DiveLeaseClient, brake: Brake) -> Self {
-        Self { client, brake }
+    pub(crate) fn new(client: DiveLeaseClient, brake: Brake, loan: Loan) -> Self {
+        Self { loan, client, brake }
     }
 
     /// Sends one batch. A stop while the compositor carries it out ends the wait, and the lease must
@@ -163,8 +259,21 @@ impl HeldLease {
         }
     }
 
+    /// The lease goes back where it came from: call it with the state locked.
     pub(crate) fn into_client(self) -> DiveLeaseClient {
+        self.loan.settle();
         self.client
+    }
+
+    /// The lease is gone, or good for nothing: lume-comp lets go of what it held at once, and the
+    /// task ends as in [`Loan::lost`].
+    pub(crate) async fn lost(self) {
+        let Self { mut loan, client, .. } = self;
+        let told = loan.end();
+        drop(client);
+        if let Some(told) = told {
+            let _ = told.await;
+        }
     }
 }
 
