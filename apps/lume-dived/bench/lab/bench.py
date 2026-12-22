@@ -228,6 +228,9 @@ def by_hand(here, script):
     return mouse
 
 
+AS_USED = False
+
+
 def client(dived):
     """The daemon of the installation takes requests only from its own window, which it knows by the file `lume-dive` beside it.
     Here that file is the Python that runs the bench: a client of tests, and only on a test VM. What it cannot show is that
@@ -250,7 +253,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
     result = {"case": name, "level": level, "ok": False, "why": "", "side": []}
     here = run = None
     try:
-        with lab.arena(re.sub(r"\W", "-", name), comp, case.scale, blind=case.blind, late=case.late, apps=case.apps, files=case.files, settled=bool(hud) or case.settled or name.startswith("menu-")) as here:
+        with lab.arena(re.sub(r"\W", "-", name), comp, case.scale, blind=case.blind, late=case.late, apps=case.apps, files=case.files, as_used=AS_USED, settled=bool(hud) or case.settled or name.startswith("menu-")) as here:
             root, web = here.root, here.web
             config = {**jail.ON, "engine": engine,
                       **json.loads((box / "config.json").read_text()), **case.config}
@@ -447,7 +450,7 @@ def outside(level, name, a, config):
         python = ["env", "PYTHONHOME=/usr", str(client(a.dived))]
     extra = [p for p in {a.comp, a.dived, *python[2:], *apps, *([a.hud] if a.hud else []), jail.CACHE / "sway/root", *([str(home_of(a.folder))] if a.folder else [])} if pathlib.Path(p).exists()]
     cmd = [*jail.command(box, brain=brain, door=box / "door", extra=extra, seconds=CASES[name].seconds + 80), "dbus-run-session", "--", *python, str(HERE / "bench.py"), "inside", level, name,
-           "--comp", a.comp, "--dived", a.dived, "--engine", a.engine, "--most", str(a.most), "--tokens", str(a.tokens), *(["--hud", a.hud] if a.hud else []), *(["--cases", a.folder] if a.folder else []), *(["--say"] if a.say else [])]
+           "--comp", a.comp, "--dived", a.dived, "--engine", a.engine, "--most", str(a.most), "--tokens", str(a.tokens), *(["--hud", a.hud] if a.hud else []), *(["--cases", a.folder] if a.folder else []), *(["--say"] if a.say else []), *(["--as-used"] if a.as_used else [])]
     started = time.time()
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=CASES[name].seconds + 90, preexec_fn=lambda: os.nice(19))
@@ -578,6 +581,7 @@ def main():
     ap.add_argument("--all-tokens", type=int, default=500_000, help="tokens in all the cases together, at most")
     ap.add_argument("--config", default="{}", help="more of dive.json, as JSON")
     ap.add_argument("--say", action="store_true", help="level A sends the words of every case too, and not a word that stands for them: for a daemon whose rules read the request")
+    ap.add_argument("--as-used", action="store_true", help="accessibility is off when the browser opens, and the daemon turns it on: the order of who has the browser open already")
     ap.add_argument("--client", action="store_true", help="the bench asks under the name of the window of the Dive, for a daemon that takes requests from nothing else; not with --hud")
     ap.add_argument("--hud", help="also run this lume-dive, opened, as the user has it")
     ap.add_argument("--note", default="")
@@ -589,6 +593,8 @@ def main():
     a = ap.parse_args()
     if a.folder:
         more_cases(a.folder)
+    global AS_USED
+    AS_USED = a.as_used
     if a.client and a.hud:
         sys.exit("--client takes the place of the real window: not with --hud")
     if a.say:
@@ -624,7 +630,7 @@ def main():
         sys.exit("the login of the Claude CLI expires within the hour: use `claude` once outside, then run again")
     config, results = json.loads(a.config), []
     git = lambda *words: subprocess.run(["git", "-C", str(HERE), *words], capture_output=True, text=True).stdout.strip()
-    stamp = {"note": a.note, "say": a.say, "test_client": a.client, "bench": os.environ.get("BENCH_COMMIT") or git("rev-parse", "--short=9", "HEAD"), "dived": origin(a.dived), "comp": origin(a.comp),
+    stamp = {"note": a.note, "say": a.say, "as_used": a.as_used, "test_client": a.client, "bench": os.environ.get("BENCH_COMMIT") or git("rev-parse", "--short=9", "HEAD"), "dived": origin(a.dived), "comp": origin(a.comp),
              "machine": os.environ.get("BENCH_MACHINE") or os.uname().nodename}
     for turn in range(a.runs):
         for name in names:

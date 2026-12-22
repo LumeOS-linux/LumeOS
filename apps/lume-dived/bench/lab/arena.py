@@ -372,8 +372,9 @@ def not_here():
 
 
 @contextlib.contextmanager
-def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False, late=False, apps=(), files=(), settled=False):
-    """`late` leaves accessibility off for the daemon to turn on, when the browser is already there."""
+def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False, late=False, apps=(), files=(), settled=False, as_used=False):
+    """`late` leaves accessibility off for the daemon to turn on, when the browser is already there, which has no flag for it.
+    `as_used`: also off, but the browser has its flag (=basic), as where the user has it open before the Dive is turned on."""
     not_here()
     root = pathlib.Path(tempfile.mkdtemp(prefix=f"dive-{name}-"))
     runtime, config, state = root / "run", root / "config", root / "state"
@@ -426,7 +427,7 @@ def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False, late=False, app
         address = until(lambda: subprocess.run([*bus, "org.a11y.Bus.GetAddress"], env=env, capture_output=True, text=True).stdout, 6)
         address = (address or "").strip().removeprefix("('").removesuffix("',)")
         start(["/usr/lib/at-spi2-registryd"], "registry", AT_SPI_BUS_ADDRESS=address, DBUS_SESSION_BUS_ADDRESS=address)
-        if not late:
+        if not late and not as_used:
             subprocess.run([*bus, "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", "IsEnabled", "<true>"], env=env, capture_output=True)
         yield here
     finally:
