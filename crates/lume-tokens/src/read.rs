@@ -429,7 +429,10 @@ impl Reader {
                     match self.palette.get(name).and_then(|v| v.get(side)).cloned() {
                         // One step only, so that none goes round in circles.
                         Some(Toml::String(s)) if self.palette.contains_key(&s) => Err(format!("`{name}` is itself another colour's name")),
-                        Some(v @ (Toml::String(_) | Toml::Array(_))) => self.color(&v, Some(mode)),
+                        // What is wrong with it is said by its own name.
+                        Some(v @ (Toml::String(_) | Toml::Array(_))) => {
+                            self.color(&v, Some(mode)).map_err(|e| format!("palette.{name}: {side}: {e}"))
+                        }
                         _ => Err(format!("no plain colour is called `{name}`")),
                     }
                 }

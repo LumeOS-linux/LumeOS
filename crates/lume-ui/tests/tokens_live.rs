@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use cosmic::iced::Color;
 use cosmic::iced::futures::{FutureExt, Stream, StreamExt};
-use lume_ui::palette::{Palette, PopupSurface};
+use lume_ui::palette::{ControlColors, Palette, PopupSurface};
 use lume_ui::text::Style;
 use lume_ui::theme::stream_watching;
 use lume_ui::tokens;
@@ -60,7 +60,9 @@ fn a_saved_token_reaches_the_screens() {
     let p = next(&mut s, SOON).expect("told of a new colour");
     assert_eq!(p.danger, Color::from_rgb8(0x11, 0x22, 0x33));
     assert_ne!(p.tokens, first.tokens);
-    assert_eq!(Palette { danger: first.danger, tokens: first.tokens, ..p }, first, "nothing else changed");
+    // What is written on its button is `danger` too, in the set `hoje`.
+    let control = ControlColors { on_danger_solid: first.control.on_danger_solid, ..p.control };
+    assert_eq!(Palette { danger: first.danger, control, tokens: first.tokens, ..p }, first, "nothing else changed");
     assert_eq!(PopupSurface::new(true, 0.9, true), popup);
 
     // The same values again, and another surface's numbers: silence.
