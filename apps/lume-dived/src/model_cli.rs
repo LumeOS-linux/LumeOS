@@ -157,6 +157,20 @@ pub(crate) mod tests {
     use crate::sources::{code_in, without_tests};
     use std::time::Duration;
 
+    /// Writes a script that may be run. Another process does it: a test that starts one at that moment hands the files
+    /// that this process has open on to it, and until it runs a program of its own the script is "Text file busy".
+    pub(crate) fn script_at(path: &Path, text: &str) {
+        use std::io::Write;
+        let mut cat = std::process::Command::new("sh").args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"]).arg(path).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        cat.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        assert!(cat.wait().unwrap().success(), "{}", path.display());
+    }
+
+    /// The same for a copy of a program.
+    pub(crate) fn program_at(path: &Path, from: impl AsRef<Path>) {
+        assert!(std::process::Command::new("cp").arg("--").arg(from.as_ref()).arg(path).status().unwrap().success(), "{}", path.display());
+    }
+
     /// A CLI that writes down how it was started and answers "ok".
     pub(crate) struct FakeCli {
         pub(crate) bin: String,
@@ -192,8 +206,10 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn saying(name: &str, answer: &str) -> Self {
-            use std::os::unix::fs::PermissionsExt;
-            let dir = std::env::temp_dir().join(format!("lume-dived-cli-{}-{name}", std::process::id()));
+            // Tests that take the same name run at once, and each had the folder of the other emptied.
+            static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let nth = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("lume-dived-cli-{}-{name}-{nth}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let calls = dir.join("calls");
             std::fs::create_dir_all(&calls).unwrap();
@@ -204,8 +220,7 @@ pub(crate) mod tests {
                  {answer}\ncat > /dev/null\n",
                 calls.display()
             );
-            std::fs::write(&bin, script).unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+            script_at(&bin, &script);
             Self { bin: bin.to_string_lossy().into_owned(), calls }
         }
 

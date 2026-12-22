@@ -11095,13 +11095,11 @@ pub(crate) mod tests {
 
     /// An app that writes its number down and goes on, and the request that opens it.
     async fn an_app(shared: &Arc<Mutex<SharedState>>, name: &str) -> (ClientRequest, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("lume-dived-app-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let (app, pid) = (dir.join("app"), dir.join("pid"));
-        fs::write(&app, format!("#!/bin/sh\necho $$ > {0}.new\nmv {0}.new {0}\nexec sleep 30\n", pid.display())).unwrap();
-        fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::model_cli::tests::script_at(&app, &format!("#!/bin/sh\necho $$ > {0}.new\nmv {0}.new {0}\nexec sleep 30\n", pid.display()));
         shared.lock().await.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "prova".into(), command: app.to_string_lossy().into_owned() }];
         (ClientRequest::McpOpen { url: None, app: Some("prova".into()), args: vec![] }, pid)
     }
@@ -12298,7 +12296,7 @@ sys.stdin.read()
         // known by its program, with an `app_id` that says something else
         for (name, terminal) in [("foot", true), ("kitty", true), ("lume-term", true), ("terminator", true), ("keepassxc", false), ("bitwarden", false)] {
             let exe = dir.join(name);
-            fs::copy(&python, &exe).unwrap();
+            crate::model_cli::tests::program_at(&exe, &python);
             let mut app = liar(&exe, &dir);
             for gone in [false, true] {
                 if gone {
@@ -12365,7 +12363,7 @@ sys.stdin.read()
 
         // where the user may write, as the apps of LumeOS in ~/.local/bin
         let own = dir.join("cat");
-        fs::copy(fs::canonicalize("/usr/bin/cat").unwrap(), &own).unwrap();
+        crate::model_cli::tests::program_at(&own, "/usr/bin/cat");
         let mut app = start(&own, &[]);
         let own_app = |app_id: &str| {
             let mut w = window("10", app_id, (0, 0, 800, 600), true);
@@ -12593,7 +12591,7 @@ sys.stdin.read()
         let dir = std::env::temp_dir().join(format!("lume-dived-shown-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let own = dir.join("cat");
-        fs::copy(fs::canonicalize("/usr/bin/cat").unwrap(), &own).unwrap();
+        crate::model_cli::tests::program_at(&own, "/usr/bin/cat");
         let mut app = start(&own, &[]);
         let (sock, _) = fake_comp("only-shown", "ok");
         let shared = acting(&sock);
@@ -14101,8 +14099,7 @@ sys.stdin.read()
                      [ -e slow$n ] && sleep 1\n[ -e mute$n ] && exec sleep 60\nif [ -e $n ]; then cat $n; else echo '{one_too_many}'; fi\ndone\n",
                     dir.display()
                 );
-                fs::write(dir.join("cli"), script).unwrap();
-                fs::set_permissions(dir.join("cli"), fs::Permissions::from_mode(0o700)).unwrap();
+                crate::model_cli::tests::script_at(&dir.join("cli"), &script);
                 Self(dir)
             }
 
@@ -14870,8 +14867,7 @@ sys.stdin.read()
             let dir = std::env::temp_dir().join(format!("lume-dived-app-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             let bin = dir.join("notas");
-            fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
-            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+            crate::model_cli::tests::script_at(&bin, "#!/bin/sh\nexit 0\n");
             let command = bin.to_string_lossy().into_owned();
             let alias = move |st: &mut SharedState| {
                 st.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "notas".into(), command }];
@@ -15188,8 +15184,7 @@ sys.stdin.read()
             let dir = std::env::temp_dir().join(format!("lume-dived-app-{}-{name}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             let bin = dir.join("notas");
-            fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
-            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+            crate::model_cli::tests::script_at(&bin, "#!/bin/sh\nexit 0\n");
             shared.lock().await.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "notas".into(), command: bin.to_string_lossy().into_owned() }];
             shared
         }
@@ -15218,8 +15213,7 @@ sys.stdin.read()
             let dir = std::env::temp_dir().join(format!("lume-dived-app-slow-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             let bin = dir.join("notas");
-            fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
-            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+            crate::model_cli::tests::script_at(&bin, "#!/bin/sh\nexit 0\n");
             shared.lock().await.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "notas".into(), command: bin.to_string_lossy().into_owned() }];
             let script = Script::new("app-slow", &[r#"{"open":{"app":"notas"}}"#, r#"{"say":"O app abriu.","done":true}"#]);
             fs::write(script.0.join("slow2"), "").unwrap();
@@ -15339,8 +15333,7 @@ sys.stdin.read()
             let dir = std::env::temp_dir().join(format!("lume-dived-app-stop-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             let bin = dir.join("notas");
-            fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
-            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+            crate::model_cli::tests::script_at(&bin, "#!/bin/sh\nexit 0\n");
             shared.lock().await.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "notas".into(), command: bin.to_string_lossy().into_owned() }];
             let script = Script::new("app-stop", &[r#"{"open":{"app":"notas"}}"#]);
             let (_keep, cancel) = watch::channel(false);
