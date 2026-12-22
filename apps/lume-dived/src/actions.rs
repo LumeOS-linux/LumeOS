@@ -29,6 +29,7 @@ use crate::daemon::{DIVE_OFF, STOPPED, SharedState, as_task, dispatch_ops, remap
 use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
 use crate::scene::{Element, Scene, scene_event};
+use crate::times::{self, Part};
 use crate::trace;
 
 /// Resolution sent to the visual specialist. Windows up to this size are sent 1:1.
@@ -475,6 +476,7 @@ pub async fn scene_now(shared: &Arc<Mutex<SharedState>>) -> Arc<Scene> {
 /// Waits until the app has reacted and a page that started to load is there. Acting on a page that
 /// is on its way out cost a search in real use: the field was "not visible on this window".
 async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Scene, expect: Expect) -> Arc<Scene> {
+    let _time = times::part(shared, Part::Settle).await;
     let started = Instant::now();
     let take = || async {
         let wm = fresh_wm(shared).await;
@@ -575,7 +577,10 @@ async fn aim_visually(
     }
     let frame = capture_screen(wm, &config, window_id.as_deref(), Some(AIM_CAPTURE_DIM)).await?;
     let capture_ms = started.elapsed().as_millis() as u64;
-    let aim = aimer.locate(&config, &frame, description).await;
+    let aim = {
+        let _time = times::part(shared, Part::Aim).await;
+        aimer.locate(&config, &frame, description).await
+    };
     trace::emit(
         "aim.vision",
         json!({
@@ -953,7 +958,9 @@ pub async fn run_steps(
 ) -> Report {
     // Under the generation it starts with (or its turn's): a stop from now on refuses its input.
     let turn = { shared.lock().await.turns };
+    let time = times::part(shared, Part::Hands).await;
     let report = as_task(shared, steps_now(shared, raw, reason, space, actor)).await;
+    drop(time);
     let mut st = shared.lock().await;
     if st.status.phase == DivePhase::Acting && st.turns == turn {
         // A refused or finished batch leaves nothing acting.

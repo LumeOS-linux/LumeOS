@@ -25,6 +25,8 @@ mod session;
 mod sources;
 mod speaker;
 mod terminals;
+mod times;
+mod switch;
 mod trace;
 mod tray;
 mod usage;
@@ -44,6 +46,7 @@ const USAGE: &str = "lume-dived                     run the daemon
   --scene [--check]            what Dive can click in the focused window (sends no input)
   --trace [N]                  last N turns, step by step
   --stats [DAYS]               latency and aim numbers
+  --times [DAYS]               where the time of typed requests goes, in numbers only
   --review [N]                 judge the last N turns and rank what went wrong
   --demo-overlay               draw sample guides on screen
   --mcp                        MCP server over stdio";
@@ -65,6 +68,15 @@ async fn main() {
     if let Some(days) = number_after("--stats", 7) {
         trace::print_stats(days);
         return;
+    }
+    if let Some(days) = number_after("--times", 7) {
+        print!("{}", times::table(&trace::read_events(days)));
+        return;
+    }
+    // `--review` sends turns to a model and `--scene` reads the screen, without the daemon.
+    if args.iter().any(|a| a == "--review" || a == "--scene") && !session::config().enabled {
+        eprintln!("{}", switch::OFF);
+        std::process::exit(1);
     }
     if let Some(turns) = number_after("--review", 10) {
         if let Err(err) = review::review_recent(turns).await {

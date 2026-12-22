@@ -15,6 +15,7 @@ use tokio::process::Child;
 use tokio::sync::{mpsc, watch};
 
 use crate::model_cli::{Reach, claude, claude_bin};
+use crate::times::Spent;
 
 /// A turn whose model says nothing for this long, or that lasts longer than the second one, is over.
 /// A batch on the screen counts as silence, and one scroll alone may take two minutes.
@@ -44,6 +45,8 @@ impl ExecutionTier {
 pub enum TurnEvent {
     Delta(String),
     Step(StepEntry),
+    /// What the model took, right before the end.
+    Spent(Spent),
     Finished { ok: bool, summary: String },
 }
 
@@ -249,6 +252,8 @@ pub async fn run_subscription_turn(
     let mut final_text = String::new();
     let mut stream_error: Option<String> = None;
     let mut aborted = false;
+    let mut spent = Spent::default();
+    spent.sent();
 
     loop {
         let quiet_until = tokio::time::Instant::now() + SILENCE;
@@ -273,6 +278,7 @@ pub async fn run_subscription_turn(
                             continue;
                         }
                         if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                            spent.read(&val);
                             process_stream_json_line(&val, &mut final_text, &mut stream_error, &tx).await;
                         }
                     }
@@ -291,6 +297,7 @@ pub async fn run_subscription_turn(
         }
     }
 
+    let _ = tx.send(TurnEvent::Spent(spent)).await;
     if aborted {
         let _ = tx
             .send(TurnEvent::Finished {

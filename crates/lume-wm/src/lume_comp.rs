@@ -13,7 +13,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::protocol::{
     DiveAbortReason, DiveInputOp, DiveLeaseSnapshot, DiveMode, PopupTone, PopupTonesReply, TouchGesture, WmAction, WmEvent,
-    WmLayerGeometry, WmRequest, WmResponse, WmState,
+    WmLayerGeometry, WmOutput, WmRequest, WmResponse, WmState,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -36,8 +36,8 @@ pub fn socket_path() -> PathBuf {
 /// Why a `dive_*` request failed, as far as the caller must care.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiveFailure {
-    /// No `lume-comp` socket at all, or a `lume-comp` that predates `dive_*`: the only case in
-    /// which another way to give input may be used.
+    /// No `lume-comp` socket at all, or the one that runs is too old to be given input: it predates
+    /// `dive_*`, or cannot do all of [`NEEDED`]. Only a new login helps.
     NoDiveProtocol,
     /// `lume-comp` said no (`refused: ...`: session locked, the Dive off, no seat, another window):
     /// nothing else may try.
@@ -49,7 +49,7 @@ pub enum DiveFailure {
 /// Sorts a `dive_*` error (see [`DiveFailure`]).
 pub fn classify_dive_error(err: &io::Error) -> DiveFailure {
     let text = err.to_string();
-    let gone = matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused);
+    let gone = matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused | io::ErrorKind::Unsupported);
     if gone || text.contains("unknown variant `dive_") {
         DiveFailure::NoDiveProtocol
     } else if let Some(why) = text.strip_prefix("refused: ") {
@@ -155,6 +155,40 @@ pub async fn snapshot_at(path: &Path) -> io::Result<WmState> {
 /// Synchronous one-shot [`WmState`] snapshot from the default `lume-comp` socket.
 pub fn snapshot_blocking() -> io::Result<WmState> {
     snapshot_blocking_at(&socket_path())
+}
+
+/// The monitors, for whoever must not know the windows.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct Monitors {
+    #[serde(default)]
+    pub outputs: Vec<WmOutput>,
+    #[serde(default)]
+    focused_output: String,
+}
+
+impl Monitors {
+    /// The focused monitor, or the first one.
+    pub fn focused(&self) -> Option<&WmOutput> {
+        let named = |o: &&WmOutput| o.focused || (!self.focused_output.is_empty() && o.name == self.focused_output);
+        self.outputs.iter().find(named).or_else(|| self.outputs.first())
+    }
+}
+
+/// `lume-comp` tells the monitors only together with the windows, so those are skipped as the answer
+/// is read: no title is kept, nor can be asked for later.
+pub fn monitors_blocking() -> io::Result<Monitors> {
+    monitors_blocking_at(&socket_path())
+}
+
+pub fn monitors_blocking_at(path: &Path) -> io::Result<Monitors> {
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        state: Option<Monitors>,
+    }
+    let line = request_line_blocking_at(path, &WmRequest::Snapshot)?;
+    // without the line in the error: the titles are in it
+    let answer = serde_json::from_str::<Answer>(line.trim());
+    answer.ok().and_then(|a| a.state).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "lume-comp told no monitors"))
 }
 
 /// Synchronous one-shot [`WmState`] snapshot from `path`.
@@ -609,10 +643,40 @@ fn request_line_blocking_at(path: &Path, req: &WmRequest) -> io::Result<String> 
 pub enum DiveStreamEvent {
     State(WmState),
     Lease(DiveLeaseSnapshot),
-    Aborted { lease_id: u64, reason: DiveAbortReason },
+    Aborted { lease_id: u64, reason: DiveAbortReason, turn: Option<u64> },
     /// The connection was lost: until the next one nobody hears of a lease that ends, or that
     /// `lume-comp` itself is another one now.
     Disconnected,
+}
+
+/// A turn `lume-comp` knows of (`dive_turn`): Esc twice stops it with a lease or without one. It is
+/// over once this is dropped.
+pub struct DiveTurnClient {
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    _writer: tokio::net::unix::OwnedWriteHalf,
+}
+
+impl DiveTurnClient {
+    pub async fn open_at(path: &Path, turn: u64) -> io::Result<Self> {
+        let stream = tokio::time::timeout(IO_TIMEOUT, UnixStream::connect(path))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "lume-comp connect timed out"))??;
+        let (read_half, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let resp = roundtrip_persistent(&mut reader, &mut writer, &WmRequest::DiveTurn { turn }).await?;
+        if !resp.ok {
+            return Err(io::Error::other(resp.error.unwrap_or_else(|| "lume-comp dive_turn failed".into())));
+        }
+        Ok(Self { reader, _writer: writer })
+    }
+
+    /// Returns when `lume-comp` is no longer there.
+    pub async fn closed(&mut self) {
+        let mut line = String::new();
+        while matches!(self.reader.read_line(&mut line).await, Ok(n) if n > 0) {
+            line.clear();
+        }
+    }
 }
 
 /// Persistent Unix-socket client owning a Lume Dive control lease on `lume-comp`.
@@ -629,14 +693,20 @@ pub struct DiveLeaseClient {
 impl DiveLeaseClient {
     /// Connects to `path` and acquires a control lease in `mode`.
     pub async fn acquire_at(path: &Path, mode: DiveMode, holder: &str) -> io::Result<Self> {
+        Self::acquire_for(path, mode, holder, None).await
+    }
+
+    /// The same for a turn that has a [`DiveTurnClient`].
+    pub async fn acquire_for(path: &Path, mode: DiveMode, holder: &str, turn: Option<u64>) -> io::Result<Self> {
         let stream = tokio::time::timeout(IO_TIMEOUT, UnixStream::connect(path))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "lume-comp connect timed out"))??;
         let (read_half, mut write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
 
-        let req = WmRequest::DiveAcquire { mode, holder: holder.to_string() };
-        let resp = roundtrip_persistent(&mut reader, &mut write_half, &req).await?;
+        let req = WmRequest::DiveAcquire { mode, holder: holder.to_string(), turn };
+        let answer = exchange(&mut reader, &mut write_half, &req).await?;
+        let resp = read_response(&answer)?;
         if !resp.ok {
             return Err(io::Error::other(
                 resp.error.unwrap_or_else(|| "lume-comp dive_acquire failed".into()),
@@ -645,6 +715,10 @@ impl DiveLeaseClient {
         let lease_id = resp.lease_id.ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "lume-comp dive_acquire missing lease_id")
         })?;
+        if !can_all(&answer) {
+            // The connection closes here, and the lease goes with it before anything was sent.
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "this lume-comp is too old for Dive"));
+        }
         Ok(Self { reader, writer: write_half, lease_id, mode })
     }
 
@@ -694,11 +768,37 @@ impl DiveLeaseClient {
     }
 }
 
+/// What `lume-comp` must be able to do before the Dive acts through it, as its answer to `dive_acquire`
+/// names it: the input stays on the window it is for, and Esc twice counts from the request on.
+pub const NEEDED: [&str; 2] = ["pinned_target", "dive_turn"];
+
+/// Whether `answer`, which gave a lease, names all of [`NEEDED`]. Only the process that runs can tell: a
+/// newer one on disk starts at the next login.
+fn can_all(answer: &str) -> bool {
+    let answer: serde_json::Value = serde_json::from_str(answer.trim()).unwrap_or_default();
+    let has = |name: &str| answer["features"].as_array().is_some_and(|all| all.iter().any(|f| f == name));
+    NEEDED.into_iter().all(has)
+}
+
 async fn roundtrip_persistent(
     reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     writer: &mut tokio::net::unix::OwnedWriteHalf,
     req: &WmRequest,
 ) -> io::Result<WmResponse> {
+    read_response(&exchange(reader, writer, req).await?)
+}
+
+fn read_response(line: &str) -> io::Result<WmResponse> {
+    serde_json::from_str::<WmResponse>(line.trim())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid lume-comp response: {e}")))
+}
+
+/// Sends `req` and gives back the line that answers it.
+async fn exchange(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    req: &WmRequest,
+) -> io::Result<String> {
     let mut payload = serde_json::to_string(req).map_err(io::Error::other)?;
     payload.push('\n');
 
@@ -714,8 +814,7 @@ async fn roundtrip_persistent(
                 "lume-comp closed socket before responding",
             ));
         }
-        serde_json::from_str::<WmResponse>(line.trim())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid lume-comp response: {e}")))
+        Ok(line)
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "lume-comp IPC request timed out"))?
@@ -883,7 +982,14 @@ pub fn subscribe_dive_events_at(path: PathBuf) -> broadcast::Receiver<DiveStream
             let _ = write_half.flush().await;
 
             let mut lines = BufReader::new(read_half).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            loop {
+                // Nobody listens any more: the windows are not read either.
+                let line = tokio::select! {
+                    biased;
+                    () = tx.closed() => return,
+                    line = lines.next_line() => line,
+                };
+                let Ok(Some(line)) = line else { break };
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -896,8 +1002,8 @@ pub fn subscribe_dive_events_at(path: PathBuf) -> broadcast::Receiver<DiveStream
                     Ok(WmEvent::DiveLease { lease }) => {
                         let _ = tx.send(DiveStreamEvent::Lease(lease));
                     }
-                    Ok(WmEvent::DiveAborted { lease_id, reason }) => {
-                        let _ = tx.send(DiveStreamEvent::Aborted { lease_id, reason });
+                    Ok(WmEvent::DiveAborted { lease_id, reason, turn }) => {
+                        let _ = tx.send(DiveStreamEvent::Aborted { lease_id, reason, turn });
                     }
                     Ok(WmEvent::TouchGesture { .. } | WmEvent::PopupTone { .. }) | Err(_) => {}
                 }
@@ -956,7 +1062,15 @@ mod tests {
         let plain = serde_json::to_value(WmRequest::DiveInput { lease_id: 3, ops: vec![], target_window_id: None }).unwrap();
         assert!(plain.get("target_window_id").is_none());
         let ev: WmEvent = serde_json::from_str(r#"{"event":"dive_aborted","lease_id":3,"reason":"session_locked"}"#).unwrap();
-        assert_eq!(ev, WmEvent::DiveAborted { lease_id: 3, reason: DiveAbortReason::SessionLocked });
+        assert_eq!(ev, WmEvent::DiveAborted { lease_id: 3, reason: DiveAbortReason::SessionLocked, turn: None });
+        let stopped: WmEvent =
+            serde_json::from_str(r#"{"event":"dive_aborted","lease_id":0,"reason":"double_escape","turn":42}"#).unwrap();
+        assert_eq!(stopped, WmEvent::DiveAborted { lease_id: 0, reason: DiveAbortReason::DoubleEscape, turn: Some(42) });
+        let turn = serde_json::to_value(WmRequest::DiveTurn { turn: 42 }).unwrap();
+        assert_eq!(turn, serde_json::json!({ "op": "dive_turn", "turn": 42 }));
+        let acquire = |turn| serde_json::to_value(WmRequest::DiveAcquire { mode: DiveMode::Act, holder: "x".into(), turn }).unwrap();
+        assert_eq!(acquire(Some(42))["turn"], 42);
+        assert!(acquire(None).get("turn").is_none(), "an older lume-comp reads what it knows");
         assert!(DiveAbortReason::SessionLocked.is_user_stop() && DiveAbortReason::DoubleEscape.is_user_stop());
         assert!(!DiveAbortReason::ClientDisconnected.is_user_stop() && !DiveAbortReason::Superseded.is_user_stop());
     }
@@ -1095,6 +1209,7 @@ mod tests {
                         }
                         WmRequest::Subscribe
                         | WmRequest::DiveAcquire { .. }
+                        | WmRequest::DiveTurn { .. }
                         | WmRequest::DiveRelease { .. }
                         | WmRequest::DiveInput { .. }
                         | WmRequest::LayerGeometry { .. }
@@ -1364,6 +1479,7 @@ mod tests {
                         }
                         WmRequest::Action { .. }
                         | WmRequest::DiveAcquire { .. }
+                        | WmRequest::DiveTurn { .. }
                         | WmRequest::DiveRelease { .. }
                         | WmRequest::DiveInput { .. }
                         | WmRequest::LayerGeometry { .. }
@@ -1490,7 +1606,7 @@ mod tests {
             while let Ok(Some(line)) = lines.next_line().await {
                 let req: WmRequest = serde_json::from_str(&line).unwrap();
                 let resp = match req {
-                    WmRequest::DiveAcquire { mode, holder } => {
+                    WmRequest::DiveAcquire { mode, holder, .. } => {
                         assert_eq!(mode, DiveMode::Act);
                         assert_eq!(holder, "test-dive");
                         expected_lease = 7;
@@ -1507,7 +1623,9 @@ mod tests {
                     }
                     other => panic!("unexpected request: {other:?}"),
                 };
-                let mut out = serde_json::to_string(&resp).unwrap();
+                let mut out = serde_json::to_value(&resp).unwrap();
+                out["features"] = serde_json::json!(NEEDED);
+                let mut out = out.to_string();
                 out.push('\n');
                 w.write_all(out.as_bytes()).await.unwrap();
             }
@@ -1553,5 +1671,100 @@ mod tests {
     fn lume_comp_is_asked_again_soon_and_then_less_often() {
         let waits = std::iter::successors(Some(FIRST_RECONNECT), |wait| Some(longer(*wait)));
         assert_eq!(waits.take(6).map(|wait| wait.as_millis()).collect::<Vec<_>>(), [50, 100, 200, 400, 500, 500]);
+    }
+
+    /// A `lume-comp` that answers everything with `answer`; gives back what it was asked.
+    fn comp_answering(name: &str, answer: &'static str) -> (PathBuf, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let sock = temp_sock(name);
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (r, mut w) = stream.into_split();
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    log.lock().unwrap().push(line);
+                    let _ = w.write_all(format!("{answer}\n").as_bytes()).await;
+                }
+                log.lock().unwrap().push("closed".into());
+            }
+        });
+        (sock, asked)
+    }
+
+    #[tokio::test]
+    async fn a_lume_comp_that_cannot_do_all_the_dive_needs_gives_no_lease() {
+        let lacking = [
+            // comp25 and before
+            r#"{"ok":true,"lease_id":7}"#,
+            r#"{"ok":true,"lease_id":7,"features":[]}"#,
+            r#"{"ok":true,"lease_id":7,"features":null}"#,
+            r#"{"ok":true,"lease_id":7,"features":"pinned_target dive_turn"}"#,
+            r#"{"ok":true,"lease_id":7,"features":["dive_turn"]}"#,
+            r#"{"ok":true,"lease_id":7,"features":["pinned_target"]}"#,
+            r#"{"ok":true,"lease_id":7,"features":["Pinned_Target","dive_turn2"]}"#,
+        ];
+        for (i, answer) in lacking.into_iter().enumerate() {
+            let (sock, asked) = comp_answering(&format!("lacking{i}"), answer);
+            // for a turn or for none
+            let turn = (i % 2 == 0).then_some(3);
+            let err = DiveLeaseClient::acquire_for(&sock, DiveMode::Act, "test-dive", turn).await.err().expect(answer);
+            assert_eq!(classify_dive_error(&err), DiveFailure::NoDiveProtocol, "{answer}");
+            for _ in 0..200 {
+                if asked.lock().unwrap().len() == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let asked = asked.lock().unwrap();
+            assert!(asked[0].contains("dive_acquire") && asked[1..] == ["closed"], "let go at once: {asked:?}");
+            let _ = std::fs::remove_file(&sock);
+        }
+        // one name more does no harm
+        let answer = r#"{"ok":true,"lease_id":7,"features":["of_the_future","dive_turn","pinned_target"]}"#;
+        let (sock, _) = comp_answering("all", answer);
+        assert_eq!(DiveLeaseClient::acquire_at(&sock, DiveMode::Act, "test-dive").await.unwrap().lease_id(), 7);
+        // and a refusal stays one, whatever is missing beside it
+        let (sock, _) = comp_answering("off", r#"{"ok":false,"error":"refused: dive is off in dive.json"}"#);
+        let err = DiveLeaseClient::acquire_at(&sock, DiveMode::Act, "test-dive").await.err().unwrap();
+        assert!(matches!(classify_dive_error(&err), DiveFailure::Refused(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_monitors_come_without_the_windows() {
+        let answer = r#"{"ok":true,"state":{"outputs":[{"name":"A"},{"name":"B"}],"focused_output":"B",
+            "windows":[{"id":"1","title":"segredo"}],"focused_window":"1"}}"#;
+        let answer: &'static str = answer.replace('\n', "").leak();
+        let (sock, _) = comp_answering("monitors", answer);
+        let at = sock.clone();
+        let seen = tokio::task::spawn_blocking(move || monitors_blocking_at(&at)).await.unwrap().unwrap();
+        assert_eq!((seen.outputs.len(), seen.focused().unwrap().name.as_str()), (2, "B"));
+        assert!(!format!("{seen:?}").contains("segredo"));
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn the_windows_are_read_only_while_somebody_listens() {
+        let (sock, asked) = comp_answering("listens", r#"{"ok":true}"#);
+        let events = subscribe_dive_events_at(sock.clone());
+        let seen = |what: &'static str| {
+            let asked = std::sync::Arc::clone(&asked);
+            async move {
+                for _ in 0..200 {
+                    if asked.lock().unwrap().iter().any(|line| line.contains(what)) {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                false
+            }
+        };
+        assert!(seen("subscribe").await);
+        assert!(!asked.lock().unwrap().contains(&"closed".to_string()));
+        drop(events);
+        assert!(seen("closed").await, "without waiting for the next event");
+        let _ = std::fs::remove_file(&sock);
     }
 }

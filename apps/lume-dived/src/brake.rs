@@ -72,13 +72,27 @@ impl Brake {
     /// generation is the one of now, so whoever has to wait before the action reads it first and
     /// calls this with `in_task`.
     pub(crate) async fn admit(shared: &Arc<Mutex<SharedState>>, action: &Action<'_>) -> Result<Admitted, String> {
+        let admitted = Self::rules(shared, action).await?;
+        if matches!(action, Action::Lease | Action::Input(_)) {
+            // It takes the controls next.
+            return Ok(admitted);
+        }
+        // What is no input needs them as well: without them Esc twice stops nothing, and only whoever
+        // asks for them learns whether this lume-comp can do all that the Dive needs.
+        crate::daemon::arm_kill_switch(shared).await?;
+        // Things may have changed while it asked.
+        Self::rules(shared, action).await
+    }
+
+    /// The rules alone: whoever takes the controls asks them, and must not take them for that.
+    pub(crate) async fn rules(shared: &Arc<Mutex<SharedState>>, action: &Action<'_>) -> Result<Admitted, String> {
         let epoch = task_gen(shared).await;
-        read_windows_again(shared).await;
+        read_windows_again(shared, epoch).await;
         // The programs that would get a click or a key are read before 1, with the state free, and 3
         // refuses any other.
         let (brake, programs) = {
             let st = shared.lock().await;
-            let goes_on = st.config.enabled && st.may_act(epoch);
+            let goes_on = st.config.enabled && st.may_act(epoch) && !st.deaf && !st.stale;
             (Self { halt: Arc::clone(&st.halt), epoch }, if goes_on { programs_of(&st, action) } else { BTreeSet::new() })
         };
         let looked = terminals::look_at(programs, brake.pulled()).await;
@@ -136,21 +150,27 @@ impl Brake {
 }
 
 /// Reads the windows again when something of what lume-comp said was missed. If it does not answer, the
-/// door stays shut.
-async fn read_windows_again(shared: &Arc<Mutex<SharedState>>) {
-    let comp = {
-        let st = shared.lock().await;
-        if !st.stale || st.deaf {
-            return;
+/// door stays shut. A task that may not act anyway does not wait for it: others wait for the controls.
+async fn read_windows_again(shared: &Arc<Mutex<SharedState>>, epoch: u64) {
+    let read = async {
+        loop {
+            let (comp, misses) = {
+                let st = shared.lock().await;
+                if !st.stale || st.deaf || !st.config.enabled || !st.may_act(epoch) {
+                    return;
+                }
+                (st.comp.clone(), st.misses)
+            };
+            let Ok(now) = comp.snapshot().await else { return };
+            let mut st = shared.lock().await;
+            // An event may have said it meanwhile, and it is the newer one. If more was missed, this
+            // answer may be of before that.
+            if st.stale && !st.deaf && st.misses == misses {
+                update_wm_state(&mut st, now);
+            }
         }
-        st.comp.clone()
     };
-    let read = tokio::time::timeout(Duration::from_secs(1), comp.snapshot()).await;
-    let mut st = shared.lock().await;
-    // An event may have said it meanwhile, and it is the newer one.
-    if let (Ok(Ok(now)), true) = (read, st.stale) {
-        update_wm_state(&mut st, now);
-    }
+    let _ = tokio::time::timeout(Duration::from_secs(1), read).await;
 }
 
 /// The programs `action` would give a click, a key or the keyboard. None when it is refused anyway.
