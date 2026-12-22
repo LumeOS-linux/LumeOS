@@ -61,6 +61,9 @@ pub const CHANGED: &str = "refused: the screen changed after the user's click, s
 
 pub const WINDOW_GONE: &str = "refused: that window is gone";
 
+/// The app id of lume-edit.
+const EDITOR: &str = "org.lumeos.Edit";
+
 /// Questions in one request. Who gets one after another stops reading them, so the third stays with the user.
 const MOST_QUESTIONS: usize = 2;
 
@@ -167,9 +170,13 @@ impl Subject {
     #[allow(dead_code)] // `lumeos_apps.rs` comes with its own branch
     pub fn of_app(kind: Kind, window: &WmWindow, asks: Asks, ops: &[DiveInputOp]) -> Self {
         let presses = ops.iter().any(|op| !matches!(op, DiveInputOp::KeySym { .. } | DiveInputOp::KeyCombo { .. } | DiveInputOp::TypeText { .. }));
+        // The editor puts its mark of what is not saved there by itself, maybe while the user reads. In any other
+        // app it is part of a name.
+        let marked = window.app_id == EDITOR && kind != Kind::Close;
+        let title = window.title.strip_prefix("\u{2022} ").filter(|_| marked).unwrap_or(&window.title);
         let app = AppAsk {
             does: asks.does,
-            input: fingerprint(&format!("{:?}", (&window.title, &asks.what, ops))),
+            input: fingerprint(&format!("{:?}", (title, &asks.what, ops))),
             place: presses.then_some((window.x, window.y, window.width, window.height)),
         };
         let text = asks.text.map(|text| Text::Read { fields: vec![Field { name: String::new(), text, code: false }], unread: false });
@@ -190,18 +197,14 @@ impl Subject {
         self.role != "window" && self.app.as_ref().is_none_or(|app| app.does != Does::InApp(InApp::OpenProgram))
     }
 
-    /// Whether the question shows all of it. Nothing is cut off one in silence, and what stands at the end may
-    /// be what matters.
+    /// Whether the question shows all of the name. Nothing is cut off it in silence, and what stands at the end may
+    /// be what matters. A text may be longer: it is shown with "…", and all of it is compared after the yes.
     fn fits(&self) -> bool {
         let within = |text: &str, most: usize| quoted(text, usize::MAX).chars().count() <= most;
         if self.app.is_none() {
             return within(&self.name, NAME_MAX);
         }
-        let text = match &self.text {
-            Text::Read { fields, .. } => fields.iter().all(|field| within(&field.text, TEXT_MAX)),
-            Text::None | Text::Unread => true,
-        };
-        text && within(&self.name, FILE_NAME_MAX) && within(&self.about, FILE_NAME_MAX)
+        within(&self.name, FILE_NAME_MAX) && within(&self.about, FILE_NAME_MAX)
     }
 
     /// Whether this is the thing `asked` was about, whatever else about it changed.
@@ -1783,6 +1786,38 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_long_text_is_shown_with_its_cut_and_compared_whole() {
+        let writes = |end: &str| {
+            let text = format!("{}{end}", "palavra ".repeat(60));
+            let asks = Asks { does: Does::InApp(InApp::Write), what: "nota".into(), keys: None, text: Some(text) };
+            // The same batch, so that nothing but the text tells them apart.
+            Subject::of_app(Kind::Other, &photo("nota"), asks, &key("a"))
+        };
+        let (asked, other) = (writes("um"), writes("dois"));
+        assert_eq!(line(&asked), line(&other), "the change is after the cut");
+        assert!(line(&asked).ends_with("…» em «nota»?"), "{}", line(&asked));
+        assert_eq!(after_a_yes("long-same", &asked, Some(asked.clone())).await, (Ok(()), 1));
+        // The same act with something new about it: shown once more, and never sent with the old yes.
+        assert!(!still_stands(&asked, &other));
+        // As it comes from the apps, where the batch has the text too.
+        let app = AppAsk { input: 7, ..other.app.clone().unwrap() };
+        assert_eq!(after_a_yes("long-other", &asked, Some(Subject { app: Some(app), ..other })).await, (Err(CHANGED.into()), 0));
+    }
+
+    #[test]
+    fn the_mark_of_what_is_not_saved_takes_no_yes_back_in_the_editor() {
+        let save = |app_id: &str, title: &str, kind: Kind| {
+            let asks = Asks { does: Does::InApp(InApp::Save), what: "nota".into(), keys: None, text: None };
+            Subject::of_app(kind, &WmWindow { app_id: app_id.into(), ..photo(title) }, asks, &key("ctrl+s"))
+        };
+        let holds = |app_id: &str, now: &str, kind: Kind| still_stands(&save(app_id, "nota", kind), &save(app_id, now, kind));
+        assert!(holds(EDITOR, "\u{2022} nota", Kind::Other));
+        assert!(!holds(EDITOR, "\u{2022} outra", Kind::Other));
+        assert!(!holds(EDITOR, "\u{2022} nota", Kind::Close), "what would be lost counts there");
+        assert!(!holds("lume-viewer", "\u{2022} nota", Kind::Other));
+    }
+
+    #[tokio::test]
     async fn a_program_opens_only_with_the_yes_to_that_file() {
         let mut room = room("program").await;
         let shared = Arc::clone(&room.shared);
@@ -1878,10 +1913,8 @@ pub(crate) mod tests {
         // A file may be called all that the disk takes, and what does not fit goes no further either.
         let file = |name: usize, folder: usize| Subject::of_program(&"x".repeat(name), &"y".repeat(folder), &[]);
         assert!(file(FILE_NAME_MAX, FILE_NAME_MAX).fits() && line(&file(FILE_NAME_MAX, 9)).contains(&"x".repeat(FILE_NAME_MAX)));
-        let text = |most: usize| Subject { text: words(&"z".repeat(most)), ..file(1, 1) };
-        assert!(text(TEXT_MAX).fits());
         let element = Subject { app: None, name: "x".repeat(NAME_MAX + 1), ..file(1, 1) };
-        for long in [file(FILE_NAME_MAX + 1, 1), file(1, FILE_NAME_MAX + 1), text(TEXT_MAX + 1), element] {
+        for long in [file(FILE_NAME_MAX + 1, 1), file(1, FILE_NAME_MAX + 1), element] {
             assert_eq!(act(&room.shared, vec![Some(long)]).await, Err(TOO_LONG.into()));
         }
         assert_eq!(room.sent(), 0);
