@@ -54,6 +54,12 @@ impl Id {
     pub fn key(self) -> String {
         format!("{}:{}", self.pid, self.start)
     }
+
+    /// Whether the pid is still this process, read now.
+    pub fn is_running(self) -> bool {
+        let mut reader = Reader::default();
+        reader.of(self.pid, "stat").ok().and_then(read::stat).is_some_and(|s| s.start == self.start && !s.dead())
+    }
 }
 
 /// What the window shows, and so what is worth reading.
@@ -70,18 +76,19 @@ pub struct Look {
 /// The numbers of a process, or of an app: the sum of what is known.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Usage {
-    /// Percent of one core.
-    pub cpu: f32,
+    /// Percent of one core. None until there are two readings.
+    pub cpu: Option<f32>,
     /// Seconds it has run, in all.
     pub cpu_time: f64,
     pub threads: u32,
     /// A second, of its first thread only.
     pub wakeups: Option<f32>,
-    /// Private memory, its own part of the graphics card's included.
+    /// Private memory, what the graphics card has of the system's included.
     pub memory: Option<u64>,
     pub swap: Option<u64>,
     /// Percent of the busiest engine.
     pub gpu: Option<f32>,
+    /// On the card and in the system's memory.
     pub gpu_memory: Option<u64>,
     /// Bytes from and to disks since it started.
     pub read: Option<u64>,
@@ -97,7 +104,7 @@ fn sum<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
 
 impl std::ops::AddAssign for Usage {
     fn add_assign(&mut self, o: Self) {
-        self.cpu += o.cpu;
+        self.cpu = sum(self.cpu, o.cpu);
         self.cpu_time += o.cpu_time;
         self.threads += o.threads;
         self.wakeups = sum(self.wakeups, o.wakeups);
@@ -113,8 +120,8 @@ impl std::ops::AddAssign for Usage {
 impl Usage {
     /// How much of the battery it takes, next to the others. An estimate of
     /// ours: nothing in the machine measures a process's energy.
-    pub fn impact(&self) -> f32 {
-        self.cpu * 0.9 + self.gpu.unwrap_or(0.0) * 1.2 + self.wakeups.unwrap_or(0.0).min(2000.0) / 90.0
+    pub fn impact(&self) -> Option<f32> {
+        Some(self.cpu? * 0.9 + self.gpu.unwrap_or(0.0) * 1.2 + self.wakeups.unwrap_or(0.0).min(2000.0) / 90.0)
     }
 }
 
@@ -251,6 +258,7 @@ fn run(rx: Receiver<Ask>, mut look: Look, mut paused: bool, mut out: impl FnMut(
             Ok(Ask::Paused(to)) => {
                 if std::mem::replace(&mut paused, to) && !to {
                     // The time away is no part of the next reading.
+                    sampler.forget_rates();
                     sampler.sample(look);
                     next = Instant::now() + FIRST;
                 }
@@ -278,14 +286,26 @@ struct Known {
     unit: Unit,
     uid: Option<u32>,
     kernel: bool,
-    ticks: u64,
-    ticks_at: f64,
+    /// Its first half of a rate, and when.
+    ticks: Option<(u64, f64)>,
     switches: Option<(u64, f64)>,
     /// Descriptors open on a graphics card. None: not looked for yet.
     cards: Option<Vec<u32>>,
     usage: Usage,
+    /// What the graphics card has of the system's memory for it.
+    gpu_shared: Option<u64>,
+    /// Private memory when it was last read, whatever is looked at: the
+    /// heaviest process names an app, and the same one under every tab.
+    weight: u64,
     ppid: u32,
     seen: u64,
+}
+
+impl Known {
+    /// Nothing is known of what it does on the graphics card.
+    fn no_cards(&mut self) {
+        (self.usage.gpu, self.usage.gpu_memory, self.gpu_shared) = (None, None, None);
+    }
 }
 
 /// The systemd unit it runs in.
@@ -331,6 +351,14 @@ impl Sampler {
         }
     }
 
+    /// What was read so far is half of no rate: nobody looked meanwhile.
+    fn forget_rates(&mut self) {
+        for k in self.known.values_mut() {
+            (k.ticks, k.switches, k.usage.cpu) = (None, None, None);
+        }
+        self.engines.clear();
+    }
+
     pub fn sample(&mut self, look: Look) -> Sample {
         self.count += 1;
         let now = uptime();
@@ -340,6 +368,8 @@ impl Sampler {
             let ids = self.read_processes(look, now);
             threads = ids.iter().map(|id| self.known[id].usage.threads).sum();
             (out.processes, out.groups) = self.gather(ids);
+        } else {
+            self.forget_rates();
         }
         out.system = self.machine.read(now, look);
         out.system.processes = out.processes.len() as u32;
@@ -351,8 +381,11 @@ impl Sampler {
         let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
         let mut pids: Vec<u32> = dir.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect();
         pids.sort_unstable();
-        let kernel_turn = self.count % KERNEL_EVERY == 1;
-        // The kernel's threads left for another turn, as they were.
+        // Each in its turn, and all while one has no rate yet.
+        let kernel_turn = self.count % KERNEL_EVERY == 1 || self.known.values().any(|k| k.kernel && k.usage.cpu.is_none());
+        // The kernel's threads left for another turn, as they were. A pid of
+        // one that ended and was given again since goes by the thread's name
+        // until that turn, protected: looking would be the reading saved.
         let mut ids: Vec<Id> = Vec::with_capacity(pids.len());
         let resting: HashMap<u32, Id> = if kernel_turn {
             HashMap::new()
@@ -370,6 +403,8 @@ impl Sampler {
         }
         if look.gpu {
             self.read_cards(&ids, now);
+        } else {
+            self.engines.clear();
         }
         for id in &ids {
             if let Some(k) = self.known.get_mut(id) {
@@ -395,46 +430,48 @@ impl Sampler {
         let settled = now - started > SETTLING;
         let (comm, ticks, threads, ppid, kernel) = (comm.into_owned(), s.ticks, s.threads, s.ppid, s.kernel);
         if !same || !settled {
-            self.meet(id, comm, kernel, ticks, now, started);
+            self.meet(id, comm, kernel, now, started);
         }
         let tick = self.tick;
         let k = self.known.get_mut(&id)?;
         k.ppid = ppid;
-        let span = now - k.ticks_at;
-        if span > 0.0 {
-            k.usage.cpu = (ticks.saturating_sub(k.ticks) as f64 / tick / span * 100.0) as f32;
-            (k.ticks, k.ticks_at) = (ticks, now);
-        }
+        k.usage.cpu = k
+            .ticks
+            .filter(|(_, at)| now > *at)
+            .map(|(before, at)| (ticks.saturating_sub(before) as f64 / tick / (now - at) * 100.0) as f32);
+        k.ticks = Some((ticks, now));
         k.usage.cpu_time = ticks as f64 / tick;
         k.usage.threads = threads;
         if kernel {
             return Some(id);
         }
         if look.memory || k.uid.is_none() {
-            let st = self.reader.of(pid, "status").map(read::status).unwrap_or_default();
-            k.uid = st.uid.or(k.uid);
-            k.usage.wakeups = match k.switches {
-                Some((before, at)) if now > at => Some((st.switches.saturating_sub(before) as f64 / (now - at)) as f32),
-                _ => None,
-            };
-            k.switches = look.memory.then_some((st.switches, now));
-            k.usage.memory = Some(st.anon);
-            k.usage.swap = Some(st.swap);
+            let st = self.reader.of(pid, "status").ok().map(read::status);
+            if let Some(st) = &st {
+                k.uid = st.uid.or(k.uid);
+                k.weight = st.anon;
+            }
+            let st = st.filter(|_| look.memory);
+            k.usage.wakeups = st
+                .as_ref()
+                .zip(k.switches.filter(|(_, at)| now > *at))
+                .map(|(st, (before, at))| (st.switches.saturating_sub(before) as f64 / (now - at)) as f32);
+            k.switches = st.as_ref().map(|st| (st.switches, now));
+            (k.usage.memory, k.usage.swap) = (st.as_ref().map(|st| st.anon), st.as_ref().map(|st| st.swap));
         } else {
             k.switches = None;
+            (k.usage.wakeups, k.usage.memory, k.usage.swap) = (None, None, None);
         }
-        if look.disk {
-            let io = self.reader.of(pid, "io").ok().and_then(read::io);
-            (k.usage.read, k.usage.written) = (io.map(|v| v.0), io.map(|v| v.1));
-        }
+        let io = if look.disk { self.reader.of(pid, "io").ok().and_then(read::io) } else { None };
+        (k.usage.read, k.usage.written) = (io.map(|v| v.0), io.map(|v| v.1));
         if !look.gpu {
-            (k.usage.gpu, k.usage.gpu_memory) = (None, None);
+            k.no_cards();
         }
         Some(id)
     }
 
     /// Who a process is: read once, and again while it may still change.
-    fn meet(&mut self, id: Id, comm: String, kernel: bool, ticks: u64, now: f64, started: f64) {
+    fn meet(&mut self, id: Id, comm: String, kernel: bool, now: f64, started: f64) {
         let argv = if kernel { Vec::new() } else { self.reader.of(id.pid, "cmdline").map(names::words).unwrap_or_default() };
         let unit = if kernel {
             Unit::default()
@@ -455,9 +492,10 @@ impl Sampler {
             k.uid = None;
             return;
         }
-        // Since the last reading all of its time is new.
-        let new = self.machine.last().is_some_and(|last| started >= last);
-        let (ticks, ticks_at) = if new { (0, started.min(now - 0.01)) } else { (ticks, now) };
+        // Since the last reading all of its time is new. The kernel tells the
+        // start in whole ticks, up to one early.
+        let new = self.machine.last().is_some_and(|last| started + 2.0 / self.tick >= last);
+        let ticks = new.then_some((0, started.min(now - 0.01)));
         self.known.insert(
             id,
             Known {
@@ -470,10 +508,11 @@ impl Sampler {
                 uid: None,
                 kernel,
                 ticks,
-                ticks_at,
                 switches: None,
                 cards: None,
                 usage: Usage::default(),
+                gpu_shared: None,
+                weight: 0,
                 ppid: 0,
                 seen: 0,
             },
@@ -484,11 +523,12 @@ impl Sampler {
     /// nothing can be read.
     fn read_cards(&mut self, ids: &[Id], now: f64) {
         let turn = self.count as u32 % CARD_TURNS;
-        let mut clients = HashSet::new();
+        // By client, whether its engines had a reading before this one.
+        let mut clients: HashMap<u64, bool> = HashMap::new();
         for id in ids {
             let Some(k) = self.known.get_mut(id) else { continue };
             if k.kernel || k.uid != Some(self.me) {
-                (k.usage.gpu, k.usage.gpu_memory) = (None, None);
+                k.no_cards();
                 continue;
             }
             if k.cards.is_none() || id.pid % CARD_TURNS == turn {
@@ -496,32 +536,35 @@ impl Sampler {
             }
             // Its own, and still not readable: it may not be dumped.
             let Some(cards) = &k.cards else {
-                (k.usage.gpu, k.usage.gpu_memory) = (None, None);
+                k.no_cards();
                 continue;
             };
-            let (mut busy, mut memory, mut paired) = (0.0f64, 0, cards.is_empty());
+            let (mut busy, mut shared, mut memory, mut paired) = (0.0f64, 0, 0, cards.is_empty());
             for fd in cards {
                 let Some(d) = self.reader.of(id.pid, &format!("fdinfo/{fd}")).ok().and_then(read::drm) else { continue };
                 // One client may be open in many descriptors, and in many processes.
-                if !clients.insert(d.client) {
-                    paired = true;
+                if let Some(known) = clients.get(&d.client) {
+                    paired |= known;
                     continue;
                 }
-                memory += d.memory;
-                let mut most = 0.0f64;
+                shared += d.shared;
+                memory += d.shared + d.video;
+                let (mut most, mut pair) = (0.0f64, false);
                 for (engine, ns) in d.engines {
                     let before = self.engines.insert((id.pid, d.client, engine), (ns, now));
                     if let Some((was, at)) = before
                         && now > at
                     {
-                        paired = true;
+                        pair = true;
                         most = most.max(ns.saturating_sub(was) as f64 / ((now - at) * 1e9));
                     }
                 }
                 busy += most;
+                paired |= pair;
+                clients.insert(d.client, pair);
             }
             k.usage.gpu = paired.then_some((busy * 100.0).min(100.0) as f32);
-            k.usage.gpu_memory = Some(memory);
+            (k.usage.gpu_memory, k.gpu_shared) = (Some(memory), Some(shared));
         }
         self.engines.retain(|_, (_, at)| *at == now);
     }
@@ -539,7 +582,7 @@ impl Sampler {
                 Node { id: *id, ppid: k.ppid, comm: &k.comm, kernel: k.kernel, mine: k.uid == Some(self.me) }
             })
             .collect();
-        let forest = group::plant(&nodes);
+        let forest = group::plant(&nodes, std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty()));
         let at: HashMap<u32, usize> = nodes.iter().enumerate().map(|(i, n)| (n.id.pid, i)).collect();
         let job: Vec<bool> = nodes
             .iter()
@@ -589,7 +632,8 @@ impl Sampler {
             for i in members {
                 let k = &self.known[&ids[i]];
                 let (uid, name, mut usage, kernel) = (k.uid, k.name.clone(), k.usage, k.kernel);
-                usage.memory = sum(usage.memory, usage.gpu_memory);
+                // A card's own memory is none of the system's.
+                usage.memory = sum(usage.memory, k.gpu_shared);
                 let own = if kernel { Guard::Kernel } else { self.guard(ids[i], &forest) };
                 // The app decides for all of it.
                 let own = if own.is_free() && !guard.is_free() { guard.clone() } else { own };
@@ -659,7 +703,7 @@ impl Sampler {
             return (unit.split('@').next().unwrap_or(unit).into(), r.icon.clone(), kind);
         }
         let heavy = if r.wrapper {
-            let weight = |k: &Known| (k.usage.memory.unwrap_or(0), k.usage.cpu_time as u64);
+            let weight = |k: &Known| (k.weight, k.usage.cpu_time as u64);
             members.iter().map(|i| &self.known[&ids[*i]]).filter(|k| !k.wrapper).max_by_key(|k| weight(k))
         } else {
             None
@@ -724,10 +768,10 @@ mod tests {
 
     #[test]
     fn what_is_not_known_stays_unknown_in_a_sum() {
-        let mut all = Usage { cpu: 1.0, memory: Some(5), ..Default::default() };
-        all += Usage { cpu: 2.0, memory: None, gpu: Some(70.0), ..Default::default() };
+        let mut all = Usage { cpu: Some(1.0), memory: Some(5), ..Default::default() };
+        all += Usage { cpu: Some(2.0), memory: None, gpu: Some(70.0), ..Default::default() };
         all += Usage { gpu: Some(60.0), ..Default::default() };
-        assert_eq!((all.cpu, all.memory, all.gpu, all.read), (3.0, Some(5), Some(100.0), None));
+        assert_eq!((all.cpu, all.memory, all.gpu, all.read), (Some(3.0), Some(5), Some(100.0), None));
     }
 
     #[test]
@@ -750,7 +794,7 @@ mod tests {
         let out = s.sample(ALL);
         let pid = std::process::id();
         let me = out.processes.iter().find(|p| p.id.pid == pid).expect("this process");
-        assert!(me.mine && me.usage.cpu > 20.0, "{:?}", me.usage);
+        assert!(me.mine && me.usage.cpu > Some(20.0), "{:?}", me.usage);
         assert!(me.usage.memory.unwrap() > 0 && me.usage.threads > 0);
         assert!(me.usage.written.is_some() && me.usage.wakeups.is_some());
         let g = &out.groups[me.group];
@@ -771,6 +815,58 @@ mod tests {
         assert!(out.processes.iter().all(|p| p.usage.wakeups.is_none() && p.usage.read.is_none() && p.usage.gpu.is_none()));
         let out = s.sample(Look { network: true, ..Default::default() });
         assert!(out.processes.is_empty() && out.groups.is_empty());
+    }
+
+    #[test]
+    fn the_time_nobody_looked_is_in_no_rate() {
+        let mut s = Sampler::new();
+        let first = s.sample(ALL);
+        assert!(first.processes.iter().all(|p| p.usage.cpu.is_none()), "one reading is no rate");
+        let pid = std::process::id();
+        let me = |s: &Sample| s.processes.iter().find(|p| p.id.pid == pid).unwrap().usage;
+        let wait = || std::thread::sleep(Duration::from_millis(30));
+        wait();
+        let second = s.sample(ALL);
+        assert!(me(&second).cpu.is_some() && me(&second).wakeups.is_some());
+        // The kernel's threads too, whoever's turn it is.
+        assert!(second.processes.iter().all(|p| p.usage.cpu.is_some()));
+        // Another tab, and back.
+        wait();
+        s.sample(Look { network: true, ..Default::default() });
+        wait();
+        let back = s.sample(ALL);
+        assert!(back.processes.iter().filter(|p| first.processes.iter().any(|q| q.id == p.id)).all(|p| p.usage.cpu.is_none()));
+        assert!(me(&back).wakeups.is_none() && me(&back).memory.is_some());
+        wait();
+        assert!(s.sample(ALL).processes.iter().all(|p| p.usage.cpu.is_some()));
+        // And a pause.
+        s.forget_rates();
+        assert!(me(&s.sample(ALL)).cpu.is_none());
+        assert!(s.engines.values().all(|(_, at)| Some(*at) == s.machine.last()));
+        s.sample(Look { processes: true, ..Default::default() });
+        assert!(s.engines.is_empty());
+    }
+
+    #[test]
+    fn a_column_left_keeps_no_old_number() {
+        let mut s = Sampler::new();
+        s.sample(ALL);
+        let out = s.sample(Look { processes: true, ..Default::default() });
+        assert!(out.processes.iter().all(|p| {
+            let u = p.usage;
+            (u.memory, u.swap, u.read, u.written, u.gpu_memory) == (None, None, None, None, None) && u.wakeups.is_none()
+        }));
+        let me = &s.known[&out.processes.iter().find(|p| p.id.pid == std::process::id()).unwrap().id];
+        assert!(me.weight > 0, "what names an app does not go with the tab");
+    }
+
+    #[test]
+    fn a_pid_given_again_is_not_running() {
+        let pid = std::process::id();
+        let start = read::stat(Reader::default().of(pid, "stat").unwrap()).unwrap().start;
+        assert!(Id { pid, start }.is_running());
+        assert!(!Id { pid, start: start + 1 }.is_running());
+        assert!(!Id { pid: u32::MAX, start }.is_running());
     }
 
     #[test]

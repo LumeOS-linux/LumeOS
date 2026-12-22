@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::Look;
 use super::read::{self, Disk, Times, Traffic, value};
@@ -47,10 +48,10 @@ pub struct System {
 pub struct Gpu {
     /// Percent.
     pub busy: Option<f32>,
-    pub memory: u64,
-    pub memory_total: u64,
+    pub memory: Option<u64>,
+    pub memory_total: Option<u64>,
     /// The system's memory it uses.
-    pub shared: u64,
+    pub shared: Option<u64>,
     /// MHz.
     pub clock: Option<u32>,
 }
@@ -210,12 +211,16 @@ impl Machine {
         self.cpu = cpu;
 
         out.gpu = self.gpu();
-        out.memory = self.memory(out.gpu.map(|g| g.shared));
+        out.memory = self.memory(out.gpu.and_then(|g| g.shared));
         out.pressure = read::text("/proc/pressure/memory").and_then(|t| read::pressure(&t)).unwrap_or(0.0);
 
         let whole = &mut self.whole;
         out.disk = read::text("/proc/diskstats")
             .map(|t| {
+                // More than there are: some are gone.
+                if whole.len() > t.lines().count() {
+                    whole.clear();
+                }
                 read::diskstats(&t, |name| {
                     *whole.entry(name.to_string()).or_insert_with(|| {
                         let dir = Path::new("/sys/block").join(name);
@@ -230,6 +235,9 @@ impl Machine {
 
         let net = read::text("/proc/net/dev").unwrap_or_default();
         let net = read::net_dev(&net);
+        if self.device.len() > net.len() {
+            self.device.clear();
+        }
         for (name, traffic) in &net {
             let device = self
                 .device
@@ -266,7 +274,7 @@ impl Machine {
 
     fn gpu(&self) -> Option<Gpu> {
         let dir = self.sensors.gpu.as_ref()?;
-        let bytes = |f: &str| value(dir.join(f)).unwrap_or(0);
+        let bytes = |f: &str| value(dir.join(f));
         Some(Gpu {
             busy: value(dir.join("gpu_busy_percent")),
             memory: bytes("mem_info_vram_used"),
@@ -388,9 +396,28 @@ fn addresses() -> HashMap<String, String> {
 }
 
 /// The processes that keep the machine awake now (logind's inhibitors of
-/// sleep or idle that block).
+/// sleep or idle that block). The bus is kept between two questions; one that
+/// has no answer in time is let go.
 pub async fn sleep_blockers() -> zbus::Result<HashSet<u32>> {
-    let bus = zbus::Connection::system().await?;
+    static BUS: tokio::sync::Mutex<Option<zbus::Connection>> = tokio::sync::Mutex::const_new(None);
+    const PATIENCE: Duration = Duration::from_secs(2);
+
+    let mut kept = BUS.lock().await;
+    let work = async {
+        let bus = match kept.take() {
+            Some(bus) => bus,
+            None => zbus::Connection::system().await?,
+        };
+        let pids = blockers(&bus).await?;
+        Ok((bus, pids))
+    };
+    let late = |_| Err(zbus::Error::Failure("no answer".into()));
+    let (bus, pids) = tokio::time::timeout(PATIENCE, work).await.unwrap_or_else(late)?;
+    *kept = Some(bus);
+    Ok(pids)
+}
+
+async fn blockers(bus: &zbus::Connection) -> zbus::Result<HashSet<u32>> {
     let reply = bus
         .call_method(
             Some("org.freedesktop.login1"),

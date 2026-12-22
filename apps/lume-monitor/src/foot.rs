@@ -467,9 +467,9 @@ impl<'a, M: 'a> Foot<'a, M> {
                     numbers(
                         vec![
                             ("GPU", share(g.and_then(|g| g.busy)), None),
-                            ("Video Memory", fmt::or_none(g, |g| fmt::bytes(g.memory)), None),
-                            ("Video Total", fmt::or_none(g, |g| fmt::bytes(g.memory_total)), None),
-                            ("Shared Memory", fmt::or_none(g, |g| fmt::bytes(g.shared)), None),
+                            ("Video Memory", fmt::or_none(g.and_then(|g| g.memory), fmt::bytes), None),
+                            ("Video Total", fmt::or_none(g.and_then(|g| g.memory_total), fmt::bytes), None),
+                            ("Shared Memory", fmt::or_none(g.and_then(|g| g.shared), fmt::bytes), None),
                             ("Clock", fmt::or_none(g.and_then(|g| g.clock), |c| format!("{} MHz", fmt::count(c.into()))), None),
                             ("Temperature", degrees(s.gpu_temperature), None),
                         ],

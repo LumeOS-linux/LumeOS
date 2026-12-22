@@ -244,7 +244,7 @@ struct Entry<'a> {
     usage: &'a Usage,
     pid: u32,
     user: &'a str,
-    impact: f32,
+    impact: Option<f32>,
     awake: bool,
 }
 
@@ -277,7 +277,7 @@ impl<'a> Entry<'a> {
         match field {
             Field::Name => Value::Text(self.name),
             Field::User => Value::Text(self.user),
-            Field::Cpu => Value::Number(Some(f64::from(u.cpu))),
+            Field::Cpu => Value::Number(u.cpu.map(f64::from)),
             Field::Time => Value::Number(Some(u.cpu_time)),
             Field::Threads => Value::Number(Some(f64::from(u.threads))),
             Field::Wakeups => Value::Number(u.wakeups.map(f64::from)),
@@ -285,7 +285,7 @@ impl<'a> Entry<'a> {
             Field::Memory => n(u.memory),
             Field::Swap => n(u.swap),
             Field::GpuMemory => n(u.gpu_memory),
-            Field::Impact => Value::Number(Some(f64::from(self.impact))),
+            Field::Impact => Value::Number(self.impact.map(f64::from)),
             Field::Gpu => Value::Number(u.gpu.map(f64::from)),
             Field::Awake => Value::Number(Some(f64::from(u8::from(self.awake)))),
             Field::Written => n(u.written),
@@ -299,7 +299,7 @@ impl<'a> Entry<'a> {
         match field {
             Field::Name => self.name.into(),
             Field::User => self.user.into(),
-            Field::Cpu => fmt::tenth(u.cpu),
+            Field::Cpu => fmt::or_none(u.cpu, fmt::tenth),
             Field::Time => fmt::time(u.cpu_time),
             Field::Threads => fmt::count(u.threads.into()),
             Field::Wakeups => fmt::or_none(u.wakeups, |v| fmt::count(v.round() as u64)),
@@ -313,7 +313,7 @@ impl<'a> Entry<'a> {
             Field::Memory => fmt::or_none(u.memory, fmt::bytes),
             Field::Swap => fmt::or_none(u.swap, fmt::bytes),
             Field::GpuMemory => fmt::or_none(u.gpu_memory, fmt::bytes),
-            Field::Impact => fmt::tenth(self.impact),
+            Field::Impact => fmt::or_none(self.impact, fmt::tenth),
             Field::Gpu => fmt::or_none(u.gpu, fmt::tenth),
             Field::Awake => if self.awake { "Yes" } else { "No" }.into(),
             Field::Written => fmt::or_none(u.written, fmt::bytes),
@@ -407,6 +407,15 @@ impl Table {
         }
     }
 
+    /// The numbers go; the tab, the scope, the orders and what is open stay.
+    pub fn clear(&mut self) {
+        self.sample = Arc::default();
+        self.rows = Vec::new();
+        self.impact = HashMap::new();
+        self.awake = HashSet::new();
+        self.scrolled = None;
+    }
+
     pub fn scrolled(&mut self, now: Instant) {
         self.scrolled = Some(now);
     }
@@ -421,9 +430,13 @@ impl Table {
                 .sample
                 .processes
                 .iter()
-                .map(|p| {
-                    let new = p.usage.impact();
-                    (p.id, before.get(&p.id).map_or(new, |old| old + (new - old) * IMPACT_STEP))
+                .filter_map(|p| {
+                    let old = before.get(&p.id).copied();
+                    let impact = match (old, p.usage.impact()) {
+                        (Some(old), Some(new)) => old + (new - old) * IMPACT_STEP,
+                        (old, new) => new.or(old)?,
+                    };
+                    Some((p.id, impact))
                 })
                 .collect();
         }
@@ -440,7 +453,7 @@ impl Table {
             usage: &p.usage,
             pid: p.id.pid,
             user: &p.user,
-            impact: self.impact.get(&p.id).copied().unwrap_or(0.0),
+            impact: self.impact.get(&p.id).copied(),
             awake: self.awake.contains(&p.id.pid),
         }
     }
@@ -453,7 +466,7 @@ impl Table {
             usage: &g.usage,
             pid: if g.guard == Guard::Kernel { 0 } else { g.main.pid },
             user: &g.user,
-            impact: members().filter_map(|p| self.impact.get(&p.id)).sum(),
+            impact: members().filter_map(|p| self.impact.get(&p.id).copied()).reduce(|a, b| a + b),
             awake: !self.awake.is_empty() && members().any(|p| self.awake.contains(&p.id.pid)),
         }
     }
@@ -607,10 +620,11 @@ impl Table {
         Some(to)
     }
 
-    /// The selected process or app, with what a dialog needs of it.
+    /// The selected process or app, with what a dialog needs of it. None when
+    /// a search or a closed app hides it: nothing is done to what is not seen.
     pub fn target(&self) -> Option<Target> {
         let sample = &self.sample;
-        match self.selected.as_ref()? {
+        match &self.rows[self.selected_row()?].key {
             Key::App(name) => {
                 let at = sample.groups.iter().position(|g| g.name == *name)?;
                 let g = &sample.groups[at];
@@ -622,7 +636,7 @@ impl Table {
                     name: name.clone(),
                     mark: Mark::App(g.icon.clone(), g.kind),
                     guard: g.guard.clone(),
-                    pids: free.iter().map(|p| p.id.pid).collect(),
+                    ids: free.iter().map(|p| p.id).collect(),
                     roots: g.roots.iter().filter(|(_, guard)| guard.is_free()).map(|(id, _)| *id).collect(),
                     pid: e.pid,
                     user: g.user.clone(),
@@ -637,7 +651,7 @@ impl Table {
                     name: p.name.clone(),
                     mark: Mark::App(g.icon.clone(), g.kind),
                     guard: p.guard.clone(),
-                    pids: vec![id.pid],
+                    ids: vec![*id],
                     roots: vec![*id],
                     pid: id.pid,
                     user: p.user.clone(),
@@ -657,7 +671,7 @@ pub struct Target {
     pub mark: Mark,
     pub guard: Guard,
     /// The processes of it that may quit.
-    pub pids: Vec<u32>,
+    pub ids: Vec<Id>,
     /// Where they start: an app's trees, or the process itself.
     pub roots: Vec<Id>,
     /// 0: of many, or the kernel's.
@@ -695,7 +709,7 @@ mod tests {
                 members: Vec::new(),
             };
             for (pid, cpu) in *processes {
-                let usage = Usage { cpu: *cpu, ..Default::default() };
+                let usage = Usage { cpu: Some(*cpu), ..Default::default() };
                 g.usage += usage;
                 g.members.push(out.processes.len());
                 out.processes.push(Process {
@@ -783,6 +797,44 @@ mod tests {
         t.set_query("zz".into());
         assert!(t.rows.is_empty());
         assert_eq!(t.step(1), None);
+    }
+
+    #[test]
+    fn nothing_is_asked_of_a_row_that_is_not_seen() {
+        let mut t = table(&[("editor", &[(10, 5.0), (11, 1.0)]), ("firefox", &[(12, 1.0)])]);
+        t.selected = Some(Key::App("editor".into()));
+        assert_eq!(t.target().unwrap().ids, [id(10), id(11)]);
+        t.set_query("fire".into());
+        assert_eq!(t.target(), None);
+        t.set_query(String::new());
+        assert!(t.target().is_some(), "it is seen again");
+        t.toggle(&Key::App("editor".into()));
+        t.selected = Some(Key::Process(id(11)));
+        assert!(t.target().is_some());
+        t.toggle(&Key::App("editor".into()));
+        assert_eq!(t.target(), None);
+    }
+
+    #[test]
+    fn a_closed_window_leaves_no_numbers() {
+        let mut t = table(&[("a", &[(10, 5.0)])]);
+        t.order_by(Field::Name);
+        let order = t.order();
+        t.clear();
+        assert!(t.rows.is_empty() && t.sample.processes.is_empty() && t.impact.is_empty() && !t.is_ready());
+        assert_eq!(t.order(), order);
+    }
+
+    #[test]
+    fn a_rate_with_one_reading_is_a_dash() {
+        let mut s = (*sample(&[("a", &[(10, 0.0)])])).clone();
+        s.processes[0].usage.cpu = None;
+        s.groups[0].usage.cpu = None;
+        let mut t = Table::default();
+        t.take(Arc::new(s), false, Instant::now());
+        assert_eq!(t.rows[0].cells[0], "—");
+        t.set_tab(Tab::Energy);
+        assert_eq!(t.rows[0].cells[0], "—");
     }
 
     #[test]

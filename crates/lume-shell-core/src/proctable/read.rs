@@ -91,8 +91,10 @@ pub(super) fn io(raw: &[u8]) -> Option<(u64, u64)> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Drm {
     pub client: u64,
-    /// Private to it, on the card and in the system's memory.
-    pub memory: u64,
+    /// Private to it, in the system's memory.
+    pub shared: u64,
+    /// Private to it, on the card.
+    pub video: u64,
     /// Nanoseconds each engine has worked for it.
     pub engines: Vec<(String, u64)>,
 }
@@ -101,18 +103,20 @@ pub(super) fn drm(raw: &[u8]) -> Option<Drm> {
     let text = std::str::from_utf8(raw).ok()?;
     let mut out = Drm::default();
     let mut client = None;
-    let (mut total, mut shared, mut plain, mut has_total) = (0, 0, 0, false);
+    // In the system's memory and on the card: all, open to others too, and as
+    // an older kernel tells it.
+    let (mut total, mut open, mut plain, mut has_total) = ([0; 2], [0; 2], [0; 2], false);
     for line in text.lines() {
         let Some((key, value)) = line.split_once(':') else { continue };
         let value = value.trim();
         match key {
             "drm-client-id" => client = value.parse().ok(),
-            "drm-total-gtt" | "drm-total-vram" | "drm-total-system0" | "drm-total-local0" => {
-                has_total = true;
-                total += size(value);
-            }
-            "drm-shared-gtt" | "drm-shared-vram" | "drm-shared-system0" | "drm-shared-local0" => shared += size(value),
-            "drm-memory-gtt" | "drm-memory-vram" => plain += size(value),
+            "drm-total-gtt" | "drm-total-system0" => (has_total, total[0]) = (true, total[0] + size(value)),
+            "drm-total-vram" | "drm-total-local0" => (has_total, total[1]) = (true, total[1] + size(value)),
+            "drm-shared-gtt" | "drm-shared-system0" => open[0] += size(value),
+            "drm-shared-vram" | "drm-shared-local0" => open[1] += size(value),
+            "drm-memory-gtt" => plain[0] += size(value),
+            "drm-memory-vram" => plain[1] += size(value),
             _ => {
                 if let Some(engine) = key.strip_prefix("drm-engine-")
                     && !engine.starts_with("capacity")
@@ -123,7 +127,8 @@ pub(super) fn drm(raw: &[u8]) -> Option<Drm> {
         }
     }
     out.client = client?;
-    out.memory = if has_total { total.saturating_sub(shared) } else { plain };
+    let own = |i: usize| if has_total { total[i].saturating_sub(open[i]) } else { plain[i] };
+    (out.shared, out.video) = (own(0), own(1));
     Some(out)
 }
 
@@ -300,7 +305,7 @@ mod tests {
     fn a_card_s_client_counts_only_what_is_its_own() {
         let raw = b"pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t42\ndrm-total-vram:\t10 MiB\ndrm-shared-vram:\t2 MiB\ndrm-total-gtt:\t1024 KiB\ndrm-memory-vram:\t10240 KiB\ndrm-engine-gfx:\t500 ns\ndrm-engine-capacity-gfx:\t1\n";
         let d = drm(raw).unwrap();
-        assert_eq!((d.client, d.memory), (42, 9 << 20));
+        assert_eq!((d.client, d.shared, d.video), (42, 1 << 20, 8 << 20));
         assert_eq!(d.engines, [("gfx".to_string(), 500)]);
         assert_eq!(drm(b"pos:\t0\n"), None);
     }

@@ -76,6 +76,8 @@ const TITLE_X: f32 = 103.0;
 const ACTIONS_X: f32 = 209.0;
 const TABS_GAP: f32 = 12.0;
 const SEARCH_W: f32 = 175.0;
+/// The window opens on numbers this old at most, or on none.
+const STALE: Duration = Duration::from_secs(5);
 
 /// Already up, maybe buried or on another desktop: bring it to the desktop
 /// being looked at, focus it and put it on top, in one dispatch so the three
@@ -173,8 +175,8 @@ enum Message {
     /// A reading of the sampler of this epoch.
     Sample(u64, Arc<Sample>),
     Icons(icons::Found),
-    /// Who keeps the machine awake.
-    Awake(HashSet<u32>),
+    /// Who keeps the machine awake. None: it could not be told.
+    Awake(Option<HashSet<u32>>),
     WarmEnd(u64),
     Focus(window::Id, bool),
     Resized(window::Id, Size),
@@ -223,6 +225,8 @@ enum Message {
 struct App {
     core: Core,
     look: Look,
+    /// The capsules', from settings.json: read when the theme is.
+    material: glass::Material,
     lights: lights::State,
     table: Table,
     list: virtual_list::State,
@@ -234,6 +238,10 @@ struct App {
     /// Bumped on each start and stop of the sampler: a late reading from an
     /// earlier one is dropped.
     epoch: u64,
+    /// When the last reading came.
+    read_at: Option<Instant>,
+    /// Asked who keeps the machine awake, and not answered yet.
+    awake_asked: bool,
     win: Option<window::Id>,
     size: Size,
     scale: f32,
@@ -245,8 +253,9 @@ struct App {
     menu: Option<Option<Scope>>,
     dialog: Option<Dialog>,
     hover: Option<foot::Hover>,
+    /// The keys go to the search.
     searching: bool,
-    /// Where each app asked to quit started, and when it was asked.
+    /// Where each app asked to quit started, and when it was first asked.
     asked: HashMap<Id, Instant>,
     search_id: widget::Id,
     list_id: widget::Id,
@@ -272,6 +281,7 @@ impl cosmic::Application for App {
         let mut app = App {
             core,
             look: look_of(&lume_ui::theme::current()),
+            material: glass::Material::current(),
             lights: lights::State::default(),
             table: Table::default(),
             list: virtual_list::State::new(24),
@@ -280,6 +290,8 @@ impl cosmic::Application for App {
             drawn: foot::Drawn::default(),
             sampler: None,
             epoch: 0,
+            read_at: None,
+            awake_asked: false,
             win: None,
             size: SIZE,
             scale: 1.0,
@@ -386,14 +398,17 @@ impl cosmic::Application for App {
                 Verb::Quit => return iced::exit(),
                 Verb::Ping | Verb::Status => {}
             },
-            Message::Look(palette) => self.look = look_of(&palette),
+            Message::Look(palette) => self.dress(&palette),
             Message::Sample(epoch, sample) => {
                 if epoch == self.epoch {
                     return self.sampled(sample);
                 }
             }
             Message::Icons(found) => self.icons.put(found),
-            Message::Awake(pids) => self.table.set_awake(pids),
+            Message::Awake(pids) => {
+                self.awake_asked = false;
+                self.table.set_awake(pids.unwrap_or_default());
+            }
             Message::WarmEnd(generation) => {
                 if generation == self.warm_gen && self.win.is_none() {
                     self.stop_sampler();
@@ -442,7 +457,7 @@ impl cosmic::Application for App {
                 self.seen = seen;
                 if seen {
                     // The theme is not watched meanwhile.
-                    self.look = look_of(&lume_ui::theme::current());
+                    self.dress(&lume_ui::theme::current());
                 }
                 self.hover = None;
                 if let Some(sampler) = &self.sampler {
@@ -450,7 +465,7 @@ impl cosmic::Application for App {
                 }
             }
             Message::Tab(tab) => return self.set_tab(tab),
-            Message::TabBy(by) => return self.set_tab(self.table.tab.next(by)),
+            Message::TabBy(by) => return Task::batch([self.leave_search(), self.set_tab(self.table.tab.next(by))]),
             Message::Menu(open) => self.menu = (open && self.table.tab != Tab::Network).then_some(None),
             Message::MenuLit(lit) => {
                 if self.menu.is_some() {
@@ -482,19 +497,22 @@ impl cosmic::Application for App {
                 self.table.toggle(&key);
             }
             Message::Step(by) => {
-                if self.dialog.is_none() && self.menu.is_none() && self.table.step(by).is_some() {
+                if self.is_table_on_top() && self.table.step(by).is_some() {
                     return Task::batch([self.leave_search(), self.reveal()]);
                 }
             }
             Message::Unfold(open) => {
                 let row = self.table.selected_row().map(|i| &self.table.rows[i]);
-                if self.dialog.is_none()
+                if self.is_table_on_top()
                     && let Some(key) = row.filter(|r| r.open == Some(!open)).map(|r| r.key.clone())
                 {
                     self.table.toggle(&key);
                 }
             }
             Message::Details(key) => {
+                if !self.is_table_on_top() {
+                    return Task::none();
+                }
                 if key.is_some() {
                     self.table.selected = key;
                 }
@@ -504,7 +522,7 @@ impl cosmic::Application for App {
                 return self.leave_search();
             }
             Message::AskQuit => {
-                if self.dialog.is_none()
+                if self.is_table_on_top()
                     && let Some(target) = self.table.target().filter(|t| t.guard.is_free())
                 {
                     let again = self.is_deaf(&target);
@@ -541,6 +559,8 @@ impl cosmic::Application for App {
             Message::Enter => match self.dialog {
                 Some(Dialog::Quit { .. }) => return self.update(Message::Quit(false)),
                 Some(_) => return self.update(Message::CloseDialog),
+                // In the search it is the end of a word, not a row's.
+                None if self.searching => {}
                 None => return self.update(Message::Details(None)),
             },
             Message::Escape => {
@@ -556,13 +576,18 @@ impl cosmic::Application for App {
                 self.table.set_query(query);
                 return self.to_top();
             }
-            Message::FocusSearch => return widget::text_input::focus(self.search_id.clone()),
+            Message::FocusSearch => {
+                if self.win.is_some() && self.dialog.is_none() {
+                    self.menu = None;
+                    return self.focus_search();
+                }
+            }
             Message::SearchFocus(on) => self.searching = on,
             Message::Type(text) => {
-                if self.win.is_some() && self.dialog.is_none() && self.menu.is_none() {
+                if self.win.is_some() && self.is_table_on_top() {
                     let query = format!("{}{text}", self.table.query);
                     self.table.set_query(query);
-                    return Task::batch([widget::text_input::focus(self.search_id.clone()), self.to_top()]);
+                    return Task::batch([self.focus_search(), self.to_top()]);
                 }
             }
             Message::Moment(at) => self.hover = at.map(|(p, t)| foot::Hover::Moment(p, t)),
@@ -600,7 +625,7 @@ impl App {
     /// menu's `⌄`.
     fn strip(&self) -> Element<'_, Message> {
         let look = &self.look;
-        let glass = glass::Look::new(look.dark, glass::Material::current());
+        let glass = glass::Look::new(look.dark, self.material);
         let lights = container(lights::view(self.lights, look.dark, Message::Lights))
             .width(TITLE_X)
             .padding(Padding { left: lights::LEFT, ..Padding::ZERO });
@@ -691,7 +716,6 @@ impl App {
             .on_input(Message::Search)
             .on_focus(Message::SearchFocus(true))
             .on_unfocus(Message::SearchFocus(false))
-            .on_tab(Message::TabBy(1))
             .size(12.5)
             .font(cosmic::font::default())
             .style(cosmic::style::TextInput::Custom {
@@ -749,7 +773,10 @@ impl App {
         self.seen = true;
         self.lights = lights::State::default();
         link::SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.look = look_of(&lume_ui::theme::current());
+        self.dress(&lume_ui::theme::current());
+        if self.sampler.is_none() && self.read_at.is_none_or(|at| at.elapsed() > STALE) {
+            self.forget();
+        }
         // A warm hold's sampler stays on: the window opens on its numbers.
         self.warm_gen = self.warm_gen.wrapping_add(1);
 
@@ -780,7 +807,26 @@ impl App {
         self.asked.clear();
         self.table.selected = None;
         self.table.set_query(String::new());
+        self.forget();
         window::close(id)
+    }
+
+    /// The numbers and the graphs of a time that is over.
+    fn forget(&mut self) {
+        self.read_at = None;
+        self.table.clear();
+        self.history = foot::History::default();
+        self.drawn = foot::Drawn::default();
+    }
+
+    fn dress(&mut self, palette: &Palette) {
+        self.look = look_of(palette);
+        self.material = glass::Material::current();
+    }
+
+    /// Neither a dialog nor the menu is over it: its keys are its own.
+    fn is_table_on_top(&self) -> bool {
+        self.dialog.is_none() && self.menu.is_none()
     }
 
     /// Two readings while hidden: the window then opens on numbers read now,
@@ -816,6 +862,7 @@ impl App {
     }
 
     fn sampled(&mut self, sample: Arc<Sample>) -> Task<Message> {
+        self.read_at = Some(Instant::now());
         self.history.push(&sample.system);
         let missing = self.icons.missing(&sample);
         let hold = self.dialog.is_some() || self.menu.is_some();
@@ -831,15 +878,10 @@ impl App {
                 Message::Icons(tokio::task::spawn_blocking(move || icons::find(missing)).await.unwrap_or_default())
             }));
         }
-        if self.table.tab == Tab::Energy && self.win.is_some() && self.seen {
+        if self.table.tab == Tab::Energy && self.win.is_some() && self.seen && !std::mem::replace(&mut self.awake_asked, true) {
             tasks.push(cosmic::task::future(async {
-                match proctable::sleep_blockers().await {
-                    Ok(pids) => Message::Awake(pids),
-                    Err(err) => {
-                        log::debug!("lume-monitor: inhibitors: {err}");
-                        Message::Noop
-                    }
-                }
+                let pids = proctable::sleep_blockers().await;
+                Message::Awake(pids.inspect_err(|err| log::debug!("lume-monitor: inhibitors: {err}")).ok())
             }));
         }
         Task::batch(tasks)
@@ -850,7 +892,7 @@ impl App {
         let Some(sampler) = &self.sampler else { return };
         let mut look = self.table.tab.look();
         if matches!(self.dialog, Some(Dialog::Details(_))) {
-            (look.memory, look.disk) = (true, true);
+            (look.memory, look.disk, look.gpu) = (true, true, true);
         }
         sampler.look(look);
     }
@@ -871,12 +913,16 @@ impl App {
         scrollable::scroll_to(self.list_id.clone(), AbsoluteOffset { x: None, y: Some(0.0) })
     }
 
+    /// The field tells of a press on it, not of a focus it is given.
+    fn focus_search(&mut self) -> Task<Message> {
+        self.searching = true;
+        widget::text_input::focus(self.search_id.clone())
+    }
+
     /// The keys go to the table, or to the dialog that opens. A letter goes
     /// back to the search.
     fn leave_search(&mut self) -> Task<Message> {
-        if !std::mem::take(&mut self.searching) {
-            return Task::none();
-        }
+        self.searching = false;
         iced::runtime::task::widget(iced::advanced::widget::operation::focusable::unfocus())
     }
 
@@ -900,13 +946,15 @@ impl App {
 
     fn quit(&mut self, target: Target, force: bool, again: bool) -> Task<Message> {
         // This app is resident: its quit is its window's close.
-        if target.pids.contains(&std::process::id()) {
+        if target.ids.iter().any(|id| id.pid == std::process::id()) {
             return self.hide();
         }
         let now = Instant::now();
         self.asked.retain(|_, at| at.elapsed() < Duration::from_secs(600));
-        self.asked.extend(target.roots.iter().map(|id| (*id, now)));
-        let Target { key, name, pids, roots, .. } = target;
+        for id in &target.roots {
+            self.asked.entry(*id).or_insert(now);
+        }
+        let Target { key, name, ids, roots, .. } = target;
         let what = match key {
             Key::App(_) => What::App(roots),
             Key::Process(id) => What::Process(id),
@@ -915,7 +963,7 @@ impl App {
         cosmic::task::future(async move {
             // An app closes by its windows, so it can ask about unsaved work;
             // one that did not is told to end.
-            if !force && !again && close_windows(&pids).await {
+            if !force && !again && close_windows(&ids).await {
                 return Message::Quitted(name, Ok(()));
             }
             Message::Quitted(name, proctable::quit(what, force).await)
@@ -924,7 +972,7 @@ impl App {
 }
 
 /// Asks the windows of these processes to close: false when there are none.
-async fn close_windows(pids: &[u32]) -> bool {
+async fn close_windows(ids: &[Id]) -> bool {
     let windows = match procmon::read_windows().await {
         Ok(windows) => windows,
         Err(err) => {
@@ -933,7 +981,12 @@ async fn close_windows(pids: &[u32]) -> bool {
         }
     };
     let mut any = false;
-    for w in windows.iter().filter(|w| u32::try_from(w.pid).is_ok_and(|pid| pids.contains(&pid))) {
+    for w in &windows {
+        // Checked after the windows were read: a pid that is still the
+        // process of the table was it then, and the window is its own.
+        if !owner(w.pid.into(), ids).is_some_and(Id::is_running) {
+            continue;
+        }
         any = true;
         if procmon::default_dry_run() {
             log::warn!("dry run: window {} not closed", w.address);
@@ -942,6 +995,10 @@ async fn close_windows(pids: &[u32]) -> bool {
         }
     }
     any
+}
+
+fn owner(pid: i64, ids: &[Id]) -> Option<Id> {
+    ids.iter().copied().find(|id| i64::from(id.pid) == pid)
 }
 
 fn look_of(palette: &Palette) -> Look {

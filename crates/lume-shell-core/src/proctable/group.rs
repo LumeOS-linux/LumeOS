@@ -29,7 +29,9 @@ pub(super) struct Forest {
 const COMPOSITORS: [&str; 2] = ["lume-comp", "Hyprland"];
 const STARTERS: [&str; 2] = ["start-hyprland", "lume-session-co"];
 
-pub(super) fn plant(nodes: &[Node<'_>]) -> Forest {
+/// `hyprland`: this runs in a session of Hyprland's, which is then the
+/// session's compositor whatever else runs (scripts/procmon.py `group_all`).
+pub(super) fn plant(nodes: &[Node<'_>], hyprland: bool) -> Forest {
     let by_pid: HashMap<u32, &Node<'_>> = nodes.iter().map(|n| (n.id.pid, n)).collect();
     let mut out = Forest::default();
     out.launchers.extend([1, 2]);
@@ -49,7 +51,7 @@ pub(super) fn plant(nodes: &[Node<'_>]) -> Forest {
     out.compositor = nodes
         .iter()
         .filter(|n| n.mine && COMPOSITORS.contains(&n.comm) && !nested(n))
-        .min_by_key(|n| n.id.start)
+        .min_by_key(|n| ((n.comm == "Hyprland") != hyprland, n.id.start))
         .map(|n| n.id.pid);
     out.launchers.extend(out.compositor);
     out.launchers
@@ -118,7 +120,7 @@ mod tests {
             node(51, 50, "foot"),
             Node { kernel: true, ..node(3, 2, "kworker") },
         ];
-        let f = plant(&nodes);
+        let f = plant(&nodes, false);
         assert_eq!(f.compositor, Some(12));
         let root = |pid: u32| f.root.get(&pid).copied();
         assert_eq!([20, 21, 22].map(root), [Some(20); 3]);
@@ -131,8 +133,17 @@ mod tests {
     }
 
     #[test]
+    fn the_session_s_compositor_is_the_one_it_says() {
+        let nodes = [node(1, 0, "systemd"), node(12, 1, "lume-comp"), node(13, 1, "Hyprland"), node(14, 1, "Hyprland")];
+        assert_eq!(plant(&nodes, false).compositor, Some(12));
+        assert_eq!(plant(&nodes, true).compositor, Some(13));
+        assert_eq!(plant(&nodes[..2], true).compositor, Some(12));
+        assert_eq!(plant(&nodes[2..], false).compositor, Some(13));
+    }
+
+    #[test]
     fn a_knot_of_parents_ends() {
-        let f = plant(&[node(20, 21, "a"), node(21, 20, "b")]);
+        let f = plant(&[node(20, 21, "a"), node(21, 20, "b")], false);
         assert_eq!(f.root[&20], f.root[&21]);
     }
 }

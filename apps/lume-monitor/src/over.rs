@@ -126,7 +126,7 @@ pub fn dialog<'a, M: Clone + 'static>(dialog: &'a Dialog, icons: &Icons, look: &
             space(&mut items, 10.0);
             items.push(title(format!("Quit “{}”?", target.name)).into());
             space(&mut items, 5.0);
-            let many = target.pids.len();
+            let many = target.ids.len();
             let words = match (*again, many) {
                 (true, _) => "It was asked to quit and is still running. Force Quit ends it now; unsaved changes are lost.".into(),
                 (false, 0 | 1) => "Unsaved changes may be lost if you force it to quit.".into(),
@@ -151,7 +151,7 @@ pub fn dialog<'a, M: Clone + 'static>(dialog: &'a Dialog, icons: &Icons, look: &
             let mut list = vec![
                 ("Process ID", if target.pid == 0 { fmt::NONE.into() } else { target.pid.to_string() }, None),
                 ("User", target.user.to_string(), None),
-                ("% CPU", fmt::tenth(u.cpu), None),
+                ("% CPU", fmt::or_none(u.cpu, fmt::tenth), None),
                 ("CPU Time", fmt::time(u.cpu_time), None),
                 ("Memory", fmt::or_none(u.memory, fmt::bytes), None),
                 ("Swap", fmt::or_none(u.swap, fmt::bytes), None),
