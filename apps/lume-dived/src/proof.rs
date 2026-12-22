@@ -91,6 +91,21 @@ impl Act {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self { id: NEXT.fetch_add(1, Ordering::Relaxed), kind, what, fate, why: None, target: None }
     }
+
+    /// What it was, as the last thing before the request broke off, and whether that is certain.
+    fn told(&self) -> (String, bool) {
+        let known = !matches!(self.fate, None | Some(Fate::Unknown));
+        match (self.kind, self.fate) {
+            (Kind::TypeAndEnter, _) if known => ("Antes disso, digitei o texto e apertei Enter.".into(), true),
+            (Kind::TypeAndEnter, _) => ("Talvez o texto já tenha ido.".into(), false),
+            (Kind::Type, _) if known => ("Antes disso, escrevi o texto.".into(), true),
+            (Kind::Type, _) => ("Antes disso, escrevi o texto, ou só parte dele.".into(), false),
+            (Kind::Steps, _) if !known => (SOME.into(), false),
+            (_, Some(Fate::Seen)) => (format!("A última coisa que fiz foi {}.", self.what), true),
+            (_, Some(Fate::Ran)) => (format!("A última coisa que fiz foi {}, mas não vi o efeito.", self.what), false),
+            _ => (perhaps(&self.what), false),
+        }
+    }
 }
 
 /// A name as the page wrote it, in quotes it cannot close, on one line and cut short: it cannot look
@@ -112,6 +127,8 @@ pub fn of_the_page(name: &str) -> String {
     }
     format!("\"{name}\"")
 }
+
+const SOME: &str = "Talvez parte do pedido já tenha sido feita.";
 
 /// "clicar em x" as something that may have been done.
 fn perhaps(what: &str) -> String {
@@ -167,29 +184,23 @@ impl Proof {
 
     /// The same without how to go on, and whether it is certain. `None` when nothing went out.
     pub fn what_went(&self, sent: u64) -> Option<(String, bool)> {
-        const SOME: &str = "Talvez parte do pedido já tenha sido feita.";
         let out = |act: &&Act| match act.fate {
             Some(Fate::Nothing | Fate::Refused) => false,
             // Still on its way, or it never left.
             None => sent != self.sent_before,
             Some(_) => true,
         };
-        let last = |wanted: fn(Kind) -> bool| self.acts.iter().rfind(|act| wanted(act.kind) && out(act));
-        let Some(act) = last(|kind| matches!(kind, Kind::Type | Kind::TypeAndEnter)).or_else(|| last(Kind::presses)) else {
+        let last = |wanted: fn(Kind) -> bool| self.acts.iter().rposition(|act| wanted(act.kind) && out(&act));
+        let (text, press) = (last(|kind| matches!(kind, Kind::Type | Kind::TypeAndEnter)), last(Kind::presses));
+        // A click on Send, or an Enter of its own, comes after the text.
+        let after = press.filter(|press| text.is_none_or(|text| *press > text));
+        let said: Vec<(String, bool)> = [text, after].into_iter().flatten().map(|at| self.acts[at].told()).collect();
+        if said.is_empty() {
             let looks_only = self.acts.iter().any(|act| out(&act)) && self.acts.iter().filter(out).all(|act| matches!(act.kind, Kind::Hover | Kind::Scroll));
             return if sent == self.sent_at_first || looks_only { None } else { Some((SOME.into(), false)) };
-        };
-        let known = !matches!(act.fate, None | Some(Fate::Unknown));
-        Some(match (act.kind, act.fate) {
-            (Kind::TypeAndEnter, _) if known => ("Antes disso, digitei o texto e apertei Enter.".into(), true),
-            (Kind::TypeAndEnter, _) => ("Talvez o texto já tenha ido.".into(), false),
-            (Kind::Type, _) if known => ("Antes disso, escrevi o texto.".into(), true),
-            (Kind::Type, _) => ("Antes disso, escrevi o texto, ou só parte dele.".into(), false),
-            (Kind::Steps, _) if !known => (SOME.into(), false),
-            (_, Some(Fate::Seen)) => (format!("A última coisa que fiz foi {}.", act.what), true),
-            (_, Some(Fate::Ran)) => (format!("A última coisa que fiz foi {}, mas não vi o efeito.", act.what), false),
-            _ => (perhaps(&act.what), false),
-        })
+        }
+        let sure = said.iter().all(|(_, sure)| *sure);
+        Some((said.into_iter().map(|(said, _)| said).collect::<Vec<_>>().join(" "), sure))
     }
 
     /// The result of the action reached whoever asked for it.
@@ -655,6 +666,16 @@ mod tests {
             (Kind::Steps, None, 3, "A última coisa que fiz foi x. Para"),
         ] {
             assert!(after(kind, fate, sent).starts_with(says), "{kind:?} {fate:?} {sent}: {}", after(kind, fate, sent));
+        }
+        // a press after the text is told too, and the least certain of the two counts
+        for (first, second, says) in [
+            ((Kind::Type, Fate::Ran), (Kind::Click, Fate::Seen), "Antes disso, escrevi o texto. A última coisa que fiz foi x. Para continuar, peça só"),
+            ((Kind::Type, Fate::Ran), (Kind::Key, Fate::Ran), "Antes disso, escrevi o texto. A última coisa que fiz foi x, mas não vi o efeito. Para continuar, confira"),
+            ((Kind::Type, Fate::Unknown), (Kind::Click, Fate::Seen), "Antes disso, escrevi o texto, ou só parte dele. A última coisa que fiz foi x. Para continuar, confira"),
+            ((Kind::Click, Fate::Ran), (Kind::Type, Fate::Ran), "Antes disso, escrevi o texto. Para continuar, peça só"),
+        ] {
+            let told = of(&[(first.0, Some(first.1)), (second.0, Some(second.1))]).how_to_go_on(5);
+            assert!(told.starts_with(says), "{first:?} {second:?}: {told}");
         }
         // nothing went out, or only looks
         const AGAIN: &str = "Para continuar, peça de novo na janela certa.";
