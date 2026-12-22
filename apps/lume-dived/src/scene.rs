@@ -905,6 +905,28 @@ impl SceneClient {
             (visible.x + dx, visible.y + dy),
             (visible.x + visible.w - dx, visible.y + visible.h - dy),
         ];
+        // DIAGNOSTIC, never to be merged: the app's answers about one point, over time.
+        let (sx, sy) = mapping.to_surface((cx, cy), hit_scale);
+        let watched = Instant::now();
+        let mut line: Vec<Value> = Vec::new();
+        let mut last = String::new();
+        while watched.elapsed() < Duration::from_millis(600) {
+            let asked = watched.elapsed().as_micros() as u64;
+            let found = object_at(&conn, frame, sx, sy).await;
+            let (what, role) = match &found {
+                None => ("nothing".to_string(), 0),
+                Some(o) => {
+                    let mine = belongs_to(&conn, o, &element.obj).await;
+                    (format!("{}{}", if mine { "TARGET " } else { "" }, o.path), read_role(&conn, o).await.unwrap_or(0))
+                }
+            };
+            if what != last {
+                line.push(json!({ "us": asked, "answer": what, "role": role }));
+                last = what;
+            }
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        crate::trace::emit("diag.hits", json!({ "target": element.obj.path, "point": [sx, sy], "answers": line }));
         let mut covered_by = None;
         let mut answered = false;
         for point in candidates {
