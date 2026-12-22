@@ -68,6 +68,7 @@ impl Drawn {
     fn new(set: &Set, p: &Palette, enabled: bool) -> Drawn {
         let (t, c) = (&set.segmented, &p.control);
         let shown = |c: Color| if enabled { c } else { Color { a: c.a * set.control.dimmed, ..c } };
+        let written = |c: Color| if enabled { c } else { p.off(c, set.control.dimmed) };
         let ink = |a: f32| Color { a, ..p.fg };
         let (track, thumb, edge, shadows) = if set.nevoa() {
             (c.fill_2, [c.top, c.base], Color::TRANSPARENT, button::shadows(set, p))
@@ -81,8 +82,8 @@ impl Drawn {
             thumb: thumb.map(shown),
             edge: shown(edge),
             shadows: if enabled { shadows } else { Default::default() },
-            ink: shown(p.fg),
-            faint: shown(p.fg_subtle),
+            ink: written(p.fg),
+            faint: written(p.fg_subtle),
         }
     }
 }
@@ -129,8 +130,7 @@ impl<'a, M: Clone + 'static> Segmented<'a, M> {
                     s.border_color = d.edge;
                 }
                 if focused {
-                    s.outline_width = set.control.focus_w;
-                    s.outline_color = p.accent;
+                    button::ring(&mut s, set, &p);
                 }
                 s
             };

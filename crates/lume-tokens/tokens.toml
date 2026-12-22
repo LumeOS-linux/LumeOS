@@ -308,7 +308,8 @@ contact_blur = 6.0
 # The keyboard's focus: a ring of the accent this wide, this far out.
 focus_w = 2.5
 focus_gap = 2.0
-# What is off, of its own opacity: a button; any other control.
+# What is off, as one with all that is on it (`Palette::off`), of its own
+# opacity: a button; any other control.
 disabled = 0.4
 dimmed = 0.45
 
@@ -675,13 +676,16 @@ accent_top = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
 accent_hover = { dark = { accent = 1.06 }, light = { accent = 1.06 } }
 accent_pressed = { dark = { accent = 0.89285713 }, light = { accent = 0.89285713 } }
 # The same top and hover on `palette.accent` itself, as drawn for it.
-own_top = { dark = "#4DA7F5", light = "#4DA7F5" }
-own_hover = { dark = "#52B1FF", light = "#52B1FF" }
+own_top = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
+own_hover = { dark = { accent = 1.06 }, light = { accent = 1.06 } }
 # A slider's knob, top and bottom.
 knob_top = { dark = "white", light = "white" }
 knob_base = { dark = "white", light = "white" }
 # The hairline around what is typed in or dragged.
 line = { dark = { color = "white", alpha = 0.10 }, light = { color = "black", alpha = 0.10 } }
+# The hairline around a button that is off, on a page or in a dialog: without
+# its shadow the plate would be lost there.
+off_line = { dark = { color = "white", alpha = 0.0 }, light = { color = "black", alpha = 0.0 } }
 # What is written on the accent, if it reads there; else white or the dark ink.
 on_accent = { dark = "white", light = "white" }
 # The button of what cannot be undone, whole in its red (the owner's, 22/12):
@@ -693,6 +697,8 @@ on_danger_solid = { dark = "danger", light = "danger" }
 # The soft plates, whose label has the colour itself: chosen, what stops or
 # warns without destroying anything, good.
 chosen = { dark = { accent = 1.0, alpha = 0.22 }, light = { accent = 1.0, alpha = 0.10 } }
+# The line around the chosen one.
+chosen_line = { dark = { accent = 1.0, alpha = 0.0 }, light = { accent = 1.0, alpha = 0.0 } }
 danger_soft = { dark = "button", light = "button" }
 success_soft = { dark = "button", light = "button" }
 
@@ -793,6 +799,8 @@ mini_size = { w = 30.4, h = 17.6 }
 mini_knob = { w = 12.8, h = 12.8 }
 mini_knob_off = { w = 9.6, h = 9.6 }
 edge_w = 1.5
+# Held, it stays a circle.
+press_stretch = 0.0
 
 # Filled in the ink, not in the accent.
 [nevoa.slider]
@@ -807,7 +815,8 @@ height = 30.0
 pad = [0.0, 0.0]
 button = 30.0
 button_radius = 12.0
-value_min_w = 52.0
+# 52 with its insets.
+value_min_w = 44.0
 value_pad_x = 4.0
 gap = 0.0
 off = 0.35
@@ -860,8 +869,10 @@ own_top = { dark = "#B8BDFF", light = "#5159C8" }
 own_hover = { dark = "#B8BDFF", light = "#5159C8" }
 knob_base = { dark = "#ECEDF0", light = "#ECEDF0" }
 line = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.13 } }
+off_line = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.13 } }
 on_accent = { dark = "#14163A", light = "white" }
 chosen = { dark = { accent = 1.0, alpha = 0.17 }, light = { accent = 1.0, alpha = 0.13 } }
+chosen_line = { dark = { accent = 1.0, alpha = 0.40 }, light = { accent = 1.0, alpha = 0.40 } }
 danger_solid = { dark = "#A8201A", light = "#A8201A" }
 danger_hover = { dark = "#B92C25", light = "#B92C25" }
 danger_pressed = { dark = "#A8201A", light = "#A8201A" }

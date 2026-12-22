@@ -26,7 +26,7 @@ const AGREED: &str = "popup_glass";
 
 /// Who keeps the value built in of a token that the rest of the screen
 /// follows. lume-ui's `tests/followed.rs` checks both lists against the code.
-const EXCEPT: [(&str, &[&str]); 4] = [
+const EXCEPT: [(&str, &[&str]); 5] = [
     (
         "in the popups of the glass material, which have their own",
         &[
@@ -38,12 +38,19 @@ const EXCEPT: [(&str, &[&str]); 4] = [
             "palette.card.row_hover", "palette.card.row_pressed", "palette.frame.line", "palette.frame.rim",
             "palette.control.top", "palette.control.base", "palette.control.hover", "palette.control.pressed",
             "palette.control.fill", "palette.control.fill_2", "palette.control.ink_3",
-            "palette.control.danger_solid", "palette.control.danger_hover", "palette.control.danger_pressed",
             "palette.control.danger_soft", "palette.control.success_soft",
         ],
     ),
     ("in Settings", &["palette.fg"]),
     ("in Settings, the Calculator and the Editor", &["palette.fg_subtle"]),
+    // It has `lume_ui::segmented`, of before `shell::segmented`.
+    (
+        "in the Terminal",
+        &[
+            "segmented.height", "segmented.inset", "segmented.item_pad_x", "segmented.track", "segmented.thumb_dark",
+            "segmented.thumb_edge", "segmented.thumb_shadow", "segmented.thumb_shadow_y", "segmented.thumb_shadow_blur",
+        ],
+    ),
     // lume-cosmic-theme writes theirs, and lume-comp is told on a change of
     // settings.json.
     ("in the apps of COSMIC, GTK and Qt and on the windows' borders", &["palette.accent"]),

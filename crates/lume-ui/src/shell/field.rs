@@ -42,6 +42,7 @@ pub fn field<'a, M: Clone + 'static>(input: TextInput<'a, M>, error: bool, p: Pa
 fn look(set: &Set, p: &Palette, state: State) -> Appearance {
     let (t, c) = (&set.field, &p.control);
     let shown = |c: Color| if state == State::Off { Color { a: c.a * set.control.dimmed, ..c } } else { c };
+    let written = |c: Color| if state == State::Off { p.off(c, set.control.dimmed) } else { c };
     let (border_width, border_color) = match state {
         State::Rest | State::Off => (t.edge_w, shown(c.line)),
         State::Focused => (t.focus_w, p.accent),
@@ -54,10 +55,10 @@ fn look(set: &Set, p: &Palette, state: State) -> Appearance {
         border_width,
         border_color,
         label_color: shown(p.fg),
-        placeholder_color: shown(p.fg_subtle),
+        placeholder_color: written(p.fg_subtle),
         selected_text_color: c.on_accent,
-        icon_color: Some(shown(p.fg)),
-        text_color: Some(shown(p.fg)),
+        icon_color: Some(written(p.fg)),
+        text_color: Some(written(p.fg)),
         selected_fill: p.accent,
     }
 }

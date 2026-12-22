@@ -224,6 +224,8 @@ pub struct ControlColors {
     pub knob_top: Color,
     pub knob_base: Color,
     pub line: Color,
+    /// Around a button that is off, on a page.
+    pub off_line: Color,
     /// What is written on the accent.
     pub on_accent: Color,
     /// The button of what cannot be undone: at rest, under the pointer,
@@ -234,6 +236,7 @@ pub struct ControlColors {
     pub on_danger_solid: Color,
     /// The soft plates: chosen, what stops or warns, good news.
     pub chosen: Color,
+    pub chosen_line: Color,
     pub danger_soft: Color,
     pub success_soft: Color,
 }
@@ -394,8 +397,10 @@ impl Palette {
                 knob_top: paint(values.control.knob_top),
                 knob_base: paint(values.control.knob_base),
                 line: paint(values.control.line),
+                off_line: paint(values.control.off_line),
                 on_accent: written_on(accent, paint(values.control.on_accent)),
                 chosen: paint(values.control.chosen),
+                chosen_line: paint(values.control.chosen_line),
                 danger_solid: paint(values.control.danger_solid),
                 danger_hover: paint(values.control.danger_hover),
                 danger_pressed: paint(values.control.danger_pressed),
@@ -1082,6 +1087,13 @@ impl Palette {
         self.glass.map_or(self.fg_subtle, |g| g.fg_on_bubble)
     }
 
+    /// `ink`, written or drawn on a plate that is off, where plate and ink
+    /// fade as one to `share` of their opacity: the colour the two give over
+    /// the card. Faded on its own, the ink would let the plate through too.
+    pub fn off(&self, ink: Color, share: f32) -> Color {
+        over(Color { a: 1.0, ..self.card.bg }, ink, ink.a * share)
+    }
+
     /// The accent as the colour of text: on the popups' material
     /// ([`PopupGlass::accent_text`]) its variant for the glass's tone, else
     /// the accent itself.
@@ -1131,6 +1143,9 @@ impl Palette {
         p.button = g.bubble.fill[1];
         p.button_hover = g.bubble.fill[0];
         p.button_pressed = g.bubble.fill[2];
+        // The red of what cannot be undone is the same over glass; a plain
+        // button there is the glass's.
+        let red = |c: Color, plain: Color, glass: Color| if c == plain { glass } else { c };
         p.control = ControlColors {
             top: p.button,
             base: p.button,
@@ -1139,9 +1154,9 @@ impl Palette {
             fill: g.hover,
             fill_2: g.pressed,
             ink_3: g.fg_subtle,
-            danger_solid: p.button,
-            danger_hover: p.button_hover,
-            danger_pressed: p.button_pressed,
+            danger_solid: red(self.control.danger_solid, self.button, p.button),
+            danger_hover: red(self.control.danger_hover, self.button_hover, p.button_hover),
+            danger_pressed: red(self.control.danger_pressed, self.button_pressed, p.button_pressed),
             danger_soft: p.button,
             success_soft: p.button,
             ..p.control

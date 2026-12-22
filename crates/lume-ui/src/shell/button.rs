@@ -12,7 +12,8 @@ use cosmic::widget::{self, icon};
 use lume_tokens::Set;
 
 use crate::palette::{Palette, shadow};
-use crate::relief::{Relief, relief};
+use crate::relief::Relief;
+use crate::shell::lift::Lift;
 use crate::text::{self, Style};
 use crate::tokens;
 
@@ -76,6 +77,8 @@ pub struct Look {
     pub pressed: [Color; 2],
     pub ink: Color,
     pub raised: bool,
+    /// Inside its edge.
+    pub line: Color,
 }
 
 impl Look {
@@ -89,30 +92,41 @@ impl Look {
             pressed: [plate; 2],
             ink,
             raised: false,
+            line: Color::TRANSPARENT,
+        };
+        let raised = |rest: [Color; 2], hover: Color, pressed: Color, ink: Color| Look {
+            rest,
+            hover: [hover; 2],
+            pressed: [pressed; 2],
+            ink,
+            raised: true,
+            line: Color::TRANSPARENT,
         };
         match kind {
-            Kind::Neutral => {
-                Look { rest: [c.top, c.base], hover: [c.hover; 2], pressed: [c.pressed; 2], ink: p.fg, raised: true }
-            }
-            Kind::Primary => Look {
-                rest: [c.accent_top, p.accent],
-                hover: [c.accent_hover; 2],
-                pressed: [c.accent_pressed; 2],
-                ink: c.on_accent,
-                raised: true,
-            },
-            Kind::Chosen => soft(c.chosen, p.accent),
-            Kind::Danger => Look {
-                rest: [c.danger_solid; 2],
-                hover: [c.danger_hover; 2],
-                pressed: [c.danger_pressed; 2],
-                ink: c.on_danger_solid,
-                raised: true,
-            },
+            Kind::Neutral => raised([c.top, c.base], c.hover, c.pressed, p.fg),
+            Kind::Primary => raised([c.accent_top, p.accent], c.accent_hover, c.accent_pressed, c.on_accent),
+            Kind::Chosen => Look { line: c.chosen_line, ..soft(c.chosen, p.accent) },
+            Kind::Danger => raised([c.danger_solid; 2], c.danger_hover, c.danger_pressed, c.on_danger_solid),
             Kind::Stop => soft(c.danger_soft, p.danger),
             Kind::Good => soft(c.success_soft, p.success),
         }
     }
+
+    /// The same when it is off: whole, at the token's share of its opacity.
+    fn off(self, set: &Set, p: &Palette) -> Look {
+        let share = set.control.disabled;
+        let faded = |c: Color| Color { a: c.a * share, ..c };
+        let rest = self.rest.map(faded);
+        Look { rest, hover: rest, pressed: rest, ink: p.off(self.ink, share), raised: false, line: faded(self.line) }
+    }
+}
+
+/// What is around a button that is off: a hairline on a page or in a dialog,
+/// nothing on glass.
+fn around_off(set: &Set, p: &Palette) -> Relief {
+    let line = p.control.off_line;
+    let wire = if p.glass.is_some() { Color::TRANSPARENT } else { Color { a: line.a * set.control.disabled, ..line } };
+    Relief { wire, shadows: Default::default(), ..lifted(set, p) }
 }
 
 /// `[top, base]` as a background: a flat one stays a plain colour.
@@ -143,6 +157,15 @@ pub(crate) fn lifted(set: &Set, p: &Palette) -> Relief {
     }
 }
 
+/// The ring of what has the keyboard's focus, a gap out of its edge.
+pub(crate) fn ring(s: &mut widget::button::Style, set: &Set, p: &Palette) {
+    // The border, unseen, is the gap.
+    s.border_width = set.control.focus_gap;
+    s.border_color = Color::TRANSPARENT;
+    s.outline_width = set.control.focus_w;
+    s.outline_color = p.accent;
+}
+
 /// A raised control's plate, from `top` to `base`, with its shadows.
 pub(crate) fn raised(set: &Set, p: &Palette, [top, base]: [Color; 2]) -> Relief {
     Relief { fill: [top, crate::palette::mix(top, base, 0.5), base], ..lifted(set, p) }
@@ -150,12 +173,12 @@ pub(crate) fn raised(set: &Set, p: &Palette, [top, base]: [Color; 2]) -> Relief 
 
 /// A button that says `label`.
 pub fn button<'a, M: Clone + 'static>(label: impl Into<Cow<'a, str>>, palette: Palette) -> Button<'a, M> {
-    Button { label: Some(label.into()), icon: None, kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, on_press: None, palette }
+    Button { label: Some(label.into()), icon: None, kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, on_press: None, palette }
 }
 
 /// A square one with an icon alone.
 pub fn icon_button<'a, M: Clone + 'static>(icon: icon::Handle, palette: Palette) -> Button<'a, M> {
-    Button { label: None, icon: Some(icon), kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, on_press: None, palette }
+    Button { label: None, icon: Some(icon), kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, on_press: None, palette }
 }
 
 /// See [`button`]. Without a message to send it is off.
@@ -166,6 +189,7 @@ pub struct Button<'a, M> {
     kind: Kind,
     size: Size,
     width: Length,
+    strong: bool,
     on_press: Option<M>,
     palette: Palette,
 }
@@ -196,6 +220,13 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
         self
     }
 
+    /// Its label heavier than the others', as a large one's always is.
+    #[must_use]
+    pub fn strong(mut self) -> Self {
+        self.strong = true;
+        self
+    }
+
     #[must_use]
     pub fn on_press(mut self, message: M) -> Self {
         self.on_press = Some(message);
@@ -212,17 +243,16 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
         let set = tokens::now();
         let (t, m, p) = (&set.control, self.size.measures(set), self.palette);
         let on = self.on_press.is_some();
-        // Off, the plate, the label and the icon fade as one.
-        let shown = move |c: Color| if on { c } else { Color { a: c.a * t.disabled, ..c } };
         let look = Look::new(self.kind, &p);
-        let ink = shown(look.ink);
+        let look = if on { look } else { look.off(set, &p) };
+        let ink = look.ink;
         let square = self.label.is_none();
         let mut content = widget::row::with_capacity(2).spacing(t.gap).align_y(Alignment::Center);
         if let Some(icon) = self.icon {
             content = content.push(widget::icon::icon(icon).size(text::px(t.icon).round() as u16));
         }
         if let Some(label) = self.label {
-            let strong = matches!(self.kind, Kind::Primary) || self.size == Size::Large;
+            let strong = self.strong || self.size == Size::Large;
             content = content.push(
                 text::styled(label, Style::Control, strong)
                     .size(Pixels(text::px(m.text)))
@@ -234,15 +264,15 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
         let content = if square { content.center_x(m.height) } else { content.center_x(self.width) };
         let style = move |plate_of: [Color; 2], focused: bool| {
             let mut s = widget::button::Style::new();
-            s.background = Some(plate(plate_of.map(shown)));
+            s.background = Some(plate(plate_of));
             s.border_radius = m.radius.into();
             s.text_color = Some(ink);
             s.icon_color = Some(ink);
             if focused {
-                // The border, unseen, is the gap before the ring.
-                s.border_width = t.focus_gap;
-                s.outline_width = t.focus_w;
-                s.outline_color = p.accent;
+                ring(&mut s, set, &p);
+            } else if look.line.a > 0.0 {
+                s.border_width = 1.0;
+                s.border_color = look.line;
             }
             s
         };
@@ -256,11 +286,12 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
                 pressed: Box::new(move |focused, _| style(look.pressed, focused)),
             })
             .on_press_maybe(self.on_press);
-        if look.raised && on {
-            relief(button, lifted(set, &p), m.radius).into()
-        } else {
-            button.into()
-        }
+        let around = match (on, look.raised) {
+            (true, true) => lifted(set, &p),
+            (true, false) => Relief { shadows: Default::default(), ..lifted(set, &p) },
+            (false, _) => around_off(set, &p),
+        };
+        Lift::new(button, around, m.radius).into()
     }
 }
 
@@ -317,6 +348,88 @@ mod tests {
                     assert!(c >= 4.5, "{kind:?} dark {dark}: {c:.2}");
                 }
             }
+        }
+    }
+
+    fn grounds() -> [(bool, Color); 2] {
+        [(true, Color::from_rgb8(0x1B, 0x1C, 0x20)), (false, Color::from_rgb8(0xF8, 0xF8, 0xF6))]
+    }
+
+    fn hex(c: Color) -> String {
+        let [r, g, b, a] = c.into_rgba8();
+        format!("{r:02X}{g:02X}{b:02X}/{:.2}", f32::from(a) / 255.0)
+    }
+
+    /// The values are written here by hand, from the approved drawing.
+    #[test]
+    fn in_nevoa_each_kind_is_the_drawing_s() {
+        let set = set("nevoa");
+        let want = [
+            (Kind::Neutral, true, ["FFFFFF/0.15", "FFFFFF/0.10", "FFFFFF/0.19", "FFFFFF/0.10", "F4F4F2/1.00"]),
+            (Kind::Neutral, false, ["FFFFFF/1.00", "F3F3F5/1.00", "FFFFFF/1.00", "F3F3F5/1.00", "1A1B1E/1.00"]),
+            (Kind::Primary, true, ["B8BDFF/1.00", "ABB1FF/1.00", "B8BDFF/1.00", "ABB1FF/1.00", "14163A/1.00"]),
+            (Kind::Primary, false, ["5159C8/1.00", "4149BE/1.00", "5159C8/1.00", "4149BE/1.00", "FFFFFF/1.00"]),
+            (Kind::Danger, true, ["A8201A/1.00", "A8201A/1.00", "B92C25/1.00", "A8201A/1.00", "FFFFFF/1.00"]),
+            (Kind::Danger, false, ["A8201A/1.00", "A8201A/1.00", "B92C25/1.00", "A8201A/1.00", "FFFFFF/1.00"]),
+        ];
+        for (kind, dark, want) in want {
+            let p = Palette::of(&set, dark, accent(&set, dark), 1.0, false);
+            let l = Look::new(kind, &p);
+            assert_eq!([l.rest[0], l.rest[1], l.hover[0], l.pressed[0], l.ink].map(hex), want, "{kind:?} dark {dark}");
+            assert!(l.raised && l.line.a == 0.0);
+        }
+        let p = Palette::of(&set, false, accent(&set, false), 1.0, false);
+        let l = Look::new(Kind::Chosen, &p);
+        assert_eq!([l.rest[0], l.ink, l.line].map(hex), ["4149BE/0.13", "4149BE/1.00", "4149BE/0.40"]);
+        assert_eq!(Look::new(Kind::Stop, &p).rest.map(hex), ["A8201A/0.12"; 2]);
+    }
+
+    /// The same red over glass, on both tones: nothing of it is the glass's.
+    #[test]
+    fn in_nevoa_the_red_button_reads_in_the_popups_of_glass() {
+        let set = set("nevoa");
+        for dark in [true, false] {
+            let p = Palette::of(&set, dark, accent(&set, dark), 1.0, true).with_popup_material(Some(0.55));
+            for tone in [0.0, 0.5, 1.0] {
+                let l = Look::new(Kind::Danger, &p.popup_look(tone));
+                assert_eq!([l.rest[0], l.hover[0], l.pressed[0], l.ink].map(hex), ["A8201A/1.00", "B92C25/1.00", "A8201A/1.00", "FFFFFF/1.00"]);
+                for plate in [l.rest, l.hover, l.pressed].concat() {
+                    assert!(contrast(l.ink, plate) >= 4.5, "tone {tone}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn today_the_popups_of_glass_keep_their_own_button_for_it() {
+        let set = set("hoje");
+        for dark in [true, false] {
+            let p = Palette::of(&set, dark, accent(&set, dark), 1.0, true).with_popup_material(Some(0.55));
+            let p = p.popup_look(p.popup_tone());
+            let (danger, plain) = (Look::new(Kind::Danger, &p), Look::new(Kind::Neutral, &p));
+            assert_eq!((danger.rest, danger.hover, danger.pressed), ([p.button; 2], [p.button_hover; 2], [p.button_pressed; 2]));
+            assert_eq!(danger.rest, plain.rest);
+        }
+    }
+
+    /// Off, plate and label fade as one: the contrasts are the drawing's,
+    /// worked out from its opacity on the whole button.
+    #[test]
+    fn in_nevoa_a_button_that_is_off_fades_whole() {
+        let set = set("nevoa");
+        for (dark, ground) in grounds() {
+            let p = Palette::of(&set, dark, accent(&set, dark), 1.0, false);
+            for (kind, want) in [(Kind::Danger, if dark { 3.71 } else { 2.62 }), (Kind::Primary, if dark { 3.17 } else { 2.40 })] {
+                let l = Look::new(kind, &p).off(&set, &p);
+                let c = contrast(l.ink, over(ground, l.rest[1], l.rest[1].a));
+                assert!((c - want).abs() <= 0.12, "{kind:?} dark {dark}: {c:.2}, drawn {want}");
+                assert!(!l.raised && l.hover == l.rest);
+            }
+            // On a page it has a hairline then, on glass none.
+            let line = around_off(&set, &p);
+            assert!((line.wire.a - 0.065).abs() < 1e-3 && line.shadows.iter().all(|s| s.color.a == 0.0));
+            let glass = p.with_popup_material(Some(0.55)).popup_look(0.0);
+            assert_eq!(around_off(&set, &glass).wire.a, 0.0);
         }
     }
 

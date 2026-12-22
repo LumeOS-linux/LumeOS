@@ -275,10 +275,10 @@ pub mod tahoe {
                 let shown = |c: Color| if enabled { c } else { Color { a: c.a * set.control.dimmed, ..c } };
                 return Drawn {
                     track: shown(c.fill_2),
-                    filled: shown(p.fg),
+                    filled: if enabled { p.fg } else { p.off(p.fg, set.control.dimmed) },
                     tick: shown(c.ink_3),
                     // Never seen through: the track goes under it.
-                    knob: if enabled { [c.knob_top, c.knob_base] } else { [palette::over(p.card.bg, c.knob_base, t.tahoe_disabled_knob); 2] },
+                    knob: [c.knob_top, c.knob_base].map(|c| if enabled { c } else { p.off(c, set.control.dimmed) }),
                     knob_edge: shown(c.line),
                     knob_shadows: if enabled { shadows(set, p) } else { [Shadow::default(); 2] },
                 };

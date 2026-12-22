@@ -371,7 +371,10 @@ impl Drawn {
                 progress,
                 track: on.map(|on| shown(lerp_color(off, on, progress))),
                 edge: shown(ink(c.ink_3, c.ink_3.a * (1.0 - progress))),
-                knob: shown(lerp_color(c.ink_3, c.on_accent, progress)),
+                knob: {
+                    let knob = lerp_color(c.ink_3, c.on_accent, progress);
+                    if enabled { knob } else { p.off(knob, set.control.dimmed) }
+                },
                 knob_edge: Color::TRANSPARENT,
                 knob_edge_w: 0.0,
                 knob_shadow: Shadow::default(),

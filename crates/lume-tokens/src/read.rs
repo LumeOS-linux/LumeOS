@@ -15,7 +15,7 @@ type Result<T> = std::result::Result<T, String>;
 pub const SETS: [&str; 1] = ["nevoa"];
 
 /// Drawn before any accent or opacity is known: never a mix.
-const PLAIN: [&str; 12] = [
+const PLAIN: [&str; 10] = [
     "palette.accent",
     "palette.panel",
     "palette.pill",
@@ -26,8 +26,6 @@ const PLAIN: [&str; 12] = [
     "palette.popup.edge",
     "palette.frame.line",
     "palette.control.on_accent",
-    "palette.control.own_top",
-    "palette.control.own_hover",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
