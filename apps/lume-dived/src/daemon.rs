@@ -2092,9 +2092,18 @@ pub(crate) fn shows_a_terminal(wm: &WmState, action: &lume_wm::WmAction) -> Opti
 
 /// The windows as they are now, and not as the last event left them.
 pub(crate) async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) {
-    let comp = { shared.lock().await.comp.clone() };
-    if let Ok(now) = comp.snapshot().await {
-        update_wm_state(&mut *shared.lock().await, now);
+    for _ in 0..3 {
+        let (comp, news) = {
+            let st = shared.lock().await;
+            (st.comp.clone(), st.windows_news)
+        };
+        let Ok(now) = comp.snapshot().await else { return };
+        let mut st = shared.lock().await;
+        // lume-comp said something meanwhile, and which of the two is newer is not known: what it said stays.
+        if st.windows_news == news {
+            update_wm_state(&mut st, now);
+            return;
+        }
     }
 }
 
@@ -8188,6 +8197,22 @@ pub(crate) mod tests {
         update_wm_state(&mut *shared.lock().await, alone("2", "firefox", PLACE));
         assert_eq!((act.await.unwrap(), inputs(&seen)), (Err(FRONT_CHANGED.into()), 0));
         assert_eq!(snapshots(&seen), 2, "it asked again");
+    }
+
+    #[tokio::test]
+    async fn reading_the_windows_does_not_bring_an_older_picture_of_them_back() {
+        let states = vec![Some(alone("1", "firefox", PLACE)), Some(alone("2", "firefox", PLACE))];
+        let (sock, seen) = fake_comp_showing("older-read", "ok", states);
+        slow(&sock, Duration::from_millis(150));
+        let shared = acting(&sock);
+        let news = async {
+            while snapshots(&seen) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            update_wm_state(&mut *shared.lock().await, alone("2", "firefox", PLACE));
+        };
+        tokio::join!(refresh_windows(&shared), news);
+        assert_eq!((shared.lock().await.wm_state.focused_window.as_deref(), snapshots(&seen)), (Some("2"), 2));
     }
 
     #[tokio::test]

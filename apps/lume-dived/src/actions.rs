@@ -26,7 +26,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, Sight, picture_of_now};
-use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, remap_point, task_gen, update_wm_state};
+use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, remap_point, refresh_windows, task_gen};
 use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
@@ -443,13 +443,8 @@ fn focused_window(wm: &WmState) -> Option<&WmWindow> {
 }
 
 async fn fresh_wm(shared: &Arc<Mutex<SharedState>>) -> WmState {
-    let comp = { shared.lock().await.comp.clone() };
-    let snap = comp.snapshot().await;
-    let mut st = shared.lock().await;
-    if let Ok(snap) = snap {
-        update_wm_state(&mut st, snap);
-    }
-    st.wm_state.clone()
+    refresh_windows(shared).await;
+    shared.lock().await.wm_state.clone()
 }
 
 /// Rebuilds the scene of the focused window and traces it.
