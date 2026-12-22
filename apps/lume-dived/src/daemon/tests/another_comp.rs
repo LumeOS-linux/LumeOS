@@ -3,7 +3,10 @@
 //! place of the one it was turned on with. And a click that lume-comp turns down because the pointer is elsewhere.
 
 use super::*;
-use crate::actions::{POINTER_ELSEWHERE, POINTER_LEFT, Report};
+use crate::actions::{Actor, POINTER_ELSEWHERE, POINTER_LEFT, Report};
+use crate::actions::tests::describe_screen;
+use crate::scene::tests::element;
+use crate::scene::{Element, Scene};
 
 const ON_NOW: &str = r#"{"enabled": true, "enabled_for": VERSION, "default_mode": "act"}"#;
 
@@ -212,9 +215,31 @@ async fn a_click_over_something_else_is_no_act_of_the_dive_and_may_be_tried_agai
         assert!(tab.ok, "{tab:?}");
         assert_eq!(dispatch_request(ask(click.clone()), &shared).await.error.as_deref(), Some(POINTER_ELSEWHERE));
     }
-    let reply = dispatch_request(ask(click), &shared).await;
+    let reply = dispatch_request(ask(click.clone()), &shared).await;
     assert!(reply.error.as_deref().is_some_and(|err| err.starts_with("stopped: 3 times in this request")), "{reply:?}");
     assert_eq!(sent(&seen).iter().filter(|r| r["ops"].to_string().contains("click")).count(), 3);
+    // a click that shows on the screen says that it gets somewhere, and one that shows nothing does not
+    for (name, shows, left) in [("missed-shown", true, 0), ("missed-silent", false, 2)] {
+        let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(on("1"))]);
+        let shared = acting(&sock);
+        let screen = |more: bool| {
+            let mut screen = Scene::empty(1, in_front(&on("1")), "");
+            screen.elements = vec![element("Enviar", 20.0, 80.0, false)];
+            screen.elements.extend(more.then(|| Element { id: 2, ..element("Enviado", 300.0, 300.0, false) }));
+            screen
+        };
+        shared.lock().await.guard(Actor::Agent).missed = 2;
+        describe_screen(Some(screen(false)));
+        let press = async { dispatch_request(ask(click.clone()), &shared).await };
+        let answers = async {
+            until_sent(&seen, 1).await;
+            describe_screen(Some(screen(shows)));
+        };
+        let (reply, ()) = tokio::join!(press, answers);
+        assert!(reply.ok, "{name}: {:?}", reply.error);
+        assert_eq!(shared.lock().await.guard(Actor::Agent).missed, left, "{name}");
+        describe_screen(None);
+    }
     // without a number nobody says that nothing went out
     let (sock, _) = fake_comp_showing("no-number", "ok", vec![Some(on("uncounted"))]);
     let reply = dispatch_request(ask(json!({ "type": "click", "x": 100, "y": 100 })), &acting(&sock)).await;
