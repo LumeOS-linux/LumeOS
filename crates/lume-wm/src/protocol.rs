@@ -399,9 +399,9 @@ pub struct WmOutputSpec {
 #[serde(rename_all = "snake_case")]
 pub enum OnScreenKeyboardMode {
     /// Only when asked for ([`WmAction::ToggleOnScreenKeyboard`]).
-    #[default]
     Never,
     /// For a text field reached with a finger or a pen.
+    #[default]
     Touch,
     /// For any text field.
     Always,

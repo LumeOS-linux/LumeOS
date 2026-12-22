@@ -487,7 +487,7 @@ mod tests {
         let mut c = ctx(&path);
         let (mut page, _) = Page::new(&c);
         assert_eq!(page.on_screen, OnScreenKeyboardMode::default());
-        for (mode, name) in [(OnScreenKeyboardMode::Touch, "touch"), (OnScreenKeyboardMode::Always, "always"), (OnScreenKeyboardMode::Never, "never")] {
+        for (mode, name) in [(OnScreenKeyboardMode::Never, "never"), (OnScreenKeyboardMode::Always, "always"), (OnScreenKeyboardMode::Touch, "touch")] {
             let _ = page.update(Msg::OnScreen(mode), &mut c);
             let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             assert_eq!(saved, json!({"accent": "#3E86BE", "hypr_input": {"kbLayout": "br"}, "on_screen_keyboard": name}));

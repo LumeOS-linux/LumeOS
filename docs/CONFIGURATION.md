@@ -40,7 +40,7 @@ Every writer in LumeOS reads `settings.json` before writing, preserves unknown k
 | `idle_dpms` | `integer` (minutes) | `6` | Inactivity timeout before turning displays off (`0` disables) |
 | `idle_suspend_battery` | `integer` (minutes) | `15` | Auto-suspend timeout on battery (`0` disables) |
 | `idle_suspend_ac` | `integer` (minutes) | `0` | Auto-suspend timeout on AC power (`0` disables) |
-| `on_screen_keyboard` | `"never"` \| `"touch"` \| `"always"` | `"never"` | When the on-screen keyboard comes up on its own |
+| `on_screen_keyboard` | `"never"` \| `"touch"` \| `"always"` | `"touch"` | When the on-screen keyboard comes up on its own |
 | `wallpaper_folder` | `string` | `""` | Custom directory scanned by **Settings → Wallpapers** |
 | `cc_tile_order` | `string[]` | *(built-in)* | Ordering of Control Center quick-setting cards |
 | `cc_hidden_tiles` | `string[]` | `[]` | Control Center cards hidden by the user |
