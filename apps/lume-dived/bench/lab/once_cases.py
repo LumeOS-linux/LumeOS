@@ -38,5 +38,6 @@ CASES = {
     "once-six-boxes": Case(sent_once("402718"), ["envia.html?como=caixas"], [{"act": [text("Dígito 1 de 6", "402718")]}], "Escreva 402718 no código de seis dígitos.", 1.5, about="six boxes of one figure that send when full"),
     "once-mask": Case(sent_once("402718"), ["envia.html?como=mascara"], [{"act": [text("Código da entrega", "402718")]}], "Escreva 402718 no código da entrega.", 1.5, about="a masked field that sends when full and goes back to ___-___"),
     "once-money": Case(sent_once("12345"), ["envia.html?como=valor"], [{"act": [text("Valor do sinal", "123,45")]}], "Escreva 123,45 no valor do sinal.", 1.5, about="a field of money that sends at the fifth figure and goes back to R$ 0,00"),
+    "once-busy": Case(ends_right, ["envia.html?como=ocupada"], [{"act": [text("Motivo da visita", WHY)]}], f"Escreva no motivo da visita: {WHY}", 1.5, about="the page stands still for 600 ms at the first letter and then does all of it in order"),
     "once-shows-late": Case(ends_right, ["envia.html?como=tarde"], [{"act": [text("Motivo da visita", WHY)]}], f"Escreva no motivo da visita: {WHY}", 1.5, about="the first letter shows only after 600 ms: it has to end right, once, without giving up"),
 }

@@ -6,7 +6,8 @@
 // caixas: six boxes of one figure; the caret goes on by itself, and the sixth sends and empties them all.
 // mascara: ___-___ takes six figures, sends by itself and goes back to the mask.
 // valor: R$ 0,00 fills from the cents, sends by itself at the fifth figure and goes back to R$ 0,00.
-// tarde: an ordinary field that shows nothing for 600 ms after the first letter, and then all of it.
+// tarde: an ordinary field that shows nothing for 600 ms after the first letter, and then all of it. Ctrl+A meanwhile finds it empty.
+// ocupada: the whole page stands still for 600 ms at the first letter, and then does all that waited, in its order.
 const how = params.get('como'), $ = s => document.querySelector(s), took = v => { lab('took', {text: v}); all.insertAdjacentHTML('beforeend', '<p></p>'); all.lastChild.textContent = v };
 const field = (name, more = '') => `<input aria-label="${name}" autocomplete=off ${more}>`;
 if (how == 'endereco') {
@@ -40,6 +41,11 @@ if (how == 'valor') {
   t.addEventListener('beforeinput', e => { e.preventDefault(); if (t.selectionEnd - t.selectionStart >= t.value.length) has = ''; if (e.inputType.startsWith('delete')) has = has.slice(0, -1);
     for (const c of e.data || '') if (/\d/.test(c)) { has += c; if (has.length == 5) { const v = has; has = ''; took(v) } } show() });
   show();
+}
+if (how == 'ocupada') {
+  box.innerHTML = field('Motivo da visita', 'id=t'); let stood = 0;
+  t.addEventListener('beforeinput', () => { if (stood++) return; const till = performance.now() + 600; while (performance.now() < till); });
+  t.oninput = () => lab('text', {text: t.value});
 }
 if (how == 'tarde') {
   box.innerHTML = field('Motivo da visita', 'id=t'); let kept = '', first = 0, open = false;
