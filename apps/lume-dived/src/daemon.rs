@@ -5749,6 +5749,8 @@ mod tests {
         shown: Vec<DaemonEvent>,
         spoken: Vec<String>,
         inputs: usize,
+        /// The fast model left it to the slow one.
+        climbed: bool,
     }
 
     /// A request answered by `plan`, from the prompt to its end.
@@ -5765,6 +5767,17 @@ mod tests {
     }
 
     async fn told_for(name: &str, prompt: &str, model: &str, mode: Option<DiveMode>, prepare: impl FnOnce(&mut SharedState)) -> Told {
+        told_by(name, prompt, model, mode, prepare, false).await
+    }
+
+    /// The same with no slow model behind it: what the fast one leaves to say, and whether it would go on.
+    async fn fast_alone(name: &str, prompt: &str, plans: &[&str], prepare: impl FnOnce(&mut SharedState)) -> Told {
+        told_by(name, prompt, &answering(plans), None, prepare, true).await
+    }
+
+    async fn told_by(
+        name: &str, prompt: &str, model: &str, mode: Option<DiveMode>, prepare: impl FnOnce(&mut SharedState), alone: bool,
+    ) -> Told {
         let (sock, seen) = fake_comp(&format!("told-{name}"), "ok");
         let shared = acting(&sock);
         let claude = FakeCli::saying(&format!("told-{name}"), model);
@@ -5778,7 +5791,27 @@ mod tests {
             (st.events_tx.subscribe(), st.screen_cache.clone())
         };
         screen.store(blank()).await;
-        assert!(start_prompt_turn(&shared, prompt.into(), mode, None).await.ok);
+        let climbed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if alone {
+            let (cancel_tx, cancel) = watch::channel(false);
+            let (config, epoch, pool) = {
+                let mut st = shared.lock().await;
+                (st.turns, st.turn_open, st.active_cancel) = (1, true, Some(cancel_tx));
+                st.turn_gen = st.halt.load(Ordering::Acquire);
+                (st.config.clone(), st.turn_gen, st.worker_pool.clone())
+            };
+            let (state, climbed, prompt) = (Arc::clone(&shared), Arc::clone(&climbed), prompt.to_string());
+            spawn_turn(&shared, 1, epoch, async move {
+                arm_kill_switch(&state).await;
+                let climb = run_claude_skydive_loop(Arc::clone(&state), pool, screen, config, DiveMode::Act, prompt, 1, cancel).await;
+                if let Some(climb) = climb {
+                    climbed.store(true, Ordering::Release);
+                    end_turn(&mut *state.lock().await, 1, false, &climb.told);
+                }
+            });
+        } else {
+            assert!(start_prompt_turn(&shared, prompt.into(), mode, None).await.ok);
+        }
         let mut shown = Vec::new();
         let (ok, summary) = loop {
             let event = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("the turn ends").unwrap();
@@ -5789,7 +5822,9 @@ mod tests {
         };
         // the outcome is spoken right after the end
         tokio::time::sleep(Duration::from_millis(50)).await;
-        Told { ok, summary, shown, spoken: HEARD.with(|h| h.borrow().clone()), inputs: inputs(&seen) }
+        let climbed = climbed.load(Ordering::Acquire)
+            || shown.iter().any(|e| matches!(e, DaemonEvent::StepLog { step } if step.detail == CLIMBS));
+        Told { ok, summary, shown, spoken: HEARD.with(|h| h.borrow().clone()), inputs: inputs(&seen), climbed }
     }
 
     /// A CLI that is the fast model or, when it gets the tools, the slow one, which writes down what it is asked.
@@ -6095,7 +6130,8 @@ mod tests {
         let scroll = json!({ "say": "Rolei.", "ops": [{ "type": "scroll", "dy": 100 }], "continue_loop": true }).to_string();
         let bad = json!({ "say": CLAIM, "ops": [{ "type": "key", "key": "bad" }] }).to_string();
         for (i, second) in [bad.as_str(), r#"{"say":"Pronto, enviei!","actions":[{"type":"click"}]}"#].into_iter().enumerate() {
-            let turn = told_for(&format!("second{i}"), "o que tem embaixo?", &answering(&[&scroll, second]), None, |_| ()).await;
+            let turn = fast_alone(&format!("second{i}"), "o que tem embaixo?", &[&scroll, second], |_| ()).await;
+            assert_eq!(turn.climbed, i == 0, "an answer that cannot be read is not taken further: {second}");
             assert!(!turn.ok && turn.summary.contains("O que fiz: rolei para baixo"), "{second}: {}", turn.summary);
             assert!(!turn.summary.contains("enviei") && turn.spoken.is_empty(), "{second}");
         }
@@ -6115,19 +6151,20 @@ mod tests {
         let tile = json!({ "type": "tile" });
         let focus = json!({ "type": "focus_window", "id": "1" });
         let scroll = json!({ "type": "scroll", "dy": 100 });
-        for (i, (plan, words)) in [
-            (json!({ "window": tile }), "veio quebrada"),
-            (json!({ "say": "", "window": tile, "ops": [scroll] }), "veio quebrada"),
-            (json!({ "window": tile, "open": { "app": "firefox" } }), "veio quebrada"),
-            (json!({ "window": focus, "ops": [scroll, { "type": "search", "text": "x" }] }), NOT_UNDERSTOOD),
+        for (i, (plan, words, climbs)) in [
+            (json!({ "window": tile }), "veio quebrada", false),
+            (json!({ "say": "", "window": tile, "ops": [scroll] }), "veio quebrada", false),
+            (json!({ "window": tile, "open": { "app": "firefox" } }), "veio quebrada", false),
+            (json!({ "window": focus, "ops": [scroll, { "type": "search", "text": "x" }] }), NOT_UNDERSTOOD, true),
             // known, and never allowed: the app does not open first
-            (json!({ "open": { "app": "firefox", "incognito": true } }), "sem opções como janela anônima"),
-            (json!({ "open": { "app": "firefox" }, "window": { "type": "exec", "cmd": "id" } }), "o Dive só foca, move"),
-            (json!({ "open": { "app": "firefox" }, "ops": [{ "type": "key_combo", "keys": ["ctrl", "w"] }] }), "não usa atalhos"),
-            (json!({ "open": { "app": "firefox" }, "ops": [scroll, scroll, scroll, scroll, scroll, scroll, scroll] }), "passos demais"),
-            (json!({ "open": {} }), "não disse o que abrir"),
+            (json!({ "open": { "app": "firefox", "incognito": true } }), "sem opções como janela anônima", true),
+            (json!({ "open": { "app": "firefox" }, "window": { "type": "exec", "cmd": "id" } }), "o Dive só foca, move", false),
+            (json!({ "open": { "app": "firefox" }, "ops": [{ "type": "key_combo", "keys": ["ctrl", "w"] }] }), "não usa atalhos", true),
+            (json!({ "open": { "app": "firefox" }, "ops": [scroll, scroll, scroll, scroll, scroll, scroll, scroll] }), "passos demais", true),
+            (json!({ "open": {} }), "não disse o que abrir", true),
         ].into_iter().enumerate() {
-            let turn = told(&format!("unknown{i}"), &plan.to_string(), None, |_| ()).await;
+            let turn = fast_alone(&format!("unknown{i}"), "o que tem nessa tela?", &[&plan.to_string()], |_| ()).await;
+            assert_eq!(turn.climbed, climbs, "a rule is no reason to go on: {plan}");
             assert!(!turn.ok && turn.summary.contains(words), "{plan}: {}", turn.summary);
             assert!(!turn.summary.contains("Done") && !turn.summary.contains("já foi feito"), "{plan}: {}", turn.summary);
             assert_eq!(turn.inputs, 0, "{plan}");
@@ -6151,8 +6188,8 @@ mod tests {
         let turn = told("mark", &json!({ "guide": [mark()] }).to_string(), Some(DiveMode::Guide), |_| ()).await;
         assert_eq!((turn.ok, turn.summary.as_str()), (true, ON_SCREEN));
         // only looks, five times
-        let turn = told("looks", r#"{"continue_loop":true}"#, None, |_| ()).await;
-        assert!(!turn.ok && turn.summary.contains("não chegou a uma resposta"), "{}", turn.summary);
+        let turn = fast_alone("looks", "o que tem nessa tela?", &[r#"{"continue_loop":true}"#], |_| ()).await;
+        assert!(!turn.ok && turn.climbed && turn.summary.contains("não chegou a uma resposta"), "{}", turn.summary);
     }
 
     #[tokio::test]
@@ -6247,7 +6284,7 @@ mod tests {
             (json!({ "window": { "type": "restore_window", "id": "2" } }), "restaurar a janela"),
             (json!({ "ops": [{ "type": "key", "key": "bad senha" }] }), "apertar uma tecla"),
         ].into_iter().enumerate() {
-            let turn = told(&format!("leak{i}"), &action.to_string(), None, private).await;
+            let turn = fast_alone(&format!("leak{i}"), "o que tem nessa tela?", &[&action.to_string()], private).await;
             assert!(!turn.ok && turn.summary.contains(what), "{action}: {}", turn.summary);
             for word in ["ana", "senha", "token", "interno", "ssh", "home", "some-tool", "banco", "cofre", "http"] {
                 let heard = turn.summary.split(|c: char| !c.is_alphanumeric()).any(|w| w == word);
