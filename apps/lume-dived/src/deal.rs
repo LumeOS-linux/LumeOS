@@ -44,14 +44,20 @@ const GAINS: &[&str] = &[
     "ver", "ler", "acess*", "ger*", "edit*", "alter*", "exclu*", "apag*", "envi*", "public*", "cri*", "baix*", "compartilh*", "usar", "controlar", "em seu nome", "view", "read", "access", "manage",
     "write", "modify", "delete", "send", "post", "create", "download", "share", "use", "control", "see", "on your behalf",
 ];
-/// Of those, what cannot be taken back or gives the rest away, what others get to see, and what changes something.
+/// Of those, what cannot be taken back or gives the rest away, what others get to see, what changes something and
+/// what reads what is private.
 const GRAVE: &[(u8, &[&str])] = &[
     (4, &[
         "exclu*", "apag*", "remov*", "delet*", "elimin*", "erase", "wipe", "pagar", "pagament*", "compras", "comprar", "pay", "payment*", "purchase*", "transfer*", "dinheiro", "money", "senha*", "password*",
         "acesso total", "acesso completo", "controle total", "full access", "full control", "administr*", "admin", "controlar", "control", "gerenc*", "gerir", "manage", "permanente*", "permanently",
     ]),
     (3, &["envi*", "mandar", "send", "public*", "publish", "post", "posts", "postar", "respond*", "reply", "compartilh*", "share", "em seu nome", "on your behalf", "convid*", "invite", "encaminh*", "forward"]),
-    (2, &["edit*", "alter*", "modific*", "modify", "write", "escrever", "gravar", "atualiz*", "update", "change", "cri*", "create", "add", "adicion*", "instal*", "install"]),
+    (2, &["edit*", "alter*", "modific*", "modify", "write", "escrever", "gravar", "atualiz*", "update", "change", "cri*", "create", "add", "adicion*", "instal*", "install", "revog*", "revoke", "desativ*", "disable", "turn off"]),
+    // It only reads, and what it reads is the user's alone.
+    (1, &[
+        "baix*", "download*", "bancari*", "bank", "banking", "financ*", "mensage*", "message*", "conversa*", "chats", "e mail", "e mails", "email", "emails", "arquivo*", "file", "files", "documento*", "documents",
+        "contato*", "contacts", "foto", "fotos", "photos", "localizacao", "location", "saude", "health", "privad*", "private",
+    ]),
 ];
 
 fn gravity(text: &str) -> u8 {
@@ -287,7 +293,10 @@ pub fn gains(near: &[String]) -> Vec<String> {
         if said.chars().count() <= TITLE_MAX || gravity(&said) == 0 {
             add(&mut found, said);
         } else {
-            around_the_risk(&said, gravity, TITLE_MAX).into_iter().for_each(|(part, weight)| add(&mut found, from_the_risk(&part, weight)));
+            // Beside what changes something, "e-mails" is no part of its own.
+            let least = gravity(&said).min(2);
+            let says = |text: &str| Some(gravity(text)).filter(|weight| *weight >= least).unwrap_or_default();
+            around_the_risk(&said, says, TITLE_MAX).into_iter().for_each(|(part, weight)| add(&mut found, from_the_risk(&part, weight)));
         }
     }
     found.sort_by_key(|said| Reverse(gravity(said)));
@@ -441,7 +450,7 @@ mod tests {
     #[test]
     fn what_an_app_gets_is_listed() {
         let near = ["Agenda Fácil quer acessar sua conta", "Ver seus contatos. Enviar e-mails em seu nome.", "Termos do serviço", "Ver seus contatos."].map(String::from);
-        assert_eq!(gains(&near), ["Enviar e-mails em seu nome.", "Agenda Fácil quer acessar sua conta", "Ver seus contatos."]);
+        assert_eq!(gains(&near), ["Enviar e-mails em seu nome.", "Ver seus contatos.", "Agenda Fácil quer acessar sua conta"]);
         assert!(gains(&["Bem-vindo".into()]).is_empty());
     }
 
@@ -451,8 +460,15 @@ mod tests {
             let near: Vec<String> = near.iter().map(|t| t.to_string()).collect();
             gains(&near).into_iter().map(|gain| quoted(&gain, TITLE_MAX)).collect::<Vec<_>>()
         };
-        let light = ["Ver seu perfil", "Ver sua foto", "Ver seu idioma", "Ver seu fuso horário"];
+        let light = ["Ver seu perfil", "Ver seu nome", "Ver seu idioma", "Ver seu fuso horário"];
         assert_eq!(shown(&[&light[..], &["Criar eventos", "Excluir todos os seus e-mails"]].concat())[..2], ["Excluir todos os seus e-mails", "Criar eventos"]);
+        // what reads what is private stands between what changes it and what is light
+        let private = ["Ler todas as suas mensagens privadas", "Acessar seus dados bancários", "Baixar todos os seus arquivos"];
+        let first = shown(&[&["Ver seu fuso horário"][..], &private, &["Desativar a proteção", "Revogar chaves de acesso", "Excluir tudo"]].concat());
+        assert_eq!(first[..3], ["Excluir tudo", "Desativar a proteção", "Revogar chaves de acesso"]);
+        assert_eq!((&first[3..6], first[6].as_str()), (&private.map(String::from)[..], "Ver seu fuso horário"));
+        let end = "Ver o que aparece na tela inicial da sua conta de todo dia, e ler as suas mensagens privadas";
+        assert!(shown(&[end])[0].contains("mensagens"), "{:?}", shown(&[end]));
         // at the end of a long one, twice
         let long = "Ver os seus e-mails, as pastas e as configurações da sua conta para mostrar tudo na agenda, excluir todos os seus e-mails de uma vez e também enviar mensagens em seu nome";
         let found = shown(&[&light[..], &[long]].concat());
