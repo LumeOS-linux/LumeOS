@@ -361,6 +361,7 @@ impl SharedState {
     /// the models too. Each part is a new one, so what is still under way has nowhere to put anything.
     async fn forget_the_screen(&mut self) {
         self.lists += 1;
+        trace::list_changed();
         self.stop_all(LIST_CHANGED);
         self.scene_client = self.scene_client.forgetting().await;
         self.scene_built_at = None;
