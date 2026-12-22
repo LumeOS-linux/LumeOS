@@ -5,7 +5,7 @@ from ui_smoke import STATE, app, wait
 HISTORY = STATE / 'lume-calc/history.json'
 WIDTH, WIDER, HISTORY_W, HEIGHT = 320, 620, 240, 540
 FUNCTIONS = ['( ) mod n!', 'x² xʸ x⁻¹ eˣ', '√ |x| ln log', 'sin cos tan π', 'sin⁻¹ cos⁻¹ tan⁻¹ e']
-BASIC = ['⌫ C % ÷', '7 8 9 ×', '4 5 6 −', '1 2 3 +', '± 0 , =']
+BASIC = ['⌫ AC % ÷', '7 8 9 ×', '4 5 6 −', '1 2 3 +', '± 0 , =']
 SCIENTIFIC = [f'{f} {b}' for f, b in zip(FUNCTIONS, BASIC)]
 
 
@@ -69,12 +69,12 @@ app.key('Escape'); app.type('5 km to kg'); app.key('Return'); time.sleep(1)
 app.check('refuses to convert across quantities', len(history()), before)
 
 # Mouse.
-pressed('digits and operators', 'C 7 8 × 9 =', ('78×9', '702'))
+pressed('digits and operators', 'AC 7 8 × 9 =', ('78×9', '702'))
 pressed('point, sign, percent', '1 , 5 ± + 2 0 % =', ('−1,5+20%', '−1,8'))
 app.click(WIDTH / 2 + 28, 26); time.sleep(1)
 app.check('the scientific mode widens the window', app.window()[2], WIDER)
-pressed('parentheses', 'C 2 × ( 3 + 4 ) =', ('2×(3+4)', '14'), SCIENTIFIC)
-pressed('erases a word at once', 'C 1 7 mod ⌫ mod 5 5 ⌫ =', ('17 mod 5', '2'), SCIENTIFIC)
+pressed('parentheses', 'AC 2 × ( 3 + 4 ) =', ('2×(3+4)', '14'), SCIENTIFIC)
+pressed('erases a word at once', 'AC 1 7 mod ⌫ mod 5 5 ⌫ =', ('17 mod 5', '2'), SCIENTIFIC)
 pressed('root, then a power of it', '√ 1 6 ) = xʸ 3 =', ('4^3', '64'), SCIENTIFIC)
 pressed('functions', 'sin 3 0 ) + log 1 0 0 ) =', ('sin(30)+log(100)', '2,5'), SCIENTIFIC)
 app.shot('calc-scientific')

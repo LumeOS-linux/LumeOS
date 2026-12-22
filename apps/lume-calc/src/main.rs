@@ -420,6 +420,14 @@ impl App {
         self.record();
     }
 
+    /// A new expression after a result. What it was started from is over, even
+    /// where the two read the same: a 2 typed after 1,9999999999, shown as 2,
+    /// is 2.
+    fn start_over(&mut self, with: &str) {
+        self.expression = with.to_string();
+        self.last = None;
+    }
+
     fn record(&mut self) {
         self.undo.record(Step { expression: self.expression.clone(), fresh: self.fresh, last: self.last.clone(), asked: self.asked.clone() });
     }
@@ -428,14 +436,14 @@ impl App {
         match key {
             Key_::Start(s) => {
                 if self.fresh {
-                    self.expression.clear();
+                    self.start_over("");
                 }
                 self.expression.push_str(s);
             }
             Key_::Continue(s) => self.expression.push_str(s),
             Key_::Point => {
                 if self.fresh {
-                    self.expression = "0".into();
+                    self.start_over("0");
                 }
                 self.expression.push(self.prefs.point());
             }
@@ -457,7 +465,8 @@ impl App {
 
     fn evaluate(&mut self) -> Task<Message> {
         let expression = self.expression.trim().to_string();
-        if expression.is_empty() || self.fresh {
+        // Enter held down on a slow one: its answer is on the way.
+        if expression.is_empty() || self.fresh || self.busy {
             return Self::focus();
         }
         self.epoch += 1;
@@ -851,16 +860,17 @@ impl cosmic::Application for App {
         // compositor leaves `org.lumeos.*` windows to the app.
         core.window.show_headerbar = false;
         let history = engine::load_history();
+        let look = lume_ui::theme::current();
         let mut app = App {
             core,
-            look: lume_ui::theme::current(),
+            look,
             lights: lume_ui::lights::State::default(),
             advanced: prefs.advanced,
             size: Size::new(width(prefs.advanced, false), HEIGHT),
             drawn: (prefs.advanced, false),
             asked_size: None,
             asks: 0,
-            glass: capsules(lume_ui::theme::is_dark()),
+            glass: capsules(look.dark),
             history_open: false,
             prefs,
             expression: String::new(),
@@ -910,7 +920,11 @@ impl cosmic::Application for App {
                     && added.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '(' || c == self.prefs.point())
                 {
                     // Typing a number or a name right after a result starts over.
-                    self.expression = added.to_string();
+                    let added = added.to_string();
+                    self.start_over(&added);
+                } else if input == self.expression {
+                    // The same number written over the result is that number.
+                    self.last = None;
                 } else {
                     self.expression = input;
                 }
@@ -1214,6 +1228,45 @@ mod tests {
         frame(&mut app, "12");
         tell(&mut app, Message::Input("132".into()));
         assert_eq!(app.expression, "132");
+    }
+
+    #[test]
+    fn a_number_typed_after_a_result_is_the_number_typed() {
+        let result = || {
+            let mut app = app();
+            app.expression = "2".into();
+            app.field.replace("2".into());
+            app.fresh = true;
+            app.last = Some(Answer { shown: "2".into(), exact: "1,9999999999".into() });
+            app
+        };
+        // Going on from it: all of it.
+        let mut on = result();
+        tell(&mut on, Message::Press(Key_::Continue("×")));
+        assert_eq!(on.last.as_ref().unwrap().exact, "1,9999999999");
+        // Started over with what looks the same, by key, typed or over a selection.
+        for message in [Message::Press(Key_::Start("2")), Message::Input("22".into()), Message::Input("2".into())] {
+            let mut app = result();
+            tell(&mut app, message);
+            assert_eq!((app.expression.as_str(), &app.last), ("2", &None));
+            tell(&mut app, Message::Press(Key_::Continue("×")));
+            assert_eq!(app.last, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn enter_again_waits_for_the_answer() {
+        let mut app = app();
+        app.expression = "99999999!".into();
+        tell(&mut app, Message::Evaluate);
+        let asked = app.epoch;
+        tell(&mut app, Message::Evaluate);
+        tell(&mut app, Message::Press(Key_::Equals));
+        assert_eq!((app.epoch, app.busy), (asked, true));
+        // Another expression is another question.
+        tell(&mut app, Message::Press(Key_::Back));
+        tell(&mut app, Message::Evaluate);
+        assert!(app.busy && app.epoch > asked);
     }
 
     /// The window in the middle of a change is a test's to size: without its
