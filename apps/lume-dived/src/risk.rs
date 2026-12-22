@@ -9,6 +9,10 @@
 //! [`judge`] is pure. What has the keyboard and what is under the pointer is checked by the caller.
 //! Text of the page and of the model only adds risks. The user naming a button frees that one button.
 
+use std::cmp::Reverse;
+
+use lume_dive_core::question::quoted;
+
 /// What an action does that cannot be taken back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -17,6 +21,13 @@ pub enum Kind {
     Buy,
     Account,
     Close,
+    /// The last click of a payment. Asked about every time, with the amount and who gets it, also when the user
+    /// said to pay. No rule of this file gives it yet, nor the next one.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Pay,
+    /// Another app gets into an account or to data of the user.
+    #[cfg_attr(not(test), allow(dead_code))]
+    LetIn,
     /// Nobody can tell what it does.
     Other,
 }
@@ -573,6 +584,9 @@ pub fn is_secret(role: &str, name: &str) -> bool {
     role == "password" || matches!(role, "entry" | "combo" | "spin") && secret(&plain(name)).is_some()
 }
 
+/// Names of a field that may be for a code.
+const CODES: &[&str] = &["codigo", "code", "digito", "digitos", "digit", "digits", "verificacao", "verification", "resposta", "answer", "campo sem nome", "caracteres", "characters"];
+
 /// The risk of what goes into a field: the field itself, and what stands around it.
 fn given(target: &Target, around: &Around) -> Verdict {
     if target.role == "password" {
@@ -584,7 +598,6 @@ fn given(target: &Target, around: &Around) -> Verdict {
         return Verdict::Never(PAYS);
     }
     // A field for a code says so next to it.
-    const CODES: &[&str] = &["codigo", "code", "digito", "digitos", "digit", "digits", "verificacao", "verification", "resposta", "answer", "campo sem nome", "caracteres", "characters"];
     let code = has(&name, CODES) || name.split_whitespace().all(|word| word.chars().all(|c| c.is_ascii_digit()));
     if code && around.near.iter().chain([&around.near_whole, &around.title]).any(|text| has(&plain(text), PROVING)) {
         return Verdict::Never(PROOF);
@@ -917,25 +930,114 @@ fn talked(text: &str) -> Verdict {
     }
 }
 
-/// The sentences of `texts`, once each and what matters first: a page can put a long harmless text before it.
-/// Beside a target, and not in its dialog, only what warns counts.
-pub fn telling(texts: &[String], beside: bool) -> String {
-    let mut found: Vec<(&str, u8)> = Vec::new();
-    for line in texts.iter().flat_map(|text| text.lines()) {
-        // "R$ 5.000" is one piece: a sentence ends where a space follows.
-        let mut from = 0;
+/// Which of the sentences around a target the user is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tells {
+    /// All of them: a dialog, or the target itself.
+    All,
+    /// Those that say what is at stake, or all when none does.
+    Risks,
+    /// Those that warn.
+    Warnings,
+}
+
+/// The sentences of a text. "R$ 5.000" is one piece: one ends where a space follows.
+pub fn sentences(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().flat_map(|line| {
         let ends = line.match_indices(['.', '?', '!']).map(|(at, sign)| at + sign.len()).filter(|end| line[*end..].starts_with(char::is_whitespace));
-        for end in ends.chain([line.len()]) {
-            let said = line[from..end].trim();
-            from = end;
-            let risk = gravity(&if beside { warned(said) } else { talked(said) });
-            if !said.is_empty() && (risk > 0 || !beside) && !found.iter().any(|(was, _)| *was == said) {
-                found.push((said, risk));
-            }
+        ends.chain([line.len()]).scan(0, |from, end| Some(line[std::mem::replace(from, end)..end].trim())).filter(|said| !said.is_empty())
+    })
+}
+
+/// The sentences of `texts` in at most `most` letters, once each and what matters first. When they do not
+/// fit, of those that matter comes what stands around the words that do, wherever a page put them.
+pub fn telling(texts: &[String], tells: Tells, most: usize) -> String {
+    let says = |said: &str| weight(&if tells == Tells::Warnings { warned(said) } else { talked(said) });
+    let mut found: Vec<(&str, u8)> = Vec::new();
+    for said in texts.iter().flat_map(|text| sentences(text)) {
+        if !found.iter().any(|(was, _)| *was == said) {
+            found.push((said, says(said)));
         }
     }
-    found.sort_by_key(|(_, risk)| std::cmp::Reverse(*risk));
-    found.iter().map(|(said, _)| *said).collect::<Vec<_>>().join(" ")
+    match tells {
+        Tells::All => {}
+        Tells::Risks if found.iter().all(|(_, weight)| *weight == 0) => {}
+        _ => found.retain(|(_, weight)| *weight > 0),
+    }
+    found.sort_by_key(|(_, weight)| Reverse(*weight));
+    let whole = found.iter().map(|(said, _)| *said).collect::<Vec<_>>().join(" ");
+    if whole.chars().count() <= most {
+        return whole;
+    }
+    let share = (most / found.iter().filter(|(_, weight)| *weight > 0).count().max(1)).clamp(40.min(most), most);
+    let mut pieces: Vec<(String, u8)> = Vec::new();
+    for (said, weight) in found {
+        if weight == 0 || said.chars().count() <= share {
+            pieces.push((said.to_string(), weight));
+        } else {
+            pieces.extend(around_the_risk(said, says, share));
+        }
+    }
+    pieces.sort_by_key(|(_, weight)| Reverse(*weight));
+    quoted(&pieces.into_iter().map(|(said, _)| said).collect::<Vec<_>>().join(" "), most)
+}
+
+/// The words of `said` that matter, each with a few beside it, in pieces of about `most` letters.
+fn around_the_risk(said: &str, says: impl Fn(&str) -> u8, most: usize) -> Vec<(String, u8)> {
+    const LONGEST: usize = 6;
+    const BESIDE: usize = 3;
+    let words: Vec<&str> = said.split_whitespace().collect();
+    let part = |from: usize, to: usize| words[from..to.min(words.len())].join(" ");
+    let mut spans: Vec<(usize, usize, u8)> = Vec::new();
+    let (mut at, mut looked) = (0, 0);
+    while at < words.len() {
+        // Most of a long text says nothing: a whole piece of it is asked about first.
+        if at >= looked {
+            looked = at + LONGEST;
+            if says(&part(at, looked + LONGEST)) == 0 {
+                at = looked;
+                continue;
+            }
+        }
+        let best = (1..=LONGEST).filter(|len| at + len <= words.len()).map(|len| (says(&part(at, at + len)), Reverse(len))).max();
+        match best {
+            Some((weight, Reverse(len))) if weight > 0 => {
+                let (from, to) = (at.saturating_sub(BESIDE), (at + len + BESIDE).min(words.len()));
+                match spans.last_mut() {
+                    Some(last) if from <= last.1 && part(last.0, to).chars().count() <= most => (last.1, last.2) = (to, last.2.max(weight)),
+                    _ => spans.push((from, to, weight)),
+                }
+                at += len;
+            }
+            _ => at += 1,
+        }
+    }
+    if spans.is_empty() {
+        return vec![(quoted(said, most), says(said))];
+    }
+    let cut = |at: bool| if at { "…" } else { "" };
+    spans.into_iter().map(|(from, to, weight)| (format!("{}{}{}", cut(from > 0), part(from, to), cut(to < words.len())), weight)).collect()
+}
+
+/// Whether a button has a name that says nothing of what it does.
+pub fn is_neutral(name: &str) -> bool {
+    const NEUTRAL: &[&str] = &[
+        "", "ok", "okay", "sim", "yes", "confirmar", "confirmo", "confirm", "continuar", "continue", "prosseguir", "proceed", "aceitar", "aceito", "accept", "concordo", "agree",
+        "concluir", "concluido", "finalizar", "finish", "pronto", "done", "avancar", "proximo", "next", "aplicar", "apply", "entendi", "got it", "aqui", "here", "clique aqui", "click here",
+    ];
+    NEUTRAL.contains(&plain(name).trim())
+}
+
+/// Whether a field may hold a code that proves who the user is, by a name that does not say what it holds
+/// and a text beside it that does.
+pub fn is_code(name: &str, near: &[String]) -> bool {
+    let name = plain(name);
+    let unsure = has(&name, CODES) || name.split_whitespace().all(|word| word.chars().all(|c| c.is_ascii_digit()));
+    let says = |text: &String| {
+        let text = plain(text);
+        has(&text, &["codigo", "code", "verificacao", "verification"]) || has(&text, PROOFS) || has(&text, PROVING)
+    };
+    unsure && near.iter().any(says)
 }
 
 /// Whether two texts have the same words, in any order and any number of times.
@@ -951,6 +1053,18 @@ fn warned(text: &str) -> Verdict {
 /// The gravest of them. Of two alike the first, and one with a name before one without.
 fn worst(verdicts: impl IntoIterator<Item = Verdict>) -> Verdict {
     verdicts.into_iter().reduce(|a, b| if gravity(&b) > gravity(&a) { b } else { a }).unwrap_or(Verdict::Free)
+}
+
+/// Which one is shown first. What erases or buys comes before what may only be talk.
+fn weight(verdict: &Verdict) -> u8 {
+    match verdict {
+        Verdict::Free => 0,
+        Verdict::Ask(Kind::Other) => 1,
+        Verdict::Ask(Kind::Send | Kind::Close) => 2,
+        Verdict::Ask(Kind::Account) => 3,
+        Verdict::Ask(Kind::Erase | Kind::Buy | Kind::Pay | Kind::LetIn) => 4,
+        Verdict::Never(_) => 5,
+    }
 }
 
 fn gravity(verdict: &Verdict) -> u8 {
@@ -1224,10 +1338,38 @@ mod tests {
 
     #[test]
     fn what_matters_of_a_dialog_comes_first() {
-        let told = |texts: &[&str], beside| telling(&texts.iter().map(|t| t.to_string()).collect::<Vec<_>>(), beside);
-        assert_eq!(told(&["Bem-vindo. Excluir a conta?", "Sala 5.000 azul", "Bem-vindo."], false), "Excluir a conta? Bem-vindo. Sala 5.000 azul");
-        assert_eq!(told(&["Pedido da Ana", " "], true), "", "beside a button only a warning counts");
+        let told = |texts: &[&str], tells| telling(&texts.iter().map(|t| t.to_string()).collect::<Vec<_>>(), tells, 140);
+        assert_eq!(told(&["Bem-vindo. Excluir a conta?", "Sala 5.000 azul", "Bem-vindo."], Tells::All), "Excluir a conta? Bem-vindo. Sala 5.000 azul");
+        assert_eq!(told(&["Pedido da Ana", " "], Tells::Warnings), "", "beside a button only a warning counts");
+        assert_eq!(told(&["Bem-vindo", "Assinar plano anual de R$ 1.200"], Tells::Risks), "Assinar plano anual de R$ 1.200");
+        assert_eq!(told(&["Bem-vindo", "Sala azul"], Tells::Risks), "Bem-vindo Sala azul");
         assert!(same_words("Excluir álbum", "excluir Album excluir") && !same_words("Não pagar", "pagar"));
+    }
+
+    #[test]
+    fn a_long_text_does_not_push_out_what_matters() {
+        let told = |texts: &[String]| telling(texts, Tells::All, 140);
+        let filler = "Confirmar preferências de leitura e manter as configurações atualizadas para melhorar a experiência diária nesta plataforma agora mesmo";
+        // one sentence with the end that matters
+        let shown = told(&[format!("{filler}, e excluir o álbum Praia inteiro")]);
+        assert!(shown.contains("excluir o álbum Praia") && shown.chars().count() <= 140, "{shown}");
+        // a long one that matters as much, before it
+        let shown = told(&[format!("Limpar a lista antiga: {filler}"), "Excluir o álbum Praia.".into()]);
+        assert!(shown.contains("Limpar a lista") && shown.contains("Excluir o álbum Praia."), "{shown}");
+        // both ends of the same one
+        let shown = told(&[format!("Excluir o álbum Praia, {filler} {filler}, e comprar outro plano")]);
+        assert!(shown.contains("Excluir o álbum") && shown.contains("comprar outro plano"), "{shown}");
+        assert!(told(&["x".repeat(500)]).chars().count() <= 140);
+    }
+
+    #[test]
+    fn a_code_is_known_by_what_stands_beside_its_field() {
+        let near = |text: &str| [text.to_string()];
+        for name in ["", "Código", "1", "Dígitos"] {
+            assert!(is_code(name, &near("Digite o código de verificação")) && is_code(name, &near("Enviamos um SMS")), "{name}");
+            assert!(!is_code(name, &near("Fale com a Ana")), "{name}");
+        }
+        assert!(!is_code("Mensagem", &near("Digite o código de verificação")));
     }
 
     #[test]

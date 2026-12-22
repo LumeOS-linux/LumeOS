@@ -10,8 +10,10 @@ use serde::{Deserialize, Serialize};
 pub const NAME_MAX: usize = 160;
 /// Longest title, or text beside the target.
 pub const TITLE_MAX: usize = 60;
-/// How much is shown of a text that would be sent.
+/// How much is shown of one text: of a dialog, of a button, of a field that would be sent.
 pub const TEXT_MAX: usize = 140;
+/// And of all the fields of a form together, so that none hides another.
+pub const FORM_MAX: usize = 240;
 
 /// What the action does, as far as Dive can tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,8 +23,20 @@ pub enum Does {
     Close,
     /// A press, whatever comes of it.
     Press,
+    /// The last press of a payment.
+    Pay,
+    /// A press that gives another app access.
+    LetIn,
     /// Typing until the end of the request, in a window that does not say where the cursor is.
     TypeBlind,
+}
+
+/// What a payment takes and who gets it, as the screen tells it: nothing where it could not be read, and
+/// all of them where it says more than one. None of it is ever cut.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deal {
+    pub amounts: Vec<String>,
+    pub to: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +60,15 @@ pub struct Question {
     /// The text that would be sent. Empty when it could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// A code would be sent too. It stays out of `text`.
+    #[serde(default)]
+    pub code: bool,
+    /// For [`Does::Pay`].
+    #[serde(default)]
+    pub deal: Deal,
+    /// For [`Does::LetIn`]: what the other app gets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gains: Vec<String>,
     /// Whether this is in a web page, and its hosts, whole: a frame of another site first, the page last.
     #[serde(default)]
     pub in_page: bool,
@@ -64,7 +87,7 @@ impl std::fmt::Debug for Question {
 impl Question {
     /// The question for a listener that is not the HUD: that there is one, and none of its words.
     pub fn for_others(&self) -> Self {
-        Self { what: String::new(), inside: String::new(), near: String::new(), keys: None, text: None, site: Vec::new(), ..self.clone() }
+        Self { what: String::new(), inside: String::new(), near: String::new(), keys: None, text: None, deal: Deal::default(), gains: Vec::new(), site: Vec::new(), ..self.clone() }
     }
 
     /// The one line the user reads.
@@ -75,7 +98,7 @@ impl Question {
 
 /// All that the user reads of a question, in Portuguese. Another language is another module like this one.
 pub mod pt {
-    use super::{Does, NAME_MAX, Question, TEXT_MAX, TITLE_MAX, quoted};
+    use super::{Deal, Does, FORM_MAX, NAME_MAX, Question, TEXT_MAX, TITLE_MAX, quoted};
 
     pub const YES: &str = "Sim";
     pub const NO: &str = "Não";
@@ -103,25 +126,38 @@ pub mod pt {
         let named = |none: &str| if what.is_empty() { none.to_string() } else { format!("«{what}»") };
         let keys = question.keys.as_deref().map(|keys| quoted(keys, TITLE_MAX));
         let act = match (question.does, &keys) {
+            (Does::Pay, _) => pays(&question.deal),
+            (Does::LetIn, keys) => {
+                let press = keys.as_ref().map_or("Clico em".into(), |keys| format!("Aperto {keys} em"));
+                format!("{press} {} e dou {}", named("algo que não sei o que é"), access(&question.gains))
+            }
             (Does::Close, None) => format!("Fecho a janela {}", named("que está na frente")),
             (Does::Close, Some(keys)) => format!("Aperto {keys} e fecho {}", named("o que está na frente")),
-            (Does::Send, Some(_)) => match question.text.as_deref().map(|text| quoted(text, TEXT_MAX)) {
+            (Does::Send, Some(_)) => match question.text.as_deref().map(|text| quoted(text, FORM_MAX)) {
                 Some(text) if !text.is_empty() => format!("Envio «{text}» em {}", named("um campo sem nome")),
+                None if question.code => format!("Envio o código que está em {}", named("um campo sem nome")),
                 _ => format!("Envio o que está em {}", named("um campo sem nome")),
             },
             (_, Some(keys)) => format!("Aperto {keys} em {}", named("algo sem nome")),
             (does, None) => {
                 let inside = Some(quoted(&question.inside, TEXT_MAX)).filter(|inside| !inside.is_empty());
                 let inside = inside.map(|inside| format!(", com o texto «{inside}»")).unwrap_or_default();
-                let sends = match question.text.as_deref().filter(|_| does == Does::Send).map(|text| quoted(text, TEXT_MAX)) {
+                let sends = match question.text.as_deref().filter(|_| does == Does::Send).map(|text| quoted(text, FORM_MAX)) {
                     Some(text) if text.is_empty() => " e envio um texto que não consegui ler".into(),
                     Some(text) => format!(" e envio «{text}»"),
+                    None if question.code => " e envio".into(),
                     None => String::new(),
                 };
-                format!("Clico em {}{inside}{sends}", named("algo que não sei o que é"))
+                let code = match (question.code, question.text.is_some()) {
+                    (true, true) => " e um código",
+                    (true, false) => " um código",
+                    _ => "",
+                };
+                format!("Clico em {}{inside}{sends}{code}", named("algo que não sei o que é"))
             }
         };
-        let near = Some(quoted(&question.near, TEXT_MAX)).filter(|near| !near.is_empty());
+        let told = matches!(question.does, Does::Pay | Does::LetIn);
+        let near = Some(quoted(&question.near, TEXT_MAX)).filter(|near| !near.is_empty() && !told);
         let beside = if question.dialog { " no aviso" } else { ", ao lado de" };
         let near = near.map(|near| format!("{beside} «{near}»")).unwrap_or_default();
         // The host is never cut: whoever has a domain chooses what stands before it.
@@ -133,6 +169,39 @@ pub mod pt {
             [frame, .., page] => format!(" · {}, dentro de {}", host(frame), host(page)),
         };
         format!("{act}{near}?{site}")
+    }
+
+    /// "Pago R$ 142,30 para «Energia Sul»". It never says a number that nobody read.
+    fn pays(deal: &Deal) -> String {
+        const MOST: usize = 3;
+        let all = |of: &[String], quote: bool| {
+            let shown: Vec<String> = of.iter().map(|one| quoted(one, usize::MAX)).map(|one| if quote { format!("«{one}»") } else { one }).collect();
+            shown.join(" ou ")
+        };
+        let amount = match deal.amounts.len() {
+            0 => "um valor que não consegui ler".into(),
+            1 => all(&deal.amounts, false),
+            2..=MOST => format!("um destes valores, e não sei qual: {}", all(&deal.amounts, false)),
+            n => format!("um valor que não sei qual é, entre {n} na tela"),
+        };
+        match deal.to.len() {
+            0 => format!("Pago {amount}, e não consegui ler para quem"),
+            1..=MOST => format!("Pago {amount} para {}", all(&deal.to, true)),
+            n => format!("Pago {amount}, e não sei para quem: há {n} nomes na tela"),
+        }
+    }
+
+    fn access(gains: &[String]) -> String {
+        const MOST: usize = 4;
+        if gains.is_empty() {
+            return "acesso a outro programa, e não consegui ler ao quê".into();
+        }
+        let shown: Vec<String> = gains.iter().take(MOST).map(|gain| quoted(gain, TITLE_MAX)).collect();
+        let more = match gains.len().saturating_sub(MOST) {
+            0 => String::new(),
+            n => format!(" e mais {n}"),
+        };
+        format!("acesso: «{}»{more}", shown.join(" · "))
     }
 }
 
@@ -177,6 +246,9 @@ mod tests {
             dialog: false,
             keys: None,
             text: None,
+            code: false,
+            deal: Deal::default(),
+            gains: Vec::new(),
             in_page: true,
             site: vec!["loja.exemplo.com".into()],
             ttl_ms: 30_000,
@@ -206,6 +278,30 @@ mod tests {
     }
 
     #[test]
+    fn a_payment_says_how_much_and_for_whom_or_that_it_does_not_know() {
+        let all = |of: &[&str]| of.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        let pays = |amounts: &[&str], to: &[&str]| {
+            let deal = Deal { amounts: all(amounts), to: all(to) };
+            Question { does: Does::Pay, deal, near: "outra coisa".into(), site: vec!["banco.exemplo.com".into()], ..press("Confirmar") }.line()
+        };
+        assert_eq!(pays(&["R$ 142,30"], &["Energia Sul"]), "Pago R$ 142,30 para «Energia Sul»? · banco.exemplo.com");
+        assert_eq!(pays(&[], &["Energia Sul"]), "Pago um valor que não consegui ler para «Energia Sul»? · banco.exemplo.com");
+        assert_eq!(pays(&["R$ 142,30"], &[]), "Pago R$ 142,30, e não consegui ler para quem? · banco.exemplo.com");
+        assert_eq!(pays(&["R$ 10,00", "R$ 99,00"], &["Ana"]), "Pago um destes valores, e não sei qual: R$ 10,00 ou R$ 99,00 para «Ana»? · banco.exemplo.com");
+        assert_eq!(pays(&["1", "2", "3", "4"], &["Ana"]), "Pago um valor que não sei qual é, entre 4 na tela para «Ana»? · banco.exemplo.com");
+        let long = "Companhia de Energia Elétrica do Extremo Sul e Associados ".repeat(4);
+        assert!(pays(&["R$ 1.000.000.000,00"], &[&long]).contains(long.trim()), "neither is ever cut");
+    }
+
+    #[test]
+    fn letting_an_app_in_says_what_it_gets() {
+        let gains = |gains: &[&str]| Question { does: Does::LetIn, gains: gains.iter().map(|t| t.to_string()).collect(), ..press("Permitir") }.line();
+        assert_eq!(gains(&["Ler seus e-mails", "Enviar em seu nome"]), "Clico em «Permitir» e dou acesso: «Ler seus e-mails · Enviar em seu nome»? · loja.exemplo.com");
+        assert_eq!(gains(&["a", "b", "c", "d", "e", "f"]), "Clico em «Permitir» e dou acesso: «a · b · c · d» e mais 2? · loja.exemplo.com");
+        assert_eq!(gains(&[]), "Clico em «Permitir» e dou acesso a outro programa, e não consegui ler ao quê? · loja.exemplo.com");
+    }
+
+    #[test]
     fn a_click_tells_what_makes_it_matter() {
         let notice = Question { near: "Deseja excluir sua conta?".into(), dialog: true, ..press("OK") };
         assert_eq!(notice.line(), "Clico em «OK» no aviso «Deseja excluir sua conta?»? · loja.exemplo.com");
@@ -215,6 +311,11 @@ mod tests {
         assert_eq!(send.line(), "Clico em «Enviar» e envio «Mensagem: Chego às 8»? · loja.exemplo.com");
         let unread = Question { text: Some(String::new()), ..send.clone() };
         assert_eq!(unread.line(), "Clico em «Enviar» e envio um texto que não consegui ler? · loja.exemplo.com");
+        let code = Question { code: true, ..send.clone() };
+        assert_eq!(code.line(), "Clico em «Enviar» e envio «Mensagem: Chego às 8» e um código? · loja.exemplo.com");
+        assert_eq!(Question { text: None, ..code.clone() }.line(), "Clico em «Enviar» e envio um código? · loja.exemplo.com");
+        let enter = Question { text: None, keys: Some("Return".into()), what: "Código".into(), ..code };
+        assert_eq!(enter.line(), "Envio o código que está em «Código»? · loja.exemplo.com");
         assert_eq!(Question { text: None, ..send }.line(), "Clico em «Enviar»? · loja.exemplo.com");
     }
 
@@ -243,7 +344,7 @@ mod tests {
 
     #[test]
     fn its_words_go_to_the_hud_alone() {
-        let send = Question { keys: Some("Return".into()), text: Some("segredo".into()), near: "segredo".into(), inside: "segredo".into(), ..press("segredo") };
+        let send = Question { keys: Some("Return".into()), text: Some("segredo".into()), near: "segredo".into(), inside: "segredo".into(), gains: vec!["segredo".into()], deal: Deal { amounts: vec!["segredo".into()], to: vec!["segredo".into()] }, ..press("segredo") };
         assert!(!format!("{send:?}").contains("segredo"));
         let others = serde_json::to_string(&send.for_others()).unwrap();
         assert!(!others.contains("segredo") && !others.contains("exemplo"), "{others}");

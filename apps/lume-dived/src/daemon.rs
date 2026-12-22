@@ -902,6 +902,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         ClientRequest::HudHide => {
             let mut st = shared.lock().await;
             st.hud_visible = false;
+            st.confirm.stop(&st.events_tx);
             let _ = st
                 .events_tx
                 .send(DaemonEvent::HudVisibility { visible: false });
@@ -1635,8 +1636,9 @@ pub(crate) async fn start_prompt_turn(
     mode_override: Option<DiveMode>,
     engine_override: Option<DiveEngine>,
 ) -> DaemonReply {
-    let (turn, stops) = {
+    let (turn, stops, was_asked) = {
         let mut st = shared.lock().await;
+        let was_asked = st.confirm.is_open();
         // What the turn before still does ends here, before this one is allowed anything.
         st.halt_motion();
         if let Some(prev) = st.active_cancel.take() {
@@ -1654,12 +1656,21 @@ pub(crate) async fn start_prompt_turn(
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
-        (st.turns, st.stops)
+        (st.turns, st.stops, was_asked)
     };
     // Refresh live WmState before routing so Tier 0 Reflex and <desktop_state> are up to date.
     let (config, mode, epoch, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
         let comp = { shared.lock().await.comp.clone() };
-        let fresh = comp.snapshot().await;
+        let mut fresh = comp.snapshot().await;
+        // It was typed in the field of a question. The HUD lets go of the keyboard, and the window that had it takes
+        // a moment to be in front again.
+        for _ in 0..6 {
+            if !was_asked || !fresh.as_ref().is_ok_and(|now| in_front(now).is_none() && !now.windows.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            fresh = comp.snapshot().await;
+        }
         let focus_read = fresh.is_ok();
         let mut st = shared.lock().await;
         if let Ok(snap) = fresh {
@@ -3766,8 +3777,27 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_request_from_the_field_of_a_question_waits_for_the_window_to_be_in_front() {
+        let there = focused_on("firefox");
+        let mut away = there.clone();
+        away.windows[0].focused = false;
+        away.focused_window = None;
+        let states = vec![Some(there.clone()), Some(away.clone()), Some(away), Some(there)];
+        let (sock, seen) = fake_comp_showing("asked-front", "ok", states);
+        let shared = acting(&sock);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        let asks = async {
+            assert!(Box::pin(start_prompt_turn(&shared, "minimiza".into(), None, None)).await.ok);
+            let (ok, summary) = finished(&mut events).await;
+            assert!(ok, "{summary}");
+        };
+        assert_eq!(asked_to_close(&shared, &seen, asks).await, (Err(confirm::TAKEN_BACK.into()), 0));
+        assert!(seen.lock().unwrap().iter().any(|r| r["action"]["type"] == "minimize_window"));
+    }
+
+    #[tokio::test]
     async fn every_stop_takes_the_question_away_at_once() {
-        for way in ["stop", "esc", "off"] {
+        for way in ["stop", "esc", "off", "hide"] {
             let (sock, seen) = fake_comp(&format!("asked-{way}"), "ok");
             let shared = acting(&sock);
             let stops = async {
@@ -3778,11 +3808,13 @@ pub(crate) mod tests {
                         let id = st.lease.as_ref().expect("Esc twice is watched for").lease_id();
                         on_lease_aborted(&mut st, id, DiveAbortReason::DoubleEscape);
                     }
+                    "hide" => assert!(Box::pin(dispatch_request(ClientRequest::HudHide, &shared)).await.ok),
                     _ => shared.lock().await.allow(DiveMode::Act, false),
                 }
                 assert!(!shared.lock().await.confirm.is_open(), "{way}");
             };
-            assert_eq!(asked_to_close(&shared, &seen, stops).await, (Err(confirm::TAKEN_BACK.into()), 0), "{way}");
+            let why = if way == "hide" { confirm::NO_HUD } else { confirm::TAKEN_BACK };
+            assert_eq!(asked_to_close(&shared, &seen, stops).await, (Err(why.into()), 0), "{way}");
         }
     }
 
@@ -3836,7 +3868,8 @@ pub(crate) mod tests {
             };
             let (out, ()) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(model, serves) }).await.unwrap();
             let said = String::from_utf8_lossy(&out.unwrap().stdout).into_owned();
-            let refused = said.lines().filter(|l| l.contains("REPLY") && l.contains("\"ok\":false")).count();
+            // As a model, and not because its task is over.
+            let refused = said.lines().filter(|l| l.contains("REPLY") && l.contains("\"ok\":false") && l.contains(crate::peer::NOT_FOR_MODELS)).count();
             assert_eq!(refused, 2, "{said}");
         };
         // nobody answered by then

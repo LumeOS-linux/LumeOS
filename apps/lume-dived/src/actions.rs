@@ -1331,6 +1331,8 @@ pub fn only_the_user(what: Verdict) -> Option<String> {
         Verdict::Ask(Kind::Buy) => "buys something",
         Verdict::Ask(Kind::Account) => "changes an account or a permission",
         Verdict::Ask(Kind::Close) => "closes something that may not be saved",
+        Verdict::Ask(Kind::Pay) => "takes the user's money",
+        Verdict::Ask(Kind::LetIn) => "gives another app access",
         Verdict::Ask(Kind::Other) => "does something the Dive cannot tell",
         Verdict::Never(what) => what,
     };
@@ -1792,6 +1794,7 @@ async fn gated(
                         element: Some(&element),
                         in_page,
                         near: text.near.clone(),
+                        heads: text.heads.clone(),
                         dialog: text.dialog,
                         inside: text.inside.clone(),
                         alike: twins > 1,
@@ -1851,7 +1854,8 @@ async fn gated(
                 return Err(ONE_AT_A_TIME.into());
             }
             // Only a dialog holds still: around the box of a chat comes one message after another.
-            let near = if text.dialog { text.near.clone() } else { Vec::new() };
+            let tells = text.dialog || matches!(kind, Kind::Pay | Kind::LetIn);
+            let near = if tells { text.near.clone() } else { Vec::new() };
             let at = Setting { element: field, in_page: field_in_page, keys: Some(keys), near, dialog: text.dialog, ..Setting::new(kind, front, &scene) };
             asks = Some(confirm::subject(&client, at).await?);
         }
@@ -2440,6 +2444,7 @@ mod tests {
         const MENU_ITEM: u32 = 35;
         const CHECKBOX: u32 = 7;
         const PARAGRAPH: u32 = 73;
+        const HEADING: u32 = 83;
         const CANVAS: u32 = 6;
         const ENTRY: u32 = 79;
         const PASSWORD: u32 = 40;
@@ -2532,6 +2537,8 @@ mod tests {
             inside: &'static str,
             /// The first window closed.
             gone: bool,
+            /// How far down the pointer is.
+            pointer: f64,
             /// The other window takes the front after this many looks at them.
             steals: Option<usize>,
             /// How wide the widgets are.
@@ -2570,6 +2577,7 @@ mod tests {
                     dialog: false,
                     inside: "",
                     gone: false,
+                    pointer: 0.0,
                     steals: None,
                     width: 200,
                     app: "org.example.form",
@@ -2608,14 +2616,17 @@ mod tests {
                 match op["type"].as_str().unwrap_or_default() {
                     "pointer_click" => {
                         // One under the other, 40 px each, see `extents`.
-                        let row = (op["y"].as_f64().unwrap() - 100.0) / 40.0;
+                        let row = (op["y"].as_f64().unwrap_or(self.pointer) - 100.0) / 40.0;
                         self.focus = (row >= 0.0).then(|| self.in_row(row as usize)).flatten();
                         if let Some(hit) = self.focus.map(|i| &self.widgets[i]).filter(|w| !w.is_field()) {
                             self.acted.push(format!("clicked {}", hit.name));
                         }
                         self.selected = false;
                     }
-                    "pointer_move_abs" => (self.hovered)(self),
+                    "pointer_move_abs" => {
+                        self.pointer = op["y"].as_f64().unwrap();
+                        (self.hovered)(self);
+                    }
                     "type_text" => self.queue.extend(op["text"].as_str().unwrap().chars().map(String::from)),
                     "key_combo" => {
                         let keys: Vec<_> = op["keys"].as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
@@ -4298,6 +4309,126 @@ mod tests {
                     new_request(&shared).await;
                     desk.lock().unwrap().widgets[0].readable = false;
                     assert_eq!(read_before(&shared, "Enviar").await, "Clico em «Enviar» e envio um texto que não consegui ler?");
+                });
+            }
+
+            #[test]
+            fn a_message_that_comes_does_not_ask_again_and_another_conversation_does() {
+                let says = |text: &str| widget("", PARAGRAPH, text);
+                let chat = move || {
+                    let field = widget("Mensagem", ENTRY, "Chego 8");
+                    vec![widget("Ana", HEADING, ""), says("oi"), says("tudo bem?"), says("vem?"), field, widget("Enviar", BUTTON, ""), says(""), says("")]
+                };
+                on("asked::a_message_that_comes_does_not_ask_again_and_another_conversation_does", Desk::new(None, chat()), async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    let comes = |desk: &mut Desk| (desk.widgets[6].text, desk.widgets[7].text) = ("agora".into(), "tem certeza?".into());
+                    let scrolls = |desk: &mut Desk| (desk.widgets[1].text, desk.widgets[6].text) = (String::new(), "agora".into());
+                    for change in [comes as fn(&mut Desk), scrolls] {
+                        desk.lock().unwrap().widgets = chat();
+                        desk.lock().unwrap().acted.clear();
+                        new_request(&shared).await;
+                        let (report, _) = tokio::join!(clicks(&shared, "Enviar"), user(&mut hud, vec![(true, page_does(&desk, change))]));
+                        assert_eq!((report.error, desk.lock().unwrap().acted.clone()), (None, vec!["clicked Enviar".to_string()]));
+                        assert!(hud.none_came(), "one card");
+                    }
+                    // the title and the address are the same, and the conversation is not
+                    let other = |desk: &mut Desk| {
+                        for (at, text) in [(1, "bom dia"), (2, "fechado"), (6, "boa")] {
+                            desk.widgets[at].text = text.into();
+                        }
+                    };
+                    let name = |desk: &mut Desk| desk.widgets[0].name = "Bia";
+                    for change in [other as fn(&mut Desk), name] {
+                        desk.lock().unwrap().widgets = chat();
+                        desk.lock().unwrap().acted.clear();
+                        new_request(&shared).await;
+                        let answers = vec![(true, page_does(&desk, change)), (false, nothing())];
+                        let (report, _) = tokio::join!(clicks(&shared, "Enviar"), user(&mut hud, answers));
+                        assert_eq!(report.error.as_deref(), Some(confirm::SAID_NO));
+                        assert!(desk.lock().unwrap().acted.is_empty());
+                    }
+                });
+            }
+
+            /// The rule that says what pays is not of this file: what it says is put in here, and the rest is real.
+            async fn paid(shared: &Arc<Mutex<SharedState>>, name: &str) -> Subject {
+                let client = shared.lock().await.scene_client.clone();
+                let wm = fresh_wm(shared).await;
+                let scene = read_scene(shared, &wm).await;
+                let button = scene.elements.iter().find(|e| e.name == name).unwrap();
+                let text = client.text_around(button).await.unwrap();
+                let front = focused_window(&wm).unwrap();
+                let at = Setting { element: Some(button), near: text.near, inside: text.inside, ..Setting::new(Kind::Pay, front, &scene) };
+                confirm::subject(&client, at).await.unwrap()
+            }
+
+            #[test]
+            fn a_payment_is_read_off_the_screen_and_a_new_amount_takes_the_yes_back() {
+                let says = |text: &str| widget("", PARAGRAPH, text);
+                let widgets = vec![says("Favorecido: Energia Sul"), says("Total: R$ 142,30"), widget("Valor", ENTRY, ""), widget("Confirmar", BUTTON, "")];
+                on("asked::a_payment_is_read_off_the_screen_and_a_new_amount_takes_the_yes_back", Desk::new(None, widgets), async |shared, desk| {
+                    let asked = paid(&shared, "Confirmar").await;
+                    assert_eq!(confirm::tests::line(&asked), "Pago R$ 142,30 para «Energia Sul»?");
+                    assert!(confirm::tests::still_stands(&asked, &paid(&shared, "Confirmar").await));
+                    desk.lock().unwrap().widgets[1].text = "Total: R$ 942,30".into();
+                    let now = paid(&shared, "Confirmar").await;
+                    assert!(!confirm::tests::still_stands(&asked, &now));
+                    assert_eq!(confirm::tests::line(&now), "Pago R$ 942,30 para «Energia Sul»?");
+                    // the secrets of the same form are not read for it
+                    let says = |name, role, text| widget(name, role, text);
+                    let secrets = [says("CVV", ENTRY, "123"), says("Senha", PASSWORD, "segredo"), says("Número do cartão", ENTRY, "4111")];
+                    desk.lock().unwrap().widgets.extend(secrets);
+                    assert_eq!(confirm::tests::line(&paid(&shared, "Confirmar").await), "Pago R$ 942,30 para «Energia Sul»?");
+                    assert!(desk.lock().unwrap().widgets[4..].iter().all(|secret| secret.reads == 0));
+                    // and an amount that is typed in the form
+                    desk.lock().unwrap().widgets[1].text = "Confira".into();
+                    desk.lock().unwrap().widgets[2].text = "80,00".into();
+                    let asked = paid(&shared, "Confirmar").await;
+                    assert_eq!(confirm::tests::line(&asked), "Pago 80,00 para «Energia Sul»?");
+                    desk.lock().unwrap().widgets[2].text = "800,00".into();
+                    assert!(!confirm::tests::still_stands(&asked, &paid(&shared, "Confirmar").await));
+                });
+            }
+
+            #[test]
+            fn a_plain_button_on_a_card_shows_what_the_card_says() {
+                let desk = Desk::new(None, vec![widget("", PARAGRAPH, "Assinar o plano anual"), widget("OK", BUTTON, "")]);
+                on("asked::a_plain_button_on_a_card_shows_what_the_card_says", desk, async |shared, _| {
+                    assert_eq!(read_before(&shared, "OK").await, "Clico em «OK», ao lado de «Assinar o plano anual»?");
+                });
+            }
+
+            #[test]
+            fn a_code_stays_out_of_the_question() {
+                let widgets = vec![widget("", PARAGRAPH, "Informe o código"), widget("", ENTRY, "482913"), widget("Mensagem", ENTRY, "oi"), widget("Enviar", BUTTON, "")];
+                on("asked::a_code_stays_out_of_the_question", Desk::new(None, widgets), async |shared, _| {
+                    assert_eq!(read_before(&shared, "Enviar").await, "Clico em «Enviar» e envio «Mensagem: oi» e um código?");
+                });
+            }
+
+            #[test]
+            fn a_move_and_a_click_look_again_with_the_pointer_there() {
+                let desk = Desk::new(None, vec![widget("Excluir", BUTTON, ""), widget("Comprar", BUTTON, "")]);
+                on("asked::a_move_and_a_click_look_again_with_the_pointer_there", desk, async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    let click = DiveInputOp::PointerClick { x: None, y: None, button: DiveMouseButton::Left, count: 1 };
+                    let ops = [DiveInputOp::PointerMoveAbs { x: 150.0, y: 115.0 }, click];
+                    // another window came after the last look: the pointer stays where it is
+                    let steals = async {
+                        user(&mut hud, vec![(true, nothing())]).await;
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        desk.lock().unwrap().steals = Some(1);
+                    };
+                    let (done, ()) = tokio::join!(as_task(&shared, dispatch_ops(&shared, &ops)), steals);
+                    assert_eq!(done, Err(confirm::CHANGED.into()));
+                    assert!(desk.lock().unwrap().sent.is_empty());
+                    // and a page that swaps the button when the pointer comes gets no click
+                    new_request(&shared).await;
+                    desk.lock().unwrap().front = "1";
+                    let armed = page_does(&desk, |desk| desk.hovered = |desk| desk.rows = vec![1, 0]);
+                    let (done, _) = tokio::join!(as_task(&shared, dispatch_ops(&shared, &ops)), user(&mut hud, vec![(true, armed)]));
+                    assert_eq!(done, Err(confirm::CHANGED.into()));
+                    assert!(desk.lock().unwrap().acted.is_empty());
                 });
             }
 

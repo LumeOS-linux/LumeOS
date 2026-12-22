@@ -12,12 +12,13 @@
 //! nothing asked through accessibility, and lume-comp takes none of its input to a layer like the HUD. The
 //! voice does not answer: what a speaker says can come back as the user's.
 
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use lume_dive_core::protocol::DaemonEvent;
-use lume_dive_core::question::{Does, NAME_MAX, Question, TEXT_MAX, TITLE_MAX, pt, quoted};
+use lume_dive_core::question::{Deal, Does, FORM_MAX, NAME_MAX, Question, TEXT_MAX, TITLE_MAX, pt, quoted};
 use lume_dive_core::safety::is_window_blocked;
 use futures_util::future::join_all;
 use lume_wm::{WmAction, WmState, WmWindow};
@@ -27,9 +28,9 @@ use tokio::sync::{Mutex, broadcast, oneshot};
 use crate::brake::{Action, Brake};
 use crate::daemon::{SharedState, as_task, arm_kill_switch, hands_off, refresh_windows, task_gen};
 use crate::actions::{NOTHING_TO_SHOW, is_browser};
-use crate::risk::{self, Kind};
+use crate::risk::{self, Kind, Tells};
 use crate::scene::{Element, ObjRef, Scene, SceneClient};
-use crate::trace;
+use crate::{deal, trace};
 
 const TTL: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// A click that was already on its way when the question came up is no answer. The HUD waits longer.
@@ -77,13 +78,23 @@ pub struct Subject {
     pub keys: Option<String>,
     /// What stands around the target. A list that scrolls may give the same button to another row.
     pub near: Vec<String>,
+    /// Of `near`, the headings and the names of controls.
+    pub heads: Vec<String>,
     /// Of `near`, what tells why this is asked. In a dialog all that it says.
     pub about: String,
     pub dialog: bool,
     /// What is written on the target, when that is not its name.
     pub inside: String,
+    /// All of it.
+    pub written: Vec<String>,
+    /// What it takes and for whom, when it pays.
+    pub deal: Deal,
+    /// What another app gets by it.
+    pub gains: Vec<String>,
     /// Another one on the screen has the same name.
     pub alike: bool,
+    /// It was asked before and something about it changed, so the question shows more.
+    pub again: bool,
     pub object: Option<ObjRef>,
     pub role: String,
     pub name: String,
@@ -101,6 +112,21 @@ impl Subject {
             && self.page == asked.page
             && self.keys == asked.keys
     }
+
+    /// Whether a text still goes where it went when `asked` was shown. A chat gets messages while the user
+    /// reads, and those that come change nothing. When the ones that were there go away, it may be another
+    /// conversation with the same title and address: then most of them, and every heading and name, must be
+    /// there. Of what has none to compare, or a text that was not read, nothing is let through.
+    fn goes_where(&self, asked: &Self) -> bool {
+        let said = |of: &Self| -> HashSet<String> { of.near.iter().filter(|text| !of.heads.contains(text)).cloned().collect() };
+        let (were, are) = (said(asked), said(self));
+        self.kind == Kind::Send
+            && self.keys.is_none()
+            && !(self.dialog || asked.dialog || asked.alike)
+            && asked.text.is_whole()
+            && asked.heads.iter().all(|head| self.heads.contains(head))
+            && were.intersection(&are).count() * 2 > were.len()
+    }
 }
 
 /// Where an action would happen, as it was just read.
@@ -115,6 +141,8 @@ pub struct Setting<'a> {
     pub keys: Option<&'a [String]>,
     /// The text around the element, or of the dialog it is in.
     pub near: Vec<String>,
+    /// The headings of it.
+    pub heads: Vec<String>,
     pub dialog: bool,
     /// The text on the element.
     pub inside: Vec<String>,
@@ -125,21 +153,32 @@ pub struct Setting<'a> {
 impl<'a> Setting<'a> {
     /// Something that nobody describes.
     pub fn new(kind: Kind, window: &'a WmWindow, scene: &'a Scene) -> Self {
-        Self { kind, window, scene, element: None, in_page: false, keys: None, near: Vec::new(), dialog: false, inside: Vec::new(), alike: false }
+        Self { kind, window, scene, element: None, in_page: false, keys: None, near: Vec::new(), heads: Vec::new(), dialog: false, inside: Vec::new(), alike: false }
     }
 
     /// Of the text around, what tells why this is asked.
     fn about(&self) -> String {
         let button = |text: &&String| self.scene.elements.iter().any(|e| e.role == "button" && e.name == **text);
-        // The other buttons of a dialog are no part of what it says, unless it says nothing else.
+        // The other buttons are no part of what a dialog says, unless it says nothing else.
         let said: Vec<String> = self.near.iter().filter(|text| !button(text)).cloned().collect();
-        risk::telling(if said.is_empty() { &self.near } else { &said }, !self.dialog)
+        let tells = match self.element {
+            _ if self.dialog => Tells::All,
+            // "OK" on a card that does not say it is a dialog.
+            Some(element) if self.keys.is_none() && risk::is_neutral(&element.name) => Tells::Risks,
+            _ => Tells::Warnings,
+        };
+        risk::telling(if said.is_empty() { &self.near } else { &said }, tells, TEXT_MAX)
     }
 
     fn inside(&self) -> String {
-        let written = risk::telling(&self.inside, false);
-        let called = self.element.is_some_and(|e| risk::same_words(&e.name, &written));
-        if called { String::new() } else { written }
+        let whole = risk::telling(&self.inside, Tells::All, usize::MAX);
+        let called = self.element.is_some_and(|e| risk::same_words(&e.name, &whole));
+        if called { String::new() } else { risk::telling(&self.inside, Tells::All, TEXT_MAX) }
+    }
+
+    fn heads(&self) -> Vec<String> {
+        let control = |text: &String| self.scene.elements.iter().any(|e| e.name == *text);
+        self.near.iter().filter(|text| self.heads.contains(text) || control(text)).cloned().collect()
     }
 }
 
@@ -161,8 +200,21 @@ pub async fn subject(client: &SceneClient, at: Setting<'_>) -> Result<Subject, S
     };
     let text = match (at.kind, at.element) {
         (Kind::Send, Some(field)) if field.is_editable() => text_of(client, field).await,
-        (Kind::Send, Some(_)) => text_of_form(client, at.scene).await,
+        // An amount or a name in a form is what it pays, and one that changes takes the yes back.
+        (Kind::Send | Kind::Pay, Some(_)) => text_of_form(client, at.scene).await,
         _ => Text::None,
+    };
+    let deal = match (at.kind, at.element) {
+        (Kind::Pay, Some(element)) => {
+            let fields = match &text {
+                Text::Read { fields, .. } => fields.iter().filter(|field| !field.code).map(|field| (field.name.as_str(), field.text.as_str())).collect(),
+                _ => Vec::new(),
+            };
+            // A field has no text of its own that says what is paid.
+            let own: Vec<&str> = [element.name.as_str()].into_iter().chain(at.inside.iter().map(String::as_str)).filter(|_| !element.is_editable()).collect();
+            deal::read(&own, &at.near, &fields)
+        }
+        _ => Deal::default(),
     };
     Ok(Subject {
         kind: at.kind,
@@ -183,19 +235,36 @@ pub async fn subject(client: &SceneClient, at: Setting<'_>) -> Result<Subject, S
         about: at.about(),
         dialog: at.dialog,
         inside: at.inside(),
+        heads: at.heads(),
+        written: at.inside,
+        gains: if at.kind == Kind::LetIn { deal::gains(&at.near) } else { Vec::new() },
+        deal,
         near: at.near,
+        again: false,
         alike: at.alike,
         text,
         blind: false,
     })
 }
 
-/// `field` is no password: those are refused before anything is asked.
-async fn text_of(client: &SceneClient, field: &Element) -> Text {
-    client.read_text(field).await.map_or(Text::Unread, Text::Words)
+/// Whether `field` may hold a code, which nobody needs to read on a question. One that does not tell what
+/// stands around it may.
+async fn is_code(client: &SceneClient, field: &Element) -> bool {
+    // By the name alone most of them are none, and nothing is asked for those.
+    if !risk::is_code(&field.name, &["código".to_string()]) {
+        return false;
+    }
+    client.text_around(field).await.is_none_or(|text| risk::is_code(&field.name, &text.near))
 }
 
-/// What stands in the fields that a "Send" button may send: nobody says which ones it takes.
+/// `field` is no password: those are refused before anything is asked.
+async fn text_of(client: &SceneClient, field: &Element) -> Text {
+    let (text, code) = tokio::join!(client.read_text(field), is_code(client, field));
+    text.map_or(Text::Unread, |text| Text::Read { fields: vec![Field { name: String::new(), text, code }], unread: false })
+}
+
+/// What stands in the fields that a "Send" button may send: nobody says which ones it takes. A password or the
+/// number of a card is not even read.
 async fn text_of_form(client: &SceneClient, scene: &Scene) -> Text {
     const MOST: usize = 12;
     // The address bar is a field of the browser, not of the page.
@@ -203,25 +272,23 @@ async fn text_of_form(client: &SceneClient, scene: &Scene) -> Text {
     let fields: Vec<&Element> = scene
         .elements
         .iter()
-        .filter(|e| e.is_editable() && !e.is_password() && !e.offscreen && (e.page.is_some() || !paged))
+        .filter(|e| e.is_editable() && !e.is_password() && !risk::is_secret(e.role, &e.name) && !e.offscreen && (e.page.is_some() || !paged))
         .take(MOST + 1)
         .collect();
-    let read = join_all(fields.iter().take(MOST).map(|field| client.read_text(field))).await;
-    let mut parts: Vec<String> = Vec::new();
+    let read = join_all(fields.iter().take(MOST).map(|field| async { tokio::join!(client.read_text(field), is_code(client, field)) })).await;
     let mut unread = fields.len() > MOST;
-    for (field, text) in fields.iter().zip(read) {
+    let mut found = Vec::new();
+    for (field, (text, code)) in fields.iter().zip(read) {
         match text {
             Some(text) if text.trim().is_empty() => {}
-            Some(text) => parts.push(format!("{}: {}", quoted(&field.name, TITLE_MAX), text.trim())),
+            Some(text) => found.push(Field { name: field.name.clone(), text, code }),
             None => unread = true,
         }
     }
-    match (parts.is_empty(), unread) {
+    match (found.is_empty(), unread) {
         (true, true) => Text::Unread,
         (true, false) => Text::None,
-        // Part of it is not all of it, and the question may not pass it off as that.
-        (false, true) => Text::Words(format!("(há campos que o Dive não leu) {}", parts.join(" · "))),
-        (false, false) => Text::Words(parts.join(" · ")),
+        _ => Text::Read { fields: found, unread },
     }
 }
 
@@ -264,7 +331,31 @@ pub enum Text {
     #[default]
     None,
     Unread,
-    Words(String),
+    /// `unread` when there are more fields than these.
+    Read { fields: Vec<Field>, unread: bool },
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Field {
+    /// Empty when the question names the field by itself.
+    pub name: String,
+    pub text: String,
+    /// It is compared like the others and never shown.
+    pub code: bool,
+}
+
+impl Field {
+    /// Who gets it, or how much it is.
+    fn is_vital(&self) -> bool {
+        const VITAL: &[&str] = &["destinatario", "destinatarios", "recipient", "recipients", "cc", "cco", "bcc", "valor", "quantia", "amount", "total", "preco", "price", "chave", "e mail", "email"];
+        let name = risk::plain(&self.name);
+        name.starts_with(" para ") || name.starts_with(" to ") || VITAL.iter().any(|word| name.contains(&format!(" {word} ")))
+    }
+
+    fn shown(&self, most: usize) -> String {
+        let name = quoted(&self.name, 30);
+        quoted(&if name.is_empty() { self.text.clone() } else { format!("{name}: {}", self.text.trim()) }, most)
+    }
 }
 
 impl std::fmt::Debug for Text {
@@ -272,18 +363,41 @@ impl std::fmt::Debug for Text {
         f.write_str(match self {
             Self::None => "None",
             Self::Unread => "Unread",
-            Self::Words(_) => "Words(..)",
+            Self::Read { .. } => "Read(..)",
         })
     }
 }
 
 impl Text {
+    /// Every field gets its part of the line, and who gets it and how much it is come first.
     fn shown(&self) -> Option<String> {
-        match self {
-            Self::None => None,
-            Self::Unread => Some(String::new()),
-            Self::Words(words) => Some(quoted(words, TEXT_MAX)),
+        let (fields, unread) = match self {
+            Self::None => return None,
+            Self::Unread => return Some(String::new()),
+            Self::Read { fields, unread } => (fields, unread),
+        };
+        let (vital, others): (Vec<&Field>, Vec<&Field>) = fields.iter().filter(|field| !field.code).partition(|field| field.is_vital());
+        if vital.is_empty() && others.is_empty() {
+            return unread.then(String::new);
         }
+        const BETWEEN: &str = " · ";
+        // With room for the words about what was not read.
+        let part = (FORM_MAX - 40) / vital.len().max(1) - BETWEEN.len();
+        let mut shown: Vec<String> = vital.iter().map(|field| field.shown(part.min(60))).collect();
+        let used: usize = shown.iter().map(|text| text.chars().count() + BETWEEN.len()).sum();
+        let part = TEXT_MAX.max(used + 20).saturating_sub(used) / others.len().max(1);
+        shown.extend(others.iter().map(|field| field.shown(part.max(20))));
+        // Part of it is not all of it, and the question may not pass it off as that.
+        let more = if *unread { "(há campos que o Dive não leu) " } else { "" };
+        Some(format!("{more}{}", shown.join(BETWEEN)))
+    }
+
+    fn has_code(&self) -> bool {
+        matches!(self, Self::Read { fields, .. } if fields.iter().any(|field| field.code))
+    }
+
+    fn is_whole(&self) -> bool {
+        matches!(self, Self::Read { unread: false, .. })
     }
 }
 
@@ -314,12 +428,22 @@ struct Inner {
     huds: Vec<i32>,
     /// The task that got no yes, when, and why.
     denied: Option<(u64, Instant, &'static str)>,
-    /// The task that was asked last, when, and how many questions it had.
-    shown: Option<(u64, Instant, usize)>,
+    /// The task that was asked last.
+    shown: Option<Shown>,
     /// Where the user let the request type without Dive seeing where the cursor is.
     typing: Option<Typing>,
     /// The last window that was in front. Nobody is while the HUD has the keyboard.
     front: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct Shown {
+    task: u64,
+    since: Instant,
+    /// How many acts it was asked about.
+    acts: usize,
+    /// One of them was asked again, because something about it changed.
+    again: bool,
 }
 
 /// The one yes that is good for more than one act. It is for text and keys that move around: what sends,
@@ -407,12 +531,18 @@ impl Desk {
         Seat(self.clone(), pid)
     }
 
-    /// Why the request of `task` gets no other question. The same act shown `again` is no other one.
+    /// Why the request of `task` gets no other question. The same act may be shown `again`
+    /// once in a request.
     fn denied(&self, task: u64, in_turn: bool, again: bool) -> Option<&'static str> {
         let holds = |of: u64, at: Instant| of == task && (in_turn || at.elapsed() < NO_LASTS);
         let inner = self.inner();
         let denied = inner.denied.filter(|(of, at, _)| holds(*of, *at)).map(|(.., why)| why);
-        denied.or_else(|| inner.shown.filter(|(of, at, asked)| !again && holds(*of, *at) && *asked >= MOST_QUESTIONS).map(|_| ENOUGH))
+        let shown = inner.shown.filter(|shown| holds(shown.task, shown.since));
+        let enough = shown.and_then(|shown| match again {
+            true => shown.again.then_some(CHANGED),
+            false => (shown.acts >= MOST_QUESTIONS).then_some(ENOUGH),
+        });
+        denied.or(enough)
     }
 
     /// Whether the user let `task` type blindly in this very window. It ends for good with the request, with a
@@ -493,26 +623,62 @@ pub fn for_the_user(why: &str) -> Option<&'static str> {
     })
 }
 
-/// Whether a window is where it was by its title: the count of what is new in front of it says nothing, nor
-/// does the mark of what is not saved. That one counts when the window would close.
+/// Whether a window is where it was by its title. The count of what is new, a clock that goes on and the mark of
+/// what is not saved say nothing of it. The mark counts when the window would close. No other digit is let
+/// through: "Contrato (1)" and "Contrato (2)" are two documents.
 fn same_title(a: &str, b: &str, closes: bool) -> bool {
-    let bare = |title: &str| -> String {
-        let marks: &[char] = if closes { &[] } else { &['*', '●', '•'] };
-        let mut rest = title.trim();
-        loop {
-            let counted = rest.strip_prefix('(').and_then(|rest| rest.split_once(')'));
-            let next = match counted {
-                Some((count, next)) if count.trim_end_matches('+').parse::<u32>().is_ok() => next,
-                _ => rest.trim_start_matches(marks).trim_end_matches(marks),
-            };
-            let next = next.trim();
-            if next == rest || next.is_empty() {
-                return rest.to_string();
-            }
-            rest = next;
+    let (a, b) = (bare_title(a, closes), bare_title(b, closes));
+    let goes_on = |(a, b): (&(u32, bool), &(u32, bool))| a.1 == b.1 && a.0.abs_diff(b.0) <= if a.1 { 120 } else { 2 };
+    a.0 == b.0 && a.1.len() == b.1.len() && a.1.iter().zip(&b.1).all(goes_on)
+}
+
+/// A title without what changes by itself, and the clocks in it: seconds and `true`, or minutes for "12:04".
+fn bare_title(title: &str, closes: bool) -> (String, Vec<(u32, bool)>) {
+    const NEWS: &[&str] = &["nova", "novas", "novo", "novos", "new", "unread", "nao", "mensagem", "mensagens", "message", "messages", "notificacao", "notificacoes", "notification", "notifications"];
+    let marks: &[char] = if closes { &[] } else { &['*', '●', '•'] };
+    let mut rest = title.trim();
+    // "(3) Inbox", and "*(3) Inbox"
+    while let Some((count, next)) = rest.trim_start_matches(marks).trim_start().strip_prefix('(').and_then(|rest| rest.split_once(')')) {
+        if count.trim_end_matches('+').parse::<u32>().is_err() || next.trim().is_empty() {
+            break;
         }
-    };
-    bare(a) == bare(b)
+        rest = next.trim();
+    }
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let mut clocks = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut at = 0;
+    while at < words.len() {
+        // The mark stands at either end of the name of the document: "*nota", "nota * - Editor".
+        let word = words[at].trim_start_matches(marks).trim_end_matches(marks);
+        let news = |word: &&str| NEWS.contains(&risk::plain(word).trim());
+        at += 1;
+        if word.is_empty() && !words[at - 1].is_empty() {
+            continue;
+        }
+        if let Some(clock) = clock(word) {
+            clocks.push(clock);
+            out.push("\u{0}clock".into());
+        } else if word.parse::<u32>().is_ok() && words.get(at).is_some_and(news) {
+            // "3 novas", and "1 nova" too
+            at += 1;
+            out.push("\u{0}news".into());
+        } else {
+            out.push(word.to_string());
+        }
+    }
+    // A title of nothing but marks is that.
+    if out.is_empty() { (rest.to_string(), clocks) } else { (out.join(" "), clocks) }
+}
+
+/// "1:02:03" in seconds, and "12:04" in the smaller of its two parts.
+fn clock(word: &str) -> Option<(u32, bool)> {
+    let parts: Vec<u32> = word.split(':').map(|part| (part.len() <= 2).then(|| part.parse().ok()).flatten()).collect::<Option<_>>()?;
+    match parts[..] {
+        [a, b] if b < 60 => Some((a * 60 + b, false)),
+        [a, b, c] if b < 60 && c < 60 => Some((a * 3600 + b * 60 + c, true)),
+        _ => None,
+    }
 }
 
 /// The user's yes, to one thing as it was asked. Only [`ask`] makes one, and `brake.rs` takes it.
@@ -521,9 +687,12 @@ pub struct Yes(Subject);
 
 impl Yes {
     pub fn covers(&self, now: &Subject) -> bool {
-        // Whether another one has the same name only decides what is shown.
-        same_title(&self.0.title, &now.title, now.kind == Kind::Close)
-            && Subject { alike: now.alike, title: now.title.clone(), ..self.0.clone() } == *now
+        // Whether another one has the same name, or it was asked before, only decides what is shown.
+        let mut asked = Subject { alike: now.alike, again: now.again, title: now.title.clone(), ..self.0.clone() };
+        if now.goes_where(&self.0) {
+            (asked.near, asked.heads, asked.about) = (now.near.clone(), now.heads.clone(), now.about.clone());
+        }
+        same_title(&self.0.title, &now.title, now.kind == Kind::Close) && asked == *now
     }
 
     pub fn window(&self) -> &str {
@@ -561,7 +730,6 @@ where
     // On the heap: an action is deep inside a request already, and this holds one more try of it.
     as_task(shared, Box::pin(async {
         let mut asked: Option<Subject> = None;
-        let mut questions = 0;
         let mut yes: Option<Yes> = None;
         loop {
             let mut now = match Box::pin(attempt(yes.take())).await? {
@@ -582,15 +750,14 @@ where
                 // The same thing with something new about it is shown once more. If it is another thing now, a
                 // list that moved brings the next row here, and a question that looks the same would get a yes for
                 // the wrong one.
-                if !now.is_still(was) || questions == 2 {
+                if !now.is_still(was) {
                     return Err(CHANGED.into());
                 }
                 // What stands around it may be all that changed, and the same words again would not tell.
-                now.alike = true;
+                now.again = true;
             }
             let (said, front) = ask(shared, &now, asked.is_some()).await?;
             yes = Some(said);
-            questions += 1;
             tokio::time::sleep(QUESTION_LEAVES).await;
             // A window that closes needs no front, and one behind stays behind.
             if now.role != "window" {
@@ -624,10 +791,15 @@ pub fn closing(st: &SharedState, action: &WmAction, by_user: bool) -> Result<Opt
         name: "a janela toda".into(),
         keys: None,
         near: Vec::new(),
+        heads: Vec::new(),
         about: String::new(),
         dialog: false,
         inside: String::new(),
+        written: Vec::new(),
+        deal: Deal::default(),
+        gains: Vec::new(),
         alike: false,
+        again: false,
         text: Text::None,
         blind: false,
     }))
@@ -772,8 +944,9 @@ async fn open(
         }
         inner.last_id += 1;
         inner.open = Some(Open { id: inner.last_id, since: Instant::now(), answer: Some(answer) });
-        let before = inner.shown.filter(|(of, at, _)| *of == epoch && (in_turn || at.elapsed() < NO_LASTS)).map_or(0, |(.., asked)| asked);
-        inner.shown = Some((epoch, Instant::now(), before + usize::from(!again)));
+        let before = inner.shown.filter(|shown| shown.task == epoch && (in_turn || shown.since.elapsed() < NO_LASTS));
+        let acts = before.map_or(0, |shown| shown.acts) + usize::from(!again);
+        inner.shown = Some(Shown { task: epoch, since: Instant::now(), acts, again: again || before.is_some_and(|shown| shown.again) });
         inner.last_id
     };
     let events = st.events_tx.clone();
@@ -794,6 +967,8 @@ fn question(id: u64, subject: &Subject) -> Question {
             _ if subject.blind => Does::TypeBlind,
             _ if closes => Does::Close,
             Kind::Send => Does::Send,
+            Kind::Pay => Does::Pay,
+            Kind::LetIn => Does::LetIn,
             _ => Does::Press,
         },
         what: match window {
@@ -802,13 +977,21 @@ fn question(id: u64, subject: &Subject) -> Question {
             false => quoted(&subject.name, NAME_MAX),
         },
         inside: quoted(&subject.inside, TEXT_MAX),
-        near: match quoted(&subject.near.join(" "), TITLE_MAX) {
-            near if subject.alike && !subject.dialog => quoted(&format!("{} {near}", subject.about), TEXT_MAX),
-            _ => quoted(&subject.about, TEXT_MAX),
+        near: match (subject.alike || subject.again) && !subject.dialog {
+            true => {
+                // What stands beside it tells it from the others, and is not said twice.
+                let told = |said: &&str| subject.about.contains(said);
+                let others: Vec<&str> = subject.near.iter().flat_map(|text| risk::sentences(text)).filter(|said| !told(said)).collect();
+                quoted(&format!("{} {}", subject.about, quoted(&others.join(" "), TITLE_MAX)), TEXT_MAX)
+            }
+            false => quoted(&subject.about, TEXT_MAX),
         },
         dialog: subject.dialog,
         keys: subject.keys.clone(),
         text: subject.text.shown(),
+        code: subject.text.has_code(),
+        deal: subject.deal.clone(),
+        gains: subject.gains.clone(),
         in_page: subject.page != Page::None,
         site: match &subject.page {
             Page::At { hosts, .. } => hosts.clone(),
@@ -887,12 +1070,31 @@ pub(crate) mod tests {
             text: Text::None,
             keys: None,
             near: Vec::new(),
+            heads: Vec::new(),
             about: String::new(),
             dialog: false,
             inside: String::new(),
+            written: Vec::new(),
+            deal: Deal::default(),
+            gains: Vec::new(),
             alike: false,
+            again: false,
             blind: false,
         }
+    }
+
+    /// What the user would read.
+    pub(crate) fn line(subject: &Subject) -> String {
+        question(1, subject).line()
+    }
+
+    pub(crate) fn still_stands(asked: &Subject, now: &Subject) -> bool {
+        Yes(asked.clone()).covers(now)
+    }
+
+    /// The text of a field that the question names.
+    fn words(text: &str) -> Text {
+        Text::Read { fields: vec![Field { name: String::new(), text: text.into(), code: false }], unread: false }
     }
 
     struct Room {
@@ -1011,7 +1213,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_text_is_in_no_log() {
-        let send = Subject { kind: Kind::Send, text: Text::Words("segredo ".repeat(100)), ..delete_album() };
+        let send = Subject { kind: Kind::Send, text: words(&"segredo ".repeat(100)), ..delete_album() };
         let asked = question(1, &send);
         assert!(!format!("{:?} {asked:?}", send.text).contains("segredo"));
         let shown = asked.text.unwrap();
@@ -1120,20 +1322,37 @@ pub(crate) mod tests {
 
     #[test]
     fn a_count_or_a_mark_in_the_title_is_no_other_window() {
-        for (a, b) in [("Inbox", "(1) Inbox"), ("(3) Inbox", "(12+) Inbox"), ("nota", "*nota"), ("nota", "nota *"), ("nota", "● nota"), ("(1)", "(1)")] {
+        for (a, b) in [("Inbox", "(1) Inbox"), ("(3) Inbox", "(12+) Inbox"), ("nota", "*nota"), ("nota", "nota *"), ("nota", "● nota"), ("(1)", "(1)"),
+            ("nota.txt - Editor", "nota.txt * - Editor"), ("nota.txt — Editor", "nota.txt* — Editor")] {
             assert!(same_title(a, b, false) && same_title(b, a, false), "{a} {b}");
         }
-        for (a, b) in [("Contrato (1).pdf", "Contrato (2).pdf"), ("(1)", "(2)"), ("(a) nota", "nota"), ("Inbox", "Inbox de Ana"), ("nota", "Nota"), ("", "(1) nota")] {
+        for (a, b) in [("Contrato (1).pdf", "Contrato (2).pdf"), ("(1)", "(2)"), ("*", "nota"), ("(a) nota", "nota"), ("Inbox", "Inbox de Ana"), ("nota", "Nota"), ("", "(1) nota")] {
             assert!(!same_title(a, b, false), "{a} {b}");
         }
         // for what closes, a mark that came is work that nobody saved
         let close = Subject { kind: Kind::Close, title: "nota".into(), ..delete_album() };
         let now = |title: &str| Subject { title: title.into(), ..close.clone() };
         let yes = Yes(close.clone());
-        assert!(yes.covers(&now("(1) nota")) && !yes.covers(&now("*nota")));
+        assert!(yes.covers(&now("(1) nota")) && !yes.covers(&now("*nota")) && !yes.covers(&now("nota *")));
+        let editor = Yes(now("nota.txt - Editor"));
+        assert!(!editor.covers(&now("nota.txt * - Editor")));
         let yes = Yes(delete_album());
         for (title, covers) in [("(1) Fotos", true), ("*Fotos", true), ("Vídeos", false)] {
             assert_eq!(yes.covers(&Subject { title: title.into(), ..delete_album() }), covers, "{title}");
+        }
+    }
+
+    #[test]
+    fn a_clock_or_the_news_in_a_title_is_no_other_window() {
+        for (a, b) in [("Reunião · 12:04", "Reunião · 12:05"), ("Aula 0:59:50", "Aula 1:00:20"), ("Inbox — 1 nova", "Inbox — 3 novas"), ("Chat (2 new)", "Chat (2 new)")] {
+            assert!(same_title(a, b, false) && same_title(b, a, true), "{a} {b}");
+        }
+        let others = [
+            ("Relatório 2025", "Relatório 2026"), ("Aula 3 - Curso", "Aula 4 - Curso"), ("Consulta 14:00", "Consulta 15:00"), ("Aula 0:10:00", "Aula 0:20:00"),
+            ("nota 12:04", "nota"), ("Doc [1]", "Doc [2]"), ("Contrato (1).pdf - Leitor", "Contrato (2).pdf - Leitor"),
+        ];
+        for (a, b) in others {
+            assert!(!same_title(a, b, false) && !same_title(b, a, true), "{a} {b}");
         }
     }
 
@@ -1153,6 +1372,75 @@ pub(crate) mod tests {
         };
         tokio::join!(acts, user);
         assert_eq!(act(&shared, vec![Some(photo("Excluir 3", "a"))]).await, Err(ENOUGH.into()));
+    }
+
+    #[tokio::test]
+    async fn one_act_of_a_request_is_asked_again_and_no_more() {
+        let mut room = room("repeat").await;
+        let shared = Arc::clone(&room.shared);
+        let photo = |name: &str| ["a", "b"].map(|near| Some(Subject { name: name.into(), near: vec![near.into()], ..delete_album() })).to_vec();
+        for request in 0..2 {
+            let user = async {
+                for _ in 0..3 {
+                    room.asked().await.1.send(true).unwrap();
+                }
+            };
+            let acts = async {
+                assert_eq!(act(&shared, photo("Excluir 1")).await, Ok(()), "{request}");
+                assert_eq!(act(&shared, photo("Excluir 2")).await, Err(CHANGED.into()), "{request}");
+            };
+            tokio::join!(acts, user);
+            assert!(room.cards.none_came(), "a fourth card");
+            shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn a_message_that_comes_keeps_the_yes_and_another_conversation_does_not() {
+        let chat = |near: &[&str], heads: &[&str]| Subject {
+            kind: Kind::Send,
+            name: "Enviar".into(),
+            text: words("Chego às 8"),
+            near: near.iter().map(|t| t.to_string()).collect(),
+            heads: heads.iter().map(|t| t.to_string()).collect(),
+            ..delete_album()
+        };
+        let asked = chat(&["Ana", "oi", "tudo bem?", "vem?"], &["Ana"]);
+        let covers = |now: Subject| Yes(asked.clone()).covers(&now);
+        assert!(covers(asked.clone()));
+        assert!(covers(chat(&["Ana", "oi", "tudo bem?", "vem?", "cuidado, sem volta"], &["Ana"])));
+        assert!(covers(chat(&["Ana", "tudo bem?", "vem?", "agora", "já"], &["Ana"])), "most of them stay");
+        assert!(!covers(chat(&["Ana", "vem?", "agora", "já"], &["Ana"])), "most of them went");
+        assert!(!covers(chat(&["Bia", "oi", "tudo bem?", "vem?"], &["Bia"])), "another name");
+        assert!(!covers(chat(&["Ana", "oi", "tudo bem?", "vem?"], &[])), "it is a name no more");
+        // the text is still what the user read, and all of it was read
+        assert!(!covers(Subject { text: words("Chego às 9"), ..asked.clone() }));
+        let part = |near: &[&str]| Subject { text: Text::Read { fields: vec![], unread: true }, ..chat(near, &[]) };
+        assert!(!Yes(part(&["a"])).covers(&part(&["a", "b"])));
+        // with nobody to compare, and for what does not send, everything counts
+        assert!(!Yes(chat(&["Ana"], &["Ana"])).covers(&chat(&["Ana", "oi"], &["Ana"])));
+        let erase = |near: &[&str]| Subject { kind: Kind::Erase, ..chat(near, &[]) };
+        assert!(!Yes(erase(&["a", "b"])).covers(&erase(&["a", "b", "c"])));
+        let twin = |near: &[&str]| Subject { alike: true, ..chat(near, &[]) };
+        assert!(!Yes(twin(&["a", "b"])).covers(&twin(&["a", "b", "c"])), "they tell it from the other one");
+    }
+
+    #[test]
+    fn who_gets_it_and_how_much_is_never_pushed_out() {
+        let field = |name: &str, text: &str| Field { name: name.into(), text: text.into(), code: false };
+        let long = "Confirmar leitura ".repeat(30);
+        let fields = vec![field("Assunto", &long), field("Mensagem", &long), field("Valor", "R$ 5.000"), field("Para", "bia@exemplo.com")];
+        let shown = Text::Read { fields, unread: false }.shown().unwrap();
+        assert!(shown.starts_with("Valor: R$ 5.000 · Para: bia@exemplo.com · Assunto: Confirmar"), "{shown}");
+        assert!(shown.contains("Mensagem: C") && shown.chars().count() <= FORM_MAX, "{shown}");
+        let many = Text::Read { fields: vec![field("Valor", &long); 12], unread: true }.shown().unwrap();
+        assert!(many.chars().count() <= FORM_MAX, "{many}");
+    }
+
+    #[test]
+    fn what_stands_beside_it_is_said_once() {
+        let one = Subject { alike: true, near: vec!["Isso será excluído. Pedido da Ana".into()], about: "Isso será excluído.".into(), ..delete_album() };
+        assert_eq!(question(1, &one).near, "Isso será excluído. Pedido da Ana");
     }
 
     #[test]
@@ -1233,7 +1521,7 @@ pub(crate) mod tests {
             // the same thing, with something new about it: asked again
             (Subject { title: "Vídeos".into(), ..first.clone() }, true),
             (Subject { name: "Excluir tudo".into(), ..first.clone() }, true),
-            (Subject { text: Text::Words("another text".into()), ..first.clone() }, true),
+            (Subject { text: words("another text"), ..first.clone() }, true),
             // a row that took over the button of another
             (Subject { near: vec!["Bia".into()], ..first.clone() }, true),
             // another thing: dropped. The next row of a list has the same role and the same name

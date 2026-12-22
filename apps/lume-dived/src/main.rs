@@ -8,6 +8,7 @@ mod brake;
 mod capture;
 mod confirm;
 mod daemon;
+mod deal;
 mod ears;
 mod eleven_realtime;
 mod engine;

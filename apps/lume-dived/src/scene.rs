@@ -67,6 +67,7 @@ const TERMINAL_FIELDS: &[u32] = &[ROLE_TERMINAL, 61, 79];
 const DIALOG_ROLES: &[u32] = &[2, 16, 19, 69];
 const ROLE_FRAME: u32 = 23;
 const ROLE_FORM: u32 = 87;
+const ROLE_HEADING: u32 = 83;
 const ROLE_APPLICATION: u32 = 75;
 /// Menu, menu bar, popup menu, and the list that a combo box opens.
 const MENU_ROLES: &[u32] = &[33, 34, 41, 11];
@@ -580,6 +581,8 @@ pub struct Surroundings {
     pub form: bool,
     pub menu: bool,
     pub near: Vec<String>,
+    /// Those of `near` that are headings.
+    pub heads: Vec<String>,
     /// Text of the element itself, which its name may not tell.
     pub inside: Vec<String>,
 }
@@ -1435,21 +1438,28 @@ async fn text_around(conn: &zbus::Connection, element: &ObjRef) -> Option<Surrou
         }
         below = up;
     }
-    let mut inside = if holds_input(conn, element).await { Vec::new() } else { texts_below(conn, children(conn, element).await, element).await };
+    let mut inside = if holds_input(conn, element).await { Vec::new() } else { texts_below(conn, children(conn, element).await, element).await.0 };
     inside.extend(property(conn, element, "Description").await.filter(|text| !text.trim().is_empty()));
-    Some(Surroundings { dialog, form, menu, near: texts_below(conn, level, element).await, inside })
+    let (near, heads) = texts_below(conn, level, element).await;
+    Some(Surroundings { dialog, form, menu, near, heads, inside })
 }
 
 /// Whether what an object holds is the user's: a field of any kind. One that does not say counts too.
 async fn holds_input(conn: &zbus::Connection, obj: &ObjRef) -> bool {
-    let (role, states) = tokio::join!(read_role(conn, obj), read_states(conn, obj));
-    let field = |role: u32| role == ROLE_PASSWORD || matches!(role_label(role), Some("entry" | "spin" | "password"));
-    role.is_none_or(field) || states.is_none_or(|states| states >> STATE_EDITABLE & 1 == 1)
+    holds_input_as(conn, obj).await.0
 }
 
-/// Names and texts of `level` and of what is below, without `but`. Of a field only the name.
-async fn texts_below(conn: &zbus::Connection, mut level: Vec<ObjRef>, but: &ObjRef) -> Vec<String> {
-    let mut out = Vec::new();
+/// The same, and its role.
+async fn holds_input_as(conn: &zbus::Connection, obj: &ObjRef) -> (bool, Option<u32>) {
+    let (role, states) = tokio::join!(read_role(conn, obj), read_states(conn, obj));
+    let field = |role: u32| role == ROLE_PASSWORD || matches!(role_label(role), Some("entry" | "spin" | "password"));
+    (role.is_none_or(field) || states.is_none_or(|states| states >> STATE_EDITABLE & 1 == 1), role)
+}
+
+/// Names and texts of `level` and of what is below, without `but`, and those of headings again. Of a field only
+/// the name.
+async fn texts_below(conn: &zbus::Connection, mut level: Vec<ObjRef>, but: &ObjRef) -> (Vec<String>, Vec<String>) {
+    let (mut out, mut heads) = (Vec::new(), Vec::new());
     let mut read = 0;
     let mut seen = HashSet::from([but.clone()]);
     while !level.is_empty() && read < MOST_AROUND {
@@ -1458,24 +1468,26 @@ async fn texts_below(conn: &zbus::Connection, mut level: Vec<ObjRef>, but: &ObjR
         read += level.len();
         let found: Vec<_> = stream::iter(level)
             .map(|obj| async move {
-                if holds_input(conn, &obj).await {
-                    return (property(conn, &obj, "Name").await, None, Vec::new());
+                let (input, role) = holds_input_as(conn, &obj).await;
+                if input {
+                    return (property(conn, &obj, "Name").await, None, Vec::new(), false);
                 }
                 let (name, text, kids) =
                     tokio::join!(property(conn, &obj, "Name"), call(conn, &obj, TEXT, "GetText", &(0i32, -1i32)), children(conn, &obj));
                 let text = text.and_then(|reply| reply.body().deserialize::<String>().ok());
-                (name, text, kids)
+                (name, text, kids, role == Some(ROLE_HEADING))
             })
             .buffered(PARALLEL_CALLS)
             .collect()
             .await;
         level = Vec::new();
-        for (name, text, kids) in found {
-            out.extend([name, text].into_iter().flatten().filter(|t| !t.trim().is_empty()));
+        for (name, text, kids, heads_it) in found {
+            let said = [name, text].into_iter().flatten().filter(|t| !t.trim().is_empty());
+            out.extend(said.inspect(|said| if heads_it { heads.push(said.clone()) }));
             level.extend(kids);
         }
     }
-    out
+    (out, heads)
 }
 
 /// Name of the toolkit behind a window: `Chromium` (Electron too), `Gecko`, `GTK`...
