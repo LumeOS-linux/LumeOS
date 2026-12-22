@@ -17,6 +17,8 @@ use crate::protocol::{
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// A text is answered once it is typed: up to 1.2 s, and 1 s more for a key that the user holds.
+const TYPING_TIMEOUT: Duration = Duration::from_secs(5);
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
 
 /// Returns the `lume-comp` IPC Unix socket path (`$LUME_COMP_SOCK` if set and
@@ -69,9 +71,14 @@ pub struct InputRefused {
 }
 
 impl InputRefused {
-    /// The reason inside an error of [`DiveLeaseClient::send_input_to`].
+    /// The answer inside an error of [`DiveLeaseClient::send_input_to`]. None when no answer came, and then
+    /// nobody knows how much of the batch went out.
+    pub fn of(err: &io::Error) -> Option<&Self> {
+        err.get_ref()?.downcast_ref()
+    }
+
     pub fn reason_of(err: &io::Error) -> Option<DiveReason> {
-        err.get_ref()?.downcast_ref::<Self>()?.reason
+        Self::of(err)?.reason
     }
 }
 
@@ -699,9 +706,11 @@ impl DiveLeaseClient {
     /// when it began: `lume-comp` refuses the batch when a pointer op would land elsewhere or the keyboard
     /// focus is on another window. There is no way to send one without a window.
     pub async fn send_input_to(&mut self, ops: Vec<DiveInputOp>, target_window_id: &str) -> io::Result<()> {
+        let types = ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { .. }));
+        let limit = if types { TYPING_TIMEOUT } else { IO_TIMEOUT };
         let target_window_id = Some(target_window_id.to_string());
         let req = WmRequest::DiveInput { lease_id: self.lease_id, ops, target_window_id, target_pinned: true };
-        let resp = roundtrip_persistent(&mut self.reader, &mut self.writer, &req).await?;
+        let resp = roundtrip_within(limit, &mut self.reader, &mut self.writer, &req).await?;
         if resp.ok {
             Ok(())
         } else {
@@ -733,10 +742,19 @@ async fn roundtrip_persistent(
     writer: &mut tokio::net::unix::OwnedWriteHalf,
     req: &WmRequest,
 ) -> io::Result<WmResponse> {
+    roundtrip_within(IO_TIMEOUT, reader, writer, req).await
+}
+
+async fn roundtrip_within(
+    limit: Duration,
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    req: &WmRequest,
+) -> io::Result<WmResponse> {
     let mut payload = serde_json::to_string(req).map_err(io::Error::other)?;
     payload.push('\n');
 
-    tokio::time::timeout(IO_TIMEOUT, async {
+    tokio::time::timeout(limit, async {
         writer.write_all(payload.as_bytes()).await?;
         writer.flush().await?;
 

@@ -856,6 +856,47 @@ async fn ensure_focus(
     error.map_or(Ok(()), Err)
 }
 
+/// The most that lume-comp takes in one batch, in bytes.
+const TEXT_BATCH: usize = 8192;
+
+/// `text` in pieces of up to [`TEXT_BATCH`], and at least one.
+fn in_parts(text: &str) -> Vec<&str> {
+    let (mut parts, mut rest) = (Vec::new(), text);
+    while rest.len() > TEXT_BATCH {
+        let at = (0..=TEXT_BATCH).rev().find(|at| rest.is_char_boundary(*at)).unwrap_or(rest.len());
+        let (part, more) = rest.split_at(at);
+        parts.push(part);
+        rest = more;
+    }
+    parts.push(rest);
+    parts
+}
+
+/// Types all of `text` in `window`, with a key before and after it. A long one goes in several batches, each for
+/// the same window: once that one is not in front the rest does not go, and the error says how much did.
+async fn type_all(
+    shared: &Arc<Mutex<SharedState>>,
+    before: Option<DiveInputOp>,
+    text: &str,
+    after: Option<DiveInputOp>,
+    window: &Pinned,
+) -> Result<(), String> {
+    let (mut before, mut after) = (before, after);
+    let parts = in_parts(text);
+    let mut gone = 0;
+    for (i, part) in parts.iter().enumerate() {
+        let last = if i + 1 == parts.len() { after.take() } else { None };
+        let typing = DiveInputOp::TypeText { text: (*part).to_string() };
+        let ops: Vec<DiveInputOp> = before.take().into_iter().chain([typing]).chain(last).collect();
+        send(shared, &ops, window).await.map_err(|err| match gone {
+            0 => err,
+            _ => format!("the first {gone} characters of the text are typed and the rest is not, so do not type it all again: {err}"),
+        })?;
+        gone += part.chars().count();
+    }
+    Ok(())
+}
+
 /// Types into a focused field and reads it back, so a wrong text is never submitted.
 async fn type_into(
     shared: &Arc<Mutex<SharedState>>,
@@ -869,11 +910,9 @@ async fn type_into(
     // Old text is replaced in single-line fields only. Never select-all in an editor.
     let replace = state(STATE_SINGLE_LINE) && !state(STATE_MULTI_LINE);
     let select_all = || DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "a".into()] };
-    let typing = || DiveInputOp::TypeText { text: text.to_string() };
 
     let empty = client.read_text(element).await.is_some_and(|t| t.is_empty());
-    let first = if replace && !empty { vec![select_all(), typing()] } else { vec![typing()] };
-    send(shared, &first, window).await?;
+    type_all(shared, (replace && !empty).then(select_all), text, None, window).await?;
     if secret {
         return Ok(());
     }
@@ -893,7 +932,7 @@ async fn type_into(
             break shown;
         }
         retried = true;
-        send(shared, &[select_all(), typing()], window).await.map_err(|err| format!("the text was typed but not as asked, and then: {err}"))?;
+        type_all(shared, Some(select_all()), text, None, window).await.map_err(|err| format!("the text was typed but not as asked, and then: {err}"))?;
     };
     let error = shown.as_deref().filter(|s| !holds_text(s, text, replace)).map(|s| not_shown(&element.name, s));
     trace::emit(
@@ -1220,7 +1259,6 @@ async fn run_step(
                 own = Some(Pinned::anywhere(&aimed.window.id));
                 *last_click = Some(aimed);
             }
-            let typing = DiveInputOp::TypeText { text: text.clone() };
             let enter = DiveInputOp::KeyCombo { keys: vec!["Return".into()] };
             let clicked = last_click.as_ref().and_then(|aimed| Some((aimed.window.clone(), aimed.element.clone()?)));
             let (window, field) = match clicked.filter(|(_, field)| field.is_editable()) {
@@ -1237,8 +1275,7 @@ async fn run_step(
             // A key that is a step of its own, as an Enter, is still for this window.
             *typed_in = Some(window.clone()).filter(|_| !*submit);
             let Some(element) = field else {
-                let ops = if *submit { vec![typing, enter] } else { vec![typing] };
-                send(shared, &ops, &window).await.map_err(said)?;
+                type_all(shared, None, text, submit.then_some(enter), &window).await.map_err(said)?;
                 trace::emit("focus.checked", json!({ "element": null, "focused": false }));
                 // Announced as done, this was a search in a list of categories.
                 return Ok(format!("{}, but no known text field had the keyboard: check with dive_look", typed_line(*submit)));

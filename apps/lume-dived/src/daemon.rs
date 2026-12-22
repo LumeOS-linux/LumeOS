@@ -29,7 +29,7 @@ use lume_dive_core::safety::{
     AGENTS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, is_terminal, is_window_blocked,
 };
 use lume_wm::lume_comp::{
-    DiveFailure, DiveLeaseClient, DiveStreamEvent, LumeCompBackend, classify_dive_error, lease_survives,
+    DiveFailure, DiveLeaseClient, DiveStreamEvent, InputRefused, LumeCompBackend, classify_dive_error, lease_survives,
     subscribe_dive_events_at,
 };
 use lume_wm::{DiveAbortReason, DiveInputOp, DiveMode, WmState};
@@ -2550,9 +2550,13 @@ pub(crate) async fn dispatch_to(
     settle_lease(shared, lease, &result).await;
     result.map(|()| "lume-comp").map_err(|err| match err.to_string() {
         own if own == STOPPED => own,
-        err => format!("lume-comp input batch rejected: {err}"),
+        said if InputRefused::of(&err).is_some() => format!("lume-comp input batch rejected: {said}"),
+        said => format!("{NOT_KNOWN}: {said}"),
     })
 }
+
+/// No answer came to a batch that was sent.
+const NOT_KNOWN: &str = "it is not known whether this input went out: look at the screen before doing it again";
 
 /// Nobody knows where the input would go.
 pub(crate) const NO_FRONT: &str = "refused: no focused window to send this input to";
@@ -3163,6 +3167,8 @@ pub(crate) mod tests {
                             Some("dive_input") if !req["target_window_id"].is_string() || req["target_pinned"] != true => {
                                 json!({ "ok": false, "error": "refused: the target window was not pinned by the step", "reason": "target_not_pinned" })
                             }
+                            // it goes away in the middle of a text
+                            Some("dive_input") if req["ops"].to_string().contains("dies") => return,
                             // the user holds Enter: the text stops there
                             Some("dive_input") if req["ops"].to_string().contains("held") => {
                                 json!({ "ok": false, "error": "refused: a key is held", "reason": "key_held", "ops_done": 0, "typed": 4 })
@@ -3730,6 +3736,37 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn without_an_answer_nobody_says_that_nothing_went_out() {
+        let (sock, seen) = fake_comp_showing("dies", "ok", vec![Some(alone("1", "firefox", PLACE))]);
+        let steps = vec![json!({ "type": "type_text", "text": "dies" }), json!({ "type": "key", "key": "Return" })];
+        let reply = dispatch_request(ClientRequest::McpSteps { steps, reason: None, coord_space: None }, &acting(&sock)).await;
+        assert_eq!((reply.ok, inputs(&seen)), (false, 1), "{reply:?}");
+        assert!(reply.error.as_deref().is_some_and(|err| err.starts_with(NOT_KNOWN)), "{reply:?}");
+    }
+
+    #[tokio::test]
+    async fn a_long_text_goes_whole_and_only_to_its_window() {
+        let long = format!("a{}", "é".repeat(9000));
+        for (name, next, count) in [("stays", "1", 3), ("goes", "2", 1)] {
+            let (sock, seen) = fake_comp_showing(&format!("long-{name}"), "ok", vec![Some(alone("1", "firefox", PLACE))]);
+            let shared = acting(&sock);
+            after_inputs(&sock, 1, alone(next, "firefox", PLACE));
+            let step = json!({ "type": "type_text", "text": long, "submit": true });
+            let reply = dispatch_request(ClientRequest::McpSteps { steps: vec![step], reason: None, coord_space: None }, &shared).await;
+            let sent = sent(&seen);
+            assert_eq!((reply.ok, sent.len()), (next == "1", count), "{name}: {:?}", reply.error);
+            assert!(sent.iter().all(|r| r["target_window_id"] == "1" && r["target_pinned"] == true), "{name}");
+            let typed: Vec<&str> = sent.iter().filter_map(|r| r["ops"][0]["text"].as_str()).collect();
+            assert!(typed.iter().all(|part| part.len() <= 8192), "{name}");
+            if next == "1" {
+                assert!(typed.concat() == long && sent[2]["ops"][1]["keys"][0] == "Return");
+            } else {
+                assert!(reply.error.unwrap().contains(&format!("first {} characters", typed[0].chars().count())));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_scroll_does_not_blame_the_user_for_a_window_on_top() {
         let (sock, _) = fake_comp_showing("covered", "ok", vec![Some(alone("covered", "firefox", PLACE))]);
         let reach = crate::glide::Reach::By { dx: 0.0, dy: 300.0 };
@@ -3862,7 +3899,7 @@ pub(crate) mod tests {
         assert_eq!(brake.window(&comp, focus()).await, Err(STOPPED.into()));
         assert_eq!(window_action(&shared, epoch, &comp, Action::Window(&focus())).await, Err(STOPPED.into()));
         assert_eq!(in_task(epoch, execute_window_action(&shared, focus())).await.error.as_deref(), Some(STOPPED));
-        assert_eq!(lease.send(key(), None).await.unwrap_err().to_string(), STOPPED);
+        assert_eq!(lease.send(key(), &Pinned::anywhere("1")).await.unwrap_err().to_string(), STOPPED);
         assert!(brake.start(&mut tokio::process::Command::new("true")).is_err());
         in_task(epoch, return_lease(&shared, Some(lease))).await;
         assert!(shared.lock().await.lease.is_none(), "a stopped task gives no lease back");
