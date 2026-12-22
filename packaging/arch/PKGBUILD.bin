@@ -173,7 +173,7 @@ package() {
     [[ -f "$f" ]] || continue
     install -Dm755 "$f" "$pkgdir/usr/share/lumeos/scripts/$(basename "$f")"
   done
-  for cli in lume-doctor toggle-theme lume-accent-sync; do
+  for cli in lume-doctor toggle-theme lume-accent-sync lume-clip-store; do
     if [[ -f "$pkgdir/usr/share/lumeos/scripts/$cli" ]]; then
       ln -sf "/usr/share/lumeos/scripts/$cli" "$pkgdir/usr/bin/$cli"
     fi

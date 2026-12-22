@@ -318,6 +318,8 @@ cat > "${desk_full_src}/lumeos/data/xdg/lumeos-mimeapps.viewer.list" <<'EOF'
 image/png=org.lumeos.Viewer.desktop;
 image/jpeg=org.lumeos.Viewer.desktop;
 EOF
+printf '#!/usr/bin/env bash\nexit 0\n' > "${desk_full_src}/lumeos/scripts/lume-clip-store"
+chmod 644 "${desk_full_src}/lumeos/scripts/lume-clip-store"
 # Mock F29
 printf '#!/usr/bin/env bash\nexit 0\n' > "${desk_full_src}/lumeos/scripts/lume-update-helper"
 chmod 755 "${desk_full_src}/lumeos/scripts/lume-update-helper"
@@ -371,6 +373,7 @@ if bash -c '
     usr/bin/lume-doctor
     usr/bin/lume-lock-session
     usr/bin/lume-firstboot-setup
+    usr/bin/lume-clip-store
     usr/lib/lumeos/lume-update-helper
     usr/share/polkit-1/actions/org.lumeos.update.policy
     usr/lib/systemd/user/lume.slice
@@ -405,6 +408,13 @@ if bash -c '
     ok "full pkgdir contains all ${#expected_pkg_files[@]} expected packaged files"
   else
     fail "full pkgdir missing files: ${missing_pkg_files[*]}"
+  fi
+
+  # The source has it with no permission to run, so this one comes from the package.
+  if [[ -x "${desk_full_pkg}/usr/bin/lume-clip-store" ]]; then
+    ok "/usr/bin/lume-clip-store may be run"
+  else
+    fail "/usr/bin/lume-clip-store may not be run"
   fi
 
   if [[ -L "${desk_full_pkg}/usr/bin/lume-update-helper" && "$(readlink "${desk_full_pkg}/usr/bin/lume-update-helper")" == "/usr/lib/lumeos/lume-update-helper" ]]; then
