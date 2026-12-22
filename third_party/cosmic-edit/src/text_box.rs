@@ -1510,6 +1510,12 @@ where
             _ => (),
         }
 
+        // A long way down a file just opened: the highlighting goes on, a
+        // little each frame.
+        if matches!(event, Event::Window(WindowEvent::RedrawRequested(_))) && editor.highlight_pending() {
+            shell.request_redraw();
+        }
+
         if let Some(on_changed) = &self.on_changed {
             //TODO: better handling of status line update
             let parser = editor.parser();

@@ -203,6 +203,16 @@ impl<'syntax_system, 'buffer> ViEditor<'syntax_system, 'buffer> {
         }
     }
 
+    /// [`SyntaxEditor::syntax_cache_len`].
+    pub fn syntax_cache_len(&self) -> usize {
+        self.editor.syntax_cache_len()
+    }
+
+    /// [`SyntaxEditor::highlight_pending`].
+    pub const fn highlight_pending(&self) -> bool {
+        self.editor.highlight_pending()
+    }
+
     /// Modifies the theme of the [`SyntaxEditor`], returning false if the theme is missing
     pub fn update_theme(&mut self, theme_name: &str) -> bool {
         self.editor.update_theme(theme_name)
@@ -245,11 +255,6 @@ impl<'syntax_system, 'buffer> ViEditor<'syntax_system, 'buffer> {
     /// Get the current syntect theme
     pub fn theme(&self) -> &SyntaxTheme {
         self.editor.theme()
-    }
-
-    /// Number of per-line parse states currently held in the syntax cache.
-    pub fn syntax_cache_len(&self) -> usize {
-        self.editor.syntax_cache_len()
     }
 
     /// Get changed flag

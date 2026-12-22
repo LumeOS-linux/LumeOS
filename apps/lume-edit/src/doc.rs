@@ -436,7 +436,7 @@ mod tests {
         editor.shape_as_needed(font_system.raw(), false);
         assert_eq!(editor.syntax_cache_len(), 1_000);
 
-        // Delete down to 1 line and re-shape: syntax_cache must truncate to 1.
+        // Delete down to 1 line and re-shape: syntax_cache must let the rest go.
         let end = editor.with_buffer(|buffer| {
             let last = buffer.lines.len() - 1;
             Cursor::new(last, buffer.lines[last].text().len())
@@ -448,7 +448,8 @@ mod tests {
         // Inserting new lines afterwards must highlight and grow cleanly again.
         editor.insert_at(Cursor::new(0, 0), "fn a() {}\nfn b() {}\nfn c() {}", None);
         editor.shape_as_needed(font_system.raw(), false);
-        assert_eq!(editor.syntax_cache_len(), 3);
+        // The replaced first line's entry stays until enough of them pile up.
+        assert_eq!(editor.syntax_cache_len(), 4);
 
         drop(font_system);
         drop(editor);
