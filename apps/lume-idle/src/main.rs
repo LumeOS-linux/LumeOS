@@ -40,6 +40,15 @@ const BEFORE_SLEEP_MAX: Duration = Duration::from_secs(10);
 /// Left of what logind allows: to let go of the delay lock in time.
 const BEFORE_SLEEP_SPARE: Duration = Duration::from_millis(250);
 
+/// logind answers at once, or something is wrong with it: sleep doesn't wait for that.
+const LOGIND_ANSWER_MAX: Duration = Duration::from_millis(500);
+
+/// Whether the session is locked, as far as logind says so by `deadline`.
+async fn locked_by(l: &logind::Logind, deadline: tokio::time::Instant) -> bool {
+    let answer = deadline.min(tokio::time::Instant::now() + LOGIND_ANSWER_MAX);
+    tokio::time::timeout_at(answer, l.locked_hint()).await.unwrap_or(false)
+}
+
 /// How long to wait for the lock. Past `delay_max` (InhibitDelayMaxSec, 5 s
 /// by default) logind sleeps without asking, and an event loop that still
 /// waits then hears only later that the computer woke up.
@@ -302,7 +311,7 @@ impl Daemon {
         self.sleeping = true;
         let start = tokio::time::Instant::now();
         let delay_max = match &self.logind {
-            Some(l) => l.delay_max().await,
+            Some(l) => tokio::time::timeout(LOGIND_ANSWER_MAX, l.delay_max()).await.ok().flatten(),
             None => None,
         };
         let max = before_sleep_max(delay_max);
@@ -328,10 +337,10 @@ impl Daemon {
         if cmd.contains("lock")
             && let Some(l) = self.logind.clone()
         {
-            if !l.locked_hint().await {
+            if !locked_by(&l, deadline).await {
                 self.lock();
             }
-            while !l.locked_hint().await {
+            while !locked_by(&l, deadline).await {
                 if tokio::time::Instant::now() >= deadline {
                     eprintln!("lume-idle: the session is still not locked after {max:?}; letting sleep go on");
                     break;
