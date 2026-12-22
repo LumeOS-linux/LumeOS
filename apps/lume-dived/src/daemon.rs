@@ -304,13 +304,15 @@ impl SharedState {
         }
     }
 
-    /// Remembers a lease lume-comp just gave. Its numbers only go up, until it starts again.
-    fn note_lease(&mut self, lease: &DiveLeaseClient) {
+    /// Remembers a lease lume-comp just gave to a task of `epoch`. Its numbers only go up, until it
+    /// starts again.
+    fn note_lease(&mut self, lease: &DiveLeaseClient, epoch: u64) {
         if lease.lease_id() <= self.newest_lease {
             self.lease_before_turn = 0;
         }
         self.newest_lease = lease.lease_id();
-        if self.turn_open {
+        // One asked for before this turn began may come only now. It is not of this turn.
+        if self.turn_open && self.may_act(epoch) {
             self.leased_turn = Some(self.turns);
         }
     }
@@ -2394,7 +2396,7 @@ pub(crate) async fn arm_kill_switch(shared: &Arc<Mutex<SharedState>>) {
     let mut st = shared.lock().await;
     match asked {
         Ok(client) => {
-            st.note_lease(&client);
+            st.note_lease(&client, epoch);
             if st.may_act(epoch) {
                 st.lease = Some(client);
                 st.set_lease_active(true);
@@ -2452,7 +2454,7 @@ pub(crate) async fn take_lease(shared: &Arc<Mutex<SharedState>>) -> io::Result<H
     };
     let mut st = shared.lock().await;
     if new {
-        st.note_lease(&client);
+        st.note_lease(&client, epoch);
         st.lent_to = Some((client.lease_id(), epoch));
     }
     if !st.may_act(epoch) {
@@ -3153,6 +3155,12 @@ pub(crate) mod tests {
                                 Some(state) => json!({ "ok": true, "state": state }),
                                 None => json!({ "ok": false, "error": "no answer" }),
                             },
+                            Some("dive_acquire") if acquire == "slow at first" => {
+                                if log.lock().unwrap().iter().filter(|r| r["op"] == "dive_acquire").count() == 1 {
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                }
+                                json!({ "ok": true, "lease_id": id })
+                            }
                             Some("dive_acquire") if acquire != "ok" => json!({ "ok": false, "error": acquire }),
                             Some("dive_acquire") => json!({ "ok": true, "lease_id": id }),
                             Some("dive_input") if req["ops"].to_string().contains("bad") => {
@@ -4223,6 +4231,41 @@ pub(crate) mod tests {
         assert!(st.turn_open && st.active_cancel.is_some() && st.may_act(epoch) && acquired(&seen) == 1);
         while let Ok(event) = events.try_recv() {
             assert!(!matches!(event, DaemonEvent::TurnFinished { .. } | DaemonEvent::Aborted { .. }), "{event:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lease_that_comes_late_is_not_of_the_turn_that_took_over() {
+        for client in [false, true] {
+            let (sock, seen) = fake_comp("late-lease", "slow at first");
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute("late-lease").bin);
+            let (mut lines, mut write) = connect(&shared);
+            if client {
+                let steps = vec![json!({ "type": "key_combo", "keys": ["Tab"] })];
+                send_line(&mut write, &ClientRequest::McpSteps { steps, reason: None, coord_space: None }).await;
+            } else {
+                assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
+            }
+            let asked = async {
+                while acquired(&seen) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), asked).await.expect("the first one asks for a lease");
+            let turns = shared.lock().await.turns;
+            turn_that_waits(&shared).await;
+            if client {
+                let reply = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await.expect("answered");
+                assert!(reply.unwrap().unwrap().contains(STOPPED), "the client was replaced");
+            }
+            // past the time a lost lease takes to end a turn
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let epoch = shared.lock().await.turn_gen;
+            in_task(epoch, dispatch_ops(&shared, &key())).await.expect("the second one acts");
+            let st = shared.lock().await;
+            assert!(st.turns == turns + 1 && st.active_cancel.is_some() && st.lease.is_some(), "client: {client}");
+            assert_eq!((acquired(&seen), inputs(&seen)), (2, 1), "client: {client}");
         }
     }
 
