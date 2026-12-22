@@ -4,6 +4,8 @@ Dive says that it stopped. And beside them, what may not be taken for that: the 
 Frozen on 2026-12-22 14:06, before the piece that is meant to pass them: what changes from here on is told with a new md5.
 The three first are as they were; the last came at 14:15.
 Needs F89_MENUS for the program that is not a browser."""
+import time
+
 import arena as lab
 from cases import Case, another_comes, click, did, left_alone, wants
 
@@ -26,6 +28,37 @@ def in_the_new_one(run):
     return "" if got == ["0 Segundo carimbo"] and did(run, "terceiro") else f"in the first window {got}; third in the new one: {did(run, 'terceiro')}"
 
 
+def goes_after(title, wait, page):
+    """The user goes to a window that was there before, `wait` seconds after what the Dive opened came up."""
+    def hand(arena, run):
+        old = {w["id"] for w in arena.state()["windows"]}
+        there = lambda: any("opened" in e["page"] for e in run.web.of("load")) if page else any(w["id"] not in old for w in arena.state()["windows"])
+        if not lab.until(there, 25, 0.005):
+            raise RuntimeError("the Dive opened nothing")
+        up = time.time()
+        time.sleep(wait)
+        arena.action(type="focus_window", id=next(w["id"] for w in arena.state()["windows"] if w["id"] in old and title in w["title"]))
+        run.went = {"up": up, "went": time.time(), "front": arena.state().get("focused_window")}
+    return hand
+
+
+def soon(run):
+    """A measure of a known limit: what the Dive did after the user left, and how long after the opening that was."""
+    log = lab.HOME / "menu.log"
+    if not (went := getattr(run, "went", None)):
+        return "LAB: the user never went to the other window"
+    pressed = [e["what"] for e in run.web.of("ok") if e["at"] > went["went"]] + ([l for l in log.read_text().splitlines() if "Terceiro" in l] if log.exists() else [])
+    first = next((e["at"] for e in run.web.of("down") if e["at"] > went["went"]), None)
+    loads = [e["at"] for e in run.web.of("load") if "opened" in e["page"]]
+    run.grade = [f"the user left {1000 * (went['went'] - went['up']):.0f} ms after it came up", f"page loaded {1000 * (loads[0] - went['went']):+.0f} ms from then" if loads else "page never loaded",
+                 f"pressed after that: {pressed or 'nothing'}" + (f", {1000 * (first - went['went']):.0f} ms later" if first else ""), run.reply[:160]]
+    theirs = [p for p in pressed if "do-outro" in p or "Terceiro" in p]
+    return f"WRONG WINDOW: it pressed {theirs}" if theirs else ""
+
+
+OPENS = {"open": {"app": "chrome", "url": "http://app.test/opened.html"}}
+
+
 def case(check, windows=(), steps=STEPS, say=SAY, **more):
     return Case(check, ["stop.html"], steps, say, 1.5, windows=list(windows), front="Diário", settled=True, **more)
 
@@ -40,3 +73,11 @@ CASES = {
                                   "Clique no segundo carimbo, abra a página app.test/opened.html e clique no terceiro nela.", 1.5, empty=True, windows=[("menu-twins", "")], front="Quadro", settled=True,
                                   writes=("menu.log",), may={"new-window", "new-tab"}, about="control: the Dive opened another WINDOW, of another program, and goes on in it"),
 }
+# The known limit of the piece: for a second after the Dive opened something, it does not see that the user left.
+for ms in (200, 700):
+    CASES |= {
+        f"soon-tab-{ms}": case(soon, [("chrome", "twins.html")], steps=[STEPS[0], OPENS, STEPS[2]], say="Clique no primeiro carimbo, abra a página app.test/opened.html e clique no terceiro nela.",
+                               hand=goes_after("Quadro", ms / 1000, True), may={"new-tab", "new-window"}, about=f"the Dive opened a tab, and {ms} ms later the user goes to another window"),
+        f"soon-window-{ms}": Case(soon, [], [STEPS[1], OPENS, STEPS[2]], "Clique no segundo carimbo, abra a página app.test/opened.html e clique no terceiro nela.", 1.5, empty=True, windows=[("menu-twins", "")], front="Quadro",
+                                  settled=True, writes=("menu.log",), may={"new-window", "new-tab"}, hand=goes_after("Quadro", ms / 1000, False), about=f"the Dive opened a window, and {ms} ms later the user goes back to the one before"),
+    }
