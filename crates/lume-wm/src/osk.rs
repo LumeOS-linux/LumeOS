@@ -116,6 +116,35 @@ enum Request<'a> {
     Dismiss,
 }
 
+/// Whether the `lume-comp` running has the on-screen keyboard. One from before
+/// it runs on after an update, until the user signs out: what works the
+/// keyboard is not to look alive then. None: could not ask.
+pub async fn supported() -> Option<bool> {
+    supported_at(&crate::lume_comp::socket_path()).await
+}
+
+/// Asks with a request that only the keyboard itself may make: refused to
+/// anybody else, and nothing done, where it is known.
+async fn supported_at(path: &Path) -> Option<bool> {
+    let ask = async {
+        let mut stream = BufReader::new(UnixStream::connect(path).await?);
+        stream.get_mut().write_all(line_of(&Request::Dismiss)?.as_bytes()).await?;
+        let mut line = String::new();
+        stream.read_line(&mut line).await?;
+        io::Result::Ok(line)
+    };
+    let line = tokio::time::timeout(ANSWER_TIMEOUT, ask).await.ok()?.ok()?;
+    let answer: serde_json::Value = serde_json::from_str(&line).ok()?;
+    let error = answer.get("error")?.as_str()?;
+    if error.starts_with("refused: ") {
+        Some(true)
+    } else if error.contains("unknown variant `osk_dismiss`") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// Who waits for an answer.
 enum Waits {
     Attach,
@@ -355,6 +384,27 @@ mod tests {
         // As lume-comp said it before `output` and `cursor`.
         assert!(event(r#"{"event":"osk","show":false,"field":null}"#).is_some());
         assert_eq!(event(r#"{"event":"state","state":{}}"#), None);
+    }
+
+    #[tokio::test]
+    async fn a_compositor_from_before_the_keyboard_is_told_apart() {
+        let path = socket("supported");
+        assert_eq!(supported_at(&path).await, None);
+        let listener = UnixListener::bind(&path).unwrap();
+        for (says, supported) in [
+            (r#"{"ok":false,"error":"refused: only the on-screen keyboard"}"#, Some(true)),
+            (r#"{"ok":false,"error":"unknown variant `osk_dismiss`, expected one of `snapshot`, `action` at line 1 column 19"}"#, Some(false)),
+            (r#"{"ok":false,"error":"busy"}"#, None),
+            ("{", None),
+        ] {
+            let comp = async {
+                let mut comp = Comp::accept(&listener).await;
+                assert_eq!(comp.hears().await, r#"{"op":"osk_dismiss"}"#);
+                comp.says(says).await;
+            };
+            assert_eq!(tokio::join!(supported_at(&path), comp).0, supported, "{says}");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -258,6 +258,8 @@ pub enum Msg {
     Activate(TileId),
     /// Brightness outputs fetched on open.
     BrightnessOutputs(Vec<brightness::Output>),
+    /// Whether the compositor has the on-screen keyboard, asked on open.
+    KeyboardSupported(Option<bool>),
     /// Display brightness slider moved.
     BrightnessDrag(f32),
     /// Display brightness slider released.
@@ -576,7 +578,7 @@ fn row_count(slots: &[TileSlot]) -> usize {
 /// Computes the Control Center tile grid slots exactly as `ControlCenter.qml`'s
 /// `_layout()` / `_squeeze()` do: saved `(row, col)` first if valid and free,
 /// then first free slot in `tile_order`, then empty rows squeezed out.
-fn layout_tiles(settings: &CcSettings, cast_supported: bool) -> (usize, Vec<TileSlot>) {
+fn layout_tiles(settings: &CcSettings, is_supported: impl Fn(TileId) -> bool) -> (usize, Vec<TileSlot>) {
     let mut occ: HashSet<(usize, usize)> = HashSet::new();
     let mut placed: Vec<TileSlot> = Vec::new();
     let mut later: Vec<TileId> = Vec::new();
@@ -585,7 +587,7 @@ fn layout_tiles(settings: &CcSettings, cast_supported: bool) -> (usize, Vec<Tile
         if settings.is_hidden(id.as_key()) {
             continue;
         }
-        if id == TileId::Cast && !cast_supported {
+        if !is_supported(id) {
             continue;
         }
         let span = settings.span(id);
@@ -775,9 +777,31 @@ pub struct ControlCenter {
     slides: HashMap<TileId, TileSlide>,
     dirty: DirtyKeys,
     persist_seq: u64,
+    /// The compositor running has the on-screen keyboard
+    /// ([`lume_wm::osk::supported`]); None until it has said so.
+    keyboard_supported: Option<bool>,
 }
 
 impl ControlCenter {
+    fn is_supported(&self, id: TileId, shared: &Shared) -> bool {
+        match id {
+            TileId::Cast => shared.sv.cast.supported,
+            TileId::Keyboard => self.keyboard_supported != Some(false),
+            _ => true,
+        }
+    }
+
+    fn layout(&self, shared: &Shared) -> (usize, Vec<TileSlot>) {
+        layout_tiles(&self.settings, |id| self.is_supported(id, shared))
+    }
+
+    /// The controls "Add Controls" has: one that would do nothing is not there.
+    fn addable_controls(&self) -> Vec<&'static str> {
+        let mut keys = self.settings.hidden_controls();
+        keys.retain(|key| *key != TileId::Keyboard.as_key() || self.keyboard_supported != Some(false));
+        keys
+    }
+
     fn primary_output(&self) -> Option<&brightness::Output> {
         self.outputs.iter().find(|o| o.id == "internal").or_else(|| self.outputs.first())
     }
@@ -893,7 +917,7 @@ impl ControlCenter {
         self.persist_task()
     }
 
-    fn grid_interaction(&self, cast_supported: bool) -> mouse::Interaction {
+    fn grid_interaction(&self, shared: &Shared) -> mouse::Interaction {
         if self.resize.is_some() {
             return mouse::Interaction::ResizingHorizontally;
         }
@@ -903,7 +927,7 @@ impl ControlCenter {
         let Some(p) = self.grid_cursor else {
             return mouse::Interaction::Idle;
         };
-        let (_, slots) = layout_tiles(&self.settings, cast_supported);
+        let (_, slots) = self.layout(shared);
         match hit_test_grid(p, &slots) {
             Some(GridHit::Badge(_)) => mouse::Interaction::Pointer,
             Some(GridHit::Resize(..)) => mouse::Interaction::ResizingHorizontally,
@@ -952,7 +976,12 @@ impl Surface for ControlCenter {
         if SETTLED.load(Ordering::Acquire) >= self.persist_seq {
             self.settings = CcSettings::load();
         }
-        cosmic::task::future(async { Msg::BrightnessOutputs(brightness::outputs().await) })
+        let mut tasks = vec![cosmic::task::future(async { Msg::BrightnessOutputs(brightness::outputs().await) })];
+        // Asked once: the compositor that answers is there as long as the bar.
+        if self.keyboard_supported.is_none() {
+            tasks.push(cosmic::task::future(async { Msg::KeyboardSupported(lume_wm::osk::supported().await) }));
+        }
+        Task::batch(tasks)
     }
 
     fn on_close(&mut self) {
@@ -1042,6 +1071,12 @@ impl Surface for ControlCenter {
             },
             Msg::BrightnessOutputs(outputs) => {
                 self.outputs = outputs;
+            }
+            Msg::KeyboardSupported(supported) => {
+                self.keyboard_supported = supported;
+                if supported == Some(false) {
+                    cx.remeasure();
+                }
             }
             Msg::BrightnessDrag(v) => {
                 self.bright_drag = Some(v);
@@ -1161,7 +1196,7 @@ impl Surface for ControlCenter {
                 let Some(p) = self.grid_cursor else {
                     return Task::none();
                 };
-                let (_, slots) = layout_tiles(&self.settings, cx.shared.sv.cast.supported);
+                let (_, slots) = self.layout(cx.shared);
                 match hit_test_grid(p, &slots) {
                     Some(GridHit::Badge(id)) => {
                         return self.set_tile_hidden(id.as_key(), true, cx);
@@ -1323,7 +1358,7 @@ impl ControlCenter {
                 let s = apply_drag(&d.base, d.id, d.cell);
                 (row_count(&s), s)
             }
-            _ => layout_tiles(&self.settings, shared.sv.cast.supported),
+            _ => self.layout(shared),
         };
 
         if num_rows > 0 {
@@ -1539,7 +1574,7 @@ impl ControlCenter {
         }
 
         mouse_area(stack(layers).width(grid_w).height(grid_h))
-            .interaction(self.grid_interaction(shared.sv.cast.supported))
+            .interaction(self.grid_interaction(shared))
             .on_move(|p| Msg::GridMove(Point::new(p.x - BADGE_BLEED, p.y - BADGE_BLEED)))
             .on_press(Msg::GridPress)
             .on_release(Msg::GridRelease)
@@ -1679,7 +1714,7 @@ impl ControlCenter {
     /// "Add Controls" shelf below the capsule while editing (`ControlCenter.qml` lines 974-1043).
     fn add_controls_shelf<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let look = &shared.look;
-        let hidden = self.settings.hidden_controls();
+        let hidden = self.addable_controls();
 
         let title: Element<'a, Msg> = text("Add Controls")
             .size(lume_ui::text::px(12.0))
@@ -2732,8 +2767,8 @@ mod tests {
         s.spans.insert(TileId::Caffeine, 1);
         s.set_hidden("apCard", true);
 
-        let (rows, slots) = layout_tiles(&s, false);
-        // Cast is hidden by cast_supported = false, Airplane by cc_hidden_tiles.
+        let (rows, slots) = layout_tiles(&s, |id| id != TileId::Cast);
+        // Cast is hidden as not supported, Airplane by cc_hidden_tiles.
         assert!(!slots.iter().any(|sl| sl.id == TileId::Cast));
         assert!(!slots.iter().any(|sl| sl.id == TileId::Airplane));
         assert_eq!(slots.len(), 6);
@@ -2746,7 +2781,7 @@ mod tests {
 
         // When Dnd is placed ahead of PowerMode in tile_order, Dnd claims (0, 2) instead.
         s.order = vec![TileId::Dnd, TileId::Wifi, TileId::PowerMode];
-        let (_, reordered) = layout_tiles(&s, false);
+        let (_, reordered) = layout_tiles(&s, |id| id != TileId::Cast);
         assert_eq!(find_slot(&reordered, TileId::Dnd), slot(TileId::Dnd, 0, 2, 2));
         assert_eq!(find_slot(&reordered, TileId::PowerMode), slot(TileId::PowerMode, 0, 0, 2));
 
@@ -2754,10 +2789,10 @@ mod tests {
         let mut span_s = CcSettings::default();
         span_s.pos.insert(TileId::Wifi, (0, 3));
         span_s.set_span(TileId::Wifi, 1);
-        let (_, compact_slots) = layout_tiles(&span_s, false);
+        let (_, compact_slots) = layout_tiles(&span_s, |id| id != TileId::Cast);
         assert_eq!(find_slot(&compact_slots, TileId::Wifi), slot(TileId::Wifi, 0, 3, 1));
         span_s.set_span(TileId::Wifi, 2);
-        let (_, expanded_slots) = layout_tiles(&span_s, false);
+        let (_, expanded_slots) = layout_tiles(&span_s, |id| id != TileId::Cast);
         let wifi_wide = find_slot(&expanded_slots, TileId::Wifi);
         assert_eq!(wifi_wide.span, 2);
         assert!(wifi_wide.col <= 2);
@@ -2873,7 +2908,7 @@ mod tests {
             CcSettings::from_keys(|key| store.get(key))
         };
         let mut cc = ControlCenter { settings: load(), ..Default::default() };
-        let (_, before) = layout_tiles(&cc.settings, true);
+        let (_, before) = layout_tiles(&cc.settings, |_| true);
         assert!(!before.iter().any(|sl| sl.id == TileId::Keyboard));
         assert_eq!(cc.settings.hidden_controls(), vec!["apCard", "keyboardCard"]);
 
@@ -2882,7 +2917,7 @@ mod tests {
         persist_to_path(&path, &cc.build_persist_patch()).unwrap();
         cc.settings = load();
         assert_eq!(cc.settings.hidden_controls(), vec!["apCard"]);
-        let (_, mut after) = layout_tiles(&cc.settings, true);
+        let (_, mut after) = layout_tiles(&cc.settings, |_| true);
         assert!(after.iter().any(|sl| sl.id == TileId::Keyboard));
         after.retain(|sl| sl.id != TileId::Keyboard);
         assert_eq!(after, before);
@@ -2892,7 +2927,26 @@ mod tests {
         persist_to_path(&path, &cc.build_persist_patch()).unwrap();
         cc.settings = load();
         assert_eq!(cc.settings.hidden_controls(), vec!["apCard", "keyboardCard"]);
-        assert_eq!(layout_tiles(&cc.settings, true).1, before);
+        assert_eq!(layout_tiles(&cc.settings, |_| true).1, before);
+    }
+
+    /// With a compositor from before it, the keyboard is nowhere to press, and
+    /// what the user chose is kept for the next session.
+    #[test]
+    fn the_keyboard_is_gone_while_the_compositor_has_none() {
+        let mut cc = ControlCenter::default();
+        let (sv, media) = (crate::services::Services::default(), media::State::default());
+        let look = Look::new(true, Color::from_rgb8(0x3E, 0x86, 0xBE), 1.0);
+        let shared = Shared { look, animations: false, config: Default::default(), sv: &sv, media: &media };
+        let in_grid = |cc: &ControlCenter| cc.layout(&shared).1.iter().any(|sl| sl.id == TileId::Keyboard);
+        for (supported, there) in [(None, true), (Some(true), true), (Some(false), false)] {
+            cc.keyboard_supported = supported;
+            cc.settings.set_hidden("keyboardCard", true);
+            assert_eq!((cc.addable_controls().contains(&"keyboardCard"), in_grid(&cc)), (there, false));
+            cc.settings.set_hidden("keyboardCard", false);
+            assert_eq!((cc.addable_controls().contains(&"keyboardCard"), in_grid(&cc)), (false, there));
+        }
+        assert!(!cc.settings.is_hidden("keyboardCard"));
     }
 
     /// `/tmp/lume-cc-snap/<state>-<look>-<w>x<h>.rgba`, on the popups' glass

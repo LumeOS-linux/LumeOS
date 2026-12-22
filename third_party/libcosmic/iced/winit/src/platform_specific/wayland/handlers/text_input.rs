@@ -113,6 +113,13 @@ impl SctkState {
         self.apply_ime(outcome);
     }
 
+    /// Surfaces that close together ask for nothing anymore.
+    pub(crate) fn forget_ime(&mut self, gone: &[ObjectId]) {
+        let targets = self.current_ime_targets();
+        let outcome = self.ime.forget(gone, &targets);
+        self.apply_ime(outcome);
+    }
+
     /// A subsurface moved, and the cursor of its text field with it.
     pub(crate) fn subsurface_moved(&mut self) {
         let targets = self.current_ime_targets();

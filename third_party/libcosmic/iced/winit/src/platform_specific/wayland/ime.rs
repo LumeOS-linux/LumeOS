@@ -211,6 +211,17 @@ impl<S: Clone + Eq + Hash> TextInputState<S> {
         self.sync(targets)
     }
 
+    /// Surfaces that go together, a window and its subsurfaces: with a commit
+    /// each, the text input would pass to one that is going too.
+    pub(crate) fn forget(
+        &mut self,
+        gone: &[S],
+        targets: &[Target<S>],
+    ) -> Outcome<S> {
+        self.asked.retain(|surface, _| !gone.contains(surface));
+        self.sync(targets)
+    }
+
     /// Brings the compositor up to date, with nothing to send when it is.
     pub(crate) fn sync(&mut self, targets: &[Target<S>]) -> Outcome<S> {
         let next = self.entered.as_ref().and_then(|_| {
@@ -588,6 +599,35 @@ mod tests {
         assert_eq!(again.commit, None);
         _ = state.leave();
         assert_eq!(state.enter(LAYER, &[at(LAYER)]).commit, None);
+    }
+
+    #[test]
+    fn a_window_goes_with_its_subsurfaces_in_one_commit() {
+        let targets = [at(LAYER), at(SUBSURFACE)];
+        let both = || {
+            let mut state = enabled(LAYER, TEXT);
+            _ = state.request(SUBSURFACE, Request::Enable(SECRET), &targets);
+            state
+        };
+        let off = Some(Commit {
+            enable: Some(false),
+            ..Commit::default()
+        });
+
+        let mut state = both();
+        let gone = state.forget(&[LAYER, SUBSURFACE], &targets);
+        assert_eq!(gone.commit, off);
+        assert_eq!(gone.events, [(LAYER, Ime::Disabled)]);
+        assert!(state.asked.is_empty());
+        assert_eq!(state.sync(&targets).commit, None);
+
+        // One after the other, the subsurface would be enabled in between.
+        let mut state = both();
+        let commits: Vec<_> = [LAYER, SUBSURFACE]
+            .into_iter()
+            .filter_map(|s| state.request(s, Request::Disable, &targets).commit)
+            .collect();
+        assert_eq!(commits, [whole(SECRET).unwrap(), off.unwrap()]);
     }
 
     #[test]

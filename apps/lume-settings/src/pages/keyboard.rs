@@ -14,7 +14,7 @@ use serde_json::json;
 use super::Ctx;
 use crate::widgets::{
     CARD_PAD_H, FieldEdge, RADIUS_GROUP, ROW_MIN_H, ROW_PAD, card, card_flush, group, hover_bg,
-    label, page, row, row_hover_color, segmented_control, stepper, switch_row, text, text_field,
+    label, page, row, row_hover_color, segmented_control_enabled, stepper, switch_row, text, text_field,
 };
 use lume_settings_core::hypr_input;
 use lume_shell_core::hypr;
@@ -53,6 +53,8 @@ pub struct KeyboardState {
 
 pub struct Page {
     on_screen: OnScreenKeyboardMode,
+    /// The compositor running has the keyboard ([`lume_wm::osk::supported`]).
+    on_screen_works: Option<bool>,
     kb_layout: String,
     kb_variant: String,
     repeat_rate: i64,
@@ -66,6 +68,7 @@ pub struct Page {
 pub enum Msg {
     Read(Box<KeyboardState>),
     OnScreen(OnScreenKeyboardMode),
+    OnScreenWorks(Option<bool>),
     Layout(usize),
     VariantInput(String),
     VariantSubmit,
@@ -134,6 +137,17 @@ fn apply_lume_input(action: lume_wm::WmAction) -> Task<Msg> {
     })
 }
 
+fn ask_on_screen() -> Task<Msg> {
+    if !hypr::is_lume_comp() {
+        return Task::none();
+    }
+    Task::future(async { Msg::OnScreenWorks(lume_wm::osk::supported().await) })
+}
+
+fn on_screen_hint(works: bool) -> &'static str {
+    if works { "When you tap a text field on the touchscreen" } else { "Sign out and back in to use it" }
+}
+
 fn apply_on_screen(mode: OnScreenKeyboardMode) -> Task<Msg> {
     if !hypr::is_lume_comp() {
         return Task::none();
@@ -174,6 +188,7 @@ impl Page {
         let layout_options = hypr_input::layout_options(&layouts, "");
         let page = Page {
             on_screen: on_screen_mode(ctx),
+            on_screen_works: None,
             kb_layout: String::new(),
             kb_variant: String::new(),
             repeat_rate: DEFAULT_REPEAT_RATE,
@@ -182,12 +197,12 @@ impl Page {
             layouts,
             layout_options,
         };
-        (page, read())
+        (page, Task::batch([read(), ask_on_screen()]))
     }
 
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
         self.on_screen = on_screen_mode(ctx);
-        read()
+        Task::batch([read(), ask_on_screen()])
     }
 
     fn sync_layout_options(&mut self) {
@@ -255,6 +270,7 @@ impl Page {
                     return apply_on_screen(mode);
                 }
             }
+            Msg::OnScreenWorks(works) => self.on_screen_works = works,
             Msg::Layout(i) => {
                 if let Some(code) = self.layout_options.get(i).cloned()
                     && !code.is_empty()
@@ -355,11 +371,12 @@ impl Page {
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
 
+        let works = self.on_screen_works != Some(false);
         let on_screen_card = card(
             vec![row(
                 "Show automatically",
-                Some("When you tap a text field on the touchscreen".into()),
-                segmented_control(&ON_SCREEN_MODES, self.on_screen, Msg::OnScreen, false, look),
+                Some(on_screen_hint(works).into()),
+                segmented_control_enabled(&ON_SCREEN_MODES, self.on_screen, Msg::OnScreen, false, works, look),
                 look,
             )],
             look,
@@ -453,14 +470,18 @@ impl Page {
             look,
         );
 
-        page(vec![
-            group("On-screen keyboard", on_screen_card, look),
+        let mut groups = vec![
             crate::widgets::group_flush("Layout", layout_card, look),
             group("Repeat", repeat_card, look),
             group("NumLock", numlock_card, look),
             group("Shortcuts", shortcuts_card, look),
             widget::Space::new().height(Length::Fixed(8.0)).into(),
-        ])
+        ];
+        // The other compositors never have it.
+        if hypr::is_lume_comp() {
+            groups.insert(0, group("On-screen keyboard", on_screen_card, look));
+        }
+        page(groups)
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {
@@ -493,6 +514,11 @@ mod tests {
             assert_eq!(saved, json!({"accent": "#3E86BE", "hypr_input": {"kbLayout": "br"}, "on_screen_keyboard": name}));
             assert_eq!(Page::new(&ctx(&path)).0.on_screen, mode);
         }
+
+        // A compositor that has no keyboard yet changes nothing of it.
+        let _ = page.update(Msg::OnScreenWorks(Some(false)), &mut c);
+        assert_eq!((page.on_screen_works, page.on_screen), (Some(false), OnScreenKeyboardMode::Touch));
+        assert_eq!(on_screen_hint(false), "Sign out and back in to use it");
 
         // A mode of a later LumeOS counts as none.
         std::fs::write(&path, r#"{"on_screen_keyboard":"someday"}"#).unwrap();

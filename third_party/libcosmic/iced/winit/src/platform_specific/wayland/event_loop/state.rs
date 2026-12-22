@@ -2087,14 +2087,13 @@ impl SctkState {
             blurred.destroy();
         }
         _ = self.corner_radii.remove(&id);
-        self.request_ime(surface.id(), ime::Request::Disable);
-        for s in
-            take_where(&mut self.subsurfaces, |s| s.instance.parent == *surface)
-        {
-            self.request_ime(
-                s.instance.wl_surface.id(),
-                ime::Request::Disable,
-            );
+        let subsurfaces =
+            take_where(&mut self.subsurfaces, |s| s.instance.parent == *surface);
+        let gone: Vec<_> = std::iter::once(surface.id())
+            .chain(subsurfaces.iter().map(|s| s.instance.wl_surface.id()))
+            .collect();
+        self.forget_ime(&gone);
+        for s in subsurfaces {
             crate::subsurface_widget::remove_iced_subsurface(
                 &s.instance.wl_surface,
             );
