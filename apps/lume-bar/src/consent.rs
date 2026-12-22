@@ -241,7 +241,7 @@ const BUTTON_GAP: f32 = 12.0;
 const INNER: f32 = WIDTH - 2.0 * PAD;
 const HINT_GAP: f32 = 8.0;
 /// The device tries by itself only for a while.
-const HINT: &str = "If this takes a while, open Sidecar again on the device.";
+const HINT: &str = "If it takes long, reopen Sidecar on the device.";
 
 #[derive(Debug, Clone)]
 pub enum Msg {
