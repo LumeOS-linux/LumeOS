@@ -350,6 +350,10 @@ fn unique_new_folder_path(parent: &Path) -> PathBuf {
 fn open_in_terminal(dir: &Path) -> Result<(), String> {
     let bin = find_terminal_bin()
         .ok_or_else(|| "lume-term not found in PATH or ~/.local/bin".to_string())?;
+    // In a scope of its own, not in Files'.
+    if lume_wm::lume_comp::start(std::process::Command::new(&bin).arg("-w").arg(dir)) {
+        return Ok(());
+    }
     std::process::Command::new("setsid")
         .arg("-f")
         .arg(&bin)
