@@ -691,6 +691,8 @@ async fn a_field_that_went_empty_is_not_typed_into_again() {
         ("gone-at-once", &[""][..], 1), ("gone-half", &["bom", "bom d", ""], 1), ("gone-part", &["bom dia a tod", "bom"], 1),
         // it empties in the middle, at every comma, and the last word is left in it; or it sends at the sixth number
         ("gone-commas", &["bom", "", "dia", "", "a todos"], 1), ("gone-sends", &["bom dia a tod", "", ""], 1),
+        // the tree shows all of it before the page has done anything with it
+        ("gone-after-all", &["bom dia a todos", ""], 1), ("gone-after-more", &["bom dia a todos", "bom dia a todos", ""], 1),
         // what was there before, or a mask: once more, as ever
         ("other-rest", &["antigo"], 2),
         // it lost letters in the middle, and does so again; or they come so slowly that nobody saw all of them
@@ -731,6 +733,22 @@ async fn a_field_that_went_empty_is_not_typed_into_again() {
                 assert!(said.contains(&format!("o campo {left} agora; confira se foi enviado")) && !said.contains("não mostra"), "{name}: {said}");
             }
         }
+    }
+}
+
+/// C2: an Enter that is a step of its own does not go after a text that the page took either.
+#[tokio::test]
+async fn the_enter_of_the_next_step_waits_for_the_text_to_stay() {
+    for (name, shows, enters) in [("key-gone", &["bom dia a todos", ""][..], 0), ("key-stays", &["bom dia a todos"], 1)] {
+        let typing = Typing::into_an(App { moves: Some(Moves::BeforeTheSecondTry), ..SLOW }, name);
+        let (sent, mut at) = (Arc::clone(&typing.seen), 0);
+        FIELD.set(Some(Box::new(move || {
+            at += usize::from(!typed(&sent).is_empty());
+            Some(if at == 0 { String::new() } else { shows[(at - 1).min(shows.len() - 1)].to_string() })
+        })));
+        let steps = vec![json!({ "type": "type_text", "text": "bom dia a todos" }), json!({ "type": "key", "key": "Return" })];
+        let reply = typing.does(steps).await;
+        assert_eq!((typed(&typing.seen).len(), typing.enters()), (1, enters), "{name}: {:?}", reply.error);
     }
 }
 

@@ -26,8 +26,14 @@ fn scene_of((title, parts): &Page) -> Scene {
 /// What tells the pages apart: a title that says that something was done is of the same one.
 fn shows(page: &Page) {
     let about = [" adicionado", " enviado"].iter().find_map(|done| page.0.split_once(done)).map_or(page.0, |(about, _)| about);
-    let address = if about.starts_with("http") { about.to_string() } else { format!("http://loja.test/{about}") };
-    ABOUT.set(Some(About { address: Some(address), heading: Some(about.into()) }));
+    // An address may come with the heading of its page.
+    let (address, heading) = if about.starts_with("http") {
+        let (address, heading) = about.split_once(' ').unwrap_or((about, about));
+        (address.to_string(), heading)
+    } else {
+        (format!("http://loja.test/{about}"), about)
+    };
+    ABOUT.set(Some(About { address: Some(address), heading: Some(heading.into()) }));
     describe_screen(Some(scene_of(page)));
 }
 
@@ -50,7 +56,8 @@ fn texts(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<String> {
     ops.filter_map(|op| op["text"].as_str().map(String::from)).collect()
 }
 
-/// The page of a name that begins with "gone" takes every text, and its field is empty right after.
+/// The page of a name that begins with "gone" takes every text, and its field is empty right after. The one of "back" goes
+/// on to the next page with each Enter too.
 async fn follows(name: &str, prompt: &str, pages: Vec<Page>, steps: &[Value]) -> (Arc<std::sync::Mutex<Vec<Value>>>, String, bool) {
     let (sock, seen) = fake_comp_showing(&format!("again-{name}"), "ok", vec![Some(showing_page(pages[0].0))]);
     let shared = acting(&sock);
@@ -61,13 +68,14 @@ async fn follows(name: &str, prompt: &str, pages: Vec<Page>, steps: &[Value]) ->
     shows(&pages[0]);
     WORDS.set(Some(Box::new(|| vec![says("Loja", false)])));
     let log = Arc::clone(&seen);
-    let gone = name.starts_with("gone");
+    let (gone, back) = (name.starts_with("gone"), name.starts_with("back"));
     FIELD.set(Some(Box::new(move || Some(texts(&log).pop().filter(|_| !gone).unwrap_or_default()))));
     let log = Arc::clone(&seen);
     let turns = tokio::spawn(async move {
         let mut at = 0;
         loop {
-            let now = presses(&log).len().min(pages.len() - 1);
+            let enters = log.lock().unwrap().iter().filter(|r| back && r["ops"].to_string().contains("Return")).count();
+            let now = (presses(&log).len() + enters).min(pages.len() - 1);
             if now != at {
                 at = now;
                 shows(&pages[at]);
@@ -253,6 +261,67 @@ async fn a_text_belongs_to_the_field_it_was_typed_in() {
     for name in ["gone-focus", "kept-focus"] {
         let (seen, said, _) = follows(name, "manda bom dia", vec![page("entry", "text"), page("text", "entry")], &steps).await;
         assert_eq!(texts(&seen).len(), 1, "{name}: {said}");
+    }
+}
+
+/// C1: the page gives the keyboard back to its search once the message is sent. The same batch again is for the field that
+/// it clicks, and not for the one that has the keyboard when it is planned.
+#[tokio::test]
+async fn a_text_after_a_click_is_for_the_field_of_that_click() {
+    let page = |search, message, more: &[(&'static str, &'static str, f64, f64)]| ("Conversa", [&[(search, "Buscar", 200.0, 100.0), (message, "Mensagem", 200.0, 200.0)][..], more].concat());
+    let sent = [("button", "Apagar mensagem", 300.0, 300.0)];
+    let write = |submit: bool| json!({ "type": "type_text", "text": "bom dia", "submit": submit });
+    let enter = json!({ "type": "key", "key": "Return" });
+    for (name, last) in [("back-named", target("Mensagem")), ("back-place", point(220.0, 210.0)), ("back-unknown", point(700.0, 500.0))] {
+        for (name, first, again) in [
+            (name.to_string(), json!([target("Mensagem"), write(true)]), json!([last, write(true)])),
+            (format!("{name}-key"), json!([target("Mensagem"), write(false), enter]), json!([last, write(false), enter])),
+        ] {
+            let pages = vec![page("entry", "text", &[]), page("text", "entry", &[]), page("entry", "text", &sent)];
+            let (seen, said, _) = follows(&name, "manda bom dia", pages, &[first, again]).await;
+            assert_eq!(texts(&seen).len(), 1, "{name}: {said}");
+        }
+    }
+    // another field is still another one
+    let pages = vec![page("entry", "text", &[]), page("text", "entry", &[]), page("entry", "text", &[]), page("entry", "text", &[])];
+    let steps = [json!([target("Mensagem"), write(true)]), json!([target("Buscar"), write(true)])];
+    let (seen, said, _) = follows("back-other", "manda bom dia e procura bom dia", pages, &steps).await;
+    assert_eq!(texts(&seen).len(), 2, "{said}");
+}
+
+/// C3: the button that added is called otherwise by now, and adds one more. D1: so does the same page under another address.
+#[tokio::test]
+async fn a_button_that_added_is_not_another_one_for_its_new_name() {
+    let page = |title, name| (title, vec![("button", name, 200.0, 300.0)]);
+    let listed = |name: &str| json!({ "type": "click", "element": 1, "name": name });
+    for (i, name) in ["Adicionar mais um", "Adicionado", "Adicionado ao carrinho", "Added"].into_iter().enumerate() {
+        for (how, step) in [("place", point(220.0, 310.0)), ("listed", listed(name))] {
+            let pages = vec![page("Feijão", "Adicionar ao carrinho"), page("Feijão adicionado", name)];
+            let (pressed, said) = clicks(&format!("more-{how}-{i}"), "põe o feijão no carrinho", pages, &[target("Adicionar ao carrinho"), step]).await;
+            assert_eq!(pressed.len(), 1, "{name} by {how}: {said}");
+        }
+    }
+    let pages = vec![page("Feijão", "Adicionar ao carrinho"), page("Feijão adicionado", "Finalizar compra")];
+    let (pressed, said) = clicks("then-pay", "compra o feijão", pages, &[target("Adicionar ao carrinho"), target("Finalizar compra")]).await;
+    assert_eq!(pressed.len(), 2, "{said}");
+    for (name, then, times) in [("variant", "http://loja.test/p?variant=2 Feijão", 1), ("other-id", "http://loja.test/p?variant=2 Arroz", 2), ("other-path", "http://loja.test/q?variant=2 Feijão", 2)] {
+        let pages = vec![page("http://loja.test/p?variant=1 Feijão", "Adicionar ao carrinho"), page(then, "Adicionar ao carrinho")];
+        let (pressed, said) = clicks(name, "põe no carrinho", pages, &[target("Adicionar ao carrinho"), target("Adicionar ao carrinho")]).await;
+        assert_eq!(pressed.len(), times, "{name}: {said}");
+    }
+}
+
+/// D2: a form in steps has the next button where the last one was. At another address it is another one, unless its name
+/// says that it does the same once more.
+#[tokio::test]
+async fn the_next_step_of_a_form_has_a_button_of_its_own() {
+    let form = |title, name| (title, vec![("button", name, 200.0, 300.0)]);
+    for (i, (first, then, title, times)) in [
+        ("Continuar", "Finalizar", "Revisão", 2), ("Continuar", "Finalizar", "Dados enviado", 1), ("Enviar", "Enviar de novo", "Pronto", 1), ("Enviar", "Reenviar", "Pronto", 1),
+        ("Enviar", "Tentar novamente", "Falhou", 1), ("Pagar", "Tentar outra vez", "Falhou", 1), ("Confirmar", "Confirmar", "Revisão", 1), ("Send", "Try again", "Failed", 1),
+    ].into_iter().enumerate() {
+        let (pressed, said) = clicks(&format!("form-{i}"), "preenche o formulário", vec![form("Dados", first), form(title, then)], &[target(first), target(then)]).await;
+        assert_eq!(pressed.len(), times, "{first}, {then} on {title}: {said}");
     }
 }
 
