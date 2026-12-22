@@ -912,7 +912,9 @@ pub fn freedesktop_thumb_path(path: &Path, home: &str) -> PathBuf {
         .join(format!("{}.png", md5_hex(uri.as_bytes())))
 }
 
-fn decode_cropped(source: &Path, width: u32, height: u32) -> Option<Thumbnail> {
+/// Decodes `source` itself (no thumbnail cache) and center-crops it into a
+/// `width x height` RGBA thumbnail; None when it is not a readable image.
+pub fn decode_cropped(source: &Path, width: u32, height: u32) -> Option<Thumbnail> {
     let img = ImageReader::open(source).ok()?.with_guessed_format().ok()?.decode().ok()?;
     let scaled = img.resize_to_fill(width, height, FilterType::Triangle).into_rgba8();
     let (w, h) = scaled.dimensions();

@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cosmic::Element;
 use cosmic::iced::font::Weight;
 use cosmic::iced::widget::Stack;
+use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Length, Padding, Subscription, Task, mouse};
 use cosmic::widget;
@@ -46,6 +47,159 @@ const PREVIEW_EXPANDED_H: f32 = 310.0;
 const PREVIEW_DECODE_W: u32 = 960;
 const PREVIEW_DECODE_H: u32 = 540;
 
+/// The screen the Lock Screen preview stands for, in logical px tall: the
+/// built-in panel (1600×1000, 16:10 like the compact preview). lume-lock
+/// draws its pieces at fixed px, so they shrink with the preview by
+/// `preview height / LOCK_REF_H`.
+const LOCK_REF_H: f32 = 1000.0;
+/// No text in the preview under this (px): smaller is a smudge.
+const LOCK_MIN_TEXT: f32 = 6.0;
+
+/// The Lock Screen in a preview `height` px tall: lume-lock's sizes
+/// (`apps/lume-lock`, `view_clock`, `view_login_cluster`,
+/// `view_top_status_strip`, `render_monitor_view`) times the preview's scale.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LockGeom {
+    /// The status strip at the top (16 px down, a 12.5 px line in a pill
+    /// padded 6): its room only, the pill is not drawn.
+    strip: f32,
+    date: f32,
+    time: f32,
+    avatar: f32,
+    /// The avatar's ring (2 px).
+    ring: f32,
+    name: f32,
+    /// The password field: 272×40, radius 20, with «Enter Password» at
+    /// 14.5 px when that is legible.
+    pill: (f32, f32),
+    pill_radius: f32,
+    placeholder: Option<f32>,
+    /// The gaps of the login cluster (10 px) and of the clock (4 px).
+    gap: f32,
+    clock_gap: f32,
+    /// The feedback line under the field (20 px), and the room under it all (72 px).
+    feedback: f32,
+    bottom: f32,
+    /// Room kept at the sides, where a long name or date ends in «…».
+    margin: f32,
+}
+
+impl LockGeom {
+    fn of(height: f32) -> Self {
+        let s = height / LOCK_REF_H;
+        let txt = |px: f32| (px * s).max(LOCK_MIN_TEXT);
+        let pill = (272.0 * s, 40.0 * s);
+        // The placeholder only where the field can hold a legible line.
+        let placeholder = (pill.1 >= 2.0 * LOCK_MIN_TEXT).then(|| txt(14.5));
+        Self {
+            strip: (16.0 + 12.5 * 1.3 + 12.0) * s,
+            date: txt(23.0),
+            time: txt(92.0),
+            avatar: 84.0 * s,
+            ring: (2.0 * s).max(0.75),
+            name: txt(19.0),
+            pill,
+            pill_radius: 20.0 * s,
+            placeholder,
+            gap: 10.0 * s,
+            clock_gap: 4.0 * s,
+            feedback: 20.0 * s,
+            bottom: 72.0 * s,
+            margin: (24.0 * s).max(8.0),
+        }
+    }
+}
+
+/// Lock Screen text at a fixed size: lume-lock's own (no UI text scale, it is
+/// a picture of another screen), its faces (LargeTitle for the clock, Body
+/// for the rest), white at `alpha`, one line.
+fn lock_text<'a>(s: impl Into<std::borrow::Cow<'a, str>> + 'a, px: f32, alpha: f32, weight: Weight, display: bool) -> widget::Text<'a, cosmic::Theme> {
+    let face = if display { lume_ui::text::Style::LargeTitle } else { lume_ui::text::Style::Body };
+    widget::text(s)
+        .size(px)
+        .font(cosmic::iced::Font { weight, ..face.font() })
+        .class(cosmic::style::Text::Color(Color::from_rgba(1.0, 1.0, 1.0, alpha)))
+        .wrapping(Wrapping::None)
+}
+
+/// A line of the Lock Screen across the preview's width, centred, ending in
+/// «…» when it does not fit (a long GECOS name at the text floor).
+fn lock_line<'a>(t: widget::Text<'a, cosmic::Theme>) -> Element<'a, Msg> {
+    t.width(Length::Fill)
+        .align_x(cosmic::iced::alignment::Horizontal::Center)
+        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+        .into()
+}
+
+/// The password field of the preview: exactly `g.pill`, whatever holds it.
+/// As lume-lock's: padded 8 left and 6 right, the text 12 further in, and
+/// the idle submit circle (28 px, white .12, ring .16) at the end.
+fn lock_pill<'a>(g: &LockGeom) -> Element<'a, Msg> {
+    let (w, h) = g.pill;
+    let r = g.pill_radius;
+    let s = h / 40.0;
+    let label: Element<'a, Msg> = match g.placeholder {
+        Some(px) => lock_text("Enter Password", px, 0.60, Weight::Normal, false).into(),
+        None => widget::Space::new().into(),
+    };
+    let d = 28.0 * s;
+    let submit = widget::container(widget::Space::new())
+        .width(Length::Fixed(d))
+        .height(Length::Fixed(d))
+        .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+            background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.12))),
+            border: Border { radius: (d / 2.0).into(), width: s.clamp(0.5, 1.0), color: Color::from_rgba(1.0, 1.0, 1.0, 0.16) },
+            ..Default::default()
+        })));
+    let inside = widget::row::with_children(vec![
+        widget::container(label)
+            .width(Length::Fill)
+            .padding(Padding { top: 0.0, right: 0.0, bottom: 0.0, left: 12.0 * s })
+            .into(),
+        submit.into(),
+    ])
+    .spacing(4.0 * s)
+    .align_y(Alignment::Center);
+    widget::container(inside)
+        .width(Length::Fixed(w))
+        .height(Length::Fixed(h))
+        .padding(Padding { top: 0.0, right: 6.0 * s, bottom: 0.0, left: 8.0 * s })
+        .align_y(Alignment::Center)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+            background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.16))),
+            border: Border { radius: r.into(), width: s.clamp(0.5, 1.0), color: Color::from_rgba(1.0, 1.0, 1.0, 0.30) },
+            ..Default::default()
+        })))
+        .into()
+}
+
+/// Decoded size of the user's picture: lume-lock's (176 px for an 84 px
+/// avatar at 2x).
+const FACE_DECODE: u32 = 176;
+
+/// Where lume-lock looks for the user's picture, in its order:
+/// AccountsService, then `~/.face`, `~/.face.icon`.
+fn face_candidates() -> Vec<PathBuf> {
+    let login = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_default();
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let mut out = Vec::new();
+    if !login.is_empty() {
+        out.push(PathBuf::from("/var/lib/AccountsService/icons").join(login));
+    }
+    if !home.as_os_str().is_empty() {
+        out.push(home.join(".face"));
+        out.push(home.join(".face.icon"));
+    }
+    out
+}
+
+/// The first candidate that decodes as an image (missing, empty, broken or
+/// unsupported files are skipped); None leaves the initials. Blocking: run it
+/// off the UI thread.
+fn load_face(candidates: &[PathBuf]) -> Option<wallpapers::Thumbnail> {
+    candidates.iter().find_map(|p| wallpapers::decode_cropped(p, FACE_DECODE, FACE_DECODE))
+}
+
 pub struct Page {
     folder: String,
     folder_input: String,
@@ -59,8 +213,12 @@ pub struct Page {
     preview_lock: bool,
     /// Large full-width Lock Screen / Desktop preview toggle.
     preview_expanded: bool,
-    /// Local clock & date strings for the Lock Screen preview (`("13:30", "Saturday, 12 December")`).
+    /// Local clock & date strings for the Lock Screen preview (`("13:30", "Saturday, December 12")`,
+    /// as lume-lock writes them).
     clock: (String, String),
+    /// The user, as the Lock Screen shows them: name, initials, picture
+    /// (None until decoded, or when there is none: the initials).
+    user: (String, String, Option<widget::image::Handle>),
     /// Paths currently queued for decoding so revisits do not duplicate work.
     pending: HashSet<PathBuf>,
     picking: bool,
@@ -70,7 +228,7 @@ pub struct Page {
 
 #[derive(Debug, Clone)]
 pub enum Msg {
-    Init { status: WallpaperStatus, waypaper_folder: Option<String>, clock: (String, String) },
+    Init { status: WallpaperStatus, waypaper_folder: Option<String>, clock: (String, String), face: Option<widget::image::Handle> },
     StatusRead(WallpaperStatus),
     ClockRead((String, String)),
     PreviewLoaded(String, Option<widget::image::Handle>),
@@ -90,21 +248,23 @@ pub enum Msg {
 }
 
 fn read_local_clock() -> (String, String) {
+    // In English whatever the session's locale, as lume-lock writes it.
     let out = std::process::Command::new("date")
-        .arg("+%H:%M\n%A, %-d %B")
+        .env("LC_ALL", "C")
+        .arg("+%H:%M\n%A, %B %-d")
         .output()
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .unwrap_or_default();
     let mut lines = out.lines();
     let time = lines.next().unwrap_or("09:41").trim().to_string();
-    let date = lines.next().unwrap_or("Saturday, 12 December").trim().to_string();
-    (if time.is_empty() { "09:41".into() } else { time }, if date.is_empty() { "Saturday, 12 December".into() } else { date })
+    let date = lines.next().unwrap_or("Saturday, December 12").trim().to_string();
+    (if time.is_empty() { "09:41".into() } else { time }, if date.is_empty() { "Saturday, December 12".into() } else { date })
 }
 
 fn init_task(read_waypaper: bool) -> Task<Msg> {
     Task::future(async move {
-        let (status, waypaper_folder, clock) = tokio::task::spawn_blocking(move || {
+        let (status, waypaper_folder, clock, face) = tokio::task::spawn_blocking(move || {
             let status = wallpapers::read_status();
             let waypaper = if read_waypaper {
                 wallpapers::read_waypaper_folder()
@@ -113,11 +273,13 @@ fn init_task(read_waypaper: bool) -> Task<Msg> {
                 None
             };
             let clock = read_local_clock();
-            (status, waypaper, clock)
+            let face = load_face(&face_candidates());
+            (status, waypaper, clock, face)
         })
         .await
-        .unwrap_or_else(|_| (WallpaperStatus::default(), None, ("09:41".into(), "Saturday, 12 December".into())));
-        Msg::Init { status, waypaper_folder, clock }
+        .unwrap_or_else(|_| (WallpaperStatus::default(), None, ("09:41".into(), "Saturday, December 12".into()), None));
+        let face = face.map(|t| widget::image::Handle::from_rgba(t.width, t.height, t.rgba));
+        Msg::Init { status, waypaper_folder, clock, face }
     })
 }
 
@@ -125,7 +287,7 @@ fn clock_task() -> Task<Msg> {
     Task::future(async {
         let clock = tokio::task::spawn_blocking(read_local_clock)
             .await
-            .unwrap_or_else(|_| ("09:41".into(), "Saturday, 12 December".into()));
+            .unwrap_or_else(|_| ("09:41".into(), "Saturday, December 12".into()));
         Msg::ClockRead(clock)
     })
 }
@@ -224,7 +386,12 @@ impl Page {
             preview: None,
             preview_lock: true,
             preview_expanded: false,
-            clock: ("09:41".into(), "Saturday, 12 December".into()),
+            clock: ("09:41".into(), "Saturday, December 12".into()),
+            user: {
+                let (name, initials) = crate::account();
+                // The picture comes with Msg::Init, decoded off the UI thread.
+                (name, initials, None)
+            },
             pending: HashSet::new(),
             picking: false,
             generation,
@@ -271,10 +438,11 @@ impl Page {
 
     pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
         match msg {
-            Msg::Init { status, waypaper_folder, clock } => {
+            Msg::Init { status, waypaper_folder, clock, face } => {
                 let current = status.current.clone();
                 self.status = status;
                 self.clock = clock;
+                self.user.2 = face;
                 let mut tasks = Vec::new();
                 if !current.is_empty() && self.preview.as_ref().map(|(p, _)| p.as_str()) != Some(current.as_str()) {
                     tasks.push(preview_task(current));
@@ -552,89 +720,91 @@ impl Page {
         };
 
         let overlay: Element<'a, Msg> = if self.preview_lock {
-            let (time_sz, date_sz, av_sz, name_sz, pill_w, pill_h, top_pad, bot_pad): (
-                f32,
-                f32,
-                f32,
-                f32,
-                f32,
-                f32,
-                f32,
-                f32,
-            ) = if expanded {
-                (68.0, 14.5, 44.0, 11.5, 136.0, 22.0, 26.0, 22.0)
-            } else {
-                (28.0, 8.5, 20.0, 7.5, 68.0, 12.0, 12.0, 12.0)
-            };
-            let glass = Color::from_rgba(1.0, 1.0, 1.0, 0.22);
-            let glass_edge = Color::from_rgba(1.0, 1.0, 1.0, 0.30);
-            let avatar = widget::container(text::<Msg>("G", (av_sz * 0.44).round(), Color::WHITE, Weight::Semibold))
-                .width(Length::Fixed(av_sz))
-                .height(Length::Fixed(av_sz))
-                .center(Length::Fixed(av_sz))
-                .class(cosmic::style::Container::Custom(Box::new(move |_| {
-                    cosmic::iced::widget::container::Style {
-                        background: Some(Background::Color(glass)),
-                        border: Border { radius: (av_sz / 2.0).into(), width: 0.75, color: glass_edge },
-                        ..Default::default()
-                    }
-                })));
-            let pass_pill = widget::container(text::<Msg>(
-                if expanded { "Enter Password" } else { "••••••" },
-                if expanded { 9.5 } else { 6.5 },
-                Color::from_rgba(1.0, 1.0, 1.0, 0.72),
-                Weight::Normal,
-            ))
-            .width(Length::Fixed(pill_w))
-            .height(Length::Fixed(pill_h))
-            .center(Length::Fill)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| {
-                cosmic::iced::widget::container::Style {
-                    background: Some(Background::Color(glass)),
-                    border: Border { radius: (pill_h / 2.0).into(), width: 0.75, color: glass_edge },
+            // As lume-lock lays it out (`render_monitor_view`), at the
+            // preview's scale: the strip, 2 parts of room, the clock, 5
+            // parts, the user and the field, 72 px under.
+            let g = LockGeom::of(height);
+            let (name, initials, face) = &self.user;
+            let ring = g.ring;
+            let av = g.avatar;
+            let avatar: Element<'a, Msg> = match face {
+                Some(handle) => widget::container(
+                    widget::image(handle.clone())
+                        .width(Length::Fixed(av - 2.0 * ring))
+                        .height(Length::Fixed(av - 2.0 * ring))
+                        .content_fit(ContentFit::Cover)
+                        .border_radius((av / 2.0 - ring).max(0.0)),
+                )
+                .width(Length::Fixed(av))
+                .height(Length::Fixed(av))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+                    background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.14))),
+                    border: Border { radius: (av / 2.0).into(), width: ring, color: Color::from_rgba(1.0, 1.0, 1.0, 0.34) },
                     ..Default::default()
-                }
-            })));
-            let clock_group = widget::column::with_children(vec![
-                text::<Msg>(self.clock.1.as_str(), date_sz, Color::from_rgba(1.0, 1.0, 1.0, 0.88), Weight::Semibold)
-                    .wrapping(Wrapping::None)
-                    .into(),
-                text::<Msg>(self.clock.0.as_str(), time_sz, Color::from_rgba(1.0, 1.0, 1.0, 0.96), Weight::Bold)
-                    .wrapping(Wrapping::None)
-                    .into(),
-            ])
-            .spacing(if expanded { 2 } else { 0 })
-            .align_x(Alignment::Center);
-            let user_name = {
-                let raw = std::env::var("USER").unwrap_or_else(|_| "User".into());
-                let mut chars = raw.chars();
-                match chars.next() {
-                    Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
-                    None => "User".into(),
+                })))
+                .into(),
+                None => {
+                    let grad = cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(2.35))
+                        .add_stop(0.0, Color::from_rgb8(0x38, 0xBD, 0xF8))
+                        .add_stop(0.55, Color::from_rgb8(0x4F, 0x46, 0xE5))
+                        .add_stop(1.0, Color::from_rgb8(0x31, 0x2E, 0x81));
+                    widget::container(lock_text(initials.as_str(), (av * 28.0 / 84.0).max(LOCK_MIN_TEXT * 0.75), 0.96, Weight::Semibold, false))
+                        .width(Length::Fixed(av))
+                        .height(Length::Fixed(av))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
+                            background: Some(Background::Gradient(grad.into())),
+                            border: Border { radius: (av / 2.0).into(), width: ring, color: Color::from_rgba(1.0, 1.0, 1.0, 0.34) },
+                            ..Default::default()
+                        })))
+                        .into()
                 }
             };
-            let user_group = widget::column::with_children(vec![
-                avatar.into(),
-                text::<Msg>(user_name, name_sz, Color::from_rgba(1.0, 1.0, 1.0, 0.94), Weight::Semibold).into(),
-                pass_pill.into(),
+            let clock_group = widget::column::with_children(vec![
+                lock_line(lock_text(self.clock.1.as_str(), g.date, 0.90, Weight::Medium, true)),
+                // lume-lock lays a shadow 3 px under the time (black .24): under
+                // a px here, and one more layer on the page, so it stays out.
+                lock_text(self.clock.0.as_str(), g.time, 0.97, Weight::Semibold, true)
+                    .line_height(cosmic::iced::widget::text::LineHeight::Relative(1.02))
+                    .into(),
             ])
-            .spacing(if expanded { 5 } else { 3 })
+            .spacing(g.clock_gap)
+            .align_x(Alignment::Center);
+            let user_group = widget::column::with_children(vec![
+                avatar,
+                lock_line(lock_text(name.as_str(), g.name, 0.96, Weight::Semibold, false)),
+                lock_pill(&g),
+                widget::Space::new().height(Length::Fixed(g.feedback)).into(),
+            ])
+            .spacing(g.gap)
             .align_x(Alignment::Center);
             let col = widget::column::with_children(vec![
+                widget::Space::new().height(Length::Fixed(g.strip)).into(),
+                widget::Space::new().height(Length::FillPortion(2)).into(),
                 clock_group.into(),
-                widget::Space::new().height(Length::Fill).into(),
+                widget::Space::new().height(Length::FillPortion(5)).into(),
                 user_group.into(),
+                widget::Space::new().height(Length::Fixed(g.bottom)).into(),
             ])
             .align_x(Alignment::Center)
             .width(Length::Fill)
-            .height(Length::Fill);
+            .height(Length::Fill)
+            .padding(Padding { top: 0.0, right: g.margin, bottom: 0.0, left: g.margin });
+            // lume-lock's vignette (the active screen's).
+            let grad = cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(std::f32::consts::PI))
+                .add_stop(0.0, Color::from_rgba(0.03, 0.05, 0.10, 0.24))
+                .add_stop(0.45, Color::from_rgba(0.03, 0.05, 0.10, 0.05))
+                .add_stop(1.0, Color::from_rgba(0.02, 0.04, 0.09, 0.34));
             widget::container(col)
                 .width(width)
                 .height(Length::Fixed(height))
-                .padding(Padding { top: top_pad, right: 12.0, bottom: bot_pad, left: 12.0 })
+                .clip(true)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| {
                     cosmic::iced::widget::container::Style {
-                        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.24))),
+                        background: Some(Background::Gradient(grad.into())),
                         border: Border { radius: radius.into(), ..Default::default() },
                         ..Default::default()
                     }
@@ -1013,4 +1183,93 @@ fn badge<'a>(glyph: &'static str, bg: Color, fg: Color) -> Element<'a, Msg> {
             }
         })))
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::iced::Size;
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    /// The field keeps its size in the preview: 272×40 of the real screen,
+    /// shrunk with it, never stretched to the preview's width (the
+    /// `.center(Fill)` bug).
+    #[test]
+    fn lock_pill_keeps_its_size() {
+        for h in [PREVIEW_H, PREVIEW_EXPANDED_H] {
+            let g = LockGeom::of(h);
+            let s = h / LOCK_REF_H;
+            assert!(close(g.pill.0, 272.0 * s) && close(g.pill.1, 40.0 * s), "{h}: {:?}", g.pill);
+            let pill = lock_pill(&g);
+            assert_eq!(pill.as_widget().size(), Size::new(Length::Fixed(g.pill.0), Length::Fixed(g.pill.1)), "{h}");
+            assert!(g.pill.0 < PREVIEW_W / 2.0, "{h}: the field is {} wide", g.pill.0);
+        }
+    }
+
+    /// A 1×1 PNG.
+    const PNG: [u8; 70] = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137,
+        0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 100, 96, 248, 95, 15, 0, 2, 135, 1, 128, 235, 71, 186, 146, 0, 0, 0, 0,
+        73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("lume-settings-face-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// The picture is the first candidate that decodes: missing, empty,
+    /// broken and non-image files are passed over, and with none the
+    /// initials stay.
+    #[test]
+    fn face_is_the_first_candidate_that_decodes() {
+        let d = scratch("order");
+        let missing = d.join("missing");
+        let empty = d.join("empty");
+        let text = d.join("text");
+        let broken = d.join("broken");
+        let good = d.join("good");
+        let second = d.join("second");
+        std::fs::write(&empty, b"").unwrap();
+        std::fs::write(&text, b"<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap();
+        std::fs::write(&broken, &PNG[..40]).unwrap();
+        std::fs::write(&good, PNG).unwrap();
+        std::fs::write(&second, PNG).unwrap();
+
+        let face = load_face(&[missing.clone(), empty.clone(), text.clone(), broken.clone(), good, second]).expect("the good one");
+        assert_eq!((face.width, face.height), (FACE_DECODE, FACE_DECODE));
+        assert_eq!(face.rgba.len(), (FACE_DECODE * FACE_DECODE * 4) as usize);
+        assert!(load_face(&[missing, empty, text, broken]).is_none(), "nothing decodes: initials");
+        assert!(load_face(&[]).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// At the screen's own height the preview is lume-lock, px for px.
+    #[test]
+    fn lock_geom_is_lume_lock_at_full_size() {
+        let g = LockGeom::of(LOCK_REF_H);
+        assert_eq!((g.date, g.time, g.avatar, g.ring, g.name), (23.0, 92.0, 84.0, 2.0, 19.0));
+        assert_eq!((g.pill, g.pill_radius, g.placeholder), ((272.0, 40.0), 20.0, Some(14.5)));
+        assert_eq!((g.gap, g.clock_gap, g.feedback, g.bottom), (10.0, 4.0, 20.0, 72.0));
+    }
+
+    /// Shrunk, the pieces keep their proportion to the preview; text has a
+    /// legibility floor, and the placeholder goes when it would not read.
+    #[test]
+    fn lock_geom_scales_with_the_preview() {
+        let c = LockGeom::of(PREVIEW_H);
+        let s = PREVIEW_H / LOCK_REF_H;
+        assert!(close(c.avatar, 84.0 * s) && close(c.bottom, 72.0 * s));
+        assert!(close(c.time, 92.0 * s));
+        assert!(c.date >= LOCK_MIN_TEXT && c.name >= LOCK_MIN_TEXT);
+        assert_eq!(c.placeholder, None);
+        let e = LockGeom::of(PREVIEW_EXPANDED_H);
+        assert!(e.placeholder.is_some());
+        assert!(close(e.avatar / c.avatar, PREVIEW_EXPANDED_H / PREVIEW_H));
+    }
 }
