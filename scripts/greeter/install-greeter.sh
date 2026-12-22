@@ -77,6 +77,7 @@ as_user() { if [[ $EUID -eq 0 ]]; then runuser -u "$U" -- "$@"; else "$@"; fi; }
 # source in the package, target, mode
 FILES=(
     "bin/lume-comp|$LIB/lume-comp|0755"
+    "bin/libdisplay-info.so.3|$LIB/libdisplay-info.so.3|0644"
     "bin/lume-greeter|$LIB/lume-greeter|0755"
     "lume-greeter-session|$LIB/lume-greeter-session|0755"
     "lume-login-session|$LIB/lume-login-session|0755"
