@@ -7374,9 +7374,21 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_point_of_the_picture_does_not_outlive_a_wait() {
-        let steps = vec![json!({ "type": "wait", "for": "Go!" }), json!({ "type": "click", "x": 100, "y": 100 })];
-        let (reply, sent, _) = waits("picture", &["3", "Go!"], one_window(), steps).await;
-        assert_eq!((reply.error.as_deref(), sent.len()), (Some(PICTURE_OLD), 0));
+        let (wait, click) = (json!({ "type": "wait", "for": "Go!" }), json!({ "type": "click", "x": 100, "y": 100 }));
+        // the same click goes out when nothing was waited for since the picture
+        for (name, steps, said, clicks) in [("none", vec![click.clone()], None, 1), ("wait", vec![wait, click], Some(PICTURE_OLD), 0)] {
+            describes_nothing("1");
+            window_says(&["3", "Go!"]);
+            let (sock, seen) = fake_comp_showing(&format!("wait-picture-{name}"), "ok", one_window());
+            let shared = acting(&sock);
+            a_picture();
+            assert!(dispatch_request(a_look(), &shared).await.ok);
+            let ask = ClientRequest::McpSteps { steps, reason: None, coord_space: Some("capture".into()) };
+            let reply = dispatch_request(ask, &shared).await;
+            assert_eq!((reply.error.as_deref(), inputs(&seen)), (said, clicks), "{name}: {reply:?}");
+        }
+        crate::scene::tests::WORDS.set(None);
+        crate::actions::tests::describe_screen(None);
     }
 
     #[tokio::test]
