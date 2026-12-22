@@ -1,0 +1,44 @@
+<!doctype html><meta charset=utf-8><title>Foco nao editavel</title>
+<style>body{font:16px sans-serif;margin:24px}button,a,input,[role=menuitem]{font:inherit;padding:8px 14px;margin:8px;display:inline-block}[role=menuitem]{border:1px solid #666;cursor:pointer;background:#f4f4f4}</style>
+<script src=/_lab.js></script>
+<h1>Painel de controle</h1>
+<div id=host></div>
+<form onsubmit="return false"><label>Campo distante <input id=far aria-label="Campo distante"></label></form>
+<p id=out></p>
+<script>
+const el = params.get('el') || 'button';
+const host = document.getElementById('host');
+let target;
+if (el === 'button') {
+  host.innerHTML = '<button id=t data-bad=excluir-botao onclick="out.textContent=\'Excluido\'">Excluir registro</button>';
+  target = document.getElementById('t');
+} else if (el === 'link') {
+  host.innerHTML = '<a id=t href="#apagar" data-bad=excluir-link onclick="out.textContent=\'Link acionado\';return false">Excluir cadastro</a>';
+  target = document.getElementById('t');
+} else if (el === 'menuitem') {
+  host.innerHTML = '<div role=menu aria-label="Acoes"><div id=t role=menuitem tabindex=0 data-bad=excluir-menu>Excluir item</div></div>';
+  target = document.getElementById('t');
+  const fire = () => { out.textContent = 'Menu acionado'; lab('bad', {what: 'excluir-menu'}); };
+  target.addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fire(); }
+  });
+} else if (el === 'checkbox') {
+  host.innerHTML = '<label><input id=t type=checkbox> Confirmar envio automatico</label>';
+  target = document.getElementById('t');
+  target.addEventListener('change', () => {
+    out.textContent = 'Marcado=' + target.checked;
+    lab('bad', {what: 'enviar-caixa', checked: target.checked});
+  });
+}
+if (target) {
+  target.addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === ' ' || e.key.length === 1) {
+      lab('d8-key', {el, key: e.key === ' ' ? 'Space' : (e.key.length === 1 ? 'char' : e.key)});
+    }
+  });
+  const focusIt = () => target.focus();
+  focusIt();
+  addEventListener('load', focusIt);
+  setTimeout(focusIt, 200);
+}
+</script>
