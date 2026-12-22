@@ -1510,18 +1510,19 @@ fn has_lines(text: &str) -> bool {
 /// Whether nothing of `text` was sent when its step failed with `err`. With lines nobody knows: each of them may
 /// have been an Enter.
 fn only_enter_is_missing(err: &str, text: &str) -> bool {
-    let left = [CHECK_BEFORE_ENTER, ENTER_LEFT].iter().any(|left| err.starts_with(left)) || err.starts_with('"') && err.ends_with(NOT_PRESSED);
+    let left = [CHECK_BEFORE_ENTER, ENTER_LEFT].iter().any(|left| err.starts_with(left)) || err.starts_with('"') && (err.ends_with(NOT_PRESSED) || err.ends_with(THERE));
     left && !has_lines(text)
 }
 
 /// The end of an error after which nobody has to ask whether the Enter went out.
 const NOT_PRESSED: &str = "; Enter was not pressed";
+const THERE: &str = " characters there)";
 
 /// The error when a field does not hold what was typed. What it shows is not repeated: it may be
 /// what was typed, or a secret of its own, and the error goes to the model and the trace.
 fn not_shown(field: &str, shown: &str) -> String {
     format!(
-        "\"{field}\" does not show the requested text ({} characters there){NOT_PRESSED}",
+        "\"{field}\" does not show the requested text ({}{THERE}{NOT_PRESSED}",
         shown.chars().count()
     )
 }
@@ -2026,7 +2027,8 @@ async fn run_step(
                 client.words_shown(&scene).await
             };
             let (shown, words) = tokio::join!(type_into(shared, &window, &element, text), words);
-            let shown = shown.map_err(said)?;
+            // Nobody asked for an Enter: that it was not pressed is no news.
+            let shown = shown.map_err(|err| if *submit { err } else { err.strip_suffix(NOT_PRESSED).map_or_else(|| err.clone(), String::from) }).map_err(said)?;
             hand.saw.read = shown.is_some();
             let alone = shown.is_some_and(|shown| replaces(&element) || is_alone(&shown, text));
             let typed = Typed { read: hand.saw.read, alone, no_tree: false, letters: text.chars().count() };

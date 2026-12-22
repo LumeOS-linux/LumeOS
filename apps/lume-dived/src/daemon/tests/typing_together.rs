@@ -462,21 +462,28 @@ async fn an_enter_nobody_confirmed_is_told_to_the_user_and_to_the_next_request()
 
 #[tokio::test]
 async fn a_field_that_took_only_a_part_is_told_as_written_and_not_sent() {
-    let typing = Typing::into_an(App { most: 3, ..SLOW }, "part");
-    let claude = FakeCli::saying("part", &format!("while read -r l; do cat <<'END'\n{}\nEND\ndone", json!({ "type": "result", "result": json!({ "ops": [{ "type": "type_text", "text": "bom dia", "submit": true }] }).to_string() })));
-    let mut events = {
-        let mut st = typing.shared.lock().await;
-        st.config.claude_bin = Some(claude.bin.clone());
-        st.events_tx.subscribe()
-    };
-    picture_taken(&typing.shared).await;
-    assert!(start_prompt_turn(&typing.shared, "manda bom dia na conversa".into(), None, None).await.ok);
-    let (ok, said) = finished(&mut events).await;
-    FIELD.set(None);
-    WORDS.set(None);
-    describe_screen(None);
-    assert_eq!((typing.enters(), ok), (0, false));
-    assert_eq!(said, "Escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi. Confira e envie você mesmo.");
+    for (submit, told) in [
+        (true, "Escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi. Confira e envie você mesmo."),
+        // nobody asked to send it
+        (false, "Escrevi o texto, mas o campo não mostra tudo o que escrevi. Confira na tela."),
+    ] {
+        let name = format!("part-{submit}");
+        let typing = Typing::into_an(App { most: 3, ..SLOW }, &name);
+        let plan = json!({ "ops": [{ "type": "type_text", "text": "bom dia", "submit": submit }] }).to_string();
+        let claude = FakeCli::saying(&name, &format!("while read -r l; do cat <<'END'\n{}\nEND\ndone", json!({ "type": "result", "result": plan })));
+        let mut events = {
+            let mut st = typing.shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        picture_taken(&typing.shared).await;
+        assert!(start_prompt_turn(&typing.shared, "escreve bom dia na conversa".into(), None, None).await.ok);
+        let (ok, said) = finished(&mut events).await;
+        FIELD.set(None);
+        WORDS.set(None);
+        describe_screen(None);
+        assert_eq!((typing.enters(), typed(&typing.seen).len(), ok, said.as_str()), (0, 1, false, told), "typed once");
+    }
 }
 
 #[tokio::test]
