@@ -217,6 +217,8 @@ pub fn end_turn(outcome: &str) {
 
 /// Writes one event. `fields` must be a JSON object; its keys are merged into the envelope.
 pub fn emit(ev: &str, fields: Value) {
+    #[cfg(test)]
+    tests::EMITTED.lock().unwrap().push(format!("{ev} {fields}"));
     let Some(tracer) = TRACER.get() else { return };
     let mut line = Map::new();
     line.insert("v".into(), json!(SCHEMA_VERSION));
@@ -250,15 +252,18 @@ pub fn emit(ev: &str, fields: Value) {
 
 /// A copy of `v` without what would be typed: the `text` of every `type_text` step or op becomes
 /// its length. A password said to the voice, or sent by an MCP client, never reaches the trace.
+/// The words of a `wait` step go the same way: they are what a page says.
 pub fn without_typing(v: &Value) -> Value {
     match v {
         Value::Array(items) => Value::Array(items.iter().map(without_typing).collect()),
         Value::Object(map) => {
             let typing = matches!(map.get("type").and_then(Value::as_str), Some("type_text" | "type"));
+            let waiting = map.get("type").and_then(Value::as_str) == Some("wait");
+            let words = |k: &str| matches!(k, "for" | "gone") || waiting && matches!(k, "target" | "name" | "text");
             Value::Object(
                 map.iter()
                     .map(|(k, v)| {
-                        let v = if typing && k == "text" { hidden(v) } else { without_typing(v) };
+                        let v = if typing && k == "text" || words(k) { hidden(v) } else { without_typing(v) };
                         (k.clone(), v)
                     })
                     .collect(),
@@ -273,16 +278,14 @@ fn hidden(v: &Value) -> Value {
 }
 
 /// An answer of the model with its typing hidden (see [`without_typing`]): the JSON in it is
-/// rewritten and the words around it kept. One that cannot be read but types is left out.
+/// rewritten and the words around it kept. Any other answer with a brace is steps cut short or
+/// broken, where nothing tells which words are typed or waited for, so only its length is kept.
 pub fn answer_without_typing(text: &str) -> String {
-    let (Some(start), Some(end)) = (text.find('{'), text.rfind('}')) else { return text.to_string() };
-    if end <= start {
-        return text.to_string();
-    }
-    match serde_json::from_str::<Value>(&text[start..=end]) {
-        Ok(v) => format!("{}{}{}", &text[..start], without_typing(&v), &text[end + 1..]),
-        Err(_) if text.contains("type") => format!("[redacted, {} chars]", text.chars().count()),
-        Err(_) => text.to_string(),
+    let Some(first) = text.find(['{', '}']) else { return text.to_string() };
+    let end = text.rfind('}').map_or(first, |end| end + 1);
+    match text.get(first..end).map(serde_json::from_str::<Value>) {
+        Some(Ok(v)) => format!("{}{}{}", &text[..first], without_typing(&v), &text[end..]),
+        _ => format!("[redacted, {} chars]", text.chars().count()),
     }
 }
 
@@ -521,8 +524,11 @@ pub fn print_stats(days: usize) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Every event of the test run, whether or not a trace is being written.
+    pub(crate) static EMITTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     #[test]
     fn recognizes_complaints_from_real_sessions() {
@@ -563,5 +569,34 @@ mod tests {
         assert!(!shown.contains("s3nha") && shown.starts_with("Vou digitar.") && shown.contains("login"), "{shown}");
         assert!(!answer_without_typing(r#"{"act":[{"type":"type","text":"s3nha"}"#).contains("s3nha"));
         assert_eq!(answer_without_typing(r#"{"say":"Pronto."}"#), r#"{"say":"Pronto."}"#);
+    }
+
+    #[test]
+    fn the_words_of_a_wait_become_their_length() {
+        for key in ["for", "gone", "target"] {
+            let shown = without_typing(&json!({ "ops": [{ "type": "wait", key: "m4rca", "seconds": 5 }] })).to_string();
+            assert!(!shown.contains("m4rca") && shown.contains(key) && shown.contains("[redacted, 5 chars]"), "{shown}");
+            assert!(shown.contains("\"seconds\":5"), "{shown}");
+        }
+        let answer = r#"Espero. {"act":[{"type":"wait","for":"m4rca"},{"type":"click","element":3,"name":"Entrar"}]}"#;
+        let shown = answer_without_typing(answer);
+        assert!(!shown.contains("m4rca") && shown.contains("Entrar"), "{shown}");
+        assert!(!answer_without_typing(r#"{"act":[{"type":"wait","for":"m4rca"}"#).contains("m4rca"), "cut short");
+    }
+
+    #[test]
+    fn a_broken_answer_keeps_only_its_length() {
+        for broken in [
+            r#"{"act":[{"type":"wait","for":"m4rca""#,
+            r#"{"act":[{"type":"type_text","text":"m4rca"#,
+            r#"{"wait":{"for":"m4rca"}"#,
+            r#""gone":"m4rca"}]}"#,
+            r#"} {"for":"m4rca""#,
+            r#"{"say":"a"} {"act":[{"type":"wait","for":"m4rca"}]}"#,
+        ] {
+            let shown = answer_without_typing(broken);
+            assert_eq!(shown, format!("[redacted, {} chars]", broken.chars().count()), "{broken}");
+        }
+        assert_eq!(answer_without_typing("Não achei o tipo de type."), "Não achei o tipo de type.");
     }
 }

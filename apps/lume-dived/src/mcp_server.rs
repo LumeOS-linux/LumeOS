@@ -99,6 +99,26 @@ pub async fn handle_jsonrpc_message(sock: &Path, msg: Value) -> Option<Value> {
 }
 
 pub fn tool_definitions() -> Value {
+    // Apart, because one `json!` takes only so many tokens.
+    let step_fields = json!({
+        "type": { "type": "string", "enum": ["click", "type_text", "key_combo", "scroll", "hover", "wait"], "description": "wait: until a condition holds, instead of sleeping or looking again and again. A step whose target is not there yet already waits a moment by itself." },
+        "element": { "type": "integer", "description": "PREFERRED: element id from dive_context (include_a11y) or a previous result. Exact, no aiming needed." },
+        "target": { "type": "string", "description": "Short visual description when the element is not listed; a vision specialist locates it." },
+        "x": { "type": "number", "description": "Last resort, with coord_space." },
+        "y": { "type": "number" },
+        "text": { "type": "string", "description": "type_text: replaces the content of a single-line field." },
+        "submit": { "type": "boolean", "description": "type_text: press Enter afterwards." },
+        "keys": { "type": "array", "items": { "type": "string" } },
+        "dx": { "type": "number" },
+        "dy": { "type": "number", "description": "scroll: pixels of the page, positive is down. One step is enough, it glides there by itself." },
+        "to": { "type": "string", "enum": ["start", "end"], "description": "scroll: go on until the page starts or ends, instead of dy." },
+        "speed": { "type": "string", "enum": ["slow", "normal", "fast"], "description": "scroll: slow is a reading pace." },
+        "for": { "type": "string", "description": "wait: words of a button or text that must show up, e.g. a countdown's 'Go!'. Without for and gone: until the page has loaded and stands still." },
+        "gone": { "type": "string", "description": "wait: words that must go away, e.g. 'Loading'." },
+        "seconds": { "type": "number", "description": "wait: give up after this long (default 10, at most 30)." },
+        "button": { "type": "string", "enum": ["left", "right", "middle"] },
+        "count": { "type": "integer", "minimum": 1, "maximum": 3 }
+    });
     json!([
         {
             "name": "dive_context",
@@ -181,22 +201,7 @@ pub fn tool_definitions() -> Value {
                         "items": {
                             "type": "object",
                             "required": ["type"],
-                            "properties": {
-                                "type": { "type": "string", "enum": ["click", "type_text", "key_combo", "scroll", "hover"] },
-                                "element": { "type": "integer", "description": "PREFERRED: element id from dive_context (include_a11y) or a previous result. Exact, no aiming needed." },
-                                "target": { "type": "string", "description": "Short visual description when the element is not listed; a vision specialist locates it." },
-                                "x": { "type": "number", "description": "Last resort, with coord_space." },
-                                "y": { "type": "number" },
-                                "text": { "type": "string", "description": "type_text: replaces the content of a single-line field." },
-                                "submit": { "type": "boolean", "description": "type_text: press Enter afterwards." },
-                                "keys": { "type": "array", "items": { "type": "string" } },
-                                "dx": { "type": "number" },
-                                "dy": { "type": "number", "description": "scroll: pixels of the page, positive is down. One step is enough, it glides there by itself." },
-                                "to": { "type": "string", "enum": ["start", "end"], "description": "scroll: go on until the page starts or ends, instead of dy." },
-                                "speed": { "type": "string", "enum": ["slow", "normal", "fast"], "description": "scroll: slow is a reading pace." },
-                                "button": { "type": "string", "enum": ["left", "right", "middle"] },
-                                "count": { "type": "integer", "minimum": 1, "maximum": 3 }
-                            }
+                            "properties": step_fields
                         }
                     }
                 }
