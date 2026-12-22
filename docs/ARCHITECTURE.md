@@ -24,6 +24,7 @@ flowchart TB
         PLAY["lume-player<br/>Media Player"]
         VIEW["lume-viewer<br/>Image Viewer"]
         CALC["lume-calc<br/>Calculator"]
+        MIRR["lume-mirror<br/>Phone Mirroring"]
     end
 
     subgraph Core["Shared Workspace Crates (crates/)"]
@@ -52,7 +53,7 @@ flowchart TB
     SET --> UI & SETC & SC & RES
     MON --> UI & SC & RES
 
-    FILES & TERM & EDIT & PLAY & VIEW & CALC --> UI & RES
+    FILES & TERM & EDIT & PLAY & VIEW & CALC & MIRR --> UI & RES
     FILES & TERM & EDIT & PLAY & VIEW & CALC --> CB
 
     UI --> LC

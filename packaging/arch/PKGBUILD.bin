@@ -24,6 +24,9 @@ depends=(
   'gstreamer'
   'gst-plugins-base'
   'gst-plugins-good'
+  'gst-plugins-bad'
+  'gst-plugin-va'
+  'gst-libav'
   'libqalculate'
   'libheif'
   'fd'
@@ -37,6 +40,7 @@ depends=(
   'python'
 )
 optdepends=(
+  'android-tools: Phone Mirroring by adb, without Lume Connect'
   'hyprpaper: wallpaper management for the Hyprland preset'
   'hyprlock: lock screen integration'
   'hypridle: idle daemon for the Hyprland preset (LumeOS ships lume-idle)'
@@ -65,6 +69,7 @@ _binaries=(
   lume-files
   lume-term
   lume-edit
+  lume-mirror
   lume-player
   lume-viewer
   lume-calc
@@ -113,6 +118,9 @@ package() {
       -e 's|/home/[^/]+/\.local/bin/|/usr/bin/|g' \
       "$f" > "$pkgdir/usr/share/applications/$(basename "$f")"
     chmod 644 "$pkgdir/usr/share/applications/$(basename "$f")"
+  done
+  for f in share/icons/hicolor/scalable/apps/org.lumeos.*.svg apps/lume-*/data/org.lumeos.*.svg; do
+    install -Dm644 "$f" "$pkgdir/usr/share/icons/hicolor/scalable/apps/$(basename "$f")"
   done
 
   # D-Bus services and portal systemd unit
