@@ -3159,7 +3159,7 @@ impl Desktop {
         out
     }
 
-    /// One layer for each card open (the menus apart, on `Layer::Top`): on `Layer::Bottom`, mapped after the
+    /// One layer for each card open (the menus apart, on `Layer::Overlay`: see [`overlay_layer`]): on `Layer::Bottom`, mapped after the
     /// screen's own surface, so above it and its icons and widgets, which
     /// the compositor's glass then blurs (drawn on the screen's surface, the
     /// card could only have shown them sharp through it). Sized to the card
@@ -3778,7 +3778,6 @@ fn screen_under(screens: &[Option<(Point, Size, f32)>], i: usize, p: Point) -> (
     (i, p)
 }
 
-/// Where the Dock is on a screen of `size` (its plate and the gap to the
 /// The layer of an overlay. The menus over everything, their nets too
 /// (`bare`, on `Layer::Top`): a press let go on a menu falls on it once it
 /// is drawn, and on its net before (a quick right click, a two-finger
@@ -3794,6 +3793,7 @@ fn overlay_layer(kind: Over) -> Layer {
     }
 }
 
+/// Where the Dock is on a screen of `size` (its plate and the gap to the
 /// edge, along the whole side): no desk there, for a right click outside a menu.
 fn dock_strip(size: Size, d: &lume_shell_core::dock::DockConfig) -> Option<Rectangle> {
     use lume_shell_core::dock::{DockPosition, plate_depth};
