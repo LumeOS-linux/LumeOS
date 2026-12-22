@@ -155,7 +155,7 @@ mod tests {
         assert_eq!(voice_key(), None);
         assert_ne!(daemon_socket(), lume_dive_core::paths::socket_path());
         assert!(crate::trace::trace_dir().starts_with(std::env::temp_dir()));
-        assert_eq!(SceneClient::enable_session_accessibility().await, Err("no accessibility bus in tests".into()));
+        assert_eq!(SceneClient::set_session_accessibility(true).await, Err("no accessibility bus in tests".into()));
     }
 
     /// Asked for outside this file, these lead to the session with nothing to stop a test.
