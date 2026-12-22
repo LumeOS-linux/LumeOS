@@ -426,6 +426,7 @@ pub const UNKNOWN_MODEL: &str = "an unknown model";
 /// The model that `said` names, when it is another one than `asked`. A date or a number after the name
 /// is the same model; the name itself is never repeated, for it comes from outside.
 fn other_model(asked: &str, said: &str) -> Option<&'static str> {
+    let said = said.strip_prefix("models/").unwrap_or(said);
     let is = |id: &str| said.strip_prefix(id).is_some_and(|rest| rest.is_empty() || rest.starts_with('-') && rest.bytes().all(|b| b == b'-' || b.is_ascii_digit()));
     if is(asked) {
         return None;
@@ -860,12 +861,14 @@ pub(crate) mod tests {
 
     #[test]
     fn another_model_is_noticed_and_a_version_of_the_same_is_not() {
-        for same in ["gemini-helium", "gemini-helium-001", "gemini-helium-12-2026"] {
+        for same in ["gemini-helium", "gemini-helium-001", "gemini-helium-12-2026", "models/gemini-helium", "models/gemini-helium-001"] {
             assert_eq!(other_model("gemini-helium", same), None, "{same}");
         }
         assert_eq!(other_model("gemini-helium", "gemini-3.5-flash-lite"), Some("gemini-3.5-flash-lite"));
-        assert_eq!(other_model("gemini-4-neon", "gemini-4-carbon-002"), Some("gemini-4-carbon"));
-        for strange in ["gemini-helium-lite", "gemini-9", "", KEY] {
+        for carbon in ["gemini-4-carbon-002", "models/gemini-4-carbon"] {
+            assert_eq!(other_model("gemini-4-neon", carbon), Some("gemini-4-carbon"));
+        }
+        for strange in ["models/", "models/models/gemini-helium", "gemini-helium-lite", "gemini-9", "", KEY] {
             assert_eq!(other_model("gemini-helium", strange), Some(UNKNOWN_MODEL), "{strange}");
         }
     }
