@@ -865,6 +865,10 @@ pub(crate) const POINTER_LEFT: &str = "part of this step went out and the rest d
 pub(crate) const MENU_OPEN: &str = "a menu is open over the window, so nothing was sent. To choose an entry, click on it, by its \
      name or on the picture; for anything else press Escape, which closes it, and try once more";
 
+/// It begins as the one above, for the model may go on from both.
+pub(crate) const MENU_STAYED: &str = "a menu is open over the window, and the Escape did not close it, so nothing was sent. Until it is gone \
+     only Escape goes out: press it once more, or tell the user that a menu stayed open";
+
 /// The rest of a batch was worked out before the menu was there.
 pub(crate) const MENU_OPENED: &str = "the click opened a menu, and what comes next was chosen before it was there, so \
      that was not done: look at the menu, and then choose";
