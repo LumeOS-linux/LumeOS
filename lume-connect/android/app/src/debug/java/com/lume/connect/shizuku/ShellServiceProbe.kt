@@ -24,6 +24,10 @@ object ShellServiceProbe {
                 events.add("text '$text' secret=$secret")
             }
 
+            override fun onLocalSecretClip() {
+                events.add("secret")
+            }
+
             override fun onLocalImageClip(uri: String, mime: String) {
                 events.add("image $uri $mime")
             }
