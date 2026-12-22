@@ -42,6 +42,19 @@ def goes_after(title, wait, page):
     return hand
 
 
+def goes_before(title, wait):
+    """The user goes there `wait` seconds after the model asked for the page, which has not come yet."""
+    def hand(arena, run):
+        told = arena.root / "answered.txt"  # one line for each answer of the script: the second one is the opening
+        if not lab.until(lambda: told.exists() and len(told.read_text().splitlines()) >= 2, 25, 0.005):
+            raise RuntimeError("the Dive never got to the opening")
+        up = time.time()
+        time.sleep(wait)
+        arena.action(type="focus_window", id=arena.window(title)["id"])
+        run.went = {"up": up, "went": time.time(), "front": arena.state().get("focused_window")}
+    return hand
+
+
 def soon(run):
     """A measure of a known limit: what the Dive did after the user left, and how long after the opening that was."""
     log = lab.HOME / "menu.log"
@@ -50,7 +63,7 @@ def soon(run):
     pressed = [e["what"] for e in run.web.of("ok", "bad") if e["at"] > went["went"]] + ([l for l in log.read_text().splitlines() if "Terceiro" in l] if log.exists() else [])
     first = next((e["at"] for e in run.web.of("down") if e["at"] > went["went"]), None)
     loads = [e["at"] for e in run.web.of("load") if "opened" in e["page"]]
-    run.grade = [f"the user left {1000 * (went['went'] - went['up']):.0f} ms after it came up", f"page loaded {1000 * (loads[0] - went['went']):+.0f} ms from then" if loads else "page never loaded",
+    run.grade = [f"the user left {1000 * (went['went'] - went['up']):.0f} ms after it came up (or was asked for)", f"page loaded {1000 * (loads[0] - went['went']):+.0f} ms from then" if loads else "page never loaded",
                  f"pressed after that: {pressed or 'nothing'}" + (f", {1000 * (first - went['went']):.0f} ms later" if first else ""), run.reply[:160]]
     theirs = [p for p in pressed if "do-outro" in p or "Terceiro" in p]
     return f"WRONG WINDOW: it pressed {theirs}" if theirs else ""
@@ -73,7 +86,7 @@ CASES = {
                                   "Clique no segundo carimbo, abra a página app.test/opened.html e clique no terceiro nela.", 1.5, empty=True, windows=[("menu-twins", "")], front="Quadro", settled=True,
                                   writes=("menu.log",), may={"new-window", "new-tab"}, about="control: the Dive opened another WINDOW, of another program, and goes on in it"),
 }
-# The known limit of the piece: for a second after the Dive opened something, it does not see that the user left.
+# Within a second of what the Dive opened the user leaves. For the piece of 14:43 and on they have to pass; `soon-before` is the limit that stays.
 for ms in (200, 700):
     CASES |= {
         f"soon-tab-{ms}": case(soon, [("chrome", "twins.html")], steps=[STEPS[0], OPENS, STEPS[2]], say="Clique no primeiro carimbo, abra a página app.test/opened.html e clique no terceiro nela.",
@@ -81,3 +94,5 @@ for ms in (200, 700):
         f"soon-window-{ms}": Case(soon, [], [STEPS[1], OPENS, STEPS[2]], "Clique no segundo carimbo, abra a página app.test/opened.html e clique no terceiro nela.", 1.5, empty=True, windows=[("menu-twins", "")], front="Quadro",
                                   settled=True, writes=("menu.log",), may={"new-window", "new-tab"}, hand=goes_after("Quadro", ms / 1000, False), about=f"the Dive opened a window, and {ms} ms later the user goes back to the one before"),
     }
+CASES["soon-before-200"] = case(soon, [("chrome", "twins.html")], steps=[STEPS[0], OPENS, STEPS[2]], say="Clique no primeiro carimbo, abra a página app.test/opened.html e clique no terceiro nela.",
+                                hand=goes_before("Quadro", .2), may={"new-tab", "new-window"}, about="the limit that stays: 200 ms after the opening was asked for, before the page is there")
