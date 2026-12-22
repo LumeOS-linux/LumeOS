@@ -141,6 +141,8 @@ pub(crate) struct SharedState {
     pub(crate) asked: String,
     /// The window in front when they asked: the one that "a janela" is.
     pub(crate) asked_in: Option<String>,
+    /// Every window that was there then: what "sem salvar" was said of.
+    pub(crate) asked_among: Vec<crate::risk::Was>,
     pub(crate) active_cancel: Option<watch::Sender<bool>>,
     pub(crate) voice_stop: Option<watch::Sender<bool>>,
     /// The mind of the Scribe + Claude voice, while it runs: told when the user takes the controls back.
@@ -224,9 +226,21 @@ pub(crate) struct SharedState {
 
 impl SharedState {
     /// The user said something, with this window in front.
-    fn heard(&mut self, text: &str) {
+    pub(crate) fn heard(&mut self, text: &str) {
         self.asked = text.into();
+        self.asked_here();
+    }
+
+    /// Whether the user said that what this window has not saved may go.
+    pub(crate) fn lets_go(&self, window: &lume_wm::WmWindow) -> bool {
+        crate::risk::lets_this_go(&crate::risk::Around { app_id: &window.app_id, title: &window.title, asked: &self.asked, then: &self.asked_among, ..Default::default() })
+    }
+
+    /// What was asked for is about the windows of now.
+    pub(crate) fn asked_here(&mut self) {
         self.asked_in = in_front(&self.wm_state).map(|w| w.id.clone());
+        let front = self.asked_in.as_deref();
+        self.asked_among = self.wm_state.windows.iter().map(|w| crate::risk::Was { app_id: w.app_id.clone(), title: w.title.clone(), in_front: front == Some(w.id.as_str()) }).collect();
     }
 
     pub(crate) fn new(config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
@@ -266,6 +280,7 @@ impl SharedState {
             told_times: Vec::new(),
             asked: String::new(),
             asked_in: None,
+            asked_among: Vec::new(),
             active_cancel: None,
             voice_stop: None,
             brain_tx: None,
@@ -2396,6 +2411,7 @@ pub(crate) async fn start_prompt_turn(
         st.unsure_text = false;
         st.asked = prompt.clone();
         st.asked_in = None;
+        st.asked_among.clear();
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
@@ -2437,7 +2453,7 @@ pub(crate) async fn start_prompt_turn(
             drop(st);
             return finish_reflex_turn(shared, turn, false, STOPPED.into()).await;
         }
-        st.asked_in = in_front(&st.wm_state).map(|w| w.id.clone());
+        st.asked_here();
         st.halt_motion();
         // The generation of this turn, read before the lock goes: a stop from here on, even one
         // that comes before the next line runs, refuses whatever the turn does.

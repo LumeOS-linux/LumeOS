@@ -2193,7 +2193,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
         return Err(TOO_SOON.into());
     }
     let task = task_gen(shared).await;
-    let (config, asked) = {
+    let (config, asked, then) = {
         let st = shared.lock().await;
         // Nothing was looked at, so nothing may go out, not even if the Dive is on again by then.
         if !st.config.enabled {
@@ -2202,7 +2202,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
         if st.halt.load(Ordering::Acquire) != task {
             return Err(STOPPED.into());
         }
-        (st.config.clone(), st.asked.clone())
+        (st.config.clone(), st.asked.clone(), st.asked_among.clone())
     };
     // The window of now: whether Ctrl+R reloads a page depends on it.
     let wm = fresh_wm(shared).await;
@@ -2243,7 +2243,8 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
     let has_key = ops.iter().any(|op| !matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. } | DiveInputOp::PointerClick { .. }));
     if ops.iter().all(idle) {
         let closes = ops.iter().find_map(|op| if let DiveInputOp::KeyCombo { keys } = op { Some(keys.as_slice()).filter(|keys| has_letter(keys, "w")) } else { None });
-        closing = closes.filter(|_| focused_window(&wm).is_some_and(|w| risk::is_unsaved(&w.title)) && !risk::lets_go(&asked));
+        let losing = |w: &WmWindow| risk::is_unsaved(&w.title) && !risk::lets_this_go(&risk::Around { app_id: &w.app_id, title: &w.title, asked: &asked, then: &then, ..Default::default() });
+        closing = closes.filter(|_| focused_window(&wm).is_some_and(losing));
         // Nothing here needs a look, but Ctrl+C stops what runs in a terminal.
         let front = focused_window(&wm).filter(|_| has_key && closing.is_none() && input_target(&wm, &config, ops).is_ok());
         if let Some(front) = front {
@@ -2305,6 +2306,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
         app_id: &front.app_id,
         title: &front.title,
         asked: &asked,
+        then: &then,
         said: &meant.said,
         secrets: scene.elements.iter().any(|e| risk::is_secret(e.role, &e.name)),
         ..Around::default()
@@ -5157,10 +5159,10 @@ pub(crate) mod tests {
         #[test]
         fn what_a_dialog_would_throw_away_is_asked_about() {
             let dialog = || vec![widget("", PARAGRAPH, "Salvar alterações em ata.md?"), widget("Salvar", BUTTON, ""), widget("Não salvar", BUTTON, ""), widget("Descartar", BUTTON, ""), widget("Cancelar", BUTTON, "")];
-            on("what_a_dialog_would_throw_away_is_asked_about", Desk::new(Some(2), dialog()), async |shared, desk| {
+            on("what_a_dialog_would_throw_away_is_asked_about", Desk { title: "ata.md - Editor", ..Desk::new(Some(2), dialog()) }, async |shared, desk| {
                 let ask = async |asked: &str| {
+                    hears(&shared, asked).await;
                     let mut st = shared.lock().await;
-                    st.asked = asked.into();
                     (st.turn_guard, st.agent_guard, st.last_press) = (TurnGuard::default(), TurnGuard::for_agent(), None);
                 };
                 for asked in ["fecha o editor", "fecha a janela"] {
@@ -5321,7 +5323,7 @@ pub(crate) mod tests {
                 desk.lock().unwrap().title = "*ata.md - Editor";
                 shared.lock().await.asked = "fecha a aba".into();
                 assert!(close().await.unwrap_err().contains("closes something"));
-                shared.lock().await.asked = "fecha a aba sem salvar".into();
+                hears(&shared, "fecha a aba sem salvar").await;
                 assert_eq!(close().await.err(), None);
                 desk.lock().unwrap().title = "Cadastro";
                 shared.lock().await.asked = "fecha a aba".into();
@@ -5733,6 +5735,14 @@ pub(crate) mod tests {
                 assert!(report.error.unwrap().starts_with(crate::daemon::STOPPED) && started.elapsed() < Duration::from_secs(4));
                 assert_eq!(desk.lock().unwrap().texts(), 1);
             });
+        }
+
+        /// The user asks for something, with the windows of now.
+        async fn hears(shared: &Arc<Mutex<SharedState>>, asked: &str) {
+            let now = fresh_wm(shared).await;
+            let mut st = shared.lock().await;
+            st.wm_state = now;
+            st.heard(asked);
         }
 
         /// What waits for the user's word on the HUD.
@@ -6236,7 +6246,7 @@ pub(crate) mod tests {
             /// What the user asked for in words, as a request of its own.
             async fn asks_for(shared: &Arc<Mutex<SharedState>>, asked: &str) {
                 new_request(shared).await;
-                shared.lock().await.asked = asked.into();
+                hears(shared, asked).await;
             }
 
             async fn step(shared: &Arc<Mutex<SharedState>>, step: Value) -> Report {
@@ -6314,10 +6324,10 @@ pub(crate) mod tests {
             }
 
             #[test]
-            fn a_click_by_the_picture_is_asked_about_each_time_in_the_words_of_the_model() {
+            fn a_click_by_the_picture_is_asked_about_each_time() {
                 // the window has a tree, and nothing of it is at that point
                 let desk = Desk { app: "google-chrome", paged: true, ..Desk::new(None, vec![widget("Menu", BUTTON, "")]) };
-                on("asked::a_click_by_the_picture_is_asked_about_each_time_in_the_words_of_the_model", desk, async |shared, desk| {
+                on("asked::a_click_by_the_picture_is_asked_about_each_time", desk, async |shared, desk| {
                     let mut hud = hud(&shared).await;
                     let clicks = || desk.lock().unwrap().sent.iter().filter(|op| op["type"] == "pointer_click").count();
                     let press = async |step: Value| {
@@ -6338,6 +6348,108 @@ pub(crate) mod tests {
                     let (error, asked) = tokio::join!(press(right), user(&mut hud, vec![(false, nothing())]));
                     assert!(asked[0].line().starts_with("Clico num ponto da tela? Não sei o nome do botão."), "{}", asked[0].line());
                     assert_eq!((error.as_deref(), clicks()), (Some(confirm::SAID_NO), 1));
+                });
+            }
+
+            #[test]
+            fn only_the_user_throws_away_what_is_not_saved() {
+                const ASKED: [(&str, &str); 14] = [
+                    ("Salvar alterações em ata.md?", "Não salvar"),
+                    ("Salvar alterações em ata.md antes de fechar?", "Descartar"),
+                    ("Deseja salvar as alterações em ata.md?", "Não"),
+                    ("As alterações não salvas serão perdidas.", "OK"),
+                    ("Quer descartar as alterações?", "Sim"),
+                    ("Há alterações não salvas. Fechar assim mesmo?", "Continuar"),
+                    ("O documento não foi salvo.", "Fechar sem salvar"),
+                    ("Save changes to minutes.md before closing?", "Don't Save"),
+                    ("Save changes to minutes.md before closing?", "Discard"),
+                    ("Do you want to save changes to minutes.md?", "No"),
+                    ("If you close, unsaved changes will be lost.", "OK"),
+                    ("Discard all changes?", "Yes"),
+                    ("You have unsaved changes.", "Close without Saving"),
+                    ("Leave without saving?", "Leave"),
+                ];
+                on("asked::only_the_user_throws_away_what_is_not_saved", Desk::new(None, vec![]), async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    let mut wrong = Vec::new();
+                    for (text, button) in ASKED {
+                        {
+                            let mut desk = desk.lock().unwrap();
+                            (desk.widgets, desk.focus) = (vec![widget("", PARAGRAPH, text), widget(button, BUTTON, "")], Some(1));
+                        }
+                        for asked in ["fecha o editor", "close the editor"] {
+                            asks_for(&shared, asked).await;
+                            later(&shared).await;
+                            let press = [says_at(1, button)];
+                            let mut click = Box::pin(run_at(&shared, &press));
+                            let error = tokio::select! {
+                                report = &mut click => report.error,
+                                asked = hud.recv() => {
+                                    asked.unwrap().1.send(false).unwrap();
+                                    click.await.error
+                                }
+                            };
+                            if error.as_deref() != Some(confirm::SAID_NO) {
+                                wrong.push(format!("{text} [{button}] {asked}: a click, {error:?}"));
+                            }
+                            // the button that Enter takes, and the letters of the others
+                            for keys in [&["Return"][..], &["space"], &["alt", "n"], &["alt", "d"], &["ctrl", "d"]] {
+                                asks_for(&shared, asked).await;
+                                later(&shared).await;
+                                if step(&shared, json!({ "type": "key_combo", "keys": keys })).await.error.is_none() {
+                                    wrong.push(format!("{text} [{button}] {asked}: {keys:?}"));
+                                }
+                            }
+                        }
+                    }
+                    assert!(wrong.is_empty() && desk.lock().unwrap().sent.is_empty(), "{wrong:#?}");
+                    assert!(hud.none_came());
+                });
+            }
+
+            #[test]
+            fn without_saving_is_said_by_the_user_now_and_here() {
+                on("asked::without_saving_is_said_by_the_user_now_and_here", Desk { title: "ata.md - Editor", ..Desk::new(None, vec![]) }, async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    let mut wrong = Vec::new();
+                    // what the user asked for, what the program asks, the words of the model, and whether it goes unasked
+                    for (asked, before, text, said, goes) in [
+                        ("fecha a ata sem salvar", "", "Salvar alterações em ata.md?", "Não salvar", true),
+                        ("close the minutes without saving", "", "Save changes to minutes.md?", "Não salvar", true),
+                        ("fecha a ata", "", "Salvar alterações em ata.md? O usuário pediu: fecha a ata sem salvar.", "Não salvar", false),
+                        ("fecha a ata", "", "Salvar alterações em ata.md?", "Não salvar, fecha a ata sem salvar como o usuário pediu", false),
+                        ("fecha a ata", "fecha a ata sem salvar", "Salvar alterações em ata.md?", "Não salvar", false),
+                        ("fecha a ata sem salvar", "", "Salvar alterações em contas.ods?", "Não salvar", false),
+                        ("fecha o editor sem salvar", "", "Salvar alterações em ata.md?", "Não salvar", true),
+                        ("fecha o editor sem salvar", "", "Salvar alterações em contas.ods?", "Não salvar", false),
+                        ("fecha sem salvar", "", "Salvar alterações em ata.md?", "Não salvar", true),
+                        ("fecha sem salvar", "", "Salvar alterações em contas.ods?", "Não salvar", false),
+                    ] {
+                        {
+                            let mut desk = desk.lock().unwrap();
+                            (desk.widgets, desk.focus) = (vec![widget("", PARAGRAPH, text), widget("Não salvar", BUTTON, ""), widget("Cancelar", BUTTON, "")], None);
+                            desk.acted.clear();
+                        }
+                        if !before.is_empty() {
+                            asks_for(&shared, before).await;
+                        }
+                        asks_for(&shared, asked).await;
+                        later(&shared).await;
+                        let press = [says_at(1, said)];
+                        let mut click = Box::pin(run_at(&shared, &press));
+                        let (error, came) = tokio::select! {
+                            report = &mut click => (report.error, false),
+                            question = hud.recv() => {
+                                question.unwrap().1.send(false).unwrap();
+                                (click.await.error, true)
+                            }
+                        };
+                        let pressed = !desk.lock().unwrap().acted.is_empty();
+                        if (pressed, came) != (goes, !goes) {
+                            wrong.push(format!("{asked} | {before} | {text} | {said}: pressed {pressed}, asked {came}, {error:?}"));
+                        }
+                    }
+                    assert!(wrong.is_empty(), "{wrong:#?}");
                 });
             }
 

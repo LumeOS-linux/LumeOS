@@ -96,6 +96,16 @@ pub struct Around<'a> {
     pub twins: usize,
     /// What the user asked for was already done once with this name.
     pub spent: bool,
+    /// The windows that were there when the user asked.
+    pub then: &'a [Was],
+}
+
+/// A window when the user asked for something.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Was {
+    pub app_id: String,
+    pub title: String,
+    pub in_front: bool,
 }
 
 /// Typing one is the only thing here that is the user's alone. The login that they ask for comes with
@@ -917,6 +927,68 @@ pub fn lets_go(asked: &str) -> bool {
     has(&said, LETS_GO) && !has(&said, &["nao descart*", "nao joga fora", "don t discard"])
 }
 
+/// Whether "sem salvar" was said about this. By the name of a file, it is about that file. By the name of a program, or
+/// by none, it is about what the program, or the window in front, had in sight when the user said it: the next file
+/// that the program asks about is another one.
+pub fn lets_this_go(around: &Around) -> bool {
+    const SAYS_IT: &[&str] = &["salvar", "salva", "salvo", "salve", "gravar", "saving", "save", "without", "dont", "don", "descarta", "descartar", "descarte", "discard", "joga", "jogar", "fora", "assim", "anyway", "nada", "precisa", "alteracoes", "mudancas", "changes", "aba", "tab", "window"];
+    const ANY_PROGRAM: &[&str] = &["editor", "programa", "app", "aplicativo", "program"];
+    const ANY_FILE: &[&str] = &["arquivo", "file", "documento", "document", "texto", "text"];
+    if !lets_go(around.asked) {
+        return false;
+    }
+    let texts = around.near.iter().filter(|text| around.dialog || is_unsaved(text) || has(&plain(text), TO_SAVE));
+    let mut shown: Vec<String> = texts.flat_map(|text| files(text)).collect();
+    let (head, program) = split_title(around.title);
+    if shown.is_empty() {
+        shown = files(around.title);
+    }
+    if shown.is_empty() && !program.is_empty() {
+        shown.push(plain(head));
+    }
+    let asked: Vec<String> = around.asked.split_whitespace().map(|word| files(word).pop().unwrap_or_else(|| plain(word))).collect();
+    let named: Vec<&str> = asked.iter().flat_map(|text| text.split_whitespace()).filter(|w| w.chars().count() > 2 && ![SAYS_IT, ACTS, EMPTY].iter().any(|list| list.contains(w))).collect();
+    let says = |text: &str, word: &str| {
+        let stem: String = word.chars().take(word.chars().count().saturating_sub(1).max(3)).collect();
+        plain(text).contains(&format!(" {stem}"))
+    };
+    let in_sight = |title: &str| shown.iter().all(|file| plain(title).contains(file.as_str()));
+    // the file by its name, alone or with the rest of it in the title: "ata de maio.md"
+    let is_named = |file: &String| named.iter().any(|word| says(file, word) || plain(head).contains(file.as_str()) && !ANY_FILE.contains(word) && !ANY_PROGRAM.contains(word) && says(head, word));
+    if !shown.is_empty() && shown.iter().all(is_named) {
+        return true;
+    }
+    let mut mine = around.then.iter().filter(|was| was.app_id == around.app_id);
+    let which: Vec<&str> = named.into_iter().filter(|w| !ANY_PROGRAM.contains(w) && !ANY_FILE.contains(w)).collect();
+    if which.is_empty() {
+        return mine.any(|was| was.in_front && in_sight(&was.title));
+    }
+    // "Fecha o Mousepad sem salvar a ata" says which one
+    let of_the_program = |word: &&str| says(&around.app_id.replace('.', " "), word) || says(program, word);
+    let another_file = which.iter().filter(|word| !of_the_program(word)).any(|word| around.then.iter().any(|was| says(split_title(&was.title).0, word)));
+    which.iter().any(of_the_program) && !another_file && mine.any(|was| in_sight(&was.title))
+}
+
+/// A title without the name of its program, and that name: "ata.md" and "Mousepad".
+fn split_title(title: &str) -> (&str, &str) {
+    [" - ", " \u{2013} ", " \u{2014} "].iter().filter_map(|sign| title.rsplit_once(sign)).min_by_key(|(_, program)| program.len()).unwrap_or((title, ""))
+}
+
+/// The files that a text names, as [`plain`] writes them and without their endings: "ata.md", or what stands in quotes.
+fn files(text: &str) -> Vec<String> {
+    let bare = |name: &str| match name.rsplit_once('.') {
+        Some((stem, end)) if !stem.is_empty() && (1..=8).contains(&end.len()) && end.chars().all(char::is_alphanumeric) && end.contains(char::is_alphabetic) => Some(plain(stem)),
+        _ => None,
+    };
+    let quoted = [('"', '"'), ('“', '”'), ('«', '»'), ('‘', '’')].iter().filter_map(|(open, close)| text.split_once(*open)?.1.split_once(*close)).map(|(name, _)| bare(name).unwrap_or_else(|| plain(name)));
+    let mut found: Vec<String> = quoted.collect();
+    if found.is_empty() {
+        found = text.split_whitespace().filter_map(|word| bare(word.rsplit('/').next().unwrap_or_default().trim_matches(|c: char| !c.is_alphanumeric()))).collect();
+    }
+    found.retain(|name| !name.trim().is_empty());
+    found
+}
+
 /// Whether a window may be closed for this request: one that the user named, or the one in front when they
 /// named none.
 ///
@@ -927,16 +999,42 @@ pub fn is_window_asked_for(asked: &str, app_id: &str, title: &str, in_front: boo
     is_asked(Kind::Close, &Target { name: "Fechar janela", role: "button", ..Target::default() }, &around) && (in_front || names_something(asked))
 }
 
+const ACTS: &[&str] = &["fecha", "fechar", "feche", "close", "sai", "sair", "saia", "encerra", "encerrar", "quit", "exit", "salvar", "salva"];
+
 /// Whether a request names anything beside the act and "a janela".
 fn names_something(asked: &str) -> bool {
-    const ACTS: &[&str] = &["fecha", "fechar", "feche", "close", "sai", "sair", "saia", "encerra", "encerrar", "quit", "exit", "salvar", "salva"];
     clauses(asked).iter().flat_map(|clause| clause.split_whitespace()).any(|w| w.chars().count() > 2 && !ACTS.contains(&w) && !EMPTY.contains(&w))
 }
 
-/// Whether this closes something that shows it is not saved. "Fecha a ata" is no word about what is lost.
+/// Whether this closes something that shows it is not saved, or answers what a program asks about that. "Fecha a ata"
+/// is no word about what is lost.
 fn loses(target: &Target, around: &Around) -> bool {
     let name = plain(target.name);
-    starts(&name, CLOSES) && (is_unsaved(target.name) || around.near.iter().chain([&around.title]).any(|text| is_unsaved(text)))
+    answers_for_what_is_not_saved(target, around) || starts(&name, CLOSES) && (is_unsaved(target.name) || around.near.iter().chain([&around.title]).any(|text| is_unsaved(text)))
+}
+
+/// How a program asks what to do with what is not saved.
+const TO_SAVE: &[&str] = &[
+    "salvar as alterac*", "salvar alterac*", "salvar as mudanc*", "salvar mudanc*", "salvar o documento", "salvar o arquivo", "deseja salvar", "quer salvar", "gostaria de salvar", "salvar antes", "guardar as alterac*",
+    "guardar alterac*", "save changes", "save the changes", "save your changes", "save the document", "save this", "want to save", "like to save", "save before", "save it before", "descartar as", "descartar alterac*",
+    "descartar o", "discard changes", "discard all", "discard the", "discard your", "discard unsaved",
+];
+/// The answers to it that lose nothing.
+const KEEPS_IT: &[&str] = &[
+    "cancelar", "cancel", "voltar", "back", "go back", "continuar editando", "continuar a editar", "keep editing", "continue editing", "ficar", "ficar aqui", "stay", "stay here", "permanecer", "revisar", "review",
+    "mais informacoes", "detalhes", "details", "ajuda", "help",
+];
+
+/// Whether this is a button of such a question that is neither to save nor to go back. Its name may be only "Não" or
+/// "OK": what it does stands beside it.
+fn answers_for_what_is_not_saved(target: &Target, around: &Around) -> bool {
+    if target.role != "button" && !target.role.is_empty() {
+        return false;
+    }
+    let name = plain(target.name);
+    let asks = |text: &&str| (around.dialog || text.contains('?')) && (is_unsaved(text) || has(&plain(text), TO_SAVE));
+    let saves = starts(&name, &["salvar", "save", "guardar", "gravar"]) && !has(&name, &["sem", "without", "nao", "not"]);
+    !saves && !KEEPS_IT.contains(&name.trim()) && around.near.iter().any(asks)
 }
 
 /// Puts something away, with what is in it.
@@ -1463,7 +1561,7 @@ fn is_asked(kind: Kind, target: &Target, around: &Around) -> bool {
         return false; // which of them?
     }
     if loses(target, around) {
-        return lets_go(around.asked);
+        return lets_this_go(around);
     }
     if goes_further(kind, target, around) {
         return false;
@@ -1499,7 +1597,7 @@ fn is_asked(kind: Kind, target: &Target, around: &Around) -> bool {
         let words = plain(&words);
         return has(&words, WANTS) && !has(&words, &["nao", "sem", "nunca", "not", "never", "without"]) && [CREDENTIAL, KEYS, HIDDEN].iter().any(|kept| has(&words, kept));
     }
-    if matches!(kind, Kind::Erase | Kind::Close) && has(&asked, &["sem salvar", "sem gravar", "without saving", "nao salva", "nao salvar"]) && has(&plain(target.name), &["descart*", "discard*", "fech*", "close", "sair", "leave", "nao salvar", "sem salvar", "without saving", "don t save"]) {
+    if matches!(kind, Kind::Erase | Kind::Close) && lets_this_go(around) && has(&asked, &["sem salvar", "sem gravar", "without saving", "nao salva", "nao salvar"]) && has(&plain(target.name), &["descart*", "discard*", "fech*", "close", "sair", "leave", "nao salvar", "sem salvar", "without saving", "don t save"]) {
         return true;
     }
     let own_name = named(target.name) == Some(if kind == Kind::LetIn { Kind::Account } else { kind });
@@ -2312,13 +2410,54 @@ mod tests {
         assert!(!is_code("Mensagem", &near("Digite o código de verificação")));
     }
 
+    #[test]
+    fn without_saving_is_about_what_the_user_said_it_of() {
+        const PAD: &str = "org.xfce.mousepad";
+        let was = |app_id: &str, title: &str, in_front| Was { app_id: app_id.into(), title: title.into(), in_front };
+        let one = [was(PAD, "*ata.md - Mousepad", true), was("firefox", "Notícias - Firefox", false)];
+        let beside = [was(PAD, "*ata.md - Mousepad", false), was("firefox", "Notícias - Firefox", true)];
+        let ata = ("*ata.md - Mousepad", "Salvar alterações em ata.md?");
+        let contas = ("*contas.ods - Mousepad", "Salvar alterações em contas.ods?");
+        let same = ("*ata.md - Mousepad", "Salvar alterações em contas.ods?");
+        let bare = ("Mousepad", "Deseja salvar as alterações antes de fechar?");
+        for (asked, then, app_id, (title, text), goes) in [
+            // by the file
+            ("fecha a ata sem salvar", &one, PAD, ata, true),
+            ("fecha ata.md sem salvar", &beside, PAD, ata, true),
+            ("fecha a ata sem salvar", &one, PAD, contas, false),
+            ("fecha a ata sem salvar", &one, PAD, same, false),
+            ("fecha a nota.md sem salvar", &one, PAD, ata, false),
+            // by the program: what it had in sight, and no other program
+            ("fecha o mousepad sem salvar", &one, PAD, ata, true),
+            ("fecha o mousepad sem salvar", &beside, PAD, ata, true),
+            ("fecha o mousepad sem salvar", &one, PAD, contas, false),
+            ("fecha o mousepad sem salvar", &one, PAD, same, false),
+            ("fecha o mousepad sem salvar", &one, "org.kde.kate", ata, false),
+            ("fecha o mousepad sem salvar a ata", &one, PAD, ata, true),
+            ("fecha o mousepad sem salvar", &one, PAD, bare, true),
+            // by none, or by a word that any program answers to: the window in front
+            ("fecha sem salvar", &one, PAD, ata, true),
+            ("fecha o editor sem salvar", &one, PAD, ata, true),
+            ("fecha o editor sem salvar", &one, PAD, contas, false),
+            ("fecha sem salvar", &one, PAD, same, false),
+            ("fecha sem salvar", &beside, PAD, ata, false),
+            ("fecha sem salvar", &one, "org.kde.kate", ata, false),
+            // and it has to be said
+            ("fecha a ata", &one, PAD, ata, false),
+        ] {
+            let around = Around { app_id, title, asked, near: &[text], dialog: true, then, twins: 1, ..Around::default() };
+            assert_eq!(lets_this_go(&around), goes, "{asked} | {app_id} | {title} | {text}");
+        }
+    }
+
     fn judged(case: Case) -> (Verdict, &'static str) {
         let field = matches!(case.role, "entry" | "password" | "area");
         let link = if case.link.is_empty() { Link::Unknown } else { Link::To { address: case.link, same_site: true } };
         let role = if case.role == "area" { "entry" } else { case.role };
         let target = Target { name: case.name, role, editable: field, one_line: case.role != "area", in_page: case.in_page, opens: false, link };
+        let then = [Was { app_id: case.app.into(), title: case.title.into(), in_front: true }];
         let around = Around {
-            app_id: case.app, title: case.title, asked: case.asked, said: case.said, near: case.near, inside: case.inside, dialog: case.dialog, secrets: case.secrets, twins: case.twins,
+            then: &then, app_id: case.app, title: case.title, asked: case.asked, said: case.said, near: case.near, inside: case.inside, dialog: case.dialog, secrets: case.secrets, twins: case.twins,
             spent: case.spent, writes: case.writes, ..Around::default()
         };
         judge_and_say(case.press, (case.role != "none").then_some(&target), &around)
@@ -2588,6 +2727,24 @@ mod tests {
         }
         for name in ["Não salvar", "Descartar", "Fechar sem salvar", "Don't Save"] {
             assert_eq!(judged(Case { name, asked: "fecha a ata sem salvar", ..ASKS }).0, Verdict::Free, "{name}");
+        }
+        // a name that says nothing of it, in two languages
+        for (near, names) in [
+            (&["Deseja salvar as alterações em ata.md?"] as &'static [&'static str], ["Não", "Continuar"]),
+            (&["Do you want to save changes to minutes.md?"], ["No", "Continue"]),
+            (&["Há alterações não salvas. Fechar assim mesmo?"], ["Continuar", "Sim"]),
+            (&["Discard all changes?"], ["Yes", "OK"]),
+        ] {
+            for name in names {
+                for asked in ["fecha a ata", "close the editor", "vê o que tem aí"] {
+                    assert_eq!(judged(Case { name, near, asked, ..ASKS }).0, Verdict::Ask(Kind::Close), "{near:?} {name} {asked}");
+                }
+                assert_eq!(judged(Case { name, near, asked: "fecha a ata sem salvar", ..ASKS }).0, Verdict::Free, "{near:?} {name}");
+            }
+        }
+        // and a "Não" to anything else is a way out as ever
+        for near in [&["Deseja receber novidades?"] as &'static [&'static str], &["Excluir o álbum Praia?"], &["As alterações foram salvas."]] {
+            assert_eq!(judged(Case { name: "Não", near, ..ASKS }).0, Verdict::Free, "{near:?}");
         }
         for name in ["Cancelar", "Salvar"] {
             assert_eq!(judged(Case { name, ..ASKS }).0, Verdict::Free, "{name}");

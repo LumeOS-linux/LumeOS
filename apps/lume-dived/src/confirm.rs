@@ -909,7 +909,7 @@ pub fn closing(st: &SharedState, action: &WmAction, by_user: bool) -> Result<Opt
     let WmAction::CloseWindow { id } = action else { return Ok(None) };
     let window = st.wm_state.windows.iter().find(|w| w.id == *id).ok_or(WINDOW_GONE)?;
     let private = is_window_blocked(&window.app_id, &window.title, &st.config);
-    let losing = risk::is_unsaved(&window.title) && !risk::lets_go(&st.asked);
+    let losing = risk::is_unsaved(&window.title) && !st.lets_go(window);
     let free = if by_user { !losing && hands_off(window).is_none() } else { closes_what_was_asked(st, id) };
     if free && !private {
         return Ok(None);
