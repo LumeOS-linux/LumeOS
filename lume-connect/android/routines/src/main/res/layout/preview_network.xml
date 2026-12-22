@@ -17,15 +17,14 @@
         <FrameLayout
             android:layout_width="60dp"
             android:layout_height="60dp"
-            android:layout_marginEnd="13dp"
-            android:background="@drawable/bg_orb_on">
+            android:layout_marginEnd="13dp">
 
             <ImageView
-                android:layout_width="26dp"
-                android:layout_height="26dp"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
                 android:layout_gravity="center"
                 android:contentDescription="@null"
-                android:src="@drawable/ic_w_signal" />
+                android:src="@drawable/ic_section_rede" />
         </FrameLayout>
 
         <LinearLayout
@@ -40,7 +39,7 @@
                 android:fontFamily="sans-serif-medium"
                 android:maxLines="1"
                 android:text="Rede"
-                android:textColor="#F4F7FC"
+                android:textColor="@color/wgt_text"
                 android:textSize="15sp" />
 
             <TextView
@@ -49,7 +48,7 @@
                 android:layout_marginTop="2dp"
                 android:maxLines="1"
                 android:text="5G + 4G"
-                android:textColor="#CCF2F4F7"
+                android:textColor="@color/wgt_sub"
                 android:textSize="12.5sp" />
         </LinearLayout>
 

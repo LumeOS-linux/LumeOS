@@ -8,13 +8,17 @@ import com.lume.connect.connection.LumeConnectionManager
 import com.lume.connect.connection.LumeSettings
 import com.lume.connect.health.SystemHealthChecker
 import com.lume.connect.shizuku.ShizukuManager
+import com.lume.connect.shizuku.ShizukuStatus
 import com.lume.connect.widget.LumeConnectWidgets
+import com.lume.routines.PrivilegedShell
+import com.lume.routines.RoutinesHost
+import com.lume.routines.RoutinesRuntime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
-class LumeApp : Application() {
+class LumeApp : Application(), RoutinesHost {
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -27,19 +31,26 @@ class LumeApp : Application() {
     lateinit var healthChecker: SystemHealthChecker
         private set
 
+    override lateinit var routines: RoutinesRuntime
+        private set
+
+    /** False in a side-by-side dev build: the installed app's routines are the ones that run. */
+    val runsRoutines: Boolean = BuildConfig.APPLICATION_ID == "com.lume.connect"
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
 
         settings = LumeSettings(this)
-        val isSidecarStandalone = BuildConfig.APPLICATION_ID != "com.lume.connect"
+        val isSidecarStandalone = !runsRoutines
         shizukuManager = ShizukuManager(this).apply {
             // Never bind a second Shizuku UserService from a side-by-side dev build,
             // otherwise it fights with the installed production `com.lume.connect` bridge.
             if (!isSidecarStandalone) init()
         }
         connectionManager = LumeConnectionManager(this, settings, shizukuManager)
-        healthChecker = SystemHealthChecker(this, shizukuManager, connectionManager)
+        routines = RoutinesRuntime(this, if (runsRoutines) ShizukuShell(shizukuManager) else NoShell)
+        healthChecker = SystemHealthChecker(this, shizukuManager, connectionManager, routines.handover)
 
         if (!isSidecarStandalone) {
             appScope.launch {
@@ -54,10 +65,10 @@ class LumeApp : Application() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val daemon = NotificationChannel(
             CHANNEL_DAEMON,
-            "Lume Connect Daemon",
+            "Conexão",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Conexão persistente com o PC e bridge modular"
+            description = "Mantém o Lume ligado ao computador e as rotinas em dia"
             setShowBadge(false)
         }
         nm.createNotificationChannel(daemon)
@@ -66,4 +77,15 @@ class LumeApp : Application() {
     companion object {
         const val CHANNEL_DAEMON = "lume_daemon"
     }
+}
+
+private class ShizukuShell(private val shizuku: ShizukuManager) : PrivilegedShell {
+    override suspend fun exec(command: String): Result<String> = shizuku.execChecked(command)
+    override suspend fun isReady(): Boolean = shizuku.refreshStatus() == ShizukuStatus.READY
+}
+
+private object NoShell : PrivilegedShell {
+    override suspend fun exec(command: String): Result<String> =
+        Result.failure(IllegalStateException("the routines do not run in a dev build"))
+    override suspend fun isReady(): Boolean = false
 }

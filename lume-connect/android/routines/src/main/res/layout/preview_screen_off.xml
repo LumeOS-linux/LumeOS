@@ -26,7 +26,7 @@
                 android:layout_weight="1"
                 android:fontFamily="sans-serif-medium"
                 android:text="Ao apagar a tela"
-                android:textColor="#EBF2F6FC"
+                android:textColor="@color/wgt_text"
                 android:textSize="12.5sp" />
 
             <TextView
@@ -34,7 +34,7 @@
                 android:layout_height="wrap_content"
                 android:fontFamily="sans-serif-medium"
                 android:text="Automático"
-                android:textColor="#90E2E8F0"
+                android:textColor="@color/wgt_sub"
                 android:textSize="11.5sp" />
         </LinearLayout>
 
@@ -79,14 +79,14 @@
                         android:layout_height="wrap_content"
                         android:fontFamily="sans-serif-medium"
                         android:text="Avião"
-                        android:textColor="#F4F7FC"
+                        android:textColor="@color/wgt_text"
                         android:textSize="12.5sp" />
 
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="Desligado"
-                        android:textColor="#B0E2E8F0"
+                        android:textColor="@color/wgt_sub"
                         android:textSize="10.5sp" />
                 </LinearLayout>
             </LinearLayout>
@@ -126,14 +126,14 @@
                         android:layout_height="wrap_content"
                         android:fontFamily="sans-serif-medium"
                         android:text="Economia"
-                        android:textColor="#F4F7FC"
+                        android:textColor="@color/wgt_text"
                         android:textSize="12.5sp" />
 
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="Ativo"
-                        android:textColor="#CCF2F4F7"
+                        android:textColor="@color/wgt_sub"
                         android:textSize="10.5sp" />
                 </LinearLayout>
             </LinearLayout>

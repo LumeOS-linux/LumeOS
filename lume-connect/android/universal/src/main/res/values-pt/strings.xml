@@ -12,10 +12,10 @@
     </plurals>
     <string name="universal_save_failed">Não deu para salvar os arquivos do computador</string>
     <string name="universal_overlay_title">Arrastar arquivos para o computador</string>
-    <string name="universal_overlay_why">Para levar ao computador um arquivo que você arrasta neste aparelho, o Lume Connect põe uma faixa fina e invisível na borda da tela que encosta nele, só enquanto você arrasta. O Android chama isso de “Sobrepor a outros apps”. Nada mais é mostrado nem lido.</string>
+    <string name="universal_overlay_why">Para levar ao computador um arquivo que você arrasta neste aparelho, o Lume põe uma faixa fina e invisível na borda da tela que encosta nele, só enquanto você arrasta. O Android chama isso de “Sobrepor a outros apps”. Nada mais é mostrado nem lido.</string>
     <string name="universal_overlay_on">Permitido: o arrasto para o computador é recebido na borda da tela</string>
     <string name="universal_overlay_off_detail">Desligado: precisa de “Sobrepor a outros apps”. O resto funciona sem isso.</string>
-    <string name="universal_overlay_off">Arrastar para o computador está desligado: permita “Sobrepor a outros apps” no Lume Connect (Saúde)</string>
+    <string name="universal_overlay_off">Arrastar para o computador está desligado: permita “Sobrepor a outros apps” no Lume (Ajustes, Saúde do sistema)</string>
     <string name="universal_overlay_allow">Permitir</string>
     <string name="universal_overlay_later">Agora não</string>
 </resources>

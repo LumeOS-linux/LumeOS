@@ -19,16 +19,15 @@
             android:id="@+id/widget_orb"
             android:layout_width="64dp"
             android:layout_height="64dp"
-            android:layout_marginEnd="13dp"
-            android:background="@drawable/bg_orb_off">
+            android:layout_marginEnd="13dp">
 
             <ImageView
                 android:id="@+id/widget_icon"
-                android:layout_width="28dp"
-                android:layout_height="28dp"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
                 android:layout_gravity="center"
                 android:contentDescription="@null"
-                android:src="@drawable/ic_w_signal" />
+                android:src="@drawable/ic_section_rede" />
         </FrameLayout>
 
         <LinearLayout
@@ -45,7 +44,7 @@
                 android:fontFamily="sans-serif-medium"
                 android:maxLines="1"
                 android:text="Rede"
-                android:textColor="#F4F7FC"
+                android:textColor="@color/wgt_text"
                 android:textSize="15.5sp" />
 
             <TextView
@@ -56,7 +55,7 @@
                 android:ellipsize="end"
                 android:maxLines="1"
                 android:text="5G + 4G"
-                android:textColor="#B5E2E8F0"
+                android:textColor="@color/wgt_sub"
                 android:textSize="13sp" />
         </LinearLayout>
 

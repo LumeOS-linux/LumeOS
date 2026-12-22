@@ -2,4 +2,6 @@
 <resources>
     <color name="lume_brand">#0A6FE8</color>
     <color name="lume_splash">#0A6FE8</color>
+    <!-- The window before Compose draws: LumeColors.bg. -->
+    <color name="lume_bg">#F1F4F9</color>
 </resources>

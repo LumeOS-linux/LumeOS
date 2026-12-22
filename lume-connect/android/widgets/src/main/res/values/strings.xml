@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Lume Routines</string>
+    <string name="moved_title">As rotinas agora ficam no Lume</string>
+    <string name="moved_text">Abra o Lume e confira suas rotinas na aba Rotinas. Depois disso, este app pode ser desinstalado.\n\nColoque de novo na tela inicial os widgets que você usava: eles estão no Lume.</string>
+    <string name="moved_missing">As rotinas agora ficam no Lume, que ainda não está neste aparelho. Instale-o antes de remover este app.</string>
+    <string name="moved_open">Abrir o Lume</string>
+</resources>

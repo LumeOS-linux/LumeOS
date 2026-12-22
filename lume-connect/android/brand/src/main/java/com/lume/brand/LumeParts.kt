@@ -30,11 +30,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -77,7 +80,7 @@ fun LumeCard(modifier: Modifier = Modifier, onClick: (() -> Unit)? = null, conte
             )
             .clip(shape)
             .background(c.card)
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
             .padding(16.dp),
         content = content,
     )
@@ -119,7 +122,7 @@ fun LumeSwitchRow(
             value = checked, enabled = enabled, role = Role.Switch,
             interactionSource = remember { MutableInteractionSource() }, indication = null, onValueChange = onChange,
         ),
-    ) { SwitchArt(checked) }
+    ) { SwitchArt(checked, enabled) }
 }
 
 @Composable
@@ -133,11 +136,11 @@ fun LumeSwitch(checked: Boolean, onChange: (Boolean) -> Unit, modifier: Modifier
 }
 
 @Composable
-private fun SwitchArt(checked: Boolean) {
+private fun SwitchArt(checked: Boolean, enabled: Boolean = true) {
     val c = Lume.colors
     val track by animateColorAsState(if (checked) c.brand else if (c.dark) Color(0xFF3A4150) else Color(0xFFD5DAE3), tween(160), label = "track")
     val x by animateDpAsState(if (checked) 22.dp else 3.dp, tween(160), label = "knob")
-    Box(Modifier.size(46.dp, 27.dp).clip(CircleShape).background(track), contentAlignment = Alignment.CenterStart) {
+    Box(Modifier.alpha(if (enabled) 1f else 0.4f).size(46.dp, 27.dp).clip(CircleShape).background(track), contentAlignment = Alignment.CenterStart) {
         Box(Modifier.offset(x = x).size(21.dp).shadow(2.dp, CircleShape).background(Color.White, CircleShape))
     }
 }
@@ -166,7 +169,7 @@ fun LumeSegmented(
                     .then(if (on) Modifier.shadow(if (c.dark) 0.dp else 2.dp, CircleShape).background(c.thumb, CircleShape) else Modifier)
                     .clip(CircleShape)
                     .selectable(on, enabled = enabled, role = Role.RadioButton) { onSelect(key) }
-                    .padding(vertical = 9.dp, horizontal = 4.dp),
+                    .padding(vertical = 9.dp, horizontal = 2.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -234,7 +237,7 @@ fun LumeHeader(title: String, trailing: @Composable (() -> Unit)? = null) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            title, Modifier.weight(1f), fontSize = 32.sp, lineHeight = 36.sp, fontWeight = FontWeight.Bold,
+            title, Modifier.weight(1f).semantics { heading() }, fontSize = 32.sp, lineHeight = 36.sp, fontWeight = FontWeight.Bold,
             letterSpacing = (-1.1).sp, color = Lume.colors.fg,
         )
         trailing?.invoke()

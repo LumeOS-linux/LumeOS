@@ -23,15 +23,14 @@
             <FrameLayout
                 android:layout_width="22dp"
                 android:layout_height="22dp"
-                android:layout_marginEnd="8dp"
-                android:background="@drawable/bg_orb_mini_on">
+                android:layout_marginEnd="8dp">
 
                 <ImageView
-                    android:layout_width="13dp"
-                    android:layout_height="13dp"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
                     android:layout_gravity="center"
                     android:contentDescription="@null"
-                    android:src="@drawable/ic_w_bolt" />
+                    android:src="@drawable/ic_section_animacoes" />
             </FrameLayout>
 
             <TextView
@@ -40,7 +39,7 @@
                 android:layout_weight="1"
                 android:fontFamily="sans-serif-medium"
                 android:text="Animações"
-                android:textColor="#EBF2F6FC"
+                android:textColor="@color/wgt_text"
                 android:textSize="13sp" />
 
             <LinearLayout
@@ -60,7 +59,7 @@
                     android:layout_marginEnd="4dp"
                     android:fontFamily="sans-serif-medium"
                     android:text="Animator"
-                    android:textColor="#F4F7FC"
+                    android:textColor="@color/wgt_text"
                     android:textSize="11.5sp" />
 
                 <ImageView
@@ -78,7 +77,7 @@
                 android:paddingHorizontal="9dp"
                 android:paddingVertical="3dp"
                 android:text="0.3×"
-                android:textColor="#F8FAFF"
+                android:textColor="#FFFFFF"
                 android:textSize="11.5sp"
                 android:textStyle="bold" />
         </LinearLayout>
@@ -96,7 +95,7 @@
                 android:background="@drawable/bg_step_btn"
                 android:gravity="center"
                 android:text="−"
-                android:textColor="#F4F7FC"
+                android:textColor="@color/wgt_text"
                 android:textSize="17sp" />
 
             <LinearLayout
@@ -127,7 +126,7 @@
                 android:background="@drawable/bg_step_btn"
                 android:gravity="center"
                 android:text="+"
-                android:textColor="#F4F7FC"
+                android:textColor="@color/wgt_text"
                 android:textSize="17sp" />
         </LinearLayout>
     </LinearLayout>

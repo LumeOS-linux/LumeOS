@@ -3,13 +3,16 @@ import java.util.Properties
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
-    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 val appVersionCode = (findProperty("lume.versionCode") as String?)?.toInt() ?: 1
 val appVersionName = (findProperty("lume.versionName") as String?) ?: "0.1.0-dev"
 val signingFile = (findProperty("lume.signing") as String?)?.let { file(it) }
+// As in :app: a release with no signature, signed later where the release key lives.
+val unsignedRelease = (findProperty("lume.unsigned") as String?) == "true"
 
+// The last com.lume.widgets. The routines live in Lume now; this one runs nothing and only hands
+// the old settings over to it (HandoverProvider), then can be uninstalled.
 android {
     namespace = "com.lume.widgets"
     compileSdk = 36
@@ -38,12 +41,9 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.findByName("release")
-                ?: signingConfigs.getByName("debug")
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
+            signingConfig = if (unsignedRelease) null
+                else signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
         }
     }
 
@@ -54,28 +54,4 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
-    buildFeatures {
-        compose = true
-        buildConfig = true
-    }
-}
-
-dependencies {
-    // Reuses Lume Connect's Shizuku uid=2000 & PC bus over signature-protected AIDL!
-    implementation(project(":sdk"))
-
-    val composeBom = platform("androidx.compose:compose-bom:2025.02.00")
-    implementation(composeBom)
-
-    implementation("androidx.core:core-ktx:1.15.0")
-    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
-    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
-    implementation("androidx.activity:activity-compose:1.10.1")
-
-    implementation("androidx.compose.ui:ui")
-    implementation("androidx.compose.ui:ui-graphics")
-    implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-extended")
-
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
 }

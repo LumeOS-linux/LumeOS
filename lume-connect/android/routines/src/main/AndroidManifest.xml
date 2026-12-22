@@ -2,40 +2,17 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.SET_WALLPAPER" />
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage" />
-    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
-        tools:ignore="ProtectedPermissions" />
 
-    <application
-        android:name=".LumeWidgetsApp"
-        android:allowBackup="false"
-        android:icon="@mipmap/ic_launcher"
-        android:roundIcon="@mipmap/ic_launcher"
-        android:label="@string/app_name"
-        android:supportsRtl="true"
-        android:theme="@style/Theme.LumeWidgets">
-
-        <activity
-            android:name=".ui.MainActivity"
-            android:exported="true"
-            android:launchMode="singleTop"
-            android:theme="@style/Theme.LumeWidgets">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
+    <!-- Lume's: the app gives the name, the icon and the theme. -->
+    <application>
 
         <!-- Translucent Quick Control Panel with native Android 12+ window blur -->
         <activity
             android:name=".ui.BlurPanelActivity"
-            android:exported="true"
+            android:exported="false"
             android:excludeFromRecents="true"
             android:launchMode="singleTask"
             android:theme="@style/Theme.LumeBlurPanel" />
@@ -49,33 +26,15 @@
             android:theme="@style/Theme.LumeBlurPanel" />
 
         <service
-            android:name=".automation.LumeRoutinesService"
-            android:exported="false"
-            android:foregroundServiceType="specialUse">
-            <property
-                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Local device automations (screen-off airplane/power-saver, theme wallpaper, app animations)" />
-        </service>
-
-        <service
             android:name=".automation.LumePanelTileService"
             android:exported="true"
-            android:icon="@drawable/ic_lume_widgets"
+            android:icon="@drawable/ic_lume_notification"
             android:label="Lume Painel"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
         </service>
-
-        <receiver
-            android:name=".automation.RoutinesBootReceiver"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-            </intent-filter>
-        </receiver>
 
         <receiver
             android:name=".widget.WidgetActionReceiver"
@@ -85,7 +44,7 @@
         <receiver
             android:name=".widget.NetworkWidgetProvider"
             android:exported="true"
-            android:label="Rede (5G / 4G)">
+            android:label="Rede">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>
@@ -97,7 +56,7 @@
         <receiver
             android:name=".widget.AdbWifiWidgetProvider"
             android:exported="true"
-            android:label="ADB Wi-Fi">
+            android:label="ADB sem fio">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>
@@ -109,7 +68,7 @@
         <receiver
             android:name=".widget.PanelWidgetProvider"
             android:exported="true"
-            android:label="Lume Painel">
+            android:label="Painel">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>
@@ -133,7 +92,7 @@
         <receiver
             android:name=".widget.ScreenOffWidgetProvider"
             android:exported="true"
-            android:label="Ao Apagar a Tela">
+            android:label="Ao apagar a tela">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>
@@ -145,7 +104,7 @@
         <receiver
             android:name=".widget.DisplayWidgetProvider"
             android:exported="true"
-            android:label="Tela (Resolução / Hz)">
+            android:label="Tela">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>

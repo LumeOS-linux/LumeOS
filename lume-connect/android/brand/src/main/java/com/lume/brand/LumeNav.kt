@@ -57,7 +57,7 @@ fun LumeScaffold(
     onSelect: (Int) -> Unit,
     wide: Boolean,
     modifier: Modifier = Modifier,
-    navModifier: BoxScope.() -> Modifier,
+    navModifier: @Composable BoxScope.() -> Modifier,
     content: @Composable () -> Unit,
 ) {
     val c = Lume.colors

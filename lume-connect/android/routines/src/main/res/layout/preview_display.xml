@@ -25,7 +25,7 @@
                 android:layout_weight="1"
                 android:fontFamily="sans-serif-medium"
                 android:text="Tela"
-                android:textColor="#EBF2F6FC"
+                android:textColor="@color/wgt_text"
                 android:textSize="13sp" />
 
             <TextView
@@ -33,7 +33,7 @@
                 android:layout_height="wrap_content"
                 android:fontFamily="sans-serif-medium"
                 android:text="1080p • 120 Hz"
-                android:textColor="#B8E2E8F0"
+                android:textColor="@color/wgt_sub"
                 android:textSize="12sp" />
         </LinearLayout>
 
@@ -53,7 +53,7 @@
                 android:fontFamily="sans-serif-medium"
                 android:gravity="center"
                 android:text="720p"
-                android:textColor="#B8E2E8F0"
+                android:textColor="@color/wgt_sub"
                 android:textSize="13sp" />
 
             <TextView
@@ -65,7 +65,7 @@
                 android:fontFamily="sans-serif-medium"
                 android:gravity="center"
                 android:text="1080p"
-                android:textColor="#F8FAFF"
+                android:textColor="#FFFFFF"
                 android:textSize="13sp" />
 
             <TextView
@@ -75,7 +75,7 @@
                 android:fontFamily="sans-serif-medium"
                 android:gravity="center"
                 android:text="3K"
-                android:textColor="#B8E2E8F0"
+                android:textColor="@color/wgt_sub"
                 android:textSize="13sp" />
         </LinearLayout>
 
@@ -94,7 +94,7 @@
                 android:fontFamily="sans-serif-medium"
                 android:gravity="center"
                 android:text="60 Hz"
-                android:textColor="#B8E2E8F0"
+                android:textColor="@color/wgt_sub"
                 android:textSize="13sp" />
 
             <TextView
@@ -105,7 +105,7 @@
                 android:fontFamily="sans-serif-medium"
                 android:gravity="center"
                 android:text="120 Hz"
-                android:textColor="#F8FAFF"
+                android:textColor="#FFFFFF"
                 android:textSize="13sp" />
         </LinearLayout>
     </LinearLayout>

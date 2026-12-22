@@ -29,8 +29,8 @@
                 android:ellipsize="end"
                 android:fontFamily="sans-serif-medium"
                 android:maxLines="1"
-                android:text="Headset"
-                android:textColor="#EBF2F6FC"
+                android:text="Fone"
+                android:textColor="@color/wgt_text"
                 android:textSize="13sp" />
 
             <LinearLayout
@@ -56,8 +56,8 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:fontFamily="sans-serif-medium"
-                    android:text="Desktop"
-                    android:textColor="#4ED496"
+                    android:text="Computador"
+                    android:textColor="@color/wgt_ok"
                     android:textSize="11sp" />
             </LinearLayout>
         </LinearLayout>
@@ -78,8 +78,8 @@
                 android:background="@drawable/bg_seg_active"
                 android:fontFamily="sans-serif-medium"
                 android:gravity="center"
-                android:text="PC"
-                android:textColor="#F8FAFF"
+                android:text="Computador"
+                android:textColor="#FFFFFF"
                 android:textSize="13sp" />
 
             <TextView
@@ -91,8 +91,8 @@
                 android:background="@drawable/bg_seg_idle"
                 android:fontFamily="sans-serif-medium"
                 android:gravity="center"
-                android:text="Phone"
-                android:textColor="#B8E2E8F0"
+                android:text="Celular"
+                android:textColor="@color/wgt_sub"
                 android:textSize="13sp" />
 
             <TextView
@@ -104,7 +104,7 @@
                 android:fontFamily="sans-serif-medium"
                 android:gravity="center"
                 android:text="Tablet"
-                android:textColor="#B8E2E8F0"
+                android:textColor="@color/wgt_sub"
                 android:textSize="13sp" />
         </LinearLayout>
     </LinearLayout>

@@ -155,6 +155,9 @@ class ShizukuManager(private val context: Context) {
         ensureBound().mapCatching { it.exec(command) }
     }
 
+    /** As [exec], with a command that ended in an error as a failure: the service says it in the text. */
+    suspend fun execChecked(command: String): Result<String> = exec(command).mapCatching(::checkedOutput)
+
     suspend fun attachClipboardCallback(cb: ILumeClipboardCallback): Result<Boolean> =
         withContext(Dispatchers.IO) {
             clipCallback = cb
@@ -217,32 +220,38 @@ class ShizukuManager(private val context: Context) {
         return exec(cmds.joinToString(" && "))
     }
 
-    /** One-tap central auto-repair for Lume Connect AND installed satellite apps. */
+    /** Gives this app what it needs and can take by itself. A failure names what was refused. */
     suspend fun autoFixAll(): Result<String> {
         val pkg = context.packageName
-        val pm = context.packageManager
-        val installed = { p: String ->
-            runCatching { pm.getPackageInfo(p, 0); true }.getOrDefault(false)
+        val steps = listOf(
+            "notificações" to "pm grant $pkg android.permission.POST_NOTIFICATIONS",
+            "configurações do sistema" to "pm grant $pkg android.permission.WRITE_SECURE_SETTINGS",
+            "bateria" to "dumpsys deviceidle whitelist +$pkg",
+            "arquivos" to "cmd appops set $pkg MANAGE_EXTERNAL_STORAGE allow",
+            "segundo plano" to "cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow"
+        ).filterNot { (what, _) ->
+            what == "notificações" && android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU
         }
-
-        val cmds = mutableListOf(
-            "pm grant $pkg android.permission.POST_NOTIFICATIONS 2>/dev/null || true",
-            "pm grant $pkg android.permission.WRITE_SECURE_SETTINGS 2>/dev/null || true",
-            "dumpsys deviceidle whitelist +$pkg",
-            "cmd appops set $pkg MANAGE_EXTERNAL_STORAGE allow 2>/dev/null || true",
-            "cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true"
-        )
-
-        // Satellite: Lume Routines / Widgets
-        if (installed("com.lume.widgets")) {
-            cmds += "dumpsys deviceidle whitelist +com.lume.widgets"
-            cmds += "cmd appops set com.lume.widgets RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true"
+        val refused = mutableListOf<String>()
+        for ((what, cmd) in steps) {
+            val res = execChecked(cmd)
+            // Shizuku itself is not there: the rest would only wait for it again.
+            if (res.isFailure && refreshStatus() != ShizukuStatus.READY) return res
+            if (res.isFailure) refused += what
         }
-
-        return exec(cmds.joinToString(" && "))
+        return if (refused.isEmpty()) Result.success("")
+        else Result.failure(IllegalStateException("não liberado: ${refused.joinToString(", ")}"))
     }
 
     companion object {
         private const val SHIZUKU_REQ_CODE = 8201
+
+        /** [ILumeShellService.exec]'s text: "EXIT=n" or "ERROR:" at its start when it went wrong. */
+        internal fun checkedOutput(out: String): String {
+            check(!FAILED.containsMatchIn(out)) { out.take(200) }
+            return out
+        }
+
+        private val FAILED = Regex("^(EXIT=\\d+(\n|$)|ERROR: )")
     }
 }

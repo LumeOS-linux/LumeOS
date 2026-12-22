@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="widget_network_desc">Alterna rapidamente entre 5G + 4G e Só 4G</string>
-    <string name="widget_adb_desc">Liga/desliga ADB Wi-Fi e exibe a porta TLS ativa</string>
-    <string name="widget_panel_desc">Atalho rápido para abrir o painel flutuante com blur</string>
-    <string name="widget_animations_desc">Slider 0.1× a 1.0× com seletor de Janela, Transição, Animator ou Todos</string>
-    <string name="widget_screen_off_desc">Ativa Modo Avião e Economia de Bateria ao apagar a tela</string>
-    <string name="widget_display_desc">Troca resolução (720p / 1080p / 3K) e taxa (60 Hz / 120 Hz)</string>
+    <string name="widget_network_desc">Alterna entre 5G e 4G e só 4G</string>
+    <string name="widget_adb_desc">Liga e desliga o ADB sem fio e mostra a porta</string>
+    <string name="widget_panel_desc">Abre os controles rápidos por cima da tela</string>
+    <string name="widget_animations_desc">Velocidade das animações do sistema</string>
+    <string name="widget_screen_off_desc">Modo avião e economia quando a tela apaga</string>
+    <string name="widget_display_desc">Resolução e taxa de atualização</string>
 </resources>

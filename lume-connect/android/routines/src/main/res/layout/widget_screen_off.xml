@@ -27,7 +27,7 @@
                 android:layout_weight="1"
                 android:fontFamily="sans-serif-medium"
                 android:text="Ao apagar a tela"
-                android:textColor="#EBF2F6FC"
+                android:textColor="@color/wgt_text"
                 android:textSize="12.5sp" />
 
             <TextView
@@ -35,7 +35,7 @@
                 android:layout_height="wrap_content"
                 android:fontFamily="sans-serif-medium"
                 android:text="Automático"
-                android:textColor="#90E2E8F0"
+                android:textColor="@color/wgt_sub"
                 android:textSize="11.5sp" />
         </LinearLayout>
 
@@ -64,6 +64,7 @@
                     android:background="@drawable/bg_orb_off">
 
                     <ImageView
+                        android:id="@+id/icon_left"
                         android:layout_width="17dp"
                         android:layout_height="17dp"
                         android:layout_gravity="center"
@@ -83,7 +84,7 @@
                         android:fontFamily="sans-serif-medium"
                         android:maxLines="1"
                         android:text="Avião"
-                        android:textColor="#F4F7FC"
+                        android:textColor="@color/wgt_text"
                         android:textSize="13sp" />
 
                     <TextView
@@ -92,7 +93,7 @@
                         android:layout_height="wrap_content"
                         android:maxLines="1"
                         android:text="Desligado"
-                        android:textColor="#B0E2E8F0"
+                        android:textColor="@color/wgt_sub"
                         android:textSize="10.5sp" />
                 </LinearLayout>
             </LinearLayout>
@@ -116,6 +117,7 @@
                     android:background="@drawable/bg_orb_off">
 
                     <ImageView
+                        android:id="@+id/icon_right"
                         android:layout_width="17dp"
                         android:layout_height="17dp"
                         android:layout_gravity="center"
@@ -135,7 +137,7 @@
                         android:fontFamily="sans-serif-medium"
                         android:maxLines="1"
                         android:text="Economia"
-                        android:textColor="#F4F7FC"
+                        android:textColor="@color/wgt_text"
                         android:textSize="13sp" />
 
                     <TextView
@@ -144,7 +146,7 @@
                         android:layout_height="wrap_content"
                         android:maxLines="1"
                         android:text="Desligado"
-                        android:textColor="#B0E2E8F0"
+                        android:textColor="@color/wgt_sub"
                         android:textSize="10.5sp" />
                 </LinearLayout>
             </LinearLayout>

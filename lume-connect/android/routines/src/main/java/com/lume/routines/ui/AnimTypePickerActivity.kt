@@ -1,29 +1,31 @@
 package com.lume.routines.ui
 
-import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material3.Icon
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -32,160 +34,86 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.lume.routines.LumeWidgetsApp
+import com.lume.brand.Lume
+import com.lume.brand.LumeRow
+import com.lume.brand.LumeSection
+import com.lume.brand.LumeTheme
 import com.lume.routines.automation.AnimScales
+import com.lume.routines.routines
 import com.lume.routines.widget.WidgetUpdater
-import java.util.Locale
 
-/**
- * Floating iOS Liquid Glass dropdown popover opened when tapping the animation type
- * selector pill on the Animations home-screen widget.
- */
+/** Which animation scale the widget changes. Opened from the widget. */
 class AnimTypePickerActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
+        enableEdgeToEdge()
         window.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            window.attributes = window.attributes.apply {
-                blurBehindRadius = 46
+        window.attributes = window.attributes.apply { blurBehindRadius = 46 }
+
+        val runtime = routines
+        setContent {
+            var scales by remember { mutableStateOf<AnimScales?>(null) }
+            LaunchedEffect(Unit) { scales = runtime.controller.readAnimScales() }
+            LumeTheme {
+                AnimTypeSheet(runtime.store.selectedAnimWidgetType, scales, ::finish) {
+                    runtime.store.selectedAnimWidgetType = it
+                    WidgetUpdater.refreshAll(this)
+                    finish()
+                }
             }
         }
+    }
+}
 
-        val app = application as LumeWidgetsApp
-        setContent {
-            val selected = remember { app.store.selectedAnimWidgetType }
-            var scales by remember { mutableStateOf(AnimScales(0.5f, 0.5f, 0.3f)) }
-
-            LaunchedEffect(Unit) {
-                runCatching { app.controller.readAnimScales() }.getOrNull()?.let { scales = it }
+@Composable
+fun AnimTypeSheet(selected: String, scales: AnimScales?, close: () -> Unit, onPick: (String) -> Unit) {
+    val c = Lume.colors
+    Box(
+        Modifier
+            .fillMaxSize()
+            .clickable(remember { MutableInteractionSource() }, null, onClickLabel = "Fechar", onClick = close)
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+            .padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            Modifier
+                .widthIn(max = 340.dp)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(30.dp))
+                .background(c.card.copy(alpha = 0.92f))
+                .verticalScroll(rememberScrollState())
+                .padding(12.dp)
+                .selectableGroup(),
+        ) {
+            Box(Modifier.padding(6.dp).semantics { heading() }) {
+                LumeRow("Animações", "O que o widget muda", LumeSection.ANIMATIONS)
             }
-
-            fun fmt(v: Float) = String.format(Locale.US, "%.1f×", v)
-
-            val options = listOf(
-                Triple("window", "Janela", fmt(scales.window)),
-                Triple("transition", "Transição", fmt(scales.transition)),
-                Triple("animator", "Animator", fmt(scales.animator)),
-                Triple("all", "Todos (3)", "sync")
-            )
-
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color(0x6606070B))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) { finish() },
-                contentAlignment = Alignment.Center
-            ) {
-                val shape = RoundedCornerShape(24.dp)
-                Column(
-                    modifier = Modifier
-                        .padding(horizontal = 28.dp)
-                        .widthIn(min = 248.dp, max = 320.dp)
-                        .shadow(28.dp, shape, ambientColor = Color(0xCC000000), spotColor = Color(0xDD000000))
-                        .clip(shape)
-                        .background(Color(0xF013161E))
-                        .border(
-                            0.7.dp,
-                            Brush.verticalGradient(listOf(Color(0x22FFFFFF), Color(0x0DFFFFFF))),
-                            shape
-                        )
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) {}
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+            ANIM_TARGETS.forEach { (key, label) ->
+                val on = key == selected
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(if (on) c.fill else Color.Transparent)
+                        .selectable(on, role = Role.RadioButton) { onPick(key) }
+                        .heightIn(min = 50.dp)
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 6.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(24.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(Brush.verticalGradient(listOf(Color(0xFF527BC0), Color(0xFF3C61A3)))),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                Icons.Rounded.Bolt,
-                                contentDescription = null,
-                                tint = Color(0xFFF6F8FD),
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-                        Text(
-                            "TIPO DE ANIMAÇÃO",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.8.sp,
-                            color = Color(0x99E2E8F0)
-                        )
-                    }
-
-                    options.forEach { (key, label, valueText) ->
-                        val isActive = key == selected
-                        val rowShape = RoundedCornerShape(14.dp)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(rowShape)
-                                .background(if (isActive) Color(0x3D527BC0) else Color.Transparent)
-                                .border(
-                                    width = if (isActive) 0.7.dp else 0.dp,
-                                    color = if (isActive) Color(0x3B9CC0FA) else Color.Transparent,
-                                    shape = rowShape
-                                )
-                                .clickable {
-                                    app.store.selectedAnimWidgetType = key
-                                    WidgetUpdater.refreshAll(this@AnimTypePickerActivity)
-                                    finish()
-                                }
-                                .padding(horizontal = 12.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(
-                                    label,
-                                    fontSize = 14.sp,
-                                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
-                                    color = if (isActive) Color(0xFFF6F8FD) else Color(0xD9F2F4F7)
-                                )
-                                if (isActive) {
-                                    Icon(
-                                        Icons.Rounded.Check,
-                                        contentDescription = null,
-                                        tint = Color(0xFF9AC0FA),
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                }
-                            }
-                            Text(
-                                valueText,
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (isActive) Color(0xFFA9C6FA) else Color(0x8CE2E8F0)
-                            )
-                        }
+                    Text(
+                        label, Modifier.weight(1f), fontSize = 15.sp, lineHeight = 20.sp,
+                        fontWeight = if (on) FontWeight.SemiBold else FontWeight.Medium, color = if (on) c.accent else c.fg,
+                    )
+                    scales?.let { s ->
+                        Text(s.of(key)?.let(::times) ?: "Diferentes", fontSize = 13.5.sp, lineHeight = 18.sp, fontWeight = FontWeight.Medium, color = c.sub)
                     }
                 }
             }
