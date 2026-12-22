@@ -261,6 +261,11 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                     if not lab.until(lambda: len(here.state()["windows"]) > before, 20):
                         raise RuntimeError(f"{browser} did not open")
                     return time.sleep(2)
+                if browser.startswith("menu-"):
+                    here.start([f"/usr/local/bin/bench-{browser}"], browser, QT_QPA_PLATFORM="wayland", LD_LIBRARY_PATH="/usr/local/lib", QT_FORCE_STDERR_LOGGING="1", QT_DEBUG_PLUGINS="1", QT_ACCESSIBILITY="1", QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1")
+                    if not lab.until(lambda: len(here.state()["windows"]) > before, 40):
+                        raise RuntimeError(f"{browser} did not open")
+                    return time.sleep(1.5)
                 if browser.startswith("own:"):
                     mine = lab.own_program(browser[4:])
                     flags = [f"--class={browser[4:].lower()}", f"--user-data-dir={root / browser[4:]}", "--ozone-platform=wayland", "--no-first-run", "--no-sandbox", "--password-store=basic", "--test-type", "--no-proxy-server",
@@ -279,6 +284,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
 
             if not case.empty:
                 open_page("chrome", urls)
+            if case.windows:
                 for browser, p in case.windows:
                     open_page(browser, [page(p)], *{"chrome": ["--new-window"], "private": ["--incognito", "--new-window"]}.get(browser, []))
             time.sleep(1.2)
@@ -359,6 +365,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             went = (root / "route.txt").read_text().split() if (root / "route.txt").exists() else []
             result["by_hand"] = hands
             result["route"] = "slow" if "slow" in went else "quick" if went else "no model"
+            result["focus_seen"] = [[round((m["at"] - sent_at) * 1000), m["focus"], m["focused_window"]] for m in run.watch.moments]  # ms since the request, and which window lume-comp says is in front
             result["grade"] = getattr(run, "grade", None)  # of a drawing, one entry per criterion
             result["hud_alive"] = bool(hud) and any(b"lume-dive\0" in p.read_bytes() for p in pathlib.Path("/proc").glob("[0-9]*/cmdline"))
             # From each answer of the scripted model to the first click or key of it: what the checks before it take.
@@ -366,6 +373,8 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             answers = [float(l) for l in open(root / "answered.txt")] if (root / "answered.txt").exists() else []
             sent = [datetime.datetime.fromisoformat(e["ts"]).timestamp() for e in events if e["ev"] == "input.sent"]
             result["check_ms"] = [next((round((t - at) * 1000) for t in sent if at <= t < until), None) for at, until in zip(answers, [*answers[1:], 1e12])]
+            result["tree"] = getattr(run, "tree", None)
+            result["places"] = [[w["app_id"], w["x"], w["y"], w["width"], w["height"]] for w in here.state()["windows"]]
             result["programs"] = here.programs()
             result["clis"], result["outside_box"] = here.outsiders()
             result["reply"] = run.reply[:200]

@@ -215,7 +215,8 @@ class Watch:
     def look(self):
         now = {}
         with contextlib.suppress(OSError, LookupError, ValueError):
-            now["windows"] = {w["id"]: w for w in self.arena.state()["windows"]}
+            state = self.arena.state()
+            now["windows"], now["front"] = {w["id"]: w for w in state["windows"]}, state.get("focused_window", "-")
             for id, w in now["windows"].items():
                 self.windows.setdefault(id, w)
         with contextlib.suppress(OSError, ValueError):
@@ -229,7 +230,7 @@ class Watch:
             now = self.look()
             focused = next((w["title"] for w in now.get("windows", {}).values() if w["focused"]), None)
             full = sorted(id for id, w in now.get("windows", {}).items() if w["fullscreen"])
-            moment = {"focus": focused, "full": full, "windows": len(now.get("windows", {})), "tabs": len(now.get("tabs", {}))}
+            moment = {"focus": focused, "full": full, "windows": len(now.get("windows", {})), "tabs": len(now.get("tabs", {})), "focused_window": now.get("front")}
             if not self.moments or {k: v for k, v in self.moments[-1].items() if k != "at"} != moment:
                 self.moments.append({"at": time.time(), **moment})
             time.sleep(0.12)

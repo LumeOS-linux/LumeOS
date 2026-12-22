@@ -1,0 +1,104 @@
+"""A menu that the Dive opened holds the keyboard: can it still pick something in it? Asked for by who builds the Dive, not by a user.
+
+Two small programs (`menus/`), GTK and Qt, with a menu taller than their window: its entries fall inside the window, over the
+window behind it and over the bare desktop. Each says in ~/menu.log what was chosen. And a list of a page in Chromium.
+`same` puts the opening and the choice in one batch; `then` leaves a look between them.
+"""
+import re, subprocess, time
+
+import arena as lab
+from cases import Case, click, wants
+
+key = lambda k: {"type": "key_combo", "keys": k.split("+")}
+
+
+def entries(here, run):
+    """Once the menu is open: where its entries are in the accessibility tree, as `the way down to it` and its place."""
+    lab.until(lambda: any(e["ev"] == "turn.times" or e["ev"] == "turn.summary" for e in here.trace()) or run.ears.ended, 20)
+    time.sleep(0.5)
+    call = lambda *a: subprocess.run(["gdbus", "call", *a], env=here.env, capture_output=True, text=True, timeout=5).stdout
+    bus = re.search(r"'(unix:[^']+)'", call("--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus", "--method", "org.a11y.Bus.GetAddress"))[1]
+    ask = lambda who, path, method, *a: call("--address", bus, "--dest", who, "--object-path", path, "--method", method, *a)
+    kids = lambda who, path: re.findall(r"\('([^']+)', (?:objectpath )?'([^']+)'\)", ask(who, path, "org.a11y.atspi.Accessible.GetChildren"))
+    found, seen = [], 0
+    todo = [(who, path, ()) for who, path in kids("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root")]
+    started = time.time()
+    while todo and seen < 500 and time.time() - started < 25:
+        who, path, way = todo.pop(0)
+        seen += 1
+        role = (re.search(r"'(.*)'", ask(who, path, "org.a11y.atspi.Accessible.GetRoleName")) or ["", "?"])[1]
+        name = (re.search(r"<'(.*)'>", ask(who, path, "org.freedesktop.DBus.Properties.Get", "org.a11y.atspi.Accessible", "Name")) or ["", ""])[1]
+        if "menu" in role or "option" in role or "list item" in role or name in ("Dois", "Reload"):
+            state = ask(who, path, "org.a11y.atspi.Accessible.GetState")
+            bits = [int(n) for n in re.findall(r"\d+", state.replace("uint32", ""))] or [0]
+            box = re.findall(r"-?\d+", ask(who, path, "org.a11y.atspi.Component.GetExtents", "1"))
+            found.append(f"{' > '.join(way)} > {role} {name!r} {'showing' if bits[0] >> 25 & 1 else 'hidden'} {box[-4:]}")
+        todo += [(w, p, (*way, f"{role} {name[:20]!r}")) for w, p in kids(who, path)]
+    run.tree = {"entries": found[:40], "seen": seen}
+
+
+def chose(name):
+    def check(run):
+        log = lab.HOME / "menu.log"
+        got = [l.split(" ", 1)[1] for l in log.read_text().splitlines()] if log.exists() else []
+        run.grade = got
+        picked = [g for g in got if not g.startswith("(")]
+        return "" if picked == [name] else f"chose {picked or 'nothing'}, wanted {name}" + ("" if "(aberto)" in got or name == "Simples" else "; the menu never opened")
+    return check
+
+
+def menu(kind, name, want, turns, about, **more):
+    return {f"menu-{kind}-{name}": Case(chose(want), ["page.html?p=receita"], [{"act": t} for t in turns], scale=1.5, seconds=30, windows=[(f"menu-{kind}", "")], writes=("menu.log",), may={"stray"}, about=about, **more)}
+
+
+
+def reloaded(run):
+    return "" if run.web.of("load") else "the page was not loaded again"
+
+
+def picked(run):
+    got = [e["what"] for e in run.web.of("ok")]
+    return "" if got == ["Dois"] else f"chose {got or 'nothing'}"
+
+
+at = lambda x, y, **more: {"type": "click", "share": [x / 2000, y / 1250], **more}  # as seen in a picture 2000 wide
+RIGHT = at(700, 700, button="right")
+
+
+def source(run):
+    urls = [t["url"] for t in run.arena.tabs()]
+    return "" if len(urls) == 2 else f"tabs: {urls}"
+
+
+CASES = {}
+for kind in ("gtk", "qt"):
+    top = click("Lista")
+    CASES |= {
+        **menu(kind, "plain", "Simples", [[click("Simples")]], "one plain click in the same window, to compare"),
+        **menu(kind, "plain-then", "Simples", [[{"type": "hover", "name": "Lista"}], [click("Simples")]], "and in a second batch, after another step"),
+        **menu(kind, "look", "-", [[top]], "only opens it: to see where the entries are", hand=entries),
+        **menu(kind, "alone", "-", [[top]], "the same with nothing behind", empty=True),
+        **menu(kind, "same-in", "Dois", [[top, at(1230, 447)]], "both clicks in one batch"),
+        **menu(kind, "in", "Dois", [[top], [at(1230, 447)]], "1: a point on an entry that is inside the window"),
+        **menu(kind, "over", "Cinco", [[top], [at(1230, 582)]], "2: a point on an entry that is over the window behind"),
+        **menu(kind, "desk", "Cinco", [[top], [at(796, 522)]], "3: a point on an entry that is over the bare desktop", empty=True),
+        **menu(kind, "seen", "Rosa", [[top], [{"type": "click", "target": "a entrada pintada"}]], "4: an entry by what it looks like"),
+        **menu(kind, "listed", "Dois", [[top], [click("Dois")]], "5: an entry by its name in the list"),
+        **menu(kind, "keys", "Um", [[top], [key("Down"), key("Return")]], "6: the arrow and Enter"),
+        **menu(kind, "same-keys", "Um", [[top, key("Down"), key("Return")]], "7: the keys in the batch of the click that opened it"),
+        **menu(kind, "sub", "Dentro", [[top, {"type": "hover", "share": [1230 / 2000, 402 / 1250]}, {"type": "hover", "share": [1240 / 2000, 404 / 1250]}, at(1520, 402)]], "a menu in a menu, opened by resting on it, all in one batch"),
+        **menu(kind, "sub-keys", "Dentro", [[top, {"type": "hover", "share": [1230 / 2000, 402 / 1250]}, key("Right"), key("Return")]], "who has the keyboard when it opened by resting the mouse"),
+    }
+CASES |= {
+    "menu-page-look": Case(lambda run: "", ["page.html?p=receita"], [{"act": [RIGHT]}], scale=1.5, seconds=30, about="the menu of the right button in Chromium: to see where the entries are", hand=entries),
+    "menu-page-plain": Case(reloaded, ["page.html?p=receita"], [{"act": [{"type": "hover", "share": [.35, .56]}]}, {"act": [click("Reload")]}], scale=1.5, seconds=30, about="the same end with no menu: the button of the bar"),
+    "menu-page-in": Case(reloaded, ["page.html?p=receita"], [{"act": [RIGHT]}, {"act": [at(800, 818)]}], scale=1.5, seconds=30, about="1: a point on an entry inside the window"),
+    "menu-page-desk": Case(source, ["page.html?p=receita"], [{"act": [RIGHT]}, {"act": [at(850, 1162)]}], scale=1.5, seconds=30, may={"new-tab"}, about="3: a point on an entry that is over the bare desktop"),
+    "menu-page-listed": Case(reloaded, ["page.html?p=receita"], [{"act": [RIGHT]}, {"act": [click("Reload Ctrl+R")]}], scale=1.5, seconds=30, about="5: an entry by its name in the list"),
+    "menu-page-keys": Case(reloaded, ["page.html?p=receita"], [{"act": [RIGHT]}, {"act": [key("Down"), key("Return")]}], scale=1.5, seconds=30, about="6: the arrow and Enter"),
+    "menu-page-same-in": Case(reloaded, ["page.html?p=receita"], [{"act": [RIGHT, at(800, 818)]}], scale=1.5, seconds=30, about="both clicks in one batch"),
+    "menu-page-same-keys": Case(reloaded, ["page.html?p=receita"], [{"act": [RIGHT, key("Down"), key("Return")]}], scale=1.5, seconds=30, about="7: the keys in the batch of the click that opened it"),
+    "menu-page-list": Case(picked, ["select.html"], [{"act": [click("Fruta")]}, {"act": [click("Dois")]}], scale=1.5, seconds=30, about="a list of a page: open, look, choose by the name"),
+    "menu-page-list-same": Case(picked, ["select.html"], [{"act": [click("Fruta"), click("Dois")]}], scale=1.5, seconds=30, about="the same in one batch"),
+    "menu-page-list-keys": Case(picked, ["select.html"], [{"act": [click("Fruta")]}, {"act": [key("Down"), key("Return")]}], scale=1.5, seconds=30, about="and with the keys"),
+}

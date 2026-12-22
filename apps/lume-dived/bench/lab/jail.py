@@ -147,6 +147,8 @@ def command(out, brain=False, door=None, extra=(), seconds=120):
     cmd += ["--ro-bind", str(HERE), str(HERE), "--bind", str(out), "/run/bench"]
     for path in extra:
         cmd += ["--ro-bind", str(path), str(path)]
+    if OWNERS and (CACHE / "usr").exists():  # programs of the bench that have to be the system's own: a folder of root (see `menus/`)
+        cmd += ["--ro-bind", str(CACHE / "usr"), "/usr/local"]
     keep = ("PATH", "LANG", "LC_ALL", "HOME", "USER", "LOGNAME", "TERM")
     env = {k: os.environ[k] for k in keep if k in os.environ}
     env |= {"DIVE_BENCH_BOX": "1", "SHELL": "/bin/sh"}
