@@ -465,23 +465,34 @@ impl Buffer {
     }
 
     /// Whether [`Self::shape_until_scroll`] would find nothing to do: every
-    /// line that shows is laid out, and they fill the view or are all there
-    /// is. It looks at these lines only.
+    /// line that shows is laid out, they fill the view or are all there is,
+    /// and the scroll starts within the first of them. It looks at these
+    /// lines only.
     fn view_is_laid_out(&self) -> bool {
         if self.scroll.line >= self.lines.len() {
             return self.lines.is_empty();
         }
+        if self.scroll.vertical < 0.0 {
+            return false;
+        }
         let scroll_end = self.scroll.vertical + self.height_opt.unwrap_or(f32::INFINITY);
         let mut total_height = 0.0;
-        for line in &self.lines[self.scroll.line..] {
+        for (i, line) in self.lines[self.scroll.line..].iter().enumerate() {
             if total_height > scroll_end {
                 return true;
             }
             let (Some(_), Some(layout)) = (line.shape_opt(), line.layout_opt()) else {
                 return false;
             };
+            let mut layout_height = 0.0;
             for layout_line in layout {
-                total_height += layout_line.line_height_opt.unwrap_or(self.metrics.line_height);
+                let line_height = layout_line.line_height_opt.unwrap_or(self.metrics.line_height);
+                layout_height += line_height;
+                total_height += line_height;
+            }
+            // The first line became shorter, and is above the view now.
+            if i == 0 && layout_height <= self.scroll.vertical {
+                return false;
             }
         }
         total_height >= scroll_end || self.scroll.line == 0
@@ -1852,13 +1863,222 @@ mod tests {
         buffer
     }
 
-    #[test]
-    fn only_the_lines_in_view_stay_shaped_and_all_of_them_are() {
+    fn fonts() -> FontSystem {
         let font = include_bytes!("../../libcosmic/iced/graphics/fonts/FiraSans-Regular.ttf");
         let mut db = fontdb::Database::new();
         db.load_font_data(font.to_vec());
         db.set_sans_serif_family("Fira Sans");
-        let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        FontSystem::new_with_locale_and_db("en-US".into(), db)
+    }
+
+    /// [`Buffer::shape_until_scroll`] as it was before it looked at the lines
+    /// in view alone, and always going through with it.
+    fn shape_whole(b: &mut Buffer, font_system: &mut FontSystem, prune: bool) {
+        b.dirty |= DirtyFlags::SCROLL;
+        b.resolve_dirty();
+        let metrics = b.metrics;
+        if b.scroll.line >= b.lines.len() {
+            b.scroll.line = b.lines.len().saturating_sub(1);
+            b.scroll.vertical = 0.0;
+        }
+        loop {
+            while b.scroll.vertical < 0.0 {
+                if b.scroll.line > 0 {
+                    let line_i = b.scroll.line - 1;
+                    let layout = b.line_layout(font_system, line_i).unwrap();
+                    let height: f32 =
+                        layout.iter().map(|l| l.line_height_opt.unwrap_or(metrics.line_height)).sum();
+                    b.scroll.line = line_i;
+                    b.scroll.vertical += height;
+                } else {
+                    b.scroll.vertical = 0.0;
+                    break;
+                }
+            }
+            let scroll_start = b.scroll.vertical;
+            let scroll_end = scroll_start + b.height_opt.unwrap_or(f32::INFINITY);
+            if prune {
+                for line_i in 0..b.scroll.line {
+                    b.lines[line_i].reset_shaping();
+                }
+            }
+            let mut total_height = 0.0;
+            for line_i in b.scroll.line..b.lines.len() {
+                if total_height > scroll_end {
+                    if prune {
+                        b.lines[line_i].reset_shaping();
+                        continue;
+                    }
+                    break;
+                }
+                let mut layout_height = 0.0;
+                for layout_line in b.line_layout(font_system, line_i).unwrap() {
+                    let line_height = layout_line.line_height_opt.unwrap_or(metrics.line_height);
+                    layout_height += line_height;
+                    total_height += line_height;
+                }
+                if line_i == b.scroll.line && layout_height <= b.scroll.vertical {
+                    b.scroll.line += 1;
+                    b.scroll.vertical -= layout_height;
+                }
+            }
+            if total_height < scroll_end && b.scroll.line > 0 {
+                b.scroll.vertical -= scroll_end - total_height;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// All that shows: where each row is, and its glyphs.
+    fn shown(b: &Buffer) -> Vec<(usize, f32, f32, f32, Vec<(u16, usize, f32, f32)>)> {
+        b.layout_runs()
+            .map(|run| {
+                let glyphs = run.glyphs.iter().map(|g| (g.glyph_id, g.start, g.x, g.font_size)).collect();
+                (run.line_i, run.line_top, run.line_y, run.line_w, glyphs)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_first_line_made_shorter_than_the_scroll_leaves_no_blank_view() {
+        let mut fonts = fonts();
+        let long = "some words that wrap ".repeat(60);
+        for lines in [1, 2, 6, 50] {
+            let mut b = buffer(&mut fonts, lines);
+            b.set_size(Some(400.0), Some(240.0));
+            b.lines[0] = BufferLine::new(long.as_str(), LineEnding::Lf, AttrsList::new(&Attrs::new()), Shaping::Basic);
+            b.set_scroll(Scroll::new(0, 100.0, 0.0));
+            b.shape_until_scroll(&mut fonts, true);
+            assert_eq!(b.scroll(), Scroll::new(0, 100.0, 0.0));
+            let attrs = AttrsList::new(&Attrs::new());
+            b.lines[0].set_text("ola", LineEnding::Lf, attrs);
+            // As the highlighting does: nothing is left to lay out.
+            for line in 0..lines.min(15) {
+                b.line_layout(&mut fonts, line);
+            }
+            let mut whole = b.clone();
+            shape_whole(&mut whole, &mut fonts, true);
+            b.shape_until_scroll(&mut fonts, true);
+            assert_eq!(b.scroll(), whole.scroll(), "{lines}");
+            assert_eq!(shown(&b), shown(&whole), "{lines}");
+            assert!(!shown(&b).is_empty(), "{lines}");
+        }
+    }
+
+    #[test]
+    fn whatever_is_done_it_shows_as_going_over_every_line_did() {
+        use crate::{Action, Edit, Editor, Selection};
+        let mut fonts = fonts();
+        let long = "some words that wrap ".repeat(40);
+        let (mut blanks, mut skipped, steps) = (0, 0, 6000);
+        for prune in [true, false] {
+            let mut e = Editor::new(buffer(&mut fonts, 60));
+            let mut seed = 11_usize;
+            let mut random = |below: usize| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (seed >> 33) % below.max(1)
+            };
+            let mut undo = None;
+            for step in 0..steps {
+                let lines = e.with_buffer(|b| b.lines.len());
+                let scroll = e.with_buffer(Buffer::scroll);
+                // Where it matters: about the view as often as not.
+                let line = match random(3) {
+                    0 => random(lines),
+                    1 => scroll.line.min(lines - 1),
+                    _ => (scroll.line + random(12)).min(lines - 1),
+                };
+                let at = Cursor::new(line, 0);
+                e.start_change();
+                match random(16) {
+                    0 | 1 => drop(e.insert_at(at, &long, None)),
+                    2 => drop(e.insert_at(at, "a\nb\nc\n", None)),
+                    3 | 4 => {
+                        let end = e.with_buffer(|b| b.lines[line].text().len());
+                        e.delete_range(at, Cursor::new(line, end));
+                    }
+                    5 => e.delete_range(at, Cursor::new((line + random(20)).min(lines - 1), 0)),
+                    6 if lines < 30 => drop(e.insert_at(at, &"more\n".repeat(40), None)),
+                    6 => e.delete_range(at, Cursor::new(lines - 1, 0)),
+                    // The cursor stays where it was: nothing says it changed.
+                    7 | 8 => {
+                        if let Some(mut change) = undo.take().filter(|c: &crate::Change| !c.items.is_empty()) {
+                            change.reverse();
+                            e.finish_change();
+                            e.apply_change(&change);
+                            e.start_change();
+                        }
+                    }
+                    9 => {
+                        e.set_selection(Selection::None);
+                        e.set_cursor(at);
+                        let edits = [Action::Backspace, Action::Delete, Action::Enter, Action::Insert('x')];
+                        e.action(&mut fonts, edits[random(4)]);
+                    }
+                    10 => {
+                        let wrap = [Wrap::None, Wrap::Word, Wrap::WordOrGlyph][random(3)];
+                        e.with_buffer_mut(|b| b.set_wrap(wrap));
+                    }
+                    11 => {
+                        let (w, h) = (100 + random(900), 30 + random(500));
+                        e.with_buffer_mut(|b| b.set_size(Some(w as f32), Some(h as f32)));
+                    }
+                    12 => {
+                        let size = 8.0 + random(20) as f32;
+                        e.with_buffer_mut(|b| b.set_metrics(Metrics::new(size, size * 1.6)));
+                    }
+                    13 => {
+                        let to = Scroll::new(random(lines + 5), random(900) as f32 - 300.0, 0.0);
+                        e.with_buffer_mut(|b| b.set_scroll(to));
+                    }
+                    14 => e.action(&mut fonts, Action::Scroll { pixels: random(800) as f32 - 400.0 }),
+                    _ => {
+                        undo = None;
+                        let other = random(lines);
+                        e.with_buffer_mut(|b| b.lines.swap(line, other));
+                    }
+                }
+                match e.finish_change() {
+                    Some(change) if !change.items.is_empty() => undo = Some(change),
+                    _ => (),
+                }
+                let laid = random(3);
+                e.with_buffer_mut(|b| {
+                    // What highlights the text lays out what shows beforehand.
+                    if laid > 0 {
+                        for line in b.scroll().line..(b.scroll().line + 40).min(b.lines.len()) {
+                            b.line_layout(&mut fonts, line);
+                        }
+                    }
+                    let mut whole = b.clone();
+                    let idle = b.dirty.is_empty() && b.view_is_laid_out();
+                    skipped += usize::from(idle);
+                    if laid == 2 {
+                        let line = random(b.lines.len());
+                        whole.dirty |= DirtyFlags::SCROLL;
+                        whole.shaped = (0, 0, usize::MAX);
+                        whole.shape_until_cursor(&mut fonts, Cursor::new(line, 0), prune);
+                        b.shape_until_cursor(&mut fonts, Cursor::new(line, 0), prune);
+                    } else {
+                        shape_whole(&mut whole, &mut fonts, prune);
+                        b.shape_until_scroll(&mut fonts, prune);
+                    }
+                    assert_eq!(b.scroll(), whole.scroll(), "step {step}, prune {prune}");
+                    let runs = shown(b);
+                    assert_eq!(runs, shown(&whole), "step {step}, prune {prune}");
+                    blanks += usize::from(runs.is_empty());
+                });
+            }
+        }
+        // The way past was taken often enough to say something.
+        assert!(skipped > steps / 10, "{skipped}");
+        assert!(blanks < steps / 10, "{blanks}");
+    }
+
+    #[test]
+    fn only_the_lines_in_view_stay_shaped_and_all_of_them_are() {
+        let mut fonts = fonts();
         let mut b = buffer(&mut fonts, 1000);
         let steps: [fn(&mut Buffer, &mut FontSystem); 9] = [
             |b, _| b.set_scroll(Scroll::new(500, 0.0, 0.0)),
