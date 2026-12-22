@@ -103,9 +103,9 @@ impl Brake {
         let brake = Self { halt: Arc::clone(&shared.lock().await.halt), epoch };
         // The lease is for no window yet. Everything else goes by the windows of now.
         if matches!(action, Action::Lease) {
-            return brake.decide(&*shared.lock().await, action, &[]);
+            return brake.decide(&mut *shared.lock().await, action, &[]);
         }
-        let asked = Instant::now();
+        let mut asked = Instant::now();
         loop {
             let (comp, news) = {
                 let st = shared.lock().await;
@@ -131,12 +131,19 @@ impl Brake {
             }
             let windows = now.windows.len();
             update_wm_state(&mut st, now);
+            // Whether the user went to another window is known a moment later, and then this may go on or it is over.
+            if may_go(&st, epoch).is_ok() && st.doubts_the_front().is_some() {
+                drop(st);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                asked = Instant::now();
+                continue;
+            }
             let (took, misses) = (asked.elapsed(), st.misses);
             // The programs that would get a click or a key, `None` when nothing goes out anyway.
             let programs = may_go(&st, epoch).ok().and_then(|()| window_of(&st, action).ok()).map(|(_, programs)| programs);
             let decided = match &programs {
                 Some(programs) if !programs.is_empty() => None,
-                _ => Some(brake.decide(&st, action, &[])),
+                _ => Some(brake.decide(&mut st, action, &[])),
             };
             drop(st);
             trace::emit("windows.read", json!({ "us": took.as_micros() as u64, "windows": windows }));
@@ -146,15 +153,15 @@ impl Brake {
             // Their open files are read with the state free, and 3 refuses any other program. What is heard
             // meanwhile is newer than what was read.
             let looked = terminals::look_at(programs.unwrap_or_default(), brake.pulled()).await;
-            let st = shared.lock().await;
+            let mut st = shared.lock().await;
             if st.misses == misses {
-                return brake.decide(&st, action, &looked);
+                return brake.decide(&mut st, action, &looked);
             }
         }
     }
 
     /// The rules, on a state that stays locked. `looked` is what was seen of the programs that would get it.
-    fn decide(&self, st: &SharedState, action: &Action<'_>, looked: &[terminals::Looked]) -> Result<Admitted, String> {
+    fn decide(&self, st: &mut SharedState, action: &Action<'_>, looked: &[terminals::Looked]) -> Result<Admitted, String> {
         // 1 and 2: the Dive is on, it may act, nobody stopped the task, and Esc twice would be heard.
         may_go(st, self.epoch)?;
         // 3. The window and its program.
@@ -169,6 +176,13 @@ impl Brake {
         // and 5 say. A rule that has to read the screen reads it before `admit` and hands the
         // result in with the action; it must never let go of the lock in the middle.
         // 6. It goes out: `check` is asked again right before.
+        match action {
+            Action::Lease => {}
+            Action::Input { only, .. } => st.acts(Some(&only.id)),
+            Action::Element { on, .. } => st.acts(Some(on)),
+            Action::Window(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }) => st.acts(Some(id)),
+            Action::Window(_) | Action::Shortcut(_) | Action::Open => st.acts(None),
+        }
         Ok(Admitted { brake: self.clone(), ops })
     }
 
