@@ -2,7 +2,7 @@
 // opens dialog0 | dialog2000: a dialog of its own, after so many ms. opens link: a page in the browser. opens file: the box that chooses a file.
 // opens wizard: the next window takes the place of the first one, and Esc closes it. wizard-over400: the first one goes 400 ms
 // after the next is asked for. wizard-gap400: the first one goes, and the next comes 400 ms after.
-// opens window: a plain window of its own, by a button that says so. opens theirs: three stamps, and F9, of the user, opens a dialog with two of them.
+// opens window: a plain window of its own, by a button that says so. opens unsaid: the same window, by a button that says nothing of one. opens theirs: three stamps, and F9, of the user, opens a dialog with two of them.
 #include <gtk/gtk.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,7 +39,7 @@ static void chose(GtkDialog *d, int r, gpointer p) { (void)p; note(r == GTK_RESP
 static void opens(GtkButton *b, gpointer win) {
   pressed(b, NULL);
   if (!strncmp(what, "dialog", 6)) { int ms = atoi(what + 6); if (ms) g_timeout_add(ms, dialog, win); else dialog(win); }
-  else if (!strcmp(what, "window")) plain(NULL);
+  else if (!strcmp(what, "window") || !strcmp(what, "unsaid")) plain(NULL);
   else if (!strcmp(what, "wizard")) wizard(win);
   else if (!strncmp(what, "wizard-over", 11)) { wizard(NULL); g_timeout_add(atoi(what + 11), gone, win); }
   else if (!strncmp(what, "wizard-gap", 10)) { gone(win); g_timeout_add(atoi(what + 10), wizard, NULL); }
