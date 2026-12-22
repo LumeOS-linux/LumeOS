@@ -4108,6 +4108,14 @@ pub(crate) mod tests {
     /// Asks the fast tier for something while another window comes in front at each of the first `changes` answers
     /// of the model. Gives back how the turn ended, how often the model was asked and what was sent.
     async fn interrupted(name: &str, plans: &[&str], changes: usize) -> (bool, String, usize, usize) {
+        let shows = (0..changes).map(|change| alone(&(change + 2).to_string(), "firefox", PLACE)).collect();
+        let (ok, summary, asked, to) = interrupted_by(name, plans, shows).await;
+        (ok, summary, asked, to.len())
+    }
+
+    /// The same, with what is on the screen from each answer on. The last one of what it gives back is where the
+    /// input went.
+    async fn interrupted_by(name: &str, plans: &[&str], shows: Vec<WmState>) -> (bool, String, usize, Vec<Value>) {
         let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(alone("1", "firefox", PLACE))]);
         let shared = acting(&sock);
         let answers: String = plans
@@ -4143,11 +4151,11 @@ pub(crate) mod tests {
         let moves = tokio::spawn({
             let (sock, asked) = (sock.clone(), asked.clone());
             async move {
-                for change in 1..=changes {
-                    while asked() < change {
+                for (at, show) in shows.into_iter().enumerate() {
+                    while asked() <= at {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
-                    after_inputs(&sock, 0, alone(&(change + 1).to_string(), "firefox", PLACE));
+                    after_inputs(&sock, 0, show);
                 }
             }
         });
@@ -4176,7 +4184,7 @@ pub(crate) mod tests {
             }
         }
         let (ok, summary) = ended.expect("the turn ends");
-        (ok, summary, asked(), inputs(&seen))
+        (ok, summary, asked(), targets(&seen))
     }
 
     const PRESSES: &str = r#"{"say":"Pronto, fechei.","ops":[{"type":"key","key":"Return"}],"continue_loop":false}"#;
@@ -4209,6 +4217,117 @@ pub(crate) mod tests {
         let reply = dispatch_request(ClientRequest::McpSteps { steps, reason: None, coord_space: None }, &acting(&sock)).await;
         assert!(!reply.ok && reply.error.as_deref().is_some_and(|err| err.contains("blocklist")), "{reply:?}");
         assert_eq!(inputs(&seen), 0);
+    }
+
+    /// A window that floats over `behind`. While its title bar is dragged lume-comp 25 does not list it, and nothing
+    /// has the focus; where it is let go it has another id.
+    fn dragged(behind: &str) -> [WmState; 3] {
+        let back = window(behind, "firefox", PLACE, false);
+        let with = |id: &str, rect| WmState {
+            windows: vec![WmWindow { floating: true, ..window(id, "gimp", rect, true) }, back.clone()],
+            focused_window: Some(id.into()),
+            ..WmState::default()
+        };
+        let out = WmState { windows: vec![back.clone()], ..WmState::default() };
+        [with("held", (100, 100, 200, 200)), out, with("dropped", (500, 300, 200, 200))]
+    }
+
+    fn at_200(space: &str) -> ClientRequest {
+        let click = json!({ "type": "click", "x": 200, "y": 200 });
+        ClientRequest::McpSteps { steps: vec![click], reason: None, coord_space: Some(space.into()) }
+    }
+
+    fn a_picture() {
+        crate::capture::PICTURE.set(Some(CapturedFrame {
+            mime_type: "image/jpeg".into(),
+            base64: "x".into(),
+            width: 800,
+            height: 600,
+            logical_width: 800,
+            logical_height: 600,
+            ..CapturedFrame::default()
+        }));
+    }
+
+    fn a_look() -> ClientRequest {
+        ClientRequest::McpSee { window_id: None, max_dim: None }
+    }
+
+    #[tokio::test]
+    async fn a_window_dragged_away_in_the_middle_gets_nothing_more() {
+        let [held, out, _] = dragged("behind");
+        // between the aim and the input
+        let (sock, seen) = fake_comp_showing("drag-aimed", "ok", vec![Some(out.clone())]);
+        let click = [DiveInputOp::PointerClick { x: Some(200.0), y: Some(200.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
+        for ops in [&click[..], &key()[..]] {
+            let said = dispatch_to(&acting(&sock), ops, &Pinned::at(&held.windows[0])).await;
+            assert_eq!((said.is_err(), inputs(&seen)), (true, 0), "{said:?}");
+        }
+        // between two steps of one batch
+        let (sock, seen) = fake_comp_showing("drag-steps", "ok", vec![Some(held)]);
+        after_inputs(&sock, 1, out);
+        let steps = vec![
+            json!({ "type": "click", "x": 200, "y": 200 }),
+            json!({ "type": "type_text", "text": "oi", "submit": true }),
+        ];
+        let request = ClientRequest::McpSteps { steps, reason: None, coord_space: Some("global".into()) };
+        let reply = dispatch_request(request, &acting(&sock)).await;
+        assert!(!reply.ok && targets(&seen) == ["held"], "{reply:?} {:?}", targets(&seen));
+    }
+
+    #[tokio::test]
+    async fn a_window_that_came_back_with_another_id_gets_the_key_after_a_look() {
+        let [held, out, dropped] = dragged("behind");
+        let (sock, seen) = fake_comp_showing("drag-back", "ok", vec![Some(out.clone())]);
+        let shared = acting(&sock);
+        shared.lock().await.looked = Some("held".into());
+        let press = || {
+            let steps = vec![json!({ "type": "key", "key": "Return" })];
+            dispatch_request(ClientRequest::McpSteps { steps, reason: None, coord_space: None }, &shared)
+        };
+        assert!(!press().await.ok);
+        after_inputs(&sock, 0, dropped.clone());
+        assert_eq!((press().await.error.as_deref(), inputs(&seen)), (Some(LOOK_AGAIN), 0));
+        assert!(press().await.ok);
+        assert_eq!(targets(&seen), ["dropped"]);
+        // the fast tier looks again by itself
+        let ended = interrupted_by("drag-fast", &[PRESSES], vec![held, out, dropped]).await;
+        assert_eq!((ended.0, ended.3), (true, vec![json!("dropped")]), "{}, asked {}", ended.1, ended.2);
+    }
+
+    #[tokio::test]
+    async fn a_point_of_a_picture_from_before_the_drag_is_not_for_the_window_behind() {
+        let [held, out, dropped] = dragged("behind");
+        for (name, now) in [("out", out), ("dropped", dropped)] {
+            let (sock, seen) = fake_comp_showing(&format!("drag-before-{name}"), "ok", vec![Some(held.clone())]);
+            let shared = acting(&sock);
+            shared.lock().await.wm_state = held.clone();
+            a_picture();
+            assert!(dispatch_request(a_look(), &shared).await.ok);
+            after_inputs(&sock, 0, now);
+            let reply = dispatch_request(at_200("capture"), &shared).await;
+            assert_eq!((reply.ok, inputs(&seen)), (false, 0), "{name}: {reply:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_point_of_a_picture_from_the_middle_of_the_drag_is_not_for_the_window_behind() {
+        // The picture shows the dragged window at the point, and the list of windows only the one behind it.
+        for (name, behind) in [("still", "grabbed"), ("over", "behind")] {
+            let [_, out, dropped] = dragged(behind);
+            let (sock, seen) = fake_comp_showing(&format!("drag-middle-{name}"), "ok", vec![Some(out.clone())]);
+            let shared = acting(&sock);
+            shared.lock().await.wm_state = out;
+            a_picture();
+            assert!(dispatch_request(a_look(), &shared).await.ok);
+            if name == "over" {
+                after_inputs(&sock, 0, dropped);
+            }
+            // while the button is down lume-comp turns the click down (`pointer_grabbed`)
+            let reply = dispatch_request(at_200("capture"), &shared).await;
+            let to = targets(&seen);
+            assert!(!reply.ok && to.iter().all(|to| to == "grabbed"), "{name}: {to:?} {reply:?}");
+        }
     }
 
     #[tokio::test]
