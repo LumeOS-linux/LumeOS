@@ -54,15 +54,17 @@ pub const UNKNOWN_PROGRAM: &str = "Dive cannot tell which program this window be
 /// Whether an `app_id`, an X11 class or a program name is a terminal's. A terminal runs whatever is
 /// typed or pasted into it, so this list is fixed: no setting, old or new, takes a name off it.
 pub fn is_terminal(name: &str) -> bool {
-    const PARTS: [&str; 35] = [
-        "terminal", "terminator", "terminology", "termite", "xterm", "wezterm", "lxterm", "mlterm", "roxterm", "lilyterm",
+    const PARTS: [&str; 39] = [
+        "terminal", "terminator", "terminology", "terminix", "termit", "termius", "electerm", "windterm", "xterm",
+        "wezterm", "lxterm", "mlterm", "roxterm", "lilyterm",
         "extraterm", "waveterm", "cool-retro-term", "ddterm", "domterm", "stterm", "stjerm", "evilvte", "zutty", "putty",
         "asbru", "lume-term", "lumeos.term", "cosmic-term", "cosmicterm", "ghostty", "kitty", "alacritty", "konsole",
         "ptyxis", "rxvt", "tilix", "yakuake", "dev.warp", "gnome.console",
     ];
     // Too short, or too common, to look for inside other names.
-    const WORDS: [&str; 17] = [
-        "foot", "footclient", "kgx", "rio", "tabby", "hyper", "blackbox", "contour", "havoc", "sakura", "guake", "tilda",
+    const WORDS: [&str; 20] = [
+        "foot", "footclient", "pterm", "wterm", "kterm", "kgx", "rio", "tabby", "hyper", "blackbox", "contour", "havoc",
+        "sakura", "guake", "tilda",
         "aterm", "eterm", "vte", "xst", "urxvt",
     ];
     let name = name.to_lowercase();
@@ -117,6 +119,7 @@ mod tests {
             "org.gnome.Ptyxis", "org.gnome.Console", "kgx", "XTerm", "URxvt", "st-256color", "Tilix", "xfce4-terminal",
             "com.system76.CosmicTerm", "dev.warp.Warp", "warp-terminal", "com.raggesilver.BlackBox",
             "terminator", "st", "zutty", "stjerm", "putty", "asbru-cm", "cool-retro-term", "xdg-terminal-exec", "terminal",
+            "pterm", "wterm", "kterm", "termit", "com.gexperts.Terminix", "termius-app", "electerm", "WindTerm",
         ] {
             assert!(is_terminal(name), "{name}");
         }
