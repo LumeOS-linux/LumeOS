@@ -175,7 +175,7 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Vec<DiveInputOp>, 
     let nothing = Ok(Vec::new());
     match action {
         Action::Input { ops, only } => {
-            if first_point(ops).is_some() && only.came_up_since(&st.wm_state) {
+            if first_point(ops).is_some() && only.outdated(st) {
                 return Err(PICTURE_OLD.into());
             }
             // Before the reasons of the window that is there now, which may name its app.

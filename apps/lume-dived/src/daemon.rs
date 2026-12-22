@@ -116,6 +116,8 @@ pub(crate) struct SharedState {
     /// Input went out by that picture, so nobody was dragging a window as it was sent. A window that comes up
     /// from here on was not in it because it is new, see [`Pinned::seen`].
     pub(crate) look_confirmed: bool,
+    /// A window that the picture did not know of was there since, even if it is gone by now.
+    pub(crate) look_outdated: bool,
     /// The user already read why another engine answers.
     pub(crate) engine_notice_given: bool,
     /// Prompts so far, and the one that asked to only look, while it runs.
@@ -177,6 +179,12 @@ pub(crate) struct SharedState {
 }
 
 impl SharedState {
+    /// The windows of the picture a model gets, `None` when they are not known.
+    fn set_look(&mut self, windows: Option<Arc<WmState>>) {
+        self.last_look = windows;
+        (self.look_confirmed, self.look_outdated) = (false, false);
+    }
+
     pub(crate) fn new(config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
         let status = DiveStatus {
             phase: DivePhase::Idle,
@@ -201,6 +209,7 @@ impl SharedState {
             last_capture: None,
             last_look: None,
             look_confirmed: false,
+            look_outdated: false,
             engine_notice_given: false,
             turns: 0,
             only_looks: None,
@@ -466,6 +475,12 @@ fn bind_socket(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
+/// Whether `now` has a window that `then` did not know of: the one that was dragged as the picture was taken, back
+/// with the same id or another, wherever it was let go.
+fn came_up(then: &WmState, now: &WmState) -> bool {
+    now.windows.iter().any(|w| !then.windows.iter().any(|known| known.id == w.id))
+}
+
 pub(crate) fn update_wm_state(st: &mut SharedState, wm: WmState) {
     st.status.compositor_connected = true;
     st.status.active_window_title = wm
@@ -474,6 +489,10 @@ pub(crate) fn update_wm_state(st: &mut SharedState, wm: WmState) {
         .and_then(|fid| wm.windows.iter().find(|w| w.id == fid))
         .or_else(|| wm.windows.iter().find(|w| w.focused))
         .map(|w| w.title.clone());
+    // One that was dragged as the picture was taken may be let go and closed before the click.
+    if st.last_look.as_ref().is_some_and(|look| came_up(look, &wm)) {
+        st.look_outdated = true;
+    }
     st.wm_state = wm;
     st.windows_news += 1;
 }
@@ -501,7 +520,8 @@ fn spawn_compositor_watcher(shared: Arc<Mutex<SharedState>>) {
                     on_lease_aborted(&mut st, lease_id, reason);
                     trace::emit("lease.aborted", json!({ "reason": reason_str, "lease_id": lease_id }));
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                // What was missed may have had a window that the last picture did not know of.
+                Err(broadcast::error::RecvError::Lagged(_)) => shared.lock().await.look_outdated = true,
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -1013,7 +1033,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                         if window_id.is_none() || window_id == front {
                             st.looked = front;
                         }
-                        (st.last_look, st.look_confirmed) = (frame.windows.clone(), false);
+                        st.set_look(frame.windows.clone());
                         st.last_capture = Some(LastCaptureBounds {
                             image_w: f64::from(frame.width),
                             image_h: f64::from(frame.height),
@@ -2025,7 +2045,7 @@ async fn run_claude_skydive_loop(
         let frame = match frame_res {
             Ok(f) => {
                 let mut st = shared.lock().await;
-                (st.last_look, st.look_confirmed) = (f.windows.clone(), false);
+                st.set_look(f.windows.clone());
                 st.last_capture = Some(LastCaptureBounds {
                     image_w: f64::from(f.width),
                     image_h: f64::from(f.height),
@@ -2527,11 +2547,9 @@ pub(crate) struct Pinned {
 }
 
 impl Pinned {
-    /// Whether there is a window that the picture did not know of: the one that was dragged as it was taken, back
-    /// with the same id or another, wherever it was let go.
-    pub(crate) fn came_up_since(&self, wm: &WmState) -> bool {
-        let Some(seen) = &self.seen else { return false };
-        wm.windows.iter().any(|w| !seen.windows.iter().any(|then| then.id == w.id))
+    /// Whether the picture this point comes from is of other windows than the ones since.
+    pub(crate) fn outdated(&self, st: &SharedState) -> bool {
+        self.seen.as_ref().is_some_and(|seen| st.look_outdated || came_up(seen, &st.wm_state))
     }
 
     pub(crate) fn at(w: &lume_wm::WmWindow) -> Self {
@@ -4368,6 +4386,28 @@ pub(crate) mod tests {
         let [_, out, _] = dragged("grabbed");
         let (reply, to) = look_then_click("drag-middle-still", out.clone(), out).await;
         assert!(!reply.ok && to == ["grabbed"], "{reply:?} {to:?}");
+    }
+
+    #[tokio::test]
+    async fn a_window_let_go_and_closed_before_the_click_leaves_the_picture_outdated() {
+        let [_, out, dropped] = dragged("behind");
+        let mut renamed = out.clone();
+        (renamed.windows[0].title, renamed.windows[0].focused, renamed.focused_window) = ("0:07".into(), true, Some("behind".into()));
+        // what lume-comp told between the picture and the click, which finds the same windows as the picture
+        for (name, told, held) in [("closed", dropped, true), ("title", renamed, false)] {
+            let (sock, seen) = fake_comp_showing(&format!("drag-told-{name}"), "ok", vec![Some(out.clone())]);
+            let shared = acting(&sock);
+            a_picture();
+            assert!(dispatch_request(a_look(), &shared).await.ok);
+            for state in [told, out.clone()] {
+                update_wm_state(&mut *shared.lock().await, state);
+            }
+            let reply = dispatch_request(at_200("capture"), &shared).await;
+            assert_eq!((reply.error.as_deref(), inputs(&seen)), (held.then_some(PICTURE_OLD), usize::from(!held)), "{name}");
+            // another picture is of now
+            assert!(dispatch_request(a_look(), &shared).await.ok);
+            assert!(dispatch_request(at_200("capture"), &shared).await.ok, "{name}");
+        }
     }
 
     #[tokio::test]
