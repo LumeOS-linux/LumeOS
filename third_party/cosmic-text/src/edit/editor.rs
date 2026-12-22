@@ -357,6 +357,18 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
                 AttrsList::new(&line.attrs_list().get_span(cursor.index.saturating_sub(1)))
             });
 
+            // A new line ends as those around it do: a text of CRLF lines
+            // stays one, whoever types or pastes into it.
+            let crlf = line.ending() == LineEnding::CrLf
+                || after.ending() == LineEnding::CrLf
+                || (cursor.line > 0
+                    && buffer.lines[cursor.line - 1].ending() == LineEnding::CrLf);
+            let native = |ending| match ending {
+                LineEnding::Lf if crlf => LineEnding::CrLf,
+                other => other,
+            };
+            let line: &mut BufferLine = &mut buffer.lines[cursor.line];
+
             // Append the inserted text, line by line
             let mut lines: Vec<_> = LineIter::new(data).collect();
             // Ensure there is always an ending line with no line ending
@@ -373,7 +385,7 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
                 core::mem::swap(&mut these_attrs, &mut final_attrs);
                 line.append(&BufferLine::new(
                     data_line,
-                    ending,
+                    native(ending),
                     these_attrs,
                     Shaping::Advanced,
                 ));
@@ -384,7 +396,7 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
                 remaining_split_len -= data_line.len() + ending.as_str().len();
                 let mut tmp = BufferLine::new(
                     data_line,
-                    ending,
+                    native(ending),
                     final_attrs.split_off(remaining_split_len),
                     Shaping::Advanced,
                 );
@@ -401,7 +413,7 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
                 remaining_split_len -= data_line.len() + ending.as_str().len();
                 let tmp = BufferLine::new(
                     data_line,
-                    ending,
+                    native(ending),
                     final_attrs.split_off(remaining_split_len),
                     Shaping::Advanced,
                 );

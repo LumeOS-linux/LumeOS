@@ -350,6 +350,11 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
         self.theme
     }
 
+    /// The name of the language the text is highlighted as.
+    pub fn syntax_name(&self) -> &str {
+        &self.syntax.name
+    }
+
     /// Number of highlighted lines held, those since edited or removed and
     /// not yet let go of included.
     pub fn syntax_cache_len(&self) -> usize {

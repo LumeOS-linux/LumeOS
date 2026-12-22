@@ -30,7 +30,9 @@ pub fn editor_text(editor: &ViEditor<'static, 'static>) -> String {
             text.push_str(line.ending().as_str());
         }
         if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
+            // The implicit last one ends as the first line does.
+            let crlf = buffer.lines[0].ending() == LineEnding::CrLf;
+            text.push_str(if crlf { "\r\n" } else { "\n" });
         }
         text
     })
