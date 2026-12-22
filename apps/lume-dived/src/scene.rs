@@ -643,6 +643,8 @@ impl SceneClient {
     /// Tells toolkits that an accessibility client is present. Session-scoped: it is never
     /// written to disk and disappears at logout.
     pub async fn enable_session_accessibility() -> Result<(), String> {
+        #[cfg(test)]
+        tests::A11Y_ASKED.with(|asked| asked.set(asked.get() + 1));
         crate::session::reach("accessibility bus")?;
         let session = zbus::Connection::session().await.map_err(|e| e.to_string())?;
         session
@@ -1736,6 +1738,11 @@ pub fn scene_event(scene: &Scene, trigger: &str) -> Value {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// How often the apps of the session were to be asked to describe their windows.
+        pub(crate) static A11Y_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     thread_local! {
         /// What the text field of a test shows when it is read, `None` for a field that does not answer. While
