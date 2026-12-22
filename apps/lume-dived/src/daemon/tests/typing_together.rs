@@ -556,3 +556,28 @@ async fn a_refusal_that_comes_after_the_answer_takes_it_back() {
     let stop = async |shared: &Arc<Mutex<SharedState>>| assert!(dispatch_request(ClientRequest::Stop, shared).await.ok);
     assert_eq!(reads_last("later-stop", AfterEnter::Later(None), stop).await, (vec![sent], 1));
 }
+
+#[tokio::test]
+async fn a_field_that_turns_a_text_into_a_tag_did_not_send_it() {
+    let plan = |text: &str| line_of(json!({ "ops": [{ "type": "type_text", "text": text, "submit": true }] }));
+    for (i, (prompt, text)) in [("põe urgente nas etiquetas", "urgente"), ("manda o relatório pra ana", "ana@loja.test")].into_iter().enumerate() {
+        let typing = Typing::into_an(App { after: AfterEnter::Leaves, ..SLOW }, &format!("tag-field-{i}"));
+        let name = format!("tag-{i}");
+        let claude = FakeCli::saying(&name, &format!("while read -r l; do {}done", plan(text)));
+        let mut events = {
+            let mut st = typing.shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        picture_taken(&typing.shared).await;
+        assert!(start_prompt_turn(&typing.shared, prompt.into(), None, None).await.ok);
+        assert_eq!(finished(&mut events).await, (true, "Digitei o texto e apertei Enter. O campo aceitou o texto.".to_string()), "{prompt}");
+        FIELD.set(None);
+        WORDS.set(None);
+        describe_screen(None);
+    }
+}
+
+fn line_of(plan: Value) -> String {
+    format!("cat <<'END'\n{}\nEND\n", json!({ "type": "result", "result": plan.to_string() }))
+}

@@ -3467,6 +3467,19 @@ enum Effect {
     Unseen,
 }
 
+/// Whether the user spoke of telling somebody something. Only then "enviei" is the word for a text that a field took:
+/// one with tags takes a name the same way.
+fn asks_to_send(prompt: &str) -> bool {
+    const TELLS: &[&str] = &["mand", "envi", "respond", "dig", "diz", "fal", "avis", "pergunt", "post", "coment", "public", "cont", "send", "repl", "tell", "say", "answer", "ask"];
+    crate::router::normalize_pt(prompt).split(' ').any(|word| TELLS.iter().any(|begins| word.starts_with(begins)))
+}
+
+/// An e-mail address, which goes into the field for whom a message is for.
+fn is_an_address(text: &str) -> bool {
+    let text = text.trim();
+    !text.contains(char::is_whitespace) && text.split_once('@').is_some_and(|(who, site)| !who.is_empty() && site.contains('.'))
+}
+
 /// Whether the screen answered to `steps`. Only what `run_steps` observed counts, never what the
 /// model said it would do.
 fn effect_of(steps: &[Step], report: &Report, before: &Scene, expect: Option<&str>, prompt: &str) -> Effect {
@@ -3484,7 +3497,8 @@ fn effect_of(steps: &[Step], report: &Report, before: &Scene, expect: Option<&st
     let title = after.map(|s| s.title.as_str()).filter(|t| !t.trim().is_empty());
     let seen = if changed == proof::GIVEN {
         // The text is not in the list of the screen, so what was expected there says nothing against it.
-        Some("O campo ficou vazio depois do Enter.".into())
+        let message = steps.iter().any(|step| matches!(step, Step::Type { text, submit: true, .. } if !is_an_address(text)));
+        Some(if message && asks_to_send(prompt) { "O campo ficou vazio depois do Enter." } else { "O campo aceitou o texto." }.into())
     } else if changed == proof::GIVEN_AND_TOLD {
         None
     } else if changed.starts_with("the page changed") {
@@ -3989,7 +4003,8 @@ async fn run_plan(
             let nowhere = report.saw.get(i).is_some_and(|saw| saw.nowhere) && line.starts_with("typed ");
             astray |= nowhere;
             let sent = i + 1 == report.done.len() && line.starts_with("typed the text and pressed Enter") && report.changed.as_deref() == Some(proof::GIVEN);
-            log.done.push(match (nowhere, sent) {
+            let message = matches!(&steps[steps_behind(i, &steps)], Step::Type { text, .. } if asks_to_send(prompt) && !is_an_address(text));
+            log.done.push(match (nowhere, sent && message) {
                 (true, _) => format!("mandei o texto, mas {NOWHERE}"),
                 (_, true) => "enviei o texto".into(),
                 _ => told(line, read, prompt),
@@ -4139,8 +4154,15 @@ fn page_of(title: &str) -> String {
         "librewolf", "opera", "zen browser",
     ];
     let title = [" - ", " — ", " – "].iter().find_map(|dash| title.rsplit_once(dash).filter(|(_, app)| crate::actions::is_browser(app))).map_or(title, |(page, _)| page);
-    let words = title.split_whitespace().filter(|word| word.chars().any(char::is_alphabetic));
-    let page = words.collect::<Vec<_>>().join(" ").to_lowercase();
+    let digit = |c: char| c.is_ascii_digit();
+    // "10h31", and not "h2o"
+    let clock = |word: &str| word.starts_with(digit) && word.split('h').all(|part| part.chars().all(digit));
+    let words = |keep: &dyn Fn(&str) -> bool| title.split_whitespace().filter(|word| !clock(word) || word.chars().all(digit)).filter(|word| keep(word)).collect::<Vec<_>>().join(" ").to_lowercase();
+    let mut page = words(&|word| word.chars().any(char::is_alphabetic));
+    if page.is_empty() {
+        // A page may be called "2048". A counter and a clock have signs around their numbers.
+        page = words(&|word| word.chars().all(digit));
+    }
     if NONE.iter().chain(BROWSERS).any(|name| *name == page) { String::new() } else { page }
 }
 
@@ -13985,6 +14007,27 @@ sys.stdin.read()
             for (name, open, alone, states) in unseen {
                 assert_eq!(comes(name, open, alone, states).await.0, None, "{name}");
             }
+        }
+
+        #[test]
+        fn what_a_title_names() {
+            for (title, page) in [
+                ("Loja - Google Chrome", "loja"), ("2048 - Google Chrome", "2048"), ("(3) Correio — Mozilla Firefox", "correio"), ("Ponto 10h31 - Chromium", "ponto"),
+                ("10:31:07 - Chromium", ""), ("10h31 - Chromium", ""), ("(3) - Chromium", ""), ("Mozilla Firefox", ""), ("Untitled - Chromium", ""), ("Top 10 - Chromium", "top"),
+            ] {
+                assert_eq!(page_of(title), page, "{title}");
+            }
+        }
+
+        #[test]
+        fn a_text_is_said_to_be_sent_only_where_the_user_spoke_of_sending() {
+            for prompt in ["manda bom dia pro João", "responde que sim", "diga que já vou", "avisa a Ana", "send hi to Ana"] {
+                assert!(asks_to_send(prompt), "{prompt}");
+            }
+            for prompt in ["põe a Ana no campo Para", "coloca a etiqueta urgente", "busca tênis"] {
+                assert!(!asks_to_send(prompt), "{prompt}");
+            }
+            assert!(is_an_address("ana@loja.com.br") && !is_an_address("oi @ana") && !is_an_address("fala com ana@loja.com") && !is_an_address("@ana"));
         }
 
         #[test]
