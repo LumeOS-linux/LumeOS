@@ -6454,6 +6454,21 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_dive_turned_off_right_after_esc_twice_was_stopped_by_esc() {
+        let (sock, _) = fake_comp("esc-then-off", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("esc-then-off").bin);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        let id = turn_that_waits(&shared).await;
+        {
+            let mut st = shared.lock().await;
+            aborted(&mut st, id, DiveAbortReason::DoubleEscape);
+            st.allow(DiveMode::Act, false);
+        }
+        assert_eq!(finished(&mut events).await, (false, ESCAPED.to_string()));
+    }
+
+    #[tokio::test]
     async fn on_a_locked_screen_the_user_reads_that_it_is_locked() {
         for (n, said) in ["abre o firefox", "minimiza a janela", "rola pra baixo"].into_iter().enumerate() {
             let (sock, seen) = fake_comp_showing(&format!("locked{n}"), "refused: session locked", vec![Some(focused_on("firefox"))]);
