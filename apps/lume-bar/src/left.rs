@@ -33,7 +33,7 @@ impl Topbar {
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| "LumeOS".to_string());
 
-        let system_chip_box = container(svg(crate::glyphs::lume_mark(look.fg)).width(15).height(15))
+        let system_chip_box = container(crate::glyphs::lume_mark(look.fg))
             .id(Seg::SystemMenu.id())
             .height(PILL_H)
             .padding([0, 7])

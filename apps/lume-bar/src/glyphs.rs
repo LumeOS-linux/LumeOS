@@ -2,7 +2,11 @@
 //! ControlCenterGlyph), as SVG built for the state and the ink color, so
 //! they stay crisp at any scale.
 
-use cosmic::iced::Color;
+use std::sync::OnceLock;
+
+use cosmic::iced::core::widget::Tree;
+use cosmic::iced::core::{self, Layout, Widget, layout, mouse, renderer};
+use cosmic::iced::{Color, Length, Rectangle, Size};
 use cosmic::widget::svg;
 
 fn hex(c: Color) -> String {
@@ -188,8 +192,8 @@ pub fn search(ink: Color) -> svg::Handle {
     handle(body, 15.0, 15.0)
 }
 
-/// LumeOS minimalist monochrome system emblem for the top-left bar slot
-/// (Lume Spark optical 4-point star, 15x15).
+/// The Lume Spark (a 4-point star, 15x15): the lead of an outside activity,
+/// in the island and its pill. The system chip has [`lume_mark`].
 pub fn lume_logo(ink: Color) -> svg::Handle {
     let c = hex(ink);
     let a = ink.a;
@@ -202,15 +206,99 @@ pub fn lume_logo(ink: Color) -> svg::Handle {
     svg::Handle::from_memory(doc.into_bytes())
 }
 
-/// Lume's mark as a glyph, for the bar's system chip (15x15): the L of two
-/// capsules and the spark, solid. Its edges fall on whole pixels at scale 1.6.
-pub fn lume_mark(ink: Color) -> svg::Handle {
-    let c = hex(ink);
-    let a = ink.a;
-    let body = format!(
-        r#"<path d="M3.4375 1.25 A1.5625 1.5625 0 0 1 5 2.8125 V10.625 H10.9375 A1.5625 1.5625 0 0 1 10.9375 13.75 H3.4375 A1.5625 1.5625 0 0 1 1.875 12.1875 V2.8125 A1.5625 1.5625 0 0 1 3.4375 1.25 Z M10.3125 0.8125 C10.725 3.04 11.96 4.275 14.1875 4.6875 C11.96 5.1 10.725 6.335 10.3125 8.5625 C9.9 6.335 8.665 5.1 6.4375 4.6875 C8.665 4.275 9.9 3.04 10.3125 0.8125 Z" fill="{c}" fill-opacity="{a:.3}"/>"#
-    );
-    handle(body, 15.0, 15.0)
+/// The mark's side, in logical pixels.
+const MARK: f32 = 15.0;
+/// The largest side drawn on its own grid, in pixels: scale 4 and over.
+const MARK_MAX: usize = 64;
+
+/// Lume's mark as a glyph, `n` pixels square: the L of two capsules and the
+/// spark, solid. Its straight edges are on whole pixels and the spark's tips
+/// in the middle of one, whatever `n` is; the design is the one of 24 (scale 1.6).
+fn mark_svg(n: usize) -> String {
+    let side = n as f32;
+    let s = side / 24.0;
+    let (left, top) = ((3.0 * s).round(), (2.0 * s).round());
+    let (right, bottom) = ((20.0 * s).round(), side - top);
+    let thick = (5.0 * s).round().max(1.0);
+    let r = thick / 2.0;
+    let middle = |v: f32| (v * s - 0.5).round() + 0.5;
+    let (x, y) = (middle(16.5), middle(7.5));
+    // The spark's reach, and its curves' control points.
+    let (tip, near, far) = (6.2 * s, 0.66 * s, 2.636 * s);
+    format!(
+        concat!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{n}" height="{n}" viewBox="0 0 {n} {n}"><path fill="#fff" d=""##,
+            "M{left} {stem_top} A{r} {r} 0 0 1 {stem_right} {stem_top} V{foot_top} H{foot_end} ",
+            "A{r} {r} 0 0 1 {foot_end} {bottom} H{turn} A{r} {r} 0 0 1 {left} {low} Z ",
+            "M{x} {up} C{xn} {yf} {xf} {yn} {east} {y} C{xf} {ys} {xn} {yl} {x} {down} ",
+            r##"C{xw} {yl} {xl} {ys} {west} {y} C{xl} {yn} {xw} {yf} {x} {up} Z"/></svg>"##,
+        ),
+        n = n, left = left, r = r, bottom = bottom, x = x, y = y,
+        stem_top = top + r, stem_right = left + thick,
+        foot_top = bottom - thick, foot_end = right - r, turn = left + r, low = bottom - r,
+        up = y - tip, down = y + tip, east = x + tip, west = x - tip,
+        xn = x + near, xw = x - near, xf = x + far, xl = x - far,
+        yn = y - near, ys = y + near, yf = y - far, yl = y + far,
+    )
+}
+
+/// The mark's side at `scale`, in whole pixels, as the renderer rounds it.
+fn mark_side(scale: f32) -> usize {
+    ((MARK * scale).round() as usize).clamp(8, MARK_MAX)
+}
+
+/// One handle a side, made once: at most [`MARK_MAX`] of them, and no colour
+/// in any, so a fading ink draws the same one.
+fn mark_handle(n: usize) -> svg::Handle {
+    static MARKS: [OnceLock<svg::Handle>; MARK_MAX + 1] = [const { OnceLock::new() }; MARK_MAX + 1];
+    MARKS[n].get_or_init(|| svg::Handle::from_memory(mark_svg(n).into_bytes())).clone()
+}
+
+/// Lume's mark in `ink`, for the bar's system chip (15x15), sharp at the
+/// scale it is drawn at.
+pub struct LumeMark {
+    ink: Color,
+}
+
+pub fn lume_mark(ink: Color) -> LumeMark {
+    LumeMark { ink }
+}
+
+impl LumeMark {
+    /// What is drawn at `scale`. The tint drops the ink's alpha: it is the opacity.
+    fn art(&self, scale: f32) -> core::svg::Svg {
+        core::svg::Svg::new(mark_handle(mark_side(scale))).color(self.ink).opacity(self.ink.a)
+    }
+}
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for LumeMark {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(MARK), Length::Fixed(MARK))
+    }
+
+    fn layout(&mut self, _: &mut Tree, _: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::atomic(limits, MARK, MARK)
+    }
+
+    fn draw(
+        &self,
+        _: &Tree,
+        renderer: &mut cosmic::Renderer,
+        _: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        _: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        core::svg::Renderer::draw_svg(renderer, self.art(style.scale_factor as f32), bounds, bounds);
+    }
+}
+
+impl<'a, M: 'a> From<LumeMark> for cosmic::Element<'a, M> {
+    fn from(mark: LumeMark) -> Self {
+        cosmic::Element::new(mark)
+    }
 }
 
 /// LumeOS sparkles glyph for the calm Dynamic Island idle state (12x12).
@@ -317,5 +405,83 @@ mod bubble_arrow_tests {
         assert!(left.contains("L0 6 Z"), "its tip at the left: {left}");
         let (_, _, right) = bubble_arrow_svg(Toward::Right, 12.0, 6.0, fill, edge);
         assert!(right.contains("L6 6 Z"), "its tip at the right: {right}");
+    }
+}
+
+#[cfg(test)]
+mod lume_mark_tests {
+    use super::*;
+    use resvg::{tiny_skia, usvg};
+
+    const SCALES: [f32; 5] = [1.0, 1.25, 1.5, 1.6, 2.0];
+
+    /// The coverage of each pixel at `n`, as the renderer rasterizes it.
+    fn raster(n: usize) -> Vec<Vec<u8>> {
+        let tree = usvg::Tree::from_data(mark_svg(n).as_bytes(), &usvg::Options::default()).expect("a valid SVG");
+        assert_eq!((tree.size().width(), tree.size().height()), (n as f32, n as f32));
+        let mut map = tiny_skia::Pixmap::new(n as u32, n as u32).unwrap();
+        resvg::render(&tree, tiny_skia::Transform::identity(), &mut map.as_mut());
+        map.data().chunks(4 * n).map(|row| row.chunks(4).map(|px| px[3]).collect()).collect()
+    }
+
+    #[test]
+    fn its_sides_are_the_ones_the_renderer_draws() {
+        assert_eq!(SCALES.map(mark_side), [15, 19, 23, 24, 30]);
+        assert_eq!((mark_side(0.0), mark_side(f32::NAN), mark_side(99.0)), (8, 8, MARK_MAX));
+    }
+
+    /// Across the stem and across the foot, every pixel is all ink or none.
+    #[test]
+    fn its_straight_edges_are_sharp_at_every_scale() {
+        for n in SCALES.map(mark_side) {
+            let px = raster(n);
+            let s = n as f32 / 24.0;
+            // Below the spark and above the foot; left of the spark's tips.
+            let stem = &px[(15.0 * s) as usize];
+            assert!(stem.iter().all(|a| matches!(a, 0 | 255)), "{n}: a blurred stem {stem:?}");
+            let foot: Vec<u8> = px.iter().map(|row| row[(14.0 * s) as usize]).skip(n * 5 / 8).collect();
+            assert!(foot.iter().all(|a| matches!(a, 0 | 255)), "{n}: a blurred foot {foot:?}");
+            let thick = (5.0 * s).round() as usize;
+            let full = |line: &[u8]| line.iter().filter(|a| **a == 255).count();
+            assert_eq!((full(stem), full(&foot)), (thick, thick), "{n}: both capsules as thick");
+        }
+    }
+
+    /// Nothing is cut at the sides, and it stands in the middle.
+    #[test]
+    fn it_keeps_a_margin_and_the_middle_at_every_scale() {
+        for n in SCALES.map(mark_side) {
+            let px = raster(n);
+            // The spark's tips may fade into the outer pixel, never fill it.
+            let rim = (0..n).flat_map(|i| [px[0][i], px[n - 1][i], px[i][0], px[i][n - 1]]).max().unwrap();
+            assert!(rim < 64, "{n}: ink of {rim} at the side");
+            let left = (3.0 * n as f32 / 24.0).round() as usize;
+            let stem: Vec<usize> = (0..n).filter(|y| px[*y][left + 1] > 127).collect();
+            assert_eq!(stem[0], n - 1 - stem[stem.len() - 1], "{n}: as far from the top as from the bottom");
+        }
+    }
+
+    /// The design approved at 1.6: the L in pixels 3..8 by 2..22, its foot to 20 from 17.
+    #[test]
+    fn it_is_the_approved_one_at_1_6() {
+        let svg = mark_svg(24);
+        assert!(svg.contains("M3 4.5 A2.5 2.5 0 0 1 8 4.5 V17 H17.5 A2.5 2.5 0 0 1 17.5 22 H5.5"), "{svg}");
+        assert!(svg.contains("M16.5 1.3"), "{svg}");
+    }
+
+    #[test]
+    fn it_takes_the_ink_with_its_alpha_and_one_handle_a_side() {
+        let white = Color::WHITE;
+        let ink = Color::from_rgb8(0x1D, 0x1D, 0x1F);
+        let faded = Color { a: 0.86, ..ink };
+        for c in [white, ink, faded] {
+            let art = lume_mark(c).art(1.6);
+            assert_eq!((art.color, art.opacity), (Some(c), c.a));
+            assert!(art.snap, "on whole pixels");
+        }
+        let id = |c, scale| lume_mark(c).art(scale).handle.id();
+        assert_eq!(id(white, 1.6), id(faded, 1.6), "a fade draws the same svg");
+        assert_ne!(id(ink, 1.6), id(ink, 1.5));
+        assert_eq!(id(ink, 9.0), id(ink, 99.0), "no more of them than MARK_MAX");
     }
 }
