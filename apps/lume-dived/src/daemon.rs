@@ -8100,7 +8100,7 @@ pub(crate) mod tests {
                 .iter()
                 .map(|r| {
                     let op = &r["ops"][0];
-                    let what = op["text"].as_str().or(op["keys"][0].as_str()).unwrap_or(if op["op"] == "pointer_click" { "click" } else { "moves" });
+                    let what = op["text"].as_str().or(op["keys"][0].as_str()).unwrap_or(if op["type"] == "pointer_click" { "click" } else { "moves" });
                     format!("{what} {}", r["target_window_id"].as_str().unwrap())
                 })
                 .collect();
