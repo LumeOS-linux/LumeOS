@@ -37,10 +37,13 @@ fi
 
 unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY HYPRLAND_INSTANCE_SIGNATURE AT_SPI_BUS_ADDRESS \
     LUME_COMP_SOCKET LUME_DIVE_SOCK XAUTHORITY SWAYSOCK I3SOCK XDG_SESSION_ID XDG_SEAT XDG_VTNR \
-    SSH_AUTH_SOCK SSH_AGENT_PID PULSE_SERVER PULSE_RUNTIME_PATH PULSE_COOKIE PULSE_CLIENTCONFIG \
-    PULSE_SINK PULSE_SOURCE PIPEWIRE_REMOTE PIPEWIRE_RUNTIME_DIR PIPEWIRE_CORE PIPEWIRE_NODE ||
+    SSH_AUTH_SOCK SSH_AGENT_PID PULSE_RUNTIME_PATH PULSE_COOKIE PULSE_CLIENTCONFIG PULSE_SINK \
+    PULSE_SOURCE PIPEWIRE_RUNTIME_DIR PIPEWIRE_CORE PIPEWIRE_NODE ||
     fail "the environment could not be cleaned"
-# Unset, these would be looked for in the default place; this one leads nowhere.
+# Unset, these would be looked for in the default place, that of the whole system included, and
+# PulseAudio would even be started; this one leads nowhere.
+export PIPEWIRE_REMOTE=/dev/null/no-session-in-tests
+export PULSE_SERVER=unix:/dev/null/no-session-in-tests
 export LUME_COMP_SOCK=/dev/null/no-session-in-tests
 export DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null/no-session-in-tests
 export DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS

@@ -14,13 +14,15 @@ fn a_test_does_not_get_the_session() {
     assert_eq!(detect_compositor(), CompositorKind::Unknown);
     assert!(LumeCompBackend::new().snapshot_blocking().is_err());
     let gone = ["WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "SWAYSOCK", "XDG_SESSION_ID", "SSH_AUTH_SOCK"];
-    let gone = gone.into_iter().chain(["PULSE_SERVER", "PIPEWIRE_REMOTE"]);
     let folders = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"];
-    for name in gone.chain(folders) {
+    for name in gone.into_iter().chain(folders) {
         assert_eq!(std::env::var_os(name), None, "{name}: {hint}");
     }
     for bus in ["DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS"] {
         assert!(std::env::var(bus).unwrap_or_default().starts_with("unix:path=/dev/null/"), "{bus}: {hint}");
+    }
+    for (sound, nowhere) in [("PIPEWIRE_REMOTE", "/dev/null/"), ("PULSE_SERVER", "unix:/dev/null/")] {
+        assert!(std::env::var(sound).unwrap_or_default().starts_with(nowhere), "{sound}: {hint}");
     }
     for folder in ["XDG_RUNTIME_DIR", "HOME"] {
         let path = std::path::PathBuf::from(std::env::var_os(folder).unwrap());
