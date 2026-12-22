@@ -247,8 +247,8 @@ impl VeilPaint {
 pub struct Veil {
     paint: VeilPaint,
     on_ground: bool,
-    /// Where it is not: the parts of the popups' material ([`parts`]).
-    holes: Vec<Rectangle>,
+    /// Where it is not: the panels of the cards of the popups' material.
+    holes: Vec<PartCard>,
 }
 
 impl Veil {
@@ -257,9 +257,10 @@ impl Veil {
         Self { paint, on_ground, holes: Vec::new() }
     }
 
-    /// Not drawn over `holes`: the cards lume-comp gives its popups' glass.
-    /// The surface is then cleared with nothing, not with the ground.
-    pub fn holes(mut self, holes: Vec<Rectangle>) -> Self {
+    /// Not drawn over `holes`: the cards lume-comp gives its popups' glass,
+    /// their corners rounded as they are ([`fill_around`]). The surface is
+    /// then cleared with nothing, not with the ground.
+    pub fn holes(mut self, holes: Vec<PartCard>) -> Self {
         self.holes = holes;
         self
     }
@@ -321,9 +322,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Veil {
         _viewport: &Rectangle,
     ) {
         for (strip, color) in self.strips(layout.bounds(), style.scale_factor as f32) {
-            for bounds in cut(strip, &self.holes) {
-                renderer.fill_quad(renderer::Quad { bounds, ..Default::default() }, Background::Color(color));
-            }
+            fill_around(renderer, strip, color, &self.holes);
         }
     }
 }
@@ -343,41 +342,263 @@ impl From<Veil> for Element<'_, Message> {
 // (`set_material_region`, `lume_launchpad/part`) and the Launchpad's own
 // glass, 1/16, to the rest. What the Launchpad draws under them would cover
 // that glass: the veils are not drawn there, and the grid not under them.
+//
+// The glass is the card's panel exactly ([`PartCard`]): lume-comp draws the
+// popups' glass where the part's region holds the panel, in the shape the
+// panel has (its rounded corners, to the pixel), and the Launchpad's own glass
+// wherever else in the region it has none. The region is in whole logical
+// pixels, which at a fractional scale are not whole physical ones: the card is
+// put where the panel's straight edges are whole pixels of both
+// ([`snap_card`]), so that they are the region's, and only along the rounded
+// corners does the region hold a little more than the panel
+// ([`material_region`]). The veils and the grid keep to the panel itself, its
+// corners rounded as it is ([`fill_around`], [`Uncovered`]).
 
-/// How tall the steps are where a card's corners round.
-const PART_STEP: f32 = 2.0;
+/// A card of the popups' material, as lume-comp sees it: its panel, the card
+/// one physical pixel in from its edge (`lume_ui::frame::FrameGeometry`'s
+/// `inner`, inside the frame's line), with the panel's corners.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PartCard {
+    pub panel: Rectangle,
+    pub radius: f32,
+}
 
-/// The card `card` with corners of `radius` as whole-pixel rectangles, none of
-/// them outside it, none over another: steps of [`PART_STEP`] through the
-/// corners, one rectangle between. What is left of the card at its corners is
-/// in the Launchpad's own glass, under its own veil.
-pub fn parts(card: Rectangle, radius: f32) -> Vec<Rectangle> {
-    let (x0, y0) = (card.x.ceil(), card.y.ceil());
-    let (x1, y1) = ((card.x + card.width).floor(), (card.y + card.height).floor());
-    if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
-        return Vec::new();
+impl PartCard {
+    /// The panel of the card drawn at `card` with corners of `radius`, at
+    /// `scale`: where `lume_ui::frame` draws it.
+    pub fn of(card: Rectangle, radius: f32, scale: f32) -> Self {
+        let g = lume_ui::frame::FrameGeometry::new(card, radius, scale, false);
+        PartCard { panel: g.inner, radius: g.inner_radius }
     }
-    let r = radius.clamp(0.0, (x1 - x0).min(y1 - y0) / 2.0);
-    let band = r.ceil();
-    let mut top = Vec::new();
-    let mut bottom = Vec::new();
-    let mut y = 0.0;
-    while y < band {
-        let h = PART_STEP.min(band - y);
-        // The band's outer edge is where the corner is narrowest.
-        let dy = (r - y).max(0.0);
-        let dx = (r - (r * r - dy * dy).max(0.0).sqrt()).ceil();
-        if x1 - x0 - 2.0 * dx >= 1.0 {
-            top.push(Rectangle::new(Point::new(x0 + dx, y0 + y), Size::new(x1 - x0 - 2.0 * dx, h)));
-            bottom.push(Rectangle::new(Point::new(x0 + dx, y1 - y - h), Size::new(x1 - x0 - 2.0 * dx, h)));
+
+    /// The panel's corners, each the square its arc is in, with the arc's
+    /// centre: top left, top right, bottom right, bottom left.
+    fn corners(&self) -> [(Rectangle, Point); 4] {
+        let Rectangle { x, y, width, height } = self.panel;
+        let r = self.radius.clamp(0.0, width.min(height) / 2.0);
+        let (x1, y1) = (x + width, y + height);
+        let square = |x: f32, y: f32| Rectangle::new(Point::new(x, y), Size::new(r, r));
+        [
+            (square(x, y), Point::new(x + r, y + r)),
+            (square(x1 - r, y), Point::new(x1 - r, y + r)),
+            (square(x1 - r, y1 - r), Point::new(x1 - r, y1 - r)),
+            (square(x, y1 - r), Point::new(x + r, y1 - r)),
+        ]
+    }
+
+    /// How far in from the panel's side its edge is at `depth` from its top
+    /// (or bottom): 0 past the corners.
+    fn inset(&self, depth: f32) -> f32 {
+        let r = self.radius.clamp(0.0, self.panel.width.min(self.panel.height) / 2.0);
+        if depth >= r {
+            return 0.0;
         }
-        y += h;
+        let dy = r - depth.max(0.0);
+        r - (r * r - dy * dy).max(0.0).sqrt()
     }
-    let middle = Rectangle::new(Point::new(x0, y0 + band), Size::new(x1 - x0, (y1 - y0 - 2.0 * band).max(0.0)));
-    top.into_iter()
-        .chain((middle.height > 0.0).then_some(middle))
-        .chain(bottom.into_iter().rev())
-        .collect()
+}
+
+/// The physical pixel lume-comp draws the logical `v` on at `scale` (it
+/// rounds a half away from zero), the card being on whole pixels of both.
+fn on_pixel(v: f32, scale: f32) -> f32 {
+    (f64::from(v) * f64::from(scale)).round() as f32
+}
+
+/// The fewest logical pixels that are a whole number of physical ones at
+/// `scale` (2 at 1.5, 4 at 1.25): where a straight edge of the region is that
+/// of the panel. 1 if none is near (the edges are then off by less than a
+/// pixel).
+fn grid_step(scale: f32) -> f32 {
+    (1..=12)
+        .map(|n| n as f32)
+        .find(|n| (n * scale - (n * scale).round()).abs() < 1e-3)
+        .unwrap_or(1.0)
+}
+
+/// `card` moved and sized by less than [`grid_step`] so that its panel
+/// ([`PartCard::of`]) has its edges on whole logical pixels that are whole
+/// physical pixels at `scale`: those lume-comp has the region's on.
+pub fn snap_card(card: Rectangle, scale: f32) -> Rectangle {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let (step, px) = (grid_step(scale), 1.0 / scale);
+    let snap = |v: f32| (v / step).round() * step;
+    let (x0, y0) = (snap(card.x + px), snap(card.y + px));
+    let x1 = snap(card.x + card.width - px).max(x0 + step);
+    let y1 = snap(card.y + card.height - px).max(y0 + step);
+    Rectangle::new(Point::new(x0 - px, y0 - px), Size::new(x1 - x0 + 2.0 * px, y1 - y0 + 2.0 * px))
+}
+
+/// The part of the surface made of the popups' material: the panels of
+/// `cards`, in whole logical pixels, at `scale`. Their straight edges are the
+/// panels' (with [`snap_card`]); along a rounded corner a row holds every
+/// physical pixel the panel touches in it, and a little of what is beside it,
+/// which lume-comp leaves to the Launchpad's own glass. None of the steps of a
+/// region inside the panel: there the card was on the Launchpad's glass, under
+/// its veil (the steps at the menu's corners, R-F70 VM).
+pub fn material_region(cards: &[PartCard], scale: f32) -> Vec<Rectangle> {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let mut region = Vec::new();
+    for card in cards {
+        let p = card.panel;
+        let (x0, y0) = (p.x.round(), p.y.round());
+        let (x1, y1) = ((p.x + p.width).round(), (p.y + p.height).round());
+        if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
+            continue;
+        }
+        let r = card.radius.clamp(0.0, (x1 - x0).min(y1 - y0) / 2.0);
+        let band = r.ceil();
+        // Row `k` from the top or the bottom, as wide as the panel is where
+        // it is widest in the physical rows lume-comp draws it on.
+        let row = |k: f32, from_top: bool| -> (f32, f32) {
+            // How deep into the panel the physical rows of logical row `k`
+            // go: it is widest there.
+            let depth = if from_top {
+                on_pixel(y0 + k + 1.0, scale) - on_pixel(y0, scale)
+            } else {
+                on_pixel(y1, scale) - on_pixel(y1 - k - 1.0, scale)
+            } / scale;
+            let inset = card.inset(depth);
+            // The first and the last physical pixel the panel touches there,
+            // and the logical pixels lume-comp draws from and to around them.
+            let first = ((x0 + inset) * scale + 1e-3).floor();
+            let last = ((x1 - inset) * scale - 1e-3).ceil();
+            let mut from = (x0 + inset).floor();
+            while from > x0 && on_pixel(from, scale) > first {
+                from -= 1.0;
+            }
+            let mut to = (x1 - inset).ceil();
+            while to < x1 && on_pixel(to, scale) < last {
+                to += 1.0;
+            }
+            (from, to)
+        };
+        let mut top: Vec<Rectangle> = Vec::new();
+        let mut bottom: Vec<Rectangle> = Vec::new();
+        for k in 0..band as usize {
+            let k = k as f32;
+            for (from_top, rows) in [(true, &mut top), (false, &mut bottom)] {
+                let (l, r) = row(k, from_top);
+                let y = if from_top { y0 + k } else { y1 - k - 1.0 };
+                // Rows as wide as the one before go with it.
+                match rows.last_mut() {
+                    Some(last) if last.x == l && last.width == r - l => {
+                        if from_top {
+                            last.height += 1.0;
+                        } else {
+                            last.y = y;
+                            last.height += 1.0;
+                        }
+                    }
+                    _ => rows.push(Rectangle::new(Point::new(l, y), Size::new(r - l, 1.0))),
+                }
+            }
+        }
+        let middle = Rectangle::new(Point::new(x0, y0 + band), Size::new(x1 - x0, (y1 - y0 - 2.0 * band).max(0.0)));
+        region.extend(top);
+        if middle.height > 0.0 {
+            region.push(middle);
+        }
+        region.extend(bottom.into_iter().rev());
+    }
+    region
+}
+
+/// Fills `area` with `color` but for the panels of `cards`, their corners
+/// rounded as they are drawn: the veils around the cards of the popups'
+/// material. A corner is a ring whose inside is the panel's arc, so that its
+/// edge is smoothed as the panel's is, the other way round.
+pub fn fill_around(renderer: &mut cosmic::Renderer, area: Rectangle, color: Color, cards: &[PartCard]) {
+    let panels: Vec<Rectangle> = cards.iter().map(|card| card.panel).collect();
+    for bounds in cut(area, &panels) {
+        renderer.fill_quad(renderer::Quad { bounds, ..Default::default() }, Background::Color(color));
+    }
+    for (i, card) in cards.iter().enumerate() {
+        // Not over another card's panel either (a menu over the folder).
+        let others: Vec<Rectangle> = panels.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, p)| *p).collect();
+        for (square, centre) in card.corners() {
+            let Some(clip) = square.intersection(&area).filter(|c| c.width > 0.0 && c.height > 0.0) else {
+                continue;
+            };
+            let r = square.width;
+            // Wide enough to reach the corner of the square from the arc.
+            let outer = 2.0 * r;
+            for clip in cut(clip, &others) {
+                renderer.with_layer(clip, |renderer| {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle::new(
+                                Point::new(centre.x - outer, centre.y - outer),
+                                Size::new(2.0 * outer, 2.0 * outer),
+                            ),
+                            border: Border { radius: outer.into(), width: outer - r, color },
+                            shadow: Shadow::default(),
+                            snap: false,
+                        },
+                        Background::Color(Color::TRANSPARENT),
+                    );
+                });
+            }
+        }
+    }
+}
+
+/// `viewport` but for the panels of `cards`, at `scale`: rectangles next to
+/// each other. Around a rounded corner, rows of physical pixels that the
+/// panel does not touch.
+pub fn around(viewport: Rectangle, cards: &[PartCard], scale: f32) -> Vec<Rectangle> {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let px = 1.0 / scale;
+    let panels: Vec<Rectangle> = cards.iter().map(|card| card.panel).collect();
+    let mut pieces = cut(viewport, &panels);
+    for (k, card) in cards.iter().enumerate() {
+        // Not over another card's panel either (a menu over the folder).
+        let others: Vec<Rectangle> = panels.iter().enumerate().filter(|(j, _)| *j != k).map(|(_, p)| *p).collect();
+        let p = card.panel;
+        let r = card.radius.clamp(0.0, p.width.min(p.height) / 2.0);
+        let rows = (r * scale).ceil() as usize;
+        for (i, (square, _)) in card.corners().into_iter().enumerate() {
+            let (left, top) = (i == 0 || i == 3, i < 2);
+            let mut last: Option<Rectangle> = None;
+            let put = |piece: Option<Rectangle>, pieces: &mut Vec<Rectangle>| {
+                if let Some(piece) = piece.and_then(|piece| piece.intersection(&viewport)) {
+                    pieces.extend(cut(piece, &others));
+                }
+            };
+            for j in 0..rows {
+                // Physical row `j` from the panel's top (or bottom), and how
+                // far in the panel's edge is where it is widest in it.
+                let (from, to) = (j as f32 * px, ((j + 1) as f32 * px).min(r));
+                let inset = card.inset(to);
+                let y = if top { square.y + from } else { square.y + square.height - to };
+                let x = if left {
+                    let end = ((square.x + inset) * scale + 1e-3).floor() / scale;
+                    (end > square.x).then_some((square.x, end - square.x))
+                } else {
+                    let start = ((square.x + square.width - inset) * scale - 1e-3).ceil() / scale;
+                    let end = square.x + square.width;
+                    (start < end).then_some((start, end - start))
+                };
+                let piece = x.map(|(x, w)| Rectangle::new(Point::new(x, y), Size::new(w, to - from)));
+                // Rows as wide as the one before go with it.
+                let merged = match (last.as_mut(), piece) {
+                    (Some(prev), Some(piece)) if prev.x == piece.x && prev.width == piece.width => {
+                        if !top {
+                            prev.y = piece.y;
+                        }
+                        prev.height += piece.height;
+                        true
+                    }
+                    _ => false,
+                };
+                if !merged {
+                    put(last.take(), &mut pieces);
+                    last = piece;
+                }
+            }
+            put(last, &mut pieces);
+        }
+    }
+    pieces
 }
 
 /// `rect` but for `holes`: rectangles next to each other, none over a hole.
@@ -410,16 +631,17 @@ pub fn cut(rect: Rectangle, holes: &[Rectangle]) -> Vec<Rectangle> {
     pieces
 }
 
-/// `content`, not drawn over the cards of `cards` (whole, corners and all):
-/// what is under a card of the popups' material does not show through it.
+/// `content`, not drawn over the panels of `cards`, their corners rounded as
+/// they are ([`around`]): what is under a card of the popups' material does
+/// not show through it, and what is beside its rounded corner still shows.
 /// With no card it is `content` itself, at no cost.
 pub struct Uncovered<'a> {
     content: Element<'a, Message>,
-    cards: Vec<Rectangle>,
+    cards: Vec<PartCard>,
 }
 
 impl<'a> Uncovered<'a> {
-    pub fn new(content: impl Into<Element<'a, Message>>, cards: Vec<Rectangle>) -> Self {
+    pub fn new(content: impl Into<Element<'a, Message>>, cards: Vec<PartCard>) -> Self {
         Self { content: content.into(), cards }
     }
 }
@@ -502,7 +724,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Uncovered<'_> {
             self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
             return;
         }
-        for piece in cut(*viewport, &self.cards) {
+        for piece in around(*viewport, &self.cards, style.scale_factor as f32) {
             renderer.with_layer(piece, |renderer| {
                 self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, &piece);
             });
@@ -803,8 +1025,8 @@ pub struct FolderStage<'a> {
     motion: Rc<FolderMotion>,
     card: Rectangle,
     paint: StagePaint,
-    /// Where its veil is not ([`parts`]).
-    holes: Vec<Rectangle>,
+    /// Where its veil is not: the panels of the cards of the popups' material.
+    holes: Vec<PartCard>,
 }
 
 impl<'a> FolderStage<'a> {
@@ -818,8 +1040,9 @@ impl<'a> FolderStage<'a> {
         Self { content: content.into(), motion, card, paint, holes: Vec::new() }
     }
 
-    /// Its veil not drawn over `holes`: the cards of the popups' material.
-    pub fn holes(mut self, holes: Vec<Rectangle>) -> Self {
+    /// Its veil not drawn over `holes`: the cards of the popups' material,
+    /// their corners rounded as they are ([`fill_around`]).
+    pub fn holes(mut self, holes: Vec<PartCard>) -> Self {
         self.holes = holes;
         self
     }
@@ -971,9 +1194,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for FolderStage<'_> {
         let t = frame.progress;
         let now = frame.now();
         let StagePaint { veil, tile, card, card_radius, glass } = self.paint;
-        for bounds in cut(layout.bounds(), &self.holes) {
-            renderer.fill_quad(renderer::Quad { bounds, ..Default::default() }, Background::Color(veil.scale_alpha(t)));
-        }
+        fill_around(renderer, layout.bounds(), veil.scale_alpha(t), &self.holes);
         let lerp = |a: f32, b: f32| a + (b - a) * t;
         let cursor = if self.motion.is_leaving() { mouse::Cursor::Unavailable } else { cursor };
         faded(renderer, opacity, |renderer| {
@@ -1186,55 +1407,177 @@ mod tests {
         rects.iter().filter(|r| r.x <= p.x && p.x < r.x + r.width && r.y <= p.y && p.y < r.y + r.height).count()
     }
 
-    /// A card's part is whole pixels inside it, none twice, and all of it but
-    /// a pixel or two at the corners: lume-comp's popups' glass under the
-    /// card, and nothing of it outside.
+    /// Whether the physical pixel `(px, py)` at `scale` holds any of the panel
+    /// of `card` (its rounded corners as drawn), and whether it is all panel.
+    fn touched(card: &PartCard, scale: f32, px: i32, py: i32) -> (bool, bool) {
+        let (mut any, mut all) = (false, true);
+        for i in 0..8 {
+            for j in 0..8 {
+                let p = Point::new(
+                    (px as f32 + (i as f32 + 0.5) / 8.0) / scale,
+                    (py as f32 + (j as f32 + 0.5) / 8.0) / scale,
+                );
+                let inside = depth_in(card.panel, card.radius, p) > 0.0;
+                any |= inside;
+                all &= inside;
+            }
+        }
+        (any, all)
+    }
+
+    /// How far, in physical pixels at `scale`, the middle of `(px, py)` is
+    /// out of the panel of `card`.
+    fn out_of(card: &PartCard, scale: f32, px: i32, py: i32) -> f32 {
+        let p = Point::new((px as f32 + 0.5) / scale, (py as f32 + 0.5) / scale);
+        -depth_in(card.panel, card.radius, p) * scale
+    }
+
+    /// Where lume-comp draws `rects`, in physical pixels at `scale`.
+    fn drawn(rects: &[Rectangle], scale: f32) -> Vec<(i32, i32, i32, i32)> {
+        rects
+            .iter()
+            .map(|r| {
+                let at = |v: f32| on_pixel(v, scale) as i32;
+                (at(r.x), at(r.y), at(r.x + r.width), at(r.y + r.height))
+            })
+            .collect()
+    }
+
+    const MENU_TEST_RADIUS: f32 = 14.0;
+
+    fn test_cards() -> [(Rectangle, f32); 3] {
+        [
+            (Rectangle::new(Point::new(950.0, 460.0), Size::new(660.0, 520.0)), 30.0),
+            (Rectangle::new(Point::new(630.3, 280.7), Size::new(661.0, 519.0)), 30.0),
+            (Rectangle::new(Point::new(100.4, 80.6), Size::new(216.0, 181.3)), MENU_TEST_RADIUS),
+        ]
+    }
+
+    /// A card of the popups' material is put where its panel's edges are
+    /// whole pixels, logical and physical, a step away at most.
     #[test]
-    fn a_cards_part_is_inside_it_in_whole_pixels() {
-        for (card, r) in [
-            (Rectangle::new(Point::new(630.0, 280.0), Size::new(660.0, 520.0)), 30.0),
-            (Rectangle::new(Point::new(100.4, 80.6), Size::new(216.0, 181.0)), MENU_TEST_RADIUS),
-        ] {
-            let part = parts(card, r);
-            assert!(part.len() < 40, "{}", part.len());
-            for p in &part {
-                for v in [p.x, p.y, p.width, p.height] {
-                    assert_eq!(v.fract(), 0.0, "{p:?}");
+    fn a_cards_panel_is_on_whole_pixels() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for (card, radius) in test_cards() {
+                let snapped = snap_card(card, scale);
+                let step = grid_step(scale);
+                for (a, b) in [
+                    (snapped.x, card.x),
+                    (snapped.y, card.y),
+                    (snapped.x + snapped.width, card.x + card.width),
+                    (snapped.y + snapped.height, card.y + card.height),
+                ] {
+                    assert!((a - b).abs() <= step / 2.0 + 0.01, "{card:?} at {scale}: moved {a} from {b}");
+                }
+                let panel = PartCard::of(snapped, radius, scale).panel;
+                for v in [panel.x, panel.y, panel.x + panel.width, panel.y + panel.height] {
+                    assert!((v - v.round()).abs() < 1e-3, "{v} at {scale}");
+                    assert!((v * scale - (v * scale).round()).abs() < 1e-3, "{v} at {scale}");
                 }
             }
-            let (x0, y0) = (card.x.floor() as i32 - 2, card.y.floor() as i32 - 2);
-            for y in y0..y0 + card.height as i32 + 4 {
-                for x in x0..x0 + card.width as i32 + 4 {
-                    let p = Point::new(x as f32 + 0.5, y as f32 + 0.5);
-                    let n = holding(&part, p);
-                    assert!(n <= 1, "{p:?} twice");
-                    let depth = depth_in(card, r, p);
-                    if n == 1 {
-                        assert!(depth > 0.0, "{p:?} outside the card ({depth})");
-                    } else {
-                        assert!(depth < 3.5, "{p:?} well inside the card ({depth}) is not in the part");
+        }
+    }
+
+    /// The part lume-comp gives the popups' glass is the card's panel to the
+    /// physical pixel: every pixel the panel touches is in it, its straight
+    /// edges are the panel's, and only along a rounded corner does it hold a
+    /// pixel or so beside the panel, which lume-comp leaves to the Launchpad's
+    /// own glass. Whole logical pixels, none twice. The menu's corners were
+    /// steps of the Launchpad's glass inside the card (R-F70 VM).
+    #[test]
+    fn a_cards_part_is_its_panel_to_the_pixel() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for (card, radius) in test_cards() {
+                let card = PartCard::of(snap_card(card, scale), radius, scale);
+                let region = material_region(&[card], scale);
+                assert!(region.len() < 70, "{}", region.len());
+                for r in &region {
+                    for v in [r.x, r.y, r.width, r.height] {
+                        assert_eq!(v.fract(), 0.0, "{r:?}");
+                    }
+                }
+                let rects = drawn(&region, scale);
+                let p = card.panel;
+                let (x0, y0) = ((p.x * scale).round() as i32, (p.y * scale).round() as i32);
+                let (x1, y1) = (((p.x + p.width) * scale).round() as i32, ((p.y + p.height) * scale).round() as i32);
+                let corner = (card.radius * scale).ceil() as i32 + 1;
+                let at = format!("{card:?} at {scale}");
+                for py in y0 - 3..y1 + 3 {
+                    for px in x0 - 3..x1 + 3 {
+                        let n = rects.iter().filter(|(a, b, c, d)| *a <= px && px < *c && *b <= py && py < *d).count();
+                        assert!(n <= 1, "{px},{py} twice {at}");
+                        let (any, _) = touched(&card, scale, px, py);
+                        if any {
+                            assert_eq!(n, 1, "{px},{py} of the panel without its glass {at}");
+                        } else if n == 1 {
+                            let in_corner =
+                                (px < x0 + corner || px >= x1 - corner) && (py < y0 + corner || py >= y1 - corner);
+                            assert!(in_corner, "{px},{py} beside a straight edge {at}");
+                            let out = out_of(&card, scale, px, py);
+                            assert!(out < scale + 1.5, "{px},{py} {out} px out of the panel {at}");
+                        }
                     }
                 }
             }
         }
     }
 
-    const MENU_TEST_RADIUS: f32 = 14.0;
-
-    /// Outside the parts the veil is the very one it was, pixel by pixel; over
-    /// them there is none.
+    /// Around the cards the grid is drawn up to the panels' rounded corners,
+    /// never on a pixel a panel touches, in pieces next to each other.
     #[test]
-    fn the_veil_is_the_same_but_over_the_parts() {
+    fn the_grid_keeps_to_the_panels_corners() {
+        // Apart, and a menu over the folder's edge.
+        let folder = test_cards()[1];
+        let menu = test_cards()[2];
+        let over = (Rectangle { x: 1200.3, y: 500.2, ..menu.0 }, menu.1);
+        for (scale, set) in [1.0, 1.5, 1.75, 2.0].into_iter().flat_map(|scale| [(scale, [folder, menu]), (scale, [folder, over])]) {
+            let cards: Vec<PartCard> =
+                set.into_iter().map(|(card, radius)| PartCard::of(snap_card(card, scale), radius, scale)).collect();
+            let viewport = Rectangle::with_size(Size::new(1600.0, 1000.0));
+            let pieces = around(viewport, &cards, scale);
+            assert!(pieces.len() < 4 * 4 + 2 * 4 * 50, "{}", pieces.len());
+            let at = format!("at {scale}");
+            for card in &cards {
+                let p = card.panel;
+                let (x0, y0) = ((p.x * scale).floor() as i32 - 3, (p.y * scale).floor() as i32 - 3);
+                let (x1, y1) = (((p.x + p.width) * scale).ceil() as i32 + 3, ((p.y + p.height) * scale).ceil() as i32 + 3);
+                for py in y0..y1 {
+                    for px in x0..x1 {
+                        let c = Point::new((px as f32 + 0.5) / scale, (py as f32 + 0.5) / scale);
+                        let n = holding(&pieces, c);
+                        assert!(n <= 1, "{px},{py} twice {at}");
+                        let (any, _) = touched(card, scale, px, py);
+                        if any {
+                            assert_eq!(n, 0, "the grid on the panel at {px},{py} {at}");
+                        } else if out_of(card, scale, px, py) > 1.5
+                            && cards.iter().all(|other| !touched(other, scale, px, py).0)
+                        {
+                            assert_eq!(n, 1, "the grid cut away from {px},{py} {at}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Outside the panels' rectangles the veil is the very one it was; over
+    /// them it is only in their corners, as a ring whose inside is the
+    /// panel's arc.
+    #[test]
+    fn the_veil_is_the_same_but_over_the_panels() {
         let paint = VeilPaint {
             top: Color { a: 0.56, ..Color::from_rgb8(14, 17, 24) },
             middle: Color { a: 0.5, ..Color::from_rgb8(14, 17, 24) },
             bottom: Color { a: 0.56, ..Color::from_rgb8(14, 17, 24) },
         };
         let bounds = Rectangle::with_size(Size::new(1920.0, 1080.0));
-        let mut holes = parts(Rectangle::new(Point::new(630.0, 280.0), Size::new(660.0, 520.0)), 30.0);
-        holes.extend(parts(Rectangle::new(Point::new(1500.4, 900.6), Size::new(216.0, 160.0)), MENU_TEST_RADIUS));
+        let cards = [
+            PartCard::of(snap_card(Rectangle::new(Point::new(630.0, 280.0), Size::new(660.0, 520.0)), 1.5), 30.0, 1.5),
+            PartCard::of(snap_card(Rectangle::new(Point::new(1500.4, 900.6), Size::new(216.0, 160.0)), 1.5), 14.0, 1.5),
+        ];
+        let holes: Vec<Rectangle> = cards.iter().map(|card| card.panel).collect();
         let veil = Veil::new(paint, false);
-        let strips = veil.strips(bounds, 1.0);
+        let strips = veil.strips(bounds, 1.5);
         let pieces: Vec<(Rectangle, Color)> =
             strips.iter().flat_map(|(strip, color)| cut(*strip, &holes).into_iter().map(|r| (r, *color))).collect();
         for y in (0..1080).step_by(3) {
@@ -1247,10 +1590,21 @@ mod tests {
                         .collect()
                 };
                 if holding(&holes, p) > 0 {
-                    assert!(at(&pieces).is_empty(), "veil over the part at {p:?}");
+                    assert!(at(&pieces).is_empty(), "veil over the panel at {p:?}");
                 } else {
                     assert_eq!(at(&pieces), at(&strips), "the veil at {p:?}");
                 }
+            }
+        }
+        for card in cards {
+            let p = card.panel;
+            for (square, centre) in card.corners() {
+                assert_eq!(square.width, card.radius);
+                assert!(p.contains(square.center()), "{square:?} in {p:?}");
+                // The arc's centre is a radius in from both sides the corner is on.
+                let dx = (centre.x - p.x).min(p.x + p.width - centre.x);
+                let dy = (centre.y - p.y).min(p.y + p.height - centre.y);
+                assert!((dx - card.radius).abs() < 1e-3 && (dy - card.radius).abs() < 1e-3);
             }
         }
     }

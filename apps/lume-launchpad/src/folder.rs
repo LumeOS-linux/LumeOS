@@ -253,24 +253,23 @@ pub struct CardGlass {
     pub contact: [Shadow; 2],
 }
 
-/// Renders the centered open 4×3 frosted-glass folder modal overlay.
-/// `tile_icon` is the size of the folder's icon on the grid. With `glass` its
+/// Renders the centered open 4×3 frosted-glass folder modal overlay at
+/// `bounds` ([`modal_bounds`], where it rests). `tile_icon` is the size of the
+/// folder's icon on the grid. With `glass` its
 /// card is of the popups' material (`look` is then its look), and the
 /// stage's veil is not drawn over `holes`.
 #[allow(clippy::too_many_arguments)]
 pub fn open_folder_modal<'a>(
     folder: &'a OpenFolder,
-    screen_w: f32,
-    screen_h: f32,
+    bounds: Rectangle,
     tile_icon: f32,
     animate: bool,
     by_id: &'a HashMap<String, AppRow>,
     icons: &'a IconCache,
     look: Look,
     glass: Option<CardGlass>,
-    holes: Vec<Rectangle>,
+    holes: Vec<crate::stage::PartCard>,
 ) -> Element<'a, Message> {
-    let bounds = modal_bounds(screen_w, screen_h);
     let modal_w = bounds.width;
     let modal_h = bounds.height;
 

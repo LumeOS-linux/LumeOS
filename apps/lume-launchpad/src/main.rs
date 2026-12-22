@@ -87,7 +87,7 @@ use folder::{FOLDER_TITLE_INPUT_ID, OpenFolder};
 use icons::{IconCache, bespoke_svg};
 use motion::{Entrance, FolderMotion};
 use pager::{Chevron, DragPayload, DragState, DropIntent, EdgeDir, PageDots, Pager};
-use stage::{EntranceLayer, LayerKind, Page, PageStrip, Uncovered, Veil, VeilPaint};
+use stage::{EntranceLayer, LayerKind, Page, PageStrip, PartCard, Uncovered, Veil, VeilPaint};
 use tile::{ICON_RADIUS, Role, Tile, TileGeometry, TilePaint};
 
 const NAMESPACE: &str = "lume_launchpad";
@@ -476,6 +476,9 @@ struct Launchpad {
     /// The material region lume-comp has: [`Launchpad::material_region`] as
     /// last sent.
     material: Vec<Rectangle>,
+    /// The cards that region is made for: where the veils and the grid are
+    /// not drawn. None while it is empty.
+    material_cards: Vec<PartCard>,
     icons: IconCache,
     last_apps_sync: Option<Instant>,
     entrance: Rc<Entrance>,
@@ -554,6 +557,7 @@ impl Application for Launchpad {
             palette,
             part: part_on(&palette),
             material: Vec::new(),
+            material_cards: Vec::new(),
             icons: IconCache::default(),
             last_apps_sync: None,
             entrance: Entrance::open(animations_enabled),
@@ -685,12 +689,8 @@ impl Application for Launchpad {
         // The cards of the popups' material: lume-comp's popups' glass where
         // `self.material` is, with nothing of the Launchpad's under them.
         let part = self.part_look(look);
-        let holes = self.material.clone();
-        let covered: Vec<Rectangle> = if holes.is_empty() {
-            Vec::new()
-        } else {
-            self.part_cards().into_iter().map(|(card, _)| card).collect()
-        };
+        let holes = self.material_cards.clone();
+        let covered = holes.clone();
 
         // 1. The glass: a veil over what the compositor blurs behind the whole
         //    surface. Clicking empty space dismisses Launchpad.
@@ -1635,10 +1635,11 @@ impl Launchpad {
         self.part = part_on(&self.palette);
     }
 
-    /// The cards of the popups' material now, with their corners: the open
-    /// folder once it rests where it stays (while it travels it is not), and
-    /// the context menu. None without the material, or while Launchpad goes.
-    fn part_cards(&self) -> Vec<(Rectangle, f32)> {
+    /// The cards of the popups' material now, as lume-comp sees them (their
+    /// panels): the open folder once it rests where it stays (while it travels
+    /// it is not), and the context menu. None without the material, or while
+    /// Launchpad goes.
+    fn part_cards(&self) -> Vec<PartCard> {
         if !self.part || self.window.is_none() || self.entrance.is_closing() {
             return Vec::new();
         }
@@ -1646,16 +1647,24 @@ impl Launchpad {
             .open_folder
             .as_ref()
             .filter(|f| f.motion.is_at_rest())
-            .map(|_| (folder::modal_bounds(self.monitor.width, self.monitor.height), folder::CARD_RADIUS));
+            .map(|_| (self.folder_card(), folder::CARD_RADIUS));
         let menu = self.context_menu.as_ref().map(|menu| (self.context_menu_rect(menu), MENU_RADIUS));
-        folder.into_iter().chain(menu).collect()
+        let scale = self.monitor.scale;
+        folder.into_iter().chain(menu).map(|(card, radius)| PartCard::of(card, radius, scale)).collect()
     }
 
-    /// The part of the surface made of the popups' material: its cards, in
-    /// whole pixels inside their corners (stage::parts). The rest keeps the
-    /// Launchpad's own glass, 1/16, and its veil.
+    /// The part of the surface made of the popups' material: the panels of
+    /// its cards (stage::material_region). The rest keeps the Launchpad's own
+    /// glass, 1/16, and its veil.
     fn material_region(&self) -> Vec<Rectangle> {
-        self.part_cards().into_iter().flat_map(|(card, radius)| stage::parts(card, radius)).collect()
+        stage::material_region(&self.part_cards(), self.monitor.scale)
+    }
+
+    /// Where the open folder's card is. Of the popups' material, its panel's
+    /// edges are those of its part (stage::snap_card).
+    fn folder_card(&self) -> Rectangle {
+        let card = folder::modal_bounds(self.monitor.width, self.monitor.height);
+        if self.part { stage::snap_card(card, self.monitor.scale) } else { card }
     }
 
     /// Tells lume-comp the material region when it changed, with the frame
@@ -1669,11 +1678,14 @@ impl Launchpad {
             // Gone with its surface.
             if !self.material.is_empty() {
                 self.material.clear();
+                self.material_cards.clear();
                 lume_ui::tone::forget(PART);
             }
             return Task::none();
         };
-        let now = self.material_region();
+        let cards = self.part_cards();
+        let now = stage::material_region(&cards, self.monitor.scale);
+        self.material_cards = if now.is_empty() { Vec::new() } else { cards };
         if now == self.material {
             return Task::none();
         }
@@ -1700,7 +1712,9 @@ impl Launchpad {
         let total_h = context_menu_height(menu);
         let x = menu.position.x.clamp(12.0, (self.monitor.width - MENU_W - 12.0).max(12.0));
         let y = menu.position.y.clamp(12.0, (self.monitor.height - total_h - 12.0).max(12.0));
-        Rectangle::new(Point::new(x, y), Size::new(MENU_W, total_h))
+        let card = Rectangle::new(Point::new(x, y), Size::new(MENU_W, total_h));
+        // Of the popups' material, its panel's edges are those of its part.
+        if self.part { stage::snap_card(card, self.monitor.scale) } else { card }
     }
 
     /// Whether the wheel and the touchpad turn the pages: nothing is over them.
@@ -2863,7 +2877,7 @@ impl Launchpad {
         folder: &'a OpenFolder,
         look: Look,
         part: Option<(Look, folder::CardGlass)>,
-        holes: Vec<Rectangle>,
+        holes: Vec<PartCard>,
     ) -> Element<'a, Message> {
         let (look, glass) = match part {
             Some((look, glass)) => (look, Some(glass)),
@@ -2871,8 +2885,7 @@ impl Launchpad {
         };
         folder::open_folder_modal(
             folder,
-            self.monitor.width,
-            self.monitor.height,
+            self.folder_card(),
             self.metrics.icon_sz,
             self.animations_enabled,
             &self.by_id,
@@ -3388,12 +3401,14 @@ mod tests {
         assert!(app.material_region().is_empty(), "on its way from its tile: no part yet");
 
         app.open_folder = Some(folder(FolderMotion::open(false)));
-        let card = folder::modal_bounds(app.monitor.width, app.monitor.height);
-        let part = stage::parts(card, folder::CARD_RADIUS);
+        let scale = app.monitor.scale;
+        let card = PartCard::of(app.folder_card(), folder::CARD_RADIUS, scale);
+        let part = stage::material_region(&[card], scale);
         assert!(!part.is_empty());
         assert_eq!(app.material_region(), part);
         let _ = app.sync_material();
         assert_eq!(app.material, part);
+        assert_eq!(app.material_cards, [card], "the veils and the grid keep to its panel");
         assert!(!app.clears_to_veil(), "the veil is drawn around the part");
         assert_eq!(app.glass_region(), whole, "the Launchpad's own glass as before");
 
@@ -3406,8 +3421,7 @@ mod tests {
         app.context_menu = Some(ContextMenu { position: Point::new(100.0, 120.0), entries: vec![entry] });
         let menu = app.context_menu_rect(app.context_menu.as_ref().unwrap());
         let _ = app.sync_material();
-        let mut both = part.clone();
-        both.extend(stage::parts(menu, MENU_RADIUS));
+        let both = stage::material_region(&[card, PartCard::of(menu, MENU_RADIUS, scale)], scale);
         assert_eq!(app.material, both);
         for hover in [Some(0), None, Some(0)] {
             let _ = app.update(Message::ContextHover(hover));
@@ -3420,6 +3434,7 @@ mod tests {
         app.open_folder = None;
         let _ = app.sync_material();
         assert!(app.material.is_empty(), "gone with them");
+        assert!(app.material_cards.is_empty());
         assert!(!lume_ui::tone::forget(PART), "and their tone: the next part opens in the shell's");
         assert_eq!(app.glass_region(), whole);
 
