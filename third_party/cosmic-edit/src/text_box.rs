@@ -36,7 +36,7 @@ use std::{
     cell::Cell,
     cmp,
     fmt::Write as _,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -1438,6 +1438,18 @@ where
             shell.publish(on_focus.clone());
         }
 
+        let drawing = matches!(event, Event::Window(WindowEvent::RedrawRequested(_)));
+        if drawing && (editor.redraw() || editor.highlight_pending()) {
+            // What this frame will show.
+            editor.shape_as_needed(true);
+            // A long way down a file just opened the lines above are
+            // highlighted on a thread, a part at a time; the window looks in
+            // now and then until they are done, and not a frame more.
+            if editor.highlight_on_thread(HIGHLIGHT_LINES) {
+                shell.request_redraw_at(Instant::now() + HIGHLIGHT_LOOK);
+            }
+        }
+
         match event {
             Event::Keyboard(KeyEvent::KeyPressed {
                 modified_key: Key::Named(key),
@@ -1804,37 +1816,6 @@ where
             _ => (),
         }
 
-        let drawing = matches!(event, Event::Window(WindowEvent::RedrawRequested(_)));
-        if drawing && (editor.redraw() || editor.highlight_pending()) {
-            // What this frame will show.
-            match state.highlighting.as_ref().map(mpsc::Receiver::try_recv) {
-                None | Some(Err(mpsc::TryRecvError::Empty)) => (),
-                Some(Ok(done)) => {
-                    editor.finish_highlight(done);
-                    state.highlighting = None;
-                }
-                Some(Err(mpsc::TryRecvError::Disconnected)) => state.highlighting = None,
-            }
-            editor.shape_as_needed(true);
-            // A long way down a file just opened the lines above are
-            // highlighted on a thread, a part at a time; the window looks in
-            // now and then until they are done, and not a frame more.
-            if editor.highlight_pending() {
-                if state.highlighting.is_none()
-                    && let Some(job) = editor.highlight_job(HIGHLIGHT_LINES)
-                {
-                    let (done, highlighting) = mpsc::channel();
-                    let thread = std::thread::Builder::new().name("lume-highlight".into());
-                    if thread.spawn(move || drop(done.send(job.run()))).is_ok() {
-                        state.highlighting = Some(highlighting);
-                    }
-                }
-                shell.request_redraw_at(Instant::now() + HIGHLIGHT_LOOK);
-            } else {
-                state.highlighting = None;
-            }
-        }
-
         if let Some(on_changed) = &self.on_changed {
             //TODO: better handling of status line update
             let parser = editor.parser();
@@ -1888,8 +1869,6 @@ pub struct State {
     shift_anchor: Mutex<Option<Cursor>>,
     caret_position: (i32, i32),
     preedit: Option<Preedit>,
-    /// The lines above the view being highlighted on a thread.
-    highlighting: Option<mpsc::Receiver<cosmic_text::Highlights>>,
     /// The pointer is over the text box.
     hovered: bool,
     /// There is more text above, and below, than shows.
@@ -1914,7 +1893,6 @@ impl State {
             shift_anchor: Mutex::new(None),
             caret_position: (0, 0),
             preedit: None,
-            highlighting: None,
             hovered: false,
             above: Cell::new(false),
             below: Cell::new(false),
