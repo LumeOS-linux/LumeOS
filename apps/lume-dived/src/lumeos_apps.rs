@@ -814,7 +814,8 @@ mod tests {
             assert_eq!(files(&some, &[text(".jsonx")]), Say::Go);
         }
         let some = nothing.and(&at("1"), &[text("dive")], 7);
-        assert_eq!(some.of(&at("2")), &nothing);
+        let elsewhere = some.of(&at("2"));
+        assert!(!some.text.is_empty() && elsewhere.text.is_empty() && !elsewhere.moved);
         assert!(some.and(&at("1"), &[text(&"x".repeat(5000))], 7).text.is_empty());
     }
 
@@ -833,7 +834,7 @@ mod tests {
         }
         // another window, by the Dive or by the user, a stop or another request, and a name of the model
         no(named.and(&two, &[keys("Down")], 7).and(&one, &[text("Viagem")], 7), asked);
-        no(named.of(&two).clone(), asked);
+        no(named.of(&two), asked);
         let mut away = named.clone();
         away.window_changed();
         no(away, asked);
