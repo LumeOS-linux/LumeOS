@@ -9,7 +9,7 @@
 //! Sizes are those of Excalidraw with its own font at 20 px, whose letters were measured in the font
 //! file. They are rounded up, so a text never needs more room there than it got here.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde_json::Value;
 
@@ -1027,11 +1027,11 @@ mod tests {
         let (mut drawn, mut untidy) = (0, Vec::new());
         for round in 0..600 {
             let many = 2 + dice.roll(11);
-            let nodes: Vec<Value> = (0..many).map(|id| json!({ "id": id, "text": words[dice.roll(words.len())], "shape": ["box", "box", "box", "diamond", "ellipse"][dice.roll(5)] })).collect();
+            let nodes: Vec<Value> = (0..many).map(|id| json!({ "id": id, "text": words[dice.roll(words.len())], "shape": (["box", "box", "box", "diamond", "ellipse"][dice.roll(5)]) })).collect();
             // a tree, and a few links more in any direction
-            let mut links: Vec<Value> = (1..many).map(|to| json!({ "from": dice.roll(to), "to": to, "text": ["", "", "sim", "não"][dice.roll(4)] })).collect();
+            let mut links: Vec<Value> = (1..many).map(|to| json!({ "from": dice.roll(to), "to": to, "text": (["", "", "sim", "não"][dice.roll(4)]) })).collect();
             links.extend((0..dice.roll(4)).map(|_| json!({ "from": dice.roll(many), "to": dice.roll(many) })));
-            let v = json!({ "kind": ["flow", "tree", "mind", "sequence"][dice.roll(4)], "direction": ["down", "right"][dice.roll(2)], "nodes": nodes, "links": links });
+            let v = json!({ "kind": (["flow", "tree", "mind", "sequence"][dice.roll(4)]), "direction": (["down", "right"][dice.roll(2)]), "nodes": nodes, "links": links });
             let diagram = told(v.clone());
             let placed = place(&diagram);
             check(&diagram, &placed);
