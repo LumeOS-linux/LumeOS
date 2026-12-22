@@ -600,6 +600,10 @@ pub struct PopupGlass {
     pub pressed: Color,
 }
 
+/// On the light tone, the veil under a bubble's, a segmented control's and a
+/// field's fill: the card's 246 gray at 0.17.
+pub const LIGHT_VEIL: Color = Color::from_rgba(246.0 / 255.0, 246.0 / 255.0, 246.0 / 255.0, 0.17);
+
 /// How long a popup takes to turn from one tone to the other.
 pub const TONE_TURN: std::time::Duration = std::time::Duration::from_millis(150);
 
@@ -643,6 +647,10 @@ impl PopupGlass {
     /// The reliefs of the light tone (`.novo`).
     fn light(opacity: f32, _ceiling: f32) -> PopupGlass {
         let none = Shadow::default();
+        // Under what sits on the card, a veil of the card's own ink: the
+        // glass behind shows ~17 % less colour through the bubbles, the
+        // segmented control and the field (approved 21/12, `cc_folga`).
+        let veil = |fill: [Color; 3]| fill.map(|c| atop(c, LIGHT_VEIL));
         PopupGlass {
             opacity,
             tone: 0.0,
@@ -660,7 +668,7 @@ impl PopupGlass {
             // Its edge is the lens's light (approved 21/12, `#bordas`): it
             // takes the place of the ring and the wire.
             bubble: Relief {
-                fill: [white(0.40), white(0.24), white(0.20)],
+                fill: veil([white(0.40), white(0.24), white(0.20)]),
                 mid: 0.55,
                 ring: white(0.30),
                 top: white(0.85),
@@ -708,7 +716,7 @@ impl PopupGlass {
             },
             // A text field: flat, a faint ink, the lens sunken.
             well: Relief {
-                fill: [black(0.055); 3],
+                fill: veil([black(0.055); 3]),
                 mid: 0.5,
                 ring: Color::TRANSPARENT,
                 top: Color::TRANSPARENT,
@@ -720,7 +728,7 @@ impl PopupGlass {
             // A segmented control: rgba(120, 120, 128, 0.16) sunken, the
             // active segment white on it, a little raised.
             segment: Relief {
-                fill: [ink(Color::from_rgb8(120, 120, 128), 0.16); 3],
+                fill: veil([ink(Color::from_rgb8(120, 120, 128), 0.16); 3]),
                 mid: 0.5,
                 ring: Color::TRANSPARENT,
                 top: Color::TRANSPARENT,
@@ -937,7 +945,7 @@ mod popup_material {
         assert_eq!(look.card.bg, Color::from_rgba8(246, 246, 246, 0.335));
         assert_eq!(look.fg, Color { a: 0.86, ..Color::BLACK });
         assert_eq!(look.fg_subtle, Color { a: 0.60, ..Color::BLACK });
-        assert_eq!(g.bubble.fill[0], Color { a: 0.40, ..Color::WHITE });
+        assert_eq!(g.bubble.fill[0], atop(Color { a: 0.40, ..Color::WHITE }, LIGHT_VEIL));
         assert_eq!(g.bubble.top, Color { a: 0.85, ..Color::WHITE });
         assert_eq!(look.card.frame.outer, Color { a: 0.08, ..Color::BLACK });
         assert_eq!(look.card.frame.inner, Color { a: 0.34, ..Color::WHITE });
@@ -980,9 +988,9 @@ mod popup_material {
                 assert_eq!((r.top.a, r.bottom.a, r.ring.a, r.wire.a), (0.0, 0.0, 0.0, 0.0), "no crescents");
             }
         }
-        assert_eq!(l.well.fill[0], Color { a: 0.055, ..Color::BLACK });
+        assert_eq!(l.well.fill[0], atop(Color { a: 0.055, ..Color::BLACK }, LIGHT_VEIL));
         assert_eq!(d.well.fill[0], Color { a: 0.08, ..Color::WHITE });
-        assert_eq!(l.segment.fill[1], Color::from_rgba8(120, 120, 128, 0.16));
+        assert_eq!(l.segment.fill[1], atop(Color::from_rgba8(120, 120, 128, 0.16), LIGHT_VEIL));
         assert_eq!(d.segment.fill[1], Color::from_rgba8(120, 120, 128, 0.24));
         assert_eq!(l.pill.fill[2], Color { a: 0.94, ..Color::WHITE });
         assert_eq!(d.pill.fill[2], Color { a: 0.20, ..Color::WHITE });
@@ -991,6 +999,38 @@ mod popup_material {
         let half = PopupGlass::new(0.335, 0.3);
         assert!(half.bubble.lens.is_some_and(|l| (l.tone - 0.3).abs() < 1e-6 && !l.sunken));
         assert!(half.segment.lens.is_some_and(|l| (l.tone - 0.3).abs() < 1e-6 && l.sunken));
+    }
+
+    /// On the light tone the bubbles, the segmented control and the field
+    /// sit on a veil of the card's ink; the dark tone, the discs, the slider
+    /// and the card have none.
+    #[test]
+    fn on_the_light_tone_the_modules_have_a_veil_of_the_cards_ink() {
+        assert_eq!(LIGHT_VEIL, Color::from_rgba8(246, 246, 246, 0.17));
+        let (l, d) = (PopupGlass::new(0.335, 0.0), PopupGlass::new(0.335, 1.0));
+        let w = |a: f32| Color { a, ..Color::WHITE };
+        for (i, c) in [w(0.40), w(0.24), w(0.20)].into_iter().enumerate() {
+            assert_eq!(l.bubble.fill[i], atop(c, LIGHT_VEIL));
+        }
+        // White 0.40 over the veil: a little more opaque, a touch darker.
+        let top = l.bubble.fill[0];
+        assert!((top.a - (0.40 + 0.17 * 0.60)).abs() < 1e-6 && top.r < 1.0 && top.r > 0.99);
+        assert_eq!(l.segment.fill, [atop(Color::from_rgba8(120, 120, 128, 0.16), LIGHT_VEIL); 3]);
+        assert_eq!(l.well.fill, [atop(Color { a: 0.055, ..Color::BLACK }, LIGHT_VEIL); 3]);
+        // Not on the dark tone.
+        assert_eq!(d.bubble.fill, [w(0.17), w(0.13), w(0.09)]);
+        assert_eq!(d.segment.fill, [Color::from_rgba8(120, 120, 128, 0.24); 3]);
+        assert_eq!(d.well.fill, [w(0.08); 3]);
+        // Nor on the discs, the slider, the pill or the card.
+        assert_eq!(l.disc.fill[0], atop(w(0.30), Color { a: 0.075, ..Color::BLACK }));
+        assert_eq!(l.track.fill[0], Color { a: 0.14, ..Color::BLACK });
+        assert_eq!(l.fill.fill[0], Color::WHITE);
+        assert_eq!(l.pill.fill[0], w(0.94));
+        assert_eq!(l.card, Color::from_rgba8(246, 246, 246, 0.335));
+        assert_eq!(l.lit_disc(Color::from_rgb8(0x3E, 0x86, 0xBE)).fill[1], Color::from_rgb8(0x3E, 0x86, 0xBE));
+        // Halfway through a turn, halfway veiled.
+        let half = PopupGlass::new(0.335, 0.5);
+        assert!((half.bubble.fill[0].a - (l.bubble.fill[0].a + d.bubble.fill[0].a) / 2.0).abs() < 1e-6);
     }
 
     #[test]
