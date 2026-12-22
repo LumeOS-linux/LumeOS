@@ -1216,8 +1216,11 @@ impl Patience {
         if length < LONG {
             return Self { still: TEXT_TIMEOUT, most: TEXT_TIMEOUT, between: Duration::from_millis(15) };
         }
-        let still = TEXT_TIMEOUT * 3;
-        Self { still, most: (still + Duration::from_micros(600) * u32::try_from(length).unwrap_or(u32::MAX)).min(AT_MOST), between: Duration::from_millis(100) }
+        let letters = u32::try_from(length).unwrap_or(u32::MAX);
+        // A page that is busy with its keys says nothing new of the field until it is through with them: 5000
+        // letters, and 5 s of the same 8 on the screen.
+        let still = (TEXT_TIMEOUT * 3 + Duration::from_millis(1).saturating_mul(letters)).min(Duration::from_secs(10));
+        Self { still, most: (TEXT_TIMEOUT * 3 + Duration::from_micros(600).saturating_mul(letters)).max(still + TEXT_TIMEOUT).min(AT_MOST), between: Duration::from_millis(100) }
     }
 }
 
@@ -2166,6 +2169,26 @@ pub(crate) mod tests {
         // 20 000 characters took up to seven seconds, and no limit goes on for minutes
         let long = Patience::of(&"x".repeat(20_000));
         assert!(long.most > Duration::from_secs(10) && long.most < Duration::from_secs(20) && long.still > TEXT_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn a_page_busy_with_a_long_text_is_waited_for() {
+        // measured on Chromium: 5000 letters, and the field said 8 of them for 5 s. Here fewer, at the same pace
+        let text = "x".repeat(1500);
+        let field = |ready: u64| {
+            let began = Instant::now();
+            let text = text.clone();
+            move || {
+                let shown = if began.elapsed() < Duration::from_millis(ready) { text[..8].to_string() } else { text.clone() };
+                async move { Some(shown) }
+            }
+        };
+        let patience = Patience::of(&text);
+        assert!(matches!(watch_field(&field(2200), &|s: &String| *s == text, &|| false, &patience, true).await, Field::Holds(_)));
+        for letters in [500, 5000, 20_000, 1_000_000] {
+            let patience = Patience::of(&"x".repeat(letters));
+            assert!(patience.still <= Duration::from_secs(10) && patience.most > patience.still, "{letters}");
+        }
     }
 
     #[test]
