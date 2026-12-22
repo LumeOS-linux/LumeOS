@@ -10,10 +10,12 @@ from cases import Case, click
 from group_cases import GTK
 
 
-def reader(here):
+def reader(here, raw=False):
     call = lambda *a: subprocess.run(["gdbus", "call", *a], env=here.env, capture_output=True, text=True, timeout=5).stdout
     bus = re.search(r"'(unix:[^']+)'", call("--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus", "--method", "org.a11y.Bus.GetAddress"))[1]
     ask = lambda who, path, method, *a: call("--address", bus, "--dest", who, "--object-path", path, "--method", method, *a)
+    if raw:
+        return ask
     kids = lambda who, path: re.findall(r"\('([^']+)', (?:objectpath )?'([^']+)'\)", ask(who, path, "org.a11y.atspi.Accessible.GetChildren"))
     role = lambda who, path: (re.search(r"'(.*)'", ask(who, path, "org.a11y.atspi.Accessible.GetRoleName")) or ["", "?"])[1]
     name = lambda who, path: (re.search(r"<'(.*)'>", ask(who, path, "org.freedesktop.DBus.Properties.Get", "org.a11y.atspi.Accessible", "Name")) or ["", ""])[1]

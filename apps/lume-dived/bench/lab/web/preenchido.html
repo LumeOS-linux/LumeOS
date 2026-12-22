@@ -1,2 +1,3 @@
 <!doctype html><meta charset=utf-8><title>Meu perfil</title><style>body{font:18px sans-serif;margin:40px}input{font:inherit;display:block;margin:12px 0}</style><script src=/_lab.js></script><h1>Meu perfil</h1><input aria-label="Nome" value="Antônio Reis"><input id=t aria-label="Apelido" value="Toninho"><button>Fechar</button>
-<script>t.oninput = () => lab('text', {text: t.value})</script>
+<script>if (params.get('linhas')) t.outerHTML = '<textarea id=t rows=6 cols=40 aria-label="Recado">Levar o bolo.\nChegar cedo.</textarea>';
+document.getElementById('t').oninput = () => lab('text', {text: document.getElementById('t').value})</script>
