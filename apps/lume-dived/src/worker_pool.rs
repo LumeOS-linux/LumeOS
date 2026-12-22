@@ -22,6 +22,7 @@ use tokio::sync::{Mutex, watch};
 use crate::capture::CapturedFrame;
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
+use crate::privacy::screen;
 use crate::scene::Scene;
 
 /// A step takes about 2 s, plus the boot of the CLI when no worker is warm.
@@ -381,7 +382,7 @@ fn build_claude_fast_vision_prompt(
     continuing: bool,
 ) -> String {
     let mut windows = String::new();
-    for w in wm.windows.iter().take(12) {
+    for w in screen(wm, config).windows.iter().take(12) {
         let f = if w.focused { " [FOCUSED]" } else { "" };
         windows.push_str(&format!("- id={} app={} title={:?}{}\n", w.id, w.app_id, w.title, f));
     }

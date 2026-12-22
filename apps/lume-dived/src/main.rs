@@ -16,6 +16,7 @@ mod mcp_server;
 mod model_cli;
 mod open;
 mod peer;
+mod privacy;
 mod review;
 mod router;
 mod scene;
@@ -218,7 +219,7 @@ async fn print_scene(check: bool) {
         }
     };
     let client = scene::SceneClient::default();
-    let scene = client.build(&wm).await;
+    let scene = client.build(&wm, &session::config()).await;
     print!("{}", scene.to_prompt());
     println!("{}", scene::scene_event(&scene, "cli"));
     if !check {

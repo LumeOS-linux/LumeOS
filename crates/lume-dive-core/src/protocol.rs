@@ -2,7 +2,7 @@
 //! NDJSON wire protocol over `$XDG_RUNTIME_DIR/lume-dive.sock` between
 //! `lume-dived`, `lume-dive` (Wayland HUD + Guide Canvas), and `lume-dived --mcp`.
 
-use lume_wm::{DiveInputOp, DiveMode, WmAction};
+use lume_wm::{DiveMode, WmAction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -49,8 +49,6 @@ pub struct DiveStatus {
     pub voice_reply: bool,
     #[serde(default)]
     pub elevenlabs_ready: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_window_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_message: Option<String>,
 }

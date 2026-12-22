@@ -28,6 +28,7 @@ use crate::capture::{CapturedFrame, capture_screen};
 use crate::daemon::{DIVE_OFF, STOPPED, SharedState, as_task, dispatch_ops, remap_point, task_gen, update_wm_state};
 use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
+use crate::privacy::{self, is_private};
 use crate::scene::{Element, Scene, scene_event};
 use crate::trace;
 
@@ -360,18 +361,11 @@ pub async fn refresh_scene(shared: &Arc<Mutex<SharedState>>, trigger: &str) -> A
 }
 
 async fn read_scene(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene> {
-    let (client, blocked) = {
+    let (client, config) = {
         let st = shared.lock().await;
-        let blocked = focused_window(wm)
-            .is_some_and(|w| is_window_blocked(&w.app_id, &w.title, &st.config));
-        (st.scene_client.clone(), blocked)
+        (st.scene_client.clone(), st.config.clone())
     };
-    // Sensitive windows are never read, not even their labels.
-    let scene = if blocked {
-        client.build(&WmState::default()).await
-    } else {
-        client.build(wm).await
-    };
+    let scene = client.build(wm, &config).await;
     shared.lock().await.scene_built_at = Some(Instant::now());
     scene
 }
@@ -385,7 +379,7 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
     if !config.share_pictures {
         return Err("looking at the screen is turned off in the HUD (Picture)".into());
     }
-    if is_window_blocked(&win.app_id, &win.title, &config) || covers_private(&wm, win, &config) {
+    if is_private(win, &config) || covers_private(&wm, win, &config) {
         return Err("a private window is on screen, so Dive does not look".into());
     }
     let started = Instant::now();
@@ -410,7 +404,7 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
 /// region of the screen, so anything floating above is in it too.
 fn covers_private(wm: &WmState, win: &WmWindow, config: &DiveConfig) -> bool {
     wm.windows.iter().any(|w| {
-        is_window_blocked(&w.app_id, &w.title, config)
+        is_private(w, config)
             && !w.minimized
             && w.workspace_id == win.workspace_id
             && w.x < win.x + win.width
@@ -423,7 +417,7 @@ fn covers_private(wm: &WmState, win: &WmWindow, config: &DiveConfig) -> bool {
 /// Whether a password manager is open in a tab or side bar of the window `scene` reads: no picture
 /// of it goes to a model.
 pub fn private_tab(scene: &Scene, config: &DiveConfig) -> bool {
-    scene.shows_tab(|name| is_window_blocked(name, name, config))
+    scene.private_tab || scene.shows_tab(|name| privacy::is_private_name(name, config))
 }
 
 /// Drops a picture with a password manager open in a tab or side bar, and files the others.
@@ -521,13 +515,14 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Scene, expect: Expect
 }
 
 pub async fn scene_for_lookup(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene> {
-    let (client, built_at) = {
+    let (client, built_at, config) = {
         let st = shared.lock().await;
-        (st.scene_client.clone(), st.scene_built_at)
+        (st.scene_client.clone(), st.scene_built_at, st.config.clone())
     };
     if let Some(scene) = client.latest().await
         && built_at.is_some_and(|t| t.elapsed() < SCENE_FRESH)
-        && focused_window(wm).is_some_and(|w| w.id == scene.window_id && w.title == scene.title)
+        && focused_window(wm)
+            .is_some_and(|w| w.id == scene.window_id && privacy::title(w) == scene.title && !is_private(w, &config))
     {
         return scene;
     }
@@ -619,7 +614,8 @@ async fn resolve(
 ) -> Result<Aimed, String> {
     let started = Instant::now();
     let wm = fresh_wm(shared).await;
-    let app = focused_window(&wm).map(|w| w.app_id.clone()).unwrap_or_default();
+    let config = { shared.lock().await.config.clone() };
+    let app = focused_window(&wm).filter(|w| !is_private(w, &config)).map(|w| w.app_id.clone()).unwrap_or_default();
     let outcome = resolve_inner(shared, target, space, &wm).await;
     let ms = started.elapsed().as_millis() as u64;
     match &outcome {
@@ -1000,7 +996,7 @@ async fn steps_now(
         if let Some(win) = focused_window(&wm)
             && is_window_blocked(&win.app_id, &win.title, &st.config)
         {
-            return Report::fail(format!("'{}' is on the sensitive-app blocklist", win.app_id));
+            return Report::fail("the focused window is on the sensitive-app blocklist");
         }
         if st.halt.load(Ordering::Acquire) != halted_before {
             return Report::fail(STOPPED);
@@ -1325,6 +1321,7 @@ mod tests {
         let window = |app: &str, x: i32, workspace: i32, minimized: bool| WmWindow {
             app_id: app.into(),
             title: app.into(),
+            pid: std::process::id(),
             workspace_id: workspace,
             x,
             width: 500,
