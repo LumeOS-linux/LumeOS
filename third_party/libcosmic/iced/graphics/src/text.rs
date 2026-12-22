@@ -335,13 +335,36 @@ pub fn align(
     min_bounds
 }
 
+/// A family whose name ends with this asks for its figures of one width (OpenType
+/// `tnum`), for numbers in a column. [`Font`] is `Copy` and has no room for
+/// features.
+pub const TABULAR: &str = " +tnum";
+
+/// The family a font names, and whether with [`TABULAR`] figures.
+fn plain_family(family: font::Family) -> (font::Family, bool) {
+    if let font::Family::Name(name) = family
+        && let Some(name) = name.strip_suffix(TABULAR)
+    {
+        return (font::Family::Name(name), true);
+    }
+    (family, false)
+}
+
 /// Returns the attributes of the given [`Font`].
 pub fn to_attributes(font: Font) -> cosmic_text::Attrs<'static> {
-    cosmic_text::Attrs::new()
-        .family(to_family(font.family))
+    let (family, tabular) = plain_family(font.family);
+    let attrs = cosmic_text::Attrs::new()
+        .family(to_family(family))
         .weight(to_weight(font.weight))
         .stretch(to_stretch(font.stretch))
-        .style(to_style(font.style))
+        .style(to_style(font.style));
+    if tabular {
+        let mut features = cosmic_text::FontFeatures::new();
+        let _ = features.enable(cosmic_text::FeatureTag::new(b"tnum"));
+        attrs.font_features(features)
+    } else {
+        attrs
+    }
 }
 
 /// Returns the attributes of the given [`Font`] with Apple SF Pro optical
@@ -349,7 +372,7 @@ pub fn to_attributes(font: Font) -> cosmic_text::Attrs<'static> {
 /// monospace fonts so terminal/code grids stay strictly aligned.
 pub fn to_attributes_for_size(font: Font, size_px: f32) -> cosmic_text::Attrs<'static> {
     let attrs = to_attributes(font);
-    let is_sf_ui = match font.family {
+    let is_sf_ui = match plain_family(font.family).0 {
         font::Family::SansSerif => true,
         font::Family::Name(n) => {
             n.eq_ignore_ascii_case("SF Pro Text")

@@ -195,6 +195,23 @@ fn face(display: bool, weight: Weight) -> Font {
     Font { family, weight, ..base }
 }
 
+/// `font` with figures of one width (OpenType `tnum`), for numbers that stand
+/// in a column or change in place.
+pub fn tabular(font: Font) -> Font {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    static NAMES: Mutex<BTreeMap<&'static str, &'static str>> = Mutex::new(BTreeMap::new());
+    let Family::Name(name) = font.family else { return font };
+    let suffix = cosmic::iced::advanced::graphics::text::TABULAR;
+    if name.ends_with(suffix) {
+        return font;
+    }
+    // A family is one of a few, for the life of the process.
+    let mut names = NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let name = names.entry(name).or_insert_with(|| format!("{name}{suffix}").leak());
+    Font { family: Family::Name(name), ..font }
+}
+
 /// The user's text size over macOS's: the GNOME interface font in px (the
 /// one libcosmic's text scale reads) over Body's 13. 1 at "SF Pro Text 9.75".
 static SCALE: AtomicU32 = AtomicU32::new(0);
