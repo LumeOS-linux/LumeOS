@@ -376,7 +376,7 @@ async fn a_browser_that_opened_before_the_dive_is_told_once_and_only_when_openin
         scene.no_tree = true;
         scene
     };
-    const SAID: &str = "Pronto.\nO Chrome abriu antes de mim, e não consigo ler a página. Feche todas as janelas dele e abra de novo.";
+    const SAID: &str = "Pronto.\nO Chrome abriu antes de mim, e não consigo ler a página. Encerre-o por completo (menu do Chrome > Sair) e abra de novo.";
     DESCRIBES.set(Some(Some(false)));
     // it has no tree, or no app at all has one
     for (name, says) in [("own", &no_tree as &dyn Fn(&WmWindow) -> Scene), ("none", &Scene::of_no_app)] {

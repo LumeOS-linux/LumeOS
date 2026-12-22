@@ -287,7 +287,7 @@ pub(crate) fn tell_blind(blind: &mut Blinds, front: Option<&str>) -> Option<Stri
     let state = blind.get_mut(front?)?;
     let Blind::Sure(browser) = *state else { return None };
     *state = Blind::Told;
-    Some(format!("O {browser} abriu antes de mim, e não consigo ler a página. Feche todas as janelas dele e abra de novo."))
+    Some(format!("O {browser} abriu antes de mim, e não consigo ler a página. Encerre-o por completo (menu do {browser} > Sair) e abra de novo."))
 }
 
 /// Whether it stands on the disk.
