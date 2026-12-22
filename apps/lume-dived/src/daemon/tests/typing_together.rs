@@ -290,7 +290,9 @@ async fn a_stop_while_it_comes_in_leaves_the_enter_out() {
 
 /// What the steps say of a text whose field did `after` once Enter went out, and how long all of it took.
 async fn after_enter(after: AfterEnter, text: &str) -> (String, Duration) {
-    let typing = Typing::into_an(App { after, ..SLOW }, &format!("enter-{after:?}"));
+    // a name of its own, for a socket has room for few letters
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let typing = Typing::into_an(App { after, ..SLOW }, &format!("enter-{}", NEXT.fetch_add(1, Ordering::SeqCst)));
     let began = Instant::now();
     let reply = typing.types(text).await;
     assert!(reply.ok && typing.enters() == 1, "{after:?}: {:?}", reply.error);
