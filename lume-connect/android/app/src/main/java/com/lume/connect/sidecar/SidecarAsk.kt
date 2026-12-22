@@ -33,11 +33,11 @@ class SidecarAsk(private val context: Context, private val scope: CoroutineScope
     private val refused = mutableSetOf<String>()
 
     /** A desktop wants this screen. [open] starts the session; [answer] tells the desktop. */
-    fun offer(from: String, hosts: List<String>, open: Intent, answer: (accepted: Boolean, error: String?) -> Unit) {
+    fun offer(from: String, hosts: List<String>, port: Int, open: Intent, answer: (accepted: Boolean, error: String?) -> Unit) {
         val id = begin({ answer(true, null) }, { answer(false, it) }, OFFER_MS) ?: return answer(false, "not asked: another question is open or was just refused")
         open.putExtra(EXTRA_ASK, id)
         val tap = PendingIntent.getActivity(context, id, open, FLAGS)
-        show(id, tap, "Abrir", "Abrir o Sidecar?", "«${plain(from)}» quer usar esta tela, por ${hosts.joinToString()}. Abra só se foi você que pediu no computador.")
+        show(id, tap, OFFER_MS, "Abrir", "Abrir o Sidecar?", "«${plain(from)}» quer usar esta tela, por ${places(hosts, port)}. Abra só se foi você que pediu no computador.")
     }
 
     /** The desktop says it is at an address not let in yet ([SidecarHosts.hear]). */
@@ -49,32 +49,40 @@ class SidecarAsk(private val context: Context, private val scope: CoroutineScope
             { why -> if (why == REFUSED) synchronized(refused) { refused += places } },
             HOSTS_MS,
         ) ?: return
-        show(id, reply(id, true), "Permitir", "O computador mudou de endereço?", "«${plain(new.from)}» diz que agora está em ${new.hosts.joinToString()}. Permita só se reconhecer o endereço da sua rede.")
+        show(id, reply(id, true), HOSTS_MS, "Permitir", "O computador mudou de endereço?", "«${plain(new.from)}» diz que agora está em ${places(new.hosts, new.port)}. Permita só se reconhecer o endereço da sua rede.")
     }
 
-    /** The person answered [id], here or by opening the session. False: it was over already. */
-    fun answered(id: Int, yes: Boolean, why: String = REFUSED): Boolean {
-        if (!pace.answered(id, yes)) return false
+    fun isOpen(id: Int) = pace.isOpen(id)
+
+    /** The person answered [id], here or by opening the session. True: a yes, and in time. */
+    fun answered(id: Int, yes: Boolean): Boolean {
+        val said = pace.answered(id, yes) ?: return false
         val a = asked?.takeIf { it.id == id }
         asked = null
         nm.cancel(TAG, NOTIF_ID)
-        if (yes) a?.yes?.invoke() else a?.no?.invoke(why)
-        return true
+        when (said) {
+            AskPace.Answer.YES -> a?.yes?.invoke()
+            AskPace.Answer.NO -> a?.no?.invoke(REFUSED)
+            AskPace.Answer.LATE -> a?.no?.invoke("nobody answered on the device")
+        }
+        return said == AskPace.Answer.YES
     }
 
     private fun begin(yes: () -> Unit, no: (String) -> Unit, waitMs: Long): Int? {
         // Nowhere to ask: the answer is no.
         if (!nm.areNotificationsEnabled()) return null
-        val id = pace.ask() ?: return null
+        // The timer below may sleep with the device: an old question does not hold the place.
+        asked?.let { if (pace.overdue(it.id)) answered(it.id, false) }
+        val id = pace.ask(waitMs) ?: return null
         asked = Asked(id, yes, no)
         scope.launch {
             delay(waitMs)
-            answered(id, false, "nobody answered on the device")
+            answered(id, false)
         }
         return id
     }
 
-    private fun show(id: Int, yes: PendingIntent, label: String, title: String, text: String) {
+    private fun show(id: Int, yes: PendingIntent, waitMs: Long, label: String, title: String, text: String) {
         val n = NotificationCompat.Builder(context, LumeApp.CHANNEL_ASK)
             .setSmallIcon(com.lume.brand.R.drawable.ic_lume_notification)
             .setContentTitle(title)
@@ -82,6 +90,8 @@ class SidecarAsk(private val context: Context, private val scope: CoroutineScope
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setDeleteIntent(reply(id, false))
+            // The system takes it down in time, also while the device sleeps.
+            .setTimeoutAfter(waitMs)
             // Never answered from the lock screen.
             .addAction(NotificationCompat.Action.Builder(0, label, yes).setAuthenticationRequired(true).build())
             .addAction(0, "Agora não", reply(id, false))
@@ -100,6 +110,10 @@ class SidecarAsk(private val context: Context, private val scope: CoroutineScope
     private fun plain(s: String) = s.filter { it.isLetterOrDigit() || it in " -_." }.take(40).ifBlank { "Computador" }
 
     companion object {
+        /** The port is told when it is not the usual one: another port is another place. */
+        internal fun places(hosts: List<String>, port: Int) =
+            hosts.joinToString { if (port == SidecarProtocol.DEFAULT_PORT) it else "$it:$port" }
+
         private const val TAG = "SidecarAsk"
         private const val NOTIF_ID = 4785
         internal const val EXTRA_ASK = "ask"
