@@ -31,6 +31,7 @@ use cosmic::iced::{
 };
 use cosmic::widget::{Canvas, mouse_area, svg, text_input};
 use cosmic::{Application, Element, executor};
+use gemini_settings::About;
 use lume_dive_core::config::{AppAlias, DiveConfig, DiveEngine, REALTIME_MODELS, VoiceProvider};
 use lume_dive_core::Secret;
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
@@ -190,7 +191,7 @@ enum Msg {
     RemoveGeminiKey,
     RestartGeminiCount,
     /// What the daemon said to one of the three above, for the settings to show.
-    GeminiDone(Result<&'static str, String>),
+    GeminiDone(About, Result<&'static str, String>),
     SelectGeminiLimit(Option<u32>),
     SelectLanguage(String),
     SelectVoiceProvider(VoiceProvider),
@@ -274,7 +275,7 @@ struct DiveApp {
     /// The key being pasted, until it is sent.
     gemini_key_input: String,
     /// What became of the last thing done to the key, shown in the settings.
-    gemini_note: Option<String>,
+    gemini_note: Option<(About, String)>,
     active_task: Option<String>,
     bubble_text: String,
     bubble_updated_at: Option<Instant>,
@@ -740,7 +741,8 @@ impl DiveApp {
 
 /// Asks the daemon something of the Gemini settings, and tells `done` there or why not.
 fn gemini_request(req: ClientRequest, done: &'static str) -> Task<Msg> {
-    cosmic::task::future(async move { Msg::GeminiDone(ask_daemon(req).await.map(|()| done)) })
+    let about = if matches!(req, ClientRequest::RestartGeminiCount) { About::Count } else { About::Key };
+    cosmic::task::future(async move { Msg::GeminiDone(about, ask_daemon(req).await.map(|()| done)) })
 }
 
 /// How long an answer stays: long enough to read it.
@@ -1037,7 +1039,7 @@ impl Application for DiveApp {
             Msg::RestartGeminiCount => {
                 return gemini_request(ClientRequest::RestartGeminiCount, "The count started over.");
             }
-            Msg::GeminiDone(told) => self.gemini_note = Some(told.map_or_else(|why| why, str::to_string)),
+            Msg::GeminiDone(about, told) => self.gemini_note = Some((about, told.map_or_else(|why| why, str::to_string))),
             Msg::SelectGeminiLimit(limit) => {
                 self.config.gemini_month_limit = limit;
                 return self.push_config_update();
@@ -1936,7 +1938,7 @@ impl DiveApp {
         }
 
         let gemini = (self.config.engine == DiveEngine::Gemini)
-            .then(|| gemini_settings::view(&self.config, &self.status, &self.gemini_key_input, self.gemini_note.as_deref()));
+            .then(|| gemini_settings::view(&self.config, &self.status, &self.gemini_key_input, self.gemini_note.as_ref()));
 
         let mut content = column![
             prompt_bar,
@@ -2109,11 +2111,14 @@ mod tests {
         let _ = hud.update(Msg::GeminiKeyTyped(Secret::new("a-key-that-is-refused")));
         let _ = hud.update(Msg::SaveGeminiKey);
         assert!(hud.gemini_key_input.is_empty(), "sent, it is dropped");
-        let _ = hud.update(Msg::GeminiDone(Err("That does not look like a Gemini API key.".into())));
-        assert_eq!(hud.gemini_note.as_deref(), Some("That does not look like a Gemini API key."));
+        let _ = hud.update(Msg::GeminiDone(About::Key, Err("That does not look like a Gemini API key.".into())));
+        assert_eq!(hud.gemini_note, Some((About::Key, "That does not look like a Gemini API key.".into())));
         assert!(hud.settings_open && hud.bubble_text.is_empty(), "not in the bubble, which the settings hide");
-        let _ = hud.update(Msg::GeminiDone(Ok("The key was saved.")));
-        assert_eq!(hud.gemini_note.as_deref(), Some("The key was saved."));
+        let _ = hud.update(Msg::GeminiDone(About::Key, Ok("The key was saved.")));
+        assert_eq!(hud.gemini_note, Some((About::Key, "The key was saved.".into())));
+        let _ = hud.update(Msg::GeminiDone(About::Count, Err("The count could not be saved.".into())));
+        assert_eq!(gemini_settings::note_on(About::Count, hud.gemini_note.as_ref()), Some("The count could not be saved."));
+        assert_eq!(gemini_settings::note_on(About::Key, hud.gemini_note.as_ref()), None, "it stands by what was pressed");
         let _ = hud.update(Msg::GeminiKeyTyped(Secret::new("half a key")));
         let _ = hud.update(Msg::ToggleSettings);
         assert!(hud.gemini_note.is_none() && hud.gemini_key_input.is_empty(), "closed, nothing waits there");

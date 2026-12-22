@@ -99,8 +99,19 @@ fn small<'a>(words: String) -> Element<'a, Msg> {
     text(words).size(11.5).class(cosmic::theme::Text::Color(muted)).into()
 }
 
+/// What a note is about, so that it stands next to what was pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum About {
+    Key,
+    Count,
+}
+
+pub fn note_on(about: About, note: Option<&(About, String)>) -> Option<&str> {
+    note.filter(|(of, _)| *of == about).map(|(_, words)| words.as_str())
+}
+
 /// `note` is what became of the last thing done here.
-pub fn view<'a>(config: &DiveConfig, status: &DiveStatus, typed: &'a str, note: Option<&str>) -> Element<'a, Msg> {
+pub fn view<'a>(config: &DiveConfig, status: &DiveStatus, typed: &'a str, note: Option<&(About, String)>) -> Element<'a, Msg> {
     let ask = if status.gemini_ready { "A key is saved. Paste to replace it" } else { "Paste your Gemini API key" };
     let mut key = row![
         section_label("Gemini key"),
@@ -125,10 +136,11 @@ pub fn view<'a>(config: &DiveConfig, status: &DiveStatus, typed: &'a str, note: 
     }
     let start_over = status.gemini_count_lost.then(|| chip("Start over", false, Msg::RestartGeminiCount));
     column![small(models_line(config, status)), key]
-        .push_maybe(note.map(|note| small(note.to_string())))
+        .push_maybe(note_on(About::Key, note).map(|note| small(note.to_string())))
         .push(limits)
         .push(small(spent_line(status, config)))
         .push_maybe(start_over)
+        .push_maybe(note_on(About::Count, note).map(|note| small(note.to_string())))
         .push(small(limit_line(config)))
         .spacing(6)
         .into()
