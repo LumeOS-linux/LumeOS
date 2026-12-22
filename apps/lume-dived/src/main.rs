@@ -7,6 +7,9 @@ mod brain;
 mod brake;
 mod capture;
 mod daemon;
+// Nothing asks for one yet: the way to the screen comes with `excalidraw.rs`.
+#[allow(dead_code)]
+mod diagram;
 mod ears;
 mod eleven_realtime;
 mod engine;
