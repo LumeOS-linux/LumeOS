@@ -734,6 +734,42 @@ async fn a_field_that_went_empty_is_not_typed_into_again() {
     }
 }
 
+/// What is left is the first box of a code, a mask, or a word that the text also begins with.
+#[tokio::test]
+async fn what_a_field_shows_after_it_took_the_text_is_no_reason_to_type_again() {
+    for (name, text, shows) in [
+        ("box", "123456", &["1"][..]), ("mask", "123456", &["___-___"]), ("mask-seen", "123456", &["12_-___", "___-___"]), ("money", "50,00", &["R$ 0,00"]), ("commas", "sim, sim", &["sim"]),
+    ] {
+        let typing = Typing::into_an(App { moves: Some(Moves::BeforeTheSecondTry), ..SLOW }, &format!("left-{name}"));
+        let (sent, mut at) = (Arc::clone(&typing.seen), 0);
+        FIELD.set(Some(Box::new(move || {
+            at += usize::from(!typed(&sent).is_empty());
+            Some(if at == 0 { String::new() } else { shows[(at - 1).min(shows.len() - 1)].to_string() })
+        })));
+        let reply = typing.does(vec![json!({ "type": "type_text", "text": text, "submit": true })]).await;
+        assert_eq!((reply.ok, typed(&typing.seen).len(), typing.enters()), (false, 1, 0), "{name}: {:?}", reply.error);
+    }
+}
+
+/// The first letter takes longer than most texts do, and the last one longer still: it is waited for, and typed once.
+#[tokio::test]
+async fn a_short_text_that_comes_late_is_waited_for() {
+    for (name, first, each) in [("late", 600, 0), ("late-slow", 0, 60)] {
+        let typing = Typing::into_an(App { moves: Some(Moves::BeforeTheSecondTry), ..SLOW }, name);
+        let (sent, mut began) = (Arc::clone(&typing.seen), None);
+        FIELD.set(Some(Box::new(move || {
+            let all = typed(&sent).concat();
+            if all.is_empty() {
+                return Some(String::new());
+            }
+            let since = began.get_or_insert_with(Instant::now).elapsed().as_millis() as usize;
+            Some(all.chars().take(if since < first { 0 } else if each == 0 { usize::MAX } else { since / each }).collect())
+        })));
+        let reply = typing.types("oi, tudo bem?").await;
+        assert_eq!((reply.ok, typed(&typing.seen).len(), typing.enters()), (true, 1, 1), "{name}: {:?}", reply.error);
+    }
+}
+
 /// To type "in" a button presses it too, and what did run is not told as undone.
 #[tokio::test]
 async fn a_button_that_was_pressed_is_not_pressed_to_type() {

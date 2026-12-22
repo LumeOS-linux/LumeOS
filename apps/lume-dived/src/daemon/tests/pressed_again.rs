@@ -14,12 +14,12 @@ fn showing_page(title: &str) -> WmState {
     WmState { windows: vec![shown], focused_window: Some("1".into()), ..WmState::default() }
 }
 
-/// A title, and what is on that page: role, name, and where.
+/// A title, and what is on that page: role, name, and where. An "entry" has the keyboard, and a "text" is a field without it.
 type Page = (&'static str, Vec<(&'static str, &'static str, f64, f64)>);
 
 fn scene_of((title, parts): &Page) -> Scene {
     let mut scene = Scene::empty(1, Some(&showing_page(title).windows[0]), "");
-    scene.elements = parts.iter().zip(1..).map(|((role, name, x, y), id)| Element { id, role, states: if *role == "entry" { 1 << 7 | 1 << 12 | 1 << 26 } else { 0 }, page: Some(1.0), ..element(name, *x, *y, false) }).collect();
+    scene.elements = parts.iter().zip(1..).map(|((role, name, x, y), id)| Element { id, role, states: match *role { "entry" => 1 << 7 | 1 << 12 | 1 << 26, "text" => 1 << 7 | 1 << 26, _ => 0 }, page: Some(1.0), ..element(name, *x, *y, false) }).collect();
     scene
 }
 
@@ -39,7 +39,7 @@ fn presses(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<(f64, f64)> {
 
 /// Each step is an answer of the model of its own. The page after n clicks is the n-th, and then the last one.
 async fn clicks(name: &str, prompt: &str, pages: Vec<Page>, steps: &[Value]) -> (Vec<(f64, f64)>, String) {
-    let (seen, said) = follows(name, prompt, pages, steps).await;
+    let (seen, said, _) = follows(name, prompt, pages, steps).await;
     (presses(&seen), said)
 }
 
@@ -50,7 +50,8 @@ fn texts(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<String> {
     ops.filter_map(|op| op["text"].as_str().map(String::from)).collect()
 }
 
-async fn follows(name: &str, prompt: &str, pages: Vec<Page>, steps: &[Value]) -> (Arc<std::sync::Mutex<Vec<Value>>>, String) {
+/// The page of a name that begins with "gone" takes every text, and its field is empty right after.
+async fn follows(name: &str, prompt: &str, pages: Vec<Page>, steps: &[Value]) -> (Arc<std::sync::Mutex<Vec<Value>>>, String, bool) {
     let (sock, seen) = fake_comp_showing(&format!("again-{name}"), "ok", vec![Some(showing_page(pages[0].0))]);
     let shared = acting(&sock);
     shared.lock().await.wm_state = showing_page(pages[0].0);
@@ -60,7 +61,8 @@ async fn follows(name: &str, prompt: &str, pages: Vec<Page>, steps: &[Value]) ->
     shows(&pages[0]);
     WORDS.set(Some(Box::new(|| vec![says("Loja", false)])));
     let log = Arc::clone(&seen);
-    FIELD.set(Some(Box::new(move || Some(texts(&log).pop().unwrap_or_default()))));
+    let gone = name.starts_with("gone");
+    FIELD.set(Some(Box::new(move || Some(texts(&log).pop().filter(|_| !gone).unwrap_or_default()))));
     let log = Arc::clone(&seen);
     let turns = tokio::spawn(async move {
         let mut at = 0;
@@ -88,13 +90,13 @@ async fn follows(name: &str, prompt: &str, pages: Vec<Page>, steps: &[Value]) ->
     };
     picture_taken(&shared).await;
     assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
-    let (_, said) = finished(&mut events).await;
+    let (ok, said) = finished(&mut events).await;
     turns.abort();
     describe_screen(None);
     ABOUT.set(None);
     WORDS.set(None);
     FIELD.set(None);
-    (seen, said)
+    (seen, said, ok)
 }
 
 fn target(name: &str) -> Value {
@@ -221,12 +223,49 @@ async fn the_same_words_go_wherever_they_were_asked_for() {
     // a click gives the field the keyboard, and turns no page
     let site = |title| (title, vec![("entry", "Buscar", 200.0, 100.0), ("link", "Loja B", 200.0, 300.0)]);
     let pages = vec![site("http://a.test"), site("http://a.test"), site("http://b.test"), site("http://b.test")];
-    let (seen, said) = follows("two-sites", "procura tinta azul no site A e no site B", pages, &[types(1, true), target("Loja B"), types(1, true)]).await;
+    let (seen, said, _) = follows("two-sites", "procura tinta azul no site A e no site B", pages, &[types(1, true), target("Loja B"), types(1, true)]).await;
     assert_eq!(texts(&seen).len(), 2, "{said}");
     let form = || ("Cadastro", vec![("entry", "Endereço", 200.0, 100.0), ("entry", "Endereço", 200.0, 200.0)]);
-    let (seen, said) = follows("two-fields", "põe o mesmo endereço nos dois campos", vec![form()], &[types(1, false), types(2, false), types(1, false)]).await;
+    let (seen, said, _) = follows("two-fields", "põe o mesmo endereço nos dois campos", vec![form()], &[types(1, false), types(2, false), types(1, false)]).await;
     // each of them once, and the first one not again
     assert_eq!((texts(&seen).len(), presses(&seen)), (2, vec![(220.0, 110.0), (220.0, 210.0)]), "{said}");
+}
+
+/// B1: a conversation that gets an address of its own with the first message. What sent the text was another step.
+#[tokio::test]
+async fn a_text_that_was_sent_by_a_key_or_a_button_is_not_sent_again() {
+    let chat = |title| (title, vec![("entry", "Mensagem", 200.0, 100.0), ("button", "Enviar", 300.0, 100.0)]);
+    let write = |submit: bool| json!({ "type": "type_text", "element": 1, "text": "oi, tudo bem?", "submit": submit });
+    for (name, sends) in [("sent-key", json!({ "type": "key", "key": "Return" })), ("sent-button", target("Enviar"))] {
+        // the click on the field, the one on the button, and by then it is another address
+        let pages = if name == "sent-key" { vec![chat("Conversa"), chat("Conversa nova")] } else { vec![chat("Conversa"), chat("Conversa"), chat("Conversa nova")] };
+        let (seen, said, _) = follows(name, "manda oi, tudo bem? na conversa", pages, &[json!([write(false), sends]), write(true)]).await;
+        assert_eq!(texts(&seen).len(), 1, "{name}: {said}");
+    }
+}
+
+/// B2: the keyboard was in another field when the plan was made. What was typed is known by the field it went to.
+#[tokio::test]
+async fn a_text_belongs_to_the_field_it_was_typed_in() {
+    let page = |search, message| ("Conversa", vec![(search, "Buscar", 200.0, 100.0), (message, "Mensagem", 200.0, 200.0)]);
+    let write = json!({ "type": "type_text", "text": "bom dia" });
+    let steps = [json!([target("Mensagem"), write]), json!({ "type": "type_text", "element": 2, "text": "bom dia" })];
+    for name in ["gone-focus", "kept-focus"] {
+        let (seen, said, _) = follows(name, "manda bom dia", vec![page("entry", "text"), page("text", "entry")], &steps).await;
+        assert_eq!(texts(&seen).len(), 1, "{name}: {said}");
+    }
+}
+
+/// M1: nobody knows what became of the text, so the request did not end well, whatever worked after it.
+#[tokio::test]
+async fn a_text_that_is_gone_is_told_at_the_end() {
+    let chat = |title, more: &[(&'static str, &'static str, f64, f64)]| (title, [&[("entry", "Mensagem", 200.0, 100.0), ("button", "Ver detalhes", 300.0, 300.0)][..], more].concat());
+    let write = json!({ "type": "type_text", "element": 1, "text": "bom dia", "submit": true });
+    for (name, steps) in [("gone-end", vec![write.clone()]), ("gone-click", vec![write, target("Ver detalhes")])] {
+        let pages = vec![chat("Conversa", &[]), chat("Conversa", &[]), chat("Conversa", &[("button", "Fechar", 300.0, 400.0)])];
+        let (seen, said, ok) = follows(name, "manda bom dia na conversa", pages, &steps).await;
+        assert_eq!((texts(&seen).len(), ok, said.matches("confira se foi enviado").count()), (1, false, 1), "{name}: {said}");
+    }
 }
 
 /// M2: whole words, with their forms, and not whatever begins like one.

@@ -2752,12 +2752,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_text_that_is_gone_is_no_failed_try() {
+        let step = vec!["type submit=true entry \"Mensagem\"".to_string()];
+        let mut guard = TurnGuard::default();
+        guard.record(LastBatch { intent: step.clone(), screen: 2, moved_on: false, error: Some(format!("{GONE}is empty now{GONE_WHERE}")) });
+        assert!(guard.admit(&step, 2).unwrap_err().starts_with("already done"));
+    }
+
+    #[test]
     fn what_a_button_is_comes_from_its_name_and_a_link_says_more() {
         use Presses::{Adds, Leaves, Once, Opens};
         for (role, name, presses) in [
             ("button", "Próximo", Opens), ("button", "Leia mais", Opens), ("button", "Editar", Opens), ("button", "Fechar", Opens), ("button", "Salvar", Leaves), ("link", "Salvar", Leaves), ("button", "Arquivar", Leaves), ("link", "Archive", Leaves),
             ("button", "Adicionar", Adds), ("link", "Adicionar ao carrinho", Adds), ("link", "Adicionar “Feijão” ao carrinho", Adds), ("button", "Adicionar à cesta", Adds), ("link", "Produtos", Leaves), ("link", "Página 3", Leaves), ("link", "Reenviar convite", Leaves), ("link", "Candidatar-se", Leaves),
-            ("link", "Meus pedidos", Leaves), ("link", "Agenda", Leaves), ("link", "Assinatura", Leaves), ("link", "Agende agora", Once), ("button", "Fazer pedido", Once),
+            ("link", "Meus pedidos", Leaves), ("link", "Agenda", Leaves), ("link", "Assinatura", Leaves), ("link", "Agende agora", Once), ("button", "Fazer pedido", Once), ("link", "Fazer pedido", Once), ("link", "Realizar pagamento", Once), ("link", "Novo pedido", Once), ("link", "Place order", Once),
+            ("button", "Adicionar e pagar", Once),
             ("button", "Produtos", Once), ("button", "", Once), ("link", "", Once), ("button", "Próximo e pagar", Once), ("link", "Enviar mensagem", Once), ("link", "Curtir", Once),
         ].into_iter().chain(["Enviar", "Pagar", "Confirmar", "Excluir", "OK", "Continuar"].into_iter().flat_map(|name| [("button", name, Once), ("link", name, Once)])) {
             assert_eq!(Presses::of(role, name), presses, "{role} {name}");

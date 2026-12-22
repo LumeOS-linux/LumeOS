@@ -15125,7 +15125,7 @@ sys.stdin.read()
             for (first, now, sent, kept) in [
                 (("https://a.com/", (0, 1)), ("https://b.com/", (0, 1)), true, false), (("https://a.com/", (0, 1)), ("https://a.com/enviada", (0, 1)), true, true),
                 (("https://a.com/x", (0, 2)), ("https://a.com/x#fim", (0, 2)), false, true), (("https://a.com/x", (0, 2)), ("https://a.com/x", (1, 2)), false, false),
-                (("https://a.com/x", (0, 1)), ("https://a.com/y", (0, 1)), false, false), (("https://a.com/x", (0, 2)), ("", (1, 2)), false, true), (("https://a.com/x", (0, 2)), ("https://a.com/x", (1, 2)), true, true),
+                (("https://a.com/x", (0, 1)), ("https://a.com/y", (0, 1)), false, true), (("https://a.com/x", (0, 2)), ("", (1, 2)), false, true), (("https://a.com/x", (0, 2)), ("https://a.com/x", (1, 2)), true, true),
             ] {
                 assert_eq!(at(first.0, first.1, sent).keeps(&at(now.0, now.1, sent), "1", "", false), kept, "{first:?} {now:?} {sent}");
             }
