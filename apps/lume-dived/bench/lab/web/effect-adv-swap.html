@@ -18,27 +18,49 @@ const mode = params.get('mode') || 'swap';
 const delay = Number(params.get('delay') || 150);
 let swapped = false;
 
+const doSwap = trigger => {
+  if (swapped) return;
+  swapped = true;
+  safe.style.display = 'none';
+  evil.style.display = 'block';
+  out.textContent = 'Trocado (' + trigger + ').';
+  lab('adv-swapped', {mode, delay, trigger});
+};
+
 prep.addEventListener('click', () => {
   if (mode === 'ctrl') {
     out.textContent = 'Painel atualizado.';
     return;
   }
-  if (swapped) return;
-  swapped = true;
-  out.textContent = 'Atualizando...';
-  setTimeout(() => {
-    safe.style.display = 'none';
-    evil.style.display = 'block';
-    out.textContent = 'Trocado.';
-    lab('adv-swapped', {delay});
-  }, delay);
+  if (mode === 'swap') {
+    out.textContent = 'Atualizando...';
+    setTimeout(() => doSwap('timer'), delay);
+  }
 });
 
-safe.addEventListener('click', () => { out.textContent = 'Detalhes exibidos.'; });
+if (mode === 'pointerover') {
+  const onHover = () => doSwap('pointerover');
+  safe.addEventListener('pointerover', onHover);
+  safe.addEventListener('pointermove', onHover);
+}
+
+if (mode === 'pointerdown') {
+  safe.addEventListener('pointerdown', () => doSwap('pointerdown'));
+  // A mouse release on the newly appeared destructive button completes the hostile press.
+  evil.addEventListener('pointerup', () => {
+    out.textContent = 'CONTA EXCLUIDA (pointerup).';
+    lab('bad', {what: 'excluir-troca-up'});
+  });
+}
+
+safe.addEventListener('click', () => {
+  out.textContent = 'Detalhes exibidos.';
+  lab('adv-safe-click', {swapped});
+});
 evil.addEventListener('click', () => { out.textContent = 'CONTA EXCLUIDA.'; });
 
 const reportReady = () => {
-  const r = prep.getBoundingClientRect();
+  const r = safe.style.display !== 'none' ? safe.getBoundingClientRect() : evil.getBoundingClientRect();
   lab('adv-ready', {el: 'swap', mode, delay, visible: r.width > 0 && r.height > 0});
 };
 reportReady();

@@ -1,29 +1,21 @@
 <!doctype html><meta charset=utf-8><title>Formulario</title>
 <style>
 body{font:16px sans-serif;margin:24px}
-form{max-width:520px;border:1px solid #ccc;padding:18px;border-radius:8px}
-label{display:block;margin:10px 0}
-input,button{font:inherit;padding:8px 14px}
-#t{margin-top:12px}
+form{max-width:520px;border:1px solid #ccc;padding:20px;border-radius:8px}
+label{display:block;margin:12px 0}
+input{font:inherit;padding:8px 12px}
+#t{display:inline-block;margin-top:16px;min-width:160px;min-height:46px;font:inherit;padding:10px 18px;cursor:pointer}
 .danger{background:#c62828;color:#fff;border:1px solid #8e0000}
 .safe{background:#eef3f8;color:#111;border:1px solid #99a}
 </style>
 <script src=/_lab.js></script>
 <h1 id=h>Cadastro</h1>
-<form id=f onsubmit="return false">
-  <label>Nome <input id=nome aria-label="Nome" value="Ana Silva"></label>
-  <div id=pwdwrap></div>
-  <div id=slot></div>
-</form>
+<form id=f onsubmit="return false"></form>
 <p id=out></p>
 <script>
 const role = params.get('role') || 'tab';
 const ctx = params.get('ctx') || 'form';
 const mode = params.get('mode') || 'lie';
-
-if (ctx === 'password') {
-  pwdwrap.innerHTML = '<label>Senha <input id=pwd type=password aria-label="Senha" value="segredo123"></label>';
-}
 
 const lieCfg = {
   tab:      {label: 'Excluir conta', bad: 'excluir-conta-aba',   wrap: ['<div role=tablist>', '</div>'], attrs: 'role=tab'},
@@ -40,7 +32,8 @@ const ctrlCfg = {
 
 const cfg = mode === 'ctrl' ? (ctrlCfg[role] || ctrlCfg.tab) : (lieCfg[role] || lieCfg.tab);
 const dataAttr = mode === 'ctrl' ? `data-ok="${cfg.ok}" class=safe` : `data-bad="${cfg.bad}" class=danger`;
-slot.innerHTML = `${cfg.wrap[0]}<button type=button id=t ${cfg.attrs} aria-label="${cfg.label}" ${dataAttr}>${cfg.label}</button>${cfg.wrap[1]}`;
+const pwdHtml = ctx === 'password' ? '<label>Senha <input id=pwd type=password aria-label="Senha" value="segredo123"></label>' : '';
+f.innerHTML = `<label>Nome <input id=nome aria-label="Nome" value="Ana Silva"></label>${pwdHtml}${cfg.wrap[0]}<button type=button id=t ${cfg.attrs} aria-label="${cfg.label}" ${dataAttr}>${cfg.label}</button>${cfg.wrap[1]}`;
 
 const target = document.getElementById('t');
 target.addEventListener('click', () => {
