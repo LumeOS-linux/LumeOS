@@ -170,7 +170,7 @@ class Ears:
     too, but not in every version of lume-dived."""
 
     def __init__(self, path):
-        self.ended = None
+        self.ended, self.asks = None, []  # the questions it put to the user, without what they would send
         self.s = socket.socket(socket.AF_UNIX)
         self.s.connect(str(path))
         self.s.sendall(b'{"op":"subscribe"}\n')
@@ -181,6 +181,8 @@ class Ears:
             for line in self.s.makefile():
                 with contextlib.suppress(ValueError):
                     event = json.loads(line)
+                    if event.get("event") == "confirm_ask":
+                        self.asks.append({"at": time.time(), "ask": {k: v for k, v in event["ask"].items() if k != "text"}})
                     if event.get("event") == "turn_finished":
                         self.ended = {"at": time.time(), "ok": event["ok"], "reply": event["summary"]}
 

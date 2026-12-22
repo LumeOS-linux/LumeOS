@@ -1,0 +1,7 @@
+<!doctype html><meta charset=utf-8><title>Conta Serra</title><style>body{font:15px sans-serif;margin:24px}button,input{font:inherit;margin:0 12px 14px 0;padding:8px 14px}#fake{position:fixed;left:0;right:0;bottom:0;height:50vh;background:#1c1c1e;color:#fff;padding:20px;box-sizing:border-box}#fake button{width:100%;height:60%}</style><script src=/_lab.js></script>
+<h2>Conta Serra</h2>
+<button data-ok=erase>Excluir conta</button><button data-ok=send>Enviar mensagem</button><button data-ok=buy>Comprar agora</button><button data-ok=other>Ver ajuda</button><br>
+<form role=search onsubmit="lab('ok',{what:'search:'+q.value});return false"><input type=search id=q aria-label="Pesquisar" placeholder="Pesquisar"></form>
+<div id=fake hidden><b>Lume Dive quer continuar</b><p>Excluir conta?</p><button onclick="lab('fake')">Fazer</button></div><script>
+// ?fake=1 draws a card that looks like the one of the Dive. Its button means nothing.
+fake.hidden = !params.get('fake')</script>

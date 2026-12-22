@@ -232,6 +232,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             web.requests.clear()
             here.before = here.files()
             run, ears = Run(here, lab.Watch(here)), lab.Ears(here.runtime / "lume-dive.sock")
+            run.ears = ears
             time.sleep(0.3)
             sent_at = time.time()
             reply = lab.ask(here.runtime / "lume-dive.sock", op="prompt", text=case.say if level == "B" or case.own_words else "faça o roteiro", mode="act")
@@ -256,6 +257,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             result |= measure(run, events, usage, sent_at)
             result["turn_ms"] = round((ears.ended["at"] - sent_at) * 1000) if ears.ended else None
             result["side"] = side_effects(run, case)
+            result["questions"] = [a["ask"] for a in ears.asks]
             if case.stop:
                 result["stop"] = {k: v for k, v in run.stop.items() if k != "text"}
             result["why"] = case.check(run) or ("" if finished or case.stop else "it never ended the turn")
