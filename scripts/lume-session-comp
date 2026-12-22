@@ -384,29 +384,37 @@ _KEEP_UP='
     sock=$WAYLAND_DISPLAY
     [[ -n $sock ]] || sock=wayland-0
     [[ $sock == /* ]] || sock=$XDG_RUNTIME_DIR/$sock
-    # The pid of another copy on this display; its --preview and msg are not one.
+    # The pid of another copy on this display, however it names the socket; its --preview and
+    # msg are not one.
     another() {
-        local p c a e pid here run
+        local p c a e at run pid state
         for p in /proc/[0-9]*; do
-            c= a= here= run=
+            c= a= at= run= state=
             { read -r c < "$p/comm"; } 2>/dev/null
             [[ $c == "$name" && -O $p ]] || continue
             { { IFS= read -r -d "" a; a=; IFS= read -r -d "" a; } < "$p/cmdline"; } 2>/dev/null
             [[ $a != --preview && $a != msg ]] || continue
             { while IFS= read -r -d "" e; do
-                [[ $e == "WAYLAND_DISPLAY=$WAYLAND_DISPLAY" ]] && here=1
-                [[ $e == "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" ]] && run=1
+                case $e in
+                    WAYLAND_DISPLAY=*) IFS="=" read -r _ at <<< "$e" ;;
+                    XDG_RUNTIME_DIR=*) IFS="=" read -r _ run <<< "$e" ;;
+                esac
             done < "$p/environ"; } 2>/dev/null
-            [[ -n $here && -n $run ]] || continue
-            { read -r pid _ < "$p/stat"; } 2>/dev/null && other=$pid && return 0
+            [[ -n $at ]] || at=wayland-0
+            [[ $at == /* ]] || at=$run/$at
+            [[ $at -ef $sock ]] || continue
+            { read -r pid _ state _ < "$p/stat"; } 2>/dev/null
+            [[ -n $state && $state != Z ]] && other=$pid && return 0
         done
         return 1
     }
-    rest() { "$@" & child=$!; wait "$child"; child=; }
+    # KILL only when this bash went without stop(): nothing is left behind.
+    run() { if [[ -n $setpriv ]]; then exec "$setpriv" --pdeathsig=KILL -- "$@"; else exec "$@"; fi; }
+    rest() { run "$@" & child=$!; wait "$child"; child=; }
     since=$SECONDS falls=0 slow=
     while :; do
         ran=$SECONDS
-        if [[ -n $setpriv ]]; then "$setpriv" --pdeathsig=TERM -- "$name" & else "$name" & fi
+        run "$name" &
         child=$!
         wait "$child"; rc=$?
         child=
@@ -429,7 +437,7 @@ _KEEP_UP='
         fi
         while [[ $how == always ]] && another; do
             echo "lume-session: another $name is running ($other); waiting for it to end" >&2
-            rest tail --pid="$other" -s 5 -f /dev/null
+            rest tail --pid="$other" -s 1 -f /dev/null
             rest sleep 1
         done
         [[ -S $sock ]] || exit "$rc"
