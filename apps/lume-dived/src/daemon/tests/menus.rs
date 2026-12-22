@@ -359,7 +359,7 @@ async fn a_pointer_that_lume_comp_does_not_give_is_told_by_what_holds_it() {
         json!({ "type": "hover", "x": 100, "y": 100 }),
     ];
     for (name, popup, why) in [
-        ("another", Some(Some("2")), MENU_OF_ANOTHER),
+        ("another", Some(Some("2")), FRONT_CHANGED),
         // closed a moment ago, or a button that is down: which of the two, lume-comp does not say
         ("none", Some(None), BUTTON_HELD),
         ("untold", None, BUTTON_HELD),
@@ -373,6 +373,10 @@ async fn a_pointer_that_lume_comp_does_not_give_is_told_by_what_holds_it() {
             assert!(!reply.ok && reply.error.as_deref() == Some(why), "{name} {i}: {reply:?}");
             assert_eq!(shared.lock().await.sent(), before, "{name} {i}: nothing went out");
             assert!(shared.lock().await.front.acted.is_none(), "{name} {i}");
+            if why == FRONT_CHANGED {
+                // the menu is still there when it looks again
+                assert_eq!(dispatch_request(ask(step.clone()), &shared).await.error.as_deref(), Some(MENU_OF_ANOTHER), "{name} {i}");
+            }
         }
     }
 }

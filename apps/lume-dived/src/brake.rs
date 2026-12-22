@@ -21,7 +21,7 @@ use lume_wm::{DiveInputOp, WmAction, WmState, WmWindow};
 use serde_json::json;
 use tokio::sync::Mutex;
 
-use crate::actions::{MENU_OF_ANOTHER, MENU_OPEN, MENU_STAYED, lists_a_menu};
+use crate::actions::{MENU_OPEN, MENU_STAYED, lists_a_menu};
 use crate::daemon::{
     Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, LOOK_AGAIN, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
     first_point, hands_off, in_front, input_lands, is_allowed_window_action, left_alone, may_be_shown, only_scrolls, shifted, shows_a_terminal, task_gen,
@@ -122,10 +122,10 @@ pub(crate) fn menu_owner(wm: &WmState) -> Option<&WmWindow> {
 }
 
 /// Why what is for the window `id` stays in while a menu has the keyboard.
-pub(crate) fn held_by_a_menu(st: &SharedState, id: Option<&str>) -> Option<&'static str> {
-    let owner = menu_owner(&st.wm_state)?;
+pub(crate) fn held_by_a_menu(st: &mut SharedState, id: Option<&str>) -> Option<&'static str> {
+    let owner = menu_owner(&st.wm_state)?.id.clone();
     Some(match st.escaped {
-        _ if Some(owner.id.as_str()) != id => MENU_OF_ANOTHER,
+        _ if Some(owner.as_str()) != id => st.meets_menu_of(&owner),
         Escaped::No => MENU_OPEN,
         Escaped::Just | Escaped::Stayed => MENU_STAYED,
     })
@@ -202,20 +202,20 @@ impl Brake {
                 // the app (`left_menu` in `steps_now`), which has looked by now where there was one to look at.
                 let open = st.wm_state.popup_window.clone().flatten();
                 let since = *closing.get_or_insert_with(Instant::now);
-                let why = if open.as_ref() == Some(&only.id) { MENU_STAYED } else { MENU_OF_ANOTHER };
+                let why = |st: &mut SharedState, of: &String| if *of == only.id { MENU_STAYED } else { st.meets_menu_of(of) };
                 match open {
-                    Some(_) if st.escaped == Escaped::Stayed => return Err(why.into()),
+                    Some(of) if st.escaped == Escaped::Stayed => return Err(why(&mut st, &of).into()),
                     Some(_) if since.elapsed() < MENU_GONE_WITHIN => {
                         drop(st);
                         tokio::time::sleep(Duration::from_millis(10)).await;
                         asked = Instant::now();
                         continue;
                     }
-                    Some(_) => {
+                    Some(of) => {
                         trace::emit("escape.waited", json!({ "ms": since.elapsed().as_millis() as u64, "gone": false }));
                         // Whatever is sent now goes into that menu, and lume-comp says that all went well.
                         st.escaped = Escaped::Stayed;
-                        return Err(why.into());
+                        return Err(why(&mut st, &of).into());
                     }
                     // The menu is gone before its window has the keyboard back.
                     None if st.wm_state.popup_window.is_some() && in_front(&st.wm_state).is_none() && since.elapsed() < MENU_GONE_WITHIN => {

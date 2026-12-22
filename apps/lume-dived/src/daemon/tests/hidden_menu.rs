@@ -2,7 +2,7 @@
 //! A menu that has the keyboard and that the app does not list ([`crate::brake::POPUP_RULE`]).
 
 use super::*;
-use crate::actions::{MENU_OF_ANOTHER, MENU_OPEN, MENU_STAYED};
+use crate::actions::{Actor, MENU_OF_ANOTHER, MENU_OPEN, MENU_STAYED, run_steps};
 use crate::actions::tests::{MENUS_ASKED, describe_screen};
 use crate::brake::{MENU_GONE_WITHIN, MENUS_TOLD, POPUP_RULE};
 use crate::scene::tests::{element, entry};
@@ -279,8 +279,14 @@ async fn a_menu_of_another_window_holds_back_what_comes_after_an_escape() {
             let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(with_popup(Some(None)))]);
             let shared = opens_a_menu(&sock).await;
             after_inputs(&sock, 2, with_popup(Some(Some("2"))));
+            // the rest of the batch stays in, and the model looks again: whoever opened it may close it at once
             let reply = escape_and(&shared, &step, in_one).await;
-            assert!(!reply.ok && reply.error.as_ref().is_some_and(|why| why.contains(MENU_OF_ANOTHER)), "{name}: {:?}", reply.error);
+            assert!(!reply.ok && reply.error.as_deref().is_some_and(|why| [FRONT_CHANGED, LOOK_AGAIN].contains(&why)), "{name}: {:?}", reply.error);
+            // it is still there: that is told, and ends the request
+            let again = run_steps(&shared, std::slice::from_ref(&step), None, Some("capture"), Actor::Agent, None).await;
+            assert_eq!(again.error.as_deref(), Some(MENU_OF_ANOTHER), "{name}");
+            let fate = again.fates.last().copied().unwrap_or_else(|| proof::fate_of_failure(MENU_OF_ANOTHER, false));
+            assert_eq!(fate, Fate::Refused, "{name}");
             assert_eq!(batches(&seen).len(), 2, "{name}: only the Escape");
             // and once the user is done with it, the Dive goes on
             after_inputs(&sock, 2, with_popup(Some(None)));
@@ -357,15 +363,19 @@ async fn an_escape_goes_to_the_menu_that_has_the_keyboard_and_nothing_else_does(
         ("down-escape", Some(Some("1")), vec![key("Down"), key("Escape")], Some(MENU_OPEN), 0),
         ("shift-escape", Some(Some("1")), vec![json!({ "type": "key_combo", "keys": ["shift", "Escape"] })], Some(MENU_OPEN), 0),
         // it may be the user's
-        ("another", Some(Some("2")), vec![key("Escape")], Some(MENU_OF_ANOTHER), 0),
-        ("another-down", Some(Some("2")), vec![key("Down")], Some(MENU_OF_ANOTHER), 0),
+        ("another", Some(Some("2")), vec![key("Escape")], Some(LOOK_AGAIN), 0),
+        ("another-down", Some(Some("2")), vec![key("Down")], Some(LOOK_AGAIN), 0),
         ("gone", Some(Some("9")), vec![key("Escape")], Some(LOOK_AGAIN), 0),
     ] {
         let (sock, seen) = fake_comp_showing(&format!("menu-key-{name}"), "ok", vec![Some(with_popup(Some(None)))]);
         let shared = opens_a_menu(&sock).await;
         after_inputs(&sock, 1, with_popup(then));
-        let reply = dispatch_request(act(steps), &shared).await;
+        let reply = dispatch_request(act(steps.clone()), &shared).await;
         assert_eq!((reply.ok, reply.error.as_deref()), (why.is_none(), why), "{name}");
+        if name.starts_with("another") {
+            // still there when it looked again
+            assert_eq!(dispatch_request(act(steps), &shared).await.error.as_deref(), Some(MENU_OF_ANOTHER), "{name}");
+        }
         assert_eq!(batches(&seen).len(), 1 + goes_out, "{name}");
         assert!(sent(&seen).iter().all(|r| r["target_window_id"] == "1"), "{name}: {:?}", sent(&seen));
     }
@@ -415,7 +425,7 @@ async fn one_escape_goes_out_after_the_last_try_to_a_menu_that_nobody_lists() {
     let (sock, seen) = fake_comp_showing("menu-key-last", "ok", vec![Some(with_popup(Some(None)))]);
     let shared = opens_a_menu(&sock).await;
     for _ in 0..3 {
-        shared.lock().await.guard(crate::actions::Actor::Agent).fails();
+        shared.lock().await.guard(Actor::Agent).fails();
     }
     let stopped = |reply: &DaemonReply| reply.error.as_deref().is_some_and(|why| why.starts_with("stopped: 3 attempts in a row failed"));
     let down = dispatch_request(act(vec![key("Down")]), &shared).await;
@@ -440,4 +450,25 @@ async fn what_an_escape_left_behind_ends_with_its_request() {
     assert!(in_task(epoch, dispatch_to(&shared, &a_click(), &pin(&a_click()))).await.is_ok());
     assert!(began.elapsed() < MENU_GONE_WITHIN, "nobody waits: {:?}", began.elapsed());
     assert_eq!(inputs(&seen), 2);
+}
+
+/// R-INSTALA, B5, and D15: the user opens a menu of another app between two steps of a batch.
+#[tokio::test]
+async fn a_menu_that_the_user_opens_in_the_middle_of_a_batch_costs_a_look_and_not_the_request() {
+    for closes in [true, false] {
+        let (sock, seen) = fake_comp_showing(&format!("menu-middle-{closes}"), "ok", vec![Some(with_popup(Some(None)))]);
+        let shared = acting(&sock);
+        a_picture();
+        assert!(dispatch_request(a_look(), &shared).await.ok);
+        after_inputs(&sock, 1, with_popup(Some(Some("2"))));
+        let steps = [json!({ "type": "click", "x": 200, "y": 200 }), key("Down")];
+        let report = run_steps(&shared, &steps, None, Some("capture"), Actor::Agent, None).await;
+        assert_eq!((report.error.as_deref(), report.fates.last()), (Some(FRONT_CHANGED), Some(&Fate::Nothing)), "{closes}: {report:?}");
+        assert_eq!(batches(&seen).len(), 1, "{closes}: nothing goes into that menu");
+        if closes {
+            after_inputs(&sock, 1, with_popup(Some(None)));
+        }
+        let report = run_steps(&shared, &steps[1..], None, Some("capture"), Actor::Agent, None).await;
+        assert_eq!((report.error.as_deref(), batches(&seen).len()), if closes { (None, 2) } else { (Some(MENU_OF_ANOTHER), 1) }, "{closes}");
+    }
 }

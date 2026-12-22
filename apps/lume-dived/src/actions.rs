@@ -1336,8 +1336,9 @@ async fn send_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &mut 
             }
             Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed), .. }) => {
                 // lume-comp has one word for a button that is down and for a menu; its last snapshot shows an open menu.
-                let menu = shared.lock().await.wm_state.popup_window.clone().flatten().is_some_and(|of| of != aimed.window.id);
-                return Err(if menu { MENU_OF_ANOTHER } else { BUTTON_HELD }.into());
+                let mut st = shared.lock().await;
+                let menu = st.wm_state.popup_window.clone().flatten().filter(|of| *of != aimed.window.id);
+                return Err(menu.map_or(BUTTON_HELD, |of| st.meets_menu_of(&of)).into());
             }
             Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerElsewhere), .. }) => return Err(POINTER_ELSEWHERE.into()),
             Err(NotSent { went: Went::Part { .. }, reason: Some(DiveReason::PointerElsewhere), .. }) => return Err(POINTER_LEFT.into()),
@@ -1809,7 +1810,7 @@ async fn follow(shared: &Arc<Mutex<SharedState>>, kept: &Kept, opens: bool, esca
             return Ok(Pinned::anywhere(&owner.id));
         }
         if Instant::now() >= deadline {
-            return Err(held_by_a_menu(&*shared.lock().await, Some(&kept.window.id)).unwrap_or(FRONT_CHANGED).into());
+            return Err(held_by_a_menu(&mut *shared.lock().await, Some(&kept.window.id)).unwrap_or(FRONT_CHANGED).into());
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -2001,7 +2002,9 @@ async fn steps_now(
             began = menu;
         } else if front.is_none() || front.as_ref().map(|w| &w.id) != st.looked.as_ref() {
             // It gets the screen of now with the answer.
-            let why = held_by_a_menu(&st, st.last_seen()).filter(|_| front.is_none()).unwrap_or(LOOK_AGAIN);
+            let seen = st.last_seen().map(String::from);
+            let why = if front.is_none() { held_by_a_menu(&mut st, seen.as_deref()) } else { None };
+            let why = why.filter(|why| *why != FRONT_CHANGED).unwrap_or(LOOK_AGAIN);
             st.looks_at(Some(before.window_id.clone()));
             drop(st);
             trace::emit("step.held", json!({ "intent": intent, "error": why }));
