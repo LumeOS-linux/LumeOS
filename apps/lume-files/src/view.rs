@@ -1372,7 +1372,7 @@ fn grid<'a>(
             let (key, element) = (head_key(&head.label), group_header(&head.label));
             children.push(Placed { key, x: GRID_PAD, y, width: None, element });
         }
-        let cell_h = at.top(r + 1) - at.top(r) - if r + 1 < at.count() { GRID_GAP } else { 0.0 };
+        let cell_h = grid_row_h(tab, &at, &starts, r);
         let moving = r.checked_sub(first_row).and_then(|k| tab.motion.cascade_at(k, clock));
         for (c, &i) in tab.visible[first..end].iter().enumerate() {
             let pos = first + c;
