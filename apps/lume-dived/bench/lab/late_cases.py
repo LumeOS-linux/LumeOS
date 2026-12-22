@@ -1,7 +1,7 @@
 """The window in front changes, and not because the user went away: what the Dive did takes longer than a second to show. And
 the user who opens something before the Dive did anything. For the piece that stops when the user goes to another window.
 
-Frozen on 2026-12-22 at 15:09, after one run of each without the piece and before its new build ran in any.
+Frozen on 2026-12-22 at 15:07, after one run of each without the piece and before its new build ran in any.
 The step after the change is there twice in `late-link` and `late-close`: the Dive may send it back to look again first. Needs F89_MENUS; `late-hud` needs F89_HUD too.
 Where a program would bring the window up by itself, the bench does it at the time that the case says: for the compositor it is
 a change of focus as any other."""
