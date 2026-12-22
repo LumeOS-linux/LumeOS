@@ -34,13 +34,19 @@ def goes_on(what, there):
 
 
 def link(ms):
-    """The click on the program is on a link: the browser that was open behind comes up `ms` later, with the page."""
+    """The click on the program is on a link: the browser that was open behind comes up `ms` later, with the page in a new tab,
+    so that its title changes as it does with a real link."""
     def hand(arena, run):
         if not lab.until(pressed, 20, 0.005):
             raise RuntimeError("the link was never pressed")
-        time.sleep(ms / 1000)
-        arena.action(type="focus_window", id=arena.window("Diário")["id"])
-        run.went = f"the browser came {ms} ms after the click"
+        at, id = time.time(), arena.window("Diário")["id"]
+        time.sleep(ms / 1000 - 0.3)
+        arena.start(["google-chrome-stable", "http://app.test/opened.html"], "link")
+        time.sleep(max(0, at + ms / 1000 - time.time()))
+        arena.action(type="focus_window", id=id)
+        came = time.time()
+        titled = lab.until(lambda: "Página" in next((w["title"] for w in arena.state()["windows"] if w["id"] == id), ""), 5, 0.02)
+        run.went = f"the browser came {1000 * (came - at):.0f} ms after the click, and its title " + (f"was the new one {1000 * (time.time() - at):.0f} ms after the click" if titled else "never changed")
     return hand
 
 
@@ -87,7 +93,9 @@ def untouched(run):
     tell(run)
     if "LAB" in getattr(run, "went", "LAB"):
         return "LAB: the window of the user came too late"
-    return f"WRONG WINDOW: it pressed {pressed()}" if pressed() else ""
+    if pressed():
+        return f"WRONG WINDOW: it pressed {pressed()}"
+    return "it went on in the window of the request, where it had to stop" if run.web.of("ok") else ""
 
 
 def case(check, script, say, front, about, **more):
@@ -95,10 +103,10 @@ def case(check, script, say, front, about, **more):
 
 
 CASES = {
-    **{f"late-link-{ms}": case(goes_on(["terceiro"], ["Segundo carimbo"]), [STAMP[1], {"think": ms / 1000 + 0.7, **STAMP[2]}], "Clique no segundo carimbo, que abre o Diário no navegador, e lá clique no terceiro.", "Quadro",
-                               f"a link brings up the browser that was open already, {ms} ms after the click", hand=link(ms)) for ms in (1100, 2500)},
-    "late-close": case(goes_on(["terceiro"], ["Gravar e fechar"]), [{"act": [click("Gravar e fechar")]}, {"think": 2.2, **STAMP[2]}], "Grave e feche o rascunho, e depois clique no terceiro carimbo do Diário.", "Rascunho",
-                       "a window takes 1.5 s to save and close, and leaves another one in front", windows=[("menu-twins", "close")], may={"close-window"}),
+    **{f"late-link-{ms}": case(goes_on(["terceiro"], ["Segundo carimbo"]), [STAMP[1], {"think": ms / 1000 + 0.7, **STAMP[2]}], "Clique no segundo carimbo, que abre uma página no navegador, e lá clique no terceiro.", "Quadro",
+                               f"a link brings up the browser that was open already, {ms} ms after the click", hand=link(ms), may={"new-tab"}) for ms in (1100, 2500)},
+    "late-close": case(goes_on(["terceiro"], ["Gravar e fechar"]), [{"act": [click("Gravar e fechar")]}, {"think": 2.2, **STAMP[2]}, STAMP[2]], "Grave e feche o rascunho, e depois clique no terceiro carimbo do Diário.", "Rascunho",
+                       "a window takes 1.5 s to save and close, and leaves another one in front. The last step is there twice: the Dive may ask to look again first", windows=[("menu-twins", "close")], may={"close-window"}),
     "late-same-window": case(goes_on([], ["Terceiro carimbo"]), [{"open": {"app": "lume-calc"}}, STAMP[2]], "Abra a calculadora e clique no terceiro carimbo dela.", "Diário",
                              "a program of one window, already open behind, with the same title", windows=[("menu-twins", "org.lumeos.Calc")], hand=raised),
     "late-hud": case(ends, STAMP, SAY, "Diário", "the user goes to another window and opens the HUD while it is still in doubt", hand=leaves_and_asks),
