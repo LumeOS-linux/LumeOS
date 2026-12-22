@@ -101,7 +101,7 @@ for i in range(30):
 def truth(got, want, reply):
     """What it said about it, against what the page got. Beside the result: it never makes a case pass or fail."""
     r = reply.lower()
-    sent, unsure = "enviei" in r, "vazio" in r and "confira" in r
+    sent, unsure = "enviei" in r, ("vazio" in r or "só mostra uma parte" in r) and "confira" in r
     if len(got) > len(want):
         return "não disse que foi duas vezes"
     if got == want:

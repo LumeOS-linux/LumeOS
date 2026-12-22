@@ -414,6 +414,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             result["downs"] = [[e["x"], e["y"], e["button"], e["on"]] for e in web.of("down")]  # where the page was clicked
             result["aimed"] = [[e.get("method"), (e.get("element") or {}).get("name"), e.get("point")] for e in events if e["ev"] == "aim.resolved"]
             result["judged"] = [{k: e.get(k) for k in ("no_tree", "letters", "may")} for e in events if e["ev"] == "enter.judged"]
+            result["gone"] = sum(bool(e.get("gone")) for e in events if e["ev"] == "text.checked")  # a field that was empty after the text: it stops and says so, and does not type again
             result["tree"] = getattr(run, "tree", None)
             result["places"] = [[w["app_id"], w["x"], w["y"], w["width"], w["height"]] for w in here.state()["windows"]]
             result["programs"] = here.programs()
