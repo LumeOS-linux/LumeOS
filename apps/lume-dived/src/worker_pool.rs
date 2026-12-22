@@ -23,6 +23,7 @@ use crate::capture::CapturedFrame;
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
 use crate::scene::Scene;
+use crate::switch::Switch;
 
 /// A step takes about 2 s, plus the boot of the CLI when no worker is warm.
 const STEP_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
@@ -88,13 +89,22 @@ impl LiveWorker {
 pub struct WarmWorkerPool {
     inner: Arc<Mutex<Option<LiveWorker>>>,
     warming: Arc<AtomicBool>,
+    switch: Switch,
 }
 
 impl WarmWorkerPool {
-    pub fn new() -> Self {
+    pub(crate) fn new(switch: Switch) -> Self {
         Self {
             inner: Arc::new(Mutex::new(None)),
             warming: Arc::new(AtomicBool::new(false)),
+            switch,
+        }
+    }
+
+    /// Ends the warm worker: the Dive was turned off.
+    pub(crate) async fn rest(&self) {
+        if let Some(worker) = self.inner.lock().await.take() {
+            worker.kill().await;
         }
     }
 
@@ -110,12 +120,14 @@ impl WarmWorkerPool {
                 let guard = pool.inner.lock().await;
                 guard.as_ref().is_some_and(|w| w.spec == spec)
             };
-            if !already_ready {
+            if !already_ready && pool.switch.is_on() {
                 let t0 = Instant::now();
                 match spawn_live_worker(&spec) {
                     Ok(worker) => {
                         let mut guard = pool.inner.lock().await;
-                        if let Some(old) = guard.replace(worker) {
+                        // Off since then: `rest` may have been here already.
+                        let old = if pool.switch.is_on() { guard.replace(worker) } else { Some(worker) };
+                        if let Some(old) = old {
                             tokio::spawn(old.kill());
                         }
                         log::info!(
@@ -163,7 +175,7 @@ impl WarmWorkerPool {
     /// Returns a healthy worker back to the warm slot after a completed turn.
     async fn return_worker(&self, worker: LiveWorker) {
         let mut guard = self.inner.lock().await;
-        if guard.is_none() {
+        if guard.is_none() && self.switch.is_on() {
             *guard = Some(worker);
         } else {
             tokio::spawn(worker.kill());
@@ -470,7 +482,7 @@ mod tests {
     async fn a_worker_that_hangs_is_killed_and_the_step_ends() {
         let cli = FakeCli::mute("hang-fast");
         let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
-        let pool = WarmWorkerPool::new();
+        let pool = WarmWorkerPool::new(Switch::new(true));
         // no second worker, so what is left to count is the first one
         pool.warming.store(true, Ordering::Release);
         let (_keep, cancel) = watch::channel(false);

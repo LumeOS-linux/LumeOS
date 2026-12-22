@@ -13,7 +13,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::protocol::{
     DiveAbortReason, DiveInputOp, DiveLeaseSnapshot, DiveMode, PopupTone, PopupTonesReply, TouchGesture, WmAction, WmEvent,
-    WmLayerGeometry, WmRequest, WmResponse, WmState,
+    WmLayerGeometry, WmOutput, WmRequest, WmResponse, WmState,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
@@ -154,6 +154,40 @@ pub async fn snapshot_at(path: &Path) -> io::Result<WmState> {
 /// Synchronous one-shot [`WmState`] snapshot from the default `lume-comp` socket.
 pub fn snapshot_blocking() -> io::Result<WmState> {
     snapshot_blocking_at(&socket_path())
+}
+
+/// The monitors, for whoever must not know the windows.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct Monitors {
+    #[serde(default)]
+    pub outputs: Vec<WmOutput>,
+    #[serde(default)]
+    focused_output: String,
+}
+
+impl Monitors {
+    /// The focused monitor, or the first one.
+    pub fn focused(&self) -> Option<&WmOutput> {
+        let named = |o: &&WmOutput| o.focused || (!self.focused_output.is_empty() && o.name == self.focused_output);
+        self.outputs.iter().find(named).or_else(|| self.outputs.first())
+    }
+}
+
+/// `lume-comp` tells the monitors only together with the windows, so those are skipped as the answer
+/// is read: no title is kept, nor can be asked for later.
+pub fn monitors_blocking() -> io::Result<Monitors> {
+    monitors_blocking_at(&socket_path())
+}
+
+pub fn monitors_blocking_at(path: &Path) -> io::Result<Monitors> {
+    #[derive(serde::Deserialize)]
+    struct Answer {
+        state: Option<Monitors>,
+    }
+    let line = request_line_blocking_at(path, &WmRequest::Snapshot)?;
+    // without the line in the error: the titles are in it
+    let answer = serde_json::from_str::<Answer>(line.trim());
+    answer.ok().and_then(|a| a.state).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "lume-comp told no monitors"))
 }
 
 /// Synchronous one-shot [`WmState`] snapshot from `path`.
@@ -907,7 +941,14 @@ pub fn subscribe_dive_events_at(path: PathBuf) -> broadcast::Receiver<DiveStream
             let _ = write_half.flush().await;
 
             let mut lines = BufReader::new(read_half).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            loop {
+                // Nobody listens any more: the windows are not read either.
+                let line = tokio::select! {
+                    biased;
+                    () = tx.closed() => return,
+                    line = lines.next_line() => line,
+                };
+                let Ok(Some(line)) = line else { break };
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -1586,6 +1627,42 @@ mod tests {
             assert!(asked[0].contains(r#""ops":[]"#) && asked[1] == "closed", "no lease was asked for: {asked:?}");
             let _ = std::fs::remove_file(&sock);
         }
+    }
+
+    #[tokio::test]
+    async fn the_monitors_come_without_the_windows() {
+        let answer = r#"{"ok":true,"state":{"outputs":[{"name":"A"},{"name":"B"}],"focused_output":"B",
+            "windows":[{"id":"1","title":"segredo"}],"focused_window":"1"}}"#;
+        let answer: &'static str = answer.replace('\n', "").leak();
+        let (sock, _) = comp_answering("monitors", answer);
+        let at = sock.clone();
+        let seen = tokio::task::spawn_blocking(move || monitors_blocking_at(&at)).await.unwrap().unwrap();
+        assert_eq!((seen.outputs.len(), seen.focused().unwrap().name.as_str()), (2, "B"));
+        assert!(!format!("{seen:?}").contains("segredo"));
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn the_windows_are_read_only_while_somebody_listens() {
+        let (sock, asked) = comp_answering("listens", r#"{"ok":true}"#);
+        let events = subscribe_dive_events_at(sock.clone());
+        let seen = |what: &'static str| {
+            let asked = std::sync::Arc::clone(&asked);
+            async move {
+                for _ in 0..200 {
+                    if asked.lock().unwrap().iter().any(|line| line.contains(what)) {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                false
+            }
+        };
+        assert!(seen("subscribe").await);
+        assert!(!asked.lock().unwrap().contains(&"closed".to_string()));
+        drop(events);
+        assert!(seen("closed").await, "without waiting for the next event");
+        let _ = std::fs::remove_file(&sock);
     }
 
     #[tokio::test]
