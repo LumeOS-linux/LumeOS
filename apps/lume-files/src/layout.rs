@@ -127,7 +127,12 @@ impl Layout {
 
     /// Grid cell width for the icon size (icon plus room for the name).
     pub fn grid_cell_w(&self) -> f32 {
-        self.grid_icon_draw + 48.0
+        Self::cell_w(self.grid_icon_draw)
+    }
+
+    /// The same for an icon of `icon` px.
+    pub fn cell_w(icon: f32) -> f32 {
+        icon + 48.0
     }
 
     /// Highest zoom step for `view`.
