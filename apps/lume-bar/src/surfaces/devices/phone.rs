@@ -504,10 +504,11 @@ fn phone_link<'a>(
     dimmed: bool,
     on_press: Msg,
 ) -> Element<'a, Msg> {
+    // On the popups' glass, the accent's variant for text (`Palette::accent_text`).
     let accent = if dimmed {
-        palette::over(look.card.bg, look.accent, 0.4)
+        palette::over(look.card.bg, look.accent_text(), 0.4)
     } else {
-        look.accent
+        look.accent_text()
     };
     let label_str = label.into();
     let txt = text(label_str)

@@ -10,7 +10,7 @@
 
 use cosmic::iced::{Color, Shadow, Vector};
 
-pub use crate::relief::{Lens, Relief};
+pub use crate::relief::{Edge, Lens, Relief};
 
 /// Canonical text ink colors shared across every LumeOS desktop app.
 pub const LIGHT_FG: Color = Color::from_rgb8(0x1D, 0x1D, 0x1F);
@@ -522,7 +522,7 @@ fn mix_relief(a: Relief, b: Relief, t: f32) -> Relief {
         wire: mix(a.wire, b.wire, t),
         shadows: [mix_shadow(a.shadows[0], b.shadows[0], t), mix_shadow(a.shadows[1], b.shadows[1], t)],
         lens: match (a.lens, b.lens) {
-            (Some(x), Some(y)) => Some(Lens { sunken: x.sunken, tone: x.tone + (y.tone - x.tone) * t }),
+            (Some(x), Some(y)) => Some(Lens { tone: x.tone + (y.tone - x.tone) * t, ..x }),
             (x, y) => {
                 if t < 0.5 {
                     x
@@ -580,9 +580,16 @@ pub struct PopupGlass {
     pub tone: f32,
     /// The card: a 246 gray (light) or a 34 gray (dark), `opacity` opaque.
     pub card: Color,
-    /// Text: black at 0.86 and 0.60, white at 0.92 and 0.65.
+    /// Text: black at 0.86 and 0.60, white at 0.92 and 0.70 (0.69 the
+    /// least for the dark tone's secondary text to keep 4.5:1 over the
+    /// light glass under it, the preview's measure of 21/12).
     pub fg: Color,
     pub fg_subtle: Color,
+    /// Secondary text on a bubble (a Control Center tile, the player,
+    /// Display and Sound): the bubble lightens the dark glass under it, so
+    /// white at 0.76 there for 4.5:1, measured at 4.2:1 at 0.70 (R-F70, VM at
+    /// 1.6 on 22/12). The light tone's is its `fg_subtle`.
+    pub fg_on_bubble: Color,
     /// A light ring one physical pixel wide just inside the card's edge.
     pub rim: Color,
     /// A dark ring one physical pixel wide just outside it, and the contact
@@ -608,6 +615,9 @@ pub struct PopupGlass {
     /// The veils of a row or a bubble under the pointer, and pressed.
     pub hover: Color,
     pub pressed: Color,
+    /// How the card's lens is drawn (`Framed::edge`): the widget's, or a
+    /// topbar popup's softer one ([`PopupGlass::topbar`]).
+    pub card_edge: Edge,
 }
 
 /// On the light tone, the veil under a bubble's, a segmented control's and a
@@ -633,7 +643,8 @@ impl PopupGlass {
             tone: t,
             card: c(gray(246, opacity), gray(34, opacity)),
             fg: c(black(0.86), white(0.92)),
-            fg_subtle: c(black(0.60), white(0.65)),
+            fg_subtle: c(black(0.60), white(0.70)),
+            fg_on_bubble: c(black(0.60), white(0.76)),
             rim: c(white(0.34), white(0.16)),
             wire: c(outside(0.08), outside(0.30)),
             contact: [
@@ -651,6 +662,7 @@ impl PopupGlass {
             pill: mix_relief(light.pill, dark.pill, t),
             hover: c(black(0.06), white(0.08)),
             pressed: c(black(0.10), white(0.13)),
+            card_edge: Edge::Widget,
         }
     }
 
@@ -667,6 +679,7 @@ impl PopupGlass {
             card: Color::TRANSPARENT,
             fg: Color::TRANSPARENT,
             fg_subtle: Color::TRANSPARENT,
+            fg_on_bubble: Color::TRANSPARENT,
             rim: Color::TRANSPARENT,
             wire: Color::TRANSPARENT,
             contact: [none; 2],
@@ -675,8 +688,8 @@ impl PopupGlass {
             // White 0.40 at the top, 0.24 past the middle, 0.20 at the bottom;
             // a specular pixel on top (0.85), a fainter one below (0.22); a
             // light ring (0.30), a dark wire outside (0.06) and a short contact.
-            // Its edge is the lens's light (approved 21/12, `#bordas`): it
-            // takes the place of the ring and the wire.
+            // Its edge is the lens's line of light (approved 21/12, `#bordas`,
+            // thinned in `aro_fino`): it takes the place of the ring and the wire.
             bubble: Relief {
                 fill: veil([white(0.40), white(0.24), white(0.20)]),
                 mid: 0.55,
@@ -759,6 +772,7 @@ impl PopupGlass {
             },
             hover: Color::TRANSPARENT,
             pressed: Color::TRANSPARENT,
+            card_edge: Edge::Widget,
         }
     }
 
@@ -819,6 +833,28 @@ impl PopupGlass {
         }
     }
 
+    /// The material of a topbar popup (the Control Center, Battery, Wi-Fi,
+    /// Sound, Bluetooth, the chip's menu…; approved 21/12, `aro_fino`): the
+    /// lens of every plate on it (the bubbles, the pill, the well, the
+    /// segmented control) a line one physical pixel wide ([`Edge::Line`]),
+    /// the card's lens softer ([`Edge::Soft`]). Opt-in where such a popup
+    /// takes its look: the OSDs and the desktop's widgets keep the widget's
+    /// lens.
+    #[must_use]
+    pub fn topbar(mut self) -> PopupGlass {
+        for r in [&mut self.bubble, &mut self.disc, &mut self.track, &mut self.fill, &mut self.well, &mut self.segment, &mut self.pill] {
+            r.lens = r.lens.map(|l| l.with_edge(Edge::Line));
+        }
+        self.card_edge = Edge::Soft;
+        self
+    }
+
+    /// `accent` as the colour of text on this material ([`accent_text`]),
+    /// at its tone.
+    pub fn accent_text(&self, accent: Color) -> Color {
+        mix(accent_text(accent, false), accent_text(accent, true), self.tone)
+    }
+
     /// A disc lit in `color` (the accent, or Always Active's orange): its
     /// own colour, a little lighter at the top and deeper at the bottom.
     pub fn lit_disc(&self, color: Color) -> Relief {
@@ -837,7 +873,129 @@ impl PopupGlass {
     }
 }
 
+/// The OKLCH lightness text in the accent has at least on the dark tone's
+/// glass, and at most on the light one's, whatever its contrast: the default
+/// accent's approved variants (21/12). Text further off still is made so by
+/// [`ACCENT_TEXT_CONTRAST`].
+pub const ACCENT_TEXT_DARK_L: f32 = 0.654;
+pub const ACCENT_TEXT_LIGHT_L: f32 = 0.509;
+
+/// The contrast text in the accent keeps on the popups' glass at least (large
+/// button text), against the glass as lume-comp has it since 21/12: the dark
+/// one [`GLASS_DARK_Y`] luminance at most, the light one [`GLASS_LIGHT_Y`]
+/// at least.
+pub const ACCENT_TEXT_CONTRAST: f64 = 3.0;
+pub const GLASS_DARK_Y: f64 = 0.06;
+pub const GLASS_LIGHT_Y: f64 = 0.512;
+
+/// `accent` as the colour of text (a «Scan», a link) on the popups' glass,
+/// the dark tone's (`dark`) or the light one's: its hue and its chroma in
+/// OKLCH, its lightness raised (dark) or lowered (light) as far as it takes
+/// to read at [`ACCENT_TEXT_CONTRAST`] on that glass, and to
+/// [`ACCENT_TEXT_DARK_L`] or [`ACCENT_TEXT_LIGHT_L`] at least; the chroma
+/// lowered as little as it takes when that lightness has no such colour in
+/// sRGB. An accent there already is kept as it is. The default accent
+/// #3E86BE gives #4F97D0 and #1F6BA1.
+pub fn accent_text(accent: Color, dark: bool) -> Color {
+    let [l, a, b] = oklab(accent);
+    let (chroma, hue) = (a.hypot(b), b.atan2(a));
+    // As drawn: in 8 bits, which may take it under by a hair.
+    let reads = |rgb: [f64; 3]| {
+        let y = luminance(rgb.map(|x| decode((encode(x) * 255.0).round() / 255.0)));
+        let ratio = if dark { (y + 0.05) / (GLASS_DARK_Y + 0.05) } else { (GLASS_LIGHT_Y + 0.05) / (y + 0.05) };
+        ratio >= ACCENT_TEXT_CONTRAST
+    };
+    let bound = if dark { f64::from(ACCENT_TEXT_DARK_L) } else { f64::from(ACCENT_TEXT_LIGHT_L) };
+    let past = |l: f64| if dark { l >= bound } else { l <= bound };
+    if past(l) && reads(linear_srgb([l, a, b]).map(|x| x.clamp(0.0, 1.0))) {
+        return accent;
+    }
+    // The bound, or as much further as it takes to read: lightness makes
+    // luminance grow, whatever the chroma it can keep.
+    let mut target = bound;
+    if !reads(in_gamut(target, chroma, hue)) {
+        let (mut near, mut far) = (bound, if dark { 1.0 } else { 0.0 });
+        for _ in 0..40 {
+            let mid = (near + far) / 2.0;
+            if reads(in_gamut(mid, chroma, hue)) { far = mid } else { near = mid }
+        }
+        target = far;
+    }
+    // In the 8 bits it was found to read in.
+    let [r, g, b] = in_gamut(target, chroma, hue).map(|x| ((encode(x) * 255.0).round() / 255.0) as f32);
+    Color { r, g, b, a: accent.a }
+}
+
+/// The colour of OKLCH lightness `l` and hue `hue`, with `chroma` or as much
+/// of it as sRGB has at that lightness, in linear sRGB.
+fn in_gamut(l: f64, chroma: f64, hue: f64) -> [f64; 3] {
+    let at = |c: f64| linear_srgb([l, c * hue.cos(), c * hue.sin()]);
+    let fits = |v: [f64; 3]| v.iter().all(|x| (-1e-6..=1.0 + 1e-6).contains(x));
+    let mut c = chroma;
+    if !fits(at(c)) {
+        let (mut lo, mut hi) = (0.0, chroma);
+        for _ in 0..40 {
+            let mid = (lo + hi) / 2.0;
+            if fits(at(mid)) { lo = mid } else { hi = mid }
+        }
+        c = lo;
+    }
+    at(c).map(|x| x.clamp(0.0, 1.0))
+}
+
+/// WCAG's relative luminance of a linear sRGB colour.
+fn luminance([r, g, b]: [f64; 3]) -> f64 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// sRGB's transfer, both ways.
+fn decode(v: f64) -> f64 {
+    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+fn encode(v: f64) -> f64 {
+    if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// A colour in OKLab (Björn Ottosson's matrices).
+fn oklab(c: Color) -> [f64; 3] {
+    let [r, g, b] = [c.r, c.g, c.b].map(|v| decode(f64::from(v.clamp(0.0, 1.0))));
+    let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
+    let m = (0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b).cbrt();
+    let s = (0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b).cbrt();
+    [
+        0.210_454_255_3 * l + 0.793_617_785_0 * m - 0.004_072_046_8 * s,
+        1.977_998_495_1 * l - 2.428_592_205_0 * m + 0.450_593_709_9 * s,
+        0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766_0 * s,
+    ]
+}
+
+/// An OKLab colour in linear sRGB (out of [0, 1] when out of gamut).
+fn linear_srgb([l, a, b]: [f64; 3]) -> [f64; 3] {
+    let l_ = (l + 0.396_337_777_4 * a + 0.215_803_757_3 * b).powi(3);
+    let m_ = (l - 0.105_561_345_8 * a - 0.063_854_172_8 * b).powi(3);
+    let s_ = (l - 0.089_484_177_5 * a - 1.291_485_548_0 * b).powi(3);
+    [
+        4.076_741_662_1 * l_ - 3.307_711_591_3 * m_ + 0.230_969_929_2 * s_,
+        -1.268_438_004_6 * l_ + 2.609_757_401_1 * m_ - 0.341_319_396_5 * s_,
+        -0.004_196_086_3 * l_ - 0.703_418_614_7 * m_ + 1.707_614_701_0 * s_,
+    ]
+}
+
 impl Palette {
+    /// Secondary text on a bubble of the popups' material
+    /// ([`PopupGlass::fg_on_bubble`]), else `fg_subtle`.
+    pub fn subtle_on_bubble(&self) -> Color {
+        self.glass.map_or(self.fg_subtle, |g| g.fg_on_bubble)
+    }
+
+    /// The accent as the colour of text: on the popups' material
+    /// ([`PopupGlass::accent_text`]) its variant for the glass's tone, else
+    /// the accent itself.
+    pub fn accent_text(&self) -> Color {
+        self.glass.map_or(self.accent, |g| g.accent_text(self.accent))
+    }
+
     /// This palette with the popups' material on at `opacity` (None: off).
     #[must_use]
     pub fn with_popup_material(mut self, opacity: Option<f32>) -> Palette {
@@ -955,6 +1113,7 @@ mod popup_material {
         assert_eq!(look.card.bg, Color::from_rgba8(246, 246, 246, 0.335));
         assert_eq!(look.fg, Color { a: 0.86, ..Color::BLACK });
         assert_eq!(look.fg_subtle, Color { a: 0.60, ..Color::BLACK });
+        assert_eq!(look.subtle_on_bubble(), look.fg_subtle, "the light tone's as it is");
         assert_eq!(g.bubble.fill[0], atop(Color { a: 0.40, ..Color::WHITE }, LIGHT_VEIL));
         assert_eq!(g.bubble.top, Color { a: 0.85, ..Color::WHITE });
         assert_eq!(look.card.frame.outer, Color { a: 0.08, ..Color::BLACK });
@@ -969,7 +1128,9 @@ mod popup_material {
         assert!(look.dark);
         assert_eq!(look.card.bg, Color::from_rgba8(34, 34, 34, 0.335));
         assert_eq!(look.fg, Color { a: 0.92, ..Color::WHITE });
-        assert_eq!(look.fg_subtle, Color { a: 0.65, ..Color::WHITE });
+        assert_eq!(look.fg_subtle, Color { a: 0.70, ..Color::WHITE });
+        // Stronger on a bubble, which lightens the glass under it.
+        assert_eq!(look.subtle_on_bubble(), Color { a: 0.76, ..Color::WHITE });
         assert_eq!(g.bubble.fill[0], Color { a: 0.17, ..Color::WHITE });
         assert_eq!(g.bubble.fill[2], Color { a: 0.09, ..Color::WHITE });
         // The CSS's 0.30 wire is too dark for lume-comp: it stays a shadow.
@@ -1009,6 +1170,83 @@ mod popup_material {
         let half = PopupGlass::new(0.335, 0.3);
         assert!(half.bubble.lens.is_some_and(|l| (l.tone - 0.3).abs() < 1e-6 && !l.sunken));
         assert!(half.segment.lens.is_some_and(|l| (l.tone - 0.3).abs() < 1e-6 && l.sunken));
+    }
+
+    #[test]
+    fn the_accent_as_text_keeps_its_hue_on_either_glass() {
+        let hex = |c: Color| {
+            let q = |v: f32| (v * 255.0).round() as u8;
+            format!("#{:02X}{:02X}{:02X}", q(c.r), q(c.g), q(c.b))
+        };
+        assert_eq!(hex(accent_text(accent(), true)), "#4F97D0");
+        assert_eq!(hex(accent_text(accent(), false)), "#1F6BA1");
+        // Lightness to the bound, hue kept; an accent already past it as it is.
+        let dark = accent_text(accent(), true);
+        assert!((oklab(dark)[0] - f64::from(ACCENT_TEXT_DARK_L)).abs() < 1e-3);
+        let (h0, h1) = (oklab(accent()), oklab(dark));
+        assert!((h0[2].atan2(h0[1]) - h1[2].atan2(h1[1])).abs() < 0.02);
+        let pale = Color::from_rgb8(0x9C, 0xD4, 0xFF);
+        assert_eq!(accent_text(pale, true), pale);
+        let deep = Color::from_rgb8(0x10, 0x30, 0x60);
+        assert_eq!(accent_text(deep, false), deep);
+        // Out of gamut at that lightness (a saturated blue): less chroma, in sRGB.
+        let blue = accent_text(Color::from_rgb8(0x00, 0x30, 0xFF), true);
+        assert!([blue.r, blue.g, blue.b].iter().all(|v| (0.0..=1.0).contains(v)));
+        // Lighter than the bound: at it, it read at 2.9:1 only.
+        assert!(oklab(blue)[0] > f64::from(ACCENT_TEXT_DARK_L) + 1e-3);
+        // Any accent of Settings reads at 3:1 at least on either glass, its hue
+        // kept (R-F70 M1: a fixed lightness left pinks, reds and purples at
+        // 2.7:1 on the dark one, greens and cyans at 2.9:1 on the light one).
+        let contrast = |c: Color, dark: bool| {
+            let y = luminance([c.r, c.g, c.b].map(|v| decode(f64::from(v))));
+            if dark { (y + 0.05) / (GLASS_DARK_Y + 0.05) } else { (GLASS_LIGHT_Y + 0.05) / (y + 0.05) }
+        };
+        for hex in [
+            0x3E86BE, 0xE040A0, 0xE02020, 0x7030A0, 0x0030FF, 0x20A030, 0x00B8D4, 0xF0C000, 0xFF8000,
+            0x8E8E93, 0xFF2D55, 0x5856D6, 0x34C759, 0x00C7BE, 0xFFCC00, 0xAF52DE, 0x000000, 0xFFFFFF,
+        ] {
+            let c = Color::from_rgb8((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
+            for dark in [true, false] {
+                let t = accent_text(c, dark);
+                // The bytes it is drawn with.
+                let q = |v: f32| f32::from((v * 255.0).round() as u8) / 255.0;
+                let drawn = Color::from_rgb(q(t.r), q(t.g), q(t.b));
+                assert!(contrast(drawn, dark) >= 2.99, "#{hex:06X} dark={dark}: {}", contrast(drawn, dark));
+                let (h0, h1) = (oklab(c), oklab(t));
+                if h0[1].hypot(h0[2]) > 0.05 && h1[1].hypot(h1[2]) > 0.05 {
+                    let turn = (h0[2].atan2(h0[1]) - h1[2].atan2(h1[1])).abs();
+                    assert!(turn.min(std::f64::consts::TAU - turn) < 0.05, "#{hex:06X} dark={dark}: hue {turn}");
+                }
+            }
+        }
+        // Its alpha kept; the material's at its tone, the palette's on it.
+        assert_eq!(accent_text(Color { a: 0.5, ..accent() }, true).a, 0.5);
+        let p = Palette::new_with_blur(false, accent(), 1.0, true).with_popup_material(Some(0.335));
+        assert_eq!(p.popup_look(1.0).accent_text(), dark);
+        assert_eq!(p.popup_look(0.0).accent_text(), accent_text(accent(), false));
+        assert_eq!(Palette::new_with_blur(false, accent(), 1.0, true).accent_text(), accent(), "off the material");
+    }
+
+    /// The widget's lens unless a topbar popup opts in: then its plates' lens
+    /// is the thin line and its card's the softer one, turning or not.
+    #[test]
+    fn a_topbar_popup_opts_into_its_own_edges() {
+        for tone in [0.0f32, 0.3, 1.0] {
+            let g = PopupGlass::new(0.335, tone);
+            assert_eq!(g.card_edge, Edge::Widget);
+            for r in [g.bubble, g.well, g.segment, g.pill] {
+                assert_eq!(r.lens.unwrap().edge, Edge::Widget, "{tone}: the default stays");
+            }
+            let t = g.topbar();
+            assert_eq!(t.card_edge, Edge::Soft);
+            for (r, was) in [(t.bubble, g.bubble), (t.well, g.well), (t.segment, g.segment), (t.pill, g.pill)] {
+                let (l, w) = (r.lens.unwrap(), was.lens.unwrap());
+                assert_eq!(l, w.with_edge(Edge::Line), "{tone}: only the edge");
+                assert_eq!(Relief { lens: was.lens, ..r }, was);
+            }
+            assert_eq!((t.disc.lens, t.track.lens, t.fill.lens), (None, None, None));
+            assert_eq!(PopupGlass { card_edge: Edge::Widget, ..t }.disc, g.disc);
+        }
     }
 
     /// On the light tone the bubbles, the segmented control and the field

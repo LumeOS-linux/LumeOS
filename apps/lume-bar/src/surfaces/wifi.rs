@@ -323,7 +323,7 @@ impl Surface for Wifi {
                                 .size(lume_ui::text::px(11.0))
                                 .font(cosmic::font::semibold())
                                 .wrapping(Wrapping::None)
-                                .class(cosmic::style::Text::Color(look.accent)),
+                                .class(cosmic::style::Text::Color(look.accent_text())),
                         )
                         .padding([3, 4]),
                     )

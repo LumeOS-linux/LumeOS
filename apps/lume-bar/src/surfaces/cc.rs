@@ -48,6 +48,7 @@ use std::time::Instant;
 
 use cosmic::Element;
 use cosmic::app::Task;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::widget::{pin, stack};
 use cosmic::iced::{
@@ -1285,7 +1286,7 @@ impl ControlCenter {
             let heading = widget::row::with_children(vec![
                 text("Display").size(lume_ui::text::px(12.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(look.fg)).into(),
                 widget::Space::new().width(Length::Fill).into(),
-                text(pct).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
+                text(pct).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(look.subtle_on_bubble())).into(),
             ])
             .align_y(Alignment::Center)
             .into();
@@ -1319,7 +1320,7 @@ impl ControlCenter {
             let heading = widget::row::with_children(vec![
                 text("Sound").size(lume_ui::text::px(12.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(look.fg)).into(),
                 widget::Space::new().width(Length::Fill).into(),
-                text(vol_pct).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
+                text(vol_pct).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(look.subtle_on_bubble())).into(),
             ])
             .align_y(Alignment::Center)
             .into();
@@ -1565,7 +1566,7 @@ impl ControlCenter {
                     text(sub_text)
                         .size(lume_ui::text::px(10.0))
                         .wrapping(Wrapping::None)
-                        .class(cosmic::style::Text::Color(look.fg_subtle))
+                        .class(cosmic::style::Text::Color(look.subtle_on_bubble()))
                         .into(),
                 ])
                 .spacing(0),
@@ -1709,7 +1710,7 @@ impl ControlCenter {
                 text(sub_text)
                     .size(lume_ui::text::px(10.0))
                     .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(look.fg_subtle))
+                    .class(cosmic::style::Text::Color(look.subtle_on_bubble()))
                     .into(),
             ])
             .spacing(0),
@@ -2015,6 +2016,17 @@ fn tile_active_color(id: TileId, look: &Look) -> Color {
     }
 }
 
+/// The Now Playing card's padding on the cover's side: the room between
+/// the card's edge and the cover.
+const MEDIA_INSET: f32 = 12.0;
+/// A transport button's square, and the next button's glyph in it.
+const MEDIA_BUTTON: f32 = 30.0;
+const MEDIA_NEXT_GLYPH: f32 = 14.0;
+/// The card's padding on the buttons' side: the ⏭ glyph (not its button's
+/// square) as far from the card's edge as the cover is on the other side
+/// (Gabriel, 21/12; the preview's `MIDIA_DX`).
+const MEDIA_INSET_END: f32 = MEDIA_INSET - (MEDIA_BUTTON - MEDIA_NEXT_GLYPH) / 2.0;
+
 /// LumeOS Now Playing floating card (`htmlTahoeControlCenter` `.cc-media-card`).
 fn media_card<'a>(look: &Look, shared: &Shared<'a>) -> Element<'a, Msg> {
     let player = shared.media.current();
@@ -2045,18 +2057,24 @@ fn media_card<'a>(look: &Look, shared: &Shared<'a>) -> Element<'a, Msg> {
         None => art.into(),
     };
 
+    // A long title or artist ends in an ellipsis before the buttons.
+    let one_line = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
     let meta = container(
         widget::column::with_children(vec![
             text(title)
                 .size(lume_ui::text::px(12.5))
                 .font(cosmic::font::semibold())
                 .wrapping(Wrapping::None)
+                .width(Length::Fill)
+                .ellipsize(one_line)
                 .class(cosmic::style::Text::Color(look.fg))
                 .into(),
             text(artist)
                 .size(lume_ui::text::px(11.0))
                 .wrapping(Wrapping::None)
-                .class(cosmic::style::Text::Color(look.fg_subtle))
+                .width(Length::Fill)
+                .ellipsize(one_line)
+                .class(cosmic::style::Text::Color(look.subtle_on_bubble()))
                 .into(),
         ])
         .spacing(1),
@@ -2085,8 +2103,8 @@ fn media_card<'a>(look: &Look, shared: &Shared<'a>) -> Element<'a, Msg> {
         };
         widget::button::custom(
             container(kit::icon(icon_name, size, fg))
-                .width(30)
-                .height(30)
+                .width(MEDIA_BUTTON)
+                .height(MEDIA_BUTTON)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center),
         )
@@ -2105,7 +2123,7 @@ fn media_card<'a>(look: &Look, shared: &Shared<'a>) -> Element<'a, Msg> {
     let ctrls = widget::row::with_children(vec![
         ctrl_btn("backward_fill", 14.0, Msg::MediaPrev),
         ctrl_btn(play_icon, 16.0, Msg::MediaPlayPause),
-        ctrl_btn("forward_fill", 14.0, Msg::MediaNext),
+        ctrl_btn("forward_fill", MEDIA_NEXT_GLYPH, Msg::MediaNext),
     ])
     .spacing(6)
     .align_y(Alignment::Center);
@@ -2122,7 +2140,7 @@ fn media_card<'a>(look: &Look, shared: &Shared<'a>) -> Element<'a, Msg> {
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .padding([10, 12])
+    .padding(Padding { top: 10.0, bottom: 10.0, left: MEDIA_INSET, right: MEDIA_INSET_END })
     .clip(!glass)
     .class(cosmic::style::Container::Custom(Box::new(move |_| module_style(glass, bg, edge, radius))));
     let card = kit::bubble(look, radius, card);

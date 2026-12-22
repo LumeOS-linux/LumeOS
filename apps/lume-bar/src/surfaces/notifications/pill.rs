@@ -60,6 +60,7 @@ pub fn glass_card<'a, M: 'a>(look: &Look, content: impl Into<Element<'a, M>>, ra
         Some(g) => lume_ui::frame::framed(content, g.card, radius, look.card.frame, g.contact[0])
             .and_shadow(g.contact[1])
             .lens(g.tone)
+            .edge(g.card_edge)
             .into(),
         None => content.into(),
     }
@@ -436,6 +437,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         Some(g) => lume_ui::frame::framed(container(card_body).width(Length::Fill), panel, GLASS_RADIUS, look.card.frame, g.contact[0])
             .and_shadow(g.contact[1])
             .lens(g.tone)
+            .edge(g.card_edge)
             .into(),
         None => lume_ui::frame::framed(
             container(card_body).width(Length::Fill),
@@ -739,6 +741,9 @@ pub fn with_deck<'a, M: 'a>(
             if look.glass.is_some() { look.card.frame } else { FrameColors::new(look.dark, color) },
             Shadow::default(),
         )
+        // On the glass, the lens's light like the card in front (R-F70 m4).
+        .lens(look.glass.map(|g| g.tone))
+        .edge(look.glass.map_or(lume_ui::relief::Edge::Widget, |g| g.card_edge))
         .into()
     };
     // On the glass the blades are the material's card, as opaque as it.
