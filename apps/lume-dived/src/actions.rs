@@ -171,6 +171,13 @@ impl TurnGuard {
         Ok(())
     }
 
+    /// Nothing of the batch went out, so the one Escape is still to come.
+    fn kept_back(&mut self) {
+        if self.escape == Escape::Going {
+            self.escape = Escape::Left;
+        }
+    }
+
     fn record(&mut self, batch: LastBatch) {
         if self.escape == Escape::Going {
             // It gives no more tries.
@@ -1937,6 +1944,7 @@ async fn steps_now(
         if front.is_none() || front.as_ref().map(|w| &w.id) != st.looked.as_ref() {
             // It gets the screen of now with the answer.
             st.looked = Some(before.window_id.clone());
+            st.guard(actor).kept_back();
             drop(st);
             trace::emit("step.held", json!({ "intent": intent, "error": LOOK_AGAIN }));
             return Report { scene: Some(before), ..Report::fail(LOOK_AGAIN) };
@@ -2117,6 +2125,7 @@ async fn steps_now(
     // that has an end as well.
     if report.held_back() {
         let guard = st.guard(actor);
+        guard.kept_back();
         guard.held += 1;
         // A window that changes its size is the user's doing, and the plan is right: that gets a little longer.
         guard.may_hold = if report.error.as_deref() == Some(RESIZED) { MAX_RESIZES } else { MAX_FAILURES };
