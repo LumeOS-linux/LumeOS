@@ -179,6 +179,8 @@ _BOOT_COLOR_SCHEME="${_LUME_BOOT_COLOR_SCHEME:-}"
 unset _LUME_BOOT_COLOR_SCHEME
 # lume-comp ended before setpriv had the kernel tell of it: there is no session to run, and
 # another parent would be taken for lume-comp.
+# This needs lume-comp to start this script itself, from the pid it was given: were COMP_BIN a
+# script that runs lume-comp as a child, instead of by exec, every session would end here.
 if [[ -n "${_LUME_COMP_PID:-}" && "$PPID" != "$_LUME_COMP_PID" ]]; then
     echo "lume-session-comp-inner: lume-comp ($_LUME_COMP_PID) is gone" >&2
     exit 1
