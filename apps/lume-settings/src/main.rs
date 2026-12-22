@@ -97,13 +97,10 @@ fn main() -> cosmic::iced::Result {
     let section = arg.as_deref().and_then(open_target).unwrap_or(Section::Appearance);
     // No main window: the window comes and goes (show, hide) while the
     // process stays, warm, for the next open.
-    // MSAA on: the canvas pictures (Displays' arrangement table, Universal
-    // Control, the Dock topology) are lyon meshes, and without it the wgpu
-    // renderer rasterizes them aliased: stair-stepped rounded corners and
-    // capsule edges, worst at fractional scales. Containers are SDF quads
-    // and smooth either way. The multisample target is only allocated when
-    // a frame draws meshes.
-    let settings = Settings::default().no_main_window(true).exit_on_close(false).antialiasing(true);
+    // No MSAA: it costs every frame with a mesh about 1 ms of GPU even at
+    // 1100x720 (measured on the dummy, F71), and much more at 4K. The
+    // Displays pictures smooth their edges themselves (`art::Raster`).
+    let settings = Settings::default().no_main_window(true).exit_on_close(false);
     let flags = Flags { section, hidden: prewarm };
     let result = cosmic::app::run::<App>(lume_ui::settings(settings), flags);
     instance::release();
@@ -483,7 +480,10 @@ impl App {
         self.lights = lume_ui::lights::State::default();
         self.set_status();
         profile::flush();
-        Task::batch([popup_close, window::close(id)])
+        // The Displays pictures and their renderer go, while the window is
+        // still there to reach the GPU cache.
+        let pictures = iced::runtime::image::evict(pages::displays::art::release_all());
+        Task::batch([popup_close, pictures.chain(window::close(id))])
     }
 
     /// Goes to `section`, recording history unless moving along it.
@@ -505,10 +505,15 @@ impl App {
             self.forward.clear();
         }
         self.pages.left(self.section);
+        // Out of Displays: its pictures and their renderer go.
+        let pictures = match self.section {
+            Section::Displays => iced::runtime::image::evict(pages::displays::art::release_all()),
+            _ => Task::none(),
+        };
         // The Mac swaps panes at once, without a slide.
         self.section = section;
         self.set_status();
-        Task::batch([popup_close, self.show_page()])
+        Task::batch([popup_close, pictures, self.show_page()])
     }
 
     fn dismiss_modal(&mut self) -> Task<Message> {
@@ -1172,6 +1177,10 @@ impl Application for App {
                 }
                 let task = self.pages.update(m, &mut self.ctx).map(|m| cosmic::Action::App(Message::Page(m)));
                 let blur_task = self.sync_sidebar_blur();
+                // A Displays picture drawn anew, or dragged (drawn as paths):
+                // the image let go of leaves the GPU now, not a minute of
+                // frames later.
+                let task = Task::batch([task, iced::runtime::image::evict(pages::displays::art::stale_images())]);
                 return match self.ctx.goto.take() {
                     Some(s) => Task::batch([task, blur_task, self.go(s, true)]),
                     None => Task::batch([task, blur_task]),
@@ -1259,6 +1268,7 @@ impl Application for App {
             }
             Message::Scale(scale) => {
                 lume_ui::scroll::set_display_scale(scale);
+                return iced::runtime::image::evict(pages::displays::art::stale_images());
             }
             Message::Frame => {
                 if self.select_flush > 0 {

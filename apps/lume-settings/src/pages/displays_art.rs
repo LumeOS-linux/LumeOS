@@ -8,11 +8,16 @@
 //! shadows, a numbered name chip and a gradient bridge from each stretch to
 //! its device.
 //!
-//! Every size is in canvas px at 1x; the canvas is tessellated at the
-//! output's scale, so 1.125x and 1.5x get the same paths, not a stretched
-//! bitmap. The wallpaper thumbnail is the only bitmap: it is decoded at the
-//! physical size it is shown at.
+//! Every size is in canvas px at 1x. The wgpu renderer fills canvas paths
+//! as triangles with no coverage (the app runs without MSAA, which costs
+//! every frame), so a scene is not drawn on the window's canvas but
+//! rasterized by tiny-skia (analytic coverage, smooth like the SDF quads)
+//! at the output's physical scale, once per change of the scene, its size
+//! or the scale ([`Raster`]); scrolling only moves the image. While a piece
+//! is dragged the scene is drawn as paths: a raster per frame costs more.
 
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -26,6 +31,195 @@ use cosmic::iced::{Color, Pixels, Point, Rectangle, Size, Vector};
 use cosmic::widget::image;
 
 use crate::widgets;
+
+/// What the GPU image cache knows an image by.
+type ImageId = cosmic::iced::advanced::image::Id;
+
+thread_local! {
+    /// The software renderer the scenes are rasterized with (`None` inside:
+    /// it could not be made; outside: not tried yet, or let go of with the
+    /// window, see [`release_all`]).
+    static SOFT: RefCell<Option<Option<cosmic::Renderer>>> = const { RefCell::new(None) };
+}
+
+/// Images a [`Raster`] let go of, for the next update to evict from the GPU
+/// cache: a `draw` cannot reach it, and the cache alone keeps an image a
+/// minute of drawn frames (none while the window is hidden).
+static STALE: Mutex<Vec<ImageId>> = Mutex::new(Vec::new());
+/// Images a [`Raster`] holds now.
+static HELD: Mutex<Vec<ImageId>> = Mutex::new(Vec::new());
+/// One more each time the window goes: what was held before is gone.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// iced_wgpu uploads an image in the frame it is first drawn only under
+/// 2 MiB (its `MAX_SYNC_SIZE`); a bigger one goes up on a worker and is
+/// missing from that frame. A scene goes in strips under that.
+const MAX_STRIP_BYTES: usize = 2 * 1024 * 1024 - 1;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn with_soft<T>(f: impl FnOnce(&mut cosmic::Renderer) -> T) -> Option<T> {
+    use cosmic::iced::advanced::renderer::Headless;
+    SOFT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let soft = slot.get_or_insert_with(|| {
+            let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+            cosmic::iced::futures::executor::block_on(new).filter(|r| matches!(r, cosmic::Renderer::Secondary(_)))
+        });
+        soft.as_mut().map(f)
+    })
+}
+
+/// Whether scenes drawn on `renderer` are rasterized: not when it is
+/// tiny-skia already (its paths are smooth), nor without a software renderer.
+pub fn raster_available(renderer: &cosmic::Renderer) -> bool {
+    !matches!(renderer, cosmic::Renderer::Secondary(_)) && with_soft(|_| ()).is_some()
+}
+
+/// The images let go of since the last call, to evict.
+pub fn stale_images() -> Vec<ImageId> {
+    std::mem::take(&mut *lock(&STALE))
+}
+
+/// The window goes: every image of a scene, to evict now (while a window
+/// still reaches the cache), and the software renderer is dropped. A scene
+/// drawn after is rasterized again.
+pub fn release_all() -> Vec<ImageId> {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+    SOFT.with(|soft| soft.borrow_mut().take());
+    let mut ids = stale_images();
+    ids.append(&mut lock(&HELD));
+    ids
+}
+
+/// A scene rasterized with analytic antialiasing, kept until its key, its
+/// size or the output's scale change. Both [`Pass`]es go in, in order, as
+/// two layers (so the thumbnails sit under the bezels), and the image is
+/// drawn 1:1 on the physical grid (snapped, nearest sampling): no blur, even
+/// at a fractional offset. A new image lets the old one go from the GPU.
+pub struct Raster<K> {
+    last: RefCell<Option<Shot<K>>>,
+}
+
+struct Shot<K> {
+    key: K,
+    size: Size,
+    scale: f32,
+    generation: u64,
+    strips: Vec<(image::Handle, Rectangle)>,
+}
+
+impl<K> Default for Raster<K> {
+    fn default() -> Self {
+        Self { last: RefCell::new(None) }
+    }
+}
+
+impl<K> Drop for Raster<K> {
+    fn drop(&mut self) {
+        self.forget();
+    }
+}
+
+impl<K> Raster<K> {
+    /// Lets the image go (the scene is drawn as paths for now: while it is
+    /// dragged, a raster per frame would cost far more than the paths).
+    pub fn forget(&self) {
+        let Some(shot) = self.last.borrow_mut().take() else { return };
+        // Of an older window: evicted with it already.
+        if shot.generation == GENERATION.load(Ordering::Relaxed) {
+            let ids: Vec<ImageId> = shot.strips.iter().map(|(h, _)| h.id()).collect();
+            lock(&HELD).retain(|id| !ids.contains(id));
+            lock(&STALE).extend(ids);
+        }
+    }
+}
+
+impl<K: PartialEq> Raster<K> {
+    /// The scene as an image (`None`: no software renderer).
+    pub fn draw(
+        &self,
+        renderer: &cosmic::Renderer,
+        size: Size,
+        key: K,
+        paint: impl Fn(&mut Frame<cosmic::Renderer>, Pass),
+    ) -> Option<canvas::Geometry<cosmic::Renderer>> {
+        let scale = lume_ui::scroll::display_scale();
+        let generation = GENERATION.load(Ordering::Relaxed);
+        let fresh = matches!(&*self.last.borrow(), Some(s) if s.key == key && s.size == size && s.scale == scale && s.generation == generation);
+        if !fresh {
+            self.forget();
+            let (px, pw, ph) = rasterize(size, scale, &paint)?;
+            let strips = strips(&px, pw, ph, scale);
+            lock(&HELD).extend(strips.iter().map(|(h, _)| h.id()));
+            *self.last.borrow_mut() = Some(Shot { key, size, scale, generation, strips });
+        }
+        let mut frame = Frame::new(renderer, size);
+        for (handle, at) in &self.last.borrow().as_ref()?.strips {
+            frame.draw_image(
+                *at,
+                canvas::Image::new(handle.clone()).filter_method(image::FilterMethod::Nearest).snap(true),
+            );
+        }
+        Some(frame.into_geometry())
+    }
+}
+
+/// The two passes of a scene `size` big, at `scale`: straight-alpha RGBA,
+/// whole physical pixels wide and high.
+fn rasterize(
+    size: Size,
+    scale: f32,
+    paint: &impl Fn(&mut Frame<cosmic::Renderer>, Pass),
+) -> Option<(Vec<u8>, u32, u32)> {
+    use cosmic::iced::advanced::Renderer as _;
+    use cosmic::iced::advanced::graphics::geometry::Renderer as _;
+    use cosmic::iced::advanced::renderer::Headless as _;
+    let (pw, ph) = ((size.width * scale).round().max(1.0) as u32, (size.height * scale).round().max(1.0) as u32);
+    with_soft(|soft| {
+        let bounds = Rectangle::new(Point::ORIGIN, size);
+        soft.reset(bounds);
+        for pass in [Pass::Under, Pass::Over] {
+            let mut frame = Frame::new(&*soft, size);
+            paint(&mut frame, pass);
+            let geometry = frame.into_geometry();
+            soft.with_layer(bounds, |r| r.draw_geometry(geometry));
+        }
+        let mut px = soft.screenshot(cosmic::iced::Size::new(pw, ph), scale, Color::TRANSPARENT);
+        unpremultiply(&mut px);
+        (px, pw, ph)
+    })
+}
+
+/// A `pw`×`ph` image in strips under [`MAX_STRIP_BYTES`], each with where
+/// it goes (logical px at `scale`, on whole physical rows).
+fn strips(px: &[u8], pw: u32, ph: u32, scale: f32) -> Vec<(image::Handle, Rectangle)> {
+    let row = 4 * pw as usize;
+    let rows = (MAX_STRIP_BYTES / row).max(1) as u32;
+    (0..ph)
+        .step_by(rows as usize)
+        .map(|y| {
+            let h = rows.min(ph - y);
+            let bytes = px[y as usize * row..(y + h) as usize * row].to_vec();
+            let at = Rectangle::new(Point::new(0.0, y as f32 / scale), Size::new(pw as f32 / scale, h as f32 / scale));
+            (image::Handle::from_rgba(pw, h, bytes), at)
+        })
+        .collect()
+}
+
+/// tiny-skia's pixels are premultiplied; images hold straight alpha.
+fn unpremultiply(rgba: &mut [u8]) {
+    for p in rgba.chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        if a != 0 && a != 255 {
+            for c in &mut p[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+}
 
 /// The colours the pictures take from the page's look.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1272,6 +1466,68 @@ mod tests {
             screen_name("DP-1", "Dell Inc.", "DELL U2723QE", true),
             "Dell U2723QE"
         );
+    }
+
+    #[test]
+    fn rasterized_edges_are_smooth() {
+        // A 7 px rounded corner at 1.6x: tiny-skia's coverage gives many
+        // partial alphas (MSAA x4 gave 3, no AA none).
+        let (pixels, width, height) = rasterize(Size::new(40.0, 30.0), 1.6, &|f: &mut Frame<cosmic::Renderer>, pass| {
+            if pass == Pass::Under {
+                f.fill(&rr(2.0, 2.0, 30.0, 20.0, 7.0), Color::WHITE);
+            }
+        })
+        .expect("tiny-skia renderer");
+        assert_eq!((width, height), (64, 48));
+        let partial: std::collections::BTreeSet<u8> = pixels.chunks_exact(4).map(|p| p[3]).filter(|a| (1..255).contains(a)).collect();
+        assert!(partial.len() >= 12, "only {} partial alphas", partial.len());
+        // Straight alpha: an edge pixel of opaque white stays white.
+        assert!(pixels.chunks_exact(4).filter(|p| (1..255).contains(&p[3])).all(|p| p[0] >= 250 && p[1] >= 250 && p[2] >= 250));
+    }
+
+    #[test]
+    fn strips_stay_under_the_sync_upload_and_tile_the_image() {
+        // The Universal Control scene at 1.6x: 3.1 MB whole.
+        let (pw, ph, scale) = (1406u32, 560u32, 1.6f32);
+        let px: Vec<u8> = (0..pw * ph * 4).map(|i| (i % 251) as u8).collect();
+        let strips = strips(&px, pw, ph, scale);
+        assert!(strips.len() >= 2);
+        let mut next = 0u32;
+        let mut joined = Vec::new();
+        for (handle, at) in &strips {
+            let image::Handle::Rgba { width, height, pixels, .. } = handle else { panic!("rgba handle") };
+            assert!(pixels.len() < 2 * 1024 * 1024);
+            assert_eq!(*width, pw);
+            // On whole physical rows, one after the other.
+            assert_eq!((at.y * scale).round() as u32, next);
+            assert_eq!((at.height * scale).round() as u32, *height);
+            next += height;
+            joined.extend_from_slice(pixels);
+        }
+        assert_eq!(next, ph);
+        assert!(joined == px);
+    }
+
+    #[test]
+    fn a_raster_lets_its_images_go() {
+        let raster = Raster::<u8>::default();
+        let (px, pw, ph) = (vec![255u8; 4 * 8 * 8], 8, 8);
+        let strips = strips(&px, pw, ph, 1.0);
+        let ids: Vec<ImageId> = strips.iter().map(|(h, _)| h.id()).collect();
+        lock(&HELD).extend(ids.iter().copied());
+        let generation = GENERATION.load(Ordering::Relaxed);
+        *raster.last.borrow_mut() = Some(Shot { key: 1, size: Size::new(8.0, 8.0), scale: 1.0, generation, strips });
+        drop(raster);
+        let stale = stale_images();
+        assert!(ids.iter().all(|id| stale.contains(id)));
+        assert!(!lock(&HELD).iter().any(|id| ids.contains(id)));
+    }
+
+    #[test]
+    fn unpremultiplies() {
+        let mut px = vec![64, 32, 0, 128, 10, 20, 30, 255, 0, 0, 0, 0];
+        unpremultiply(&mut px);
+        assert_eq!(px, vec![128, 64, 0, 128, 10, 20, 30, 255, 0, 0, 0, 0]);
     }
 
     #[test]
