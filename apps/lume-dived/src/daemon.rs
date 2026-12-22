@@ -1589,8 +1589,75 @@ async fn start_prompt_turn(
 const MAX_RETRIES: usize = 3;
 const MAX_RETRIES_IN_A_ROW: usize = 2;
 const MAX_LOOKS: usize = 5;
+const READ_BACK_LIMIT: Duration = Duration::from_millis(300);
 /// How long a window may take to show what was asked of it.
 const WINDOW_PATIENCE: Duration = Duration::from_millis(400);
+
+/// Refusals with a fixed beginning: whether the model may plan around them, and what the user reads.
+/// In the first group nothing was typed or pressed. In the second the text is out and Enter is not:
+/// it is never typed again (see [`text_is_out`]). The third is the user's, and nothing is tried.
+const REFUSALS: [(&str, Next, &str); 20] = [
+    ("no text field has the keyboard, so ", Next::Try, NO_FIELD_READY),
+    ("refused: no text field has the keyboard, so this key ", Next::Try, NO_FIELD_READY),
+    ("refused: a click or a key before it in the same batch may move the keyboard", Next::Try, NO_FIELD_READY),
+    ("the window did not say in time which field has the keyboard", Next::Try, "a janela não disse a tempo qual campo estava em uso"),
+    ("what is typed here cannot be read back", Next::Try, "ali não dá para conferir o que se digita, então o Dive não enviou"),
+    ("a line break here is an Enter", Next::Try, "o texto tinha uma quebra de linha, que ali já enviaria"),
+    ("refused: no known element is at that point", Next::Try, "o Dive não reconheceu nada naquele ponto da tela"),
+    ("the text was typed but not read back, so Enter was not pressed", Next::TextIsOut, "digitei, mas não consegui conferir o texto, então não apertei Enter"),
+    ("refused: another window came to the front during this step", Next::TextIsOut, "outra janela apareceu na frente no meio do passo"),
+    ("refused: the Dive does not press this shortcut", Next::Stop, "o Dive não usa esse atalho de teclado"),
+    ("this app does not say what has the keyboard", Next::Stop, "esse app não diz qual campo está em uso, então o Dive não digita nele"),
+    ("refused: this needs the user's click on the HUD", Next::Stop, "isso precisa do seu clique, e o Lume Dive não está na tela. Abra o Lume Dive e peça de novo"),
+    ("refused: the user did not allow it on the HUD", Next::Stop, "você não autorizou"),
+    ("refused: the user did not answer on the HUD in time", Next::Stop, "a sua confirmação não veio a tempo"),
+    ("refused: Dive is waiting for the user's click on the HUD", Next::Stop, "o Dive ainda espera a sua confirmação de outra ação"),
+    ("refused: stopped by the user", Next::Stop, "você retomou o controle"),
+    ("refused: the screen changed after the user's click", Next::Stop, "a tela mudou depois da sua confirmação, então o Dive não fez"),
+    ("refused: that window is gone", Next::Stop, "a janela não está mais aberta"),
+    ("refused: that task is over", Next::Stop, "o pedido já tinha terminado"),
+    ("lume-comp refused the input: refused: session locked", Next::Stop, "a tela está bloqueada"),
+];
+const NO_FIELD_READY: &str = "nenhum campo de texto estava pronto para digitar";
+
+/// What is the user's to press, by the words the refusal has between brackets.
+const ONLY_THE_USER: &str = "refused: this is for the user to press (";
+const LEFT_TO_THE_USER: [(&str, &str); 7] = [
+    ("erases something)", "isso apaga alguma coisa, então o Dive recusou e deixou para você fazer"),
+    ("sends something)", "isso envia alguma coisa, então o Dive recusou e deixou para você fazer"),
+    ("buys something)", "isso faz uma compra, então o Dive recusou e deixou para você fazer"),
+    ("changes an account or a permission)", "isso muda uma conta ou uma permissão, então o Dive recusou e deixou para você fazer"),
+    ("closes something that may not be saved)", "isso pode fechar algo sem salvar, então o Dive recusou e deixou para você fazer"),
+    ("paying and moving money)", "pagar e transferir dinheiro fica com você, então o Dive recusou"),
+    ("changing a password)", "trocar senha fica com você, então o Dive recusou"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    Try,
+    TextIsOut,
+    Stop,
+}
+
+fn refusal(error: &str) -> Option<(Next, &'static str)> {
+    if let Some(what) = error.strip_prefix(ONLY_THE_USER) {
+        let known = LEFT_TO_THE_USER.iter().find(|(kind, _)| what.starts_with(kind));
+        return Some((Next::Stop, known.map_or("o Dive recusou e deixou essa ação para você fazer", |(_, words)| words)));
+    }
+    if error.contains("text_not_typeable") && error.starts_with("lume-comp ") {
+        return Some((Next::Stop, "esse app erraria parte dos caracteres, então o Dive não digitou"));
+    }
+    REFUSALS.iter().find(|(beginning, ..)| error.starts_with(beginning)).map(|(_, next, words)| (*next, *words))
+}
+
+/// The step broke off after its text was sent, all of it or a part.
+fn text_is_out(error: &str) -> bool {
+    lost_the_keyboard(error) || matches!(refusal(error), Some((Next::TextIsOut, _)))
+}
+
+fn lost_the_keyboard(error: &str) -> bool {
+    error.starts_with('"') && error.contains("\" lost the keyboard while the text was typed") && error.ends_with("Enter was not pressed")
+}
 
 /// Whether the model may look again and plan around this failure. The list is of what may be tried
 /// again: a refusal, a stop and anything unknown end the request. What is on the screen can be part
@@ -1618,6 +1685,9 @@ fn may_retry(error: &str) -> bool {
         "element vanished while scrolling",
         "lume-comp input batch rejected: unknown keysym '",
     ];
+    if let Some((next, _)) = refusal(error) {
+        return next != Next::Stop;
+    }
     if BEGINNINGS.iter().any(|b| error.starts_with(b)) {
         return true;
     }
@@ -1632,7 +1702,8 @@ fn may_retry(error: &str) -> bool {
         && (error.contains("\" is covered by \"")
             || error.ends_with("\" is not visible on this window")
             || error.ends_with("\" did not receive keyboard focus")
-            || not_as_typed(error))
+            || not_as_typed(error)
+            || lost_the_keyboard(error))
 }
 
 /// The field was read back and holds something else.
@@ -1645,7 +1716,9 @@ fn not_as_typed(error: &str) -> bool {
 fn in_plain_words(error: &str) -> &'static str {
     let starts = |beginnings: &[&str]| beginnings.iter().any(|b| error.starts_with(b));
     let quoted = error.starts_with('"');
-    if error == DIVE_OFF {
+    if let Some((_, words)) = refusal(error) {
+        words
+    } else if error == DIVE_OFF {
         "o Dive está desligado (ligue no HUD, em Control)"
     } else if error == TERMINALS_OFF {
         "o Dive não abre nem usa terminais"
@@ -1657,7 +1730,7 @@ fn in_plain_words(error: &str) -> &'static str {
         "há um app ou uma aba privada na tela, e o Dive não mexe nem olha"
     } else if starts(&["looking at the screen is turned off"]) {
         "olhar a tela está desligado no HUD (Picture)"
-    } else if error == STOPPED || starts(&["stopped before this step"]) || error.contains("because the user ") {
+    } else if starts(&["stopped before this step"]) || error.contains("because the user ") {
         "você retomou o controle"
     } else if starts(&["Guide mode is on", "dive_open denied: "]) {
         "o Dive está no modo que só olha"
@@ -1673,6 +1746,8 @@ fn in_plain_words(error: &str) -> &'static str {
         "outra coisa na tela cobre o alvo"
     } else if not_as_typed(error) {
         "o texto não ficou como pedido no campo"
+    } else if lost_the_keyboard(error) {
+        "o campo perdeu o teclado no meio da digitação, e parte do texto pode ter ido para outro lugar"
     } else if quoted && error.ends_with("\" did not receive keyboard focus") {
         "o campo não ficou pronto para digitar"
     } else if starts(&["element ", "the target window was closed", "window geometry changed", NO_SUCH_WINDOW])
@@ -2161,9 +2236,9 @@ async fn carry_out(
         changed.clone_from(&report.changed);
         if let Some(error) = report.error {
             // Letters went into a field that keeps what it had: typing them again would double them.
-            if not_as_typed(&error) && let Some(Step::Type { text, at, .. }) = steps.get(count) {
+            if (not_as_typed(&error) || text_is_out(&error)) && let Some(Step::Type { text, at, .. }) = steps.get(count) {
                 let replaced = element_of(at, scene).is_some_and(|e| e.states >> 26 & 1 == 1 && e.states >> 17 & 1 == 0);
-                if !replaced {
+                if !replaced || text_is_out(&error) {
                     ran.push(Once::Text(text.clone()));
                 }
             }
@@ -2210,7 +2285,10 @@ async fn read_back(shared: &Arc<Mutex<SharedState>>, steps: &[Step], before: &Sc
             .or_else(|| after.and_then(Scene::focused_field));
         let last = i + 1 == steps.len();
         let shown = match field {
-            Some(field) if !field.is_password() => client.read_text(field).await,
+            // The accessibility bus itself may hang, and this is no reason to keep the user waiting.
+            Some(field) if !field.is_password() => {
+                tokio::time::timeout(READ_BACK_LIMIT, client.read_text(field)).await.ok().flatten()
+            }
             _ => None,
         };
         let mut how = shown.map_or(Typed::Unread, |shown| compare_typed(&shown, text));
@@ -4255,6 +4333,8 @@ mod tests {
     mod fast_loop {
         use super::*;
 
+        const TURN_LIMIT: Duration = Duration::from_secs(40);
+
         /// A `claude` that gives the scripted answers in order and writes down what it was asked.
         struct Script(std::path::PathBuf);
 
@@ -4270,7 +4350,7 @@ mod tests {
                 let one_too_many = json!({ "type": "result", "result": r#"{"say":"ONE TOO MANY"}"# });
                 let script = format!(
                     "#!/bin/sh\ncd '{}'\nwhile IFS= read -r line; do\nprintf '%s\\n' \"$line\" >> asked\nn=$(($(wc -l < asked)))\n\
-                     [ -e slow$n ] && sleep 1\nif [ -e $n ]; then cat $n; else echo '{one_too_many}'; fi\ndone\n",
+                     [ -e slow$n ] && sleep 1\n[ -e mute$n ] && exec sleep 60\nif [ -e $n ]; then cat $n; else echo '{one_too_many}'; fi\ndone\n",
                     dir.display()
                 );
                 fs::write(dir.join("cli"), script).unwrap();
@@ -4327,7 +4407,7 @@ mod tests {
             let work = run_claude_skydive_loop(
                 Arc::clone(shared), WarmWorkerPool::new(), ScreenCache::new(), config, DiveMode::Act, "salva o rascunho".into(), turn, cancel,
             );
-            as_task(shared, work).await;
+            tokio::time::timeout(TURN_LIMIT, as_task(shared, work)).await.expect("the turn ends by itself");
         }
 
         async fn run(name: &str, answers: &[&str], staged: Vec<Report>) -> Turn {
@@ -4440,6 +4520,36 @@ mod tests {
                 assert!(!turn.ok && turn.answer.starts_with("Não consegui: "), "{error}: {}", turn.answer);
                 assert!(!turn.answer.contains(error) && !turn.answer.contains("refused"), "{}", turn.answer);
             }
+        }
+
+        #[tokio::test]
+        async fn refusals_with_a_fixed_beginning() {
+            let only = |what: &str| format!("{ONLY_THE_USER}{what}, so the Dive refused and did not press it.");
+            let stops = LEFT_TO_THE_USER.iter().map(|(what, words)| (only(what), *words));
+            let listed = |next: Next| {
+                REFUSALS.iter().filter(move |r| r.1 == next).map(|(start, _, words)| (format!("{start} and more of it"), *words))
+            };
+            for (i, (error, words)) in stops.chain(listed(Next::Stop)).enumerate() {
+                let turn = run(&format!("fixed-stop{i}"), &[CLICK, CLICK], vec![failed(&error)]).await;
+                assert_eq!(turn.asked.len(), 1, "{error}");
+                assert!(!turn.ok && turn.answer.contains(words) && !turn.answer.contains("refused"), "{}", turn.answer);
+            }
+            for (i, (error, words)) in listed(Next::Try).enumerate() {
+                let turn = run(&format!("fixed-try{i}"), &[CLICK, GIVES_UP], vec![failed(&error)]).await;
+                assert_eq!(turn.asked.len(), 2, "{error}");
+                assert!(!turn.ok && turn.answer.contains(words), "{}", turn.answer);
+            }
+            // the text is out: Enter may follow, the same text may not
+            let types = r#"{"say":"Enviando.","ops":[{"type":"type_text","text":"oi","submit":true}]}"#;
+            let lost = ("\"Nome\" lost the keyboard while the text was typed, so part of it may be elsewhere; Enter was not pressed".to_string(), "perdeu o teclado");
+            for (i, (error, words)) in listed(Next::TextIsOut).chain([lost]).enumerate() {
+                let turn = run(&format!("fixed-out{i}"), &[types, types, GIVES_UP], vec![failed(&error)]).await;
+                assert_eq!((turn.asked.len(), turn.inputs), (3, 0), "{error}: {}", turn.answer);
+                assert!(turn.asked[2].contains(REPEATED), "{error}");
+                let turn = run(&format!("fixed-enter{i}"), &[types, r#"{"ops":[{"type":"key","key":"Enter"}]}"#, GIVES_UP], vec![failed(&error)]).await;
+                assert_eq!(turn.inputs, 1, "{error}: {words}");
+            }
+            assert!(!may_retry("lume-comp input batch rejected: text_not_typeable: x"));
         }
 
         #[tokio::test]
@@ -4570,6 +4680,30 @@ mod tests {
             assert!(turn.answer.contains("a janela não aceitou o comando"), "{}", turn.answer);
         }
 
+        /// The turn and what happens during it. What waits for a second request to the model must not
+        /// wait for ever when there is none.
+        async fn both(turn: impl Future<Output = ()>, meanwhile: impl Future<Output = ()>) {
+            let both = async { tokio::join!(turn, meanwhile) };
+            tokio::time::timeout(TURN_LIMIT, both).await.expect("the second request to the model comes");
+        }
+
+        #[tokio::test]
+        async fn a_model_that_goes_silent_on_a_new_try_ends_it() {
+            let (sock, seen) = fake_comp("fast-mute", "ok");
+            let shared = acting(&sock);
+            shared.lock().await.status.voice_reply = false;
+            let half = r#"{"say":"Enviando.","ops":[{"type":"click","x":5,"y":5},{"type":"click","element":77}]}"#;
+            let script = Script::new("mute", &[half, CLICK]);
+            fs::write(script.0.join("mute2"), "").unwrap();
+            let (_keep, cancel) = watch::channel(false);
+            turn_on(&shared, &script, vec![], cancel).await;
+            assert_eq!((script.asked().len(), inputs(&seen)), (2, 1));
+            let st = shared.lock().await;
+            let answer = st.status.last_message.clone().unwrap();
+            assert!(answer.contains("demorou demais") && answer.contains("O que fiz: cliquei em"), "{answer}");
+            assert!(st.lease.is_none() && st.status.phase == DivePhase::Error);
+        }
+
         #[tokio::test]
         async fn a_stop_during_a_new_try_ends_it() {
             // while the model answers for the second time
@@ -4586,7 +4720,7 @@ mod tests {
                 }
                 shared.lock().await.cancel_turn_and_drop_lease(DivePhase::Idle, None);
             };
-            tokio::join!(turn_on(&shared, &script, vec![], cancel), stop);
+            both(turn_on(&shared, &script, vec![], cancel), stop).await;
             assert_eq!((script.asked().len(), inputs(&seen)), (2, 0));
             assert!(shared.lock().await.status.last_message.as_deref().unwrap().contains("interrompido"));
 
@@ -4599,7 +4733,7 @@ mod tests {
                 }
                 shared.lock().await.halt_motion();
             };
-            tokio::join!(turn_on(&shared, &script, vec![failed("\"A\" is covered by \"B\"")], cancel), stop);
+            both(turn_on(&shared, &script, vec![failed("\"A\" is covered by \"B\"")], cancel), stop).await;
             assert_eq!((script.asked().len(), inputs(&seen)), (1, 0));
         }
 
