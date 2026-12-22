@@ -1645,6 +1645,7 @@ mod tests {
             floating: false,
             fullscreen: false,
             minimized: false,
+            pid: 0,
         }
     }
 

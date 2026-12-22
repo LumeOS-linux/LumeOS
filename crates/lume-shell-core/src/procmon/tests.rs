@@ -915,3 +915,20 @@ fn pause_is_one_line_each_way() {
     assert_eq!(StdinOp::Pause(true).to_json_line(), "{\"op\":\"pause\",\"value\":true}\n");
     assert_eq!(StdinOp::Pause(false).to_json_line(), "{\"op\":\"pause\",\"value\":false}\n");
 }
+
+#[test]
+fn on_lume_comp_an_app_is_asked_to_close_its_windows_first() {
+    let wm: lume_wm::WmState = serde_json::from_str(
+        r#"{"windows": [
+            {"id": "win-7", "app_id": "org.x.App", "title": "Draft", "pid": 4242},
+            {"id": "win-8", "app_id": "old", "title": "a compositor that tells no pid"}
+        ]}"#,
+    )
+    .unwrap();
+    let windows = windows_from_wm(wm);
+    assert_eq!(windows, [Window { address: "win-7".into(), pid: 4242, class: "org.x.App".into(), title: "Draft".into() }]);
+    let app = Group { key: "4242:1".into(), pids: vec![4242], kind: GroupKind::App, ..Default::default() };
+    assert_eq!(next_step(&Default::default(), &app, &windows), Some(Step::Close));
+    let other = Group { key: "9:1".into(), pids: vec![9], ..app };
+    assert_eq!(next_step(&Default::default(), &other, &windows), Some(Step::Term));
+}

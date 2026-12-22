@@ -363,6 +363,9 @@ pub struct WmWindow {
     pub fullscreen: bool,
     #[serde(default)]
     pub minimized: bool,
+    /// The process behind it; 0 when the compositor does not tell.
+    #[serde(default)]
+    pub pid: i32,
 }
 
 /// Desired output configuration sent via [`WmAction::SetOutputs`].

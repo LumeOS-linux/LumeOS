@@ -162,10 +162,22 @@ struct RawClient {
     mapped: bool,
 }
 
-/// Reads mapped Hyprland windows with their PIDs directly over Hyprland's IPC
-/// socket (`j/clients`). Callers can feed the result into [`windows_of`],
+/// lume-comp's windows of a known process.
+fn windows_from_wm(wm: lume_wm::WmState) -> Vec<Window> {
+    wm.windows
+        .into_iter()
+        .filter(|w| w.pid > 0 && !w.id.is_empty())
+        .map(|w| Window { address: w.id, pid: w.pid, class: w.app_id, title: w.title })
+        .collect()
+}
+
+/// Reads the mapped windows with their PIDs, from lume-comp or over Hyprland's
+/// IPC socket (`j/clients`). Callers can feed the result into [`windows_of`],
 /// [`app_id_of`], [`display_name`], [`Handle::next_step`], and [`Handle::end_group`].
 pub async fn read_windows() -> std::io::Result<Vec<Window>> {
+    if crate::hypr::is_lume_comp() {
+        return lume_wm::lume_comp::snapshot().await.map(windows_from_wm);
+    }
     let raw = crate::hypr::request("j/clients").await?;
     let all: Vec<serde_json::Value> = serde_json::from_str(&raw).map_err(std::io::Error::other)?;
     Ok(all
