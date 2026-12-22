@@ -1930,6 +1930,10 @@ impl Daemon {
             }
         }
         if enter.is_some() {
+            // Still there from the last visit: it stays for this one.
+            if let Some(d) = self.devs.get_mut(&serial) {
+                d.keyboard_grace = None;
+            }
             self.tell(&serial, ToDevice::Enter);
         }
         let (typed, layout) = (matches!(m, FromComp::Key { .. }), &self.layout);
@@ -2957,6 +2961,33 @@ mod tests {
         assert_eq!(n, ASK_TIMES);
         d.look_for_peers();
         assert!(d.ask_peers.is_some());
+    }
+
+    /// Back within the keyboard's grace: it is this visit's now, and does not
+    /// go away in the middle of it.
+    #[tokio::test]
+    async fn the_keyboard_of_a_visit_soon_after_another_stays() {
+        let (mut d, _path, mut rx) = unit_daemon("grace", PHONE);
+        let mut phone = phone_up(&mut d, 1, Inject::Hid).await;
+        let (serial, size, speed) = size_asked(&mut rx).await;
+        d.size_known(&serial, size, speed).await;
+        d.mouse_settled("RXCT").await;
+        d.from_comp(FromComp::Enter { link: 1, frac: 0.5 }).await;
+        d.from_comp(FromComp::Leave { link: 1, reason: LeaveReason::Returned }).await;
+        d.from_comp(FromComp::Enter { link: 1, frac: 0.5 }).await;
+        if let Some(t) = &mut d.devs.get_mut("RXCT").unwrap().keyboard_grace {
+            *t = Instant::now();
+        }
+        d.tick().await;
+        while let Ok(m) = phone.try_recv() {
+            assert!(!matches!(m, ToDevice::HidClose { which: Which::Keyboard }));
+        }
+        assert!(d.devs["RXCT"].keyboard.is_some());
+        // Not back: it goes when its time is up.
+        d.from_comp(FromComp::Leave { link: 1, reason: LeaveReason::Returned }).await;
+        d.devs.get_mut("RXCT").unwrap().keyboard_grace = Some(Instant::now());
+        d.tick().await;
+        assert!(d.devs["RXCT"].keyboard.is_none());
     }
 
     /// Settings hears of it by itself, not with whatever happens next.
