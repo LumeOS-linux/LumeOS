@@ -139,7 +139,7 @@ impl Drop for Forward {
 const FORWARDS: Duration = Duration::from_secs(5);
 
 fn forward(serial: &str, what: &[&str]) -> Result<String, Trouble> {
-    adb(&[&["-s", serial, "forward"], what].concat(), FORWARDS)
+    adb(Some(serial), &[&["forward"], what].concat(), FORWARDS)
 }
 
 /// Something the phone sent.

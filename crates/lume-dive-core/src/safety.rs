@@ -19,6 +19,7 @@ pub fn default_blocked_app_ids() -> Vec<String> {
         "hyprlock",
         "swaylock",
         "gtklock",
+        "org.lumeos.mirror",
     ]
     .into_iter()
     .map(String::from)
@@ -107,6 +108,8 @@ mod tests {
         assert!(is_window_blocked("Bitwarden", "Bitwarden Vault", &cfg));
         assert!(is_window_blocked("org.keepassxc.KeePassXC", "Passwords.kdbx", &cfg));
         assert!(is_window_blocked("polkit-gnome-authentication-agent-1", "Authenticate", &cfg));
+        // Phone Mirroring: what is on the phone is nobody else's.
+        assert!(is_window_blocked("org.lumeos.Mirror", "Galaxy S22 Ultra", &cfg));
         assert!(!is_window_blocked("firefox", "Rust docs", &cfg));
         assert!(!is_window_blocked("com.mitchellh.ghostty", "cargo test", &cfg));
     }

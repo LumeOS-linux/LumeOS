@@ -147,7 +147,7 @@ fn choose(status: &Value, id: Option<&str>) -> Option<Phone> {
 }
 
 fn adb_phone(serial: Option<&str>) -> Result<Phone, Trouble> {
-    let list = adb(&["devices", "-l"], LISTS).map_err(|_| Trouble::Away)?;
+    let list = adb(None, &["devices", "-l"], LISTS).map_err(|_| Trouble::Away)?;
     adb_choose(&list, serial).ok_or(Trouble::Away)
 }
 
@@ -187,11 +187,11 @@ pub enum Pick {
 
 /// One of adb's, or [`Trouble::Choose`]: never one that only may be it.
 fn by_adb(wanted: &Wanted, how: &Pick) -> Result<Phone, Trouble> {
-    let list = adb(&["devices", "-l"], LISTS).map_err(|_| Trouble::Away)?;
+    let list = adb(None, &["devices", "-l"], LISTS).map_err(|_| Trouble::Away)?;
     let mut there: Vec<There> = Vec::new();
     for serial in ready(&list) {
         const WHO: &str = "getprop ro.serialno; getprop ro.product.model; settings get global device_name";
-        match adb(&["-s", &serial, "shell", WHO], ANSWERS) {
+        match adb(Some(&serial), &["shell", WHO], ANSWERS) {
             Ok(said) => there.push(who(&serial, &said)),
             Err(_) => log::warn!("a phone on adb does not say who it is"),
         }
@@ -293,9 +293,12 @@ const LISTS: Duration = Duration::from_secs(10);
 /// And one of them to say who it is.
 const ANSWERS: Duration = Duration::from_secs(5);
 
-/// What adb printed. One that hangs is given up after `patience`.
-pub fn adb(args: &[&str], patience: Duration) -> Result<String, Trouble> {
-    let out = output("adb", args, patience).map_err(|e| Trouble::Failed(format!("adb: {e}")))?;
+/// What adb printed. One that hangs is given up after `patience`. The serial is
+/// on no command line, where every program could read it.
+pub fn adb(serial: Option<&str>, args: &[&str], patience: Duration) -> Result<String, Trouble> {
+    let mut command = Command::new("adb");
+    command.args(args).envs(serial.map(|serial| ("ANDROID_SERIAL", serial)));
+    let out = output(&mut command, patience).map_err(|e| Trouble::Failed(format!("adb: {e}")))?;
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
@@ -304,7 +307,7 @@ pub fn adb(args: &[&str], patience: Duration) -> Result<String, Trouble> {
         return Err(Trouble::Away);
     }
     // It is read in the log.
-    if let ["-s", serial, ..] = args {
+    if let Some(serial) = serial {
         why = why.replace(serial, "the phone");
     }
     Err(Trouble::Failed(why))
@@ -318,9 +321,8 @@ fn is_gone(why: &str) -> bool {
     why.is_empty() || why.lines().any(|line| ours(line) && gone(line))
 }
 
-fn output(program: &str, args: &[&str], patience: Duration) -> std::io::Result<Output> {
-    let mut child = Command::new(program)
-        .args(args)
+fn output(command: &mut Command, patience: Duration) -> std::io::Result<Output> {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -383,7 +385,8 @@ fn adb_choose(devices: &str, serial: Option<&str>) -> Option<Phone> {
         if state != "device" || serial.is_some_and(|s| s != id) {
             return None;
         }
-        let model = words.find_map(|w| w.strip_prefix("model:")).unwrap_or(id);
+        // Its serial is no name: that is seen, and in the log.
+        let model = words.find_map(|w| w.strip_prefix("model:")).unwrap_or("Android");
         Some(Phone { name: model.replace('_', " "), way: Way::Adb(id.to_string()) })
     })
 }
@@ -400,7 +403,7 @@ impl Phone {
                 let data = ask(request, patience + Duration::from_secs(5)).map_err(Trouble::Failed)?;
                 printed(&data)
             }
-            Way::Adb(serial) => adb(&["-s", serial, "shell", command], patience),
+            Way::Adb(serial) => adb(Some(serial), &["shell", command], patience),
         }
     }
 }
@@ -506,6 +509,8 @@ mod tests {
         assert_eq!(adb_choose(list, None).unwrap().name, "SM T735");
         assert_eq!(adb_choose(list, Some("emulator-5554")).unwrap().name, "sdk gphone64");
         assert_eq!(adb_choose(list, Some("X1")), None);
+        let bare = "List of devices attached\nR5CT10ABCDE device usb:1-2\n";
+        assert_eq!(adb_choose(bare, Some("R5CT10ABCDE")).unwrap().name, "Android");
         assert_eq!(adb_choose("List of devices attached\n", None), None);
     }
 
@@ -599,13 +604,13 @@ mod tests {
     #[test]
     fn a_program_that_hangs_is_given_up() {
         let since = Instant::now();
-        let late = output("sleep", &["20"], Duration::from_millis(150)).unwrap_err();
+        let late = output(Command::new("sleep").arg("20"), Duration::from_millis(150)).unwrap_err();
         assert_eq!(late.kind(), std::io::ErrorKind::TimedOut);
         // One that left another behind, which holds on to what it prints to.
-        let late = output("sh", &["-c", "sleep 20 & echo there"], Duration::from_millis(150)).unwrap_err();
+        let late = output(Command::new("sh").args(["-c", "sleep 20 & echo there"]), Duration::from_millis(150)).unwrap_err();
         assert_eq!(late.kind(), std::io::ErrorKind::TimedOut);
         assert!(since.elapsed() < Duration::from_secs(5));
-        let much = output("sh", &["-c", "head -c 300000 /dev/zero; echo no >&2; exit 3"], Duration::from_secs(20)).unwrap();
+        let much = output(Command::new("sh").args(["-c", "head -c 300000 /dev/zero; echo no >&2; exit 3"]), Duration::from_secs(20)).unwrap();
         assert_eq!((much.stdout.len(), much.stderr.as_slice(), much.status.code()), (300_000, &b"no\n"[..], Some(3)));
     }
 
