@@ -83,17 +83,16 @@ impl Said {
     }
 
     /// The windows that it names, and those that it says a word of, as in "fecha o mapa": enough to close it, and not
-    /// for a click in it.
-    pub fn windows(&self, wm: &WmState) -> (HashSet<String>, HashSet<String>) {
-        let (mut named, mut mentioned) = (HashSet::new(), HashSet::new());
+    /// for a click in it. Then the windows that go by the same word, for each one that says more than one.
+    pub fn windows(&self, wm: &WmState) -> (HashSet<String>, HashSet<String>, Vec<HashSet<String>>) {
+        let (mut named, mut mentioned, mut alike) = (HashSet::new(), HashSet::new(), Vec::new());
         let mut titles: HashMap<&str, HashSet<&str>> = HashMap::new();
         let known: Vec<(&str, HashSet<String>, HashSet<String>)> = wm.windows.iter().map(|w| (w.id.as_str(), of_app(&w.app_id), of_title(&w.title))).collect();
         for Word { word, place } in self.words.iter().filter(|said| tells(&said.word)) {
-            let only = |has: &dyn Fn(&(&str, HashSet<String>, HashSet<String>)) -> bool| {
-                let mut all = known.iter().filter(|window| has(window));
-                all.next().filter(|_| all.next().is_none()).map(|(id, ..)| *id)
-            };
-            if let Some(id) = only(&|(_, app, title)| app.contains(word) || title.contains(word)) {
+            let of: Vec<&str> = known.iter().filter(|(_, app, title)| app.contains(word) || title.contains(word)).map(|(id, ..)| *id).collect();
+            if of.len() > 1 {
+                alike.push(of.iter().map(|id| (*id).to_string()).collect());
+            } else if let Some(id) = of.first().copied() {
                 mentioned.insert(id.to_string());
                 let of_the_app = known.iter().any(|(own, app, _)| *own == id && app.contains(word));
                 if of_the_app || *place {
@@ -104,7 +103,7 @@ impl Said {
             }
         }
         named.extend(titles.into_iter().filter(|(_, words)| words.len() > 1).map(|(id, _)| id.to_string()));
-        (named, mentioned)
+        (named, mentioned, alike)
     }
 
     /// The windows of the programs that it names, whatever other ones each has.
@@ -172,7 +171,7 @@ mod tests {
 
     fn named_and_said(prompt: &str, windows: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
         let window = |(at, (title, app)): (usize, &(&str, &str))| WmWindow { id: at.to_string(), title: (*title).into(), app_id: (*app).into(), ..WmWindow::default() };
-        let (named, said) = Said::of(prompt).windows(&WmState { windows: windows.iter().enumerate().map(window).collect(), ..WmState::default() });
+        let (named, said, _) = Said::of(prompt).windows(&WmState { windows: windows.iter().enumerate().map(window).collect(), ..WmState::default() });
         let sorted = |ids: HashSet<String>| {
             let mut ids: Vec<String> = ids.into_iter().collect();
             ids.sort();
