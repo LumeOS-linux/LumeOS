@@ -248,6 +248,10 @@ async fn after_a_click_over_something_else_the_model_looks_again_and_never_says_
     let (ok, said, asked, to) = interrupted_by("half-of-it", &[&plan(200)], vec![Some(on("half"))], vec![]).await;
     assert!(!ok && !said.contains("Pronto") && !said.is_empty(), "{said}");
     assert!(asked >= 2 && to.len() == 1, "{asked} {to:?}");
+    // nor as a part of another plan
+    let more = json!({ "say": "Pronto.", "ops": [click(200), click(300)], "continue_loop": false }).to_string();
+    let (ok, said, asked, to) = interrupted_by("half-and-more", &[&plan(200), &more], vec![Some(on("half"))], vec![]).await;
+    assert!(!ok && !said.contains("Pronto") && asked >= 2 && to.len() == 1, "{said} {asked} {to:?}");
     // lume-comp does not say how much went out: it may have been all
     let (ok, said, _, to) = interrupted_by("not-told", &[&plan(200)], vec![Some(on("uncounted"))], vec![]).await;
     assert!(!ok && !said.contains("Pronto") && !said.is_empty() && to.len() == 1, "{said} {to:?}");
