@@ -621,7 +621,8 @@ impl SharedState {
 
     /// How long until it is known whether the user went to the window in front. `None`: nothing is in doubt.
     pub(crate) fn doubts_the_front(&self) -> Option<Duration> {
-        let left = Front::AT_ONCE.saturating_sub(self.front.doubt.as_ref()?.since.elapsed());
+        let doubt = self.front.doubt.as_ref()?;
+        let left = doubt.lasts.saturating_sub(doubt.since.elapsed());
         Some(left.max(Duration::from_millis(10)))
     }
 
@@ -1287,6 +1288,8 @@ struct Doubt {
     /// When it came to the front. What a link opened changes its title at once, and what the user does there later
     /// changes it too.
     since: Instant,
+    /// How long it may take to tell.
+    lasts: Duration,
     /// It opened just now, in the program of the last act. Only what kind of window it is tells: a dialog, an alert
     /// or a box for a file, as the app says. (A window without tabs that a page opens is to be another sign, once
     /// it is measured.)
@@ -1391,8 +1394,8 @@ impl Front {
         let front = in_front(wm);
         let there = |wm: &WmState, id: &str| wm.windows.iter().any(|w| w.id == id);
         // Whatever is over the windows by now.
-        if let Some(Doubt { from, to, since, new, dialog, .. }) = self.doubt.clone() {
-            let late = since.elapsed() >= Self::AT_ONCE;
+        if let Some(Doubt { from, to, since, lasts, new, dialog, .. }) = self.doubt.clone() {
+            let late = since.elapsed() >= lasts;
             // The next page of an assistant: its window takes the place of the one before, a moment later. So that one
             // is given its second, whatever the app says of the new one.
             let may_go = new && self.has(&from);
@@ -1466,7 +1469,7 @@ impl Front {
             // Whatever else opens after an act is not of the request and ends nothing: the Dive goes there on purpose
             // if that is what it was for. Only a dialog, as the app says, is of it at once.
             if recent && same {
-                self.doubt = Some(Doubt { from, to: now.id.clone(), since: Instant::now(), new: true, asked: false, dialog: None });
+                self.doubt = Some(Doubt { from, to: now.id.clone(), since: Instant::now(), lasts: Self::AT_ONCE, new: true, asked: false, dialog: None });
             }
             return None;
         }
@@ -1498,7 +1501,14 @@ impl Front {
         if taken || !explained && self.is_another(now) {
             self.takes(now);
         } else if !explained {
-            self.doubt = Some(Doubt { from, to: now.id.clone(), since: Instant::now(), new: false, asked: true, dialog: None });
+            // A file or a page that opens where a window was may show its name a while after it comes to the front.
+            let shows = match self.acted.as_ref().map(|(_, what)| what) {
+                Some(Brings::Opened { bin, site: None }) => may_be_of(&now.app_id, bin),
+                Some(Brings::Opened { bin, site: Some(_) }) => may_show_site(&now.app_id, bin),
+                _ => false,
+            };
+            let lasts = if shows { Self::TAKES.saturating_sub(age.unwrap_or_default()).max(Self::AT_ONCE) } else { Self::AT_ONCE };
+            self.doubt = Some(Doubt { from, to: now.id.clone(), since: Instant::now(), lasts, new: false, asked: true, dialog: None });
         }
         None
     }
@@ -10984,7 +10994,7 @@ pub(crate) mod tests {
                 // and once it is over nobody waits for anything
                 let mut st = shared.lock().await;
                 let since = Instant::now();
-                st.front.doubt = Some(Doubt { from: "1".into(), to: "2".into(), since, new: false, asked: true, dialog: None });
+                st.front.doubt = Some(Doubt { from: "1".into(), to: "2".into(), since, lasts: Front::AT_ONCE, new: false, asked: true, dialog: None });
                 st.turn_open = false;
                 update_wm_state(&mut st, both("2"));
                 assert!(st.doubts_the_front().is_none(), "{what}");
@@ -11332,7 +11342,8 @@ pub(crate) mod tests {
             later(&mut *shared.lock().await, after);
             after_inputs(&sock, 1, two.clone());
             update_wm_state(&mut *shared.lock().await, two);
-            let act = || in_task(epoch, dispatch_to(&shared, &key(), &Pinned::anywhere("3")));
+            let (keys, there_only) = (key(), Pinned::anywhere("3"));
+            let act = || in_task(epoch, dispatch_to(&shared, &keys, &there_only));
             assert_eq!((act().await, inputs(&seen)), (Err(GO_FIRST.into()), 1), "{name}: nothing lands there by itself");
             let there = lume_wm::WmAction::FocusWindow { id: "3".into() };
             assert!(in_task(epoch, dispatch_request(ClientRequest::McpWindowAction { action: there }, &shared)).await.ok, "{name}");
@@ -11520,12 +11531,14 @@ pub(crate) mod tests {
     async fn an_act_only_goes_to_a_window_of_the_request() {
         const AT_ONCE: Duration = Duration::ZERO;
         const A_MOMENT: Duration = Duration::from_millis(500);
+        const SLOWLY: Duration = Duration::from_millis(1500);
         const LATER: Duration = Duration::from_secs(4);
         const ONE: (&str, &str, &str) = ("1", "Rascunho", "firefox");
         const TWO: (&str, &str, &str) = ("2", "Mapa", "firefox");
         const NEW: (&str, &str, &str) = ("3", "", "firefox");
         let page = || Brings::Opened { bin: "xdg-open".into(), site: Some("pedidos.example".into()) };
         let app = || Brings::Opened { bin: "firefox".into(), site: None };
+        let file = || Brings::Opened { bin: "xdg-open".into(), site: None };
         let to_1 = || Brings::This("1".into());
         let shown_in_1 = ("1", "Pedidos", "firefox");
         let shown_in_2 = ("2", "Pedidos", "firefox");
@@ -11553,6 +11566,11 @@ pub(crate) mod tests {
             ("next-page-by-the-user", to_1(), vec![(those(&[ONE, TWO, NEW], "3"), A_MOMENT), (those(&[ONE, TWO, NEW], "3"), Duration::from_secs(1))], "3", false),
             ("next-page-late", to_1(), vec![(those(&[ONE, TWO, NEW], "3"), A_MOMENT), (those(&[TWO, NEW], "3"), LATER)], "3", false),
             ("next-page-closed", to_1(), vec![(those(&[ONE, TWO, NEW], "3"), A_MOMENT), (those(&[TWO, NEW], "3"), A_MOMENT), (those(&[TWO], "2"), A_MOMENT)], "2", false),
+            // a file, or a page, in a program that was there: it comes to the front, and shows its name later
+            ("file-at-once", file(), vec![(those(&[ONE, TWO], "2"), A_MOMENT), (those(&[ONE, shown_in_2], "2"), LATER)], "2", true),
+            ("file-slow", file(), vec![(those(&[ONE, TWO], "2"), SLOWLY), (those(&[ONE, shown_in_2], "2"), Duration::from_millis(1200))], "2", true),
+            ("file-never", file(), vec![(those(&[ONE, TWO], "2"), SLOWLY), (those(&[ONE, TWO], "2"), Duration::from_millis(1600))], "2", false),
+            ("page-slow", page(), vec![(those(&[ONE, TWO], "2"), SLOWLY), (those(&[ONE, shown_in_2], "2"), Duration::from_millis(1200))], "2", true),
             // the window in front of a desktop, once the Dive went there
             ("desktop", Brings::Desktop(2), vec![(on_2(those(&[ONE, TWO], "2")), A_MOMENT)], "2", true),
             ("desktop-late", Brings::Desktop(2), vec![(on_2(those(&[ONE, TWO], "2")), Duration::from_millis(1500))], "2", false),
