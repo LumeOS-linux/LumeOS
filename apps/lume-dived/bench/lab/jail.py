@@ -137,8 +137,10 @@ def command(out, brain=False, door=None, extra=(), seconds=120):
     for empty in ("/tmp", "/run", "/var/tmp", "/mnt", "/media", str(HOME)):
         if pathlib.Path(empty).exists():
             cmd += [*mine, "--tmpfs", empty]
-    if OWNERS:  # or bwrap makes them root's on the way to what it puts inside
-        for folder in (HOME / ".cache", CACHE):
+    if OWNERS:  # bwrap makes the folders on the way to what it puts inside, root's and closed
+        inside = [HERE, TOOLS, pathlib.Path("/run/bench"), *map(pathlib.Path, extra)]
+        empty = [pathlib.Path(e) for e in ("/tmp", "/run", str(HOME))]
+        for folder in sorted({p for path in inside for p in path.parents if any(e in p.parents for e in empty)} | {HOME / ".cache", CACHE}):
             cmd += [*mine, "--dir", str(folder)]
     cmd += ["--ro-bind", str(HERE), str(HERE), "--bind", str(out), "/run/bench"]
     for path in extra:

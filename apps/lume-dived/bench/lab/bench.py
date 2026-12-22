@@ -317,6 +317,8 @@ def outside(level, name, a, config):
     if not result["ok"] or a.keep:
         kept = FAILURES / f"{time.strftime('%m%d-%H%M%S')}-{level}-{name}"
         kept.parent.mkdir(parents=True, exist_ok=True)
+        while kept.exists():  # two runs in one second: the lab broke at once
+            kept = kept.with_name(kept.name + "x")
         shutil.copytree(box, kept, ignore=lambda d, names: [n for n in names if n == "door"])
         result["kept"] = kept.name
     shutil.rmtree(box, ignore_errors=True)
