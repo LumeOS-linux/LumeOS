@@ -941,10 +941,22 @@ pub fn is_unsaved(text: &str) -> bool {
     starred || text.trim_start().starts_with('●') || ["(modif", "[modif", "[+]"].iter().any(|mark| low.contains(mark)) || has(&plain(text), NOT_SAVED) && !has(&plain(text), &["no unsaved", "nenhuma alteracao nao salva", "nenhuma mudanca nao salva", "sem alteracoes nao salvas", "sem mudancas nao salvas"])
 }
 
-/// Whether the user wants something closed even if it is not saved.
+/// Whether the user wants something closed even if it is not saved. "Não fecha sem salvar" wants the opposite, and in
+/// "não precisa salvar" the word is part of the order.
 pub fn lets_go(asked: &str) -> bool {
-    let said = plain(&clauses(asked).join(" "));
-    has(&said, LETS_GO) && !has(&said, &["nao descart*", "nao joga fora", "don t discard", "nao fecha sem", "nao feche sem", "nao fechar sem", "don t close without"])
+    const NOT: &[&str] = &["nao", "nunca", "jamais", "nem", "not", "never", "don t", "dont"];
+    clauses(asked).iter().any(|clause| {
+        // Of "não fecha essa mas fecha a outra sem salvar" the last part counts.
+        [" mas ", " but "].iter().fold(vec![format!(" {clause} ")], |parts, cut| parts.iter().flat_map(|part| part.split(cut).map(|part| format!(" {} ", part.trim())).collect::<Vec<_>>()).collect()).iter().any(|part| {
+            LETS_GO.iter().any(|order| {
+                let words = order.strip_suffix('*').map_or_else(|| format!(" {order} "), |start| format!(" {start}"));
+                part.match_indices(&words).any(|(at, found)| {
+                    let after = format!(" {}", part[at + found.len()..].trim_start());
+                    !has(&part[..at + 1], NOT) && !starts(&after, NOT)
+                })
+            })
+        })
+    })
 }
 
 /// Whether "sem salvar" was said about this. By the name of a file, it is about that file. By the name of a program, or
@@ -3603,6 +3615,18 @@ mod tests {
         assert!(!close("fecha o firefox", true) && !close("vê a página", true) && !close("não fecha a ata", true) && !close("", true));
         assert!(is_window_asked_for("fecha o navegador", "firefox", "Notícias", false));
         assert!(lets_go("fecha a janela sem salvar") && !lets_go("fecha a ata") && !lets_go("escreve \"sem salvar\" na nota"));
+        for asked in [
+            "fecha, não precisa salvar", "don't save, just close", "fecha e descarta", "não salva, só fecha", "não, fecha sem salvar", "fecha mesmo assim", "you can discard it",
+            "não fecha essa mas fecha a outra sem salvar", "fecha sem salvar mas não apaga nada",
+        ] {
+            assert!(lets_go(asked), "{asked}");
+        }
+        for asked in [
+            "don't close it without saving", "não quero que feche sem salvar", "nunca fecha sem salvar", "não sai sem salvar", "fecha a aba, mas não fecha sem salvar", "do not discard it",
+            "never close without saving", "não descarta nada", "não joga fora", "sem salvar não fecha", "nem fecha nem descarta",
+        ] {
+            assert!(!lets_go(asked), "{asked}");
+        }
     }
 
     #[test]
