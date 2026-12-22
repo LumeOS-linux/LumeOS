@@ -24,6 +24,8 @@ mod entry;
 mod plate;
 mod units;
 
+use std::cell::RefCell;
+
 use cosmic::app::{Core, Settings, Task};
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, LineHeight};
 use cosmic::iced::keyboard::{self, Key, key::Named};
@@ -363,6 +365,10 @@ struct App {
     prefs: Prefs,
     advanced: bool,
     expression: String,
+    /// What the field has in hand: the expression as of the last view, and
+    /// what was typed since. The keys of one frame all go into it, whatever
+    /// the first of them changed (`typed`).
+    field: RefCell<String>,
     /// The entry shows the last result: a digit starts over.
     fresh: bool,
     /// What gave the result shown (`fresh`).
@@ -466,6 +472,24 @@ impl App {
                 .unwrap_or_else(|_| Outcome::Error("Can't calculate this".into()));
             Message::Evaluated(epoch, expression, outcome)
         })
+    }
+
+    /// What `input`, which the field has now, makes of the expression. Undo
+    /// and a digit in one frame: the digit went into what was there before
+    /// the undo; it is its end that counts.
+    fn typed(&self, input: String) -> String {
+        let had = self.field.replace(input.clone());
+        if had == self.expression {
+            return input;
+        }
+        if let Some(added) = input.strip_prefix(had.as_str()) {
+            return format!("{}{added}", self.expression);
+        }
+        if let Some(erased) = had.strip_prefix(input.as_str()) {
+            let kept = self.expression.chars().count().saturating_sub(erased.chars().count());
+            return self.expression.chars().take(kept).collect();
+        }
+        input
     }
 
     /// The text typed into the entry, in the calculator's own signs.
@@ -672,6 +696,7 @@ impl App {
 
     fn display(&self, room: f32) -> Element<'_, Message> {
         let colors = self.colors();
+        self.field.replace(self.expression.clone());
         let field = widget::text_input::text_input("0", self.expression.as_str())
             .id(Self::entry_id())
             .on_input(Message::Input)
@@ -839,6 +864,7 @@ impl cosmic::Application for App {
             history_open: false,
             prefs,
             expression: String::new(),
+            field: RefCell::default(),
             fresh: false,
             asked: String::new(),
             last: None,
@@ -877,6 +903,7 @@ impl cosmic::Application for App {
                 }
             }
             Message::Input(input) => {
+                let input = self.typed(input);
                 let input = self.normalize(&input);
                 if self.fresh
                     && let Some(added) = input.strip_prefix(self.expression.as_str())
@@ -998,10 +1025,12 @@ impl cosmic::Application for App {
             }
             Message::Typed(c) => {
                 let input = format!("{}{}", self.expression, c);
+                *self.field.borrow_mut() = self.expression.clone();
                 let _ = self.update(Message::Input(input));
                 return Self::focus();
             }
             Message::Shortcut(Shortcut::CopyAll) => return self.update(Message::Copy),
+            Message::Shortcut(Shortcut::Clear) => return self.update(Message::Escape),
             Message::Shortcut(shortcut) => {
                 let step = if shortcut == Shortcut::Undo { self.undo.back() } else { self.undo.forward() };
                 if let Some(step) = step {
@@ -1076,21 +1105,18 @@ impl cosmic::Application for App {
     }
 }
 
-/// Esc clears wherever the focus is. The rest is for an entry that lost the
-/// focus (a focused one takes every key): the key does what it would have
+/// For an entry that lost the focus (a focused one takes every key): the key does what it would have
 /// done there, and the focus goes back.
 fn keys(event: IcedEvent, status: event::Status, _: iced::window::Id) -> Option<Message> {
     let IcedEvent::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, .. }) = event else {
         return None;
     };
-    if key == Key::Named(Named::Escape) {
-        return Some(Message::Escape);
-    }
     if status == event::Status::Captured {
         return None;
     }
     match key.as_ref() {
         _ if modifiers.command() => entry::shortcut(&key, physical_key, modifiers).map(Message::Shortcut),
+        Key::Named(Named::Escape) => Some(Message::Escape),
         Key::Named(Named::Enter) => Some(Message::Evaluate),
         Key::Named(Named::Backspace) => Some(Message::Press(Key_::Back)),
         Key::Character(c) if !modifiers.alt() => Some(Message::Typed(c.to_string())),
@@ -1158,6 +1184,36 @@ mod tests {
         assert_eq!(app.last.as_ref().unwrap().exact, "1/3");
         tell(&mut app, Message::Shortcut(Shortcut::Undo));
         assert_eq!(app.expression, "");
+    }
+
+    #[test]
+    fn keys_of_one_frame_come_one_after_the_other() {
+        let mut app = app();
+        // The field has 1234 in hand all along: no view between the keys.
+        let frame = |app: &mut App, text: &str| {
+            app.expression = text.into();
+            app.field.replace(text.into());
+        };
+        for e in ["123", "1234"] {
+            app.expression = e.into();
+            app.record();
+        }
+        frame(&mut app, "1234");
+        tell(&mut app, Message::Shortcut(Shortcut::Undo));
+        tell(&mut app, Message::Input("12349".into()));
+        tell(&mut app, Message::Input("12349*".into()));
+        tell(&mut app, Message::Input("12349*8".into()));
+        assert_eq!(app.expression, "1239×8");
+        tell(&mut app, Message::Input("12349*".into()));
+        assert_eq!(app.expression, "1239×");
+        frame(&mut app, "77");
+        tell(&mut app, Message::Shortcut(Shortcut::Clear));
+        tell(&mut app, Message::Input("775".into()));
+        assert_eq!(app.expression, "5");
+        // As ever with a view between them, in the middle too.
+        frame(&mut app, "12");
+        tell(&mut app, Message::Input("132".into()));
+        assert_eq!(app.expression, "132");
     }
 
     /// The window in the middle of a change is a test's to size: without its
