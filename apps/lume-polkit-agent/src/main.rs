@@ -663,8 +663,16 @@ fn write_ready(path: &std::path::Path) -> std::io::Result<()> {
     })
 }
 
+/// Nothing under `info` in the log, of any crate and whatever `RUST_LOG` says:
+/// at `trace` a text is told as it is drawn, and an answer the helper lets be
+/// seen (a code, a name) is drawn as it is typed.
+fn limit_log() {
+    log::set_max_level(log::max_level().min(log::LevelFilter::Info));
+}
+
 fn main() -> cosmic::iced::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    limit_log();
     harden();
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("lume-polkit-agent {}", env!("CARGO_PKG_VERSION"));
