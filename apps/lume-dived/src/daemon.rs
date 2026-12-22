@@ -3522,6 +3522,8 @@ mod tests {
         fs::write(&go, "").unwrap();
         assert_eq!(finished(&mut events).await, (true, "A segunda.".into()));
         assert!(events.try_recv().is_err(), "the first one ended without a word");
+    }
+
     #[tokio::test]
     async fn the_dive_never_touches_a_terminal() {
         // an old dive.json brings its own list of blocked apps, without terminals
