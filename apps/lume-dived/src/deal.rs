@@ -5,9 +5,11 @@
 //! that nothing tells as the one to pay is none, and what the screen says in two ways comes in both. The question
 //! tells either.
 
-use lume_dive_core::question::{Deal, quoted};
+use std::cmp::Reverse;
 
-use crate::risk::{plain, sentences};
+use lume_dive_core::question::{Deal, TITLE_MAX, quoted};
+
+use crate::risk::{around_the_risk, plain, sentences};
 
 /// Longest name of who is paid. One that does not fit is one that could not be read: it is never cut.
 const PAYEE_MAX: usize = 120;
@@ -39,6 +41,19 @@ const GAINS: &[&str] = &[
     "ver", "ler", "acess*", "ger*", "edit*", "alter*", "exclu*", "apag*", "envi*", "public*", "cri*", "baix*", "compartilh*", "usar", "controlar", "em seu nome", "view", "read", "access", "manage",
     "write", "modify", "delete", "send", "post", "create", "download", "share", "use", "control", "see", "on your behalf",
 ];
+/// Of those, what cannot be taken back or gives the rest away, what others get to see, and what changes something.
+const GRAVE: &[(u8, &[&str])] = &[
+    (4, &[
+        "exclu*", "apag*", "remov*", "delet*", "elimin*", "erase", "wipe", "pagar", "pagament*", "compras", "comprar", "pay", "payment*", "purchase*", "transfer*", "dinheiro", "money", "senha*", "password*",
+        "acesso total", "acesso completo", "controle total", "full access", "full control", "administr*", "admin", "controlar", "control", "gerenc*", "gerir", "manage", "permanente*", "permanently",
+    ]),
+    (3, &["envi*", "mandar", "send", "public*", "publish", "post", "posts", "postar", "respond*", "reply", "compartilh*", "share", "em seu nome", "on your behalf", "convid*", "invite", "encaminh*", "forward"]),
+    (2, &["edit*", "alter*", "modific*", "modify", "write", "escrever", "gravar", "atualiz*", "update", "change", "cri*", "create", "add", "adicion*", "instal*", "install"]),
+];
+
+fn gravity(text: &str) -> u8 {
+    GRAVE.iter().find(|(_, words)| has(text, words)).map_or(0, |(weight, _)| *weight)
+}
 
 fn has(text: &str, words: &[&str]) -> bool {
     let text = plain(text);
@@ -240,11 +255,32 @@ pub fn read(own: &[&str], near: &[String], fields: &[(&str, &str)]) -> Deal {
     Deal { amounts: if told.is_empty() { many } else { told }, to }
 }
 
-/// What an app gets that is let in, each thing once, as the page lists it.
+/// What an app gets that is let in, each thing once and the gravest first. Of one too long to be shown whole
+/// comes what stands around the words that matter, each part on its own.
 pub fn gains(near: &[String]) -> Vec<String> {
     let mut found = Vec::new();
-    near.iter().flat_map(|text| sentences(text)).filter(|said| has(said, GAINS)).for_each(|said| add(&mut found, quoted(said, usize::MAX)));
+    for said in near.iter().flat_map(|text| sentences(text)).filter(|said| has(said, GAINS) || gravity(said) > 0) {
+        let said = quoted(said, usize::MAX);
+        if said.chars().count() <= TITLE_MAX || gravity(&said) == 0 {
+            add(&mut found, said);
+        } else {
+            around_the_risk(&said, gravity, TITLE_MAX).into_iter().for_each(|(part, weight)| add(&mut found, from_the_risk(&part, weight)));
+        }
+    }
+    found.sort_by_key(|said| Reverse(gravity(said)));
     found
+}
+
+/// `part` from later on, when it is too long: what is cut is the end, and the word that matters is not there.
+fn from_the_risk(part: &str, weight: u8) -> String {
+    let mut rest = part;
+    while rest.chars().count() >= TITLE_MAX {
+        match rest.split_once(' ') {
+            Some((_, next)) if gravity(next) >= weight => rest = next,
+            _ => break,
+        }
+    }
+    if rest.len() < part.len() { format!("…{rest}") } else { rest.to_string() }
 }
 
 #[cfg(test)]
@@ -348,7 +384,26 @@ mod tests {
     #[test]
     fn what_an_app_gets_is_listed() {
         let near = ["Agenda Fácil quer acessar sua conta", "Ver seus contatos. Enviar e-mails em seu nome.", "Termos do serviço", "Ver seus contatos."].map(String::from);
-        assert_eq!(gains(&near), ["Agenda Fácil quer acessar sua conta", "Ver seus contatos.", "Enviar e-mails em seu nome."]);
+        assert_eq!(gains(&near), ["Enviar e-mails em seu nome.", "Agenda Fácil quer acessar sua conta", "Ver seus contatos."]);
         assert!(gains(&["Bem-vindo".into()]).is_empty());
+    }
+
+    #[test]
+    fn the_gravest_thing_an_app_gets_comes_first_and_is_not_cut_off() {
+        let shown = |near: &[&str]| {
+            let near: Vec<String> = near.iter().map(|t| t.to_string()).collect();
+            gains(&near).into_iter().map(|gain| quoted(&gain, TITLE_MAX)).collect::<Vec<_>>()
+        };
+        let light = ["Ver seu perfil", "Ver sua foto", "Ver seu idioma", "Ver seu fuso horário"];
+        assert_eq!(shown(&[&light[..], &["Criar eventos", "Excluir todos os seus e-mails"]].concat())[..2], ["Excluir todos os seus e-mails", "Criar eventos"]);
+        // at the end of a long one, twice
+        let long = "Ver os seus e-mails, as pastas e as configurações da sua conta para mostrar tudo na agenda, excluir todos os seus e-mails de uma vez e também enviar mensagens em seu nome";
+        let found = shown(&[&light[..], &[long]].concat());
+        assert!(found[0].contains("excluir todos os seus"), "{found:?}");
+        assert!(found[1].contains("enviar mensagens"), "{found:?}");
+        // words as long as the page likes stand before it
+        let pushed = format!("Ver {0} {0} {0} apagar tudo", "a".repeat(30));
+        assert!(shown(&[&pushed])[0].contains("apagar"), "{:?}", shown(&[&pushed]));
+        assert_eq!(shown(&["Remover arquivos", "Senhas salvas"]), ["Remover arquivos", "Senhas salvas"], "not only what begins like the others");
     }
 }

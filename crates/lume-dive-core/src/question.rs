@@ -191,17 +191,20 @@ pub mod pt {
         }
     }
 
+    /// "dou acesso: «Excluir seus e-mails · Ver sua foto» e mais 3". The gravest come first, and as many as fit.
     fn access(gains: &[String]) -> String {
-        const MOST: usize = 4;
+        const BETWEEN: &str = " · ";
         if gains.is_empty() {
             return "acesso a outro programa, e não consegui ler ao quê".into();
         }
-        let shown: Vec<String> = gains.iter().take(MOST).map(|gain| quoted(gain, TITLE_MAX)).collect();
-        let more = match gains.len().saturating_sub(MOST) {
+        let mut room = FORM_MAX + BETWEEN.len();
+        let fits = |gain: &String| room.checked_sub(gain.chars().count() + BETWEEN.len()).inspect(|left| room = *left).is_some();
+        let shown: Vec<String> = gains.iter().map(|gain| quoted(gain, TITLE_MAX)).take_while(fits).collect();
+        let more = match gains.len() - shown.len() {
             0 => String::new(),
             n => format!(" e mais {n}"),
         };
-        format!("acesso: «{}»{more}", shown.join(" · "))
+        format!("acesso: «{}»{more}", shown.join(BETWEEN))
     }
 }
 
@@ -297,7 +300,9 @@ mod tests {
     fn letting_an_app_in_says_what_it_gets() {
         let gains = |gains: &[&str]| Question { does: Does::LetIn, gains: gains.iter().map(|t| t.to_string()).collect(), ..press("Permitir") }.line();
         assert_eq!(gains(&["Ler seus e-mails", "Enviar em seu nome"]), "Clico em «Permitir» e dou acesso: «Ler seus e-mails · Enviar em seu nome»? · loja.exemplo.com");
-        assert_eq!(gains(&["a", "b", "c", "d", "e", "f"]), "Clico em «Permitir» e dou acesso: «a · b · c · d» e mais 2? · loja.exemplo.com");
+        assert_eq!(gains(&["a", "b", "c", "d", "e", "f"]), "Clico em «Permitir» e dou acesso: «a · b · c · d · e · f»? · loja.exemplo.com");
+        let long = "a".repeat(TITLE_MAX);
+        assert_eq!(gains(&[long.as_str(); 6]), format!("Clico em «Permitir» e dou acesso: «{long} · {long} · {long}» e mais 3? · loja.exemplo.com"));
         assert_eq!(gains(&[]), "Clico em «Permitir» e dou acesso a outro programa, e não consegui ler ao quê? · loja.exemplo.com");
     }
 

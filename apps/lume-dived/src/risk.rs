@@ -983,7 +983,7 @@ pub fn telling(texts: &[String], tells: Tells, most: usize) -> String {
 }
 
 /// The words of `said` that matter, each with a few beside it, in pieces of about `most` letters.
-fn around_the_risk(said: &str, says: impl Fn(&str) -> u8, most: usize) -> Vec<(String, u8)> {
+pub fn around_the_risk(said: &str, says: impl Fn(&str) -> u8, most: usize) -> Vec<(String, u8)> {
     const LONGEST: usize = 6;
     const BESIDE: usize = 3;
     let words: Vec<&str> = said.split_whitespace().collect();
