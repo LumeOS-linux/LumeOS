@@ -170,7 +170,7 @@ pub fn tool_definitions() -> Value {
                     "coord_space": {
                         "type": "string",
                         "enum": ["capture", "norm1000", "global"],
-                        "description": "Only for ops that use x,y: 'capture' = pixels of the latest dive_see image, 'norm1000' = 0..1000 on that image, 'global' = logical desktop px."
+                        "description": "Always with x,y, and only then: 'capture' = pixels of the latest dive_see image, 'norm1000' = 0..1000 on that image, 'global' = logical desktop px."
                     },
                     "ops": {
                         "type": "array",

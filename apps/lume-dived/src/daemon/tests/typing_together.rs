@@ -217,9 +217,7 @@ async fn a_stop_while_it_comes_in_leaves_the_enter_out() {
     let typing = Typing::into_an(SLOW, "stop");
     let (shared, seen) = (Arc::clone(&typing.shared), Arc::clone(&typing.seen));
     let stop = async {
-        while batches(&seen).is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        until_sent(&seen, 1).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         shared.lock().await.halt_motion();
         Instant::now()

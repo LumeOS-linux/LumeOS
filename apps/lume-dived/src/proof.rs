@@ -309,7 +309,7 @@ pub fn acts(request: &ClientRequest) -> bool {
 /// about how it was tried is closed, and it holds the fixed beginnings of what the Dive writes. A
 /// reason nobody put here is a rule.
 pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
-    const ABOUT_THE_WAY: [&str; 36] = [
+    const ABOUT_THE_WAY: [&str; 41] = [
         // the step as the model wrote it
         "ops must have ",
         "click needs ",
@@ -345,7 +345,13 @@ pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
         "keyboard shortcuts are off ",
         "the address bar only takes ",
         "lume-comp input batch rejected: unknown keysym '",
+        "no key is called '",
         "refused: another window came to the front before this step",
+        // the windows are not the ones it saw: a look is all it takes
+        "the window in front is not the one you last saw",
+        "the windows are not the ones of the picture",
+        "the window changed its size since",
+        "the click was done, but another window came in front",
         "a step of this plan already ran for this request",
         "NOT done: ",
         "already done: ",

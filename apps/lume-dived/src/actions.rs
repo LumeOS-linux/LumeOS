@@ -19,21 +19,21 @@ use std::time::{Duration, Instant};
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
 use lume_dive_core::protocol::{DaemonEvent, DivePhase, StepEntry};
 use lume_dive_core::safety::is_window_blocked;
-use lume_wm::{DiveInputOp, DiveMode, DiveMouseButton, WmState, WmWindow};
+use lume_wm::{DiveInputOp, DiveMode, DiveMouseButton, DiveReason, WmState, WmWindow};
 use lume_dive_core::config::DiveConfig;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::brake::{Action, Brake, Touch};
-use crate::capture::{CapturedFrame, capture_screen};
-use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, STOPPED, FRONT_CHANGED, SharedState, as_task, dispatch_to, input_target, remap_point, task_gen, update_wm_state};
+use crate::capture::{CapturedFrame, Sight, picture_of_now};
+use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, input_target, shifted, remap_point, refresh_windows, task_gen};
 use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
 use lume_dive_core::keys;
 use crate::risk::{self, Around, Kind, Link, Press, Verdict};
-use crate::scene::{Element, Rect, STATE_EDITABLE, STATE_MULTI_LINE, Scene, SceneClient, Surroundings, Terminal, Under, scene_event};
+use crate::scene::{Element, Rect, STATE_EDITABLE, STATE_MULTI_LINE, Scene, SceneClient, Terminal, Under, scene_event};
 use crate::times::{self, Part};
 use crate::trace;
 
@@ -328,6 +328,20 @@ struct Aimed {
     element: Option<Element>,
     method: String,
     hit_test: &'static str,
+    /// The window the point is on.
+    window: Pinned,
+    /// The one in front, for a point on another: a menu of it may be over that one.
+    menu_of: Option<Pinned>,
+}
+
+impl Aimed {
+    /// Where the point comes from: the window it is on was told by this picture.
+    fn by_picture(mut self, sight: &Arc<Sight>) -> Self {
+        for window in std::iter::once(&mut self.window).chain(&mut self.menu_of) {
+            window.seen = Some(Arc::clone(sight));
+        }
+        self
+    }
 }
 
 #[derive(Debug, Default)]
@@ -380,14 +394,33 @@ struct Hand {
     sent: u64,
     /// The last text of the batch may not be whole: see [`enter_may_follow`].
     unsure_text: bool,
-    /// The window it went to, for an Enter that comes as a step of its own.
-    typed_in: Option<String>,
-    /// The window the last click was for: a text without a target goes there.
-    clicked_in: Option<String>,
+    /// Where the step before left the keyboard: the next one is for that window, unless it says where.
+    kept: Option<Kept>,
+    /// What came right before is a text, without its Enter.
+    typed: bool,
+    /// The windows that were there before the last click or key, and their processes.
+    known: Vec<(String, u32)>,
+}
+
+#[derive(Debug)]
+struct Kept {
+    window: Pinned,
+    /// It was a click, a shortcut or an Enter: a new window of the same program may be of it, for the step right after.
+    opens: bool,
+    /// It was a click, on this element if one is known.
+    click: Option<Option<Element>>,
+    /// It was a shortcut that opens a window as a rule, which may take until then to come.
+    comes_by: Option<Instant>,
+}
+
+impl Kept {
+    fn at(window: &Pinned, opens: bool) -> Self {
+        Self { window: Pinned::anywhere(&window.id), opens, click: None, comes_by: None }
+    }
 }
 
 /// Sends the Enter of a text when it may go, and keeps for a later one whether it may.
-async fn enter_after(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, typed: Typed, enter: Option<DiveInputOp>, only: Option<String>) -> Result<(), String> {
+async fn enter_after(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, typed: Typed, enter: Option<DiveInputOp>, window: &Pinned) -> Result<(), String> {
     // What was in doubt before it may still be there, and would go along: seen to be there is not seen to be alone.
     let doubted = hand.unsure_text || shared.lock().await.holds_enter();
     let may = enter_may_follow(typed, BLIND_ENTER) && (typed.alone || !doubted);
@@ -396,9 +429,12 @@ async fn enter_after(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, typed: T
     shared.lock().await.text_is_unsure(!may);
     match enter {
         Some(_) if !may => Err(CHECK_BEFORE_ENTER.into()),
-        Some(enter) => send_to(shared, &[enter], only.as_deref()).await.map_err(left_written),
+        Some(enter) => try_send(shared, &[enter], window).await.map_err(|err| match err.why.as_str() {
+            FRONT_CHANGED => left_written(err.why),
+            _ => enter_failed(&err),
+        }),
         None => {
-            hand.typed_in = only;
+            hand.typed = true;
             Ok(())
         }
     }
@@ -417,6 +453,11 @@ impl Hand {
 }
 
 impl Report {
+    /// Nothing was done, because the windows are not the ones the model saw.
+    pub(crate) fn held_back(&self) -> bool {
+        self.done.is_empty() && self.error.as_deref().is_some_and(|err| [FRONT_CHANGED, LOOK_AGAIN, PICTURE_OLD, RESIZED].contains(&err))
+    }
+
     pub fn ok(&self) -> bool {
         self.error.is_none()
     }
@@ -434,13 +475,8 @@ fn focused_window(wm: &WmState) -> Option<&WmWindow> {
 }
 
 async fn fresh_wm(shared: &Arc<Mutex<SharedState>>) -> WmState {
-    let comp = { shared.lock().await.comp.clone() };
-    let snap = comp.snapshot().await;
-    let mut st = shared.lock().await;
-    if let Ok(snap) = snap {
-        update_wm_state(&mut st, snap);
-    }
-    st.wm_state.clone()
+    refresh_windows(shared).await;
+    shared.lock().await.wm_state.clone()
 }
 
 /// Rebuilds the scene of the focused window and traces it.
@@ -485,7 +521,11 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
         return Err("a private window is on screen, so Dive does not look".into());
     }
     let started = Instant::now();
-    let capture = capture_screen(&wm, &config, Some(&win.id), Some(AIM_CAPTURE_DIM));
+    let (comp, arrivals) = {
+        let st = shared.lock().await;
+        (st.comp.clone(), st.arrivals.clone())
+    };
+    let capture = picture_of_now(&comp, &arrivals, &wm, &config, Some(&win.id), Some(AIM_CAPTURE_DIM));
     let (scene, capture) = tokio::join!(read_scene(shared, &wm), tokio::time::timeout(PICTURE_TIMEOUT, capture));
     let frame = match capture {
         Ok(Ok(frame)) => frame,
@@ -498,6 +538,10 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
             return Err("no picture: timed out".into());
         }
     };
+    // What is found in it gets clicked on later.
+    if frame.sight.is_none() {
+        return Err("no picture: the windows were moving".into());
+    }
     let frame = keep_public(shared, &scene, Some(frame), "look").await.ok_or("a private tab is open, so Dive does not look")?;
     Ok((frame, win.id.clone()))
 }
@@ -635,20 +679,27 @@ pub async fn scene_for_lookup(shared: &Arc<Mutex<SharedState>>, wm: &WmState) ->
     refresh_scene(shared, "lookup").await
 }
 
+fn pinned(wm: &WmState, id: &str) -> Result<Pinned, String> {
+    Ok(wm.windows.iter().find(|w| w.id == id).map(Pinned::at).ok_or(FRONT_CHANGED)?)
+}
+
 async fn aim_at_element(
     shared: &Arc<Mutex<SharedState>>,
     scene: &Scene,
     element: &Element,
-    wm: &WmState,
+    _: &WmState,
     method: &str,
 ) -> Result<Aimed, String> {
+    let client = { shared.lock().await.scene_client.clone() };
+    let reveal = Action::Element { element, on: &scene.window_id, touch: Touch::Reveal };
+    let brake = Brake::admit(shared, &reveal).await?.brake;
+    let wm = &shared.lock().await.wm_state.clone();
     #[cfg(test)]
     if tests::screen().is_some() {
-        return Ok(Aimed { point: element.rect.center(), element: Some(element.clone()), method: method.into(), hit_test: "same" });
+        tests::TOUCHED.with_borrow_mut(|touched| touched.push(element.name.clone()));
+        let window = pinned(wm, &scene.window_id)?;
+        return Ok(Aimed { point: element.rect.center(), element: Some(element.clone()), method: method.into(), hit_test: "pass", window, menu_of: None });
     }
-    let client = { shared.lock().await.scene_client.clone() };
-    let reveal = Action::Element { element, touch: Touch::Reveal };
-    let brake = Brake::admit(shared, &reveal).await?.brake;
     let live = client.resolve_live(scene, element, wm, Some(&brake)).await?;
     if live.hit_test == "covered" {
         let what = live.covered_by.unwrap_or_default();
@@ -660,6 +711,8 @@ async fn aim_at_element(
         element: Some(Element { rect: live.rect, ..element.clone() }),
         method,
         hit_test: live.hit_test,
+        window: pinned(wm, &scene.window_id)?,
+        menu_of: None,
     })
 }
 
@@ -667,18 +720,22 @@ async fn aim_visually(
     shared: &Arc<Mutex<SharedState>>,
     scene: &Scene,
     description: &str,
-    wm: &WmState,
 ) -> Result<Aimed, String> {
-    let (config, aimer) = {
+    let (config, aimer, comp, arrivals) = {
         let st = shared.lock().await;
-        (st.config.clone(), st.aimer.clone())
+        (st.config.clone(), st.aimer.clone(), st.comp.clone(), st.arrivals.clone())
     };
     let started = Instant::now();
+    // Reading the tree took a while.
+    let wm = &fresh_wm(shared).await;
     let window_id = focused_window(wm).map(|w| w.id.clone());
     if private_tab(scene, &config) {
         return Err("a private tab is open, so Dive does not look".into());
     }
-    let frame = capture_screen(wm, &config, window_id.as_deref(), Some(AIM_CAPTURE_DIM)).await?;
+    let frame = picture_of_now(&comp, &arrivals, wm, &config, window_id.as_deref(), Some(AIM_CAPTURE_DIM)).await?;
+    // The point is on the window as the picture shows it.
+    let sight = frame.sight.clone().ok_or(PICTURE_OLD)?;
+    let wm = &sight.windows;
     let capture_ms = started.elapsed().as_millis() as u64;
     let aim = {
         let _time = times::part(shared, Part::Aim).await;
@@ -704,20 +761,31 @@ async fn aim_visually(
         + ix * f64::from(frame.logical_width) / f64::from(frame.width.max(1));
     let y = f64::from(frame.logical_y)
         + iy * f64::from(frame.logical_height) / f64::from(frame.height.max(1));
+    still_good(shared, &sight).await?;
     // When the guess lands on a known widget, use the widget's exact geometry instead.
     let client = { shared.lock().await.scene_client.clone() };
     if let Some(element) = client.element_under(scene, wm, (x, y)).await
         && let Ok(aimed) =
             aim_at_element(shared, scene, &element, wm, &format!("vision:{}+snap", aim.model)).await
     {
-        return Ok(aimed);
+        return Ok(aimed.by_picture(&sight));
     }
-    Ok(Aimed {
+    let aimed = Aimed {
         point: (x, y),
         element: None,
         method: format!("vision:{}", aim.model),
         hit_test: "unknown",
-    })
+        window: focused_window(wm).map(Pinned::at).ok_or(NO_FRONT)?,
+        menu_of: None,
+    };
+    Ok(aimed.by_picture(&sight))
+}
+
+/// Before anything is done by a picture that some time was spent on. What goes out by it is checked again. Gives
+/// back the windows of now.
+async fn still_good(shared: &Arc<Mutex<SharedState>>, sight: &Sight) -> Result<WmState, String> {
+    let wm = fresh_wm(shared).await;
+    if sight.outdated(&wm, &shared.lock().await.arrivals) { Err(PICTURE_OLD.into()) } else { Ok(wm) }
 }
 
 async fn resolve(
@@ -769,20 +837,29 @@ async fn resolve_inner(
     let client = { shared.lock().await.scene_client.clone() };
     if let Some(id) = target.element.filter(|id| *id > MARK_BASE) {
         let window = focused_window(wm).map(|w| w.id.as_str());
-        let (point, label) = shared.lock().await.marks.point(id, target.cell, window)?;
+        let (point, label, on) = {
+            let st = shared.lock().await;
+            let (point, label) = st.marks.point(id, target.cell, window)?;
+            (point, label, st.marks.window())
+        };
+        let sight = on.seen.clone().ok_or(PICTURE_OLD)?;
         if target.cell.is_none() {
             // A mark on a known button clicks the button itself. A cell is never a button.
             let scene = scene_for_lookup(shared, wm).await;
-            if let Some(element) = client.element_under(&scene, wm, point).await
+            // Reading it takes a while, and an element is asked to show itself before the input is checked.
+            let wm = &still_good(shared, &sight).await?;
+            // The button is looked for where the mark is by now, for the window may have moved.
+            let (dx, dy) = on.moved(wm)?;
+            if let Some(element) = client.element_under(&scene, wm, (point.0 + dx, point.1 + dy)).await
                 && element.rect.w * element.rect.h < 60_000.0
                 && let Ok(aimed) = aim_at_element(shared, &scene, &element, wm, "look+snap").await
             {
-                return Ok(aimed);
+                return Ok(aimed.by_picture(&sight));
             }
         }
         let method = if target.cell.is_some() { "look:cell" } else { "look:mark" };
         trace::emit("aim.mark", json!({ "id": id, "label": label, "point": point }));
-        return Ok(Aimed { point, element: None, method: method.into(), hit_test: "unknown" });
+        return Ok(Aimed { point, element: None, method: method.into(), hit_test: "unknown", window: on, menu_of: None });
     }
     if let Some(id) = target.element {
         match client.lookup(id).await {
@@ -800,7 +877,7 @@ async fn resolve_inner(
             Some((scene, element)) => {
                 match aim_at_element(shared, &scene, &element, wm, "element").await {
                     Ok(aimed) => return Ok(aimed),
-                    Err(err) if err.contains("covered") || err.contains("closed") => return Err(err),
+                    Err(err) if err.contains("covered") || err.contains("closed") || err == FRONT_CHANGED => return Err(err),
                     Err(err) => {
                         // The page re-rendered: the same label usually exists as a new object.
                         let scene = refresh_scene(shared, "relocate").await;
@@ -828,26 +905,52 @@ async fn resolve_inner(
         let scene = scene_for_lookup(shared, wm).await;
         if let Some(element) = scene.find_by_name(text).cloned() {
             match aim_at_element(shared, &scene, &element, wm, "name").await {
-                Err(err) if !err.contains("covered") => {
+                Err(err) if !err.contains("covered") && err != FRONT_CHANGED => {
                     log::debug!("name match for '{text}' failed ({err}); trying vision");
                 }
                 other => return other,
             }
         }
-        return aim_visually(shared, &scene, text, wm).await;
+        return aim_visually(shared, &scene, text).await;
     }
     if let Some((mut x, mut y)) = target.point {
-        let capture = { shared.lock().await.last_capture };
+        let space = space.map(|space| space.trim().to_ascii_lowercase());
+        let space = space.as_deref();
+        let (capture, looked) = {
+            let st = shared.lock().await;
+            (st.last_capture, st.last_look.clone())
+        };
         match (space, capture) {
             (Some("global"), _) => {}
             (_, Some(cap)) => remap_point(&cap, space, &mut x, &mut y),
             (_, None) => return Err("coordinates need a dive_see capture first".into()),
         }
-        return Ok(Aimed {
+        let on = [DiveInputOp::PointerMoveAbs { x, y }];
+        // A point of a picture is for the window that was there, wherever that one is now. Who does not say what
+        // the point is of got it from the picture.
+        let of_picture = space != Some("global");
+        let config = { shared.lock().await.config.clone() };
+        // Nobody knows on which window a point is when the picture is from between two states.
+        let then = if of_picture { Some(looked.ok_or(PICTURE_OLD)?) } else { None };
+        let screen = then.as_ref().map_or(wm, |sight| &sight.windows);
+        let mut window = Pinned::for_ops(screen, &config, &on)?;
+        if then.is_some() {
+            // A click of ours may have brought another one in front since, so it need not be there.
+            window.in_front = false;
+        }
+        // A menu that was seen is of the window that was in front there.
+        let menu_of = focused_window(screen).filter(|w| w.id != window.id).map(Pinned::menu_of);
+        let aimed = Aimed {
             point: (x, y),
             element: None,
             method: format!("coords:{}", space.unwrap_or("auto")),
             hit_test: "unknown",
+            window,
+            menu_of,
+        };
+        return Ok(match &then {
+            Some(sight) => aimed.by_picture(sight),
+            None => aimed,
         });
     }
     Err("step has no target".into())
@@ -884,52 +987,75 @@ async fn show_cursor(shared: &Arc<Mutex<SharedState>>, (x, y): (f64, f64), label
 
 /// Sends input and traces it. Typed text never reaches the trace: a field that does not say it is
 /// a password (web apps, Electron, "show password") may still hold one.
-async fn send(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) -> Result<(), String> {
-    send_to(shared, ops, None).await
+async fn send(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pinned) -> Result<(), String> {
+    try_send(shared, ops, only).await.map_err(|err| err.said)
 }
 
-/// The same, to the window `only` or to none.
-async fn send_to(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: Option<&str>) -> Result<(), String> {
+/// [`send`], and how much of it went out when it fails.
+async fn try_send(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pinned) -> Result<(), NotSent> {
     let started = Instant::now();
-    if only.is_some() {
-        // The windows of now, and not of when the last step looked. lume-comp has the last word on it.
-        fresh_wm(shared).await;
-    }
-    let outcome = dispatch_to(shared, ops, only).await;
+    let outcome = dispatch(shared, ops, only).await;
     trace::emit(
         "input.sent",
         json!({
             "backend": outcome.as_ref().ok(),
             "ops": trace::without_typing(&json!(ops)),
             "ms": started.elapsed().as_millis() as u64,
-            "error": outcome.as_ref().err(),
+            "error": outcome.as_ref().err().map(|err| &err.said),
         }),
     );
     outcome.map(|_| ())
 }
 
-/// The window a click is for.
-async fn window_under(shared: &Arc<Mutex<SharedState>>, aimed: &Aimed) -> Option<String> {
-    let st = shared.lock().await;
-    input_target(&st.wm_state, &st.config, &[click_op(aimed.point, DiveMouseButton::Left, 1)]).ok().flatten()
+/// Sends `op`, which is on the point of `aimed`. Where a menu of the window in front is over the one beside, that
+/// one is turned down with nothing sent, and lume-comp takes the point for the window of the menu, for no other.
+/// `aimed` then says which one got it: what comes next is for that one.
+async fn send_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &mut Aimed) -> Result<(), String> {
+    let ops = [op];
+    let sent = try_send(shared, &ops, &aimed.window).await;
+    match (sent, aimed.menu_of.clone()) {
+        (Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed | DiveReason::PointerElsewhere), .. }), Some(front)) => {
+            send(shared, &ops, &front).await?;
+            aimed.window = Pinned::anywhere(&front.id);
+            Ok(())
+        }
+        (sent, _) => sent.map_err(|err| err.said),
+    }
+}
+
+async fn windows_now(shared: &Arc<Mutex<SharedState>>) -> Vec<(String, u32)> {
+    shared.lock().await.wm_state.windows.iter().map(|w| (w.id.clone(), w.pid)).collect()
+}
+
+/// Whether the window `id` has the keyboard because of a click on `clicked`: it is that one, or another of the same
+/// app that was not there before. One that just came up in front is nobody's to type in.
+fn is_of_the_click(wm: &WmState, id: &str, clicked: &str, known: &[(String, u32)]) -> bool {
+    let of = |id: &str| known.iter().find(|(old, _)| old == id).map(|(_, pid)| *pid);
+    let now = wm.windows.iter().find(|w| w.id == id).map(|w| w.pid).filter(|pid| *pid != 0);
+    id == clicked || of(id).is_none() && now.is_some() && now == of(clicked)
 }
 
 async fn press(
     shared: &Arc<Mutex<SharedState>>,
-    aimed: &Aimed,
+    aimed: &mut Aimed,
     button: DiveMouseButton,
     count: u8,
 ) -> Result<(), String> {
-    let click = [click_op(aimed.point, button, count)];
-    presses_once(&click)?;
+    let click = &click_op(aimed.point, button, count);
+    presses_once(std::slice::from_ref(click))?;
     tokio::time::sleep(until_apart(shared, Some(aimed.point)).await).await;
+    let client = { shared.lock().await.scene_client.clone() };
+    if client.latest().await.is_none_or(|scene| scene.elements.is_empty()) {
+        // Nothing would be seen to change under the pointer.
+        return send_at(shared, click.clone(), aimed).await;
+    }
     // What is refused does not even move the pointer.
-    gate(shared, &click).await?;
+    gate(shared, std::slice::from_ref(click), &aimed.window).await?;
     // A page can change when the pointer comes: it comes first, and the look that counts is after it.
-    send(shared, &[DiveInputOp::PointerMoveAbs { x: aimed.point.0, y: aimed.point.1 }]).await?;
+    send_at(shared, DiveInputOp::PointerMoveAbs { x: aimed.point.0, y: aimed.point.1 }, aimed).await?;
     tokio::time::sleep(PAGE_REACTS).await;
     let meant = MEANT.try_with(Clone::clone).unwrap_or_default();
-    meaning(Meant { pointer_came: true, ..meant }, send(shared, &click)).await
+    meaning(Meant { pointer_came: true, ..meant }, send_at(shared, click.clone(), aimed)).await
 }
 
 /// How long a page gets to answer the pointer, a few frames.
@@ -941,17 +1067,18 @@ fn click_op((x, y): (f64, f64), button: DiveMouseButton, count: u8) -> DiveInput
 
 /// Confirms that typing will reach `element`. If focus did not arrive, asks the app for it: a
 /// second click in the same place would be a double click, which maximizes a window by its titlebar.
-/// With another window than `only` in front there is nothing to wait for, nor to ask.
+/// With another window than `window` in front there is nothing to wait for, nor to ask: the elements that are
+/// listed are of the one that was in front already.
 async fn ensure_focus(
     shared: &Arc<Mutex<SharedState>>,
+    window: &Pinned,
     element: &Element,
-    only: Option<&str>,
 ) -> Result<(), String> {
     let client = { shared.lock().await.scene_client.clone() };
     let started = Instant::now();
     let mut focused = client.wait_focused(element, Duration::ZERO).await;
     if !focused {
-        if only.is_some() && front_id(shared).await.as_deref() != only {
+        if focused_window(&fresh_wm(shared).await).is_none_or(|front| front.id != window.id) {
             return Err(FRONT_CHANGED.into());
         }
         focused = client.wait_focused(element, FOCUS_TIMEOUT).await;
@@ -959,7 +1086,7 @@ async fn ensure_focus(
     let mut retried = false;
     if !focused {
         retried = true;
-        let focus = Action::Element { element, touch: Touch::Focus };
+        let focus = Action::Element { element, on: &window.id, touch: Touch::Focus };
         client.focus(element, &Brake::admit(shared, &focus).await?.brake).await;
         focused = client.wait_focused(element, FOCUS_TIMEOUT).await;
     }
@@ -1015,11 +1142,6 @@ struct Typed {
 /// this, and the Enter goes to the window the text went to, or to none.
 fn enter_may_follow(typed: Typed, blind: bool) -> bool {
     typed.read || blind && typed.no_tree && typed.letters < LONG
-}
-
-/// The window that has the keyboard now.
-async fn front_id(shared: &Arc<Mutex<SharedState>>) -> Option<String> {
-    focused_window(&fresh_wm(shared).await).map(|w| w.id.clone())
 }
 
 /// Another window took the keyboard, and the text is in the one before.
@@ -1113,21 +1235,113 @@ async fn watch_field<F: Future<Output = Option<String>>>(
     }
 }
 
+/// `err` with what was done before it. A stop of the user says nothing more.
+fn after_text(done: &str, err: String) -> String {
+    if err == STOPPED { err } else { format!("{done}: {err}") }
+}
+
+/// The most that lume-comp takes in one batch, in bytes.
+const TEXT_BATCH: usize = 8192;
+/// And in operations.
+const OPS_BATCH: usize = 64;
+
+/// `text` in pieces of up to [`TEXT_BATCH`], and at least one. What is read as one character (an emoji made of
+/// several, a letter and its accent, CR LF) stays in one piece.
+fn in_parts(text: &str) -> Vec<&str> {
+    let (mut parts, mut rest) = (Vec::new(), text);
+    while rest.len() > TEXT_BATCH {
+        let whole = rest.grapheme_indices(true).map(|(at, _)| at).take_while(|at| *at <= TEXT_BATCH).last();
+        // One character longer than a batch is no text; it still goes.
+        let at = whole.filter(|at| *at > 0).or_else(|| (1..=TEXT_BATCH).rev().find(|at| rest.is_char_boundary(*at)));
+        let (part, more) = rest.split_at(at.unwrap_or(rest.len()));
+        parts.push(part);
+        rest = more;
+    }
+    parts.push(rest);
+    parts
+}
+
+const ENTER_LEFT: &str = "the text was typed, but Enter was not pressed";
+
+/// What to say when the Enter after a whole text fails.
+fn enter_failed(err: &NotSent) -> String {
+    match err.went {
+        _ if err.why == STOPPED => err.why.clone(),
+        Went::Unknown => format!(
+            "the text was typed, and it is not known whether Enter was pressed: look at the screen before pressing it again ({})",
+            err.why
+        ),
+        Went::Nothing | Went::Part { .. } => format!("{ENTER_LEFT}: {}", err.why),
+    }
+}
+
+/// What to say when a batch with a part of a text fails: `gone` characters of the parts before it are typed.
+fn text_failed(err: NotSent, gone: u64) -> String {
+    let typed = match err.went {
+        _ if err.why == STOPPED => return err.why,
+        Went::Unknown if gone > 0 => {
+            return format!(
+                "the first {gone} characters of the text were typed, and it is not known whether the rest was: \
+                 look at the screen before typing again ({})",
+                err.why
+            );
+        }
+        Went::Unknown | Went::Nothing if gone == 0 => return err.said,
+        Went::Unknown | Went::Nothing => 0,
+        Went::Part { typed, .. } => typed,
+    };
+    match gone + typed {
+        0 => err.said,
+        gone => format!("the first {gone} characters of the text were typed and the rest was not, so do not type it all again: {}", err.why),
+    }
+}
+
+/// `text` as input: Shift+Enter between its lines, as a plain one sends what is there in a chat. `before` it, a key.
+fn typing(before: Option<DiveInputOp>, text: &str) -> Vec<DiveInputOp> {
+    let mut ops = Vec::from_iter(before);
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            ops.push(DiveInputOp::KeyCombo { keys: vec!["shift".into(), "Return".into()] });
+        }
+        if !line.is_empty() {
+            ops.extend(in_parts(line).into_iter().map(|part| DiveInputOp::TypeText { text: part.into() }));
+        }
+    }
+    ops
+}
+
+/// Sends what [`typing`] made to `window`. A long text goes in several batches, each for the same window: once that
+/// one is not in front the rest does not go, and the error says how much did. `wrote` tells whether some may have.
+async fn type_all(shared: &Arc<Mutex<SharedState>>, ops: Vec<DiveInputOp>, window: &Pinned, wrote: &mut bool) -> Result<(), String> {
+    let weight = |op: &DiveInputOp| if let DiveInputOp::TypeText { text } = op { text.len() } else { 0 };
+    // A line break is a character of the text, and any other key is none.
+    let letters = |op: &DiveInputOp| match op {
+        DiveInputOp::TypeText { text } => text.chars().count() as u64,
+        DiveInputOp::KeyCombo { keys } => u64::from(has_enter(keys)),
+        _ => 0,
+    };
+    let mut gone = 0u64;
+    let mut left = ops.as_slice();
+    while !left.is_empty() {
+        let (mut many, mut bytes) = (0, 0);
+        while many < left.len().min(OPS_BATCH) && (many == 0 || bytes + weight(&left[many]) <= TEXT_BATCH) {
+            bytes += weight(&left[many]);
+            many += 1;
+        }
+        let (now, rest) = left.split_at(many);
+        let sent = try_send(shared, now, window).await;
+        *wrote |= !sent.as_ref().is_err_and(|err| err.went == Went::Nothing);
+        sent.map_err(|err| text_failed(err, gone))?;
+        gone += now.iter().map(letters).sum::<u64>();
+        left = rest;
+    }
+    Ok(())
+}
+
 /// Whether a field that shows `shown` holds `text` and nothing else.
 fn is_alone(shown: &str, text: &str) -> bool {
     shown.split_whitespace().eq(text.split_whitespace())
 }
-
-/// Sends a text and notes it as sent, also when an error may have come after a part of it. Not when
-/// `lume-comp` says that it cannot type it in this app: then nothing was typed, and that is final.
-async fn send_text(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: Option<&str>, wrote: &mut bool) -> Result<(), String> {
-    let sent = send_to(shared, ops, only).await;
-    *wrote |= !sent.as_ref().is_err_and(|err| err.contains(NOT_TYPEABLE));
-    sent
-}
-
-/// The reason of `lume-comp` for a text with characters an X11 app would get wrong.
-const NOT_TYPEABLE: &str = "text_not_typeable";
 
 /// Whether a window is of a program built on Chromium, which reads 16 bits of a key and shows another sign for
 /// what is above them.
@@ -1157,14 +1371,14 @@ fn ask_to_cut(st: &SharedState, front: Option<&WmWindow>, text: &str) -> Result<
     if agreed { Ok(true) } else { Err(only_the_user(Verdict::Ask(risk::Kind::Other)).unwrap_or_default().replace(OTHER, CUTS_SIGNS)) }
 }
 
-/// Types into a focused field of the window `only` and reads it back, so a wrong text is never submitted. Gives what the
-/// field shows, with the text in it, or nothing when nobody can say. `wrote` tells whether any of it may have gone out.
+/// Types into a focused field of `window` and reads it back, so a wrong text is never submitted. Gives what the field
+/// shows, with the text in it, or nothing when nobody can say. `wrote` tells whether any of it may have gone out.
 async fn type_into(
     shared: &Arc<Mutex<SharedState>>,
+    window: &Pinned,
     element: &Element,
     text: &str,
     submit: bool,
-    only: Option<&str>,
     wrote: &mut bool,
 ) -> Result<Option<String>, String> {
     let client = { shared.lock().await.scene_client.clone() };
@@ -1178,34 +1392,17 @@ async fn type_into(
         return Err(NO_LINE_BREAK.into());
     }
     let select_all = || DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "a".into()] };
-    // Shift+Enter: a plain one sends what is there in a chat.
-    let typing = || {
-        let mut ops = Vec::new();
-        for (i, line) in text.split('\n').enumerate() {
-            if i > 0 {
-                ops.push(DiveInputOp::KeyCombo { keys: vec!["shift".into(), "Return".into()] });
-            }
-            if !line.is_empty() {
-                ops.push(DiveInputOp::TypeText { text: line.to_string() });
-            }
-        }
-        ops
-    };
-
     let mut before = if secret { None } else { client.read_text(element).await };
-    if submit && !secret && before.is_none() {
-        return Err(CANNOT_CHECK.into());
+    if text.contains('\n') && before.is_none() {
+        // Nobody could see whether a line went out on its own.
+        return Err(LINE_BREAK.into());
     }
     let empty = before.as_deref().is_some_and(str::is_empty);
     // Reading took a moment, in which the page may have moved the focus.
     if !client.wait_focused(element, Duration::ZERO).await {
         return Err(format!("\"{}\" did not receive keyboard focus", element.name));
     }
-    let mut first = typing();
-    if replace && !empty {
-        first.insert(0, select_all());
-    }
-    send_text(shared, &first, only, wrote).await?;
+    type_all(shared, typing((replace && !empty).then(select_all), text), window, wrote).await?;
 
     let started = Instant::now();
     let mut retried = false;
@@ -1220,7 +1417,8 @@ async fn type_into(
         trace::emit("text.checked", json!({ "element": element.name, "verified": verified, "retried": retried, "ms": started.elapsed().as_millis() as u64, "error": error }));
     };
     loop {
-        let letters = |shown: &str| holds_text(shown, before.as_deref(), text, replace);
+        // An app may have taken away what was there: then the field holds the text and nothing else.
+        let letters = |shown: &str| holds_text(shown, before.as_deref(), text, replace) || before.as_deref().is_some_and(|before| before != shown) && is_alone(shown, text);
         let holds = |shown: &String| letters(shown) && holds_signs(shown, before.as_deref(), text, replace);
         let field = watch_field(&read, &holds, &stopped, &patience, before.is_some()).await;
         if field == Field::Stopped {
@@ -1265,9 +1463,10 @@ async fn type_into(
         }
         retried = true;
         before = Some(shown);
-        let mut again = typing();
-        again.insert(0, select_all());
-        send_to(shared, &again, only).await.map_err(left_written)?;
+        type_all(shared, typing(Some(select_all()), text), window, wrote).await.map_err(|err| match err {
+            err if err == FRONT_CHANGED => left_written(err),
+            err => after_text("the text was typed but not as asked, and then", err),
+        })?;
     }
 }
 
@@ -1372,13 +1571,14 @@ pub const FOCUS_UNKNOWN: &str = "the window did not say in time which field has 
      Look again and give the step its `element`";
 pub const NO_TREE: &str = "this app does not say what has the keyboard, so nothing was typed or pressed. Tell the user that the \
      Dive cannot type here";
-pub const CANNOT_CHECK: &str = "what is typed here cannot be read back, so it is not sent together with Enter and nothing was \
-     typed. Type it without `submit`, look at it with dive_look, then press Enter in a batch of its own";
 pub const ONE_FIELD_PER_STEP: &str = "a line break here is an Enter and a tab leaves the field, so nothing was typed. Use one step \
      for each field, and `submit` for Enter";
 pub const NO_LINE_BREAK: &str = "a line break here runs the code of the cell, so nothing was typed. Type it one line at a time, or \
      tell the user to run it";
 pub const TERMINAL_IN_PAGE: &str = "refused: this is a terminal inside a page, and the Dive neither clicks nor types in terminals";
+/// The next step may go on there: the model gets that window with the answer.
+const CLICK_OPENED: &str = "the click was done, but another window came in front, so the text was not typed. \
+     If that is the window for it, type there in the next step";
 
 /// The address bar takes only addresses. The text is not repeated (R2-B7).
 const ADDRESS_BAR_ONLY: &str = "the address bar only takes the address of a site, like mercadolivre.com.br, \
@@ -1389,6 +1589,8 @@ enum Keyboard {
     Field(Element),
     /// The app describes itself, and no text field has the focus.
     Elsewhere,
+    /// The app describes itself, and nothing that it lists has the focus: a page that draws itself may still get keys.
+    Unlisted,
     /// The app has nothing to say about its window, now or ever: a game, a drawing.
     Untold,
     /// The app should know and did not answer.
@@ -1399,7 +1601,7 @@ impl Keyboard {
     /// Why no key goes out when no text field has the keyboard. `elsewhere` when that is certain.
     fn why_not(&self, elsewhere: &'static str) -> &'static str {
         match self {
-            Self::Field(_) | Self::Elsewhere => elsewhere,
+            Self::Field(_) | Self::Elsewhere | Self::Unlisted => elsewhere,
             Self::Untold => NO_TREE,
             Self::Unknown => FOCUS_UNKNOWN,
         }
@@ -1411,9 +1613,11 @@ impl Keyboard {
             ["exposes no accessibility tree", "no application is exposing accessibility", "tree has no interactive elements"];
         if let Some(field) = scene.focused_field() {
             Self::Field(field.clone())
-        } else if !scene.elements.is_empty() {
+        } else if scene.elements.iter().any(is_no_place_for_text) {
             Self::Elsewhere
-        } else if scene.note.as_deref().is_some_and(|note| NOTHING_TO_SAY.iter().any(|n| note.contains(n))) {
+        } else if !scene.elements.is_empty() {
+            Self::Unlisted
+        } else if scene.no_tree || scene.note.as_deref().is_some_and(|note| NOTHING_TO_SAY.iter().any(|n| note.contains(n))) {
             Self::Untold
         } else {
             Self::Unknown
@@ -1421,22 +1625,45 @@ impl Keyboard {
     }
 }
 
-/// The text field that has the keyboard, after giving a click or a key the time to move it.
-/// Whether the window `only` has no accessibility at all, and not only a slow one.
-async fn has_no_tree(shared: &Arc<Mutex<SharedState>>, only: Option<&str>) -> bool {
+/// Whether the window `id` has no accessibility at all, and not only a slow one.
+async fn has_no_tree(shared: &Arc<Mutex<SharedState>>, id: &str) -> bool {
     let latest = { shared.lock().await.scene_client.clone() }.latest().await;
     #[cfg(test)]
     let latest = tests::screen().or(latest);
-    latest.is_some_and(|scene| scene.no_tree && Some(scene.window_id.as_str()) == only)
+    latest.is_some_and(|scene| scene.no_tree && scene.window_id == id)
 }
 
-async fn field_after_click(shared: &Arc<Mutex<SharedState>>) -> Keyboard {
+/// Whether an element has the keyboard and takes no text. A scene lists only what can be operated, so
+/// that is a button, a link, an item of a menu: never the page itself.
+fn is_no_place_for_text(element: &Element) -> bool {
+    element.states >> STATE_FOCUSED & 1 == 1 && !element.is_editable()
+}
+
+/// Where the keyboard is, after giving a click or a key the time to move it: maybe to a text field, by the label of
+/// one or a point the visual specialist found.
+/// With the window that was in front then. When `want` is the only one it may be, others are given the time to
+/// make room for it.
+async fn field_after_click(shared: &Arc<Mutex<SharedState>>, want: Option<&str>) -> (Option<Pinned>, Keyboard) {
     let deadline = Instant::now() + FOCUS_TIMEOUT;
     loop {
         let wm = fresh_wm(shared).await;
-        let keyboard = Keyboard::of(&*read_scene(shared, &wm).await);
-        if matches!(keyboard, Keyboard::Field(_)) || Instant::now() >= deadline {
-            return keyboard;
+        let window = focused_window(&wm).map(|w| Pinned::anywhere(&w.id));
+        let right = |window: &Option<Pinned>| want.is_none() || window.as_ref().map(|w| w.id.as_str()) == want;
+        let scene = read_scene(shared, &wm).await;
+        if scene.elements.is_empty() {
+            // No tree to ask: give the app time to move the focus, and see where it went.
+            tokio::time::sleep(Duration::from_millis(140)).await;
+            let now = focused_window(&fresh_wm(shared).await).map(|w| Pinned::anywhere(&w.id));
+            if now == window && right(&now) && matches!(Keyboard::of(&scene), Keyboard::Untold) || Instant::now() >= deadline {
+                return (now, Keyboard::of(&scene));
+            }
+            continue;
+        }
+        if let Some(field) = scene.focused_field().filter(|_| right(&window)) {
+            return (window, Keyboard::Field(field.clone()));
+        }
+        if Instant::now() >= deadline {
+            return (window, Keyboard::of(&scene));
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
@@ -1483,13 +1710,12 @@ struct Meant {
     said: String,
     /// The text field that keys are for.
     field: Option<Element>,
-    /// The window that was in front when the step began. The field of one behind it can still say that
-    /// it has the focus.
-    window: Option<String>,
     /// The user said this very shortcut, and no model came between.
     by_user: bool,
     /// Text for a window that says nothing of itself, with the Enter that the user ordered, or that Enter.
     sends: bool,
+    /// Text for what was clicked right before, which the app does not list.
+    clicked: bool,
     /// The pointer moved since anything was read, so nothing read before that counts any more.
     pointer_came: bool,
 }
@@ -1500,8 +1726,8 @@ impl Meant {
         Self { target: aimed.element.clone(), said, ..Self::default() }
     }
 
-    fn keys_to(field: &Element, window: &Option<String>) -> Self {
-        Self { field: Some(field.clone()), window: window.clone(), ..Self::default() }
+    fn keys_to(field: &Element) -> Self {
+        Self { field: Some(field.clone()), ..Self::default() }
     }
 }
 
@@ -1528,8 +1754,6 @@ const UNKNOWN_ENTRY: &str = "an entry of a menu, and nobody can say which one";
 pub const TARGET_CHANGED: &str = "refused: the target changed or went away since the screen was read, so nothing was clicked. Look \
      again and choose from the new list";
 pub const NOT_THIS_SHORTCUT: &str = "refused: the Dive does not press this shortcut. Click on the screen instead";
-pub const ANOTHER_WINDOW: &str = "refused: another window came to the front during this step, so the keys were not sent there. Some of \
-     the text may already be typed: look at both windows before you go on";
 const FOCUS_MAY_MOVE: &str = "refused: a click or a key before it in the same batch may move the keyboard. Send it in a step of its own";
 
 const OTHER: &str = "gets past something that guards the computer, or hides what it is";
@@ -1566,12 +1790,12 @@ pub const ONLY_THE_USER: &str = "refused: this is for the user to press";
 /// - no other key goes to a button, a link, a menu or a box that has the focus,
 /// - a click lands on something known, where the app describes itself,
 /// - and nothing of it is the user's to press, see [`risk::judge`].
-pub(crate) async fn gate(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) -> Result<Seen, String> {
+pub(crate) async fn gate(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pinned) -> Result<Seen, String> {
     let meant = MEANT.try_with(Clone::clone).unwrap_or_default();
     // Taken before the look: a window that comes to the front during it does not count as looked at.
     let window = focused_window(&shared.lock().await.wm_state).map(|w| w.id.clone());
     // On the heap: what it keeps while it waits is large, and it stands at the bottom of every caller.
-    let outcome = Box::pin(gated(shared, ops, &meant)).await;
+    let outcome = Box::pin(gated(shared, ops, only, &meant)).await;
     if let Err(why) = &outcome {
         trace::emit("input.refused", json!({ "why": why }));
     }
@@ -1612,7 +1836,7 @@ pub(crate) struct Seen {
 impl Seen {
     /// Whether that window is still in front.
     pub(crate) fn holds(&self, wm: &WmState) -> Result<(), String> {
-        if self.moves || focused_window(wm).map(|w| &w.id) == self.window.as_ref() { Ok(()) } else { Err(ANOTHER_WINDOW.into()) }
+        if self.moves || focused_window(wm).map(|w| &w.id) == self.window.as_ref() { Ok(()) } else { Err(FRONT_CHANGED.into()) }
     }
 }
 
@@ -1716,6 +1940,8 @@ fn use_of(keys: &[String], browser: bool, by_user: bool) -> Use {
             Use::Anywhere
         }
         ["ctrl", "w" | "z"] if by_user => Use::Anywhere,
+        // They open a dialog or a new window, and change nothing by that.
+        ["ctrl", "o" | "p" | "n"] => Use::Anywhere,
         // A model that pastes may not know what; the user who says "cola" does.
         ["ctrl", "v"] if by_user => Use::InField,
         ["up" | "down" | "left" | "right" | "home" | "end"] => Use::NotOnControls,
@@ -1796,6 +2022,29 @@ async fn ask_blind(shared: &Arc<Mutex<SharedState>>, window: &str, enter: bool) 
     only_the_user(Verdict::Ask(risk::Kind::Other)).map_or(Ok(()), |why| Err(why.replace(OTHER, what)))
 }
 
+/// Whether an Enter that is a step of its own may go to `window`, which says nothing of itself. After a text it is as
+/// the one of that text, see [`risk::enter_unseen`]. Without one the user has to have asked for this key and nothing
+/// else, which counts once, or is asked.
+async fn blind_enter_alone(shared: &Arc<Mutex<SharedState>>, window: &str, after_text: bool) -> Result<(), String> {
+    const GIVEN: &str = "the Enter that was asked for";
+    let asked = { shared.lock().await.asked.clone() };
+    let order = risk::enter_unseen(&asked);
+    if let Some(why) = order.and_then(only_the_user) {
+        return Err(why);
+    }
+    if after_text {
+        return order.map(|_| ()).ok_or(CHECK_BEFORE_ENTER.into());
+    }
+    if risk::is_enter_alone(&asked) {
+        let told = &mut shared.lock().await.turn_guard.told;
+        if !told.iter().any(|told| told == GIVEN) {
+            told.push(GIVEN.into());
+            return Ok(());
+        }
+    }
+    ask_blind(shared, window, true).await
+}
+
 /// See [`crate::lumeos_apps::verdict`].
 #[cfg(not(test))]
 use crate::lumeos_apps::verdict as rule_of_app;
@@ -1809,7 +2058,7 @@ fn rule_of_app(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &str) -
     set.or_else(|| crate::lumeos_apps::verdict(front, ops, asked, said))
 }
 
-async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Meant) -> Result<(Vec<String>, Option<String>), String> {
+async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pinned, meant: &Meant) -> Result<(Vec<String>, Option<String>), String> {
     if only_moves(ops) {
         return Ok(Default::default());
     }
@@ -1832,17 +2081,31 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
     };
     // The window of now: whether Ctrl+R reloads a page depends on it.
     let wm = fresh_wm(shared).await;
+    if press_point(ops).is_some() && only.outdated(&*shared.lock().await) {
+        return Err(PICTURE_OLD.into());
+    }
+    // Of a window that took its place not even the refusal tells anything.
+    let ops = &shifted(ops, only.moved(&wm)?);
+    let mut wm = wm;
+    if presses && !only.menu && wm.windows.iter().any(|w| w.id == only.id) {
+        // A click may be for a window beside the one in front: what counts is what that one says of the point.
+        wm.focused_window = Some(only.id.clone());
+        wm.windows.iter_mut().for_each(|w| w.focused = w.id == only.id);
+    }
     let app = focused_window(&wm).map(|w| w.app_id.clone()).unwrap_or_default();
     // The programs of LumeOS have rules of their own, for shortcuts and Tab as well.
     if let Some(front) = focused_window(&wm).filter(|_| input_target(&wm, &config, ops).is_ok())
         && let Some(found) = rule_of_app(front, ops, &asked, &meant.said)
     {
-        if meant.window.as_ref().is_some_and(|window| *window != front.id) {
-            return Err(ANOTHER_WINDOW.into());
-        }
         return only_the_user(found).map_or(Ok(Default::default()), Err);
     }
-    let use_of = |keys: &[String]| use_of(keys, is_browser(&app), meant.by_user);
+    let use_of = |keys: &[String]| match use_of(keys, is_browser(&app), meant.by_user) {
+        // To save writes over what was there: only for who asked for it.
+        Use::Never if has_letter(keys, "s") && risk::saves(&asked) => Use::Anywhere,
+        // The Enter of a text where nobody can say what gets it, as some programs of messages want it.
+        Use::Never if meant.sends && key_names(keys).is_some_and(|names| names == ["ctrl", "return"]) => Use::Enter,
+        way => way,
+    };
     let one = |key: &String| use_of(std::slice::from_ref(key));
     let idle = |op: &DiveInputOp| match op {
         DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. } => true,
@@ -1875,6 +2138,10 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
         return Ok(Default::default());
     }
 
+    let unknown = ops.iter().find_map(|op| if let DiveInputOp::KeyCombo { keys } = op { keys.iter().find(|key| key_names(std::slice::from_ref(key)).is_none()) } else { None });
+    if let Some(key) = unknown {
+        return Err(format!("no key is called '{key}'"));
+    }
     let never = ops.iter().find_map(|op| match op {
         DiveInputOp::KeyCombo { keys } if use_of(keys) == Use::Never => Some(keys.as_slice()),
         DiveInputOp::KeySym { keysym, pressed: true } if one(keysym) == Use::Never => Some(std::slice::from_ref(keysym)),
@@ -1892,9 +2159,6 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
     input_target(&wm, &config, ops)?;
     let client = { shared.lock().await.scene_client.clone() };
     let front = focused_window(&wm).ok_or("refused: no window has the focus")?;
-    if meant.window.as_ref().is_some_and(|window| *window != front.id) {
-        return Err(ANOTHER_WINDOW.into());
-    }
     // An older one may not have the password field that came since.
     let fresh = shared.lock().await.scene_built_at.is_some_and(|at| at.elapsed() < SCENE_LASTS);
     let known = fresh && !meant.pointer_came && (meant.target.is_some() || meant.field.is_some());
@@ -1934,7 +2198,8 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
     let plain_app = matches!(keyboard, Keyboard::Untold) && !is_browser(&app);
     // A letter by itself can be a shortcut that erases: only text is asked about, and other keys stay in.
     let writes = ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { .. }));
-    let blind = untold || (writes || meant.sends) && hidden && !(plain_app && meant.by_user);
+    let unlisted = meant.clicked && matches!(keyboard, Keyboard::Unlisted);
+    let blind = untold || writes && (unlisted || hidden && !(plain_app && meant.by_user));
     if blind {
         ask_blind(shared, &front.id, meant.sends).await?;
     }
@@ -2037,7 +2302,8 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
                     Keyboard::Field(field) => field,
                     // Asked about above.
                     Keyboard::Untold | Keyboard::Unknown => continue,
-                    Keyboard::Elsewhere => return Err(NO_FIELD.into()),
+                    Keyboard::Unlisted if unlisted => continue,
+                    Keyboard::Elsewhere | Keyboard::Unlisted => return Err(NO_FIELD.into()),
                 };
                 decide(Press::Type, Some((field, field_in_page)), Link::Unknown, &around)?;
                 continue;
@@ -2087,18 +2353,73 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
     Ok((spends, menu))
 }
 
-/// Runs the steps in order and stops at the first failure.
+/// The window for a step that names no place and comes after another one: the one of `kept` or, when `opens`, a new
+/// one that it opened. Waits a moment for it to be in front, where a click may have to bring it. For any other the
+/// model looks again.
+async fn follow(shared: &Arc<Mutex<SharedState>>, kept: &Kept, opens: bool, known: &[(String, u32)]) -> Result<Pinned, String> {
+    let deadline = Instant::now() + FOCUS_TIMEOUT;
+    loop {
+        let wm = fresh_wm(shared).await;
+        let front = focused_window(&wm).filter(|w| w.id == kept.window.id || opens && is_of_the_click(&wm, &w.id, &kept.window.id, known));
+        if let Some(front) = front {
+            return Ok(Pinned::at(front));
+        }
+        if Instant::now() >= deadline {
+            return Err(FRONT_CHANGED.into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// How long a dialog may take to open.
+const DIALOG_WITHIN: Duration = Duration::from_secs(1);
+
+/// Whether these are the keys of a dialog or a new window in most programs: open, save, print, new. What comes next is
+/// for it, and would go to the document while it is not there yet.
+fn asks_for_a_window(keys: &[String]) -> bool {
+    let is = |key: &String, any: &[&str]| any.contains(&key.trim().to_lowercase().as_str());
+    keys.last().is_some_and(|key| is(key, &["o", "s", "p", "n"])) && keys.iter().any(|key| is(key, &["ctrl", "control"]))
+}
+
+/// Waits for the window that a shortcut asked for. Without one the next step stays where it was.
+async fn let_it_come(shared: &Arc<Mutex<SharedState>>, kept: Option<&Kept>) {
+    let Some((kept, by)) = kept.and_then(|kept| Some((kept, kept.comes_by?))) else { return };
+    while Instant::now() < by && focused_window(&fresh_wm(shared).await).is_some_and(|front| front.id == kept.window.id) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Whether a key may open a window: a shortcut, or one that presses what has the keyboard. Moving about does not.
+fn may_open_a_window(keys: &[String]) -> bool {
+    let key = |key: &String| key.trim().to_lowercase();
+    let presses = |key: &str| ["enter", "return", "kp_enter", "space"].contains(&key) || key.strip_prefix('f').is_some_and(|n| n.parse::<u8>().is_ok());
+    keys.iter().rev().skip(1).any(|k| key(k) != "shift") || keys.last().is_some_and(|k| presses(&key(k)))
+}
+
+/// Pointing and scrolling leave the keyboard where it was.
+async fn still_kept(shared: &Arc<Mutex<SharedState>>, before: Option<Kept>, began: Option<&Pinned>) -> Option<Kept> {
+    let window = match (before, began) {
+        (Some(before), _) => before.window,
+        (None, Some(began)) => began.clone(),
+        (None, None) => focused_window(&shared.lock().await.wm_state).map(Pinned::at)?,
+    };
+    Some(Kept::at(&window, false))
+}
+
+/// Runs the steps in order and stops at the first failure. `began` is the window in front when they were asked
+/// for, if that was before now: the first step is for it unless it names another place.
 pub async fn run_steps(
     shared: &Arc<Mutex<SharedState>>,
     raw: &[Value],
     reason: Option<String>,
     space: Option<&str>,
     actor: Actor,
+    began: Option<Pinned>,
 ) -> Report {
     // Under the generation it starts with (or its turn's): a stop from now on refuses its input.
     let turn = { shared.lock().await.turns };
     let time = times::part(shared, Part::Hands).await;
-    let report = as_task(shared, Box::pin(steps_now(shared, raw, reason, space, actor))).await;
+    let report = as_task(shared, Box::pin(steps_now(shared, raw, reason, space, actor, began))).await;
     drop(time);
     let mut st = shared.lock().await;
     if st.status.phase == DivePhase::Acting && st.turns == turn {
@@ -2115,6 +2436,7 @@ async fn steps_now(
     reason: Option<String>,
     space: Option<&str>,
     actor: Actor,
+    mut began: Option<Pinned>,
 ) -> Report {
     let most = if actor == Actor::Agent { MAX_AGENT_STEPS } else { MAX_STEPS };
     if raw.is_empty() || raw.len() > most {
@@ -2160,7 +2482,8 @@ async fn steps_now(
         st.broadcast_status();
     }
 
-    let before = scene_for_lookup(shared, &fresh_wm(shared).await).await;
+    let wm = fresh_wm(shared).await;
+    let before = scene_for_lookup(shared, &wm).await;
     let mut intent = Vec::with_capacity(steps.len());
     for step in &steps {
         intent.push(describe(shared, step).await);
@@ -2175,6 +2498,20 @@ async fn steps_now(
 
     let mut report = Report::default();
     let mut hand = Hand::default();
+    // Who thinks between looking and acting may find another window in front.
+    if began.is_none() && steps.first().is_some_and(names_no_place) {
+        let mut st = shared.lock().await;
+        // The windows of the screen that goes with the answer.
+        let front = focused_window(&wm).map(Pinned::at);
+        if front.is_none() || front.as_ref().map(|w| &w.id) != st.looked.as_ref() {
+            // It gets the screen of now with the answer.
+            st.looked = Some(before.window_id.clone());
+            drop(st);
+            trace::emit("step.held", json!({ "intent": intent, "error": LOOK_AGAIN }));
+            return Report { scene: Some(before), ..Report::fail(LOOK_AGAIN) };
+        }
+        began = front;
+    }
     let mut now = Arc::clone(&before);
     let mut expect = Expect::Little;
     for (i, step) in steps.iter().enumerate() {
@@ -2187,7 +2524,7 @@ async fn steps_now(
         }
         hand.sent = shared.lock().await.sent();
         hand.saw = Saw::default();
-        let ran = Box::pin(run_step(shared, step, reason.as_deref(), space, actor, &mut hand)).await;
+        let ran = Box::pin(run_step(shared, step, reason.as_deref(), space, actor, &mut hand, began.take())).await;
         match ran {
             Ok(line) => {
                 report.fates.push(match step {
@@ -2201,9 +2538,12 @@ async fn steps_now(
             }
             Err(err) => {
                 // Nothing is missing but Enter: the text has gone, whole.
-                let typed = err.starts_with(CHECK_BEFORE_ENTER) && hand.saw.wrote;
+                let typed = [CHECK_BEFORE_ENTER, ENTER_LEFT].iter().any(|left| err.starts_with(left)) && matches!(step, Step::Type { .. });
                 hand.saw.typed = typed;
-                report.fates.push(proof::fate_of_failure(&err, !typed && shared.lock().await.sent() != hand.sent));
+                let sent = !typed && shared.lock().await.sent() != hand.sent;
+                // The windows are not the ones it saw: another look is all it takes.
+                let another_look = !sent && err == FRONT_CHANGED;
+                report.fates.push(if another_look { Fate::Nothing } else { proof::fate_of_failure(&err, sent) });
                 report.saw.push(std::mem::take(&mut hand.saw));
                 report.error = Some(err);
                 break;
@@ -2232,14 +2572,18 @@ async fn steps_now(
     }
     trace::emit("action.effect", json!({ "intent": intent, "changed": changed, "title": after.title }));
     let mut st = shared.lock().await;
+    st.looked = Some(after.window_id.clone());
     if actor == Actor::Voice {
         st.before_action = Some((before, Instant::now()));
     }
-    st.guard(actor).record(LastBatch {
-        intent,
-        screen: after.signature(),
-        error: report.error.clone(),
-    });
+    // A step held back for another window in front is no failed try: the same one may be right after a look.
+    if !report.held_back() {
+        st.guard(actor).record(LastBatch {
+            intent,
+            screen: after.signature(),
+            error: report.error.clone(),
+        });
+    }
     drop(st);
     report.changed = Some(changed);
     report.scene = Some(after);
@@ -2270,6 +2614,15 @@ fn expectation(step: &Step, clicked: Option<&Aimed>) -> Expect {
 
 fn changes_page(step: &Step) -> bool {
     matches!(step, Step::Click { .. } | Step::Type { submit: true, .. })
+}
+
+/// Whether a step goes to whatever window is in front.
+fn names_no_place(step: &Step) -> bool {
+    match step {
+        Step::Keys { .. } => true,
+        Step::Type { at, .. } | Step::Scroll { at, .. } => at.is_empty(),
+        Step::Click { .. } | Step::Hover { .. } => false,
+    }
 }
 
 /// Whether a step has to find its target on the page, as opposed to a fixed point or a key.
@@ -2317,93 +2670,133 @@ async fn run_step(
     space: Option<&str>,
     actor: Actor,
     hand: &mut Hand,
+    began: Option<Pinned>,
 ) -> Result<String, String> {
+    // The window of the click or the text before, for the keys that come right after it.
+    let before = hand.kept.take();
+    if names_no_place(step) {
+        let_it_come(shared, before.as_ref()).await;
+    }
     let name_of = |aimed: &Aimed, at: &Target| {
         aimed.element.as_ref().map_or_else(|| at.label(), |e| e.name.clone())
     };
     match step {
         Step::Click { at, button, count } => {
-            let aimed = resolve(shared, at, space).await?;
+            let mut aimed = resolve(shared, at, space).await?;
             hand.aims(&aimed);
             let name = name_of(&aimed, at);
             show_cursor(shared, aimed.point, reason.unwrap_or(&name), true).await;
-            hand.clicked_in = window_under(shared, &aimed).await;
-            meaning(Meant::click(&aimed, at), press(shared, &aimed, *button, *count)).await?;
+            hand.known = windows_now(shared).await;
+            meaning(Meant::click(&aimed, at), press(shared, &mut aimed, *button, *count)).await?;
+            hand.kept = Some(Kept { click: Some(aimed.element.clone()), ..Kept::at(&aimed.window, true) });
             hand.last_click = Some(aimed);
             Ok(format!("clicked \"{name}\""))
         }
         Step::Hover { at } => {
-            let aimed = resolve(shared, at, space).await?;
+            let mut aimed = resolve(shared, at, space).await?;
             let name = name_of(&aimed, at);
             show_cursor(shared, aimed.point, reason.unwrap_or(&name), false).await;
             let (x, y) = aimed.point;
-            send(shared, &[DiveInputOp::PointerMoveAbs { x, y }]).await?;
+            send_at(shared, DiveInputOp::PointerMoveAbs { x, y }, &mut aimed).await?;
+            hand.kept = still_kept(shared, before, began.as_ref()).await;
             Ok(format!("pointed at \"{name}\""))
         }
         Step::Scroll { at, reach, pace } => {
-            let point = if at.is_empty() {
-                let st = shared.lock().await;
-                focused_window(&st.wm_state).map(|w| {
-                    (
-                        f64::from(w.x) + f64::from(w.width) * 0.5,
-                        f64::from(w.y) + f64::from(w.height) * 0.55,
-                    )
-                })
+            let ((x, y), window) = if at.is_empty() {
+                let front = match (&before, &began) {
+                    (Some(before), _) => Some(follow(shared, before, before.opens, &hand.known).await?),
+                    (None, Some(began)) => Some(began.clone()),
+                    (None, None) => focused_window(&fresh_wm(shared).await).map(Pinned::at),
+                };
+                hand.kept = front.as_ref().map(|front| Kept::at(front, false));
+                let (window, [x, y, w, h]) = front.and_then(|w| Some((w.clone(), w.place?))).ok_or("no focused window to scroll")?;
+                ((f64::from(x) + f64::from(w) * 0.5, f64::from(y) + f64::from(h) * 0.55), window)
             } else {
-                Some(resolve(shared, at, space).await?.point)
+                let aimed = resolve(shared, at, space).await?;
+                hand.kept = still_kept(shared, before, began.as_ref()).await;
+                (aimed.point, aimed.window)
             };
-            let (x, y) = point.ok_or("no focused window to scroll")?;
             show_cursor(shared, (x, y), reason.unwrap_or("Scroll"), false).await;
-            glide::scroll(shared, (x, y), *reach, *pace).await
+            glide::scroll(shared, (x, y), &window, *reach, *pace).await
         }
         Step::Type { at, text, submit } => {
-            // Before the click that goes with it.
-            let wm = fresh_wm(shared).await;
-            let cut = ask_to_cut(&*shared.lock().await, focused_window(&wm), text)?;
-            let (text, left_out) = if cut { (&without_cut(text), ", without its emoji: tell the user") } else { (text, "") };
+            // Of a step that says where, the text goes there. Without one, to the window that is in front now.
+            let mut own = None;
+            let mut cut = false;
+            if at.is_empty() {
+                let wm = fresh_wm(shared).await;
+                cut = ask_to_cut(&*shared.lock().await, focused_window(&wm), text)?;
+            }
             if !at.is_empty() {
-                let aimed = resolve(shared, at, space).await?;
+                let mut aimed = resolve(shared, at, space).await?;
                 hand.aims(&aimed);
+                // Before the click that goes with it.
+                cut = {
+                    let st = shared.lock().await;
+                    ask_to_cut(&st, st.wm_state.windows.iter().find(|w| w.id == aimed.window.id), text)?
+                };
                 if actor == Actor::Voice && !is_address(text) && in_address_bar(shared, &aimed).await {
                     return Err(ADDRESS_BAR_ONLY.into());
                 }
                 show_cursor(shared, aimed.point, reason.unwrap_or("Typing"), true).await;
-                hand.clicked_in = window_under(shared, &aimed).await;
-                meaning(Meant::click(&aimed, at), press(shared, &aimed, DiveMouseButton::Left, 1)).await?;
+                hand.known = windows_now(shared).await;
+                meaning(Meant::click(&aimed, at), press(shared, &mut aimed, DiveMouseButton::Left, 1)).await?;
                 // Clicked, and nothing typed yet. In a text field that click changes nothing.
                 hand.sent = shared.lock().await.sent();
                 hand.saw.clicked = !aimed.element.as_ref().is_some_and(Element::is_editable);
+                own = Some(Pinned::anywhere(&aimed.window.id));
                 hand.last_click = Some(aimed);
             }
-            // Where it begins, and it stays there. After a click on a field that is the window of the click, also
-            // when the click was a step of its own. After any other click it is the window with the field, which the
-            // click may have opened: see below.
-            let mut only = if hand.last_click.is_none() { front_id(shared).await } else { hand.clicked_in.clone() };
+            let (text, left_out) = if cut { (&without_cut(text), ", without its emoji: tell the user") } else { (text, "") };
             let enter = DiveInputOp::KeyCombo { keys: vec!["Return".into()] };
-            // Good for one text: after it, the page may have gone on to the next field.
-            let clicked = hand.last_click.take();
-            let came = clicked.is_some();
-            let field = match clicked.and_then(|aimed| aimed.element).filter(Element::is_editable) {
-                Some(field) => Keyboard::Field(field),
-                None => {
-                    let field = field_after_click(shared).await;
-                    if came {
-                        only = front_id(shared).await;
-                    }
-                    field
-                }
+            // What the text comes after: its own click, or the step before. Neither leaves it for the window that was
+            // in front when it began.
+            let after = match &own {
+                Some(own) => Some(Kept { click: Some(hand.last_click.as_ref().and_then(|aimed| aimed.element.clone())), ..Kept::at(own, false) }),
+                None => before,
             };
+            let want = match (&after, began) {
+                // A window that it opened will do as well.
+                (Some(after), _) if after.opens => None,
+                (Some(after), _) => Some(after.window.clone()),
+                (None, Some(began)) => Some(Pinned::anywhere(&began.id)),
+                (None, None) => Some(Pinned::anywhere(&focused_window(&fresh_wm(shared).await).ok_or(NO_FRONT)?.id)),
+            };
+            let clicked = after.as_ref().and_then(|after| Some((after.window.clone(), after.click.clone()??)));
+            let (window, field) = match clicked.filter(|(_, field)| field.is_editable()) {
+                Some((window, field)) => (Some(window), Keyboard::Field(field)),
+                None => field_after_click(shared, want.as_ref().map(|w| w.id.as_str())).await,
+            };
+            if own.is_some() && window.as_ref().map(|w| &w.id) != own.as_ref().map(|w| &w.id) {
+                return Err(CLICK_OPENED.into());
+            }
+            // The click may take a moment to open one.
+            let clicked = own.is_some();
+            let said = |err: String| if clicked && err == FRONT_CHANGED { CLICK_OPENED.into() } else { err };
+            let window = window.ok_or(NO_FRONT)?;
+            if want.is_some_and(|want| want.id != window.id) {
+                return Err(FRONT_CHANGED.into());
+            }
+            if let Some(after) = &after
+                && !is_of_the_click(&shared.lock().await.wm_state, &window.id, &after.window.id, &hand.known)
+            {
+                return Err(if after.click.is_some() { CLICK_OPENED } else { FRONT_CHANGED }.into());
+            }
+            // A key that is a step of its own, as an Enter, is still for this window.
+            hand.kept = Some(Kept::at(&window, *submit));
+            hand.known = windows_now(shared).await;
             let letters = text.chars().count();
+            let clicked = after.as_ref().is_some_and(|after| after.click.is_some());
             let refused = match field {
-                Keyboard::Untold | Keyboard::Unknown if !text.split('\n').any(has_keys) => {
-                    if text.contains('\n') {
+                Keyboard::Untold | Keyboard::Unknown | Keyboard::Unlisted if clicked || !matches!(field, Keyboard::Unlisted) => {
+                    if text.contains(['\n', '\r']) {
                         // It would send the text up to there, and nobody could look before.
                         return Err(LINE_BREAK.into());
                     }
-                    let bare = has_no_tree(shared, only.as_deref()).await;
-                    if *submit && !bare {
-                        return Err(CANNOT_CHECK.into());
+                    if has_keys(text) {
+                        return Err(ONE_FIELD_PER_STEP.into());
                     }
+                    let bare = has_no_tree(shared, &window.id).await;
                     let asked = { shared.lock().await.asked.clone() };
                     let order = submit.then(|| risk::enter_unseen(&asked)).flatten();
                     // To pay, to erase and to authorize are asked about before anything is typed.
@@ -2411,36 +2804,37 @@ async fn run_step(
                         return Err(why);
                     }
                     let sends = order.is_some() && letters < LONG;
-                    let meant = Meant { window: only.clone(), sends, ..Meant::default() };
                     let work = async {
-                        send_text(shared, &[DiveInputOp::TypeText { text: text.to_string() }], only.as_deref(), &mut hand.saw.wrote).await?;
+                        type_all(shared, typing(None, text), &window, &mut hand.saw.wrote).await.map_err(said)?;
                         // Who only asked for the text gets the text.
                         let typed = Typed { read: false, alone: false, no_tree: bare && (sends || !submit), letters };
-                        enter_after(shared, hand, typed, submit.then_some(enter), only).await
+                        enter_after(shared, hand, typed, submit.then_some(enter), &window).await
                     };
-                    meaning(meant, work).await?;
+                    meaning(Meant { sends, clicked, ..Meant::default() }, work).await?;
                     return Ok(typed_line(*submit, false) + left_out);
                 }
                 Keyboard::Field(element) => {
-                    ensure_focus(shared, &element, only.as_deref()).await?;
-                    let meant = Meant::keys_to(&element, &only);
+                    ensure_focus(shared, &window, &element).await.map_err(said)?;
                     let work = async {
                         // Before anything is typed or erased: a refusal leaves nothing half done.
-                        gate(shared, &[DiveInputOp::TypeText { text: String::new() }]).await?;
+                        gate(shared, &[DiveInputOp::TypeText { text: String::new() }], &window).await.map_err(said)?;
                         if *submit {
-                            gate(shared, std::slice::from_ref(&enter)).await?;
+                            gate(shared, std::slice::from_ref(&enter), &window).await.map_err(said)?;
                         }
-                        let shown = type_into(shared, &element, text, *submit, only.as_deref(), &mut hand.saw.wrote).await?;
+                        let shown = type_into(shared, &window, &element, text, *submit, &mut hand.saw.wrote).await.map_err(said)?;
                         hand.saw.read = shown.is_some();
                         let alone = shown.is_some_and(|shown| takes_one_line(&element) || is_alone(&shown, text));
                         let typed = Typed { read: hand.saw.read, alone, no_tree: false, letters };
-                        enter_after(shared, hand, typed, submit.then_some(enter), only).await?;
+                        enter_after(shared, hand, typed, submit.then_some(enter), &window).await?;
                         Ok(typed_line(*submit, hand.saw.read) + left_out)
                     };
-                    return meaning(meant, work).await;
+                    return meaning(Meant::keys_to(&element), work).await;
                 }
                 other => {
-                    hand.saw.nowhere = matches!(other, Keyboard::Elsewhere);
+                    let latest = { shared.lock().await.scene_client.clone() }.latest().await;
+                    #[cfg(test)]
+                    let latest = tests::screen().or(latest);
+                    hand.saw.nowhere = latest.is_some_and(|scene| scene.elements.iter().any(is_no_place_for_text));
                     other.why_not(NO_FIELD)
                 }
             };
@@ -2452,27 +2846,34 @@ async fn run_step(
             if enters && (hand.unsure_text || shared.lock().await.holds_enter()) {
                 return Err(CHECK_BEFORE_ENTER.into());
             }
-            let window = front_id(shared).await;
-            let only = hand.typed_in.take().filter(|_| enters);
-            let mut meant = Meant { window: window.clone(), ..Meant::default() };
+            let after_text = std::mem::take(&mut hand.typed) && enters;
+            let left = |err: String| if after_text { left_written(err) } else { err };
+            let window = match (&before, began) {
+                // A key right after a click is for what was clicked, and for nothing that came of it.
+                (Some(before), _) => follow(shared, before, before.opens && before.click.is_none(), &hand.known).await.map_err(left)?,
+                (None, Some(began)) => began,
+                (None, None) => focused_window(&fresh_wm(shared).await).map(Pinned::at).ok_or(NO_FRONT)?,
+            };
+            let window = Pinned::anywhere(&window.id);
+            hand.known = windows_now(shared).await;
+            let mut meant = Meant::default();
             if enters {
-                meant = match field_after_click(shared).await {
-                    Keyboard::Field(field) => Meant::keys_to(&field, &window),
-                    // The Enter of the text that went there right before, as a step of its own.
-                    Keyboard::Untold if only.is_some() && has_no_tree(shared, only.as_deref()).await => {
-                        let asked = { shared.lock().await.asked.clone() };
-                        let order = risk::enter_unseen(&asked).ok_or(NO_TREE)?;
-                        if let Some(why) = only_the_user(order) {
-                            return Err(why);
-                        }
-                        Meant { window: only.clone(), sends: true, ..Meant::default() }
+                let (front, keyboard) = field_after_click(shared, Some(&window.id)).await;
+                if front.is_none_or(|front| front.id != window.id) {
+                    return Err(left(FRONT_CHANGED.into()));
+                }
+                meant = match keyboard {
+                    Keyboard::Field(field) => Meant::keys_to(&field),
+                    Keyboard::Untold => {
+                        blind_enter_alone(shared, &window.id, after_text).await?;
+                        Meant { sends: true, ..Meant::default() }
                     }
                     other => return Err(other.why_not(NO_FIELD_FOR_ENTER).into()),
                 };
             }
-            // Tab, Enter, Escape, an arrow, a shortcut: any key may take the keyboard elsewhere.
-            hand.last_click = None;
-            meaning(meant, send_to(shared, &[DiveInputOp::KeyCombo { keys: keys.clone() }], only.as_deref())).await.map_err(left_written)?;
+            meaning(meant, send(shared, &[DiveInputOp::KeyCombo { keys: keys.clone() }], &window)).await.map_err(left)?;
+            let comes_by = asks_for_a_window(keys).then(|| Instant::now() + DIALOG_WITHIN);
+            hand.kept = Some(Kept { comes_by, ..Kept::at(&window, may_open_a_window(keys)) });
             Ok(format!("pressed {}", keys.join("+")))
         }
     }
@@ -2484,15 +2885,27 @@ pub(crate) mod tests {
 
     thread_local! {
         static SCREEN: std::cell::RefCell<Option<Arc<Scene>>> = const { std::cell::RefCell::new(None) };
+        /// What happens while the next one is read.
+        pub(crate) static WHILE_READING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        /// The elements that the app was asked to show.
+        pub(crate) static TOUCHED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    /// An app that describes its screen, for a test. It stands for the accessibility bus, which no test
-    /// has: nothing can be read or focused through it.
+    /// What a yes of the user leaves in the request: a text and its Enter may go to these windows, which say nothing of
+    /// themselves.
+    pub(crate) fn agreed_to(windows: &[&str]) -> Vec<String> {
+        windows.iter().map(|id| blind_with_enter(id)).collect()
+    }
+
+    /// An app that describes its screen, for a test. It stands for the accessibility bus, which no test has.
     pub(crate) fn describe_screen(screen: Option<Scene>) {
         SCREEN.with(|s| *s.borrow_mut() = screen.map(Arc::new));
     }
 
     pub(super) fn screen() -> Option<Arc<Scene>> {
+        if let Some(then) = WHILE_READING.take() {
+            then();
+        }
         SCREEN.with(|s| s.borrow().clone())
     }
 
@@ -2618,6 +3031,32 @@ pub(crate) mod tests {
         // 20 000 characters took up to seven seconds, and no limit goes on for minutes
         let long = Patience::of(&"x".repeat(20_000));
         assert!(long.most > Duration::from_secs(10) && long.most < Duration::from_secs(20) && long.still > TEXT_TIMEOUT);
+    }
+
+    #[test]
+    fn an_enter_without_an_answer_is_not_said_to_be_missing() {
+        let failed = |went: Went, why: &str| enter_failed(&NotSent { went, ..NotSent::from(why) });
+        let unknown = failed(Went::Unknown, "timed out");
+        assert!(unknown.contains("not known whether Enter") && !unknown.contains(ENTER_LEFT), "{unknown}");
+        assert!(failed(Went::Nothing, FRONT_CHANGED).contains(ENTER_LEFT));
+        assert_eq!(failed(Went::Unknown, STOPPED), STOPPED);
+    }
+
+    #[test]
+    fn a_long_text_is_cut_between_characters() {
+        // a family, a flag, a letter with an accent of its own and a line break, across every offset of the cut
+        for whole in ["👨\u{200d}👩\u{200d}👧", "🇧🇷", "e\u{301}", "\r\n", "é"] {
+            for before in TEXT_BATCH - whole.len()..=TEXT_BATCH {
+                let text = format!("{}{whole}{}", "a".repeat(before), "b".repeat(TEXT_BATCH));
+                let parts = in_parts(&text);
+                assert_eq!(parts.concat(), text);
+                assert!(parts.iter().all(|part| part.len() <= TEXT_BATCH), "{whole:?}");
+                assert_eq!(parts.iter().filter(|part| part.contains(whole)).count(), 1, "{whole:?} after {before}");
+            }
+        }
+        assert_eq!((in_parts(""), in_parts("oi")), (vec![""], vec!["oi"]));
+        let endless = format!("e{}", "\u{301}".repeat(TEXT_BATCH));
+        assert_eq!(in_parts(&endless).concat(), endless);
     }
 
     #[test]
@@ -2999,7 +3438,7 @@ pub(crate) mod tests {
 
             fn windows(&self) -> WmState {
                 let mut wm = windows(self.front, self.app);
-                wm.windows.iter_mut().for_each(|window| window.title = self.title.into());
+                wm.windows[0].title = self.title.into();
                 wm
             }
 
@@ -3096,7 +3535,7 @@ pub(crate) mod tests {
                                     let mut desk = desk.lock().unwrap();
                                     req["ops"].as_array().unwrap().iter().for_each(|op| desk.take(op));
                                     match desk.refuses {
-                                        Some(why) => json!({ "ok": false, "error": why }),
+                                        Some(why) => json!({ "ok": false, "error": why, "ops_done": 0, "typed": 0 }),
                                         None => json!({ "ok": true }),
                                     }
                                 }
@@ -3115,7 +3554,7 @@ pub(crate) mod tests {
             let window = |id: &str| WmWindow {
                 id: id.into(),
                 app_id: app.into(),
-                title: "Cadastro".into(),
+                title: if id == "1" { "Cadastro" } else { "Outra janela" }.into(),
                 width: 800,
                 height: 600,
                 focused: id == front,
@@ -3385,8 +3824,15 @@ pub(crate) mod tests {
             report.saw.iter().enumerate().filter(|(_, saw)| saw.wrote).map(known).collect()
         }
 
+        /// The model saw the window that is in front now, see `SharedState::looked`.
+        async fn front_is_seen(shared: &Arc<Mutex<SharedState>>) {
+            let front = focused_window(&fresh_wm(shared).await).map(|w| w.id.clone());
+            shared.lock().await.looked = front;
+        }
+
         async fn run(shared: &Arc<Mutex<SharedState>>, steps: &[Value]) -> Report {
-            run_steps(shared, steps, None, None, Actor::Voice).await
+            front_is_seen(shared).await;
+            run_steps(shared, steps, None, None, Actor::Voice, None).await
         }
 
         fn types(text: &str) -> Value {
@@ -3429,7 +3875,8 @@ pub(crate) mod tests {
         }
 
         async fn run_at(shared: &Arc<Mutex<SharedState>>, steps: &[Value]) -> Report {
-            run_steps(shared, steps, None, Some("global"), Actor::Agent).await
+            front_is_seen(shared).await;
+            run_steps(shared, steps, None, Some("global"), Actor::Agent, None).await
         }
 
         #[test]
@@ -3485,17 +3932,19 @@ pub(crate) mod tests {
 
         #[test]
         fn what_was_looked_at_holds_only_for_the_window_it_was_in() {
-            on("what_was_looked_at_holds_only_for_the_window_it_was_in", Desk::new(Some(1), page()), async |shared, _desk| {
+            on("what_was_looked_at_holds_only_for_the_window_it_was_in", Desk::new(Some(1), page()), async |shared, desk| {
                 let ops = [DiveInputOp::TypeText { text: "a".into() }];
-                let seen = gate(&shared, &ops).await.unwrap();
-                assert!(Brake::admit(&shared, &Action::Seen(&ops, &seen)).await.is_ok());
-                shared.lock().await.wm_state = windows("2", "org.example.form");
-                assert_eq!(Brake::admit(&shared, &Action::Seen(&ops, &seen)).await.err().as_deref(), Some(ANOTHER_WINDOW));
+                let only = Pinned::anywhere("1");
+                let seen = gate(&shared, &ops, &only).await.unwrap();
+                assert!(Brake::admit(&shared, &Action::Seen { ops: &ops, only: &only, seen: &seen }).await.is_ok());
+                desk.lock().unwrap().front = "2";
+                assert_eq!(Brake::admit(&shared, &Action::Seen { ops: &ops, only: &only, seen: &seen }).await.err().as_deref(), Some(FRONT_CHANGED));
+                desk.lock().unwrap().front = "1";
                 // what nobody looked at does not go out, and what is off or stopped is not looked at
-                let blind = Brake::admit(&shared, &Action::Input(&ops)).await.err();
+                let blind = Brake::admit(&shared, &Action::Input { ops: &ops, only: &only }).await.err();
                 assert!(blind.unwrap().contains("nobody looked"));
                 shared.lock().await.config.enabled = false;
-                assert_eq!(gate(&shared, &ops).await.err().as_deref(), Some(DIVE_OFF));
+                assert_eq!(gate(&shared, &ops, &only).await.err().as_deref(), Some(DIVE_OFF));
             });
         }
 
@@ -3725,7 +4174,8 @@ pub(crate) mod tests {
                 assert!(desk.lock().unwrap().sent.is_empty());
                 // where Enter sends a form, and where it searches
                 desk.lock().unwrap().focus = Some(2);
-                assert!(ask().await.starts_with(ONLY_THE_USER));
+                let said = ask().await;
+                assert!(said.starts_with("O Dive não fez o que você pediu"), "{said}");
                 assert!(desk.lock().unwrap().sent.is_empty());
                 desk.lock().unwrap().focus = Some(1);
                 assert_eq!(ask().await, "Pressionei Enter.");
@@ -4211,7 +4661,7 @@ pub(crate) mod tests {
             on("an_app_without_a_tree_is_clicked_and_gets_text_after_one_yes", game, async |shared, desk| {
                 assert!(is_blind(run(&shared, &[types("oi")]).await.error));
                 assert!(is_blind(run(&shared, &[sends("oi")]).await.error));
-                assert_eq!(run(&shared, &[key("Return")]).await.error.as_deref(), Some(NO_TREE));
+                assert!(run(&shared, &[key("Return")]).await.error.unwrap().contains(BLIND_AND_ENTER));
                 assert!(desk.lock().unwrap().sent.is_empty());
                 shared.lock().await.turn_guard = TurnGuard::default();
                 assert_eq!(run(&shared, &[key("Down"), key("7")]).await.error, None, "a game");
@@ -4230,16 +4680,92 @@ pub(crate) mod tests {
                 }
                 assert_eq!(desk.lock().unwrap().sent.iter().filter(|op| op["type"] == "pointer_click").count(), sent);
                 yes_to_keys(&shared).await;
-                let report = run(&shared, &[types("oi\ntudo bem")]).await;
+                assert_eq!(run(&shared, &[types("oi\ntudo bem")]).await.error.as_deref(), Some(LINE_BREAK));
+                assert_eq!(desk.lock().unwrap().texts(), 0, "not even the first line");
+                let report = run(&shared, &[types("oi, tudo bem")]).await;
                 assert_eq!((report.error.as_deref(), typed(&report).as_slice()), (None, &[Known::Unchecked][..]));
-                assert_eq!(desk.lock().unwrap().texts(), 2, "a line each");
-                assert_eq!(run(&shared, &[key("Return")]).await.error.as_deref(), Some(NO_TREE), "the yes is for text");
+                assert_eq!(desk.lock().unwrap().texts(), 1);
+                assert!(run(&shared, &[key("Return")]).await.error.unwrap().contains(BLIND_AND_ENTER), "the yes is for text");
                 let enter = DiveInputOp::KeyCombo { keys: vec!["Return".into()] };
                 assert!(dispatch_ops(&shared, &[enter]).await.is_err());
                 for keys in [&["ctrl", "Return"][..], &["ctrl", "w"], &["Delete"], &["shift", "Delete"], &["BackSpace"], &["d"], &["space"], &["ctrl", "x"], &["shift", "Return"]] {
                     let op = DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
                     assert!(dispatch_ops(&shared, &[op]).await.is_err(), "{keys:?}");
                 }
+            });
+        }
+
+        #[test]
+        fn a_blind_enter_goes_only_by_an_order() {
+            let mut game = Desk::new(None, vec![]);
+            game.tree = Tree::None;
+            on("a_blind_enter_goes_only_by_an_order", game, async |shared, desk| {
+                let count = |what: fn(&Value) -> bool| desk.lock().unwrap().sent.iter().filter(|op| what(op)).count();
+                let is_enter = |error: Option<String>| error.is_some_and(|error| error.starts_with(ONLY_THE_USER) && error.contains(BLIND_AND_ENTER));
+                let texts = || count(|op| op["type"] == "type_text");
+                let enters = || count(|op| op["type"] == "key_combo" && op["keys"] == json!(["Return"]));
+                let asks = async |asked: &str, told: Vec<String>| {
+                    let mut st = shared.lock().await;
+                    st.asked = asked.into();
+                    st.turn_guard = TurnGuard { told, ..TurnGuard::default() };
+                    st.text_is_unsure(false);
+                };
+                // an order to send: one question for the text and its Enter, before anything goes out
+                asks("manda oi para a Ana", vec![]).await;
+                let error = run(&shared, &[sends("oi")]).await.error.unwrap();
+                assert!(error.starts_with(ONLY_THE_USER) && error.contains(BLIND_AND_ENTER), "{error}");
+                // a yes to the text alone is none to its Enter
+                asks("manda oi para a Ana", vec![blind_in("1")]).await;
+                assert!(run(&shared, &[sends("oi")]).await.error.unwrap().contains(BLIND_AND_ENTER));
+                assert_eq!((texts(), enters()), (0, 0));
+                // the yes to both is asked for once, and the answer says that nobody read it
+                for (asked, times) in [("manda oi para a Ana", 1), ("pesquisa por oi", 2), ("escreve oi e aperta enter", 3)] {
+                    asks(asked, vec![blind_with_enter("1")]).await;
+                    let report = run(&shared, &[sends("oi")]).await;
+                    assert_eq!(report.error, None, "{asked}");
+                    assert!(report.done[0].contains("was not read back"), "{:?}", report.done);
+                    assert_eq!((texts(), enters()), (times, times), "{asked}");
+                }
+                // the Enter as a step of its own, right after the text, and not after anything else
+                asks("manda oi para a Ana", vec![blind_with_enter("1")]).await;
+                assert_eq!(run(&shared, &[types("oi"), key("Return")]).await.error, None);
+                assert_eq!((texts(), enters()), (4, 4));
+                // without a text before it as well, and with no question: that was the order
+                asks("aperta enter", vec![]).await;
+                assert_eq!(run(&shared, &[key("Return")]).await.error, None);
+                assert_eq!((texts(), enters()), (4, 5));
+                let told = std::mem::take(&mut shared.lock().await.turn_guard.told);
+                asks("aperta enter", told).await;
+                assert!(is_enter(run(&shared, &[key("Return")]).await.error), "one, and not as many as the model likes");
+                // the model chose to press it, and the user is asked
+                for asked in ["começa a partida", "manda oi para a Ana", "abre o jogo e aperta enter"] {
+                    asks(asked, vec![]).await;
+                    assert!(is_enter(run(&shared, &[key("Return")]).await.error), "{asked}");
+                }
+                assert_eq!((texts(), enters()), (4, 5));
+                // who only asked for the text gets the text, and is told that it was not sent
+                asks("escreve oi", vec![blind_with_enter("1")]).await;
+                let report = run(&shared, &[sends("oi")]).await;
+                assert!(report.error.unwrap().starts_with(CHECK_BEFORE_ENTER) && report.saw[0].typed);
+                assert_eq!((texts(), enters()), (5, 5));
+                asks("escreve oi", vec![blind_with_enter("1")]).await;
+                assert_eq!(run(&shared, &[types("oi"), key("Return")]).await.error.as_deref(), Some(CHECK_BEFORE_ENTER));
+                assert_eq!((texts(), enters()), (6, 5));
+                // a long one is not all there yet when the keys were taken
+                asks("manda esse texto para a Ana", vec![blind_with_enter("1")]).await;
+                assert!(run(&shared, &[sends(&"a".repeat(LONG))]).await.error.unwrap().starts_with(CHECK_BEFORE_ENTER));
+                assert_eq!((texts(), enters()), (7, 5));
+                // to pay, to erase and to let in are asked about by what they do, and nothing is typed before
+                for (asked, what) in [("paga a conta de luz", "takes the money now"), ("apaga a conversa da Ana", "erases something"), ("autoriza o acesso do app", "changes an account")] {
+                    asks(asked, vec![blind_with_enter("1")]).await;
+                    let error = run(&shared, &[sends("oi")]).await.error.unwrap();
+                    assert!(error.starts_with(ONLY_THE_USER) && error.contains(what), "{asked}: {error}");
+                }
+                // an app that has a tree and did not answer
+                desk.lock().unwrap().tree = Tree::Mute;
+                asks("manda oi para a Ana", vec![blind_with_enter("1")]).await;
+                assert!(run(&shared, &[sends("oi")]).await.error.unwrap().starts_with(CHECK_BEFORE_ENTER));
+                assert_eq!((texts(), enters()), (8, 5));
             });
         }
 
@@ -4310,8 +4836,7 @@ pub(crate) mod tests {
                 }
                 rule(Some(Verdict::Free));
                 assert!(desk.lock().unwrap().sent.is_empty());
-                let elsewhere = Meant { window: Some("2".into()), ..Meant::default() };
-                assert_eq!(meaning(elsewhere, dispatch_ops(&shared, &rename)).await, Err(ANOTHER_WINDOW.to_string()));
+                assert_eq!(crate::daemon::dispatch_to(&shared, &rename, &Pinned::anywhere("2")).await, Err(FRONT_CHANGED.to_string()));
                 let twice = DiveInputOp::PointerClick { x: Some(150.0), y: Some(115.0), button: DiveMouseButton::Middle, count: 1 };
                 assert!(dispatch_ops(&shared, &[twice]).await.is_err(), "what holds for every window");
                 assert_eq!(dispatch_ops(&shared, &rename).await.err(), None);
@@ -4348,7 +4873,6 @@ pub(crate) mod tests {
                     (&["ctrl", "shift", "v"], NOT_THIS_SHORTCUT),
                     (&["shift", "Insert"], NOT_THIS_SHORTCUT),
                     (&["ctrl", "s"], NOT_THIS_SHORTCUT),
-                    (&["ctrl", "o"], NOT_THIS_SHORTCUT),
                     (&["shift", "Delete"], ACTS_ON_SELECTION),
                     (&["Delete"], ACTS_ON_SELECTION),
                 ] {
@@ -4360,6 +4884,13 @@ pub(crate) mod tests {
                     assert!(dispatch_ops(&shared, &[held]).await.unwrap_err().contains("never goes down"), "{sym}");
                 }
                 assert!(desk.lock().unwrap().sent.is_empty());
+                assert_eq!(dispatch_ops(&shared, &[combo(&["ctrl", "o"])]).await, Ok("lume-comp"), "it opens a dialog");
+                for (asked, goes) in [("salva a ata", true), ("fecha sem salvar", false), ("não salva ainda", false), ("vê a ata", false)] {
+                    shared.lock().await.asked = asked.into();
+                    assert_eq!(dispatch_ops(&shared, &[combo(&["ctrl", "s"])]).await.is_ok(), goes, "{asked}");
+                }
+                shared.lock().await.asked.clear();
+                desk.lock().unwrap().sent.clear();
                 for keys in [["ctrl", "t"], ["ctrl", "w"], ["ctrl", "r"], ["ctrl", "c"], ["ctrl", "z"], ["alt", "Left"]] {
                     said_by_user(dispatch_ops(&shared, &[combo(&keys)])).await.unwrap();
                 }
@@ -4497,7 +5028,7 @@ pub(crate) mod tests {
 
         #[test]
         fn a_page_that_rewrites_the_text_while_it_comes_is_waited_for() {
-            let mut desk = Desk::new(Some(0), vec![widget("Buscar", ENTRY, "")]);
+            let mut desk = Desk::new(Some(0), vec![widget("Buscar", ENTRY, "norte")]);
             // slower than a field that stands still may be
             desk.pace = TEXT_TIMEOUT + Duration::from_millis(50);
             desk.reacts = |desk| desk.widgets[0].text = desk.widgets[0].text.to_uppercase();
@@ -4579,7 +5110,7 @@ pub(crate) mod tests {
             search.readable = false;
             on("a_field_that_cannot_be_read_gets_no_enter", Desk::new(Some(0), vec![search]), async |shared, desk| {
                 let report = run(&shared, &[sends("oi")]).await;
-                assert_eq!((report.error.as_deref(), typed(&report).len()), (Some(CANNOT_CHECK), 0));
+                assert_eq!((report.error.as_deref(), typed(&report).as_slice()), (Some(CHECK_BEFORE_ENTER), &[Known::Unchecked][..]));
                 let report = run(&shared, &[types("oi"), key("Return")]).await;
                 assert_eq!(report.error.as_deref(), Some(CHECK_BEFORE_ENTER));
                 assert_eq!(typed(&report), [Known::Unchecked]);
@@ -4675,7 +5206,7 @@ pub(crate) mod tests {
             desk.refuses = Some("text_not_typeable: the app is on X11");
             on("a_text_the_compositor_cannot_type_is_asked_for_once", desk, async |shared, desk| {
                 let report = run(&shared, &[types("olá 🙂")]).await;
-                assert!(typed(&report).is_empty() && report.error.unwrap().contains(NOT_TYPEABLE));
+                assert!(typed(&report).is_empty() && report.error.unwrap().contains("text_not_typeable"));
                 assert_eq!(desk.lock().unwrap().texts(), 1);
             });
         }
@@ -4708,8 +5239,9 @@ pub(crate) mod tests {
                                 (st.turn_guard, st.agent_guard) = (TurnGuard::default(), TurnGuard::for_agent());
                             }
                             desk.lock().unwrap().focus = Some(i as usize);
+                            front_is_seen(&shared).await;
                             let screen = matches!(actor, Actor::Agent).then_some("global");
-                            let report = run_steps(&shared, &[step], None, screen, actor).await;
+                            let report = run_steps(&shared, &[step], None, screen, actor, None).await;
                             told += &format!("{:?} {:?} {:?}\n", report.done, report.error, typed(&report));
                             told += &scene_now(&shared).await.to_prompt();
                             told += &format!("{:?}\n", shared.lock().await.status);

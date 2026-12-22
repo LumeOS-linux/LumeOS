@@ -596,6 +596,7 @@ mod tests {
             logical_width: 1,
             logical_height: 1,
             target: String::new(),
+            sight: None,
         };
         let mut spent = Spent::default();
         let step = pool

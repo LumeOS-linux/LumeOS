@@ -709,6 +709,23 @@ pub fn enter_unseen(asked: &str) -> Option<Verdict> {
     (presses || searches || ordered(SENDING)).then_some(Verdict::Free)
 }
 
+/// Whether the request orders to save.
+pub fn saves(asked: &str) -> bool {
+    clauses(asked).iter().any(|clause| {
+        let words: Vec<&str> = clause.split_whitespace().collect();
+        !words.iter().any(|w| NO.contains(w) || *w == "sem" || *w == "without") && words.iter().any(|w| ["salva", "salve", "salvar", "grava", "grave", "gravar", "guarda", "guarde", "guardar", "save"].contains(w))
+    })
+}
+
+/// Whether to press Enter is all that the request says.
+pub fn is_enter_alone(asked: &str) -> bool {
+    const PRESSES: &[&str] = &["aperta", "aperte", "apertar", "pressiona", "pressione", "pressionar", "tecla", "tecle", "teclar", "da", "de", "dar", "bate", "bata", "press", "hit"];
+    const AROUND: &[&str] = &["o", "um", "a", "no", "na", "tecla", "enter", "dive", "por", "favor", "agora", "ai", "pra", "mim", "the", "key", "please", "now"];
+    let said = plain(asked);
+    let words = Vec::from_iter(said.split_whitespace());
+    words.contains(&"enter") && words.iter().any(|w| PRESSES.contains(w)) && words.iter().all(|w| PRESSES.contains(w) || AROUND.contains(w))
+}
+
 /// Whether a row is a way to pay with its price, for who wants to pay: "Visa final 1234, R$ 20 à vista".
 fn is_way_to_pay(target: &Target, around: &Around) -> bool {
     let name = plain(target.name);
