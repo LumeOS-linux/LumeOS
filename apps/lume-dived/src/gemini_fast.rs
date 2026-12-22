@@ -140,12 +140,15 @@ fn plan_shape() -> Value {
 /// as it is it may be on another monitor.
 fn in_pixels(answer: &str, frame: &CapturedFrame) -> String {
     let Ok(mut plan) = serde_json::from_str::<Value>(answer) else { return answer.into() };
-    let mut outside = false;
+    let (mut outside, mut half) = (false, false);
     let mut scale = |value: &mut Value, size: f64, from: f64| match value.as_f64() {
         Some(at) if (0.0..=ACROSS).contains(&at) => *value = json!(from + at * size / ACROSS),
         _ => outside = true,
     };
     for op in plan["ops"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+        // An action on an element has no place of its own; half of one is no place.
+        op.retain(|name, value| !value.is_null() || !matches!(name.as_str(), "x" | "y"));
+        half |= op.contains_key("x") != op.contains_key("y");
         for (name, size) in [("x", frame.width), ("y", frame.height)] {
             if let Some(value) = op.get_mut(name) {
                 scale(value, f64::from(size), 0.0);
@@ -162,10 +165,17 @@ fn in_pixels(answer: &str, frame: &CapturedFrame) -> String {
         }
         mark.insert("kind".into(), json!("highlight_box"));
     }
-    if outside {
+    if outside || half {
         return String::new();
     }
-    // Looking for these two put a `null` where there was nothing.
+    // `null` is how it says that it opens nothing, or opens it without arguments.
+    if let Some(open) = plan["open"].as_object_mut() {
+        open.retain(|_, value| !value.is_null());
+        if open.is_empty() {
+            plan["open"] = Value::Null;
+        }
+    }
+    // Looking for these put a `null` where there was nothing.
     if let Some(plan) = plan.as_object_mut() {
         plan.retain(|_, value| !value.is_null());
     }
@@ -256,6 +266,9 @@ mod tests {
             let plan = click(x.clone(), y.clone());
             assert!(plan.broken && !plan.acts(), "{x},{y}");
         }
+        for half in [json!({ "type": "click", "element": 1, "x": 5 }), json!({ "type": "click", "x": 5, "y": null })] {
+            assert!(read(json!({ "ops": [half], "continue_loop": false })).broken, "{half}");
+        }
         for edge in [0, 1000] {
             let plan = click(json!(edge), json!(edge));
             assert!(!plan.broken && plan.ops.len() == 2, "{edge}");
@@ -267,6 +280,28 @@ mod tests {
         for place in [&ops["x"], &ops["y"], &mark["x"], &mark["y"], &mark["width"], &mark["height"]] {
             assert_eq!((&place["minimum"], &place["maximum"]), (&json!(0), &json!(1000)));
         }
+    }
+
+    #[test]
+    fn what_a_plan_leaves_out_may_be_null() {
+        let read = |plan: Value| parse_fast_vision_plan(&in_pixels(&plan.to_string(), &frame()));
+        let plan = read(json!({
+            "say": null, "open": null, "window": null, "guide": null, "expect": null, "done": null, "continue_loop": false,
+            "ops": [
+                { "type": "click", "element": 1042, "x": null, "y": null, "button": null, "count": null },
+                { "type": "type_text", "text": "teste", "element": null, "x": null, "y": null },
+                { "type": "key", "key": "Return", "x": null, "y": null },
+                { "type": "scroll", "dy": 500, "x": null },
+            ],
+        }));
+        assert!(!plan.broken && plan.open.is_none() && plan.window.is_none());
+        let steps: Vec<_> = plan.ops.iter().map(crate::actions::parse_step).collect();
+        assert!(steps.len() == 4 && steps.iter().all(Result::is_ok), "{steps:?}");
+        assert!(plan.ops.iter().all(|op| op.get("x").is_none() && op.get("y").is_none()), "{:?}", plan.ops);
+        let open = read(json!({ "open": { "app": "firefox", "url": null, "args": null }, "continue_loop": false }));
+        assert_eq!(open.open.map(|open| (open.app, open.args)), Some((Some("firefox".into()), vec![])));
+        let nothing = read(json!({ "say": "Oi", "open": { "app": null, "url": null, "args": null }, "continue_loop": false }));
+        assert!(!nothing.broken && !nothing.acts());
     }
 
     #[test]
