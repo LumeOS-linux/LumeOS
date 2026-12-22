@@ -32,7 +32,7 @@ use lume_wm::lume_comp::{
     DiveFailure, DiveLeaseClient, DiveStreamEvent, DiveTurnClient, InputRefused, LumeCompBackend, classify_dive_error, lease_survives,
     subscribe_dive_events_at,
 };
-use lume_wm::{DiveAbortReason, DiveInputOp, DiveMode, DiveReason, WmState};
+use lume_wm::{DiveAbortReason, DiveHearer, DiveInputOp, DiveMode, DiveReason, Heard, WmState};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -881,12 +881,12 @@ fn spawn_compositor_watcher(shared: Arc<Mutex<SharedState>>, socket: std::path::
 }
 
 /// Hears lume-comp until the subscription breaks off for good.
-async fn listen(shared: &Arc<Mutex<SharedState>>, mut rx: broadcast::Receiver<DiveStreamEvent>) {
+async fn listen(shared: &Arc<Mutex<SharedState>>, mut rx: DiveHearer) {
     loop {
         let doubt = shared.lock().await.doubts_the_front();
         let heard = match doubt {
-            None => rx.recv().await,
-            Some(left) => match tokio::time::timeout(left, rx.recv()).await {
+            None => rx.hear().await,
+            Some(left) => match tokio::time::timeout(left, rx.hear()).await {
                 Ok(heard) => heard,
                 Err(_) => {
                     // Nothing new, and the time that a click takes is over.
@@ -897,19 +897,11 @@ async fn listen(shared: &Arc<Mutex<SharedState>>, mut rx: broadcast::Receiver<Di
                 }
             },
         };
+        let mut st = shared.lock().await;
         match heard {
-            Ok(event) => hear(&mut *shared.lock().await, event),
-            Err(broadcast::error::RecvError::Lagged(_)) => {
-                let mut st = shared.lock().await;
-                // First what is left to hear: the reason for a stop may be in it.
-                for _ in 0..rx.len() {
-                    if let Ok(event) = rx.try_recv() {
-                        hear(&mut st, event);
-                    }
-                }
-                missed(&mut st);
-            }
-            Err(broadcast::error::RecvError::Closed) => break,
+            Some(Heard::Event(event)) => hear(&mut st, event),
+            Some(Heard::Missed) => missed(&mut st),
+            None => break,
         }
     }
 }
@@ -7930,10 +7922,12 @@ pub(crate) mod tests {
         a_picture();
         assert!(dispatch_request(a_look(), &shared).await.ok);
         // more than the channel holds, and the first of them is gone
-        let (tell, heard) = broadcast::channel(1);
-        for _ in 0..3 {
-            tell.send(DiveStreamEvent::State(out.clone())).unwrap();
+        let (tell, heard) = lume_wm::dive_feed();
+        for _ in 0..1100 {
+            tell.tell(DiveStreamEvent::State(out.clone()));
+            tell.tell(DiveStreamEvent::State(WmState::default()));
         }
+        tell.tell(DiveStreamEvent::State(out.clone()));
         drop(tell);
         listen(&shared, heard).await;
         let reply = dispatch_request(at_200("capture"), &shared).await;
@@ -9698,6 +9692,90 @@ pub(crate) mod tests {
         assert_eq!(end.expect("it ends"), (false, LOST.to_string()));
     }
 
+    /// 400 states of a drag come while the daemon is busy, with `esc` before the one it says.
+    async fn a_drag_while_busy(name: &str, esc: Option<usize>) -> (SharedStateNow, (bool, String)) {
+        let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(shows_one())]);
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+        let mut stream = watched(&shared, &sock).await;
+        let mut events = shared.lock().await.events_tx.subscribe();
+        let id = turn_that_waits(&shared).await;
+        let epoch = shared.lock().await.turn_gen;
+        let busy = shared.lock().await;
+        for frame in 0..=400 {
+            if esc == Some(frame) {
+                let esc = json!({ "event": "dive_aborted", "lease_id": id, "reason": "double_escape" });
+                stream.write_all(format!("{esc}\n").as_bytes()).await.unwrap();
+            }
+            let mut state = shows_one();
+            state.windows[0].x = frame as i32;
+            stream.write_all(format!("{}\n", json!({ "event": "state", "state": state })).as_bytes()).await.unwrap();
+            if frame % 10 == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(busy);
+        let there = async {
+            while shared.lock().await.wm_state.windows[0].x != 400 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), there).await.expect("it knows where the window is");
+        let now = {
+            let st = shared.lock().await;
+            SharedStateNow { misses: st.misses, may_act: st.may_act(epoch), last: format!("{:?}", st.status.last_message) }
+        };
+        if esc.is_none() {
+            assert!(dispatch_request(ClientRequest::Stop, &shared).await.ok);
+        }
+        (now, finished(&mut events).await)
+    }
+
+    #[derive(Debug)]
+    struct SharedStateNow {
+        misses: u64,
+        may_act: bool,
+        last: String,
+    }
+
+    #[tokio::test]
+    async fn a_drag_while_the_daemon_is_busy_does_not_end_the_request() {
+        let (now, _) = a_drag_while_busy("busy-drag", None).await;
+        assert_eq!(now.misses, 0, "{now:?}");
+        assert!(now.may_act, "{now:?}");
+    }
+
+    #[tokio::test]
+    async fn esc_twice_anywhere_in_a_drag_is_heard_while_the_daemon_is_busy() {
+        for esc in [0, 200, 400] {
+            let (now, ended) = a_drag_while_busy(&format!("busy-esc-{esc}"), Some(esc)).await;
+            assert!(!now.may_act, "{esc}: {now:?}");
+            assert_eq!(ended, (false, ESCAPED.to_string()), "{esc}: {now:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_window_that_came_and_went_while_the_daemon_was_busy_makes_the_picture_old() {
+        let (sock, seen) = fake_comp_showing("busy-window", "ok", vec![Some(shows_one())]);
+        let shared = acting(&sock);
+        let mut stream = watched(&shared, &sock).await;
+        a_picture();
+        assert!(dispatch_request(a_look(), &shared).await.ok);
+        let mut other = shows_one();
+        other.windows.push(window("popup", "firefox", (0, 0, 10, 10), false));
+        {
+            let _busy = shared.lock().await;
+            for state in [shows_one(), other, shows_one(), shows_one()] {
+                stream.write_all(format!("{}\n", json!({ "event": "state", "state": state })).as_bytes()).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let reply = dispatch_request(at_200("capture"), &shared).await;
+        assert_eq!((reply.error.as_deref(), inputs(&seen)), (Some(PICTURE_OLD), 0));
+    }
+
     /// The watcher of `shared` on a lume-comp of the test, which said its first word.
     async fn watched(shared: &Arc<Mutex<SharedState>>, sock: &Path) -> tokio::net::UnixStream {
         let news = sock.with_file_name("news.sock");
@@ -9719,13 +9797,17 @@ pub(crate) mod tests {
     /// lume-comp says `first`, then so much more that the daemon, busy, misses it, and then `last`.
     async fn too_much_after(shared: &Arc<Mutex<SharedState>>, stream: &mut tokio::net::UnixStream, first: Value, last: Option<Value>) {
         let busy = shared.lock().await;
-        let more = json!({ "event": "dive_lease", "lease": { "active": false } });
+        let state = |state: &WmState| json!({ "event": "state", "state": state });
+        // only what opens and closes a window at each word cannot be joined
+        let mut other = shows_one();
+        other.windows.push(window("popup", "firefox", (0, 0, 10, 10), false));
+        let more = state(&shows_one());
         // the one it has in hands is not missed
         stream.write_all(format!("{more}\n").as_bytes()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         stream.write_all(format!("{first}\n").as_bytes()).await.unwrap();
-        for _ in 0..400 {
-            stream.write_all(format!("{more}\n").as_bytes()).await.unwrap();
+        for _ in 0..700 {
+            stream.write_all(format!("{}\n{more}\n", state(&other)).as_bytes()).await.unwrap();
             tokio::task::yield_now().await;
         }
         if let Some(last) = last {
@@ -9759,7 +9841,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn too_much_at_once_ends_what_acts_for_esc_may_be_in_it() {
+    async fn too_much_at_once_ends_what_acts_and_esc_is_not_lost_in_it() {
         let (sock, seen) = fake_comp_showing("missed-turn", "ok", vec![Some(shows_one())]);
         let shared = acting(&sock);
         shared.lock().await.config.claude_bin = Some(FakeCli::mute("missed-turn").bin);
@@ -9769,7 +9851,7 @@ pub(crate) mod tests {
         let epoch = shared.lock().await.turn_gen;
         let esc = json!({ "event": "dive_aborted", "lease_id": id, "reason": "double_escape" });
         too_much_after(&shared, &mut stream, esc, None).await;
-        assert_eq!(finished(&mut events).await, (false, LOST.to_string()));
+        assert_eq!(finished(&mut events).await, (false, ESCAPED.to_string()));
         assert_eq!(in_task(epoch, dispatch_ops(&shared, &key())).await, Err(STOPPED.into()));
         assert_eq!(inputs(&seen), 0);
         assert!(!shared.lock().await.deaf);
