@@ -856,27 +856,63 @@ impl PopupGlass {
     }
 }
 
-/// The OKLCH lightness text in the accent has the least on the dark tone's
-/// glass, and the most on the light one's: at least 3:1 over them (large
-/// button text), with the glass as lume-comp has it since 21/12 (the light
-/// one 0.52 white the least, the dark one 0.06 the most).
+/// The OKLCH lightness text in the accent has at least on the dark tone's
+/// glass, and at most on the light one's, whatever its contrast: the default
+/// accent's approved variants (21/12). Text further off still is made so by
+/// [`ACCENT_TEXT_CONTRAST`].
 pub const ACCENT_TEXT_DARK_L: f32 = 0.654;
 pub const ACCENT_TEXT_LIGHT_L: f32 = 0.509;
 
+/// The contrast text in the accent keeps on the popups' glass at least (large
+/// button text), against the glass as lume-comp has it since 21/12: the dark
+/// one [`GLASS_DARK_Y`] luminance at most, the light one [`GLASS_LIGHT_Y`]
+/// at least.
+pub const ACCENT_TEXT_CONTRAST: f64 = 3.0;
+pub const GLASS_DARK_Y: f64 = 0.06;
+pub const GLASS_LIGHT_Y: f64 = 0.512;
+
 /// `accent` as the colour of text (a «Scan», a link) on the popups' glass,
 /// the dark tone's (`dark`) or the light one's: its hue and its chroma in
-/// OKLCH, its lightness raised to [`ACCENT_TEXT_DARK_L`] or lowered to
-/// [`ACCENT_TEXT_LIGHT_L`] when it is not there already, the chroma
+/// OKLCH, its lightness raised (dark) or lowered (light) as far as it takes
+/// to read at [`ACCENT_TEXT_CONTRAST`] on that glass, and to
+/// [`ACCENT_TEXT_DARK_L`] or [`ACCENT_TEXT_LIGHT_L`] at least; the chroma
 /// lowered as little as it takes when that lightness has no such colour in
-/// sRGB. The default accent #3E86BE gives #4F97D0 and #1F6BA1.
+/// sRGB. An accent there already is kept as it is. The default accent
+/// #3E86BE gives #4F97D0 and #1F6BA1.
 pub fn accent_text(accent: Color, dark: bool) -> Color {
     let [l, a, b] = oklab(accent);
-    let target = if dark { f64::from(ACCENT_TEXT_DARK_L) } else { f64::from(ACCENT_TEXT_LIGHT_L) };
-    if (dark && l >= target) || (!dark && l <= target) {
+    let (chroma, hue) = (a.hypot(b), b.atan2(a));
+    // As drawn: in 8 bits, which may take it under by a hair.
+    let reads = |rgb: [f64; 3]| {
+        let y = luminance(rgb.map(|x| decode((encode(x) * 255.0).round() / 255.0)));
+        let ratio = if dark { (y + 0.05) / (GLASS_DARK_Y + 0.05) } else { (GLASS_LIGHT_Y + 0.05) / (y + 0.05) };
+        ratio >= ACCENT_TEXT_CONTRAST
+    };
+    let bound = if dark { f64::from(ACCENT_TEXT_DARK_L) } else { f64::from(ACCENT_TEXT_LIGHT_L) };
+    let past = |l: f64| if dark { l >= bound } else { l <= bound };
+    if past(l) && reads(linear_srgb([l, a, b]).map(|x| x.clamp(0.0, 1.0))) {
         return accent;
     }
-    let (chroma, hue) = (a.hypot(b), b.atan2(a));
-    let at = |c: f64| linear_srgb([target, c * hue.cos(), c * hue.sin()]);
+    // The bound, or as much further as it takes to read: lightness makes
+    // luminance grow, whatever the chroma it can keep.
+    let mut target = bound;
+    if !reads(in_gamut(target, chroma, hue)) {
+        let (mut near, mut far) = (bound, if dark { 1.0 } else { 0.0 });
+        for _ in 0..40 {
+            let mid = (near + far) / 2.0;
+            if reads(in_gamut(mid, chroma, hue)) { far = mid } else { near = mid }
+        }
+        target = far;
+    }
+    // In the 8 bits it was found to read in.
+    let [r, g, b] = in_gamut(target, chroma, hue).map(|x| ((encode(x) * 255.0).round() / 255.0) as f32);
+    Color { r, g, b, a: accent.a }
+}
+
+/// The colour of OKLCH lightness `l` and hue `hue`, with `chroma` or as much
+/// of it as sRGB has at that lightness, in linear sRGB.
+fn in_gamut(l: f64, chroma: f64, hue: f64) -> [f64; 3] {
+    let at = |c: f64| linear_srgb([l, c * hue.cos(), c * hue.sin()]);
     let fits = |v: [f64; 3]| v.iter().all(|x| (-1e-6..=1.0 + 1e-6).contains(x));
     let mut c = chroma;
     if !fits(at(c)) {
@@ -887,8 +923,12 @@ pub fn accent_text(accent: Color, dark: bool) -> Color {
         }
         c = lo;
     }
-    let [r, g, b] = at(c).map(|x| encode(x.clamp(0.0, 1.0)) as f32);
-    Color { r, g, b, a: accent.a }
+    at(c).map(|x| x.clamp(0.0, 1.0))
+}
+
+/// WCAG's relative luminance of a linear sRGB colour.
+fn luminance([r, g, b]: [f64; 3]) -> f64 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
 /// sRGB's transfer, both ways.
@@ -1126,7 +1166,33 @@ mod popup_material {
         // Out of gamut at that lightness (a saturated blue): less chroma, in sRGB.
         let blue = accent_text(Color::from_rgb8(0x00, 0x30, 0xFF), true);
         assert!([blue.r, blue.g, blue.b].iter().all(|v| (0.0..=1.0).contains(v)));
-        assert!((oklab(blue)[0] - f64::from(ACCENT_TEXT_DARK_L)).abs() < 2e-3);
+        // Lighter than the bound: at it, it read at 2.9:1 only.
+        assert!(oklab(blue)[0] > f64::from(ACCENT_TEXT_DARK_L) + 1e-3);
+        // Any accent of Settings reads at 3:1 at least on either glass, its hue
+        // kept (R-F70 M1: a fixed lightness left pinks, reds and purples at
+        // 2.7:1 on the dark one, greens and cyans at 2.9:1 on the light one).
+        let contrast = |c: Color, dark: bool| {
+            let y = luminance([c.r, c.g, c.b].map(|v| decode(f64::from(v))));
+            if dark { (y + 0.05) / (GLASS_DARK_Y + 0.05) } else { (GLASS_LIGHT_Y + 0.05) / (y + 0.05) }
+        };
+        for hex in [
+            0x3E86BE, 0xE040A0, 0xE02020, 0x7030A0, 0x0030FF, 0x20A030, 0x00B8D4, 0xF0C000, 0xFF8000,
+            0x8E8E93, 0xFF2D55, 0x5856D6, 0x34C759, 0x00C7BE, 0xFFCC00, 0xAF52DE, 0x000000, 0xFFFFFF,
+        ] {
+            let c = Color::from_rgb8((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
+            for dark in [true, false] {
+                let t = accent_text(c, dark);
+                // The bytes it is drawn with.
+                let q = |v: f32| f32::from((v * 255.0).round() as u8) / 255.0;
+                let drawn = Color::from_rgb(q(t.r), q(t.g), q(t.b));
+                assert!(contrast(drawn, dark) >= 2.99, "#{hex:06X} dark={dark}: {}", contrast(drawn, dark));
+                let (h0, h1) = (oklab(c), oklab(t));
+                if h0[1].hypot(h0[2]) > 0.05 && h1[1].hypot(h1[2]) > 0.05 {
+                    let turn = (h0[2].atan2(h0[1]) - h1[2].atan2(h1[1])).abs();
+                    assert!(turn.min(std::f64::consts::TAU - turn) < 0.05, "#{hex:06X} dark={dark}: hue {turn}");
+                }
+            }
+        }
         // Its alpha kept; the material's at its tone, the palette's on it.
         assert_eq!(accent_text(Color { a: 0.5, ..accent() }, true).a, 0.5);
         let p = Palette::new_with_blur(false, accent(), 1.0, true).with_popup_material(Some(0.335));
