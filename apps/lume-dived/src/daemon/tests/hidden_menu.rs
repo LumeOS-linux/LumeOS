@@ -626,3 +626,59 @@ async fn a_menu_is_taken_for_seen_only_from_the_beginning_of_a_request() {
     let reply = dispatch_request(act(vec![key("Escape")]), &shared).await;
     assert_eq!((reply.ok, batches(&seen).len()), (false, 0), "{:?}", reply.error);
 }
+
+/// R-INSTALA, P1: what was meant for the menu, or for the launcher, does not go to the window underneath.
+#[tokio::test]
+async fn a_key_for_what_was_over_the_window_does_not_fall_on_it_once_that_is_gone() {
+    let text = json!({ "type": "type", "text": "firefox" });
+    // a menu of the window itself, and a layer: no window in front, and no menu told of either
+    for (name, over) in [("menu", with_popup(Some(Some("1")))), ("layer", between())] {
+        for (what, step) in [("enter", key("Enter")), ("delete", key("Delete")), ("text", text.clone())] {
+            for looks in [true, false] {
+                let name = format!("fell-{name}-{what}-{looks}");
+                let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(with_popup(Some(None)))]);
+                let shared = acting(&sock);
+                a_picture();
+                assert!(dispatch_request(a_look(), &shared).await.ok);
+                after_inputs(&sock, 0, over.clone());
+                if looks {
+                    assert!(dispatch_request(a_look(), &shared).await.ok);
+                } else {
+                    // it asks once more for what a menu held back
+                    assert!(!dispatch_request(act(vec![step.clone()]), &shared).await.ok);
+                }
+                after_inputs(&sock, 0, with_popup(Some(None)));
+                let reply = dispatch_request(act(vec![step.clone()]), &shared).await;
+                assert_eq!((reply.error.as_deref(), batches(&seen).len()), (Some(LOOK_AGAIN), 0), "{name}");
+            }
+        }
+    }
+}
+
+/// N2: whoever opens a menu in another window mostly goes on there.
+#[tokio::test]
+async fn a_menu_of_another_window_that_leaves_that_one_in_front_gets_no_key() {
+    let (sock, seen) = fake_comp_showing("menu-there", "ok", vec![Some(with_popup(Some(Some("2"))))]);
+    let shared = acting(&sock);
+    assert_eq!(dispatch_request(act(vec![key("Down")]), &shared).await.error.as_deref(), Some(LOOK_AGAIN));
+    let mut there = with_popup(Some(None));
+    no_keyboard(&mut there);
+    there.focused_window = Some("2".into());
+    there.windows[1].focused = true;
+    after_inputs(&sock, 0, there);
+    let reply = dispatch_request(act(vec![key("Down")]), &shared).await;
+    assert_eq!((reply.error.as_deref(), batches(&seen).len()), (Some(LOOK_AGAIN), 0));
+}
+
+/// P4: the model looked, and clicks in the window of that menu. Nobody waits for the menu to close then.
+#[tokio::test]
+async fn a_click_in_the_window_of_the_menu_does_not_wait_for_it() {
+    let (sock, seen) = fake_comp_showing("menu-meant", "ok", vec![Some(with_popup(Some(Some("2"))))]);
+    let shared = acting(&sock);
+    assert_eq!(dispatch_request(act(vec![key("Down")]), &shared).await.error.as_deref(), Some(LOOK_AGAIN));
+    let click = ClientRequest::McpSteps { steps: vec![json!({ "type": "click", "x": 900, "y": 200 })], reason: None, coord_space: Some("global".into()) };
+    let began = Instant::now();
+    let reply = dispatch_request(click, &shared).await;
+    assert!(reply.ok && batches(&seen).len() == 1, "{:?}", reply.error);
+    assert!(began.elapsed() < Duration::from_millis(550), "{:?}", began.elapsed());
+}
