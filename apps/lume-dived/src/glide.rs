@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 
 use crate::actions::{refresh_scene, scene_for_lookup};
 use crate::brake::{Action, Brake};
-use crate::daemon::{FRONT_CHANGED, Pinned, refresh_windows, OLD_SESSION, SharedState, settle_lease, take_lease, task_gen};
+use crate::daemon::{FRONT_CHANGED, Pinned, OLD_SESSION, SharedState, settle_lease, take_lease, task_gen};
 use lume_wm::lume_comp::{DiveFailure, classify_dive_error};
 use crate::scene::{Mark, travel};
 use crate::trace;
@@ -142,14 +142,18 @@ pub async fn scroll(
     pace: Pace,
 ) -> Result<String, String> {
     // The step before may have opened another window. An off Dive does not even ask.
-    Brake::admit(shared, &Action::Lease).await?;
-    refresh_windows(shared).await;
-    let (dx, dy) = only.moved(&shared.lock().await.wm_state)?;
-    point = (point.0 + dx, point.1 + dy);
+    let ops = [DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 }];
+    let aim = Brake::admit(shared, &Action::Input { ops: &ops, only }).await?.ops;
+    if let [DiveInputOp::PointerMoveAbs { x, y }] = aim[..] {
+        point = (x, y);
+    }
     let (halt, wm) = {
         let st = shared.lock().await;
         (Arc::clone(&st.halt), st.wm_state.clone())
     };
+    // Where it is from here on: it does not go along with a window that moves.
+    let place = wm.windows.iter().find(|w| w.id == only.id).map(Pinned::at).ok_or(FRONT_CHANGED)?;
+    let only = &Pinned { in_front: only.in_front, ..place };
     // The generation of the task this scroll is part of: a stop before it started counts too.
     let halted_before = task_gen(shared).await;
     let scene = scene_for_lookup(shared, &wm).await;
@@ -167,14 +171,8 @@ pub async fn scroll(
     // The lease is this scroll's alone until it gives it back (`lease_gate`).
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let turn = gate.lock_owned().await;
-    let aim = [DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 }];
     // What is in front may be another one after the wait for the turn.
-    refresh_windows(shared).await;
-    let target = Brake::admit(shared, &Action::Input(&aim)).await?.target;
-    let place = |st: &SharedState| st.wm_state.windows.iter().find(|w| Some(&w.id) == target.as_ref()).map(Pinned::at);
-    let window = place(&*shared.lock().await);
-    let was = wm.windows.iter().find(|w| w.id == only.id).map(Pinned::at);
-    if target.as_ref() != Some(&only.id) || window != was {
+    if Brake::admit(shared, &Action::Input { ops: &aim, only }).await?.ops != aim {
         return Err(FRONT_CHANGED.into());
     }
     let lease = match take_lease(shared).await {
@@ -253,9 +251,8 @@ pub async fn scroll(
     let guard = async {
         loop {
             tokio::time::sleep(STILL_THERE).await;
-            refresh_windows(shared).await;
-            let now = Brake::admit(shared, &Action::Input(&aim)).await;
-            if !now.is_ok_and(|now| now.target == target) || place(&*shared.lock().await) != window {
+            let now = Brake::admit(shared, &Action::Input { ops: &aim, only }).await;
+            if !now.is_ok_and(|now| now.ops == aim) {
                 return view.left.store(true, Ordering::Release);
             }
         }
@@ -380,7 +377,7 @@ fn describe(stop: Stop, asked: Option<f64>, moved: Option<f64>, (dx, dy): (f64, 
             "scrolled {way} {far}, then stopped because the user took the mouse or the keyboard. \
              Do not scroll again unless they ask"
         ),
-        Stop::Left => format!("scrolled {way} some way, then stopped: the window in front changed"),
+        Stop::Left => format!("scrolled {way} some way, then stopped: the window in front changed, or could not be read"),
         _ if moved.is_some_and(|px| px < 1.0) => {
             format!("nothing moved: it is already at the {edge}, or this spot does not scroll")
         }

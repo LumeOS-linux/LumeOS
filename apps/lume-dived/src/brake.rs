@@ -12,23 +12,32 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lume_dive_core::safety::is_window_blocked;
-use lume_wm::lume_comp::{DiveLeaseClient, LumeCompBackend};
+use lume_wm::lume_comp::{DiveFailure, DiveLeaseClient, LumeCompBackend, classify_dive_error};
+use serde_json::json;
 use lume_wm::{DiveInputOp, WmAction};
 use tokio::sync::Mutex;
 
-use crate::daemon::{DIVE_OFF, NO_FRONT, Pinned, STOPPED, SharedState, hands_off, input_target, is_allowed_window_action, may_be_shown, shows_a_terminal, task_gen};
+use crate::daemon::{
+    DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, NO_FRONT, OLD_SESSION, Pinned, STOPPED, SharedState, hands_off, in_front, input_target,
+    is_allowed_window_action, may_be_shown, shifted, shows_a_terminal, task_gen, update_wm_state,
+};
 use crate::glide::Halt;
 use crate::scene::Element;
+use crate::trace;
+
+/// How long `lume-comp` has to say which windows there are. Without an answer nothing goes out.
+const WINDOWS_WITHIN: Duration = Duration::from_secs(1);
 
 /// What is about to be done.
 #[derive(Debug)]
 pub(crate) enum Action<'a> {
     /// The controls are taken, and nothing is sent yet.
     Lease,
-    Input(&'a [DiveInputOp]),
+    /// Input for the window that its step chose.
+    Input { ops: &'a [DiveInputOp], only: &'a Pinned },
     Window(&'a WmAction),
     /// A window action the user named in a shortcut, on the window they see in front.
     Shortcut(&'a WmAction),
@@ -39,6 +48,8 @@ pub(crate) enum Action<'a> {
         /// For the rules of the field and of its risk.
         #[allow(dead_code)]
         element: &'a Element,
+        /// The window it was read in.
+        on: &'a str,
         touch: Touch,
     },
 }
@@ -58,11 +69,12 @@ pub(crate) struct Brake {
     epoch: u64,
 }
 
-/// An action that may go out, and the window its input is for.
+/// An action that may go out.
 #[derive(Debug)]
 pub(crate) struct Admitted {
     pub(crate) brake: Brake,
-    pub(crate) target: Option<String>,
+    /// The input, with its points where the window is now.
+    pub(crate) ops: Vec<DiveInputOp>,
 }
 
 impl Brake {
@@ -71,25 +83,52 @@ impl Brake {
     /// calls this with `in_task`.
     pub(crate) async fn admit(shared: &Arc<Mutex<SharedState>>, action: &Action<'_>) -> Result<Admitted, String> {
         let epoch = task_gen(shared).await;
-        let st = shared.lock().await;
-        // 1. The Dive is on.
-        if !st.config.enabled {
-            return Err(DIVE_OFF.into());
+        // The lease is for no window yet. Everything else goes by the windows of now.
+        if matches!(action, Action::Lease) {
+            return Self::rules(&*shared.lock().await, epoch, action);
         }
-        // 2. It may act, and nobody stopped the task.
-        if !st.may_act(epoch) {
-            return Err(STOPPED.into());
+        let asked = Instant::now();
+        loop {
+            let (comp, news) = {
+                let st = shared.lock().await;
+                // An off Dive asks lume-comp for nothing, and a stopped task keeps nobody waiting.
+                may_go(&st, epoch)?;
+                (st.comp.clone(), st.windows_news)
+            };
+            let left = WINDOWS_WITHIN.saturating_sub(asked.elapsed());
+            let now = match tokio::time::timeout(left, comp.snapshot()).await {
+                Ok(Ok(now)) => now,
+                Ok(Err(err)) if classify_dive_error(&err) == DiveFailure::NoDiveProtocol => return Err(OLD_SESSION.into()),
+                Ok(Err(_)) | Err(_) => return Err(FRONT_UNREAD.into()),
+            };
+            let mut st = shared.lock().await;
+            // lume-comp said something meanwhile, and which of the two is newer is not known.
+            if st.windows_news != news {
+                continue;
+            }
+            let windows = now.windows.len();
+            update_wm_state(&mut st, now);
+            let (took, admitted) = (asked.elapsed(), Self::rules(&st, epoch, action));
+            drop(st);
+            trace::emit("windows.read", json!({ "us": took.as_micros() as u64, "windows": windows }));
+            return admitted;
         }
+    }
+
+    /// The rules, on a state that stays locked.
+    fn rules(st: &SharedState, epoch: u64, action: &Action<'_>) -> Result<Admitted, String> {
+        // 1 and 2: the Dive is on, it may act, and nobody stopped the task.
+        may_go(st, epoch)?;
         // 3. The window and its program.
-        let target = window_of(&st, action)?;
-        // 4. The focus and the field: `field_of(&st, action)?` goes here.
-        // 5. The risk of the target: `risk_of(&st, action)?` goes here.
+        let ops = window_of(st, action)?;
+        // 4. The focus and the field: `field_of(st, action)?` goes here.
+        // 5. The risk of the target: `risk_of(st, action)?` goes here.
         //
         // The state is locked from 1 to here and nothing waits, so 2 and 3 still hold for what 4
         // and 5 say. A rule that has to read the screen reads it before `admit` and hands the
         // result in with the action; it must never let go of the lock in the middle.
         // 6. It goes out: `check` is asked again right before.
-        Ok(Admitted { brake: Self { halt: Arc::clone(&st.halt), epoch }, target })
+        Ok(Admitted { brake: Self { halt: Arc::clone(&st.halt), epoch }, ops })
     }
 
     /// Call it right before the action, with nothing to wait for in between.
@@ -117,29 +156,43 @@ impl Brake {
     }
 }
 
-/// The window the input of `action` is for, or why the Dive leaves that window alone.
-fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<String>, String> {
+/// Whether a task of `epoch` may do anything at all.
+fn may_go(st: &SharedState, epoch: u64) -> Result<(), String> {
+    if !st.config.enabled {
+        return Err(DIVE_OFF.into());
+    }
+    if st.may_act(epoch) { Ok(()) } else { Err(STOPPED.into()) }
+}
+
+/// The input of `action`, with its points where its window is now, or why the Dive leaves that window alone.
+fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Vec<DiveInputOp>, String> {
+    let nothing = Ok(Vec::new());
     match action {
-        Action::Input(ops) => input_target(&st.wm_state, &st.config, ops),
+        Action::Input { ops, only } => {
+            // Before the reasons of the window that is there now, which may name its app.
+            let ops = shifted(ops, only.moved(&st.wm_state)?);
+            let target = input_target(&st.wm_state, &st.config, &ops)?;
+            if target.as_ref() == Some(&only.id) { Ok(ops) } else { Err(FRONT_CHANGED.into()) }
+        }
         Action::Window(action) | Action::Shortcut(action) if !is_allowed_window_action(action) => {
             Err("the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows".into())
         }
-        Action::Window(action) => shows_a_terminal(&st.wm_state, action).map_or(Ok(None), |why| Err(why.into())),
-        Action::Element { touch, .. } => {
+        Action::Window(action) => shows_a_terminal(&st.wm_state, action).map_or(nothing, |why| Err(why.into())),
+        Action::Element { on, touch, .. } => {
             let wm = &st.wm_state;
-            let named = wm.focused_window.as_deref().and_then(|id| wm.windows.iter().find(|w| w.id == id));
             // Without one nobody knows which window the element is of.
-            let Some(front) = named.or_else(|| wm.windows.iter().find(|w| w.focused)) else {
-                return Err(NO_FRONT.into());
-            };
+            let front = in_front(wm).ok_or(NO_FRONT)?;
+            if front.id != *on {
+                return Err(FRONT_CHANGED.into());
+            }
             if is_window_blocked(&front.app_id, &front.title, &st.config) {
                 return Err(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", front.app_id));
             }
             // An app that only takes no orders may still scroll.
             let why = hands_off(front).filter(|why| !(*touch == Touch::Reveal && may_be_shown(why)));
-            why.map_or(Ok(None), |why| Err(why.into()))
+            why.map_or(nothing, |why| Err(why.into()))
         }
-        Action::Lease | Action::Shortcut(_) | Action::Open => Ok(None),
+        Action::Lease | Action::Shortcut(_) | Action::Open => nothing,
     }
 }
 

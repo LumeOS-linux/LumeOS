@@ -160,6 +160,9 @@ pub(crate) struct SharedState {
     /// The newest lease so far, and the newest that was over for good when the turn began: what is
     /// still said of that one comes late and stops nothing.
     newest_lease: u64,
+    /// How many times the windows were written down: whoever waits for them knows by it that something newer
+    /// came meanwhile.
+    pub(crate) windows_news: u64,
     lease_before_turn: u64,
     /// Wakes the overlay sweeper when an overlay with a new deadline arrives.
     overlay_wake: Arc<tokio::sync::Notify>,
@@ -219,6 +222,7 @@ impl SharedState {
             holders: 0,
             stopped_by: None,
             newest_lease: 0,
+            windows_news: 0,
             lease_before_turn: 0,
             overlay_wake: Arc::new(tokio::sync::Notify::new()),
         }
@@ -460,6 +464,7 @@ pub(crate) fn update_wm_state(st: &mut SharedState, wm: WmState) {
         .or_else(|| wm.windows.iter().find(|w| w.focused))
         .map(|w| w.title.clone());
     st.wm_state = wm;
+    st.windows_news += 1;
 }
 
 fn spawn_compositor_watcher(shared: Arc<Mutex<SharedState>>) {
@@ -1030,7 +1035,6 @@ async fn execute_window_action(shared: &Arc<Mutex<SharedState>>, action: lume_wm
     if !is_allowed_window_action(&action) {
         trace::emit("window.refused", json!({ "action": format!("{action:?}").chars().take(80).collect::<String>() }));
     }
-    refresh_windows(shared).await;
     match window_action(shared, epoch, &comp, Action::Window(&action)).await {
         Ok(()) => DaemonReply::ok(),
         Err(err) => DaemonReply::err(err),
@@ -1467,6 +1471,7 @@ pub(crate) fn shows_a_terminal(wm: &WmState, action: &lume_wm::WmAction) -> Opti
 }
 
 /// The windows as they are now, and not as the last event left them.
+#[cfg(test)]
 pub(crate) async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) {
     let comp = { shared.lock().await.comp.clone() };
     if let Ok(now) = comp.snapshot().await {
@@ -1619,7 +1624,7 @@ fn hold_shortcut(route: RouteDecision, wm: Option<&WmState>, config: &DiveConfig
 pub(crate) const FRONT_CHANGED: &str = "refused: the window in front changed after the user asked, so nothing was sent";
 /// Why a point on a window counts no more.
 const RESIZED: &str = "the window changed its size since it was looked at, so nothing was sent: look again";
-const FRONT_UNREAD: &str = "refused: the window in front could not be read, so nothing was sent";
+pub(crate) const FRONT_UNREAD: &str = "refused: the window in front could not be read, so nothing was sent";
 
 async fn start_prompt_turn(
     shared: &Arc<Mutex<SharedState>>,
@@ -2501,7 +2506,7 @@ impl Pinned {
 }
 
 /// `ops` with every point `(dx, dy)` further.
-fn shifted(ops: &[DiveInputOp], (dx, dy): (f64, f64)) -> Vec<DiveInputOp> {
+pub(crate) fn shifted(ops: &[DiveInputOp], (dx, dy): (f64, f64)) -> Vec<DiveInputOp> {
     let mut ops = ops.to_vec();
     for op in &mut ops {
         if let DiveInputOp::PointerMoveAbs { x, y } | DiveInputOp::PointerClick { x: Some(x), y: Some(y), .. } = op {
@@ -2521,16 +2526,7 @@ pub(crate) async fn dispatch_to(
 ) -> Result<&'static str, String> {
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
-    // An off or stopped Dive asks lume-comp for nothing, not even for the windows.
-    let brake = Brake::admit(shared, &Action::Lease).await?.brake;
-    refresh_windows(shared).await;
-    brake.check()?;
-    // Before the reason of the door, which may name the app that is there now.
-    let ops = shifted(ops, only.moved(&shared.lock().await.wm_state)?);
-    let target = Brake::admit(shared, &Action::Input(&ops)).await?.target;
-    if target.as_ref() != Some(&only.id) {
-        return Err(FRONT_CHANGED.into());
-    }
+    let ops = Brake::admit(shared, &Action::Input { ops, only }).await?.ops;
     let mut lease = match take_lease(shared).await {
         Ok(lease) => lease,
         Err(err) => {
@@ -3115,6 +3111,16 @@ pub(crate) mod tests {
     /// What each fake shows once it got that many inputs: the step before opened or closed something.
     static TURNS: std::sync::Mutex<Vec<(std::path::PathBuf, usize, WmState)>> = std::sync::Mutex::new(Vec::new());
 
+    /// Whose windows each fake shows when it was given none of its own: the ones its daemon knows of.
+    static SHOWS: std::sync::Mutex<Vec<(std::path::PathBuf, std::sync::Weak<Mutex<SharedState>>)>> = std::sync::Mutex::new(Vec::new());
+
+    /// How long each fake takes to answer its next `snapshot`, once for each entry.
+    static SLOW: std::sync::Mutex<Vec<(std::path::PathBuf, Duration)>> = std::sync::Mutex::new(Vec::new());
+
+    fn slow(socket: &Path, wait: Duration) {
+        SLOW.lock().unwrap().push((socket.to_path_buf(), wait));
+    }
+
     fn after_inputs(socket: &Path, count: usize, state: WmState) {
         TURNS.lock().unwrap().push((socket.to_path_buf(), count, state));
     }
@@ -3126,6 +3132,7 @@ pub(crate) mod tests {
         acquire: &'static str,
         states: Vec<Option<WmState>>,
     ) -> (std::path::PathBuf, Arc<std::sync::Mutex<Vec<Value>>>) {
+        let mirrors = states.is_empty();
         let states = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(states)));
         let dir = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
@@ -3156,8 +3163,25 @@ pub(crate) mod tests {
                             let mut states = states.lock().unwrap();
                             if states.len() > 1 { states.pop_front().flatten() } else { states.front().cloned().flatten() }
                         };
+                        let mut screen = None;
+                        if req["op"] == "snapshot" {
+                            screen = shown();
+                            if screen.is_none() && mirrors {
+                                let daemon = SHOWS.lock().unwrap().iter().rev().find(|(at, _)| *at == socket).and_then(|d| d.1.upgrade());
+                                if let Some(daemon) = daemon {
+                                    screen = Some(daemon.lock().await.wm_state.clone());
+                                }
+                            }
+                            let wait = {
+                                let mut slow = SLOW.lock().unwrap();
+                                slow.iter().position(|(at, _)| *at == socket).map(|at| slow.remove(at).1)
+                            };
+                            if let Some(wait) = wait {
+                                tokio::time::sleep(wait).await;
+                            }
+                        }
                         let reply = match req["op"].as_str() {
-                            Some("snapshot") => match shown() {
+                            Some("snapshot") => match screen {
                                 Some(state) => json!({ "ok": true, "state": state }),
                                 None => json!({ "ok": false, "error": "no answer" }),
                             },
@@ -3218,7 +3242,9 @@ pub(crate) mod tests {
             focused_window: Some("1".into()),
             ..WmState::default()
         };
-        Arc::new(Mutex::new(st))
+        let shared = Arc::new(Mutex::new(st));
+        SHOWS.lock().unwrap().push((socket.to_path_buf(), Arc::downgrade(&shared)));
+        shared
     }
 
     #[tokio::test]
@@ -3549,7 +3575,7 @@ pub(crate) mod tests {
         let (sock, seen) = fake_comp("passwords", "ok");
         let shared = acting(&sock);
         let field = crate::scene::tests::element("Senha", 0.0, 0.0, false);
-        let touch = |touch| Action::Element { element: &field, touch };
+        let touch = |touch| Action::Element { element: &field, on: "2", touch };
         // The whole batch runs in one task: its second step meets the new window.
         let (first, second) = as_task(&shared, async {
             let first = dispatch_ops(&shared, &key()).await;
@@ -3559,7 +3585,7 @@ pub(crate) mod tests {
                 st.wm_state.focused_window = Some("2".into());
             }
             let mut second = Vec::new();
-            for action in [touch(Touch::Focus), touch(Touch::Reveal), Action::Input(&key())] {
+            for action in [touch(Touch::Focus), touch(Touch::Reveal), Action::Input { ops: &key(), only: &Pinned::anywhere("2") }] {
                 second.push(Brake::admit(&shared, &action).await.unwrap_err());
             }
             (first, second)
@@ -3646,11 +3672,11 @@ pub(crate) mod tests {
         let shared = acting(&sock);
         let field = crate::scene::tests::element("Nome", 0.0, 0.0, false);
         for touch in [Touch::Focus, Touch::Reveal] {
-            assert!(Brake::admit(&shared, &Action::Element { element: &field, touch }).await.is_ok(), "{touch:?}");
+            assert!(Brake::admit(&shared, &Action::Element { element: &field, on: "1", touch }).await.is_ok(), "{touch:?}");
         }
         shared.lock().await.wm_state = WmState::default();
         for touch in [Touch::Focus, Touch::Reveal] {
-            assert!(Brake::admit(&shared, &Action::Element { element: &field, touch }).await.is_err(), "{touch:?}");
+            assert!(Brake::admit(&shared, &Action::Element { element: &field, on: "1", touch }).await.is_err(), "{touch:?}");
         }
     }
 
@@ -3824,6 +3850,104 @@ pub(crate) mod tests {
         assert!(said.contains("the window in front changed") && !said.contains("took the mouse"), "{said}");
     }
 
+    fn snapshots(seen: &std::sync::Mutex<Vec<Value>>) -> usize {
+        seen.lock().unwrap().iter().filter(|r| r["op"] == "snapshot").count()
+    }
+
+    #[tokio::test]
+    async fn who_may_not_act_asks_for_no_windows() {
+        // lume-comp would answer in an hour
+        let forever = Duration::from_secs(3600);
+        for (name, why) in [("off", DIVE_OFF), ("stopped", STOPPED)] {
+            let (sock, seen) = fake_comp(&format!("unasked-{name}"), "ok");
+            slow(&sock, forever);
+            let shared = acting(&sock);
+            let epoch = task_gen(&shared).await;
+            if name == "off" { shared.lock().await.config.enabled = false } else { shared.lock().await.halt_motion() }
+            let pin = Pinned::anywhere("1");
+            let act = in_task(epoch, dispatch_to(&shared, &key(), &pin));
+            let said = tokio::time::timeout(Duration::from_millis(500), act).await.expect("at once");
+            assert_eq!((said, snapshots(&seen)), (Err(why.to_string()), 0), "{name}");
+            // and whoever comes next finds the controls free
+            assert!(shared.lock().await.lease_gate.try_lock().is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_the_windows_are_read_holds() {
+        let (sock, seen) = fake_comp("stopped-reading", "ok");
+        slow(&sock, Duration::from_millis(150));
+        let shared = acting(&sock);
+        let epoch = task_gen(&shared).await;
+        let act = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            in_task(epoch, async move { dispatch_to(&shared, &key(), &Pinned::anywhere("1")).await })
+        });
+        while snapshots(&seen) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        shared.lock().await.halt_motion();
+        assert_eq!((act.await.unwrap(), inputs(&seen)), (Err(STOPPED.into()), 0));
+    }
+
+    #[tokio::test]
+    async fn nothing_goes_out_when_the_windows_are_not_known() {
+        for (name, states, wait) in [("refuses", vec![None], None), ("mute", vec![], Some(Duration::from_secs(3600)))] {
+            let (sock, seen) = fake_comp_showing(&format!("unread-{name}"), "ok", states);
+            if let Some(wait) = wait {
+                slow(&sock, wait);
+            }
+            let shared = acting(&sock);
+            let pin = Pinned::anywhere("1");
+            let act = dispatch_to(&shared, &key(), &pin);
+            let said = tokio::time::timeout(Duration::from_millis(1800), act).await.expect("it waits 1 s and no more");
+            assert_eq!((said, inputs(&seen)), (Err(FRONT_UNREAD.to_string()), 0), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_picture_of_the_windows_never_covers_a_newer_one() {
+        // the first answer is of before another window came in front, and arrives after the news of it
+        let states = vec![Some(alone("1", "firefox", PLACE)), Some(alone("2", "firefox", PLACE))];
+        let (sock, seen) = fake_comp_showing("older", "ok", states);
+        slow(&sock, Duration::from_millis(150));
+        let shared = acting(&sock);
+        let act = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            async move { dispatch_to(&shared, &key(), &Pinned::anywhere("1")).await }
+        });
+        while snapshots(&seen) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        update_wm_state(&mut *shared.lock().await, alone("2", "firefox", PLACE));
+        assert_eq!((act.await.unwrap(), inputs(&seen)), (Err(FRONT_CHANGED.into()), 0));
+        assert_eq!(snapshots(&seen), 2, "it asked again");
+    }
+
+    #[tokio::test]
+    async fn every_act_goes_by_the_windows_of_now() {
+        // the daemon still knows of a browser, and a password manager is there by now
+        let now = alone("1", "org.keepassxc.KeePassXC", PLACE);
+        let field = crate::scene::tests::element("Senha", 0.0, 0.0, false);
+        for (name, action) in [
+            ("keys", Action::Input { ops: &key(), only: &Pinned::anywhere("1") }),
+            ("focus", Action::Element { element: &field, on: "1", touch: Touch::Focus }),
+            ("reveal", Action::Element { element: &field, on: "1", touch: Touch::Reveal }),
+        ] {
+            let (sock, seen) = fake_comp_showing(&format!("act-now-{name}"), "ok", vec![Some(now.clone())]);
+            let said = Brake::admit(&acting(&sock), &action).await.unwrap_err();
+            assert!(said.contains("sensitive-app blocklist"), "{name}: {said}");
+            assert_eq!(snapshots(&seen), 1, "{name}: once is enough");
+        }
+        // the ones without a window of their own ask as well
+        let close = lume_wm::WmAction::CloseWindow { id: "1".into() };
+        for (name, action) in [("open", Action::Open), ("window", Action::Window(&close)), ("shortcut", Action::Shortcut(&close))] {
+            let (sock, seen) = fake_comp(&format!("act-asks-{name}"), "ok");
+            assert!(Brake::admit(&acting(&sock), &action).await.is_ok(), "{name}");
+            assert_eq!(snapshots(&seen), 1, "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn an_off_dive_does_nothing_whatever_the_way() {
         use lume_wm::WmAction as A;
@@ -3849,8 +3973,9 @@ pub(crate) mod tests {
         let click = [DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
         let keys = key();
         let button = crate::scene::tests::element("Excluir conta", 0.0, 0.0, false);
-        let mut actions = vec![Action::Lease, Action::Open, Action::Input(&click), Action::Input(&keys)];
-        actions.extend([Touch::Focus, Touch::Reveal].map(|touch| Action::Element { element: &button, touch }));
+        let pin = Pinned::anywhere("1");
+        let mut actions = vec![Action::Lease, Action::Open, Action::Input { ops: &click, only: &pin }, Action::Input { ops: &keys, only: &pin }];
+        actions.extend([Touch::Focus, Touch::Reveal].map(|touch| Action::Element { element: &button, on: "1", touch }));
         actions.extend(windows.iter().flat_map(|a| [Action::Window(a), Action::Shortcut(a)]));
         for action in actions {
             assert_eq!(Brake::admit(&shared, &action).await.unwrap_err(), DIVE_OFF, "{action:?}");
@@ -4018,7 +4143,7 @@ pub(crate) mod tests {
                 assert_eq!(dispatch_ops(&shared, &ops).await, Err(PRESSED_ALONE.into()), "{ops:?}");
                 let reply = execute_mcp_act_batch(&shared, "1", ops.clone(), None, Some("global".into())).await;
                 assert_eq!(reply.error.as_deref(), Some(PRESSED_ALONE));
-                let door = Brake::admit(&shared, &Action::Input(&ops)).await;
+                let door = Brake::admit(&shared, &Action::Input { ops: &ops, only: &Pinned::anywhere("1") }).await;
                 assert_eq!(door.unwrap_err(), PRESSED_ALONE);
             }
         }
@@ -4978,7 +5103,7 @@ sys.stdin.read()
         ] {
             shared.lock().await.wm_state.windows[0].pid = pid;
             for (touch, expected) in [(Touch::Focus, focus), (Touch::Reveal, reveal)] {
-                let action = Action::Element { element: &element, touch };
+                let action = Action::Element { element: &element, on: "1", touch };
                 let said = as_task(&shared, Brake::admit(&shared, &action)).await;
                 assert_eq!(said.err().as_deref(), expected, "{touch:?} of {pid}");
             }

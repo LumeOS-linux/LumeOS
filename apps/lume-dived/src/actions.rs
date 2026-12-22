@@ -26,7 +26,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, capture_screen};
-use crate::daemon::{DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, Pinned, SharedState, as_task, dispatch_to, refresh_windows, remap_point, task_gen, update_wm_state};
+use crate::daemon::{DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, Pinned, SharedState, as_task, dispatch_to, remap_point, task_gen, update_wm_state};
 use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
 use crate::scene::{Element, Scene, scene_event};
@@ -537,13 +537,6 @@ pub async fn scene_for_lookup(shared: &Arc<Mutex<SharedState>>, wm: &WmState) ->
     refresh_scene(shared, "lookup").await
 }
 
-/// The windows as they are now, when `id` is the one in front.
-async fn still_in_front(shared: &Arc<Mutex<SharedState>>, id: &str) -> Result<WmState, String> {
-    refresh_windows(shared).await;
-    let wm = shared.lock().await.wm_state.clone();
-    if focused_window(&wm).is_some_and(|w| w.id == id) { Ok(wm) } else { Err(FRONT_CHANGED.into()) }
-}
-
 fn pinned(wm: &WmState, id: &str) -> Result<Pinned, String> {
     Ok(wm.windows.iter().find(|w| w.id == id).map(Pinned::at).ok_or(FRONT_CHANGED)?)
 }
@@ -556,9 +549,9 @@ async fn aim_at_element(
     method: &str,
 ) -> Result<Aimed, String> {
     let client = { shared.lock().await.scene_client.clone() };
-    let wm = &still_in_front(shared, &scene.window_id).await?;
-    let reveal = Action::Element { element, touch: Touch::Reveal };
+    let reveal = Action::Element { element, on: &scene.window_id, touch: Touch::Reveal };
     let brake = Brake::admit(shared, &reveal).await?.brake;
+    let wm = &shared.lock().await.wm_state.clone();
     let live = client.resolve_live(scene, element, wm, Some(&brake)).await?;
     if live.hit_test == "covered" {
         let what = live.covered_by.unwrap_or_default();
@@ -838,8 +831,7 @@ async fn ensure_focus(
     let mut retried = false;
     if !focused {
         retried = true;
-        still_in_front(shared, &window.id).await?;
-        let focus = Action::Element { element, touch: Touch::Focus };
+        let focus = Action::Element { element, on: &window.id, touch: Touch::Focus };
         client.focus(element, &Brake::admit(shared, &focus).await?.brake).await;
         focused = client.wait_focused(element, FOCUS_TIMEOUT).await;
     }
