@@ -48,6 +48,35 @@ pub fn is_window_blocked(app_id: &str, title: &str, config: &DiveConfig) -> bool
 /// Why the Dive stays out of terminals, for the user.
 pub const TERMINALS_OFF: &str = "Dive does not open or use terminals: a page could trick it into running commands on your computer";
 
+/// Why the Dive leaves its own window and its settings file alone, for the user.
+pub const SETTINGS_OFF: &str = "Dive doesn't change its own settings: only you do, in its window.";
+
+/// Whether an `app_id`, an X11 class or a program name is the Dive's own window.
+pub fn is_own_window(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.contains("lume-dive") || name.contains("lumeos.dive")
+}
+
+const SETTINGS_FILE: &str = "dive.json";
+
+/// Whether a window with this title has the settings file of the Dive open: its name is there as a word,
+/// so `skydive.json` and `dive.json5` are other files.
+pub fn shows_settings_file(title: &str) -> bool {
+    let title = title.to_lowercase();
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+    title.match_indices(SETTINGS_FILE).any(|(at, name)| {
+        let dot = title[..at].strip_suffix('.').is_some_and(|before| before.ends_with(part));
+        !dot && !title[..at].ends_with(part) && !title[at + name.len()..].starts_with(part)
+    })
+}
+
+/// Whether a text to type is the way to the settings file of the Dive: its name alone, as a dialog or a
+/// new name takes it, or a path that ends in it. A sentence that speaks of it is not.
+pub fn is_settings_file(text: &str) -> bool {
+    let text = text.trim().trim_matches(['"', '\'']).to_lowercase();
+    text == SETTINGS_FILE || text.ends_with(&format!("lumeos/{SETTINGS_FILE}")) || text.ends_with(&format!("/{SETTINGS_FILE}")) && !text.contains(' ')
+}
+
 /// Why the Dive leaves a window alone when it cannot tell what is behind it, for the user.
 pub const UNKNOWN_PROGRAM: &str = "Dive cannot tell which program this window belongs to, so it does not touch it";
 
@@ -100,6 +129,24 @@ mod tests {
     use super::*;
     use crate::overlay::{OverlayColor, OverlayItem};
     use crate::protocol::{ClientRequest, DaemonEvent};
+
+    #[test]
+    fn its_settings_file_is_known_and_no_other() {
+        for title in ["dive.json", "dive.json - Lume Edit", "● Dive.JSON", "*~/.config/lumeos/dive.json", "Editing (dive.json)"] {
+            assert!(shows_settings_file(title), "{title}");
+        }
+        for title in ["skydive.json", "sky-dive.json - Lume Edit", "old.dive.json", "dive.json5", "Lume Dive", "drive.json"] {
+            assert!(!shows_settings_file(title), "{title}");
+        }
+        for text in ["dive.json", " Dive.json ", "\"dive.json\"", "~/.config/lumeos/dive.json", "file:///home/x/.config/lumeos/dive.json"] {
+            assert!(is_settings_file(text), "{text}");
+        }
+        for text in ["skydive.json", "o arquivo dive.json está quebrado", "veja a/b/dive.json", "~/.config/lumeos", "dive.json.bak"] {
+            assert!(!is_settings_file(text), "{text}");
+        }
+        assert!(is_own_window("org.lumeos.Dive") && is_own_window("lume-dived"));
+        assert!(!is_own_window("org.lumeos.Settings") && !is_own_window("Skydive") && !is_own_window("org.lumeos.Files"));
+    }
 
     #[test]
     fn blocks_sensitive_apps_case_insensitively() {

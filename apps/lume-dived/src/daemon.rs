@@ -25,7 +25,8 @@ use lume_dive_core::protocol::{
     ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus, StepEntry,
 };
 use lume_dive_core::safety::{
-    AGENTS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, is_terminal, is_window_blocked,
+    AGENTS_OFF, SETTINGS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, is_own_window, is_settings_file, is_terminal,
+    is_window_blocked, shows_settings_file,
 };
 use lume_wm::lume_comp::{
     DiveFailure, DiveLeaseClient, DiveStreamEvent, LumeCompBackend, classify_dive_error, lease_survives,
@@ -501,6 +502,7 @@ fn come_up(settings: &Path) -> (DiveConfig, Option<String>) {
     let retired = DiveConfig::retire_switch(settings);
     let config = DiveConfig::load_from(settings);
     let notice = match retired {
+        _ if config.unreadable => Some(UNREADABLE.to_string()),
         Err(err) => {
             log::warn!("lume-dived: off, and {} could not say so: {err}", settings.display());
             Some(format!("{OFF_SINCE_UPDATE} {OFF_NOT_SAVED}"))
@@ -594,6 +596,8 @@ const OFF_SINCE_UPDATE: &str = "Its safety rules changed in this update, so it c
 const OFF_NOT_SAVED: &str = "The Dive is off, but dive.json could not be written. Check its permissions.";
 const ON_NOT_SAVED: &str = "The Dive is still off: dive.json could not be written. Check its permissions.";
 const SIGN_OUT: &str = "Não consigo agir nesta sessão: a tela ainda usa a versão antiga do LumeOS. Saia da sessão e entre de novo.";
+const UNREADABLE: &str = "Its settings file (dive.json) is there and could not be read, so the Dive stays off. Nothing in it was changed.";
+const READ_AGAIN: &str = "The settings file can be read again, and its settings are back. Nothing else was changed.";
 const HIDDEN: &str = "Parei: você fechou o Dive.";
 const TURNED_OFF: &str = "Parei: o Dive foi desligado.";
 const LOOKS_ONLY: &str = "Parei: agora o Dive só olha.";
@@ -838,10 +842,29 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
     Ok(())
 }
 
+/// Tries once more to read a settings file that could not be read. The Dive is off until then, and stays
+/// off after it: what counts is the click that comes next.
+fn read_again(st: &mut SharedState) -> bool {
+    let (config, notice) = come_up(&st.settings_file);
+    if config.unreadable {
+        return false;
+    }
+    st.config = DiveConfig { enabled: false, ..config };
+    st.status.engine = st.config.engine.answering().0;
+    st.status.voice_reply = st.config.voice_reply;
+    st.status.off_notice = notice;
+    st.broadcast_status();
+    let _ = st.events_tx.send(DaemonEvent::ConfigUpdated { config: st.config.clone() });
+    true
+}
+
 /// The user turned the Dive on or off. On only with that written down: `lume-comp` reads it there,
 /// and so does the next start.
 async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply {
     let mut st = shared.lock().await;
+    if on && st.config.unreadable && !read_again(&mut st) {
+        return DaemonReply::err(UNREADABLE);
+    }
     let mut config = st.config.clone();
     config.switch(on);
     let saved = session::save_switch(&config, &st.settings_file);
@@ -856,7 +879,7 @@ async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply 
     let mode = if config.enabled_for == st.config.enabled_for { st.status.mode } else { config.default_mode };
     st.allow(mode, on);
     st.config = config.clone();
-    st.status.off_notice = None;
+    st.status.off_notice = st.config.unreadable.then(|| UNREADABLE.into());
     st.broadcast_status();
     let _ = st.events_tx.send(DaemonEvent::ConfigUpdated { config });
     let status = st.status.clone();
@@ -909,6 +932,12 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
         }
         ClientRequest::UpdateConfig { mut config } => {
             let mut st = shared.lock().await;
+            if st.config.unreadable {
+                // What the HUD sends goes by settings nobody read, and it shows them as changed.
+                let why = if read_again(&mut st) { READ_AGAIN } else { UNREADABLE };
+                let _ = st.events_tx.send(DaemonEvent::ConfigUpdated { config: st.config.clone() });
+                return DaemonReply::err(why);
+            }
             config.keep_switch_of(&st.config);
             let worker_changed = st.config.claude_model != config.claude_model || st.config.claude_bin != config.claude_bin;
             if st.config.engine != config.engine {
@@ -1588,6 +1617,9 @@ pub(crate) fn hands_off(w: &lume_wm::WmWindow) -> Option<&'static str> {
     } else if why == Some(UNKNOWN_PROGRAM) {
         // Before the next ones, which still let the Dive scroll and focus.
         why
+    } else if names.iter().any(|n| is_own_window(n)) || shows_settings_file(&w.title) {
+        // Only the user turns the Dive on.
+        Some(SETTINGS_OFF)
     } else if names.iter().any(|n| commands_agents(n)) {
         Some(AGENTS_OFF)
     } else {
@@ -1597,7 +1629,7 @@ pub(crate) fn hands_off(w: &lume_wm::WmWindow) -> Option<&'static str> {
 
 /// Whether a window that [`hands_off`] keeps from clicks and keys may still be focused and scrolled.
 pub(crate) fn may_be_shown(why: &str) -> bool {
-    why == AGENTS_OFF || why == SHOWN_ONLY
+    [AGENTS_OFF, SETTINGS_OFF, SHOWN_ONLY].contains(&why)
 }
 
 /// The window of an app the user asked for by name, by its `app_id` or title. Never one that may be
@@ -2744,6 +2776,10 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
         }
         target = target.or(Some(win));
     }
+    // Whatever the window is: a dialog or a new name would take it.
+    if ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { text } if is_settings_file(text))) {
+        return Err(SETTINGS_OFF.into());
+    }
     Ok(target.map(|w| w.id.clone()))
 }
 
@@ -3511,6 +3547,43 @@ pub(crate) mod tests {
         panic!("on, the model hears the prompt");
     }
 
+    /// The shortcuts start the daemon (`lume-dive toggle`, `show`, `open`, `voice`): that turns nothing on.
+    #[tokio::test]
+    async fn a_shortcut_shows_an_off_dive_and_only_the_click_turns_it_on() {
+        let off = json!({ "enabled": false }).to_string();
+        for (name, text) in [("off", Some(off.as_str())), ("absent", None), ("broken", Some(r#"{"enabled": true, "enabled_for": 1"#))] {
+            let (_, file) = started_with(&format!("shortcut-{name}"), "{}");
+            match text {
+                Some(text) => fs::write(&file, text).unwrap(),
+                None => fs::remove_file(&file).unwrap(),
+            }
+            let (sock, seen) = fake_comp(&format!("shortcut-{name}"), "ok");
+            let (cli, heard) = listening(&format!("shortcut-{name}"), r#"echo '{"type":"result","result":"ok"}'"#);
+            let shared = restarted(&file);
+            {
+                let mut st = shared.lock().await;
+                st.config.claude_bin = Some(cli.bin.clone());
+                st.comp = LumeCompBackend::with_socket(&sock);
+            }
+            spawn_compositor_watcher(Arc::clone(&shared));
+            wake(&shared).await;
+            for shortcut in [ClientRequest::HudToggle, ClientRequest::HudShow, ClientRequest::HudSettings] {
+                assert!(dispatch_request(shortcut, &shared).await.ok);
+            }
+            assert_eq!(dispatch_request(ClientRequest::VoiceToggle, &shared).await.error.as_deref(), Some(switch::OFF));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            {
+                let st = shared.lock().await;
+                assert!(!st.config.enabled && st.hud_visible && !st.status.voice_listening, "{name}");
+            }
+            assert_eq!((cli.count(), heard.exists()), (0, false), "{name}: no model");
+            assert_eq!(seen.lock().unwrap().len(), 0, "{name}: nothing is read of the screen");
+            assert_eq!(fs::read_to_string(&file).ok().as_deref(), text, "{name}");
+            let reply = dispatch_request(ClientRequest::SetControl { on: true }, &shared).await;
+            assert_eq!((reply.ok, shared.lock().await.config.enabled), (name != "broken", name != "broken"), "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn the_voice_does_not_start_either_and_what_it_would_say_is_not_sent() {
         let (sock, _) = fake_comp("dark-voice", "ok");
@@ -3619,6 +3692,74 @@ pub(crate) mod tests {
         shared.lock().await.config.enabled = true;
         assert_eq!(dispatch_request(ClientRequest::SetControl { on: false }, &shared).await.error.as_deref(), Some(OFF_NOT_SAVED));
         assert!(!shared.lock().await.config.enabled);
+    }
+
+    #[tokio::test]
+    async fn a_settings_file_that_cannot_be_read_keeps_the_dive_off_and_is_left_as_it_is() {
+        let (_, file) = started_with("unreadable", "{}");
+        let broken = r#"{"enabled": true, "enabled_for": 1, "blocked_app_ids": ["meu-banco"], "voice_language": "en""#;
+        fs::write(&file, broken).unwrap();
+        let shared = restarted(&file);
+        assert!(!shared.lock().await.config.enabled);
+        assert_eq!(shared.lock().await.status.off_notice.as_deref(), Some(UNREADABLE), "the user reads why");
+        let mut events = shared.lock().await.events_tx.subscribe();
+        let other = DiveConfig { voice_language: "auto".into(), ..DiveConfig::default() };
+        for request in [ClientRequest::SetControl { on: true }, ClientRequest::UpdateConfig { config: other.clone() }] {
+            assert_eq!(dispatch_request(request, &shared).await.error.as_deref(), Some(UNREADABLE));
+        }
+        assert!(
+            all_of(&mut events).iter().any(|e| matches!(e, DaemonEvent::ConfigUpdated { config } if config.voice_language != "auto")),
+            "the HUD goes back to what counts"
+        );
+        for request in [
+            ClientRequest::SetControl { on: false },
+            ClientRequest::SetMode { mode: DiveMode::Act },
+            ClientRequest::SetEngine { engine: DiveEngine::Claude },
+            ClientRequest::SetVoiceReply { enabled: false },
+        ] {
+            dispatch_request(request, &shared).await;
+        }
+        assert!(!shared.lock().await.config.enabled);
+        assert_eq!(shared.lock().await.status.off_notice.as_deref(), Some(UNREADABLE));
+        assert_eq!(fs::read_to_string(&file).unwrap(), broken);
+        // once it can be read, a setting of the HUD does not go over what is there
+        fs::write(&file, format!("{broken}}}")).unwrap();
+        assert_eq!(dispatch_request(ClientRequest::UpdateConfig { config: other }, &shared).await.error.as_deref(), Some(READ_AGAIN));
+        assert_eq!(shared.lock().await.config.voice_language, "en");
+        assert!(!shared.lock().await.config.enabled, "on is for the click");
+        assert!(dispatch_request(ClientRequest::SetControl { on: true }, &shared).await.ok);
+        assert!(shared.lock().await.config.enabled);
+        assert_eq!(saved(&file)["blocked_app_ids"], json!(["meu-banco"]));
+        // broken while the Dive is on: it goes on with what it read, and nothing is written over it
+        fs::write(&file, broken).unwrap();
+        let config = shared.lock().await.config.clone();
+        dispatch_request(ClientRequest::UpdateConfig { config }, &shared).await;
+        assert_eq!(fs::read_to_string(&file).unwrap(), broken);
+    }
+
+    #[tokio::test]
+    async fn the_dive_cannot_reach_its_own_switch_through_the_screen() {
+        let (sock, seen) = fake_comp("own-switch", "ok");
+        let shared = acting(&sock);
+        let types = |text: &str| vec![DiveInputOp::TypeText { text: text.into() }];
+        for (app, title) in [("org.lumeos.Dive", "Lume Dive"), ("org.lumeos.Edit", "dive.json - Lume Edit"), ("firefox", "dive.json")] {
+            {
+                let mut st = shared.lock().await;
+                let front = st.wm_state.windows.iter_mut().find(|w| w.focused).unwrap();
+                (front.app_id, front.title) = (app.into(), title.into());
+            }
+            for ops in [types("true"), key(), vec![DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: lume_wm::DiveMouseButton::Left, count: 1 }]] {
+                assert_eq!(dispatch_ops(&shared, &ops).await, Err(SETTINGS_OFF.into()), "{app} {title}");
+            }
+        }
+        {
+            let mut st = shared.lock().await;
+            let front = st.wm_state.windows.iter_mut().find(|w| w.focused).unwrap();
+            (front.app_id, front.title) = ("firefox".into(), "Lume Dive - busca".into());
+        }
+        assert_eq!(dispatch_ops(&shared, &types("~/.config/lumeos/dive.json")).await, Err(SETTINGS_OFF.into()));
+        assert_eq!(inputs(&seen), 0);
+        assert_eq!(dispatch_ops(&shared, &types("o que é o dive.json?")).await, Ok("lume-comp"), "to speak of it is fine");
     }
 
     #[tokio::test]
