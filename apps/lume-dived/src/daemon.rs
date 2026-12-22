@@ -14,7 +14,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use lume_dive_core::config::{
@@ -38,7 +38,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
 use crate::actions::{
-    Actor, MAX_STEPS, Report, Step, Target, TurnGuard, after_opening, parse_step, private_tab, refresh_scene, run_steps,
+    Actor, Aim, Began, MAX_STEPS, Report, Saw, Step, Target, TurnGuard, after_opening, parse_step, private_tab, refresh_scene, run_steps,
     scene_for_lookup, scene_now, shortcut,
 };
 use crate::aim::VisionAimer;
@@ -142,9 +142,13 @@ pub(crate) struct SharedState {
     pub(crate) turn_guard: TurnGuard,
     /// What became of every action of the turn, for its last word and for the next model.
     pub(crate) proof: Proof,
-    /// How many times something went out: input, a window action, an app. It goes up before the send
-    /// and down again only when nothing of it can have arrived.
-    pub(crate) sent: u64,
+    /// How many times something may have gone out: input, a window action, an app. It only goes up, so
+    /// two requests at once can make a failure look worse than it was, and never better. Accessibility
+    /// is not counted while it only scrolls and gives the focus. If it ever acts, which the test of
+    /// `brake.rs` that bans "DoAction" stops today, it has to be counted here too.
+    sent: Arc<AtomicU64>,
+    /// What ran in this turn and may not run again, for every model of it.
+    spent: Vec<Once>,
     pub(crate) agent_guard: TurnGuard,
     agent_guard_at: Instant,
     /// The screen before the last action of the voice model, and when that was.
@@ -213,7 +217,8 @@ impl SharedState {
             marks: Marks::default(),
             turn_guard: TurnGuard::default(),
             proof: Proof::default(),
-            sent: 0,
+            sent: Arc::default(),
+            spent: Vec::new(),
             agent_guard: TurnGuard::for_agent(),
             agent_guard_at: Instant::now(),
             before_action: None,
@@ -338,6 +343,15 @@ impl SharedState {
     /// What Dive may do now: what the HUD says, or less when the turn asked for less.
     pub(crate) fn mode(&self) -> DiveMode {
         if self.only_looks.is_some() { DiveMode::Guide } else { self.status.mode }
+    }
+
+    /// Something may have gone out from here on.
+    pub(crate) fn went_out(&self) {
+        self.sent.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Acquire)
     }
 
     /// Whether a task started under `epoch` may still act: nothing stopped it and the mode is Act.
@@ -1019,6 +1033,12 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
 }
 
 async fn execute_window_action(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmAction) -> DaemonReply {
+    refresh_windows(shared).await;
+    act_on_window(shared, action).await
+}
+
+/// The caller has just refreshed the windows.
+async fn act_on_window(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmAction) -> DaemonReply {
     let epoch = task_gen(shared).await;
     let comp = {
         let st = shared.lock().await;
@@ -1034,7 +1054,6 @@ async fn execute_window_action(shared: &Arc<Mutex<SharedState>>, action: lume_wm
     if !is_allowed_window_action(&action) {
         trace::emit("window.refused", json!({ "action": format!("{action:?}").chars().take(80).collect::<String>() }));
     }
-    refresh_windows(shared).await;
     match window_action(shared, epoch, &comp, Action::Window(&action)).await {
         Ok(()) => DaemonReply::ok(),
         Err(err) => DaemonReply::err(err),
@@ -1052,7 +1071,7 @@ async fn window_action(
     match action {
         Action::Window(action) | Action::Shortcut(action) => {
             admitted.brake.check()?;
-            shared.lock().await.sent += 1;
+            shared.lock().await.went_out();
             admitted.brake.window(comp, action.clone()).await
         }
         _ => Err("not a window action".into()),
@@ -1130,10 +1149,10 @@ async fn execute_mcp_open(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
-    shared.lock().await.sent += 1;
+    // It either started or did not, with nothing to wait for in between.
     let started = brake.start(&mut cmd);
-    if started.is_err() {
-        shared.lock().await.sent -= 1;
+    if started.is_ok() {
+        shared.lock().await.went_out();
     }
     match started {
         Ok(_child) => {
@@ -1578,6 +1597,7 @@ async fn start_prompt_turn(
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
         st.proof = Proof::default();
+        st.spent.clear();
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
@@ -1830,7 +1850,7 @@ async fn start_prompt_turn(
             .await;
             if let Some(climb) = climb {
                 // Nobody takes it further yet: the request ends with what was done and what was not.
-                trace::emit("turn.climb", json!({ "story": climb.story, "why": climb.why }));
+                trace::emit("turn.climb", json!({ "why": climb.why }));
                 let mut st = shared_clone.lock().await;
                 let told = if still_on(&st, turn, epoch, &cancel_rx) { climb.told } else { not_done(STOPPED, None) };
                 end_turn(&mut st, turn, false, &told);
@@ -2212,101 +2232,26 @@ fn model_failure(error: &str) -> String {
 const MAX_RETRIES: usize = 3;
 const MAX_RETRIES_IN_A_ROW: usize = 2;
 const MAX_LOOKS: usize = 5;
-const READ_BACK_LIMIT: Duration = Duration::from_millis(300);
 /// How long a window may take to show what was asked of it.
 const WINDOW_PATIENCE: Duration = Duration::from_millis(400);
+/// The same for the window of an app that was started, which takes longer. Without it the steps for
+/// that app would land on the window of before.
+const APP_PATIENCE: Duration = Duration::from_millis(2500);
 const TOO_MANY_LOOKS: &str = "o pedido precisava de mais passos do que o Dive dá de uma vez";
 const NO_SUCH_WINDOW: &str = "no window has the id ";
 const NOT_IN_FRONT: &str = "the window did not come to the front, so no step ran";
 const REPEATED: &str = "a step of this plan already ran for this request, so nothing of the plan ran";
-const CHECK_BEFORE_ENTER: &str = "the text was typed but not read back, so Enter was not pressed";
+pub(crate) const CHECK_BEFORE_ENTER: &str = "the text was typed but not read back, so Enter was not pressed";
+const UNREAD: &str = ", mas não consegui conferir o que ficou no campo";
 
-/// Whether the model may look again and plan around this failure. The list is of what may be tried
-/// again: a refusal, a stop, a window that changed and anything unknown end the request. What is on
-/// the screen can be part of an error, so only its beginning and its end count, never a word inside.
-fn may_retry(error: &str) -> bool {
-    const BEGINNINGS: &[&str] = &[
-        "ops must have 1 to ",
-        "click needs ",
-        "hover needs ",
-        "scroll needs ",
-        "scroll cannot go ",
-        "type_text needs ",
-        "key needs ",
-        "key_combo needs ",
-        "unknown step type ",
-        "step has no target",
-        // Nothing was pressed or typed, and the ban stays: what is left is to click like a person.
-        // A shortcut that closes or erases is another refusal, and that one is final.
-        "keyboard shortcuts are off ",
-        "the address bar only takes ",
-        "already done: ",
-        "NOT done: ",
-        "the target window was closed",
-        "window geometry changed",
-        "element no longer exists",
-        "element vanished while scrolling",
-        "element has no on-screen area",
-        "element is outside the visible window",
-        "lume-comp input batch rejected: unknown keysym '",
-        // Turned down before anything was typed or pressed: another step may do it by the rules.
-        "no text field has the keyboard, so ",
-        "refused: no text field has the keyboard, so this key ",
-        "refused: a click or a key before it in the same batch may move the keyboard",
-        "the window did not say in time which field has the keyboard",
-        "what is typed here cannot be read back",
-        "a line break here is an Enter",
-        "refused: no known element is at that point",
-        "refused: the target changed or went away since the screen was read",
-        // The text is out and Enter is not: it is never typed again.
-        CHECK_BEFORE_ENTER,
-    ];
-    if BEGINNINGS.iter().any(|b| error.starts_with(b)) {
-        return true;
-    }
-    // `element 12 is not in the current list`, `element 12 is "A", not "B"...`
-    if let Some(rest) = error.strip_prefix("element ") {
-        return rest.starts_with(|c: char| c.is_ascii_digit()) && rest.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(" is ");
-    }
-    error.starts_with('"')
-        && !error.contains("\" lost the keyboard while the text was typed")
-        && (error.contains("\" is covered by \"")
-            || error.ends_with("\" is not visible on this window")
-            || error.ends_with("\" did not receive keyboard focus")
-            || not_as_typed(error))
-}
-
-/// The field was read back and holds something else.
-fn not_as_typed(error: &str) -> bool {
-    error.starts_with('"') && error.contains("\" does not show the requested text (") && error.ends_with("Enter was not pressed")
-}
-
-/// How typed text ended up, as far as anyone looked. The compositor saying it sent the letters is
-/// not that: an app can drop the ones its keyboard layout does not have.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Typed {
-    AsAsked,
-    Different,
-    Unread,
-}
-
-fn compare_typed(shown: &str, wanted: &str) -> Typed {
+/// Whether the title of a window shows the text that was searched for.
+fn shows(title: &str, wanted: &str) -> bool {
     let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    if flat(shown).contains(&flat(wanted)) {
-        return Typed::AsAsked;
-    }
-    // A mask changes what is between the letters and digits. An emoji is neither, so it must be there.
-    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
-    let maskable = wanted.chars().all(|c| c.is_alphanumeric() || c.is_ascii());
-    if maskable && !plain(wanted).is_empty() && plain(shown).contains(&plain(wanted)) {
-        Typed::AsAsked
-    } else {
-        Typed::Different
-    }
+    flat(title).contains(&flat(wanted))
 }
 
 /// A finished step in the user's words, from the line `run_steps` wrote about it.
-fn told(line: &str, typed: Typed, prompt: &str) -> String {
+fn told(line: &str, read: bool, prompt: &str) -> String {
     let target = |name: &str| {
         let name = name.trim_matches('"');
         if name.starts_with('#') || name.starts_with('(') {
@@ -2323,11 +2268,7 @@ fn told(line: &str, typed: Typed, prompt: &str) -> String {
         format!("apontei para {}", target(name))
     } else if line.starts_with("typed the text") {
         let enter = if line.starts_with("typed the text and pressed Enter") { " e apertei Enter" } else { "" };
-        match typed {
-            Typed::AsAsked => format!("digitei o texto{enter}"),
-            Typed::Unread => format!("digitei o texto{enter}, mas não consegui conferir o que ficou no campo"),
-            Typed::Different => format!("digitei o texto{enter}, mas ele não ficou como pedido"),
-        }
+        format!("digitei o texto{enter}{}", if read { "" } else { UNREAD })
     } else if let Some(key) = line.strip_prefix("pressed ") {
         let keys: Vec<String> = key.split('+').map(|k| k.trim().to_string()).collect();
         key_words(&keys).map_or("apertei uma tecla".into(), |k| format!("apertei {k}"))
@@ -2352,9 +2293,10 @@ enum Once {
     Click { names: Vec<String>, at: Option<(f64, f64)>, area: Option<Rect>, unsure: bool },
     /// Text for a field, by its name when it is known, and whether Enter went with it.
     Text { text: String, field: Option<String>, sent: bool },
-    /// A key that presses or erases, and the text field that had the keyboard.
-    Key { key: &'static str, field: Option<String> },
-    Open(String),
+    /// A key that presses or erases, and what had the keyboard: a text field, or anything else.
+    Key { key: &'static str, field: Option<String>, on: Option<(String, Rect)> },
+    /// The program, and the address without what does not change the page.
+    Open { app: String, url: Option<String> },
     Window(String),
 }
 
@@ -2397,10 +2339,36 @@ impl Once {
                     _ if keys.join("") == " " => "space",
                     _ => return None,
                 };
-                Some(Self::Key { key, field: focused() })
+                let on = scene.elements.iter().find(|e| e.states >> 12 & 1 == 1 && !e.is_editable());
+                Some(Self::Key { key, field: focused(), on: on.map(|e| (known_as(&e.name), e.rect)) })
             }
             _ => None,
         }
+    }
+
+    /// A click where one ended up.
+    fn clicked(aim: &Aim) -> Self {
+        let mut once = Self::Click { names: Vec::new(), at: None, area: None, unsure: true };
+        once.ended_at(aim);
+        once
+    }
+
+    /// Where a click ended up, and what is there: it may have been asked for by its looks.
+    fn ended_at(&mut self, aim: &Aim) {
+        let Self::Click { names, at, area, .. } = self else { return };
+        let name = known_as(&aim.name);
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+        *at = Some(aim.point);
+        *area = area.or(aim.area);
+    }
+
+    /// An app under any of its names, and an address however it is written.
+    fn opening(open: &FastOpenSpec, config: &DiveConfig) -> Self {
+        let launch = crate::open::plan(open.app.as_deref(), open.url.as_deref(), &[], config, &command_exists);
+        let app = launch.map_or_else(|_| open.app.clone().unwrap_or_default().trim().to_lowercase(), |launch| launch.bin);
+        Self::Open { app, url: open.url.as_deref().map(same_address) }
     }
 
     /// Whether `next` would do once more what this one did.
@@ -2422,12 +2390,22 @@ impl Once {
                 };
                 a.iter().any(|name| b.contains(name)) || holds(area, there) || holds(other_area, here) || close()
             }
-            // The click left the keyboard on that button: Enter and Space press it once more.
-            (Self::Click { unsure: true, .. }, Self::Key { key: "enter" | "space", field: None }) => true,
+            // Enter and Space press the button that has the keyboard, which the click gave it. Where
+            // nobody says what has it, that is for a click in doubt only.
+            (Self::Click { names, area, at, unsure }, Self::Key { key: "enter" | "space", field: None, on }) => match on {
+                Some((name, spot)) => names.contains(name) || at.is_some_and(|(x, y)| spot.contains(x, y)) || area.is_some_and(|a| spot.contains(a.center().0, a.center().1)),
+                None => *unsure,
+            },
             (Self::Text { text: a, field: here, .. }, Self::Text { text: b, field: there, .. }) => a == b && same_field(here, there),
             // Enter went with the text already.
-            (Self::Text { field: here, sent: true, .. }, Self::Key { key: "enter", field: there }) => same_field(here, there),
-            (Self::Key { key: a, field: here }, Self::Key { key: b, field: there }) => a == b && same_field(here, there),
+            (Self::Text { field: here, sent: true, .. }, Self::Key { key: "enter", field: there, .. }) => same_field(here, there),
+            (Self::Key { key: a, field: here, .. }, Self::Key { key: b, field: there, .. }) => a == b && same_field(here, there),
+            // The same address in whatever browser, or the same app.
+            (Self::Open { app: a, url: here }, Self::Open { app: b, url: there }) => match (here, there) {
+                (Some(here), Some(there)) => here == there,
+                (None, None) => a == b,
+                _ => false,
+            },
             _ => self == next,
         }
     }
@@ -2435,6 +2413,30 @@ impl Once {
 
 fn known_as(name: &str) -> String {
     name.trim().to_lowercase()
+}
+
+/// An address without what leads to the same page: how it is reached, "www." and the last slash. Only
+/// the host is the same in capitals.
+fn same_address(url: &str) -> String {
+    let url = url.trim();
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let (host, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let host = host.to_lowercase();
+    format!("{}{}", host.strip_prefix("www.").unwrap_or(&host), path.trim_end_matches('/'))
+}
+
+/// Whether another page or window is in front, whose "Next" is another button. A title that only
+/// counts something else is the same page: "(1) WhatsApp".
+fn is_elsewhere(before: &Scene, after: &Scene) -> bool {
+    let page = |title: &str| {
+        let counts = |word: &&str| {
+            let inside = word.trim_matches(['(', ')', '[', ']']);
+            !(inside.len() < word.len() && inside.chars().any(|c| c.is_ascii_digit()) && inside.chars().all(|c| c.is_ascii_digit() || "+.,".contains(c))
+                || ["•", "*", "●"].contains(word))
+        };
+        title.split_whitespace().filter(counts).collect::<Vec<_>>().join(" ").to_lowercase()
+    };
+    before.window_id != after.window_id || page(&before.title) != page(&after.title)
 }
 
 /// What the screen says about a batch.
@@ -2508,9 +2510,6 @@ struct TurnLog {
     left: Vec<String>,
     /// The same for the model, in its own terms.
     done_raw: Vec<String>,
-    /// All that ran: none of it runs again for this request. The clicks are forgotten when another
-    /// page or window came up, whose "Next" is another button.
-    spent: Vec<Once>,
     /// What a batch that broke off left undone, while nothing else is in doubt. Once all of it ran
     /// and showed, there is nothing left to ask the model about.
     owed: Vec<Once>,
@@ -2530,14 +2529,6 @@ struct TurnLog {
 }
 
 impl TurnLog {
-    /// Remembers what ran, so that it does not run again.
-    fn keep(&mut self, ran: Vec<Once>, doubtful: bool) {
-        self.spent.extend(ran.into_iter().map(|once| match once {
-            Once::Click { names, at, area, .. } => Once::Click { names, at, area, unsure: doubtful },
-            other => other,
-        }));
-    }
-
     /// A batch broke off with these steps undone. Only what can be recognized later can be crossed
     /// off; with anything else, or an older doubt, a look at the result has to settle it.
     fn owes(&mut self, steps: Vec<Option<Once>>) {
@@ -2617,7 +2608,11 @@ impl TurnLog {
     }
 
     fn finished(&self) -> String {
-        format!("{}. {}", first_up(&self.did()), self.effect).trim_end().to_string()
+        let did = first_up(&self.did());
+        if self.effect.is_empty() && did.contains(UNREAD) {
+            return format!("{}. Não deu para conferir na tela.", did.replace(UNREAD, ""));
+        }
+        format!("{did}. {}", self.effect).trim_end().to_string()
     }
 
     fn failed(&self, why: &str) -> String {
@@ -2736,18 +2731,21 @@ async fn carry_out(
     // Everything is checked before anything runs.
     let action = match check_plan(plan, scene, prompt) {
         Ok(action) => action,
-        Err((error, _)) if error == BROKEN_PLAN || may_retry(&error) => return Err(Halted::before_anything(error, plan)),
+        Err((error, _)) if error == BROKEN_PLAN || proof::fate_of_failure(&error, false) == Fate::Nothing => return Err(Halted::before_anything(error, plan)),
         Err((error, what)) => {
             log.left = vec![what];
             return Err(Halted::End(error));
         }
     };
     let steps: Vec<Step> = plan.ops.iter().filter_map(|raw| parse_step(raw).ok()).collect();
-    let capture = { shared.lock().await.last_capture };
-    let open_key = plan.open.as_ref().map(|o| Once::Open(format!("{:?} {:?}", o.app, o.url).to_lowercase()));
+    let (capture, spent, config) = {
+        let st = shared.lock().await;
+        (st.last_capture, st.spent.clone(), st.config.clone())
+    };
+    let open_key = plan.open.as_ref().map(|open| Once::opening(open, &config));
     let window_key = action.as_ref().filter(|a| !matches!(a, lume_wm::WmAction::FocusWindow { .. })).map(|a| Once::Window(format!("{a:?}")));
     let step_keys: Vec<Option<Once>> = steps.iter().map(|s| Once::of(s, scene, capture.as_ref())).collect();
-    let again = |key: &Once| log.spent.iter().any(|old| old.is_again(key));
+    let again = |key: &Once| spent.iter().any(|old| old.is_again(key));
     if open_key.iter().chain(&window_key).chain(step_keys.iter().flatten()).any(again) {
         return Err(Halted::before_anything(REPEATED, plan));
     }
@@ -2755,36 +2753,50 @@ async fn carry_out(
     let mut ran: Vec<Once> = Vec::new();
     let mut effect = Effect::Seen(String::new());
     let mut changed = None;
+    let mut after: Option<Arc<Scene>> = None;
     if let Some(open) = &plan.open {
         let what = open_words(open, prompt);
+        let rest = || steps.iter().map(|s| step_words(s, scene, prompt));
+        let before = { shared.lock().await.wm_state.clone() };
         let (act, sent) = begin_act(shared, Kind::Open, what.clone()).await;
+        aim_act(shared, act, open_target(open)).await;
         let opened = execute_mcp_open(shared, open.url.clone(), open.app.clone(), open.args.clone()).await;
-        let fate = match &opened.error {
-            Some(err) => proof::fate_of_failure(err, shared.lock().await.sent != sent),
-            // A window has to come up, and it may take seconds: that is for the next look.
-            None => Fate::Ran,
-        };
-        end_act(shared, act, fate, opened.error.as_deref()).await;
         if let Some(err) = opened.error {
-            log.left = [what].into_iter().chain(steps.iter().map(|s| step_words(s, scene, prompt))).collect();
-            return Err(Halted::End(err));
+            let fate = proof::fate_of_failure(&err, shared.lock().await.sent() != sent);
+            end_act(shared, act, fate, Some(&err)).await;
+            log.left = [what].into_iter().chain(rest()).collect();
+            return Err(if fate == Fate::Nothing { Halted::before_anything(err, plan) } else { Halted::End(err) });
         }
-        log.done.push(format!("mandei {what}"));
-        log.done_raw.push("open: started".into());
         ran.extend(open_key);
+        let came = came_up(shared, &before).await;
+        end_act(shared, act, if came { Fate::Seen } else { Fate::Ran }, None).await;
+        if came {
+            log.done.push(what.replacen("abrir", "abri", 1));
+            log.done_raw.push("open: its window is in front".into());
+        } else {
+            log.done.push(format!("mandei {what}, mas não vi a janela"));
+            log.done_raw.push("open: started, but no window of it came up yet".into());
+            effect = Effect::Unseen;
+            if !steps.is_empty() {
+                // They were meant for that app, not for the window in front now.
+                spend(shared, ran, true).await;
+                log.left = rest().collect();
+                return Err(Halted::before_anything(NOT_IN_FRONT, plan));
+            }
+        }
     }
     if let Some(action) = action {
         refresh_windows(shared).await;
         let before = { shared.lock().await.wm_state.clone() };
         if let Some(id) = window_of(&action).filter(|id| !before.windows.iter().any(|w| w.id == **id)) {
-            log.spent.append(&mut ran);
+            spend(shared, ran, true).await;
             log.left = [window_words(&action).to_string()].into_iter().chain(steps.iter().map(|s| step_words(s, scene, prompt))).collect();
             return Err(Halted::before_anything(format!("{NO_SUCH_WINDOW}{id:?}: choose one from WINDOWS"), plan));
         }
         let (act, sent) = begin_act(shared, Kind::Window, window_words(&action).into()).await;
-        let answer = execute_window_action(shared, action.clone()).await;
+        let answer = act_on_window(shared, action.clone()).await;
         if let Some(err) = answer.error {
-            let fate = proof::fate_of_failure(&err, shared.lock().await.sent != sent);
+            let fate = proof::fate_of_failure(&err, shared.lock().await.sent() != sent);
             end_act(shared, act, fate, Some(&err)).await;
             log.left = [window_words(&action).to_string()].into_iter().chain(steps.iter().map(|s| step_words(s, scene, prompt))).collect();
             return Err(Halted::End(err));
@@ -2803,7 +2815,7 @@ async fn carry_out(
             effect = Effect::Unseen;
             if !steps.is_empty() && matches!(action, lume_wm::WmAction::FocusWindow { .. } | lume_wm::WmAction::RestoreWindow { .. }) {
                 // The steps were meant for that window, not for the one in front now.
-                log.spent.append(&mut ran);
+                spend(shared, ran, true).await;
                 log.left = steps.iter().map(|s| step_words(s, scene, prompt)).collect();
                 return Err(Halted::before_anything(NOT_IN_FRONT, plan));
             }
@@ -2815,77 +2827,57 @@ async fn carry_out(
         let (act, _) = begin_act(shared, words[0].0, words[0].1.clone()).await;
         let report = run_plan_steps(shared, &plan.ops).await;
         let count = steps_behind(report.done.len(), &steps);
-        let typed = read_back(shared, &steps[..count], scene, &report).await;
-        let mut lines = typed.iter();
-        for line in &report.done {
-            let how = if line.starts_with("typed ") { lines.next().copied().unwrap_or(Typed::Unread) } else { Typed::Unread };
-            log.done.push(told(line, how, prompt));
+        for (i, line) in report.done.iter().enumerate() {
+            let read = is_read(&steps[steps_behind(i, &steps)], report.saw.get(i), scene, report.scene.as_deref());
+            log.done.push(told(line, read, prompt));
             log.done_raw.push(line.clone());
         }
         let owed: Vec<Option<Once>> = step_keys[count..].to_vec();
-        let mut pressed: Vec<Once> = step_keys.into_iter().take(count).flatten().collect();
-        // What was found by its looks: the line of the step has its name, and the cursor its place.
-        let mut clicks = report.done.iter().filter_map(|l| l.strip_prefix("clicked ")).map(|n| known_as(n.trim_matches('"')));
-        let mut last_click = None;
-        for (i, step) in steps[..count].iter().enumerate() {
-            let Step::Click { at, .. } = step else { continue };
-            let Some(name) = clicks.next() else { break };
-            last_click = Some(i);
-            if element_of(at, scene).is_none() && !name.starts_with(['#', '(']) {
-                let wanted = at.text.as_deref().map(known_as);
-                let found = pressed.iter_mut().find_map(|once| match once {
-                    Once::Click { names, .. } if wanted.as_ref().is_some_and(|w| names.contains(w)) && !names.contains(&name) => Some(names),
-                    _ => None,
-                });
-                if let Some(names) = found {
-                    names.push(name);
-                }
+        // Where each click ended up says more than how it was asked for.
+        let mut step_keys = step_keys;
+        for (i, saw) in report.saw.iter().enumerate() {
+            let at = steps_behind(i, &steps);
+            if let (Some(Some(once)), Some(aim)) = (step_keys.get_mut(at), &saw.aim) {
+                once.ended_at(aim);
             }
         }
-        // Later steps with a target move the cursor away from the last click.
-        let still_there = last_click.is_some_and(|i| steps[i + 1..count].iter().all(|s| matches!(s, Step::Keys { .. })));
-        if still_there && let Some(Once::Click { at: at @ None, .. }) = pressed.iter_mut().rfind(|o| matches!(o, Once::Click { .. })) {
-            let (x, y) = shared.lock().await.agent_cursor_pos;
-            *at = Some((f64::from(x), f64::from(y)));
-        }
+        let mut pressed: Vec<Once> = step_keys.into_iter().take(count).flatten().collect();
         ran.append(&mut pressed);
         changed.clone_from(&report.changed);
-        if let Some(error) = report.error {
-            // Letters went into a field that keeps what it had: typing them again would double them.
-            let out = error.starts_with(CHECK_BEFORE_ENTER);
-            if (not_as_typed(&error) || out) && let Some(Step::Type { text, at, .. }) = steps.get(count) {
-                let field = element_of(at, scene);
-                let replaced = field.is_some_and(|e| e.states >> 26 & 1 == 1 && e.states >> 17 & 1 == 0);
-                if out || !replaced {
-                    ran.push(Once::Text { text: text.clone(), field: field.map(|e| known_as(&e.name)), sent: false });
+        if let Some(error) = report.error.clone() {
+            // What went out of the step that failed does not go out again either.
+            let saw = report.saw.last();
+            match (saw.and_then(|saw| saw.began), steps.get(count)) {
+                (Some(Began::Clicked), Some(Step::Type { .. })) => ran.extend(saw.and_then(|saw| saw.aim.as_ref()).map(Once::clicked)),
+                (Some(Began::Typed), Some(Step::Type { text, at, .. })) => {
+                    ran.push(Once::Text { text: text.clone(), field: element_of(at, scene).map(|e| known_as(&e.name)), sent: false });
                 }
+                _ => {}
             }
-            note_steps(shared, act, &steps, words, &report.fates, Some(&error)).await;
+            let retry = report.fates.last().copied().unwrap_or_else(|| proof::fate_of_failure(&error, false)) == Fate::Nothing;
+            note_steps(shared, act, &steps, scene, words, &report, Some(&error)).await;
             log.cross_off(&ran);
-            log.keep(ran, true);
+            spend(shared, ran, true).await;
             log.left = steps[count..].iter().map(|s| step_words(s, scene, prompt)).collect();
-            if !may_retry(&error) {
+            if !retry {
                 return Err(Halted::End(error));
             }
             log.owes(owed);
             return Err(Halted::Retry { error, left: plan.ops[count..].to_vec(), changed });
         }
         let on_screen = effect_of(&steps, &report, scene, plan.expect.as_deref(), prompt);
-        let last_typed = match steps.last() {
-            Some(Step::Type { at, submit: false, .. }) if !element_of(at, scene).is_some_and(Element::is_password) => typed.last(),
-            _ => None,
-        };
-        if last_typed.is_some_and(|t| *t != Typed::AsAsked) {
-            effect = Effect::Unseen;
-        } else if effect != Effect::Unseen {
+        if effect != Effect::Unseen {
             effect = on_screen;
         }
-        // What was read back, ticked or expected here says more than the list of the screen.
-        let mut fates = report.fates;
-        if let Some(last) = fates.iter_mut().rfind(|fate| matches!(fate, Fate::Seen | Fate::Ran)) {
-            *last = if effect == Effect::Unseen { Fate::Ran } else { Fate::Seen };
+        // What was ticked or expected here says more than the list of the screen, and it says it of the
+        // last press, not of a scroll after it.
+        let mut report = report;
+        let presses = |i: usize| words.get(steps_behind(i, &steps)).is_some_and(|(kind, _)| kind.presses());
+        if let Some(last) = (0..report.fates.len()).rev().find(|i| presses(*i)) {
+            report.fates[last] = if effect == Effect::Unseen { Fate::Ran } else { Fate::Seen };
         }
-        note_steps(shared, act, &steps, words, &fates, None).await;
+        note_steps(shared, act, &steps, scene, words, &report, None).await;
+        after = report.scene;
     }
     let seen = effect != Effect::Unseen;
     // Something that only went away is the notice, not what was behind it.
@@ -2893,11 +2885,59 @@ async fn carry_out(
         log.cross_off(&ran);
         log.doubt = !log.owed.is_empty();
     }
-    log.keep(ran, !seen);
-    if seen && changed.as_deref().is_some_and(|c| c.starts_with("the page changed") || c.starts_with("another window")) {
-        log.spent.retain(|once| !matches!(once, Once::Click { .. }));
+    spend(shared, ran, !seen).await;
+    let other_page = changed.as_deref().is_some_and(|c| c.starts_with("the page changed") || c.starts_with("another window"));
+    if seen && other_page && after.is_some_and(|after| is_elsewhere(scene, &after)) {
+        shared.lock().await.spent.retain(|once| !matches!(once, Once::Click { .. }));
     }
     Ok(Outcome { effect, changed })
+}
+
+/// Remembers what ran, so that it does not run again in this turn, whatever model asks for it.
+async fn spend(shared: &Arc<Mutex<SharedState>>, ran: Vec<Once>, doubtful: bool) {
+    shared.lock().await.spent.extend(ran.into_iter().map(|once| match once {
+        Once::Click { names, at, area, .. } => Once::Click { names, at, area, unsure: doubtful },
+        other => other,
+    }));
+}
+
+/// Whether the app that was started shows itself: a new window, another one in front, or another page
+/// in the one that was there.
+async fn came_up(shared: &Arc<Mutex<SharedState>>, before: &WmState) -> bool {
+    let front = |wm: &WmState| {
+        let window = wm.windows.iter().find(|w| wm.focused_window.as_ref().map_or(w.focused, |id| *id == w.id));
+        window.map(|w| (w.id.clone(), w.title.clone()))
+    };
+    let deadline = Instant::now() + APP_PATIENCE;
+    loop {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        refresh_windows(shared).await;
+        let now = { shared.lock().await.wm_state.clone() };
+        if front(&now) != front(before) || now.windows.iter().any(|w| !before.windows.iter().any(|b| b.id == w.id)) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+    }
+}
+
+/// What is opened, for the next model: never more of an address than its host.
+fn open_target(open: &FastOpenSpec) -> String {
+    let host = open.url.as_deref().map(|url| {
+        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+        rest.split(['/', '?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default().to_string()
+    });
+    let of = |what: &str, name: String| format!("{what} {}", proof::of_the_page(&name));
+    [open.app.clone().map(|app| of("app", app)), host.map(|host| of("site", host))].into_iter().flatten().collect::<Vec<_>>().join(", ")
+}
+
+/// Whether the text of a step is known to be where it was meant to go. The results of a search are named
+/// after it.
+fn is_read(step: &Step, saw: Option<&Saw>, before: &Scene, after: Option<&Scene>) -> bool {
+    let Step::Type { text, submit, .. } = step else { return true };
+    saw.is_some_and(|saw| saw.read)
+        || *submit && text.trim().chars().count() > 2 && after.is_some_and(|s| s.title != before.title && shows(&s.title, text))
 }
 
 fn kind_of(step: &Step) -> Kind {
@@ -2914,7 +2954,11 @@ fn kind_of(step: &Step) -> Kind {
 /// Writes down that an action begins: its number, and how much had gone out before it.
 async fn begin_act(shared: &Arc<Mutex<SharedState>>, kind: Kind, what: String) -> (ActId, u64) {
     let mut st = shared.lock().await;
-    (st.proof.begin(kind, what), st.sent)
+    (st.proof.begin(kind, what), st.sent())
+}
+
+async fn aim_act(shared: &Arc<Mutex<SharedState>>, act: ActId, target: String) {
+    shared.lock().await.proof.aim(act, target);
 }
 
 async fn end_act(shared: &Arc<Mutex<SharedState>>, act: ActId, fate: Fate, error: Option<&str>) {
@@ -2927,58 +2971,47 @@ async fn end_act(shared: &Arc<Mutex<SharedState>>, act: ActId, fate: Fate, error
 
 /// Writes down a batch that came back, in the place of its first step, which was all that was known.
 /// Steps that ran as one have one fate, and `error` is of the last.
-async fn note_steps(shared: &Arc<Mutex<SharedState>>, act: ActId, steps: &[Step], words: Vec<(Kind, String)>, fates: &[Fate], error: Option<&str>) {
-    let mut acts: Vec<Act> = Vec::with_capacity(fates.len());
-    for (i, fate) in fates.iter().enumerate() {
-        if let Some((kind, what)) = words.get(steps_behind(i, steps)) {
-            acts.push(Act::new(*kind, what.clone(), Some(*fate)));
+async fn note_steps(shared: &Arc<Mutex<SharedState>>, act: ActId, steps: &[Step], scene: &Scene, words: Vec<(Kind, String)>, report: &Report, error: Option<&str>) {
+    let mut acts: Vec<Act> = Vec::with_capacity(report.fates.len() + 1);
+    for (i, fate) in report.fates.iter().enumerate() {
+        let at = steps_behind(i, steps);
+        let (Some((kind, what)), Some(step)) = (words.get(at), steps.get(at)) else { continue };
+        let saw = report.saw.get(i);
+        let target = step_target(step, saw.and_then(|saw| saw.aim.as_ref()), scene);
+        let mut add = |kind: Kind, what: String, fate: Fate| {
+            let mut act = Act::new(kind, what, Some(fate));
+            act.target.clone_from(&target);
+            acts.push(act);
+        };
+        match saw.and_then(|saw| saw.began) {
+            Some(Began::Clicked) if error.is_some() && i + 1 == report.fates.len() => add(Kind::Click, "clicar para digitar".into(), Fate::Ran),
+            Some(Began::Typed) => add(Kind::Type, "digitar o texto".into(), Fate::Ran),
+            _ => {}
         }
+        add(*kind, what.clone(), *fate);
     }
     if let (Some(last), Some(error)) = (acts.last_mut(), error) {
         last.why = Some(in_plain_words(error));
     }
+    if let (true, Some(error)) = (acts.is_empty(), error) {
+        // Turned down whole, before the first of them.
+        return end_act(shared, act, proof::fate_of_failure(error, false), Some(error)).await;
+    }
     shared.lock().await.proof.replace(act, acts);
 }
 
-/// What the fields hold for each finished `Type`. A field that no longer holds the text says nothing
-/// once Enter or a later step may have emptied it. Passwords are never read.
-async fn read_back(shared: &Arc<Mutex<SharedState>>, steps: &[Step], before: &Scene, report: &Report) -> Vec<Typed> {
-    let client = { shared.lock().await.scene_client.clone() };
-    let after = report.scene.as_deref();
-    let mut out = Vec::new();
-    for (i, step) in steps.iter().enumerate() {
-        let Step::Type { at, text, submit } = step else { continue };
-        let clicked = match i.checked_sub(1).map(|p| &steps[p]) {
-            Some(Step::Click { at, .. }) => element_of(at, before),
-            _ => None,
-        };
-        let field = element_of(at, before)
-            .or(clicked)
-            .filter(|e| e.is_editable())
-            .or_else(|| after.and_then(Scene::focused_field));
-        let last = i + 1 == steps.len();
-        let shown = match field {
-            // The accessibility bus itself may hang, and this is no reason to keep the user waiting.
-            Some(field) if !field.is_password() => {
-                tokio::time::timeout(READ_BACK_LIMIT, client.read_text(field)).await.ok().flatten()
-            }
-            _ => None,
-        };
-        let mut how = shown.map_or(Typed::Unread, |shown| compare_typed(&shown, text));
-        if how == Typed::Different && (*submit || !last) {
-            how = Typed::Unread;
-        }
-        // The results of a search are named after it.
-        if how == Typed::Unread
-            && *submit
-            && text.trim().chars().count() > 2
-            && after.is_some_and(|s| s.title != before.title && compare_typed(&s.title, text) == Typed::AsAsked)
-        {
-            how = Typed::AsAsked;
-        }
-        out.push(how);
+/// What a step was aimed at, for the next model: what it hit, or else what was looked for.
+fn step_target(step: &Step, aim: Option<&Aim>, scene: &Scene) -> Option<String> {
+    let (Step::Click { at, .. } | Step::Hover { at } | Step::Scroll { at, .. } | Step::Type { at, .. }) = step else { return None };
+    let found = |role: &str, name: &str, (x, y): (f64, f64)| {
+        let what = if name.is_empty() { String::new() } else { format!("{} {} ", if role.is_empty() { "item" } else { role }, proof::of_the_page(name)) };
+        format!("{what}at {x:.0},{y:.0}")
+    };
+    match (aim, element_of(at, scene)) {
+        (Some(aim), _) => Some(found(aim.role, &aim.name, aim.point)),
+        (None, Some(element)) => Some(found(element.role, &element.name, element.rect.center())),
+        (None, None) => at.text.as_deref().map(|text| format!("looked for {}", proof::of_the_page(text))),
     }
-    out
 }
 
 /// The window an action is on.
@@ -3052,7 +3085,7 @@ async fn picture_now(wm: &WmState, config: &DiveConfig) -> Result<CapturedFrame,
 /// gets compact JSON plan in ~1.9s and executes its actions.
 ///
 /// What the model says next to an action is never shown or spoken. The final answer comes from [`TurnLog`]:
-/// what ran and what the screen showed. A step that fails for a reason in [`may_retry`] goes back to
+/// what ran and what the screen showed. A step of which nothing went out ([`Fate::Nothing`]) goes back to
 /// the model with a new picture; every other failure ends the request.
 async fn run_claude_skydive_loop(
     shared: Arc<Mutex<SharedState>>,
@@ -3065,7 +3098,7 @@ async fn run_claude_skydive_loop(
     cancel_rx: watch::Receiver<bool>,
 ) -> Option<Climb> {
     let mut log = TurnLog::default();
-    // The last failure is of an action, and every try the Fast loop has for it is gone.
+    // The tries the Fast loop has for an action that failed are gone, or its looks are with more to do.
     let mut gave_up = false;
     let mut shown = false;
     let mut stopped = false;
@@ -3222,11 +3255,15 @@ async fn run_claude_skydive_loop(
             if mode == DiveMode::Act && plan.continue_loop {
                 if step_idx + 1 == MAX_LOOKS {
                     log.trouble = Some(if log.done.is_empty() { in_plain_words(OUT_OF_LOOKS) } else { TOO_MANY_LOOKS });
+                    gave_up = true;
                 }
                 tokio::time::sleep(Duration::from_millis(280)).await;
                 continue;
             }
-            let standing = shared.lock().await.proof.standing();
+            let (standing, unread_only) = {
+                let proof = &shared.lock().await.proof;
+                (proof.standing(), proof.is_only_unread())
+            };
             end = Some(match plan.done {
                 _ if log.is_blank() && !say.is_empty() => (true, say),
                 _ if log.is_blank() && !plan.guide.is_empty() => (true, ON_SCREEN.into()),
@@ -3235,6 +3272,8 @@ async fn run_claude_skydive_loop(
                 _ if log.done.is_empty() => (false, log.unconfirmed()),
                 // The Dive itself saw the last of it work.
                 Some(true) if standing == Fate::Seen && !say.is_empty() => (true, say),
+                // It went out whole, and where the app does not show it nobody can look: no error.
+                Some(true) | None if unread_only => (true, log.finished()),
                 Some(true) if standing == Fate::Seen => (true, log.finished()),
                 // Only the model saw it, in the picture. It ends here, and it is not told as done.
                 Some(true) if standing == Fate::Ran => {
@@ -3242,7 +3281,7 @@ async fn run_claude_skydive_loop(
                     (false, log.looks_done())
                 }
                 // It forgot the verdict. What was seen stands, when nothing is in doubt.
-                None if !log.doubt && log.trouble.is_none() => (true, log.finished()),
+                None if standing == Fate::Seen && !log.doubt && log.trouble.is_none() => (true, log.finished()),
                 _ => (false, log.unconfirmed()),
             });
             break;
@@ -3282,7 +3321,7 @@ async fn run_claude_skydive_loop(
                 break;
             }
             Err(Halted::Retry { error, left, changed }) => {
-                if !log.goes_on_after(&error, &left, changed.as_deref()) {
+                if !log.goes_on_after(&error, &left, changed.as_deref()) || step_idx + 1 == MAX_LOOKS {
                     gave_up = error != REPEATED && error != BROKEN_PLAN;
                     break;
                 }
@@ -3306,6 +3345,13 @@ async fn run_claude_skydive_loop(
                     }
                 } else if step_idx + 1 == MAX_LOOKS {
                     log.trouble = Some(TOO_MANY_LOOKS);
+                    gave_up = true;
+                } else if !seen {
+                    // The model wants more, and what it says later is no proof of this one.
+                    log.doubt = true;
+                }
+                if !seen {
+                    log.owed.clear();
                 }
             }
         }
@@ -3669,11 +3715,29 @@ pub(crate) async fn settle_lease(shared: &Arc<Mutex<SharedState>>, lease: HeldLe
     shared.lock().await.lose_control();
 }
 
-/// Whether a batch that failed is known to have done nothing. No answer is no such thing.
+/// A batch on its way. Unless it is taken back it counts as gone, also when whoever sent it is dropped
+/// in the middle.
+struct OnItsWay(Option<Arc<AtomicU64>>);
+
+impl OnItsWay {
+    fn never_left(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for OnItsWay {
+    fn drop(&mut self) {
+        if let Some(sent) = &self.0 {
+            sent.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Whether a batch that failed is known to have done nothing: lume-comp looks up every key of a
+/// combination before it presses the first. No answer is no such thing, and neither is a stop, which
+/// ends the wait for the answer and not what lume-comp got.
 fn nothing_arrived(ops: &[DiveInputOp], error: &str) -> bool {
-    // The task was stopped before the send, or lume-comp looks up every key of a combination before
-    // it presses the first.
-    error == STOPPED || matches!(ops, [DiveInputOp::KeyCombo { .. }]) && error.starts_with("unknown keysym '")
+    matches!(ops, [DiveInputOp::KeyCombo { .. }]) && error.starts_with("unknown keysym '")
 }
 
 pub(crate) async fn dispatch_ops(
@@ -3682,7 +3746,7 @@ pub(crate) async fn dispatch_ops(
 ) -> Result<&'static str, String> {
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
-    let target = Brake::admit(shared, &Action::Input(ops)).await?.target;
+    let crate::brake::Admitted { brake, target } = Brake::admit(shared, &Action::Input(ops)).await?;
     let mut lease = match take_lease(shared).await {
         Ok(lease) => lease,
         Err(err) => {
@@ -3698,11 +3762,18 @@ pub(crate) async fn dispatch_ops(
             return Err(format!("lume-comp refused the input: {err}"));
         }
     };
-    shared.lock().await.sent += 1;
+    let sent = Arc::clone(&shared.lock().await.sent);
+    // The last look at a stop before it goes out: from here on, one may come too late.
+    if let Err(stopped) = brake.check() {
+        settle_lease(shared, lease, &Err(io::Error::other(stopped.clone()))).await;
+        return Err(stopped);
+    }
+    let mut on_its_way = OnItsWay(Some(sent));
     let result = lease.send(ops.to_vec(), target).await;
     if result.as_ref().is_err_and(|err| nothing_arrived(ops, &err.to_string())) {
-        shared.lock().await.sent -= 1;
+        on_its_way.never_left();
     }
+    drop(on_its_way);
     settle_lease(shared, lease, &result).await;
     result.map(|()| "lume-comp").map_err(|err| match err.to_string() {
         own if own == STOPPED => own,
@@ -6164,7 +6235,7 @@ mod tests {
         let click = || DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: lume_wm::DiveMouseButton::Left, count: 1 };
         let (sock, _) = fake_comp("counts", "ok");
         let shared = acting(&sock);
-        let sent = || async { shared.lock().await.sent };
+        let sent = || async { shared.lock().await.sent() };
         // looked up before it is pressed: nothing went out
         assert!(dispatch_ops(&shared, &[bad()]).await.is_err());
         assert_eq!(sent().await, 0);
@@ -6204,7 +6275,61 @@ mod tests {
         });
         let shared = acting(&sock);
         assert!(dispatch_ops(&shared, &[bad()]).await.is_err());
-        assert_eq!(shared.lock().await.sent, 1, "no answer is not nothing");
+        assert_eq!(shared.lock().await.sent(), 1, "no answer is not nothing");
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_it_is_on_its_way_is_not_nothing() {
+        // R-VISTO B1: lume-comp has the batch, and Esc twice comes before its answer
+        let dir = std::env::temp_dir().join(format!("lume-dived-test-{}-hangs", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let sock = dir.join("lume-comp.sock");
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let got = Arc::new(tokio::sync::Notify::new());
+        let gets = Arc::clone(&got);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let gets = Arc::clone(&gets);
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if line.contains("dive_input") {
+                            gets.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        let _ = write.write_all(b"{\"ok\":true,\"lease_id\":1}\n").await;
+                    }
+                });
+            }
+        });
+        let shared = acting(&sock);
+        let steps = [json!({ "type": "click", "x": 5, "y": 5 })];
+        let step = run_steps(&shared, &steps, None, Some("global"), Actor::Voice);
+        let stop = async {
+            got.notified().await;
+            shared.lock().await.halt_motion();
+        };
+        let (report, ()) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(step, stop) }).await.unwrap();
+        assert_eq!(report.fates, [Fate::Unknown], "{:?}", report.error);
+        assert_eq!(shared.lock().await.sent(), 1);
+        // stopped before it went: nothing did
+        let (sock, seen) = fake_comp("stopped-before", "ok");
+        let shared = acting(&sock);
+        let late = as_task(&shared, async {
+            shared.lock().await.halt_motion();
+            dispatch_ops(&shared, &key()).await
+        });
+        assert_eq!(late.await, Err(STOPPED.into()));
+        assert_eq!((shared.lock().await.sent(), inputs(&seen)), (0, 0));
+        // whoever sent it is dropped in the middle, and what failed of another takes nothing back
+        let sent = Arc::new(AtomicU64::new(3));
+        drop(OnItsWay(Some(Arc::clone(&sent))));
+        let mut never = OnItsWay(Some(Arc::clone(&sent)));
+        never.never_left();
+        drop(never);
+        assert_eq!(sent.load(Ordering::Acquire), 4);
     }
 
     #[tokio::test]
@@ -6412,6 +6537,11 @@ mod tests {
             Report { error: Some(error.into()), fates: vec![proof::fate_of_failure(error, false)], ..Report::default() }
         }
 
+        /// The step that failed had sent something already.
+        fn broke_off(error: &str) -> Report {
+            Report { fates: vec![proof::fate_of_failure(error, true)], ..failed(error) }
+        }
+
         fn worked(done: &str, changed: &str, title: &str) -> Report {
             let mut scene = Scene::empty(9, None, "");
             scene.title = title.into();
@@ -6452,7 +6582,6 @@ mod tests {
                 "\"Salvar\" is covered by \"Aviso de cookies\"",
                 "\"Salvar\" is not visible on this window",
                 "\"Nome\" did not receive keyboard focus",
-                "\"Nome\" does not show the requested text (3 characters there); Enter was not pressed",
                 "the target window was closed",
                 "element no longer exists (page changed)",
                 "element 12 is \"Abrir\", not \"Salvar\". Choose again from the list",
@@ -6526,7 +6655,7 @@ mod tests {
             let lost = "\"Nome\" lost the keyboard while the text was typed, so part of it may be elsewhere; Enter was not pressed";
             for (i, (error, words)) in left.chain(listed).chain([(lost.to_string(), "perdeu o teclado")]).enumerate() {
                 let turn = run(&format!("fixed{i}"), &[CLICK, GIVES_UP], vec![failed(&error)]).await;
-                assert_eq!(turn.asked.len(), if may_retry(&error) { 2 } else { 1 }, "{error}");
+                assert_eq!(turn.asked.len(), if proof::fate_of_failure(&error, false) == Fate::Nothing { 2 } else { 1 }, "{error}");
                 assert!(!turn.ok && turn.answer.to_lowercase().contains(&words.to_lowercase()), "{error}: {}", turn.answer);
             }
         }
@@ -6544,10 +6673,13 @@ mod tests {
                 assert_eq!((turn.asked.len(), turn.inputs, turn.ok), (1, 0, false), "{error}");
             }
             // the text is there and only Enter is missing: Enter may follow, the text may not
-            let unread = format!("{CHECK_BEFORE_ENTER}. Look at it");
-            let turn = run("only-enter", &[types, enter, GIVES_UP], vec![failed(&unread)]).await;
+            let unread = || {
+                let saw = Saw { began: Some(Began::Typed), ..Saw::default() };
+                Report { saw: vec![saw], ..failed(&format!("{CHECK_BEFORE_ENTER}. Look at it")) }
+            };
+            let turn = run("only-enter", &[types, enter, GIVES_UP], vec![unread()]).await;
             assert_eq!(turn.inputs, 1);
-            let turn = run("text-again", &[types, types, GIVES_UP], vec![failed(&unread)]).await;
+            let turn = run("text-again", &[types, types, GIVES_UP], vec![unread()]).await;
             assert!(turn.inputs == 0 && turn.asked[2].contains(REPEATED), "{}", turn.answer);
         }
 
@@ -6804,11 +6936,15 @@ mod tests {
         #[tokio::test]
         async fn a_target_found_by_its_looks_is_known_again() {
             let looks = r#"{"ops":[{"type":"click","target":"a caixa dos termos"}]}"#;
-            let turn = run("looks", &[looks, looks, GIVES_UP], vec![worked("clicked \"Aceito\"", NOTHING, "")]).await;
+            let aimed = || {
+                let aim = Aim { point: (640.0, 420.0), role: "", name: "Aceito".into(), area: None };
+                Report { saw: vec![Saw { aim: Some(aim), ..Saw::default() }], ..worked("clicked \"Aceito\"", NOTHING, "") }
+            };
+            let turn = run("looks", &[looks, looks, GIVES_UP], vec![aimed()]).await;
             assert!(turn.asked[2].contains(REPEATED), "{}", turn.answer);
-            // the cursor is where that click was
+            // where that click was, also when something else moved the cursor after it
             let point = r#"{"ops":[{"type":"click","x":640,"y":420}]}"#;
-            let turn = run("looks-point", &[looks, point, GIVES_UP], vec![worked("clicked \"Aceito\"", NOTHING, "")]).await;
+            let turn = run("looks-point", &[looks, point, GIVES_UP], vec![aimed()]).await;
             assert!(turn.asked[2].contains(REPEATED), "{}", turn.answer);
             assert_eq!(turn.inputs, 0);
         }
@@ -6854,9 +6990,17 @@ mod tests {
         #[tokio::test]
         async fn sent_text_is_not_checked_text() {
             let types = r#"{"say":"Escrevendo.","ops":[{"type":"type_text","text":"olá 🙂"}]}"#;
-            let turn = run("typed", &[types, r#"{"say":"Escrevi."}"#], vec![]).await;
-            assert_eq!(turn.asked.len(), 2);
-            assert!(!turn.ok && turn.answer.contains("digitei o texto, mas não consegui conferir"), "{}", turn.answer);
+            // it went out whole into the window in front: it ends there, and says that nobody looked
+            let unread = "Digitei o texto. Não deu para conferir na tela.";
+            let turn = run("typed", &[types], vec![]).await;
+            assert_eq!((turn.ok, turn.answer.as_str(), turn.asked.len()), (true, unread, 1));
+            // R-VISTO B2: also with another step after it, or when the model wants one more look
+            let hovers = r#"{"ops":[{"type":"type_text","text":"olá"},{"type":"hover","x":5,"y":5}]}"#;
+            let turn = run("typed-hover", &[hovers], vec![]).await;
+            assert!(turn.ok && turn.answer.contains("não consegui conferir") || turn.answer.contains("Não deu para conferir"), "{}", turn.answer);
+            let more = r#"{"ops":[{"type":"type_text","text":"olá"}],"continue_loop":true}"#;
+            let turn = run("typed-more", &[more, r#"{"say":"Pronto, enviei!"}"#], vec![]).await;
+            assert_eq!((turn.ok, turn.answer.as_str(), turn.asked.len()), (true, unread, 2));
             // the page that Enter opened shows that it was sent, not what was in the field
             let sends = r#"{"say":"Buscando.","ops":[{"type":"type_text","text":"olá","submit":true}]}"#;
             let turn = run("sent", &[sends], vec![worked("typed the text and pressed Enter", "the page changed from \"A\" to \"B\"", "B")]).await;
@@ -6878,6 +7022,164 @@ mod tests {
             let page = |t: &str| worked("clicked \"X\"", "the page changed from \"A\" to \"B\"", t);
             let turn = run("two", &[first, CLICK], vec![page("B"), page("C")]).await;
             assert_eq!((turn.ok, turn.asked.len()), (true, 2), "{}", turn.answer);
+        }
+
+        #[tokio::test]
+        async fn a_click_nobody_saw_work_is_not_done_because_the_model_goes_on() {
+            // R-VISTO B2: it wanted more, and then forgot to say `done`
+            let more = r#"{"ops":[{"type":"click","x":5,"y":5}],"continue_loop":true}"#;
+            for (i, last) in [r#"{"say":"Pronto."}"#, r#"{"say":"Pronto.","done":true}"#].iter().enumerate() {
+                let turn = run(&format!("more{i}"), &[more, last], vec![worked("clicked \"Enviar\"", NOTHING, "")]).await;
+                assert!(!turn.ok && turn.spoken.is_empty(), "{last}: {}", turn.answer);
+            }
+        }
+
+        #[tokio::test]
+        async fn an_app_is_open_when_its_window_shows() {
+            // R-VISTO B2: an app of the user that starts and shows nothing
+            let dir = std::env::temp_dir().join(format!("lume-dived-app-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let bin = dir.join("notas");
+            fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+            let command = bin.to_string_lossy().into_owned();
+            let alias = move |st: &mut SharedState| {
+                st.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "notas".into(), command }];
+            };
+            let opens = r#"{"say":"Pronto, abri!","open":{"app":"notas"}}"#;
+            let turn = run_with("opens", &[opens, r#"{"say":"Abri."}"#], vec![], alias.clone()).await;
+            assert!(!turn.ok && turn.asked.len() == 2 && turn.spoken.is_empty(), "{}", turn.answer);
+            assert!(turn.answer.contains("não vi a janela"), "{}", turn.answer);
+            // the steps were meant for it, and not for the window in front
+            let steps = r#"{"open":{"app":"notas"},"ops":[{"type":"click","x":5,"y":5}]}"#;
+            let turn = run_with("opens-steps", &[steps, GIVES_UP], vec![], alias.clone()).await;
+            assert!(!turn.ok && turn.inputs == 0 && turn.asked.len() == 2, "{}", turn.answer);
+
+            // its window comes up: done, with one request to the model
+            let (sock, _) = fake_comp("fast-opens-shows", "ok");
+            let shared = acting(&sock);
+            alias(&mut *shared.lock().await);
+            let script = Script::new("opens-shows", &[opens]);
+            let (_keep, cancel) = watch::channel(false);
+            both(turn_on(&shared, &script, vec![], cancel), async {
+                while shared.lock().await.sent() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                shared.lock().await.wm_state.windows.push(window("2", "notas", (0, 0, 100, 100), false));
+            })
+            .await;
+            let st = shared.lock().await;
+            assert_eq!((st.status.phase, script.asked().len()), (DivePhase::Idle, 1), "{:?}", st.status.last_message);
+            assert_eq!(st.proof.standing(), Fate::Seen);
+        }
+
+        #[tokio::test]
+        async fn a_step_that_sent_something_is_not_tried_again() {
+            // R-VISTO B3
+            for (i, error) in [
+                "\"Nome\" did not receive keyboard focus",
+                "\"Nome\" does not show the requested text (3 characters there); Enter was not pressed",
+                "\"Salvar\" is covered by \"Aviso\"",
+            ].into_iter().enumerate() {
+                let turn = run(&format!("sent{i}"), &[CLICK, CLICK], vec![broke_off(error)]).await;
+                assert_eq!((turn.ok, turn.asked.len(), turn.inputs), (false, 1, 0), "{error}: {}", turn.answer);
+                assert!(CLIMBED.with(|c| c.borrow().is_empty()));
+            }
+            // only the click for the keyboard went out: the text may be tried again, and the click not
+            let types = r#"{"ops":[{"type":"type_text","target":"campo do nome","text":"Ana"}]}"#;
+            let clicked = || {
+                let aim = Aim { point: (100.0, 50.0), role: "button", name: "Seguir".into(), area: None };
+                let saw = Saw { aim: Some(aim), began: Some(Began::Clicked), ..Saw::default() };
+                Report { saw: vec![saw], ..failed("\"campo do nome\" did not receive keyboard focus") }
+            };
+            for (i, again) in [r#"{"ops":[{"type":"click","x":100,"y":50}]}"#, r#"{"ops":[{"type":"click","target":"Seguir"}]}"#].iter().enumerate() {
+                let turn = run(&format!("focus{i}"), &[types, again, GIVES_UP], vec![clicked()]).await;
+                assert!(turn.inputs == 0 && turn.asked.len() == 3 && turn.asked[2].contains(REPEATED), "{again}: {}", turn.answer);
+            }
+        }
+
+        #[tokio::test]
+        async fn what_no_model_here_can_do_goes_to_none() {
+            // an anonymous window is not a slip of the model: another try would open a common one
+            let anonymous = r#"{"open":{"app":"firefox","incognito":true}}"#;
+            let turn = run("anonymous", &[anonymous; 3], vec![]).await;
+            assert!(!turn.ok && turn.asked.len() == 1 && turn.answer.contains("sem opções como janela anônima"), "{}", turn.answer);
+            assert!(CLIMBED.with(|c| c.borrow().is_empty()));
+            // a shortcut has another way, and then another model
+            let shortcut = r#"{"ops":[{"type":"key_combo","keys":["ctrl","w"]}]}"#;
+            let turn = run("shortcut", &[shortcut; 4], vec![]).await;
+            assert_eq!((turn.asked.len(), turn.inputs, CLIMBED.with(|c| c.borrow().len())), (1 + MAX_RETRIES_IN_A_ROW, 0, 1), "{}", turn.answer);
+        }
+
+        #[tokio::test]
+        async fn a_box_that_was_ticked_stands_behind_a_scroll() {
+            // R-VISTO M3: the last word of the screen is about the click, not about the scroll after it
+            let both_steps = r#"{"ops":[{"type":"click","x":5,"y":5},{"type":"scroll","dy":100}],"continue_loop":true}"#;
+            let mut report = worked("clicked \"Aceito\"", "the page changed from \"A\" to \"B\"", "B");
+            report.done.push("scrolled down 100 px".into());
+            report.fates = vec![Fate::Ran, Fate::Seen];
+            let turn = run("ticked", &[both_steps, r#"{"say":"Aceitei.","done":true}"#], vec![report]).await;
+            assert!(turn.ok, "{}", turn.answer);
+        }
+
+        #[tokio::test]
+        async fn what_ran_goes_along_to_the_next_model() {
+            // R-VISTO B4: the request climbs with its locks, and its story says what was hit
+            let (sock, _) = fake_comp("fast-along", "ok");
+            let shared = acting(&sock);
+            let two = r#"{"ops":[{"type":"click","x":5,"y":5},{"type":"click","x":50,"y":50}]}"#;
+            let next = r#"{"ops":[{"type":"click","x":90,"y":90}]}"#;
+            let script = Script::new("along", &[two, next, next]);
+            let aim = |name: &str| Some(Aim { point: (5.0, 5.0), role: "button", name: name.into(), area: None });
+            let covered = || failed("\"Fechar\" is covered by \"Aviso\"");
+            let half = Report {
+                done: vec!["clicked \"Salvar\"".into()],
+                fates: vec![Fate::Seen, Fate::Nothing],
+                saw: vec![Saw { aim: aim("Salvar"), ..Saw::default() }, Saw { aim: aim("Fechar"), ..Saw::default() }],
+                ..covered()
+            };
+            let (_keep, cancel) = watch::channel(false);
+            turn_on(&shared, &script, vec![half, covered(), covered()], cancel).await;
+            let story = CLIMBED.with(|c| c.borrow().concat());
+            assert!(story.contains("[button \"Salvar\" at 5,5]: done") && story.contains("[button \"Fechar\" at 5,5]: NOT done"), "{story}");
+            assert!(story.contains("Why: outra coisa na tela cobre o alvo."), "{story}");
+            let st = shared.lock().await;
+            assert!(st.spent.iter().any(|once| matches!(once, Once::Click { names, .. } if names.contains(&"salvar".to_string()))), "{:?}", st.spent);
+        }
+
+        #[tokio::test]
+        async fn a_count_in_the_title_lets_no_button_go() {
+            // R-VISTO M1
+            let page = |title: &str| {
+                let mut scene = Scene::empty(1, None, "");
+                scene.title = title.into();
+                scene
+            };
+            for (a, b, other) in [
+                ("WhatsApp", "(1) WhatsApp", false), ("(1) WhatsApp", "(12) WhatsApp", false), ("Entrada (3) - Mail", "Entrada (4) - Mail", false), ("Nota", "● Nota", false),
+                ("Passo 1", "Passo 2", true), ("Carrinho", "Pagamento", true), ("Relatório 2025", "Relatório 2026", true),
+            ] {
+                assert_eq!(is_elsewhere(&page(a), &page(b)), other, "{a} -> {b}");
+            }
+            let mut window = page("A");
+            window.window_id = "2".into();
+            assert!(is_elsewhere(&page("A"), &window));
+        }
+
+        #[tokio::test]
+        async fn out_of_looks_it_goes_on_with_another_model() {
+            // R-VISTO M4, and by the manager's decision
+            let looks = r#"{"say":"Olhando.","continue_loop":true}"#;
+            run("looks-out", &[looks; 6], vec![]).await;
+            assert_eq!(CLIMBED.with(|c| c.borrow().len()), 1);
+            // failures with something that worked in between
+            let (bad, more) = (r#"{"ops":[{"type":"scroll"}]}"#, r#"{"ops":[{"type":"scroll","dy":100}],"continue_loop":true}"#);
+            let turn = run("looks-mixed", &[bad, more, bad, more, bad, looks], vec![]).await;
+            assert_eq!((turn.asked.len(), CLIMBED.with(|c| c.borrow().len())), (MAX_LOOKS, 1), "{}", turn.answer);
+            // never over a click nobody saw work
+            let click = r#"{"ops":[{"type":"click","x":5,"y":5}],"continue_loop":true}"#;
+            run("looks-click", &[click, looks, looks, looks, looks, looks], vec![]).await;
+            assert!(CLIMBED.with(|c| c.borrow().is_empty()));
         }
 
         #[tokio::test]
@@ -6966,13 +7268,8 @@ mod tests {
         use super::*;
 
         #[test]
-        fn typed_text_is_compared_with_the_field() {
-            assert_eq!(compare_typed("Olá, mundo", "olá, mundo"), Typed::AsAsked);
-            assert_eq!(compare_typed("(11) 98765-4321", "11987654321"), Typed::AsAsked);
-            // lost on the way: an emoji, a letter the layout does not have
-            assert_eq!(compare_typed("oi ", "oi 🙂"), Typed::Different);
-            assert_eq!(compare_typed("ol, mundo", "olá, mundo"), Typed::Different);
-            assert_eq!(compare_typed("", "oi"), Typed::Different);
+        fn a_search_is_named_after_its_text() {
+            assert!(shows("Olá,  mundo - Pesquisa", "olá, mundo") && !shows("ol, mundo", "olá, mundo") && !shows("", "oi"));
         }
 
         #[test]
@@ -7004,9 +7301,30 @@ mod tests {
             assert!(!again(&click(&["baixar"], Some((8.0, 8.0)), Some((0.0, 0.0, 16.0, 16.0))), &click(&["excluir"], Some((25.0, 8.0)), Some((17.0, 0.0, 16.0, 16.0)))));
             assert!(!again(&click(&[], Some((10.0, 10.0)), None), &click(&[], Some((60.0, 10.0)), None)));
             // the button still has the keyboard, unless a text field has it
-            let key = |key, field: Option<&str>| Once::Key { key, field: field.map(String::from) };
+            let on = |key, on: Option<(&str, f64)>| Once::Key {
+                key, field: None, on: on.map(|(name, x)| (name.into(), Rect { x, y: 0.0, w: 80.0, h: 20.0 })),
+            };
+            let key = |key, field: Option<&str>| Once::Key { key, field: field.map(String::from), on: None };
             assert!(wide.is_again(&key("space", None)) && wide.is_again(&key("enter", None)));
             assert!(!wide.is_again(&key("enter", Some("busca"))));
+            // it says itself what has the keyboard, so a click that was seen to work holds too
+            let mut sure = click(&["enviar"], Some((50.0, 10.0)), None);
+            if let Once::Click { unsure, .. } = &mut sure {
+                *unsure = false;
+            }
+            assert!(sure.is_again(&on("enter", Some(("enviar", 300.0)))) && sure.is_again(&on("space", Some(("enviado", 10.0)))));
+            assert!(!sure.is_again(&on("enter", Some(("item do menu", 300.0)))) && !sure.is_again(&key("enter", None)));
+            // an app by any of its names, an address however it is written
+            let config = DiveConfig::default();
+            let open = |app: Option<&str>, url: Option<&str>| {
+                Once::opening(&serde_json::from_value(json!({ "app": app, "url": url })).unwrap(), &config)
+            };
+            assert!(again(&open(Some("calc"), None), &open(Some("lume-calc"), None)) && again(&open(Some("chrome"), None), &open(Some("google-chrome"), None)));
+            assert!(again(&open(Some("firefox"), Some("https://a.com/")), &open(None, Some("https://www.A.com"))));
+            for (a, b) in [("https://a.com/x", "https://a.com/X"), ("https://a.com", "https://b.com"), ("https://a.com/?p=1", "https://a.com/?p=2")] {
+                assert!(!again(&open(None, Some(a)), &open(None, Some(b))), "{a} {b}");
+            }
+            assert!(!again(&open(Some("firefox"), None), &open(Some("firefox"), Some("https://a.com"))));
             assert!(!key("enter", None).is_again(&key("delete", None)));
             // the same words in two fields that are known
             let text = |field: Option<&str>, sent| Once::Text { text: "oi".into(), field: field.map(String::from), sent };

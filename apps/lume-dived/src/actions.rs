@@ -25,11 +25,11 @@ use tokio::sync::Mutex;
 
 use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, capture_screen};
-use crate::daemon::{DIVE_OFF, STOPPED, SharedState, as_task, dispatch_ops, remap_point, task_gen, update_wm_state};
+use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, STOPPED, SharedState, as_task, dispatch_ops, remap_point, task_gen, update_wm_state};
 use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
-use crate::scene::{Element, Scene, scene_event};
+use crate::scene::{Element, Rect, Scene, scene_event};
 use crate::trace;
 
 /// Resolution sent to the visual specialist. Windows up to this size are sent 1:1.
@@ -322,9 +322,59 @@ pub struct Report {
     pub done: Vec<String>,
     /// What became of each step that was tried, in order. Empty when the batch was turned down whole.
     pub fates: Vec<Fate>,
+    /// What was seen of each of them, for whoever writes them down.
+    pub saw: Vec<Saw>,
     /// What is different on screen after the batch.
     pub changed: Option<String>,
     pub scene: Option<Arc<Scene>>,
+}
+
+/// What a step was aimed at and how far it got.
+#[derive(Debug, Clone, Default)]
+pub struct Saw {
+    pub aim: Option<Aim>,
+    /// The field was read and holds the text.
+    pub read: bool,
+    /// What went out of a step that failed later. Its fate is of the rest.
+    pub began: Option<Began>,
+}
+
+/// The spot a step ended up at, and what is there.
+#[derive(Debug, Clone)]
+pub struct Aim {
+    pub point: (f64, f64),
+    pub role: &'static str,
+    pub name: String,
+    pub area: Option<Rect>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Began {
+    /// The click that gives the keyboard, on something that is not a text field.
+    Clicked,
+    /// The whole text. Only its Enter is missing.
+    Typed,
+}
+
+/// What one step of a batch leaves for the next, and for the report.
+#[derive(Default)]
+struct Hand {
+    last_click: Option<Aimed>,
+    saw: Saw,
+    /// `SharedState::sent` before what is still missing of this step.
+    sent: u64,
+}
+
+impl Hand {
+    fn aims(&mut self, aimed: &Aimed) {
+        let element = aimed.element.as_ref();
+        self.saw.aim = Some(Aim {
+            point: aimed.point,
+            role: element.map_or("", |e| e.role),
+            name: element.map(|e| e.name.clone()).unwrap_or_default(),
+            area: element.map(|e| e.rect),
+        });
+    }
 }
 
 impl Report {
@@ -837,12 +887,13 @@ async fn ensure_focus(
     error.map_or(Ok(()), Err)
 }
 
-/// Types into a focused field and reads it back, so a wrong text is never submitted.
+/// Types into a focused field and reads it back, so a wrong text is never submitted. Says whether that
+/// showed the text: a password is never read, and some fields cannot be.
 async fn type_into(
     shared: &Arc<Mutex<SharedState>>,
     element: &Element,
     text: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let client = { shared.lock().await.scene_client.clone() };
     let secret = element.is_password();
     let state = |bit: u32| element.states >> bit & 1 == 1;
@@ -855,7 +906,7 @@ async fn type_into(
     let first = if replace && !empty { vec![select_all(), typing()] } else { vec![typing()] };
     send(shared, &first).await?;
     if secret {
-        return Ok(());
+        return Ok(false);
     }
 
     let started = Instant::now();
@@ -886,7 +937,7 @@ async fn type_into(
             "error": error,
         }),
     );
-    error.map_or(Ok(()), Err)
+    error.map_or(Ok(shown.is_some()), Err)
 }
 
 /// Compares letters and digits only: fields may reformat what is typed (phone masks, case).
@@ -1031,7 +1082,7 @@ async fn steps_now(
     }
 
     let mut report = Report::default();
-    let mut last_click: Option<Aimed> = None;
+    let mut hand = Hand::default();
     let mut now = Arc::clone(&before);
     let mut expect = Expect::Little;
     for (i, step) in steps.iter().enumerate() {
@@ -1042,26 +1093,34 @@ async fn steps_now(
             trace::emit("action.halted", json!({ "done": report.done.len(), "left": steps.len() - i }));
             break;
         }
-        let sent = shared.lock().await.sent;
-        match run_step(shared, step, reason.as_deref(), space, actor, &mut last_click).await {
+        hand.sent = shared.lock().await.sent();
+        hand.saw = Saw::default();
+        let ran = run_step(shared, step, reason.as_deref(), space, actor, &mut hand).await;
+        match ran {
             Ok(line) => {
                 report.fates.push(match step {
                     // The page takes a moment to answer a press: that is looked at below.
                     Step::Click { .. } | Step::Keys { .. } | Step::Type { submit: true, .. } => Fate::Ran,
                     Step::Hover { .. } => Fate::Seen,
                     Step::Scroll { .. } => proof::fate_of_scroll(&line),
-                    // `type_into` read it back.
-                    Step::Type { .. } => if line == "typed the text" { Fate::Seen } else { Fate::Ran },
+                    Step::Type { .. } => if hand.saw.read { Fate::Seen } else { Fate::Ran },
                 });
                 report.done.push(line);
             }
             Err(err) => {
-                report.fates.push(proof::fate_of_failure(&err, shared.lock().await.sent != sent));
+                // Nothing is missing but Enter: the text has gone, whole.
+                let typed = err.starts_with(CHECK_BEFORE_ENTER);
+                if typed {
+                    hand.saw.began = Some(Began::Typed);
+                }
+                report.fates.push(proof::fate_of_failure(&err, !typed && shared.lock().await.sent() != hand.sent));
+                report.saw.push(std::mem::take(&mut hand.saw));
                 report.error = Some(err);
                 break;
             }
         }
-        expect = expectation(step, last_click.as_ref());
+        report.saw.push(std::mem::take(&mut hand.saw));
+        expect = expectation(step, hand.last_click.as_ref());
         // The next target may be on the page that this click opens.
         if changes_page(step) && steps.get(i + 1).is_some_and(looks_for_something) {
             now = settle(shared, &now, expect).await;
@@ -1159,7 +1218,7 @@ async fn run_step(
     reason: Option<&str>,
     space: Option<&str>,
     actor: Actor,
-    last_click: &mut Option<Aimed>,
+    hand: &mut Hand,
 ) -> Result<String, String> {
     let name_of = |aimed: &Aimed, at: &Target| {
         aimed.element.as_ref().map_or_else(|| at.label(), |e| e.name.clone())
@@ -1167,10 +1226,11 @@ async fn run_step(
     match step {
         Step::Click { at, button, count } => {
             let aimed = resolve(shared, at, space).await?;
+            hand.aims(&aimed);
             let name = name_of(&aimed, at);
             show_cursor(shared, aimed.point, reason.unwrap_or(&name), true).await;
             press(shared, &aimed, *button, *count).await?;
-            *last_click = Some(aimed);
+            hand.last_click = Some(aimed);
             Ok(format!("clicked \"{name}\""))
         }
         Step::Hover { at } => {
@@ -1200,16 +1260,20 @@ async fn run_step(
         Step::Type { at, text, submit } => {
             if !at.is_empty() {
                 let aimed = resolve(shared, at, space).await?;
+                hand.aims(&aimed);
                 if actor == Actor::Voice && !is_address(text) && in_address_bar(shared, &aimed).await {
                     return Err(ADDRESS_BAR_ONLY.into());
                 }
                 show_cursor(shared, aimed.point, reason.unwrap_or("Typing"), true).await;
                 press(shared, &aimed, DiveMouseButton::Left, 1).await?;
-                *last_click = Some(aimed);
+                // Clicked, and nothing typed yet. In a text field that click changes nothing.
+                hand.sent = shared.lock().await.sent();
+                hand.saw.began = (!aimed.element.as_ref().is_some_and(Element::is_editable)).then_some(Began::Clicked);
+                hand.last_click = Some(aimed);
             }
             let typing = DiveInputOp::TypeText { text: text.clone() };
             let enter = DiveInputOp::KeyCombo { keys: vec!["Return".into()] };
-            let clicked = last_click.as_ref().and_then(|aimed| aimed.element.clone());
+            let clicked = hand.last_click.as_ref().and_then(|aimed| aimed.element.clone());
             let field = match clicked.filter(Element::is_editable) {
                 Some(field) => Some(field),
                 None => field_after_click(shared).await,
@@ -1222,7 +1286,7 @@ async fn run_step(
                 return Ok(format!("{}, but no known text field had the keyboard: check with dive_look", typed_line(*submit)));
             };
             ensure_focus(shared, &element).await?;
-            type_into(shared, &element, text).await?;
+            hand.saw.read = type_into(shared, &element, text).await?;
             if *submit {
                 send(shared, &[enter]).await?;
             }
