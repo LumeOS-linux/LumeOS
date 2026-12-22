@@ -159,6 +159,25 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Ringed<'_, M> {
     }
 }
 
+/// What the window has to say of the document, over the text: a plate from
+/// side to side, with its buttons at the right.
+pub fn notice<'a, M: Clone + 'a>(
+    what: impl Into<std::borrow::Cow<'a, str>> + 'a,
+    buttons: Vec<(&'a str, M)>,
+    look: &Look,
+) -> Element<'a, M> {
+    let cap = capsule_look(look);
+    let glyph = symbol(sym::EXCLAMATIONMARK_TRIANGLE, ICON, Weight::Medium).class(cosmic::style::Text::Color(look.subtle));
+    let what = text::body(what).class(cosmic::style::Text::Color(look.fg)).width(Length::Fill);
+    let mut row = widget::row::with_children(vec![glyph.into(), what.into()]).spacing(GAP).align_y(Alignment::Center);
+    for (label, press) in buttons {
+        let label = widget::container(text::body(label).wrapping(Wrapping::None)).padding([0.0, 10.0]);
+        row = row.push(glass::capsule(glass::button(label, Some(press), cap), cap));
+    }
+    let plate = sunken(widget::container(row).padding([6.0, 8.0, 6.0, 14.0]), look, 14.0);
+    widget::container(plate).padding([0.0, SIDE, 6.0, SIDE]).into()
+}
+
 /// A capsule's icon control.
 pub fn icon_button<'a, M: Clone + 'a>(icon: Symbol, on: bool, press: Option<M>, look: &glass::Look) -> Element<'a, M> {
     let mut glyph = symbol(icon, ICON, Weight::Medium);

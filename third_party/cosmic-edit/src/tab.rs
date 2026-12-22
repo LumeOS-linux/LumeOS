@@ -137,7 +137,9 @@ impl EditorTab {
         editor.update_theme(config.syntax_theme());
     }
 
-    pub fn open(&mut self, path: PathBuf) {
+    /// A file that is not there is a new one; any other error is returned, and
+    /// the tab is left empty and with no path.
+    pub fn open(&mut self, path: PathBuf) -> io::Result<()> {
         let mut editor = self.editor.lock().unwrap();
         let mut font_system = font_system().write().unwrap();
         let mut editor = editor.borrow_with(font_system.raw());
@@ -176,12 +178,15 @@ impl EditorTab {
                 } else {
                     log::error!("failed to open {:?}: {}", absolute, err);
                     self.path_opt = None;
+                    return Err(err);
                 }
             }
         }
+        Ok(())
     }
 
-    pub fn reload(&mut self) {
+    /// On an error the text stays as it was.
+    pub fn reload(&mut self) -> io::Result<()> {
         let mut editor = self.editor.lock().unwrap();
         let mut font_system = font_system().write().unwrap();
         let mut editor = editor.borrow_with(font_system.raw());
@@ -202,7 +207,7 @@ impl EditorTab {
                     else {
                         log::info!("text not changed");
                         editor.save_point();
-                        return;
+                        return Ok(());
                     };
 
                     // Store only the changed middle as a single change for undo
@@ -244,6 +249,7 @@ impl EditorTab {
                 }
                 Err(err) => {
                     log::error!("failed to reload {:?}: {}", path, err);
+                    return Err(err);
                 }
             }
 
@@ -252,6 +258,7 @@ impl EditorTab {
         } else {
             log::warn!("tried to reload with no path");
         }
+        Ok(())
     }
 
     pub fn save(&mut self) {

@@ -702,7 +702,8 @@ impl App {
                 self.add_to_recents(&canonical);
 
                 let mut tab = EditorTab::new(&self.config);
-                tab.open(canonical);
+                // Logged; there is nothing in the window to say it.
+                let _ = tab.open(canonical);
                 Some(NewTab::Tab(tab))
             }
             None => Some(NewTab::Tab(EditorTab::new(&self.config))),
@@ -2201,7 +2202,7 @@ impl Application for App {
                 for entity in tab_reload {
                     match self.tab_model.data_mut::<Tab>(entity) {
                         Some(Tab::Editor(tab)) => {
-                            tab.reload();
+                            let _ = tab.reload();
                         }
                         _ => {
                             log::warn!("failed to find tab {:?} that needs reload", entity);
@@ -2597,7 +2598,7 @@ impl Application for App {
             }
             Message::RevertAllChanges => {
                 if let Some(Tab::Editor(tab)) = self.active_tab_mut() {
-                    tab.reload();
+                    let _ = tab.reload();
 
                     return self.update(Message::TabChanged(self.tab_model.active()));
                 }

@@ -178,6 +178,8 @@ pub enum Message {
     Quit,
     Close(close::Msg),
     Watch(watch::Msg),
+    /// The notice of the files that could not be read was read itself.
+    UnreadSeen,
     Drag,
     /// The window's traffic lights (`lume_ui::lights`): the pointer over
     /// them, the window's focus, a light pressed.
@@ -237,6 +239,9 @@ pub struct App {
     focus_pending: bool,
     recent: recent::State,
     sidebar: sidebar::Sidebar,
+    /// The files last asked for that could not be read, and why, until OK is
+    /// pressed or others are asked for.
+    unread: Vec<(PathBuf, std::io::ErrorKind)>,
     /// Something is on its way, as of the last message: the frame that shows
     /// it where it stops is asked for by the one before.
     moving: bool,
@@ -265,15 +270,30 @@ impl App {
         doc
     }
 
+    fn open_path(&mut self, path: PathBuf) -> Task<Message> {
+        self.open_paths(vec![path])
+    }
+
+    /// Those that cannot be read open no tab: a notice over the text says so.
+    fn open_paths(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
+        self.unread.clear();
+        Task::batch(paths.into_iter().map(|path| self.open_one(path)).collect::<Vec<_>>())
+    }
+
     /// Opens `path` in a tab: the one that has it already, else the current
     /// tab if it is untitled and untouched, else a new tab.
-    fn open_path(&mut self, path: PathBuf) -> Task<Message> {
+    fn open_one(&mut self, path: PathBuf) -> Task<Message> {
         let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        let record = recent::record(canonical.clone());
         if let Some(i) = self.docs.iter().position(|d| d.path() == Some(canonical.as_path())) {
-            return Task::batch([self.activate(i), record]);
+            return Task::batch([self.activate(i), recent::record(canonical)]);
         }
-        let mut doc = Doc::open(&self.config, path);
+        let mut doc = match Doc::open(&self.config, path) {
+            Ok(doc) => doc,
+            Err(e) => {
+                self.unread.push((canonical, e.kind()));
+                return Task::none();
+            }
+        };
         doc.tab.set_zoom_adj(self.zoom);
         if self.docs.get(self.active).is_some_and(Doc::pristine) {
             self.docs[self.active] = doc;
@@ -282,7 +302,7 @@ impl App {
             self.active = self.docs.len() - 1;
         }
         self.watcher.sync(&self.docs);
-        Task::batch([self.after_switch(), record, self.save_session()])
+        Task::batch([self.after_switch(), recent::record(canonical), self.save_session()])
     }
 
     fn save_session(&mut self) -> Task<Message> {
@@ -526,6 +546,32 @@ impl App {
     }
 }
 
+/// What to say of files that could not be read.
+fn unread_notice(files: &[(PathBuf, std::io::ErrorKind)]) -> String {
+    use std::io::ErrorKind;
+    let name = |path: &PathBuf| {
+        let name = path.file_name().map_or(path.to_string_lossy(), |n| n.to_string_lossy());
+        format!("“{name}”")
+    };
+    match files {
+        [(path, kind)] => {
+            let name = name(path);
+            match kind {
+                ErrorKind::InvalidData => format!("{name} can’t be opened: it isn’t UTF-8 text."),
+                ErrorKind::PermissionDenied => format!("{name} can’t be opened: you don’t have permission to read it."),
+                ErrorKind::IsADirectory => format!("{name} can’t be opened: it’s a folder."),
+                kind => format!("{name} can’t be opened: {kind}."),
+            }
+        }
+        _ => {
+            let names: Vec<_> = files.iter().take(3).map(|(path, _)| name(path)).collect();
+            let more = files.len() - names.len();
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            format!("{} files can’t be opened: {}{more}.", files.len(), names.join(", "))
+        }
+    }
+}
+
 impl Application for App {
     type Executor = executor::Default;
     type Flags = Flags;
@@ -571,6 +617,7 @@ impl Application for App {
             focus_pending: true,
             recent: recent::State::default(),
             sidebar,
+            unread: Vec::new(),
             moving: false,
             auto_scroll: None,
             find: find::Find::new(),
@@ -588,9 +635,7 @@ impl Application for App {
             app.docs.push(app.new_doc());
         }
         let mut tasks = Vec::new();
-        for path in flags.paths {
-            tasks.push(app.open_path(path));
-        }
+        tasks.push(app.open_paths(flags.paths));
         tasks.push(app.after_switch());
         app.tab_motion.snap(app.active, app.docs.len(), Instant::now());
         (app, Task::batch(tasks))
@@ -675,8 +720,14 @@ impl Application for App {
         if numbers {
             text = text.line_numbers();
         }
-        let banner: Element<'_, Message> = if doc.disk_changed {
-            watch::banner(Message::Watch(watch::Msg::Reload), Message::Watch(watch::Msg::Ignore))
+        let banner: Element<'_, Message> = if !self.unread.is_empty() {
+            chrome::notice(unread_notice(&self.unread), vec![("OK", Message::UnreadSeen)], &look)
+        } else if doc.disk_changed {
+            let buttons = vec![
+                ("Reload", Message::Watch(watch::Msg::Reload)),
+                ("Ignore", Message::Watch(watch::Msg::Ignore)),
+            ];
+            chrome::notice("The file has changed on disk.", buttons, &look)
         } else {
             widget::Space::new().into()
         };
@@ -846,8 +897,7 @@ impl App {
             Message::OpenResult(paths) => {
                 self.dialog_open = false;
                 if !paths.is_empty() {
-                    let tasks: Vec<_> = paths.into_iter().map(|p| self.open_path(p)).collect();
-                    return Task::batch(tasks);
+                    return self.open_paths(paths);
                 }
             }
             Message::Save => return self.save(),
@@ -988,7 +1038,10 @@ impl App {
                     }
                 }
                 watch::Msg::Reload => {
-                    self.doc_mut().reload();
+                    if let Err(e) = self.doc_mut().reload() {
+                        self.unread = self.doc().path().map(|path| (path.to_path_buf(), e.kind())).into_iter().collect();
+                        return Task::none();
+                    }
                     return Task::batch([self.changed(), widget::text_input::focus(self.text_box_id.clone())]);
                 }
                 watch::Msg::Ignore => {
@@ -1086,14 +1139,16 @@ impl App {
                 }
             }
             Message::Nop => {}
+            Message::UnreadSeen => {
+                self.unread.clear();
+                return widget::text_input::focus(self.text_box_id.clone());
+            }
             Message::Dbus(dbus::Event::Open(paths)) => {
                 let mut tasks = Vec::new();
                 if paths.is_empty() {
                     tasks.push(self.update(Message::NewTab));
                 } else {
-                    for path in paths {
-                        tasks.push(self.open_path(path));
-                    }
+                    tasks.push(self.open_paths(paths));
                 }
                 if let Some(id) = self.core.main_window_id() {
                     tasks.push(window::minimize(id, false).chain(window::gain_focus(id)));
@@ -1123,5 +1178,20 @@ impl App {
             Message::Session(msg) => return self.session.update(msg, &self.docs, self.active, self.zoom),
         }
         Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn the_notice_names_the_files_and_says_why() {
+        let file = |name: &str, kind| (PathBuf::from("/tmp").join(name), kind);
+        let one = [file("a.png", ErrorKind::InvalidData)];
+        assert_eq!(unread_notice(&one), "“a.png” can’t be opened: it isn’t UTF-8 text.");
+        let five: Vec<_> = ["a", "b", "c", "d", "e"].map(|n| file(n, ErrorKind::InvalidData)).into();
+        assert_eq!(unread_notice(&five), "5 files can’t be opened: “a”, “b”, “c” and 2 more.");
     }
 }
