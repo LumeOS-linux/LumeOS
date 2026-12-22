@@ -149,6 +149,8 @@ pub(crate) struct SharedState {
     /// Counts the times the user stopped the Dive (a stop word, Stop, Esc twice, the lock): what
     /// they said before a stop is not carried out after it.
     pub(crate) stops: u64,
+    /// Why the turn that runs was stopped, as the user reads it.
+    stopped_by: Option<&'static str>,
     /// The newest lease so far, and the newest of before the turn: what is still said of that one
     /// comes late and stops nothing.
     newest_lease: u64,
@@ -207,6 +209,7 @@ impl SharedState {
             halt: Halt::default(),
             lease_gate: Arc::new(Mutex::new(())),
             stops: 0,
+            stopped_by: None,
             newest_lease: 0,
             lease_before_turn: 0,
             overlay_wake: Arc::new(tokio::sync::Notify::new()),
@@ -457,6 +460,12 @@ fn spawn_compositor_watcher(shared: Arc<Mutex<SharedState>>) {
     });
 }
 
+/// What the user reads after the Dive stopped.
+const ESCAPED: &str = "Parei: você apertou Esc duas vezes.";
+const LOCKED: &str = "Parei: a tela foi bloqueada.";
+const ASKED: &str = "Parei, como você pediu.";
+const LOST: &str = "Parei: perdi o controle da tela.";
+
 /// The compositor ended a lease. Only the user taking the controls back (Esc twice, the lock
 /// screen) stops anything; the other reasons are bookkeeping of a lease, and only
 /// the lease the daemon holds now is forgotten, never a newer one.
@@ -472,11 +481,13 @@ fn on_lease_aborted(st: &mut SharedState, lease_id: u64, reason: DiveAbortReason
         return;
     }
     let reason_str = format!("{reason:?}");
+    let why = if reason == DiveAbortReason::SessionLocked { LOCKED } else { ESCAPED };
+    st.stopped_by = Some(why);
     if st.active_cancel.is_some() {
         log::warn!("lume-comp aborted dive lease: {reason_str}");
-        st.cancel_turn_and_drop_lease(DivePhase::Aborted, Some(format!("Stopped by compositor ({reason_str})")));
+        st.cancel_turn_and_drop_lease(DivePhase::Aborted, Some(why.into()));
         st.clear_overlays();
-        let _ = st.events_tx.send(DaemonEvent::Aborted { reason: reason_str });
+        let _ = st.events_tx.send(DaemonEvent::Aborted { reason: why.into() });
     } else {
         // The lease is kept open between steps (`arm_kill_switch`), so Esc twice to close two dialogs
         // revokes it while nothing runs: what moves stops, without a word.
@@ -760,7 +771,8 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         }
         ClientRequest::Stop => {
             let mut st = shared.lock().await;
-            st.cancel_turn_and_drop_lease(DivePhase::Idle, Some("Stopped.".into()));
+            st.stopped_by = Some(ASKED);
+            st.cancel_turn_and_drop_lease(DivePhase::Idle, Some(ASKED.into()));
             st.clear_overlays();
             // The voice ends its task too, whichever one runs.
             if let Some(brain) = st.brain_tx.clone() {
@@ -1372,6 +1384,8 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> bool {
     if st.turns != turn || !std::mem::take(&mut st.turn_open) {
         return false;
     }
+    // Whatever the task was told when it was stopped, the user reads why.
+    let summary = st.stopped_by.take().filter(|_| !ok).unwrap_or(summary);
     st.halt_motion();
     st.active_cancel = None;
     st.lease = None;
@@ -1437,6 +1451,7 @@ async fn start_prompt_turn(
         }
         st.turns += 1;
         st.turn_open = true;
+        st.stopped_by = None;
         // It begins with no lease of before.
         st.lease = None;
         st.lease_before_turn = st.newest_lease;
@@ -2226,9 +2241,20 @@ pub(crate) async fn return_lease(shared: &Arc<Mutex<SharedState>>, lease: Option
 pub(crate) async fn settle_lease(shared: &Arc<Mutex<SharedState>>, lease: HeldLease, sent: &io::Result<()>) {
     let keep = sent.as_ref().err().is_none_or(|err| lease_survives(err) && err.to_string() != STOPPED);
     return_lease(shared, keep.then_some(lease)).await;
+    if keep {
+        return;
+    }
+    // Esc itself takes the lease, and that it was Esc may be heard a moment later.
     let epoch = task_gen(shared).await;
-    let st = shared.lock().await;
-    if !keep && st.may_act(epoch) {
+    for _ in 0..20 {
+        if !shared.lock().await.may_act(epoch) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut st = shared.lock().await;
+    if st.may_act(epoch) {
+        st.stopped_by = Some(LOST);
         st.halt_motion();
     }
 }
@@ -3559,6 +3585,28 @@ mod tests {
         let mut st = shared.lock().await;
         on_lease_aborted(&mut st, id, DiveAbortReason::DoubleEscape);
         assert!(st.active_cancel.is_none(), "stopped");
+    }
+
+    #[tokio::test]
+    async fn the_user_reads_that_it_stopped_and_why() {
+        let (sock, seen) = fake_comp("why", "ok");
+        let shared = acting(&sock);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        for (reason, why) in [(DiveAbortReason::DoubleEscape, ESCAPED), (DiveAbortReason::SessionLocked, LOCKED)] {
+            let before = inputs(&seen);
+            assert!(start_prompt_turn(&shared, "rola pra baixo devagar".into(), None, None).await.ok);
+            while inputs(&seen) < before + 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            {
+                let mut st = shared.lock().await;
+                let id = st.newest_lease;
+                on_lease_aborted(&mut st, id, reason);
+            }
+            assert_eq!(finished(&mut events).await, (false, why.to_string()));
+        }
+        assert!(start_prompt_turn(&shared, "rola pra baixo".into(), None, None).await.ok);
+        assert!(finished(&mut events).await.0, "the next one is not said to have stopped");
     }
 
     #[tokio::test]

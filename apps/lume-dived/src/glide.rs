@@ -334,7 +334,7 @@ fn describe(stop: Stop, asked: Option<f64>, moved: Option<f64>, (dx, dy): (f64, 
     let short = asked.zip(moved).is_some_and(|(asked, moved)| moved < asked * 0.6);
     match stop {
         Stop::Halted => format!(
-            "scrolled {way} {far}, then stopped because the user started talking or pressed Stop. \
+            "scrolled {way} {far}, then the user stopped it. \
              Go on only if they did not ask for something else"
         ),
         Stop::Takeover => format!(
