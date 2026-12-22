@@ -9,6 +9,7 @@ use std::io::Cursor;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -40,16 +41,111 @@ pub struct CapturedFrame {
     pub logical_width: i32,
     pub logical_height: i32,
     pub target: String,
-    /// The windows that were there as it was taken. `None` when that is not known: such a picture is good to look
-    /// at, and no point of it is good to click on.
+    /// What was there as it was taken. `None` when that is not known: such a picture is good to look at, and no
+    /// point of it is good to click on.
     #[serde(skip)]
-    pub windows: Option<Arc<WmState>>,
+    pub sight: Option<Arc<Sight>>,
 }
 
 impl CapturedFrame {
-    /// Whether every window is still where the picture shows it.
-    pub fn shows(&self, wm: &WmState) -> bool {
-        self.windows.as_ref().is_some_and(|then| same_windows(then, wm))
+    /// Whether every window is still where the picture shows it, and none that it did not know of came since.
+    pub fn shows(&self, wm: &WmState, arrivals: &Arrivals) -> bool {
+        self.sight.as_ref().is_some_and(|sight| same_windows(&sight.windows, wm) && !sight.missed_one(arrivals))
+    }
+}
+
+/// The windows that came up, by what lume-comp told or answered. Every copy is of the same list.
+#[derive(Debug, Clone, Default)]
+pub struct Arrivals(Arc<std::sync::Mutex<Arrived>>);
+
+#[derive(Debug, Default)]
+struct Arrived {
+    /// Goes up with each, and never down.
+    news: u64,
+    /// When each window came up the last time.
+    last: HashMap<String, u64>,
+    /// When something of what lume-comp said was missed: any window may have been in it.
+    lost: u64,
+}
+
+impl Arrivals {
+    /// More of them than this are not told apart.
+    const MOST: usize = 512;
+
+    fn inner(&self) -> std::sync::MutexGuard<'_, Arrived> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn now(&self) -> u64 {
+        self.inner().news
+    }
+
+    /// `now` follows `then`.
+    pub fn note(&self, then: &WmState, now: &WmState) {
+        for w in now.windows.iter().filter(|w| !then.windows.iter().any(|old| old.id == w.id)) {
+            let mut all = self.inner();
+            all.news += 1;
+            let at = all.news;
+            all.last.insert(w.id.clone(), at);
+            if all.last.len() > Self::MOST {
+                all.last.clear();
+                all.lost = at;
+            }
+        }
+    }
+
+    pub fn lost(&self) {
+        let mut all = self.inner();
+        all.news += 1;
+        all.lost = all.news;
+    }
+}
+
+/// What was on the screen as a picture was taken. It goes with every point that comes from the picture, and nothing
+/// makes an old one good again: another picture has another one.
+///
+/// lume-comp 25 and 26 do not list a window that is being dragged, so a picture of a drag shows one that is not in
+/// `windows`, and its point seems to be on the one behind.
+#[derive(Debug, Default)]
+pub struct Sight {
+    pub windows: WmState,
+    /// How far [`Arrivals`] was right before.
+    at: u64,
+    /// Input went out by it, so nobody was dragging a window as it was sent. One that comes up from here on was not
+    /// in the picture because it is new.
+    confirmed: AtomicBool,
+}
+
+impl PartialEq for Sight {
+    fn eq(&self, other: &Self) -> bool {
+        (self.at, &self.windows) == (other.at, &other.windows)
+    }
+}
+
+impl Sight {
+    fn knows(&self, id: &str) -> bool {
+        self.windows.windows.iter().any(|w| w.id == id)
+    }
+
+    /// Whether a window that it does not know of was there since, even if it is gone by now.
+    fn missed_one(&self, arrivals: &Arrivals) -> bool {
+        let all = arrivals.inner();
+        all.lost > self.at || all.last.iter().any(|(id, at)| *at > self.at && !self.knows(id))
+    }
+
+    /// Whether a point of the picture may be of a window that was dragged as it was taken: it is back since, with
+    /// the same id or another, wherever it was let go.
+    pub fn outdated(&self, wm: &WmState, arrivals: &Arrivals) -> bool {
+        !self.confirmed.load(Ordering::Acquire) && (wm.windows.iter().any(|w| !self.knows(&w.id)) || self.missed_one(arrivals))
+    }
+
+    pub fn confirm(&self) {
+        self.confirmed.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of(windows: WmState) -> Arc<Self> {
+        Arc::new(Self { windows, ..Self::default() })
     }
 }
 
@@ -72,14 +168,16 @@ const TRIES: usize = 2;
 /// from between two states is taken once more. `wm` is what was read before it.
 pub async fn picture_of_now(
     comp: &LumeCompBackend,
+    arrivals: &Arrivals,
     wm: &WmState,
     config: &DiveConfig,
     window_id: Option<&str>,
     max_dim_override: Option<u32>,
 ) -> Result<CapturedFrame, String> {
-    let mut before = Arc::new(wm.clone());
+    let mut before = wm.clone();
     let mut tries = 1;
     loop {
+        let at = arrivals.now();
         let mut frame = capture_screen(&before, config, window_id, max_dim_override).await?;
         let asked = Instant::now();
         let after = comp.snapshot().await.ok();
@@ -88,12 +186,12 @@ pub async fn picture_of_now(
         let count = after.as_ref().map(|after| after.windows.len());
         trace::emit("picture.windows", json!({ "us": us, "windows": count, "same": same, "try": tries }));
         if same {
-            frame.windows = Some(before);
+            frame.sight = Some(Arc::new(Sight { windows: before, at, confirmed: AtomicBool::new(false) }));
             return Ok(frame);
         }
         let there = |after: &WmState| window_id.is_none_or(|id| after.windows.iter().any(|w| w.id == id));
         match after.filter(there) {
-            Some(after) if tries < TRIES => before = Arc::new(after),
+            Some(after) if tries < TRIES => before = after,
             _ => return Ok(frame),
         }
         tries += 1;
@@ -134,7 +232,7 @@ impl ScreenCache {
     }
 
     /// Fires a non-blocking speculative background capture (deduplicated) while the user speaks.
-    pub fn trigger_speculative(&self, comp: LumeCompBackend, wm_state: WmState, config: DiveConfig) {
+    pub fn trigger_speculative(&self, comp: LumeCompBackend, arrivals: Arrivals, wm_state: WmState, config: DiveConfig) {
         let cache = self.clone();
         tokio::spawn(async move {
             // Skip if we already have a sub-700ms frame or another capture is already running.
@@ -144,7 +242,7 @@ impl ScreenCache {
             if cache.in_flight.swap(true, Ordering::AcqRel) {
                 return;
             }
-            if let Ok(frame) = picture_of_now(&comp, &wm_state, &config, None, Some(SHARED_CAPTURE_DIM)).await {
+            if let Ok(frame) = picture_of_now(&comp, &arrivals, &wm_state, &config, None, Some(SHARED_CAPTURE_DIM)).await {
                 cache.store(frame).await;
             }
             cache.in_flight.store(false, Ordering::Release);
@@ -321,7 +419,7 @@ pub async fn capture_screen(
             logical_width,
             logical_height,
             target: target_desc,
-            windows: None,
+            sight: None,
         });
     }
 
@@ -373,7 +471,7 @@ pub async fn capture_screen(
         logical_width,
         logical_height,
         target: target_desc,
-        windows: None,
+        sight: None,
     })
 }
 
@@ -461,7 +559,7 @@ mod tests {
         assert_eq!(capture_screen(&wm, &config, None, None).await.unwrap_err(), "no pictures in tests");
         // What a prompt starts ahead of time goes through the same door.
         let cache = ScreenCache::new();
-        cache.trigger_speculative(crate::session::comp(), wm, config);
+        cache.trigger_speculative(crate::session::comp(), Arrivals::default(), wm, config);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(cache.get_fresh(Duration::from_secs(5)).await.is_none());
     }

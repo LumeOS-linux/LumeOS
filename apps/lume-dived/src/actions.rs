@@ -25,7 +25,7 @@ use tokio::sync::Mutex;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::brake::{Action, Brake, Touch};
-use crate::capture::{CapturedFrame, picture_of_now};
+use crate::capture::{CapturedFrame, Sight, picture_of_now};
 use crate::daemon::{DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, SharedState, Went, as_task, dispatch, remap_point, task_gen, update_wm_state};
 use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
@@ -319,6 +319,16 @@ struct Aimed {
     menu_of: Option<Pinned>,
 }
 
+impl Aimed {
+    /// Where the point comes from: the window it is on was told by this picture.
+    fn by_picture(mut self, sight: &Arc<Sight>) -> Self {
+        for window in std::iter::once(&mut self.window).chain(&mut self.menu_of) {
+            window.seen = Some(Arc::clone(sight));
+        }
+        self
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Report {
     pub error: Option<String>,
@@ -399,8 +409,11 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
         return Err("a private window is on screen, so Dive does not look".into());
     }
     let started = Instant::now();
-    let comp = { shared.lock().await.comp.clone() };
-    let capture = picture_of_now(&comp, &wm, &config, Some(&win.id), Some(AIM_CAPTURE_DIM));
+    let (comp, arrivals) = {
+        let st = shared.lock().await;
+        (st.comp.clone(), st.arrivals.clone())
+    };
+    let capture = picture_of_now(&comp, &arrivals, &wm, &config, Some(&win.id), Some(AIM_CAPTURE_DIM));
     let (scene, capture) = tokio::join!(read_scene(shared, &wm), tokio::time::timeout(PICTURE_TIMEOUT, capture));
     let frame = match capture {
         Ok(Ok(frame)) => frame,
@@ -414,7 +427,7 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
         }
     };
     // What is found in it gets clicked on later.
-    if frame.windows.is_none() {
+    if frame.sight.is_none() {
         return Err("no picture: the windows were moving".into());
     }
     let frame = keep_public(shared, &scene, Some(frame), "look").await.ok_or("a private tab is open, so Dive does not look")?;
@@ -586,19 +599,19 @@ async fn aim_visually(
     description: &str,
     wm: &WmState,
 ) -> Result<Aimed, String> {
-    let (config, aimer, comp) = {
+    let (config, aimer, comp, arrivals) = {
         let st = shared.lock().await;
-        (st.config.clone(), st.aimer.clone(), st.comp.clone())
+        (st.config.clone(), st.aimer.clone(), st.comp.clone(), st.arrivals.clone())
     };
     let started = Instant::now();
     let window_id = focused_window(wm).map(|w| w.id.clone());
     if private_tab(scene, &config) {
         return Err("a private tab is open, so Dive does not look".into());
     }
-    let frame = picture_of_now(&comp, wm, &config, window_id.as_deref(), Some(AIM_CAPTURE_DIM)).await?;
+    let frame = picture_of_now(&comp, &arrivals, wm, &config, window_id.as_deref(), Some(AIM_CAPTURE_DIM)).await?;
     // The point is on the window as the picture shows it.
-    let shown = frame.windows.clone().ok_or(PICTURE_OLD)?;
-    let wm = &*shown;
+    let sight = frame.sight.clone().ok_or(PICTURE_OLD)?;
+    let wm = &sight.windows;
     let capture_ms = started.elapsed().as_millis() as u64;
     let aim = aimer.locate(&config, &frame, description).await;
     trace::emit(
@@ -621,22 +634,30 @@ async fn aim_visually(
         + ix * f64::from(frame.logical_width) / f64::from(frame.width.max(1));
     let y = f64::from(frame.logical_y)
         + iy * f64::from(frame.logical_height) / f64::from(frame.height.max(1));
+    still_good(shared, &sight).await?;
     // When the guess lands on a known widget, use the widget's exact geometry instead.
     let client = { shared.lock().await.scene_client.clone() };
     if let Some(element) = client.element_under(scene, wm, (x, y)).await
         && let Ok(aimed) =
             aim_at_element(shared, scene, &element, wm, &format!("vision:{}+snap", aim.model)).await
     {
-        return Ok(aimed);
+        return Ok(aimed.by_picture(&sight));
     }
-    Ok(Aimed {
+    let aimed = Aimed {
         point: (x, y),
         element: None,
         method: format!("vision:{}", aim.model),
         hit_test: "unknown",
         window: focused_window(wm).map(Pinned::at).ok_or(NO_FRONT)?,
         menu_of: None,
-    })
+    };
+    Ok(aimed.by_picture(&sight))
+}
+
+/// Before anything is done by a picture that some time was spent on. What goes out by it is checked again.
+async fn still_good(shared: &Arc<Mutex<SharedState>>, sight: &Sight) -> Result<(), String> {
+    let wm = fresh_wm(shared).await;
+    if sight.outdated(&wm, &shared.lock().await.arrivals) { Err(PICTURE_OLD.into()) } else { Ok(()) }
 }
 
 async fn resolve(
@@ -688,7 +709,13 @@ async fn resolve_inner(
     let client = { shared.lock().await.scene_client.clone() };
     if let Some(id) = target.element.filter(|id| *id > MARK_BASE) {
         let window = focused_window(wm).map(|w| w.id.as_str());
-        let (point, label) = shared.lock().await.marks.point(id, target.cell, window)?;
+        let (point, label, on) = {
+            let st = shared.lock().await;
+            let (point, label) = st.marks.point(id, target.cell, window)?;
+            (point, label, st.marks.window())
+        };
+        let sight = on.seen.clone().ok_or(PICTURE_OLD)?;
+        still_good(shared, &sight).await?;
         if target.cell.is_none() {
             // A mark on a known button clicks the button itself. A cell is never a button.
             let scene = scene_for_lookup(shared, wm).await;
@@ -696,13 +723,12 @@ async fn resolve_inner(
                 && element.rect.w * element.rect.h < 60_000.0
                 && let Ok(aimed) = aim_at_element(shared, &scene, &element, wm, "look+snap").await
             {
-                return Ok(aimed);
+                return Ok(aimed.by_picture(&sight));
             }
         }
         let method = if target.cell.is_some() { "look:cell" } else { "look:mark" };
         trace::emit("aim.mark", json!({ "id": id, "label": label, "point": point }));
-        let window = shared.lock().await.marks.window();
-        return Ok(Aimed { point, element: None, method: method.into(), hit_test: "unknown", window, menu_of: None });
+        return Ok(Aimed { point, element: None, method: method.into(), hit_test: "unknown", window: on, menu_of: None });
     }
     if let Some(id) = target.element {
         match client.lookup(id).await {
@@ -757,40 +783,43 @@ async fn resolve_inner(
         return aim_visually(shared, &scene, text, wm).await;
     }
     if let Some((mut x, mut y)) = target.point {
+        let space = space.map(|space| space.trim().to_ascii_lowercase());
+        let space = space.as_deref();
         let (capture, looked) = {
             let st = shared.lock().await;
-            (st.last_capture, st.last_look.clone().map(|look| (look, st.look_confirmed)))
+            (st.last_capture, st.last_look.clone())
         };
-        let given = (x, y);
         match (space, capture) {
             (Some("global"), _) => {}
             (_, Some(cap)) => remap_point(&cap, space, &mut x, &mut y),
             (_, None) => return Err("coordinates need a dive_see capture first".into()),
         }
         let on = [DiveInputOp::PointerMoveAbs { x, y }];
-        // A point of a picture is for the window that was there, wherever that one is now.
-        let of_picture = matches!(space, Some("capture" | "norm1000")) || (x, y) != given;
+        // A point of a picture is for the window that was there, wherever that one is now. Who does not say what
+        // the point is of got it from the picture.
+        let of_picture = space != Some("global");
         let config = { shared.lock().await.config.clone() };
         // Nobody knows on which window a point is when the picture is from between two states.
         let then = if of_picture { Some(looked.ok_or(PICTURE_OLD)?) } else { None };
-        let screen = then.as_ref().map_or(wm, |(look, _)| look);
+        let screen = then.as_ref().map_or(wm, |sight| &sight.windows);
         let mut window = Pinned::for_ops(screen, &config, &on)?;
-        let mut seen = None;
-        if let Some((look, confirmed)) = &then {
+        if then.is_some() {
             // A click of ours may have brought another one in front since, so it need not be there.
             window.in_front = false;
-            seen = Some(Arc::clone(look)).filter(|_| !confirmed);
-            window.seen = seen.clone();
         }
         // A menu that was seen is of the window that was in front there.
-        let menu_of = focused_window(screen).filter(|w| w.id != window.id).map(|w| Pinned { seen, ..Pinned::menu_of(w) });
-        return Ok(Aimed {
+        let menu_of = focused_window(screen).filter(|w| w.id != window.id).map(Pinned::menu_of);
+        let aimed = Aimed {
             point: (x, y),
             element: None,
             method: format!("coords:{}", space.unwrap_or("auto")),
             hit_test: "unknown",
             window,
             menu_of,
+        };
+        return Ok(match &then {
+            Some(sight) => aimed.by_picture(sight),
+            None => aimed,
         });
     }
     Err("step has no target".into())

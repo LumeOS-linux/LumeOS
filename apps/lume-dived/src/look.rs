@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::actions::eyes_picture;
-use crate::capture::CapturedFrame;
+use crate::capture::{CapturedFrame, Sight};
 use crate::daemon::{Pinned, SharedState};
 use crate::trace;
 
@@ -74,11 +74,13 @@ pub struct Marks {
     marks: Vec<Mark>,
     grids: Vec<Grid>,
     next: u32,
+    /// Of the picture they were found in.
+    sight: Option<Arc<Sight>>,
 }
 
 impl Marks {
-    fn replace(&mut self, window_id: String, rect: [i32; 4], marks: Vec<Mark>, grids: Vec<Grid>) {
-        *self = Self { window_id, rect, at: Some(Instant::now()), marks, grids, next: self.next };
+    fn replace(&mut self, window_id: String, sight: Option<Arc<Sight>>, rect: [i32; 4], marks: Vec<Mark>, grids: Vec<Grid>) {
+        *self = Self { window_id, rect, at: Some(Instant::now()), marks, grids, next: self.next, sight };
     }
 
     /// A fresh id. Ids never come back, so an old one cannot click a new mark.
@@ -89,7 +91,7 @@ impl Marks {
 
     /// The window they are on, where it was then.
     pub(crate) fn window(&self) -> Pinned {
-        Pinned { id: self.window_id.clone(), place: Some(self.rect), in_front: true, menu: false, seen: None }
+        Pinned { id: self.window_id.clone(), place: Some(self.rect), in_front: true, menu: false, seen: self.sight.clone() }
     }
 
     /// Where to click for mark `id`, or for cell `cell` (row, column from 1) of grid `id`.
@@ -223,7 +225,7 @@ fn place(answer: Answer, frame: &CapturedFrame, marks: &mut Marks, window_id: St
     if !moves.is_empty() {
         out["moves"] = json!(moves);
     }
-    marks.replace(window_id, [frame.logical_x, frame.logical_y, frame.logical_width, frame.logical_height], found, grids);
+    marks.replace(window_id, frame.sight.clone(), [frame.logical_x, frame.logical_y, frame.logical_width, frame.logical_height], found, grids);
     out
 }
 
@@ -285,7 +287,7 @@ mod tests {
             logical_width: 1600,
             logical_height: 1200,
             target: "window".into(),
-            windows: None,
+            sight: None,
         }
     }
 

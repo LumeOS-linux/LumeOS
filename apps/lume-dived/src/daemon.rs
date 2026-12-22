@@ -43,7 +43,7 @@ use crate::actions::{
     scene_now,
 };
 use crate::aim::VisionAimer;
-use crate::capture::{CapturedFrame, ScreenCache, picture_of_now, still_shareable};
+use crate::capture::{CapturedFrame, Arrivals, ScreenCache, Sight, picture_of_now, still_shareable};
 use crate::engine::{ExecutionTier, TurnEvent, run_subscription_turn};
 use crate::eleven_realtime::{
     LiveVoiceEvent, RealtimeToolCall, RealtimeToolResult, SessionInput, View, run_eleven_realtime_loop,
@@ -111,13 +111,10 @@ pub(crate) struct SharedState {
     pub(crate) hud_visible: bool,
     pub(crate) agent_cursor_pos: (f32, f32),
     pub(crate) last_capture: Option<LastCaptureBounds>,
-    /// The windows as they were then: a point of that picture is for the one that was there.
-    pub(crate) last_look: Option<Arc<WmState>>,
-    /// Input went out by that picture, so nobody was dragging a window as it was sent. A window that comes up
-    /// from here on was not in it because it is new, see [`Pinned::seen`].
-    pub(crate) look_confirmed: bool,
-    /// A window that the picture did not know of was there since, even if it is gone by now.
-    pub(crate) look_outdated: bool,
+    /// What was there then: a point of that picture is for the window that was at it. `None`: nobody knows.
+    pub(crate) last_look: Option<Arc<Sight>>,
+    /// Every window that comes up, for the pictures to be checked against.
+    pub(crate) arrivals: Arrivals,
     /// The user already read why another engine answers.
     pub(crate) engine_notice_given: bool,
     /// Prompts so far, and the one that asked to only look, while it runs.
@@ -179,12 +176,6 @@ pub(crate) struct SharedState {
 }
 
 impl SharedState {
-    /// The windows of the picture a model gets, `None` when they are not known.
-    fn set_look(&mut self, windows: Option<Arc<WmState>>) {
-        self.last_look = windows;
-        (self.look_confirmed, self.look_outdated) = (false, false);
-    }
-
     pub(crate) fn new(config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
         let status = DiveStatus {
             phase: DivePhase::Idle,
@@ -208,8 +199,7 @@ impl SharedState {
             agent_cursor_pos: (640.0, 420.0),
             last_capture: None,
             last_look: None,
-            look_confirmed: false,
-            look_outdated: false,
+            arrivals: Arrivals::default(),
             engine_notice_given: false,
             turns: 0,
             only_looks: None,
@@ -475,12 +465,6 @@ fn bind_socket(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-/// Whether `now` has a window that `then` did not know of: the one that was dragged as the picture was taken, back
-/// with the same id or another, wherever it was let go.
-fn came_up(then: &WmState, now: &WmState) -> bool {
-    now.windows.iter().any(|w| !then.windows.iter().any(|known| known.id == w.id))
-}
-
 pub(crate) fn update_wm_state(st: &mut SharedState, wm: WmState) {
     st.status.compositor_connected = true;
     st.status.active_window_title = wm
@@ -489,43 +473,43 @@ pub(crate) fn update_wm_state(st: &mut SharedState, wm: WmState) {
         .and_then(|fid| wm.windows.iter().find(|w| w.id == fid))
         .or_else(|| wm.windows.iter().find(|w| w.focused))
         .map(|w| w.title.clone());
-    // One that was dragged as the picture was taken may be let go and closed before the click.
-    if st.last_look.as_ref().is_some_and(|look| came_up(look, &wm)) {
-        st.look_outdated = true;
-    }
+    st.arrivals.note(&st.wm_state, &wm);
     st.wm_state = wm;
     st.windows_news += 1;
 }
 
 fn spawn_compositor_watcher(shared: Arc<Mutex<SharedState>>) {
     tokio::spawn(async move {
-        let mut rx = subscribe_dive_events_at(session::comp().socket_path().to_path_buf());
-        loop {
-            match rx.recv().await {
-                Ok(DiveStreamEvent::State(wm)) => {
-                    // Every frame of a moving window sends a state: the clients hear only of a change.
-                    let mut st = shared.lock().await;
-                    let before = st.status.clone();
-                    update_wm_state(&mut st, wm);
-                    if st.status != before {
-                        st.broadcast_status();
-                    }
-                }
-                Ok(DiveStreamEvent::Lease(lease)) => {
-                    shared.lock().await.set_lease_active(lease.active);
-                }
-                Ok(DiveStreamEvent::Aborted { lease_id, reason }) => {
-                    let reason_str = format!("{reason:?}");
-                    let mut st = shared.lock().await;
-                    on_lease_aborted(&mut st, lease_id, reason);
-                    trace::emit("lease.aborted", json!({ "reason": reason_str, "lease_id": lease_id }));
-                }
-                // What was missed may have had a window that the last picture did not know of.
-                Err(broadcast::error::RecvError::Lagged(_)) => shared.lock().await.look_outdated = true,
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
+        listen(&shared, subscribe_dive_events_at(session::comp().socket_path().to_path_buf())).await;
     });
+}
+
+/// Hears lume-comp until the subscription ends.
+async fn listen(shared: &Arc<Mutex<SharedState>>, mut rx: broadcast::Receiver<DiveStreamEvent>) {
+    loop {
+        match rx.recv().await {
+            Ok(DiveStreamEvent::State(wm)) => {
+                // Every frame of a moving window sends a state: the clients hear only of a change.
+                let mut st = shared.lock().await;
+                let before = st.status.clone();
+                update_wm_state(&mut st, wm);
+                if st.status != before {
+                    st.broadcast_status();
+                }
+            }
+            Ok(DiveStreamEvent::Lease(lease)) => {
+                shared.lock().await.set_lease_active(lease.active);
+            }
+            Ok(DiveStreamEvent::Aborted { lease_id, reason }) => {
+                let reason_str = format!("{reason:?}");
+                let mut st = shared.lock().await;
+                on_lease_aborted(&mut st, lease_id, reason);
+                trace::emit("lease.aborted", json!({ "reason": reason_str, "lease_id": lease_id }));
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => shared.lock().await.arrivals.lost(),
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
 }
 
 /// What the user reads after the Dive stopped.
@@ -969,7 +953,10 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         ClientRequest::McpCapture { window_id, max_dim } => {
             // An agent that looks is about to act: Esc twice must already stop it (R2-B5a).
             arm_kill_switch(shared).await;
-            let comp = { shared.lock().await.comp.clone() };
+            let (comp, arrivals) = {
+                let st = shared.lock().await;
+                (st.comp.clone(), st.arrivals.clone())
+            };
             let (wm_state, config, screen_cache) = {
                 let fresh = comp.snapshot().await;
                 let mut st = shared.lock().await;
@@ -998,11 +985,11 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             };
 
             // One from before the windows changed shows some that are gone, and none that came.
-            let capture_res = match cached.filter(|frame| frame.shows(&wm_state)) {
+            let capture_res = match cached.filter(|frame| frame.shows(&wm_state, &arrivals)) {
                 // A frame from the cache is checked again against now (R2-B6b).
                 Some(frame) => still_shareable(&wm_state, &config, &frame).map(|()| frame),
                 None => {
-                    let res = picture_of_now(&comp, &wm_state, &config, window_id.as_deref(), max_dim).await;
+                    let res = picture_of_now(&comp, &arrivals, &wm_state, &config, window_id.as_deref(), max_dim).await;
                     if let Ok(ref frame) = res
                         && window_id.is_none()
                     {
@@ -1033,7 +1020,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                         if window_id.is_none() || window_id == front {
                             st.looked = front;
                         }
-                        st.set_look(frame.windows.clone());
+                        st.last_look = frame.sight.clone();
                         st.last_capture = Some(LastCaptureBounds {
                             image_w: f64::from(frame.width),
                             image_h: f64::from(frame.height),
@@ -1902,7 +1889,7 @@ async fn start_prompt_turn(
 
         // Speculatively start a fresh screen capture RIGHT NOW in parallel if cache is stale!
         st.screen_cache
-            .trigger_speculative(st.comp.clone(), st.wm_state.clone(), st.config.clone());
+            .trigger_speculative(st.comp.clone(), st.arrivals.clone(), st.wm_state.clone(), st.config.clone());
 
         st.broadcast_status();
         let _ = st.events_tx.send(DaemonEvent::StepLog {
@@ -2017,7 +2004,10 @@ async fn run_claude_skydive_loop(
 
         // Parallel refresh of WmState + screenshot (cache hit <2 ms on step 0!).
         let (wm_state, frame_res): (WmState, Result<CapturedFrame, String>) = {
-            let comp = { shared.lock().await.comp.clone() };
+            let (comp, arrivals) = {
+                let st = shared.lock().await;
+                (st.comp.clone(), st.arrivals.clone())
+            };
             let cached = if step_idx == 0 {
                 screen_cache.get_fresh(Duration::from_millis(1800)).await
             } else {
@@ -2031,9 +2021,9 @@ async fn run_claude_skydive_loop(
                 }
                 st.wm_state.clone()
             };
-            let fr = match cached.filter(|f| f.shows(&wm_now)) {
+            let fr = match cached.filter(|f| f.shows(&wm_now, &arrivals)) {
                 Some(f) => still_shareable(&wm_now, &config, &f).map(|()| f),
-                None => picture_of_now(&comp, &wm_now, &config, None, Some(AIM_CAPTURE_DIM)).await,
+                None => picture_of_now(&comp, &arrivals, &wm_now, &config, None, Some(AIM_CAPTURE_DIM)).await,
             };
             (wm_now, fr)
         };
@@ -2045,7 +2035,7 @@ async fn run_claude_skydive_loop(
         let frame = match frame_res {
             Ok(f) => {
                 let mut st = shared.lock().await;
-                st.set_look(f.windows.clone());
+                st.last_look = f.sight.clone();
                 st.last_capture = Some(LastCaptureBounds {
                     image_w: f64::from(f.width),
                     image_h: f64::from(f.height),
@@ -2541,15 +2531,14 @@ pub(crate) struct Pinned {
     pub(crate) in_front: bool,
     /// Only a menu of the window that goes over its edge, never the window itself.
     pub(crate) menu: bool,
-    /// The windows of the picture a point comes from. lume-comp 25 and 26 do not list a window that is being
-    /// dragged, so a picture of a drag shows one that is not here, and its point seems to be on the one behind.
-    pub(crate) seen: Option<Arc<WmState>>,
+    /// The picture the point comes from.
+    pub(crate) seen: Option<Arc<Sight>>,
 }
 
 impl Pinned {
     /// Whether the picture this point comes from is of other windows than the ones since.
     pub(crate) fn outdated(&self, st: &SharedState) -> bool {
-        self.seen.as_ref().is_some_and(|seen| st.look_outdated || came_up(seen, &st.wm_state))
+        self.seen.as_ref().is_some_and(|seen| seen.outdated(&st.wm_state, &st.arrivals))
     }
 
     pub(crate) fn at(w: &lume_wm::WmWindow) -> Self {
@@ -2669,10 +2658,7 @@ pub(crate) async fn dispatch(
     let result = lease.send(ops, only).await;
     settle_lease(shared, lease, &result).await;
     if result.is_ok() && let Some(seen) = &only.seen {
-        let mut st = shared.lock().await;
-        if st.last_look.as_ref().is_some_and(|look| Arc::ptr_eq(look, seen)) {
-            st.look_confirmed = true;
-        }
+        seen.confirm();
     }
     result.map(|()| "lume-comp").map_err(|err| {
         let Some(refused) = InputRefused::of(&err) else {
@@ -4410,6 +4396,198 @@ pub(crate) mod tests {
         }
     }
 
+    /// The window that was dragged is let go, and closed at once.
+    async fn told(shared: &Arc<Mutex<SharedState>>, states: &[&WmState]) {
+        for state in states {
+            update_wm_state(&mut *shared.lock().await, (*state).clone());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_point_that_does_not_say_what_it_is_of_is_of_the_picture() {
+        let [_, out, dropped] = dragged("behind");
+        let ask = |space: Option<&str>| {
+            let click = json!({ "type": "click", "x": 200, "y": 200 });
+            ClientRequest::McpSteps { steps: vec![click], reason: None, coord_space: space.map(String::from) }
+        };
+        for space in [None, Some("auto"), Some("CAPTURE"), Some("Norm1000")] {
+            let (sock, seen) = fake_comp_showing(&format!("space-{space:?}"), "ok", vec![Some(out.clone())]);
+            let shared = acting(&sock);
+            a_picture();
+            assert!(dispatch_request(a_look(), &shared).await.ok);
+            after_inputs(&sock, 0, dropped.clone());
+            let reply = dispatch_request(ask(space), &shared).await;
+            assert_eq!((reply.error.as_deref(), inputs(&seen)), (Some(PICTURE_OLD), 0), "{space:?}");
+            // one of the screen is of now, however it is written
+            assert!(dispatch_request(ask(Some("Global")), &shared).await.ok, "{space:?}");
+        }
+        // and with the same windows it goes, said or not
+        for space in [None, Some("auto"), Some("CAPTURE")] {
+            let (sock, seen) = fake_comp_showing(&format!("space-still-{space:?}"), "ok", vec![Some(out.clone())]);
+            let shared = acting(&sock);
+            a_picture();
+            assert!(dispatch_request(a_look(), &shared).await.ok);
+            let reply = dispatch_request(ask(space), &shared).await;
+            assert!(reply.ok && targets(&seen) == ["behind"], "{space:?}: {reply:?}");
+        }
+    }
+
+    /// The one behind has the focus while another one is dragged over it.
+    fn behind_in_front() -> [WmState; 2] {
+        let [_, mut out, mut dropped] = dragged("behind");
+        for state in [&mut out, &mut dropped] {
+            state.focused_window = Some("behind".into());
+            state.windows.iter_mut().for_each(|w| w.focused = w.id == "behind");
+        }
+        [out, dropped]
+    }
+
+    /// A model that sees something at (200, 200), 300 ms after it was asked.
+    fn sees(name: &str, answer: &Value) -> FakeCli {
+        let line = json!({ "type": "result", "result": answer.to_string() });
+        FakeCli::saying(name, &format!("read -r line\ntouch \"$(dirname \"$0\")/asked\"\nsleep 0.3\nprintf '%s\\n' '{line}'"))
+    }
+
+    async fn asked(cli: &FakeCli) {
+        let file = Path::new(&cli.bin).with_file_name("asked");
+        while !file.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn what_the_model_finds_in_a_picture_of_a_drag_is_not_for_the_window_behind() {
+        let [out, dropped] = behind_in_front();
+        for (name, states, goes) in [("dropped", vec![&dropped], false), ("closed", vec![&dropped, &out], false), ("still", vec![], true)] {
+            let (sock, seen) = fake_comp_showing(&format!("aim-{name}"), "ok", vec![Some(out.clone())]);
+            let shared = acting(&sock);
+            let cli = sees(&format!("aim-{name}"), &json!({ "found": true, "x": 200, "y": 200 }));
+            shared.lock().await.config.claude_bin = Some(cli.bin.clone());
+            a_picture();
+            let click = ClientRequest::McpSteps { steps: vec![json!({ "type": "click", "target": "Carimbar" })], reason: None, coord_space: None };
+            let meanwhile = async {
+                asked(&cli).await;
+                told(&shared, &states).await;
+                if let Some(last) = states.last() {
+                    after_inputs(&sock, 0, (*last).clone());
+                }
+            };
+            let (reply, ()) = tokio::join!(dispatch_request(click, &shared), meanwhile);
+            let expected = if goes { (None, vec![json!("behind")]) } else { (Some(PICTURE_OLD), vec![]) };
+            assert_eq!((reply.error.as_deref(), targets(&seen)), expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mark_of_a_picture_of_a_drag_is_not_for_the_window_behind() {
+        let [out, dropped] = behind_in_front();
+        let marked = json!({ "answer": "um botão", "marks": [{ "label": "Carimbar", "x": 200, "y": 200 }] });
+        for (name, states, goes) in [("dropped", vec![&dropped], false), ("closed", vec![&dropped, &out], false), ("still", vec![], true)] {
+            // while the model looks, and after it
+            for late in [false, true] {
+                let name = format!("mark-{name}-{late}");
+                let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(out.clone())]);
+                let shared = acting(&sock);
+                let cli = sees(&name, &marked);
+                shared.lock().await.config.claude_bin = Some(cli.bin.clone());
+                a_picture();
+                let meanwhile = async {
+                    asked(&cli).await;
+                    if !late {
+                        told(&shared, &states).await;
+                    }
+                };
+                let (found, ()) = tokio::join!(crate::look::look(&shared, "onde carimbo?", false), meanwhile);
+                let mark = found["marks"][0]["element"].clone();
+                assert!(mark.is_u64(), "{name}: {found}");
+                if late {
+                    told(&shared, &states).await;
+                }
+                if let Some(last) = states.last() {
+                    after_inputs(&sock, 0, (*last).clone());
+                }
+                let click = ClientRequest::McpSteps { steps: vec![json!({ "type": "click", "element": mark })], reason: None, coord_space: None };
+                let reply = dispatch_request(click, &shared).await;
+                let expected = if goes { (None, vec![json!("behind")]) } else { (Some(PICTURE_OLD), vec![]) };
+                assert_eq!((reply.error.as_deref(), targets(&seen)), expected, "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_kept_picture_of_a_drag_is_not_used_after_it() {
+        let [_, out, dropped] = dragged("behind");
+        // let go and closed, or something was missed
+        for name in ["closed", "missed", "title"] {
+            let (sock, _) = fake_comp_showing(&format!("kept-drag-{name}"), "ok", vec![Some(out.clone())]);
+            let shared = acting(&sock);
+            a_picture();
+            let shot = |reply: DaemonReply| reply.payload.unwrap()["base64"].clone();
+            assert_eq!(shot(dispatch_request(a_look(), &shared).await), "x");
+            let mut renamed = out.clone();
+            renamed.windows[0].title = "0:07".into();
+            match name {
+                "closed" => told(&shared, &[&dropped, &out]).await,
+                "missed" => shared.lock().await.arrivals.lost(),
+                _ => told(&shared, &[&renamed, &out]).await,
+            }
+            crate::capture::PICTURE.with_borrow_mut(|given| given.as_mut().unwrap().base64 = "newer".into());
+            let expected = if name == "title" { "x" } else { "newer" };
+            assert_eq!(shot(dispatch_request(a_look(), &shared).await), expected, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_comes_up_before_the_model_gets_the_picture_counts() {
+        // reading the tree takes a while after the picture is taken
+        let [_, out, dropped] = dragged("behind");
+        let (sock, seen) = fake_comp_showing("drag-gap", "ok", vec![Some(out.clone())]);
+        let shared = acting(&sock);
+        told(&shared, &[&out]).await;
+        a_picture();
+        let (comp, arrivals, config) = {
+            let st = shared.lock().await;
+            (st.comp.clone(), st.arrivals.clone(), st.config.clone())
+        };
+        let frame = picture_of_now(&comp, &arrivals, &out, &config, None, None).await.unwrap();
+        told(&shared, &[&dropped, &out]).await;
+        {
+            let mut st = shared.lock().await;
+            st.last_look = frame.sight.clone();
+            st.last_capture = Some(LastCaptureBounds {
+                image_w: 800.0,
+                image_h: 600.0,
+                logical_x: 0.0,
+                logical_y: 0.0,
+                logical_w: 800.0,
+                logical_h: 600.0,
+                captured_at: Instant::now(),
+            });
+        }
+        let reply = dispatch_request(at_200("capture"), &shared).await;
+        assert_eq!((reply.error.as_deref(), inputs(&seen)), (Some(PICTURE_OLD), 0));
+    }
+
+    #[tokio::test]
+    async fn news_that_were_missed_make_every_picture_old() {
+        let [_, out, _] = dragged("behind");
+        let (sock, seen) = fake_comp_showing("drag-missed", "ok", vec![Some(out.clone())]);
+        let shared = acting(&sock);
+        a_picture();
+        assert!(dispatch_request(a_look(), &shared).await.ok);
+        // more than the channel holds, and the first of them is gone
+        let (tell, heard) = broadcast::channel(1);
+        for _ in 0..3 {
+            tell.send(DiveStreamEvent::State(out.clone())).unwrap();
+        }
+        drop(tell);
+        listen(&shared, heard).await;
+        let reply = dispatch_request(at_200("capture"), &shared).await;
+        assert_eq!((reply.error.as_deref(), inputs(&seen)), (Some(PICTURE_OLD), 0));
+        assert!(dispatch_request(a_look(), &shared).await.ok);
+        assert!(dispatch_request(at_200("capture"), &shared).await.ok, "another picture is of now");
+    }
+
     #[tokio::test]
     async fn what_does_not_touch_the_point_does_not_hold_the_click() {
         let mut then = alone("1", "firefox", PLACE);
@@ -4470,12 +4648,12 @@ pub(crate) mod tests {
         }
         // the one that is taken while the user still talks, from windows that are not there any more
         let (sock, _) = fake_comp_showing("kept-ahead", "ok", vec![Some(held.clone())]);
-        let (cache, comp) = (ScreenCache::new(), LumeCompBackend::with_socket(&sock));
+        let (cache, comp, arrivals) = (ScreenCache::new(), LumeCompBackend::with_socket(&sock), Arrivals::default());
         a_picture();
-        cache.trigger_speculative(comp, WmState::default(), DiveConfig::default());
+        cache.trigger_speculative(comp, arrivals.clone(), WmState::default(), DiveConfig::default());
         tokio::time::sleep(Duration::from_millis(200)).await;
         let kept = cache.get_fresh(Duration::from_secs(5)).await.expect("taken");
-        assert!(kept.shows(&held) && !kept.shows(&WmState::default()));
+        assert!(kept.shows(&held, &arrivals) && !kept.shows(&WmState::default(), &arrivals));
     }
 
     /// A window that is somewhere else at each answer.
@@ -4590,7 +4768,7 @@ pub(crate) mod tests {
                 logical_h: 600.0,
                 captured_at: Instant::now(),
             });
-            st.last_look = Some(Arc::new(then));
+            st.last_look = Some(Sight::of(then));
         }
         let click = json!({ "type": "click", "x": 450, "y": 100 });
         let request = ClientRequest::McpSteps { steps: vec![click], reason: None, coord_space: Some("capture".into()) };
@@ -4808,7 +4986,7 @@ pub(crate) mod tests {
             {
                 let mut st = shared.lock().await;
                 st.last_capture = Some(cap);
-                st.last_look = Some(Arc::new(alone("1", "firefox", PLACE)));
+                st.last_look = Some(Sight::of(alone("1", "firefox", PLACE)));
             }
             let click = json!({ "type": "click", "x": 100, "y": 100 });
             let request = ClientRequest::McpSteps { steps: vec![click], reason: None, coord_space: Some("capture".into()) };
@@ -5003,7 +5181,7 @@ pub(crate) mod tests {
         };
         // the picture of the screen, which nobody can take here
         let screen = crate::capture::CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..Default::default() };
-        let screen = crate::capture::CapturedFrame { windows: Some(Arc::new(shared.lock().await.wm_state.clone())), ..screen };
+        let screen = crate::capture::CapturedFrame { sight: Some(Sight::of(shared.lock().await.wm_state.clone())), ..screen };
         shared.lock().await.screen_cache.clone().store(screen).await;
         assert!(start_prompt_turn(&shared, "o que tem nessa tela?".into(), None, None).await.ok);
         let (ok, summary) = finished(&mut events).await;
