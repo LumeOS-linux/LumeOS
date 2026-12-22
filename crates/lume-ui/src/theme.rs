@@ -98,7 +98,7 @@ fn parse_hex(s: &str) -> Option<Color> {
 }
 
 /// settings.json, parsed (None if missing or broken).
-pub(crate) fn settings() -> Option<serde_json::Value> {
+pub fn settings() -> Option<serde_json::Value> {
     std::fs::read_to_string(settings_path()).ok().and_then(|raw| serde_json::from_str(&raw).ok())
 }
 
