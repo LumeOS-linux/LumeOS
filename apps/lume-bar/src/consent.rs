@@ -239,6 +239,9 @@ const GAP: f32 = 18.0;
 const BUTTON_H: f32 = 36.0;
 const BUTTON_GAP: f32 = 12.0;
 const INNER: f32 = WIDTH - 2.0 * PAD;
+const HINT_GAP: f32 = 8.0;
+/// The device tries by itself only for a while.
+const HINT: &str = "If this takes a while, open Sidecar again on the device.";
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -348,16 +351,22 @@ pub struct Consent {
     up: Option<Up>,
 }
 
+/// The card's size for `name`.
+fn size_of(name: &str) -> Size {
+    let words = height(&sentence(name), Style::Title3, true) + HINT_GAP + height(HINT, Style::Callout, false);
+    Size::new(WIDTH, PAD + words + GAP + BUTTON_H + PAD)
+}
+
 /// The height of `s`, wrapped as the card does.
-fn height(s: &str) -> f32 {
+fn height(s: &str, style: Style, bold: bool) -> f32 {
     use cosmic::iced::advanced::text::{self as core, Paragraph as _};
-    let (style, line) = (Style::Title3, Style::Title3.line_height());
+    let line = style.line_height();
     let p = <cosmic::Renderer as core::Renderer>::Paragraph::with_text(core::Text {
         content: s,
         bounds: Size::new(INNER, f32::INFINITY),
         size: cosmic::iced::Pixels(style.size()),
         line_height: core::LineHeight::Absolute(cosmic::iced::Pixels(line)),
-        font: style.font_emphasized(),
+        font: if bold { style.font_emphasized() } else { style.font() },
         align_x: core::Alignment::Center,
         align_y: cosmic::iced::alignment::Vertical::Top,
         shaping: core::Shaping::Advanced,
@@ -404,7 +413,7 @@ impl Consent {
             q.say(Answer::CannotAsk);
             return gone;
         };
-        let size = Size::new(WIDTH, PAD + height(&sentence(&q.name)) + GAP + BUTTON_H + PAD);
+        let size = size_of(&q.name);
         let window = window::Id::unique();
         let layer = get_layer_surface(SctkLayerSurfaceSettings {
             id: window,
@@ -490,22 +499,26 @@ fn stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
 
 /// `open`: a click counts by now.
 pub fn card(name: &str, size: Size, look: &Look, open: bool) -> Element<'static, Message> {
-    let style = Style::Title3;
-    let title = text(sentence(name))
-        .size(style.size())
-        .line_height(cosmic::iced::widget::text::LineHeight::Absolute(style.line_height().into()))
-        .font(style.font_emphasized())
-        .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
-        .align_x(Alignment::Center)
-        .width(INNER)
-        .height(size.height - 2.0 * PAD - GAP - BUTTON_H)
-        .class(cosmic::style::Text::Color(look.fg));
+    let line = |s: String, style: Style, bold: bool, color: Color| {
+        text(s.clone())
+            .size(style.size())
+            .line_height(cosmic::iced::widget::text::LineHeight::Absolute(style.line_height().into()))
+            .font(if bold { style.font_emphasized() } else { style.font() })
+            .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+            .align_x(Alignment::Center)
+            .width(INNER)
+            .height(height(&s, style, bold))
+            .class(cosmic::style::Text::Color(color))
+    };
+    let title = line(sentence(name), Style::Title3, true, look.fg);
+    let hint = line(HINT.into(), Style::Callout, false, look.fg_subtle);
+    let words = column![title, hint].spacing(HINT_GAP);
     let buttons = row![
         button("Deny", Answer::Deny, look.accent, look.fg_on_accent, open),
         button("Allow", Answer::Allow, look.button, look.fg, open),
     ]
     .spacing(BUTTON_GAP);
-    let inside = container(column![title, buttons].spacing(GAP)).padding(PAD).width(size.width).height(size.height);
+    let inside = container(column![words, buttons].spacing(GAP)).padding(PAD).width(size.width).height(size.height);
     let card: Element<'static, Msg> = kit::card_frame(size.width, 22.0, look, inside.into());
     Element::from(container(card).padding(BLEED).width(Length::Fill).height(Length::Fill)).map(Message::Consent)
 }
@@ -513,7 +526,7 @@ pub fn card(name: &str, size: Size, look: &Look, open: bool) -> Element<'static,
 /// `--preview consent`.
 pub fn sample(look: &Look) -> Element<'static, Message> {
     let name = "Galaxy Tab S7";
-    card(name, Size::new(WIDTH, PAD + height(&sentence(name)) + GAP + BUTTON_H + PAD), look, true)
+    card(name, size_of(name), look, true)
 }
 
 /// Answers only pressed and let go on it; paler while a click does not count yet.
@@ -623,7 +636,7 @@ mod tests {
         assert_eq!(clean("Tab\n\u{202e}S7\u{200b}  Ultra"), "Tab S7 Ultra");
         assert_eq!(clean(&"é".repeat(90)).chars().count(), MAX_NAME);
         assert_eq!(sentence(&clean(" \u{200b}")), "A device with no name wants to see and control this computer");
-        assert!(height(&sentence(&"W".repeat(MAX_NAME))) > height(&sentence("Tab")));
+        assert!(size_of(&"W".repeat(MAX_NAME)).height > size_of("Tab").height);
     }
 
     struct Bench {
