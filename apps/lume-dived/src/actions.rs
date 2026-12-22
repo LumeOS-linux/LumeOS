@@ -5573,7 +5573,7 @@ pub(crate) mod tests {
                 let (ops, only) = ([combo("Delete")], Pinned::anywhere("1"));
                 let seen = gate(&shared, &ops, &only, false).await.unwrap();
                 assert!(Brake::admit(&shared, &Action::Seen { ops: &ops, only: &only, seen: &seen, yes: None }).await.is_ok());
-                shared.lock().await.wm_state.windows.iter_mut().for_each(|w| w.title = "praia.jpg".into());
+                desk.lock().unwrap().title = "praia.jpg";
                 assert!(Brake::admit(&shared, &Action::Seen { ops: &ops, only: &only, seen: &seen, yes: None }).await.unwrap_err().contains("another picture"));
                 // the title comes a moment after the key that brought the picture
                 desk.lock().unwrap().title = "gato.jpg";

@@ -3115,6 +3115,8 @@ pub(crate) fn in_plain_words(error: &str) -> &'static str {
         "esse app erraria parte dos caracteres, então o Dive não digitou"
     } else if error.starts_with("scrolled ") && (error.ends_with("unless they ask") || error.ends_with("something else")) {
         "você retomou o controle"
+    } else if error.starts_with(ON_A_PRIVATE_ONE) {
+        "nesse ponto está um app privado, e o Dive não mexe nele"
     } else if error.ends_with("is on the sensitive-app blocklist") {
         "há um app ou uma aba privada na frente, e o Dive não mexe nem olha"
     } else if error.ends_with("is not installed") {
@@ -3145,6 +3147,7 @@ fn is_for_the_user(error: &str) -> bool {
         || BY_RULE.iter().any(|b| error.starts_with(b))
         || error.starts_with("lume-comp ") && error.contains("text_not_typeable")
         || error.ends_with("is on the sensitive-app blocklist")
+        || error.starts_with(ON_A_PRIVATE_ONE)
         || error.starts_with('\'') && error.ends_with("or an alias the user saved")
 }
 
@@ -5558,6 +5561,9 @@ pub(crate) const NO_FRONT: &str = "refused: no focused window to send this input
 /// something else let go of it; a click and a shortcut press and let go by themselves.
 const PRESSED_ALONE: &str = "refused: a key or a button never goes down without coming up in the same step";
 
+/// Begins the refusal of a point where a private window is on top.
+const ON_A_PRIVATE_ONE: &str = "refused: the point is on ";
+
 /// Whether `ops` only point or scroll. Looking further down in Pyxis gives no order; in a terminal nothing is
 /// harmless enough.
 pub(crate) fn only_scrolls(ops: &[DiveInputOp]) -> bool {
@@ -5629,11 +5635,15 @@ pub(crate) fn input_lands(
             }
         };
         let inside = |w: &&lume_wm::WmWindow| covers(w, point);
-        if let Some(w) = wm.windows.iter().filter(shown).filter(inside).find(|w| blocked(w)) {
-            return Err(format!("refused: '{}' is on the sensitive-app blocklist", w.app_id));
-        }
         // One that floats is over the tiled ones, with the focus or without it.
         let front = focused.filter(|w| shown(w) && inside(w));
+        // The list has no order from top to bottom. The window in use hides what is behind it, but one that is tiled is
+        // under those that float. Whether the point is on it as it is pressed is for lume-comp to say, which refuses it
+        // on any other window.
+        let hidden = |w: &lume_wm::WmWindow| front.is_some_and(|front| front.id != w.id && !blocked(front) && (front.floating || !w.floating));
+        if let Some(w) = wm.windows.iter().filter(shown).filter(inside).find(|w| blocked(w) && !hidden(w)) {
+            return Err(format!("{ON_A_PRIVATE_ONE}'{}', which is on the sensitive-app blocklist", w.app_id));
+        }
         let under = front
             .filter(|w| w.floating)
             .or_else(|| wm.windows.iter().filter(shown).filter(inside).find(|w| w.floating))
@@ -11236,6 +11246,55 @@ pub(crate) mod tests {
         wm.windows.iter_mut().for_each(|w| w.focused = false);
         assert!(input_target(&wm, &config, &bare[0]).unwrap_err().contains("no focused window"));
         assert_eq!(input_target(&wm, &config, &[]), Ok(None));
+    }
+
+    /// What a click may do near a vault: only the window on top at the point counts.
+    #[tokio::test]
+    async fn a_private_window_stops_a_click_only_where_it_is_on_top() {
+        let config = DiveConfig::default();
+        let float = |on: bool, w: WmWindow| WmWindow { floating: on, ..w };
+        let desk = |page_floats, vault_floats, vault_at, front: &str| WmState {
+            workspaces: vec![WmWorkspace { id: 1, active: true, ..WmWorkspace::default() }],
+            // the vault first, for the order in the list says nothing
+            windows: vec![
+                float(vault_floats, window("vault", "org.keepassxc.KeePassXC", vault_at, front == "vault")),
+                float(page_floats, window("page", "firefox", (0, 0, 1000, 800), front == "page")),
+                window("other", "firefox", (2000, 0, 500, 500), front == "other"),
+            ],
+            focused_window: Some(front.into()),
+            ..WmState::default()
+        };
+        let (inside, beside) = ((100, 100, 400, 300), (1000, 0, 600, 800));
+        let click = |x: f64| [DiveInputOp::PointerClick { x: Some(x), y: Some(200.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
+        let to = |wm: &WmState, x: f64| input_target(wm, &config, &click(x));
+        let page = Ok(Some("page".to_string()));
+        for (page_floats, vault_floats) in [(true, true), (true, false), (false, false)] {
+            assert_eq!(to(&desk(page_floats, vault_floats, inside, "page"), 200.0), page, "behind, {page_floats} {vault_floats}");
+            assert_eq!(to(&desk(page_floats, vault_floats, beside, "page"), 200.0), page, "beside");
+        }
+        for (what, wm, x) in [
+            ("in front", desk(true, true, inside, "vault"), 200.0),
+            ("beside, and the click is on it", desk(true, true, beside, "page"), 1200.0),
+            ("it floats over the one in use", desk(false, true, inside, "page"), 200.0),
+            ("nobody knows which is on top", desk(true, true, inside, "other"), 200.0),
+            ("nothing is in use", desk(true, true, inside, ""), 200.0),
+        ] {
+            let why = to(&wm, x).unwrap_err();
+            assert!(why.starts_with("refused: the point is on 'org.keepassxc.KeePassXC'"), "{what}: {why}");
+            assert!(in_plain_words(&why).contains("nesse ponto") && is_for_the_user(&why), "{what}");
+        }
+
+        // it comes to the front after the look and before the click
+        let (sock, seen) = fake_comp_showing("vault-comes-to-click", "ok", vec![Some(desk(true, true, inside, "vault"))]);
+        let shared = acting(&sock);
+        shared.lock().await.wm_state = desk(true, true, inside, "page");
+        let (ops, only) = ([DiveInputOp::PointerMoveAbs { x: 200.0, y: 200.0 }], Pinned::anywhere("page"));
+        assert!(Brake::admit(&shared, &Action::Aim { ops: &ops, only: &only }).await.is_err());
+        // and lume-comp is told which window the click is for
+        after_inputs(&sock, 0, desk(true, true, inside, "page"));
+        dispatch_ops(&shared, &ops).await.unwrap();
+        let sent: Vec<Value> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").cloned().collect();
+        assert!(!sent.is_empty() && sent.iter().all(|r| r["target_window_id"] == "page"), "{sent:?}");
     }
 
     #[tokio::test]
