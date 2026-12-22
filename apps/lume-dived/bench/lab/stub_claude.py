@@ -2,7 +2,7 @@
 """A `claude` that thinks by script, for the mechanics level: no model, no network, the same every time.
 
 It speaks the stream-json of the real CLI, so the daemon runs its whole path. `BENCH_SCRIPT` is a file
-with the turns: each one is a list of steps (`act`), or `say`, `open` or `window`; `think` is how many seconds it takes to answer, and `until` what it must read before it goes on. A step names its target
+with the turns: each one is a list of steps (`act`), or `say`, `open` or `window`; `think` is how many seconds it takes to answer, `until` what it must read before it goes on, and `while_listed` the name that has to leave the list first. A step names its target
 (`name`) and gets the element id from the list in the message; a name that is not there goes as a visual
 `target`; with `element_of`, the number is the one of that other element. Asked about a picture, it has perfect eyes for one thing: the block painted in pure magenta.
 That way what fails is the aim, the typing or the checks of the Dive, never the model.
@@ -78,7 +78,8 @@ def answer(text):
     turns = json.loads(SCRIPT.read_text())
     at = int(STATE.read_text()) if STATE.exists() else 0
     turn = turns[at] if at < len(turns) else {"say": "Pronto."}
-    if turn.get("until") and turn["until"] not in text:  # it looks again, as a model that waits for something to show
+    listed = [plain(n) for _, _, n in LINE.findall(text)]
+    if turn.get("until") and turn["until"] not in text or turn.get("while_listed") and any(turn["while_listed"] in n for n in listed):  # it looks again, as a model that waits for something to show
         time.sleep(turn.get("each", 1.5))
         return {"say": "", "reason": "roteiro", "ops": [], "continue_loop": True}
     STATE.write_text(str(at + 1))

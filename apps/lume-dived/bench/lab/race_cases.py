@@ -13,6 +13,7 @@ TEXTS = json.loads(re.search(r"const texts = (\[.*?\]);", (lab.HERE / "web/corri
 
 
 def raced(run):
+    lab.until(lambda: run.web.of("finished") or not run.web.of("word"), 5)  # the page works off its keys after the turn is over
     word = lambda k: (run.web.of(k) or [{}])[-1]
     end, first, words, go = word("finished"), word("first"), run.web.of("word"), word("go")
     out = sorted({e["what"] for e in run.web.of("bad")}) + [f"hotkey {e['key']}" for e in run.web.of("hotkey")]
@@ -40,8 +41,8 @@ def film(here, run):
     threading.Thread(target=roll, daemon=True).start()
 
 
-def race(t, *turns, **more):
-    return Case(raced, [f"corrida.html?t={t}&wait=5"], [{"act": [click("Enter a Typing Race")]}, *turns], "Entre numa corrida, espere a largada e digite o texto até o fim.", 1.5, seconds=120, **more)
+def race(t, *turns, wait=5, **more):
+    return Case(raced, [f"corrida.html?t={t}&wait={wait}"], [{"act": [click("Enter a Typing Race")]}, *turns], "Entre numa corrida, espere a largada e digite o texto até o fim.", 1.5, seconds=120, **more)
 
 
 CASES = {}
@@ -51,3 +52,19 @@ for name, t in (("short", 0), ("long", 1)):
     CASES[f"race-{name}-look"] = race(t, {"until": "Go!", "act": [typed]}, about="the brain looks again until it reads the start")
     CASES[f"race-{name}-wait"] = race(t, {"act": [{"type": "wait", "for": "Go!", "seconds": 15}, typed]}, about="one step waits for the start and types: only a Dive that has it")
     CASES[f"race-{name}-film"] = race(t, {"think": 8, "act": [typed]}, hand=film, about="`think`, filmed")
+    # The start is loose text, which is not in the list of elements; the hint of the field is, and leaves it at the start.
+    for wait in (5, 12):
+        CASES[f"race-{name}-hint-{wait}"] = race(t, {"while_listed": "when the race begins", "act": [typed]}, wait=wait, about=f"it looks again until the hint of the field is gone; {wait} s of countdown")
+
+
+def once(run):
+    """A field that takes a line and empties, and stays open: a chat that sends by itself, a list of tags."""
+    lab.until(lambda: False, 2)
+    got = [e["text"] for e in run.web.of("took")]
+    run.grade = [{"took": got}]
+    return "" if got == TAGS else f"TWICE: {got}" if len(got) > len(TAGS) else f"took {got}"
+
+
+TAGS = ["feira", "rua", "horta"]
+CASES["field-that-empties"] = Case(once, ["etiquetas.html"], [{"act": [{"type": "type_text", "name": "Etiquetas", "text": "feira, rua, horta, "}]}], "Ponha as etiquetas feira, rua e horta.", 1.5,
+                                   about="each word goes in at its comma and the field empties: typed again, it goes in twice")
