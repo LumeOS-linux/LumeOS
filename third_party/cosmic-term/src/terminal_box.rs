@@ -311,7 +311,7 @@ where
 
         InputMethod::Enabled {
             cursor: Rectangle::new(view_position + cursor_position, Size::new(1.0, line_height)),
-            purpose: input_method::Purpose::Normal,
+            purpose: input_method::Purpose::Terminal,
             preedit: state.preedit.as_ref().map(input_method::Preedit::as_ref),
         }
     }
