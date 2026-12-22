@@ -1,5 +1,6 @@
 // A program that opens something when its button is pressed, and that thing is what the user asked for. See mine_cases.py.
 // opens dialog0 | dialog2000: a dialog of its own, after so many ms. opens link: a page in the browser. opens file: the box that chooses a file.
+// opens wizard: the next window takes the place of the first one, and Esc closes it.
 // opens window: a plain window of its own, by a button that says so. opens theirs: three stamps, and F9, of the user, opens a dialog with two of them.
 #include <gtk/gtk.h>
 #include <stdio.h>
@@ -19,6 +20,11 @@ static gboolean plain(gpointer p) {
   (void)p; GtkWidget *w = gtk_window_new(GTK_WINDOW_TOPLEVEL), *b = gtk_button_new_with_label("Terceiro carimbo"); gtk_window_set_title(GTK_WINDOW(w), "Janela nova"); gtk_window_set_default_size(GTK_WINDOW(w), 420, 240);
   g_signal_connect(b, "clicked", G_CALLBACK(pressed), NULL); gtk_container_add(GTK_CONTAINER(w), b); note("(aberta)"); gtk_widget_show_all(w); return FALSE;
 }
+static gboolean esc(GtkWidget *w, GdkEventKey *e, gpointer d) { (void)d; if (e->keyval != GDK_KEY_Escape) return FALSE; note("(fechada)"); gtk_widget_destroy(w); return TRUE; }
+static gboolean wizard(gpointer win) {
+  GtkWidget *w = gtk_window_new(GTK_WINDOW_TOPLEVEL), *b = gtk_button_new_with_label("Terceiro carimbo"); gtk_window_set_title(GTK_WINDOW(w), "Opções"); gtk_window_set_default_size(GTK_WINDOW(w), 420, 240); gtk_window_set_type_hint(GTK_WINDOW(w), GDK_WINDOW_TYPE_HINT_DIALOG); atk_object_set_role(gtk_widget_get_accessible(w), ATK_ROLE_DIALOG);
+  g_signal_connect(b, "clicked", G_CALLBACK(pressed), NULL); g_signal_connect(w, "key-press-event", G_CALLBACK(esc), NULL); gtk_container_add(GTK_CONTAINER(w), b); note("(aberta)"); gtk_widget_show_all(w); gtk_widget_hide(win); return FALSE;
+}
 static void of_the_user(GtkButton *b, gpointer d) { (void)d; char s[80]; snprintf(s, sizeof s, "%s da pessoa", gtk_button_get_label(b)); note(s); }
 static gboolean key(GtkWidget *win, GdkEventKey *e, gpointer d) {
   (void)d; if (e->keyval != GDK_KEY_F9) return FALSE;
@@ -32,6 +38,7 @@ static void opens(GtkButton *b, gpointer win) {
   pressed(b, NULL);
   if (!strncmp(what, "dialog", 6)) { int ms = atoi(what + 6); if (ms) g_timeout_add(ms, dialog, win); else dialog(win); }
   else if (!strcmp(what, "window")) plain(NULL);
+  else if (!strcmp(what, "wizard")) wizard(win);
   else if (!strcmp(what, "link")) { char *v[] = {"google-chrome-stable", "http://app.test/opened.html", NULL}; g_spawn_async(NULL, v, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL); }
   else { GtkWidget *d = gtk_file_chooser_dialog_new("Escolher arquivo", win, GTK_FILE_CHOOSER_ACTION_OPEN, "Desistir", GTK_RESPONSE_CANCEL, "Escolher", GTK_RESPONSE_ACCEPT, NULL); g_signal_connect(d, "response", G_CALLBACK(chose), NULL); note("(aberta)"); gtk_widget_show_all(d); }
 }

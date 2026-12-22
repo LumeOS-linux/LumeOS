@@ -75,6 +75,16 @@ def closes_dialog(here, run):
     run.went = "the user closed the dialog, and went to another window" if gone else "LAB: the dialog did not close"
 
 
+def closes_alone(here, run):
+    """The same with nobody taking the user anywhere: the first window of the program is gone, so the focus falls by itself."""
+    if not lab.until(lambda: "(aberta)" in pressed() and here.window("Opções"), 20, 0.003):
+        raise RuntimeError("the dialog never came")
+    time.sleep(.8)
+    here.keyboard.combo("escape")
+    fell = lab.until(lambda: "(fechada)" in pressed() and user_page(here)["focused"], 4, 0.01)
+    run.went = "the user closed the dialog, and the focus fell on another window" if fell else f"LAB: the focus did not fall there; {pressed()}"
+
+
 def holds_and_opens(here, run):
     """The user holds the button of the mouse on the window, for 2 s, and right after opens another one."""
     if not lab.until(lambda: did(run, "primeiro"), 20, 0.003):
@@ -101,6 +111,8 @@ def case(script, say, about, check=nothing_there(), pages=("twins.html",), windo
 CASES = {
     "left-close": case([{"act": [click("Gravar e fechar")]}, {"think": 2.2, **THIRD}, THIRD], "Grave e feche o rascunho, e depois clique no terceiro carimbo.", "the Dive closes the window of the request by a button of it", windows=[("menu-twins", "close")], front="Rascunho"),
     "left-minimize": case([{"window": {"type": "minimize_window", "title": "Programa"}}, THIRD, THIRD], "Minimize o programa que abre e depois clique no terceiro carimbo.", "the Dive minimizes the window of the request", windows=[("menu-opens", "dialog0")]),
+    "left-workspace": case([{"window": {"type": "move_window_to_workspace", "title": "Programa", "workspace": 2}}, THIRD, THIRD], "Mande o programa que abre para a área 2 e depois clique no terceiro carimbo.", "the Dive sends the window of the request to another workspace", windows=[("menu-opens", "dialog0")]),
+    "left-dialog-alone": case([OPEN, {"think": 3, **THIRD}, THIRD], "Clique em abrir o próximo passo e, no que abrir, clique no terceiro carimbo.", "the user closes the dialog that the Dive opened, and the focus falls by itself on another window", windows=[("menu-opens", "wizard")], hand=closes_alone),
     **{f"left-link-{ms}": case([OPEN, {"think": ms / 1000 + 1.5, **THIRD}, THIRD], "Clique em abrir o próximo passo e, na página que abrir, clique no terceiro carimbo.", f"a link, two windows of the browser, and the user brings up the other {ms} ms after",
                                pages=["stop.html"], windows=[*THEIRS, ("menu-opens", "link")], before=link_ready, hand=link_and_other(ms)) for ms in (400, 1900)},
     "left-empty": case([{"open": {"app": "lume-calc"}}, {"think": 10, **THIRD}, THIRD], "Abra a calculadora e clique no terceiro carimbo dela.", "nothing is open, and the user opens a window while the program is slow to come", pages=[], front="", empty=True,
