@@ -18,6 +18,8 @@
 //! - Quitting asks an app's windows to close, then sends SIGTERM; SIGKILL only
 //!   by Force Quit in the dialog. The signals are scripts/procmon.py's to send
 //!   (`proctable::quit`), which has the only list of what may not be ended.
+//! - The toolbar is the window's glass (`lume_ui::sidebar`): the compositor's
+//!   blur under it, as clear as Settings says; the rest is opaque.
 //! - The window's frame is the app's, as in the other LumeOS apps: a strip on
 //!   top with the traffic lights and the window menu's `⌄`. Its close, as the
 //!   compositor's (Super+Q), only hides.
@@ -53,7 +55,7 @@ use lume_shell_core::proctable::{self, Id, Sample, What};
 use lume_shell_core::{hypr, procmon};
 use lume_ui::palette::Palette;
 use lume_ui::symbol::sym;
-use lume_ui::{glass, lights, unified, virtual_list};
+use lume_ui::{glass, lights, sidebar, unified, virtual_list};
 
 use link::Verb;
 use look::Look;
@@ -149,6 +151,7 @@ fn main() -> cosmic::iced::Result {
         _ => Start::Shown,
     };
     let flags = Flags { listener, lock, start };
+    sidebar::init(APP_ID);
     cosmic::app::run::<App>(lume_ui::settings(settings), flags)
 }
 
@@ -179,6 +182,7 @@ enum Message {
     Awake(Option<HashSet<u32>>),
     WarmEnd(u64),
     Focus(window::Id, bool),
+    Fullscreen(window::Id, bool),
     Resized(window::Id, Size),
     Scale(window::Id, f32),
     CloseRequested(window::Id),
@@ -316,6 +320,15 @@ impl cosmic::Application for App {
         (app, task)
     }
 
+    fn style(&self) -> Option<iced::theme::Style> {
+        // The strip and the page paint all of the window.
+        Some(iced::theme::Style {
+            background_color: Color::TRANSPARENT,
+            text_color: self.look.fg,
+            icon_color: self.look.fg,
+        })
+    }
+
     fn view(&self) -> Element<'_, Message> {
         // No main window: every window goes through view_window.
         Space::new().into()
@@ -325,6 +338,8 @@ impl cosmic::Application for App {
         if self.win != Some(id) {
             return Space::new().into();
         }
+        // With the frame that draws the strip.
+        sidebar::declare_top(id, self.strip_height(), self.focused);
         let look = &self.look;
         let says = grid::Says {
             select: |k| Message::Select(Some(k)),
@@ -418,6 +433,11 @@ impl cosmic::Application for App {
                 if self.win == Some(id) {
                     self.focused = focused;
                     self.lights.update(lights::Event::Focus(focused));
+                }
+            }
+            Message::Fullscreen(id, on) => {
+                if self.win == Some(id) {
+                    sidebar::set_fullscreen(on);
                 }
             }
             Message::Resized(id, size) => {
@@ -681,19 +701,19 @@ impl App {
             lights::window_menu_button(look.dark, Message::WindowMenu),
             Space::new().width(14.0).into(),
         ];
+        // The window's only see-through part, over the compositor's blur.
+        let plate = sidebar::plate(unified::Colors::new(look.dark).strip, self.focused);
         let row = widget::row::with_children(items).height(Length::Fill).align_y(Alignment::Center);
         let line = container(Space::new()).width(Length::Fill).height(1.0 / self.scale).class(foot::fill(look.line));
         let strip = container(widget::column::with_children(vec![row.into(), line.into()]))
             .width(Length::Fill)
-            .height(grid::snap(unified::STRIP_H, self.scale))
-            .class(foot::fill(self.strip_color()));
+            .height(self.strip_height())
+            .class(foot::fill(plate));
         unified::strip(strip, Message::Drag, Message::Zoom)
     }
 
-    /// The strip's plate. Solid: the window's glass is lume_ui's to draw
-    /// (F78's `sidebar`), and it goes here once that is in.
-    fn strip_color(&self) -> Color {
-        unified::Colors::new(self.look.dark).strip
+    fn strip_height(&self) -> f32 {
+        grid::snap(unified::STRIP_H, self.scale)
     }
 
     fn search(&self, glass: glass::Look) -> Element<'_, Message> {
@@ -773,6 +793,7 @@ impl App {
         self.seen = true;
         self.lights = lights::State::default();
         link::SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
+        sidebar::set_fullscreen(false);
         self.dress(&lume_ui::theme::current());
         if self.sampler.is_none() && self.read_at.is_none_or(|at| at.elapsed() > STALE) {
             self.forget();
@@ -822,6 +843,7 @@ impl App {
     fn dress(&mut self, palette: &Palette) {
         self.look = look_of(palette);
         self.material = glass::Material::current();
+        sidebar::reload();
     }
 
     /// Neither a dialog nor the menu is over it: its keys are its own.
@@ -1096,7 +1118,7 @@ fn window_events() -> Subscription<Message> {
                 _ => None,
             }
         }
-        _ => None,
+        ev => sidebar::fullscreen_event(&ev).map(|on| Message::Fullscreen(id, on)),
     })
 }
 
