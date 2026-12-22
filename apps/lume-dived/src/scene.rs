@@ -744,7 +744,8 @@ impl SceneClient {
             if !asleep.is_empty() {
                 let (began, many, conn) = (Instant::now(), asleep.len(), &conn);
                 let sleeps = |objs: Vec<ObjRef>| async move { join_all(objs.iter().map(|obj| extents(conn, obj))).await.into_iter().map(|area| area == Some(ASLEEP)).collect() };
-                let left = wake(asleep, sleeps).await;
+                let up = found.iter().zip(&refs).any(|(read, (_, page))| page.is_some() && matches!(read, Read::There(_)));
+                let left = wake(asleep, up, sleeps).await;
                 silent = left == refs.iter().filter(|(_, page)| page.is_some()).count();
                 // Their names came with it, also of what was read halfway.
                 found = read_all(conn, refs, mapping).await;
@@ -1501,11 +1502,13 @@ enum Read {
 }
 
 /// Asks again for what is `asleep` until it is there, and returns how many never were. What sleeps on once others
-/// are awake is not waited for.
-async fn wake<T: Clone, F: Future<Output = Vec<bool>>>(mut asleep: Vec<T>, sleeps: impl Fn(Vec<T>) -> F) -> usize {
+/// are awake is not waited for, and hardly longer where the page was `up` before anybody asked.
+async fn wake<T: Clone, F: Future<Output = Vec<bool>>>(mut asleep: Vec<T>, up: bool, sleeps: impl Fn(Vec<T>) -> F) -> usize {
+    /// A page of 500 buttons took 70 ms to be all there.
+    const LOOKS_WHEN_UP: u32 = 10;
     let until = Instant::now() + WAKES;
     let (mut awake, mut idle) = (false, 0);
-    while !asleep.is_empty() && Instant::now() < until && !(awake && idle == 2) {
+    while !asleep.is_empty() && Instant::now() < until && !(awake && idle == 2 || up && idle == LOOKS_WHEN_UP) {
         tokio::time::sleep(WAKES_EVERY).await;
         let mut still = sleeps(asleep.clone()).await.into_iter();
         let before = asleep.len();
@@ -1753,22 +1756,22 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_page_that_sleeps_is_asked_again_and_not_for_long() {
         // each one is awake from this question on; 99 never is
-        async fn asks(wakes_at: &[u32]) -> (usize, u32, Duration) {
+        async fn asks(wakes_at: &[u32], up: bool) -> (usize, u32, Duration) {
             let (asked, began) = (std::cell::Cell::new(0), Instant::now());
-            let left = wake(wakes_at.to_vec(), |refs| {
+            let left = wake(wakes_at.to_vec(), up, |refs| {
                 asked.set(asked.get() + 1);
                 std::future::ready(refs.iter().map(|at| asked.get() < *at).collect())
             });
             (left.await, asked.get(), began.elapsed())
         }
-        assert_eq!(asks(&[]).await.1, 0, "nothing sleeps, nothing is asked");
-        let (left, asked, _) = asks(&[2, 2, 3]).await;
+        assert_eq!(asks(&[], false).await.1, 0, "nothing sleeps, nothing is asked");
+        let (left, asked, _) = asks(&[2, 2, 3], false).await;
         assert_eq!((left, asked), (0, 3));
         // one that never comes costs two questions more once the page is awake
-        let (left, asked, _) = asks(&[1, 99]).await;
+        let (left, asked, _) = asks(&[1, 99], false).await;
         assert_eq!((left, asked), (1, 3));
         // and a page that never wakes is given up
-        let (left, _, took) = asks(&[99, 99]).await;
+        let (left, _, took) = asks(&[99, 99], false).await;
         assert!(left == 2 && took >= WAKES && took < WAKES * 2, "{left} {took:?}");
     }
 
@@ -1802,6 +1805,10 @@ pub(crate) mod tests {
 
     /// A screen with `win` in front and others behind it: process, title and size.
     fn behind(others: &[(u32, &str, i32, i32)]) -> (WmWindow, WmState) {
+        // nor is one that never tells, on a page that was there, waited for at every reading
+        let (left, _, took) = asks(&[99], true).await;
+        assert!(left == 1 && took < WAKES * 2 / 3, "{left} {took:?}");
+        assert_eq!(asks(&[2, 4], true).await.0, 0, "one that is late still comes");
         let of = |id: String, (pid, title, w, h): (u32, &str, i32, i32)| WmWindow { id, pid, title: title.into(), ..window(0, 0, w, h) };
         let win = of("front".into(), (7, "Notas", 960, 1048));
         let mut windows = vec![win.clone()];
