@@ -264,6 +264,11 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                     if not lab.until(lambda: len(here.state()["windows"]) > before, 20):
                         raise RuntimeError(f"{browser} did not open")
                     return time.sleep(2)
+                if browser == "blind":  # its delay and how often it loses a letter come as the page: "20,7"
+                    here.start(["/usr/local/bin/bench-blind", *urls[0].split("app.test/")[-1].split(",")], browser)
+                    if not lab.until(lambda: len(here.state()["windows"]) > before, 20):
+                        raise RuntimeError("the blind chat did not open")
+                    return time.sleep(1)
                 if browser.startswith("menu-"):
                     here.start([f"/usr/local/bin/bench-{browser}"], browser, QT_QPA_PLATFORM="wayland", LD_LIBRARY_PATH="/usr/local/lib", QT_FORCE_STDERR_LOGGING="1", QT_DEBUG_PLUGINS="1", QT_ACCESSIBILITY="1", QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1")
                     if not lab.until(lambda: len(here.state()["windows"]) > before, 40):
