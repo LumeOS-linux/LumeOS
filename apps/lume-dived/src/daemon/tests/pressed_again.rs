@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::actions::tests::describe_screen;
-use crate::scene::tests::{ABOUT, WORDS, element, says};
+use crate::scene::tests::{ABOUT, FIELD, WORDS, element, says};
 use crate::scene::{About, Element, Scene};
 
 const PLACE: (i32, i32, i32, i32) = (0, 0, 800, 600);
@@ -19,14 +19,15 @@ type Page = (&'static str, Vec<(&'static str, &'static str, f64, f64)>);
 
 fn scene_of((title, parts): &Page) -> Scene {
     let mut scene = Scene::empty(1, Some(&showing_page(title).windows[0]), "");
-    scene.elements = parts.iter().zip(1..).map(|((role, name, x, y), id)| Element { id, role, ..element(name, *x, *y, false) }).collect();
+    scene.elements = parts.iter().zip(1..).map(|((role, name, x, y), id)| Element { id, role, states: if *role == "entry" { 1 << 7 | 1 << 12 | 1 << 26 } else { 0 }, ..element(name, *x, *y, false) }).collect();
     scene
 }
 
 /// What tells the pages apart: a title that says that something was done is of the same one.
 fn shows(page: &Page) {
     let about = [" adicionado", " enviado"].iter().find_map(|done| page.0.split_once(done)).map_or(page.0, |(about, _)| about);
-    ABOUT.set(Some(About { address: Some(format!("http://loja.test/{about}")), heading: Some(about.into()) }));
+    let address = if about.starts_with("http") { about.to_string() } else { format!("http://loja.test/{about}") };
+    ABOUT.set(Some(About { address: Some(address), heading: Some(about.into()) }));
     describe_screen(Some(scene_of(page)));
 }
 
@@ -38,6 +39,18 @@ fn presses(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<(f64, f64)> {
 
 /// Each step is an answer of the model of its own. The page after n clicks is the n-th, and then the last one.
 async fn clicks(name: &str, prompt: &str, pages: Vec<Page>, steps: &[Value]) -> (Vec<(f64, f64)>, String) {
+    let (seen, said) = follows(name, prompt, pages, steps).await;
+    (presses(&seen), said)
+}
+
+/// The texts that went out, in order.
+fn texts(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<String> {
+    let seen = seen.lock().unwrap();
+    let ops = seen.iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().unwrap());
+    ops.filter_map(|op| op["text"].as_str().map(String::from)).collect()
+}
+
+async fn follows(name: &str, prompt: &str, pages: Vec<Page>, steps: &[Value]) -> (Arc<std::sync::Mutex<Vec<Value>>>, String) {
     let (sock, seen) = fake_comp_showing(&format!("again-{name}"), "ok", vec![Some(showing_page(pages[0].0))]);
     let shared = acting(&sock);
     shared.lock().await.wm_state = showing_page(pages[0].0);
@@ -46,6 +59,8 @@ async fn clicks(name: &str, prompt: &str, pages: Vec<Page>, steps: &[Value]) -> 
     }
     shows(&pages[0]);
     WORDS.set(Some(Box::new(|| vec![says("Loja", false)])));
+    let log = Arc::clone(&seen);
+    FIELD.set(Some(Box::new(move || Some(texts(&log).pop().unwrap_or_default()))));
     let log = Arc::clone(&seen);
     let turns = tokio::spawn(async move {
         let mut at = 0;
@@ -78,7 +93,8 @@ async fn clicks(name: &str, prompt: &str, pages: Vec<Page>, steps: &[Value]) -> 
     describe_screen(None);
     ABOUT.set(None);
     WORDS.set(None);
-    (presses(&seen), said)
+    FIELD.set(None);
+    (seen, said)
 }
 
 fn target(name: &str) -> Value {
@@ -196,6 +212,20 @@ async fn each_mail_is_put_away() {
     assert_eq!(pressed.len(), 4, "{said}: {pressed:?}");
     let (pressed, said) = clicks("mail", "arquiva este e-mail", vec![mail("Boleto"), mail("Boleto arquivado")], &[target("Arquivar"), target("Arquivar")]).await;
     assert_eq!(pressed.len(), 1, "{said}: {pressed:?}");
+}
+
+/// The same words on two sites, and in two fields of one name. In one field they go once.
+#[tokio::test]
+async fn the_same_words_go_wherever_they_were_asked_for() {
+    let types = |id: u32, submit: bool| json!({ "type": "type_text", "element": id, "text": "tinta azul", "submit": submit });
+    // a click gives the field the keyboard, and turns no page
+    let site = |title| (title, vec![("entry", "Buscar", 200.0, 100.0), ("link", "Loja B", 200.0, 300.0)]);
+    let pages = vec![site("http://a.test"), site("http://a.test"), site("http://b.test"), site("http://b.test")];
+    let (seen, said) = follows("two-sites", "procura tinta azul no site A e no site B", pages, &[types(1, true), target("Loja B"), types(1, true)]).await;
+    assert_eq!(texts(&seen).len(), 2, "{said}");
+    let form = || ("Cadastro", vec![("entry", "Endereço", 200.0, 100.0), ("entry", "Endereço", 200.0, 200.0)]);
+    let (seen, said) = follows("two-fields", "põe o mesmo endereço nos dois campos", vec![form()], &[types(1, false), types(2, false), types(1, false)]).await;
+    assert_eq!(texts(&seen).len(), 2, "{said}");
 }
 
 /// M2: whole words, with their forms, and not whatever begins like one.

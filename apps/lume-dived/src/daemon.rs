@@ -2975,7 +2975,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("unknown step type ", NOT_UNDERSTOOD),
     (REPEATED, "o passo seguinte seria repetir o que já foi feito"),
     (REPEATED_LATER, "o passo seguinte seria repetir o que já foi feito"),
-    (crate::actions::GONE, "digitei o texto, e o campo está vazio agora"),
+    (crate::actions::GONE, "digitei o texto, e o campo está vazio agora; confira se foi enviado"),
     (NOT_IN_FRONT, "a janela não veio para a frente"),
     (crate::actions::PAGE_SILENT, "a página ainda não respondeu; tente de novo em alguns segundos"),
     (NO_SUCH_WINDOW, "o alvo não está mais na tela, ou não foi encontrado"),
@@ -3348,6 +3348,16 @@ struct Page {
 }
 
 impl Page {
+    /// Whether the same text belongs here too: in another field of the same name, or on another page. A text that Enter `sent`
+    /// may have changed the page itself, so only another site is one then. Where nobody knows, it is the same place.
+    fn is_another_place_for_text(&self, other: &Self, sent: bool) -> bool {
+        let address = |page: &Self| page.about.as_ref().and_then(|about| about.address.clone());
+        let Some((a, b)) = address(self).zip(address(other)) else { return false };
+        let site = |url: &str| same_address(url).split(['/', '?', '#']).next().unwrap_or_default().to_string();
+        let beside = matches!((self.among, other.among), (Some((a, all)), Some((b, now))) if a != b && all == now);
+        site(&a) != site(&b) || !sent && (beside || is_another_address(&a, &b))
+    }
+
     /// Whether what is added here is another thing than what was added there: another button of a list, or another page. The
     /// same button at the same address adds the same thing, whatever the title, the notices and the headings say by now.
     fn is_of_another_thing(&self, other: &Self) -> bool {
@@ -3391,7 +3401,7 @@ enum Once {
     /// keyboard and did not.
     Click { names: Vec<String>, at: Option<(f64, f64)>, area: Option<Rect>, unsure: bool, to_type: bool, on: Page },
     /// Text for a field, by its name when it is known, and whether Enter went with it.
-    Text { text: String, field: Option<String>, sent: bool },
+    Text { text: String, field: Option<String>, sent: bool, on: Page },
     /// A key that presses or erases, and what had the keyboard: a text field, or anything else.
     Key { key: &'static str, field: Option<String>, on: Option<(String, Rect)> },
     /// The program, and the address without what does not change the page.
@@ -3405,8 +3415,7 @@ impl Once {
         match step {
             Step::Click { at, .. } => Self::click(at, scene, capture),
             Step::Type { at, text, submit } => {
-                let field = element_of(at, scene).map(|e| known_as(&e.name)).or_else(focused);
-                Some(Self::Text { text: text.clone(), field, sent: *submit })
+                Some(Self::text(at, text, *submit, scene))
             }
             Step::Keys { keys } => {
                 let key = match keys.join("+").trim().to_lowercase().as_str() {
@@ -3421,6 +3430,13 @@ impl Once {
             }
             _ => None,
         }
+    }
+
+    fn text(at: &Target, text: &str, sent: bool, scene: &Scene) -> Self {
+        let field = element_of(at, scene).or_else(|| scene.focused_field());
+        let among = field.and_then(|e| scene.among(e.role, &e.name, e.rect.center()));
+        let on = Page { window: scene.window_id.clone(), title: scene.title.clone(), among, ..Page::default() };
+        Self::Text { text: text.into(), field: field.map(|e| known_as(&e.name)), sent, on }
     }
 
     /// A click at `at`, also the one that gives a step the keyboard to type. None on a text field, where it
@@ -3499,6 +3515,9 @@ impl Once {
     /// model calls "próximo" may be any button. Where nothing is described nobody knows how wide a button is either, so for a
     /// request that `sends` something any place as high as the first click may be the same one.
     fn keeps(&self, next: &Self, window: &str, title: &str, sends: bool) -> bool {
+        if let (Self::Text { field: Some(_), sent, on, .. }, Self::Text { field: Some(_), on: next_on, .. }) = (self, next) {
+            return self.is_again(next) && !on.is_another_place_for_text(next_on, *sent);
+        }
         let Self::Click { at, area, on, .. } = self else { return self.is_again(next) };
         if is_other_window(&on.window, window) {
             return false;
@@ -4072,7 +4091,18 @@ async fn run_plan(
     }
     let open_key = plan.open.as_ref().map(|open| Once::opening(open, &config));
     let window_key = action.as_ref().filter(|a| !matches!(a, lume_wm::WmAction::FocusWindow { .. })).map(|a| Once::Window(format!("{a:?}")));
-    let step_keys: Vec<Option<Once>> = steps.iter().map(|s| Once::of(s, scene, capture.as_ref())).collect();
+    let mut step_keys: Vec<Option<Once>> = steps.iter().map(|s| Once::of(s, scene, capture.as_ref())).collect();
+    // The same words for a field of the same name: which page this is tells whether it is that one.
+    let typed_before = |key: &Once| matches!(key, Once::Text { .. }) && spent.iter().any(|old| matches!(old, Once::Text { .. }) && old.is_again(key));
+    if step_keys.iter().flatten().any(typed_before) {
+        let client = { shared.lock().await.scene_client.clone() };
+        let about = client.about(scene).await;
+        for key in step_keys.iter_mut().flatten() {
+            if let Once::Text { on, .. } = key {
+                on.about = Some(about.clone());
+            }
+        }
+    }
     let again = |key: &Once| spent.iter().any(|old| old.keeps(key, &scene.window_id, &scene.title, sends));
     if open_key.iter().chain(&window_key).chain(step_keys.iter().flatten()).any(again) {
         turned_down(shared, Kind::Steps, "repetir um passo".into(), REPEATED).await;
@@ -4194,6 +4224,9 @@ async fn run_plan(
             if let (Some(Some(once)), Some(aim)) = (step_keys.get_mut(at), &saw.aim) {
                 once.ended_at(aim);
             }
+            if let Some(Some(Once::Text { on, .. })) = step_keys.get_mut(at) {
+                on.about.clone_from(&saw.typed_on);
+            }
         }
         let mut pressed: Vec<Once> = step_keys.into_iter().take(count).flatten().collect();
         // The click that gave a step the keyboard, on something that is known and no field. The one of
@@ -4205,8 +4238,12 @@ async fn run_plan(
         changed.clone_from(&report.changed);
         if let Some(error) = report.error.clone() {
             // The text that went out without its Enter does not go out again either.
-            if let (true, Some(Step::Type { text, at, .. })) = (report.saw.last().is_some_and(|saw| saw.typed), steps.get(count)) {
-                ran.push(Once::Text { text: text.clone(), field: element_of(at, scene).map(|e| known_as(&e.name)), sent: false });
+            if let (Some(saw), Some(Step::Type { text, at, .. })) = (report.saw.last().filter(|saw| saw.typed), steps.get(count)) {
+                let mut once = Once::text(at, text, false, scene);
+                if let Once::Text { on, .. } = &mut once {
+                    on.about.clone_from(&saw.typed_on);
+                }
+                ran.push(once);
             }
             let retry = report.fates.last().copied().unwrap_or_else(|| proof::fate_of_failure(&error, false)) == Fate::Nothing;
             note_steps(shared, act, &steps, scene, words, &report, Some(&error)).await;
@@ -14452,7 +14489,7 @@ sys.stdin.read()
             let shared = acting(Path::new("/dev/null/none"));
             let turn = shared.lock().await.turns;
             spend(&shared, turn, vec![seen("campo", 100.0, 500.0)], false).await;
-            spend(&shared, turn, vec![Once::Text { text: "oi".into(), field: None, sent: false }], false).await;
+            spend(&shared, turn, vec![Once::Text { text: "oi".into(), field: None, sent: false, on: Page::default() }], false).await;
             let aim = |x: f64| Aim { point: (x, 500.0), role: "", name: String::new(), area: None, window: "1".into(), page: "Pedido".into(), blank: true, ..Aim::default() };
             assert!(!shared.lock().await.was_pressed(&aim(700.0)));
             spend(&shared, turn, vec![seen("botão azul", 700.0, 500.0)], false).await;
@@ -15070,9 +15107,21 @@ sys.stdin.read()
             assert!(!again(&open(Some("firefox"), None), &open(Some("firefox"), Some("https://a.com"))));
             assert!(!key("enter", None).is_again(&key("delete", None)));
             // the same words in two fields that are known
-            let text = |field: Option<&str>, sent| Once::Text { text: "oi".into(), field: field.map(String::from), sent };
+            let text = |field: Option<&str>, sent| Once::Text { text: "oi".into(), field: field.map(String::from), sent, on: Page::default() };
             assert!(!text(Some("nome"), false).is_again(&text(Some("cidade"), false)));
             assert!(text(None, false).is_again(&text(Some("cidade"), false)));
+            // the same words on another site, on another page of it, and in the field beside
+            let at = |address: &str, among: (usize, usize), sent: bool| {
+                let about = Some(About { address: Some(address.to_string()).filter(|a| !a.is_empty()), heading: None });
+                Once::Text { text: "oi".into(), field: Some("busca".into()), sent, on: Page { window: "1".into(), among: Some(among), about, ..Page::default() } }
+            };
+            for (first, now, sent, kept) in [
+                (("https://a.com/", (0, 1)), ("https://b.com/", (0, 1)), true, false), (("https://a.com/", (0, 1)), ("https://a.com/enviada", (0, 1)), true, true),
+                (("https://a.com/x", (0, 2)), ("https://a.com/x#fim", (0, 2)), false, true), (("https://a.com/x", (0, 2)), ("https://a.com/x", (1, 2)), false, false),
+                (("https://a.com/x", (0, 1)), ("https://a.com/y", (0, 1)), false, false), (("https://a.com/x", (0, 2)), ("", (1, 2)), false, true), (("https://a.com/x", (0, 2)), ("https://a.com/x", (1, 2)), true, true),
+            ] {
+                assert_eq!(at(first.0, first.1, sent).keeps(&at(now.0, now.1, sent), "1", "", false), kept, "{first:?} {now:?} {sent}");
+            }
             assert!(text(Some("nome"), true).is_again(&key("enter", Some("nome"))) && !text(Some("nome"), false).is_again(&key("enter", Some("nome"))));
         }
     }

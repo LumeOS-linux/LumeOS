@@ -421,6 +421,8 @@ pub struct Saw {
     /// The app says what has the keyboard, and that takes no text: a button, a link, a tab. Saying nothing
     /// is another thing, as a page that draws itself does.
     pub nowhere: bool,
+    /// The page that a text was typed in.
+    pub typed_on: Option<About>,
 }
 
 /// The spot a step ended up at, and what is there.
@@ -2184,9 +2186,7 @@ async fn aims_again(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, aimed: &A
     if let Some(scene) = scene.filter(|_| aim.presses() == Presses::Adds) {
         aim.about = Some(client.about(&scene).await);
         if let Some((role, name, area)) = aim.known() {
-            let same: Vec<&Element> = scene.elements.iter().filter(|e| e.role == role && e.name == name).collect();
-            let at = same.iter().position(|e| e.rect.contains(area.center().0, area.center().1));
-            aim.among = at.map(|at| (at, same.len()));
+            aim.among = scene.among(role, name, area.center());
         }
     }
     shared.lock().await.was_pressed(aim)
@@ -2339,7 +2339,18 @@ async fn run_step(
                 let scene = scene.filter(|scene| *submit && !element.is_password() && scene.window_id == window.id)?;
                 client.words_shown(&scene).await
             };
-            let (shown, words) = tokio::join!(type_into(shared, &window, &element, text), words);
+            // The page may be another one once Enter went out.
+            let on = async {
+                const AT_MOST: Duration = Duration::from_millis(150);
+                let client = { shared.lock().await.scene_client.clone() };
+                let scene = client.latest().await;
+                #[cfg(test)]
+                let scene = tests::described().or(scene);
+                let scene = scene.filter(|scene| scene.window_id == window.id)?;
+                tokio::time::timeout(AT_MOST, client.about(&scene)).await.ok()
+            };
+            let (shown, words, on) = tokio::join!(type_into(shared, &window, &element, text), words, on);
+            hand.saw.typed_on = on;
             // Nobody asked for an Enter: that it was not pressed is no news.
             let shown = shown.map_err(|err| if *submit { err } else { err.strip_suffix(NOT_PRESSED).map_or_else(|| err.clone(), String::from) }).map_err(said)?;
             hand.saw.read = shown.is_some();
