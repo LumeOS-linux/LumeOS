@@ -510,10 +510,10 @@ impl SharedState {
     /// request has one of it. That the model chose it says nothing otherwise.
     pub(crate) fn goes_to(&mut self, id: &str) {
         let windows = &self.wm_state.windows;
-        let Some(to) = windows.iter().find(|w| w.id == id && self.front.programs.contains(id)) else { return };
+        let Some(to) = windows.iter().find(|w| w.id == id && self.front.programs.contains_key(id)) else { return };
         if !windows.iter().any(|w| w.app_id == to.app_id && self.front.ours.contains(&w.id)) {
             self.front.takes(to);
-            self.front.chosen = Some(to.id.clone());
+            self.front.chosen.push((to.id.clone(), false));
         }
     }
 
@@ -568,18 +568,23 @@ impl SharedState {
     /// they said all of them. Of those that go by the same word none is closed or put away: the user says which. The
     /// rest of a request that lost its window may still be told.
     pub(crate) fn keeps_off(&mut self, id: &str, whole: bool) -> bool {
-        let front = &self.front;
         if self.may_act_on(id, whole) {
             return false;
         }
-        if let Some(alike) = front.alike.iter().find(|alike| whole && alike.contains(id)) {
-            let which = self.wm_state.windows.iter().filter(|w| alike.contains(&w.id)).map(|w| called(w, &self.config)).collect();
-            self.front.which = which;
-            self.leave(Left::Which);
+        let there = |id: &String| self.wm_state.windows.iter().any(|w| w.id == *id);
+        let front = &self.front;
+        let why = if let Some(alike) = front.alike.iter().find(|alike| whole && alike.contains(id)) {
+            self.front.which = self.wm_state.windows.iter().filter(|w| alike.contains(&w.id)).map(|w| called(w, &self.config)).collect();
+            Left::Which
+        } else if front.heard.contains(id) || in_front(&self.wm_state).is_some_and(|w| front.ours.contains(&w.id)) {
+            // They said it in another way, or their window is still where it was.
+            Left::Elsewhere
+        } else if front.away.as_ref().is_some_and(|away| !there(away)) {
+            Left::Closed
         } else {
-            let gone = front.away.as_ref().is_some_and(|away| !self.wm_state.windows.iter().any(|w| w.id == *away));
-            self.leave(if gone { Left::Closed } else { Left::PutAway });
-        }
+            Left::PutAway
+        };
+        self.leave(why);
         true
     }
 
@@ -590,7 +595,7 @@ impl SharedState {
             return true;
         }
         // That the Dive went to it does not say that it is the one to close.
-        let guessed = whole && front.chosen.as_deref() == Some(id) && !front.mentioned.contains(id);
+        let guessed = whole && !front.mentioned.contains(id) && front.chosen.iter().any(|(chosen, _)| chosen == id);
         front.ours.contains(id) && !guessed || whole && (front.mentioned.contains(id) || front.all && front.began.contains_key(id))
     }
 
@@ -1187,15 +1192,17 @@ struct Front {
     alike: Vec<HashSet<String>>,
     /// The titles of those that the user has to choose from.
     which: Vec<String>,
+    /// Those that go by any word that the user said.
+    heard: HashSet<String>,
+    /// Those the Dive went to first, of several of a program that the user named, and whether it did something there.
+    chosen: Vec<(String, bool)>,
     /// What came to the front because the one over it closed.
     uncovered: Option<String>,
-    /// The one of several of a program that the user named: the Dive went there first.
-    chosen: Option<String>,
     /// The user said all the windows, or a desktop, and which.
     all: bool,
     desktop: Option<Option<i32>>,
-    /// The windows of the programs that the user named, however many each has.
-    programs: HashSet<String>,
+    /// The windows of the programs that the user named, however many each has, and what each program is called.
+    programs: HashMap<String, String>,
     /// The last act was a click or an Enter.
     presses: bool,
 }
@@ -1279,6 +1286,8 @@ enum Left {
     PutAway,
     /// The user said to close, or put away, a window by a word that more than one goes by.
     Which,
+    /// The next step was for a window that is not of the request, and nothing happened to the one that is.
+    Elsewhere,
 }
 
 impl Left {
@@ -1290,6 +1299,7 @@ impl Left {
             Self::Closed => CLOSED,
             Self::PutAway => PUT_AWAY,
             Self::Which => WHICH,
+            Self::Elsewhere => ELSEWHERE,
         }
     }
 }
@@ -1370,9 +1380,9 @@ impl Front {
         self.away.clone_from(&self.last);
         (self.began, self.stood, self.known) = (names(wm), names(wm), true);
         let said = named::Said::of(prompt);
-        let (named, mentioned, alike) = said.windows(wm);
+        let named::Windows { named, mentioned, alike, heard } = said.windows(wm);
         self.ours = self.last.iter().cloned().chain(named).collect();
-        (self.mentioned, self.alike) = (mentioned, alike);
+        (self.mentioned, self.alike, self.heard) = (mentioned, alike, heard);
         (self.all, self.desktop, self.programs) = (said.all_windows(), said.desktop(), said.of_programs(wm));
     }
 
@@ -1566,6 +1576,7 @@ const SWITCHED: &str = "Parei: você trocou de janela.";
 const FRONT_MOVED: &str = "Parei: a janela da frente mudou.";
 const CLOSED: &str = "Parei: a janela fechou, e na frente ficou outra que você não citou. Diga o nome dela para eu continuar.";
 const PUT_AWAY: &str = "Parei: a janela do pedido saiu da frente, e ficou outra que você não citou. Diga o nome dela para eu continuar.";
+const ELSEWHERE: &str = "Parei: o próximo passo seria em outra janela. Diga em qual.";
 const WHICH: &str = "Parei: mais de uma janela tem esse nome.";
 const NEW_BROWSER: &str = "Parei: apareceu uma janela nova do navegador, talvez aberta pelo que acabei de fazer. Se for ela, é só pedir para eu continuar.";
 /// Asked for something while nobody would hear Esc.
@@ -3030,13 +3041,18 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     let went = stopped.and_then(|why| match why {
         SWITCHED | FRONT_MOVED => Some(format!("{why} {}", st.proof.how_to_go_on(st.sent()))),
         WHICH => Some(format!("{why} Diga qual: {}.{}", st.front.which.join(", "), st.proof.what_went(st.sent()).map(|(what, _)| format!(" {what}")).unwrap_or_default())),
-        CLOSED | PUT_AWAY | NEW_BROWSER => st.proof.what_went(st.sent()).map(|(what, _)| format!("{why} {what}")),
+        CLOSED | PUT_AWAY | NEW_BROWSER | ELSEWHERE => st.proof.what_went(st.sent()).map(|(what, _)| format!("{why} {what}")),
         _ => None,
     });
     let (ok, summary) = (ok && stopped.is_none(), doubt.as_deref().or(went.as_deref()).or(stopped).unwrap_or(summary));
-    // Of several windows of the program that the user named, they read which one it was.
-    let chosen = st.front.chosen.as_ref().filter(|_| ok && !st.proof.acts().is_empty()).and_then(|id| st.wm_state.windows.iter().find(|w| w.id == *id));
-    let summary = &chosen.map_or_else(|| summary.to_string(), |w| format!("{summary}\nFoi na janela {}.", called(w, &st.config)));
+    // Of several windows of a program that the user named, they read which one it was.
+    let mut summary = summary.to_string();
+    for (id, _) in st.front.chosen.iter().filter(|(_, used)| ok && *used) {
+        if let (Some(w), Some(program)) = (st.wm_state.windows.iter().find(|w| w.id == *id), st.front.programs.get(id)) {
+            summary.push_str(&format!("\nUsei a janela {} ({program}).", called(w, &st.config)));
+        }
+    }
+    let summary = summary.as_str();
     st.halt_motion();
     st.ran_once.clear();
     st.unsure_text = false;
@@ -6036,6 +6052,8 @@ pub(crate) async fn dispatch(
     settle_lease(shared, lease, &result).await;
     if nothing {
         shared.lock().await.did_not_act(before);
+    } else if let Some((_, used)) = shared.lock().await.front.chosen.iter_mut().find(|(id, _)| *id == only.id) {
+        *used = true;
     }
     result.map(|()| "lume-comp").map_err(|err| {
         let Some(refused) = InputRefused::of(&err) else {
@@ -11123,7 +11141,7 @@ pub(crate) mod tests {
             ("off-key", Brings::This("1".into()), without_1(), "salva e fecha", false),
             ("off-close", Brings::Any, without_1(), "salva e fecha", false),
             ("off-minimize", Brings::Any, names_two("Diário", "2"), "minimiza isto", false),
-            ("off-named", Brings::This("1".into()), without_1(), "feche o rascunho e clique no Diário", true),
+            ("off-named", Brings::This("1".into()), without_1(), "feche o rascunho e clique em Salvar no Diário", true),
         ] {
             let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(names_two("Diário", "1"))]);
             let shared = acting(&sock);
@@ -11400,7 +11418,7 @@ pub(crate) mod tests {
         let cases: Vec<Case> = vec![
             ("own", "salva", to_1(), vec![], "1", (true, true)),
             ("other-visible", "salva", to_1(), vec![], "2", (false, false)),
-            ("named", "salva no mapa", to_1(), vec![], "2", (true, true)),
+            ("named", "confirma no mapa", to_1(), vec![], "2", (true, true)),
             ("mentioned", "fecha o mapa", to_1(), vec![], "2", (false, true)),
             ("all", "fecha as duas janelas", Brings::Any, vec![(those(&[TWO], "2"), A_MOMENT)], "2", (false, true)),
             ("not-all", "fecha a janela", Brings::Any, vec![(those(&[TWO], "2"), A_MOMENT)], "2", (false, false)),
@@ -11560,12 +11578,54 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_answer_says_which_window_of_the_program_it_was() {
+        let all = || those(&[("1", "Rascunho", "notas"), ("2", "Loja", "firefox"), ("3", "Mapa", "firefox"), ("4", "Pedido", "google-chrome"), ("5", "Conta", "google-chrome")], "1");
+        const BOTH: &str = "pega o código no Chrome e resgata no Firefox";
+        // where the Dive went, in which of them it did something, and what the user reads of it
+        for (name, prompt, goes, acts, ok, told) in [
+            ("two", BOTH, vec!["4", "2"], vec!["4", "2"], true, "Resgatei.\nUsei a janela «Pedido» (Chrome).\nUsei a janela «Loja» (Firefox)."),
+            ("only-looked", BOTH, vec!["4", "2"], vec!["2"], true, "Resgatei.\nUsei a janela «Loja» (Firefox)."),
+            ("nothing", BOTH, vec!["4"], vec!["1"], true, "Resgatei."),
+            ("not-ok", BOTH, vec!["2"], vec!["2"], false, "Resgatei."),
+            ("by-title", "resgata na loja", vec!["2"], vec!["2"], true, "Resgatei."),
+        ] {
+            let name = format!("chosen-{name}");
+            let (sock, _seen) = fake_comp_showing(&name, "ok", vec![Some(all())]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
+            turn_that_waits(&shared).await;
+            let epoch = {
+                let mut st = shared.lock().await;
+                update_wm_state(&mut st, all());
+                st.begins_in_front(prompt);
+                goes.iter().for_each(|id| st.goes_to(id));
+                st.turn_gen
+            };
+            for id in acts {
+                let mut now = all();
+                now.windows.iter_mut().for_each(|w| w.focused = w.id == id);
+                now.focused_window = Some(id.into());
+                shared.lock().await.acts(Brings::This(id.into()));
+                after_inputs(&sock, 0, now.clone());
+                update_wm_state(&mut *shared.lock().await, now);
+                in_task(epoch, dispatch_to(&shared, &key(), &Pinned::anywhere(id))).await.unwrap();
+            }
+            let mut st = shared.lock().await;
+            // neither of the two is closed for that
+            assert!(goes.iter().all(|id| !st.may_act_on(id, true)) || name == "chosen-by-title", "{name}");
+            let turn = st.turns;
+            end_turn(&mut st, turn, ok, "Resgatei.");
+            assert_eq!(st.status.last_message.as_deref(), Some(told), "{name}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_menu_over_a_window_that_is_not_of_the_request_is_clicked_all_the_same() {
         // the one beside, the one in front, the program beside, where the click goes, and why the request ends
         for (name, beside, menu, app, to, ends) in [
             ("menu", "2", "1", "firefox", vec!["1"], None),
             ("terminal", "2", "1", "foot", vec![], None),
-            ("no-menu", "2", "no-menu", "firefox", vec!["no-menu"], Some(Left::PutAway)),
+            ("no-menu", "2", "no-menu", "firefox", vec!["no-menu"], Some(Left::Elsewhere)),
         ] {
             let mut both = alone(menu, "firefox", (0, 0, 400, 600));
             both.windows.push(window(beside, app, (400, 0, 400, 600), false));
@@ -11585,22 +11645,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn the_answer_says_which_window_of_the_program_it_was() {
-        let all = || those(&[("1", "Rascunho", "notas"), ("2", "Loja", "firefox"), ("3", "Mapa", "firefox")], "1");
-        for (name, prompt, ok, told) in [("told", "resgate no Firefox", true, true), ("not-ok", "resgate no Firefox", false, false), ("only-one", "resgate na loja", true, false)] {
-            let (sock, _seen) = fake_comp_showing(&format!("chosen-{name}"), "ok", vec![Some(all())]);
+    async fn the_user_reads_why_the_next_step_is_not_done_and_what_was() {
+        let all = || those(&[("1", "Rascunho", "notas"), ("2", "Diário", "firefox"), ("3", "Mapa", "firefox")], "1");
+        let without_1 = || those(&[("2", "Diário", "firefox"), ("3", "Mapa", "firefox")], "2");
+        let behind = || those(&[("1", "Rascunho", "notas"), ("2", "Diário", "firefox"), ("3", "Mapa", "firefox")], "2");
+        const DID: &str = " Antes disso, escrevi o texto. A última coisa que fiz foi clicar em \"Salvar\".";
+        for (name, prompt, now, id, why) in [
+            ("closed", "salva e fecha", without_1(), "2", CLOSED),
+            ("put-away", "minimiza isto", behind(), "2", PUT_AWAY),
+            ("beside", "salva isto", all(), "3", ELSEWHERE),
+            // the user said it, only not as a place
+            ("said", "salva no diário e fecha", without_1(), "2", ELSEWHERE),
+        ] {
+            let name = format!("reads-{name}");
+            let (sock, _seen) = fake_comp_showing(&name, "ok", vec![Some(all())]);
             let shared = acting(&sock);
-            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&format!("chosen-{name}")).bin);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
+            let mut events = shared.lock().await.events_tx.subscribe();
             turn_that_waits(&shared).await;
-            let mut st = shared.lock().await;
-            update_wm_state(&mut st, all());
-            st.begins_in_front(prompt);
-            st.goes_to("2");
-            st.proof.add(Act::new(Kind::Click, "clicar em \"Resgatar\"".into(), Some(Fate::Seen)));
-            let turn = st.turns;
-            end_turn(&mut st, turn, ok, "Resgatei.");
-            let said = st.status.last_message.clone().unwrap();
-            assert_eq!(said.contains("Foi na janela «Loja»."), told, "{name}: {said}");
+            {
+                let mut st = shared.lock().await;
+                update_wm_state(&mut st, all());
+                st.begins_in_front(prompt);
+                st.proof.add(Act::new(Kind::Type, "escrever o texto".into(), Some(Fate::Ran)));
+                st.proof.add(Act::new(Kind::Click, "clicar em \"Salvar\"".into(), Some(Fate::Seen)));
+                st.acts(Brings::Any);
+                update_wm_state(&mut st, now);
+                assert!(st.keeps_off(id, false), "{name}");
+            }
+            assert_eq!(finished(&mut events).await, (false, format!("{why}{DID}")), "{name}");
         }
     }
 
