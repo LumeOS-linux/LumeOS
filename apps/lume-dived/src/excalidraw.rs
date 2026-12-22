@@ -927,8 +927,8 @@ pub(crate) mod tests {
         let (_, whole) = drawn(Canvas::default(), &order()).await;
         for after in 0..whole.batches {
             let (done, canvas) = drawn(Canvas { stops_after: Some(after), ..Canvas::default() }, &order()).await;
-            // the fifth thing that goes out is the paste
-            let left = if after < 4 { Left::Nothing } else { Left::Unknown };
+            // the third thing that goes out is the paste
+            let left = if after < 2 { Left::Nothing } else { Left::Unknown };
             assert_eq!(done, Err(Failed { why: "stopped".into(), left }));
             assert_eq!(canvas.batches, after + 1, "nothing more was tried");
         }
@@ -954,8 +954,7 @@ pub(crate) mod tests {
         for after in 0..whole.batches {
             let (done, canvas) = drawn(Canvas { now: old.clone(), spoils: Some(spoils), looks_away_after: Some(after), ..Canvas::default() }, &order()).await;
             assert!(done.unwrap_err().why.contains("no more keys were sent"));
-            // the pointer comes first and takes the focus from nobody
-            assert_eq!(canvas.batches, after.max(2));
+            assert_eq!(canvas.batches, after);
             assert!(!canvas.sent.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. })));
         }
     }
