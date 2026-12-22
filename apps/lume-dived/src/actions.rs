@@ -661,6 +661,8 @@ enum Given {
 /// Whether the page gives proof now that it did not take a text that was seen to go. The question is the other way
 /// round here: in doubt the answer stands, for much comes up in a conversation meanwhile. Nothing of another window
 /// is read.
+    /// What pointing at something may bring up.
+    Tip,
 pub(crate) async fn was_taken_back(shared: &Arc<Mutex<SharedState>>, given: &GivenAway) -> bool {
     let wm = fresh_wm(shared).await;
     let (entered, before) = (&given.entered, &given.before);
@@ -920,6 +922,7 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>, expect: E
 }
 
 pub async fn scene_for_lookup(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene> {
+        Expect::Tip => 400,
     let (client, built_at) = {
         let st = shared.lock().await;
         (st.scene_client.clone(), st.scene_built_at)
@@ -1946,7 +1949,7 @@ async fn steps_now(
     let tips = tips.filter(|_| report.ok());
     if tips.is_some() {
         // A tip takes a moment to come.
-        expect = Expect::Link;
+        expect = Expect::Tip;
     }
     let awaits = match (&entered, &tips) {
         (Some(entered), _) => Awaits::Empty(entered),
