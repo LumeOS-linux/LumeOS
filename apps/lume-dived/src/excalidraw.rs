@@ -1065,21 +1065,48 @@ pub(crate) mod tests {
         lease: u64,
         comp: std::path::PathBuf,
         window: String,
-        sent: usize,
+        ops: Vec<DiveInputOp>,
+        /// What happens, once, right before the focus is looked at for the so manieth time.
+        trip: Option<(usize, String)>,
+        looked: usize,
+    }
+
+    impl Real {
+        fn pressed(&self, key: Key) -> usize {
+            self.ops.iter().filter(|op| matches!(op, DiveInputOp::KeyCombo { keys } if keys == key.chord())).count()
+        }
+    }
+
+    /// Runs one of the commands of the script in a variable, to its end.
+    async fn runs(name: &str) {
+        let done = tokio::process::Command::new("sh").args(["-c", &var(name)]).stdout(std::process::Stdio::null()).status().await.unwrap();
+        assert!(done.success(), "{name}");
     }
 
     impl Hands for Real {
         async fn send(&mut self, ops: Vec<DiveInputOp>) -> Result<(), String> {
             assert!(ops.iter().all(may_send), "{ops:?}");
-            self.sent += 1;
+            self.ops.extend(ops.iter().cloned());
             let request = json!({ "op": "dive_input", "lease_id": self.lease, "ops": ops, "target_window_id": self.window, "target_pinned": true });
             ask(&mut self.line, request).await.map(drop)
         }
 
-        /// Only the window: what has the focus in the page is not known here.
+        /// The window by lume-comp. The place in the page is told by the page of this test: the Dive will have to
+        /// read it from the accessibility tree.
         async fn focus(&mut self) -> Result<Focus, String> {
+            self.looked += 1;
+            if let Some((_, what)) = self.trip.take_if(|(at, _)| *at == self.looked) {
+                if what == "other window" { runs("DIVE_AREA_OTHER").await } else { drop(page(&what).await) }
+            }
             let state = lume_wm::lume_comp::snapshot_at(&self.comp).await.map_err(|e| e.to_string())?;
-            Ok(if state.windows.iter().any(|w| w.focused && w.id == self.window) { Focus::Canvas } else { Focus::Elsewhere })
+            let there = state.windows.iter().any(|w| w.focused && w.id == self.window);
+            let place = asks("/foco").await;
+            let is = |what: &str| place[what] == json!(true);
+            Ok(match () {
+                () if there && is("quadro") && !is("editavel") => Focus::Canvas,
+                () if there && is("corpo") => Focus::Nowhere,
+                () => Focus::Elsewhere,
+            })
         }
     }
 
@@ -1107,25 +1134,30 @@ pub(crate) mod tests {
 
     /// Asks the server of the page to do something, and gives its answer.
     async fn page(what: &str) -> Value {
+        asks(&format!("/do/{what}")).await
+    }
+
+    async fn asks(what: &str) -> Value {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut line = tokio::net::TcpStream::connect(var("DIVE_AREA_PAGE")).await.unwrap();
-        line.write_all(format!("GET /do/{what} HTTP/1.0\r\n\r\n").as_bytes()).await.unwrap();
+        line.write_all(format!("GET {what} HTTP/1.0\r\n\r\n").as_bytes()).await.unwrap();
         let mut all = String::new();
         line.read_to_string(&mut all).await.unwrap();
         let (_, body) = all.split_once("\r\n\r\n").unwrap();
         serde_json::from_str(body).unwrap_or_else(|_| panic!("{what}: {all}"))
     }
 
-    async fn hands() -> (Real, Lent, (f64, f64)) {
+    async fn hands(layout: &str) -> (Real, Lent, (f64, f64)) {
         let comp = std::path::PathBuf::from(var("DIVE_AREA_COMP"));
         let state = lume_wm::lume_comp::snapshot_at(&comp).await.unwrap();
         let w = state.windows.iter().find(|w| w.focused).expect("a window has the focus");
         let to = Program::of(w.pid).expect("the window has a program");
         let mut line = tokio::io::BufReader::new(tokio::net::UnixStream::connect(&comp).await.unwrap());
+        ask(&mut line, json!({ "op": "action", "action": { "type": "set_input", "kb_layout": layout } })).await.unwrap();
         let lease = ask(&mut line, json!({ "op": "dive_acquire", "mode": "act", "holder": "d15b" })).await.unwrap()["lease_id"].as_u64().unwrap();
         let borrowed = crate::clipboard::borrow_at(var("DIVE_AREA_SOCKET").into(), var("DIVE_AREA_PHONE").into()).await.unwrap();
         let over = (f64::from(w.x) + f64::from(w.width) * 2.0 / 3.0, f64::from(w.y) + f64::from(w.height) / 3.0);
-        (Real { line, lease, comp, window: w.id.clone(), sent: 0 }, Lent { borrowed, to }, over)
+        (Real { line, lease, comp, window: w.id.clone(), ops: Vec::new(), trip: None, looked: 0 }, Lent { borrowed, to }, over)
     }
 
     fn wanted(placed: &Placed) -> Value {
@@ -1147,7 +1179,9 @@ pub(crate) mod tests {
                 let old = round > 3;
                 page(if old { "old" } else { "clear" }).await;
                 let was = page("scene").await;
-                let (mut hands, mut board, over) = hands().await;
+                // the keyboard of the user, and another one
+                let layout = if round % 2 == 1 { "br" } else { "us" };
+                let (mut hands, mut board, over) = hands(layout).await;
                 let start = tokio::time::Instant::now();
                 let done = draw(&mut hands, &mut board, over, &placed).await;
                 let took = start.elapsed().as_millis();
@@ -1156,12 +1190,49 @@ pub(crate) mod tests {
                 drop(hands.line);
                 tokio::time::sleep(Duration::from_millis(700)).await;
                 println!("RODADA {}", json!({
-                    "case": name, "round": round, "old": old, "ms": took, "ms_back": gave, "sent": hands.sent, "back": format!("{back:?}"),
-                    "done": done.map_err(|f| format!("{f:?}")).err(), "wanted": wanted(&placed), "was": was, "scene": page("scene").await,
+                    "case": name, "round": round, "old": old, "ms": took, "ms_back": gave, "sent": hands.ops.len(), "copies": hands.pressed(Key::Copy), "layout": layout, "back": format!("{back:?}"),
+                    "done": if done == Ok(Shown::InView) { None } else { Some(format!("{done:?}")) }, "wanted": wanted(&placed), "was": was, "scene": page("scene").await,
                 }));
             }
         }
         // what was given back is there for as long as this runs
+        println!("ACABOU");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+
+    /// Shift+2 goes out for our selection with the canvas in focus and for nothing else, and changes no drawing.
+    #[tokio::test]
+    #[ignore = "needs a session of its own"]
+    async fn on_a_real_canvas_the_view_moves_only_for_what_is_ours() {
+        for layout in ["br", "us"] {
+            // the fifth look is before the copy that shows the diagram, and the sixth right before the key
+            for (at, trip) in [(0, "nothing"), (6, "field"), (6, "editing"), (5, "deselect"), (5, "theirs"), (6, "other window")] {
+                page("clear").await;
+                let (mut hands, mut board, over) = hands(layout).await;
+                hands.trip = Some((at, trip.to_string()));
+                let done = draw(&mut hands, &mut board, over, &order()).await;
+                let shows = hands.pressed(Key::Show);
+                if trip == "other window" {
+                    runs("DIVE_AREA_OTHER_END").await;
+                }
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                let scene = page("scene").await;
+                let (mut again, mut undone) = (Value::Null, Value::Null);
+                if trip == "nothing" {
+                    press(&mut hands, Key::Show).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    again = page("scene").await;
+                    press(&mut hands, Key::Undo).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    undone = page("scene").await;
+                }
+                let back = board.borrowed.give_back().await;
+                println!("VISTA {}", json!({
+                    "layout": layout, "trip": trip, "done": format!("{done:?}"), "shows": shows, "shapes": order().shapes.len(),
+                    "scene": scene, "again": again, "undone": undone, "back": format!("{back:?}"),
+                }));
+            }
+        }
         println!("ACABOU");
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
@@ -1174,7 +1245,7 @@ pub(crate) mod tests {
             for old in [false, true] {
                 for theirs in ["nobody", "before the last look", "without a look"] {
                     page(if old { "old" } else { "clear" }).await;
-                    let (mut hands, mut board, over) = hands().await;
+                    let (mut hands, mut board, over) = hands("br").await;
                     let before = look(&mut hands, &board).await.unwrap().expect("the drawing before");
                     board.offer(&paste(&order())).await.unwrap();
                     board.pressing().await.unwrap();

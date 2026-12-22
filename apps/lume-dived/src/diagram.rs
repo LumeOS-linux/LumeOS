@@ -931,6 +931,10 @@ pub(crate) mod tests {
             ("sequence", json!({ "kind": "sequence",
                 "nodes": [{ "id": "u", "text": "Usuário" }, { "id": "s", "text": "Servidor" }, { "id": "b", "text": "Banco de dados" }],
                 "links": [{ "from": "u", "to": "s", "text": "faz login" }, { "from": "s", "to": "s", "text": "confere a senha" }, { "from": "s", "to": "b", "text": "busca o perfil" }, { "from": "b", "to": "s", "text": "perfil" }, { "from": "s", "to": "u", "text": "entrou" }] })),
+            // wider than a window of 1280 at 100%
+            ("big", json!({ "kind": "tree",
+                "nodes": (0..13).map(|n| json!({ "id": n, "text": if n == 0 { "Prefeitura".to_string() } else if n < 4 { format!("Secretaria {n}") } else { format!("Departamento {n}") } })).collect::<Vec<_>>(),
+                "links": (1..13).map(|n| json!({ "from": if n < 4 { 0 } else { (n - 1) / 3 }, "to": n })).collect::<Vec<_>>() })),
         ]
     }
 
