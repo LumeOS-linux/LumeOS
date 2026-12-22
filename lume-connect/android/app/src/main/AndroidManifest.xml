@@ -120,6 +120,10 @@
             android:permission="android.permission.DUMP" />
 
         <receiver
+            android:name=".sidecar.SidecarAskReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".widget.ConnectWidgetActionReceiver"
             android:exported="false" />
 

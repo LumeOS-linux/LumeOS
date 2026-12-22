@@ -24,6 +24,7 @@ pub struct Editor<'buffer> {
     selection: Selection,
     cursor_moved: bool,
     auto_indent: bool,
+    new_line: LineEnding,
     change: Option<Change>,
 }
 
@@ -42,6 +43,7 @@ impl<'buffer> Editor<'buffer> {
             selection: Selection::None,
             cursor_moved: false,
             auto_indent: false,
+            new_line: LineEnding::default(),
             change: None,
         }
     }
@@ -204,6 +206,14 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
 
     fn auto_indent(&self) -> bool {
         self.auto_indent
+    }
+
+    fn new_line(&self) -> LineEnding {
+        self.new_line
+    }
+
+    fn set_new_line(&mut self, new_line: LineEnding) {
+        self.new_line = new_line;
     }
 
     fn set_auto_indent(&mut self, auto_indent: bool) {

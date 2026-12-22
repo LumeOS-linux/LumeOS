@@ -26,6 +26,13 @@ object HomeAddress {
         return InetAddress.getByAddress(ByteArray(4) { bytes[it].toByte() }).takeIf { allowed(it, tailnet) }
     }
 
+    /**
+     * Where to connect to [host], which only the person may have given as a name; null: nowhere.
+     * The answer is what to dial: asked again, a name may say something else.
+     */
+    fun resolve(host: String, tailnet: Boolean): InetAddress? = of(host, tailnet)
+        ?: runCatching { InetAddress.getAllByName(host) }.getOrNull()?.firstOrNull { allowed(it, tailnet) }
+
     /** However the address was come by. Not the first and the last of a range: nobody has those. */
     fun allowed(address: InetAddress, tailnet: Boolean): Boolean {
         if (address !is Inet4Address) return false
