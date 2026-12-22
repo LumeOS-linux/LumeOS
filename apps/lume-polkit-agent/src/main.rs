@@ -340,6 +340,11 @@ impl App {
                     d.users_open = false;
                     d.password.wipe();
                     d.note = None;
+                    // The new user starts from the plain password field, not
+                    // the previous user's PAM prompt or echo.
+                    d.prompt = None;
+                    d.echo = false;
+                    d.checking = 0;
                     self.send(FromUi::Pick {
                         serial,
                         identity: i,
