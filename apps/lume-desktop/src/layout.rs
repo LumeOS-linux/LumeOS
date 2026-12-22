@@ -232,8 +232,33 @@ pub fn nearest_free(want: Rectangle, screen: Size, taken: &[Rectangle]) -> Optio
 /// `rect` as its spot keeps it: what is saved is in [`GRID`] units from the
 /// nearest corner, so a place counted from the other side may move by up to
 /// half a unit once saved. Fitted in, as it is shown.
+///
+/// Only a place that comes back the same when saved again is given (its
+/// spot is [`Spot::of`] it): across the middle of the screen, rounding to
+/// the grid can carry a centre over to the other half, whose corner rounds
+/// it back, so that one would move again each time it is saved. The kept
+/// place nearest to `rect` is the one a unit either way, from either
+/// corner, that does not.
 pub fn as_kept(rect: Rectangle, screen: Size) -> Rectangle {
-    fit(Spot::of(rect, screen).rect(rect.size(), screen), screen)
+    let shown = |s: Spot| fit(s.rect(rect.size(), screen), screen);
+    let first = Spot::of(rect, screen);
+    let corners = [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight];
+    let mut best: Option<(f32, Rectangle)> = None;
+    for corner in std::iter::once(first.corner).chain(corners.into_iter().filter(|c| *c != first.corner)) {
+        let from = Spot::from(corner, rect, screen);
+        for (ddx, ddy) in [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)] {
+            let spot = Spot { corner, dx: (from.dx + ddx).max(0), dy: (from.dy + ddy).max(0) };
+            let r = shown(spot);
+            if shown(Spot::of(r, screen)) != r {
+                continue;
+            }
+            let d = (r.x - rect.x).hypot(r.y - rect.y);
+            if best.is_none_or(|(b, _)| d < b) {
+                best = Some((d, r));
+            }
+        }
+    }
+    best.map_or_else(|| shown(first), |(_, r)| r)
 }
 
 /// Where a widget dragged to `want` lands (macOS's): on the widgets' own
@@ -323,6 +348,27 @@ mod tests {
     use super::*;
 
     const FHD: Size = Size::new(1920.0, 1162.0);
+
+    #[test]
+    fn a_place_kept_comes_back_the_same_across_the_middle() {
+        // 1920 wide, a 170 wide item at 875: its centre (960) is on the left,
+        // rounded from there it goes to 876 (centre 961, the right half),
+        // whose corner rounds it to 874, and so on. Kept: never moved again.
+        for screen in [Size::new(1920.0, 1040.0), Size::new(1280.0, 760.0), Size::new(1280.0, 762.0), FHD] {
+            for w in [170.0, 360.0, 190.0] {
+                for x in 0..400 {
+                    let x = screen.width / 2.0 - w / 2.0 - 200.0 + x as f32;
+                    for y in [16.0, screen.height / 2.0 - 85.0, screen.height / 2.0 - 84.5, 300.0] {
+                        let r = Rectangle::new(Point::new(x, y), Size::new(w, 170.0));
+                        let kept = as_kept(r, screen);
+                        assert_eq!(fit(Spot::of(kept, screen).rect(kept.size(), screen), screen), kept, "{r:?} on {screen:?}");
+                        assert_eq!(as_kept(kept, screen), kept, "{r:?} on {screen:?}");
+                        assert!((kept.x - r.x).abs() <= 1.5 * GRID && (kept.y - r.y).abs() <= 1.5 * GRID || fit(r, screen) != r, "{r:?} -> {kept:?}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_spot_survives_its_own_rectangle() {
