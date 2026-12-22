@@ -5246,6 +5246,40 @@ mod tests {
         assert!(d.menu.is_none(), "the widget's menu goes with the widgets");
     }
 
+    /// Held on the bare desk, along «Sort By» into its submenu and down to
+    /// «Name», each step a drag `bare` tells: chosen (as in the VM, the
+    /// pointer going right along the row, then down the submenu).
+    #[test]
+    fn a_submenu_s_row_is_chosen_from_the_bare_desk() {
+        let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = desk(true, true, &["A"], &[]);
+        d.config.files = true;
+        let at = Point::new(600.0, 432.0);
+        let _ = d.update(Message::Bare(bare::Event::Press { screen: "A".into(), button: bare::Button::Right, x: at.x, y: at.y, shift: false, ctrl: false }));
+        let (rows, rect) = d.menu.as_ref().map(|m| (m.rows.clone(), m.rect)).unwrap();
+        let sort = rows.iter().position(|r| matches!(r, Row::Sub(..))).expect("Sort By");
+        let y = row_point(&rows, rect, sort).y;
+        let drag = |d: &mut Desktop, x: f32, y: f32| {
+            let _ = d.update(Message::Bare(bare::Event::Drag { screen: "A".into(), x, y }));
+        };
+        for x in [620.0, 650.0, 700.0, 780.0] {
+            drag(&mut d, x, y);
+            assert_eq!(d.menu.as_ref().unwrap().sub, Some(sort), "open along its row, at {x}");
+        }
+        let size = d.size(0).unwrap();
+        let (sub, r) = d.menu.as_ref().unwrap().submenu(size).map(|(s, r)| (s.to_vec(), r)).unwrap();
+        let name = sub.iter().position(|r| matches!(r, Row::Check(_, MenuAction::Sort(store::Sort::Name), _))).unwrap();
+        let to = row_point(&sub, r, name);
+        for (x, y) in [(r.x + 30.0, y), (to.x, y), (to.x, (y + to.y) / 2.0), (to.x, to.y)] {
+            drag(&mut d, x, y);
+            assert_eq!(d.menu.as_ref().unwrap().sub, Some(sort), "still open, at {x},{y}");
+        }
+        assert_eq!(d.menu.as_ref().unwrap().lit, Some((true, name)));
+        let _ = d.update(Message::Bare(bare::Event::Release { screen: "A".into() }));
+        assert!(d.menu.is_none());
+        assert_eq!(d.store.sort, store::Sort::Name);
+    }
+
     #[test]
     fn a_widget_carried_off_its_screen_is_on_the_next() {
         let bar = 38.0;
