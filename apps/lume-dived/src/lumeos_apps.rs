@@ -27,7 +27,8 @@ pub(crate) enum Say {
     /// The user says yes first, to exactly this.
     Ask(String),
     Never(&'static str),
-    /// No rule of this module: the ones for every app decide.
+    /// No rule of this module: the ones for every app decide. So for each plain click: it may be on a
+    /// button that erases, and what the model says of its target is for them to weigh.
     Other,
 }
 
@@ -188,7 +189,7 @@ fn typed(ops: &[DiveInputOp]) -> Option<String> {
 /// for shortcuts. Such a command has to be written, so whatever writes is asked with all of the text.
 fn settings(op: &DiveInputOp, typed: &str) -> Say {
     match op {
-        DiveInputOp::PointerClick { button: DiveMouseButton::Left, .. } | DiveInputOp::PointerButton { button: DiveMouseButton::Left, .. } => Say::Go,
+        DiveInputOp::PointerClick { button: DiveMouseButton::Left, .. } | DiveInputOp::PointerButton { button: DiveMouseButton::Left, .. } => Say::Other,
         DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => {
             Say::Ask("Clico com esse botão nas Settings? Ele pode colar o que está copiado.".into())
         }
@@ -218,6 +219,7 @@ fn editor(op: &DiveInputOp, name: &str, asked: &str) -> Say {
         DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } if !(name.is_empty() || name == "Untitled" || is_document(name)) => {
             Say::Ask(format!("Clico no editor com {} aberto? O clique pode salvar o arquivo.", shown(name)))
         }
+        DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => Say::Other,
         DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } if !goes_up(op) => match Combo::of(op) {
             Some(combo) if combo.ctrl("s") => save(),
             // A window opens for these, with its own rules.
@@ -250,7 +252,7 @@ fn gives_a_name(ops: &[DiveInputOp], asked: &str) -> bool {
 fn files(op: &DiveInputOp, folder: &str) -> Say {
     let opens = || Say::Never(NAME_IT);
     match op {
-        DiveInputOp::PointerClick { button: DiveMouseButton::Left, count: 0 | 1, .. } => Say::Go,
+        DiveInputOp::PointerClick { button: DiveMouseButton::Left, count: 0 | 1, .. } => Say::Other,
         DiveInputOp::PointerClick { button: DiveMouseButton::Left, .. } => opens(),
         // A menu opens, and its "Open" is a plain click then.
         DiveInputOp::PointerClick { .. } => opens(),
@@ -419,11 +421,12 @@ mod tests {
     }
 
     #[test]
-    fn settings_clicks_freely_and_asks_with_all_that_is_written() {
+    fn settings_moves_freely_and_asks_with_all_that_is_written() {
         let on = |ops: &[DiveInputOp]| judge(App::Settings, "Settings", "muda isso", ops);
-        for op in [press(LEFT, 1), keys("Tab"), keys("Return"), keys("Down"), keys("Escape")] {
+        for op in [keys("Tab"), keys("Return"), keys("Down"), keys("Escape")] {
             assert_eq!(on(std::slice::from_ref(&op)), Say::Go, "{op:?}");
         }
+        assert_eq!(on(&[press(LEFT, 1)]), Say::Other);
         let long = "x".repeat(MOST_SHOWN);
         assert!(asks(&on(&[press(LEFT, 1), text(&long)])).contains(&long), "all of it");
         assert_eq!(on(&[text(&long), text("; sh")]), Say::Never(TOO_LONG), "and never a part");
@@ -456,7 +459,8 @@ mod tests {
         for title in ["Untitled", "\u{2022} Untitled"] {
             assert_eq!(save(title, ""), Say::Go);
         }
-        for op in [press(LEFT, 1), text("oi\noi"), keys("Return"), keys("ctrl+v"), keys("ctrl+shift+s"), keys("ctrl+o")] {
+        assert_eq!(judge(App::Editor, "notas.txt", "salva", &[press(LEFT, 1)]), Say::Other);
+        for op in [text("oi\noi"), keys("Return"), keys("ctrl+v"), keys("ctrl+shift+s"), keys("ctrl+o")] {
             assert_eq!(judge(App::Editor, "notas.txt", "", std::slice::from_ref(&op)), Say::Go, "{op:?}");
         }
         assert_eq!(judge(App::Editor, "notas.txt", "", &[keys("ctrl+w")]), Say::Other);
@@ -465,7 +469,8 @@ mod tests {
     #[test]
     fn files_looks_and_moves_but_opens_nothing_unseen() {
         let on = |ops: &[DiveInputOp]| judge(App::Files, "Downloads", "", ops);
-        for op in [press(LEFT, 1), keys("Down"), keys("F2"), keys("ctrl+shift+n"), keys("ctrl+f"), keys("ctrl+c"), keys("ctrl+v"), keys("BackSpace"), keys("a"), text("Fotos 2026")] {
+        assert_eq!(on(&[press(LEFT, 1)]), Say::Other, "it may be on a button that erases");
+        for op in [keys("Down"), keys("F2"), keys("ctrl+shift+n"), keys("ctrl+f"), keys("ctrl+c"), keys("ctrl+v"), keys("BackSpace"), keys("a"), text("Fotos 2026")] {
             assert_eq!(on(std::slice::from_ref(&op)), Say::Go, "{op:?}");
         }
         for op in [press(LEFT, 2), keys("Return"), keys("KP_Enter"), keys("space"), keys("ctrl+Return"), keys("alt+Return"), text("nome\n"), press(DiveMouseButton::Right, 1), press(DiveMouseButton::Middle, 1), keys("Menu"), keys("shift+F10")] {
