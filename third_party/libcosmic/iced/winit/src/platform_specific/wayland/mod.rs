@@ -3,6 +3,7 @@ pub mod conversion;
 pub(crate) mod event_loop;
 pub(crate) mod glass;
 pub(crate) mod handlers;
+pub(crate) mod ime;
 pub mod keyboard_layout;
 pub mod keymap;
 pub(crate) mod motion;
@@ -31,7 +32,6 @@ use wayland_backend::client::ObjectId;
 use wayland_client::{Connection, Proxy};
 use winit::dpi::Size;
 use winit::event_loop::OwnedDisplayHandle;
-use winit::window::ImePurpose;
 
 pub(crate) enum Action {
     Action(iced_runtime::platform_specific::wayland::Action),
@@ -45,9 +45,7 @@ pub(crate) enum Action {
     RemoveWindow(window::Id),
     Dropped(ObjectId),
     SubsurfaceResize(window::Id, Size),
-    SetImeAllowed(bool),
-    SetImeCursorArea(i32, i32, i32, i32),
-    SetImePurpose(ImePurpose),
+    Ime(ObjectId, ime::Request),
 }
 
 impl std::fmt::Debug for Action {
@@ -84,18 +82,8 @@ impl std::fmt::Debug for Action {
             Self::ResizeWindow(arg0) => {
                 f.debug_tuple("ResizeWindow").field(arg0).finish()
             }
-            Self::SetImeAllowed(allowed) => {
-                f.debug_tuple("SetImeAllowed").field(allowed).finish()
-            }
-            Self::SetImeCursorArea(x, y, width, height) => f
-                .debug_tuple("SetImeCursorArea")
-                .field(x)
-                .field(y)
-                .field(width)
-                .field(height)
-                .finish(),
-            Self::SetImePurpose(purpose) => {
-                f.debug_tuple("SetImePurpose").field(purpose).finish()
+            Self::Ime(surface, request) => {
+                f.debug_tuple("Ime").field(surface).field(request).finish()
             }
         }
     }

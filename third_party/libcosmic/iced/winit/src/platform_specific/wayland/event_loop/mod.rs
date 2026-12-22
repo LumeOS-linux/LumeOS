@@ -57,7 +57,7 @@ use std::{
 use log::error;
 use wayland_backend::client::Backend;
 use wayland_client::globals::GlobalError;
-use wayland_protocols::wp::{keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1, text_input::zv3::client::zwp_text_input_v3::{ContentHint, ContentPurpose}};
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1;
 use winit::{dpi::LogicalSize, event_loop::OwnedDisplayHandle, window::ImePurpose};
 
 use self::state::SctkState;
@@ -328,32 +328,8 @@ impl SctkEventLoop {
                             crate::platform_specific::Action::Dropped(surface) => {
                                 state.surface_dropped(&surface);
                             }
-                            crate::platform_specific::Action::SetImeAllowed(allowed) => {
-                                if let Some(text_input) = state.text_input.as_ref() {
-                                    if allowed {
-                                        text_input.enable();
-                                    } else {
-                                        text_input.disable();
-                                    }
-                                    text_input.commit();
-                                }
-                            }
-                            crate::platform_specific::Action::SetImeCursorArea(x, y, width, height) => {
-                                if let Some(text_input) = state.text_input.as_ref() {
-                                    text_input.set_cursor_rectangle(x, y, width, height);
-                                    text_input.commit();
-                                }
-                            }
-                            crate::platform_specific::Action::SetImePurpose(purpose) => {
-                                if let Some(text_input) = state.text_input.as_ref() {
-                                    let (hint, purpose) = match purpose {
-                                        ImePurpose::Password => (ContentHint::SensitiveData, ContentPurpose::Password),
-                                        ImePurpose::Terminal => (ContentHint::None, ContentPurpose::Terminal),
-                                        _ => (ContentHint::None, ContentPurpose::Normal),
-                                    };
-                                    text_input.set_content_type(hint, purpose);
-                                    text_input.commit();
-                                }
+                            crate::platform_specific::Action::Ime(surface, request) => {
+                                state.request_ime(surface, request);
                             }
                             crate::platform_specific::Action::SubsurfaceResize(id, size) => {
                                 // reposition the surface
@@ -536,9 +512,7 @@ impl SctkEventLoop {
                         subsurface_state: None,
                         pending_corner_radius: HashMap::new(),
                         text_input: None,
-                        preedit: None,
-                        pending_delete: None,
-                        pending_commit: None,
+                        ime: Default::default(),
                         pending_blur: HashMap::new(),
                     },
                     _features: Default::default(),

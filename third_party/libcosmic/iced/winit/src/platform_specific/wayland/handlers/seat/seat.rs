@@ -7,7 +7,6 @@ use cctk::sctk::{
     reexports::client::{Proxy, protocol::wl_keyboard::WlKeyboard},
     seat::{SeatHandler, keyboard::Modifiers, pointer::ThemeSpec},
 };
-use std::sync::Arc;
 
 impl SeatHandler for SctkState {
     fn seat_state(&mut self) -> &mut cctk::sctk::seat::SeatState {
@@ -150,8 +149,8 @@ impl SeatHandler for SctkState {
             .then_some(self.text_input_manager.as_ref())
             .flatten()
         {
-            self.text_input =
-                Some(Arc::new((text_input_manager).get_text_input(&seat, &qh)));
+            let text_input = text_input_manager.get_text_input(&seat, qh);
+            self.text_input = Some((seat, text_input));
         }
     }
 
@@ -206,8 +205,12 @@ impl SeatHandler for SctkState {
             _ => unimplemented!(),
         }
 
-        if let Some(text_input) = self.text_input.take() {
-            text_input.destroy();
+        // A mouse or a touchscreen that goes leaves the text input alone.
+        let is_empty = my_seat.kbd.is_none()
+            && my_seat.ptr.is_none()
+            && my_seat.touch.is_none();
+        if is_empty && self.text_input.as_ref().is_some_and(|t| t.0 == seat) {
+            self.drop_text_input();
         }
     }
 
@@ -221,6 +224,9 @@ impl SeatHandler for SctkState {
             variant: SeatEventVariant::Remove,
             id: seat.clone(),
         });
+        if self.text_input.as_ref().is_some_and(|t| t.0 == seat) {
+            self.drop_text_input();
+        }
         if let Some(i) = self.seats.iter().position(|s| s.seat == seat) {
             _ = self.seats.remove(i);
         }

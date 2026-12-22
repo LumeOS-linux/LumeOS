@@ -7,7 +7,7 @@ use crate::{
         ext_background_effect,
         overlap::{OverlapNotificationV1, OverlapNotifyV1},
         shell::corner_radius::CornerRadiusWrapper,
-        text_input::{Preedit, TextInputManager},
+        text_input::TextInputManager,
     },
     platform_specific::{
         Event,
@@ -18,6 +18,7 @@ use crate::{
                 },
                 wp_viewporter::{SurfaceViewport, ViewporterState},
             },
+            ime::{self, TextInputState},
             sctk_event::{LayerSurfaceEventVariant, SctkEvent},
         },
     },
@@ -516,10 +517,9 @@ pub struct SctkState {
     pub(crate) pending_blur: HashMap<core::window::Id, Vec<Rectangle>>,
 
     pub(crate) text_input_manager: Option<TextInputManager>,
-    pub(crate) text_input: Option<Arc<ZwpTextInputV3>>,
-    pub(crate) preedit: Option<Preedit>,
-    pub(crate) pending_delete: Option<(usize, usize)>,
-    pub(crate) pending_commit: Option<String>,
+    /// The text input of one seat, for the surfaces winit knows nothing of.
+    pub(crate) text_input: Option<(WlSeat, ZwpTextInputV3)>,
+    pub(crate) ime: TextInputState<ObjectId>,
 }
 
 /// An error that occurred while running an application.
@@ -2147,6 +2147,7 @@ impl SctkState {
     pub(crate) fn surface_dropped(&mut self, surface: &ObjectId) {
         _ = self.destroyed.remove(surface);
         _ = self.frame_status.remove(surface);
+        self.request_ime(surface.clone(), ime::Request::Disable);
     }
 
     /// lume: lets go of what was asked for a surface that was not created. The

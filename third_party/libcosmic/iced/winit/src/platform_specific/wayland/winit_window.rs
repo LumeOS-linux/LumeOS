@@ -11,13 +11,17 @@ use std::sync::{Arc, Mutex, atomic::AtomicU32};
 use winit::{
     dpi::{LogicalSize, PhysicalPosition},
     error::{NotSupportedError, RequestError},
-    window::WindowButtons,
+    window::{
+        ImeCapabilities, ImePurpose, ImeRequest, ImeRequestData,
+        ImeRequestError, WindowButtons,
+    },
 };
 
 use crate::platform_specific::SurfaceIdWrapper;
 
 use super::event_loop::state::{Common, CommonSurface, SctkState, TOKEN_CTR};
 use super::handlers::compositor::PresentedFrame;
+use super::ime;
 
 #[derive(Debug)]
 pub struct SctkWinitWindow {
@@ -29,6 +33,8 @@ pub struct SctkWinitWindow {
     pub(crate) queue_handle: QueueHandle<SctkState>,
     /// lume: how many frames were presented.
     presented: Arc<AtomicU32>,
+    /// lume: what the input method was enabled with, while it is.
+    ime: Mutex<Option<ImeCapabilities>>,
 }
 
 impl Drop for SctkWinitWindow {
@@ -57,6 +63,7 @@ impl SctkWinitWindow {
             display,
             queue_handle,
             presented: Arc::default(),
+            ime: Mutex::default(),
         })
     }
 }
@@ -277,31 +284,6 @@ impl winit::window::Window for SctkWinitWindow {
         false
     }
 
-    fn set_ime_cursor_area(
-        &self,
-        position: winit::dpi::Position,
-        size: winit::dpi::Size,
-    ) {
-        let guard = self.common.lock().unwrap();
-        let scale_factor = guard.fractional_scale.unwrap_or(1.);
-        let position = position.to_logical(scale_factor);
-        let size = size.to_logical(scale_factor);
-        _ = self.tx.send(Action::SetImeCursorArea(
-            position.x,
-            position.y,
-            size.width,
-            size.height,
-        ));
-    }
-
-    fn set_ime_allowed(&self, allowed: bool) {
-        _ = self.tx.send(Action::SetImeAllowed(allowed));
-    }
-
-    fn set_ime_purpose(&self, purpose: winit::window::ImePurpose) {
-        _ = self.tx.send(Action::SetImePurpose(purpose));
-    }
-
     fn set_blur(&self, blur: bool) {
         _ = self.tx.send(Action::Action(
             iced_runtime::platform_specific::wayland::Action::BlurSurface(
@@ -468,13 +450,64 @@ impl winit::window::Window for SctkWinitWindow {
 
     fn request_ime_update(
         &self,
-        request: winit::window::ImeRequest,
-    ) -> Result<(), winit::window::ImeRequestError> {
-        todo!()
+        request: ImeRequest,
+    ) -> Result<(), ImeRequestError> {
+        let mut capabilities = self.ime.lock().unwrap();
+
+        let request = match request {
+            ImeRequest::Enable(enable) => {
+                if capabilities.is_some() {
+                    return Err(ImeRequestError::AlreadyEnabled);
+                }
+                let (asked, data) = enable.into_raw();
+                *capabilities = Some(asked);
+
+                let (purpose, area) = self.ime_data(&data);
+                ime::Request::Enable(ime::Field {
+                    purpose: purpose.unwrap_or_default(),
+                    area,
+                })
+            }
+            ImeRequest::Update(data) => {
+                if capabilities.is_none() {
+                    return Err(ImeRequestError::NotEnabled);
+                }
+                let (purpose, area) = self.ime_data(&data);
+                ime::Request::Update { purpose, area }
+            }
+            ImeRequest::Disable => {
+                if capabilities.take().is_none() {
+                    return Ok(());
+                }
+                ime::Request::Disable
+            }
+        };
+
+        _ = self
+            .tx
+            .send(Action::Ime(self.surface.wl_surface().id(), request));
+        Ok(())
     }
 
-    fn ime_capabilities(&self) -> Option<winit::window::ImeCapabilities> {
-        todo!()
+    fn ime_capabilities(&self) -> Option<ImeCapabilities> {
+        *self.ime.lock().unwrap()
+    }
+}
+
+impl SctkWinitWindow {
+    /// The hint is left out: iced never gives one, and what it is for a
+    /// password follows from the purpose.
+    fn ime_data(
+        &self,
+        data: &ImeRequestData,
+    ) -> (Option<ImePurpose>, Option<ime::Area>) {
+        let area = data.cursor_area.map(|(position, size)| {
+            let scale = winit::window::Window::scale_factor(self);
+            let position = position.to_logical::<i32>(scale);
+            let size = size.to_logical::<i32>(scale);
+            (position.x, position.y, size.width, size.height)
+        });
+        (data.hint_and_purpose.map(|(_, purpose)| purpose), area)
     }
 }
 

@@ -38,7 +38,8 @@ program = []
 wayland-dlopen = ["winit/wayland-dlopen"]
 wayland-csd-adwaita = ["winit/wayland-csd-adwaita"]
 a11y = ["iced_accessibility", "iced_runtime/a11y"]
-# Prevents multiple separate process instances.
+# Prevents multiple separate process instances. Nothing in this crate depends on
+# it: libcosmic forwards it.
 single-instance = []
 
 
