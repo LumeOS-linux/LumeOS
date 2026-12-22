@@ -1080,7 +1080,7 @@ fn names_of(w: &lume_wm::WmWindow) -> Option<Vec<String>> {
 /// Flatpak is nowhere for us. Opening it goes through the namespace of the process, while
 /// `canonicalize` would look here.
 fn leads_to(pid: u32, path: &str) -> Option<String> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     const O_PATH: i32 = 0o10_000_000;
     let root = format!("/proc/{pid}/root");
     let file = match fs::OpenOptions::new().read(true).custom_flags(O_PATH).open(format!("{root}{path}")) {
@@ -1095,11 +1095,73 @@ fn leads_to(pid: u32, path: &str) -> Option<String> {
     };
     let real = fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&file))).ok()?;
     let real = real.to_string_lossy().into_owned();
-    // An AppImage is mounted there. A folder that only has the name is anybody's.
-    if real.starts_with("/tmp/") && fs::metadata(format!("{root}/tmp")).ok()?.dev() == file.metadata().ok()?.dev() {
-        return if real.starts_with("/tmp/.mount_") { None } else { Some(real) };
+    if real.starts_with(APPIMAGE) {
+        let mounts = fs::read_to_string(format!("/proc/{pid}/mountinfo")).ok()?;
+        return in_an_appimage(&mounts, &real).then_some(real);
     }
     Some(real)
+}
+
+/// Where a running AppImage is mounted, with a name of its own after it.
+const APPIMAGE: &str = "/tmp/.mount_";
+
+/// Whether `path` is inside a mounted AppImage: a FUSE file system right at `/tmp/.mount_*`. A folder
+/// that only has the name is anybody's. `mounts` is the `mountinfo` of the process, and one line that
+/// makes no sense leaves the program unknown. Device numbers do not tell: on an overlay a file and
+/// its own folder have different ones.
+fn in_an_appimage(mounts: &str, path: &str) -> bool {
+    let Some(mounts) = mounts.lines().map(Mount::parse).collect::<Option<Vec<_>>>() else { return false };
+    // The way the kernel goes: from the root down, onto what is mounted on each folder of the way. So
+    // a mount that lies under another one is not seen.
+    let is_root = |m: &&Mount| m.point == "/" && !mounts.iter().any(|up| up.id == m.parent && up.id != m.id);
+    let Some(mut on) = mounts.iter().find(is_root) else { return false };
+    let folders = path.match_indices('/').map(|(at, _)| &path[..at.max(1)]).chain([path]);
+    for folder in folders {
+        // Each step goes onto another mount, so there are no more steps than mounts.
+        for _ in 0..mounts.len() {
+            let Some(top) = mounts.iter().find(|m| m.parent == on.id && m.id != on.id && m.point == folder) else { break };
+            on = top;
+        }
+    }
+    let named = on.point.strip_prefix(APPIMAGE).is_some_and(|name| !name.is_empty() && !name.contains('/'));
+    let inside = path.strip_prefix(on.point.as_str()).is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'));
+    named && inside && (on.kind == "fuse" || on.kind.starts_with("fuse."))
+}
+
+/// A line of `mountinfo`, see proc_pid_mountinfo(5).
+struct Mount {
+    id: u32,
+    parent: u32,
+    point: String,
+    kind: String,
+}
+
+impl Mount {
+    fn parse(line: &str) -> Option<Self> {
+        let (mount, source) = line.split_once(" - ")?;
+        let mut fields = mount.split(' ');
+        let (id, parent) = (fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
+        let point = unescape(fields.nth(2)?).filter(|point| point.starts_with('/'))?;
+        let kind = source.split(' ').next().filter(|kind| !kind.is_empty())?.to_string();
+        Some(Self { id, parent, point, kind })
+    }
+}
+
+/// Undoes the `\040` that `mountinfo` writes for a space, and the like.
+fn unescape(field: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(field.len());
+    let mut rest = field.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        if byte != b'\\' {
+            bytes.push(byte);
+            rest = after;
+            continue;
+        }
+        let code = std::str::from_utf8(after.get(..3)?).ok()?;
+        bytes.push(u8::from_str_radix(code, 8).ok()?);
+        rest = &after[3..];
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// The names of the installed app a runtime was started for. `None`, an unknown program, for all
@@ -3235,6 +3297,80 @@ mod tests {
             assert_eq!(kind(line), expected, "{line}");
         }
         assert!(names_in("electron", &[], &|path| Some(path.into())).is_none());
+    }
+
+    #[test]
+    fn an_appimage_is_a_fuse_mount_and_not_a_folder_with_its_name() {
+        const ROOT: &str = "30 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw";
+        const TMP: &str = "40 30 0:38 / /tmp rw,nosuid - tmpfs tmpfs rw";
+        let app = |id: u32, parent: u32, point: &str, kind: &str| {
+            format!("{id} {parent} 0:70 / {point} ro,nosuid,nodev - {kind} Slides.AppImage ro,user_id=1000")
+        };
+        let slides = app(50, 40, "/tmp/.mount_Slides", "fuse.Slides.AppImage");
+        let inside = |lines: &[&str], path: &str| in_an_appimage(&lines.join("\n"), path);
+        let main = "/tmp/.mount_Slides/resources/app.asar";
+
+        assert!(inside(&[ROOT, TMP, &slides], main));
+        assert!(inside(&[&slides, TMP, ROOT], main), "the order of the lines says nothing");
+        assert!(inside(&[ROOT, &app(50, 30, "/tmp/.mount_Slides", "fuse")], main), "/tmp may be part of the root");
+        let overlay = "922 817 0:46 / / rw,relatime - overlay overlay rw,lowerdir=66/fs";
+        assert!(inside(&[overlay, &app(950, 922, "/tmp/.mount_Slides", "fuse.x")], main));
+
+        // a plain folder, on a disk and on an overlay
+        assert!(!inside(&[ROOT, TMP], main) && !inside(&[overlay], main));
+        // the mount of another one with a name that starts the same, both ways
+        assert!(!inside(&[ROOT, TMP, &app(50, 40, "/tmp/.mount_ab", "fuse.x")], "/tmp/.mount_abc/app"));
+        assert!(!inside(&[ROOT, TMP, &app(50, 40, "/tmp/.mount_abc", "fuse.x")], "/tmp/.mount_ab/app"));
+        // not right there, or not FUSE
+        assert!(!inside(&[ROOT, TMP, &app(50, 40, "/tmp/.mount_Slides/deep", "fuse.x")], "/tmp/.mount_Slides/deep/app"));
+        assert!(!inside(&[ROOT, TMP, &app(50, 40, "/tmp/.mount_", "fuse.x")], "/tmp/.mount_/app"));
+        for kind in ["tmpfs", "ext4", "fuseblk", "fusectl", "squashfs"] {
+            assert!(!inside(&[ROOT, TMP, &app(50, 40, "/tmp/.mount_Slides", kind)], main), "{kind}");
+        }
+        assert!(!inside(&[ROOT, TMP, &slides], "/tmp/.mount_Slides"), "the folder itself is no program");
+    }
+
+    #[test]
+    fn what_is_mounted_on_top_is_what_counts() {
+        const ROOT: &str = "30 1 253:1 / / rw shared:1 - ext4 /dev/vda1 rw";
+        const APP: &str = "50 30 0:70 / /tmp/.mount_a ro - fuse.a a ro";
+        let inside = |lines: &[&str], path: &str| in_an_appimage(&lines.join("\n"), path);
+        assert!(inside(&[ROOT, APP], "/tmp/.mount_a/app"));
+        // right on it, one way and the other
+        let over = |kind: &str| format!("60 50 0:71 / /tmp/.mount_a rw - {kind} b rw");
+        assert!(!inside(&[ROOT, APP, &over("tmpfs")], "/tmp/.mount_a/app"));
+        let below = "50 30 0:70 / /tmp/.mount_a rw - tmpfs t rw";
+        assert!(inside(&[ROOT, below, &over("fuse.b")], "/tmp/.mount_a/app"));
+        // inside it
+        assert!(!inside(&[ROOT, APP, "60 50 0:71 / /tmp/.mount_a/usr rw - tmpfs t rw"], "/tmp/.mount_a/usr/app"));
+        assert!(inside(&[ROOT, APP, "60 50 0:71 / /tmp/.mount_a/usr rw - tmpfs t rw"], "/tmp/.mount_a/app"));
+        // on the whole /tmp: the AppImage is still on the list, but nobody gets to it
+        assert!(!inside(&[ROOT, APP, "60 30 0:71 / /tmp rw - tmpfs t rw"], "/tmp/.mount_a/app"));
+    }
+
+    #[test]
+    fn a_mountinfo_that_cannot_be_read_says_no() {
+        const ROOT: &str = "30 1 253:1 / / rw shared:1 master:2 - ext4 /dev/vda1 rw";
+        let inside = |lines: &[&str], path: &str| in_an_appimage(&lines.join("\n"), path);
+        let spaced = r"50 30 0:70 / /tmp/.mount_Meu\040App\134x ro - fuse.a a ro";
+        assert!(inside(&[ROOT, spaced], r"/tmp/.mount_Meu App\x/app"));
+        assert!(!inside(&[ROOT, spaced], r"/tmp/.mount_Meu\040App\134x/app"), "the path is not escaped");
+        let good = "50 30 0:70 / /tmp/.mount_a ro - fuse.a a ro";
+        assert!(inside(&[ROOT, good], "/tmp/.mount_a/app"));
+        for bad in [
+            "",
+            "nonsense",
+            "x 30 0:70 / /mnt ro - ext4 a ro",
+            "51 30 0:70 / /mnt ro ext4 a ro",
+            "51 30 0:70 / mnt ro - ext4 a ro",
+            r"51 30 0:70 / /mnt\04 ro - ext4 a ro",
+            r"51 30 0:70 / /mnt\999 ro - ext4 a ro",
+            "51 30 0:70 / /mnt ro - ",
+        ] {
+            assert!(!inside(&[ROOT, bad, good], "/tmp/.mount_a/app"), "{bad:?}");
+        }
+        assert!(!inside(&[good], "/tmp/.mount_a/app"), "without a root there is no way down");
+        assert!(!inside(&[], "/tmp/.mount_a/app"));
     }
 
     #[test]
