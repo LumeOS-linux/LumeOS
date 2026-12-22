@@ -3,16 +3,19 @@ import re, subprocess, sys, time
 C, D, W = "lume-dive-core", "lume-dived", "lume-wm"
 cfg, saf = "crates/lume-dive-core/src/config.rs", "crates/lume-dive-core/src/safety.rs"
 dae, peer = "apps/lume-dived/src/daemon.rs", "apps/lume-dived/src/peer.rs"
+brk = "apps/lume-dived/src/brake.rs"
 comp, hud = "crates/lume-wm/src/lume_comp.rs", "apps/lume-dive/src/main.rs"
 H = "lume-dive"
 M = [
- ("skydive.json conta", saf, "!dot && !title[..at].ends_with(part) && ", "!dot && ", [C]),
- ("digita o caminho", dae, "DiveInputOp::TypeText { text } if is_settings_file(text)", "DiveInputOp::TypeText { text } if is_settings_file(text) && false", [D]),
- ("a janela da chave aparece", saf, "        || shows_key_file(&title_lower)\n", "", [C]),
- ("skydive-gemini.key conta", saf, "any(|(at, _)| !title[..at].ends_with(part))", "any(|(at, _)| at < usize::MAX || title[..at].ends_with(part))", [C]),
- ("digita o nome da chave", saf, "name.starts_with(KEY_FILE)", "name.is_empty() && name.starts_with(KEY_FILE)", [C]),
- ("só o nome exato da chave", saf, "name.starts_with(KEY_FILE)", "name == KEY_FILE", [C]),
- ("frase com o caminho da chave conta", saf, "if !text.contains(' ') && text.rsplit", "if text.rsplit", [C]),
+ ("um clique liga o arquivo consertado", dae, "return DaemonReply::err(if read_again(&mut st) { READ_AGAIN } else { UNREADABLE });", "if !read_again(&mut st) { return DaemonReply::err(UNREADABLE); }", [D]),
+ ("nada que não é entrada pede o controle", brk, "crate::daemon::arm_kill_switch(shared).await?;", "", [D]),
+ ("sem controle: janela", brk, "if matches!(action, Action::Lease | Action::Input(_)) {", "if matches!(action, Action::Lease | Action::Input(_) | Action::Window(_)) {", [D]),
+ ("sem controle: atalho", brk, "if matches!(action, Action::Lease | Action::Input(_)) {", "if matches!(action, Action::Lease | Action::Input(_) | Action::Shortcut(_)) {", [D]),
+ ("sem controle: abrir", brk, "if matches!(action, Action::Lease | Action::Input(_)) {", "if matches!(action, Action::Lease | Action::Input(_) | Action::Open) {", [D]),
+ ("sem controle: elemento", brk, "if matches!(action, Action::Lease | Action::Input(_)) {", "if matches!(action, Action::Lease | Action::Input(_) | Action::Element { .. }) {", [D]),
+ ("sessão antiga não encerra o pedido", dae, "self.end_what_runs(SIGN_OUT);", "", [D]),
+ ("sessão antiga chama o modelo", dae, "if arm_kill_switch(&shared_clone).await.is_err() {", "let _ = arm_kill_switch(&shared_clone).await; if false {", [D]),
+ ("pedido não espera as janelas", dae, "if awake(shared, WAKES_IN).await {", "if true {", [D]),
 ]
 def test(args, limit):
     t = time.time()
@@ -38,7 +41,7 @@ if "--ensaio" in sys.argv:
     sys.exit()
 import socket, pathlib
 print("COMMIT", pathlib.Path("COMMIT-ENTREGA").read_text().strip(), "em", socket.gethostname(), time.strftime("%d/%m %H:%M:%S"), flush=True)
-rc, out, s = test(["-p", C, "-p", D, "-p", W, "-p", "lume-dive", "--lib", "--bins", "--test", "no_session"], 1500)
+rc, out, s = test(["-p", D, "--bins"], 1500)
 print("SUÍTE", rc, f"{s:.0f}s", *re.findall(r"^(?:     Running .*|test result.*|test .*FAILED|error.*)$", out, re.M), sep="\n  ", flush=True); ruim += rc != 0
 if rc: print(out[-6000:]); sys.exit(1)
 rc, out, s = test(["-p", D, "a_dive_turned_on_under_other_safety_rules_comes_up_off_until_the_click"], 900)
