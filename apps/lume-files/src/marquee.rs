@@ -689,7 +689,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
             return;
         }
 
-        if let Event::Mouse(mouse::Event::Pinched { delta }) = event
+        if let Event::Mouse(mouse::Event::Pinched { delta, .. }) = event
             && let Some(on_pinch) = &self.on_pinch
             && let Some(at) = cursor.position_in(bounds)
         {
@@ -1407,7 +1407,7 @@ mod tests {
             .into();
             let mut ui = UserInterface::build(pane, Size::new(800.0, 600.0), Cache::default(), &mut renderer);
             let mut msgs = Vec::new();
-            let event = Event::Mouse(mouse::Event::Pinched { delta: 0.1 });
+            let event = Event::Mouse(mouse::Event::Pinched { delta: 0.1, phase: mouse::PinchPhase::Moved });
             let cursor = mouse::Cursor::Available(Point::new(x, 30.0));
             let _ = ui.update(&[event], cursor, &mut renderer, &mut clipboard::Null, &mut msgs);
             msgs
