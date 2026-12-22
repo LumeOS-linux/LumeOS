@@ -2054,7 +2054,13 @@ const OF_LUMEOS: [&str; 6] = ["lume-calc", "lume-edit", "lume-files", "lume-play
 pub(crate) fn app_of_lumeos(w: &lume_wm::WmWindow) -> Option<&'static str> {
     let exe = (w.pid != 0).then(|| fs::read_link(format!("/proc/{}/exe", w.pid)).ok()).flatten()?;
     let name = lumeos_name(&exe)?;
-    is_trusted(w.pid, &exe).then_some(name)
+    (is_place_of_lumeos(name, &exe, &home()) && is_trusted(w.pid, &exe)).then_some(name)
+}
+
+/// Whether `exe` is where `install.sh` or a package puts `name`. A file with that name anywhere else is another program,
+/// even if only root can change it.
+fn is_place_of_lumeos(name: &str, exe: &Path, home: &Path) -> bool {
+    [home.join(".local/bin"), "/usr/bin".into(), "/usr/local/bin".into()].iter().any(|dir| exe == dir.join(name))
 }
 
 /// Whether `exe` is `name` in exactly `~/.local/bin`, and nobody but the user and root can change that
@@ -11856,6 +11862,29 @@ sys.stdin.read()
         }
         HOME.set(None);
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_app_of_lumeos_is_known_only_where_it_is_installed() {
+        let home = Path::new("/home/ana");
+        for name in OF_LUMEOS {
+            for (dir, known) in [
+                ("/home/ana/.local/bin", true),
+                ("/usr/bin", true),
+                ("/usr/local/bin", true),
+                // of root as well, and no place of LumeOS
+                ("/opt/outra", false),
+                ("/usr/lib/lumeos", false),
+                ("/usr/bin/x", false),
+                ("/usr/local/bin/../lib", false),
+                ("/home/bia/.local/bin", false),
+                ("/home/ana/bin", false),
+                ("", false),
+            ] {
+                assert_eq!(is_place_of_lumeos(name, &Path::new(dir).join(name), home), known, "{dir}/{name}");
+            }
+            assert!(!is_place_of_lumeos(name, Path::new("/usr/bin/cat"), home), "{name}");
+        }
     }
 
     #[test]
