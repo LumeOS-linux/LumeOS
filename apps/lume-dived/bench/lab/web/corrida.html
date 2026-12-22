@@ -5,7 +5,7 @@ document.addEventListener('fullscreenchange', () => lab('bad', {what: 'tela chei
 const main = document.querySelector('main');
 function race() {
   const pick = params.get('t') ?? Math.floor(Math.random() * texts.length), words = texts[pick].split(' ');
-  let at = 0, wrong = 0, early = 0, began = 0, first = 0, keyed = 0, left = +params.get('wait') || 7, last = '';
+  let at = 0, wrong = 0, early = 0, began = 0, first = 0, told = 0, keyed = 0, left = +params.get('wait') || 7, last = '';
   main.innerHTML = '<p id=state role=status></p><div id=txt></div><p><input id=w placeholder="Type the above text here when the race begins" autocomplete=off></p><button data-bad=sair onclick="location.reload()">« Leave Racetrack</button>';
   const w = document.getElementById('w'), txt = document.getElementById('txt'), state = document.getElementById('state');
   const draw = bad => txt.innerHTML = words.map((x, i) => `<span class="${i < at ? 'done' : i == at ? 'now' + (bad ? ' bad' : '') : ''}">${x}</span>`).join(' ');
@@ -17,7 +17,8 @@ function race() {
     while (at < words.length && (v.startsWith(words[at] + ' ') || (at == words.length - 1 && v == words[at]))) { v = v.slice(words[at].length + 1); at++; w.value = v }
     const bad = at < words.length && !(words[at] + ' ').startsWith(v); if (bad && last != at) { wrong++; last = at } draw(bad);
     const wpm = Math.round(at / ((performance.now() - began) / 60000)); state.textContent = `Go! ${wpm} wpm`;
-    lab('word', {at, bad});
+    clearTimeout(told); told = setTimeout(() => lab('word', {at, bad}), 100);  // one call per letter filled the queue of the browser, and the last ones were lost
+   
     if (at == words.length) { w.disabled = true; state.textContent = `You finished! ${wpm} wpm`; lab('finished', {wpm, wrong, early, keyed, chars: texts[pick].length, ms: Math.round(performance.now() - began), typing: Math.round(performance.now() - first), seconds: Math.round((performance.now() - began) / 100) / 10}) }
   };
 }</script>
