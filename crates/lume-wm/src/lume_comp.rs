@@ -609,6 +609,9 @@ pub enum DiveStreamEvent {
     State(WmState),
     Lease(DiveLeaseSnapshot),
     Aborted { lease_id: u64, reason: DiveAbortReason },
+    /// The connection was lost: until the next one nobody hears of a lease that ends, or that
+    /// `lume-comp` itself is another one now.
+    Disconnected,
 }
 
 /// Persistent Unix-socket client owning a Lume Dive control lease on `lume-comp`.
@@ -894,6 +897,7 @@ pub fn subscribe_dive_events_at(path: PathBuf) -> broadcast::Receiver<DiveStream
                     Ok(WmEvent::TouchGesture { .. } | WmEvent::PopupTone { .. }) | Err(_) => {}
                 }
             }
+            let _ = tx.send(DiveStreamEvent::Disconnected);
             tokio::time::sleep(RECONNECT_DELAY).await;
         }
     });
@@ -1515,6 +1519,19 @@ mod tests {
 
         let ops_count = srv.await.unwrap();
         assert_eq!(ops_count, 2);
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn whoever_listens_hears_that_lume_comp_went_away() {
+        let sock = temp_sock("went_away");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let mut events = subscribe_dive_events_at(sock.clone());
+        let (stream, _) = listener.accept().await.unwrap();
+        drop(stream);
+        let told = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+        assert_eq!(told.expect("it is told").unwrap(), DiveStreamEvent::Disconnected);
         let _ = std::fs::remove_file(&sock);
     }
 }
