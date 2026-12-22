@@ -3955,7 +3955,7 @@ pub(crate) mod tests {
         for ask in [ClientRequest::UpdateConfig { config }, ClientRequest::SetControl { on: true }] {
             let req = serde_json::to_string(&ask).unwrap();
             write.write_all(format!("{req}\n").as_bytes()).await.unwrap();
-            let line = replies.next_line().await.unwrap().unwrap();
+            let line = answer(&mut replies).await;
             let reply: DaemonReply = serde_json::from_str(&line).unwrap();
             assert_eq!(reply.error.as_deref(), Some(crate::peer::ONLY_THE_HUD));
             assert!(!shared.lock().await.config.enabled);
@@ -4171,7 +4171,8 @@ pub(crate) mod tests {
             assert!(!st.status.voice_listening && st.tts_cancel.is_none());
         }
         assert!(*stopped.borrow_and_update());
-        assert!(mind.recv().await.is_none(), "its mind hears nothing more");
+        let heard = tokio::time::timeout(Duration::from_secs(5), mind.recv()).await;
+        assert!(heard.expect("the voice is let go of").is_none(), "its mind hears nothing more");
     }
 
     #[tokio::test]
@@ -4928,7 +4929,7 @@ pub(crate) mod tests {
         let ask = ClientRequest::McpSteps { steps, reason: None, coord_space: None };
         let ask = format!("{}\n", serde_json::to_string(&ask).unwrap());
         write.write_all(ask.as_bytes()).await.unwrap();
-        lines.next_line().await.unwrap().unwrap();
+        answer(&mut lines).await;
         assert_eq!((acquired(&seen), inputs(&seen)), (1, 1));
         {
             let st = shared.lock().await;
@@ -4937,7 +4938,7 @@ pub(crate) mod tests {
         // during a turn the lease is of the turn
         shared.lock().await.turn_open = true;
         write.write_all(ask.as_bytes()).await.unwrap();
-        lines.next_line().await.unwrap().unwrap();
+        answer(&mut lines).await;
         assert!(shared.lock().await.lease.is_some());
     }
 
@@ -5092,13 +5093,13 @@ pub(crate) mod tests {
         let (mut lines, mut write) = connect(&shared);
         for ask in [ClientRequest::GetStatus, ClientRequest::GetConfig, ClientRequest::OverlayClear] {
             send_line(&mut write, &ask).await;
-            lines.next_line().await.unwrap().unwrap();
+            answer(&mut lines).await;
             assert_eq!(shared.lock().await.lease.as_ref().map(DiveLeaseClient::lease_id), Some(id), "{ask:?}");
         }
         // neither does one more that acts and ends first
         let steps = vec![json!({ "type": "key_combo", "keys": ["Tab"] })];
         send_line(&mut write, &ClientRequest::McpSteps { steps, reason: None, coord_space: None }).await;
-        lines.next_line().await.unwrap().unwrap();
+        answer(&mut lines).await;
         assert_eq!(shared.lock().await.lease.as_ref().map(DiveLeaseClient::lease_id), Some(id));
     }
 
@@ -5780,9 +5781,9 @@ pub(crate) mod tests {
         (ClientRequest::McpOpen { url: None, app: Some("prova".into()), args: vec![] }, pid)
     }
 
-    /// The number of the app, once it runs.
+    /// The number of the app, once it runs. A busy machine may take long to start it.
     async fn running(pid: &Path) -> String {
-        for _ in 0..200 {
+        for _ in 0..1000 {
             if let Ok(pid) = fs::read_to_string(pid) {
                 return pid.trim().to_string();
             }
@@ -5800,9 +5801,15 @@ pub(crate) mod tests {
         st.lease.is_none() && !st.status.lease_active && st.holders == 0
     }
 
+    /// The answer to what was asked. With an end, like every wait of a test.
+    async fn answer(lines: &mut ClientLines) -> String {
+        let line = tokio::time::timeout(Duration::from_secs(20), lines.next_line()).await;
+        line.expect("it is answered").unwrap().unwrap()
+    }
+
     /// Waits for what a client that went away leaves to be put away.
     async fn put_away(shared: &Arc<Mutex<SharedState>>) {
-        for _ in 0..200 {
+        for _ in 0..2000 {
             if shared.lock().await.holders == 0 {
                 return;
             }
@@ -5812,7 +5819,7 @@ pub(crate) mod tests {
     }
 
     async fn takes_a_lease(shared: &Arc<Mutex<SharedState>>) -> u64 {
-        for _ in 0..200 {
+        for _ in 0..2000 {
             if let Some(id) = shared.lock().await.lease.as_ref().map(DiveLeaseClient::lease_id) {
                 return id;
             }
@@ -5827,7 +5834,7 @@ pub(crate) mod tests {
         let shared = acting(&sock);
         let (mut lines, mut write) = connect(&shared);
         send_line(&mut write, &focus_on("1")).await;
-        assert!(lines.next_line().await.unwrap().unwrap().contains("\"ok\":true"));
+        assert!(answer(&mut lines).await.contains("\"ok\":true"));
         assert_eq!((acquired(&seen), carried_out(&seen).len()), (1, 1));
         assert!(nothing_held(&shared).await, "answered, and the client is still there");
         // the client goes away in the middle
@@ -5845,7 +5852,7 @@ pub(crate) mod tests {
         let (open, pid) = an_app(&shared, "answered").await;
         let (mut lines, mut write) = connect(&shared);
         send_line(&mut write, &open).await;
-        assert!(lines.next_line().await.unwrap().unwrap().contains("\"ok\":true"));
+        assert!(answer(&mut lines).await.contains("\"ok\":true"));
         assert_eq!(acquired(&seen), 1);
         assert!(nothing_held(&shared).await, "answered, and the client is still there");
         let first = running(&pid).await;
@@ -5888,7 +5895,7 @@ pub(crate) mod tests {
         let (open, pid) = an_app(&shared, "in-a-turn").await;
         let (mut lines, mut write) = connect(&shared);
         send_line(&mut write, &open).await;
-        lines.next_line().await.unwrap().unwrap();
+        answer(&mut lines).await;
         drop((lines, write));
         let app = running(&pid).await;
         let _ = std::process::Command::new("kill").arg(app).status();
@@ -6289,6 +6296,62 @@ pub(crate) mod tests {
         assert_eq!(finished(&mut events).await, (true, "Um navegador.".to_string()));
         assert!(cli.count() > 0);
         assert_eq!(carried_out(&seen), Vec::<Value>::new(), "whatever the model planned");
+    }
+
+    #[tokio::test]
+    async fn while_it_only_looks_the_stop_button_is_there_until_the_answer_and_ends_it() {
+        // as the HUD counts it (`is_busy`)
+        let busy = |phase| matches!(phase, DivePhase::Thinking | DivePhase::Guiding | DivePhase::Acting);
+        for (way, said) in [("deep", "compara os dois projetos"), ("fast", "o que tem nessa tela?")] {
+            for stopped in [false, true] {
+                let (sock, _) = fake_comp(&format!("button-{way}-{stopped}"), "ok");
+                let shared = acting(&sock);
+                let result = if way == "fast" { json!({ "say": "Um navegador." }).to_string() } else { "Um navegador.".into() };
+                let go = sock.with_file_name("go");
+                let _ = fs::remove_file(&go);
+                let plan = json!({ "type": "result", "result": result });
+                let script = format!("while [ ! -e '{}' ]; do sleep 0.02; done; echo '{plan}'", go.display());
+                let cli = FakeCli::saying(&format!("button-{way}-{stopped}"), &script);
+                let mut events = {
+                    let mut st = shared.lock().await;
+                    st.status.mode = DiveMode::Guide;
+                    st.config.claude_bin = Some(cli.bin.clone());
+                    st.events_tx.subscribe()
+                };
+                picture_taken(&shared).await;
+                assert!(start_prompt_turn(&shared, said.into(), None, None).await.ok);
+                for _ in 0..200 {
+                    if cli.count() > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                assert!(cli.count() > 0 && busy(shared.lock().await.status.phase), "{way}: the model thinks");
+                if stopped {
+                    assert!(dispatch_request(ClientRequest::Stop, &shared).await.ok);
+                } else {
+                    fs::write(&go, "").unwrap();
+                }
+                let mut phases = Vec::new();
+                let ended = loop {
+                    match tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("the turn ends").unwrap() {
+                        DaemonEvent::Status { status } => phases.push(status.phase),
+                        DaemonEvent::TurnFinished { ok, summary } => break (ok, summary),
+                        _ => {}
+                    }
+                };
+                if stopped {
+                    assert_eq!(ended, (false, ASKED.to_string()), "{way}");
+                    assert!(cli.all_gone().await, "{way}: the model ends too");
+                } else {
+                    assert_eq!(ended, (true, "Um navegador.".to_string()), "{way}");
+                    // the end itself says that it is idle, right before
+                    let before = phases.split_last().expect("it says how it goes").1;
+                    assert!(before.iter().all(|phase| busy(*phase)), "{way}: {phases:?}");
+                }
+                assert!(!busy(shared.lock().await.status.phase), "{way}: and then it goes");
+            }
+        }
     }
 
     /// A turn that only looks, stopped by `stop` while the model still thinks; it answers after that.

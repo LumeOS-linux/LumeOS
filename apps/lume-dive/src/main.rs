@@ -719,6 +719,21 @@ impl DiveApp {
         ) || self.status.lease_active
     }
 
+    /// Whether the Stop button is there, in the place of the microphone.
+    fn offers_stop(&self) -> bool {
+        self.status.voice_listening || self.is_busy()
+    }
+
+    /// How to stop it. Esc twice reaches only what may act: lume-comp follows no turn that only looks.
+    fn footer_text(&self) -> String {
+        let voice = if self.status.elevenlabs_ready { "ElevenLabs Ready" } else { "Subscription-only" };
+        let stop = match self.status.mode {
+            DiveMode::Act => "Esc 2x aborts",
+            DiveMode::Guide => "Stop button ends the answer",
+        };
+        format!("{voice} · {stop}")
+    }
+
     fn is_deep_active(&self) -> bool {
         self.status
             .last_message
@@ -1554,7 +1569,7 @@ impl DiveApp {
         } else {
             mouse::Interaction::Grab
         };
-        let is_live = self.status.voice_listening || self.is_busy();
+        let is_live = self.offers_stop();
 
         // 1. Razor-sharp antialiased SVG 6-dot drag grip
         let grip_col = if self.drag.is_some() {
@@ -1972,11 +1987,7 @@ impl DiveApp {
 
         // Footer row
         let footer = row![
-            text(if self.status.elevenlabs_ready {
-                "ElevenLabs Ready · Esc 2x aborts"
-            } else {
-                "Subscription-only · Esc 2x aborts"
-            })
+            text(self.footer_text())
             .size(11.0)
             .class(cosmic::theme::Text::Color(muted)),
             container(text("")).width(Length::Fill),
@@ -2188,6 +2199,25 @@ mod tests {
         // one that is not there says so only on the error output, and an answer nobody knows is no yes
         for unknown in ["", "enabled\n", "not-found\nenabled\n", "static\nenabled\n", "enabled\nof-the-future\n"] {
             assert_eq!(not_startable(unknown), Some(NO_SERVICE), "{unknown:?}");
+        }
+    }
+
+    #[test]
+    fn the_panel_promises_only_the_stop_that_works() {
+        let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+        let mut told = |mode, phase, elevenlabs_ready| {
+            let status = DiveStatus { mode, phase, elevenlabs_ready, ..DiveStatus::default() };
+            let _ = hud.update(Msg::Daemon(DaemonSignal::Event(DaemonEvent::Status { status })));
+            (hud.footer_text(), hud.offers_stop())
+        };
+        for (voice, ready) in [("ElevenLabs Ready", true), ("Subscription-only", false)] {
+            assert_eq!(told(DiveMode::Act, DivePhase::Idle, ready), (format!("{voice} · Esc 2x aborts"), false));
+            assert_eq!(told(DiveMode::Guide, DivePhase::Idle, ready), (format!("{voice} · Stop button ends the answer"), false));
+        }
+        for mode in [DiveMode::Act, DiveMode::Guide] {
+            for phase in [DivePhase::Thinking, DivePhase::Guiding, DivePhase::Acting] {
+                assert!(told(mode, phase, false).1, "{mode:?} {phase:?}: the button is there");
+            }
         }
     }
 
