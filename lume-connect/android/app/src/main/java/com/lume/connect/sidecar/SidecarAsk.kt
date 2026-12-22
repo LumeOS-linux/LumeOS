@@ -8,11 +8,14 @@ import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
 import android.util.Log
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.lume.connect.LumeApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.UUID
+import kotlin.random.Random
 
 /**
  * Asks the person before the Sidecar goes where a message of the Lume Connect channel says: that
@@ -21,10 +24,16 @@ import kotlinx.coroutines.launch
  * here. One question at a time ([AskPace]).
  */
 class SidecarAsk(private val context: Context, private val scope: CoroutineScope) {
-    private val pace = AskPace(SystemClock::elapsedRealtime)
+    private val pace = AskPace(Random.nextInt(1 shl 28), SystemClock::elapsedRealtime)
     private val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
     private class Asked(val id: Int, val yes: () -> Unit, val no: (String) -> Unit)
+
+    /** What the notification says, for [SidecarAskActivity] to say again. */
+    class Question(val title: String, val text: String, val label: String, val yes: PendingIntent)
+
+    @Volatile
+    private var question: Question? = null
 
     @Volatile
     private var asked: Asked? = null
@@ -36,6 +45,9 @@ class SidecarAsk(private val context: Context, private val scope: CoroutineScope
     fun offer(from: String, hosts: List<String>, port: Int, open: Intent, answer: (accepted: Boolean, error: String?) -> Unit) {
         val id = begin({ answer(true, null) }, { answer(false, it) }, OFFER_MS) ?: return answer(false, "not asked: another question is open or was just refused")
         open.putExtra(EXTRA_ASK, id)
+        // One of its own each: Android tells intents apart by this and not by the extras, and one like
+        // that of the task's first screen only brings the task forward, with nothing opened.
+        open.action = "offer-${UUID.randomUUID()}"
         val tap = PendingIntent.getActivity(context, id, open, FLAGS)
         show(id, tap, OFFER_MS, "Abrir", "Abrir o Sidecar?", "«${plain(from)}» quer usar esta tela, por ${places(hosts, port)}. Abra só se foi você que pediu no computador.")
     }
@@ -53,6 +65,8 @@ class SidecarAsk(private val context: Context, private val scope: CoroutineScope
     }
 
     fun isOpen(id: Int) = pace.isOpen(id)
+
+    fun question(id: Int): Question? = question?.takeIf { pace.isOpen(id) }
 
     /** The person answered [id], here or by opening the session. True: a yes, and in time. */
     fun answered(id: Int, yes: Boolean): Boolean {
@@ -83,12 +97,16 @@ class SidecarAsk(private val context: Context, private val scope: CoroutineScope
     }
 
     private fun show(id: Int, yes: PendingIntent, waitMs: Long, label: String, title: String, text: String) {
+        question = Question(title, text, label, yes)
+        val whole = Intent(context, SidecarAskActivity::class.java).putExtra(EXTRA_ASK, id).setAction("ask-${UUID.randomUUID()}")
         val n = NotificationCompat.Builder(context, LumeApp.CHANNEL_ASK)
             .setSmallIcon(com.lume.brand.R.drawable.ic_lume_notification)
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setVisibility(Notification.VISIBILITY_PRIVATE)
+            // Touched anywhere but on the buttons, and from the lock once it is open: it asks again, whole.
+            .setContentIntent(PendingIntent.getActivity(context, id, whole, PendingIntent.FLAG_IMMUTABLE))
             .setDeleteIntent(reply(id, false))
             // The system takes it down in time, also while the device sleeps.
             .setTimeoutAfter(waitMs)
@@ -119,6 +137,10 @@ class SidecarAsk(private val context: Context, private val scope: CoroutineScope
         internal const val EXTRA_ASK = "ask"
         internal const val EXTRA_YES = "yes"
         internal const val REFUSED = "refused on the device"
+
+        /** Never nothing: a touch on what is over says so. */
+        internal fun tellOver(context: Context) =
+            Toast.makeText(context, "Este pedido já acabou. Peça de novo no computador.", Toast.LENGTH_LONG).show()
         /** The desktop waits a little longer than this for the answer (`lumed`). */
         private const val OFFER_MS = 60_000L
         private const val HOSTS_MS = 600_000L
