@@ -202,6 +202,17 @@ pub fn lume_logo(ink: Color) -> svg::Handle {
     svg::Handle::from_memory(doc.into_bytes())
 }
 
+/// Lume's mark as a glyph, for the bar's system chip (15x15): the L of two
+/// capsules and the spark, solid. Its edges fall on whole pixels at scale 1.6.
+pub fn lume_mark(ink: Color) -> svg::Handle {
+    let c = hex(ink);
+    let a = ink.a;
+    let body = format!(
+        r#"<path d="M3.4375 1.25 A1.5625 1.5625 0 0 1 5 2.8125 V10.625 H10.9375 A1.5625 1.5625 0 0 1 10.9375 13.75 H3.4375 A1.5625 1.5625 0 0 1 1.875 12.1875 V2.8125 A1.5625 1.5625 0 0 1 3.4375 1.25 Z M10.3125 0.8125 C10.725 3.04 11.96 4.275 14.1875 4.6875 C11.96 5.1 10.725 6.335 10.3125 8.5625 C9.9 6.335 8.665 5.1 6.4375 4.6875 C8.665 4.275 9.9 3.04 10.3125 0.8125 Z" fill="{c}" fill-opacity="{a:.3}"/>"#
+    );
+    handle(body, 15.0, 15.0)
+}
+
 /// LumeOS sparkles glyph for the calm Dynamic Island idle state (12x12).
 #[allow(dead_code)]
 pub fn sparkles(ink: Color) -> svg::Handle {
