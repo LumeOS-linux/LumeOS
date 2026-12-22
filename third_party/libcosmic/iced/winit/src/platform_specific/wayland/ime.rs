@@ -204,7 +204,11 @@ impl<S: Clone + Eq + Hash> TextInputState<S> {
         };
         let begin = index(begin);
         let end = index(end);
-        let cursor = begin.map(|b| (b, end.unwrap_or(b)));
+        // Nothing says the cursor cannot come back to front.
+        let cursor = begin.map(|begin| {
+            let end = end.unwrap_or(begin);
+            (begin.min(end), begin.max(end))
+        });
 
         self.pending.preedit = (!text.is_empty()).then_some((text, cursor));
     }
@@ -544,6 +548,8 @@ mod tests {
             (i32::MIN, i32::MAX, None),
             (0, 1, Some((0, 0))),
             (0, 2, Some((0, 2))),
+            (2, 0, Some((0, 2))),
+            (2, -1, Some((2, 2))),
         ] {
             state.preedit("é".into(), begin, end);
             assert_eq!(

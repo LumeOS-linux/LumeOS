@@ -636,20 +636,24 @@ where
             ..background
         };
 
-        let spans = match &preedit.selection {
-            Some(selection) => {
+        let parts = preedit
+            .selection
+            .as_ref()
+            .and_then(|selection| split(&preedit.content, selection));
+        let spans = match parts {
+            Some([before, selected, after]) => {
                 vec![
-                    text::Span::new(&preedit.content[..selection.start]),
-                    text::Span::new(if selection.start == selection.end {
+                    text::Span::new(before),
+                    text::Span::new(if selected.is_empty() {
                         "\u{200A}"
                     } else {
-                        &preedit.content[selection.start..selection.end]
+                        selected
                     })
                     .color(background),
-                    text::Span::new(&preedit.content[selection.end..]),
+                    text::Span::new(after),
                 ]
             }
-            _ => vec![text::Span::new(&preedit.content)],
+            None => vec![text::Span::new(&preedit.content)],
         };
 
         if spans != self.spans.as_slice() {
@@ -752,12 +756,39 @@ where
     }
 }
 
+/// lume: `content` before, in and after the selection, which comes from the
+/// input method: it may be back to front, and `None` is one that does not fit.
+fn split<'a>(
+    content: &'a str,
+    selection: &std::ops::Range<usize>,
+) -> Option<[&'a str; 3]> {
+    let start = selection.start.min(selection.end);
+    let end = selection.start.max(selection.end);
+
+    Some([
+        content.get(..start)?,
+        content.get(start..end)?,
+        content.get(end..)?,
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn cursor(x: f32) -> Rectangle {
         Rectangle::new(Point::new(x, 20.0), Size::new(1.0, 16.0))
+    }
+
+    #[test]
+    fn a_selection_that_does_not_fit_the_preedit_is_none() {
+        let back_to_front = std::ops::Range { start: 3, end: 1 };
+        assert_eq!(split("aéb", &(1..3)), Some(["a", "é", "b"]));
+        assert_eq!(split("aéb", &back_to_front), Some(["a", "é", "b"]));
+        assert_eq!(split("aéb", &(4..4)), Some(["aéb", "", ""]));
+        // In the middle of a character, and past the end.
+        assert_eq!(split("aéb", &(1..2)), None);
+        assert_eq!(split("aéb", &(0..5)), None);
     }
 
     #[test]
