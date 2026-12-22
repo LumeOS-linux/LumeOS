@@ -16,7 +16,7 @@ use super::*;
 
 /// The files of the drags started, by name.
 #[derive(Default)]
-struct Board(Vec<Vec<String>>);
+pub(super) struct Board(pub(super) Vec<Vec<String>>);
 
 impl clipboard::Clipboard for Board {
     fn read(&self, _: clipboard::Kind) -> Option<String> {
