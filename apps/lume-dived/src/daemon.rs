@@ -2292,8 +2292,9 @@ fn told(line: &str, read: bool, prompt: &str) -> String {
 #[derive(Debug, Clone, PartialEq)]
 enum Once {
     /// A click on something that is no text field: what it is called and where it is. `unsure` when
-    /// nothing showed that it worked, or the batch broke off.
-    Click { names: Vec<String>, at: Option<(f64, f64)>, area: Option<Rect>, unsure: bool },
+    /// nothing showed that it worked, or the batch broke off. `to_type` when it was to give a text the
+    /// keyboard and did not.
+    Click { names: Vec<String>, at: Option<(f64, f64)>, area: Option<Rect>, unsure: bool, to_type: bool },
     /// Text for a field, by its name when it is known, and whether Enter went with it.
     Text { text: String, field: Option<String>, sent: bool },
     /// A key that presses or erases, and what had the keyboard: a text field, or anything else.
@@ -2350,12 +2351,13 @@ impl Once {
             at: element.map(|e| e.rect.center()).or(point),
             area: element.map(|e| e.rect),
             unsure: false,
+            to_type: false,
         })
     }
 
     /// A click where one ended up.
     fn clicked(aim: &Aim) -> Self {
-        let mut once = Self::Click { names: Vec::new(), at: None, area: None, unsure: true };
+        let mut once = Self::Click { names: Vec::new(), at: None, area: None, unsure: true, to_type: true };
         once.ended_at(aim);
         once
     }
@@ -2399,7 +2401,7 @@ impl Once {
             }
             // Enter and Space press the button that has the keyboard, which the click gave it. Where
             // nobody says what has it, that is for a click in doubt only.
-            (Self::Click { names, area, at, unsure }, Self::Key { key: "enter" | "space", field: None, on }) => match on {
+            (Self::Click { names, area, at, unsure, .. }, Self::Key { key: "enter" | "space", field: None, on }) => match on {
                 Some((name, spot)) => names.contains(name) || at.is_some_and(|(x, y)| spot.contains(x, y)) || area.is_some_and(|a| spot.contains(a.center().0, a.center().1)),
                 None => *unsure,
             },
@@ -2758,15 +2760,18 @@ async fn carry_out(
         let st = shared.lock().await;
         (st.last_capture, st.spent.clone(), st.config.clone())
     };
-    // Typing presses its target too. What was pressed is not pressed again: a known button turns the plan
-    // down, and where nobody knows what it is, the click before gave it the keyboard and only the text goes.
+    // Typing presses its target too. What was pressed is not pressed again, so the plan is turned down.
+    // Only where the app describes nothing at all, "click the field, then type there" is one press: the click
+    // before gave the keyboard, and the text goes without it. Not with an Enter, which would press a button.
     for (raw, step) in ops.iter_mut().zip(&mut steps) {
-        let Step::Type { at, .. } = step else { continue };
+        let Step::Type { at, text, submit } = step else { continue };
         let Some(click) = Once::click(at, scene, capture.as_ref()).filter(|_| !at.is_empty()) else { continue };
-        if !spent.iter().any(|old| old.is_again(&click)) {
+        let mut before = spent.iter().filter(|old| old.is_again(&click)).peekable();
+        if before.peek().is_none() {
             continue;
         }
-        if matches!(click, Once::Click { area: Some(_), .. }) {
+        let enters = *submit || text.contains(['\n', '\r']);
+        if enters || !scene.elements.is_empty() || before.any(|old| matches!(old, Once::Click { to_type: true, .. })) {
             return Err(Halted::before_anything(REPEATED, plan));
         }
         for key in ["element", "name", "target", "x", "y", "row", "col"] {
@@ -2944,7 +2949,7 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
         return;
     }
     st.spent.extend(ran.into_iter().map(|once| match once {
-        Once::Click { names, at, area, .. } => Once::Click { names, at, area, unsure: doubtful },
+        Once::Click { names, at, area, to_type, .. } => Once::Click { names, at, area, unsure: doubtful, to_type },
         other => other,
     }));
 }
@@ -2991,6 +2996,10 @@ async fn came_up(shared: &Arc<Mutex<SharedState>>, before: &WmState, open: &Fast
 /// Whether a window is of the program `bin`: `org.lumeos.Calc` of `lume-calc`, `org.mozilla.firefox` of
 /// `firefox`, `google-chrome` of `google-chrome-stable`.
 fn is_window_of(app_id: &str, bin: &str) -> bool {
+    // `org.gnome.Files` is of another desktop.
+    if bin.rsplit('/').next().is_some_and(|name| name.starts_with("lume-")) && !app_id.to_lowercase().contains("lume") {
+        return false;
+    }
     let plain = |name: &str| {
         let name = name.to_lowercase();
         let name = name.strip_prefix("lume-").unwrap_or(&name);
@@ -7185,12 +7194,13 @@ mod tests {
         #[test]
         fn a_window_is_known_by_its_program() {
             for (app_id, bin) in [
-                ("org.lumeos.Calc", "lume-calc"), ("org.mozilla.firefox", "firefox"), ("firefox", "/usr/bin/firefox"),
+                ("org.lumeos.Calc", "lume-calc"), ("org.lumeos.Files", "lume-files"), ("org.lumeos.Settings", "lume-settings"), ("org.lumeos.Edit", "lume-edit"),
+                ("org.lumeos.Viewer", "lume-viewer"), ("org.lumeos.Player", "lume-player"), ("org.lumeos.Monitor", "/usr/bin/lume-monitor"), ("org.mozilla.firefox", "firefox"), ("firefox", "/usr/bin/firefox"),
                 ("google-chrome", "google-chrome-stable"), ("brave-browser", "brave"), ("asterly-graphee", "asterly-graphee"),
             ] {
                 assert!(is_window_of(app_id, bin), "{app_id} {bin}");
             }
-            for (app_id, bin) in [("org.lumeos.Files.Chooser", "lume-files"), ("foot", "firefox"), ("", "firefox"), ("firefox", ""), ("org.lumeos.Calc", "xdg-open")] {
+            for (app_id, bin) in [("org.lumeos.Files.Chooser", "lume-files"), ("org.gnome.Files", "lume-files"), ("org.gnome.Settings", "lume-settings"), ("Files", "lume-files"), ("foot", "firefox"), ("", "firefox"), ("firefox", ""), ("org.lumeos.Calc", "xdg-open")] {
                 assert!(!is_window_of(app_id, bin), "{app_id} {bin}");
             }
         }
@@ -7277,18 +7287,46 @@ mod tests {
             let turn = run("types-blind", &[clicks, types, r#"{"say":"Escrevi.","done":true}"#], vec![]).await;
             assert_eq!((turn.inputs, turn.asked.len()), (2, 3), "{}", turn.answer);
             assert!(turn.answer.contains("igitei o texto"), "{}", turn.answer);
+            // with an Enter, or a line break, it could press the button once more
+            for (i, types) in [
+                r#"{"ops":[{"type":"type_text","x":5,"y":5,"text":"Ana","submit":true}]}"#,
+                r#"{"ops":[{"type":"type_text","x":5,"y":5,"text":"Ana\nBia"}]}"#,
+            ].iter().enumerate() {
+                let turn = run(&format!("types-enter{i}"), &[clicks, types, GIVES_UP], vec![]).await;
+                assert!(turn.inputs == 1 && turn.asked[2].contains(REPEATED), "{types}: {}", turn.answer);
+            }
+            // where the app describes something, and only not this spot
+            crate::actions::tests::describe_screen(screen(false));
+            let turn = run("types-unlisted", &[clicks, types, GIVES_UP], vec![]).await;
+            assert!(turn.inputs == 1 && turn.asked[2].contains(REPEATED), "{}", turn.answer);
+            crate::actions::tests::describe_screen(None);
+            // the click was to give the keyboard, and did not
+            let aim = Aim { point: (5.0, 5.0), role: "", name: String::new(), area: None };
+            let saw = Saw { aim: Some(aim), clicked: true, ..Saw::default() };
+            let no_focus = Report { saw: vec![saw], ..failed("\"campo\" did not receive keyboard focus") };
+            let turn = run("types-no-focus", &[types, types, GIVES_UP], vec![no_focus]).await;
+            assert!(turn.inputs == 0 && turn.asked[2].contains(REPEATED), "{}", turn.answer);
         }
 
         #[tokio::test]
         async fn a_text_that_went_to_no_field_is_not_told_as_typed() {
             // R-VISTO M3: this app says which field has the keyboard, and none has
-            crate::actions::tests::describe_screen(screen(false));
+            let on_the_button = || {
+                let mut screen = screen(false).unwrap();
+                screen.elements[0].states = 1 << 12;
+                Some(screen)
+            };
+            crate::actions::tests::describe_screen(on_the_button());
             let types = r#"{"ops":[{"type":"type_text","text":"Ana"}]}"#;
             for (i, last) in [r#"{"say":"Digitei.","done":true}"#, r#"{"say":"Digitei."}"#].iter().enumerate() {
                 let turn = run(&format!("nowhere{i}"), &[types, last], vec![]).await;
                 assert!(!turn.ok && turn.asked.len() == 2 && turn.spoken.is_empty(), "{}", turn.answer);
                 assert!(turn.answer.to_lowercase().contains(NOWHERE) && !turn.answer.contains("igitei"), "{}", turn.answer);
             }
+            // a page that draws itself, with the bar of the browser around it: nobody says what has the keyboard
+            crate::actions::tests::describe_screen(screen(false));
+            let turn = run("canvas", &[types], vec![]).await;
+            assert_eq!((turn.ok, turn.asked.len(), turn.answer.as_str()), (true, 1, "Digitei o texto. Não deu para conferir na tela."));
             crate::actions::tests::describe_screen(None);
         }
 
@@ -7521,6 +7559,7 @@ mod tests {
         #[test]
         fn the_same_button_is_known_again() {
             let click = |names: &[&str], at: Option<(f64, f64)>, area: Option<(f64, f64, f64, f64)>| Once::Click {
+                to_type: false,
                 names: names.iter().map(|n| n.to_string()).collect(),
                 at,
                 area: area.map(|(x, y, w, h)| Rect { x, y, w, h }),

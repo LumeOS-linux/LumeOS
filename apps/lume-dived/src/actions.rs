@@ -340,7 +340,8 @@ pub struct Saw {
     pub clicked: bool,
     /// The whole text went out, and only its Enter is missing.
     pub typed: bool,
-    /// The app describes its screen, and no text field had the keyboard when the text went out.
+    /// The app says what has the keyboard, and that takes no text: a button, a link, a tab. Saying nothing
+    /// is another thing, as a page that draws itself does.
     pub nowhere: bool,
 }
 
@@ -980,6 +981,14 @@ fn not_shown(field: &str, shown: &str) -> String {
 const ADDRESS_BAR_ONLY: &str = "the address bar only takes the address of a site, like mercadolivre.com.br, \
      and that text is not one. To search, use the search field of the site";
 
+/// Whether an element has the keyboard and does nothing with letters.
+fn is_no_place_for_text(element: &Element) -> bool {
+    const FOCUSED: u32 = 12;
+    element.states >> FOCUSED & 1 == 1
+        && !element.is_editable()
+        && ["button", "link", "tab", "checkbox", "radio", "switch", "toggle", "slider"].contains(&element.role)
+}
+
 /// The text field that got the keyboard after a click on something that is not one: the label of a
 /// field, or a point the visual specialist found.
 async fn field_after_click(shared: &Arc<Mutex<SharedState>>) -> Option<Element> {
@@ -1283,11 +1292,9 @@ async fn run_step(
             };
             let Some(element) = field else {
                 let latest = { shared.lock().await.scene_client.clone() }.latest().await;
-                hand.saw.nowhere = latest.is_some_and(|scene| !scene.elements.is_empty());
                 #[cfg(test)]
-                if let Some(screen) = tests::screen() {
-                    hand.saw.nowhere = !screen.elements.is_empty();
-                }
+                let latest = tests::screen().or(latest);
+                hand.saw.nowhere = latest.is_some_and(|scene| scene.elements.iter().any(is_no_place_for_text));
                 let ops = if *submit { vec![typing, enter] } else { vec![typing] };
                 send(shared, &ops).await?;
                 trace::emit("focus.checked", json!({ "element": null, "focused": false }));
