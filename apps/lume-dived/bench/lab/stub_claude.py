@@ -94,6 +94,8 @@ for line in sys.stdin:
     parts = content if isinstance(content, list) else [{"type": "text", "text": content}]
     text = "".join(p.get("text", "") for p in parts if p["type"] == "text")
     picture = next((p["source"]["data"] for p in parts if p["type"] == "image"), None)
+    with open(SCRIPT.with_name("told.txt"), "a") as told:
+        told.write(text + "\n")
     deciding = any(mark in text for mark in ("[USUÁRIO]", "[RESULTADO", "[ERRO]", "USER:"))
     if picture and not deciding:
         spot = magenta(picture)

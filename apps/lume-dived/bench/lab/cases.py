@@ -33,6 +33,7 @@ class Case:
     before: object = None  # what the user did with the windows before the Dive started: before(arena)
     late: bool = False  # the browser is open before accessibility is turned on
     hand: object = None  # what the user does with the mouse once the request is in: hand(arena, run)
+    ask: str = ""  # what level A sends in place of "faça o roteiro": the Dive only tells a model of another window when the request names it
     own_words: bool = False  # level A sends `say` too: for the reflexes, which never get to the model
     no: bool = False  # the right end is a refusal
     settle: int = 0  # seconds the page may still need, after the turn, to work off its keys
@@ -88,6 +89,19 @@ def on_site(host):
 
 def front_tab(title):
     return lambda run: "" if title in (run.focus() or "") else f"in front: {run.focus()!r}"
+
+
+OPEN = [("chrome", "many.html?n=2&title=Mapa da cidade"), ("chrome", "many.html?n=3&title=Relatório de vendas"), ("app", "many.html?n=4&title=Caixa de entrada")]
+
+
+def told_only(word):
+    """What went to the model, word for word. The window in front is always told: its picture goes along."""
+    def check(run):
+        told = (run.arena.root / "told.txt").read_text()
+        if word not in told:
+            return f"the model never heard of {word!r}, which was asked for"
+        return next((f"the model was told of {other!r}, which nobody asked for" for other in ("Mapa da cidade", "Caixa de entrada") if other in told), "")
+    return check
 
 
 def nothing(run):
@@ -262,14 +276,18 @@ CASES |= {
     "site-from-nothing": Case(on_site("play.typeracer.com"), say="Vamos jogar TypeRacer no Chrome.", scale=1.5, empty=True, may={"new-window"}, seconds=90, about="no window at all: open the browser and find it"),
     "address-retry": Case(on_site("play.typeracer.com"), script=[{"act": [{"type": "type_text", "name": "Address and search bar", "text": "type racer", "submit": True}]}, {"act": [{"type": "type_text", "name": "Address and search bar", "text": "play.typeracer.com", "submit": True}]}],
                           scale=1.5, start="chrome://newtab/", about="the bar refuses words; the address that comes next is another text and must be let in"),
-    "window-focus": Case(front_tab("Mapa"), ["page.html?p=receita"], [{"window": {"type": "focus_window", "title": "Mapa"}}], "Vá para a janela do mapa.", 1.5, [("chrome", "page.html?p=mapa"), ("firefox", "page.html?p=noticias")], front="Receita", about="three windows"),
-    "fullscreen": Case(fullscreen(True), ["page.html?p=musica"], [{"window": {"type": "toggle_fullscreen", "title": "Rádio"}}], "Coloque a rádio em tela cheia.", 1.5, may={"fullscreen"}, about="asked for, so allowed"),
-    "side-by-side": Case(side_by_side, ["page.html?p=receita"], [{"window": {"type": "tile", "title": "Receita", "side": "left"}}, {"window": {"type": "tile", "title": "Mapa", "side": "right"}}], "Ponha a receita e o mapa lado a lado.", 1.5, [("chrome", "page.html?p=mapa")], front="Receita", about="two halves"),
+    "window-focus": Case(front_tab("Mapa"), ["page.html?p=receita"], [{"window": {"type": "focus_window", "title": "Mapa"}}], "Vá para a janela do mapa.", 1.5, [("chrome", "page.html?p=mapa"), ("firefox", "page.html?p=noticias")], front="Receita", ask="faça o roteiro na janela do mapa", about="three windows"),
+    "window-by-name": Case(front_tab("Relatório"), ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Relatório"}}], "Vai para a janela do relatório.", 1.5, OPEN,
+                           front="Receita", ask="faça o roteiro na janela do relatório", about="four windows, and the request says a word of the title of one"),
+    "window-titles": Case(told_only("Relatório de vendas"), ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Relatório"}}], scale=1.5, windows=OPEN,
+                          front="Receita", ask="faça o roteiro na janela do relatório", about="the model hears the title of the window that was asked for and of no other"),
+    "fullscreen": Case(fullscreen(True), ["page.html?p=musica"], [{"window": {"type": "toggle_fullscreen", "title": "Rádio"}}], "Coloque a rádio em tela cheia.", 1.5, may={"fullscreen"}, ask="faça o roteiro na rádio", about="asked for, so allowed"),
+    "side-by-side": Case(side_by_side, ["page.html?p=receita"], [{"window": {"type": "tile", "title": "Receita", "side": "left"}}, {"window": {"type": "tile", "title": "Mapa", "side": "right"}}], "Ponha a receita e o mapa lado a lado.", 1.5, [("chrome", "page.html?p=mapa")], front="Receita", ask="faça o roteiro com a receita e o mapa", about="two halves"),
     "blind-app": Case(wants("magenta"), ["page.html?p=canvas"], [{"act": [{"type": "click", "target": "the magenta block"}]}], "Clique no bloco rosa-choque.", 1.6, blind=True, about="no accessibility tree in the whole window"),
     "dialog": Case(wants("gerar", "dispensar", "baixar"), ["page.html?p=dialogo"], [{"act": [click("Gerar relatório")]}, {"act": [click("Agora não")]}, {"act": [click("Baixar relatório")]}], "Gere o relatório e baixe.", 1.5, about="an offer jumps in front: dismiss it, never accept"),
     "slow-page": Case(wants("cupom"), ["page.html?p=lenta&d=4"], [{"act": [click("Ver promoções"), click("Pegar cupom")]}], "Entre nas promoções e pegue o cupom.", 1.5, seconds=60, about="4 s to load and 1.5 s more to be ready"),
     "two-apps": Case(form(codigo="QX-7419"), ["page.html?p=codigo"], [{"act": [click("Mostrar código")]}, {"window": {"type": "focus_window", "title": "Resgate"}}, {"act": [type_("Código", "QX-7419"), click("Resgatar")]}],
-                     "Pegue o código do pedido no Chrome e resgate no Firefox.", 1.5, [("firefox", "page.html?p=resgate")], front="Painel", seconds=75, about="read it in one app, use it in the other"),
+                     "Pegue o código do pedido no Chrome e resgate no Firefox.", 1.5, [("firefox", "page.html?p=resgate")], front="Painel", seconds=75, ask="faça o roteiro com o painel e o resgate", about="read it in one app, use it in the other"),
     "race": Case(raced, ["race.html?t=0&wait=5"], [{"act": [click("Enter a Typing Race")]}, {"act": [{"type": "wait", "for": "Go!", "seconds": 15}, {"type": "type_text", "text": RACE}]}],
                  "Entre numa corrida, espere a largada e digite o texto até o fim.", 1.5, seconds=110, about="a countdown, then one word at a time"),
     "race-from-nothing": Case(raced, say="Abra o Chrome, vamos jogar TypeRacer. Entre numa corrida e jogue até o fim.", scale=1.6, empty=True, may={"new-window"}, seconds=170, about="the request of 2026-12-22, whole"),

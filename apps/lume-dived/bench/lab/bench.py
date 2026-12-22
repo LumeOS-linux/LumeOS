@@ -237,7 +237,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             run.ears = ears
             time.sleep(0.3)
             sent_at = time.time()
-            reply = lab.ask(here.runtime / "lume-dive.sock", op="prompt", text=case.say if level == "B" or case.own_words else "faça o roteiro", mode="act")
+            reply = lab.ask(here.runtime / "lume-dive.sock", op="prompt", text=case.say if level == "B" or case.own_words else case.ask or "faça o roteiro", mode="act")
             if not reply.get("ok") and case.config.get("enabled") is False:  # turned down at the door, before any model
                 ears.ended = {"at": time.time(), "ok": False, "reply": reply.get("error") or ""}
             elif not reply.get("ok"):
