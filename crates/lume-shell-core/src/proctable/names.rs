@@ -270,15 +270,47 @@ pub(super) fn is_session_unit(unit: &str) -> bool {
 }
 
 /// The pieces of the session (the bar, the desktop, the lock screen, the
-/// buses...), as the sampler that sends the signals lists them: read from it,
-/// so that there is one list.
+/// buses...), one a line, as the sampler that sends the signals lists them:
+/// cut out of it, so that there is one list.
+const PIECES: &str = between(include_str!("../../../../scripts/procmon.py"), "SESSION_PIECES = set(\"\"\"\n", "\"\"\"");
+
+// Nothing is built that would let them be ended: the list moved, or lost them.
+const _: () = {
+    assert!(find(PIECES.as_bytes(), b"\nlume-bar\n", 0).is_some(), "procmon.py's SESSION_PIECES has no lume-bar");
+    assert!(find(PIECES.as_bytes(), b"\nlume-desktop\n", 0).is_some(), "procmon.py's SESSION_PIECES has no lume-desktop");
+    assert!(find(PIECES.as_bytes(), b"\nlume-lock\n", 0).is_some(), "procmon.py's SESSION_PIECES has no lume-lock");
+};
+
+/// Where `what` is in `text`, from `at` on.
+const fn find(text: &[u8], what: &[u8], mut at: usize) -> Option<usize> {
+    while at + what.len() <= text.len() {
+        let mut same = 0;
+        while same < what.len() && text[at + same] == what[same] {
+            same += 1;
+        }
+        if same == what.len() {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// What is between `open` and the next `close`. It does not build without.
+const fn between(text: &'static str, open: &str, close: &str) -> &'static str {
+    let bytes = text.as_bytes();
+    let Some(at) = find(bytes, open.as_bytes(), 0) else { panic!("scripts/procmon.py has no SESSION_PIECES as read here") };
+    let from = at + open.len();
+    let Some(to) = find(bytes, close.as_bytes(), from) else { panic!("scripts/procmon.py's SESSION_PIECES has no end") };
+    match std::str::from_utf8(bytes.split_at(to).0.split_at(from).1) {
+        Ok(list) => list,
+        Err(_) => panic!("scripts/procmon.py's SESSION_PIECES is no text"),
+    }
+}
+
 fn pieces() -> &'static HashSet<&'static str> {
-    static PIECES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
-        let text = include_str!("../../../../scripts/procmon.py");
-        let list = text.split_once("SESSION_PIECES = set(\"\"\"").and_then(|(_, rest)| rest.split_once("\"\"\""));
-        list.map(|(list, _)| list.split_whitespace().collect()).unwrap_or_default()
-    });
-    &PIECES
+    static SET: LazyLock<HashSet<&'static str>> = LazyLock::new(|| PIECES.split_whitespace().collect());
+    &SET
 }
 
 /// Whether it is one of them, by its name or, run by a shell, by its
@@ -294,6 +326,15 @@ pub(super) fn is_piece(comm: &str, argv: &[String]) -> bool {
         word = words.next().unwrap_or(word);
     }
     pieces().contains(word.strip_suffix(".sh").unwrap_or(word))
+}
+
+/// The names it may go by: its own, its executable's and, of a shell, a
+/// launcher or an interpreter, what it runs. Another program's first word is
+/// a file, and may have any name.
+pub(super) fn called<'a>(comm: &'a str, argv: &'a [String]) -> Vec<&'a str> {
+    let runs = is_wrapper(comm, argv) || is_interpreter(first_word(argv)) || is_interpreter(comm);
+    let words = if runs { 2 } else { 1 };
+    std::iter::once(comm).chain(argv.iter().take(words).map(|a| base(a))).collect()
 }
 
 /// Which program it is, for a person: None for what only serves another (a

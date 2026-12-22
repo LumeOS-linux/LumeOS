@@ -784,12 +784,8 @@ impl Sampler {
 /// terminal's unit.
 fn app_of(pid: u32, unit: &str, comm: &str, argv: &[String]) -> Option<Arc<str>> {
     let app = names::app_of_unit(unit)?;
-    if names::pid_of_unit(unit) != Some(pid) {
-        let mut programs: Vec<&str> = argv.iter().take(2).map(|a| names::base(a)).collect();
-        programs.push(comm);
-        if !crate::icons::is_program_of(&app, &programs) {
-            return None;
-        }
+    if names::pid_of_unit(unit) != Some(pid) && !crate::icons::is_program_of(&app, &names::called(comm, argv)) {
+        return None;
     }
     Some(app.into())
 }
@@ -891,6 +887,9 @@ mod tests {
         assert_eq!(of(900, "app-org.x.Term-812.scope", "bash", "bash /x/run"), None);
         // Started through a launcher, whose the number is.
         assert_eq!(of(900, "app-org.x.Term-812.scope", "term", "/usr/bin/term").as_deref(), Some("org.x.Term"));
+        // A script goes by its name; a file opened does not lend its own.
+        assert_eq!(of(900, "app-org.x.Term-812.scope", "python3", "python3 /usr/bin/term").as_deref(), Some("org.x.Term"));
+        assert_eq!(of(900, "app-org.x.Term-812.scope", "lume-edit", "lume-edit /home/g/term"), None);
         assert_eq!(of(900, "app-Hyprland-kitty@a1b2c3d4.service", "kitty", "kitty").as_deref(), Some("kitty"));
         assert_eq!(of(900, "session-2.scope", "code", "code"), None);
     }
