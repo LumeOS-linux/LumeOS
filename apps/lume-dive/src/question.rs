@@ -198,6 +198,7 @@ pub(crate) mod tests {
             deal: Default::default(),
             gains: Vec::new(),
             guess: false,
+            loses: false,
             in_page: true,
             site: vec!["loja.exemplo.com".into()],
             ttl_ms: 30_000,
@@ -273,6 +274,9 @@ pub(crate) mod tests {
         let line = drawn(&program.question.line());
         assert!(line.width <= room && program.buttons()[0].1 - FOOT_H * 0.5 >= PAD + line.height + GAP);
         assert!(crate::panel::size(false, program.height()).height >= crate::panel::TOP + crate::PILL_H + 8.0 + program.height());
+        let closes = Asked::new(Question { does: Does::Close, what: "W".repeat(60), loses: true, site: Vec::new(), ..question(1) });
+        let line = drawn(&closes.question.line());
+        assert!(line.width <= room && closes.buttons()[0].1 - FOOT_H * 0.5 >= PAD + line.height + GAP);
         let long = Asked::new(Question { what: "W".repeat(NAME_MAX), site: vec![bank.clone(), bank], ..question(1) });
         let size = crate::panel::size(false, long.height());
         assert!(size.height >= crate::panel::TOP + crate::PILL_H + 8.0 + long.height());

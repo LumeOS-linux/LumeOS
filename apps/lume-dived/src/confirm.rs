@@ -209,6 +209,11 @@ impl Subject {
         self.role != "window" && self.app.as_ref().is_none_or(|app| app.does != Does::InApp(InApp::OpenProgram))
     }
 
+    /// Whether this closes what shows that it is not saved. A dialog says so itself.
+    fn loses(&self) -> bool {
+        self.kind == Kind::Close && !self.dialog && self.near.iter().chain([&self.title]).any(|text| risk::is_unsaved(text))
+    }
+
     /// Whether the question shows all of the name. Nothing is cut off it in silence, and what stands at the end may
     /// be what matters. A text may be longer: it is shown with "…", and all of it is compared after the yes.
     fn fits(&self) -> bool {
@@ -1236,6 +1241,7 @@ fn bare(id: u64, subject: &Subject) -> Question {
         inside: String::new(),
         near: String::new(),
         guess: false,
+        loses: subject.loses(),
         dialog: false,
         keys: subject.keys.clone(),
         text: subject.text.shown(),
@@ -2180,5 +2186,51 @@ pub(crate) mod tests {
         };
         let (done, ()) = tokio::join!(window_action(&shared, close(), false), user);
         assert_eq!((done, sent(&room.seen)), (Ok(()), 2));
+    }
+
+    #[tokio::test]
+    async fn closing_what_is_not_saved_says_that_it_is_lost_and_one_yes_is_for_that_title_once() {
+        let mut room = room("close-unsaved").await;
+        let shared = Arc::clone(&room.shared);
+        let titled = async |title: &str| shared.lock().await.wm_state.windows[0].title = title.into();
+        let close = || window_action(&shared, WmAction::CloseWindow { id: "1".into() }, true);
+        let closed = |seen: &StdMutex<Vec<serde_json::Value>>| seen.lock().unwrap().iter().filter(|r| r.to_string().contains("close")).count();
+        const ASKS: &str = "Fecho a janela «*ata.md»? O que não foi salvo se perde.";
+        titled("*ata.md").await;
+        for sent in 1..=2 {
+            // the yes before this one closed it once, and is over
+            let user = async {
+                let (question, answer) = room.asked().await;
+                assert_eq!(question.line(), ASKS);
+                answer.send(true).unwrap();
+            };
+            assert_eq!(tokio::join!(close(), user).0, Ok(()));
+            assert_eq!(closed(&room.seen), sent);
+            shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+        }
+        // the title changes while the user reads: that yes closes nothing, and it is asked once more
+        for (was, is, now) in [
+            ("ata.md", "*ata.md", ASKS),
+            ("*ata.md", "*contas.md", "Fecho a janela «*contas.md»? O que não foi salvo se perde."),
+        ] {
+            titled(was).await;
+            let user = async {
+                let (_, answer) = room.asked().await;
+                titled(is).await;
+                answer.send(true).unwrap();
+                let (question, answer) = room.asked().await;
+                assert!(question.line().starts_with(now), "{}", question.line());
+                answer.send(false).unwrap();
+            };
+            let (done, ()) = tokio::join!(window_action(&shared, WmAction::CloseWindow { id: "1".into() }, false), user);
+            assert_eq!((done, closed(&room.seen)), (Err(SAID_NO.into()), 2), "{was} {is}");
+            shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+        }
+        // a key that closes it says so too, and a private window tells what is lost without its title
+        let keys = Subject { kind: Kind::Close, keys: Some("Ctrl+W".into()), title: "*ata.md".into(), role: String::new(), near: Vec::new(), dialog: false, ..delete_album() };
+        assert!(line(&keys).starts_with("Aperto Ctrl+W e fecho «*ata.md»? O que não foi salvo se perde."), "{}", line(&keys));
+        let hidden = Subject { private: true, keys: None, role: "window".into(), ..keys.clone() };
+        assert!(line(&hidden).starts_with("Fecho a janela que está na frente? O que não foi salvo se perde."), "{}", line(&hidden));
+        assert!(!line(&Subject { title: "ata.md".into(), ..keys }).contains("se perde"));
     }
 }

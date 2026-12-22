@@ -94,6 +94,9 @@ pub struct Question {
     /// For [`Does::LetIn`]: what the other app gets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gains: Vec<String>,
+    /// The window shows that something in it is not saved, and this closes it.
+    #[serde(default)]
+    pub loses: bool,
     /// `what` is only what the model calls it.
     #[serde(default)]
     pub guess: bool,
@@ -115,7 +118,7 @@ impl std::fmt::Debug for Question {
 impl Question {
     /// The question for a listener that is not the HUD: that there is one, and none of its words.
     pub fn for_others(&self) -> Self {
-        Self { what: String::new(), inside: String::new(), near: String::new(), keys: None, text: None, code: false, deal: Deal::default(), gains: Vec::new(), site: Vec::new(), ..self.clone() }
+        Self { what: String::new(), inside: String::new(), near: String::new(), keys: None, text: None, code: false, deal: Deal::default(), gains: Vec::new(), site: Vec::new(), loses: false, ..self.clone() }
     }
 
     /// The one line the user reads.
@@ -143,6 +146,7 @@ pub mod pt {
     pub const CHANGED: &str = "Não fiz: a tela mudou depois do seu sim.";
     pub const WINDOW_GONE: &str = "Não fiz: a janela já fechou.";
     pub const BLIND_PAYS: &str = "Isso pode pagar, e não consegui ler quanto nem para quem.";
+    pub const LOSES: &str = "O que não foi salvo se perde.";
     pub const BLIND_ERASES: &str = "Isso pode apagar.";
     pub const BLIND_LETS: &str = "Isso pode mudar uma conta ou um acesso.";
     pub const ASKING: &str = "Estou esperando a sua resposta.";
@@ -218,7 +222,8 @@ pub mod pt {
             [frame, .., page] => format!(" · {}, dentro de {}", host(frame), host(page)),
         };
         let unseen = if question.guess { " Não consigo ler o que há ali." } else { "" };
-        format!("{act}{near}?{unseen}{site}")
+        let loses = if question.loses { format!(" {LOSES}") } else { String::new() };
+        format!("{act}{near}?{loses}{unseen}{site}")
     }
 
     /// What is left when all but the payment is done, on a screen that asks for `secret`.
@@ -339,6 +344,7 @@ mod tests {
             deal: Deal::default(),
             gains: Vec::new(),
             guess: false,
+            loses: false,
             in_page: true,
             site: vec!["loja.exemplo.com".into()],
             ttl_ms: 30_000,
@@ -359,6 +365,7 @@ mod tests {
         assert_eq!(Question { text: Some(String::new()), ..send }.line(), "Envio o que está em «Mensagem»? · loja.exemplo.com");
         let close = Question { does: Does::Close, in_page: false, site: Vec::new(), ..press("Conta") };
         assert_eq!(close.line(), "Fecho a janela «Conta»?");
+        assert_eq!(Question { loses: true, ..close.clone() }.line(), "Fecho a janela «Conta»? O que não foi salvo se perde.");
         let blind = Question { does: Does::TypeBlind, ..close.clone() };
         assert_eq!(blind.line(), "Uso o teclado em «Conta» até o fim deste pedido? Não consigo ver onde está o cursor.");
         assert_eq!(Question { what: String::new(), ..blind }.line(), "Uso o teclado nesta janela até o fim deste pedido? Não consigo ver onde está o cursor.");
