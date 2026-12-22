@@ -407,6 +407,10 @@ impl Page {
                 });
             }
             // It says itself how it goes, in its window.
+            Msg::ScreenMirror(_) if !lume_shell_core::phones::has_mirror_program() => {
+                let (title, body) = lume_shell_core::phones::NO_MIRROR;
+                return Task::done(Msg::ActionDone { ok: false, message: format!("{title}: {body}"), refresh: false });
+            }
             Msg::ScreenMirror(id) => lume_shell_core::detached::launch("lume-mirror", [id]),
             Msg::SendFiles(id) => {
                 let name = self

@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -345,6 +346,26 @@ pub fn move_bt(which: Which, mac: String, to_pc: bool) {
 /// Swaps the first active headset between `which` and this PC.
 pub fn swap_audio(which: Which) {
     send_cmd(which, DevCmd::SwapAudio);
+}
+
+/// What to say when `lume-mirror` is not there: title and body.
+pub const NO_MIRROR: (&str, &str) =
+    ("Can't show the phone's screen", "lume-mirror is not installed on this computer.");
+
+/// Whether `lume-mirror` is there to be started. It comes in a package of its own.
+pub fn has_mirror_program() -> bool {
+    let mut dirs: Vec<PathBuf> =
+        std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    // The session's PATH may not have the folder our own programs are in.
+    dirs.extend(std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin")));
+    is_in("lume-mirror", &dirs)
+}
+
+fn is_in(program: &str, dirs: &[PathBuf]) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    dirs.iter().any(|d| {
+        std::fs::metadata(d.join(program)).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
 }
 
 /// Shows its screen here: `lume-mirror`, or the command configured for it, detached.
@@ -1078,7 +1099,12 @@ async fn device_loop(which: Which, mut cmd_rx: mpsc::UnboundedReceiver<DevCmd>) 
                     }
                     DevCmd::Mirror => {
                         if cfg.enabled() && !cfg.mirror_cmd.is_empty() {
-                            spawn_detached(cfg.mirror_cmd.clone());
+                            if cfg.mirror_cmd[0] == "lume-mirror" && !has_mirror_program() {
+                                let (title, body) = NO_MIRROR;
+                                spawn_detached(["notify-send", "-a", "LumeOS", title, body].map(String::from).to_vec());
+                            } else {
+                                spawn_detached(cfg.mirror_cmd.clone());
+                            }
                         }
                     }
                     DevCmd::RequestPick => {
@@ -1317,6 +1343,21 @@ mod tests {
         let phone_min = load_config_from(Which::Phone, &minimal, None);
         assert!(phone_min.env.is_empty());
     }
+    #[test]
+    fn a_mirror_that_is_not_installed_is_told_apart() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("lume-mirror-there-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let dirs = [PathBuf::from("/nowhere"), d.clone()];
+        assert!(!is_in("lume-mirror", &dirs));
+        std::fs::write(d.join("lume-mirror"), "").unwrap();
+        std::fs::set_permissions(d.join("lume-mirror"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_in("lume-mirror", &dirs), "not a program");
+        std::fs::set_permissions(d.join("lume-mirror"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_in("lume-mirror", &dirs));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn its_screen_shows_through_our_own_mirror_unless_told_otherwise() {
         let mut settings = serde_json::json!({ "phone_host": "192.0.2.10", "phone_device_id": "s22" });

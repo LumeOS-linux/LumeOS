@@ -180,7 +180,12 @@ async fn main() {
         }
         use std::os::unix::process::CommandExt;
         // Returns only when it could not start.
-        eprintln!("lume-sidecar: lume-mirror: {}", mirror.exec());
+        let e = mirror.exec();
+        if e.kind() == std::io::ErrorKind::NotFound {
+            eprintln!("lume-sidecar: showing a phone's screen needs lume-mirror, which is not installed");
+        } else {
+            eprintln!("lume-sidecar: lume-mirror could not start: {e}");
+        }
         std::process::exit(1);
     }
 
