@@ -2,7 +2,7 @@
 //! A menu that has the keyboard and that the app does not list ([`crate::brake::POPUP_RULE`]).
 
 use super::*;
-use crate::actions::{MENU_OPEN, MENU_STAYED};
+use crate::actions::{MENU_OF_ANOTHER, MENU_OPEN, MENU_STAYED};
 use crate::actions::tests::{MENUS_ASKED, describe_screen};
 use crate::brake::{MENU_GONE_WITHIN, MENUS_TOLD, POPUP_RULE};
 use crate::scene::tests::{element, entry};
@@ -168,8 +168,8 @@ async fn until_a_menu_that_an_escape_did_not_close_is_gone_only_another_escape_g
 
 #[tokio::test]
 async fn a_menu_that_stayed_holds_nothing_back_once_it_is_gone() {
-    // the user closes it, one of another window comes, or lume-comp does not tell any more
-    for (name, then) in [("gone", Some(None)), ("another", Some(Some("2"))), ("untold", None)] {
+    // the user closes it, or lume-comp does not tell any more
+    for (name, then) in [("gone", Some(None)), ("untold", None)] {
         let (sock, seen) = fake_comp_showing(&format!("escape-then-{name}"), "ok", vec![Some(with_popup(Some(Some("1"))))]);
         let shared = acting(&sock);
         let window = Pinned::anywhere("1");
@@ -221,6 +221,29 @@ async fn escape_and(shared: &Arc<Mutex<SharedState>>, then: &Value, in_one: bool
     let first = dispatch_request(act(vec![escape]), shared).await;
     assert!(first.ok, "{:?}", first.error);
     dispatch_request(act(vec![then.clone()]), shared).await
+}
+
+/// The user opened it, by hand, while the Dive went through its steps.
+#[tokio::test]
+async fn a_menu_of_another_window_holds_back_what_comes_after_an_escape() {
+    for (gesture, step) in gestures() {
+        for in_one in [true, false] {
+            for from in [Some(None), Some(Some("1"))] {
+                let name = format!("escape-another-{gesture}-{in_one}-{}", from.flatten().is_some());
+                let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(with_popup(from))]);
+                after_inputs(&sock, 1, with_popup(Some(Some("2"))));
+                let shared = acting(&sock);
+                let reply = escape_and(&shared, &step, in_one).await;
+                assert!(!reply.ok && reply.error.as_ref().is_some_and(|why| why.contains(MENU_OF_ANOTHER)), "{name}: {:?}", reply.error);
+                assert_eq!(batches(&seen).len(), 1, "{name}: only the Escape");
+                // and once the user is done with it, the Dive goes on
+                after_inputs(&sock, 1, with_popup(Some(None)));
+                assert!(dispatch_to(&shared, &a_click(), &Pinned::anywhere("1")).await.is_ok(), "{name}");
+            }
+        }
+    }
+    assert_eq!(proof::fate_of_failure(MENU_OF_ANOTHER, false), Fate::Refused, "nobody tries again over the menu of the user");
+    assert!(in_plain_words(MENU_OF_ANOTHER).contains("menu de outra janela"));
 }
 
 fn batches(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<String> {

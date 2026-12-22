@@ -3279,6 +3279,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (crate::actions::POINTER_ELSEWHERE, "o ponteiro caiu sobre outra coisa, então o Dive não clicou nem rolou ali"),
     (crate::actions::POINTER_LEFT, "parte do passo saiu e o resto não, porque o ponteiro caiu sobre outra coisa"),
     (crate::actions::BUTTON_HELD, "o botão do mouse ficou apertado, ou há um menu de outra janela aberto, então o Dive não mexeu ali"),
+    (crate::actions::MENU_OF_ANOTHER, "há um menu de outra janela aberto, então o Dive não mexeu"),
     (crate::actions::MENU_STAYED, "um menu continua aberto na tela, e o Esc não o fechou"),
     (crate::actions::MENU_OPEN, "um menu ficou aberto na tela; o Esc o fecha"),
     (crate::actions::MENU_OPENED, "um menu abriu e ficou aberto, e o que vinha depois foi escolhido antes de ele aparecer; o Esc o fecha"),
