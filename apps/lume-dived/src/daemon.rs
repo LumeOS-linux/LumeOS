@@ -144,8 +144,8 @@ pub(crate) struct SharedState {
     pub(crate) proof: Proof,
     /// How many times something may have gone out: input, a window action, an app. It only goes up, so
     /// two requests at once can make a failure look worse than it was, and never better. Accessibility
-    /// is not counted while it only scrolls and gives the focus. If it ever acts, which the test of
-    /// `brake.rs` that bans "DoAction" stops today, it has to be counted here too.
+    /// is not counted while it only scrolls and gives the focus. If it ever acts, which a test of
+    /// `brake.rs` bans today, it has to be counted here too.
     sent: Arc<AtomicU64>,
     /// What ran in this turn and may not run again, for every model of it.
     ran_once: Vec<Once>,
@@ -6112,7 +6112,7 @@ mod tests {
         let scroll = json!({ "ops": [{ "type": "scroll", "dy": 100 }], "continue_loop": true }).to_string();
         let claim = json!({ "say": "Pronto, excluí a conta!", "done": true }).to_string();
         let turn = told_for("vouch", "exclui a conta", &answering(&[&scroll, &claim]), None, |_| ()).await;
-        assert!(turn.summary.starts_with("Pronto, excluí a conta!\n") && turn.summary.ends_with("rolar para baixo.") && !turn.summary.contains("clicar"), "{}", turn.summary);
+        assert!(turn.summary.starts_with("Pronto, excluí a conta!\n") && turn.summary.ends_with("rolar a página.") && !turn.summary.contains("clicar"), "{}", turn.summary);
         assert_eq!(turn.spoken, [turn.summary], "what is heard has it too");
     }
 
