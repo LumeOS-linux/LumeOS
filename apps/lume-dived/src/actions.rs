@@ -407,6 +407,8 @@ struct Hand {
     known: Vec<(String, u32)>,
     /// This step ended with an Enter whose field says what became of the text.
     entered: Option<Entered>,
+    /// A window that a step of this batch opened, and the one it came from: closed, it leaves the keyboard there.
+    opened: Option<(String, String)>,
 }
 
 #[derive(Debug)]
@@ -436,10 +438,15 @@ async fn enter_after(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, typed: T
     shared.lock().await.text_is_unsure(!may);
     match enter {
         Some(_) if !may => Err(CHECK_BEFORE_ENTER.into()),
-        Some(enter) => try_send(shared, &[enter], window).await.map_err(|err| match err.why.as_str() {
-            FRONT_CHANGED => left_written(err.why),
-            _ => enter_failed(&err),
-        }),
+        Some(enter) => {
+            // A window that came up while the text was typed is not of this Enter.
+            fresh_wm(shared).await;
+            hand.known = windows_now(shared).await;
+            try_send(shared, &[enter], window).await.map_err(|err| match err.why.as_str() {
+                FRONT_CHANGED => left_written(err.why),
+                _ => enter_failed(&err),
+            })
+        }
         None => {
             hand.typed = true;
             Ok(())
@@ -448,6 +455,13 @@ async fn enter_after(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, typed: T
 }
 
 impl Hand {
+    /// The step that comes after `before` goes to `window`.
+    fn came_to(&mut self, before: Option<&Kept>, window: &str) {
+        if let Some(from) = before.map(|kept| &kept.window.id).filter(|from| *from != window) {
+            self.opened = Some((window.into(), from.clone()));
+        }
+    }
+
     fn aims(&mut self, aimed: &Aimed) {
         let element = aimed.element.as_ref();
         self.saw.aim = Some(Aim {
@@ -1677,14 +1691,44 @@ async fn field_after_click(shared: &Arc<Mutex<SharedState>>, want: Option<&str>)
 /// model looks again.
 async fn follow(shared: &Arc<Mutex<SharedState>>, kept: &Kept, opens: bool, known: &[(String, u32)]) -> Result<Pinned, String> {
     let deadline = Instant::now() + FOCUS_TIMEOUT;
+    let epoch = task_gen(shared).await;
     loop {
         let wm = fresh_wm(shared).await;
+        if is_over(shared, epoch).await {
+            return Err(STOPPED.into());
+        }
         let front = focused_window(&wm).filter(|w| w.id == kept.window.id || opens && is_of_the_click(&wm, &w.id, &kept.window.id, known));
         if let Some(front) = front {
             return Ok(Pinned::at(front));
         }
         if Instant::now() >= deadline {
             return Err(FRONT_CHANGED.into());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Whether the task of `epoch` was stopped: it waits for nothing more.
+async fn is_over(shared: &Arc<Mutex<SharedState>>, epoch: u64) -> bool {
+    shared.lock().await.halt.load(Ordering::Acquire) != epoch
+}
+
+/// A key or an Enter may close the dialog that a step before opened. Once it is gone, what comes next is for the
+/// window it came from, when that one has the keyboard again.
+async fn back_from_a_dialog(shared: &Arc<Mutex<SharedState>>, opened: Option<&(String, String)>, kept: Option<Kept>) -> Option<Kept> {
+    let kept = kept?;
+    let Some((dialog, from)) = opened.filter(|(dialog, _)| *dialog == kept.window.id) else { return Some(kept) };
+    let deadline = Instant::now() + FOCUS_TIMEOUT;
+    let epoch = task_gen(shared).await;
+    loop {
+        let wm = fresh_wm(shared).await;
+        let front = focused_window(&wm).map(|w| w.id.as_str());
+        if front == Some(from) && !wm.windows.iter().any(|w| w.id == *dialog) {
+            return Some(Kept::at(&Pinned::anywhere(from), false));
+        }
+        // Between the two nobody has the keyboard for a moment.
+        if front.is_some() || Instant::now() >= deadline || is_over(shared, epoch).await {
+            return Some(kept);
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -1703,16 +1747,34 @@ fn asks_for_a_window(keys: &[String]) -> bool {
 /// Waits for the window that a shortcut asked for. Without one the next step stays where it was.
 async fn let_it_come(shared: &Arc<Mutex<SharedState>>, kept: Option<&Kept>) {
     let Some((kept, by)) = kept.and_then(|kept| Some((kept, kept.comes_by?))) else { return };
-    while Instant::now() < by && focused_window(&fresh_wm(shared).await).is_some_and(|front| front.id == kept.window.id) {
+    let epoch = task_gen(shared).await;
+    while Instant::now() < by && !is_over(shared, epoch).await && focused_window(&fresh_wm(shared).await).is_some_and(|front| front.id == kept.window.id) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
-/// Whether a key may open a window: a shortcut, or one that presses what has the keyboard. Moving about does not.
+/// Whether a key may open a window: a shortcut, or one that presses what has the keyboard. Moving about does not, and
+/// neither do the shortcuts that every program has for the text and the page: a window that comes up right then is of
+/// something else, as a call.
 fn may_open_a_window(keys: &[String]) -> bool {
     let key = |key: &String| key.trim().to_lowercase();
+    if edits(&keys.iter().map(key).collect::<Vec<_>>()) {
+        return false;
+    }
     let presses = |key: &str| ["enter", "return", "kp_enter", "space"].contains(&key) || key.strip_prefix('f').is_some_and(|n| n.parse::<u8>().is_ok());
     keys.iter().rev().skip(1).any(|k| key(k) != "shift") || keys.last().is_some_and(|k| presses(&key(k)))
+}
+
+/// Whether these are Ctrl and a key that works on the text or the page in the window: select, copy, find, go to the
+/// address bar. With Shift only the ones that do the same, for Ctrl+Shift+T brings back a window.
+fn edits(keys: &[String]) -> bool {
+    const MOVES: [&str; 14] =
+        ["left", "right", "up", "down", "home", "end", "prior", "next", "pageup", "pagedown", "page_up", "page_down", "backspace", "delete"];
+    let Some((key, held)) = keys.split_last() else { return false };
+    let (key, shift) = (key.as_str(), held.iter().any(|k| k == "shift"));
+    held.iter().all(|k| ["ctrl", "control", "shift"].contains(&k.as_str()))
+        && held.iter().any(|k| k != "shift")
+        && (MOVES.contains(&key) || ["v", "z"].contains(&key) || !shift && ["a", "c", "f", "l", "x", "y"].contains(&key))
 }
 
 /// Pointing and scrolling leave the keyboard where it was.
@@ -1738,7 +1800,7 @@ pub async fn run_steps(
     // Under the generation it starts with (or its turn's): a stop from now on refuses its input.
     let turn = { shared.lock().await.turns };
     let time = times::part(shared, Part::Hands).await;
-    let report = as_task(shared, steps_now(shared, raw, reason, space, actor, began)).await;
+    let report = as_task(shared, Box::pin(steps_now(shared, raw, reason, space, actor, began))).await;
     drop(time);
     let mut st = shared.lock().await;
     if st.status.phase == DivePhase::Acting && st.turns == turn {
@@ -1817,8 +1879,10 @@ async fn steps_now(
 
     let mut report = Report::default();
     let mut hand = Hand::default();
-    // Who thinks between looking and acting may find another window in front.
-    if began.is_none() && steps.first().is_some_and(names_no_place) {
+    // Who thinks between looking and acting may find another window in front. Pointing at a place, or scrolling there,
+    // leaves the keyboard where it was, so the step after it is for the window that was seen as well.
+    let gives_the_keyboard = |step: &&Step| matches!(step, Step::Click { .. }) || matches!(step, Step::Type { at, .. } if !at.is_empty());
+    if began.is_none() && steps.iter().take_while(|step| !gives_the_keyboard(step)).any(names_no_place) {
         let mut st = shared.lock().await;
         // The windows of the screen that goes with the answer.
         let front = focused_window(&wm).map(Pinned::at);
@@ -1852,7 +1916,7 @@ async fn steps_now(
         };
         hand.saw = Saw::default();
         hand.entered = None;
-        let ran = run_step(shared, step, reason.as_deref(), space, actor, &mut hand, began.take()).await;
+        let ran = Box::pin(run_step(shared, step, reason.as_deref(), space, actor, &mut hand, began.take())).await;
         match ran {
             Ok(line) => {
                 report.fates.push(match step {
@@ -2095,9 +2159,12 @@ async fn run_step(
 ) -> Result<String, String> {
     // The window of the click or the text before, for the keys that come right after it.
     let before = hand.kept.take();
-    if names_no_place(step) {
+    let before = if names_no_place(step) {
         let_it_come(shared, before.as_ref()).await;
-    }
+        back_from_a_dialog(shared, hand.opened.as_ref(), before).await
+    } else {
+        before
+    };
     let name_of = |aimed: &Aimed, at: &Target| {
         aimed.element.as_ref().map_or_else(|| at.label(), |e| e.name.clone())
     };
@@ -2129,6 +2196,9 @@ async fn run_step(
                     (None, Some(began)) => Some(began.clone()),
                     (None, None) => focused_window(&fresh_wm(shared).await).map(Pinned::at),
                 };
+                if let Some(front) = &front {
+                    hand.came_to(before.as_ref(), &front.id);
+                }
                 hand.kept = front.as_ref().map(|front| Kept::at(front, false));
                 let (window, [x, y, w, h]) = front.and_then(|w| Some((w.clone(), w.place?))).ok_or("no focused window to scroll")?;
                 ((f64::from(x) + f64::from(w) * 0.5, f64::from(y) + f64::from(h) * 0.55), window)
@@ -2196,6 +2266,7 @@ async fn run_step(
             {
                 return Err(if after.click.is_some() { CLICK_OPENED } else { FRONT_CHANGED }.into());
             }
+            hand.came_to(after.as_ref(), &window.id);
             // A key that is a step of its own, as an Enter, is still for this window.
             hand.kept = Some(Kept::at(&window, *submit));
             hand.known = windows_now(shared).await;
@@ -2262,6 +2333,7 @@ async fn run_step(
                 (None, None) => focused_window(&fresh_wm(shared).await).map(Pinned::at).ok_or(NO_FRONT)?,
             };
             let window = Pinned::anywhere(&window.id);
+            hand.came_to(before.as_ref(), &window.id);
             hand.known = windows_now(shared).await;
             send(shared, &[DiveInputOp::KeyCombo { keys: keys.clone() }], &window).await.map_err(left)?;
             let comes_by = asks_for_a_window(keys).then(|| Instant::now() + DIALOG_WITHIN);
