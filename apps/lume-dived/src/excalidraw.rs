@@ -16,7 +16,7 @@ use lume_wm::DiveInputOp;
 use serde_json::{Value, json};
 
 use crate::clipboard::{Borrowed, Program, Unkept, WhyNot, in_a_hurry};
-use crate::diagram::{Form, Placed, Shape};
+use crate::diagram::{FONT, Form, Placed, Shape};
 
 /// How far an arrow stays from the shape it is tied to, as when it is drawn by hand.
 const APART: f64 = 5.0;
@@ -372,21 +372,54 @@ pub(crate) struct Failed {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Shown {
     InView,
+    /// All of it is in view, with letters smaller than [`READS`]: to be said, with the advice to come closer.
+    TooSmall,
     /// The key that brings it into view did not go out: it may be off the screen, and that is to be said.
     MaybeNot,
 }
 
-/// Puts `placed` on the canvas, and returns once it is there as it should be and in view.
-///
-/// `over` is a place on the screen where the canvas has nothing before it. The middle is none: an empty canvas
-/// has a menu there, and Excalidraw pastes nothing while the pointer is on a button.
-pub(crate) async fn draw<H: Hands, B: Board>(hands: &mut H, board: &mut B, over: (f64, f64), placed: &Placed) -> Result<Shown, Failed> {
-    let mut left = Left::Nothing;
-    drawing(hands, board, over, placed, &mut left).await.map_err(|why| Failed { why, left })
+/// The window of the drawing, as the compositor has it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct View {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) w: f64,
+    pub(crate) h: f64,
 }
 
-async fn drawing<H: Hands, B: Board>(hands: &mut H, board: &mut B, over: (f64, f64), placed: &Placed, left: &mut Left) -> Result<Shown, String> {
+/// The smallest letter that is read without effort, in pixels of the window.
+const READS: f64 = 12.0;
+/// What the panel at the left and the margins take of the width of the page, and the tools at the top of its
+/// height. A list of shapes that is open at the right takes more, and is not known here.
+const BESIDE: f64 = 247.0;
+const ABOVE: f64 = 96.0;
+/// The bars of the browser, at most: a page that has the whole window shows the same or bigger.
+const BARS: f64 = 130.0;
+
+impl View {
+    /// Where the canvas has nothing before it. The middle is no such place: an empty canvas has a menu there, and
+    /// Excalidraw pastes nothing while the pointer is on a button.
+    fn free(self) -> (f64, f64) {
+        (self.x + self.w * 2.0 / 3.0, self.y + self.h / 3.0)
+    }
+
+    /// How big the letters are once all of `bounds` was brought into view: Excalidraw goes in steps of 10%, always
+    /// down, and never over 100%.
+    fn letters(self, [left, top, right, bottom]: [f64; 4]) -> f64 {
+        let fits = ((self.w - BESIDE) / (right - left)).min((self.h - BARS - ABOVE) / (bottom - top)).clamp(0.1, 1.0);
+        (fits * 10.0).floor() / 10.0 * FONT
+    }
+}
+
+/// Puts `placed` on the canvas, and returns once it is there as it should be and in view.
+pub(crate) async fn draw<H: Hands, B: Board>(hands: &mut H, board: &mut B, view: View, placed: &Placed) -> Result<Shown, Failed> {
+    let mut left = Left::Nothing;
+    drawing(hands, board, view, placed, &mut left).await.map_err(|why| Failed { why, left })
+}
+
+async fn drawing<H: Hands, B: Board>(hands: &mut H, board: &mut B, view: View, placed: &Placed, left: &mut Left) -> Result<Shown, String> {
     let started = tokio::time::Instant::now();
+    let over = view.free();
     if matches!(hands.focus().await?, Focus::Nowhere) {
         hands.send(vec![DiveInputOp::PointerClick { x: Some(over.0), y: Some(over.1), button: lume_wm::DiveMouseButton::Left, count: 1 }]).await?;
     }
@@ -408,7 +441,11 @@ async fn drawing<H: Hands, B: Board>(hands: &mut H, board: &mut B, over: (f64, f
         match outcome {
             Outcome::Done => {
                 // It is there and right, so a stop or a lost focus now takes nothing from that.
-                return Ok(if selected && press(hands, Key::Show).await.is_ok() { Shown::InView } else { Shown::MaybeNot });
+                if !selected || press(hands, Key::Show).await.is_err() {
+                    return Ok(Shown::MaybeNot);
+                }
+                let ours = after.bounds(after.elements.keys().filter(|id| !before.elements.contains_key(*id)));
+                return Ok(if ours.is_none_or(|ours| view.letters(ours) < READS) { Shown::TooSmall } else { Shown::InView });
             }
             // The pointer was over a panel, seen by the browser where the user has it.
             Outcome::Nothing => {}
@@ -739,6 +776,7 @@ pub(crate) mod tests {
         }
     }
 
+    const VIEW: View = View { x: -1000.0, y: -200.0, w: 2250.0, h: 1800.0 };
     const OVER: (f64, f64) = (500.0, 400.0);
 
     struct Hand(Arc<Mutex<Canvas>>);
@@ -865,7 +903,7 @@ pub(crate) mod tests {
     async fn drawn(canvas: Canvas, placed: &Placed) -> (Result<Shown, Failed>, Canvas) {
         let canvas = Arc::new(Mutex::new(Canvas { zoom: if canvas.zoom == 0.0 { 1.0 } else { canvas.zoom }, ..canvas }));
         let (mut hands, mut board) = (Hand(Arc::clone(&canvas)), Shelf(Arc::clone(&canvas)));
-        let done = tokio::time::timeout(Duration::from_secs(10), draw(&mut hands, &mut board, OVER, placed)).await.unwrap();
+        let done = tokio::time::timeout(Duration::from_secs(10), draw(&mut hands, &mut board, VIEW, placed)).await.unwrap();
         drop((hands, board));
         (done, Arc::into_inner(canvas).unwrap().into_inner().unwrap())
     }
@@ -891,6 +929,35 @@ pub(crate) mod tests {
                 assert!(!shown.is_empty() && shown.iter().all(|id| !old.elements.contains_key(id)));
                 assert!(matches!(canvas.sent.last(), Some(DiveInputOp::KeyCombo { keys }) if keys == &["shift", "2"]));
             }
+        }
+    }
+
+    /// The letters decide, not how many shapes there are.
+    #[test]
+    fn letters_under_twelve_pixels_are_too_small() {
+        assert_eq!(VIEW.free(), OVER);
+        let wide = |fits: f64| [50.0, 0.0, 50.0 + (VIEW.w - BESIDE) / fits, 10.0];
+        let high = |fits: f64| [0.0, -70.0, 10.0, -70.0 + (VIEW.h - BARS - ABOVE) / fits];
+        for all in [wide, high as fn(f64) -> [f64; 4]] {
+            assert_eq!(VIEW.letters(all(2.0)), 20.0, "never over 100%");
+            assert_eq!(VIEW.letters(all(0.6001)), 12.0);
+            assert!(VIEW.letters(all(0.6001)) >= READS && VIEW.letters(all(0.5999)) < READS);
+            assert_eq!(VIEW.letters(all(0.5999)), 10.0);
+        }
+        // as measured in Chrome with a page of 1281 by 801 and one of 2561 by 1601: 40% and 90% of 2460
+        let page = |w, h| View { x: 0.0, y: 0.0, w, h: h + BARS };
+        assert_eq!((page(1281.0, 801.0).letters([0.0, 0.0, 2460.0, 340.0]), page(2561.0, 1601.0).letters([0.0, 0.0, 2460.0, 340.0])), (8.0, 18.0));
+    }
+
+    #[tokio::test]
+    async fn a_diagram_with_letters_too_small_stays_whole_and_is_said_to_be_so() {
+        for (w, shown) in [(VIEW.w, Shown::InView), (BESIDE + 120.0, Shown::TooSmall)] {
+            let canvas = Arc::new(Mutex::new(Canvas { zoom: 1.0, ..Canvas::default() }));
+            let done = draw(&mut Hand(Arc::clone(&canvas)), &mut Shelf(Arc::clone(&canvas)), View { w, ..VIEW }, &order()).await;
+            assert_eq!(done, Ok(shown));
+            let canvas = canvas.lock().unwrap();
+            assert_eq!(compare(&Drawing::default(), &canvas.now, &order()), Outcome::Done);
+            assert!(canvas.shown.is_some());
         }
     }
 
@@ -1147,7 +1214,7 @@ pub(crate) mod tests {
         serde_json::from_str(body).unwrap_or_else(|_| panic!("{what}: {all}"))
     }
 
-    async fn hands(layout: &str) -> (Real, Lent, (f64, f64)) {
+    async fn hands(layout: &str) -> (Real, Lent, View) {
         let comp = std::path::PathBuf::from(var("DIVE_AREA_COMP"));
         let state = lume_wm::lume_comp::snapshot_at(&comp).await.unwrap();
         let w = state.windows.iter().find(|w| w.focused).expect("a window has the focus");
@@ -1156,8 +1223,8 @@ pub(crate) mod tests {
         ask(&mut line, json!({ "op": "action", "action": { "type": "set_input", "kb_layout": layout } })).await.unwrap();
         let lease = ask(&mut line, json!({ "op": "dive_acquire", "mode": "act", "holder": "d15b" })).await.unwrap()["lease_id"].as_u64().unwrap();
         let borrowed = crate::clipboard::borrow_at(var("DIVE_AREA_SOCKET").into(), var("DIVE_AREA_PHONE").into()).await.unwrap();
-        let over = (f64::from(w.x) + f64::from(w.width) * 2.0 / 3.0, f64::from(w.y) + f64::from(w.height) / 3.0);
-        (Real { line, lease, comp, window: w.id.clone(), ops: Vec::new(), trip: None, looked: 0 }, Lent { borrowed, to }, over)
+        let view = View { x: w.x.into(), y: w.y.into(), w: w.width.into(), h: w.height.into() };
+        (Real { line, lease, comp, window: w.id.clone(), ops: Vec::new(), trip: None, looked: 0 }, Lent { borrowed, to }, view)
     }
 
     fn wanted(placed: &Placed) -> Value {
@@ -1181,9 +1248,9 @@ pub(crate) mod tests {
                 let was = page("scene").await;
                 // the keyboard of the user, and another one
                 let layout = if round % 2 == 1 { "br" } else { "us" };
-                let (mut hands, mut board, over) = hands(layout).await;
+                let (mut hands, mut board, view) = hands(layout).await;
                 let start = tokio::time::Instant::now();
-                let done = draw(&mut hands, &mut board, over, &placed).await;
+                let done = draw(&mut hands, &mut board, view, &placed).await;
                 let took = start.elapsed().as_millis();
                 let back = board.borrowed.give_back().await;
                 let gave = start.elapsed().as_millis();
@@ -1192,7 +1259,7 @@ pub(crate) mod tests {
                 tokio::time::sleep(Duration::from_millis(700)).await;
                 println!("RODADA {}", json!({
                     "case": name, "round": round, "old": old, "ms": took, "ms_back": gave, "sent": sent, "copies": copies, "layout": layout, "back": format!("{back:?}"),
-                    "done": if done == Ok(Shown::InView) { None } else { Some(format!("{done:?}")) }, "wanted": wanted(&placed), "was": was, "scene": page("scene").await,
+                    "done": if matches!(done, Ok(Shown::InView | Shown::TooSmall)) { None } else { Some(format!("{done:?}")) }, "small": done == Ok(Shown::TooSmall), "window": view.w, "wanted": wanted(&placed), "was": was, "scene": page("scene").await,
                 }));
             }
         }
@@ -1209,9 +1276,9 @@ pub(crate) mod tests {
             // the fifth look is before the copy that shows the diagram, and the sixth right before the key
             for (at, trip) in [(0, "nothing"), (6, "field"), (6, "editing"), (5, "deselect"), (5, "theirs"), (6, "other window")] {
                 page("clear").await;
-                let (mut hands, mut board, over) = hands(layout).await;
+                let (mut hands, mut board, view) = hands(layout).await;
                 hands.trip = Some((at, trip.to_string()));
-                let done = draw(&mut hands, &mut board, over, &order()).await;
+                let done = draw(&mut hands, &mut board, view, &order()).await;
                 let shows = hands.pressed(Key::Show);
                 if trip == "other window" {
                     runs("DIVE_AREA_OTHER_END").await;
@@ -1246,11 +1313,11 @@ pub(crate) mod tests {
             for old in [false, true] {
                 for theirs in ["nobody", "before the last look", "without a look"] {
                     page(if old { "old" } else { "clear" }).await;
-                    let (mut hands, mut board, over) = hands("br").await;
+                    let (mut hands, mut board, view) = hands("br").await;
                     let before = look(&mut hands, &board).await.unwrap().expect("the drawing before");
                     board.offer(&paste(&order())).await.unwrap();
                     board.pressing().await.unwrap();
-                    press_at(&mut hands, Some(over), Key::Paste).await.unwrap();
+                    press_at(&mut hands, Some(view.free()), Key::Paste).await.unwrap();
                     let read = board.was_read(patience()).await;
                     let (after, _, _) = settled(&mut hands, &board, &before, &order()).await.unwrap();
                     let ids_in = |scene: &Value| -> Vec<String> {

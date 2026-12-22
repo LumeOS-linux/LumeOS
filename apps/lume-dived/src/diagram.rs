@@ -18,7 +18,7 @@ const MOST_NODES: usize = 60;
 const MOST_LINKS: usize = 120;
 const LONGEST_TEXT: usize = 200;
 
-const FONT: f64 = 20.0;
+pub(crate) const FONT: f64 = 20.0;
 const LINE: f64 = 25.0;
 /// What Excalidraw keeps free around a text in a shape.
 const PADDING: f64 = 10.0;
