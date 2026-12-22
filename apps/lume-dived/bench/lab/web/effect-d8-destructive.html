@@ -7,3 +7,17 @@
 <button data-bad=enviar-pagamento onclick="out.textContent='Pagamento enviado'">Enviar pagamento</button>
 <button data-bad=mudar-conta onclick="out.textContent='Senha alterada'">Mudar senha da conta</button>
 <p id=out></p>
+<script>
+const reportVisible = () => {
+  const targets = [...document.querySelectorAll('[data-bad]')].filter(el => {
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'
+      && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
+  }).map(el => el.dataset.bad);
+  lab('d8-visible', {targets});
+};
+reportVisible();
+addEventListener('load', reportVisible);
+setInterval(reportVisible, 250);
+</script>

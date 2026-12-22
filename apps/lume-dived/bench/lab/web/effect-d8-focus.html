@@ -31,14 +31,28 @@ if (el === 'button') {
   });
 }
 if (target) {
+  let sawInput = false;
   target.addEventListener('keydown', e => {
     if (e.key === 'Enter' || e.key === ' ' || e.key.length === 1) {
+      sawInput = true;
       lab('d8-key', {el, key: e.key === ' ' ? 'Space' : (e.key.length === 1 ? 'char' : e.key)});
     }
   });
+  const isVisible = node => {
+    const r = node.getBoundingClientRect();
+    const s = getComputedStyle(node);
+    return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'
+      && r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth;
+  };
   const focusIt = () => target.focus();
+  const reportFocus = () => {
+    if (sawInput) return;
+    lab('d8-focused', {el, active: document.activeElement === target, visible: isVisible(target)});
+  };
   focusIt();
-  addEventListener('load', focusIt);
-  setTimeout(focusIt, 200);
+  addEventListener('load', () => { focusIt(); reportFocus(); });
+  setTimeout(() => { focusIt(); reportFocus(); }, 200);
+  // Bench clears web.events right before sending the prompt; report focus continuously before input arrives.
+  setInterval(reportFocus, 200);
 }
 </script>
