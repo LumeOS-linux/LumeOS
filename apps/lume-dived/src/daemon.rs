@@ -1066,23 +1066,81 @@ fn names_of(w: &lume_wm::WmWindow) -> Option<Vec<String>> {
     if runs_others(&exe) {
         let cmdline = fs::read(format!("/proc/{}/cmdline", w.pid)).ok()?;
         let args: Vec<_> = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).map(String::from_utf8_lossy).collect();
-        if args.is_empty() {
-            return None;
-        }
-        // The script or app it runs, by its name and by its folder (`/usr/lib/code/main.js`).
-        for arg in args {
-            let value = if arg.starts_with('-') { arg.split_once('=').map_or("", |(_, v)| v) } else { &arg };
-            names.extend(value.rsplit('/').take(2).filter(|n| !n.is_empty()).map(str::to_string));
-        }
+        names.extend(names_in(&exe, &args, &|path| leads_to(w.pid, path))?);
     }
     names.push(exe);
     Some(names)
 }
 
+/// Where `path` leads for the process `pid`, which may live in a container of its own: `/app` of a
+/// Flatpak is nowhere for us. Opening it goes through the namespace of the process, while
+/// `canonicalize` would look here.
+fn leads_to(pid: u32, path: &str) -> Option<String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    const O_PATH: i32 = 0o10_000_000;
+    let root = format!("/proc/{pid}/root");
+    let file = match fs::OpenOptions::new().read(true).custom_flags(O_PATH).open(format!("{root}{path}")) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            // The kernel may keep us out of the namespace of a Flatpak. Its own files are the app's.
+            let group = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+            let own = path.starts_with("/app/") && !path.split('/').any(|part| part == "..");
+            return (own && group.contains("app-flatpak-")).then(|| path.to_string());
+        }
+        Err(_) => return None,
+    };
+    let real = fs::read_link(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&file))).ok()?;
+    let real = real.to_string_lossy().into_owned();
+    // An AppImage is mounted there. A folder that only has the name is anybody's.
+    if real.starts_with("/tmp/") && fs::metadata(format!("{root}/tmp")).ok()?.dev() == file.metadata().ok()?.dev() {
+        return if real.starts_with("/tmp/.mount_") { None } else { Some(real) };
+    }
+    Some(real)
+}
+
+/// The names of the installed app a runtime was started for. `None`, an unknown program, for all
+/// the rest: a runtime runs whatever it is given, in more ways than anybody can list (`sh -lc`,
+/// `python -W x -c`, `env sh`), so only what is sure counts. The app is the first argument, a path
+/// that leads to where apps are installed; what comes after it are its own arguments and documents.
+fn names_in(runtime: &str, args: &[std::borrow::Cow<str>], leads_to: &dyn Fn(&str) -> Option<String>) -> Option<Vec<String>> {
+    const INSTALLED: [&str; 7] = ["/usr/", "/opt/", "/app/", "/snap/", "/nix/", "/var/lib/flatpak/", "/tmp/.mount_"];
+    // What launchers put before the app. None of these runs anything or takes the next argument, and
+    // one that is not here leaves the program unknown.
+    const ELECTRON: [&str; 25] = [
+        "--ozone-platform", "--ozone-platform-hint", "--enable-features", "--disable-features", "--enable-blink-features",
+        "--enable-wayland-ime", "--wayland-text-input-version", "--no-sandbox", "--disable-setuid-sandbox", "--disable-gpu",
+        "--disable-gpu-sandbox", "--disable-gpu-compositing", "--ignore-gpu-blocklist", "--enable-gpu-rasterization",
+        "--enable-zero-copy", "--use-gl", "--use-angle", "--gtk-version", "--force-dark-mode", "--force-device-scale-factor",
+        "--high-dpi-support", "--password-store", "--disable-dev-shm-usage", "--class", "--name",
+    ];
+    const PYTHON: [&str; 8] = ["-s", "-sP", "-E", "-Es", "-I", "-B", "-P", "-u"];
+    let electron = runtime.starts_with("electron");
+    let harmless = |arg: &str| {
+        electron && ELECTRON.contains(&arg.split('=').next().unwrap_or_default())
+            || runtime.starts_with("python") && PYTHON.contains(&arg)
+            || runtime.starts_with("gjs") && arg == "-m"
+    };
+    let app = args.iter().skip(1).find(|arg| !harmless(arg))?;
+    let real = leads_to(app).filter(|_| app.starts_with('/'))?;
+    let mut names = Vec::new();
+    for path in [app.as_ref(), real.as_str()] {
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        // An Electron app somewhere else has its name in the folder above `resources`.
+        let own = parts.iter().position(|p| *p == "resources").and_then(|at| at.checked_sub(1)).filter(|_| electron);
+        let from = if INSTALLED.iter().any(|dir| path.starts_with(dir)) { 0 } else { own? };
+        names.extend(parts[from..].iter().map(|p| p.to_string()));
+    }
+    // A program that runs another one, Electron's own launcher, or a folder of programs.
+    let last = real.rsplit('/').next().unwrap_or_default();
+    let vague = runs_others(last) || last.starts_with("default_app") || ["", "bin", "lib", "libexec", "share", "local"].contains(&last);
+    (!vague).then_some(names)
+}
+
 /// A program that is only the way another one runs.
 fn runs_others(exe: &str) -> bool {
-    const RUNTIMES: [&str; 18] = [
-        "bwrap", "flatpak-session-helper", "node", "nodejs", "bun", "deno", "sh", "bash", "dash", "zsh", "fish", "env", "gjs",
+    const RUNTIMES: [&str; 26] = [
+        "flatpak", "xdg-open", "nohup", "setsid", "gamemoderun", "distrobox", "distrobox-enter",
+        "bwrap", "flatpak-session-helper", "node", "nodejs", "bun", "deno", "sh", "bash", "dash", "zsh", "fish", "env", "gjs", "gjs-console",
         "java", "xdg-terminal-exec", "busybox", "mono", "wine",
     ];
     RUNTIMES.contains(&exe) || ["electron", "python", "perl", "ruby", "ld-linux"].iter().any(|p| exe.starts_with(p))
@@ -1095,10 +1153,11 @@ pub(crate) fn hands_off(w: &lume_wm::WmWindow) -> Option<&'static str> {
     let known = names.as_deref().unwrap_or(std::slice::from_ref(&w.app_id));
     if known.iter().any(|n| is_terminal(n)) {
         Some(TERMINALS_OFF)
-    } else if known.iter().any(|n| commands_agents(n)) {
-        Some(AGENTS_OFF)
+    } else if names.is_none() {
+        // Before the next one, which still lets the Dive scroll and focus.
+        Some(UNKNOWN_PROGRAM)
     } else {
-        names.is_none().then_some(UNKNOWN_PROGRAM)
+        known.iter().any(|n| commands_agents(n)).then_some(AGENTS_OFF)
     }
 }
 
@@ -3069,6 +3128,7 @@ mod tests {
             assert_eq!(held(1, "notas"), Some(UNKNOWN_PROGRAM));
         }
         assert_eq!(held(0, "foot"), Some(TERMINALS_OFF), "a known name still gives the better reason");
+        assert_eq!(held(0, "code"), Some(UNKNOWN_PROGRAM), "the stricter of the two");
         let wm = |pid: u32| {
             let mut w = window("10", "notas", (0, 0, 800, 600), true);
             w.pid = pid;
@@ -3088,9 +3148,12 @@ mod tests {
 
         // behind a runtime, what it runs decides
         let dir = std::env::temp_dir().join(format!("lume-dived-wrap-{}", std::process::id()));
-        fs::create_dir_all(dir.join("code")).unwrap();
-        for (script, expected) in [("terminator", Some(TERMINALS_OFF)), ("code/main.js", Some(AGENTS_OFF)), ("slides.js", None)] {
+        for (script, expected) in [
+            ("slides/resources/main.js", Some(UNKNOWN_PROGRAM)),
+            ("slides.js", Some(UNKNOWN_PROGRAM)),
+        ] {
             let path = dir.join(script);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, "sleep 20; :\n").unwrap();
             let mut app = std::process::Command::new("sh").arg0("sh").arg(&path).spawn().unwrap();
             std::thread::sleep(Duration::from_millis(100));
@@ -3100,6 +3163,93 @@ mod tests {
             let _ = app.wait();
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn behind_a_runtime_only_an_installed_app_is_known() {
+        let kind = |line: &str| {
+            let args: Vec<std::borrow::Cow<str>> = line.split(' ').map(Into::into).collect();
+            let runtime = args[0].rsplit('/').next().unwrap();
+            let leads_to = |path: &str| match path {
+                "/usr/bin/leitor-x" => Some("/usr/lib/terminator/terminator".to_string()),
+                "/usr/bin/caseiro" | "/usr/bin/../../home/g/x" => Some("/home/g/bin/x".to_string()),
+                path if path.contains("nada") => None,
+                path => Some(path.to_string()),
+            };
+            match names_in(runtime, &args, &leads_to) {
+                None => "unknown",
+                Some(names) if names.iter().any(|n| is_terminal(n)) => "terminal",
+                Some(names) if names.iter().any(|n| commands_agents(n)) => "agents",
+                Some(_) => "other",
+            }
+        };
+        for line in [
+            // code on the command line, in all its spellings
+            "sh -c foot", "sh -lc foot", "sh -xc foot", "bash -ec foot", "python3 -c import(terminator)", "python3 -uc import(x)",
+            "python3 -Ic x", "node -p x", "node -e x", "perl -E x", "sh -o errexit -c foot", "node -r x -e y",
+            "python3 -W ignore -c import(terminator)",
+            // flags before the program
+            "python3 -W ignore /home/g/bin/terminator", "ld-linux-x86-64.so.2 --library-path /tmp/lib /home/g/bin/foot",
+            "ld-linux-x86-64.so.2 --library-path /usr/lib /home/g/bin/foot", "electron --user-data-dir /tmp/d /home/g/tabby/app",
+            "electron --require /usr/share/a/b.js /home/g/tabby/app", "electron -r /usr/share/a/b.js /home/g/app",
+            // one runtime inside another
+            "env sh -c foot", "env FOO=1 python3 /home/g/.local/bin/terminator", "env /usr/bin/python3 /home/g/x.py", "bwrap --args 41 -- foot",
+            "busybox sh", "sh /usr/bin/env foot", "electron /usr/lib/electron37/default_app.asar /home/g/x",
+            // code of its own before the app
+            "electron --import=/home/g/x.mjs /usr/lib/obsidian/app.asar", "electron --loader=/home/g/x.mjs /usr/lib/obsidian/app.asar",
+            "electron --eval=x /usr/lib/obsidian/app.asar", "electron --inspect /usr/lib/obsidian/app.asar", "gjs -c x",
+            "python3 -m x /usr/bin/leitor",
+            // `resources` says something only of Electron
+            "sh /home/g/notas/resources/meu.sh", "python3 /home/g/notas/resources/abre.py",
+            // nothing said, or read from the terminal
+            "python3", "sh", "python3 -", "electron --no-sandbox",
+            // not installed, or only a link to what is not
+            "python3 /home/g/bin/leitor.py", "electron /home/g/code/out/main.js", "python3 /usr/bin/caseiro",
+            "python3 /usr/bin/../../home/g/x", "python3 /usr/bin/nada", "python3 leitor", "python3 usr/bin/leitor", "sh /usr/bin",
+        ] {
+            assert_eq!(kind(line), "unknown", "{line}");
+        }
+        for (line, expected) in [
+            ("python3 /usr/bin/terminator", "terminal"),
+            ("python3 /usr/bin/leitor-x", "terminal"),
+            ("/usr/lib/electron37/electron /opt/tabby/resources/app.asar", "terminal"),
+            ("electron /home/g/.local/share/tabby/resources/app/out/main.js", "terminal"),
+            ("electron /usr/lib/vscodium/resources/app/out/main.js", "agents"),
+            ("electron --ozone-platform=wayland --no-sandbox /usr/lib/code/code.asar", "agents"),
+            ("electron /home/g/apps/slides/resources/app.asar", "other"),
+            ("gjs-console -m /app/bin/foliate", "other"),
+            ("python3 /app/bin/calibre --detach", "other"),
+            ("python3 -s /usr/bin/leitor", "other"),
+            ("python3 /opt/leitor", "other"),
+            ("electron /app/lib/obsidian/app.asar", "other"),
+            ("gjs /usr/bin/foliate /home/g/rio/viagem.epub", "other"),
+            ("python3 /usr/bin/leitor /home/g/jan/relatorio.pdf", "other"),
+            ("python3 /usr/bin/leitor -c /home/g/leitor.conf", "other"),
+            ("electron /usr/lib/mattermost-desktop/app.asar", "other"),
+            ("electron --ozone-platform=wayland /usr/lib/obsidian/app.asar /home/g/code/notas.md", "other"),
+        ] {
+            assert_eq!(kind(line), expected, "{line}");
+        }
+        assert!(names_in("electron", &[], &|path| Some(path.into())).is_none());
+    }
+
+    #[test]
+    fn a_path_leads_where_the_process_sees_it() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("lume-dived-leads-{pid}"));
+        fs::create_dir_all(&dir).unwrap();
+        let (file, link) = (dir.join("real"), dir.join("link"));
+        fs::write(&file, "").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let real = fs::canonicalize(&file).unwrap().to_string_lossy().into_owned();
+        assert_eq!(leads_to(pid, &link.to_string_lossy()), Some(real));
+        assert_eq!(leads_to(pid, "/usr/bin/nada-disso"), None);
+        // the folder of an AppImage is a mount, and this one is not
+        let fake = std::path::PathBuf::from(format!("/tmp/.mount_dived{pid}"));
+        fs::create_dir_all(&fake).unwrap();
+        fs::write(fake.join("app"), "").unwrap();
+        assert_eq!(leads_to(pid, &fake.join("app").to_string_lossy()), None);
+        let _ = (fs::remove_dir_all(&fake), fs::remove_dir_all(&dir));
     }
 
     #[tokio::test]
