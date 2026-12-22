@@ -871,6 +871,10 @@ async fn send(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) -> Result<(
 /// The same, to the window `only` or to none.
 async fn send_to(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: Option<&str>) -> Result<(), String> {
     let started = Instant::now();
+    if only.is_some() {
+        // The windows of now, and not of when the last step looked. lume-comp has the last word on it.
+        fresh_wm(shared).await;
+    }
     let outcome = dispatch_to(shared, ops, only).await;
     trace::emit(
         "input.sent",
