@@ -8124,11 +8124,11 @@ pub(crate) mod tests {
         dialog.windows[0].focused = false;
         dialog.windows.push(WmWindow { pid: portal.id(), ..window("3", "portal", PLACE, true) });
         dialog.focused_window = Some("3".into());
-        // it opens with the shortcut
+        // it opens with the click: the quick way uses no shortcuts
         let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-portal-goes-on", std::process::id())).join("lume-comp.sock");
         after_inputs(&sock, 1, dialog);
         let plans = [
-            r#"{"ops":[{"type":"key_combo","keys":["ctrl","o"]},{"type":"type_text","text":"nome"}],"continue_loop":false}"#,
+            r#"{"ops":[{"type":"click","x":200,"y":200},{"type":"type_text","text":"nome"}],"continue_loop":false}"#,
             r#"{"ops":[{"type":"type_text","text":"nome"}],"continue_loop":false}"#,
             r#"{"done":true}"#,
         ];
