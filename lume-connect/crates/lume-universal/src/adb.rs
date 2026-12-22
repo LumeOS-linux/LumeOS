@@ -145,9 +145,12 @@ pub async fn display_size(serial: &str) -> Option<(u32, u32)> {
 }
 
 /// Android's pointer speed setting (`settings get system pointer_speed`,
-/// -7..=7); `None` when unset or unreadable.
+/// -7..=7; 0 when never set or set back); `None` when unreadable.
 pub fn parse_pointer_speed(text: &str) -> Option<i32> {
-    text.trim().parse::<i32>().ok().filter(|v| (-7..=7).contains(v))
+    match text.trim() {
+        "null" => Some(0),
+        t => t.parse::<i32>().ok().filter(|v| (-7..=7).contains(v)),
+    }
 }
 
 pub async fn pointer_speed(serial: &str) -> Option<i32> {
@@ -291,7 +294,8 @@ mod tests {
     fn pointer_speed_is_read_only_when_sane() {
         assert_eq!(parse_pointer_speed("3\n"), Some(3));
         assert_eq!(parse_pointer_speed("-7"), Some(-7));
-        assert_eq!(parse_pointer_speed("null\n"), None);
+        assert_eq!(parse_pointer_speed("null\n"), Some(0));
+        assert_eq!(parse_pointer_speed(""), None);
         assert_eq!(parse_pointer_speed("12"), None);
     }
 }

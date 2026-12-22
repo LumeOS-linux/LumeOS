@@ -60,6 +60,8 @@ const SLAM: i16 = -32767;
 /// Device px from the facing edge beyond which the pointer is away from it
 /// (the next time it reaches the edge is checked again).
 const CHECK_AWAY: f32 = 16.0;
+/// The answer to what is asked on entering comes within this.
+const JUST_IN: Duration = Duration::from_millis(600);
 /// Px moved with a button held before it counts as a drag on the device.
 pub const GRAB_MOVE: f32 = 16.0;
 
@@ -178,6 +180,8 @@ pub struct Controller {
     /// forgotten by Android (and the estimate) before the push goes on.
     hold: Option<Duration>,
     last_report: Option<Duration>,
+    /// When this visit began.
+    entered_at: Duration,
     returned: bool,
     /// Buttons and wheel steps that came before the placement.
     deferred: Vec<Deferred>,
@@ -243,6 +247,7 @@ impl Controller {
             checked: false,
             hold: None,
             last_report: None,
+            entered_at: Duration::ZERO,
             returned: false,
             deferred: Vec::new(),
             carry: None,
@@ -256,6 +261,11 @@ impl Controller {
 
     pub fn size(&self) -> (u32, u32) {
         (self.p.width, self.p.height)
+    }
+
+    #[cfg(test)]
+    pub fn accel(&self) -> AccelParams {
+        self.p.accel
     }
 
     pub fn estimate(&self) -> (f32, f32) {
@@ -311,6 +321,33 @@ impl Controller {
             self.est.resize(width, height);
             return vec![self.put(frac, now)];
         }
+        self.park(frac, now)
+    }
+
+    /// Android's pointer speed changed. Just in, what went out so far was
+    /// placed by the old one: placed again. Later the estimate holds up to
+    /// here, and only what follows goes by the new speed: the pointer must
+    /// not jump under the person who has just set it.
+    pub fn set_accel(&mut self, accel: AccelParams, now: Duration) -> Vec<Out> {
+        if self.p.accel == accel {
+            return Vec::new();
+        }
+        let frac = self.place_frac();
+        self.p.accel = accel;
+        self.est.params = accel;
+        if !self.visiting
+            || self.returned
+            || self.p.exact
+            || self.buttons != 0
+            || now.saturating_sub(self.entered_at) > JUST_IN
+        {
+            return Vec::new();
+        }
+        self.park(frac, now)
+    }
+
+    /// Into the corner, and from there to `frac` along the facing edge.
+    fn park(&mut self, frac: f32, now: Duration) -> Vec<Out> {
         let out = vec![self.slam(now)];
         self.place = Some(frac * (self.est.len_along(self.facing()) - 1.0));
         out
@@ -394,6 +431,7 @@ impl Controller {
             self.cur = i;
         }
         self.entered = link;
+        self.entered_at = now;
         self.returned = false;
         self.clear_push();
         self.checked = false;
@@ -930,6 +968,101 @@ mod tests {
         c.connected(ms(0));
         entered(&mut c, f32::NAN, 100);
         assert_eq!(c.estimate(), (0.0, 800.0));
+    }
+
+    /// A device at `speed`, where the reports really take the pointer.
+    struct Device(Estimator);
+
+    impl Device {
+        fn new(speed: i32) -> Self {
+            Self(Estimator::new(at_speed(speed), 2560, 1600))
+        }
+
+        /// Whether the pointer was given back among `out`.
+        fn takes(&mut self, out: &[Out], t: u64) -> bool {
+            for m in mice(out) {
+                self.0.apply(ms(t), m.dx as i32, m.dy as i32);
+            }
+            out.iter().any(is_return)
+        }
+    }
+
+    fn at_speed(speed: i32) -> AccelParams {
+        AccelParams { scale: (speed as f32 / 4.0).exp2(), ..AccelParams::default() }
+    }
+
+    /// `raw` px sideways at 4 px every 6 ms; whether the pointer was given back.
+    fn walk(c: &mut Controller, d: &mut Device, t: &mut u64, raw: i32) -> bool {
+        let mut back = false;
+        for _ in 0..raw.abs() / 4 {
+            back |= d.takes(&c.motion(4.0 * raw.signum() as f32, 0.0, ms(*t)), *t);
+            *t += 6;
+        }
+        *t += 100;
+        back |= d.takes(&c.tick(ms(*t)), *t);
+        *t += 100;
+        back
+    }
+
+    #[test]
+    fn a_pointer_speed_changed_during_the_visit_does_not_give_the_pointer_back_from_mid_screen() {
+        // Not told, it does: this is the fault.
+        for told in [false, true] {
+            let mut c = tablet_right_of_desktop();
+            let mut d = Device::new(0);
+            d.takes(&c.connected(ms(0)), 0);
+            d.takes(&c.enter(1, 0.5, ms(100)), 100);
+            d.takes(&c.tick(ms(155)), 155);
+            let mut t = 1000;
+            assert!(!walk(&mut c, &mut d, &mut t, 400));
+            // The person sets the slowest speed over there.
+            d.0.params = at_speed(-7);
+            if told {
+                assert!(c.set_accel(at_speed(-7), ms(t)).is_empty(), "the pointer does not jump");
+            }
+            assert!(!walk(&mut c, &mut d, &mut t, 6400));
+            let x = d.0.x;
+            assert!((1900.0..2560.0).contains(&x), "{x}");
+            let back = walk(&mut c, &mut d, &mut t, -3600);
+            assert_eq!(back, !told);
+            if told {
+                assert!(d.0.x > 700.0, "still mid-screen: {}", d.0.x);
+                assert!((c.estimate().0 - d.0.x).abs() < 4.0, "{:?} {}", c.estimate(), d.0.x);
+                // Really against the edge it goes back.
+                assert!(walk(&mut c, &mut d, &mut t, -6400));
+            }
+        }
+    }
+
+    #[test]
+    fn a_pointer_speed_learnt_just_after_entering_places_the_pointer_again() {
+        for answer in [20, 120] {
+            let mut c = tablet_right_of_desktop();
+            let mut d = Device::new(-7);
+            d.takes(&c.connected(ms(0)), 0);
+            d.takes(&c.enter(1, 0.5, ms(1000)), 1000);
+            if answer > 55 {
+                d.takes(&c.tick(ms(1055)), 1055);
+                assert!(d.0.y < 300.0, "placed by the wrong speed: {}", d.0.y);
+            }
+            let t = 1000 + answer;
+            d.takes(&c.set_accel(at_speed(-7), ms(t)), t);
+            d.takes(&c.tick(ms(t + 55)), t + 55);
+            assert!((d.0.y - 800.0).abs() < 2.0, "{answer}: {}", d.0.y);
+            assert!((c.estimate().1 - d.0.y).abs() < 1.0);
+            assert!(c.set_accel(at_speed(-7), ms(t + 60)).is_empty(), "the same again changes nothing");
+        }
+    }
+
+    #[test]
+    fn a_pointer_speed_learnt_with_a_button_held_moves_nothing() {
+        let mut c = tablet_right_of_desktop();
+        c.connected(ms(0));
+        entered(&mut c, 0.5, 100);
+        c.button(0x110, true, ms(200));
+        assert!(c.set_accel(at_speed(3), ms(210)).is_empty());
+        assert_eq!(c.estimate(), (0.0, 800.0));
+        assert_eq!(c.deadline(), None);
     }
 
     #[test]
