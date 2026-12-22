@@ -14,9 +14,37 @@ fn screen(elements: Vec<Element>) -> Scene {
     screen
 }
 
-/// `None`: lume-comp does not tell.
+/// Two windows as lume-comp tells them, with the menu of one that has the keyboard: no window has it then (measured by
+/// F88 with menus and lists of GTK 3, GTK 4 and Qt). `None`: lume-comp does not tell of menus.
 fn with_popup(of: Option<Option<&str>>) -> WmState {
-    WmState { popup_window: of.map(|of| of.map(String::from)), ..alone("1", "firefox", PLACE) }
+    let mut now = alone("1", "firefox", PLACE);
+    now.windows.push(window("2", "gimp", (800, 0, 400, 600), false));
+    if of.flatten().is_some() {
+        no_keyboard(&mut now);
+    }
+    WmState { popup_window: of.map(|of| of.map(String::from)), ..now }
+}
+
+fn no_keyboard(now: &mut WmState) {
+    now.focused_window = None;
+    now.windows[0].focused = false;
+}
+
+/// The menu is gone, and its window does not have the keyboard back yet.
+fn between() -> WmState {
+    let mut now = with_popup(Some(None));
+    no_keyboard(&mut now);
+    now
+}
+
+/// The window behind a menu has a point all the same.
+fn pin(ops: &[DiveInputOp]) -> Pinned {
+    Pinned { in_front: first_point(ops).is_none(), ..Pinned::anywhere("1") }
+}
+
+/// An endless wait fails with its reason, and not by the time of the whole run.
+async fn soon<T>(what: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(MENU_GONE_WITHIN * 5, what).await.expect("nobody waits longer for a menu than MENU_GONE_WITHIN")
 }
 
 fn press(keys: &[&str]) -> Vec<DiveInputOp> {
@@ -36,16 +64,17 @@ async fn a_menu_that_the_app_does_not_list_gets_nothing_once_the_rule_is_on() {
     let hover = || vec![DiveInputOp::PointerMoveAbs { x: 100.0, y: 100.0 }];
     let bare = || screen(vec![element("Salvar", 20.0, 80.0, false)]);
     let menu = || screen(vec![element("Salvar", 20.0, 80.0, false), entry("Reload", 24.0, 88.0)]);
-    // what is sent, whose menu has the keyboard, what the app lists, and what goes into a menu
+    // what is sent, whose menu has the keyboard, what the app lists, and what goes into a menu. A key or a text stays in
+    // with the rule or without it: no window has the keyboard.
     let cases = [
         ("click", click(), Some("1"), bare(), Some("click")),
-        ("key", press(&["Down"]), Some("1"), bare(), Some("key")),
-        ("escape-and-more", press(&["ctrl", "Escape"]), Some("1"), bare(), Some("key")),
-        ("text", text(), Some("1"), bare(), Some("text")),
+        ("key", press(&["Down"]), Some("1"), bare(), None),
+        ("escape-and-more", press(&["ctrl", "Escape"]), Some("1"), bare(), None),
+        ("text", text(), Some("1"), bare(), None),
         ("escape", press(&["Escape"]), Some("1"), bare(), None),
         ("hover", hover(), Some("1"), bare(), None),
         ("listed", click(), Some("1"), menu(), Some("click")),
-        ("listed-text", text(), Some("1"), menu(), Some("text")),
+        ("listed-text", text(), Some("1"), menu(), None),
         ("no-popup", click(), None, bare(), None),
         ("of-another", click(), Some("2"), bare(), None),
         ("untold", click(), Some("untold"), bare(), None),
@@ -57,10 +86,11 @@ async fn a_menu_that_the_app_does_not_list_gets_nothing_once_the_rule_is_on() {
             let shared = acting(&sock);
             shared.lock().await.popup_rule = on;
             describe_screen(Some(screen.clone()));
-            let refused = on && says.is_some() && !screen.menu_open();
+            let nowhere = of.is_some_and(|of| of != "untold") && first_point(ops).is_none() && !crate::brake::escapes(ops);
+            let refused = nowhere || on && says.is_some() && !screen.menu_open();
             (MENUS_TOLD.take(), MENUS_ASKED.take());
-            let sent = dispatch_to(&shared, ops, &Pinned::anywhere("1")).await;
-            assert_eq!(sent, if refused { Err(MENU_OPEN.to_string()) } else { Ok("lume-comp") }, "{name}");
+            let sent = dispatch_to(&shared, ops, &pin(ops)).await;
+            assert_eq!(sent, if refused { Err(if nowhere { FRONT_CHANGED } else { MENU_OPEN }.to_string()) } else { Ok("lume-comp") }, "{name}");
             assert_eq!(inputs(&seen), usize::from(!refused), "{name}");
             assert_eq!(shared.lock().await.front.acted.is_none(), refused, "{name}: what is turned down is no act");
             let menu = (*of != Some("untold")).then_some(of.is_some());
@@ -74,7 +104,7 @@ async fn a_menu_that_the_app_does_not_list_gets_nothing_once_the_rule_is_on() {
         let (sock, seen) = fake_comp_showing(&format!("hidden-mute-{on}"), "ok", vec![Some(with_popup(Some(Some("1"))))]);
         let shared = acting(&sock);
         shared.lock().await.popup_rule = on;
-        assert_eq!(dispatch_to(&shared, &click(), &Pinned::anywhere("1")).await.is_ok(), !on);
+        assert_eq!(dispatch_to(&shared, &click(), &pin(&click())).await.is_ok(), !on);
         assert_eq!((inputs(&seen), MENUS_ASKED.take()), (usize::from(!on), usize::from(on)));
     }
 }
@@ -90,7 +120,7 @@ async fn whose_menu_it_is_comes_from_the_snapshot_before_the_input_and_not_from_
             st.popup_rule = true;
             hear(&mut st, DiveStreamEvent::State(with_popup(Some(heard))));
         }
-        assert_eq!(dispatch_to(&shared, &click, &Pinned::anywhere("1")).await.is_ok(), now.is_none(), "{name}");
+        assert_eq!(dispatch_to(&shared, &click, &pin(&click)).await.is_ok(), now.is_none(), "{name}");
         assert_eq!((inputs(&seen), snapshots(&seen)), (usize::from(now.is_none()), 1), "{name}");
     }
 }
@@ -125,7 +155,11 @@ async fn what_comes_after_an_escape_waits_until_the_menu_is_gone() {
         // nobody waits for nothing
         ("no-menu", vec![none()], vec![escape(), a_click()], vec![true, true], 2),
         ("untold", vec![Some(with_popup(None))], vec![escape(), a_click()], vec![true, true], 2),
-        ("no-escape", vec![open()], vec![press(&["Down"]), a_click()], vec![true, true], 2),
+        ("no-escape", vec![open()], vec![vec![DiveInputOp::PointerMoveAbs { x: 9.0, y: 9.0 }], a_click()], vec![true, true], 2),
+        // the menu that opens after an Escape that found none is not one that it did not close
+        ("opened-later", vec![none(), open()], vec![escape(), a_click()], vec![true, true], 2),
+        // the text has nowhere to go until the window has the keyboard back
+        ("between", vec![open(), open(), Some(between()), none()], vec![escape(), vec![DiveInputOp::TypeText { text: "oi".into() }]], vec![true, true], 4),
         ("escape-again", vec![open()], vec![escape(), escape()], vec![true, true], 2),
         // once it is gone, the menu that a click opens is another one
         ("another-menu", vec![open(), none(), open()], vec![escape(), a_click(), a_click()], vec![true, true, true], 3),
@@ -134,7 +168,7 @@ async fn what_comes_after_an_escape_waits_until_the_menu_is_gone() {
         let shared = acting(&sock);
         let mut ended = Vec::new();
         for step in &steps {
-            ended.push(dispatch_to(&shared, step, &Pinned::anywhere("1")).await.is_ok());
+            ended.push(soon(dispatch_to(&shared, step, &pin(step))).await.is_ok());
         }
         assert_eq!((ended, snapshots(&seen)), (ends, asked), "{name}");
         assert_eq!(inputs(&seen), steps.len(), "{name}");
@@ -145,10 +179,10 @@ async fn what_comes_after_an_escape_waits_until_the_menu_is_gone() {
 async fn until_a_menu_that_an_escape_did_not_close_is_gone_only_another_escape_goes_out() {
     let (sock, seen) = fake_comp_showing("escape-stays", "ok", vec![Some(with_popup(Some(Some("1"))))]);
     let shared = acting(&sock);
-    let window = Pinned::anywhere("1");
-    dispatch_to(&shared, &press(&["Escape"]), &window).await.unwrap();
+    let window = pin(&a_click());
+    dispatch_to(&shared, &press(&["Escape"]), &Pinned::anywhere("1")).await.unwrap();
     let began = Instant::now();
-    assert_eq!(dispatch_to(&shared, &a_click(), &window).await, Err(MENU_STAYED.into()));
+    assert_eq!(soon(dispatch_to(&shared, &a_click(), &window)).await, Err(MENU_STAYED.into()));
     assert!((MENU_GONE_WITHIN..MENU_GONE_WITHIN * 5).contains(&began.elapsed()), "{:?}", began.elapsed());
     assert!(MENU_GONE_WITHIN <= Duration::from_millis(500), "the user waits for it");
     // the second one would be taken by the menu as well: it does not go out either, and nobody waits again
@@ -161,7 +195,7 @@ async fn until_a_menu_that_an_escape_did_not_close_is_gone_only_another_escape_g
     assert_eq!(proof::fate_of_failure(MENU_STAYED, false), Fate::Nothing, "the model looks again");
     assert!(in_plain_words(MENU_STAYED).contains("menu continua aberto"));
     // another Escape goes out, and this one closes it
-    dispatch_to(&shared, &press(&["Escape"]), &window).await.unwrap();
+    dispatch_to(&shared, &press(&["Escape"]), &Pinned::anywhere("1")).await.unwrap();
     after_inputs(&sock, 2, with_popup(Some(None)));
     dispatch_to(&shared, &a_click(), &window).await.unwrap();
     assert_eq!(inputs(&seen), 3);
@@ -173,9 +207,9 @@ async fn a_menu_that_stayed_holds_nothing_back_once_it_is_gone() {
     for (name, then) in [("gone", Some(None)), ("untold", None)] {
         let (sock, seen) = fake_comp_showing(&format!("escape-then-{name}"), "ok", vec![Some(with_popup(Some(Some("1"))))]);
         let shared = acting(&sock);
-        let window = Pinned::anywhere("1");
-        dispatch_to(&shared, &press(&["Escape"]), &window).await.unwrap();
-        assert_eq!(dispatch_to(&shared, &a_click(), &window).await, Err(MENU_STAYED.into()), "{name}");
+        let window = pin(&a_click());
+        dispatch_to(&shared, &press(&["Escape"]), &Pinned::anywhere("1")).await.unwrap();
+        assert_eq!(soon(dispatch_to(&shared, &a_click(), &window)).await, Err(MENU_STAYED.into()), "{name}");
         after_inputs(&sock, 1, with_popup(then));
         assert!(dispatch_to(&shared, &a_click(), &window).await.is_ok(), "{name}");
         assert_eq!(inputs(&seen), 2, "{name}");
@@ -190,7 +224,7 @@ async fn a_stop_does_not_wait_for_a_menu_to_close() {
     let epoch = task_gen(&shared).await;
     let click = tokio::spawn({
         let shared = Arc::clone(&shared);
-        in_task(epoch, async move { dispatch_to(&shared, &a_click(), &Pinned::anywhere("1")).await })
+        in_task(epoch, async move { dispatch_to(&shared, &a_click(), &pin(&a_click())).await })
     });
     tokio::time::sleep(Duration::from_millis(60)).await;
     shared.lock().await.halt_motion();
@@ -210,12 +244,24 @@ fn gestures() -> [(&'static str, Value); 6] {
     ]
 }
 
+fn act(steps: Vec<Value>) -> ClientRequest {
+    ClientRequest::McpSteps { steps, reason: None, coord_space: Some("capture".into()) }
+}
+
+/// The Dive looks and opens the menu of the window: `sock` shows it from the first input on.
+async fn opens_a_menu(sock: &Path) -> Arc<Mutex<SharedState>> {
+    after_inputs(sock, 1, with_popup(Some(Some("1"))));
+    let shared = acting(sock);
+    a_picture();
+    assert!(dispatch_request(a_look(), &shared).await.ok);
+    let opened = dispatch_request(act(vec![json!({ "type": "click", "x": 200, "y": 200, "button": "right" })]), &shared).await;
+    assert!(opened.ok, "{:?}", opened.error);
+    shared
+}
+
 /// Asks for an Escape and `then`, in one act or in two, and gives back how the last one ended.
 async fn escape_and(shared: &Arc<Mutex<SharedState>>, then: &Value, in_one: bool) -> DaemonReply {
-    let act = |steps: Vec<Value>| ClientRequest::McpSteps { steps, reason: None, coord_space: Some("capture".into()) };
     let escape = json!({ "type": "key", "key": "Escape" });
-    a_picture();
-    assert!(dispatch_request(a_look(), shared).await.ok);
     if in_one {
         return dispatch_request(act(vec![escape, then.clone()]), shared).await;
     }
@@ -229,18 +275,16 @@ async fn escape_and(shared: &Arc<Mutex<SharedState>>, then: &Value, in_one: bool
 async fn a_menu_of_another_window_holds_back_what_comes_after_an_escape() {
     for (gesture, step) in gestures() {
         for in_one in [true, false] {
-            for from in [Some(None), Some(Some("1"))] {
-                let name = format!("escape-another-{gesture}-{in_one}-{}", from.flatten().is_some());
-                let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(with_popup(from))]);
-                after_inputs(&sock, 1, with_popup(Some(Some("2"))));
-                let shared = acting(&sock);
-                let reply = escape_and(&shared, &step, in_one).await;
-                assert!(!reply.ok && reply.error.as_ref().is_some_and(|why| why.contains(MENU_OF_ANOTHER)), "{name}: {:?}", reply.error);
-                assert_eq!(batches(&seen).len(), 1, "{name}: only the Escape");
-                // and once the user is done with it, the Dive goes on
-                after_inputs(&sock, 1, with_popup(Some(None)));
-                assert!(dispatch_to(&shared, &a_click(), &Pinned::anywhere("1")).await.is_ok(), "{name}");
-            }
+            let name = format!("escape-another-{gesture}-{in_one}");
+            let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(with_popup(Some(None)))]);
+            let shared = opens_a_menu(&sock).await;
+            after_inputs(&sock, 2, with_popup(Some(Some("2"))));
+            let reply = escape_and(&shared, &step, in_one).await;
+            assert!(!reply.ok && reply.error.as_ref().is_some_and(|why| why.contains(MENU_OF_ANOTHER)), "{name}: {:?}", reply.error);
+            assert_eq!(batches(&seen).len(), 2, "{name}: only the Escape");
+            // and once the user is done with it, the Dive goes on
+            after_inputs(&sock, 2, with_popup(Some(None)));
+            assert!(dispatch_to(&shared, &a_click(), &Pinned::anywhere("1")).await.is_ok(), "{name}");
         }
     }
     assert_eq!(proof::fate_of_failure(MENU_OF_ANOTHER, false), Fate::Refused, "nobody tries again over the menu of the user");
@@ -256,21 +300,21 @@ async fn whatever_is_asked_after_an_escape_goes_out_by_itself_once_the_menu_is_g
     for (gesture, step) in gestures() {
         for in_one in [true, false] {
             let name = format!("escape-then-{gesture}-{in_one}");
-            let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(with_popup(Some(Some("1"))))]);
-            let shared = acting(&sock);
+            let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(with_popup(Some(None)))]);
+            let shared = opens_a_menu(&sock).await;
             let closes = async {
-                until_sent(&seen, 1).await;
+                until_sent(&seen, 2).await;
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 let before = batches(&seen);
-                after_inputs(&sock, 1, with_popup(Some(None)));
+                after_inputs(&sock, 2, with_popup(Some(None)));
                 before
             };
             let (reply, before) = tokio::join!(escape_and(&shared, &step, in_one), closes);
-            assert_eq!(before.len(), 1, "{name}: the menu is there, and {before:?} went out");
+            assert_eq!(before.len(), 2, "{name}: the menu is there, and {before:?} went out");
             assert!(reply.ok, "{name}: {:?}", reply.error);
             let all = batches(&seen);
-            assert!(all.len() > 1 && all[0].contains("Escape"), "{name}: {all:?}");
-            assert!(!all[1..].iter().any(|ops| ops.contains("Escape")), "{name}: {all:?}");
+            assert!(all.len() > 2 && all[1].contains("Escape"), "{name}: {all:?}");
+            assert!(!all[2..].iter().any(|ops| ops.contains("Escape")), "{name}: {all:?}");
         }
     }
 }
@@ -280,10 +324,11 @@ async fn nothing_that_is_asked_after_an_escape_goes_out_or_is_said_to_be_done_wh
     for (gesture, step) in gestures() {
         for in_one in [true, false] {
             let name = format!("escape-stays-{gesture}-{in_one}");
-            let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(with_popup(Some(Some("1"))))]);
-            let reply = escape_and(&acting(&sock), &step, in_one).await;
+            let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(with_popup(Some(None)))]);
+            let shared = opens_a_menu(&sock).await;
+            let reply = escape_and(&shared, &step, in_one).await;
             assert!(!reply.ok && reply.error.as_ref().is_some_and(|why| why.contains(MENU_STAYED)), "{name}: {:?}", reply.error);
-            assert_eq!(batches(&seen).len(), 1, "{name}: only the Escape");
+            assert_eq!(batches(&seen).len(), 2, "{name}: only the Escape");
         }
     }
 }
@@ -296,4 +341,103 @@ async fn an_escape_never_shares_a_batch() {
         assert_eq!(dispatch_to(&shared, &ops, &Pinned::anywhere("1")).await, Err(ESCAPE_ALONE.into()), "{ops:?}");
     }
     assert_eq!(inputs(&seen), 0);
+}
+
+fn key(key: &str) -> Value {
+    json!({ "type": "key", "key": key })
+}
+
+/// R-INSTALA, A2: no window has the keyboard while a menu of GTK or Qt is open, and the Escape that closes it stayed in.
+#[tokio::test]
+async fn an_escape_goes_to_the_menu_that_has_the_keyboard_and_nothing_else_does() {
+    for (name, then, steps, why, goes_out) in [
+        ("escape", Some(Some("1")), vec![key("Escape")], None, 1),
+        ("down", Some(Some("1")), vec![key("Down")], Some(MENU_OPEN), 0),
+        ("text", Some(Some("1")), vec![json!({ "type": "type", "text": "oi" })], Some(MENU_OPEN), 0),
+        ("down-escape", Some(Some("1")), vec![key("Down"), key("Escape")], Some(MENU_OPEN), 0),
+        ("shift-escape", Some(Some("1")), vec![json!({ "type": "key_combo", "keys": ["shift", "Escape"] })], Some(MENU_OPEN), 0),
+        // it may be the user's
+        ("another", Some(Some("2")), vec![key("Escape")], Some(MENU_OF_ANOTHER), 0),
+        ("another-down", Some(Some("2")), vec![key("Down")], Some(MENU_OF_ANOTHER), 0),
+        ("gone", Some(Some("9")), vec![key("Escape")], Some(LOOK_AGAIN), 0),
+    ] {
+        let (sock, seen) = fake_comp_showing(&format!("menu-key-{name}"), "ok", vec![Some(with_popup(Some(None)))]);
+        let shared = opens_a_menu(&sock).await;
+        after_inputs(&sock, 1, with_popup(then));
+        let reply = dispatch_request(act(steps), &shared).await;
+        assert_eq!((reply.ok, reply.error.as_deref()), (why.is_none(), why), "{name}");
+        assert_eq!(batches(&seen).len(), 1 + goes_out, "{name}");
+        assert!(sent(&seen).iter().all(|r| r["target_window_id"] == "1"), "{name}: {:?}", sent(&seen));
+    }
+    // a lume-comp that does not tell: as it was
+    let (sock, seen) = fake_comp_showing("menu-key-untold", "ok", vec![Some(with_popup(Some(None)))]);
+    let shared = opens_a_menu(&sock).await;
+    after_inputs(&sock, 1, WmState { popup_window: None, ..between() });
+    let reply = dispatch_request(act(vec![key("Escape")]), &shared).await;
+    assert_eq!((reply.error.as_deref(), batches(&seen).len()), (Some(LOOK_AGAIN), 1));
+}
+
+#[tokio::test]
+async fn an_escape_goes_to_a_menu_that_the_step_before_it_opened_or_that_was_there_from_the_beginning() {
+    let (sock, seen) = fake_comp_showing("menu-key-same", "ok", vec![Some(with_popup(Some(None)))]);
+    let shared = acting(&sock);
+    after_inputs(&sock, 1, with_popup(Some(Some("1"))));
+    a_picture();
+    assert!(dispatch_request(a_look(), &shared).await.ok);
+    let right = json!({ "type": "click", "x": 200, "y": 200, "button": "right" });
+    let reply = dispatch_request(act(vec![right, key("Escape")]), &shared).await;
+    assert!(reply.ok && batches(&seen).len() == 2, "{:?}", reply.error);
+    // the user asks for it with the menu open
+    let (sock, seen) = fake_comp_showing("menu-key-first", "ok", vec![Some(with_popup(Some(Some("1"))))]);
+    let shared = acting(&sock);
+    shared.lock().await.config.claude_bin = Some(FakeCli::mute("menu-key-first").bin);
+    turn_that_waits(&shared).await;
+    let epoch = shared.lock().await.turn_gen;
+    let reply = in_task(epoch, dispatch_request(act(vec![key("Escape")]), &shared)).await;
+    assert!(reply.ok && batches(&seen).len() == 1, "{:?}", reply.error);
+}
+
+/// What is left alone is left alone with a menu open too.
+#[test]
+fn an_escape_goes_to_no_menu_of_a_window_that_the_dive_leaves_alone() {
+    let escape = press(&["Escape"]);
+    for (app, goes) in [("firefox", true), ("org.keepassxc.KeePassXC", false), ("kitty", false)] {
+        let mut now = with_popup(Some(Some("1")));
+        now.windows[0].app_id = app.into();
+        assert_eq!(input_target(&now, &DiveConfig::default(), &escape).is_ok(), goes, "{app}");
+        assert_eq!(input_target(&now, &DiveConfig::default(), &press(&["Down"])), Err(NO_FRONT.into()), "{app}");
+    }
+}
+
+/// The one after the last try finds the menu of GTK or Qt as well, whose app lists nothing.
+#[tokio::test]
+async fn one_escape_goes_out_after_the_last_try_to_a_menu_that_nobody_lists() {
+    let (sock, seen) = fake_comp_showing("menu-key-last", "ok", vec![Some(with_popup(Some(None)))]);
+    let shared = opens_a_menu(&sock).await;
+    for _ in 0..3 {
+        shared.lock().await.guard(crate::actions::Actor::Agent).fails();
+    }
+    let stopped = |reply: &DaemonReply| reply.error.as_deref().is_some_and(|why| why.starts_with("stopped: 3 attempts in a row failed"));
+    let down = dispatch_request(act(vec![key("Down")]), &shared).await;
+    assert!(stopped(&down), "{:?}", down.error);
+    let escape = dispatch_request(act(vec![key("Escape")]), &shared).await;
+    assert!(escape.ok && batches(&seen).len() == 2, "{:?}", escape.error);
+    let again = dispatch_request(act(vec![key("Escape")]), &shared).await;
+    assert!(stopped(&again) && batches(&seen).len() == 2, "{:?}", again.error);
+}
+
+/// R-INSTALA, B1: the last Escape of a request says nothing of the menu that the user opens before the next one.
+#[tokio::test]
+async fn what_an_escape_left_behind_ends_with_its_request() {
+    let (sock, seen) = fake_comp_showing("escape-request", "ok", vec![Some(with_popup(Some(Some("1"))))]);
+    let shared = acting(&sock);
+    shared.lock().await.config.claude_bin = Some(FakeCli::mute("escape-request").bin);
+    dispatch_to(&shared, &press(&["Escape"]), &Pinned::anywhere("1")).await.unwrap();
+    assert_eq!(soon(dispatch_to(&shared, &a_click(), &pin(&a_click()))).await, Err(MENU_STAYED.into()));
+    turn_that_waits(&shared).await;
+    let epoch = shared.lock().await.turn_gen;
+    let began = Instant::now();
+    assert!(in_task(epoch, dispatch_to(&shared, &a_click(), &pin(&a_click()))).await.is_ok());
+    assert!(began.elapsed() < MENU_GONE_WITHIN, "nobody waits: {:?}", began.elapsed());
+    assert_eq!(inputs(&seen), 2);
 }

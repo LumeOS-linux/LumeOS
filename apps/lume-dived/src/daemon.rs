@@ -148,7 +148,7 @@ pub(crate) struct SharedState {
     pub(crate) tts_cancel: Option<watch::Sender<bool>>,
     /// [`VOICE_READY`]; only a test changes it.
     voice_ready: bool,
-    /// The last input was an Escape alone, and a menu may still be there.
+    /// The last input was an Escape for an open menu, which may still be there.
     pub(crate) escaped: crate::brake::Escaped,
     /// [`crate::brake::POPUP_RULE`]; only a test changes it.
     pub(crate) popup_rule: bool,
@@ -218,6 +218,9 @@ pub(crate) struct SharedState {
     /// The window in front when the model last saw the screen, or the one it brought there itself: a key or a text
     /// that names no place is for it.
     pub(crate) looked: Option<String>,
+    /// The last window that was in `looked`, kept while a menu of it has the keyboard and no window is in front:
+    /// Escape closes the menu of that one, and of no other.
+    pub(crate) looked_under: Option<String>,
     lease_before_turn: u64,
     /// When a menu that is open was opened by a step: a picture of before does not show it.
     pub(crate) menu_came: Option<Instant>,
@@ -321,6 +324,7 @@ impl SharedState {
             newest_lease: 0,
             windows_news: 0,
             looked: None,
+            looked_under: None,
             lease_before_turn: 0,
             comp_turn: None,
             menu_came: None,
@@ -457,7 +461,7 @@ impl SharedState {
         self.mark_outside();
         // Nobody listens to lume-comp now: what acts waits for its next word.
         self.deaf = true;
-        (self.looked, self.last_look) = (None, None);
+        (self.looked, self.looked_under, self.last_look) = (None, None, None);
         self.status.phase = DivePhase::Idle;
         self.clear_overlays();
         if let Some(voice) = self.voice_stop.take() {
@@ -546,6 +550,25 @@ impl SharedState {
     pub(crate) fn looks_first(&self) -> bool {
         let front = in_front(&self.wm_state).map(|w| &w.id);
         front.is_some() && front == self.front.uncovered.as_ref() && front != self.looked.as_ref()
+    }
+
+    /// The model saw the screen with this window in front. Empty or none: no window was.
+    pub(crate) fn looks_at(&mut self, id: Option<String>) {
+        let id = id.filter(|id| !id.is_empty());
+        // The first thing it sees may be a window under its menu.
+        let first = || self.looked_under.clone().or_else(|| crate::brake::menu_owner(&self.wm_state).map(|w| w.id.clone()));
+        self.looked_under = id.clone().or_else(first);
+        self.looked = id;
+    }
+
+    /// The window that the model has seen, when a menu of it has the keyboard: an Escape is for that menu.
+    pub(crate) fn menu_seen(&self) -> Option<&lume_wm::WmWindow> {
+        crate::brake::menu_owner(&self.wm_state).filter(|w| self.last_seen() == Some(w.id.as_str()))
+    }
+
+    /// The last window that the model has seen, whatever is over it.
+    pub(crate) fn last_seen(&self) -> Option<&str> {
+        self.looked.as_deref().or(self.looked_under.as_deref())
     }
 
     /// How long until it is known whether the user went to the window in front. `None`: nothing is in doubt.
@@ -828,25 +851,17 @@ fn comes_up_shut(mark: &Path) -> bool {
 
 /// Starts the resident `lume-dived` daemon.
 pub async fn run_daemon() -> io::Result<()> {
-    // Before anyone can ask the Dive for anything.
-    let (config, off_notice) = come_up(&session::settings_file());
     let sock_path = session::daemon_socket();
     let listener = bind_socket(&sock_path)?;
     log::info!("lume-dived listening on {}", sock_path.display());
     trace::init();
 
-    let (events_tx, _) = broadcast::channel::<DaemonEvent>(256);
-    let mut state = SharedState::new(config, events_tx);
-    state.status.off_notice = off_notice;
-    state.status.outside_shut = state.outside_may_act && comes_up_shut(&state.esc_mark);
-    crate::peer::know_the_hud();
-    let shared = Arc::new(Mutex::new(state));
-
-    // The HUD connects at once; what needs the windows waits for them (`awake`).
-    wake_soon(&shared).await;
-
-    // Background task: live lume-comp event stream (WmState + DiveLease + hardware DiveAborted).
-    spawn_compositor_watcher(Arc::clone(&shared), session::comp().socket_path().to_path_buf());
+    // Whoever connects meanwhile is answered in the loop below, once all of this is done.
+    let shared = start_from(&session::settings_file(), |state| {
+        state.status.outside_shut = state.outside_may_act && comes_up_shut(&state.esc_mark);
+        crate::peer::know_the_hud();
+    })
+    .await;
 
     // Background task: expire timed overlay items every 250ms.
     spawn_overlay_sweeper(Arc::clone(&shared));
@@ -864,6 +879,23 @@ pub async fn run_daemon() -> io::Result<()> {
             }
         });
     }
+}
+
+/// From the settings to a Dive that hears lume-comp. `with` finishes the state before anything goes by it.
+async fn start_from(settings: &Path, with: impl FnOnce(&mut SharedState)) -> Arc<Mutex<SharedState>> {
+    let (config, off_notice) = come_up(settings);
+    let mut state = SharedState::new(config, broadcast::channel::<DaemonEvent>(256).0);
+    state.status.off_notice = off_notice;
+    with(&mut state);
+    let socket = state.comp.socket_path().to_path_buf();
+    let shared = Arc::new(Mutex::new(state));
+
+    // The HUD connects at once; what needs the windows waits for them (`awake`).
+    wake_soon(&shared).await;
+
+    // Background task: live lume-comp event stream (WmState + DiveLease + hardware DiveAborted).
+    spawn_compositor_watcher(Arc::clone(&shared), socket);
+    shared
 }
 
 /// Reads the screen for the first time and warms the models up, if the Dive is on: when the daemon
@@ -2054,7 +2086,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
 
             let mode = {
                 let mut st = shared.lock().await;
-                st.looked = in_front(&wm_state).map(|w| w.id.clone());
+                st.looks_at(in_front(&wm_state).map(|w| w.id.clone()));
                 st.mode()
             };
             DaemonReply::ok_payload(json!({
@@ -2136,7 +2168,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                         // The picture of a window behind says nothing of the one in front.
                         let front = in_front(&wm_state).map(|w| w.id.clone());
                         if window_id.is_none() || window_id == front {
-                            st.looked = front;
+                            st.looks_at(front);
                         }
                         st.last_look = frame.sight.clone();
                         st.last_capture = Some(LastCaptureBounds {
@@ -2193,7 +2225,7 @@ async fn act_on_window(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmActi
         Ok(()) => {
             // The model chose this one, so what it does next is for it.
             if let lume_wm::WmAction::FocusWindow { id } | lume_wm::WmAction::RestoreWindow { id } = &action {
-                shared.lock().await.looked = Some(id.clone());
+                shared.lock().await.looks_at(Some(id.clone()));
             }
             DaemonReply::ok()
         }
@@ -2321,7 +2353,7 @@ async fn execute_mcp_open(
             let desc = format!("Opened {bin} {}", final_args.join(" ")).trim().to_string();
             let mut st = shared.lock().await;
             // What comes next is for the window of this app, which may take a moment, and not for the one of before.
-            st.looked = None;
+            (st.looked, st.looked_under) = (None, None);
             let cache = st.screen_cache.clone();
             let (cx, cy) = focused_anchor_pos(&st.wm_state, st.agent_cursor_pos);
             st.agent_cursor_pos = (cx, cy);
@@ -2703,7 +2735,7 @@ pub(crate) async fn voice_view(shared: &Arc<Mutex<SharedState>>, trigger: &str) 
     const NEWS: Duration = Duration::from_secs(60);
     let scene = refresh_scene(shared, trigger).await;
     let mut st = shared.lock().await;
-    st.looked = Some(scene.window_id.clone());
+    st.looks_at(Some(scene.window_id.clone()));
     let before = st.before_action.as_ref().filter(|(_, at)| at.elapsed() < NEWS).map(|(s, _)| &**s);
     View { list: scene.to_prompt_after(before) }
 }
@@ -2909,6 +2941,7 @@ async fn start_prompt_turn(
         st.lease = None;
         st.let_go_of_turn();
         st.front = Front::default();
+        st.escaped = crate::brake::Escaped::No;
         st.turn_of_outside = OUTSIDE.try_with(|_| ()).is_ok().then(|| st.sent());
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
@@ -2949,7 +2982,11 @@ async fn start_prompt_turn(
         st.turn_gen = epoch;
 
         // The model begins with the windows of now.
-        st.looked = in_front(&st.wm_state).filter(|_| focus_read).map(|w| w.id.clone());
+        (st.looked, st.looked_under) = (None, None);
+        if focus_read {
+            let front = in_front(&st.wm_state).map(|w| w.id.clone());
+            st.looks_at(front);
+        }
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
         if !focus_read && needs_the_windows(&route) {
             // An older state tells neither where the keys land nor which window the user means, and a model
@@ -5738,7 +5775,7 @@ pub(crate) async fn dispatch(
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
     let before = shared.lock().await.last_act();
-    let Admitted { brake, ops } = Brake::admit(shared, &Action::Input { ops, only }).await?;
+    let Admitted { brake, ops, closes_menu } = Brake::admit(shared, &Action::Input { ops, only }).await?;
     // Nothing waits between taking the lease and giving it back but the send itself.
     let marks = times::mine(shared).await;
     let sent = shared.lock().await.way_out();
@@ -5772,7 +5809,7 @@ pub(crate) async fn dispatch(
     let nothing = on_its_way.0.is_none();
     drop(on_its_way);
     if !nothing {
-        shared.lock().await.escaped = if crate::brake::escapes(&ops) { crate::brake::Escaped::Just } else { crate::brake::Escaped::No };
+        shared.lock().await.escaped = if closes_menu { crate::brake::Escaped::Just } else { crate::brake::Escaped::No };
     }
     if result.is_ok() {
         marks.acted(sent_at);
@@ -5933,7 +5970,9 @@ pub(crate) fn input_lands(
         }
     }
     if keys || needs_focused {
-        let Some(win) = focused else {
+        // An Escape closes the menu that has the keyboard.
+        let menu = || crate::brake::menu_owner(wm).filter(|_| matches!(ops, [op] if crate::brake::escapes(std::slice::from_ref(op))));
+        let Some(win) = focused.or_else(menu) else {
             return Err(NO_FRONT.into());
         };
         if let Some(why) = left_alone(win, config, ops) {
