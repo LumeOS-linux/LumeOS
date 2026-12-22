@@ -129,7 +129,7 @@ def command(out, brain=False, door=None, extra=(), seconds=120):
     # Root's processes cannot be killed from here, so that box ends by itself.
     start = ["sudo", "-n", "timeout", "-k", "5", str(seconds), "bwrap", "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try"] if OWNERS else ["bwrap", "--unshare-all"]
     mine = ["--perms", "1777"] if OWNERS else []
-    cmd = [*start, "--die-with-parent", "--new-session", "--hostname", "dive-bench",
+    cmd = [*start, "--die-with-parent", "--new-session", "--hostname", f"{os.uname().nodename}-box",  # the machine shows through: see `not_here` in arena.py
            "--ro-bind", "/", "/"]
     cmd += ["--dev", "/dev", "--proc", "/proc"]
     if OWNERS:  # these two are root's and closed as well: shared memory, and the way to the render node
