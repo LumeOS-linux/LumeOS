@@ -54,7 +54,7 @@ pub const NO_HUD: &str = "refused: this is for the user to press, or to allow on
      not done; do not try it another way: tell the user to open Lume Dive or to do it";
 pub const ENOUGH: &str = "refused: the user was already asked twice in this request. It was not done and they are not asked again; do not \
      try it another way: stop here and tell them what is left for them to do";
-pub const TOO_LONG: &str = "refused: the name of the target is too long to show to the user whole. It was not done; do not try it another way";
+pub const TOO_LONG: &str = "refused: the name or the folder of the target is too long to show to the user whole. It was not done; do not try it another way";
 pub const PAGE_SILENT: &str = "refused: the page did not answer which site it is, so the user could not be asked. It was not done; look at the screen again";
 pub const TAKEN_BACK: &str = "refused: stopped by the user before the answer";
 pub const CHANGED: &str = "refused: the screen changed after the user's click, so it was not done";

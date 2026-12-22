@@ -131,7 +131,7 @@ pub mod pt {
     pub const NOT_ASKED: &str = "Não fiz: isso precisa do seu sim.";
     pub const NO_HUD: &str = "Não fiz: abra o Lume Dive para eu poder perguntar.";
     pub const ENOUGH: &str = "Parei: já perguntei duas vezes neste pedido. O resto fica com você.";
-    pub const TOO_LONG: &str = "Não fiz: o nome é comprido demais para mostrar inteiro.";
+    pub const TOO_LONG: &str = "Não fiz: é comprido demais para mostrar inteiro.";
     pub const PAGE_SILENT: &str = "Não fiz: a página não disse de que site é.";
     pub const TAKEN_BACK: &str = "Parei antes da sua resposta.";
     pub const CHANGED: &str = "Não fiz: a tela mudou depois do seu sim.";
