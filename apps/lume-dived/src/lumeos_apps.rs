@@ -134,8 +134,10 @@ pub(crate) fn knows_shortcut(front: &WmWindow, keys: &[String]) -> bool {
     }
 }
 
+/// Whether `front` is an app of LumeOS that the Dive may click and type in although it describes nothing of itself.
+/// Never the viewer: a click there may be on what erases the picture.
 pub(crate) fn is_one(front: &WmWindow) -> bool {
-    App::of(front).is_some()
+    App::of(front).is_some_and(|app| app != App::Viewer)
 }
 
 /// Whether `front` is the editor, whose title says which file gets the text.

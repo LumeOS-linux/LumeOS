@@ -5356,7 +5356,7 @@ pub(crate) mod tests {
                 // and after the last look, right before it is sent
                 shared.lock().await.asked_with = "gato.jpg".into();
                 let (ops, only) = ([combo("Delete")], Pinned::anywhere("1"));
-                let seen = gate(&shared, &ops, &only).await.unwrap();
+                let seen = gate(&shared, &ops, &only, false).await.unwrap();
                 assert!(Brake::admit(&shared, &Action::Seen { ops: &ops, only: &only, seen: &seen, yes: None }).await.is_ok());
                 shared.lock().await.wm_state.windows.iter_mut().for_each(|w| w.title = "praia.jpg".into());
                 assert!(Brake::admit(&shared, &Action::Seen { ops: &ops, only: &only, seen: &seen, yes: None }).await.unwrap_err().contains("another picture"));
