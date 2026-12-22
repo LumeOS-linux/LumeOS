@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use lume_dive_core::config::resolve_elevenlabs_key;
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 
@@ -123,7 +122,7 @@ pub async fn speak_reply_elevenlabs(
     if trimmed.is_empty() {
         return;
     }
-    let Some(api_key) = resolve_elevenlabs_key() else {
+    let Some(api_key) = crate::session::voice_key() else {
         return;
     };
 
@@ -158,6 +157,9 @@ pub async fn speak_reply_elevenlabs(
         obj.insert("language_code".to_string(), json!(lang));
     }
 
+    if crate::session::reach("voice service").is_err() {
+        return;
+    }
     // Shared client: reusing the connection saves a TLS handshake before every reply.
     static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     let requested = std::time::Instant::now();

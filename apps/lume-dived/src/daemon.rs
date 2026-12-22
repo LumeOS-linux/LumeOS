@@ -17,10 +17,9 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use lume_dive_core::config::{
-    DiveConfig, DiveEngine, VoiceProvider, resolve_elevenlabs_key,
+    DiveConfig, DiveEngine, VoiceProvider,
 };
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
-use lume_dive_core::paths::socket_path;
 use lume_dive_core::protocol::{
     ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus, StepEntry,
 };
@@ -51,6 +50,7 @@ use crate::glide::Halt;
 use crate::look::{self, Marks};
 use crate::router::{FocusedWindowKind, ReflexAction, RouteDecision, route_prompt};
 use crate::scene::{Scene, SceneClient};
+use crate::session;
 use crate::trace;
 use crate::usage::credits;
 use crate::brain::{self, BrainInput};
@@ -163,7 +163,7 @@ impl SharedState {
             lease_active: false,
             voice_listening: false,
             voice_reply: config.voice_reply,
-            elevenlabs_ready: resolve_elevenlabs_key().is_some(),
+            elevenlabs_ready: session::voice_key().is_some(),
             active_window_title: None,
             last_message: None,
         };
@@ -188,7 +188,7 @@ impl SharedState {
             tts_cancel: None,
             mic_gate: Arc::new(MicGate::default()),
             events_tx,
-            comp: crate::session::comp(),
+            comp: session::comp(),
             worker_pool: WarmWorkerPool::new(),
             screen_cache: ScreenCache::new(),
             scene_client: SceneClient::default(),
@@ -329,7 +329,7 @@ impl SharedState {
 
 /// Starts the resident `lume-dived` daemon.
 pub async fn run_daemon() -> io::Result<()> {
-    let sock_path = socket_path();
+    let sock_path = session::daemon_socket();
     let listener = bind_socket(&sock_path)?;
     log::info!("lume-dived listening on {}", sock_path.display());
     trace::init();
@@ -343,13 +343,13 @@ pub async fn run_daemon() -> io::Result<()> {
         }
     }
 
-    let config = DiveConfig::load();
+    let config = session::config();
     let (events_tx, _) = broadcast::channel::<DaemonEvent>(256);
     let shared = Arc::new(Mutex::new(SharedState::new(config, events_tx)));
 
     // Seed initial WmState snapshot if lume-comp is already up.
     {
-        let comp = LumeCompBackend::new();
+        let comp = session::comp();
         if let Ok(snap) = comp.snapshot().await {
             let mut st = shared.lock().await;
             update_wm_state(&mut st, snap);
@@ -415,7 +415,7 @@ pub(crate) fn update_wm_state(st: &mut SharedState, wm: WmState) {
 
 fn spawn_compositor_watcher(shared: Arc<Mutex<SharedState>>) {
     tokio::spawn(async move {
-        let mut rx = subscribe_dive_events_at(lume_wm::lume_comp::socket_path());
+        let mut rx = subscribe_dive_events_at(session::comp().socket_path().to_path_buf());
         loop {
             match rx.recv().await {
                 Ok(DiveStreamEvent::State(wm)) => {
@@ -642,7 +642,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                 tokio::spawn(async move { cache.invalidate().await });
             }
             st.config = config.clone();
-            let _ = st.config.save();
+            let _ = session::save_config(&st.config);
             if worker_changed {
                 st.worker_pool
                     .recycle_and_prewarm(config.clone());
@@ -666,7 +666,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             st.status.engine = answers;
             st.config.engine = engine;
             st.engine_notice_given = false;
-            let _ = st.config.save();
+            let _ = session::save_config(&st.config);
             if let Some(why) = why {
                 st.status.last_message = Some(why.into());
             }
@@ -692,7 +692,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             {
                 let _ = tts.send(true);
             }
-            let _ = st.config.save();
+            let _ = session::save_config(&st.config);
             st.broadcast_status();
             DaemonReply::ok_status(st.status.clone())
         }
@@ -928,7 +928,7 @@ async fn window_action(
 /// Starts an app in a systemd scope of its own. As a plain child it would live in the daemon's
 /// cgroup, and restarting `lume-dived` would kill the app together with the user's work.
 pub(crate) fn app_command(bin: &str) -> Result<tokio::process::Command, String> {
-    crate::session::program(bin)?;
+    session::program(bin)?;
     let user_manager = std::env::var_os("XDG_RUNTIME_DIR")
         .is_some_and(|dir| std::path::Path::new(&dir).join("systemd/private").exists());
     if !(user_manager && command_exists("systemd-run")) {
@@ -2350,7 +2350,7 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
     }
     let (config, mic_gate, stop_rx, realtime) = {
         let mut st = shared.lock().await;
-        st.status.elevenlabs_ready = resolve_elevenlabs_key().is_some();
+        st.status.elevenlabs_ready = session::voice_key().is_some();
         if !st.status.elevenlabs_ready {
             st.broadcast_status();
             return DaemonReply::err(

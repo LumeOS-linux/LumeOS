@@ -61,6 +61,7 @@ struct Player {
 
 impl Player {
     fn start(name: &str) -> io::Result<Self> {
+        crate::session::reach("sound").map_err(io::Error::other)?;
         let mut child = Command::new("pw-play")
             .args(["--raw", "--rate", "24000", "--channels", "1", "--format", "s16"])
             .args(["-P", &format!("node.name={name}"), "-"])
@@ -190,5 +191,10 @@ mod tests {
         progress.give(BYTES_PER_SECOND, late);
         let expected = BYTES_PER_SECOND + BYTES_PER_SECOND / 2 - bytes_in(REWIND);
         assert!(progress.resume_at(late + Duration::from_millis(500)).abs_diff(expected) < 200);
+    }
+
+    #[test]
+    fn a_test_makes_no_sound() {
+        assert!(Player::start("test").err().unwrap().to_string().contains("in tests"));
     }
 }

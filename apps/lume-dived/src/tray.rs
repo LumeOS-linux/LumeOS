@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::process::{Command as StdCommand, Stdio};
 use std::time::Duration;
 
-use lume_dive_core::paths::socket_path;
 use lume_dive_core::protocol::ClientRequest;
 use tokio::sync::mpsc;
 use zbus::interface;
@@ -203,12 +202,15 @@ impl DiveDbusMenu {
 
 /// Spawns the background SNI tray icon + DBusMenu task so Lume Dive stays accessible in `lume-bar`.
 pub fn spawn_tray_icon() {
+    if crate::session::reach("tray icon").is_err() {
+        return;
+    }
     tokio::spawn(async move {
         let (action_tx, mut action_rx) = mpsc::unbounded_channel::<TrayAction>();
 
         // Dispatch tray clicks cleanly onto our own daemon socket.
         tokio::spawn(async move {
-            let sock = socket_path();
+            let sock = crate::session::daemon_socket();
             while let Some(action) = action_rx.recv().await {
                 match action {
                     TrayAction::ToggleHud => {

@@ -118,6 +118,7 @@ struct Recorder {
 
 impl Recorder {
     fn open(target: Option<&str>, rate: u32, name: &str) -> io::Result<Self> {
+        crate::session::reach("microphone").map_err(io::Error::other)?;
         let mut cmd = Command::new("pw-record");
         cmd.args(["--raw", "--channels", "1", "--format", "s16", "--rate", &rate.to_string()]);
         if let Some(target) = target {
@@ -195,6 +196,7 @@ fn level(samples: &[i16]) -> f32 {
 /// The output is a stream and not a source, which keeps it out of the list of microphones and out
 /// of the choice of the default one.
 async fn start_canceller(device: Option<&str>) -> Result<(Child, String), String> {
+    crate::session::reach("microphone")?;
     const READY: Duration = Duration::from_millis(1500);
     let name = format!("lume-dive-ear-{}", std::process::id());
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
@@ -521,5 +523,11 @@ mod tests {
     fn the_device_name_is_quoted_in_the_configuration() {
         assert!(canceller_config("ear", Some("alsa \"x\"")).contains(r#"target.object = "alsa \"x\"""#));
         assert!(!canceller_config("ear", None).contains("target.object"));
+    }
+
+    #[tokio::test]
+    async fn a_test_never_opens_the_microphone() {
+        assert!(Recorder::open(None, 16_000, "test").err().unwrap().to_string().contains("in tests"));
+        assert_eq!(start_canceller(None).await.err().as_deref(), Some("no microphone in tests"));
     }
 }
