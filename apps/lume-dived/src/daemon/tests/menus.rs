@@ -551,7 +551,7 @@ async fn the_keyboard_that_a_menu_gives_back_is_no_proof_that_the_entry_was_chos
         assert_eq!(report.fates, [if seen_to_work { Fate::Seen } else { Fate::Ran }], "{name}");
         // nor is it one when a later look finds it so
         let there = in_a_menu().windows.iter().map(|w| (w.id.clone(), w.pid)).collect();
-        let mut waiting = Some(Waiting { before: Arc::new(nobody()), app: None, site: false, window: None, there });
+        let mut waiting = Some(Waiting { before: Arc::new(nobody()), app: None, site: false, window: None, there, in_menu: false });
         shared.lock().await.proof.add(crate::proof::Act::new(crate::proof::Kind::Click, "clicar".into(), Some(Fate::Ran)));
         assert_eq!(settle(&shared, &mut waiting, &after).await, seen_to_work, "{name}");
         WHILE_READING.set(None);
@@ -607,7 +607,7 @@ async fn with_a_menu_open_nothing_but_an_entry_or_escape_goes_out() {
     // it says what is wrong and what helps, and the request goes on
     assert!(MENU_OPEN.contains("a menu is open") && MENU_OPEN.contains("Escape, which closes it"));
     assert_eq!(proof::fate_of_failure(MENU_OPEN, false), Fate::Nothing);
-    assert!(in_plain_words(MENU_OPEN).contains("menu aberto"));
+    assert!(in_plain_words(MENU_OPEN).contains("menu ficou aberto") && in_plain_words(MENU_OPENED).contains("ficou aberto"));
 }
 
 /// The suggestions of the address bar are a list and no menu, and so is what a page draws by itself.
@@ -725,6 +725,8 @@ async fn a_button_held_and_a_window_in_doubt_have_one_end() {
         let lease = turn_that_waits(&shared).await;
         let epoch = shared.lock().await.turn_gen;
         after_inputs(&sock, 3, showing(&["grabbed", "2"], Some("2")));
+        // it did something a moment ago; with only tries that were turned down there is no doubt, and it ends at once
+        shared.lock().await.front.acted = Some((Instant::now(), Brings::This("grabbed".into())));
         let click = ClientRequest::McpSteps { steps: vec![json!({ "type": "click", "x": 100, "y": 100 })], reason: None, coord_space: Some("global".into()) };
         let step = async { (in_task(epoch, dispatch_request(click, &shared)).await, Instant::now()) };
         let stop = async {
@@ -792,4 +794,113 @@ async fn a_batch_that_stops_after_a_click_in_a_menu_does_not_say_that_it_was_cho
         WHILE_READING.set(None);
         describe_screen(None);
     }
+}
+
+/// Runs one plan of the quick way through its whole loop, with a list that changes once so many batches went out. The
+/// second question is where the entry is. Gives back how it ended, and how often anybody was asked.
+async fn whole_loop(name: &str, plan: Value, first: Scene, later: Vec<(usize, Scene)>) -> (bool, String, usize) {
+    fn follows(seen: Arc<std::sync::Mutex<Vec<Value>>>, mut later: Vec<(usize, Scene)>) {
+        WHILE_READING.set(Some(Box::new(move || {
+            while later.first().is_some_and(|(sent, _)| inputs(&seen) >= *sent) {
+                describe_screen(Some(later.remove(0).1));
+            }
+            follows(seen, later);
+        })));
+    }
+    let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(here())]);
+    let shared = acting(&sock);
+    a_picture();
+    describe_screen(Some(first));
+    follows(Arc::clone(&seen), later);
+    let found = json!({ "found": true, "x": 200, "y": 200 }).to_string();
+    let cli = answers_in_order(name, &[&plan.to_string(), &found, r#"{"say":"O menu ainda está aberto.","done":false}"#]);
+    let mut events = {
+        let mut st = shared.lock().await;
+        st.config.claude_bin = Some(cli.bin.clone());
+        st.events_tx.subscribe()
+    };
+    assert!(start_prompt_turn(&shared, "exporta o relatório".into(), None, Some(DiveEngine::Claude)).await.ok);
+    let (ok, answer) = finished(&mut events).await;
+    WHILE_READING.set(None);
+    let _ = TOUCHED.take();
+    describe_screen(None);
+    let asked = fs::read_to_string(Path::new(&cli.bin).with_file_name("asked")).unwrap_or_default().trim().parse().unwrap_or(0);
+    (ok, answer, asked)
+}
+
+/// R-PILHA2, N3: a menu that is still open is not the request carried out, whoever opened it.
+#[tokio::test]
+async fn a_menu_that_is_still_open_ends_no_request_as_done() {
+    const EXPANDED: u64 = 1 << 10;
+    let file = |states: u64| Element { role: "menu", states, ..element("Arquivo", 20.0, 80.0, false) };
+    let page = || listed(vec![file(0)]);
+    let open = |more: Vec<Element>| listed([vec![file(EXPANDED), entry("Abrir", 24.0, 88.0), entry("Exportar", 24.0, 148.0)], more].concat());
+    let click = |target: &str| json!({ "type": "click", "target": target });
+    let plan = |ops: Value| json!({ "say": "Pronto.", "ops": ops, "continue_loop": false });
+    let both = || plan(json!([click("Arquivo"), click("Exportar")]));
+    let done = || listed(vec![file(0), element("Relatório exportado", 300.0, 300.0, false)]);
+    let expanded = |mut screen: Scene| {
+        screen.elements.iter_mut().filter(|e| e.name == "Exportar").for_each(|e| e.states |= EXPANDED);
+        screen
+    };
+    for (name, plan, first, later, works) in [
+        ("submenu", both(), page(), vec![(1, open(vec![])), (2, open(vec![entry("PDF", 200.0, 148.0)]))], false),
+        ("greyed-out", both(), page(), vec![(1, open(vec![]))], false),
+        ("one-click", plan(json!([click("Exportar")])), open(vec![]), vec![(1, expanded(open(vec![entry("PDF", 200.0, 148.0)])))], false),
+        ("chosen", both(), page(), vec![(1, open(vec![])), (2, done())], true),
+    ] {
+        let (ok, answer, asked) = whole_loop(&format!("menu-loop-{name}"), plan, first, later).await;
+        assert_eq!(ok, works, "{name}: {asked} {answer}");
+        assert!(works || asked > 2 && !answer.contains("Pronto"), "{name}: the model has to look: {asked} {answer}");
+    }
+}
+
+/// After the last try one Escape goes out, so that the menu does not stay on the screen.
+#[tokio::test]
+async fn one_escape_goes_out_after_the_last_try_and_gives_no_more_of_them() {
+    let key = |key: &str| json!({ "type": "key", "key": key });
+    let (sock, seen) = fake_comp_showing("menu-last-escape", "ok", vec![Some(here())]);
+    let shared = acting(&sock);
+    describe_screen(Some(with_menu()));
+    for _ in 0..3 {
+        assert_eq!(steps_of(&shared, vec![key("Down")]).await.error.as_deref(), Some(MENU_OPEN));
+    }
+    let stopped = |reply: DaemonReply| reply.error.is_some_and(|why| why.starts_with("stopped: 3 attempts in a row failed"));
+    assert!(stopped(steps_of(&shared, vec![key("Down")]).await));
+    assert!(stopped(steps_of(&shared, vec![key("Escape"), key("Down")]).await), "only by itself");
+    assert_eq!(inputs(&seen), 0);
+    assert!(steps_of(&shared, vec![key("Escape")]).await.ok && inputs(&seen) == 1);
+    for last in ["Escape", "Down"] {
+        assert!(stopped(steps_of(&shared, vec![key(last)]).await), "{last}");
+    }
+    assert_eq!(inputs(&seen), 1);
+    // without a menu there is nothing to close
+    describe_screen(Some(listed(vec![])));
+    let (sock, seen) = fake_comp_showing("menu-last-none", "ok", vec![Some(here())]);
+    let shared = acting(&sock);
+    for _ in 0..3 {
+        shared.lock().await.guard(Actor::Agent).fails();
+    }
+    assert!(stopped(steps_of(&shared, vec![key("Escape")]).await) && inputs(&seen) == 0);
+    describe_screen(None);
+}
+
+/// R-PILHA2, n2: a try that lume-comp turned down is nothing that the Dive did.
+#[tokio::test]
+async fn a_try_while_the_button_is_held_does_not_make_the_next_window_the_dives() {
+    let (sock, seen) = fake_comp_showing("holds-no-act", "ok", vec![Some(showing(&["grabbed", "2"], Some("grabbed")))]);
+    let shared = acting(&sock);
+    shared.lock().await.config.claude_bin = Some(FakeCli::mute("holds-no-act").bin);
+    turn_that_waits(&shared).await;
+    let epoch = shared.lock().await.turn_gen;
+    for (before, now) in [(None, None), (Some(Duration::from_secs(20)), Some(20))] {
+        {
+            let mut st = shared.lock().await;
+            st.front.acted = before.map(|ago| (Instant::now() - ago, Brings::This("grabbed".into())));
+        }
+        assert!(in_task(epoch, dispatch_to(&shared, &key(), &Pinned::anywhere("grabbed"))).await.is_err());
+        let st = shared.lock().await;
+        assert_eq!(st.front.acted.as_ref().map(|(at, _)| at.elapsed().as_secs()), now, "{before:?}");
+    }
+    assert_eq!(inputs(&seen), 2);
 }

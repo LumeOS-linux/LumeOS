@@ -463,6 +463,26 @@ impl SharedState {
     }
 
     /// The Dive is about to do something that brings `what` to the front.
+    /// What the Dive did last, to put back with [`SharedState::did_not_act`].
+    fn last_act(&self) -> LastAct {
+        LastAct { acted: self.front.acted.clone(), stood: self.front.stood.clone(), front: self.front.last.clone(), sent: self.sent() }
+    }
+
+    /// Nothing of the input went out, so what the Dive did last is what it was before it: a try while the user holds
+    /// the button is no reason for the window that they go to.
+    fn did_not_act(&mut self, before: LastAct) {
+        if self.sent() != before.sent {
+            // Something else did, as an app that opened meanwhile.
+            return;
+        }
+        self.front.acted = match (before.acted, self.front.acted.take()) {
+            // What that act was to bring may have come meanwhile, and it brings no other.
+            (Some((at, _)), Some((_, now))) if self.front.last != before.front => Some((at, now)),
+            (acted, _) => acted,
+        };
+        self.front.stood = before.stood;
+    }
+
     pub(crate) fn acts(&mut self, what: Brings) {
         self.front.stood = names(&self.wm_state);
         self.front.acted = Some((Instant::now(), what));
@@ -1044,8 +1064,16 @@ fn names(wm: &WmState) -> HashMap<String, String> {
     wm.windows.iter().map(|w| (w.id.clone(), w.title.clone())).collect()
 }
 
+/// See [`SharedState::last_act`].
+struct LastAct {
+    acted: Option<(Instant, Brings)>,
+    stood: HashMap<String, String>,
+    front: Option<String>,
+    sent: u64,
+}
+
 /// The window that something the Dive does brings to the front.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum Brings {
     /// The one it is for.
     This(String),
@@ -2153,11 +2181,16 @@ async fn execute_mcp_open(
 
     let sent_at = Instant::now();
     // It either started or did not, with nothing to wait for in between.
-    let started = brake.start(&mut cmd);
-    if started.is_ok() {
-        delivered();
-        shared.lock().await.went_out();
-    }
+    let started = {
+        // Counted under the same lock: a stop between the two would take it for a request that did nothing.
+        let st = shared.lock().await;
+        let started = brake.start(&mut cmd);
+        if started.is_ok() {
+            delivered();
+            st.went_out();
+        }
+        started
+    };
     match started {
         Ok(_child) => {
             marks.acted(sent_at);
@@ -3119,8 +3152,8 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (LOOK_AGAIN, ALWAYS_ANOTHER),
     (PICTURE_OLD, ALWAYS_ANOTHER),
     (crate::actions::BUTTON_HELD, "o botão do mouse ficou apertado, ou há um menu de outra janela aberto, então o Dive não mexeu ali"),
-    (crate::actions::MENU_OPEN, "há um menu aberto; o Esc o fecha"),
-    (crate::actions::MENU_OPENED, "um menu abriu, e o que vinha depois foi escolhido antes de ele aparecer"),
+    (crate::actions::MENU_OPEN, "um menu ficou aberto na tela; o Esc o fecha"),
+    (crate::actions::MENU_OPENED, "um menu abriu e ficou aberto, e o que vinha depois foi escolhido antes de ele aparecer; o Esc o fecha"),
     (crate::actions::TWO_ENTRIES, "há mais de uma opção com esse nome no menu; diga qual delas"),
     (crate::actions::MENU_ELSEWHERE, "não dá para escolher neste menu; escolha você, e o Dive continua"),
     (RESIZED, "a janela mudou de tamanho toda vez que o Dive ia agir"),
@@ -3691,6 +3724,10 @@ enum Effect {
 /// Whether the screen answered to `steps`. Only what `run_steps` observed counts, never what the
 /// model said it would do.
 fn effect_of(steps: &[Step], report: &Report, before: &Scene, expect: Option<&str>, prompt: &str) -> Effect {
+    if report.unseen {
+        // An entry that is expanded or selected now is a menu that is still open.
+        return Effect::Unseen;
+    }
     let presses = steps.iter().enumerate().any(|(i, step)| match step {
         // The click before typing only gives the field the keyboard, which typing checks.
         Step::Click { at, .. } => {
@@ -3763,6 +3800,8 @@ struct TurnLog {
     effect: String,
     /// What a window was asked to do and did not do yet, and the windows of before.
     slow_window: Option<(lume_wm::WmAction, WmState)>,
+    /// See [`Waiting::in_menu`].
+    in_menu: bool,
     /// Why the last plan did not get to its end.
     trouble: Option<&'static str>,
     retries: usize,
@@ -4013,11 +4052,13 @@ struct Waiting {
     window: Option<(lume_wm::WmAction, WmState)>,
     /// The windows of before, and their processes.
     there: Vec<(String, u32)>,
+    /// The last press was in a menu, maybe one that the same plan opened, and nothing showed that it was chosen.
+    in_menu: bool,
 }
 
 /// Whether a press that showed nothing did work after all, from a later look.
 async fn settle(shared: &Arc<Mutex<SharedState>>, waiting: &mut Option<Waiting>, now: &Scene) -> bool {
-    let Some(Waiting { before, app, site, window, there }) = waiting else { return false };
+    let Some(Waiting { before, app, site, window, there, in_menu }) = waiting else { return false };
     let settled = if let Some((action, was)) = window {
         // Full screen and floating leave the same window in front: its state tells, and not the screen.
         let st = &mut *shared.lock().await;
@@ -4028,7 +4069,7 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, waiting: &mut Option<Waiting>,
         }
         // A menu that closed meanwhile proves nothing.
         let by_key = shared.lock().await.proof.awaited() == Some(Kind::Key);
-        let in_menu = app.is_none() && !by_key && (before.menu_open() || before.window_id.is_empty());
+        let in_menu = app.is_none() && (*in_menu || !by_key && (before.menu_open() || before.window_id.is_empty()));
         if in_menu && crate::actions::only_the_menu(before, now, there) {
             return false;
         }
@@ -4242,6 +4283,7 @@ async fn run_plan(
         }
         ran.append(&mut pressed);
         changed.clone_from(&report.changed);
+        log.in_menu = report.unseen;
         if let Some(error) = report.error.clone() {
             // The text that went out without its Enter does not go out again either.
             if let (true, Some(Step::Type { text, at, .. })) = (report.saw.last().is_some_and(|saw| saw.typed), steps.get(count)) {
@@ -4913,7 +4955,7 @@ async fn run_claude_skydive_loop(
             let launch = open.and_then(|o| crate::open::plan(o.app.as_deref(), o.url.as_deref(), &[], config, &command_exists).ok());
             let site = open.is_some_and(|open| open.url.is_some());
             let window = log.slow_window.take().filter(|_| kind == Kind::Window);
-            Waiting { before: Arc::clone(&scene), app: launch.map(|launch| launch.bin), site, window, there: wm_state.windows.iter().map(|w| (w.id.clone(), w.pid)).collect() }
+            Waiting { before: Arc::clone(&scene), app: launch.map(|launch| launch.bin), site, window, there: wm_state.windows.iter().map(|w| (w.id.clone(), w.pid)).collect(), in_menu: log.in_menu }
         });
         match result {
             Err(Halted::End(error)) => {
@@ -5561,6 +5603,7 @@ pub(crate) async fn dispatch(
 ) -> Result<&'static str, NotSent> {
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
+    let before = shared.lock().await.last_act();
     let Admitted { brake, ops } = Brake::admit(shared, &Action::Input { ops, only }).await?;
     // Nothing waits between taking the lease and giving it back but the send itself.
     let marks = times::mine(shared).await;
@@ -5592,11 +5635,15 @@ pub(crate) async fn dispatch(
     if refused.is_some_and(|r| r.counted && r.ops_done + r.typed == 0 || nothing_arrived(&ops, &r.error)) {
         on_its_way.never_left();
     }
+    let nothing = on_its_way.0.is_none();
     drop(on_its_way);
     if result.is_ok() {
         marks.acted(sent_at);
     }
     settle_lease(shared, lease, &result).await;
+    if nothing {
+        shared.lock().await.did_not_act(before);
+    }
     result.map(|()| "lume-comp").map_err(|err| {
         let Some(refused) = InputRefused::of(&err) else {
             let said = err.to_string();
@@ -7557,11 +7604,8 @@ pub(crate) mod tests {
         (ok, summary, asked, to.len())
     }
 
-    /// The same, with what is on the screen from each answer on. The last one of what it gives back is where the
-    /// input went.
-    async fn interrupted_by(name: &str, plans: &[&str], first: Vec<Option<WmState>>, shows: Vec<WmState>) -> (bool, String, usize, Vec<Value>) {
-        let (sock, seen) = fake_comp_showing(name, "ok", first);
-        let shared = acting(&sock);
+    /// A model that gives one of `plans` to each question, whoever asks, and then the last one.
+    fn answers_in_order(name: &str, plans: &[&str]) -> FakeCli {
         let answers: String = plans
             .iter()
             .enumerate()
@@ -7574,7 +7618,15 @@ pub(crate) mod tests {
             "f=$(dirname \"$0\")/asked\nwhile read -r line; do\n[ -n \"$line\" ] || continue\nn=$(($(cat \"$f\" 2>/dev/null || echo 0) + 1))\n\
              echo $n > \"$f\"\nsleep 0.3\ncase $n in\n{answers}esac\ndone"
         );
-        let claude = FakeCli::saying(name, &script);
+        FakeCli::saying(name, &script)
+    }
+
+    /// The same, with what is on the screen from each answer on. The last one of what it gives back is where the
+    /// input went.
+    async fn interrupted_by(name: &str, plans: &[&str], first: Vec<Option<WmState>>, shows: Vec<WmState>) -> (bool, String, usize, Vec<Value>) {
+        let (sock, seen) = fake_comp_showing(name, "ok", first);
+        let shared = acting(&sock);
+        let claude = answers_in_order(name, plans);
         let file = Path::new(&claude.bin).with_file_name("asked");
         let asked = move || fs::read_to_string(&file).ok().and_then(|n| n.trim().parse::<usize>().ok()).unwrap_or(0);
         crate::capture::PICTURE.set(Some(CapturedFrame {
@@ -8761,6 +8813,8 @@ pub(crate) mod tests {
                     if how == "stays" || !scrolls || moved == first && !in_the_middle {
                         break (reply, seen);
                     }
+                    // One that does not count may not go to another window either.
+                    assert!(targets(&seen).iter().all(|at| at == "1" || Some(at.as_str().unwrap()) == to), "{name} {how}: {:?}", targets(&seen));
                     assert!(tries < 10, "{name} {how}: no scroll took as many steps as the first");
                 };
                 let kept = does.len() - last;
@@ -14324,7 +14378,7 @@ sys.stdin.read()
             // what the last look adds to the end of the turn, and only where it would say that it does not know
             let (sock, _) = fake_comp("fast-late-cost", "ok");
             let shared = acting(&sock);
-            let mut waiting = Some(Waiting { before: refresh_scene(&shared, "test").await, app: None, site: false, window: None, there: vec![] });
+            let mut waiting = Some(Waiting { before: refresh_scene(&shared, "test").await, app: None, site: false, window: None, there: vec![], in_menu: false });
             let began = Instant::now();
             let now = refresh_scene(&shared, "test").await;
             settle(&shared, &mut waiting, &now).await;
@@ -14967,7 +15021,7 @@ sys.stdin.read()
             let calc = "lume-calc".to_string();
             let before = refresh_scene(&shared, "test").await;
             shared.lock().await.proof.add(Act::new(Kind::Open, "abrir o app".into(), Some(Fate::Ran)));
-            let mut waiting = Some(Waiting { before: Arc::clone(&before), app: Some(calc), site: false, window: None, there: vec![] });
+            let mut waiting = Some(Waiting { before: Arc::clone(&before), app: Some(calc), site: false, window: None, there: vec![], in_menu: false });
             for (app_id, settles) in [("org.telegram.desktop", false), ("org.lumeos.Calc", true)] {
                 let mut now = Scene::empty(2, None, "");
                 (now.window_id, now.app_id) = ("9".into(), app_id.into());
@@ -14980,7 +15034,7 @@ sys.stdin.read()
             let shared = acting(Path::new("/dev/null/none"));
             let was = shared.lock().await.wm_state.clone();
             let before = refresh_scene(&shared, "test").await;
-            let opened = |app: &str, site| Waiting { before: Arc::clone(&before), app: Some(app.into()), site, window: None, there: vec![] };
+            let opened = |app: &str, site| Waiting { before: Arc::clone(&before), app: Some(app.into()), site, window: None, there: vec![], in_menu: false };
             let titled = |app: &str| {
                 let mut now = Scene::empty(2, Some(&was.windows[0]), "");
                 (now.title, now.app_id) = ("Outra página".into(), app.into());
@@ -15008,7 +15062,7 @@ sys.stdin.read()
             let action = A::ToggleFullscreen { id: "1".into() };
             shared.lock().await.proof = Proof::default();
             shared.lock().await.proof.add(Act::new(Kind::Window, "pôr em tela cheia".into(), Some(Fate::Ran)));
-            let mut waiting = Some(Waiting { before: Arc::clone(&before), app: None, site: false, window: Some((action, was.clone())), there: vec![] });
+            let mut waiting = Some(Waiting { before: Arc::clone(&before), app: None, site: false, window: Some((action, was.clone())), there: vec![], in_menu: false });
             assert!(!settle(&shared, &mut waiting, &other).await, "another title is not full screen");
             shared.lock().await.wm_state.windows[0].fullscreen = true;
             assert!(settle(&shared, &mut waiting, &before).await && shared.lock().await.proof.standing() == Fate::Seen);

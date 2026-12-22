@@ -73,6 +73,16 @@ pub struct TurnGuard {
     held: usize,
     may_hold: usize,
     last: Option<LastBatch>,
+    /// The one Escape that goes out after the last try, so that no menu stays open.
+    escape: Escape,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Escape {
+    #[default]
+    Left,
+    Going,
+    Gone,
 }
 
 #[derive(Debug)]
@@ -97,8 +107,19 @@ impl TurnGuard {
         Self { actor: Actor::Agent, ..Self::default() }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fails(&mut self) {
+        self.record(LastBatch { intent: Vec::new(), screen: 0, error: Some("failed".into()) });
+    }
+
     /// Refuses the batch when it would repeat the previous one on an unchanged screen.
+    #[cfg(test)]
     fn admit(&mut self, intent: &[String], screen: u64) -> Result<(), String> {
+        self.admit_with(intent, screen, false)
+    }
+
+    /// `closes_menu`: it is an Escape alone, and a menu is open.
+    fn admit_with(&mut self, intent: &[String], screen: u64, closes_menu: bool) -> Result<(), String> {
         let most = if self.actor == Actor::Agent { MAX_AGENT_BATCHES } else { MAX_BATCHES_PER_TURN };
         if self.batches >= most {
             return Err(format!(
@@ -108,6 +129,10 @@ impl TurnGuard {
         // A model that changes the target a little each time never repeats itself exactly (traced
         // live: 11 failed clicks in 18 s, each announced out loud).
         if self.failures >= MAX_FAILURES {
+            if closes_menu && self.escape == Escape::Left {
+                self.escape = Escape::Going;
+                return Ok(());
+            }
             let why = self.last.as_ref().and_then(|l| l.error.as_deref()).unwrap_or("unknown reason");
             return Err(format!(
                 "stopped: {MAX_FAILURES} attempts in a row failed, the last one because: {why}. \
@@ -147,6 +172,11 @@ impl TurnGuard {
     }
 
     fn record(&mut self, batch: LastBatch) {
+        if self.escape == Escape::Going {
+            // It gives no more tries.
+            self.escape = Escape::Gone;
+            return;
+        }
         self.failures = if batch.error.is_some() { self.failures + 1 } else { 0 };
         self.held = 0;
         self.last = Some(batch);
@@ -1884,7 +1914,7 @@ async fn steps_now(
     }
     {
         let mut st = shared.lock().await;
-        if let Err(err) = st.guard(actor).admit(&intent, before.signature()) {
+        if let Err(err) = st.guard(actor).admit_with(&intent, before.signature(), before.menu_open() && matches!(&steps[..], [step] if is_escape(step))) {
             trace::emit("guard.refused", json!({ "intent": intent, "error": err }));
             return Report { scene: Some(before), ..Report::fail(err) };
         }
@@ -2101,9 +2131,13 @@ async fn steps_now(
 /// Whether nothing but a menu tells `after` from `before`: that it closed is no proof that the entry was chosen.
 /// `there` are the windows of before.
 pub(crate) fn only_the_menu(before: &Scene, after: &Scene, there: &[(String, u32)]) -> bool {
+    if after.window_id.is_empty() {
+        // A menu has the keyboard: one is open, that one or the next.
+        return true;
+    }
     if before.window_id.is_empty() {
         // The menu had the keyboard, and closing gives it back to a window of before.
-        return after.window_id.is_empty() || there.iter().any(|(id, _)| *id == after.window_id);
+        return there.iter().any(|(id, _)| *id == after.window_id);
     }
     !after.differs_beside_menus(before)
 }
