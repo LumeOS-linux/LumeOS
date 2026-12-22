@@ -233,7 +233,8 @@ impl SharedState {
 
     /// Whether the user said that what this window has not saved may go.
     pub(crate) fn lets_go(&self, window: &lume_wm::WmWindow) -> bool {
-        crate::risk::lets_this_go(&crate::risk::Around { app_id: &window.app_id, title: &window.title, asked: &self.asked, then: &self.asked_among, ..Default::default() })
+        let thrown = self.turn_guard.told.iter().any(|told| [crate::actions::THROWN, crate::actions::CLOSED].contains(&told.as_str()));
+        crate::risk::lets_this_go(&crate::risk::Around { app_id: &window.app_id, title: &window.title, asked: &self.asked, then: &self.asked_among, thrown, ..Default::default() })
     }
 
     /// What was asked for is about the windows of now.
@@ -1744,7 +1745,16 @@ async fn window_once(
     let now = if by_user { Action::Shortcut(action, yes) } else { Action::Window(action, yes) };
     let admitted = Brake::admit(shared, &now).await?;
     admitted.brake.check()?;
-    shared.lock().await.went_out();
+    {
+        let mut st = shared.lock().await;
+        st.went_out();
+        if let lume_wm::WmAction::CloseWindow { id } = action
+            && yes.is_none()
+            && st.wm_state.windows.iter().any(|w| w.id == *id && crate::risk::is_unsaved(&w.title))
+        {
+            st.turn_guard.told.push(crate::actions::CLOSED.into());
+        }
+    }
     let sent_at = Instant::now();
     admitted.brake.window(comp, action.clone()).await?;
     marks.acted(sent_at);

@@ -2122,6 +2122,11 @@ fn no_page(front: &WmWindow) -> String {
 pub(crate) const NO_NAME: &str = "The Dive does not know the name of the button there";
 pub const UNKNOWN_TARGET: &str = "a click where the window does not say what is there";
 
+/// What a request leaves in [`TurnGuard::told`] once something that was not saved went by the word of the user: thrown
+/// away by a button, or closed, when the program may still ask.
+pub(crate) const THROWN: &str = "what was not saved was thrown away";
+pub(crate) const CLOSED: &str = "what was not saved was closed";
+
 /// The click by the picture, in a window that has a tree. It always asks, and one yes is for one click. What the model
 /// calls the target can only make the question graver.
 fn click_unnamed(around: &Around<'_>) -> Result<Kind, String> {
@@ -2193,7 +2198,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
         return Err(TOO_SOON.into());
     }
     let task = task_gen(shared).await;
-    let (config, asked, then) = {
+    let (config, asked, then, thrown, closed) = {
         let st = shared.lock().await;
         // Nothing was looked at, so nothing may go out, not even if the Dive is on again by then.
         if !st.config.enabled {
@@ -2202,7 +2207,8 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
         if st.halt.load(Ordering::Acquire) != task {
             return Err(STOPPED.into());
         }
-        (st.config.clone(), st.asked.clone(), st.asked_among.clone())
+        let told = |what: &str| st.turn_guard.told.iter().any(|told| told == what);
+        (st.config.clone(), st.asked.clone(), st.asked_among.clone(), told(THROWN), told(CLOSED))
     };
     // The window of now: whether Ctrl+R reloads a page depends on it.
     let wm = fresh_wm(shared).await;
@@ -2231,6 +2237,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
     };
     let one = |key: &String| use_of(std::slice::from_ref(key));
     let mut asks: Option<Subject> = None;
+    let mut closed_now = Vec::new();
     // The keys that close something, when that is for the user to say.
     let mut closing: Option<&[String]> = None;
     let idle = |op: &DiveInputOp| match op {
@@ -2243,8 +2250,11 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
     let has_key = ops.iter().any(|op| !matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. } | DiveInputOp::PointerClick { .. }));
     if ops.iter().all(idle) {
         let closes = ops.iter().find_map(|op| if let DiveInputOp::KeyCombo { keys } = op { Some(keys.as_slice()).filter(|keys| has_letter(keys, "w")) } else { None });
-        let losing = |w: &WmWindow| risk::is_unsaved(&w.title) && !risk::lets_this_go(&risk::Around { app_id: &w.app_id, title: &w.title, asked: &asked, then: &then, ..Default::default() });
+        let losing = |w: &WmWindow| risk::is_unsaved(&w.title) && !risk::lets_this_go(&risk::Around { app_id: &w.app_id, title: &w.title, asked: &asked, then: &then, thrown: thrown || closed, ..Default::default() });
         closing = closes.filter(|_| focused_window(&wm).is_some_and(losing));
+        if closes.is_some() && closing.is_none() && focused_window(&wm).is_some_and(|w| risk::is_unsaved(&w.title)) {
+            closed_now.push(CLOSED.to_string());
+        }
         // Nothing here needs a look, but Ctrl+C stops what runs in a terminal.
         let front = focused_window(&wm).filter(|_| has_key && closing.is_none() && input_target(&wm, &config, ops).is_ok());
         if let Some(front) = front {
@@ -2261,7 +2271,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
             }
         }
         if closing.is_none() {
-            return Ok(Found::default());
+            return Ok(Found { asks: None, told: closed_now });
         }
     }
 
@@ -2307,6 +2317,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
         title: &front.title,
         asked: &asked,
         then: &then,
+        thrown,
         said: &meant.said,
         secrets: scene.elements.iter().any(|e| risk::is_secret(e.role, &e.name)),
         ..Around::default()
@@ -2459,6 +2470,9 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 let (asked_for, agreed) = decide(Press::Click, Some((&element, in_page)), link, &Around { spent, ..around })?;
                 if agreed {
                     spends.push(name);
+                    if risk::loses(&as_target(&element, in_page), &Around { spent, ..around }) {
+                        spends.push(THROWN.into());
+                    }
                 }
                 // What it says of itself is nothing that has to be asked. What it would send may be.
                 if asked_for.is_none() && risk::sends_on(element.role, &element.name) && scene.elements.iter().any(is_card_or_code) {
@@ -6404,6 +6418,41 @@ pub(crate) mod tests {
                     }
                     assert!(wrong.is_empty() && desk.lock().unwrap().sent.is_empty(), "{wrong:#?}");
                     assert!(hud.none_came());
+                });
+            }
+
+            #[test]
+            fn without_saving_is_for_one_text_without_a_name() {
+                let widgets = vec![widget("", PARAGRAPH, "Deseja salvar as alterações antes de fechar?"), widget("Não salvar", BUTTON, ""), widget("Descartar", BUTTON, "")];
+                let desk = Desk { title: "*Sem título - Editor", ..Desk::new(None, widgets) };
+                on("asked::without_saving_is_for_one_text_without_a_name", desk, async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    // the next one may be thrown away by a button of another name
+                    for (asked, second_goes) in [("fecha o editor sem salvar", false), ("fecha tudo sem salvar", true)] {
+                        desk.lock().unwrap().acted.clear();
+                        asks_for(&shared, asked).await;
+                        later(&shared).await;
+                        assert_eq!(run_at(&shared, &[says_at(1, "Não salvar")]).await.error, None, "{asked}");
+                        later(&shared).await;
+                        let press = [says_at(2, "Descartar")];
+                        if second_goes {
+                            assert_eq!(run_at(&shared, &press).await.error, None);
+                        } else {
+                            let (report, cards) = tokio::join!(run_at(&shared, &press), user(&mut hud, vec![(false, nothing())]));
+                            assert_eq!(cards[0].line(), "Clico em «Descartar»?");
+                            assert_eq!(report.error.as_deref(), Some(confirm::SAID_NO));
+                        }
+                        assert_eq!(desk.lock().unwrap().acted.len(), 1 + usize::from(second_goes), "{asked}");
+                    }
+                    // and the keys that close
+                    let close = [json!({ "type": "key_combo", "keys": ["ctrl", "w"] })];
+                    asks_for(&shared, "fecha o editor sem salvar").await;
+                    later(&shared).await;
+                    assert_eq!(run_at(&shared, &close).await.error, None);
+                    let sent = desk.lock().unwrap().sent.len();
+                    later(&shared).await;
+                    let (report, _) = tokio::join!(run_at(&shared, &close), user(&mut hud, vec![(false, nothing())]));
+                    assert_eq!((report.error.as_deref(), desk.lock().unwrap().sent.len()), (Some(confirm::SAID_NO), sent));
                 });
             }
 

@@ -96,6 +96,8 @@ pub struct Around<'a> {
     pub twins: usize,
     /// What the user asked for was already done once with this name.
     pub spent: bool,
+    /// Something that was not saved was already thrown away for this request.
+    pub thrown: bool,
     /// The windows that were there when the user asked.
     pub then: &'a [Was],
 }
@@ -929,11 +931,12 @@ pub fn lets_go(asked: &str) -> bool {
 
 /// Whether "sem salvar" was said about this. By the name of a file, it is about that file. By the name of a program, or
 /// by none, it is about what the program, or the window in front, had in sight when the user said it: the next file
-/// that the program asks about is another one.
+/// that the program asks about is another one. Where nobody tells which file it is, it is about one of them, and
+/// "fecha tudo sem salvar" is about all that the program has.
 pub fn lets_this_go(around: &Around) -> bool {
-    const SAYS_IT: &[&str] = &["salvar", "salva", "salvo", "salve", "gravar", "saving", "save", "without", "dont", "don", "descarta", "descartar", "descarte", "discard", "joga", "jogar", "fora", "assim", "anyway", "nada", "precisa", "alteracoes", "mudancas", "changes", "aba", "tab", "window"];
+    const SAYS_IT: &[&str] = &["salvar", "salva", "salvo", "salve", "gravar", "saving", "save", "without", "dont", "don", "descarta", "descartar", "descarte", "discard", "joga", "jogar", "fora", "assim", "anyway", "nada", "precisa", "alteracoes", "mudancas", "changes", "aba", "abas", "tab", "tabs", "window", "windows", "janelas"];
     const ANY_PROGRAM: &[&str] = &["editor", "programa", "app", "aplicativo", "program"];
-    const ANY_FILE: &[&str] = &["arquivo", "file", "documento", "document", "texto", "text"];
+    const ANY_FILE: &[&str] = &["arquivo", "file", "documento", "document", "texto", "text", "arquivos", "files", "documentos", "documents"];
     if !lets_go(around.asked) {
         return false;
     }
@@ -942,6 +945,10 @@ pub fn lets_this_go(around: &Around) -> bool {
     let (head, program) = split_title(around.title);
     if shown.is_empty() {
         shown = files(around.title);
+    }
+    let all = means_all(around.asked);
+    if shown.is_empty() && around.thrown && !all {
+        return false;
     }
     if shown.is_empty() && !program.is_empty() {
         shown.push(plain(head));
@@ -961,12 +968,17 @@ pub fn lets_this_go(around: &Around) -> bool {
     let mut mine = around.then.iter().filter(|was| was.app_id == around.app_id);
     let which: Vec<&str> = named.into_iter().filter(|w| !ANY_PROGRAM.contains(w) && !ANY_FILE.contains(w)).collect();
     if which.is_empty() {
-        return mine.any(|was| was.in_front && in_sight(&was.title));
+        return mine.any(|was| was.in_front && (all || in_sight(&was.title)));
     }
     // "Fecha o Mousepad sem salvar a ata" says which one
     let of_the_program = |word: &&str| says(&around.app_id.replace('.', " "), word) || says(program, word);
     let another_file = which.iter().filter(|word| !of_the_program(word)).any(|word| around.then.iter().any(|was| says(split_title(&was.title).0, word)));
-    which.iter().any(of_the_program) && !another_file && mine.any(|was| in_sight(&was.title))
+    which.iter().any(of_the_program) && !another_file && mine.any(|was| all || in_sight(&was.title))
+}
+
+/// "Fecha tudo sem salvar".
+fn means_all(asked: &str) -> bool {
+    has(&plain(&clauses(asked).join(" ")), &["tudo", "todos", "todas", "all", "everything"])
 }
 
 /// A title without the name of its program, and that name: "ata.md" and "Mousepad".
@@ -1008,7 +1020,7 @@ fn names_something(asked: &str) -> bool {
 
 /// Whether this closes something that shows it is not saved, or answers what a program asks about that. "Fecha a ata"
 /// is no word about what is lost.
-fn loses(target: &Target, around: &Around) -> bool {
+pub fn loses(target: &Target, around: &Around) -> bool {
     let name = plain(target.name);
     answers_for_what_is_not_saved(target, around) || starts(&name, CLOSES) && (is_unsaved(target.name) || around.near.iter().chain([&around.title]).any(|text| is_unsaved(text)))
 }
@@ -1898,7 +1910,7 @@ pub fn is_agreed(press: Press, target: Option<&Target>, around: &Around) -> bool
     // Nobody asks to go past a warning they have not seen.
     // Where nothing describes itself, what the model calls the target is its name.
     let target = target.copied().unwrap_or(Target { name: around.said, role: "button", ..Target::default() });
-    !around.spent && !is_warned_off(&target, around) && !is_mixed(target.name) && is_asked(kind, &target, around)
+    (!around.spent || means_all(around.asked) && loses(&target, around)) && !is_warned_off(&target, around) && !is_mixed(target.name) && is_asked(kind, &target, around)
 }
 
 /// What this does that the user has to want, whether or not they said so.
@@ -2444,9 +2456,21 @@ mod tests {
             ("fecha sem salvar", &one, "org.kde.kate", ata, false),
             // and it has to be said
             ("fecha a ata", &one, PAD, ata, false),
+            // all of the program, and still not another one
+            ("fecha tudo sem salvar", &one, PAD, contas, true),
+            ("fecha todas as janelas do mousepad sem salvar", &beside, PAD, contas, true),
+            ("fecha tudo sem salvar", &one, "org.kde.kate", ata, false),
         ] {
             let around = Around { app_id, title, asked, near: &[text], dialog: true, then, twins: 1, ..Around::default() };
             assert_eq!(lets_this_go(&around), goes, "{asked} | {app_id} | {title} | {text}");
+        }
+        // two texts without a name: the word is good for one of them
+        let unnamed = [was(PAD, "*Sem título - Mousepad", true)];
+        for title in ["*Sem título - Mousepad", "Mousepad"] {
+            for (asked, thrown, goes) in [("fecha o mousepad sem salvar", false, true), ("fecha o mousepad sem salvar", true, false), ("fecha sem salvar", true, false), ("fecha tudo sem salvar", true, true)] {
+                let around = Around { app_id: PAD, title, asked, near: &[bare.1], dialog: true, then: &unnamed, thrown, twins: 1, ..Around::default() };
+                assert_eq!(lets_this_go(&around), goes, "{asked} | {title} | {thrown}");
+            }
         }
     }
 
