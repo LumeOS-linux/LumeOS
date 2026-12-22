@@ -1129,13 +1129,15 @@ impl Topbar {
                 g.rim(),
                 g.fg(),
                 g.fg_muted(),
-                surfaces::island::media_ink(&pill_look, s.config.island_skin, true),
+                surfaces::island::media_ink(&pill_look, s.config.island_skin, Some(g)),
             ),
             None => (bg, edge, fg, fg_muted, eq_color),
         };
         let dark = glass.map_or(dark, |g| g.dark());
 
         let accent = pill_look.accent;
+        // The accent written with: on the glass, its variant for the glass's tone.
+        let ink = glass.map_or(accent, |g| g.accent_text(accent));
         let good = Color::from_rgb8(0x30, 0xD1, 0x58);
         let amber = Color::from_rgb8(0xF5, 0x9E, 0x0B);
         let red = if dark { Color::from_rgb8(0xFF, 0x45, 0x3A) } else { Color::from_rgb8(0xE5, 0x39, 0x35) };
@@ -1210,7 +1212,7 @@ impl Topbar {
             (Primary::Rec, el, Msg::OpenIslandTab("live"), right_action)
         } else if s.sv.sys.transcribing {
             let el = row![
-                make_dot(7.0, accent),
+                make_dot(7.0, ink),
                 ui_text::emphasized("Transcrevendo…", TextStyle::Subheadline)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
@@ -1234,7 +1236,7 @@ impl Topbar {
                     container(
                         ui_text::emphasized(surfaces::island::truncate_chars(&act.badge, 8), TextStyle::Footnote)
                             .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                            .class(cosmic::style::Text::Color(if dark { Color::WHITE } else { accent })),
+                            .class(cosmic::style::Text::Color(if dark { Color::WHITE } else { ink })),
                     )
                     .padding([1, 6])
                     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
