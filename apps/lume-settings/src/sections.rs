@@ -93,7 +93,7 @@ pub const ALL: &[Info] = &[
     Info { section: Wallpapers, id: "wallpapers", label: "Wallpapers", group: System, keywords: &["wallpaper", "background", "desktop", "image", "picture", "folder"], symbolic: "places/symbolic/folder-pictures-symbolic.svg", sf: "photo.on.rectangle", tint: 0x06B6D4 },
     Info { section: Notifications, id: "notifications", label: "Notifications", group: Alerts, keywords: &["dnd", "do not disturb", "popups", "alerts", "suppress", "width", "size", "largura", "tamanho"], symbolic: "apps/symbolic/org.gnome.Settings-notifications-symbolic.svg", sf: "bell.badge.fill", tint: 0xEF4444 },
     Info { section: Audio, id: "audio", label: "Sound", group: Alerts, keywords: &["volume", "speaker", "microphone", "input", "output", "mic"], symbolic: "apps/symbolic/org.gnome.Settings-sound-symbolic.svg", sf: "speaker.wave.3.fill", tint: 0xF43F5E },
-    Info { section: Keyboard, id: "keyboard", label: "Keyboard", group: Input, keywords: &["layout", "repeat", "numlock", "input", "language"], symbolic: "apps/symbolic/org.gnome.Settings-keyboard-symbolic.svg", sf: "keyboard", tint: 0x64748B },
+    Info { section: Keyboard, id: "keyboard", label: "Keyboard", group: Input, keywords: &["layout", "repeat", "numlock", "input", "language", "on-screen keyboard", "virtual keyboard", "touchscreen", "teclado virtual"], symbolic: "apps/symbolic/org.gnome.Settings-keyboard-symbolic.svg", sf: "keyboard", tint: 0x64748B },
     Info { section: Mouse, id: "mouse", label: "Mouse & Touchpad", group: Input, keywords: &["pointer", "sensitivity", "touchpad", "trackpad", "click", "scroll"], symbolic: "apps/symbolic/org.gnome.Settings-mouse-symbolic.svg", sf: "computermouse.fill", tint: 0x64748B },
     Info { section: Motion, id: "motion", label: "Motion & Animations", group: Lume, keywords: &["motion", "animations", "bezier", "spring", "genie", "speed", "curve", "overshoot", "hyprland"], symbolic: "actions/symbolic/window-symbolic.svg", sf: "hare", tint: 0x0EA5E9 },
     Info { section: Decorations, id: "decorations", label: "Windows & Focus", group: Lume, keywords: &["windows", "focus", "hover", "raise", "delay", "warp", "floating", "tiling", "gaps", "rounding", "opacity", "border", "corners", "blur"], symbolic: "actions/symbolic/window-symbolic.svg", sf: "", tint: 0x7C3AED },
@@ -191,6 +191,10 @@ mod tests {
         assert_eq!(hits, ["desktop-widgets"]);
         let hits: Vec<_> = filtered("área de trabalho").into_iter().flat_map(|(_, v)| v).map(|i| i.id).collect();
         assert_eq!(hits, ["desktop-widgets"]);
+        for query in ["On-screen", "virtual keyboard", "touchscreen", "teclado"] {
+            let hits: Vec<_> = filtered(query).into_iter().flat_map(|(_, v)| v).map(|i| i.id).collect();
+            assert_eq!(hits, ["keyboard"], "{query}");
+        }
         assert_eq!(Section::from_id("updates"), Some(Section::Updates));
         assert_eq!(Section::from_id("software-update"), Some(Section::Updates));
     }

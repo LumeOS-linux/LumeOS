@@ -1,5 +1,6 @@
 //! Keyboard: layout, variant (e.g. `br` ABNT2 or `custom` / `backslash_p`),
-//! repeat rate and delay, and NumLock on startup.
+//! repeat rate and delay, and NumLock on startup; and when the on-screen
+//! keyboard comes up on its own (`on_screen_keyboard`).
 //!
 //! On `lume-comp`, settings persist to `settings.json` (`hypr_input`) and apply
 //! live over `lume-comp.sock` via `WmAction::SetInput`.
@@ -13,11 +14,11 @@ use serde_json::json;
 use super::Ctx;
 use crate::widgets::{
     CARD_PAD_H, FieldEdge, RADIUS_GROUP, ROW_MIN_H, ROW_PAD, card, card_flush, group, hover_bg,
-    label, page, row, row_hover_color, stepper, switch_row, text, text_field,
+    label, page, row, row_hover_color, segmented_control, stepper, switch_row, text, text_field,
 };
 use lume_settings_core::hypr_input;
 use lume_shell_core::hypr;
-use lume_shell_core::monitors::lume_wm;
+use lume_shell_core::monitors::lume_wm::{self, OnScreenKeyboardMode};
 
 const DEFAULT_REPEAT_RATE: i64 = 25;
 const DEFAULT_REPEAT_DELAY: i64 = 600;
@@ -25,6 +26,20 @@ const RATE_MIN: i64 = hypr_input::REPEAT_RATE_MIN;
 const RATE_MAX: i64 = hypr_input::REPEAT_RATE_MAX;
 const DELAY_MIN: i64 = hypr_input::REPEAT_DELAY_MIN;
 const DELAY_MAX: i64 = hypr_input::REPEAT_DELAY_MAX;
+
+/// The key of settings.json that holds an [`OnScreenKeyboardMode`].
+const ON_SCREEN_KEY: &str = "on_screen_keyboard";
+
+const ON_SCREEN_MODES: [(OnScreenKeyboardMode, &str); 3] = [
+    (OnScreenKeyboardMode::Touch, "With touch"),
+    (OnScreenKeyboardMode::Always, "Always"),
+    (OnScreenKeyboardMode::Never, "Never"),
+];
+
+/// The saved mode; the default when there is none, or none we know.
+fn on_screen_mode(ctx: &Ctx) -> OnScreenKeyboardMode {
+    ctx.store.get(ON_SCREEN_KEY).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct KeyboardState {
@@ -37,6 +52,7 @@ pub struct KeyboardState {
 }
 
 pub struct Page {
+    on_screen: OnScreenKeyboardMode,
     kb_layout: String,
     kb_variant: String,
     repeat_rate: i64,
@@ -49,6 +65,7 @@ pub struct Page {
 #[derive(Debug, Clone)]
 pub enum Msg {
     Read(Box<KeyboardState>),
+    OnScreen(OnScreenKeyboardMode),
     Layout(usize),
     VariantInput(String),
     VariantSubmit,
@@ -117,6 +134,18 @@ fn apply_lume_input(action: lume_wm::WmAction) -> Task<Msg> {
     })
 }
 
+fn apply_on_screen(mode: OnScreenKeyboardMode) -> Task<Msg> {
+    if !hypr::is_lume_comp() {
+        return Task::none();
+    }
+    Task::future(async move {
+        if let Err(err) = lume_wm::lume_comp::send_action(lume_wm::WmAction::SetOnScreenKeyboard { mode }).await {
+            log::warn!("lume-comp set_on_screen_keyboard: {err}");
+        }
+        Msg::Applied
+    })
+}
+
 fn apply_input(key: &'static str, literal: String) -> Task<Msg> {
     if hypr::is_lume_comp() {
         if let Some(action) = hypr_input::set_input_action_from_kv(&["input"], key, &literal) {
@@ -140,10 +169,11 @@ fn apply_input(key: &'static str, literal: String) -> Task<Msg> {
 }
 
 impl Page {
-    pub fn new(_ctx: &Ctx) -> (Page, Task<Msg>) {
+    pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
         let layouts = hypr_input::fallback_layouts();
         let layout_options = hypr_input::layout_options(&layouts, "");
         let page = Page {
+            on_screen: on_screen_mode(ctx),
             kb_layout: String::new(),
             kb_variant: String::new(),
             repeat_rate: DEFAULT_REPEAT_RATE,
@@ -155,7 +185,8 @@ impl Page {
         (page, read())
     }
 
-    pub fn shown(&mut self, _ctx: &Ctx) -> Task<Msg> {
+    pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
+        self.on_screen = on_screen_mode(ctx);
         read()
     }
 
@@ -216,6 +247,13 @@ impl Page {
                     self.layouts = state.layouts;
                 }
                 self.sync_layout_options();
+            }
+            Msg::OnScreen(mode) => {
+                if mode != self.on_screen {
+                    self.on_screen = mode;
+                    ctx.set(ON_SCREEN_KEY, json!(mode));
+                    return apply_on_screen(mode);
+                }
             }
             Msg::Layout(i) => {
                 if let Some(code) = self.layout_options.get(i).cloned()
@@ -317,6 +355,16 @@ impl Page {
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
 
+        let on_screen_card = card(
+            vec![row(
+                "Show automatically",
+                Some("When you tap a text field on the touchscreen".into()),
+                segmented_control(&ON_SCREEN_MODES, self.on_screen, Msg::OnScreen, false, look),
+                look,
+            )],
+            look,
+        );
+
         let selected = self.layout_options.iter().position(|l| l == &self.kb_layout);
         let layout_select: Element<'a, Msg> = if self.layout_options.is_empty() {
             label("—", 13.0, look.fg_subtle)
@@ -406,6 +454,7 @@ impl Page {
         );
 
         page(vec![
+            group("On-screen keyboard", on_screen_card, look),
             crate::widgets::group_flush("Layout", layout_card, look),
             group("Repeat", repeat_card, look),
             group("NumLock", numlock_card, look),
@@ -416,5 +465,38 @@ impl Page {
 
     pub fn subscription(&self) -> Subscription<Msg> {
         Subscription::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::look::Look;
+    use lume_settings_core::store::Store;
+
+    fn ctx(path: &std::path::Path) -> Ctx {
+        let look = Look::new(true, cosmic::iced::Color::WHITE);
+        Ctx { store: Store::open(path), look, goto: None, page_scroll: Default::default() }
+    }
+
+    #[test]
+    fn on_screen_keyboard_is_saved_beside_the_other_keys_and_read_back() {
+        let path = std::env::temp_dir().join(format!("lume-osk-setting-{}.json", std::process::id()));
+        std::fs::write(&path, r##"{"accent":"#3E86BE","hypr_input":{"kbLayout":"br"}}"##).unwrap();
+
+        let mut c = ctx(&path);
+        let (mut page, _) = Page::new(&c);
+        assert_eq!(page.on_screen, OnScreenKeyboardMode::default());
+        for (mode, name) in [(OnScreenKeyboardMode::Touch, "touch"), (OnScreenKeyboardMode::Always, "always"), (OnScreenKeyboardMode::Never, "never")] {
+            let _ = page.update(Msg::OnScreen(mode), &mut c);
+            let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(saved, json!({"accent": "#3E86BE", "hypr_input": {"kbLayout": "br"}, "on_screen_keyboard": name}));
+            assert_eq!(Page::new(&ctx(&path)).0.on_screen, mode);
+        }
+
+        // A mode of a later LumeOS counts as none.
+        std::fs::write(&path, r#"{"on_screen_keyboard":"someday"}"#).unwrap();
+        assert_eq!(on_screen_mode(&ctx(&path)), OnScreenKeyboardMode::default());
+        let _ = std::fs::remove_file(&path);
     }
 }
