@@ -43,9 +43,10 @@ pub async fn save(r: &[Recent]) {
         let _ = tokio::fs::create_dir_all(dir).await;
     }
     let Ok(json) = serde_json::to_string(r) else { return };
-    let tmp = path.with_extension("json.tmp");
-    if tokio::fs::write(&tmp, json).await.is_ok() {
-        let _ = tokio::fs::rename(&tmp, &path).await;
+    // Its own: the bar and the keyboard may write at once.
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if tokio::fs::write(&tmp, json).await.is_err() || tokio::fs::rename(&tmp, &path).await.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
     }
 }
 

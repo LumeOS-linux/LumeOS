@@ -336,6 +336,8 @@ impl CcSettings {
         if let Some(arr) = get("cc_hidden_tiles").and_then(|v| v.as_array()) {
             for item in arr {
                 if let Some(s) = item.as_str()
+                    // Those are hidden by not being added.
+                    && !TileId::from_key(s).is_some_and(TileId::optional)
                     && !out.hidden.iter().any(|h| h == s)
                 {
                     out.hidden.push(s.to_string());
