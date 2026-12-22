@@ -107,6 +107,12 @@ impl State {
 
             for (kind, count) in &quads.order {
                 match kind {
+                    Kind::Solid if crate::prof::SKIP.solid => {
+                        solid_offset += count;
+                    }
+                    Kind::Gradient if crate::prof::SKIP.gradient => {
+                        gradient_offset += count;
+                    }
                     Kind::Solid => {
                         pipeline.solid.render(
                             render_pass,
@@ -250,6 +256,10 @@ impl Layer {
     }
 }
 
+/// lume: how many instances a quad with nothing inside is drawn as (see
+/// [`Batch::add`]); its `snap` carries the band, from 1, above its first bit.
+const HOLLOW_BANDS: u32 = 4;
+
 /// A group of [`Quad`]s rendered together.
 #[derive(Default, Debug)]
 pub struct Batch {
@@ -274,14 +284,40 @@ impl Batch {
 
     /// Adds a [`Quad`] with the provided `Background` type to the quad [`Layer`].
     pub fn add(&mut self, quad: Quad, background: &Background) {
-        let kind = match background {
+        let (kind, count) = match background {
+            // lume: a quad with nothing inside draws only its border and its
+            // shadow, near its edges; the shader gives 0 everywhere else, and
+            // blending 0 changes nothing. So it is drawn as four bands around
+            // that hole (`HOLLOW_BANDS`, see `solid_vs_main`), and not at all
+            // when it has no border and no shadow either: the frame and rim
+            // of a card, or a shadow on its own, cost the GPU their edges
+            // instead of their whole area.
+            Background::Color(color) if color.a == 0.0 => {
+                let shadow = quad.shadow_color.components()[3] > 0.0;
+
+                if quad.border_width <= 0.0 && !shadow {
+                    return;
+                }
+
+                for band in 1..=HOLLOW_BANDS {
+                    self.solids.push(Solid {
+                        color: color::pack(*color),
+                        quad: Quad {
+                            snap: quad.snap | (band << 1),
+                            ..quad
+                        },
+                    });
+                }
+
+                (Kind::Solid, HOLLOW_BANDS as usize)
+            }
             Background::Color(color) => {
                 self.solids.push(Solid {
                     color: color::pack(*color),
                     quad,
                 });
 
-                Kind::Solid
+                (Kind::Solid, 1)
             }
             Background::Gradient(gradient) => {
                 self.gradients.push(Gradient {
@@ -292,17 +328,78 @@ impl Batch {
                     quad,
                 });
 
-                Kind::Gradient
+                (Kind::Gradient, 1)
             }
         };
 
         match self.order.last_mut() {
-            Some((last_kind, count)) if kind == *last_kind => {
-                *count += 1;
+            Some((last_kind, last_count)) if kind == *last_kind => {
+                *last_count += count;
             }
             _ => {
-                self.order.push((kind, 1));
+                self.order.push((kind, count));
             }
+        }
+    }
+
+    /// lume: counts the quads and what they cover, shadows included (see
+    /// [`crate::prof`]).
+    pub fn tally(
+        &self,
+        clip: Rectangle,
+        scale: f32,
+        solid: &mut crate::prof::Tally,
+        gradient: &mut crate::prof::Tally,
+        big: &mut Vec<String>,
+    ) {
+        let covered = |q: &Quad| {
+            let blur = q.shadow_blur_radius;
+            Rectangle {
+                x: q.position[0] + q.shadow_offset[0].min(0.0) - blur,
+                y: q.position[1] + q.shadow_offset[1].min(0.0) - blur,
+                width: q.size[0] + q.shadow_offset[0].abs() + 2.0 * blur,
+                height: q.size[1] + q.shadow_offset[1].abs() + 2.0 * blur,
+            }
+        };
+        let mut note = |kind: &str, q: &Quad, color: Option<color::Packed>| {
+            let c = covered(q);
+            let area = c.intersection(&clip).map_or(0.0, |r| r.width * r.height * scale * scale);
+            if area >= crate::prof::big_quad() {
+                big.push(format!(
+                    "{kind} {:.0},{:.0} {:.0}x{:.0} shadow {:.0} {:.3}Mpx color {:?} border {:.1}",
+                    q.position[0], q.position[1], q.size[0], q.size[1],
+                    q.shadow_blur_radius, area / 1e6, color.map(|c| c.components()), q.border_width,
+                ));
+            }
+        };
+        for s in &self.solids {
+            match s.quad.snap >> 1 {
+                0 => {
+                    solid.add(covered(&s.quad), clip, scale);
+                    note("solid", &s.quad, Some(s.color));
+                }
+                1 => {
+                    // The bands, once: the area less the hole (roughly).
+                    let q = &s.quad;
+                    let inset = q.border_radius.iter().copied().fold(0.0, f32::max)
+                        .max(q.border_width + 0.5 / scale) + 1.0 / scale;
+                    let hole = Rectangle {
+                        x: q.position[0] + inset,
+                        y: q.position[1] + inset,
+                        width: (q.size[0] - 2.0 * inset).max(0.0),
+                        height: (q.size[1] - 2.0 * inset).max(0.0),
+                    };
+                    let area = |r: Rectangle| r.intersection(&clip).map_or(0.0, |r| f64::from(r.width * r.height * scale * scale));
+                    solid.count += 1;
+                    solid.pixels += (area(covered(q)) - area(hole)).max(0.0);
+                    note("hollow", q, Some(s.color));
+                }
+                _ => {}
+            }
+        }
+        for g in &self.gradients {
+            gradient.add(covered(&g.quad), clip, scale);
+            note("gradient", &g.quad, None);
         }
     }
 
@@ -401,5 +498,108 @@ mod tests {
         let solid_grown = (mem::size_of::<Solid>() * (capacity + 1))
             .next_power_of_two();
         assert_eq!(solid_grown, solid_initial * 2);
+    }
+}
+
+#[cfg(test)]
+mod shader_tests {
+    /// Parses and validates `source` as wgpu would when making the pipeline.
+    fn validate(source: &str) {
+        use wgpu::naga;
+
+        let module = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
+        let _ = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
+    }
+
+    #[test]
+    fn the_solid_shader_is_valid() {
+        validate(concat!(
+            include_str!("shader/quad.wgsl"),
+            "\n",
+            include_str!("shader/vertex.wgsl"),
+            "\n",
+            include_str!("shader/quad/solid.wgsl"),
+            "\n",
+            include_str!("shader/color.wgsl"),
+            "\n",
+            include_str!("shader/color/linear_rgb.wgsl")
+        ));
+    }
+
+    #[test]
+    fn the_gradient_shaders_are_valid() {
+        validate(concat!(
+            include_str!("shader/quad.wgsl"),
+            "\n",
+            include_str!("shader/vertex.wgsl"),
+            "\n",
+            include_str!("shader/quad/gradient.wgsl"),
+            "\n",
+            include_str!("shader/color.wgsl"),
+            "\n",
+            include_str!("shader/color/linear_rgb.wgsl")
+        ));
+        validate(concat!(
+            include_str!("shader/triangle.wgsl"),
+            "\n",
+            include_str!("shader/triangle/gradient.wgsl"),
+            "\n",
+            include_str!("shader/color.wgsl"),
+            "\n",
+            include_str!("shader/color/linear_rgb.wgsl")
+        ));
+    }
+}
+
+#[cfg(test)]
+mod hollow_tests {
+    use super::*;
+    use crate::core::Color;
+
+    fn quad(border_width: f32, shadow: Color) -> Quad {
+        Quad {
+            position: [10.0, 20.0],
+            size: [300.0, 200.0],
+            border_color: color::pack(Color::WHITE),
+            border_radius: [12.0; 4],
+            border_width,
+            shadow_color: color::pack(shadow),
+            shadow_offset: [0.0, 4.0],
+            shadow_blur_radius: 16.0,
+            snap: 1,
+        }
+    }
+
+    #[test]
+    fn a_quad_with_nothing_inside_is_drawn_as_four_bands() {
+        let mut batch = Batch::default();
+        batch.add(quad(1.0, Color::TRANSPARENT), &Background::Color(Color::TRANSPARENT));
+        batch.add(quad(0.0, Color::BLACK), &Background::Color(Color::TRANSPARENT));
+
+        assert_eq!(batch.solids.len(), 8);
+        assert_eq!(
+            batch.solids.iter().map(|s| s.quad.snap).collect::<Vec<_>>(),
+            [3, 5, 7, 9, 3, 5, 7, 9],
+            "the snap bit stays, the band is above it"
+        );
+        assert!(matches!(batch.order.as_slice(), [(Kind::Solid, 8)]));
+    }
+
+    #[test]
+    fn a_quad_that_draws_nothing_is_left_out_and_others_stay_whole() {
+        let mut batch = Batch::default();
+        batch.add(quad(0.0, Color::TRANSPARENT), &Background::Color(Color::TRANSPARENT));
+        assert!(batch.is_empty());
+
+        batch.add(quad(1.0, Color::BLACK), &Background::Color(Color::from_rgba(0.1, 0.2, 0.3, 0.5)));
+        batch.add(quad(0.0, Color::TRANSPARENT), &Background::Color(Color::WHITE));
+        assert_eq!(batch.solids.iter().map(|s| s.quad.snap).collect::<Vec<_>>(), [1, 1]);
+        assert!(matches!(batch.order.as_slice(), [(Kind::Solid, 2)]));
     }
 }

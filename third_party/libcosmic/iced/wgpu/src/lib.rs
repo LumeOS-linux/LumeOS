@@ -33,6 +33,7 @@ pub mod geometry;
 mod buffer;
 mod color;
 mod engine;
+mod prof;
 mod frame;
 mod quad;
 mod text;
@@ -115,6 +116,9 @@ pub struct Renderer {
     shown: Option<frame::Fingerprint>,
     /// The frame [`Renderer::is_damaged`] last looked at.
     next: Option<frame::Fingerprint>,
+
+    /// lume: what the frame being presented asked (see [`prof`]).
+    prof: Option<prof::Frame>,
 }
 
 impl Renderer {
@@ -152,6 +156,8 @@ impl Renderer {
             shown: None,
             next: None,
 
+            prof: None,
+
             engine,
         }
     }
@@ -168,8 +174,14 @@ impl Renderer {
             },
         );
 
+        let started = prof::on().then(std::time::Instant::now);
         self.prepare(&mut encoder, viewport);
+        let prepared = prof::on().then(std::time::Instant::now);
         self.render(&mut encoder, target, clear_color, viewport);
+        if let (Some(a), Some(b), Some(frame)) = (started, prepared, self.prof.as_mut()) {
+            frame.prepare = prof::ms(a, b);
+            frame.encode = prof::ms(b, std::time::Instant::now());
+        }
 
         self.quad.trim();
         self.triangle.trim();
@@ -195,9 +207,13 @@ impl Renderer {
     ) -> wgpu::SubmissionIndex {
         let encoder = self.draw(clear_color, frame, viewport);
 
+        let started = prof::on().then(std::time::Instant::now);
         self.staging_belt.finish();
         let submission = self.engine.queue.submit([encoder.finish()]);
         self.staging_belt.recall();
+        if let (Some(a), Some(frame)) = (started, self.prof.as_mut()) {
+            frame.submit = prof::ms(a, std::time::Instant::now());
+        }
         submission
     }
 
@@ -259,6 +275,16 @@ impl Renderer {
     /// Renders the current surface to an offscreen buffer.
     ///
     /// Returns RGBA bytes of the texture data.
+    /// lume: sends what the frame just presented asked, with how long
+    /// waiting for its texture and presenting it took (see [`prof`]).
+    pub fn prof_presented(&mut self, acquire: f64, present: f64, size: (u32, u32)) {
+        if let Some(mut frame) = self.prof.take() {
+            frame.acquire = acquire;
+            frame.present = present;
+            frame.send(size.0, size.1);
+        }
+    }
+
     pub fn screenshot(
         &mut self,
         viewport: &Viewport,
@@ -555,6 +581,13 @@ impl Renderer {
 
         let scale = Transformation::scale(scale_factor as f32);
 
+        let prof_on = prof::on();
+        let skip = *prof::SKIP;
+        let mut prof_frame = prof::Frame {
+            passes: 1,
+            ..prof::Frame::default()
+        };
+
         for layer in self.layers.iter() {
             let Some(physical_bounds) = physical_bounds
                 .intersection(&(layer.bounds * scale_factor as f32))
@@ -566,7 +599,39 @@ impl Renderer {
                 continue;
             };
 
-            if !layer.quads.is_empty() {
+            if prof_on {
+                let s = scale_factor as f32;
+                let clip = layer.bounds;
+                prof_frame.layers += 1;
+                layer.quads.tally(
+                    clip,
+                    s,
+                    &mut prof_frame.solid,
+                    &mut prof_frame.gradient,
+                    &mut prof_frame.big,
+                );
+                text::tally(&layer.text, clip, s, &mut prof_frame.text);
+                #[cfg(any(feature = "svg", feature = "image"))]
+                for image in &layer.images {
+                    prof_frame.image.add(image.bounds(), clip, s);
+                }
+                for instance in &layer.primitives {
+                    prof_frame.shader.add(instance.bounds, clip, s);
+                }
+                if !layer.triangles.is_empty() {
+                    // With MSAA a mesh layer clears, resolves and blits a
+                    // target the size of the window.
+                    prof_frame.mesh.count += 1;
+                    prof_frame.mesh.pixels += if self.engine.triangle_pipeline.has_msaa() {
+                        f64::from(viewport.physical_width())
+                            * f64::from(viewport.physical_height())
+                    } else {
+                        f64::from(physical_bounds.width * physical_bounds.height)
+                    };
+                }
+            }
+
+            if !layer.quads.is_empty() && !skip.quad {
                 let render_span = debug::render(debug::Primitive::Quad);
                 self.quad.render(
                     &self.engine.quad_pipeline,
@@ -580,8 +645,9 @@ impl Renderer {
                 quad_layer += 1;
             }
 
-            if !layer.triangles.is_empty() {
+            if !layer.triangles.is_empty() && !skip.mesh {
                 let _ = ManuallyDrop::into_inner(render_pass);
+                prof_frame.passes += 2;
 
                 let render_span = debug::render(debug::Primitive::Triangle);
                 mesh_layer += self.triangle.render(
@@ -617,7 +683,7 @@ impl Renderer {
                 ));
             }
 
-            if !layer.primitives.is_empty() {
+            if !layer.primitives.is_empty() && !skip.shader {
                 let render_span = debug::render(debug::Primitive::Shader);
 
                 let primitive_storage = self
@@ -679,6 +745,7 @@ impl Renderer {
 
                 if !need_render.is_empty() {
                     let _ = ManuallyDrop::into_inner(render_pass);
+                    prof_frame.passes += 1 + need_render.len();
 
                     for (instance, clip_bounds) in need_render {
                         instance.primitive.render(
@@ -715,7 +782,7 @@ impl Renderer {
             }
 
             #[cfg(any(feature = "svg", feature = "image"))]
-            if !layer.images.is_empty() {
+            if !layer.images.is_empty() && !skip.image {
                 let render_span = debug::render(debug::Primitive::Image);
                 self.image.render(
                     &self.engine.image_pipeline,
@@ -728,7 +795,7 @@ impl Renderer {
                 image_layer += 1;
             }
 
-            if !layer.text.is_empty() {
+            if !layer.text.is_empty() && !skip.text {
                 let render_span = debug::render(debug::Primitive::Text);
                 text_layer += self.text.render(
                     &self.engine.text_pipeline,
@@ -743,6 +810,10 @@ impl Renderer {
         }
 
         let _ = ManuallyDrop::into_inner(render_pass);
+
+        if prof_on {
+            self.prof = Some(prof_frame);
+        }
 
         debug::layers_rendered(|| {
             self.layers
