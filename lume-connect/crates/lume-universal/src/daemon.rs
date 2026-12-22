@@ -1765,13 +1765,13 @@ impl Daemon {
 /// Dragging from `device` to the desktop is off until the user allows it.
 fn notify_no_overlay(device: &str) {
     notify(&format!(
-        "Dragging from {device} to the computer is off: in Lume Connect on {device}, allow \"Display over other apps\" (Health tab)."
+        "Dragging from {device} to the computer is off: in Lume on {device}, allow \"Display over other apps\" (Settings, system health)."
     ));
 }
 
 fn notify(text: &str) {
     let _ = std::process::Command::new("notify-send")
-        .args(["-a", "Lume Connect", "-i", "phone", "Lume Connect", text])
+        .args(["-a", "Lume", "-i", "phone", "Lume", text])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

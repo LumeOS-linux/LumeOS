@@ -17,11 +17,11 @@ import com.lume.routines.R
 import com.lume.brand.R as B
 import com.lume.routines.ui.AnimTypePickerActivity
 import com.lume.routines.ui.BlurPanelActivity
+import com.lume.routines.ui.times
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import java.util.Locale
 import kotlin.math.roundToInt
 
 object WidgetActions {
@@ -204,13 +204,13 @@ object WidgetUpdater {
         val typeLabel = when (target) {
             "window" -> "Janela"
             "transition" -> "Transição"
-            "animator" -> "Animator"
-            else -> "Todos"
+            "animator" -> "Efeitos"
+            else -> "Todas"
         }
 
         val rv = RemoteViews(context.packageName, R.layout.widget_animations)
         rv.setTextViewText(R.id.anim_type_label, typeLabel)
-        rv.setTextViewText(R.id.anim_value_pill, String.format(Locale.US, "%.1f×", step / 10f))
+        rv.setTextViewText(R.id.anim_value_pill, if (scales == null) "–" else times(rawVal))
         rv.setOnClickPendingIntent(
             R.id.btn_anim_type,
             activityIntent(context, AnimTypePickerActivity::class.java, 500)

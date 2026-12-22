@@ -11,15 +11,15 @@
         android:background="@drawable/bg_widget_capsule"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingStart="9dp"
-        android:paddingEnd="16dp"
+        android:paddingStart="12dp"
+        android:paddingEnd="14dp"
         android:paddingVertical="8dp">
 
         <FrameLayout
             android:id="@+id/widget_orb"
-            android:layout_width="64dp"
-            android:layout_height="64dp"
-            android:layout_marginEnd="13dp">
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:layout_marginEnd="10dp">
 
             <ImageView
                 android:id="@+id/widget_icon"
@@ -45,7 +45,7 @@
                 android:maxLines="1"
                 android:text="Rede"
                 android:textColor="@color/wgt_text"
-                android:textSize="15.5sp" />
+                android:textSize="14.5sp" />
 
             <TextView
                 android:id="@+id/widget_value"
@@ -54,7 +54,7 @@
                 android:layout_marginTop="2dp"
                 android:ellipsize="end"
                 android:maxLines="1"
-                android:text="5G + 4G"
+                android:text="5G e 4G"
                 android:textColor="@color/wgt_sub"
                 android:textSize="13sp" />
         </LinearLayout>
@@ -63,7 +63,7 @@
             android:id="@+id/widget_dot"
             android:layout_width="8dp"
             android:layout_height="8dp"
-            android:layout_marginStart="8dp"
+            android:layout_marginStart="6dp"
             android:background="@drawable/bg_dot_off"
             android:contentDescription="@null" />
     </LinearLayout>

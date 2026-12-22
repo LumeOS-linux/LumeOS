@@ -32,7 +32,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:fontFamily="sans-serif-medium"
-                android:text="1080p • 120 Hz"
+                android:text="1080p, 120 Hz"
                 android:textColor="@color/wgt_sub"
                 android:textSize="12sp" />
         </LinearLayout>

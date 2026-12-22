@@ -54,13 +54,13 @@
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
                 android:paddingStart="6dp"
-                android:paddingEnd="12dp">
+                android:paddingEnd="6dp">
 
                 <FrameLayout
                     android:id="@+id/orb_left"
                     android:layout_width="34dp"
                     android:layout_height="34dp"
-                    android:layout_marginEnd="9dp"
+                    android:layout_marginEnd="7dp"
                     android:background="@drawable/bg_orb_off">
 
                     <ImageView
@@ -107,13 +107,13 @@
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
                 android:paddingStart="6dp"
-                android:paddingEnd="12dp">
+                android:paddingEnd="6dp">
 
                 <FrameLayout
                     android:id="@+id/orb_right"
                     android:layout_width="34dp"
                     android:layout_height="34dp"
-                    android:layout_marginEnd="9dp"
+                    android:layout_marginEnd="7dp"
                     android:background="@drawable/bg_orb_off">
 
                     <ImageView

@@ -11,15 +11,15 @@
         android:background="@drawable/bg_widget_capsule"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingStart="9dp"
-        android:paddingEnd="16dp"
+        android:paddingStart="12dp"
+        android:paddingEnd="14dp"
         android:paddingVertical="8dp">
 
         <FrameLayout
             android:id="@+id/clipsync_orb"
-            android:layout_width="64dp"
-            android:layout_height="64dp"
-            android:layout_marginEnd="14dp">
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:layout_marginEnd="12dp">
 
             <ImageView
                 android:id="@+id/clipsync_icon"
@@ -45,7 +45,7 @@
                 android:maxLines="1"
                 android:text="Área de transferência"
                 android:textColor="@color/wgt_text"
-                android:textSize="16sp" />
+                android:textSize="15sp" />
 
             <TextView
                 android:id="@+id/clipsync_sub"

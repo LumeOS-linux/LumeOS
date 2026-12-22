@@ -58,7 +58,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginEnd="4dp"
                     android:fontFamily="sans-serif-medium"
-                    android:text="Animator"
+                    android:text="Efeitos"
                     android:textColor="@color/wgt_text"
                     android:textSize="11.5sp" />
 
@@ -76,8 +76,8 @@
                 android:fontFamily="monospace"
                 android:paddingHorizontal="9dp"
                 android:paddingVertical="3dp"
-                android:text="0.3×"
-                android:textColor="#FFFFFF"
+                android:text="0,3×"
+                android:textColor="@color/wgt_accent"
                 android:textSize="11.5sp"
                 android:textStyle="bold" />
         </LinearLayout>

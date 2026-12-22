@@ -31,7 +31,7 @@
                 android:maxLines="1"
                 android:text="Fone"
                 android:textColor="@color/wgt_text"
-                android:textSize="13sp" />
+                android:textSize="12.5sp" />
 
             <LinearLayout
                 android:id="@+id/buds_status_pill"
@@ -80,7 +80,7 @@
                 android:gravity="center"
                 android:text="Computador"
                 android:textColor="#FFFFFF"
-                android:textSize="13sp" />
+                android:textSize="12.5sp" />
 
             <TextView
                 android:id="@+id/btn_buds_phone"
@@ -93,7 +93,7 @@
                 android:gravity="center"
                 android:text="Celular"
                 android:textColor="@color/wgt_sub"
-                android:textSize="13sp" />
+                android:textSize="12.5sp" />
 
             <TextView
                 android:id="@+id/btn_buds_tab"
@@ -105,7 +105,7 @@
                 android:gravity="center"
                 android:text="Tablet"
                 android:textColor="@color/wgt_sub"
-                android:textSize="13sp" />
+                android:textSize="12.5sp" />
         </LinearLayout>
     </LinearLayout>
 </FrameLayout>

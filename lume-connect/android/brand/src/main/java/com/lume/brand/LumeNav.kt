@@ -18,10 +18,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -81,15 +83,22 @@ private fun Nav(
     val shape = RoundedCornerShape(if (wide) 36.dp else 31.dp)
     val blurred = rememberGraphicsLayer()
     var at by remember { mutableStateOf(Offset.Zero) }
+    // The first frame leaves the blur out, so that the page comes up right behind the splash.
+    var settled by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { repeat(2) { withFrameNanos { } }; settled = true }
     val glass = modifier
         .shadow(14.dp, shape, ambientColor = Color(0x660B1A3A), spotColor = Color(0x660B1A3A))
         .onGloballyPositioned { at = it.positionInRoot() }
         .clip(shape)
         .drawWithContent {
-            val r = 18.dp.toPx()
-            blurred.renderEffect = BlurEffect(r, r, TileMode.Clamp)
-            blurred.record { translate(-at.x, -at.y) { drawLayer(screen) } }
-            drawLayer(blurred)
+            if (settled) {
+                val r = 18.dp.toPx()
+                blurred.renderEffect = BlurEffect(r, r, TileMode.Clamp)
+                blurred.record { translate(-at.x, -at.y) { drawLayer(screen) } }
+                drawLayer(blurred)
+            } else {
+                drawRect(c.bg)
+            }
             drawRect(c.bar)
             drawContent()
         }
