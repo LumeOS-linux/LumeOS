@@ -43,7 +43,7 @@ print("PELO NOME", rc, *re.findall(r"^(?:running 1 test|test daemon.*)$", out, r
 for n, f, a, b, pk in M:
     intactos(n); antes = inicio[f]; assert antes.count(a) == 1, (n, antes.count(a))
     open(f, "w").write(antes.replace(a, b))
-    try: rc, out, s = test([x for p in pk for x in ("-p", p)], 480)
+    try: rc, out, s = test([x for p in pk for x in ("-p", p)], 120)
     finally:
         mexeram = open(f).read() != antes.replace(a, b)
         open(f, "w").write(antes)
