@@ -364,6 +364,16 @@ pub fn save_last_session(session_id: &str) {
     let _ = save_last_session_at(&last_session_state_path(), session_id);
 }
 
+/// Who logged in last, kept next to the session: the account the login screen
+/// starts on.
+pub fn load_last_user() -> Option<String> {
+    load_last_session_at(&last_session_state_path().with_file_name("last-user"))
+}
+
+pub fn save_last_user(username: &str) {
+    let _ = save_last_session_at(&last_session_state_path().with_file_name("last-user"), username);
+}
+
 /// Persists the selected session ID to a specific path.
 pub fn save_last_session_at(path: &Path, session_id: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {

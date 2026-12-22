@@ -901,6 +901,8 @@ impl Application for GreeterApp {
         let sessions = sessions::discover_sessions();
         let last = sessions::load_last_session();
         let selected_session = last.and_then(|id| sessions.iter().position(|s| s.id == id)).unwrap_or(0);
+        let who = sessions::load_last_user();
+        let selected_user = who.and_then(|name| users.iter().position(|u| u.username == name)).unwrap_or(0);
         let app = Self {
             core,
             mode: flags.mode,
@@ -908,7 +910,7 @@ impl Application for GreeterApp {
             monitors: HashMap::new(),
             active: None,
             users,
-            selected_user: 0,
+            selected_user,
             avatar: None,
             wallpaper: None,
             sessions,
@@ -1017,6 +1019,7 @@ impl Application for GreeterApp {
                 // greetd starts the session once this process is gone.
                 self.leaving = true;
                 tell_script("login");
+                sessions::save_last_user(&self.current_user().username);
                 let bye = Task::perform(tokio::time::sleep(LEAVE), |()| cosmic::Action::App(Message::Leave));
                 return Task::batch([self.sync_glass(), bye]);
             }

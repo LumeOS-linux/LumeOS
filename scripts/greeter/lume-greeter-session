@@ -56,9 +56,14 @@ export LUME_GREETER_LAST_SESSION="${LUME_GREETER_KEEP:-/var/lib/lume-greeter/_st
 COSMIC="$XDG_CONFIG_HOME/cosmic"
 COMP="$COSMIC/com.system76.CosmicComp/v1"
 MODE="$COSMIC/com.system76.CosmicTheme.Mode/v1"
-mkdir -p "$COMP" "$MODE"
+DARK="$COSMIC/com.system76.CosmicTheme.Dark/v2"
+mkdir -p "$COMP" "$MODE" "$DARK"
 
 echo true > "$MODE/is_dark"
+# The interface font is the theme's; without SF Pro here, libcosmic's own.
+if compgen -G "$ETC/fonts/SF-Pro-Text-*" >/dev/null; then
+    printf '(family: "SF Pro Text", weight: Normal, stretch: Normal, style: Normal)\n' > "$DARK/font"
+fi
 # The popups' material as the owner has it (22/12): transparency 45 %, blur 60 %.
 if [[ -r "$ETC/settings.json" ]]; then
     cp "$ETC/settings.json" "$XDG_CONFIG_HOME/lumeos/settings.json"
