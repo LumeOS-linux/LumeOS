@@ -275,7 +275,7 @@ fn record_blocking(path: &PathBuf) {
     }
 }
 
-fn load_entries() -> Vec<Entry> {
+pub fn load_entries() -> Vec<Entry> {
     if !shared_with_glib() {
         return Vec::new();
     }
