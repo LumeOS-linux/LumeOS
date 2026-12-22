@@ -493,6 +493,7 @@ const ESCAPED: &str = "Parei: você apertou Esc duas vezes.";
 const LOCKED: &str = "Parei: a tela foi bloqueada.";
 const ASKED: &str = "Parei, como você pediu.";
 const LOST: &str = "Parei: perdi o controle da tela.";
+const SIGN_OUT: &str = "Não consigo agir nesta sessão: a tela ainda usa a versão antiga do LumeOS. Saia da sessão e entre de novo.";
 const HIDDEN: &str = "Parei: você fechou o Dive.";
 const TURNED_OFF: &str = "Parei: o Dive foi desligado.";
 const LOOKS_ONLY: &str = "Parei: agora o Dive só olha.";
@@ -2306,7 +2307,17 @@ pub(crate) async fn take_lease(shared: &Arc<Mutex<SharedState>>) -> io::Result<H
     let new = held.is_none();
     let client = match held {
         Some(client) => client,
-        None => DiveLeaseClient::acquire_at(&socket, DiveMode::Act, "lume-dived").await?,
+        None => match DiveLeaseClient::acquire_at(&socket, DiveMode::Act, "lume-dived").await {
+            Ok(client) => client,
+            Err(err) => {
+                let mut st = shared.lock().await;
+                if classify_dive_error(&err) == DiveFailure::NoDiveProtocol && st.may_act(epoch) {
+                    // Whatever the model makes of it, the user reads what helps.
+                    st.stopped_by = Some(SIGN_OUT);
+                }
+                return Err(err);
+            }
+        },
     };
     let mut st = shared.lock().await;
     if new {
@@ -2939,7 +2950,8 @@ mod tests {
     use serde_json::Value;
 
     /// A `lume-comp` that answers `dive_*` and writes down every request. `acquire` is its answer
-    /// to `dive_acquire` ("ok" or an error); an op with "bad" in it is turned down.
+    /// to `dive_acquire` ("ok" or an error); an op with "bad" in it is turned down, and one with
+    /// "dies" ends the connection. "comp24" gives the lease and does not count what it types.
     fn fake_comp(name: &str, acquire: &'static str) -> (std::path::PathBuf, Arc<std::sync::Mutex<Vec<Value>>>) {
         let dir = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
@@ -2960,7 +2972,7 @@ mod tests {
                         let req: Value = serde_json::from_str(&line).unwrap();
                         log.lock().unwrap().push(req.clone());
                         let reply = match req["op"].as_str() {
-                            Some("dive_acquire") if acquire != "ok" => json!({ "ok": false, "error": acquire }),
+                            Some("dive_acquire") if !["ok", "comp24"].contains(&acquire) => json!({ "ok": false, "error": acquire }),
                             Some("dive_acquire") => json!({ "ok": true, "lease_id": id }),
                             Some("dive_input") if req["ops"].to_string().contains("bad") => {
                                 json!({ "ok": false, "error": "unknown keysym 'bad'" })
@@ -2971,6 +2983,8 @@ mod tests {
                             Some("dive_input") if req["ops"][0]["keys"][0].as_str().is_some_and(|k| k.starts_with("fails: ")) => {
                                 json!({ "ok": false, "error": req["ops"][0]["keys"][0].as_str().unwrap().replacen("fails: ", "", 1) })
                             }
+                            Some("dive_input") if req["ops"].to_string().contains("dies") => break,
+                            Some("dive_input") if acquire != "comp24" => json!({ "ok": true, "typed": 0 }),
                             _ => json!({ "ok": true }),
                         };
                         if write.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
@@ -3101,7 +3115,12 @@ mod tests {
     }
 
     fn inputs(seen: &std::sync::Mutex<Vec<Value>>) -> usize {
-        seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").count()
+        seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input" && r["ops"] != json!([])).count()
+    }
+
+    /// The empty batches, which ask before a lease whether lume-comp may be given input.
+    fn questions(seen: &std::sync::Mutex<Vec<Value>>) -> usize {
+        seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input" && r["ops"] == json!([])).count()
     }
 
     fn key() -> Vec<DiveInputOp> {
@@ -3943,6 +3962,82 @@ mod tests {
         assert_eq!(dispatch_ops(&acting(&old), &key()).await, Err(OLD_SESSION.into()));
         let none = std::env::temp_dir().join("lume-dived-test-no-such.sock");
         assert_eq!(dispatch_ops(&acting(&none), &key()).await, Err(OLD_SESSION.into()));
+    }
+
+    #[tokio::test]
+    async fn a_lume_comp_that_types_shortcuts_gets_no_input_at_all() {
+        let (sock, seen) = fake_comp("comp24", "comp24");
+        let shared = acting(&sock);
+        let text = [DiveInputOp::TypeText { text: "um texto longo".into() }];
+        for ops in [&text[..], &key()[..]] {
+            assert_eq!(dispatch_ops(&shared, ops).await, Err(OLD_SESSION.into()));
+        }
+        for step in [
+            json!({ "type": "click", "x": 5, "y": 5 }),
+            json!({ "type": "type_text", "text": "x" }),
+            json!({ "type": "key_combo", "keys": ["Tab"] }),
+            json!({ "type": "scroll", "dy": 100 }),
+            json!({ "type": "scroll", "to": "end" }),
+        ] {
+            let report = run_steps(&shared, std::slice::from_ref(&step), None, Some("global"), Actor::Agent).await;
+            assert_eq!(report.error.as_deref(), Some(OLD_SESSION), "{step}");
+            // the guard ends a request after a few failures, which is not what is tested here
+            shared.lock().await.agent_guard = TurnGuard::for_agent();
+        }
+        arm_kill_switch(&shared).await;
+        let st = shared.lock().await;
+        assert!(st.lease.is_none() && !st.status.lease_active);
+        assert_eq!(inputs(&seen), 0);
+        assert!(seen.lock().unwrap().iter().all(|r| r["op"] != "dive_acquire"), "it is not even asked for the controls");
+    }
+
+    #[tokio::test]
+    async fn the_user_reads_that_only_a_new_login_helps() {
+        let (sock, seen) = fake_comp("comp24-said", "comp24");
+        let shared = acting(&sock);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        for shortcut in ["rola pra baixo", "copia"] {
+            assert!(start_prompt_turn(&shared, shortcut.into(), None, None).await.ok);
+            assert_eq!(finished(&mut events).await, (false, SIGN_OUT.to_string()), "{shortcut}");
+        }
+        assert_eq!(inputs(&seen), 0);
+    }
+
+    #[tokio::test]
+    async fn esc_twice_while_the_controls_are_asked_for_stops_the_task() {
+        // the question comes before the lease, so the lease is held as soon as it is given
+        let (sock, seen) = fake_comp("asked", "ok");
+        let shared = acting(&sock);
+        let after = as_task(&shared, async {
+            arm_kill_switch(&shared).await;
+            let ops: Vec<String> = seen.lock().unwrap().iter().map(|r| r["op"].as_str().unwrap().to_string()).collect();
+            assert_eq!(ops, ["dive_input", "dive_acquire"]);
+            let id = shared.lock().await.lease.as_ref().unwrap().lease_id();
+            on_lease_aborted(&mut *shared.lock().await, id, DiveAbortReason::DoubleEscape);
+            dispatch_ops(&shared, &key()).await
+        });
+        assert_eq!(after.await, Err(STOPPED.into()));
+        assert_eq!(inputs(&seen), 0);
+    }
+
+    #[tokio::test]
+    async fn the_running_lume_comp_is_asked_once_and_again_when_it_is_another() {
+        let (sock, seen) = fake_comp("swap", "ok");
+        let shared = acting(&sock);
+        for _ in 0..4 {
+            assert_eq!(dispatch_ops(&shared, &key()).await, Ok("lume-comp"));
+        }
+        assert_eq!((questions(&seen), inputs(&seen)), (1, 4), "one lease, one question");
+        // it goes away, and an older one answers at the same place
+        let (_, older) = fake_comp("swap", "comp24");
+        let dies = [DiveInputOp::KeyCombo { keys: vec!["dies".into()] }];
+        assert!(dispatch_ops(&shared, &dies).await.is_err());
+        assert_eq!(dispatch_ops(&shared, &key()).await, Err(OLD_SESSION.into()));
+        assert_eq!((questions(&older), inputs(&older)), (1, 0));
+        // after a new login the newer one is there
+        let (_, newer) = fake_comp("swap", "ok");
+        assert_eq!(dispatch_ops(&shared, &key()).await, Ok("lume-comp"));
+        assert_eq!((questions(&newer), inputs(&newer)), (1, 1));
     }
 
     fn window(id: &str, app: &str, rect: (i32, i32, i32, i32), focused: bool) -> WmWindow {

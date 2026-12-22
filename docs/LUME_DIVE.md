@@ -138,7 +138,7 @@ The model that decides never points: asked for coordinates, a realtime voice mod
 - Positions are converted per window and per page: on a scaled monitor Chromium reports pages in device pixels and Firefox adds the frame's offset. The unit of the hit test is measured once per app and scale (`hit_scale.measured`).
 - After three failures in a row the batch is refused and the assistant must say what did not work.
 - A repeated action on an unchanged screen is refused. The refusal says whether the previous attempt worked or failed, because the assistant repeats it to the user.
-- Without `dive_*` IPC in the running `lume-comp`, Dive does not act: it says that the user has to sign out and in again. Whatever it does goes through one door, `brake.rs`, and through `lume-comp`, which knows on which window the input lands and lets go of everything on a stop.
+- Without `dive_*` IPC in the running `lume-comp`, or with one that types a long text as shortcuts (up to comp24), Dive does not act: it says that the user has to sign out and in again. It asks the process that runs, once per lease, because a new one on disk only starts at the next login. Whatever it does goes through one door, `brake.rs`, and through `lume-comp`, which knows on which window the input lands and lets go of everything on a stop.
 - Apps opened by Dive get their own systemd scope, so restarting the daemon never closes them.
 
 **The voice, by default Scribe + Claude (`scribe.rs`, `brain.rs`):** the voice only listens. Scribe writes down what the user said, and Claude decides; Dive carries out each step and tells Claude what happened. There is no other agent behind it: when the user starts to talk the next step waits, and "para" ends the task between two steps.
