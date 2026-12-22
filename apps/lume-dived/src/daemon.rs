@@ -4845,6 +4845,45 @@ pub(crate) mod tests {
         panic!("the model is asked");
     }
 
+    /// A turn that only looks, stopped by `stop` while the model still thinks; it answers after that.
+    async fn looks_and_is_stopped(name: &str, stop: impl FnOnce(&mut SharedState)) -> (bool, String) {
+        let (sock, _) = fake_comp(name, "ok");
+        let shared = acting(&sock);
+        let go = sock.with_file_name("go");
+        let _ = fs::remove_file(&go);
+        let plan = json!({ "type": "result", "result": json!({ "say": "Um navegador." }).to_string() });
+        let cli = FakeCli::saying(name, &format!("while [ ! -e '{}' ]; do sleep 0.02; done; echo '{plan}'", go.display()));
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.status.mode = DiveMode::Guide;
+            st.config.claude_bin = Some(cli.bin.clone());
+            st.events_tx.subscribe()
+        };
+        let screen = crate::capture::CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..Default::default() };
+        shared.lock().await.screen_cache.clone().store(screen).await;
+        assert!(start_prompt_turn(&shared, "o que tem nessa tela?".into(), None, None).await.ok);
+        for _ in 0..200 {
+            if cli.count() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(cli.count() > 0, "the model thinks");
+        stop(&mut *shared.lock().await);
+        fs::write(&go, "").unwrap();
+        finished(&mut events).await
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_the_model_answers_counts_also_where_the_dive_only_looks() {
+        // not stopped, the user reads the answer
+        assert_eq!(looks_and_is_stopped("looks-on", |_| {}).await, (true, "Um navegador.".into()));
+        let esc = |st: &mut SharedState| on_lease_aborted(st, 0, DiveAbortReason::DoubleEscape);
+        assert_eq!(looks_and_is_stopped("looks-esc", esc).await, (false, ESCAPED.into()));
+        // what only moves the generation on, and tells the model nothing
+        assert!(!looks_and_is_stopped("looks-halt", |st| st.halt_motion()).await.0);
+    }
+
     #[tokio::test]
     async fn what_is_asked_while_the_dive_wakes_waits_for_the_windows() {
         let (sock, seen) = fake_comp("waking", "ok");
