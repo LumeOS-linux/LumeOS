@@ -444,6 +444,7 @@ gvfsd-fuse /run/user/1000/gvfs fuse.gvfsd-fuse rw 0 0
     fn fs_usage_ratio_and_summary() {
         let u = FsUsage { total: 500_000_000_000, available: 125_000_000_000 };
         assert!((u.ratio() - 0.75).abs() < 1e-4);
-        assert_eq!(u.summary(), "125.0 GB free of 500.0 GB");
+        // The machine's locale says which separator (`units`).
+        assert_eq!(u.summary().replace(',', "."), "125.0 GB free of 500.0 GB");
     }
 }
