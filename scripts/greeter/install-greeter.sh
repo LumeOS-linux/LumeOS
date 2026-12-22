@@ -267,8 +267,11 @@ rollback() {
     rm -rf "$ETC"
     systemctl daemon-reload
     echo "Back to $(login_manager). It counts from the next restart."
+    # The copy this may be running from: bash has read it all by now.
+    rm -f "$LIB/install-greeter.sh"; rmdir "$LIB" /etc/lumeos 2>/dev/null || true
 }
 
+main() {
 if [[ "$MODE" == check ]]; then check; exit; fi
 [[ $EUID -eq 0 ]] || die "run it with sudo"
 case "$MODE" in
@@ -276,3 +279,7 @@ case "$MODE" in
     sync) id -u greeter >/dev/null 2>&1 && [[ -x "$LIB/lume-greeter" ]] || die "not installed"; sync_from_user; echo "Copied." ;;
     rollback) rollback ;;
 esac
+}
+
+# In a function: bash reads the whole file before it runs any of this.
+main; exit

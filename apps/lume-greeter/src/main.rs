@@ -102,6 +102,8 @@ const STATUS_W: f32 = 460.0;
 const LEAVE: Duration = Duration::from_millis(150);
 /// The first frame is on its way well before this, once the surface is open.
 const READY_AFTER: Duration = Duration::from_millis(400);
+/// The longest the first surfaces wait for the wallpaper to be decoded.
+const WALLPAPER_WAIT: Duration = Duration::from_millis(1200);
 /// lume-greeter-session waits for this file and gives up on a greeter that
 /// never writes it; "login" in it is the only thing it takes for a success.
 const READY_ENV: &str = "LUME_GREETER_READY";
@@ -279,6 +281,7 @@ enum Message {
     WallpaperLoaded(usize, Option<image::Handle>),
     AvatarLoaded(usize, Option<image::Handle>),
     Ready,
+    WallpaperLate,
     ClearInput,
     Leave,
 }
@@ -289,6 +292,9 @@ struct GreeterApp {
     wallpaper_override: Option<PathBuf>,
 
     monitors: HashMap<ObjectId, Monitor>,
+    /// Outputs seen before the wallpaper was ready: their surfaces wait for it
+    /// ([`WALLPAPER_WAIT`] at most), so that the first thing shown is it.
+    waiting: Option<Vec<WlOutput>>,
     /// The output with the controls and the keyboard.
     active: Option<ObjectId>,
 
@@ -412,8 +418,17 @@ impl GreeterApp {
         Task::batch(tasks)
     }
 
+    /// Shows the outputs that were waiting for the wallpaper.
+    fn show_waiting(&mut self) -> Task<Message> {
+        let outputs = self.waiting.take().unwrap_or_default();
+        Task::batch(outputs.into_iter().map(|o| self.add_output(o)).collect::<Vec<_>>())
+    }
+
     fn remove_output(&mut self, output: &WlOutput) -> Task<Message> {
         let oid = output.id();
+        if let Some(waiting) = &mut self.waiting {
+            waiting.retain(|o| o.id() != oid);
+        }
         let Some(gone) = self.monitors.remove(&oid) else {
             return Task::none();
         };
@@ -908,6 +923,7 @@ impl Application for GreeterApp {
             mode: flags.mode,
             wallpaper_override: flags.wallpaper,
             monitors: HashMap::new(),
+            waiting: Some(Vec::new()),
             active: None,
             users,
             selected_user,
@@ -933,7 +949,8 @@ impl Application for GreeterApp {
         };
         let images = app.load_images();
         let focus = if app.mode == RunMode::Demo { focus_password() } else { Task::none() };
-        (app, Task::batch([images, focus]))
+        let late = Task::perform(tokio::time::sleep(WALLPAPER_WAIT), |()| cosmic::Action::App(Message::WallpaperLate));
+        (app, Task::batch([images, focus, late]))
     }
 
     fn style(&self) -> Option<iced::theme::Style> {
@@ -948,7 +965,7 @@ impl Application for GreeterApp {
     fn subscription(&self) -> Subscription<Self::Message> {
         let mut subs = vec![
             iced::time::every(Duration::from_secs(1)).map(|_| Message::ClockTick),
-            event::listen_with(|evt, status, id| match evt {
+            event::listen_with(|evt, _, id| match evt {
                 Event::PlatformSpecific(PlatformSpecific::Wayland(WaylandEvent::Output(e, output))) => match e {
                     OutputEvent::Created(_) => Some(Message::OutputCreated(output)),
                     OutputEvent::Removed => Some(Message::OutputRemoved(output)),
@@ -963,9 +980,10 @@ impl Application for GreeterApp {
                 Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
                     Some(Message::CapsLock(mods.contains(keyboard::Modifiers::CAPS_LOCK)))
                 }
+                // Whoever took it: the password field lets go of the keyboard on Esc.
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape), ..
-                }) if status == event::Status::Ignored => Some(Message::ClearInput),
+                }) => Some(Message::ClearInput),
                 _ => None,
             }),
         ];
@@ -1092,14 +1110,19 @@ impl Application for GreeterApp {
             }
             Message::Ready if !self.leaving => tell_script("ready"),
             Message::Ready => {}
-            Message::OutputCreated(output) if self.mode == RunMode::Greetd => return self.add_output(output),
+            Message::OutputCreated(output) if self.mode == RunMode::Greetd => match &mut self.waiting {
+                Some(waiting) => waiting.push(output),
+                None => return self.add_output(output),
+            },
             Message::OutputCreated(_) => {}
             Message::OutputRemoved(output) => return self.remove_output(&output),
             Message::WallpaperLoaded(who, handle) => {
                 if who == self.selected_user && handle.is_some() {
                     self.wallpaper = handle;
                 }
+                return self.show_waiting();
             }
+            Message::WallpaperLate => return self.show_waiting(),
             Message::AvatarLoaded(who, handle) => {
                 if who == self.selected_user {
                     self.avatar = handle;
