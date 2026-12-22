@@ -519,6 +519,8 @@ impl Door {
 
     /// Lets `caller` in, or says why not.
     pub async fn enter(&self, caller: Caller, name: &str) -> Result<(), Why> {
+        // The app's time runs while `adb` is asked, too.
+        let until = tokio::time::Instant::now() + WAIT;
         let serials = match caller.way {
             Way::Cable => self.cables(false).await.unwrap_or_default(),
             Way::Wifi | Way::Tailscale => BTreeSet::new(),
@@ -530,7 +532,7 @@ impl Door {
             Step::Wait => {}
         }
         let Some(mut on) = self.state().asked.clone() else { return Err(Why::Waiting) };
-        let answered = tokio::time::timeout(WAIT, on.answer.wait_for(Option::is_some)).await;
+        let answered = tokio::time::timeout_at(until, on.answer.wait_for(Option::is_some)).await;
         let answer = match answered {
             Ok(Ok(a)) => (*a).unwrap_or(Answer::CannotAsk),
             Ok(Err(_)) => Answer::CannotAsk,
@@ -1013,6 +1015,24 @@ mod tests {
         let b = bench("same", answers_after(3, Answer::Allow));
         let tab = who("tab", "192.168.0.20", Way::Wifi);
         assert_eq!(b.door.enter(tab, "Tab").await, Ok(()));
+    }
+
+    /// A slow `adb` does not make it wait past the app's 6 s.
+    #[tokio::test(start_paused = true)]
+    async fn the_time_adb_takes_is_of_the_same_wait() {
+        let b = silent("slow-adb");
+        let door = b.door.clone();
+        let adb = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Some(vec!["A".to_string()])
+        };
+        let slow = tokio::spawn(async move { door.cables_by(false, adb).await });
+        tokio::task::yield_now().await;
+        let started = tokio::time::Instant::now();
+        let tab = who("tab", "127.0.0.1", Way::Cable);
+        assert_eq!(b.door.enter(tab, "Tab").await, Err(Why::Waiting));
+        assert_eq!(started.elapsed().as_secs(), WAIT.as_secs());
+        slow.await.unwrap();
     }
 
     /// As the app does: it dials again by itself while the user makes up his mind, and nobody
