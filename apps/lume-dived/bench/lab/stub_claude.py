@@ -32,13 +32,18 @@ def magenta(data):
     return (min(xs) + max(xs)) // 2, (min(ys) + max(ys)) // 2
 
 
+def plain(name):
+    """A name as the daemon wrote it (Rust escapes, like \\u{200b})."""
+    return json.loads('"' + re.sub(r"\\u\{([0-9a-f]+)\}", lambda m: json.dumps(chr(int(m[1], 16)))[1:-1], name).replace("\\'", "'").replace("\\0", "\\u0000") + '"')
+
+
 def fill(step, text):
     """Puts the element id, or the window id, of what the step names."""
     step = dict(step)
     name = step.pop("name", None)
     if name is None:
         return step
-    seen = [(int(i), role, json.loads(f'"{n}"')) for i, role, n in LINE.findall(text)]
+    seen = [(int(i), role, plain(n)) for i, role, n in LINE.findall(text)]
     same = [e for e in seen if e[2] == name] or [e for e in seen if name.lower() in e[2].lower()]
     if same:
         step["element"], step["name"] = same[-1][0], same[-1][2]
