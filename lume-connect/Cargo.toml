@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/lume-protocol",
+    "crates/lume-secure",
     "crates/lume-relay",
     "crates/lume-desktop",
     "crates/lume-universal",

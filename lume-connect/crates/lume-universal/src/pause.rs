@@ -162,10 +162,14 @@ pub struct DevState {
     pub serial: String,
     /// `active`, `idle`, `paused_sidecar`, `off` or `error`.
     pub state: String,
+    /// `usb`, `wifi`, or empty: neither now.
     pub link: String,
     pub since: String,
     #[serde(default)]
     pub detail: String,
+    /// The pairing id it was found to have ([`crate::peers`]), for Settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -213,20 +217,21 @@ pub struct StateFile {
 }
 
 impl StateFile {
-    /// `now`: (serial, state, detail) of every configured device.
-    pub fn update(&mut self, now: Vec<(String, &'static str, String)>, at: u64) -> Option<State> {
+    /// `now`: (serial, state, link, detail) of every configured device.
+    pub fn update(&mut self, now: Vec<(String, &'static str, &'static str, String)>, peers: &crate::peers::Known, at: u64) -> Option<State> {
         let mut devices = Vec::new();
         let mut since = HashMap::new();
-        for (serial, state, detail) in now {
+        for (serial, state, link, detail) in now {
             let when = match self.since.get(&serial) {
                 Some((s, d, t)) if s == state && *d == detail => t.clone(),
                 _ => rfc3339(at),
             };
             since.insert(serial.clone(), (state.to_string(), detail.clone(), when.clone()));
             devices.push(DevState {
+                peer: peers.get(&serial).cloned(),
                 serial,
                 state: state.into(),
-                link: "usb".into(),
+                link: link.into(),
                 since: when,
                 detail,
             });
@@ -359,13 +364,13 @@ mod tests {
     #[test]
     fn the_state_keeps_its_since_until_it_changes() {
         let mut f = StateFile::default();
-        let s = f.update(vec![("A".into(), "active", String::new())], 1_766_329_200).unwrap();
+        let s = f.update(vec![("A".into(), "active", "usb", String::new())], &Default::default(), 1_766_329_200).unwrap();
         assert_eq!(s.devices[0].since, "2025-12-21T15:00:00Z");
         assert_eq!(s.pid, std::process::id());
         // Nothing new: nothing to write.
-        assert!(f.update(vec![("A".into(), "active", String::new())], 1_766_329_260).is_none());
+        assert!(f.update(vec![("A".into(), "active", "usb", String::new())], &Default::default(), 1_766_329_260).is_none());
         let s = f
-            .update(vec![("A".into(), "paused_sidecar", "extend over usb".into())], 1_766_329_260)
+            .update(vec![("A".into(), "paused_sidecar", "usb", "extend over usb".into())], &Default::default(), 1_766_329_260)
             .unwrap();
         assert_eq!((s.devices[0].state.as_str(), s.devices[0].since.as_str()), ("paused_sidecar", "2025-12-21T15:01:00Z"));
         assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");

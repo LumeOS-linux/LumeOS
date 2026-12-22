@@ -86,7 +86,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // (`lume-universal link ...`, which sends SIGHUP) it only waits for that
     // signal: no adb server is started behind the user's back, and the signal
     // never kills lumed.
-    let universal = lume_universal::Options::default();
+    let mut universal = lume_universal::Options::default();
+    // The same pairing opens its sealed channel (devices without the cable).
+    universal.net.token = Some(cfg.token.clone());
+    universal.net.lumed = cfg.socket_path.clone();
     if std::env::var("LUME_UNIVERSAL").as_deref() != Ok("0") {
         tokio::spawn(async move {
             if let Err(e) = lume_universal::run(universal).await {
