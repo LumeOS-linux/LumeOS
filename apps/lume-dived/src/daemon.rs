@@ -6531,7 +6531,11 @@ pub(crate) mod tests {
                                 json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere", "ops_done": 1, "typed": 0 })
                             }
                             // the pointer is over something else, and nothing went out
-                            Some("dive_input") if req["target_window_id"] == "astray" => {
+                            Some("dive_input") if req["target_window_id"] == "astray" && req["ops"].to_string().contains("pointer") => {
+                                json!({ "ok": false, "error": "refused: the pointer is not on the target window", "reason": "pointer_elsewhere", "ops_done": 0, "typed": 0 })
+                            }
+                            // the same, but for the first click
+                            Some("dive_input") if req["target_window_id"] == "slips-next" && log.lock().unwrap().iter().filter(|r| r["ops"].to_string().contains("click")).count() > 1 => {
                                 json!({ "ok": false, "error": "refused: the pointer is not on the target window", "reason": "pointer_elsewhere", "ops_done": 0, "typed": 0 })
                             }
                             // the same, once it is to scroll

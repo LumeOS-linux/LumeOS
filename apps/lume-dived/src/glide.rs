@@ -152,6 +152,8 @@ pub async fn scroll(
     reach: Reach,
     pace: Pace,
 ) -> Result<String, String> {
+    // From before the door is asked for the first time, for that already counts as something the Dive does.
+    let before = shared.lock().await.last_act();
     // The step before may have opened another window. An off Dive does not even ask.
     let ops = [DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 }];
     let aim = Brake::admit(shared, &Action::Input { ops: &ops, only }).await?.ops;
@@ -182,7 +184,6 @@ pub async fn scroll(
     // The lease is this scroll's alone until it gives it back (`lease_gate`).
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let turn = gate.lock_owned().await;
-    let before = shared.lock().await.last_act();
     // What is in front may be another one after the wait for the turn.
     if Brake::admit(shared, &Action::Input { ops: &aim, only }).await?.ops != aim {
         return Err(FRONT_CHANGED.into());

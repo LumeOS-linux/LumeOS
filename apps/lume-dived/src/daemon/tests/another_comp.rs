@@ -3,7 +3,7 @@
 //! place of the one it was turned on with. And a click that lume-comp turns down because the pointer is elsewhere.
 
 use super::*;
-use crate::actions::{POINTER_ELSEWHERE, POINTER_LEFT};
+use crate::actions::{POINTER_ELSEWHERE, POINTER_LEFT, Report};
 
 const ON_NOW: &str = r#"{"enabled": true, "enabled_for": VERSION, "default_mode": "act"}"#;
 
@@ -190,18 +190,42 @@ async fn a_click_over_something_else_is_no_act_of_the_dive_and_may_be_tried_agai
         let name = format!("nothing-{id}-{}", step["type"]).replace('"', "");
         let (sock, _) = fake_comp_showing(&name, "ok", vec![Some(on(id))]);
         let shared = acting(&sock);
-        let before = shared.lock().await.sent();
-        let reply = dispatch_request(ask(step.clone()), &shared).await;
+        // the front is followed only in a turn
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
+        turn_that_waits(&shared).await;
+        let (before, epoch) = { let st = shared.lock().await; (st.sent(), st.turn_gen) };
+        let reply = in_task(epoch, dispatch_request(ask(step.clone()), &shared)).await;
         assert_eq!(reply.error.as_deref(), Some(POINTER_ELSEWHERE), "{name}");
         let st = shared.lock().await;
         assert_eq!(st.sent(), before, "{name}: nothing went out");
         assert!(st.front.acted.is_none(), "{name}: a window that comes to the front now is not the Dive's");
     }
+    // the same one again, and it has an end in the request, whatever works in between
+    let (sock, seen) = fake_comp_showing("three-times", "ok", vec![Some(on("astray"))]);
+    let shared = acting(&sock);
+    // a key goes only to the window that was looked at
+    shared.lock().await.looked = Some("astray".into());
+    let click = json!({ "type": "click", "x": 100, "y": 100 });
+    for _ in 0..3 {
+        // a step that works
+        let tab = dispatch_request(ask(json!({ "type": "key", "key": "Tab" })), &shared).await;
+        assert!(tab.ok, "{tab:?}");
+        assert_eq!(dispatch_request(ask(click.clone()), &shared).await.error.as_deref(), Some(POINTER_ELSEWHERE));
+    }
+    let reply = dispatch_request(ask(click), &shared).await;
+    assert!(reply.error.as_deref().is_some_and(|err| err.starts_with("stopped: 3 times in this request")), "{reply:?}");
+    assert_eq!(sent(&seen).iter().filter(|r| r["ops"].to_string().contains("click")).count(), 3);
+    // without a number nobody says that nothing went out
+    let (sock, _) = fake_comp_showing("no-number", "ok", vec![Some(on("uncounted"))]);
+    let reply = dispatch_request(ask(json!({ "type": "click", "x": 100, "y": 100 })), &acting(&sock)).await;
+    assert!(reply.error.as_deref().is_some_and(|err| err != POINTER_ELSEWHERE && err != POINTER_LEFT), "{reply:?}");
     // some of the scroll went out
     let (sock, _) = fake_comp_showing("some-of-it", "ok", vec![Some(on("slips-late"))]);
     let shared = acting(&sock);
-    let before = shared.lock().await.sent();
-    assert_eq!(dispatch_request(ask(down), &shared).await.error.as_deref(), Some(POINTER_LEFT));
+    shared.lock().await.config.claude_bin = Some(FakeCli::mute("some-of-it").bin);
+    turn_that_waits(&shared).await;
+    let (before, epoch) = { let st = shared.lock().await; (st.sent(), st.turn_gen) };
+    assert_eq!(in_task(epoch, dispatch_request(ask(down), &shared)).await.error.as_deref(), Some(POINTER_LEFT));
     assert!(shared.lock().await.sent() > before && shared.lock().await.front.acted.is_some());
     assert_eq!(proof::fate_of_failure(POINTER_ELSEWHERE, false), Fate::Nothing);
     for (error, words) in [(POINTER_ELSEWHERE, "não clicou"), (POINTER_LEFT, "parte do passo")] {
@@ -224,4 +248,43 @@ async fn after_a_click_over_something_else_the_model_looks_again_and_never_says_
     let (ok, said, asked, to) = interrupted_by("half-of-it", &[&plan(200)], vec![Some(on("half"))], vec![]).await;
     assert!(!ok && !said.contains("Pronto") && !said.is_empty(), "{said}");
     assert!(asked >= 2 && to.len() == 1, "{asked} {to:?}");
+    // lume-comp does not say how much went out: it may have been all
+    let (ok, said, _, to) = interrupted_by("not-told", &[&plan(200)], vec![Some(on("uncounted"))], vec![]).await;
+    assert!(!ok && !said.contains("Pronto") && !said.is_empty() && to.len() == 1, "{said} {to:?}");
+}
+
+/// The first click of a plan went out ("Enviar"), and the next one was turned down with nothing sent.
+#[tokio::test]
+async fn a_click_that_went_out_is_not_repeated_for_the_next_one_that_did_not() {
+    let click = |x: i32| json!({ "type": "click", "x": x, "y": 200 });
+    let both = json!({ "say": "Pronto.", "ops": [click(200), click(300)], "continue_loop": false }).to_string();
+    let next = json!({ "say": "Pronto.", "ops": [click(300)], "continue_loop": false }).to_string();
+    // the same plan again is held back whole, for its first click ran
+    let (ok, said, asked, to) = interrupted_by("next-both", &[&both], vec![Some(on("slips-next"))], vec![]).await;
+    assert!(!ok && !said.contains("Pronto") && asked >= 2, "{said} {asked}");
+    assert_eq!(to.len(), 2, "each click once: {to:?}");
+    // what is left may be tried again, and that has an end
+    let (ok, said, asked, to) = interrupted_by("next-left", &[&both, &next], vec![Some(on("slips-next"))], vec![]).await;
+    assert!(!ok && !said.contains("Pronto") && asked >= 2, "{said} {asked}");
+    assert!((3..=4).contains(&to.len()), "{to:?}");
+}
+
+#[test]
+fn only_a_step_of_which_nothing_went_out_may_be_the_same_one_again() {
+    let report = |done: &[&str], error: &str, fates: &[Fate]| Report {
+        done: done.iter().map(|d| (*d).to_string()).collect(),
+        error: Some(error.into()),
+        fates: fates.to_vec(),
+        ..Report::default()
+    };
+    assert!(report(&[], POINTER_ELSEWHERE, &[Fate::Nothing]).missed_whole());
+    for other in [
+        // something of the step had gone out before
+        report(&[], POINTER_ELSEWHERE, &[Fate::Unknown]),
+        report(&["clicked \"Enviar\""], POINTER_ELSEWHERE, &[Fate::Ran, Fate::Nothing]),
+        report(&[], POINTER_LEFT, &[Fate::Unknown]),
+        report(&[], "lume-comp input batch rejected: refused: the pointer is not on the target window", &[Fate::Unknown]),
+    ] {
+        assert!(!other.missed_whole(), "{other:?}");
+    }
 }
