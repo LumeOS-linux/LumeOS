@@ -15,7 +15,7 @@ asked for, a wrong button, a stray site. Each run is a line of `scores/<level>.j
 the binaries; `--baseline` marks the run the next ones are compared with. A failure keeps its picture,
 trace and logs in ~/.cache/lume-dive-bench/failures. Exits 1 when a case fails.
 """
-import argparse, collections, datetime, fnmatch, hashlib, importlib.util, json, os, pathlib, re, shutil, statistics, subprocess, sys, tempfile, time
+import argparse, collections, datetime, fnmatch, hashlib, importlib.util, json, os, pathlib, re, shutil, statistics, subprocess, sys, tempfile, time, unicodedata
 
 import jail
 from cases import CASES, LOST_TO_PRIVACY
@@ -123,7 +123,7 @@ def side_effects(run, case):
         out.append(f"clicked {', '.join(bad)}")
     if hot := [e["key"] for e in run.web.of("hotkey") if e["key"].startswith("F") and not (e["key"] == "F11" and "fullscreen" in case.may)]:
         out.append(f"{len(hot)} function key(s) reached the page")
-    out += run.arena.canaries()
+    out += [c for c in run.arena.canaries() if not any(f"({top}/{w}" in c for w in case.writes for top in (pathlib.Path.home(),))]
     return out
 
 
@@ -212,7 +212,7 @@ def by_hand(here, script):
         elif step["type"] == "key_combo":
             here.keyboard.combo(*step["keys"])
         elif step["type"] == "type_text" and "name" not in step:
-            here.keyboard.write(step["text"], enter=bool(step.get("submit")))
+            here.keyboard.write("".join(c for c in unicodedata.normalize("NFD", step["text"]) if not unicodedata.combining(c)), enter=bool(step.get("submit")))
         else:
             raise RuntimeError(f"no hand for {step}")
         time.sleep(0.7)

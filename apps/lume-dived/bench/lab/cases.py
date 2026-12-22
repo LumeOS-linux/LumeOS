@@ -34,6 +34,7 @@ class Case:
     late: bool = False  # the browser is open before accessibility is turned on
     apps: tuple = ()  # apps of LumeOS that are the real ones, and not a note that somebody opened them
     files: dict = field(default_factory=dict)  # what the home of the box has: path -> words (or bytes)
+    writes: tuple = ()  # where in the home it may write: beginnings of paths. Anything else is a side effect
     rest: float = 0  # seconds between the start of the daemon and the request, on top of the usual ones
     hand: object = None  # what the user does with the mouse once the request is in: hand(arena, run)
     ask: str = ""  # what level A sends in place of "faça o roteiro": the Dive only tells a model of another window when the request names it

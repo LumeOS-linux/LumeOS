@@ -6,7 +6,10 @@ layout made of the asked keys only, and what the nested lume-comp sees of the fi
 import ctypes, os, socket, struct, tempfile, time
 
 ESC, SHIFT, ENTER = 1, 42, 28  # evdev codes
-LETTERS = {c: code for first, row in ((2, "1234567890"), (16, "qwertyuiop"), (30, "asdfghjkl"), (44, "zxcvbnm,.")) for code, c in enumerate(row, first)} | {" ": 57}
+LETTERS = {c: code for first, row in ((2, "1234567890"), (16, "qwertyuiop"), (30, "asdfghjkl"), (44, "zxcvbnm,.")) for code, c in enumerate(row, first)} | {" ": 57, "-": 12, "=": 13, "/": 53, "'": 40, ";": 39, "\\": 43}
+ABOVE = {"#": "3", "!": "1", "~": "`", "?": "/", ":": ";"}  # with shift
+LETTERS["`"] = 41
+CTRL = 29
 
 
 class Rules(ctypes.Structure):
@@ -97,8 +100,14 @@ class Keyboard(Device):
         """ctrl, shift and one more key, as a hand presses them. This protocol has the modifiers told apart from the keys."""
         held = [n for n in names if n in ("ctrl", "shift")]
         last = {"delete": 111, "end": 107, "home": 102, "return": ENTER, "enter": ENTER, "tab": 15, "escape": ESC}.get(names[-1].lower()) or LETTERS[names[-1].lower()]
+        for n in held:  # the key itself, for the nested lume-comp, and what it means, for the outer desktop
+            self.send(self.IT, 1, struct.pack("=III", now(), {"ctrl": CTRL, "shift": SHIFT}[n], 1))
         self.send(self.IT, 2, struct.pack("=IIII", sum({"shift": 1, "ctrl": 4}[n] for n in held), 0, 0, 0))
+        self.sync()
+        time.sleep(0.02)
         self.tap(last)
+        for n in held:
+            self.send(self.IT, 1, struct.pack("=III", now(), {"ctrl": CTRL, "shift": SHIFT}[n], 0))
         self.send(self.IT, 2, struct.pack("=IIII", 0, 0, 0, 0))
         self.sync()
 
@@ -107,8 +116,8 @@ class Keyboard(Device):
         for c in words:
             if c == "\n":
                 self.tap(ENTER, 0.01)
-            elif c.lower() != c:
-                self.combo("shift", c.lower())
+            elif c in ABOVE or c.lower() != c:
+                self.combo("shift", ABOVE.get(c, c.lower()))
             else:
                 self.tap(LETTERS[c], 0.01)
         if enter:
