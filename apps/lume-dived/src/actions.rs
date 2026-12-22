@@ -26,7 +26,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, Sight, picture_of_now};
-use crate::daemon::{On, known_front, CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, remap_point, refresh_windows, task_gen};
+use crate::daemon::{known_front, CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, remap_point, refresh_windows, task_gen};
 use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
@@ -1246,11 +1246,11 @@ async fn send_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &mut 
     if front.is_none() {
         let st = shared.lock().await;
         // The menu of a GTK app takes the keyboard from every window, and nobody can say whose it is.
-        if focused_window(&st.wm_state).is_none() && !st.may_act_on(&aimed.window.id, On::Inside) {
+        if focused_window(&st.wm_state).is_none() && !st.may_act_on(&aimed.window.id) {
             return Err(MENU_OPEN.into());
         }
     }
-    let only_a_menu = front.is_some() && !shared.lock().await.may_act_on(&aimed.window.id, On::Inside);
+    let only_a_menu = front.is_some() && !shared.lock().await.may_act_on(&aimed.window.id);
     loop {
         let mut sent = match &front {
             Some(front) if only_a_menu => try_send(shared, &ops, front).await,

@@ -435,7 +435,7 @@ pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
         "refused: another window came to the front before this step",
         // the windows are not the ones it saw: a look is all it takes
         "the window in front is not the one you last saw",
-        "that window is not the one in front, so nothing was sent",
+        "that window is not one this request works in, so nothing was sent",
         "the windows are not the ones of the picture",
         "the window changed its size since",
         "the click was done, but another window came in front",

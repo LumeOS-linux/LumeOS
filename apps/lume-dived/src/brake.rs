@@ -22,7 +22,7 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::daemon::{
-    ask_what_opened, Brings, On, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
+    ask_what_opened, Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
     first_point, hands_off, in_front, input_lands, is_allowed_window_action, left_alone, may_be_shown, only_scrolls, shifted, shows_a_terminal, task_gen,
     update_wm_state,
 };
@@ -170,8 +170,8 @@ impl Brake {
         if let Some(why) = terminals::refusal(&programs, looked) {
             return Err(why.into());
         }
-        if let Some((id, on)) = acts_on(action) {
-            st.keeps_off(id, on)?;
+        if let Some((id, false)) = acts_on(action) {
+            st.keeps_off(id)?;
         }
         // 4. The focus and the field: `field_of(st, action)?` goes here.
         // 5. The risk of the target: `risk_of(st, action)?` goes here.
@@ -192,14 +192,17 @@ impl Brake {
         if matches!(action, Action::Window(_) | Action::Shortcut(_) | Action::Open) {
             st.asks_for_a_window(false);
         }
-        if let Some((id, On::Closed | On::Moved)) = acts_on(action).filter(|_| !matches!(action, Action::Window(WmAction::ToggleFloat { .. } | WmAction::ToggleFullscreen { .. }))) {
+        if let Some((id, true)) = acts_on(action).filter(|_| !matches!(action, Action::Window(WmAction::ToggleFloat { .. } | WmAction::ToggleFullscreen { .. }))) {
             st.puts_away(id);
         }
         match action {
             Action::Lease => {}
             Action::Input { only, .. } => st.acts(Brings::This(only.id.clone())),
             Action::Element { on, .. } => st.acts(Brings::This((*on).into())),
-            Action::Window(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }) => st.acts(Brings::This(id.clone())),
+            Action::Window(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }) => {
+                st.goes_to(id);
+                st.acts(Brings::This(id.clone()));
+            }
             Action::Window(WmAction::FocusWorkspace { id }) => st.acts(Brings::Desktop(*id)),
             Action::Window(_) | Action::Shortcut(_) => st.acts(Brings::Any),
             Action::Open => st.acts(Brings::Opened { bin: String::new(), site: None }),
@@ -238,18 +241,18 @@ fn enters(ops: &[DiveInputOp]) -> bool {
     ops.iter().any(|op| matches!(op, DiveInputOp::KeyCombo { keys } if keys.last().is_some_and(is)))
 }
 
-/// The window that `action` does something to, and what. To go to a window does nothing to it.
-fn acts_on<'a>(action: &Action<'a>) -> Option<(&'a str, On)> {
+/// The window that `action` does something to, and whether to the whole of it. To go to a window does nothing to it.
+fn acts_on<'a>(action: &Action<'a>) -> Option<(&'a str, bool)> {
     match action {
-        Action::Input { only, .. } => Some((only.id.as_str(), On::Inside)),
-        Action::Element { on, .. } => Some((*on, On::Inside)),
+        Action::Input { only, .. } => Some((only.id.as_str(), false)),
+        Action::Element { on, .. } => Some((*on, false)),
         Action::Window(
-            WmAction::MinimizeWindow { id }
+            WmAction::CloseWindow { id }
+            | WmAction::MinimizeWindow { id }
             | WmAction::MoveWindowToWorkspace { id, .. }
             | WmAction::ToggleFloat { id }
             | WmAction::ToggleFullscreen { id },
-        ) => Some((id.as_str(), On::Moved)),
-        Action::Window(WmAction::CloseWindow { id }) => Some((id.as_str(), On::Closed)),
+        ) => Some((id.as_str(), true)),
         // No `_`: an action that comes later has to say here which window it is on.
         Action::Window(
             WmAction::FocusWindow { .. }
