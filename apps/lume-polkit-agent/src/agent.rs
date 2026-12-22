@@ -551,7 +551,9 @@ mod tests {
                 if let ToUi::Show { .. } = m {
                     counted.fetch_add(1, Ordering::SeqCst);
                 }
-                if let ToUi::Prompt { serial, .. } = m {
+                // The dialog answers when it is shown and after a refusal (the
+                // helper only starts on an answer).
+                if let ToUi::Show { serial, .. } | ToUi::Refused { serial, .. } = m {
                     // Some(pw): typed and Enter; None: Cancel; past the end: nothing.
                     match script.next() {
                         Some(Some(pw)) => ui_tx
@@ -649,8 +651,8 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_authentication_ends_the_pending_call() {
-        // Nobody answers the prompt: only polkitd's cancel ends it.
-        let Served { client, .. } = served("right", vec![]).await;
+        // Nobody answers: only polkitd's cancel ends it, and PAM never saw it.
+        let Served { client, helper, .. } = served("right", vec![]).await;
         let c2 = client.clone();
         let pending = tokio::spawn(async move { begin(&c2, "c-9").await });
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -672,6 +674,7 @@ mod tests {
         assert!(
             matches!(err, zbus::Error::MethodError(ref n, _, _) if n.as_str() == "org.freedesktop.PolicyKit1.Error.Cancelled")
         );
+        assert!(helper.connections.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
