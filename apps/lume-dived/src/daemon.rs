@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -1218,22 +1219,58 @@ pub(crate) fn is_allowed_window_action(action: &lume_wm::WmAction) -> bool {
     )
 }
 
-/// The names a window goes by: its `app_id` or class, and the program behind it, since
-/// `foot --app-id=x` chooses the first. `None` when the program cannot be told for sure.
-fn names_of(w: &lume_wm::WmWindow) -> Option<Vec<String>> {
+/// Why the Dive only focuses and scrolls an app, for the user. Its file may be changed without root,
+/// or it runs through another program and only its own word says what it is.
+pub(crate) const SHOWN_ONLY: &str =
+    "Dive cannot be sure of what this app runs, so it only brings it up and scrolls it, without clicking or typing";
+
+/// The names a window goes by, its `app_id` or class and the program behind it, and why the Dive
+/// holds back from that program. A name only ever makes it stricter: a program chooses its `app_id`,
+/// its title and what `/proc/<pid>/cmdline` says. Only the file the kernel runs lets it click.
+///
+/// This keeps a page or the model from leading the Dive into a terminal or an unknown program. It
+/// does not hold against a program of the user that hides on purpose: one that loads its code into
+/// an installed app (`LD_PRELOAD`, a debugger), or that gives its window to one.
+fn names_of(w: &lume_wm::WmWindow) -> (Vec<String>, Option<&'static str>) {
     let mut names = vec![w.app_id.clone()];
-    if w.pid == 0 {
-        return None;
-    }
-    let exe = fs::read_link(format!("/proc/{}/exe", w.pid)).ok()?;
-    let exe = exe.file_name()?.to_string_lossy().trim_end_matches(" (deleted)").to_string();
-    if runs_others(&exe) {
-        let cmdline = fs::read(format!("/proc/{}/cmdline", w.pid)).ok()?;
+    let exe = (w.pid != 0).then(|| fs::read_link(format!("/proc/{}/exe", w.pid)).ok()).flatten();
+    let Some((exe, name)) = exe.as_deref().and_then(|exe| Some((exe, exe.file_name()?.to_string_lossy()))) else {
+        return (names, Some(UNKNOWN_PROGRAM));
+    };
+    // One that was updated or removed while it runs is still told by its name, and gets no clicks.
+    let name = name.trim_end_matches(" (deleted)").to_string();
+    let mut why = (runs_code(&name) || !is_installed(w.pid, exe)).then_some(SHOWN_ONLY);
+    if runs_others(&name) {
+        let cmdline = fs::read(format!("/proc/{}/cmdline", w.pid)).unwrap_or_default();
         let args: Vec<_> = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).map(String::from_utf8_lossy).collect();
-        names.extend(names_in(&exe, &args, &|path| leads_to(w.pid, path))?);
+        let Some(app) = names_in(&name, &args, &|path| leads_to(w.pid, path)) else {
+            return (names, Some(UNKNOWN_PROGRAM));
+        };
+        names.extend(app);
+        why = Some(SHOWN_ONLY);
     }
-    names.push(exe);
-    Some(names)
+    names.push(name);
+    (names, why)
+}
+
+/// Whether the process `pid` runs the file `exe`, as we see it, and only root can change that file.
+/// The path alone proves nothing: a sandbox of the user can put a file of theirs at `/usr/bin`. A
+/// file that was replaced or removed while it runs is not there any more.
+fn is_installed(pid: u32, exe: &Path) -> bool {
+    let Ok(running) = fs::metadata(format!("/proc/{pid}/exe")) else { return false };
+    let same = fs::symlink_metadata(exe).is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == (running.dev(), running.ino()));
+    exe.is_absolute() && same && exe.ancestors().all(only_root_changes)
+}
+
+/// Whether only root may write to this file or folder, and it is no link to somewhere else. An
+/// access list that lets somebody write shows as write access of the group.
+fn only_root_changes(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !m.is_symlink() && is_of_root(m.uid(), m.mode()))
+}
+
+/// The owner 65534, which stands for whoever a sandbox does not know, is not root.
+fn is_of_root(uid: u32, mode: u32) -> bool {
+    uid == 0 && mode & 0o022 == 0
 }
 
 /// Where `path` leads for the process `pid`, which may live in a container of its own: `/app` of a
@@ -1372,19 +1409,36 @@ fn runs_others(exe: &str) -> bool {
     RUNTIMES.contains(&exe) || ["electron", "python", "perl", "ruby", "ld-linux"].iter().any(|p| exe.starts_with(p))
 }
 
+/// A program of the system that runs code of others, and does not say whose.
+fn runs_code(exe: &str) -> bool {
+    const RUNTIMES: [&str; 17] = [
+        "cjs", "cjs-console", "dotnet", "guile", "javaw", "love", "lua", "luajit", "mono-sgen", "nw", "php", "pwsh", "qml", "qmlscene",
+        "tclsh", "wine", "wish",
+    ];
+    // `lua5.4`, `wish8.6`
+    let plain = exe.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-'));
+    RUNTIMES.contains(&plain) || exe.starts_with("wine")
+}
+
 /// Why the Dive neither clicks nor types in this window: it runs what it is given, or nobody knows
 /// what it is.
 pub(crate) fn hands_off(w: &lume_wm::WmWindow) -> Option<&'static str> {
-    let names = names_of(w);
-    let known = names.as_deref().unwrap_or(std::slice::from_ref(&w.app_id));
-    if known.iter().any(|n| is_terminal(n)) {
+    let (names, why) = names_of(w);
+    if names.iter().any(|n| is_terminal(n)) {
         Some(TERMINALS_OFF)
-    } else if names.is_none() {
-        // Before the next one, which still lets the Dive scroll and focus.
-        Some(UNKNOWN_PROGRAM)
+    } else if why == Some(UNKNOWN_PROGRAM) {
+        // Before the next ones, which still let the Dive scroll and focus.
+        why
+    } else if names.iter().any(|n| commands_agents(n)) {
+        Some(AGENTS_OFF)
     } else {
-        known.iter().any(|n| commands_agents(n)).then_some(AGENTS_OFF)
+        why
     }
+}
+
+/// Whether a window that [`hands_off`] keeps from clicks and keys may still be focused and scrolled.
+pub(crate) fn may_be_shown(why: &str) -> bool {
+    why == AGENTS_OFF || why == SHOWN_ONLY
 }
 
 /// The window of an app the user asked for by name, by its `app_id` or title. Never one that may be
@@ -1393,7 +1447,7 @@ fn open_window<'a>(wm: &'a WmState, names: &[String]) -> Option<&'a lume_wm::WmW
     wm.windows.iter().find(|w| {
         let (app, title) = (w.app_id.to_ascii_lowercase(), w.title.to_ascii_lowercase());
         names.iter().any(|name| app.contains(name) || title.contains(name))
-            && hands_off(w).is_none_or(|why| why == AGENTS_OFF)
+            && hands_off(w).is_none_or(may_be_shown)
     })
 }
 
@@ -1409,7 +1463,7 @@ pub(crate) fn shows_a_terminal(wm: &WmState, action: &lume_wm::WmAction) -> Opti
     else {
         return None;
     };
-    wm.windows.iter().filter(|w| w.id == *id).find_map(hands_off).filter(|why| *why != AGENTS_OFF)
+    wm.windows.iter().filter(|w| w.id == *id).find_map(hands_off).filter(|why| !may_be_shown(why))
 }
 
 /// The windows as they are now, and not as the last event left them.
@@ -2466,7 +2520,7 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
     let only_scrolls =
         ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. }));
     let refused =
-        |w: &lume_wm::WmWindow| hands_off(w).filter(|why| !(only_scrolls && *why == AGENTS_OFF));
+        |w: &lume_wm::WmWindow| hands_off(w).filter(|why| !(only_scrolls && may_be_shown(why)));
     let mut target: Option<&lume_wm::WmWindow> = None;
     let mut needs_focused = false;
     let mut keys = false;
@@ -2978,7 +3032,7 @@ async fn show_looking(shared: &Arc<Mutex<SharedState>>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::brake::Touch;
     use crate::model_cli::tests::FakeCli;
@@ -4014,12 +4068,28 @@ mod tests {
         assert_eq!(dispatch_ops(&acting(&none), &key()).await, Err(OLD_SESSION.into()));
     }
 
+    /// A program of the system that runs until the tests end.
+    pub(crate) fn installed_app() -> u32 {
+        static APP: std::sync::OnceLock<std::process::Child> = std::sync::OnceLock::new();
+        let start = || std::process::Command::new("cat").stdin(std::process::Stdio::piped()).spawn().unwrap();
+        APP.get_or_init(start).id()
+    }
+
+    fn start(bin: &Path, args: &[&Path]) -> std::process::Child {
+        loop {
+            // another test may be starting a program with this file still open for writing
+            match std::process::Command::new(bin).args(args).stdin(std::process::Stdio::piped()).spawn() {
+                Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy => std::thread::sleep(Duration::from_millis(5)),
+                app => return app.unwrap(),
+            }
+        }
+    }
+
     fn window(id: &str, app: &str, rect: (i32, i32, i32, i32), focused: bool) -> WmWindow {
         WmWindow {
             id: id.into(),
             app_id: app.into(),
-            // a program nobody has to look at twice: this test
-            pid: std::process::id(),
+            pid: installed_app(),
             workspace_id: 1,
             x: rect.0,
             y: rect.1,
@@ -4337,6 +4407,228 @@ mod tests {
         fs::write(fake.join("app"), "").unwrap();
         assert_eq!(leads_to(pid, &fake.join("app").to_string_lossy()), None);
         let _ = (fs::remove_dir_all(&fake), fs::remove_dir_all(&dir));
+    }
+
+    /// `python` running a script of the user that says, in its `cmdline`, to be a file of the system.
+    /// Its folder goes when the caller is done.
+    fn liar(python: &Path, dir: &Path) -> std::process::Child {
+        use std::io::BufRead;
+        let script = dir.join("liar.py");
+        let code = r#"import ctypes, os, sys
+stat = open('/proc/self/stat').read().rsplit(')', 1)[1].split()
+start, end = int(stat[45]), int(stat[46])
+said = b'/usr/bin/python3\0' + os.__file__.encode() + b'\0'
+assert len(said) < end - start
+ctypes.memmove(start, said.ljust(end - start, b'\0'), end - start)
+print(os.__file__, flush=True)
+sys.stdin.read()
+"#;
+        fs::write(&script, code).unwrap();
+        let mut app = loop {
+            let mut cmd = std::process::Command::new(python);
+            cmd.arg(&script).arg("x".repeat(300)).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+            match cmd.spawn() {
+                Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy => std::thread::sleep(Duration::from_millis(5)),
+                app => break app.unwrap(),
+            }
+        };
+        let mut installed = String::new();
+        std::io::BufReader::new(app.stdout.take().unwrap()).read_line(&mut installed).unwrap();
+        let said = fs::read_to_string(format!("/proc/{}/cmdline", app.id())).unwrap();
+        assert!(installed.starts_with("/usr/"), "{installed}");
+        assert_eq!(said.trim_end_matches('\0').replace('\0', " "), format!("/usr/bin/python3 {}", installed.trim()), "it did not lie");
+        app
+    }
+
+    #[test]
+    fn a_script_that_rewrites_its_own_command_line_gets_no_clicks() {
+        let dir = std::env::temp_dir().join(format!("lume-dived-liar-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut app = liar(Path::new("/usr/bin/python3"), &dir);
+        let mut w = window("10", "notas", (0, 0, 800, 600), true);
+        w.pid = app.id();
+        let held = hands_off(&w);
+        let typed = kinds_of_touch("notas", app.id());
+        let _ = (app.kill(), app.wait(), fs::remove_dir_all(&dir));
+        assert_eq!(held, Some(SHOWN_ONLY));
+        assert_eq!(typed, SHOWS);
+    }
+
+    #[test]
+    fn a_known_terminal_or_vault_stays_one_whatever_its_command_line_says() {
+        let dir = std::env::temp_dir().join(format!("lume-dived-known-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let config = DiveConfig::default();
+        let python = fs::canonicalize("/usr/bin/python3").unwrap();
+        // what the privacy of a window goes by, and what the Dive does to it
+        let seen = |app_id: &str, pid: u32| {
+            let mut w = window("10", app_id, (0, 0, 800, 600), true);
+            w.pid = pid;
+            let (names, _) = names_of(&w);
+            let private = names.iter().any(|name| is_terminal(name) || is_window_blocked(name, "", &config));
+            (private, names.iter().any(|name| is_terminal(name)), kinds_of_touch(app_id, pid))
+        };
+        // known by its `app_id`
+        let mut app = liar(&python, &dir);
+        for app_id in ["foot", "kitty", "org.gnome.terminal", "terminator", "com.lumeos.term"] {
+            assert_eq!(seen(app_id, app.id()), (true, true, NOTHING), "{app_id}");
+        }
+        for app_id in ["org.keepassxc.KeePassXC", "Bitwarden"] {
+            let (private, _, touched) = seen(app_id, app.id());
+            assert!(private && touched[2..].iter().all(|may| !may), "{app_id}: {touched:?}");
+        }
+        assert!(!seen("notas", app.id()).0, "one that nobody knows is not told by this");
+        let _ = (app.kill(), app.wait());
+        // known by its program, with an `app_id` that says something else
+        for (name, terminal) in [("foot", true), ("kitty", true), ("lume-term", true), ("terminator", true), ("keepassxc", false), ("bitwarden", false)] {
+            let exe = dir.join(name);
+            fs::copy(&python, &exe).unwrap();
+            let mut app = liar(&exe, &dir);
+            for gone in [false, true] {
+                if gone {
+                    fs::remove_file(&exe).unwrap();
+                }
+                let (private, is_one, touched) = seen("org.gnome.texteditor", app.id());
+                assert!(private, "{name}, removed: {gone}");
+                assert_eq!((is_one, touched), (terminal, if terminal { NOTHING } else { SHOWS }), "{name}, removed: {gone}");
+            }
+            let _ = (app.kill(), app.wait());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_program_that_runs_code_of_others_is_told_by_its_name() {
+        for exe in ["mono-sgen", "wine64-preloader", "wine", "lua5.4", "luajit-2.1", "wish8.6", "php8.4", "dotnet", "qml6", "cjs"] {
+            assert!(runs_code(exe), "{exe}");
+        }
+        for exe in ["firefox", "chrome", "luanti", "nautilus", "dolphin", "gnome-text-editor", "javelin", "lovely", "phpstorm"] {
+            assert!(!runs_code(exe) && !runs_others(exe), "{exe}");
+        }
+    }
+
+    /// Everything the Dive does to a window, and whether it may do it to one of `pid`: come up by its
+    /// name, by a window action, the wheel, a click, a text, keys that scroll, a shortcut.
+    fn kinds_of_touch(app_id: &str, pid: u32) -> [bool; 9] {
+        let mut w = window("10", app_id, (0, 0, 800, 600), true);
+        w.pid = pid;
+        let wm = WmState { windows: vec![w], focused_window: Some("10".into()), ..WmState::default() };
+        let input = |op: DiveInputOp| input_target(&wm, &DiveConfig::default(), &[op]).is_ok();
+        let keys = |keys: &[&str]| input(DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() });
+        [
+            open_window(&wm, &[app_id.into()]).is_some(),
+            shows_a_terminal(&wm, &lume_wm::WmAction::FocusWindow { id: "10".into() }).is_none(),
+            input(DiveInputOp::PointerScroll { dx: 0.0, dy: 10.0 }),
+            input(DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: lume_wm::DiveMouseButton::Left, count: 1 }),
+            input(DiveInputOp::TypeText { text: "x".into() }),
+            keys(&["Page_Down"]),
+            keys(&["Down"]),
+            keys(&["Tab"]),
+            keys(&["ctrl", "v"]),
+        ]
+    }
+    const ALL: [bool; 9] = [true; 9];
+    const SHOWS: [bool; 9] = [true, true, true, false, false, false, false, false, false];
+    const NOTHING: [bool; 9] = [false; 9];
+
+    #[test]
+    fn how_sure_the_program_is_decides_what_the_dive_does_to_it() {
+        let dir = std::env::temp_dir().join(format!("lume-dived-own-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let system = installed_app();
+        assert_eq!(kinds_of_touch("firefox", system), ALL);
+        // nobody can say what it is
+        assert_eq!(kinds_of_touch("firefox", 0), NOTHING);
+        let script = dir.join("slides.py");
+        fs::write(&script, "import sys; sys.stdin.read()").unwrap();
+        let mut python = start(Path::new("/usr/bin/python3"), &[&script]);
+        assert_eq!(kinds_of_touch("firefox", python.id()), NOTHING, "a script of the user");
+        let _ = (python.kill(), python.wait());
+        // a name says it is a terminal, whoever runs it
+        assert_eq!(kinds_of_touch("lume-term", system), NOTHING);
+
+        // where the user may write, as the apps of LumeOS in ~/.local/bin
+        let own = dir.join("cat");
+        fs::copy(fs::canonicalize("/usr/bin/cat").unwrap(), &own).unwrap();
+        let mut app = start(&own, &[]);
+        let own_app = |app_id: &str| {
+            let mut w = window("10", app_id, (0, 0, 800, 600), true);
+            w.pid = app.id();
+            (hands_off(&w), kinds_of_touch(app_id, app.id()))
+        };
+        for app_id in ["firefox", "lume-files"] {
+            assert_eq!(own_app(app_id), (Some(SHOWN_ONLY), SHOWS), "{app_id}");
+        }
+        assert_eq!(own_app("lume-term"), (Some(TERMINALS_OFF), NOTHING));
+        assert_eq!(own_app("code"), (Some(AGENTS_OFF), SHOWS));
+        // updated while it runs: gone, and then another file in its place
+        fs::remove_file(&own).unwrap();
+        assert_eq!(own_app("lume-files"), (Some(SHOWN_ONLY), SHOWS));
+        fs::write(&own, "").unwrap();
+        assert_eq!(own_app("lume-files"), (Some(SHOWN_ONLY), SHOWS));
+        let _ = (app.kill(), app.wait(), fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn only_a_file_that_root_alone_can_change_is_installed() {
+        let pid = installed_app();
+        let exe = fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+        assert!(is_installed(pid, &exe), "{}", exe.display());
+        let other = fs::canonicalize("/usr/bin/env").unwrap();
+        assert!(other == exe || !is_installed(pid, &other), "another file than the one that runs");
+        assert!(!is_installed(pid, std::path::Path::new("/usr/bin/cat (deleted)")));
+        assert!(!is_installed(0, &exe) && !is_installed(pid, exe.strip_prefix("/").unwrap()));
+
+        let dir = std::env::temp_dir().join(format!("lume-dived-owner-{pid}"));
+        fs::create_dir_all(&dir).unwrap();
+        let (file, link) = (dir.join("app"), dir.join("link"));
+        fs::write(&file, "").unwrap();
+        std::os::unix::fs::symlink("/usr/bin", &link).unwrap();
+        assert!(!only_root_changes(&link), "a link leads elsewhere");
+        for mode in [0o775, 0o757] {
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(!only_root_changes(&file), "{mode:o}");
+        }
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(only_root_changes(&file), current_uid() == 0, "the owner may write");
+        for (uid, mode, safe) in [
+            (0, 0o100755, true),
+            (0, 0o40555, true),
+            (0, 0o100775, false),
+            (0, 0o41777, false),
+            (1000, 0o100555, false),
+            (65534, 0o100755, false),
+            (65534, 0o40555, false),
+        ] {
+            assert_eq!(is_of_root(uid, mode), safe, "{uid} {mode:o}");
+        }
+        assert!(!dir.ancestors().all(only_root_changes), "anybody writes to the folder of temporary files");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_app_that_is_only_shown_scrolls_to_an_element_and_gives_it_no_keyboard() {
+        let dir = std::env::temp_dir().join(format!("lume-dived-shown-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let own = dir.join("cat");
+        fs::copy(fs::canonicalize("/usr/bin/cat").unwrap(), &own).unwrap();
+        let mut app = start(&own, &[]);
+        let (sock, _) = fake_comp("only-shown", "ok");
+        let shared = acting(&sock);
+        let element = crate::scene::tests::element("Senha", 0.0, 0.0, false);
+        for (pid, focus, reveal) in [
+            (installed_app(), None, None),
+            (app.id(), Some(SHOWN_ONLY), None),
+            (0, Some(UNKNOWN_PROGRAM), Some(UNKNOWN_PROGRAM)),
+        ] {
+            shared.lock().await.wm_state.windows[0].pid = pid;
+            for (touch, expected) in [(Touch::Focus, focus), (Touch::Reveal, reveal)] {
+                let action = Action::Element { element: &element, touch };
+                let said = as_task(&shared, Brake::admit(&shared, &action)).await;
+                assert_eq!(said.err().as_deref(), expected, "{touch:?} of {pid}");
+            }
+        }
+        let _ = (app.kill(), app.wait(), fs::remove_dir_all(&dir));
     }
 
     #[tokio::test]
