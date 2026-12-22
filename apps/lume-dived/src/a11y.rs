@@ -40,9 +40,15 @@ pub(crate) struct State {
 }
 
 impl State {
-    /// Whoever turned it on may need it: only what was all off is the Dive's to turn off again.
+    /// Whoever turned it on may need it: only what was all off is the Dive's to turn off again. Settings that do not
+    /// answer are not off.
     fn is_off(self) -> bool {
-        !self.enabled && self.setting != Some(true)
+        !self.enabled && self.setting == Some(false)
+    }
+
+    /// Neither on nor off: the session has it off, as each one that begins, and the settings do not say.
+    fn is_unknown(self) -> bool {
+        !self.enabled && self.setting.is_none()
     }
 
     async fn now() -> Result<Self, String> {
@@ -144,8 +150,8 @@ fn noted(note: &Path) -> Noted {
     match fs::read(note) {
         Ok(text) => match serde_json::from_slice::<State>(&text) {
             Ok(was) if was.is_off() => Noted::Ours,
-            Ok(_) => Noted::Theirs,
-            Err(_) => Noted::Unreadable,
+            Ok(was) if !was.is_unknown() => Noted::Theirs,
+            _ => Noted::Unreadable,
         },
         Err(err) if err.kind() == io::ErrorKind::NotFound => Noted::Nothing,
         Err(_) => Noted::Unreadable,
@@ -164,14 +170,14 @@ pub(crate) async fn light_up(shared: &Arc<Mutex<SharedState>>, clicked: bool) ->
     let mut way_back = true;
     if clicked || matches!(was, Noted::Nothing | Noted::Unreadable) {
         match State::now().await {
-            // Whoever turned all of it off since then began anew.
-            Ok(now) if matches!(was, Noted::Nothing) || now.is_off() => {
+            // Whoever turned all of it off since then began anew. One that says nothing is replaced: from the next login
+            // on it is told no more, and nobody waits.
+            Ok(now) if !now.is_unknown() && (now.is_off() || matches!(was, Noted::Nothing | Noted::Unreadable)) => {
                 let written = write_down(&note, now);
                 trace::emit("a11y.noted", json!({ "enabled": now.enabled, "setting": now.setting, "error": written.as_ref().err().map(ToString::to_string) }));
-                way_back = written.is_ok() || !now.is_off();
+                way_back = if now.is_off() { written.is_ok() } else { was != Noted::Unreadable };
             }
-            Ok(_) => way_back = was != Noted::Unreadable,
-            Err(_) => way_back = matches!(was, Noted::Ours | Noted::Theirs),
+            _ => way_back = matches!(was, Noted::Ours | Noted::Theirs),
         }
     }
     // The user read what it means and clicked: without a note it is turned on too, and they are told what is lost.
@@ -214,7 +220,7 @@ pub(crate) async fn offer(shared: &Arc<Mutex<SharedState>>) {
         if now.is_off() {
             // Somebody turned it off by hand. Who turns it on from here on is not the Dive.
             forget(&note);
-        } else if was == Noted::Ours {
+        } else if was == Noted::Ours && !now.is_unknown() {
             what = match reader().await {
                 Some(false) => Some(if now.enabled { Accessibility::StillOn } else { Accessibility::SettingOn }),
                 Some(true) => None,
