@@ -455,20 +455,79 @@ async fn what_an_escape_left_behind_ends_with_its_request() {
 /// R-INSTALA, B5, and D15: the user opens a menu of another app between two steps of a batch.
 #[tokio::test]
 async fn a_menu_that_the_user_opens_in_the_middle_of_a_batch_costs_a_look_and_not_the_request() {
-    for closes in [true, false] {
-        let (sock, seen) = fake_comp_showing(&format!("menu-middle-{closes}"), "ok", vec![Some(with_popup(Some(None)))]);
-        let shared = acting(&sock);
-        a_picture();
-        assert!(dispatch_request(a_look(), &shared).await.ok);
-        after_inputs(&sock, 1, with_popup(Some(Some("2"))));
-        let steps = [json!({ "type": "click", "x": 200, "y": 200 }), key("Down")];
-        let report = run_steps(&shared, &steps, None, Some("capture"), Actor::Agent, None).await;
-        assert_eq!((report.error.as_deref(), report.fates.last()), (Some(FRONT_CHANGED), Some(&Fate::Nothing)), "{closes}: {report:?}");
-        assert_eq!(batches(&seen).len(), 1, "{closes}: nothing goes into that menu");
-        if closes {
-            after_inputs(&sock, 1, with_popup(Some(None)));
+    let text = json!({ "type": "type", "text": "oi" });
+    for (what, last) in [("key", key("Down")), ("text", text)] {
+        for closes in [true, false] {
+            let name = format!("menu-middle-{what}-{closes}");
+            let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(with_popup(Some(None)))]);
+            let shared = acting(&sock);
+            a_picture();
+            assert!(dispatch_request(a_look(), &shared).await.ok);
+            after_inputs(&sock, 1, with_popup(Some(Some("2"))));
+            let steps = [json!({ "type": "click", "x": 200, "y": 200 }), last.clone()];
+            let report = run_steps(&shared, &steps, None, Some("capture"), Actor::Agent, None).await;
+            assert_eq!((report.error.as_deref(), report.fates.last()), (Some(FRONT_CHANGED), Some(&Fate::Nothing)), "{name}: {report:?}");
+            assert_eq!(batches(&seen).len(), 1, "{name}: nothing goes into that menu");
+            if closes {
+                after_inputs(&sock, 1, with_popup(Some(None)));
+            }
+            let report = run_steps(&shared, &steps[1..], None, Some("capture"), Actor::Agent, None).await;
+            assert_eq!(report.error.as_deref(), (!closes).then_some(MENU_OF_ANOTHER), "{name}");
+            assert_eq!(batches(&seen).len() > 1, closes, "{name}");
         }
-        let report = run_steps(&shared, &steps[1..], None, Some("capture"), Actor::Agent, None).await;
-        assert_eq!((report.error.as_deref(), batches(&seen).len()), if closes { (None, 2) } else { (Some(MENU_OF_ANOTHER), 1) }, "{closes}");
     }
+    // a text with a place of its own: the menu comes between its click and the text
+    let (sock, seen) = fake_comp_showing("menu-middle-placed", "ok", vec![Some(with_popup(Some(None)))]);
+    let shared = acting(&sock);
+    a_picture();
+    assert!(dispatch_request(a_look(), &shared).await.ok);
+    after_inputs(&sock, 1, with_popup(Some(Some("2"))));
+    let placed = [json!({ "type": "type", "x": 200, "y": 200, "text": "oi" })];
+    let report = run_steps(&shared, &placed, None, Some("capture"), Actor::Agent, None).await;
+    assert!(!report.ok() && report.fates.last() != Some(&Fate::Refused), "{report:?}");
+    assert!(batches(&seen).len() == 1 && !batches(&seen)[0].contains("type_text"), "{:?}", batches(&seen));
+    // the click opened one of its own: that is what the model reads
+    let (sock, seen) = fake_comp_showing("menu-middle-own", "ok", vec![Some(with_popup(Some(None)))]);
+    let shared = acting(&sock);
+    a_picture();
+    assert!(dispatch_request(a_look(), &shared).await.ok);
+    after_inputs(&sock, 1, with_popup(Some(Some("1"))));
+    let steps = [json!({ "type": "click", "x": 200, "y": 200 }), json!({ "type": "type", "text": "oi" })];
+    let report = run_steps(&shared, &steps, None, Some("capture"), Actor::Agent, None).await;
+    assert_eq!((report.error.as_deref(), report.fates.last(), batches(&seen).len()), (Some(MENU_OPEN), Some(&Fate::Nothing), 1), "{report:?}");
+}
+
+/// R-INSTALA, E-M2: a model that asks for the same for ever, with a menu open that nobody closes.
+#[tokio::test]
+async fn what_a_menu_holds_back_is_a_try_like_any_other() {
+    for (name, now) in [("own", with_popup(Some(Some("1")))), ("another", with_popup(Some(Some("2")))), ("nowhere", between())] {
+        let (sock, seen) = fake_comp_showing(&format!("menu-tries-{name}"), "ok", vec![Some(with_popup(Some(None)))]);
+        let shared = opens_a_menu(&sock).await;
+        after_inputs(&sock, 1, now);
+        let mut tries = 0;
+        let last = loop {
+            let error = dispatch_request(act(vec![key("Down")]), &shared).await.error.expect("nothing goes out");
+            if error.starts_with("stopped: ") || tries == 10 {
+                break error;
+            }
+            tries += 1;
+        };
+        assert!(last.starts_with("stopped: ") && (3..=5).contains(&tries), "{name}: {tries} {last}");
+        assert_eq!(batches(&seen).len(), 1, "{name}");
+    }
+}
+
+/// R-INSTALA, E-m3: after an app was opened, a menu that turns up is of whoever opened it.
+#[tokio::test]
+async fn a_menu_is_taken_for_seen_only_from_the_beginning_of_a_request() {
+    let (sock, seen) = fake_comp_showing("menu-adopted", "ok", vec![Some(with_popup(Some(Some("2"))))]);
+    let shared = acting(&sock);
+    {
+        let mut st = shared.lock().await;
+        (st.looked, st.looked_under) = (None, None);
+    }
+    a_picture();
+    assert!(dispatch_request(a_look(), &shared).await.ok);
+    let reply = dispatch_request(act(vec![key("Escape")]), &shared).await;
+    assert_eq!((reply.ok, batches(&seen).len()), (false, 0), "{:?}", reply.error);
 }

@@ -369,8 +369,10 @@ async fn a_pointer_that_lume_comp_does_not_give_is_told_by_what_holds_it() {
             let (sock, _) = fake_comp_showing(&format!("held-by-{name}-{i}"), "ok", vec![Some(screen)]);
             let shared = acting(&sock);
             let before = shared.lock().await.sent();
+            let began = Instant::now();
             let reply = dispatch_request(ask(step.clone()), &shared).await;
             assert!(!reply.ok && reply.error.as_deref() == Some(why), "{name} {i}: {reply:?}");
+            assert_eq!(began.elapsed() < Duration::from_millis(500), why == FRONT_CHANGED, "{name} {i}: only a button is waited for, {:?}", began.elapsed());
             assert_eq!(shared.lock().await.sent(), before, "{name} {i}: nothing went out");
             assert!(shared.lock().await.front.acted.is_none(), "{name} {i}");
             if why == FRONT_CHANGED {

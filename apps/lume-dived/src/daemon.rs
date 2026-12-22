@@ -564,9 +564,9 @@ impl SharedState {
     /// The model saw the screen with this window in front. Empty or none: no window was.
     pub(crate) fn looks_at(&mut self, id: Option<String>) {
         let id = id.filter(|id| !id.is_empty());
-        // The first thing it sees may be a window under its menu.
-        let first = || self.looked_under.clone().or_else(|| crate::brake::menu_owner(&self.wm_state).map(|w| w.id.clone()));
-        self.looked_under = id.clone().or_else(first);
+        if id.is_some() {
+            self.looked_under.clone_from(&id);
+        }
         self.looked = id;
     }
 
@@ -2998,6 +2998,8 @@ async fn start_prompt_turn(
         if focus_read {
             let front = in_front(&st.wm_state).map(|w| w.id.clone());
             st.looks_at(front);
+            // The user asked over the window that has a menu open.
+            st.looked_under = st.looked.clone().or_else(|| crate::brake::menu_owner(&st.wm_state).map(|w| w.id.clone()));
         }
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
         if !focus_read && needs_the_windows(&route) {

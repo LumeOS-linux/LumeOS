@@ -1331,14 +1331,19 @@ async fn send_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &mut 
             }
         }
         match sent {
-            Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed), .. }) if Instant::now() < by => {
-                tokio::time::sleep(Duration::from_millis(80)).await;
-            }
             Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed), .. }) => {
                 // lume-comp has one word for a button that is down and for a menu; its last snapshot shows an open menu.
-                let mut st = shared.lock().await;
-                let menu = st.wm_state.popup_window.clone().flatten().filter(|of| *of != aimed.window.id);
-                return Err(menu.map_or(BUTTON_HELD, |of| st.meets_menu_of(&of)).into());
+                // That one is not waited for: only the user closes it.
+                {
+                    let mut st = shared.lock().await;
+                    if let Some(of) = st.wm_state.popup_window.clone().flatten().filter(|of| *of != aimed.window.id) {
+                        return Err(st.meets_menu_of(&of).into());
+                    }
+                }
+                if Instant::now() >= by {
+                    return Err(BUTTON_HELD.into());
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
             }
             Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerElsewhere), .. }) => return Err(POINTER_ELSEWHERE.into()),
             Err(NotSent { went: Went::Part { .. }, reason: Some(DiveReason::PointerElsewhere), .. }) => return Err(POINTER_LEFT.into()),
@@ -2006,6 +2011,13 @@ async fn steps_now(
             let why = if front.is_none() { held_by_a_menu(&mut st, seen.as_deref()) } else { None };
             let why = why.filter(|why| *why != FRONT_CHANGED).unwrap_or(LOOK_AGAIN);
             st.looks_at(Some(before.window_id.clone()));
+            // Turned down is a try as well: a model that asks for the same for ever has an end here too.
+            let guard = st.guard(actor);
+            if why == LOOK_AGAIN {
+                (guard.held, guard.may_hold) = (guard.held + 1, MAX_FAILURES);
+            } else {
+                guard.record(LastBatch { intent: intent.clone(), screen: before.signature(), error: Some(why.into()) });
+            }
             drop(st);
             trace::emit("step.held", json!({ "intent": intent, "error": why }));
             return Report { scene: Some(before), ..Report::fail(why) };
@@ -2461,7 +2473,11 @@ async fn run_step(
             // The click may take a moment to open one.
             let clicked = own.is_some();
             let said = |err: String| if clicked && err == FRONT_CHANGED { CLICK_OPENED.into() } else { err };
-            let window = window.ok_or(NO_FRONT)?;
+            let Some(window) = window else {
+                // A menu has the keyboard, or nobody has it: as with a key, the model looks again.
+                let why = held_by_a_menu(&mut *shared.lock().await, want.as_ref().map(|w| w.id.as_str()));
+                return Err(why.unwrap_or(if after.is_some() { FRONT_CHANGED } else { NO_FRONT }).into());
+            };
             if want.is_some_and(|want| want.id != window.id) {
                 return Err(FRONT_CHANGED.into());
             }
