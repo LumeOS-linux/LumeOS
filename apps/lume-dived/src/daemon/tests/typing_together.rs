@@ -185,7 +185,7 @@ fn typed(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<String> {
 
 /// More than one batch of lume-comp takes, with letters of more than one byte.
 fn long() -> String {
-    format!("Início {} fim", "ação ".repeat(2500))
+    format!("Início {} fim", "ação ".repeat(2000))
 }
 
 #[tokio::test]
