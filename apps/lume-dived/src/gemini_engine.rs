@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use lume_dive_core::Secret;
+
 use crate::gemini::{Fault, Gemini, Question, Took};
 use crate::spend::{Month, Room, Spend, this_month};
 use crate::{gemini_key, session};
@@ -34,6 +36,14 @@ impl Engine {
 
     pub fn has_key(&self) -> bool {
         gemini_key::load(&self.key_at).is_ok()
+    }
+
+    /// Keeps `key`, or forgets the one there is.
+    pub fn set_key(&self, key: Option<&Secret>) -> Result<(), String> {
+        match key {
+            Some(key) => gemini_key::save(&self.key_at, key),
+            None => gemini_key::remove(&self.key_at),
+        }
     }
 
     pub fn month(&self) -> Month {
@@ -89,7 +99,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::gemini::tests::{Does, FakeGemini, KEY, answer};
     use crate::gemini_key::NoKey;
-    use lume_dive_core::Secret;
     use lume_dive_core::gemini::FAST;
     use serde_json::json;
 

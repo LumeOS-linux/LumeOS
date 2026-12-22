@@ -10,10 +10,9 @@ mod daemon;
 mod ears;
 mod eleven_realtime;
 mod engine;
-#[allow(dead_code)] // the fast path starts to use it with the engine choice
 mod gemini;
-#[allow(dead_code)] // the fast path starts to use it with the engine choice
 mod gemini_engine;
+mod gemini_fast;
 mod gemini_key;
 mod glide;
 mod look;
@@ -30,7 +29,6 @@ mod session;
 #[cfg(test)]
 mod sources;
 mod speaker;
-#[allow(dead_code)] // the fast path starts to use it with the engine choice
 mod spend;
 mod trace;
 mod tray;

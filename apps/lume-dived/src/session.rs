@@ -104,7 +104,7 @@ mod tests {
     #[test]
     fn a_test_starts_no_model_but_its_own() {
         let config = DiveConfig::default();
-        assert_eq!(claude(&claude_bin(&config), Reach::Nothing).err().as_deref(), Some("no claude in tests"));
+        assert_eq!(claude(&claude_bin(&config).unwrap(), Reach::Nothing).err().as_deref(), Some("no claude in tests"));
         let temp = std::env::temp_dir();
         assert!(program(&temp.join("cli").to_string_lossy()).is_ok());
         assert!(program(&temp.join("../usr/bin/claude").to_string_lossy()).is_err());

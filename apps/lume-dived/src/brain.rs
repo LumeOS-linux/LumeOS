@@ -141,7 +141,7 @@ pub(crate) struct Session {
 
 impl Session {
     pub(crate) fn spawn(config: &DiveConfig) -> Result<Self, String> {
-        let bin = claude_bin(config);
+        let bin = claude_bin(config)?;
         // It only decides, and Dive acts.
         let mut child = claude(&bin, Reach::Nothing)?
             .args(["--verbose", "--input-format", "stream-json", "--output-format", "stream-json"])

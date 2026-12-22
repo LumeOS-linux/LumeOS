@@ -7,8 +7,7 @@
 //! the user, an empty folder and a minimal environment. At most it reaches Dive's own MCP tools,
 //! which the daemon checks one by one.
 //!
-//! Gemini stays off: `agy` 1.6.1 has no option that lists the tools a session may use, so nothing
-//! guarantees it stays away from the shell and from the user's own MCP servers.
+//! Gemini is not started here: it is asked over its API (`gemini.rs`), and has no tool either.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -63,8 +62,17 @@ const ENVIRONMENT: [&str; 18] = [
 /// Marks a model process and everything it starts, with the turn it may act in (see `peer.rs`).
 pub const MARK: &str = "LUME_DIVE_MODEL";
 
-/// The `claude` of the user's settings.
-pub fn claude_bin(config: &DiveConfig) -> String {
+/// The `claude` of the user's settings, when Claude is the engine they chose. With Gemini chosen
+/// nothing gets it, so no part of Dive can ask Claude in its place.
+pub fn claude_bin(config: &DiveConfig) -> Result<String, String> {
+    match config.engine {
+        DiveEngine::Claude => Ok(config.resolved_bin(DiveEngine::Claude)),
+        DiveEngine::Gemini => Err("Claude is not the engine the user chose".into()),
+    }
+}
+
+/// The `claude` that reviews old turns (`lume-dived --review`): a command the user runs, no request.
+pub fn reviewer_bin(config: &DiveConfig) -> String {
     config.resolved_bin(DiveEngine::Claude)
 }
 

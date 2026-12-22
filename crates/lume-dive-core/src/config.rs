@@ -40,14 +40,11 @@ impl VoiceProvider {
 pub const REALTIME_MODELS: &[(&str, &str)] =
     &[("Mini", "eleven_realtime_v1_mini"), ("Max", "eleven_realtime_v1_max")];
 
-/// Why Gemini does not answer (`lume-dived/src/model_cli.rs`), for the user.
-pub const GEMINI_OFF: &str = "Gemini is off: it can't be kept from running commands on your computer. Claude answers.";
-
 /// Subscription-backed AI engine driven persistently over `stream-json`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiveEngine {
-    /// Google AI subscription via local `agy` CLI.
+    /// The Gemini API, with a key of the user.
     Gemini,
     /// Claude subscription via local `claude` CLI (default).
     #[default]
@@ -66,15 +63,6 @@ impl DiveEngine {
         match self {
             Self::Gemini => "agy",
             Self::Claude => "claude",
-        }
-    }
-
-    /// The engine that answers when this one is chosen, and what to tell the user when it is
-    /// another one. The choice itself stays as it was saved.
-    pub const fn answering(self) -> (Self, Option<&'static str>) {
-        match self {
-            Self::Gemini => (Self::Claude, Some(GEMINI_OFF)),
-            Self::Claude => (Self::Claude, None),
         }
     }
 
@@ -409,7 +397,7 @@ mod tests {
     fn the_dive_comes_off_and_a_save_keeps_what_the_user_chose() {
         // R2-D5: a new account, an empty or old file, all mean off
         assert!(!DiveConfig::default().enabled);
-        assert_eq!(DiveConfig::default().engine, DiveEngine::Claude, "nobody starts with an engine that is off");
+        assert_eq!(DiveConfig::default().engine, DiveEngine::Claude, "nobody starts with an engine that needs a key");
         let saved: DiveConfig = serde_json::from_str(r#"{"engine": "gemini"}"#).unwrap();
         assert_eq!(saved.engine, DiveEngine::Gemini, "a saved choice stays");
         let old: DiveConfig = serde_json::from_str("{}").unwrap();

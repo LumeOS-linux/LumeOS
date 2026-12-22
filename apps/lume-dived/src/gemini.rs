@@ -162,24 +162,60 @@ pub enum Fault {
 }
 
 impl Fault {
-    /// For the user, in the HUD.
-    pub const fn say(self) -> &'static str {
+    /// Every one, to find a fault again from its words.
+    const ALL: [Self; 14] = [
+        Self::Key(NoKey::Missing),
+        Self::Key(NoKey::Unsafe),
+        Self::Key(NoKey::Unreadable),
+        Self::MonthSpent,
+        Self::KeyRefused,
+        Self::NoCredit,
+        Self::Limit,
+        Self::NoNetwork,
+        Self::Down,
+        Self::TooSlow,
+        Self::TooLong,
+        Self::Withheld,
+        Self::UnknownModel,
+        Self::Misfit,
+    ];
+
+    /// What happened and what the user can do about it. All the words for the user are here.
+    const fn words(self) -> (&'static str, &'static str) {
         match self {
-            Self::Key(NoKey::Missing) => "Falta a chave do Gemini. Cole-a nos ajustes do Dive.",
-            Self::Key(NoKey::Unsafe) => "A chave do Gemini está num arquivo aberto a outros. Cole-a de novo nos ajustes.",
-            Self::Key(NoKey::Unreadable) => "Não consegui ler a chave do Gemini. Cole-a de novo nos ajustes.",
-            Self::MonthSpent => "O Gemini chegou ao teto de gasto do mês. Mude o teto nos ajustes do Dive.",
-            Self::KeyRefused => "O Google recusou a chave do Gemini.",
-            Self::NoCredit => "O Gemini está sem saldo ou sem cobrança ativa.",
-            Self::Limit => "O Gemini chegou ao limite de uso.",
-            Self::NoNetwork => "Não consegui falar com o Gemini. Veja a internet.",
-            Self::Down => "O Gemini está fora do ar.",
-            Self::TooSlow => "O Gemini demorou demais para responder.",
-            Self::TooLong => "A resposta do Gemini ficou longa demais.",
-            Self::Withheld => "O Gemini não quis responder a isso.",
-            Self::UnknownModel => "O Google não tem esse modelo do Gemini.",
-            Self::Misfit => "O Gemini respondeu de um jeito que não entendi.",
+            Self::Key(NoKey::Missing) => ("falta a chave do Gemini", "Cole-a nos ajustes do Dive."),
+            Self::Key(NoKey::Unsafe) => ("a chave do Gemini está num arquivo aberto a outros", "Cole-a de novo nos ajustes do Dive."),
+            Self::Key(NoKey::Unreadable) => ("não deu para ler a chave do Gemini", "Cole-a de novo nos ajustes do Dive."),
+            Self::MonthSpent => ("o Gemini chegou ao teto de gasto do mês", "Mude o teto nos ajustes do Dive."),
+            Self::KeyRefused => ("o Google recusou a chave do Gemini", "Confira a chave nos ajustes do Dive."),
+            Self::NoCredit => ("o Gemini está sem saldo ou sem cobrança ativa", "Veja a conta no Google AI Studio."),
+            Self::Limit => ("o Gemini chegou ao limite de uso", "Espere um pouco e peça de novo."),
+            Self::NoNetwork => ("não deu para falar com o Gemini", "Veja a internet."),
+            Self::Down => ("o Gemini está fora do ar", "Peça de novo daqui a pouco."),
+            Self::TooSlow => ("o Gemini demorou demais para responder", "Peça de novo."),
+            Self::TooLong => ("a resposta do Gemini ficou longa demais", "Peça em partes menores."),
+            Self::Withheld => ("o Gemini não quis responder a isso", "Peça de outro jeito."),
+            Self::UnknownModel => ("o modelo escolhido do Gemini não existe", "Escolha outro nos ajustes do Dive."),
+            Self::Misfit => ("o Gemini respondeu de um jeito que o Dive não entendeu", "Peça de novo."),
         }
+    }
+
+    /// Why, to go inside another sentence.
+    pub const fn why(self) -> &'static str {
+        self.words().0
+    }
+
+    /// The whole of it, when there is nothing else to tell.
+    pub fn say(self) -> String {
+        let (why, then) = self.words();
+        let mut letters = why.chars();
+        let first = letters.next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+        format!("{first}{}. {then}", letters.as_str())
+    }
+
+    /// The fault that `say` told, where only its words came through.
+    pub fn told(words: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|fault| fault.say() == words)
     }
 
     /// Worth one more try, when nothing of the answer came: it may have been a passing thing.
@@ -690,6 +726,7 @@ pub(crate) mod tests {
             assert_eq!(got, fault);
             assert_eq!(fake.questions(), 1, "{fault:?} is not asked again");
             assert!(!format!("{got:?} {}", got.say()).contains(KEY));
+            assert_eq!(Fault::told(&got.say()), Some(got));
         }
     }
 
@@ -758,6 +795,14 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("the service still has the question");
+    }
+
+    #[test]
+    fn the_user_reads_what_is_missing_and_what_to_do() {
+        assert_eq!(Fault::Key(NoKey::Missing).say(), "Falta a chave do Gemini. Cole-a nos ajustes do Dive.");
+        assert_eq!(Fault::KeyRefused.say(), "O Google recusou a chave do Gemini. Confira a chave nos ajustes do Dive.");
+        let all: std::collections::HashSet<String> = Fault::ALL.into_iter().map(Fault::say).collect();
+        assert_eq!(all.len(), Fault::ALL.len(), "each has its own words");
     }
 
     #[tokio::test]

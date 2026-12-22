@@ -41,6 +41,9 @@ pub const FAST: GeminiModel = GeminiModel { id: "gemini-helium", effort: Effort:
 /// For a task of many steps.
 pub const DEEP: GeminiModel = GeminiModel { id: "gemini-4-neon", effort: Effort::Medium };
 
+/// The day the prices of these models were read, at <https://aistudio.google.com/docs/pricing>.
+pub const PRICES_OF: &str = "2026-12-22";
+
 /// Every model there is a price for, with the least and the most it can think.
 pub const MODELS: [(&str, Effort, Effort); 5] = [
     ("gemini-helium", Effort::Minimal, Effort::XHigh),

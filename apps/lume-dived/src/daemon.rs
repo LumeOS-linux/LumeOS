@@ -53,7 +53,9 @@ use crate::router::{FocusedWindowKind, ReflexAction, RouteDecision, route_prompt
 use crate::scene::{Element, Rect, Scene, SceneClient};
 use crate::session;
 use crate::trace;
+use crate::gemini::Fault;
 use crate::gemini_engine::Engine;
+use crate::spend::Room;
 use crate::usage::credits;
 use crate::brain::{self, BrainInput};
 use crate::scribe;
@@ -176,7 +178,7 @@ impl SharedState {
         let spent = gemini.month();
         let status = DiveStatus {
             phase: DivePhase::Idle,
-            engine: config.engine.answering().0,
+            engine: config.engine,
             mode: config.default_mode,
             compositor_connected: false,
             lease_active: false,
@@ -211,12 +213,12 @@ impl SharedState {
             mic_gate: Arc::new(MicGate::default()),
             events_tx,
             comp: session::comp(),
-            worker_pool: WarmWorkerPool::new(),
+            worker_pool: WarmWorkerPool::new().or_gemini(gemini.clone()),
             screen_cache: ScreenCache::new(),
             scene_client: SceneClient::default(),
             scene_built_at: None,
+            aimer: VisionAimer::new().or_gemini(gemini.clone()),
             gemini,
-            aimer: VisionAimer::new(),
             eyes: VisionAimer::with(look::INSTRUCTIONS),
             marks: Marks::default(),
             turn_guard: TurnGuard::default(),
@@ -236,7 +238,9 @@ impl SharedState {
         }
     }
 
-    pub(crate) fn broadcast_status(&self) {
+    pub(crate) fn broadcast_status(&mut self) {
+        let spent = self.gemini.month();
+        (self.status.gemini_spent_cents, self.status.gemini_uncounted) = (spent.cents(), spent.uncounted());
         let _ = self.events_tx.send(DaemonEvent::Status {
             status: self.status.clone(),
         });
@@ -766,11 +770,13 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         }
         ClientRequest::UpdateConfig { config } => {
             let mut st = shared.lock().await;
-            let worker_changed = st.config.claude_model != config.claude_model || st.config.claude_bin != config.claude_bin;
-            if st.config.engine != config.engine {
+            let engine_changed = st.config.engine != config.engine;
+            let worker_changed =
+                engine_changed || st.config.claude_model != config.claude_model || st.config.claude_bin != config.claude_bin;
+            if engine_changed || st.config.gemini_month_limit != config.gemini_month_limit {
                 st.engine_notice_given = false;
             }
-            st.status.engine = config.engine.answering().0;
+            st.status.engine = config.engine;
             st.status.voice_reply = config.voice_reply;
             st.allow(config.default_mode, config.enabled);
             if !config.voice_reply
@@ -803,24 +809,17 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         }
         ClientRequest::SetEngine { engine } => {
             let mut st = shared.lock().await;
-            let (answers, why) = engine.answering();
-            st.status.engine = answers;
+            st.status.engine = engine;
             st.config.engine = engine;
             st.engine_notice_given = false;
             let _ = session::save_config(&st.config);
-            if let Some(why) = why {
-                st.status.last_message = Some(why.into());
-            }
+            st.worker_pool.recycle_and_prewarm(st.config.clone());
             st.broadcast_status();
             DaemonReply::ok_status(st.status.clone())
         }
         ClientRequest::SetGeminiKey { key } => {
-            let path = session::gemini_key_path();
-            let done = match &key {
-                Some(key) => crate::gemini_key::save(&path, key),
-                None => crate::gemini_key::remove(&path),
-            };
             let mut st = shared.lock().await;
+            let done = st.gemini.set_key(key.as_ref());
             st.status.gemini_ready = st.gemini.has_key();
             st.broadcast_status();
             match done {
@@ -1775,11 +1774,22 @@ async fn start_prompt_turn(
         let (cancel_tx, cancel_rx) = watch::channel(false);
         st.active_cancel = Some(cancel_tx);
         st.status.phase = DivePhase::Thinking;
+        st.status.engine = engine_override.unwrap_or(st.config.engine);
         let tier_badge = match tier {
             ExecutionTier::Fast => format!("⚡ {}", st.status.engine.label()),
             ExecutionTier::Deep => format!("🧠 {}", st.status.engine.label()),
         };
         st.status.last_message = Some(tier_badge.clone());
+
+        // Who answers this request, and so also who aims for it.
+        let mut config = st.config.clone();
+        config.engine = st.status.engine;
+        if config.engine == DiveEngine::Gemini && tier == ExecutionTier::Deep {
+            // The same plans, from the model for long tasks: Gemini has no tools to work with.
+            config.gemini_model = Some(config.gemini_smart_model.clone().unwrap_or_default()).filter(|m| !m.is_empty()).or_else(|| {
+                Some(format!("{}:{}", lume_dive_core::gemini::DEEP.id, lume_dive_core::gemini::DEEP.effort.name()))
+            });
+        }
 
         // Immediately surface the Skydive agent cursor so the user sees Lume Dive wake up!
         let (cx, cy) = focused_anchor_pos(&st.wm_state, st.agent_cursor_pos);
@@ -1809,15 +1819,16 @@ async fn start_prompt_turn(
                 detail: prompt.clone(),
             },
         });
-        let why = st.config.engine.answering().1.or(engine_override.and_then(|e| e.answering().1));
-        if let Some(why) = why
+        if config.engine == DiveEngine::Gemini
+            && let Some(limit) = config.gemini_month_limit
+            && st.gemini.month().room(Some(limit)) == Room::Near
             && !std::mem::replace(&mut st.engine_notice_given, true)
         {
-            let step = StepEntry { kind: "engine".into(), detail: why.into() };
+            let step = StepEntry { kind: "engine".into(), detail: format!("Gemini is near your limit of ${limit} a month.") };
             let _ = st.events_tx.send(DaemonEvent::StepLog { step });
         }
         (
-            st.config.clone(),
+            config,
             st.mode(),
             epoch,
             st.wm_state.clone(),
@@ -1838,7 +1849,7 @@ async fn start_prompt_turn(
     spawn_turn(shared, turn, epoch, async move {
         arm_kill_switch(&shared_clone).await;
         // Fast: one plan per look at the screen, from the warm worker.
-        if tier == ExecutionTier::Fast {
+        if tier == ExecutionTier::Fast || config.engine == DiveEngine::Gemini {
             let climb = run_claude_skydive_loop(
                 Arc::clone(&shared_clone),
                 worker_pool,
@@ -3069,6 +3080,18 @@ async fn picture_now(wm: &WmState, config: &DiveConfig) -> Result<CapturedFrame,
     capture_screen(wm, config, None, Some(crate::actions::AIM_CAPTURE_DIM)).await
 }
 
+/// What the model reads of this request so far. Claude has it in its conversation; Gemini keeps nothing,
+/// so each question tells it all that was tried, also what was refused or is not known.
+async fn so_far(shared: &Arc<Mutex<SharedState>>, config: &DiveConfig, note: &str) -> String {
+    match config.engine {
+        DiveEngine::Claude => note.into(),
+        DiveEngine::Gemini => {
+            let story = shared.lock().await.proof.story();
+            if story.is_empty() { note.into() } else { format!("{}\n{note}", story.trim_end()) }
+        }
+    }
+}
+
 /// Skydive-style 1-roundtrip inline-vision execution loop on the pre-warmed Claude worker:
 /// captures screen (0ms cache hit if speculative capture finished), sends base64 JPEG inline,
 /// gets compact JSON plan in ~1.9s and executes its actions.
@@ -3153,6 +3176,7 @@ async fn run_claude_skydive_loop(
             }
         };
 
+        let so_far = so_far(&shared, config, &log.note).await;
         let answer = worker_pool.run_claude_inline_vision_step(
             config,
             mode,
@@ -3160,7 +3184,7 @@ async fn run_claude_skydive_loop(
             &scene,
             &frame,
             prompt,
-            &log.note,
+            &so_far,
             step_idx,
             cancel_rx.clone(),
         );
@@ -3185,7 +3209,11 @@ async fn run_claude_skydive_loop(
             Ok(p) => p,
             Err(err) => {
                 log::warn!("lume-dived: the Fast worker failed: {err}");
-                end = Some((false, log.failed(why_no_answer(&err))));
+                end = Some((false, match Fault::told(&err) {
+                    Some(fault) if log.is_blank() => fault.say(),
+                    Some(fault) => log.failed(fault.why()),
+                    None => log.failed(why_no_answer(&err)),
+                }));
                 break;
             }
         };
@@ -4273,7 +4301,7 @@ mod tests {
     use super::*;
     use crate::brake::Touch;
     use crate::model_cli::tests::FakeCli;
-    use lume_dive_core::config::GEMINI_OFF;
+    use crate::gemini::tests::{Does, FakeGemini};
     use lume_wm::{WmWindow, WmWorkspace};
     use serde_json::Value;
 
@@ -4351,43 +4379,156 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty() && shared.lock().await.lease.is_none());
     }
 
-    #[tokio::test]
-    async fn gemini_is_answered_by_claude_and_the_user_reads_why_once() {
-        gemini_answered_by_claude("saved", DiveEngine::Gemini).await;
-        // `--engine gemini` on a Dive set to Claude
-        gemini_answered_by_claude("asked", DiveEngine::Claude).await;
-    }
-
-    async fn gemini_answered_by_claude(name: &str, saved: DiveEngine) {
+    /// Dive with Gemini chosen, a service of lies, and a `claude` and an `agy` that count who calls them.
+    async fn with_gemini(name: &str, does: Vec<Does>) -> (Arc<Mutex<SharedState>>, FakeGemini, [FakeCli; 2], std::path::PathBuf) {
         let (sock, _) = fake_comp(&format!("gemini-{name}"), "ok");
         let shared = acting(&sock);
-        let (claude, agy) = (FakeCli::new(&format!("answers-{name}")), FakeCli::new(&format!("agy-{name}")));
-        let mut events = {
-            let mut st = shared.lock().await;
-            st.config.engine = saved;
-            st.config.claude_bin = Some(claude.bin.clone());
-            st.config.agy_bin = Some(agy.bin.clone());
-            st.config.voice_reply = false;
-            st.events_tx.subscribe()
-        };
-        for (turn, notice) in [(1, true), (2, false)] {
-            let prompt = "pesquisa no jira e compara os dois projetos".to_string();
-            assert!(start_prompt_turn(&shared, prompt, None, Some(DiveEngine::Gemini)).await.ok);
-            let mut told = false;
-            let summary = loop {
-                match tokio::time::timeout(Duration::from_secs(20), events.recv()).await.unwrap().unwrap() {
-                    DaemonEvent::StepLog { step } => told |= step.detail == GEMINI_OFF,
-                    DaemonEvent::TurnFinished { summary, .. } => break summary,
-                    _ => {}
-                }
-            };
-            assert_eq!(summary, "ok", "the answer stays whole");
-            assert_eq!(told, notice, "said once, apart from the answer");
-            assert_eq!((claude.count(), agy.count()), (turn, 0));
+        let fake = FakeGemini::that(does).await;
+        let (engine, dir) = crate::gemini_engine::tests::engine(&format!("daemon-{name}"), &fake);
+        let others = [FakeCli::new(&format!("not-claude-{name}")), FakeCli::new(&format!("not-agy-{name}"))];
+        let mut st = shared.lock().await;
+        st.config.engine = DiveEngine::Gemini;
+        st.status.engine = DiveEngine::Gemini;
+        st.config.claude_bin = Some(others[0].bin.clone());
+        st.config.agy_bin = Some(others[1].bin.clone());
+        st.worker_pool = WarmWorkerPool::new().or_gemini(engine.clone());
+        st.aimer = VisionAimer::new().or_gemini(engine.clone());
+        st.gemini = engine;
+        drop(st);
+        (shared, fake, others, dir)
+    }
+
+    /// Asks as the HUD does, and gives what the user reads.
+    async fn ask(shared: &Arc<Mutex<SharedState>>, prompt: &str) -> (bool, String) {
+        let screen = crate::capture::CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..Default::default() };
+        shared.lock().await.screen_cache.clone().store(screen).await;
+        let mut events = shared.lock().await.events_tx.subscribe();
+        assert!(start_prompt_turn(shared, prompt.into(), None, None).await.ok);
+        tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn with_gemini_chosen_nothing_asks_claude() {
+        let says = |say: &str| crate::gemini::tests::answer(&json!({ "say": say, "continue_loop": false }).to_string());
+        let (shared, fake, others, dir) = with_gemini("alone", vec![says("Uma planilha."), says("Dois projetos."), Does::Refuse(401, "{}".into())]).await;
+        let config = shared.lock().await.config.clone();
+        // what the daemon does when it starts, and when a setting changes
+        shared.lock().await.worker_pool.prewarm_in_background(config.clone());
+        shared.lock().await.aimer.clone().prewarm(&config, false).await;
+        shared.lock().await.eyes.clone().prewarm(&config, true).await;
+        assert_eq!(ask(&shared, "o que tem nessa tela?").await, (true, "Uma planilha.".into()));
+        // one for the model of long tasks
+        assert_eq!(ask(&shared, "pesquisa no jira e compara os dois projetos").await, (true, "Dois projetos.".into()));
+        let told = ask(&shared, "o que tem nessa tela?").await;
+        assert_eq!(told, (false, "O Google recusou a chave do Gemini. Confira a chave nos ajustes do Dive.".into()));
+        assert!(crate::brain::Session::spawn(&config).is_err(), "nor the voice");
+        let models: Vec<Value> = fake.seen.lock().unwrap().iter().filter(|s| s.head.starts_with("POST "))
+            .map(|s| serde_json::from_str::<Value>(&s.body).unwrap()["model"].clone()).collect();
+        assert_eq!(models, ["gemini-helium", "gemini-4-neon", "gemini-helium"]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(others.each_ref().map(FakeCli::count), [0, 0]);
+        // the same Dive on Claude does start it, so the count sees what it should
+        shared.lock().await.worker_pool.recycle_and_prewarm(DiveConfig { engine: DiveEngine::Claude, ..config });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(others[0].count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// All that is logged, at every level.
+    struct Logged(std::sync::Mutex<String>);
+
+    impl log::Log for Logged {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
         }
-        let st = shared.lock().await;
-        assert_eq!(st.config.engine, saved, "the user's choice stays");
-        assert_eq!(st.status.engine, DiveEngine::Claude);
+        fn log(&self, record: &log::Record<'_>) {
+            use std::fmt::Write;
+            let _ = writeln!(self.0.lock().unwrap(), "{} {}", record.target(), record.args());
+        }
+        fn flush(&self) {}
+    }
+
+    /// The files under `dir` that hold `text`.
+    fn files_with(dir: &Path, text: &str) -> Vec<std::path::PathBuf> {
+        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+        let mut found = Vec::new();
+        for path in entries.flatten().map(|e| e.path()) {
+            if path.is_dir() {
+                found.extend(files_with(&path, text));
+            } else if std::fs::read(&path).is_ok_and(|b| b.windows(text.len()).any(|w| w == text.as_bytes())) {
+                found.push(path);
+            }
+        }
+        found
+    }
+
+    #[tokio::test]
+    async fn the_key_is_in_its_file_and_in_nothing_else_the_dive_writes_or_says() {
+        static LOGGED: Logged = Logged(std::sync::Mutex::new(String::new()));
+        let key = crate::gemini::tests::KEY;
+        log::set_logger(&LOGGED).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
+        trace::init();
+        // the service repeats the key in what it refuses
+        let refused = |status: u16| Does::Refuse(status, json!({ "error": { "code": "x", "message": key } }).to_string());
+        let good = crate::gemini::tests::answer(&json!({ "say": "Oi.", "continue_loop": false }).to_string());
+        let (shared, fake, others, dir) = with_gemini("canary", vec![good, refused(400), refused(403), refused(503), refused(503)]).await;
+        let mut events = shared.lock().await.events_tx.subscribe();
+        let mut said = String::new();
+        let secret = |text: &str| ClientRequest::SetGeminiKey { key: Some(lume_dive_core::Secret::new(text)) };
+
+        assert!(dispatch_request(ClientRequest::SetGeminiKey { key: None }, &shared).await.ok);
+        said += &format!("{:?}", ask(&shared, "o que tem nessa tela?").await);
+        said += &format!("{:?}", dispatch_request(secret(&format!("{key} and more")), &shared).await);
+        let kept = dispatch_request(secret(key), &shared).await;
+        assert!(kept.status.as_ref().unwrap().gemini_ready);
+        said += &format!("{kept:?}");
+        // from a program that is not the HUD, and one that is no request
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(handle_client(server, Arc::clone(&shared)));
+        let (read, mut write) = client.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let sent = serde_json::to_string(&secret(key)).unwrap();
+        for line in [sent.clone(), sent.replace("set_gemini_key", "no_such_thing"), sent.replace('}', "")] {
+            write.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+            let reply = lines.next_line().await.unwrap().unwrap();
+            assert!(reply.contains("\"ok\":false"), "{reply}");
+            said += &reply;
+        }
+        for _ in 0..4 {
+            said += &format!("{:?}", ask(&shared, "o que tem nessa tela?").await);
+        }
+        for req in [ClientRequest::GetConfig, ClientRequest::GetStatus] {
+            said += &serde_json::to_string(&dispatch_request(req, &shared).await).unwrap();
+        }
+        while let Ok(event) = events.try_recv() {
+            said += &serde_json::to_string(&event).unwrap();
+        }
+        // a child of the daemon: its arguments and its environment are written down by `FakeCli`
+        let config = DiveConfig { engine: DiveEngine::Claude, ..shared.lock().await.config.clone() };
+        shared.lock().await.worker_pool.recycle_and_prewarm(config);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        assert_eq!((fake.questions(), others[0].count()), (5, 1), "all of it did happen");
+        assert!(fake.seen.lock().unwrap().iter().filter(|s| s.head.starts_with("POST ")).all(|s| s.head.contains(key)));
+        assert!(said.contains("Falta a chave") && said.contains("O Google recusou a chave") && !said.contains(key), "{said}");
+        let logged = LOGGED.0.lock().unwrap().clone();
+        assert!(logged.contains("only change in its own window") && !logged.contains(key));
+        assert_eq!(files_with(&trace::trace_dir(), "o que tem nessa tela?").len(), 1, "the trace was written");
+        assert_eq!(files_with(&trace::trace_dir(), key), Vec::<std::path::PathBuf>::new());
+        assert_eq!(files_with(&dir, key), [dir.join("key")], "beside it only the spend");
+        assert_eq!(files_with(Path::new(&others[0].bin).parent().unwrap(), key), Vec::<std::path::PathBuf>::new());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn without_its_key_gemini_says_so_and_nobody_answers_for_it() {
+        let (shared, fake, others, dir) = with_gemini("no-key", vec![]).await;
+        std::fs::remove_file(dir.join("key")).unwrap();
+        let told = ask(&shared, "o que tem nessa tela?").await;
+        assert_eq!(told, (false, "Falta a chave do Gemini. Cole-a nos ajustes do Dive.".into()));
+        assert_eq!((fake.questions(), others.each_ref().map(FakeCli::count)), (0, [0, 0]));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -6415,7 +6556,7 @@ mod tests {
                 (st.config.clone(), st.turns)
             };
             // Never the real model, whatever is installed here.
-            assert_eq!(crate::model_cli::claude_bin(&config), script.0.join("cli").to_string_lossy());
+            assert_eq!(crate::model_cli::claude_bin(&config).unwrap(), script.0.join("cli").to_string_lossy());
             let work = run_claude_skydive_loop(
                 Arc::clone(shared), WarmWorkerPool::new(), ScreenCache::new(), &config, DiveMode::Act, "salva o rascunho", turn, cancel,
             );

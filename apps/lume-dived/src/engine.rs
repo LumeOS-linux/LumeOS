@@ -152,7 +152,9 @@ pub async fn run_subscription_turn(
 ) {
     let full_prompt = build_prompt_envelope(&user_prompt, mode, tier, &config, &wm_state);
     let bin = claude_bin(&config);
-    let mut cmd = match claude(&bin, Reach::DiveTools { turn }) {
+    let started = bin.clone().and_then(|bin| claude(&bin, Reach::DiveTools { turn }));
+    let bin = bin.unwrap_or_default();
+    let mut cmd = match started {
         Ok(cmd) => cmd,
         Err(summary) => {
             let _ = tx.send(TurnEvent::Finished { ok: false, summary }).await;

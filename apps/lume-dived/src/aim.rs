@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lume_dive_core::config::DiveConfig;
+use lume_dive_core::config::{DiveConfig, DiveEngine};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
@@ -21,6 +21,8 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 
 use crate::capture::CapturedFrame;
+use crate::gemini::Fault;
+use crate::gemini_engine::Engine;
 use crate::model_cli::{Reach, claude, claude_bin};
 
 const WARM_WORKERS: usize = 2;
@@ -130,6 +132,8 @@ impl Worker {
 /// Rotating pool of warm workers that answer about a picture. Cloning shares the pool.
 #[derive(Clone)]
 pub struct VisionAimer {
+    /// Who is asked when the user chose Gemini.
+    gemini: Option<Engine>,
     ready: Arc<Mutex<VecDeque<Worker>>>,
     instructions: &'static str,
 }
@@ -142,23 +146,34 @@ impl VisionAimer {
 
     /// Answers questions about a picture, for `look.rs`.
     pub fn with(instructions: &'static str) -> Self {
-        Self { ready: Arc::default(), instructions }
+        Self { gemini: None, ready: Arc::default(), instructions }
     }
 
-    fn key(config: &DiveConfig, careful: bool) -> (String, String) {
+    pub fn or_gemini(self, engine: Engine) -> Self {
+        Self { gemini: Some(engine), ..self }
+    }
+
+    fn key(config: &DiveConfig, careful: bool) -> Result<(String, String), String> {
         let fast = config.claude_model.clone().filter(|m| !m.trim().is_empty());
         let model = if careful {
             config.claude_smart_model.clone().filter(|m| !m.trim().is_empty()).or(fast)
         } else {
             fast
         };
-        (claude_bin(config), model.unwrap_or_else(|| "haiku".into()))
+        Ok((claude_bin(config)?, model.unwrap_or_else(|| "haiku".into())))
     }
 
     /// Tops the pool up so the next question never pays the CLI boot.
     pub async fn prewarm(&self, config: &DiveConfig, careful: bool) {
-        let key = Self::key(config, careful);
-        let valid = [Self::key(config, false), Self::key(config, true)];
+        let (Ok(key), Ok(fast), Ok(slow)) = (Self::key(config, careful), Self::key(config, false), Self::key(config, true)) else {
+            // Gemini has no process to keep, and those of Claude go.
+            self.ready.lock().await.clear();
+            if let Some(gemini) = &self.gemini {
+                gemini.warm().await;
+            }
+            return;
+        };
+        let valid = [fast, slow];
         let mut ready = self.ready.lock().await;
         ready.retain(|w| valid.contains(&w.key));
         while ready.iter().filter(|w| w.key == key).count() < WARM_WORKERS {
@@ -180,7 +195,7 @@ impl VisionAimer {
         question: &str,
         careful: bool,
     ) -> Result<String, String> {
-        let key = Self::key(config, careful);
+        let key = Self::key(config, careful)?;
         let taken = {
             let mut ready = self.ready.lock().await;
             let first = ready.iter().position(|w| w.key == key);
@@ -207,6 +222,12 @@ impl VisionAimer {
         description: &str,
     ) -> Result<Aim, String> {
         let started = Instant::now();
+        if config.engine == DiveEngine::Gemini {
+            let engine = self.gemini.as_ref().ok_or("nobody to ask where it is")?;
+            let (point, model) =
+                crate::gemini_fast::aim(engine, config, frame, description, GIVE_UP_AFTER).await.map_err(Fault::say)?;
+            return Ok(Aim { point, model, ms: started.elapsed().as_millis() as u64 });
+        }
         let (w, h) = (frame.width, frame.height);
         let question = format!("Image {w}x{h}. Target: {description}");
         let done = |point, model| Aim { point, model, ms: started.elapsed().as_millis() as u64 };

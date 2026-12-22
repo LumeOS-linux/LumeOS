@@ -16,7 +16,7 @@ use lume_dive_core::config::DiveConfig;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 
-use crate::model_cli::{Reach, claude, claude_bin};
+use crate::model_cli::{Reach, claude, reviewer_bin};
 use crate::trace::{read_events, trace_dir, turn_ids};
 
 /// Keep in sync with the enum in [`INSTRUCTIONS`]; these are the buckets `--review` ranks.
@@ -71,7 +71,7 @@ fn parse_verdict(raw: &str) -> Result<Value, String> {
 }
 
 pub(crate) async fn judge(config: &DiveConfig, model: &str, turn: &str) -> Result<Value, String> {
-    let mut child = claude(&claude_bin(config), Reach::Nothing)?
+    let mut child = claude(&reviewer_bin(config), Reach::Nothing)?
         .args(["--system-prompt", INSTRUCTIONS, "--model", model, "--effort", "low"])
         .spawn()
         .map_err(|e| format!("cannot start claude: {e}"))?;

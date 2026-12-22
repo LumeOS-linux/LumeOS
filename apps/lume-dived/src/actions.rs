@@ -569,7 +569,8 @@ async fn aim_visually(
 ) -> Result<Aimed, String> {
     let (config, aimer) = {
         let st = shared.lock().await;
-        (st.config.clone(), st.aimer.clone())
+        // Whoever answers the request aims for it.
+        (DiveConfig { engine: st.status.engine, ..st.config.clone() }, st.aimer.clone())
     };
     let started = Instant::now();
     let window_id = focused_window(wm).map(|w| w.id.clone());

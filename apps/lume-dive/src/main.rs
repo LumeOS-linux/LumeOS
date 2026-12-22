@@ -986,7 +986,7 @@ impl Application for DiveApp {
             }
             Msg::SelectEngine(engine) => {
                 self.config.engine = engine;
-                self.status.engine = engine.answering().0;
+                self.status.engine = engine;
                 return self.push_config_update();
             }
             Msg::SelectMode(mode) => {
@@ -1684,9 +1684,6 @@ impl DiveApp {
         .spacing(6)
         .align_y(Alignment::Center);
 
-        // The chosen engine may not be the one that answers.
-        let engine_note = self.config.engine.answering().1.map(|why| text(why).size(11.5).class(cosmic::theme::Text::Color(muted)));
-
         // Mode row
         let mode_row = row![
             section_label("Mode"),
@@ -1925,7 +1922,7 @@ impl DiveApp {
 
         let mut content = column![
             prompt_bar,
-            column![engine_row].push_maybe(engine_note).spacing(4),
+            engine_row,
             mode_row,
             fast_row,
             column![deep_row].push_maybe(gemini).spacing(9),
@@ -2076,7 +2073,7 @@ mod tests {
         assert_eq!(answer_height("ok"), ANSWER_LINE_H + ANSWER_PAD);
         assert_eq!(answer_height("a\n\nb"), 3.0 * ANSWER_LINE_H + ANSWER_PAD);
         assert_eq!(answer_height(&"palavra ".repeat(400)), ANSWER_MAX_H);
-        let note = lume_dive_core::config::GEMINI_OFF;
+        let note = "Gemini is near your limit of $20 a month.";
         for said in ["ok".to_string(), format!("ok\n\n{note}"), "palavra ".repeat(400)] {
             let height = panel::size(false, answer_height(&said)).height;
             assert!(height >= panel::TOP + PILL_H + 8.0 + answer_height(&said), "{said}");

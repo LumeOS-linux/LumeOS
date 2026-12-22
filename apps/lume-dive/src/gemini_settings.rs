@@ -76,7 +76,7 @@ fn dollars(cents: u64) -> String {
 
 fn spent_line(status: &DiveStatus) -> String {
     let least = if status.gemini_uncounted > 0 { "at least " } else { "" };
-    format!("Spent this month: {least}{} (estimate)", dollars(status.gemini_spent_cents))
+    format!("Spent this month: {least}{} (estimate, prices of {})", dollars(status.gemini_spent_cents), gemini::PRICES_OF)
 }
 
 fn limit_line(config: &DiveConfig) -> String {
@@ -162,8 +162,8 @@ mod tests {
     #[test]
     fn what_was_spent_is_an_estimate_and_never_says_more_than_it_knows() {
         let status = |gemini_spent_cents, gemini_uncounted| DiveStatus { gemini_spent_cents, gemini_uncounted, ..DiveStatus::default() };
-        assert_eq!(spent_line(&status(305, 0)), "Spent this month: $3.05 (estimate)");
-        assert_eq!(spent_line(&status(320, 2)), "Spent this month: at least $3.20 (estimate)");
+        assert_eq!(spent_line(&status(305, 0)), "Spent this month: $3.05 (estimate, prices of 2026-12-22)");
+        assert_eq!(spent_line(&status(320, 2)), "Spent this month: at least $3.20 (estimate, prices of 2026-12-22)");
         for config in [DiveConfig::default(), DiveConfig { gemini_month_limit: None, ..DiveConfig::default() }] {
             assert!(limit_line(&config).contains("Only a limit set at Google is certain."));
         }

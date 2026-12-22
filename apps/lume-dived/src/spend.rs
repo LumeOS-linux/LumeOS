@@ -13,10 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::gemini::{Tokens, Took};
 
-/// The day the prices were read, at <https://aistudio.google.com/docs/pricing>.
-pub const PRICES_OF: &str = "2026-12-22";
-
-/// Billionths of a dollar for one token.
+/// Billionths of a dollar for one token. The prices are of the day in `lume_dive_core::gemini::PRICES_OF`.
 struct Price {
     model: &'static str,
     sent: u64,
