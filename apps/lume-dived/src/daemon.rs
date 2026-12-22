@@ -11281,6 +11281,17 @@ sys.stdin.read()
         }
 
         #[tokio::test]
+        async fn a_list_that_cannot_be_written_is_not_done() {
+            let types = r#"{"ops":[{"type":"type_text","text":"- pão\n- leite"}]}"#;
+            crate::actions::tests::describe_screen(undescribed());
+            let turn = run("types-list", &[types, r#"{"say":"Escrevi a lista.","done":true}"#], vec![]).await;
+            crate::actions::tests::describe_screen(None);
+            assert!(turn.asked[1].contains("do NOT put it all in one line") && turn.asked[1].contains("Only when they did not"), "{}", turn.asked[1]);
+            assert!(!turn.ok && turn.inputs == 0 && !turn.answer.contains("Escrevi a lista"), "{}", turn.answer);
+            assert!(turn.answer.contains("quebra de linha"), "{}", turn.answer);
+        }
+
+        #[tokio::test]
         async fn typing_on_a_spot_the_app_does_not_list_is_turned_down() {
             turned_down_after_a_click("types-unlisted", screen(false), TYPES).await;
         }
@@ -11452,8 +11463,7 @@ sys.stdin.read()
         }
 
         #[tokio::test]
-        async fn a_page_and_a_window_that_take_their_time_did_work() {
-            use lume_wm::WmAction as A;
+        async fn a_page_that_takes_its_time_did_work() {
             let shared = acting(Path::new("/dev/null/none"));
             let was = shared.lock().await.wm_state.clone();
             let before = refresh_scene(&shared, "test").await;
@@ -11471,12 +11481,22 @@ sys.stdin.read()
                 assert_eq!(settle(&shared, &mut waiting, &titled(app)).await, settles, "{bin} {site} {app}");
                 assert_eq!(shared.lock().await.proof.standing() == Fate::Seen, settles);
             }
+        }
+
+        #[tokio::test]
+        async fn a_window_that_takes_its_time_did_work() {
+            use lume_wm::WmAction as A;
+            let shared = acting(Path::new("/dev/null/none"));
+            let was = shared.lock().await.wm_state.clone();
+            let before = refresh_scene(&shared, "test").await;
+            let mut other = Scene::empty(2, Some(&was.windows[0]), "");
+            other.title = "Outra página".into();
             // full screen changes the window and not what is in front
             let action = A::ToggleFullscreen { id: "1".into() };
             shared.lock().await.proof = Proof::default();
             shared.lock().await.proof.add(Act::new(Kind::Window, "pôr em tela cheia".into(), Some(Fate::Ran)));
             let mut waiting = Some(Waiting { before: Arc::clone(&before), app: None, site: false, window: Some((action, was.clone())) });
-            assert!(!settle(&shared, &mut waiting, &titled("firefox")).await, "another title is not full screen");
+            assert!(!settle(&shared, &mut waiting, &other).await, "another title is not full screen");
             shared.lock().await.wm_state.windows[0].fullscreen = true;
             assert!(settle(&shared, &mut waiting, &before).await && shared.lock().await.proof.standing() == Fate::Seen);
         }

@@ -944,8 +944,9 @@ struct Patience {
 const LONG: usize = 500;
 
 /// Turned down before any of the text is typed.
-const LINE_BREAK: &str = "a line break here is an Enter, and what is typed here cannot be read back, so nothing was typed: \
-     write it without line breaks, or tell the user";
+const LINE_BREAK: &str = "a line break here is an Enter, and what is typed here cannot be read back, so nothing was typed. \
+     If the user asked for lines, a list or paragraphs, do NOT put it all in one line: answer that it could not be written \
+     here. Only when they did not, write it without line breaks";
 
 /// Whether Enter may also go where nothing on the screen can be read. The rule of the 22nd of December:
 /// it stands while no letter is ever missing there. With `false`, only a text that was read is sent.
