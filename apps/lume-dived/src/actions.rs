@@ -1714,7 +1714,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
     let untold = has_key && may_be_terminal(&client, &scene, field).await?;
     // Arrows and digits move a game, whose program says nothing of itself. A terminal is told by its process.
     let moves = ops.iter().all(|op| idle(op) || matches!(op, DiveInputOp::KeyCombo { keys } if use_of(keys) == Use::NotOnControls));
-    let plain_app = !scene.describes_itself() && !is_browser(&app);
+    let plain_app = matches!(keyboard, Keyboard::Untold) && !is_browser(&app);
     let blind = untold || has_key && hidden && !(plain_app && (moves || meant.by_user));
     if blind {
         ask_blind(shared, &front.id).await?;
@@ -3151,11 +3151,15 @@ mod tests {
                     desk.widgets = vec![widget("Excluir nota", BUTTON, ""), widget("Apelido", ENTRY, "")];
                     desk.hovered = |desk| desk.widgets[1] = widget("Excluir nota", BUTTON, "");
                 }
-                assert!(run(&shared, &[click("Excluir nota")]).await.error.unwrap().starts_with(ONLY_THE_USER));
+                // the page is another one since the last look, and a look a moment old would not have the button
+                scene_now(&shared).await;
+                let error = run(&shared, &[click("Excluir nota")]).await.error.unwrap();
+                assert!(error.starts_with(ONLY_THE_USER), "{error}");
                 assert!(desk.lock().unwrap().acted.is_empty());
                 shared.lock().await.turn_guard = TurnGuard::default();
                 desk.lock().unwrap().widgets[1] = widget("Apelido", ENTRY, "");
                 desk.lock().unwrap().hovered = |_| {};
+                scene_now(&shared).await;
                 assert_eq!(run(&shared, &[click("Excluir nota")]).await.error, None);
             });
         }
@@ -3169,13 +3173,22 @@ mod tests {
                 ] {
                     let op = DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
                     assert!(dispatch_ops(&shared, std::slice::from_ref(&op)).await.is_err(), "{keys:?}");
-                    assert!(said_by_user(dispatch_ops(&shared, &[op])).await.is_err(), "{keys:?}");
+                    // "cola", said by the user, is the one that goes out: by its own name, and in a field
+                    let DiveInputOp::KeyCombo { keys: all } = &op else { unreachable!() };
+                    if !has_letter(all, "v") {
+                        assert!(said_by_user(dispatch_ops(&shared, &[op])).await.is_err(), "{keys:?}");
+                    }
                 }
                 assert!(desk.lock().unwrap().sent.is_empty());
                 // and one it knows goes out by any of its names
                 for keys in [&["lctrl", "c"][..], &["Control_L", "C"], &["ctrl+c"]] {
                     let op = DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
                     dispatch_ops(&shared, &[op]).await.unwrap();
+                }
+                for (keys, ctrl) in [(&["lctrl", "v"][..], "Control_L"), (&["rctrl", "v"], "Control_R"), (&["Control_L", "v"], "Control_L"), (&["ctrl+V"], "Control_L")] {
+                    let op = DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
+                    assert_eq!(said_by_user(dispatch_ops(&shared, &[op])).await.err(), None, "{keys:?}");
+                    assert_eq!(desk.lock().unwrap().sent.last().unwrap()["keys"], json!([ctrl, "v"]));
                 }
                 let op = DiveInputOp::KeyCombo { keys: vec!["Return".into()] };
                 dispatch_ops(&shared, &[op]).await.unwrap();
@@ -3737,8 +3750,17 @@ mod tests {
                 assert_eq!(run_at(&shared, &[click_at(0)]).await.error, None);
                 later(&shared).await;
                 assert_eq!(run_at(&shared, &[says_at(1, "the red block")]).await.error, None);
-                later(&shared).await;
-                assert!(run_at(&shared, &[says_at(2, "Apagar tudo")]).await.error.unwrap().starts_with(ONLY_THE_USER));
+                let sent = desk.lock().unwrap().sent.iter().filter(|op| op["type"] == "pointer_click").count();
+                for asked in ["organiza essa pasta", "abre a lixeira", ""] {
+                    shared.lock().await.asked = asked.into();
+                    for said in ["Apagar tudo", "Mover para a Lixeira", "Excluir", "Excluir arquivo", "Esvaziar Lixeira", "Move to Trash"] {
+                        shared.lock().await.agent_guard = TurnGuard::for_agent();
+                        later(&shared).await;
+                        let error = run_at(&shared, &[says_at(2, said)]).await.error.unwrap_or_default();
+                        assert!(error.starts_with(ONLY_THE_USER) && error.contains("erases"), "{asked:?} {said}: {error}");
+                    }
+                }
+                assert_eq!(desk.lock().unwrap().sent.iter().filter(|op| op["type"] == "pointer_click").count(), sent);
                 yes_to_keys(&shared).await;
                 let report = run(&shared, &[types("oi\ntudo bem")]).await;
                 assert_eq!((report.error.as_deref(), report.typed.as_slice()), (None, &[Typed::Unchecked][..]));

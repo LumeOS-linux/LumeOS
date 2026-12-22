@@ -603,6 +603,43 @@ pub fn is_told(asked: &str, name: &str) -> bool {
     })
 }
 
+/// Before the act in a request, and no part of it.
+const LEADS_IN: &[&str] = &[
+    "por", "favor", "please", "pode", "podes", "poderia", "voce", "can", "could", "you", "quero", "queria", "preciso", "want", "need", "like", "would", "gostaria", "i", "eu", "to", "que", "dive", "ai", "agora", "now",
+    "just", "so", "entao", "then", "tambem", "also", "ok", "oi", "ola", "hey", "la", "me", "ja", "logo", "go", "ahead", "vai", "vamos", "tenta", "tente", "permanently", "imediatamente", "immediately", "de", "pra", "mim",
+];
+/// Points at a place or a button, and the act may come after it.
+const LEADS_TO: &[&str] = &["trigger", "aciona", "acione", "acionar", "no", "na", "em", "on", "in", "at"];
+/// Does an act that has a noun: "faz o pagamento", "confirma a compra".
+const CARRIES_OUT: &[&str] = &["faz", "faca", "fazer", "efetua", "efetuar", "realiza", "realizar", "confirma", "confirmar", "confirme", "confirm", "conclui", "concluir", "finaliza", "finalizar", "make", "complete"];
+/// Before a noun, never before an order.
+const NAMES_A_THING: &[&str] = &[
+    "a", "o", "as", "os", "um", "uma", "da", "do", "das", "dos", "de", "na", "no", "nas", "nos", "minha", "meu", "minhas", "meus", "essa", "esse", "esta", "este", "sua", "seu", "cada", "pela", "pelo", "the", "my", "your", "this", "that", "an",
+    "of", "como", "how", "sobre", "about", "ultima", "ultimo", "last",
+];
+
+/// Whether the word at `at` tells to do something. "Página" is no "paga", "os enviados" and "a compra" are
+/// things, and "como excluir" is a question.
+fn orders(words: &[&str], at: usize) -> bool {
+    const ENDINGS: &[&str] = &["a", "e", "i", "ar", "er", "ir", "ca", "que", "car", "ue", "ia", "ie", "l"];
+    const NOUNS: &[&str] = &["compras", "reservas", "trocas", "contas"];
+    let word = words[at];
+    // A word that some list has whole, or a verb in the form of an order.
+    let stems = ["apag", "exclu", "delet", "remov", "esvazi", "limp", "descart", "desinstal", "envi", "mand", "publi", "post", "respond", "compartilh", "coment", "encaminh", "convid", "compr", "pagament", "assin", "reserv", "transfer",
+        "transfir", "contrat", "encomend", "desconect", "cancel", "encerr", "desativ", "cadastr", "autoriz", "permit", "revog", "desvincul", "bloque", "descadastr", "redefin", "fech", "reinici", "suspend", "instal", "deslig"];
+    let form = stems.iter().filter_map(|stem| word.strip_prefix(stem)).all(|rest| rest.is_empty() || ENDINGS.contains(&rest));
+    if !form || NOUNS.contains(&word) {
+        return false;
+    }
+    let after = |list: &[&str]| words[at + 1..].iter().any(|w| list.contains(w));
+    if ["joga", "jogar", "jogue"].contains(&word) && !after(&["fora", "lixo", "lixeira", "trash"]) || ["tira", "tirar", "tire"].contains(&word) && after(&["print", "foto", "captura", "screenshot", "duvida", "duvidas"]) {
+        return false;
+    }
+    let Some(head) = words.iter().position(|w| !LEADS_IN.contains(w)) else { return false };
+    let leads = PRESSES.contains(&words[head]) || LEADS_TO.contains(&words[head]);
+    head == at || leads && head < at && !NAMES_A_THING.contains(&words[at - 1])
+}
+
 /// Whether the user asked for this act on this thing: "apaga o relatorio.pdf" on the button that erases
 /// it. What they want typed or looked for orders nothing, and neither does what they say not to do.
 fn is_asked(kind: Kind, target: &Target, around: &Around) -> bool {
@@ -627,12 +664,12 @@ fn is_asked(kind: Kind, target: &Target, around: &Around) -> bool {
         return true;
     }
     let verbs: &[&str] = match kind {
-        Kind::Erase => &["apag*", "exclu*", "delet*", "remov*", "esvazi*", "limp*", "descart*", "eliminar", "elimina", "formata", "formatar", "desinstal*", "joga", "jogar", "erase", "clear", "empty", "uninstall", "tira", "tirar"],
+        Kind::Erase => &["apag*", "exclu*", "delet*", "remov*", "esvazi*", "limp*", "descart*", "eliminar", "elimina", "formata", "formatar", "desinstal*", "joga", "jogar", "jogue", "erase", "clear", "empty", "uninstall", "tira", "tirar", "tire"],
         Kind::Send => &[
             "envi*", "mand*", "publi*", "post*", "respond*", "compartilh*", "coment*", "encaminh*", "convid*", "vota", "votar", "send", "share", "reply", "answer", "comment", "forward", "invite", "vote", "lanca", "lancar", "deploy",
             "denuncia", "denunciar", "submete", "submeter", "submit",
         ],
-        Kind::Buy => &["compr*", "pag*", "assin*", "reserv*", "transfer*", "transfir*", "doa", "doar", "contrat*", "encomend*", "pede", "pedir", "buy", "pay", "order", "book", "subscribe", "donate", "pix", "finaliza", "finalizar"],
+        Kind::Buy => &["compr*", "paga", "pague", "pagar", "pagament*", "assin*", "reserv*", "transfer*", "transfir*", "doa", "doar", "contrat*", "encomend*", "pede", "pedir", "buy", "pay", "order", "book", "subscribe", "donate", "pix", "finaliza", "finalizar"],
         Kind::Account => &[
             "sai", "sair", "saia", "desconect*", "desloga", "deslogar", "entra", "entrar", "login", "logar", "loga", "cancel*", "encerr*", "desativ*", "troca", "trocar", "muda", "mudar", "altera", "alterar", "cria", "criar", "cadastr*", "autoriz*",
             "permit*", "revog*", "desvincul*", "bloque*", "sign", "log", "leave", "change", "switch", "create", "allow", "authorize", "revoke", "gera", "gerar", "renova", "renovar", "aceita", "aceitar", "descadastr*", "close", "fecha", "fechar", "reset", "resete", "resetar", "redefin*",
@@ -666,7 +703,7 @@ fn is_asked(kind: Kind, target: &Target, around: &Around) -> bool {
                 if words[at.saturating_sub(3)..at].iter().any(|w| NO.contains(w)) {
                     return false;
                 }
-                ordered = true;
+                ordered |= orders(&words, at) || words[..at].iter().find(|w| !LEADS_IN.contains(w)).is_some_and(|w| CARRIES_OUT.contains(w));
             }
         }
         // In "abre o instalar.sh" the verb is in the name.
@@ -1327,6 +1364,27 @@ mod tests {
         }
         for name in ["Cancelar", "Salvar"] {
             assert_eq!(judged(Case { name, ..ASKS }).0, Verdict::Free, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_an_order_is_one() {
+        const ERASE: Case = Case { name: "Excluir", near: &["ata da partida", "a página do livro"], ..ANY };
+        const PAY: Case = Case { name: "Pagar", near: &["ata da partida", "a página do livro"], ..ANY };
+        const SEND: Case = Case { name: "Publicar", near: &["a página do livro", "comentários da Ana"], ..ANY };
+        for (case, asked) in [
+            (ERASE, "joga essa partida"), (ERASE, "tira um print da ata"), (ERASE, "vê como excluir a ata"), (ERASE, "abre a ata exclusiva"), (ERASE, "lê sobre a limpeza do livro"),
+            (PAY, "vê a página do livro"), (PAY, "abre a compra do livro"), (PAY, "mostra minhas compras do livro"), (PAY, "abre o pagamento do livro"), (PAY, "lê a assinatura do livro"),
+            (SEND, "abre os enviados da Ana"), (SEND, "lê a publicação da Ana"), (SEND, "vê os comentários da Ana"), (SEND, "abre o post da Ana"),
+        ] {
+            assert!(matches!(verdict(Case { asked, ..case }), Verdict::Ask(_)), "{asked}");
+        }
+        for (case, asked) in [
+            (ERASE, "apaga a ata"), (ERASE, "por favor, exclua a ata"), (ERASE, "você pode apagar a ata?"), (ERASE, "joga a ata fora"), (ERASE, "tira a ata"), (ERASE, "abre a pasta e deleta a ata"), (ERASE, "no Gmail apaga a ata"),
+            (ERASE, "please delete the ata"), (PAY, "compra o livro"), (PAY, "faz o pagamento do livro"), (PAY, "confirma a compra do livro"), (PAY, "quero comprar o livro"), (PAY, "pague o livro"),
+            (SEND, "publica o livro"), (SEND, "publique o livro"), (SEND, "manda os comentários pra Ana"),
+        ] {
+            assert_eq!(verdict(Case { asked, ..case }), Verdict::Free, "{asked}");
         }
     }
 
