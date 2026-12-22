@@ -4,11 +4,13 @@
 //! The backend is the COSMIC Text Editor's, used as a library (fork
 //! third_party/cosmic-edit, branch lume-lib): the buffer and its editor
 //! (cosmic-text), syntax highlighting (syntect), load and save, the text box
-//! widget. Everything around it is ours, in the lume look: a header bar with
-//! the file's name and folder, tabs, an opaque text pane.
+//! widget. Everything around it is ours, after macOS Tahoe's TextEdit and
+//! Safari (chrome.rs, find.rs, view.rs): a unified toolbar, tabs in a
+//! capsule, a find bar that comes down over the text, a footer, all of them
+//! and the text one opaque surface.
 //!
 //! Defaults and keys follow the GNOME Text Editor it replaces: word wrap on,
-//! no line numbers, tabs 8 wide, the system monospace font; Ctrl+T new tab,
+//! line numbers in code and not in plain text, tabs 8 wide, the system monospace font; Ctrl+T new tab,
 //! Ctrl+O open, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+W close tab,
 //! Ctrl+Q quit, Ctrl+Tab / Ctrl+Shift+Tab and Alt+1…9 switch tabs,
 //! Ctrl+plus / Ctrl+minus / Ctrl+0 zoom; Ctrl+Shift+T reopens the last
@@ -21,6 +23,7 @@
 //!
 //!   lume-edit [FILE...]
 
+mod chrome;
 mod context;
 mod dbus;
 mod close;
@@ -43,7 +46,7 @@ use cosmic::app::{Core, Settings, Task};
 use cosmic::cosmic_config;
 use cosmic::iced::advanced::graphics::text::font_system;
 use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers, key::Named};
-use cosmic::iced::{self, Alignment, Event, Length, Limits, Subscription, clipboard, event, window};
+use cosmic::iced::{self, Event, Length, Limits, Subscription, clipboard, event, window};
 use cosmic::widget;
 use cosmic::{Application, ApplicationExt, Element, action, executor};
 use cosmic_edit::text_box::text_box;
@@ -100,13 +103,17 @@ fn system_monospace() -> Option<String> {
     (out.status.success() && !family.is_empty()).then(|| family.to_string())
 }
 
+/// The chip slides to the tab; the text changes at once, as in Safari.
+const TAB_SWITCH: lume_ui::tab_motion::Timing =
+    lume_ui::tab_motion::Timing { pill_ms: 160.0, name_ms: 160.0, content_ms: 0.0 };
+
 /// The COSMIC editor's config with the GNOME Text Editor's defaults.
 fn editor_config(dark: bool) -> Config {
     let mut config = Config::default();
     config.app_theme = if dark { AppTheme::Dark } else { AppTheme::Light };
     config.word_wrap = true;
-    config.line_numbers = false;
-    config.highlight_current_line = false;
+    config.syntax_theme_dark = "Lume Dark".into();
+    config.syntax_theme_light = "Lume Light".into();
     config.tab_width = 8;
     // "Monospace 11": 11 pt is 14.67 px.
     config.font_size = 15;
@@ -150,6 +157,8 @@ pub enum Message {
     AutoScroll(Option<f32>),
     Scroll(f32),
     Find(find::Message),
+    /// The toolbar's magnifier: the find bar, or away with it.
+    FindToggle,
     /// The text box's right-click menu opened or closed.
     ContextMenu(bool),
     ContextAction(context::Edit),
@@ -184,6 +193,7 @@ pub enum Message {
 pub struct App {
     core: Core,
     config: Config,
+    options: menu::Options,
     /// Where the menu's view options are kept.
     config_handler: Option<cosmic_config::Config>,
     menu: bool,
@@ -480,51 +490,6 @@ impl App {
             _ => Task::none(),
         }
     }
-
-    fn header(&self) -> Element<'_, Message> {
-        let doc = self.doc();
-        let start = widget::row::with_capacity(2)
-            .push(lume_ui::header_button(
-                widget::icon::from_name("document-open-symbolic").handle(),
-                self.recent.is_open(),
-                Message::Recent(recent::Message::Toggle),
-            ))
-            .push(lume_ui::header_button(widget::icon::from_name("tab-new-symbolic").handle(), false, Message::NewTab))
-            .spacing(2)
-            .align_y(Alignment::Center);
-        let mut title = widget::column::with_capacity(2)
-            .push(widget::text::heading(doc.label.as_str()).wrapping(iced::widget::text::Wrapping::None))
-            .align_x(Alignment::Center);
-        if !doc.folder.is_empty() {
-            title = title.push(
-                widget::text::caption(doc.folder.as_str())
-                    .wrapping(iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Custom(lume_ui::dim)),
-            );
-        }
-        let center = widget::container(title).center(Length::Fill).clip(true).into();
-        let end = widget::row::with_capacity(2)
-            .push(lume_ui::header_button(
-                widget::icon::from_name("document-save-symbolic").handle(),
-                false,
-                Message::Save,
-            ))
-            .push(lume_ui::header_button(lume_ui::icons::more(), self.menu, Message::MenuToggle))
-            .spacing(2)
-            .align_y(Alignment::Center);
-        // The window's frame (the compositor leaves `org.lumeos.*` windows to
-        // the app): the lights at the left end, the window menu's `⌄` at the right.
-        let dark = cosmic::theme::active().cosmic().is_dark;
-        lume_ui::header_bar_framed(
-            lume_ui::lights::view(self.lights, dark, Message::Lights),
-            start.into(),
-            center,
-            end.into(),
-            lume_ui::lights::window_menu_button(dark, Message::WindowMenu),
-            Message::Drag,
-            Message::ToggleMaximize,
-        )
-    }
 }
 
 impl Application for App {
@@ -547,13 +512,14 @@ impl Application for App {
         core.window.show_headerbar = false;
         let mut config = editor_config(core.system_is_dark());
         let config_handler = menu::config_handler();
-        menu::load(config_handler.as_ref(), &mut config);
+        let options = menu::load(config_handler.as_ref(), &mut config);
         let mut app = App {
             core,
             config,
+            options,
             config_handler,
             menu: false,
-            tab_motion: lume_ui::TabMotion::new(0, 1, lume_ui::anim::shell_animations()),
+            tab_motion: lume_ui::TabMotion::with_timing(0, 1, lume_ui::anim::shell_animations(), TAB_SWITCH),
             menu_anim: None,
             docs: Vec::new(),
             active: 0,
@@ -631,59 +597,40 @@ impl Application for App {
 
     fn view(&self) -> Element<'_, Message> {
         let doc = self.doc();
+        let look = view::Look::current();
         let now = Instant::now();
-        let mut column = widget::column::with_capacity(4).push(self.header());
-        if self.docs.len() > 1 {
-            let tabs = self
-                .docs
-                .iter()
-                .enumerate()
-                .map(|(i, d)| lume_ui::HeaderTab {
-                    label: d.label.as_str(),
-                    active: i == self.active,
-                    glow: self.tab_motion.name(i, now),
-                    on_select: Message::TabActivate(i),
-                    on_close: Message::TabClose(i),
-                })
-                .collect();
-            column = column.push(
-                widget::container(lume_ui::header_tabs(tabs, self.tab_motion.edges(now)))
-                    .padding([0, 6, 4, 6])
-                    .height(lume_ui::tokens::TAB_H + 4.0),
-            );
-        }
+        let tabs: Element<'_, Message> =
+            if self.docs.len() > 1 { self.tabs(&look, now) } else { widget::Space::new().into() };
+        let (numbers, line) = self.shows();
+        // Prose has the wider margins of a page; code starts at the numbers.
+        let (left, right) = match (doc.is_text(), numbers) {
+            (true, false) => (36.0, 28.0),
+            (false, false) => (18.0, 4.0),
+            (_, true) => (0.0, 4.0),
+        };
         let mut text = text_box(&doc.tab.editor, self.config.metrics(doc.tab.zoom_adj()))
             .id(self.text_box_id.clone())
-            .padding([8, 12])
+            .padding(iced::Padding { top: 6.0, right: 0.0, bottom: 0.0, left })
+            .look(look.text_box(right))
             .on_changed(Message::Changed)
             .on_auto_scroll(Message::AutoScroll)
             .has_context_menu(self.context_open)
             .on_context_menu(Message::ContextMenu)
             .hard_tabs();
         if let Some((matches, current)) = self.find.painted() {
-            let (others, now) = find::match_colors(cosmic::theme::active().cosmic().is_dark);
+            let (others, now) = find::match_colors(look.dark);
             text = text.find_matches(matches, current, others, now);
         }
-        if self.config.highlight_current_line {
+        if line {
             text = text.highlight_current_line();
         }
-        if self.config.line_numbers {
+        if numbers {
             text = text.line_numbers();
         }
-        // The text pane paints its own opaque fill, as the root does under
-        // everything: the syntax themes leave the background to the app.
-        // The disk banner (or an empty slot) always comes first, so the text
-        // box stays the column's second child and keeps its state; the find
-        // capsule floats over the text in a layer of its own (or an empty
-        // one), never pushing it down.
-        let bar: Element<'_, Message> = if doc.disk_changed {
+        let banner: Element<'_, Message> = if doc.disk_changed {
             watch::banner(Message::Watch(watch::Msg::Reload), Message::Watch(watch::Msg::Ignore))
         } else {
             widget::Space::new().into()
-        };
-        let find: Element<'_, Message> = match self.find.view(&self.config) {
-            Some(bar) => bar.map(Message::Find),
-            None => widget::Space::new().into(),
         };
         let has_selection = doc.tab.editor.lock().unwrap().selection() != Selection::None;
         let mut text = widget::context_menu(text, Some(context::tree(&self.edit_binds, has_selection)))
@@ -692,18 +639,18 @@ impl Application for App {
         if let Some(id) = self.core.main_window_id() {
             text = text.window_id(id);
         }
-        // A tab switch brings the new text in from the side it was reached
-        // by (only the drawing moves; the text box keeps its state).
-        let text = lume_ui::tab_entrance(text, self.tab_motion.content(now), view::content_bg);
-        let pane_column = widget::column::with_capacity(2).push(bar).push(text).width(Length::Fill).height(Length::Fill);
-        let content = iced::widget::Stack::with_children(vec![pane_column.into(), find])
-            .width(Length::Fill)
-            .height(Length::Fill);
-        let pane = widget::container(content).width(Length::Fill).height(Length::Fill).class(view::fill(view::content_bg));
-        let window = widget::container(column.push(pane))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .class(view::fill(view::window_bg));
+        // Each part always has its place in the column, empty or not, so the
+        // text box keeps its own, and its state with it.
+        let column = widget::column::with_children(vec![
+            self.toolbar(&look),
+            tabs,
+            self.find.view(&self.config, &look).map(Message::Find),
+            banner,
+            widget::container(text).width(Length::Fill).height(Length::Fill).into(),
+            self.footer(&look),
+        ]);
+        let window =
+            widget::container(column).width(Length::Fill).height(Length::Fill).class(view::fill(view::surface));
         // Always a stack, a popover on top when open: the root never changes
         // kind, so the text box keeps its state (focus) when a popover goes.
         let overlay = if self.menu {
@@ -751,7 +698,7 @@ impl Application for App {
             );
         }
         // Frames only while something animates.
-        if self.menu_anim.is_some() || self.tab_motion.running(Instant::now()) {
+        if self.menu_anim.is_some() || self.tab_motion.running(Instant::now()) || self.find.moving() {
             subscriptions.push(iced::window::frames().map(|_| Message::Frame));
         }
         // One frame, only while the current tab waits for its restored cursor.
@@ -927,6 +874,10 @@ impl App {
                 let (task, edited) =
                     self.find.update(msg, &self.docs[self.active].tab, &mut self.config, &self.text_box_id);
                 return if edited { Task::batch([task, self.changed()]) } else { task };
+            }
+            Message::FindToggle => {
+                let message = if self.find.is_open() { find::Message::Close } else { find::Message::OpenFind };
+                return self.update(Message::Find(message));
             }
             Message::Quit => {
                 let outcome = self.close.request_quit();
