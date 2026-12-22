@@ -11,6 +11,7 @@
 //! The voice model acts like a person: a few steps at a time, single keys and no shortcuts, the
 //! address bar only for addresses, and it stops between two steps when the user speaks.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -30,7 +31,8 @@ use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANG
 use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
-use crate::scene::{Element, Rect, Scene, scene_event};
+use crate::router::normalize_pt;
+use crate::scene::{Element, ObjRef, Rect, Scene, scene_event};
 use crate::times::{self, Part};
 use crate::trace;
 
@@ -53,6 +55,8 @@ const PICTURE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Time an app gets to react before the first look.
 const FIRST_LOOK: Duration = Duration::from_millis(220);
 const LOOK_EVERY: Duration = Duration::from_millis(90);
+/// Looks in a row that have to find a field empty after its Enter.
+const EMPTY_LOOKS: u32 = 3;
 /// Failures in a row after which the assistant must stop and tell the user.
 const MAX_FAILURES: usize = 3;
 
@@ -385,6 +389,8 @@ struct Hand {
     typed: bool,
     /// The windows that were there before the last click or key, and their processes.
     known: Vec<(String, u32)>,
+    /// This step ended with an Enter whose field says what became of the text.
+    entered: Option<Entered>,
 }
 
 #[derive(Debug)]
@@ -583,7 +589,7 @@ enum Expect {
 
 /// Waits for the window or page that `dive_open` asked for and says what came up.
 pub async fn after_opening(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>) -> String {
-    let after = settle(shared, before, Expect::Window).await;
+    let after = settle(shared, before, Expect::Window, None).await;
     trace::emit("scene.built", scene_event(&after, "after_opening"));
     if after.window_id == before.window_id && after.title == before.title {
         return "it was started, but no new window or page is there yet".into();
@@ -597,10 +603,85 @@ pub async fn scene_now(shared: &Arc<Mutex<SharedState>>) -> Arc<Scene> {
     read_scene(shared, &wm).await
 }
 
+/// An Enter that ended a text, which its field held whole right before.
+struct Entered {
+    field: Element,
+    text: String,
+    window: String,
+    title: String,
+    /// `SharedState::sent` with this Enter as the last thing that went out.
+    sent: u64,
+    /// The texts and notices from before the Enter. `None` when the app does not tell.
+    words: Option<HashSet<ObjRef>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Given {
+    /// Nothing to go by: the screen decides as for any other Enter.
+    No,
+    /// The field gave the text away, and nothing came up that may be a refusal.
+    Sent,
+    /// It did, and something came up that has to be read.
+    Told,
+}
+
+impl Entered {
+    /// Whether the same field, in the same window and page, is there and empty, with nothing sent since.
+    async fn is_empty(&self, shared: &Arc<Mutex<SharedState>>, now: &Scene) -> bool {
+        let same = now.window_id == self.window
+            && now.title == self.title
+            && !now.loading
+            && now.elements.iter().any(|e| e.obj == self.field.obj && e.is_editable() && !e.is_password());
+        if !same {
+            return false;
+        }
+        let client = { shared.lock().await.scene_client.clone() };
+        client.read_text(&self.field).await.is_some_and(|text| text.trim().is_empty())
+            // Another batch may have emptied it.
+            && shared.lock().await.sent() == self.sent
+    }
+
+    async fn given(&self, shared: &Arc<Mutex<SharedState>>, before: &Scene, now: &Scene) -> Given {
+        if !self.is_empty(shared, now).await {
+            return Given::No;
+        }
+        let client = { shared.lock().await.scene_client.clone() };
+        let new = match &self.words {
+            Some(words) => client.words_since(now, words).await,
+            None => None,
+        };
+        let asks_to_sign_in = |scene: &Scene| scene.elements.iter().any(|e| e.is_password() && !e.offscreen);
+        let given = match new {
+            _ if asks_to_sign_in(now) && !asks_to_sign_in(before) => Given::Told,
+            Some(new) if new.iter().any(|words| words.notice || may_refuse(&words.said, &self.text)) => Given::Told,
+            Some(_) => Given::Sent,
+            None => Given::No,
+        };
+        trace::emit("enter.given", json!({ "given": format!("{given:?}"), "words": self.words.is_some() }));
+        given
+    }
+}
+
+/// Whether a page that says this after an Enter may be refusing the text. In doubt it does: that costs a look,
+/// and the other mistake is telling the user that something went out. The text itself, now in the
+/// conversation, says nothing.
+fn may_refuse(said: &str, text: &str) -> bool {
+    const SIGNS: &[&str] = &[
+        "erro", "falh", "invalid", "nao foi", "nao pode", "nao envi", "nao entreg", "nao consegui", "nao e possivel", "tente", "tentar", "de novo", "novamente",
+        "obrigatori", "preencha", "recus", "negad", "bloque", "limite", "expir", "sem conexao", "offline", "entrar", "entre na", "entre com", "faca login",
+        "iniciar sessao", "robo", "captcha", "fail", "not sent", "not deliver", "not be", "couldn", "could not", "cannot", "can t", "unable", "try again", "retry",
+        "required", "denied", "blocked", "limit", "sign in", "log in", "login", "session", "robot", "wrong",
+    ];
+    let (said, text) = (normalize_pt(said), normalize_pt(text));
+    let refuses = |said: &str| SIGNS.iter().any(|sign| said.contains(sign));
+    refuses(&said) && !(refuses(&text) && !refuses(&said.replace(&text, " ")))
+}
+
 /// Waits until the app has reacted and a page that started to load is there. Acting on a page that
 /// is on its way out cost a search in real use: the field was "not visible on this window".
 /// A stop ends the wait at once, with the last thing seen.
-async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>, expect: Expect) -> Arc<Scene> {
+/// An Enter that emptied its field ends it too: a chat may show nothing else.
+async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>, expect: Expect, entered: Option<&Entered>) -> Arc<Scene> {
     let _time = times::part(shared, Part::Settle).await;
     let started = Instant::now();
     let (halt, epoch) = ({ Arc::clone(&shared.lock().await.halt) }, task_gen(shared).await);
@@ -627,7 +708,16 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>, expect: E
             // Suggestions below a field come and go by themselves.
             || now.appeared_since(before).len() > if expect == Expect::Page { 3 } else { 0 }
     };
+    let mut empty = 0;
     while !reacted(&scene) && started.elapsed() < patience {
+        if let Some(entered) = entered {
+            // Again and again: a page that refuses the text may put it back.
+            let looked = or_stopped(entered.is_empty(shared, &scene), &stopped).await;
+            empty = if looked == Some(true) { empty + 1 } else { 0 };
+            if empty == EMPTY_LOOKS {
+                return scene;
+            }
+        }
         scene = match take(LOOK_EVERY).await { Some(scene) => scene, None => return scene };
     }
     if !scene.loading && scene.content() == before.content() {
@@ -1305,7 +1395,8 @@ async fn type_into(
     let replace = replaces(element);
     let select_all = || DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "a".into()] };
 
-    let before = client.read_text(element).await;
+    // A password is not read before either.
+    let before = if secret { None } else { client.read_text(element).await };
     let empty = before.as_ref().is_some_and(String::is_empty);
     type_all(shared, (replace && !empty).then(select_all), text, window).await?;
     if secret {
@@ -1602,6 +1693,7 @@ async fn steps_now(
         }
         hand.sent = shared.lock().await.sent();
         hand.saw = Saw::default();
+        hand.entered = None;
         let ran = run_step(shared, step, reason.as_deref(), space, actor, &mut hand, began.take()).await;
         match ran {
             Ok(line) => {
@@ -1631,17 +1723,26 @@ async fn steps_now(
         expect = expectation(step, hand.last_click.as_ref());
         // The next target may be on the page that this click opens.
         if changes_page(step) && steps.get(i + 1).is_some_and(looks_for_something) {
-            now = settle(shared, &now, expect).await;
+            // Its target would be looked for on a page that is about to leave.
+            now = settle(shared, &now, expect, None).await;
         }
     }
     let cache = { shared.lock().await.screen_cache.clone() };
     cache.invalidate().await;
 
-    let after = settle(shared, &now, expect).await;
+    let entered = hand.entered.take().filter(|_| report.ok());
+    let after = settle(shared, &now, expect, entered.as_ref()).await;
     trace::emit("scene.built", scene_event(&after, "after_action"));
     let mut changed = after.change_since(&before);
     if expect == Expect::Page && report.ok() && after.content() == before.content() {
         changed = "NOTHING happened after Enter, so the search or form was probably not sent".into();
+    }
+    if let Some(entered) = &entered {
+        changed = match entered.given(shared, &now, &after).await {
+            Given::Sent => proof::GIVEN.into(),
+            Given::Told => proof::GIVEN_AND_TOLD.into(),
+            Given::No => changed,
+        };
     }
     // Only the last press can be told by what the screen shows now.
     let presses = |step: &Step| matches!(step, Step::Click { .. } | Step::Keys { .. } | Step::Type { submit: true, .. });
@@ -1866,11 +1967,34 @@ async fn run_step(
                 return Ok(format!("{}, but no known text field had the keyboard: check with dive_look", typed_line(*submit)));
             };
             ensure_focus(shared, &window, &element).await.map_err(said)?;
-            let shown = type_into(shared, &window, &element, text).await.map_err(said)?;
+            // Meanwhile, so that the Enter waits for nothing more.
+            let words = async {
+                let client = { shared.lock().await.scene_client.clone() };
+                let scene = client.latest().await;
+                #[cfg(test)]
+                let scene = tests::screen().or(scene);
+                let scene = scene.filter(|scene| *submit && !element.is_password() && scene.window_id == window.id)?;
+                client.words_shown(&scene).await
+            };
+            let (shown, words) = tokio::join!(type_into(shared, &window, &element, text), words);
+            let shown = shown.map_err(said)?;
             hand.saw.read = shown.is_some();
             let alone = shown.is_some_and(|shown| replaces(&element) || is_alone(&shown, text));
             let typed = Typed { read: hand.saw.read, alone, no_tree: false, letters: text.chars().count() };
+            let whole = typed.read && !text.trim().is_empty();
+            let (sent, title) = {
+                let st = shared.lock().await;
+                (st.sent() + 1, st.wm_state.windows.iter().find(|w| w.id == window.id).map(|w| w.title.clone()))
+            };
             enter_after(shared, hand, typed, submit.then_some(enter), &window).await?;
+            hand.entered = title.filter(|_| *submit && whole).map(|title| Entered {
+                field: element,
+                text: text.clone(),
+                window: window.id.clone(),
+                title,
+                sent,
+                words,
+            });
             Ok(typed_line(*submit))
         }
         Step::Keys { keys } => {

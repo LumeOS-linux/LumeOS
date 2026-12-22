@@ -39,6 +39,7 @@ const SCROLL_ANYWHERE: u32 = 6;
 const CALL_TIMEOUT: Duration = Duration::from_millis(250);
 /// The same for a whole text: an app that is busy taking it in is slow to give it back.
 const TEXT_CALL_TIMEOUT: Duration = Duration::from_secs(1);
+const WORDS_TIMEOUT: Duration = Duration::from_millis(500);
 const BUILD_TIMEOUT: Duration = Duration::from_millis(1200);
 const MAX_MATCHES: i32 = 600;
 const MAX_LISTED: usize = 180;
@@ -60,6 +61,12 @@ const ROLE_PASSWORD: u32 = 40;
 const DOCUMENT_ROLES: &[u32] = &[82, 94, 95, 96];
 /// Alert, dialog, menu, popup menu, window, list box: surfaces that open above the page.
 const POPUP_ROLES: &[u32] = &[2, 16, 33, 41, 69, 98];
+/// Alert, dialog, notification: what an app puts up to be read at once.
+const NOTICE_ROLES: &[u32] = &[2, 16, 101];
+/// Label, status bar, paragraph, heading, section, info bar, static: what a page says and nobody can click.
+const WORD_ROLES: &[u32] = &[29, 54, 73, 83, 85, 102, 116];
+/// More than these at once is another page, and nobody reads them one by one.
+const MAX_NEW_WORDS: usize = 40;
 /// Filler, layered pane, panel, root pane: views that only hold other views.
 const CONTAINER_ROLES: &[u32] = &[20, 30, 39, 46];
 
@@ -262,6 +269,15 @@ pub struct Scene {
     frame: Option<ObjRef>,
     #[serde(skip)]
     toolkit: Option<String>,
+}
+
+/// Something the window says that is no control, so it is not in `Scene::elements`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Words {
+    pub obj: ObjRef,
+    /// It is a notice or a dialog, or in one.
+    pub notice: bool,
+    pub said: String,
 }
 
 /// An element whose position shows how far a page went.
@@ -903,10 +919,56 @@ impl SceneClient {
         (!text.contains('\u{fffc}')).then_some(text)
     }
 
+    /// Which texts and notices the window of `scene` shows, without reading them. `None` when the app does not
+    /// tell, or shows more than it lists.
+    pub async fn words_shown(&self, scene: &Scene) -> Option<HashSet<ObjRef>> {
+        #[cfg(test)]
+        if let Some(words) = tests::words() {
+            return Some(words.into_iter().map(|words| words.obj).collect());
+        }
+        let conn = self.connection().await.ok()?;
+        let frame = scene.frame.clone()?;
+        let find = async {
+            let (mut seen, mut level) = (HashSet::from([frame.clone()]), vec![frame]);
+            let mut out = HashSet::new();
+            // Searches stop at document borders, as in `find_interactive`.
+            for _ in 0..4 {
+                let words = level.iter().map(|page| matches(&conn, page, NOTICE_ROLES.iter().chain(WORD_ROLES).copied(), STATE_SHOWING));
+                let pages = level.iter().map(|page| matches(&conn, page, DOCUMENT_ROLES.iter().copied(), STATE_SHOWING));
+                let (words, pages) = tokio::join!(join_all(words), join_all(pages));
+                for words in words {
+                    let words = words.filter(|words| words.len() < MAX_MATCHES as usize)?;
+                    out.extend(words);
+                }
+                level = pages.into_iter().flatten().flatten().filter(|page| seen.insert(page.clone())).collect();
+                if level.is_empty() {
+                    return Some(out);
+                }
+            }
+            None
+        };
+        tokio::time::timeout(WORDS_TIMEOUT, find).await.ok().flatten()
+    }
+
+    /// The texts and notices that are there now and were not in `before`. `None` when nobody can tell.
+    pub async fn words_since(&self, scene: &Scene, before: &HashSet<ObjRef>) -> Option<Vec<Words>> {
+        #[cfg(test)]
+        if let Some(words) = tests::words() {
+            return Some(words.into_iter().filter(|words| !before.contains(&words.obj)).collect());
+        }
+        let new: Vec<ObjRef> = self.words_shown(scene).await?.into_iter().filter(|obj| !before.contains(obj)).collect();
+        if new.len() > MAX_NEW_WORDS {
+            return None;
+        }
+        let conn = self.connection().await.ok()?;
+        let read = join_all(new.into_iter().map(|obj| words_of(&conn, obj)));
+        tokio::time::timeout(WORDS_TIMEOUT, read).await.ok()?.into_iter().collect()
+    }
+
     /// Waits until the element owns keyboard focus, so text never lands in the wrong field.
     pub async fn wait_focused(&self, element: &Element, timeout: Duration) -> bool {
         #[cfg(test)]
-        if tests::field_reading().is_some() {
+        if tests::FIELD.with_borrow(Option::is_some) {
             return true;
         }
         let Ok(conn) = self.connection().await else { return false };
@@ -957,6 +1019,28 @@ async fn property(conn: &zbus::Connection, obj: &ObjRef, name: &str) -> Option<S
     let reply = call(conn, obj, "org.freedesktop.DBus.Properties", "Get", &(ACCESSIBLE, name)).await?;
     let value: OwnedValue = reply.body().deserialize().ok()?;
     String::try_from(value).ok()
+}
+
+/// One text, and whether it is in a notice. `None` when it cannot be read, which says nothing of what it is.
+async fn words_of(conn: &zbus::Connection, obj: ObjRef) -> Option<Words> {
+    let mut role = read_role(conn, &obj).await?;
+    let name = property(conn, &obj, "Name").await.unwrap_or_default();
+    let said = if name.trim().is_empty() {
+        let reply = call(conn, &obj, TEXT, "GetText", &(0i32, -1i32)).await;
+        reply.and_then(|reply| reply.body().deserialize::<String>().ok()).unwrap_or_default()
+    } else {
+        name
+    };
+    let mut at = obj.clone();
+    for _ in 0..4 {
+        if NOTICE_ROLES.contains(&role) || DOCUMENT_ROLES.contains(&role) {
+            break;
+        }
+        let Some(above) = parent(conn, &at).await else { break };
+        role = read_role(conn, &above).await?;
+        at = above;
+    }
+    Some(Words { obj, notice: NOTICE_ROLES.contains(&role), said })
 }
 
 async fn children(conn: &zbus::Connection, obj: &ObjRef) -> Vec<ObjRef> {
@@ -1527,6 +1611,20 @@ pub(crate) mod tests {
         /// What the text field of a test shows when it is read, `None` for a field that does not answer. While
         /// this is set, the field of the test has the keyboard.
         pub(crate) static FIELD: std::cell::RefCell<Option<Box<dyn FnMut() -> Option<String>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// What the window of a test says besides its controls. Nothing, unless this is set.
+        pub(crate) static WORDS: std::cell::RefCell<Option<Box<dyn FnMut() -> Vec<Words>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn words() -> Option<Vec<Words>> {
+        let quiet = FIELD.with_borrow(Option::is_some).then(Vec::new);
+        WORDS.with_borrow_mut(|words| words.as_mut().map(|read| read())).or(quiet)
+    }
+
+    pub(crate) fn says(said: &str, notice: bool) -> Words {
+        Words { obj: element(said, 0.0, 0.0, false).obj, notice, said: said.into() }
     }
 
     pub(super) fn field_reading() -> Option<Option<String>> {

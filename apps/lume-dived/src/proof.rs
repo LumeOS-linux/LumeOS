@@ -371,10 +371,16 @@ pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
 
 const OTHER_WINDOW: &str = "another window is active now: ";
 
+/// The field held the whole text before Enter, and it is empty after it. Many chats show nothing else.
+pub const GIVEN: &str = "the field held the whole text before Enter and is empty after it, so the text was sent";
+/// The same, and the page says something that may be a refusal. It begins like nothing that counts as seen.
+pub const GIVEN_AND_TOLD: &str = "after Enter the field is empty, but the window shows a notice, an error or a sign-in: look at what \
+     it says before you say that the text was sent, and do NOT type it again";
+
 /// What the screen says of a press, from the line of `Scene::change_since`. Only the changes listed
 /// here count: an app that does not describe its screen tells nothing, and neither does the focus.
 pub fn fate_of_change(changed: &str) -> Fate {
-    const SEEN: [&str; 4] = [OTHER_WINDOW, "the page changed from ", "appeared: ", "went away: "];
+    const SEEN: [&str; 5] = [GIVEN, OTHER_WINDOW, "the page changed from ", "appeared: ", "went away: "];
     if SEEN.iter().any(|beginning| changed.starts_with(beginning)) { Fate::Seen } else { Fate::Ran }
 }
 

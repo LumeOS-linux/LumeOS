@@ -3251,7 +3251,12 @@ fn effect_of(steps: &[Step], report: &Report, before: &Scene, expect: Option<&st
     let changed = report.changed.as_deref().unwrap_or_default();
     let after = report.scene.as_deref();
     let title = after.map(|s| s.title.as_str()).filter(|t| !t.trim().is_empty());
-    let seen = if changed.starts_with("the page changed") {
+    let seen = if changed == proof::GIVEN {
+        // The text is not in the list of the screen, so what was expected there says nothing against it.
+        Some("O campo ficou vazio depois do Enter.".into())
+    } else if changed == proof::GIVEN_AND_TOLD {
+        None
+    } else if changed.starts_with("the page changed") {
         title.map(|_| "A página mudou.".into())
     } else if changed.starts_with("another window") {
         title.map(|_| "Outra janela veio para a frente.".into())
@@ -3747,7 +3752,12 @@ async fn run_plan(
             let read = is_read(&steps[steps_behind(i, &steps)], report.saw.get(i), scene, report.scene.as_deref());
             let nowhere = report.saw.get(i).is_some_and(|saw| saw.nowhere) && line.starts_with("typed ");
             astray |= nowhere;
-            log.done.push(if nowhere { format!("mandei o texto, mas {NOWHERE}") } else { told(line, read, prompt) });
+            let sent = i + 1 == report.done.len() && line.starts_with("typed the text and pressed Enter") && report.changed.as_deref() == Some(proof::GIVEN);
+            log.done.push(match (nowhere, sent) {
+                (true, _) => format!("mandei o texto, mas {NOWHERE}"),
+                (_, true) => "enviei o texto".into(),
+                _ => told(line, read, prompt),
+            });
             log.done_raw.push(line.clone());
         }
         let owed: Vec<Option<Once>> = step_keys[count..].to_vec();
