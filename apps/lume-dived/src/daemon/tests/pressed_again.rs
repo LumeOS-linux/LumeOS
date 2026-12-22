@@ -54,7 +54,8 @@ async fn clicks(name: &str, prompt: &str, pages: Vec<Page>, steps: &[Value]) -> 
     let line = |plan: Value| format!("cat <<'END'\n{}\nEND\n", json!({ "type": "result", "result": plan.to_string() }));
     let mut model = String::new();
     for step in steps {
-        model += &format!("read -r l\n{}", line(json!({ "ops": [step], "continue_loop": true })));
+        let ops = if step.is_array() { step.clone() } else { json!([step]) };
+        model += &format!("read -r l\n{}", line(json!({ "ops": ops, "continue_loop": true })));
     }
     let claude = FakeCli::saying(&format!("again-{name}"), &format!("{model}while read -r l; do\n{}done", line(json!({ "say": "Parei.", "done": true }))));
     let mut events = {
@@ -140,10 +141,53 @@ async fn next_is_pressed_on_the_next_page_however_it_is_asked_for() {
 #[tokio::test]
 async fn one_thing_goes_into_the_cart_once() {
     let page = |title| (title, vec![("button", "Adicionar ao carrinho", 200.0, 300.0)]);
-    for (name, step) in [("cart-name", target("Adicionar ao carrinho")), ("cart-place", point(220.0, 310.0))] {
+    let listed = json!({ "type": "click", "element": 1, "name": "Adicionar ao carrinho" });
+    for (name, step) in [("cart-name", target("Adicionar ao carrinho")), ("cart-place", point(220.0, 310.0)), ("cart-listed", listed)] {
         let (pressed, said) = clicks(name, "põe o feijão no carrinho", vec![page("Feijão"), page("Feijão adicionado ao carrinho")], &[step.clone(), step.clone(), step]).await;
         assert_eq!(pressed.len(), 1, "{name}: {said}");
     }
+}
+
+/// Two things, each on its own page.
+#[tokio::test]
+async fn another_thing_goes_into_the_cart_too() {
+    let page = |title| (title, vec![("button", "Adicionar ao carrinho", 200.0, 300.0), ("link", "Arroz integral", 200.0, 400.0)]);
+    let add = || target("Adicionar ao carrinho");
+    let pages = vec![page("Arroz"), page("Arroz adicionado ao carrinho"), page("Arroz integral")];
+    let (pressed, said) = clicks("cart-two", "põe os dois tipos de arroz no carrinho", pages, &[add(), target("Arroz integral"), add(), add()]).await;
+    assert_eq!(pressed.len(), 3, "{said}: {pressed:?}");
+}
+
+/// N1: a link of whatever name may do something, and the title that says so makes it no new one.
+#[tokio::test]
+async fn a_link_that_does_something_does_it_once() {
+    for (i, name) in ["Reenviar convite", "Candidatar-se", "Votar", "Adicionar Feijão ao carrinho"].into_iter().enumerate() {
+        let page = |title| (title, vec![("link", name, 200.0, 300.0)]);
+        let step = json!({ "type": "click", "element": 1, "name": name });
+        let (pressed, said) = clicks(&format!("link-{i}"), "faz isso uma vez", vec![page("Convite"), page("Convite enviado")], &[step.clone(), step.clone(), step]).await;
+        assert_eq!(pressed.len(), 1, "{name}: {said}");
+    }
+}
+
+/// N2: a step in the middle that was done already goes back to the model, which plans what is left.
+#[tokio::test]
+async fn what_was_done_already_ends_no_request() {
+    let page = |title| (title, vec![("button", "Adicionar ao carrinho", 200.0, 300.0), ("button", "1 kg", 200.0, 200.0), ("button", "Fechar", 200.0, 400.0)]);
+    let steps = [target("Adicionar ao carrinho"), json!([target("1 kg"), target("Adicionar ao carrinho"), target("Fechar")]), target("Fechar")];
+    let (pressed, said) = clicks("half-done", "põe 1 kg de feijão no carrinho e fecha", vec![page("Feijão"), page("Feijão adicionado")], &steps).await;
+    assert_eq!(pressed, [(220.0, 310.0), (220.0, 210.0), (220.0, 410.0)], "{said}");
+}
+
+/// N3: put away one, go back, open the next, put away that one.
+#[tokio::test]
+async fn each_mail_is_put_away() {
+    let list = || ("Entrada", vec![("link", "Boleto", 200.0, 100.0), ("link", "Convite", 200.0, 200.0)]);
+    let mail = |title| (title, vec![("button", "Arquivar", 200.0, 300.0)]);
+    let pages = vec![list(), mail("Boleto"), list(), mail("Convite"), list()];
+    let (pressed, said) = clicks("mails", "arquiva os dois primeiros e-mails", pages, &[target("Boleto"), target("Arquivar"), target("Convite"), target("Arquivar")]).await;
+    assert_eq!(pressed.len(), 4, "{said}: {pressed:?}");
+    let (pressed, said) = clicks("mail", "arquiva este e-mail", vec![mail("Boleto"), mail("Boleto arquivado")], &[target("Arquivar"), target("Arquivar")]).await;
+    assert_eq!(pressed.len(), 1, "{said}: {pressed:?}");
 }
 
 /// M2: whole words, with their forms, and not whatever begins like one.

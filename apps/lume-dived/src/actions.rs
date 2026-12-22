@@ -2366,6 +2366,11 @@ pub(crate) mod tests {
         SCREEN.with(|s| *s.borrow_mut() = screen.map(Arc::new));
     }
 
+    /// The same, for who only looks something up in it.
+    pub(crate) fn described() -> Option<Arc<Scene>> {
+        SCREEN.with(|s| s.borrow().clone())
+    }
+
     pub(super) fn screen() -> Option<Arc<Scene>> {
         if let Some(then) = WHILE_READING.take() {
             then();

@@ -683,6 +683,51 @@ async fn a_button_that_was_pressed_is_known_when_it_is_found_again() {
     }
 }
 
+/// The page takes the text and empties its field, as a race or a chat that sends by itself. Typed again it would be there
+/// twice, so the model is told, and one that insists does not get it typed either.
+#[tokio::test]
+async fn a_field_that_went_empty_is_not_typed_into_again() {
+    for (name, shows, times) in [
+        ("gone-at-once", &[""][..], 1), ("gone-half", &["bom", "bom d", ""], 1), ("gone-part", &["bom dia a tod", "bom"], 1),
+        // what was there before, or a mask: once more, as ever
+        ("other-rest", &["antigo"], 2),
+    ] {
+        for insists in [false, true] {
+            let name = format!("{name}-{insists}");
+            let typing = Typing::into_an(App { moves: Some(Moves::BeforeTheSecondTry), ..SLOW }, &name);
+            let (sent, mut at) = (Arc::clone(&typing.seen), 0);
+            FIELD.set(Some(Box::new(move || {
+                if typed(&sent).is_empty() {
+                    return Some("antigo".into());
+                }
+                at += 1;
+                Some(shows[(at - 1).min(shows.len() - 1)].to_string())
+            })));
+            let step = json!({ "type": "type_text", "text": "bom dia a todos", "submit": true });
+            if !insists {
+                let reply = typing.does(vec![step]).await;
+                assert!(!reply.ok && typed(&typing.seen).len() == times && typing.enters() == 0, "{name}: {:?} {:?}", reply.error, typed(&typing.seen));
+                continue;
+            }
+            let claude = FakeCli::saying(&name, &format!("while read -r l; do {}done", line_of(json!({ "ops": [step], "continue_loop": true }))));
+            let mut events = {
+                let mut st = typing.shared.lock().await;
+                st.config.claude_bin = Some(claude.bin.clone());
+                st.events_tx.subscribe()
+            };
+            picture_taken(&typing.shared).await;
+            assert!(start_prompt_turn(&typing.shared, "manda bom dia a todos".into(), None, None).await.ok);
+            let (_, said) = finished(&mut events).await;
+            FIELD.set(None);
+            describe_screen(None);
+            assert_eq!((typed(&typing.seen).len(), typing.enters()), (times, 0), "{name}: {said}");
+            if times == 1 {
+                assert!(said.contains("digit") && !said.contains("não mostra") && !said.starts_with("Pronto"), "{name}: {said}");
+            }
+        }
+    }
+}
+
 /// To type "in" a button presses it too, and what did run is not told as undone.
 #[tokio::test]
 async fn a_button_that_was_pressed_is_not_pressed_to_type() {

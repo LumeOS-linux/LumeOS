@@ -711,6 +711,12 @@ impl SceneClient {
 
     /// Finds an id in the recent scenes (ids are unique across them).
     pub async fn lookup(&self, id: u32) -> Option<(Arc<Scene>, Element)> {
+        #[cfg(test)]
+        if let Some(scene) = crate::actions::tests::described()
+            && let Some(element) = scene.find(id).cloned()
+        {
+            return Some((scene, element));
+        }
         let st = self.inner.lock().await;
         st.recent
             .iter()
