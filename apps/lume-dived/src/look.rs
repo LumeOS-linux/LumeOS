@@ -89,7 +89,7 @@ impl Marks {
 
     /// The window they are on, where it was then.
     pub(crate) fn window(&self) -> Pinned {
-        Pinned { id: self.window_id.clone(), place: Some(self.rect), in_front: true }
+        Pinned { id: self.window_id.clone(), place: Some(self.rect), in_front: true, menu: false }
     }
 
     /// Where to click for mark `id`, or for cell `cell` (row, column from 1) of grid `id`.
@@ -249,7 +249,11 @@ pub async fn look(shared: &Arc<Mutex<SharedState>>, question: &str, careful: boo
         Err(_) => Err("looking took too long".into()),
     };
     let out = match answer {
-        Ok(answer) => place(answer, &frame, &mut shared.lock().await.marks, window_id),
+        Ok(answer) => {
+            let mut st = shared.lock().await;
+            st.looked = Some(window_id.clone());
+            place(answer, &frame, &mut st.marks, window_id)
+        }
         Err(error) => json!({ "ok": false, "error": error }),
     };
     trace::emit(

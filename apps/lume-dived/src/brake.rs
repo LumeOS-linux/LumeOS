@@ -181,7 +181,9 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Vec<DiveInputOp>, 
             // A menu of the window in front may go over its edge, on another window. Whether it is one is for
             // lume-comp to say, which takes a point outside only on a popup of the window.
             let menu = || in_front(&st.wm_state).is_some_and(|w| w.id == only.id && first_point(&ops).is_some_and(|at| !covers(w, at)));
-            if target.as_ref() == Some(&only.id) || menu() { Ok(ops) } else { Err(FRONT_CHANGED.into()) }
+            // Whoever is only after a menu does not get the window, which may cover the point by now.
+            let own = !only.menu && target.as_ref() == Some(&only.id);
+            if own || menu() { Ok(ops) } else { Err(FRONT_CHANGED.into()) }
         }
         Action::Window(action) | Action::Shortcut(action) if !is_allowed_window_action(action) => {
             Err("the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows".into())

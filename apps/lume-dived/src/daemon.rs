@@ -165,6 +165,9 @@ pub(crate) struct SharedState {
     /// How many times the windows were written down: whoever waits for them knows by it that something newer
     /// came meanwhile.
     pub(crate) windows_news: u64,
+    /// The window in front when the model last saw the screen, or the one it brought there itself: a key or a text
+    /// that names no place is for it.
+    pub(crate) looked: Option<String>,
     lease_before_turn: u64,
     /// Wakes the overlay sweeper when an overlay with a new deadline arrives.
     overlay_wake: Arc<tokio::sync::Notify>,
@@ -226,6 +229,7 @@ impl SharedState {
             stopped_by: None,
             newest_lease: 0,
             windows_news: 0,
+            looked: None,
             lease_before_turn: 0,
             overlay_wake: Arc::new(tokio::sync::Notify::new()),
         }
@@ -922,7 +926,11 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                 None
             };
 
-            let mode = shared.lock().await.mode();
+            let mode = {
+                let mut st = shared.lock().await;
+                st.looked = in_front(&wm_state).map(|w| w.id.clone());
+                st.mode()
+            };
             DaemonReply::ok_payload(json!({
                 "mode": mode,
                 "compositor": wm_state.compositor,
@@ -995,6 +1003,11 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                 Ok(frame) => {
                     {
                         let mut st = shared.lock().await;
+                        // The picture of a window behind says nothing of the one in front.
+                        let front = in_front(&wm_state).map(|w| w.id.clone());
+                        if window_id.is_none() || window_id == front {
+                            st.looked = front;
+                        }
                         st.last_look = Some(Arc::new(wm_state));
                         st.last_capture = Some(LastCaptureBounds {
                             image_w: f64::from(frame.width),
@@ -1040,7 +1053,13 @@ async fn execute_window_action(shared: &Arc<Mutex<SharedState>>, action: lume_wm
         trace::emit("window.refused", json!({ "action": format!("{action:?}").chars().take(80).collect::<String>() }));
     }
     match window_action(shared, epoch, &comp, Action::Window(&action)).await {
-        Ok(()) => DaemonReply::ok(),
+        Ok(()) => {
+            // The model chose this one, so what it does next is for it.
+            if let lume_wm::WmAction::FocusWindow { id } | lume_wm::WmAction::RestoreWindow { id } = &action {
+                shared.lock().await.looked = Some(id.clone());
+            }
+            DaemonReply::ok()
+        }
         Err(err) => DaemonReply::err(err),
     }
 }
@@ -1502,7 +1521,8 @@ pub(crate) async fn voice_view(shared: &Arc<Mutex<SharedState>>, trigger: &str) 
     /// After this long, what an action brought up is just part of the page.
     const NEWS: Duration = Duration::from_secs(60);
     let scene = refresh_scene(shared, trigger).await;
-    let st = shared.lock().await;
+    let mut st = shared.lock().await;
+    st.looked = Some(scene.window_id.clone());
     let before = st.before_action.as_ref().filter(|(_, at)| at.elapsed() < NEWS).map(|(s, _)| &**s);
     View { list: scene.to_prompt_after(before) }
 }
@@ -1629,6 +1649,9 @@ fn hold_shortcut(route: RouteDecision, wm: Option<&WmState>, config: &DiveConfig
 /// Why the keys of a shortcut stay in when the window the user had in front is no longer there. It does not
 /// name the new one, which may be private.
 pub(crate) const FRONT_CHANGED: &str = "refused: the window in front changed after the user asked, so nothing was sent";
+/// For the model, not for the user: a look is all it takes to go on.
+pub(crate) const LOOK_AGAIN: &str = "the window in front is not the one you last saw, so nothing was sent: \
+     look at the screen again, and then decide";
 /// Why a point on a window counts no more.
 const RESIZED: &str = "the window changed its size since it was looked at, so nothing was sent: look again";
 pub(crate) const FRONT_UNREAD: &str = "refused: the window in front could not be read, so nothing was sent";
@@ -1683,6 +1706,8 @@ async fn start_prompt_turn(
         let epoch = st.halt.load(Ordering::Acquire);
         st.turn_gen = epoch;
 
+        // The model begins with the windows of now.
+        st.looked = in_front(&st.wm_state).filter(|_| focus_read).map(|w| w.id.clone());
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
         let route = hold_shortcut(route, focus_read.then_some(&st.wm_state), &st.config);
 
@@ -1949,6 +1974,7 @@ async fn run_claude_skydive_loop(
     let mut final_say = String::new();
     let mut spoke_early = false;
     let mut overall_ok = true;
+    let mut held = false;
 
     for step_idx in 0..5usize {
         if *cancel_rx.borrow() {
@@ -2089,6 +2115,12 @@ async fn run_claude_skydive_loop(
                 let res =
                     run_steps(&shared, &plan.ops, plan.reason.clone(), Some("capture"), Actor::Voice, began).await;
                 mutated_ui = true;
+                // Another window came in front while the model thought, and nothing went out: it looks again.
+                held = res.done.is_empty() && res.error.as_deref().is_some_and(|err| [FRONT_CHANGED, LOOK_AGAIN].contains(&err));
+                if held {
+                    screen_cache.invalidate().await;
+                    continue;
+                }
                 if let Some(err) = res.error {
                     overall_ok = false;
                     final_say = err;
@@ -2108,6 +2140,10 @@ async fn run_claude_skydive_loop(
         tokio::time::sleep(Duration::from_millis(280)).await;
     }
 
+    if held && overall_ok {
+        overall_ok = false;
+        final_say = "Parei: a janela da frente mudou toda vez que eu ia agir.".into();
+    }
     if final_say.is_empty() {
         final_say = if overall_ok {
             "Done.".into()
@@ -2151,15 +2187,9 @@ async fn act_batch_now(
     coord_space: Option<String>,
 ) -> DaemonReply {
     let epoch = task_gen(shared).await;
-    // 1. Verify Act mode, refresh WmState, and check sensitive-window blocklist.
+    // 1. Verify Act mode. The window and the blocklist are for the brake, which reads the windows itself.
     let last_capture = {
-        let comp = { shared.lock().await.comp.clone() };
-        let fresh = comp.snapshot().await;
-        let read = fresh.is_ok();
-        let mut st = shared.lock().await;
-        if let Ok(snap) = fresh {
-            update_wm_state(&mut st, snap);
-        }
+        let st = shared.lock().await;
         if !st.config.enabled {
             return DaemonReply::err(DIVE_OFF);
         }
@@ -2170,16 +2200,6 @@ async fn act_batch_now(
         }
         if !st.may_act(epoch) {
             return DaemonReply::err(STOPPED);
-        }
-        if !read {
-            return DaemonReply::err(FRONT_UNREAD);
-        }
-        let front = in_front(&st.wm_state);
-        if front.is_none_or(|w| w.id != window) {
-            return DaemonReply::err(FRONT_CHANGED);
-        }
-        if front.is_some_and(|w| is_window_blocked(&w.app_id, &w.title, &st.config)) {
-            return DaemonReply::err("dive_act_batch blocked: the focused window is on the sensitive-app blocklist");
         }
         st.last_capture
     };
@@ -2485,15 +2505,21 @@ pub(crate) struct Pinned {
     pub(crate) place: Option<[i32; 4]>,
     /// A point may be on a window beside the one in front.
     pub(crate) in_front: bool,
+    /// Only a menu of the window that goes over its edge, never the window itself.
+    pub(crate) menu: bool,
 }
 
 impl Pinned {
     pub(crate) fn at(w: &lume_wm::WmWindow) -> Self {
-        Self { id: w.id.clone(), place: Some([w.x, w.y, w.width, w.height]), in_front: true }
+        Self { id: w.id.clone(), place: Some([w.x, w.y, w.width, w.height]), in_front: true, menu: false }
     }
 
     pub(crate) fn anywhere(id: &str) -> Self {
-        Self { id: id.into(), place: None, in_front: true }
+        Self { id: id.into(), place: None, in_front: true, menu: false }
+    }
+
+    pub(crate) fn menu_of(w: &lume_wm::WmWindow) -> Self {
+        Self { menu: true, ..Self::anywhere(&w.id) }
     }
 
     /// The window that `ops` would go to on this screen, for a step that names none: the one under its point, or
@@ -2610,7 +2636,11 @@ pub(crate) async fn dispatch(
         NotSent {
             said: format!("lume-comp input batch rejected: {refused}"),
             why: format!("lume-comp input batch rejected: {}", refused.error),
-            went: if ops + typed > 0 { Went::Part { ops, typed } } else { Went::Nothing },
+            went: match ops + typed {
+                0 if refused.counted => Went::Nothing,
+                0 => Went::Unknown,
+                _ => Went::Part { ops, typed },
+            },
             reason: refused.reason,
             surely_nothing: refused.counted && ops + typed == 0,
         }
@@ -3334,6 +3364,7 @@ pub(crate) mod tests {
         st.comp = LumeCompBackend::with_socket(socket);
         st.status.mode = DiveMode::Act;
         st.config.enabled = true;
+        st.looked = Some("1".into());
         // a focused window, which keys need (R2-B6b)
         st.wm_state = WmState {
             windows: vec![window("1", "firefox", (0, 0, 800, 600), true)],
@@ -4045,6 +4076,105 @@ pub(crate) mod tests {
         assert_eq!(inputs(&seen), 0);
     }
 
+    /// The window 1 in front with one beside it that turns the pointer down, as when a menu holds it.
+    fn beside_a_menu() -> WmState {
+        let mut both = alone("1", "firefox", (0, 0, 400, 600));
+        both.windows.push(window("grabbed", "firefox", (400, 0, 400, 600), false));
+        both
+    }
+
+    fn targets(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<Value> {
+        sent(seen).iter().map(|r| r["target_window_id"].clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_menu_is_of_the_window_in_the_picture_and_not_of_a_newer_one() {
+        let mut now = beside_a_menu();
+        now.windows[0].focused = false;
+        now.windows.push(window("3", "firefox", (0, 0, 100, 100), true));
+        now.focused_window = Some("3".into());
+        let (sock, seen) = fake_comp_showing("menu-newer", "ok", vec![Some(now)]);
+        let shared = acting(&sock);
+        {
+            let mut st = shared.lock().await;
+            st.last_capture = Some(LastCaptureBounds {
+                image_w: 800.0,
+                image_h: 600.0,
+                logical_x: 0.0,
+                logical_y: 0.0,
+                logical_w: 800.0,
+                logical_h: 600.0,
+                captured_at: Instant::now(),
+            });
+            st.last_look = Some(Arc::new(beside_a_menu()));
+        }
+        let click = json!({ "type": "click", "x": 450, "y": 100 });
+        let request = ClientRequest::McpSteps { steps: vec![click], reason: None, coord_space: Some("capture".into()) };
+        let reply = dispatch_request(request, &shared).await;
+        assert!(!reply.ok && targets(&seen) == ["grabbed"], "{reply:?} {:?}", targets(&seen));
+    }
+
+    #[tokio::test]
+    async fn a_menu_is_never_the_window_itself() {
+        // the one in front grows over the point between the two tries
+        let (sock, seen) = fake_comp_showing("menu-body", "ok", vec![Some(beside_a_menu())]);
+        let mut grown = beside_a_menu();
+        grown.windows[0].width = 800;
+        after_inputs(&sock, 1, grown);
+        for kind in ["click", "hover"] {
+            seen.lock().unwrap().clear();
+            let step = json!({ "type": kind, "x": 450, "y": 100 });
+            let request = ClientRequest::McpSteps { steps: vec![step], reason: None, coord_space: Some("global".into()) };
+            let reply = dispatch_request(request, &acting(&sock)).await;
+            assert!(!reply.ok && targets(&seen) == ["grabbed"], "{kind}: {reply:?} {:?}", targets(&seen));
+        }
+    }
+
+    #[tokio::test]
+    async fn what_follows_a_click_on_a_menu_is_for_the_window_of_the_menu() {
+        let click = json!({ "type": "click", "x": 450, "y": 100 });
+        let key = json!({ "type": "key", "key": "Return" });
+        let text = json!({ "type": "type_text", "x": 450, "y": 100, "text": "oi" });
+        for (name, steps) in [("keys", vec![click, key]), ("text", vec![text])] {
+            let (sock, seen) = fake_comp_showing(&format!("menu-then-{name}"), "ok", vec![Some(beside_a_menu())]);
+            let request = ClientRequest::McpSteps { steps, reason: None, coord_space: Some("global".into()) };
+            let reply = dispatch_request(request, &acting(&sock)).await;
+            assert!(reply.ok && targets(&seen) == ["grabbed", "1", "1"], "{name}: {reply:?} {:?}", targets(&seen));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_text_that_names_no_place_does_not_follow_the_focus() {
+        // no tree to ask, and another window takes the focus while the field is looked for
+        let (sock, seen) = fake_comp_showing("text-follows", "ok", vec![Some(alone("1", "lume-edit", PLACE))]);
+        let shared = acting(&sock);
+        let later = tokio::spawn({
+            let (sock, seen) = (sock.clone(), Arc::clone(&seen));
+            async move {
+                while snapshots(&seen) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                after_inputs(&sock, 0, alone("2", "lume-edit", PLACE));
+            }
+        });
+        let step = json!({ "type": "type_text", "text": "oi", "submit": true });
+        let reply = dispatch_request(ClientRequest::McpSteps { steps: vec![step], reason: None, coord_space: None }, &shared).await;
+        later.await.unwrap();
+        assert_eq!((reply.ok, inputs(&seen)), (false, 0), "{reply:?}");
+        assert!([FRONT_CHANGED, LOOK_AGAIN].contains(&reply.error.as_deref().unwrap()), "{reply:?}");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_without_numbers_does_not_say_that_nothing_went_out() {
+        let click = [DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
+        for (id, went) in [("grabbed", Went::Nothing), ("uncounted", Went::Unknown), ("half", Went::Part { ops: 1, typed: 0 })] {
+            let (sock, _) = fake_comp_showing(&format!("went-{id}"), "ok", vec![Some(alone(id, "firefox", PLACE))]);
+            let failed = dispatch(&acting(&sock), &click, &Pinned::anywhere(id)).await.unwrap_err();
+            assert_eq!(failed.went, went, "{id}");
+        }
+    }
+
     #[tokio::test]
     async fn a_text_waits_for_the_window_that_a_click_brings_up() {
         // no tree to ask; the clicked window gets the focus 100 ms later
@@ -4091,6 +4221,52 @@ pub(crate) mod tests {
             let report = run_steps(&shared, &[step.clone()], None, None, Actor::Voice, began.clone()).await;
             assert_eq!((report.error.as_deref(), inputs(&seen)), (Some(FRONT_CHANGED), 0), "{step}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_loose_key_is_only_for_the_window_the_model_last_saw() {
+        let two = |front: &str| {
+            let mut two = alone("1", "firefox", PLACE);
+            two.windows.push(window("2", "firefox", PLACE, false));
+            for w in &mut two.windows {
+                w.focused = w.id == front;
+            }
+            two.focused_window = Some(front.into());
+            two
+        };
+        let ask = |step: Value| ClientRequest::McpSteps { steps: vec![step], reason: None, coord_space: Some("global".into()) };
+        let loose = [
+            json!({ "type": "key_combo", "keys": ["ctrl", "w"] }),
+            json!({ "type": "type_text", "text": "oi" }),
+            json!({ "type": "scroll", "dy": 300 }),
+        ];
+        for (at, step) in loose.into_iter().enumerate() {
+            // it saw the window 1, and the 2 took the focus while it thought
+            let (sock, seen) = fake_comp_showing(&format!("loose-{at}"), "ok", vec![Some(two("2"))]);
+            let shared = acting(&sock);
+            let reply = dispatch_request(ask(step.clone()), &shared).await;
+            assert_eq!((reply.error.as_deref(), inputs(&seen)), (Some(LOOK_AGAIN), 0), "{step}");
+            // the answer showed it the screen, so the same step goes now
+            assert!(dispatch_request(ask(step.clone()), &shared).await.ok, "{step}");
+            assert_eq!(sent(&seen)[0]["target_window_id"], "2");
+            // and it never looked at all
+            shared.lock().await.looked = None;
+            assert_eq!(dispatch_request(ask(step), &shared).await.error.as_deref(), Some(LOOK_AGAIN));
+        }
+        // the Dive itself brought the other one up, or looked
+        let focus = ClientRequest::McpWindowAction { action: lume_wm::WmAction::FocusWindow { id: "2".into() } };
+        for (name, first) in [("focus", focus), ("context", ClientRequest::McpContext { include_a11y: false })] {
+            let (sock, seen) = fake_comp_showing(&format!("loose-{name}"), "ok", vec![Some(two("2"))]);
+            let shared = acting(&sock);
+            assert!(dispatch_request(first, &shared).await.ok, "{name}");
+            let key = json!({ "type": "key", "key": "Return" });
+            assert!(dispatch_request(ask(key), &shared).await.ok, "{name}");
+            assert_eq!(sent(&seen)[0]["target_window_id"], "2", "{name}");
+        }
+        // a point says where by itself
+        let (sock, seen) = fake_comp_showing("loose-point", "ok", vec![Some(two("2"))]);
+        assert!(dispatch_request(ask(json!({ "type": "click", "x": 100, "y": 100 })), &acting(&sock)).await.ok);
+        assert_eq!(inputs(&seen), 1);
     }
 
     #[tokio::test]

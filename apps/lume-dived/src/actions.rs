@@ -26,7 +26,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, capture_screen};
-use crate::daemon::{DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, NotSent, Pinned, SharedState, Went, as_task, dispatch, remap_point, task_gen, update_wm_state};
+use crate::daemon::{DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, Pinned, SharedState, Went, as_task, dispatch, remap_point, task_gen, update_wm_state};
 use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
 use crate::scene::{Element, Scene, scene_event};
@@ -758,12 +758,15 @@ async fn resolve_inner(
         // A point of a picture is for the window that was there, wherever that one is now.
         let of_picture = matches!(space, Some("capture" | "norm1000")) || (x, y) != given;
         let config = { shared.lock().await.config.clone() };
-        let window = match looked.filter(|_| of_picture) {
+        let then = looked.filter(|_| of_picture);
+        let screen = then.as_deref().unwrap_or(wm);
+        let mut window = Pinned::for_ops(screen, &config, &on)?;
+        if then.is_some() {
             // A click of ours may have brought another one in front since, so it need not be there.
-            Some(then) => Pinned { in_front: false, ..Pinned::for_ops(&then, &config, &on)? },
-            None => Pinned::for_ops(wm, &config, &on)?,
-        };
-        let menu_of = focused_window(wm).filter(|w| w.id != window.id).map(|w| Pinned::anywhere(&w.id));
+            window.in_front = false;
+        }
+        // A menu that was seen is of the window that was in front there.
+        let menu_of = focused_window(screen).filter(|w| w.id != window.id).map(Pinned::menu_of);
         return Ok(Aimed {
             point: (x, y),
             element: None,
@@ -829,11 +832,15 @@ async fn try_send(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &
 
 /// Sends `op`, which is on the point of `aimed`. Where a menu of the window in front is over the one beside, that
 /// one is turned down with nothing sent, and lume-comp takes the point for the window of the menu, for no other.
-async fn send_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &Aimed) -> Result<(), String> {
+/// `aimed` then says which one got it: what comes next is for that one.
+async fn send_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &mut Aimed) -> Result<(), String> {
     let ops = [op];
-    match (try_send(shared, &ops, &aimed.window).await, &aimed.menu_of) {
+    let sent = try_send(shared, &ops, &aimed.window).await;
+    match (sent, aimed.menu_of.clone()) {
         (Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed | DiveReason::PointerElsewhere), .. }), Some(front)) => {
-            send(shared, &ops, front).await
+            send(shared, &ops, &front).await?;
+            aimed.window = Pinned::anywhere(&front.id);
+            Ok(())
         }
         (sent, _) => sent.map_err(|err| err.said),
     }
@@ -841,7 +848,7 @@ async fn send_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &Aime
 
 async fn press(
     shared: &Arc<Mutex<SharedState>>,
-    aimed: &Aimed,
+    aimed: &mut Aimed,
     button: DiveMouseButton,
     count: u8,
 ) -> Result<(), String> {
@@ -1123,7 +1130,7 @@ async fn steps_now(
     reason: Option<String>,
     space: Option<&str>,
     actor: Actor,
-    began: Option<Pinned>,
+    mut began: Option<Pinned>,
 ) -> Report {
     let most = if actor == Actor::Agent { MAX_AGENT_STEPS } else { MAX_STEPS };
     if raw.is_empty() || raw.len() > most {
@@ -1184,7 +1191,21 @@ async fn steps_now(
 
     let mut report = Report::default();
     let mut last_click: Option<Aimed> = None;
-    let (mut kept, mut began): (Option<Pinned>, Option<Pinned>) = (None, began);
+    // Who thinks between looking and acting may find another window in front.
+    if began.is_none() && steps.first().is_some_and(names_no_place) {
+        let wm = fresh_wm(shared).await;
+        let mut st = shared.lock().await;
+        let front = focused_window(&wm).map(Pinned::at);
+        if front.is_none() || front.as_ref().map(|w| &w.id) != st.looked.as_ref() {
+            // It gets the screen of now with the answer.
+            st.looked = Some(before.window_id.clone());
+            drop(st);
+            trace::emit("step.held", json!({ "intent": intent, "error": LOOK_AGAIN }));
+            return Report { scene: Some(before), ..Report::fail(LOOK_AGAIN) };
+        }
+        began = front;
+    }
+    let mut kept: Option<Pinned> = None;
     let mut now = Arc::clone(&before);
     let mut expect = Expect::Little;
     for (i, step) in steps.iter().enumerate() {
@@ -1219,6 +1240,7 @@ async fn steps_now(
     }
     trace::emit("action.effect", json!({ "intent": intent, "changed": changed, "title": after.title }));
     let mut st = shared.lock().await;
+    st.looked = Some(after.window_id.clone());
     if actor == Actor::Voice {
         st.before_action = Some((before, Instant::now()));
     }
@@ -1253,6 +1275,15 @@ fn expectation(step: &Step, clicked: Option<&Aimed>) -> Expect {
 
 fn changes_page(step: &Step) -> bool {
     matches!(step, Step::Click { .. } | Step::Type { submit: true, .. })
+}
+
+/// Whether a step goes to whatever window is in front.
+fn names_no_place(step: &Step) -> bool {
+    match step {
+        Step::Keys { .. } => true,
+        Step::Type { at, .. } | Step::Scroll { at, .. } => at.is_empty(),
+        Step::Click { .. } | Step::Hover { .. } => false,
+    }
 }
 
 /// Whether a step has to find its target on the page, as opposed to a fixed point or a key.
@@ -1306,20 +1337,20 @@ async fn run_step(
     };
     match step {
         Step::Click { at, button, count } => {
-            let aimed = resolve(shared, at, space).await?;
+            let mut aimed = resolve(shared, at, space).await?;
             let name = name_of(&aimed, at);
             show_cursor(shared, aimed.point, reason.unwrap_or(&name), true).await;
-            press(shared, &aimed, *button, *count).await?;
+            press(shared, &mut aimed, *button, *count).await?;
             *kept = Some(Pinned::anywhere(&aimed.window.id));
             *last_click = Some(aimed);
             Ok(format!("clicked \"{name}\""))
         }
         Step::Hover { at } => {
-            let aimed = resolve(shared, at, space).await?;
+            let mut aimed = resolve(shared, at, space).await?;
             let name = name_of(&aimed, at);
             show_cursor(shared, aimed.point, reason.unwrap_or(&name), false).await;
             let (x, y) = aimed.point;
-            send_at(shared, DiveInputOp::PointerMoveAbs { x, y }, &aimed).await?;
+            send_at(shared, DiveInputOp::PointerMoveAbs { x, y }, &mut aimed).await?;
             Ok(format!("pointed at \"{name}\""))
         }
         Step::Scroll { at, reach, pace } => {
@@ -1341,12 +1372,12 @@ async fn run_step(
             // Of a step that says where, the text goes there. Without one, to the window that is in front now.
             let mut own = None;
             if !at.is_empty() {
-                let aimed = resolve(shared, at, space).await?;
+                let mut aimed = resolve(shared, at, space).await?;
                 if actor == Actor::Voice && !is_address(text) && in_address_bar(shared, &aimed).await {
                     return Err(ADDRESS_BAR_ONLY.into());
                 }
                 show_cursor(shared, aimed.point, reason.unwrap_or("Typing"), true).await;
-                press(shared, &aimed, DiveMouseButton::Left, 1).await?;
+                press(shared, &mut aimed, DiveMouseButton::Left, 1).await?;
                 own = Some(Pinned::anywhere(&aimed.window.id));
                 *last_click = Some(aimed);
             }
