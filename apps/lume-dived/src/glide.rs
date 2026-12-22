@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 
 use crate::actions::{refresh_scene, scene_for_lookup};
 use crate::brake::{Action, Brake};
-use crate::daemon::{FRONT_CHANGED, Pinned, OLD_SESSION, SharedState, settle_lease, take_lease, task_gen};
+use crate::daemon::{FRONT_CHANGED, Pinned, OLD_SESSION, SharedState, delivered, settle_lease, take_lease, task_gen};
 use lume_wm::lume_comp::{DiveFailure, classify_dive_error};
 use crate::scene::{Mark, travel};
 use crate::{times, trace};
@@ -215,6 +215,9 @@ pub async fn scroll(
         let aim = DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 };
         let mut answer = lease.send(vec![aim], only).await;
         let mut stop = answer.as_ref().err().map(refused);
+        if answer.as_ref().err().and_then(InputRefused::of).is_none_or(|no| !no.counted || no.ops_done > 0) {
+            delivered();
+        }
         trace::emit(
             "input.sent",
             json!({
