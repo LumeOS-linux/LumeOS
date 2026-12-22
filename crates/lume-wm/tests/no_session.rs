@@ -13,10 +13,52 @@ fn a_test_does_not_get_the_session() {
     assert!(lume_comp::socket_path().starts_with("/dev/null"), "{hint}");
     assert_eq!(detect_compositor(), CompositorKind::Unknown);
     assert!(LumeCompBackend::new().snapshot_blocking().is_err());
-    assert_eq!(std::env::var_os("WAYLAND_DISPLAY"), None, "{hint}");
+    let gone = ["WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "SWAYSOCK", "XDG_SESSION_ID", "SSH_AUTH_SOCK"];
+    let gone = gone.into_iter().chain(["PULSE_SERVER", "PIPEWIRE_REMOTE"]);
+    let folders = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"];
+    for name in gone.chain(folders) {
+        assert_eq!(std::env::var_os(name), None, "{name}: {hint}");
+    }
     for bus in ["DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS"] {
         assert!(std::env::var(bus).unwrap_or_default().starts_with("unix:path=/dev/null/"), "{bus}: {hint}");
     }
-    let runtime = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
-    assert_eq!(std::fs::read_dir(runtime).unwrap().count(), 0, "{hint}");
+    for folder in ["XDG_RUNTIME_DIR", "HOME"] {
+        let path = std::path::PathBuf::from(std::env::var_os(folder).unwrap());
+        assert_eq!(std::fs::read_dir(path).unwrap().count(), 0, "{folder}: {hint}");
+    }
+}
+
+/// A test that Ctrl+C or a time limit ends leaves no folder behind, and the runner says it was ended.
+#[test]
+fn an_ended_test_leaves_no_folder() {
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+    let runner = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/cargo-runner.sh");
+    for (signal, code) in [("INT", 130), ("TERM", 143)] {
+        let tmp = std::env::temp_dir().join(format!("lume-runner-{signal}-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let count = || std::fs::read_dir(&tmp).unwrap().count();
+        // What starts the tests may have them ignore SIGINT, as a shell does with what it leaves behind.
+        let mut run = Command::new("env")
+            .args(["--default-signal=INT,TERM", runner, "sh", "-c", ": > \"$TMPDIR/started\"; exec sleep 20"])
+            .env("TMPDIR", &tmp)
+            .env_remove("LUME_TEST_SESSION")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        // The folder of the test, and the file that says it has started.
+        for _ in 0..500 {
+            if count() == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let started = count();
+        let group = format!("-{}", run.id());
+        assert!(Command::new("kill").args(["-s", signal, "--", &group]).status().unwrap().success());
+        let ended = run.wait().unwrap();
+        let left = count();
+        std::fs::remove_dir_all(&tmp).unwrap();
+        assert_eq!((started, left, ended.code()), (2, 1, Some(code)), "{signal}");
+    }
 }
