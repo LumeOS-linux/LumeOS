@@ -2089,6 +2089,13 @@ fn is_alone(shown: &str, text: &str) -> bool {
     shown.split_whitespace().eq(text.split_whitespace())
 }
 
+/// What a field shows with the text in it.
+struct Written {
+    shown: String,
+    /// Something else was there before, and still is.
+    added: bool,
+}
+
 /// Types into a focused field of `window` and reads it back, so a wrong text is never submitted. Gives what the
 /// field shows, with the text in it, or nothing: a password is never read, and some fields cannot be.
 async fn type_into(
@@ -2097,7 +2104,7 @@ async fn type_into(
     element: &Element,
     text: &str,
     enters: bool,
-) -> Result<Option<String>, String> {
+) -> Result<Option<Written>, String> {
     let client = { shared.lock().await.scene_client.clone() };
     let secret = element.is_password();
     let replace = replaces(element);
@@ -2160,7 +2167,13 @@ async fn type_into(
             "error": error,
         }),
     );
-    error.map_or(Ok(shown), Err)
+    let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let old = before.as_deref().map(letters).filter(|old| !old.is_empty() && !replace);
+    let written = |shown: String| {
+        let now = letters(&shown);
+        Written { added: old.is_some_and(|old| now.contains(&old) && now.chars().count() > letters(text).chars().count()), shown }
+    };
+    error.map_or(Ok(shown.map(written)), Err)
 }
 
 /// Compares letters and digits only: fields may reformat what is typed (phone masks, case).
@@ -2180,6 +2193,9 @@ fn holds_text(shown: &str, wanted: &str, replaced: bool) -> bool {
     shown_plain.starts_with(&wanted_plain)
         || wanted_plain.chars().all(|c| c.is_ascii_digit()) && shown_plain.ends_with(&wanted_plain)
 }
+
+/// The end of the line of a text that did not take the place of what was there.
+pub(crate) const ADDED: &str = ", added to what was written there already";
 
 fn typed_line(submit: bool) -> String {
     if submit { "typed the text and pressed Enter".into() } else { "typed the text".into() }
@@ -3119,7 +3135,8 @@ async fn run_step(
             // Nobody asked for an Enter: that it was not pressed is no news.
             let shown = shown.map_err(|err| if *submit { err } else { err.strip_suffix(NOT_PRESSED).map_or_else(|| err.clone(), String::from) }).map_err(said)?;
             hand.saw.read = shown.is_some();
-            let alone = shown.is_some_and(|shown| replaces(&element) || is_alone(&shown, text));
+            let added = shown.as_ref().is_some_and(|written| written.added);
+            let alone = shown.is_some_and(|written| replaces(&element) || is_alone(&written.shown, text));
             let typed = Typed { read: hand.saw.read, alone, no_tree: false, letters: text.chars().count() };
             let whole = typed.read && !text.trim().is_empty();
             let (sent, title) = {
@@ -3135,7 +3152,7 @@ async fn run_step(
                 sent,
                 words,
             });
-            Ok(typed_line(*submit))
+            Ok(typed_line(*submit) + if added { ADDED } else { "" })
         }
         Step::Keys { keys } => {
             let enters = keys.last().is_some_and(|key| ["enter", "return", "kp_enter"].contains(&key.trim().to_lowercase().as_str()));

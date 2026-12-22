@@ -4266,6 +4266,9 @@ fn told(line: &str, read: bool, prompt: &str) -> String {
         format!("cliquei em {}", target(name))
     } else if let Some(name) = line.strip_prefix("pointed at ") {
         format!("apontei para {}", target(name))
+    } else if line.ends_with(crate::actions::ADDED) {
+        let enter = if line.starts_with("typed the text and pressed Enter") { " e apertei Enter" } else { "" };
+        format!("acrescentei o texto ao que já estava escrito{enter}")
     } else if line.starts_with("typed the text") {
         match (line.starts_with("typed the text and pressed Enter"), read) {
             (true, true) => "digitei o texto e apertei Enter".into(),
