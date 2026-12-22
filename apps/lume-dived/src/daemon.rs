@@ -1219,6 +1219,25 @@ async fn end_of_turn(shared: &Arc<Mutex<SharedState>>, turn: u64) {
     }
 }
 
+/// A shortcut whose keys would be turned down where the focus is (a terminal, an editor, a blocked
+/// app, an unknown program, no window) goes to the model instead, which sees the screen and can say
+/// so. `wm` is what the compositor shows right now, `None` when it did not answer: an older state
+/// does not tell where the keys land. The batch itself is checked again as it is sent.
+fn hold_shortcut(route: RouteDecision, wm: Option<&WmState>, config: &DiveConfig) -> RouteDecision {
+    let RouteDecision::Reflex(ReflexAction::Input { ops, .. }) = &route else {
+        return route;
+    };
+    let why = match wm {
+        Some(wm) => input_target(wm, config, ops).err(),
+        None => Some("the focused window could not be read".into()),
+    };
+    let Some(why) = why else {
+        return route;
+    };
+    trace::emit("shortcut.held", json!({ "reason": why }));
+    RouteDecision::Fast { reason: "shortcut keys do not go to the focused window" }
+}
+
 async fn start_prompt_turn(
     shared: &Arc<Mutex<SharedState>>,
     prompt: String,
@@ -1232,6 +1251,7 @@ async fn start_prompt_turn(
     let (config, mode, turn, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
         let comp = { shared.lock().await.comp.clone() };
         let fresh = comp.snapshot().await;
+        let focus_read = fresh.is_ok();
         let mut st = shared.lock().await;
         if let Ok(snap) = fresh {
             update_wm_state(&mut st, snap);
@@ -1245,6 +1265,7 @@ async fn start_prompt_turn(
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
 
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
+        let route = hold_shortcut(route, focus_read.then_some(&st.wm_state), &st.config);
 
         // Tier 0 Reflex fast-path: execute in <30 ms with ZERO LLM round-trip + PARALLEL TTS!
         match route {
@@ -2626,6 +2647,16 @@ mod tests {
     /// A `lume-comp` that answers `dive_*` and writes down every request. `acquire` is its answer
     /// to `dive_acquire` ("ok" or an error); an op with "bad" in it is turned down.
     fn fake_comp(name: &str, acquire: &'static str) -> (std::path::PathBuf, Arc<std::sync::Mutex<Vec<Value>>>) {
+        fake_comp_showing(name, acquire, Vec::new())
+    }
+
+    /// The same, with an answer to `snapshot`: each state once, in order, and then the last one.
+    fn fake_comp_showing(
+        name: &str,
+        acquire: &'static str,
+        states: Vec<WmState>,
+    ) -> (std::path::PathBuf, Arc<std::sync::Mutex<Vec<Value>>>) {
+        let states = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(states)));
         let dir = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("lume-comp.sock");
@@ -2637,14 +2668,19 @@ mod tests {
             let mut next_id = 0u64;
             while let Ok((stream, _)) = listener.accept().await {
                 next_id += 1;
-                let (id, log) = (next_id, Arc::clone(&log));
+                let (id, log, states) = (next_id, Arc::clone(&log), Arc::clone(&states));
                 tokio::spawn(async move {
                     let (read, mut write) = stream.into_split();
                     let mut lines = BufReader::new(read).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let req: Value = serde_json::from_str(&line).unwrap();
                         log.lock().unwrap().push(req.clone());
+                        let shown = || {
+                            let mut states = states.lock().unwrap();
+                            if states.len() > 1 { states.pop_front() } else { states.front().cloned() }
+                        };
                         let reply = match req["op"].as_str() {
+                            Some("snapshot") if let Some(state) = shown() => json!({ "ok": true, "state": state }),
                             Some("dive_acquire") if acquire != "ok" => json!({ "ok": false, "error": acquire }),
                             Some("dive_acquire") => json!({ "ok": true, "lease_id": id }),
                             Some("dive_input") if req["ops"].to_string().contains("bad") => {
@@ -3171,6 +3207,71 @@ mod tests {
         assert_eq!(inputs(&seen), 0);
         let opened = execute_mcp_open(&shared, None, Some("terminal".into()), Vec::new()).await;
         assert_eq!(opened.error.as_deref(), Some(TERMINALS_OFF));
+    }
+
+    /// Every reflex that sends keys, by what the user says.
+    const KEY_SHORTCUTS: [&str; 8] = [
+        "copia", "cola", "desfaz", "fecha a aba", "nova aba", "recarrega", "volta para a página anterior", "aperta enter",
+    ];
+
+    fn focused_on(app: &str) -> WmState {
+        WmState { windows: vec![window("1", app, (0, 0, 800, 600), true)], focused_window: Some("1".into()), ..WmState::default() }
+    }
+
+    #[test]
+    fn a_shortcut_goes_to_the_model_where_its_keys_may_not_go() {
+        let config = DiveConfig::default();
+        let mut unknown = focused_on("notes");
+        unknown.windows[0].pid = 0;
+        let mut nothing = focused_on("firefox");
+        nothing.windows[0].focused = false;
+        nothing.focused_window = None;
+        for said in KEY_SHORTCUTS {
+            let route = |wm: Option<&WmState>| hold_shortcut(route_prompt(said, true, &[]), wm, &config);
+            for app in ["firefox", "lume-files"] {
+                assert!(matches!(route(Some(&focused_on(app))), RouteDecision::Reflex(_)), "{said} in {app}");
+            }
+            for app in ["foot", "lume-term", "code", "asterly-pyxis", "bitwarden"] {
+                assert!(matches!(route(Some(&focused_on(app))), RouteDecision::Fast { .. }), "{said} in {app}");
+            }
+            assert!(matches!(route(Some(&unknown)), RouteDecision::Fast { .. }), "{said} in an unknown program");
+            assert!(matches!(route(Some(&nothing)), RouteDecision::Fast { .. }), "{said} with no focus");
+            assert!(matches!(route(None), RouteDecision::Fast { .. }), "{said} with the compositor silent");
+        }
+        // Nothing to hold where no key is sent.
+        let scroll = hold_shortcut(route_prompt("desce", true, &[]), None, &config);
+        assert!(matches!(scroll, RouteDecision::Reflex(_)));
+    }
+
+    /// Says "copia" while the Dive last knew of a browser and the compositor shows `states`. Gives
+    /// back whether the model got the prompt, and how many batches the compositor received.
+    async fn says_copy(name: &str, states: Vec<WmState>) -> (bool, usize) {
+        let (sock, seen) = fake_comp_showing(name, "ok", states);
+        let shared = acting(&sock);
+        let claude = FakeCli::new(name);
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.config.voice_reply = false;
+            st.status.voice_reply = false;
+            st.events_tx.subscribe()
+        };
+        start_prompt_turn(&shared, "copia".into(), None, None).await;
+        let mut asked_model = false;
+        while let Ok(event) = events.try_recv() {
+            asked_model |= matches!(event, DaemonEvent::StepLog { step } if step.detail == "copia");
+        }
+        shared.lock().await.cancel_turn_and_drop_lease(DivePhase::Idle, None);
+        (asked_model, inputs(&seen))
+    }
+
+    #[tokio::test]
+    async fn the_focus_of_a_shortcut_is_read_as_it_is_sent() {
+        let (browser, terminal) = (focused_on("firefox"), focused_on("foot"));
+        assert_eq!(says_copy("copy-browser", vec![browser.clone()]).await, (false, 1));
+        assert_eq!(says_copy("copy-terminal", vec![terminal.clone()]).await, (true, 0), "not what it knew before");
+        assert_eq!(says_copy("copy-silent", vec![]).await, (true, 0), "an old state is no answer");
+        assert_eq!(says_copy("copy-moved", vec![browser, terminal]).await, (false, 0), "the focus moved on the way");
     }
 
     #[test]
