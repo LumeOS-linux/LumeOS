@@ -31,13 +31,13 @@ M = [
 def test(args, limit):
     t = time.time()
     # Nunca os testes de integração do lume-dive-core: este roteiro é um deles.
-    if "--lib" not in args: args = [*args[:0], *(["--lib"] if C in args or W in args else []), *(["--bins"] if D in args or "lume-dive" in args else []), *args]
+    if "--lib" not in args and "--bin" not in args: args = [*args[:0], *(["--lib"] if C in args or W in args else []), *(["--bins"] if D in args or "lume-dive" in args else []), *args]
     try:
         p = subprocess.run(["cargo", "test", "--no-fail-fast", *args], capture_output=True, text=True, timeout=limit)
         return p.returncode, p.stdout + p.stderr, time.time() - t
     except subprocess.TimeoutExpired as e:
         return None, (e.stdout or b"").decode(errors="replace"), limit
-ruim = 0
+ruim = 0; LO, HI = 0, 18
 # Uma rodada por pasta: outra viva mudaria os mesmos arquivos, e o resultado não valeria.
 import atexit, fcntl, signal
 trava = open("/tmp/d10-mutantes.trava", "w")
@@ -55,12 +55,15 @@ print("COMMIT", pathlib.Path("COMMIT-ENTREGA").read_text().strip(), "em", socket
 rc, out, s = test(["-p", C, "-p", D, "-p", W, "-p", "lume-dive", "--lib", "--bins", "--test", "no_session"], 1500)
 print("SUÍTE", rc, f"{s:.0f}s", *re.findall(r"^(?:     Running .*|test result.*|test .*FAILED|error.*)$", out, re.M), sep="\n  ", flush=True); ruim += rc != 0
 if rc: print("\n".join(re.findall(r"^thread .*panicked at.*(?:\n.*){4}", out, re.M))); print(out[-3000:]); sys.exit(1)
-rc, out, s = test(["-p", D, "a_dive_turned_on_under_other_safety_rules_comes_up_off_until_the_click"], 900)
-print("PELO NOME", rc, *re.findall(r"^(?:running 1 test|test daemon.*)$", out, re.M), f"{s:.0f}s", flush=True); ruim += rc != 0
-for n, f, a, b, pk in M:
+PERTO = ["another_comp", "hidden_menu", "at_the_start", "older_", "the_whole_request", "turning_", "first_click_on", "settings_", "what_acts_right", "esc_twice", "on_a_locked", "a_dive_turned", "a_shortcut_shows", "off_nothing", "::menus::"]
+print("LOTE %d a %d de %d" % (LO, HI, len(M)), flush=True)
+for n, f, a, b, pk in M[LO:HI]:
     intactos(n); antes = inicio[f]; assert antes.count(a) == 1, (n, antes.count(a))
     open(f, "w").write(antes.replace(a, b))
-    try: rc, out, s = test([x for p in pk for x in ("-p", p)], 120)
+    try:
+        # Primeiro só os testes do trecho; o que passar por eles enfrenta a suíte inteira.
+        rc, out, s = test(["-p", D, "--bin", "lume-dived", "--", *PERTO], 120) if D in pk else (0, "", 0)
+        if rc == 0: rc, out, s = test([x for p in pk for x in ("-p", p)], 240)
     finally:
         mexeram = open(f).read() != antes.replace(a, b)
         open(f, "w").write(antes)
