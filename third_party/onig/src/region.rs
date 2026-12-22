@@ -103,9 +103,17 @@ impl Region {
     pub fn reserve(&mut self, new_capacity: usize) {
         let new_capacity =
             c_int::try_from(new_capacity).expect("Region::reserve: capacity overflow");
+        let len = self.len();
         let r = unsafe { onig_sys::onig_region_resize(&mut self.raw, new_capacity) };
         if r != onig_sys::ONIG_NORMAL as i32 {
             panic!("Onig: fail to memory allocation during region resize")
+        }
+        // The slots it adds are as malloc left them, and `pos` reads them.
+        for i in len..self.len() {
+            unsafe {
+                *self.raw.beg.add(i) = onig_sys::ONIG_REGION_NOTPOS;
+                *self.raw.end.add(i) = onig_sys::ONIG_REGION_NOTPOS;
+            }
         }
     }
 
@@ -323,6 +331,19 @@ mod tests {
         assert_eq!(region, find("aabb"));
         assert_ne!(region, find("aaabb"));
         assert_ne!(region, Region::new());
+    }
+
+    #[test]
+    fn test_region_reserved_is_of_groups_that_took_no_part() {
+        let mut region = Region::with_capacity(30);
+        assert!((0..30).all(|i| region.pos(i).is_none()));
+        assert_eq!(region, Region::with_capacity(30));
+        // What is there stays as it grows.
+        let reg = Regex::new("a(b)").unwrap();
+        reg.search_with_options("ab", 0, 2, SearchOptions::SEARCH_OPTION_NONE, Some(&mut region));
+        region.reserve(50);
+        assert_eq!((region.pos(0), region.pos(1)), (Some((0, 2)), Some((1, 2))));
+        assert!((2..50).all(|i| region.pos(i).is_none()));
     }
 
     #[test]
