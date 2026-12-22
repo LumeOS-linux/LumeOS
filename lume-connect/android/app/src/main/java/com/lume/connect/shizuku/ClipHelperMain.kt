@@ -21,7 +21,7 @@ import kotlin.system.exitProcess
  * It also runs as is from `adb shell`, which is uid 2000.
  *
  * JSON lines. Out: `{"t":"ready"}` once it listens; one `{"t":"clip", "label", "text"? |
- * "uri"+"mime", "secret"}` per change of the primary clip (text over
+ * "uri"+"mime", "secret"}` per change of the primary clip (a secret one has only its label; text over
  * [ClipLimits.MAX_TEXT_CHARS] is left out); `{"t":"set_ok"|"set_err", "id"}` for each `set`.
  * In: `{"t":"set", "id", "label", "secret", "text" | "uri"+"mime"}`; `{"t":"get"}`
  * (answered with the clip now, or `{"t":"empty"}`). It ends when its input closes.
@@ -89,6 +89,8 @@ object ClipHelperMain {
     internal fun describeParts(label: String, text: String?, uri: String?, imageMime: String?, secret: Boolean): JSONObject? {
         val o = JSONObject().put("t", "clip").put("label", label).put("secret", secret)
         return when {
+            // Nothing of it leaves this process: that it was copied is all the app needs.
+            secret -> if (uri != null && imageMime != null || !text.isNullOrEmpty()) o else null
             uri != null && imageMime != null -> o.put("uri", uri).put("mime", imageMime)
             text != null && text.length > ClipLimits.MAX_TEXT_CHARS -> {
                 System.err.println("clip helper: a clip of ${text.length} chars left out")

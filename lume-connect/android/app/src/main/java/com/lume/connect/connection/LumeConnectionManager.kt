@@ -4,13 +4,16 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.util.Base64
 import android.util.Log
+import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.lume.connect.remote.UniversalHosts
 import com.lume.connect.remote.UniversalLink
 import com.lume.connect.shizuku.ClipLimits
 import com.lume.connect.shizuku.ILumeClipboardCallback
+import com.lume.connect.shizuku.LocalClip
 import com.lume.connect.shizuku.RemoteClip
 import com.lume.connect.shizuku.ShizukuManager
 import com.lume.connect.sidecar.SidecarActivity
@@ -108,15 +111,13 @@ class LumeConnectionManager(
     private val clipboardCallback = object : ILumeClipboardCallback.Stub() {
         override fun onLocalTextClip(text: String, hash: String, secret: Boolean) {
             if (!settings.load().clipSyncEnabled) return
-            val msg = JSONObject()
-                .put("t", "clip")
-                .put("kind", "text")
-                .put("text", text)
-                .put("hash", hash)
-                .put("secret", secret)
-            if (sendRaw(msg.toString())) {
-                appendClipLog("out", "hub", if (secret) "••••••••" else text.take(80), secret)
-            }
+            // The service tells of a marked one by onLocalSecretClip; one of an older version, here.
+            val msg = LocalClip.text(text, hash, secret) ?: return secretStays()
+            if (sendRaw(msg.toString())) appendClipLog("out", "hub", text.take(80), false)
+        }
+
+        override fun onLocalSecretClip() {
+            if (settings.load().clipSyncEnabled) secretStays()
         }
 
         override fun onLocalImageClip(uri: String, mime: String) {
@@ -125,20 +126,15 @@ class LumeConnectionManager(
                 val bytes = shizuku.readContentUri(uri).getOrNull() ?: return@launch
                 if (bytes.isEmpty() || bytes.size > ClipLimits.MAX_IMAGE_BYTES) return@launch
                 val hash = shaHex(bytes)
+                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                // A marked one comes by onLocalSecretClip.
+                val clip = LocalClip.image(mime, b64, hash, secret = false) ?: return@launch
                 val incoming = JSONObject()
                     .put("t", "clip_incoming")
                     .put("kind", "image")
                     .put("size", bytes.size)
                     .put("hash", hash)
                 sendRaw(incoming.toString())
-
-                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-                val clip = JSONObject()
-                    .put("t", "clip")
-                    .put("kind", "image")
-                    .put("mime", mime)
-                    .put("data_b64", b64)
-                    .put("hash", hash)
                 if (sendRaw(clip.toString())) {
                     appendClipLog("out", "hub", "Imagem $mime (${bytes.size / 1024} KB)", false)
                 }
@@ -512,6 +508,12 @@ class LumeConnectionManager(
                 Log.w("LumeConnection", "image from $from left out (empty or over ${ClipLimits.MAX_IMAGE_BYTES} bytes)")
                 return
             }
+            val head = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, head)
+            if (!RemoteClip.fits(head.outWidth, head.outHeight)) {
+                Log.w("LumeConnection", "image from $from left out (no image, or too many pixels)")
+                return
+            }
             val ext = when (mime) {
                 "image/jpeg" -> "jpg"
                 "image/webp" -> "webp"
@@ -673,6 +675,18 @@ class LumeConnectionManager(
             )
         }
         return list
+    }
+
+    /**
+     * A password copied here stays here, and a toast and the clipboard page say so: without a
+     * word it would look like a fault. Only while there is a computer it could have gone to.
+     */
+    private fun secretStays() {
+        if (activeSocket == null) return
+        appendClipLog("kept", "", "Senha não enviada", true)
+        scope.launch(Dispatchers.Main) {
+            runCatching { Toast.makeText(context, "Senha não enviada ao computador", Toast.LENGTH_SHORT).show() }
+        }
     }
 
     private fun appendClipLog(dir: String, peer: String, preview: String, secret: Boolean) {

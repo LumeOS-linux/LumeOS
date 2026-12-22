@@ -4,7 +4,7 @@
 //!
 //! - `clipsync-event.json`, clipsync: `{ seq, ts (epoch ms), dir: "out"|"in",
 //!   kind: "text"|"image", size, preview, image, state: "copied"|"sent"|
-//!   "local"|"received"|"incoming", to, toNames, from, fromName, reason }`.
+//!   "local"|"received"|"incoming"|"refused", to, toNames, from, fromName, reason }`.
 //!   A local copy is written twice under the SAME seq: "copied", then "sent"
 //!   or "local" 0.1 to 3 s later; likewise "incoming" then "received".
 //! - `phone-mirror-event.json`, phone mirror helper: `{ seq, ts, kind: "mirror",
