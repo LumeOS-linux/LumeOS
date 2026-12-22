@@ -30,6 +30,14 @@ pub mod set {
 }
 pub use set::Set;
 
+impl Set {
+    /// Whether it is the new look. Only for a widget drawn another way in it,
+    /// where no value would do; it goes with `hoje`. Never for a program.
+    pub fn nevoa(&self) -> bool {
+        self.visual == "nevoa"
+    }
+}
+
 /// The set in use when it is not the one built in.
 static NOW: AtomicPtr<Set> = AtomicPtr::new(std::ptr::null_mut());
 

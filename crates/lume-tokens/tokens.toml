@@ -297,8 +297,9 @@ contact_blur = 6.0
 # The keyboard's focus: a ring of the accent this wide, this far out.
 focus_w = 2.5
 focus_gap = 2.0
-# What is off, of its own opacity.
+# What is off, of its own opacity: a button; any other control.
 disabled = 0.4
+dimmed = 0.45
 
 # Popover rows (`shell::row`, `PopoverRow.qml`).
 [row]
@@ -369,52 +370,39 @@ sign = 10.0
 value_pad_x = 4.0
 spacing = 8.0
 
-# The switch (`shell::switch`): the round one (`SettingsSwitch.qml`) and
-# Tahoe's (`.tahoe()`).
+# The switch (`shell::switch`): a track and a knob that travels in it.
 [switch]
-# Normal switch size in px (`SettingsSwitch.qml`: 36 × 20).
-normal_size = { w = 36.0, h = 20.0 }
-# Popover (`onGlass`) switch size in px (`SettingsSwitch.qml`: 30 × 17).
-compact_size = { w = 30.0, h = 17.0 }
-# Menu-row (`mini`) switch size in px (`SettingsSwitch.qml`: 26 × 15).
-mini_size = { w = 26.0, h = 15.0 }
-# Knob inset inside the capsule track in px (`SettingsSwitch.qml`: `_inset: 2`).
-knob_inset = 2.0
-# Hover: white over the track on dark or when on, the text colour on
-# light when off.
-hover_lighten = 0.08
-hover_darken = 0.06
+size = { w = 38.0, h = 20.0 }
+# The knob, on and off: as wide or as round as each says.
+knob = { w = 22.0, h = 16.0 }
+knob_off = { w = 22.0, h = 16.0 }
+# A menu's row: the same scaled by 0.8.
+mini_size = { w = 30.4, h = 16.0 }
+mini_knob = { w = 17.6, h = 12.8 }
+mini_knob_off = { w = 17.6, h = 12.8 }
+# While pressed the knob stretches toward its travel.
+press_stretch = 4.0
+# The off track (and a slider's empty part): white over a dark card, black
+# over a light one.
+off = { dark = 0.30, light = 0.24 }
+# Hover: white over the track on dark or when on; black on light when off.
+hover_lighten = 0.06
+hover_darken = 0.04
+# The track's hairline: white when on, else white on dark and black on light.
+edge_w = 0.75
+edge_on = 0.18
+edge_off = { dark = 0.09, light = 0.08 }
+# The knob: its hairline (black), pressed its white and its white hairline,
+# and its shade on the track (black), offset and blur.
+knob_edge = 0.08
+knob_pressed = 0.72
+knob_pressed_edge = 0.78
+knob_shadow = { dark = 0.34, light = 0.22 }
+knob_shadow_y = 1.5
+knob_shadow_blur = 4.5
 # Disabled: the track at half over the card; the knob white at 70 % over it.
 disabled_track = 0.5
 disabled_knob = 0.7
-# The track's hairline (text colour over the track) and its width.
-track_edge = { dark = 0.08, light = 0.05 }
-edge_w = 0.5
-# The knob's hairline (text colour over white) and shadow.
-knob_edge = 0.08
-knob_shadow = { dark = 0.25, light = 0.12 }
-knob_shadow_y = 1.0
-knob_shadow_blur = 2.0
-
-# LumeOS / macOS Tahoe 26 switch: 38 × 20 track with a 22 × 16 horizontal
-# pill knob inset 2 px, high-contrast neutral off track.
-tahoe_size = { w = 38.0, h = 20.0 }
-tahoe_knob = { w = 22.0, h = 16.0 }
-# Menu rows: Tahoe's size scaled by 0.8.
-tahoe_mini_size = { w = 30.4, h = 16.0 }
-tahoe_mini_knob = { w = 17.6, h = 12.8 }
-# While pressed the knob stretches toward its travel, as AppKit's does.
-tahoe_press_stretch = 4.0
-# The off track (and the Tahoe slider's empty part): clear contrast on
-# both dark and light cards.
-tahoe_off = { dark = 0.30, light = 0.24 }
-# Hover: white over the track on dark or when on; black on light when off.
-tahoe_hover_lighten = 0.06
-tahoe_hover_darken = 0.04
-# The knob's shade on the track (black), its offset and blur.
-tahoe_knob_shadow = { dark = 0.30, light = 0.18 }
-tahoe_knob_shadow_y = 0.5
-tahoe_knob_shadow_blur = 2.0
 
 # The sliders (`shell::slider`): the round ones (`CcSlider.qml`,
 # `SettingsSlider.qml`) and Tahoe's (`slider::tahoe`).
@@ -777,6 +765,16 @@ radius_tiny = 8.0
 radius_large = 12.0
 gap = 6.0
 disabled = 0.5
+
+# A round knob, small and in a ring while off, larger and filled when on.
+[nevoa.switch]
+size = { w = 38.0, h = 22.0 }
+knob = { w = 16.0, h = 16.0 }
+knob_off = { w = 12.0, h = 12.0 }
+mini_size = { w = 30.4, h = 17.6 }
+mini_knob = { w = 12.8, h = 12.8 }
+mini_knob_off = { w = 9.6, h = 9.6 }
+edge_w = 1.5
 
 [nevoa.palette]
 accent = { dark = "#ABB1FF", light = "#4149BE" }

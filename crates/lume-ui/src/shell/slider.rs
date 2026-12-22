@@ -400,7 +400,7 @@ pub mod tahoe {
             let round = Border { radius: (TRACK_H / 2.0).into(), ..Border::default() };
             renderer.fill_quad(
                 renderer::Quad { bounds: track, border: round, ..renderer::Quad::default() },
-                Background::Color(dim(super::super::switch::tahoe_grey(&p))),
+                Background::Color(dim(super::super::switch::off_track(crate::tokens::now(), &p))),
             );
             let filled = Rectangle { width: (k.center_x() - b.x).max(TRACK_H), ..track };
             renderer.fill_quad(

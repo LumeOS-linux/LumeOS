@@ -32,8 +32,8 @@ mod live {
     fn a_value_is_changed_alone() {
         let mut want = FACTORY.clone();
         want.menu.row_h = 30.0;
-        want.switch.track_edge.dark = 0.5;
-        assert_eq!(set("[tokens.menu]\nrow_h = 30.0\n[tokens.switch.track_edge]\ndark = 0.5\n"), want);
+        want.switch.edge_off.dark = 0.5;
+        assert_eq!(set("[tokens.menu]\nrow_h = 30.0\n[tokens.switch.edge_off]\ndark = 0.5\n"), want);
     }
 
     #[test]
@@ -126,7 +126,7 @@ mod live {
         for n in ["-1.0", "1000.5", "1e300", "nan"] {
             refused(&format!("[tokens.menu]\nrow_h = {n}\n"), "menu.row_h: ");
             refused(&format!("[tokens.list]\nrow_pad = [8.0, {n}]\n"), "list.row_pad: ");
-            refused(&format!("[tokens.switch.normal_size]\nw = {n}\n"), "switch.normal_size: ");
+            refused(&format!("[tokens.switch.size]\nw = {n}\n"), "switch.size: ");
         }
         refused("[tokens]\nheader_icon = 0\n", "header_icon: ");
         refused("[tokens.text]\nmono_family = \"\"\n", "text.mono_family: ");

@@ -8,7 +8,7 @@ const FILE: &str = include_str!("../tokens.toml");
 
 /// The tables a program reads from `now()`; the rest it takes from the
 /// constants, built in, until its widgets are written again.
-const FOLLOWED: [&str; 3] = ["palette.", "text.style.", "control."];
+const FOLLOWED: [&str; 4] = ["palette.", "text.style.", "control.", "switch."];
 
 /// Agreed with the compositor, which was built with them too: never one side
 /// alone.
@@ -90,7 +90,7 @@ pub(crate) fn take<T: Take>(read: &Read, path: &str) -> Result<T, String> {
 
 /// `s` for as long as the program: the sets are never given back. A name
 /// already kept is the same one, however many times the file is read.
-fn forever(s: &str) -> &'static str {
+pub(crate) fn forever(s: &str) -> &'static str {
     use std::collections::BTreeSet;
     use std::sync::{Mutex, PoisonError};
     static NAMES: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
