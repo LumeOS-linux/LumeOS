@@ -120,7 +120,7 @@ pub fn lease_survives(err: &io::Error) -> bool {
     use DiveReason as R;
     if let Some(reason) = InputRefused::reason_of(err) {
         return match reason {
-            R::TargetGone | R::FocusElsewhere | R::PointerElsewhere | R::PointerGrabbed | R::BatchRunning | R::KeyHeld => true,
+            R::TargetGone | R::FocusElsewhere | R::PointerElsewhere | R::PointerGrabbed | R::BatchRunning | R::KeyHeld | R::NotConfirmed => true,
             R::TargetNotPinned | R::LeaseLost | R::SessionLocked | R::Unknown => false,
         };
     }

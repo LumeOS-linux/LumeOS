@@ -247,6 +247,11 @@ impl TurnGuard {
         self.kept_back();
     }
 
+    #[cfg(test)]
+    pub(crate) fn was_not_turned_down(&self) -> bool {
+        self.turned_down == 0
+    }
+
     fn stopped_by_a_menu(&self) -> bool {
         self.by_menu && self.turned_down >= MAX_FAILURES
     }
