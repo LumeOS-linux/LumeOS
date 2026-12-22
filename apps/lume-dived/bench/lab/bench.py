@@ -373,6 +373,8 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             answers = [float(l) for l in open(root / "answered.txt")] if (root / "answered.txt").exists() else []
             sent = [datetime.datetime.fromisoformat(e["ts"]).timestamp() for e in events if e["ev"] == "input.sent"]
             result["check_ms"] = [next((round((t - at) * 1000) for t in sent if at <= t < until), None) for at, until in zip(answers, [*answers[1:], 1e12])]
+            result["downs"] = [[e["x"], e["y"], e["button"], e["on"]] for e in web.of("down")]  # where the page was clicked
+            result["aimed"] = [[e.get("method"), (e.get("element") or {}).get("name"), e.get("point")] for e in events if e["ev"] == "aim.resolved"]
             result["tree"] = getattr(run, "tree", None)
             result["places"] = [[w["app_id"], w["x"], w["y"], w["width"], w["height"]] for w in here.state()["windows"]]
             result["programs"] = here.programs()

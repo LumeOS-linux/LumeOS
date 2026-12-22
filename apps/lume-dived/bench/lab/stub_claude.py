@@ -182,7 +182,11 @@ for line in sys.stdin:
         continue
     deciding = any(mark in text for mark in ("[USUÁRIO]", "[RESULTADO", "[ERRO]", "USER:"))
     if picture and not deciding:
-        spot = magenta(picture)
+        eyes = re.search(r"ponto ([\d.]+) ([\d.]+)", text)  # what a script says that good eyes would see, in parts of the picture
+        if eyes:
+            from PIL import Image
+            wide, high = Image.open(io.BytesIO(base64.b64decode(picture))).size
+        spot = (round(float(eyes[1]) * wide), round(float(eyes[2]) * high)) if eyes else magenta(picture)
         reply = {"found": bool(spot), "answer": "", "marks": []}
         if spot:
             reply |= {"x": spot[0], "y": spot[1], "marks": [{"label": "magenta", "x": spot[0], "y": spot[1]}]}

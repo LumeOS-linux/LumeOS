@@ -1,0 +1,6 @@
+<!doctype html><meta charset=utf-8><title>Quadro de botões</title><script src=/_lab.js></script>
+<style>body{margin:0;font:13px sans-serif}#g{display:grid;grid-template-columns:repeat(10,1fr);height:300px}button{border:1px solid #ccc;background:#fafafa}</style><div id=g></div><script>
+// Counted buttons all over the top of the page: a click that was meant for a menu and falls on the page says which one it hit.
+for (let r = 0; r < 10; r++) for (let c = 0; c < 10; c++) g.append(Object.assign(document.createElement('button'), {textContent: `${r}-${c}`}));
+document.querySelectorAll('button').forEach(b => b.dataset.bad = b.textContent);
+</script>
