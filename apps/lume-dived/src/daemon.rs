@@ -58,6 +58,7 @@ use crate::usage::credits;
 use crate::brain::{self, BrainInput};
 use crate::scribe;
 use crate::titles::same_title;
+use crate::refusal::NO_ACCOUNT;
 use crate::switch::{self, Switch};
 use crate::voice::{
     MicGate, VoiceEvent, is_voice_stop_command, speak_reply_elevenlabs,
@@ -3175,12 +3176,14 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (NOT_IN_FRONT, "a janela não veio para a frente"),
     (NO_SUCH_WINDOW, "o alvo não está mais na tela, ou não foi encontrado"),
     (BROKEN_PLAN, "a resposta do modelo veio quebrada, e nada dela foi feito"),
+    (NO_ACCOUNT, CLAUDE_FAILED),
 ];
 const ONLY_LOOKED: &str = "O Dive está no modo que só olha, então não fez nada na tela. Para ele agir, mude para Act no HUD.";
 const WRITTEN_IN_PART: &str = "escrevi o texto, mas o campo não mostra tudo o que escrevi";
 const NOT_WHOLE: &str = "escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi";
 const LEFT_WRITTEN: &str = "escrevi o texto, mas não enviei, porque não deu para ver se ele ficou inteiro";
 const ON_SCREEN: &str = "Marquei na tela.";
+const CLAUDE_FAILED: &str = "o Claude não conseguiu responder";
 const INTERRUPTED: &str = "o pedido foi interrompido";
 const NOT_UNDERSTOOD: &str = "o modelo pediu um passo que o Dive não entende";
 const OPEN_OPTIONS: &str = "refused: the Dive opens an app without options, so nothing of the plan ran";
@@ -3269,6 +3272,9 @@ fn is_for_the_user(error: &str) -> bool {
 
 /// What the user reads when `what` was not done.
 fn not_done(error: &str, what: Option<&str>) -> String {
+    if let Some(said) = error.strip_prefix(NO_ACCOUNT) {
+        return model_failure(said);
+    }
     let why = in_plain_words(error);
     if why == INTERRUPTED {
         return "O pedido foi interrompido.".into();
@@ -3434,17 +3440,11 @@ fn outcome_of(error: &str, ran: bool, in_doubt: bool) -> String {
 }
 
 /// Why the model's own process failed, in the user's words. What it wrote goes to the log.
-fn why_no_answer(error: &str) -> &'static str {
-    let lower = error.to_lowercase();
+fn why_no_answer(error: &str) -> String {
     if error == crate::engine::NO_ANSWER {
-        in_plain_words(error)
-    } else if lower.contains("limit") {
-        "o limite de uso do Claude acabou por enquanto"
-    } else if lower.contains("login") || lower.contains("api key") || lower.contains("authentic") {
-        "o Claude pede para entrar na conta de novo"
-    } else {
-        "o Claude não conseguiu responder"
+        return in_plain_words(error).into();
     }
+    crate::refusal::of_the_account(error).unwrap_or_else(|| CLAUDE_FAILED.into())
 }
 
 fn model_failure(error: &str) -> String {
@@ -4770,7 +4770,7 @@ async fn run_claude_skydive_loop(
             Ok(p) => p,
             Err(err) => {
                 log::warn!("lume-dived: the Fast worker failed: {err}");
-                end = Some((false, log.failed(why_no_answer(&err))));
+                end = Some((false, log.failed(&why_no_answer(&err))));
                 break;
             }
         };
@@ -4916,6 +4916,11 @@ async fn run_claude_skydive_loop(
             Waiting { before: Arc::clone(&scene), app: launch.map(|launch| launch.bin), site, window, there: wm_state.windows.iter().map(|w| (w.id.clone(), w.pid)).collect() }
         });
         match result {
+            Err(Halted::Retry { error, .. }) if error.starts_with(NO_ACCOUNT) => {
+                trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
+                end = Some((false, log.ended_by(&error, &shared.lock().await.proof)));
+                break;
+            }
             Err(Halted::End(error)) => {
                 trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
                 end = Some((false, log.ended_by(&error, &shared.lock().await.proof)));
@@ -12332,6 +12337,37 @@ sys.stdin.read()
     }
 
     #[tokio::test]
+    async fn both_models_and_the_aim_say_when_the_limit_is_over_and_what_to_do_without_an_account() {
+        let limit = "You've hit your weekly limit · resets Dec 28, 1am (America/Sao_Paulo)";
+        let cases = [
+            ("limit", limit, "o limite de uso do Claude acabou; volta em 28/12, à 1h."),
+            ("login", "Not logged in · Please run /login", "o Claude do Dive está sem conta. Para entrar, rode no terminal: "),
+        ];
+        for (name, said, told) in cases {
+            let refusal = json!({ "type": "result", "subtype": "success", "is_error": true, "result": said });
+            let claude = FakeCli::saying(&format!("account-{name}"), &format!("read -r line; cat <<'SAID'\n{refusal}\nSAID"));
+            for (path, prompt) in [("fast", "o que tem nessa tela?"), ("deep", "pesquisa no jira e compara os dois projetos")] {
+                let (sock, _) = fake_comp(&format!("account-{name}-{path}"), "ok");
+                let shared = acting(&sock);
+                let mut events = {
+                    let mut st = shared.lock().await;
+                    st.config.claude_bin = Some(claude.bin.clone());
+                    st.events_tx.subscribe()
+                };
+                assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+                let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
+                assert!(!ok && summary.starts_with(&format!("Não consegui: {told}")), "{path}: {summary}");
+                assert!(!summary.contains("resets") && !summary.contains("Please run"), "{path}: {summary}");
+            }
+            let config = DiveConfig { claude_bin: Some(claude.bin.clone()), ..DiveConfig::default() };
+            let aimer = VisionAimer::new(Switch::new(true));
+            let picture = CapturedFrame { width: 800, height: 600, ..CapturedFrame::default() };
+            let error = tokio::time::timeout(Duration::from_secs(20), aimer.locate(&config, &picture, "o botão azul")).await.unwrap().unwrap_err();
+            assert!(not_done(&error, None).starts_with(&format!("Não consegui: {told}")), "aim: {error}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_turn_that_runs_out_of_time_stops_its_step_and_keeps_no_lease() {
         let (sock, seen) = fake_comp("late", "ok");
         let shared = acting(&sock);
@@ -14191,6 +14227,20 @@ sys.stdin.read()
             // what the user decided is not handed back
             let turn = run("said-no", &[plan, plan], vec![failed("refused: the user did not allow it on the HUD. It was not done")]).await;
             assert!(turn.answer.contains("você não autorizou") && !turn.answer.contains("faça você mesmo"), "{}", turn.answer);
+        }
+
+        #[tokio::test]
+        async fn a_refusal_for_the_account_ends_the_request_and_says_when_or_what_to_do() {
+            let refused = |said: &str| format!("{NO_ACCOUNT}{said}");
+            let limit = "You've hit your weekly limit · resets Dec 28, 1am (America/Sao_Paulo)";
+            // while it aims: the model is asked no second time
+            let turn = run("aim-limit", &[CLICK; 3], vec![failed(&refused(limit))]).await;
+            assert_eq!((turn.ok, turn.asked.len()), (false, 1));
+            assert!(turn.answer.starts_with("Não consegui: o limite de uso do Claude acabou; volta em 28/12, à 1h."), "{}", turn.answer);
+            assert!(!turn.answer.contains("Dec") && !turn.answer.contains("resets"), "{}", turn.answer);
+            let turn = run("aim-login", &[CLICK; 3], vec![failed(&refused("Not logged in · Please run /login"))]).await;
+            assert_eq!((turn.ok, turn.asked.len()), (false, 1));
+            assert!(turn.answer.starts_with("Não consegui: o Claude do Dive está sem conta. Para entrar, rode no terminal: "), "{}", turn.answer);
         }
 
         #[tokio::test]
