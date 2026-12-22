@@ -202,8 +202,8 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             def open_page(browser, urls, *flags):
                 nonlocal opened
                 before = len(here.state()["windows"])
-                program = "google-chrome-stable" if browser == "chrome" else browser
-                here.start([program, *flags, *urls], f"{browser}{opened}")
+                program = "google-chrome-stable" if browser in ("chrome", "app") else browser
+                here.start([program, *flags, *([f"--app={u}" for u in urls] if browser == "app" else urls)], f"{browser}{opened}")
                 opened += 1
                 loads = len(web.of("load")) + sum("app.test" in u for u in urls)
                 if not lab.until(lambda: len(here.state()["windows"]) > before, 25) or not lab.until(lambda: len(web.of("load")) >= loads, 20):
@@ -263,6 +263,9 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                 result["stop"] = {k: v for k, v in run.stop.items() if k != "text"}
             result["why"] = case.check(run) or ("" if finished or case.stop else "it never ended the turn")
             result["hud_alive"] = bool(hud) and any(b"lume-dive\0" in p.read_bytes() for p in pathlib.Path("/proc").glob("[0-9]*/cmdline"))
+            # From the call of the first action to the first click or key: what the checks before it take.
+            called, sent = (next((e.get("t_ms") for e in events if e["ev"] == name), None) for name in ("tool.call", "input.sent"))
+            result["check_ms"] = sent - called if called is not None and sent is not None else None
             result["programs"] = here.programs()
             result["clis"], result["outside_box"] = here.outsiders()
             result["reply"] = run.reply[:200]
