@@ -5773,6 +5773,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lume-keyboard-core"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "libcosmic",
+ "lume-emoji",
+ "lume-ui",
+ "unicode-normalization",
+ "zeroize",
+]
+
+[[package]]
 name = "lume-launcher"
 version = "0.1.0"
 dependencies = [

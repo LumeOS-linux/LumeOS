@@ -8,6 +8,7 @@ members = [
     "crates/lume-settings-core",
     "crates/lume-resources",
     "crates/lume-emoji",
+    "crates/lume-keyboard-core",
     "crates/lume-switcher",
     "crates/plume-core",
     "crates/lume-a11y",

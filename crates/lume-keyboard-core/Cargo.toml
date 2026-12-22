@@ -1,0 +1,16 @@
+[package]
+name = "lume-keyboard-core"
+description = "The on-screen keyboard of LumeOS without its window: layouts, state and widget"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libcosmic.workspace = true
+lume-ui.workspace = true
+lume-emoji = { path = "../lume-emoji" }
+unicode-normalization = "0.1"
+zeroize = { version = "1", features = ["std"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
