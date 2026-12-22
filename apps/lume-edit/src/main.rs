@@ -425,7 +425,8 @@ impl App {
             self.closed.retain(|p| p != path);
             self.closed.push(path.to_path_buf());
         }
-        self.docs.remove(index);
+        let gone = self.docs.remove(index);
+        self.unsaved.retain(|unsaved| unsaved.tab != gone.draft_id);
         if self.active > index || self.active >= self.docs.len() {
             self.active = self.active.saturating_sub(1);
         }
@@ -523,6 +524,27 @@ impl App {
             tasks.push(self.finish_close(close::Outcome::Exit));
         }
         Task::batch(tasks)
+    }
+
+    fn banner(&self) -> Banner<'_> {
+        let doc = self.doc();
+        if self.waited && self.leaving {
+            Banner::Leaving
+        } else if self.waited && doc.saving.as_ref().is_some_and(|saving| saving.close) {
+            Banner::Closing
+        } else if doc.save_over {
+            Banner::SaveOver
+        } else if let Some(unsaved) = self.unsaved.last() {
+            Banner::Unsaved(unsaved)
+        } else if !self.unread.is_empty() {
+            Banner::Unread
+        } else if doc.kept.is_some() {
+            Banner::Kept
+        } else if doc.disk_changed {
+            Banner::DiskChanged
+        } else {
+            Banner::None
+        }
     }
 
     /// Whether the window, or a tab, closes once a save is done.
@@ -665,6 +687,18 @@ impl App {
     }
 }
 
+/// The one notice over the text. Those further up cover those below.
+enum Banner<'a> {
+    Leaving,
+    Closing,
+    SaveOver,
+    Unsaved(&'a Unsaved),
+    Unread,
+    Kept,
+    DiskChanged,
+    None,
+}
+
 /// A save that failed: of the tab of this id, to this file.
 struct Unsaved {
     tab: String,
@@ -804,9 +838,10 @@ impl Application for App {
         if app.docs.is_empty() {
             app.docs.push(app.new_doc());
         }
-        std::thread::spawn(cosmic_edit::write::expire);
         let mut tasks = Vec::new();
         tasks.push(app.open_paths(flags.paths));
+        // After those that are opened now were asked for.
+        std::thread::spawn(cosmic_edit::write::expire);
         tasks.push(app.after_switch());
         app.tab_motion.snap(app.active, app.docs.len(), Instant::now());
         (app, Task::batch(tasks))
@@ -891,37 +926,42 @@ impl Application for App {
         if numbers {
             text = text.line_numbers();
         }
-        let banner: Element<'_, Message> = if self.waited && self.leaving {
-            let what = "Still saving. Closing again quits now: what isn’t saved is kept, and is here when you’re back.";
-            chrome::notice(what, vec![("Quit Now", Message::Quit)], &look)
-        } else if self.waited && doc.saving.as_ref().is_some_and(|saving| saving.close) {
-            chrome::notice("Still saving. This tab closes once it’s saved.", Vec::new(), &look)
-        } else if doc.save_over {
-            let buttons = vec![
-                ("Cancel", Message::Watch(watch::Msg::Later)),
-                ("Reload", Message::Watch(watch::Msg::Reload)),
-                ("Save Anyway", Message::Watch(watch::Msg::SaveOver)),
-            ];
-            chrome::notice("The file has changed on disk. Save over it?", buttons, &look)
-        } else if let Some(Unsaved { tab, path, why }) = self.unsaved.last() {
-            let mut buttons = vec![("OK", Message::UnsavedSeen)];
-            if *tab == doc.draft_id {
-                buttons.insert(0, ("Save As…", Message::SaveAsDialog));
+        let banner = self.banner();
+        doc.kept_shown(matches!(banner, Banner::Kept), now);
+        let banner: Element<'_, Message> = match banner {
+            Banner::Leaving => {
+                let what = "Still saving. Closing again quits now: what isn’t saved is kept, and is here when you’re back.";
+                chrome::notice(what, vec![("Quit Now", Message::Quit)], &look)
             }
-            chrome::notice(unsaved_notice(path, why), buttons, &look)
-        } else if !self.unread.is_empty() {
-            chrome::notice(unread_notice(&self.unread), vec![("OK", Message::UnreadSeen)], &look)
-        } else if doc.kept.is_some() {
-            let buttons = vec![("Discard Copy", Message::DiscardKept), ("Open Copy", Message::OpenKept)];
-            chrome::notice("Saving this file was cut short once. A copy of what it had was kept.", buttons, &look)
-        } else if doc.disk_changed {
-            let buttons = vec![
-                ("Reload", Message::Watch(watch::Msg::Reload)),
-                ("Ignore", Message::Watch(watch::Msg::Ignore)),
-            ];
-            chrome::notice("The file has changed on disk.", buttons, &look)
-        } else {
-            widget::Space::new().into()
+            Banner::Closing => chrome::notice("Still saving. This tab closes once it’s saved.", Vec::new(), &look),
+            Banner::SaveOver => {
+                let buttons = vec![
+                    ("Cancel", Message::Watch(watch::Msg::Later)),
+                    ("Reload", Message::Watch(watch::Msg::Reload)),
+                    ("Save Anyway", Message::Watch(watch::Msg::SaveOver)),
+                ];
+                chrome::notice("The file has changed on disk. Save over it?", buttons, &look)
+            }
+            Banner::Unsaved(Unsaved { tab, path, why }) => {
+                let mut buttons = vec![("OK", Message::UnsavedSeen)];
+                if *tab == doc.draft_id {
+                    buttons.insert(0, ("Save As…", Message::SaveAsDialog));
+                }
+                chrome::notice(unsaved_notice(path, why), buttons, &look)
+            }
+            Banner::Unread => chrome::notice(unread_notice(&self.unread), vec![("OK", Message::UnreadSeen)], &look),
+            Banner::Kept => {
+                let buttons = vec![("Discard Copy", Message::DiscardKept), ("Open Copy", Message::OpenKept)];
+                chrome::notice("Saving this file was cut short once. A copy of what it had was kept.", buttons, &look)
+            }
+            Banner::DiskChanged => {
+                let buttons = vec![
+                    ("Reload", Message::Watch(watch::Msg::Reload)),
+                    ("Ignore", Message::Watch(watch::Msg::Ignore)),
+                ];
+                chrome::notice("The file has changed on disk.", buttons, &look)
+            }
+            Banner::None => widget::Space::new().into(),
         };
         let has_selection = doc.tab.editor.lock().unwrap().selection() != Selection::None;
         // On the popups' material the right-click menu is the app's own
@@ -1392,6 +1432,78 @@ impl App {
 mod tests {
     use super::*;
     use std::io::ErrorKind;
+
+    /// An app with a tab of `path`, for which a cut save left `copy`.
+    fn app_with_a_copy(tag: &str) -> (App, PathBuf, PathBuf) {
+        let name = format!("{tag}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(format!("lume-edit-app-{name}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = std::fs::canonicalize(&dir).unwrap().join("note.txt");
+        std::fs::write(&path, "half\n").unwrap();
+        let copies = dirs::state_dir().unwrap().join("lume-edit/kept");
+        std::fs::create_dir_all(&copies).unwrap();
+        let copy = copies.join(name);
+        std::fs::write(&copy, "half\nand the rest\n").unwrap();
+        std::fs::write(copy.with_extension("path"), path.to_str().unwrap()).unwrap();
+        cosmic_edit::init();
+        let (mut app, _) = App::init(Core::default(), Flags { paths: Vec::new() });
+        app.docs = vec![app.new_doc()];
+        app.active = 0;
+        let _ = app.open_one(path.clone());
+        assert_eq!((app.docs.len(), app.doc().kept.as_ref()), (1, Some(&copy)));
+        (app, path, copy)
+    }
+
+    /// Draws the window, and again `later`; then saves the tab.
+    fn look_and_save(app: &mut App, later: Duration) {
+        drop(app.view());
+        std::thread::sleep(later);
+        drop(app.view());
+        app.doc_mut().save().unwrap();
+    }
+
+    #[test]
+    fn a_copy_nobody_was_told_of_stays_when_the_file_is_saved() {
+        const LOOKED: Duration = Duration::from_millis(1100);
+        // Covered by the notice of a file that was not opened.
+        let (mut app, _, copy) = app_with_a_copy("unread");
+        app.unread.push((PathBuf::from("/a.png"), ErrorKind::InvalidData));
+        look_and_save(&mut app, LOOKED);
+        assert!(copy.exists());
+        // It is told of now.
+        app.unread.clear();
+        assert!(matches!(app.banner(), Banner::Kept));
+        look_and_save(&mut app, LOOKED);
+        assert!(!copy.exists() && app.doc().kept.is_none());
+
+        // By that of another tab.
+        let (mut app, path, copy) = app_with_a_copy("unsaved");
+        let why = Arc::new(std::io::Error::from(ErrorKind::StorageFull));
+        app.unsaved.push(Unsaved { tab: "other".into(), path: path.with_file_name("other"), why });
+        look_and_save(&mut app, LOOKED);
+        assert!(copy.exists());
+
+        // And only for an instant.
+        app.unsaved.clear();
+        look_and_save(&mut app, Duration::ZERO);
+        assert!(copy.exists());
+        cosmic_edit::write::discard(&copy);
+    }
+
+    #[test]
+    fn closing_a_tab_takes_its_error_away_and_no_other() {
+        cosmic_edit::init();
+        let (mut app, _) = App::init(Core::default(), Flags { paths: Vec::new() });
+        app.docs = vec![app.new_doc(), app.new_doc(), app.new_doc()];
+        app.active = 0;
+        for index in [0, 1] {
+            let why = Arc::new(std::io::Error::from(ErrorKind::StorageFull));
+            app.unsaved.push(Unsaved { tab: app.docs[index].draft_id.clone(), path: "/a".into(), why });
+        }
+        let stays = app.docs[0].draft_id.clone();
+        let _ = app.force_close_tab(1);
+        assert_eq!(app.unsaved.iter().map(|unsaved| &unsaved.tab).collect::<Vec<_>>(), [&stays]);
+    }
 
     #[test]
     fn the_notice_names_the_files_and_says_why() {

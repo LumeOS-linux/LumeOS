@@ -27,7 +27,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -443,10 +446,12 @@ fn keep_copy(path: &Path, old: &[u8]) -> io::Result<Copy> {
 /// that says the same as the file is of no use, and is taken away.
 pub fn kept(path: &Path) -> Option<PathBuf> {
     let path = target(path).ok()?;
+    let _one = COPIES.lock().unwrap_or_else(|e| e.into_inner());
     let mut copies = left_of(&path);
     let has = fs::read(&path).ok();
     while let Some(copy) = copies.pop() {
         if fs::read(&copy).ok() != has {
+            let _ = fs::remove_file(count_of(&copy));
             return Some(copy);
         }
         discard(&copy);
@@ -475,40 +480,58 @@ fn left(copy: &Path) -> bool {
     File::open(copy).is_ok_and(|file| flock(&file, FlockOperation::NonBlockingLockShared).is_ok())
 }
 
-/// `path` is whole again, as who edits it wants it: its copies go.
-pub fn settled(path: &Path) {
-    for copy in target(path).map(|path| left_of(&path)).unwrap_or_default() {
-        discard(&copy);
+/// On how many days of use a copy may be found by [`expire`] and by nobody else.
+const COPY_LASTS: u32 = 30;
+
+/// Between the two that take copies away and the one that finds them.
+static COPIES: Mutex<()> = Mutex::new(());
+
+/// Takes away the copies nobody came back for. To be called once the files that
+/// are opened at first were: [`kept`] starts the count of theirs over.
+/// Days are counted, one at each call at most, and never told from the age of a
+/// file: a clock that was wrong when it was made is worth one day.
+pub fn expire() {
+    let today = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs() / (24 * 60 * 60));
+    expire_on(today);
+}
+
+fn expire_on(today: u64) {
+    let _one = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    let there = fs::read_dir(copies()).into_iter().flatten().flatten().map(|entry| entry.path());
+    // What is left of a copy without the text has nothing to lose.
+    for path in there {
+        let copy = path.with_extension("");
+        if path != copy {
+            if !copy.exists() {
+                let _ = fs::remove_file(path);
+            }
+        } else if left(&copy) {
+            let (last, days) = days_of(&copy).unwrap_or_default();
+            if days >= COPY_LASTS && last != today {
+                discard(&copy);
+            } else if last != today || days == 0 {
+                let _ = fs::write(count_of(&copy), format!("{today} {}", days + 1));
+            }
+        }
     }
 }
 
-/// How long a copy waits for its file to be opened again.
-const COPY_LASTS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// The last day it was found on, and how many there were.
+fn days_of(copy: &Path) -> Option<(u64, u32)> {
+    let count = fs::read_to_string(count_of(copy)).ok()?;
+    let (last, days) = count.split_once(' ')?;
+    Some((last.parse().ok()?, days.parse().ok()?))
+}
 
-/// Takes away the copies nobody came back for.
-pub fn expire() {
-    for entry in fs::read_dir(copies()).into_iter().flatten().flatten() {
-        let path = entry.path();
-        let old = |path: &Path| {
-            let age = fs::metadata(path).ok().and_then(|m| m.modified().ok()?.elapsed().ok());
-            age.is_some_and(|age| age >= COPY_LASTS)
-        };
-        // What says whose it is goes with the copy, or by itself without one.
-        let copy = path.with_extension("");
-        if path == copy {
-            if old(&path) && left(&path) {
-                discard(&path);
-            }
-        } else if old(&path) && !copy.exists() {
-            let _ = fs::remove_file(path);
-        }
-    }
+fn count_of(copy: &Path) -> PathBuf {
+    copy.with_extension("days")
 }
 
 /// Takes a copy away.
 pub fn discard(copy: &Path) {
     let _ = fs::remove_file(copy);
     let _ = fs::remove_file(path_of(copy));
+    let _ = fs::remove_file(count_of(copy));
 }
 
 /// Whether `path` may be written as root: a file of one name, or none, in
@@ -872,8 +895,12 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The copies of all tests are in one folder, and time flies in one of them.
+    static CRASHED: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_copy_left_by_a_crash_is_found_until_taken_away() {
+        let _one = CRASHED.lock().unwrap_or_else(|e| e.into_inner());
         let dir = folder("kept");
         let (path, link) = (dir.join("a"), dir.join("link"));
         fs::write(&path, "half").unwrap();
@@ -900,36 +927,36 @@ mod tests {
     }
 
     #[test]
-    fn copies_go_once_the_file_is_saved_or_a_month_passed() {
+    fn a_copy_nobody_came_back_for_goes_after_thirty_days_of_use() {
+        let _one = CRASHED.lock().unwrap_or_else(|e| e.into_inner());
         let dir = folder("expire");
-        let (path, other) = (dir.join("a"), dir.join("b"));
-        // As if killed, so many days ago.
-        let killed = |path: &Path, days: u64| {
-            let copy = keep_copy(path, b"had").unwrap();
-            let day = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60 + 60);
+        // As if killed, with a clock that was in 1970 then.
+        let killed = |name: &str| {
+            let copy = keep_copy(&dir.join(name), b"had").unwrap();
             for path in [&copy.copy, &copy.of] {
-                File::open(path).unwrap().set_modified(day).unwrap();
+                File::open(path).unwrap().set_modified(UNIX_EPOCH).unwrap();
             }
             flock(&copy._lock, FlockOperation::Unlock).unwrap();
             let name = copy.copy.clone();
             std::mem::forget(copy);
             name
         };
-        let writing = keep_copy(&path, b"had").unwrap();
-        File::open(&writing.copy).unwrap().set_modified(UNIX_EPOCH).unwrap();
-        let (new, old, alone) = (killed(&path, 29), killed(&path, 30), killed(&path, 30));
+        let there = |copy: &Path| (copy.exists(), path_of(copy).exists(), count_of(copy).exists());
+        let writing = keep_copy(&dir.join("writing"), b"had").unwrap();
+        let (left, opened, alone) = (killed("left"), killed("opened"), killed("alone"));
         fs::remove_file(&alone).unwrap();
-        expire();
-        let there = |copy: &Path| (copy.exists(), path_of(copy).exists());
-        assert_eq!((there(&new), there(&old), there(&alone)), ((true, true), (false, false), (false, false)));
-        assert_eq!(there(&writing.copy), (true, true));
-
-        // Saved: all of that file's, and of no other.
-        let (first, theirs) = (killed(&path, 1), killed(&other, 1));
-        settled(&path);
-        assert_eq!((there(&new), there(&first), there(&theirs)), ((false, false), (false, false), (true, true)));
-        assert_eq!(there(&writing.copy), (true, true));
-        settled(&other);
+        // However often on a day, and whatever day the clock says it is.
+        for day in [9, 9, 9, 99_999, 3].into_iter().chain(100..127) {
+            assert_eq!(there(&left).0, true, "{day}");
+            expire_on(day);
+        }
+        assert_eq!((there(&left), there(&alone)), ((true, true, true), (false, false, false)));
+        // Its file is opened, however late: it is offered, and counted anew.
+        assert_eq!(kept(&dir.join("opened")), Some(opened.clone()));
+        expire_on(127);
+        assert_eq!((there(&left), there(&opened)), ((false, false, false), (true, true, true)));
+        assert_eq!(there(&writing.copy), (true, true, false));
+        discard(&opened);
         fs::remove_dir_all(dir).unwrap();
     }
 

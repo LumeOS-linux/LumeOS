@@ -245,7 +245,12 @@ impl State {
 /// Records `path` in `~/.local/share/recently-used.xbel` off the UI thread.
 pub fn record(path: PathBuf) -> Task<crate::Message> {
     cosmic::iced::Task::future(async move {
-        let _ = tokio::task::spawn_blocking(move || record_blocking(&path)).await;
+        // The disk of the file is asked first, by who holds nothing up; the list
+        // is written over where it is, which quitting is to wait for.
+        let of = path.clone();
+        if crate::disk::away(move || of.metadata().is_ok_and(|of| of.is_file())).await == Some(true) {
+            let _ = tokio::task::spawn_blocking(move || record_blocking(&path)).await;
+        }
     })
     .discard()
 }
@@ -261,7 +266,7 @@ fn shared_with_glib() -> bool {
 }
 
 fn record_blocking(path: &PathBuf) {
-    if !path.is_file() || !shared_with_glib() {
+    if !shared_with_glib() {
         return;
     }
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
