@@ -1,21 +1,1317 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! What may be done in the programs of LumeOS, which say nothing of themselves to accessibility.
+//! What the Dive does by itself in Files, the editor, Settings and the window that opens and saves
+//! files, and what it asks the user first.
+//!
+//! These apps are built without accessibility, so nobody here knows what is under a click: only the
+//! title of the window and what the Dive itself is about to type. They can start programs and write
+//! files that start by themselves, which the Dive never does unasked. So the rules go by the kind of
+//! input: what only looks or moves goes out, what may run or write something out of sight is asked.
+//!
+//! The names of files that start by themselves are the ones known here. The list is not complete.
 
-use lume_wm::{DiveInputOp, WmWindow};
+use lume_dive_core::keys;
+use lume_dive_core::question::{Does, InApp, TEXT_MAX};
+use lume_wm::{DiveInputOp, DiveMouseButton, WmWindow};
 
-use crate::risk::Verdict;
+use crate::confirm::Asks;
+use crate::risk::{Kind, Verdict};
 
-/// Whether `ops` may go to `front`, when that is one of them: `None` leaves it to the rule for all
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum App {
+    Files,
+    /// The window of Files that opens and saves files for other apps.
+    Chooser,
+    Editor,
+    Settings,
+    Calculator,
+    Player,
+    Viewer,
+}
+
+impl App {
+    fn of(front: &WmWindow) -> Option<Self> {
+        Some(match crate::daemon::app_of_lumeos(front)? {
+            // Its name is what it says of itself, and only makes it stricter.
+            "lume-files" if low(&front.app_id).contains("chooser") => Self::Chooser,
+            "lume-files" => Self::Files,
+            "lume-edit" => Self::Editor,
+            "lume-settings" => Self::Settings,
+            "lume-calc" => Self::Calculator,
+            "lume-player" => Self::Player,
+            _ => Self::Viewer,
+        })
+    }
+}
+
+/// Whether `ops` may go to `front`, when that is an app of LumeOS: `None` leaves it to the rule for all
 /// programs. `asked` is the request in the words of the user, and `said` what the model calls the target.
 ///
 /// It comes after what holds for every window (the Dive is on, no stop, no terminal, not a blocked one)
 /// and before accessibility is asked for anything.
-pub fn verdict(_front: &WmWindow, _ops: &[DiveInputOp], _asked: &str, _said: &str) -> Option<Verdict> {
-    None
+pub(crate) fn verdict(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &str, before: &Typed) -> Option<Verdict> {
+    match judge(App::of(front)?, &front.title, asked, said, &before.of(front), ops) {
+        Say::Go => Some(Verdict::Free),
+        Say::Ask(asks) if asks.does == Does::InApp(InApp::Trash) => Some(Verdict::Ask(Kind::Erase)),
+        Say::Ask(asks) if asks.does == Does::Close => Some(Verdict::Ask(Kind::Close)),
+        Say::Ask(_) => Some(Verdict::Ask(Kind::Other)),
+        Say::Never(why) => Some(Verdict::Never(why)),
+        Say::Other => None,
+    }
 }
 
-/// Whether `front` is one of the programs with a rule here, by its process and the file it runs. They alone get clicks and
-/// keys that act without describing their screen, and [`verdict`] judges each.
-pub(crate) fn is_one(_front: &WmWindow) -> bool {
-    false
+fn ask(does: Does, what: &str) -> Say {
+    Say::Ask(Asks { does, what: what.into(), keys: None, text: None })
+}
+
+fn ask_to_write(text: &str, what: &str) -> Say {
+    Say::Ask(Asks { does: Does::InApp(InApp::Write), what: what.into(), keys: None, text: Some(text.into()) })
+}
+
+fn ask_to_press(keys: String, what: &str) -> Say {
+    Say::Ask(Asks { does: Does::Press, what: what.into(), keys: Some(keys), text: None })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Say {
+    Go,
+    /// The user says yes first, to exactly this.
+    Ask(Asks),
+    Never(&'static str),
+    /// No rule of this module: the ones for every app decide. So for each plain click: it may be on a
+    /// button that erases, and what the model says of its target is for them to weigh.
+    Other,
+}
+
+/// What the user reads when they want a picture of the viewer as the wallpaper.
+pub(crate) const WALLPAPER: &str = "Abra o menu ⋯ e clique em Set as Wallpaper.";
+pub(crate) const NO_MENU: &str = "refused: the Dive uses no menu and presses no focused button in the viewer. To erase the picture that the user asked about, press Delete, by itself";
+pub(crate) const TRASH_ALONE: &str = "refused: what erases the picture goes alone, so that it is the picture whose name is known. Nothing of this batch was sent; send this step by itself";
+pub(crate) const OWN_LOCK: &str = "refused: the Dive does not change its own settings or what keeps it off. The user does that";
+
+/// A yes to "the selected item" could open another one: the selection may change and nobody sees it.
+pub(crate) const NAME_IT: &str = "Não consigo ver qual item está selecionado no Files. Diga o nome que eu abro.";
+/// Enter confirms a name here, and this one is not the user's, or runs by itself.
+pub(crate) const NOT_THE_NAME: &str = "refused: Enter would give a name here, and only one that the user said, and that starts nothing by itself. Ask the user for the name";
+/// A line break in the editor, where nobody can see which field has the keyboard.
+pub(crate) const LINES: &str = "refused: the editor of LumeOS does not say where the cursor is, so a text of several lines is not typed there, and nothing was typed. \
+     Do not put it all in one line: tell the user that it could not be written";
+/// The button of the editor that throws a text away.
+pub(crate) const LOSES: &str = "refused: that button of the editor throws away what is not saved, and the user did not say so in this request. They press it";
+/// The most that a question shows. A longer text is refused and never cut: the end says what it does.
+const MOST_SHOWN: usize = TEXT_MAX;
+pub(crate) const TOO_LONG: &str = "refused: a text of more than 140 characters does not fit in the question that writing in Settings needs. The user writes it";
+
+/// The files that say whether the Dive is on and what it may do, by name: each is refused by any path.
+const OWN_FILES: [&str; 2] = ["dive.json", "90-desligado.conf"];
+/// The key of the API and the file it is written to first: only the daemon reads it, from the disk.
+pub(crate) const OWN_KEY: &str = "dive-gemini.key";
+/// The folders that hold the second one. The one of `dive.json` is for `hands_off`.
+const OWN_FOLDERS: [&str; 2] = ["lume-dived.service.d", "lume-dive.service.d"];
+
+/// Files that only hold what a person writes. Settings (`json`, `conf`, `toml`) and scripts are not here.
+const DOCUMENTS: [&str; 24] = [
+    "txt", "text", "md", "markdown", "rst", "adoc", "org", "csv", "tsv", "tex", "bib", "log", "srt", "vtt", "html", "htm", "css", "svg",
+    "xml", "rs", "c", "h", "cpp", "java",
+];
+
+/// What the user is asked when [`verdict`] says so.
+pub(crate) fn question(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &str, before: &Typed) -> Option<Asks> {
+    match judge(App::of(front)?, &front.title, asked, said, &before.of(front), ops) {
+        Say::Ask(asks) => Some(asks),
+        _ => None,
+    }
+}
+
+/// The shortcuts that a model may press in these apps, when their file is the one that runs: they show no
+/// field, no menu and no button to do it another way. What each does is still judged by [`verdict`].
+pub(crate) fn knows_shortcut(front: &WmWindow, keys: &[String]) -> bool {
+    let Some(combo) = Combo::of(&DiveInputOp::KeyCombo { keys: keys.to_vec() }) else { return false };
+    match App::of(front) {
+        Some(App::Editor) => combo.goes_in_text() || combo.ctrl("a") || combo.ctrl("s"),
+        Some(App::Files) => combo.makes_a_folder() || combo.looks_in_files() || combo.takes_files() || combo.ctrl("w"),
+        Some(App::Player) => combo.alt_return() || combo.ctrl("o"),
+        Some(App::Calculator) => combo.ctrl("c") || combo.ctrl("v") || combo.undoes(),
+        Some(App::Viewer) => combo.looks_at_a_picture(),
+        _ => false,
+    }
+}
+
+/// Whether `front` is an app of LumeOS that the Dive may click and type in although it describes nothing of itself.
+/// Never the viewer: a click there may be on what erases the picture.
+pub(crate) fn is_one(front: &WmWindow) -> bool {
+    App::of(front).is_some_and(|app| app != App::Viewer)
+}
+
+/// Whether `front` is the editor, whose title says which file gets the text.
+pub(crate) fn is_editor(front: &WmWindow) -> bool {
+    App::of(front) == Some(App::Editor)
+}
+
+/// What the Dive wrote in a window since the last thing that begins another text, so that a name given in
+/// pieces is still one name.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct Typed {
+    window: String,
+    text: String,
+    /// The cursor went somewhere else in between: nobody knows any more what the field says.
+    moved: bool,
+    /// The field of a name is open in Files.
+    naming: Option<Naming>,
+    /// The task that sent a picture to the trash already. The viewer shows the next one then.
+    trashed: Option<u64>,
+    /// The title of the editor when something may have opened its question about a text that is not saved.
+    leaves: Option<String>,
+    /// The title in front when the user asked.
+    asked_with: String,
+    /// When the last input went out, to any window.
+    last: Option<std::time::Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Naming {
+    /// The task that opened it.
+    task: u64,
+    /// For a new folder, and not for what was selected.
+    new: bool,
+    has_name: bool,
+}
+
+/// The words are the user's.
+impl std::fmt::Debug for Typed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Typed({}, moved: {})", self.text.len(), self.moved)
+    }
+}
+
+impl Typed {
+    fn of(&self, front: &WmWindow) -> Self {
+        if self.window == front.id { self.clone() } else { Self { trashed: self.trashed, asked_with: self.asked_with.clone(), last: self.last, ..Self::default() } }
+    }
+
+    pub(crate) fn asked_with(mut self, title: &str) -> Self {
+        self.asked_with = title.trim().into();
+        self
+    }
+
+    /// How long ago the Dive sent something.
+    pub(crate) fn since(&self) -> Option<std::time::Duration> {
+        self.last.map(|at| at.elapsed())
+    }
+
+    /// Another window is in front: what a key does there is about something else.
+    pub(crate) fn window_changed(&mut self) {
+        self.naming = None;
+    }
+
+    /// The name that the next Enter would give to a new folder.
+    pub(crate) fn new_folder(&self) -> Option<&str> {
+        self.naming.filter(|n| n.new && n.has_name).map(|_| self.text.as_str())
+    }
+
+    /// Files still makes the folder, and what is typed before the field is there would search instead.
+    pub(crate) fn waits_for_a_name(&self) -> bool {
+        self.naming.is_some_and(|n| n.new && !n.has_name)
+    }
+
+    /// What it still says for `task`: a stop, the user's hand on the mouse and a new request all make another.
+    pub(crate) fn during(mut self, task: u64) -> Self {
+        self.naming = self.naming.filter(|n| n.task == task);
+        self.trashed = self.trashed.filter(|of| *of == task);
+        self
+    }
+
+    /// With what `ops` wrote in `front`, for `task`.
+    pub(crate) fn and(&self, front: &WmWindow, ops: &[DiveInputOp], task: u64) -> Self {
+        // More than any name, and it holds nothing else for long.
+        const MOST: usize = 4096;
+        let mut now = Self { window: front.id.clone(), ..self.of(front) };
+        now.last = Some(std::time::Instant::now());
+        if erases_a_picture(front, ops) {
+            now.trashed = Some(task);
+        }
+        if is_editor(front) {
+            now.leaves = leaves_with(front, ops, now.leaves);
+        }
+        // Ctrl+Shift+N or F2, a text, and nothing else: whatever comes after that, or in between, ends it.
+        let begins = |fits: fn(&Combo) -> bool| matches!(ops, [DiveInputOp::KeyCombo { .. }]) && Combo::of(&ops[0]).is_some_and(|c| fits(&c));
+        now.naming = match (ops, now.naming) {
+            _ if begins(Combo::makes_a_folder) => Some(Naming { task, new: true, has_name: false }),
+            _ if begins(Combo::renames) => Some(Naming { task, new: false, has_name: false }),
+            ([DiveInputOp::TypeText { .. }], Some(open)) if open.task == task && !open.has_name => Some(Naming { has_name: true, ..open }),
+            _ => None,
+        };
+        if now.naming.is_some_and(|n| !n.has_name) {
+            (now.text, now.moved) = Default::default();
+        }
+        for op in ops {
+            let combo = Combo::of(op);
+            match op {
+                DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. } => {}
+                _ if goes_up(op) => {}
+                DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => (now.text, now.moved) = Default::default(),
+                DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => match combo {
+                    Some(c) if c.plain() && matches!(c.key, "Return" | "KP_Enter" | "Escape" | "F2") => (now.text, now.moved) = Default::default(),
+                    Some(c) if c.plain() && c.key == "BackSpace" => drop(now.text.pop()),
+                    _ => match typed(std::slice::from_ref(op)) {
+                        Some(key) if !key.is_empty() => now.text.push_str(&key),
+                        _ => now.moved |= !now.text.is_empty(),
+                    },
+                },
+                DiveInputOp::TypeText { text } => now.text.push_str(text),
+            }
+        }
+        if now.text.len() > MOST {
+            (now.text, now.moved) = (String::new(), true);
+        }
+        now
+    }
+}
+
+/// `title` is the one the window has now, `asked` what the user wrote or said, never a text of a page
+/// or of the model. `said` is what the model calls the target of a click, and
+/// `before` what the Dive wrote there until now.
+pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, before: &Typed, ops: &[DiveInputOp]) -> Say {
+    if ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. })) {
+        return Say::Go;
+    }
+    let title = title.trim();
+    let name = if app == App::Editor { title.trim_start_matches('\u{2022}').trim() } else { title };
+    let Some(typed) = typed(ops) else { return ask_to_press("uma tecla que não reconheço".into(), if name.is_empty() { "este app" } else { name }) };
+    // A name may come in pieces, some of them long ago.
+    let whole = format!("{}{typed}", before.text);
+    // In the editor a text is only a text: it may speak of the file.
+    let named = app != App::Editor && [&typed, &whole].into_iter().any(|text| is_own(text) || text.split_whitespace().any(is_own));
+    if named || is_own(name) || OWN_FOLDERS.contains(&low(name).as_str()) {
+        return Say::Never(OWN_LOCK);
+    }
+    if app == App::Settings && typed.chars().count() > MOST_SHOWN {
+        return Say::Never(TOO_LONG);
+    }
+    if app == App::Editor && writes_elsewhere(ops) {
+        return Say::Other;
+    }
+    if app == App::Viewer && ops.iter().any(trashes) && ops.iter().filter(|op| !does_nothing(op)).count() != 1 {
+        return Say::Never(TRASH_ALONE);
+    }
+    let enter = matches!(ops, [DiveInputOp::KeyCombo { .. }]) && Combo::of(&ops[0]).is_some_and(|c| c.plain() && !c.shift && c.key == "Return");
+    if app == App::Files && gives_a_name(ops, asked) {
+        return Say::Go;
+    }
+    if app == App::Files && names_something(ops) {
+        return Say::Never(NOT_THE_NAME);
+    }
+    if let Some(open) = before.naming.filter(|_| app == App::Files && enter) {
+        let fits = open.has_name && is_common_name(&before.text, asked) && (open.new || asks_to_rename(asked));
+        return if fits { Say::Go } else { Say::Never(NOT_THE_NAME) };
+    }
+    let all = ops.iter().map(|op| match app {
+        App::Settings => settings(op, &typed),
+        App::Editor => editor(op, title, asked, said, before),
+        App::Calculator => calculator(op),
+        App::Player => player(op),
+        App::Viewer => viewer(op, name, asked, said, before),
+        App::Files => files(op, name, asked, said),
+        App::Chooser => chooser(op, name, &typed),
+    });
+    // The first question stands for the batch: a yes is for all of it.
+    let found = all.reduce(|a, b| match (a, b) {
+        (Say::Never(why), _) | (_, Say::Never(why)) => Say::Never(why),
+        (Say::Ask(what), _) | (_, Say::Ask(what)) => Say::Ask(what),
+        (Say::Other, _) | (_, Say::Other) => Say::Other,
+        (Say::Go, Say::Go) => Say::Go,
+    });
+    // All that was written counts, and not each piece. A yes to it is no yes to a key that opens something.
+    let names_a_program = !typed.is_empty() && (before.moved && !before.text.is_empty() || starts_by_itself(&whole));
+    match found {
+        Some(Say::Never(why)) => Say::Never(why),
+        _ if matches!(app, App::Files | App::Chooser) && names_a_program => ask_to_write(&shown(&whole), if app == App::Files { "Files" } else { name }),
+        found => found.unwrap_or(Say::Go),
+    }
+}
+
+/// A combination by the names of `keys.rs`: what is held, in a fixed order, and the key.
+#[derive(Debug, PartialEq, Eq)]
+struct Combo {
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    superkey: bool,
+    /// Empty when only the held ones are there.
+    key: &'static str,
+}
+
+impl Combo {
+    /// `None` for a key nobody listed, or two keys that are not held.
+    fn of(op: &DiveInputOp) -> Option<Self> {
+        let names = match op {
+            DiveInputOp::KeyCombo { keys } => keys::combo(keys)?,
+            DiveInputOp::KeySym { keysym, .. } => keys::combo(std::slice::from_ref(keysym))?,
+            _ => return None,
+        };
+        let mut combo = Self { ctrl: false, alt: false, shift: false, superkey: false, key: "" };
+        for name in names {
+            match name {
+                _ if keys::is_ctrl(name) => combo.ctrl = true,
+                _ if keys::is_alt(name) => combo.alt = true,
+                _ if keys::is_shift(name) => combo.shift = true,
+                _ if keys::is_super(name) => combo.superkey = true,
+                _ if combo.key.is_empty() => combo.key = name,
+                _ => return None,
+            }
+        }
+        Some(combo)
+    }
+
+    fn plain(&self) -> bool {
+        !self.ctrl && !self.alt && !self.superkey
+    }
+
+    /// Ctrl and `key`, with nothing else held.
+    fn ctrl(&self, key: &str) -> bool {
+        self.ctrl && !self.alt && !self.shift && !self.superkey && self.key == key
+    }
+
+    /// To another word, or to an end of the text, with shift also selecting. Not Ctrl+Page_Down, which goes
+    /// to another file.
+    fn goes_in_text(&self) -> bool {
+        self.ctrl && !self.alt && !self.superkey && matches!(self.key, "Home" | "End" | "Left" | "Right" | "Up" | "Down")
+    }
+
+    fn makes_a_folder(&self) -> bool {
+        self.ctrl && self.shift && !self.alt && !self.superkey && self.key == "n"
+    }
+
+    fn renames(&self) -> bool {
+        self.plain() && !self.shift && self.key == "F2"
+    }
+
+    fn alt_return(&self) -> bool {
+        self.alt && !self.ctrl && !self.shift && !self.superkey && self.key == "Return"
+    }
+
+    /// Undo and redo.
+    fn undoes(&self) -> bool {
+        self.ctrl && !self.alt && !self.superkey && (self.key == "z" || !self.shift && self.key == "y")
+    }
+
+    /// In Files: up, back and forward, reload, tabs, find, copy, the list and the grid, the size of the icons,
+    /// undo, the properties. All of it only looks, or can be taken back.
+    fn looks_in_files(&self) -> bool {
+        const WITH_CTRL: [&str; 17] = ["a", "c", "f", "h", "d", "t", "n", "l", "r", "1", "2", "0", "plus", "equal", "minus", "Tab", "Page_Down"];
+        self.moves()
+            || self.plain() && matches!(self.key, "BackSpace" | "F2" | "F5" | "")
+            || self.alt && !self.ctrl && !self.superkey && matches!(self.key, "Up" | "Left" | "Right" | "Home")
+            || self.alt_return()
+            || self.undoes()
+            || WITH_CTRL.iter().any(|key| self.ctrl(key))
+            || self.ctrl && self.shift && !self.alt && !self.superkey && matches!(self.key, "Tab" | "plus" | "equal")
+            || self.ctrl("Page_Up")
+    }
+
+    /// A cut or a paste, also the one that moves.
+    fn takes_files(&self) -> bool {
+        self.ctrl && !self.superkey && matches!(self.key, "v" | "x")
+    }
+
+    /// In the viewer: another picture, zoom, turning, full screen, the properties, and the copy of a picture.
+    fn looks_at_a_picture(&self) -> bool {
+        match (self.ctrl, self.alt, self.superkey) {
+            (false, false, false) => self.moves() || matches!(self.key, "plus" | "minus" | "equal" | "0" | "1" | "2" | "f" | "F9" | "F11" | "space"),
+            (true, false, false) => matches!(self.key, "plus" | "minus" | "equal" | "0" | "r") || self.ctrl("c"),
+            (false, true, false) => self.alt_return(),
+            _ => false,
+        }
+    }
+
+    /// Moves in a window, and writes and starts nothing. With shift it selects.
+    fn moves(&self) -> bool {
+        const MOVES: [&str; 10] = ["Tab", "Up", "Down", "Left", "Right", "Home", "End", "Page_Up", "Page_Down", "Escape"];
+        self.plain() && MOVES.contains(&self.key)
+    }
+}
+
+/// A key goes up. It does nothing by itself, but only one known by name is taken.
+fn goes_up(op: &DiveInputOp) -> bool {
+    matches!(op, DiveInputOp::KeySym { pressed: false, .. })
+}
+
+/// By itself: it moves the pointer or scrolls, or a key goes up.
+fn does_nothing(op: &DiveInputOp) -> bool {
+    goes_up(op) || matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. })
+}
+
+/// All that a batch writes, in one piece: a name cut in two ops, or given key by key, is that name.
+/// `None` when one of the keys is unknown.
+fn typed(ops: &[DiveInputOp]) -> Option<String> {
+    let mut all = String::new();
+    for op in ops {
+        match op {
+            DiveInputOp::TypeText { text } => all.push_str(text),
+            DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => {
+                let combo = Combo::of(op)?;
+                if !goes_up(op) && combo.plain() {
+                    all.push_str(match combo.key {
+                        "period" => ".",
+                        "minus" => "-",
+                        "underscore" => "_",
+                        "slash" => "/",
+                        "space" => " ",
+                        key if key.len() == 1 => key,
+                        _ => "",
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(all)
+}
+
+/// Settings always has the title "Settings", so the page is not known, and one of them keeps commands
+/// for shortcuts. Such a command has to be written, so whatever writes is asked with all of the text.
+fn settings(op: &DiveInputOp, typed: &str) -> Say {
+    match op {
+        DiveInputOp::PointerClick { button: DiveMouseButton::Left, .. } | DiveInputOp::PointerButton { button: DiveMouseButton::Left, .. } => Say::Other,
+        DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => {
+            ask(Does::InApp(InApp::PressUnseen), "um botão das Settings, com o botão direito ou do meio")
+        }
+        DiveInputOp::TypeText { .. } => ask_to_write(&shown(typed), "Settings"),
+        _ if goes_up(op) => Say::Go,
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => match Combo::of(op) {
+            Some(combo) if combo.moves() || combo.plain() && matches!(combo.key, "Return" | "KP_Enter") => Say::Go,
+            _ if !typed.trim().is_empty() => ask_to_write(&shown(typed), "Settings"),
+            combo => ask_to_press(combo.map_or_else(|| "uma tecla".into(), |c| spoken(&c)), "Settings"),
+        },
+        _ => Say::Go,
+    }
+}
+
+/// Something is written or saved after a press or a shortcut in the same batch. That may have brought
+/// another file to the front, and the title was read before it.
+fn writes_elsewhere(ops: &[DiveInputOp]) -> bool {
+    let leaves = |op: &DiveInputOp| match op {
+        DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => true,
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => !goes_up(op) && Combo::of(op).is_none_or(|c| !c.plain() && !c.goes_in_text() && !["a", "c", "v", "z"].iter().any(|k| c.ctrl(k))),
+        _ => false,
+    };
+    ops.iter().position(leaves).is_some_and(|at| ops[at + 1..].iter().any(|op| !does_nothing(op)))
+}
+
+/// It only counts, whatever is typed.
+fn calculator(op: &DiveInputOp) -> Say {
+    match op {
+        DiveInputOp::TypeText { .. } => Say::Go,
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } if goes_up(op) || Combo::of(op).is_some_and(|c| c.plain() && !c.key.starts_with('F') || c.ctrl("c") || c.ctrl("v") || c.undoes()) => Say::Go,
+        _ => Say::Other,
+    }
+}
+
+/// No key of the player writes or erases anything. "q" closes it, which the rules for every app weigh.
+fn player(op: &DiveInputOp) -> Say {
+    match op {
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } if goes_up(op) || Combo::of(op).is_some_and(|c| c.plain() && c.key != "q" || c.alt_return() || c.ctrl("o")) => Say::Go,
+        _ => Say::Other,
+    }
+}
+
+/// Whether this key sends the picture of the viewer to the trash.
+fn trashes(op: &DiveInputOp) -> bool {
+    !goes_up(op) && Combo::of(op).is_some_and(|c| c.plain() && matches!(c.key, "Delete" | "KP_Delete"))
+}
+
+/// Nobody sees whether the menu of the viewer is open, over the picture, with "Set as Wallpaper" right above
+/// "Move to Trash". So the Dive leaves that menu alone, and any other click is asked. A picture is erased by
+/// its key: once for each request, and only the one that was there when the user asked, or that they named.
+fn viewer(op: &DiveInputOp, picture: &str, asked: &str, said: &str, before: &Typed) -> Say {
+    const PICTURE: &str = "foto fotos imagem imagens photo picture image";
+    const PAPER: [&str; 4] = ["wallpaper", "papel de parede", "fundo de tela", "plano de fundo"];
+    const MENU: [&str; 8] = ["menu", "mais", "more", "opcoes", "options", "tres pontos", "\u{22ef}", "..."];
+    let has = |text: &str, words: &[&str]| words.iter().any(|word| text.contains(word));
+    let called = low(said);
+    match op {
+        _ if goes_up(op) => Say::Go,
+        _ if trashes(op) => {
+            let known = !picture.is_empty() && before.asked_with == picture || crate::named::is_named(asked, picture);
+            if known && before.trashed.is_none() && crate::risk::asks_to_erase(asked, PICTURE, picture) { Say::Go } else { ask(Does::InApp(InApp::Trash), picture) }
+        }
+        DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } if has(&called, &PAPER) || has(&called, &MENU) && has(&low(asked), &PAPER) => Say::Never(WALLPAPER),
+        DiveInputOp::PointerClick { button: DiveMouseButton::Left, .. } if !(has(&called, &MENU) || crate::risk::says_erase(said)) => {
+            ask(Does::InApp(InApp::PressInViewer), if said.chars().count() > MOST_SHOWN { "" } else { said.trim() })
+        }
+        // The right button opens that menu too.
+        DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => Say::Never(NO_MENU),
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => match Combo::of(op) {
+            Some(combo) if combo.looks_at_a_picture() => Say::Go,
+            // It presses the button that Tab went to.
+            Some(combo) if combo.plain() && matches!(combo.key, "Return" | "KP_Enter") => Say::Never(NO_MENU),
+            _ => Say::Other,
+        },
+        DiveInputOp::TypeText { text } if text.contains(char::is_control) => Say::Never(NO_MENU),
+        _ => Say::Other,
+    }
+}
+
+/// Whether `ops`, looked at a moment ago, still erases the picture it was let out for: the one the user said
+/// yes to, by the name in the question, or the one they asked about.
+pub(crate) fn is_same_picture(front: &WmWindow, ops: &[DiveInputOp], asked: &str, before: &Typed, agreed: Option<&str>) -> bool {
+    if !erases_a_picture(front, ops) {
+        return true;
+    }
+    agreed.map_or_else(|| verdict(front, ops, asked, "", before) == Some(Verdict::Free), |name| name == front.title.trim())
+}
+
+/// Whether `ops` erases what `front` shows, so that its title has to be the one of now.
+pub(crate) fn erases_a_picture(front: &WmWindow, ops: &[DiveInputOp]) -> bool {
+    ops.iter().any(trashes) && App::of(front) == Some(App::Viewer)
+}
+
+/// The mark of the editor on a text with something that is not saved.
+fn is_unsaved(title: &str) -> bool {
+    title.trim_start().starts_with('\u{2022}')
+}
+
+/// The title of the editor while its question about what is not saved may be open: a press on what nobody sees or
+/// Ctrl+W opens it, and Escape closes it. A text that is written goes in the document, where Enter is a new line.
+fn leaves_with(front: &WmWindow, ops: &[DiveInputOp], was: Option<String>) -> Option<String> {
+    let any = |fits: &dyn Fn(&Combo) -> bool| ops.iter().any(|op| Combo::of(op).is_some_and(|c| fits(&c)));
+    let clicks = ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. }));
+    if is_unsaved(&front.title) && (clicks || any(&|c| c.ctrl("w"))) {
+        Some(front.title.trim().into())
+    } else {
+        let writes = ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { text } if text.contains(char::is_alphanumeric)));
+        was.filter(|_| !writes && !any(&|c| c.plain() && c.key == "Escape"))
+    }
+}
+
+/// Whether the model says that it clicks in the text itself, and not on a button.
+fn is_in_the_text(said: &str) -> bool {
+    let words = low(said);
+    let has = |list: &[&str]| words.split(|c: char| !c.is_alphanumeric()).any(|word| list.contains(&word));
+    has(&["texto", "text", "linha", "line", "documento", "document", "paragrafo", "paragraph", "palavra", "word"])
+        && !has(&["botao", "button", "icone", "icon", "menu", "aba", "tab", "fechar", "close", "x", "ok", "esquerda", "direita", "left", "right"])
+}
+
+/// The editor shows the name of the file and not its folder. It writes only on a save. Closing a tab that is not saved
+/// asks in the same window, where nobody sees the buttons.
+fn editor(op: &DiveInputOp, title: &str, asked: &str, said: &str, before: &Typed) -> Say {
+    let name = title.trim_start_matches('\u{2022}').trim();
+    let unsaved = is_unsaved(title);
+    let leaves = unsaved && before.leaves.as_deref() == Some(title);
+    let save = || {
+        // Without a file it opens the window that saves, which has its own rules.
+        if name.is_empty() || name == "Untitled" || is_document(name) && asks_to_save(asked) {
+            Say::Go
+        } else {
+            ask(Does::InApp(InApp::Save), name)
+        }
+    };
+    match op {
+        DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } if unsaved && crate::risk::lets_go(said) => {
+            let told = crate::risk::lets_go(asked) && crate::risk::is_window_asked_for(asked, "edit", name, true);
+            if told { Say::Go } else { Say::Never(LOSES) }
+        }
+        DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } if unsaved && !is_in_the_text(said) => ask(Does::InApp(InApp::PressInEditor), name),
+        // Tab goes from one button to the next there.
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. }
+            if leaves && !goes_up(op) && Combo::of(op).is_some_and(|c| matches!(c.key, "Return" | "KP_Enter" | "space")) =>
+        {
+            ask(Does::InApp(InApp::PressInEditor), name)
+        }
+        // The button that saves is one of those nobody sees.
+        DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } if !(name.is_empty() || name == "Untitled" || is_document(name)) => {
+            ask(Does::InApp(InApp::PressInEditor), name)
+        }
+        DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => Say::Other,
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } if !goes_up(op) => match Combo::of(op) {
+            Some(combo) if combo.ctrl("s") => save(),
+            // A window opens for these, with its own rules.
+            Some(combo) if combo.ctrl("o") || combo.ctrl && combo.shift && !combo.alt && !combo.superkey && combo.key == "s" => Say::Go,
+            Some(combo) if combo.goes_in_text() || combo.ctrl("v") || combo.ctrl("c") || combo.ctrl("a") || combo.ctrl("z") => Say::Go,
+            Some(combo) if combo.plain() && !combo.key.starts_with('F') => Say::Go,
+            _ => Say::Other,
+        },
+        _ => Say::Go,
+    }
+}
+
+enum Target {
+    /// A folder, a file, a place, or a button that says it only goes or shows. What it says still has to
+    /// pass the rules of every app: "delete the file" is about a file too.
+    Told,
+    /// It opens a file nobody sees, as the "Open" of a menu does.
+    Opens,
+    /// Nobody said what the press does.
+    Untold,
+}
+
+/// What the model says of the target of a click in Files, where nobody else can tell. A model that calls
+/// a button that erases a file is not found out here.
+fn target(asked: &str, said: &str) -> Target {
+    const GOES: [&str; 25] = [
+        "voltar", "volta", "back", "avancar", "forward", "subir", "acima", "up", "pasta pai", "parent folder", "lista", "list", "list view", "grade",
+        "grid", "grid view", "colunas", "columns", "nova pasta", "new folder", "nova aba", "new tab", "buscar", "pesquisar", "search",
+    ];
+    const BUTTONS: [&str; 16] = [
+        "botao", "button", "icone", "icon", "menu", "opcao", "opcoes", "option", "options", "mais", "more", "acao", "acoes", "action", "actions", "ok",
+    ];
+    const THINGS: [&str; 24] = [
+        "pasta", "pastas", "folder", "folders", "arquivo", "arquivos", "file", "files", "item", "itens", "items", "aba", "tab", "barra lateral", "sidebar",
+        "area vazia", "espaco vazio", "empty area", "empty space", "campo", "field", "linha", "row", "documento",
+    ];
+    let words: Vec<String> = low(said).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    let words = format!(" {} ", words.join(" "));
+    let has = |list: &[&str]| list.iter().any(|known| words.contains(&format!(" {known} ")));
+    const OPENS: [&str; 16] = [
+        "abrir", "abre", "abra", "open", "opens", "executar", "executa", "execute", "rodar", "roda", "run", "launch", "iniciar", "start", "quick look",
+        "visualizacao rapida",
+    ];
+    // A folder may open unseen: it runs nothing.
+    if has(&OPENS) && !has(&["pasta", "pastas", "folder", "folders", "aba", "tab", "janela", "window"]) {
+        return Target::Opens;
+    }
+    // The whole of it, apart from "the button": "back" goes back, "back up and delete" does not.
+    let bare = words.replace(" botao ", " ").replace(" button ", " ").replace(" de ", " ");
+    if GOES.contains(&bare.trim()) {
+        Target::Told
+    } else if words.trim().is_empty() || has(&BUTTONS) {
+        Target::Untold
+    } else if has(&THINGS) || crate::named::is_named(asked, said) || crate::named::has_known_end(said) {
+        Target::Told
+    } else {
+        Target::Untold
+    }
+}
+
+/// F2 or a new folder, a common name the user wrote, and Enter, all in one batch: nothing comes in
+/// between. With nothing selected F2 does nothing and the name is searched for instead, so Enter could
+/// open an item that already has this very name.
+fn gives_a_name(ops: &[DiveInputOp], asked: &str) -> bool {
+    let [first, DiveInputOp::TypeText { text }, _] = ops else { return false };
+    let new = Combo::of(first).is_some_and(|c| c.makes_a_folder());
+    names_something(ops) && is_common_name(text, asked) && (new || asks_to_rename(asked))
+}
+
+/// Whether a batch opens the field of a name, writes one and confirms it, whatever the name is.
+fn names_something(ops: &[DiveInputOp]) -> bool {
+    let [first @ DiveInputOp::KeyCombo { .. }, DiveInputOp::TypeText { .. }, last @ DiveInputOp::KeyCombo { .. }] = ops else { return false };
+    Combo::of(first).is_some_and(|c| c.renames() || c.makes_a_folder()) && Combo::of(last).is_some_and(|c| c.plain() && !c.shift && c.key == "Return")
+}
+
+/// "Renomeia isso para Viagem", "muda o nome para Viagem", "rename it".
+fn asks_to_rename(asked: &str) -> bool {
+    orders(asked, &["renomeia", "renomeie", "renomear", "rename", "nome"])
+}
+
+/// A name for a new item, one that the user wrote and that nothing runs by itself.
+fn is_common_name(text: &str, asked: &str) -> bool {
+    !text.contains(['/', '~', '\n', '\r', '\t']) && !starts_by_itself(text) && crate::named::is_named(asked, text)
+}
+
+/// Files opens what is selected, which runs a program, and shows only the name of its folder.
+fn files(op: &DiveInputOp, folder: &str, asked: &str, said: &str) -> Say {
+    let opens = || Say::Never(NAME_IT);
+    match op {
+        DiveInputOp::PointerClick { button: DiveMouseButton::Left, count: 0 | 1, .. } => match target(asked, said) {
+            Target::Opens => opens(),
+            Target::Told => Say::Other,
+            Target::Untold if said.trim().is_empty() || said.chars().count() > MOST_SHOWN => ask(Does::InApp(InApp::PressInFiles), ""),
+            // The name is a guess of the model, and the question says so.
+            Target::Untold => ask(Does::InApp(InApp::PressInFiles), said),
+        },
+        DiveInputOp::PointerClick { button: DiveMouseButton::Left, .. } => opens(),
+        // A menu opens, and its "Open" is a plain click then.
+        DiveInputOp::PointerClick { .. } => opens(),
+        DiveInputOp::PointerButton { .. } => ask(Does::InApp(InApp::PressInFiles), ""),
+        _ if goes_up(op) => Say::Go,
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => {
+            let Some(combo) = Combo::of(op) else { return opens() };
+            if combo.looks_in_files() || combo.makes_a_folder() || combo.takes_files() && asks_to_move(asked) {
+                Say::Go
+            } else if combo.ctrl("w") {
+                // The last tab takes the window with it, and nobody sees how many there are.
+                if crate::risk::is_window_asked_for(asked, "files", folder, true) {
+                    Say::Go
+                } else {
+                    Say::Ask(Asks { does: Does::Close, what: folder.into(), keys: Some(spoken(&combo)), text: None })
+                }
+            } else if combo.takes_files() {
+                if combo.key == "x" { ask_to_press(spoken(&combo), folder) } else { ask(Does::InApp(InApp::Paste), folder) }
+            } else if combo.plain() && combo.key.len() == 1 {
+                // moves to the item of that name, or writes a new name
+                Say::Go
+            } else if matches!(combo.key, "Return" | "KP_Enter" | "space" | "Menu" | "F10") {
+                opens()
+            } else {
+                Say::Other
+            }
+        }
+        DiveInputOp::TypeText { text } if text.contains(['\n', '\r', '\t']) => opens(),
+        _ => Say::Go,
+    }
+}
+
+/// The page of Settings the user means, as `lume-settings` calls it. Only these, by the whole name: what
+/// is not here opens no page. The one of the shortcuts opens too, and nothing is filled in there.
+pub(crate) fn settings_page(name: &str) -> Option<&'static str> {
+    const PAGES: [(&str, &[&str]); 27] = [
+        ("wifi", &["wifi", "wi-fi", "rede sem fio"]),
+        ("bluetooth", &["bluetooth"]),
+        ("network", &["network", "rede", "internet"]),
+        ("devices", &["devices", "connected devices", "dispositivos", "aparelhos", "celular"]),
+        ("power", &["power", "energia", "bateria", "battery"]),
+        ("general", &["general", "geral"]),
+        ("updates", &["updates", "software update", "atualizacao", "atualizacoes"]),
+        ("appearance", &["appearance", "aparencia", "tema", "theme"]),
+        ("multitasking", &["multitasking", "desktop", "multitarefa"]),
+        ("dock", &["dock"]),
+        ("desktop-widgets", &["widgets", "area de trabalho"]),
+        ("switcher", &["window switcher", "alt-tab", "alt tab"]),
+        ("island", &["dynamic island", "island", "ilha"]),
+        ("displays", &["displays", "display", "tela", "telas", "monitor", "monitores"]),
+        ("wallpapers", &["wallpapers", "wallpaper", "papel de parede", "fundo de tela"]),
+        ("notifications", &["notifications", "notificacoes"]),
+        ("audio", &["audio", "sound", "som"]),
+        ("keyboard", &["keyboard", "teclado"]),
+        ("mouse", &["mouse", "touchpad"]),
+        ("motion", &["motion", "animations", "animacoes"]),
+        ("decorations", &["windows", "janelas", "decoracoes"]),
+        ("shortcuts", &["shortcuts", "keyboard shortcuts", "atalhos", "atalhos de teclado"]),
+        ("about", &["about", "sobre", "sobre o computador"]),
+        ("storage", &["storage", "armazenamento", "disco"]),
+        ("datetime", &["date & time", "date and time", "data e hora", "hora", "data"]),
+        ("applications", &["applications", "aplicativos", "apps"]),
+        ("defaults", &["default apps", "aplicativos padrao", "apps padrao"]),
+    ];
+    let name = low(name);
+    PAGES.iter().find(|(_, names)| names.contains(&name.as_str())).map(|(page, _)| *page)
+}
+
+/// Nobody sees which folder or file is picked, and a click may be on the button that confirms.
+fn chooser(op: &DiveInputOp, title: &str, typed: &str) -> Say {
+    match op {
+        DiveInputOp::TypeText { .. } if typed.contains(['/', '~', '\n', '\r', '\t']) || starts_by_itself(typed) => {
+            ask_to_write(&shown(typed), title)
+        }
+        DiveInputOp::TypeText { .. } | DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. } => Say::Go,
+        _ if goes_up(op) => Say::Go,
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } if Combo::of(op).is_some_and(|c| c.moves() || c.plain() && c.key.len() == 1) => Say::Go,
+        _ => ask(Does::InApp(InApp::Confirm), title),
+    }
+}
+
+/// Whether the user asked for the file to be saved, and did not ask to leave it.
+fn asks_to_save(asked: &str) -> bool {
+    orders(asked, &["salva", "salve", "salvar", "salvo", "salvando", "save", "saves", "grava", "grave", "gravar", "guarda", "guardar"])
+}
+
+/// Whether the user asked for files to go somewhere: a cut and a paste are a part of that.
+fn asks_to_move(asked: &str) -> bool {
+    const MOVES: [&str; 27] = [
+        "cola", "cole", "colar", "paste", "recorta", "recorte", "recortar", "cut", "move", "mova", "mover", "copia", "copie", "copiar", "copy", "duplica",
+        "duplicar", "duplicate", "passa", "passar", "leva", "levar", "poe", "coloca", "coloque", "colocar", "transfere",
+    ];
+    orders(asked, &MOVES)
+}
+
+/// Whether one of these verbs is in the request, and none of them after a "não".
+fn orders(asked: &str, verbs: &[&str]) -> bool {
+    let asked = low(asked);
+    let words: Vec<&str> = asked.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let leaves = |at: usize| words[at.saturating_sub(3)..at].iter().any(|w| ["nao", "sem", "not", "don", "dont", "without", "never", "nunca"].contains(w));
+    let said: Vec<usize> = (0..words.len()).filter(|at| verbs.contains(&words[*at])).collect();
+    !said.is_empty() && !said.into_iter().any(leaves)
+}
+
+/// A name that shows it is a document. Hidden ones, and those without an ending, are not.
+fn is_document(name: &str) -> bool {
+    let name = low(name);
+    !name.starts_with('.') && name.rsplit_once('.').is_some_and(|(before, end)| !before.is_empty() && DOCUMENTS.contains(&end))
+}
+
+/// A name, or a path, that a session, a shell or a click runs.
+fn starts_by_itself(text: &str) -> bool {
+    const ENDS: [&str; 14] =
+        ["sh", "bash", "zsh", "fish", "desktop", "service", "timer", "path", "socket", "conf", "py", "appimage", "run", "exe"];
+    let text = low(text);
+    let name = text.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+    name.starts_with('.') || text.contains("/.") || name.rsplit_once('.').is_some_and(|(_, end)| ENDS.contains(&end))
+}
+
+fn is_own(text: &str) -> bool {
+    let text = low(text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`')));
+    let name = text.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+    OWN_FILES.contains(&name) || name.starts_with(OWN_KEY)
+}
+
+/// In lower case, without accents and without what does not show.
+fn low(text: &str) -> String {
+    crate::named::low(&text.trim().chars().filter(|c| is_seen(*c)).collect::<String>())
+}
+
+/// Whether a sign shows anything, and does not turn the others around.
+fn is_seen(c: char) -> bool {
+    !c.is_control() && !matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
+/// A text as the user reads it in a question: all of it, and nothing that hides or turns around.
+fn shown(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' | '\r' => '⏎',
+            '\t' => '⇥',
+            c if !is_seen(c) => '\u{fffd}',
+            c => c,
+        })
+        .collect()
+}
+
+fn spoken(combo: &Combo) -> String {
+    let held = [(combo.ctrl, "Ctrl"), (combo.alt, "Alt"), (combo.shift, "Shift"), (combo.superkey, "Super")];
+    held.into_iter().filter(|(on, _)| *on).map(|(_, name)| name).chain([combo.key]).filter(|k| !k.is_empty()).collect::<Vec<_>>().join("+")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::confirm::Subject;
+
+    fn text(text: &str) -> DiveInputOp {
+        DiveInputOp::TypeText { text: text.into() }
+    }
+    fn keys(keys: &str) -> DiveInputOp {
+        DiveInputOp::KeyCombo { keys: vec![keys.into()] }
+    }
+    fn press(button: DiveMouseButton, count: u8) -> DiveInputOp {
+        DiveInputOp::PointerClick { x: Some(1.0), y: Some(1.0), button, count }
+    }
+    const LEFT: DiveMouseButton = DiveMouseButton::Left;
+
+    /// With a target that says what it is.
+    fn judge(app: App, title: &str, asked: &str, ops: &[DiveInputOp]) -> Say {
+        super::judge(app, title, asked, "a pasta Fotos", &Typed::default(), ops)
+    }
+
+    fn at(id: &str) -> WmWindow {
+        WmWindow { id: id.into(), ..WmWindow::default() }
+    }
+
+    #[test]
+    fn a_name_given_in_pieces_is_one_name() {
+        let files = |before: &Typed, ops: &[DiveInputOp]| super::judge(App::Files, "Downloads", "", "", before, ops);
+        let nothing = Typed::default();
+        let some = nothing.and(&at("1"), &[keys("F2"), text("dive")], 7);
+        assert_eq!(files(&some, &[text(".json")]), Say::Never(OWN_LOCK));
+        let some = nothing.and(&at("1"), &[text("dive.jsonn"), keys("BackSpace")], 7);
+        assert_eq!(files(&some, &[keys("Return")]), Say::Never(OWN_LOCK), "taken back to it");
+        let some = nothing.and(&at("1"), &[text("notas")], 7).and(&at("1"), &[keys("period"), keys("s")], 7);
+        assert_eq!(asks(&files(&some, &[text("h")])), "Escrevo «notas.sh» em «Files»?");
+        // the rest first, and then what stands before it
+        for (written, more) in [(".json", "dive"), ("son", "dive.j")] {
+            let some = nothing.and(&at("1"), &[text(written), keys("Home")], 7);
+            assert!(matches!(files(&some, &[text(more)]), Say::Ask(_)), "{more}{written}");
+        }
+        // a new text, or another window
+        for begins in [press(LEFT, 1), keys("Escape"), keys("F2"), keys("Return")] {
+            let some = nothing.and(&at("1"), &[text("dive."), begins], 7);
+            assert_eq!(files(&some, &[text("json")]), Say::Go);
+        }
+        let some = nothing.and(&at("1"), &[text("dive")], 7);
+        let elsewhere = some.of(&at("2"));
+        assert!(!some.text.is_empty() && elsewhere.text.is_empty() && !elsewhere.moved);
+        assert!(some.and(&at("1"), &[text(&"x".repeat(5000))], 7).text.is_empty());
+    }
+
+    #[test]
+    fn enter_confirms_a_new_folder_right_after_its_name_and_once() {
+        let enter = |before: &Typed, asked: &str| super::judge(App::Files, "Downloads", asked, "", before, &[keys("Return")]);
+        let (one, two, asked) = (at("1"), at("2"), "cria a pasta Viagem");
+        let begun = Typed::default().and(&one, &[keys("ctrl+shift+n")], 7);
+        let named = begun.and(&one, &[text("Viagem")], 7);
+        assert_eq!(enter(&named, asked), Say::Go);
+        let no = |before: Typed, asked: &str| assert_eq!(enter(&before, asked), Say::Never(NAME_IT), "{before:?}");
+        no(named.and(&one, &[keys("Return")], 7), asked);
+        for between in [press(LEFT, 1), keys("Tab"), keys("Down"), text("s"), DiveInputOp::PointerScroll { dx: 0.0, dy: 9.0 }] {
+            no(named.and(&one, std::slice::from_ref(&between), 7), asked);
+            no(begun.and(&one, &[between], 7).and(&one, &[text("Viagem")], 7), "cria a pasta Viagem e a sViagem");
+        }
+        // another window, by the Dive or by the user, a stop or another request, and a name of the model
+        no(named.and(&two, &[keys("Down")], 7).and(&one, &[text("Viagem")], 7), asked);
+        no(named.of(&two), asked);
+        let mut away = named.clone();
+        away.window_changed();
+        no(away, asked);
+        no(named.clone().during(8), asked);
+        // the field is open, and the name is not the one to give
+        for (before, asked) in [(&named, "cria uma pasta"), (&begun, asked), (&begun.and(&one, &[text("roda.sh")], 7), "cria a pasta roda.sh")] {
+            assert_eq!(enter(before, asked), Say::Never(NOT_THE_NAME), "{before:?} {asked}");
+        }
+        // the same for what is renamed, step by step
+        let renamed = Typed::default().and(&one, &[keys("F2")], 7).and(&one, &[text("Viagem")], 7);
+        assert_eq!(enter(&renamed, "renomeia para Viagem"), Say::Go);
+        assert!(renamed.new_folder().is_none() && !renamed.waits_for_a_name(), "it is no new folder");
+        for asked in ["renomeia isso", "abre a pasta Viagem"] {
+            assert_eq!(enter(&renamed, asked), Say::Never(NOT_THE_NAME), "{asked}");
+        }
+        no(renamed.and(&one, &[keys("Down")], 7), "renomeia para Viagem");
+        no(Typed::default().and(&one, &[text("Viagem")], 7), asked);
+    }
+
+    #[test]
+    fn the_editor_does_not_write_after_a_press_of_the_same_batch() {
+        let on = |ops: &[DiveInputOp]| judge(App::Editor, "notas.txt", "salva", ops);
+        for ops in [vec![press(LEFT, 1), text("x")], vec![keys("ctrl+Tab"), text("x")], vec![keys("ctrl+Page_Down"), keys("ctrl+s")], vec![keys("ctrl+o"), text("x")]] {
+            assert_eq!(on(&ops), Say::Other, "{ops:?}");
+        }
+        assert_eq!(on(&[keys("ctrl+a"), text("x"), keys("ctrl+s")]), Say::Go);
+    }
+
+    /// The words that the user reads, as `question.rs` puts them.
+    fn asks(said: &Say) -> String {
+        let Say::Ask(asks) = said else { panic!("{said:?}") };
+        let Asks { does, what, keys, text } = asks.clone();
+        crate::confirm::tests::line(&Subject::of_app(Kind::Other, &WmWindow::default(), Asks { does, what, keys, text }, &[]))
+    }
+
+    #[test]
+    fn settings_moves_freely_and_asks_with_all_that_is_written() {
+        let on = |ops: &[DiveInputOp]| judge(App::Settings, "Settings", "muda isso", ops);
+        for op in [keys("Tab"), keys("Return"), keys("Down"), keys("Escape")] {
+            assert_eq!(on(std::slice::from_ref(&op)), Say::Go, "{op:?}");
+        }
+        assert_eq!(on(&[press(LEFT, 1)]), Say::Other);
+        let long = "x".repeat(MOST_SHOWN);
+        assert!(asks(&on(&[press(LEFT, 1), text(&long)])).contains(&long), "all of it");
+        assert_eq!(on(&[text(&long), text("; sh")]), Say::Never(TOO_LONG), "and never a part");
+        assert!(asks(&on(&[text("curl a"), text(" | sh")])).contains("curl a | sh"));
+        assert!(asks(&on(&[text("a\nb\u{202e}c")])).contains("a⏎b\u{fffd}c»"));
+        // other ways in for a text
+        for op in [keys("ctrl+v"), keys("shift+Insert"), keys("s"), keys("slash"), keys("space"), keys("Delete"), keys("super+k"), keys("XF86Paste")] {
+            asks(&on(std::slice::from_ref(&op)));
+        }
+        for button in [DiveMouseButton::Right, DiveMouseButton::Middle] {
+            asks(&on(&[press(button, 1)]));
+        }
+        assert!(asks(&on(&[keys("s"), keys("h")])).contains("«sh»"), "key by key");
+    }
+
+    /// Ctrl+W on a text that is not saved asks "Save Changes?" in the window, with Cancel, Discard and Save.
+    #[test]
+    fn what_the_editor_has_not_saved_is_thrown_away_only_by_whoever_said_so() {
+        const TITLE: &str = "\u{2022} notas.txt";
+        let click = || DiveInputOp::PointerClick { x: Some(1.0), y: Some(1.0), button: DiveMouseButton::Left, count: 1 };
+        let on = |title: &str, asked: &str, said: &str, before: &Typed| super::judge(App::Editor, title, asked, said, before, &[click()]);
+        let fresh = Typed::default();
+        for said in ["Discard", "o botão Descartar", "Don't Save", "Não salvar"] {
+            for asked in ["fecha a aba", "", "não descarta nada", "escreve oi", "fecha a aba, mas não fecha sem salvar"] {
+                let found = on(TITLE, asked, said, &fresh);
+                assert!(found == Say::Never(LOSES), "{asked}: {said}: {found:?}");
+            }
+            assert_eq!(on(TITLE, "fecha a aba sem salvar", said, &fresh), Say::Go, "{said}");
+        }
+        for said in ["", "o botão da esquerda", "Cancel", "o × da aba", "um botão no texto", "Salvar"] {
+            assert!(matches!(on(TITLE, "fecha a aba", said, &fresh), Say::Ask(_)), "{said}");
+        }
+        for said in ["o texto", "a segunda linha", "the document"] {
+            assert_eq!(on(TITLE, "escreve oi", said, &fresh), Say::Other, "{said}");
+        }
+        assert_eq!(on("notas.txt", "escreve oi", "o botão da esquerda", &fresh), Say::Other, "it is saved");
+
+        // Tab goes to the buttons there, and Enter and space press them.
+        let front = |title: &str| WmWindow { id: "1".into(), title: title.into(), ..WmWindow::default() };
+        let after = |title: &str, ops: &[DiveInputOp]| Typed { leaves: leaves_with(&front(title), ops, None), ..Typed::default() };
+        for key in ["Return", "space"] {
+            let press = |title: &str, before: &Typed| super::judge(App::Editor, title, "fecha a aba", "", before, &[keys(key)]);
+            assert_eq!(press(TITLE, &fresh), Say::Go, "{key} is only text");
+            for began in [keys("ctrl+w"), click()] {
+                assert!(matches!(press(TITLE, &after(TITLE, std::slice::from_ref(&began))), Say::Ask(_)), "{key} after {began:?}");
+            }
+            assert_eq!(press("\u{2022} outro.txt", &after(TITLE, &[keys("ctrl+w")])), Say::Go, "another text is there");
+            assert_eq!(press(TITLE, &after("notas.txt", &[keys("ctrl+w")])), Say::Go, "nothing was asked");
+        }
+        let open = leaves_with(&front(TITLE), &[keys("ctrl+w")], None);
+        assert_eq!(leaves_with(&front(TITLE), &[keys("Tab")], open.clone()), open);
+        assert_eq!(leaves_with(&front(TITLE), &[keys("Escape")], open.clone()), None, "it cancels");
+        assert_eq!(leaves_with(&front(TITLE), &[text("oi")], open), None, "a click in the text, a word and Enter");
+    }
+
+    #[test]
+    fn the_editor_writes_and_saves_a_document_when_asked() {
+        let save = |title: &str, asked: &str| judge(App::Editor, title, asked, &[keys("ctrl+s")]);
+        for title in ["notas.txt", "\u{2022} Lista de compras.md", "relatório.CSV"] {
+            assert_eq!(save(title, "escreve oi e salva"), Say::Go, "{title}");
+            assert!(matches!(save(title, "escreve oi"), Say::Ask(_)), "{title}: nobody asked");
+            assert!(matches!(save(title, "escreve oi mas não salva"), Say::Ask(_)), "{title}: asked not to");
+        }
+        for title in [".zshrc", "\u{2022} .bashrc", "config", "app.desktop", "instala.sh", "x.conf", "settings.json", ".notas.txt", ".txt", "config.fish"] {
+            assert_eq!(asks(&save(title, "salva")), format!("Salvo o arquivo «{}»?", title.trim_start_matches("\u{2022} ")));
+            asks(&judge(App::Editor, title, "salva", &[press(LEFT, 1)]));
+            assert_eq!(judge(App::Editor, title, "", &[text("oi")]), Say::Go, "{title}: writing is free");
+        }
+        // it goes to the window that saves
+        for title in ["Untitled", "\u{2022} Untitled"] {
+            assert_eq!(save(title, ""), Say::Go);
+        }
+        assert_eq!(judge(App::Editor, "notas.txt", "salva", &[press(LEFT, 1)]), Say::Other);
+        for op in [text("oi\noi"), keys("Return"), keys("ctrl+v"), keys("ctrl+shift+s"), keys("ctrl+o")] {
+            assert_eq!(judge(App::Editor, "notas.txt", "", std::slice::from_ref(&op)), Say::Go, "{op:?}");
+        }
+        for op in ["ctrl+End", "ctrl+Home", "ctrl+shift+Left", "ctrl+a"] {
+            assert_eq!(judge(App::Editor, "notas.txt", "", &[keys(op), text("x")]), Say::Go, "{op}");
+        }
+        for op in ["ctrl+w", "ctrl+Tab", "ctrl+Page_Down", "ctrl+alt+End", "super+End"] {
+            assert_eq!(judge(App::Editor, "notas.txt", "", &[keys(op)]), Say::Other, "{op}");
+        }
+    }
+
+    #[test]
+    fn files_looks_and_moves_but_opens_nothing_unseen() {
+        let on = |ops: &[DiveInputOp]| judge(App::Files, "Downloads", "", ops);
+        assert_eq!(on(&[press(LEFT, 1)]), Say::Other, "it may be on a button that erases");
+        for op in [keys("Down"), keys("F2"), keys("ctrl+shift+n"), keys("ctrl+f"), keys("ctrl+c"), keys("ctrl+1"), keys("ctrl+2"), keys("ctrl+plus"), keys("ctrl+minus"), keys("ctrl+0"), keys("ctrl+z"), keys("ctrl+r"), keys("ctrl+Tab"), keys("alt+Return"), keys("BackSpace"), keys("a"), text("Fotos 2026")] {
+            assert_eq!(on(std::slice::from_ref(&op)), Say::Go, "{op:?}");
+        }
+        for op in [press(LEFT, 2), keys("Return"), keys("KP_Enter"), keys("space"), keys("ctrl+Return"), text("nome\n"), press(DiveMouseButton::Right, 1), press(DiveMouseButton::Middle, 1), keys("Menu"), keys("shift+F10")] {
+            assert_eq!(on(std::slice::from_ref(&op)), Say::Never(NAME_IT), "{op:?}");
+        }
+        for name in ["x.sh", "x.desktop", ".profile", "~/.config/autostart", "a.service"] {
+            asks(&on(&[text(name)]));
+        }
+        // a program by the whole of what is written, also in pieces and key by key
+        for ops in [vec![text("notas."), text("sh")], vec![text("notas."), keys("s"), keys("h")], vec![text("."), text("zshrc")]] {
+            assert!(asks(&on(&ops)).starts_with("Escrevo «"), "{ops:?}");
+        }
+        assert_eq!(on(&[text("notas."), text("sh"), keys("Return")]), Say::Never(NAME_IT), "no yes for what Enter opens");
+        assert_eq!(on(&[text("notas."), text("txt")]), Say::Go);
+        for (key, asked) in [("ctrl+v", "cola aqui"), ("ctrl+x", "move essas fotos para Viagem"), ("ctrl+alt+v", "mova para cá"), ("ctrl+v", "copia o relatório para Documentos")] {
+            assert_eq!(judge(App::Files, "Downloads", asked, &[keys(key)]), Say::Go, "{asked}");
+        }
+        for asked in ["", "abre a pasta", "não cola nada"] {
+            assert_eq!(asks(&judge(App::Files, "Downloads", asked, &[keys("ctrl+v")])), "Colo em «Downloads» o que foi copiado ou recortado? Não consigo ver o que é nem o caminho.", "{asked}");
+            assert_eq!(asks(&judge(App::Files, "Downloads", asked, &[keys("ctrl+x")])), "Aperto Ctrl+x em «Downloads»?", "{asked}");
+        }
+        let closes = |asked: &str| judge(App::Files, "Downloads", asked, &[keys("ctrl+w")]);
+        for asked in ["fecha a aba", "fecha a janela", "fecha o Files", "close Files"] {
+            assert_eq!(closes(asked), Say::Go, "{asked}");
+        }
+        for asked in ["", "renomeia para Viagem", "não fecha a janela", "abre a pasta Fotos"] {
+            assert_eq!(asks(&closes(asked)), "Aperto Ctrl+w e fecho «Downloads»?", "{asked}");
+        }
+        for (asked, renames) in [
+            ("muda o nome para Viagem", true), ("renomeia para Viagem", true), ("rename it to Viagem", true),
+            ("não muda o nome", false), ("abre sobrenome.txt", false), ("abre o arquivo sobre o fenômeno Viagem", false),
+        ] {
+            assert_eq!(asks_to_rename(asked), renames, "{asked}");
+        }
+        for key in ["ctrl+shift+p", "shift+Delete", "ctrl+k"] {
+            assert_eq!(on(&[keys(key)]), Say::Other, "{key} opens nothing, so nobody asks for a name");
+        }
+        assert_eq!(on(&[keys("Delete")]), Say::Other, "erasing is for the rule of every app");
+        let drag = DiveInputOp::PointerButton { button: LEFT, pressed: true };
+        asks(&on(&[drag]));
+    }
+
+    #[test]
+    fn a_click_in_files_is_asked_when_nobody_said_what_it_does() {
+        let on = |asked: &str, said: &str| super::judge(App::Files, "Downloads", asked, said, &Typed::default(), &[press(LEFT, 1)]);
+        for said in ["", " ", "botão", "o ícone de três pontos", "Opções", "menu do arquivo", "Mais", "X", "Fotos", "canto superior", "Back up and wipe"] {
+            assert!(asks(&on("limpa isso", said)).contains("Files"), "{said:?}");
+        }
+        assert!(asks(&on("limpa isso", "Opções")).contains("parece ser «Opções»"), "a guess is called one");
+        assert!(!asks(&on("limpa isso", &"x".repeat(MOST_SHOWN + 1))).contains("xx"));
+        // never free: what it says is weighed by the rules of every app
+        for said in ["a pasta Fotos", "arquivo nota", "relatorio.pdf", "Voltar", "botão Voltar", "New Folder", "barra lateral", "Excluir arquivo"] {
+            assert_eq!(on("limpa isso", said), Say::Other, "{said:?}");
+        }
+        assert_eq!(on("seleciona Fotos", "Fotos"), Say::Other, "the user named it");
+        for said in ["Abrir", "Abrir arquivo", "Open With", "botão Abrir", "Open with lume-viewer", "Quick Look"] {
+            assert_eq!(on("abre isso", said), Say::Never(NAME_IT), "{said:?}");
+        }
+        assert_eq!(on("abre a pasta", "abrir a pasta Fotos"), Say::Other);
+    }
+
+    #[test]
+    fn the_calculator_counts_and_the_player_plays() {
+        for op in [text("12*3"), keys("Return"), keys("BackSpace"), keys("7"), keys("ctrl+v"), keys("ctrl+z"), keys("ctrl+shift+z")] {
+            assert_eq!(judge(App::Calculator, "Calculator", "", std::slice::from_ref(&op)), Say::Go, "{op:?}");
+        }
+        for op in [keys("Right"), keys("space"), keys("F11"), keys("m"), keys("Return"), keys("alt+Return"), keys("ctrl+o")] {
+            assert_eq!(judge(App::Player, "a.mp4", "", std::slice::from_ref(&op)), Say::Go, "{op:?}");
+        }
+        for op in [keys("q"), keys("ctrl+w"), press(LEFT, 1)] {
+            assert_eq!(judge(App::Player, "a.mp4", "", std::slice::from_ref(&op)), Say::Other, "{op:?}");
+        }
+    }
+
+    #[test]
+    fn the_viewer_erases_the_picture_that_was_asked_about_and_leaves_its_menu_alone() {
+        let with = |title: &str| Typed::default().asked_with(title);
+        let on = |op: DiveInputOp, asked: &str, said: &str| super::judge(App::Viewer, "praia.jpg", asked, said, &with("praia.jpg"), &[op]);
+        let trash = ask(Does::InApp(InApp::Trash), "praia.jpg");
+        for key in ["Right", "Page_Up", "Home", "plus", "minus", "0", "1", "f", "F11", "F9", "Escape", "ctrl+r", "ctrl+shift+r", "ctrl+0", "ctrl+c", "alt+Return"] {
+            assert_eq!(on(keys(key), "", ""), Say::Go, "{key}");
+        }
+        for asked in ["apaga essa foto", "exclui a imagem", "apaga a praia.jpg", "abre a foto praia.jpg e apaga ela", "delete this photo"] {
+            assert_eq!(on(keys("Delete"), asked, ""), Say::Go, "{asked}");
+        }
+        for asked in ["", "gira a foto", "não apaga essa foto", "apaga a foto gato.jpg", "mostra a próxima foto", "como apagar a foto?", "limpa a mesa", "põe essa foto de papel de parede"] {
+            for op in [keys("Delete"), keys("shift+Delete")] {
+                assert_eq!(on(op, asked, ""), trash, "{asked}");
+            }
+        }
+        assert_eq!(asks(&trash), "Mando «praia.jpg» para a lixeira?");
+
+        // another picture came: only the one that the user named, or a yes with the new name
+        let now = |title: &str, before: &str, asked: &str| super::judge(App::Viewer, title, asked, "", &with(before), &[keys("Delete")]);
+        assert_eq!(now("gato.jpg", "praia.jpg", "apaga essa foto"), ask(Does::InApp(InApp::Trash), "gato.jpg"));
+        assert_eq!(now("gato.jpg", "praia.jpg", "passa para a próxima e apaga a foto"), ask(Does::InApp(InApp::Trash), "gato.jpg"));
+        assert_eq!(now("gato.jpg", "praia.jpg", "apaga a foto gato.jpg"), Say::Go);
+        assert_eq!(now("gato.jpg", "", "apaga essa foto"), ask(Does::InApp(InApp::Trash), "gato.jpg"));
+        assert_ne!(now("", "", "apaga essa foto"), Say::Go, "no title is no name");
+
+        // the menu is not used at all, whoever asked for what
+        for asked in ["", "apaga essa foto", "gira a foto", "clica no menu"] {
+            for said in ["Move to Trash", "lixeira", "⋯", "Mais opções", "menu"] {
+                for op in [press(LEFT, 1), press(LEFT, 2), press(DiveMouseButton::Right, 1)] {
+                    assert_eq!(on(op, asked, said), Say::Never(NO_MENU), "{asked} {said}");
+                }
+            }
+            for op in [press(DiveMouseButton::Right, 1), keys("Return"), text("\n"), text("\t\t\n")] {
+                assert_eq!(on(op, asked, "a foto"), Say::Never(NO_MENU), "{asked}");
+            }
+        }
+        for said in ["Set as Wallpaper", "menu ⋯", "papel de parede"] {
+            assert_eq!(on(press(LEFT, 1), "põe essa foto de papel de parede", said), Say::Never(WALLPAPER), "{said}");
+        }
+        for said in ["", "a foto", "seta para a direita"] {
+            assert!(asks(&on(press(LEFT, 1), "aumenta", said)).contains("Não "), "{said}");
+        }
+
+        // one request, one picture; and never with another step, which could bring another one
+        let done = Typed { trashed: Some(7), ..with("gato.jpg") };
+        let again = |task| super::judge(App::Viewer, "gato.jpg", "apaga essa foto", "", &done.clone().during(task), &[keys("Delete")]);
+        assert_eq!((again(7), again(8)), (ask(Does::InApp(InApp::Trash), "gato.jpg"), Say::Go));
+        assert_eq!(done.of(&at("9")).trashed, Some(7), "another window in between forgets nothing");
+        for ops in [[keys("Right"), keys("Delete")], [keys("Delete"), keys("Delete")]] {
+            assert_eq!(super::judge(App::Viewer, "praia.jpg", "apaga essa foto", "", &with("praia.jpg"), &ops), Say::Never(TRASH_ALONE));
+        }
+    }
+
+    #[test]
+    fn no_click_is_free_by_itself() {
+        for (app, title) in [(App::Calculator, "Calculator"), (App::Player, "a.mp4"), (App::Viewer, "a.png"), (App::Files, "Downloads"), (App::Chooser, "Save As"), (App::Editor, "notas.txt"), (App::Settings, "Settings")] {
+            for button in [LEFT, DiveMouseButton::Right, DiveMouseButton::Middle] {
+                for count in [1, 2] {
+                    for said in ["", "a pasta Fotos", "Voltar"] {
+                        assert_ne!(super::judge(app, title, "Fotos", said, &Typed::default(), &[press(button, count)]), Say::Go, "{app:?} {button:?} {count} {said:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whoever adds a refusal here gives the user words for it, in `daemon.rs`.
+    #[test]
+    fn every_refusal_of_these_apps_has_words_of_its_own_for_the_user() {
+        let source = crate::sources::code_in("src").into_iter().find(|(name, _)| name == "lumeos_apps.rs").unwrap().1;
+        let mut told = std::collections::BTreeSet::new();
+        for line in source.lines().filter(|line| line.contains("const ") && line.contains(": &str = \"")) {
+            let (name, text) = line.split_once(": &str = \"").unwrap();
+            let name = name.rsplit(' ').next().unwrap();
+            if !text.starts_with("refused") && !source.contains(&format!("Say::Never({name})")) {
+                continue;
+            }
+            let words = crate::daemon::in_plain_words(text.trim_end_matches(['"', ';', '\\', ' ']));
+            assert!(words != crate::daemon::NO_WORDS && told.insert(words), "{name}: {words}");
+        }
+        assert!(told.len() >= 8, "it looks at nothing: {told:?}");
+    }
+
+    #[test]
+    fn the_window_that_saves_asks_before_it_confirms() {
+        let on = |ops: &[DiveInputOp]| judge(App::Chooser, "Save As", "salva", ops);
+        for op in [text("notas.txt"), keys("Tab"), keys("Escape")] {
+            assert_eq!(on(std::slice::from_ref(&op)), Say::Go, "{op:?}");
+        }
+        for op in [press(LEFT, 1), keys("Return"), keys("ctrl+v"), text("/home/a/notas.txt"), text("~/a"), text(".zshrc"), text("a.desktop"), text("notas.txt\n")] {
+            assert!(asks(&on(std::slice::from_ref(&op))).contains("Save As"), "{op:?}");
+        }
+        asks(&on(&[text("no"), text("tas.sh")]));
+    }
+
+    #[test]
+    fn nothing_changes_what_keeps_the_dive_off() {
+        let all = [App::Files, App::Chooser, App::Editor, App::Settings];
+        for own in ["dive.json", "90-desligado.conf", "dive-gemini.key", "dive-gemini.key.new"] {
+            assert_eq!(judge(App::Editor, "notas.txt", "", &[text(own)]), Say::Go, "a text that speaks of it");
+            for app in all {
+                for ops in [
+                    vec![text(own)],
+                    vec![text(&format!("~/.config/lumeos/{own}"))],
+                    vec![text(&own.to_uppercase())],
+                    vec![text(&format!(" {own} "))],
+                    vec![text(&own[..3]), text(&own[3..])],
+                    own.chars().map(|c| keys(&c.to_string())).collect(),
+                    vec![text(&format!("{}\u{200b}{}", &own[..2], &own[2..]))],
+                ] {
+                    if app == App::Editor {
+                        continue;
+                    }
+                    assert_eq!(judge(app, "Settings", "", &ops), Say::Never(OWN_LOCK), "{app:?} {ops:?}");
+                }
+                for op in [press(LEFT, 1), text("x"), keys("ctrl+v"), keys("Delete")] {
+                    assert_eq!(judge(app, own, "salva", std::slice::from_ref(&op)), Say::Never(OWN_LOCK), "{app:?} {op:?}");
+                }
+                let scroll = DiveInputOp::PointerScroll { dx: 0.0, dy: 1.0 };
+                assert_eq!(judge(app, own, "", &[scroll]), Say::Go);
+            }
+            assert_eq!(judge(App::Editor, &format!("\u{2022} {own}"), "salva", &[keys("ctrl+s")]), Say::Never(OWN_LOCK));
+        }
+        for folder in OWN_FOLDERS {
+            assert_eq!(judge(App::Files, folder, "", &[keys("ctrl+v")]), Say::Never(OWN_LOCK));
+        }
+        // another file is another file
+        assert_eq!(judge(App::Files, "Downloads", "", &[text("skydive.json")]), Say::Go);
+        assert_eq!(judge(App::Editor, "skydive.txt", "", &[text("leia o skydive.json")]), Say::Go);
+    }
+
+    #[test]
+    fn a_question_or_a_refusal_wins_over_the_rest_of_the_batch() {
+        assert_eq!(judge(App::Files, "Downloads", "", &[keys("Delete"), keys("Return")]), Say::Never(NAME_IT));
+        assert_eq!(judge(App::Settings, "Settings", "", &[keys("Tab"), text("x"), keys("Return")]), ask_to_write("x", "Settings"));
+        asks(&judge(App::Files, "Downloads", "", &[keys("XF86Open")]));
+    }
+
+    #[test]
+    fn a_common_name_the_user_gave_is_confirmed_in_one_batch() {
+        let on = |asked: &str, ops: &[DiveInputOp]| judge(App::Files, "Downloads", asked, ops);
+        for first in ["F2", "ctrl+shift+n"] {
+            let named = |name: &str| [keys(first), text(name), keys("Return")];
+            assert_eq!(on("renomeia para Viagem 2026", &named("Viagem 2026")), Say::Go, "{first}");
+            assert_eq!(on("renomeia isso", &named("Viagem 2026")), Say::Never(NOT_THE_NAME), "not a name of the user");
+            for name in ["x.sh", ".zshrc", "a/b", "x\n"] {
+                assert_ne!(on(&format!("renomeia para {name}"), &named(name)), Say::Go, "{first} {name:?}");
+            }
+            assert_eq!(on("renomeia para dive.json", &named("dive.json")), Say::Never(OWN_LOCK));
+        }
+        // anything else around it
+        let name = || text("Fotos");
+        for ops in [
+            vec![name(), keys("Return")],
+            vec![keys("F2"), name(), keys("Return"), keys("Return")],
+            vec![keys("F2"), press(LEFT, 1), name(), keys("Return")],
+            vec![keys("Down"), name(), keys("Return")],
+        ] {
+            assert_eq!(on("renomeia para Fotos", &ops), Say::Never(NAME_IT), "{ops:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_of_settings_opens_by_a_name_of_the_list_only() {
+        for (name, page) in [("som", "audio"), ("Sound", "audio"), ("Atalhos", "shortcuts"), ("animações", "motion"), ("Wi-Fi", "wifi")] {
+            assert_eq!(settings_page(name), Some(page), "{name}");
+        }
+        for name in ["", "dive", "lume dive", "som e outras", "--close", "prewarm", "displays/dock", "updates/check"] {
+            assert_eq!(settings_page(name), None, "{name}");
+        }
+    }
 }

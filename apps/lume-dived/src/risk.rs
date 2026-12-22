@@ -944,7 +944,7 @@ pub fn is_unsaved(text: &str) -> bool {
 /// Whether the user wants something closed even if it is not saved.
 pub fn lets_go(asked: &str) -> bool {
     let said = plain(&clauses(asked).join(" "));
-    has(&said, LETS_GO) && !has(&said, &["nao descart*", "nao joga fora", "don t discard"])
+    has(&said, LETS_GO) && !has(&said, &["nao descart*", "nao joga fora", "don t discard", "nao fecha sem", "nao feche sem", "nao fechar sem", "don t close without"])
 }
 
 /// Whether "sem salvar" was said about this. By the name of a file, it is about that file. By the name of a program, or
@@ -1827,6 +1827,18 @@ fn says_itself(kind: Kind, target: &Target, around: &Around) -> bool {
         Kind::LetIn => named(target.name) == Some(Kind::Account),
         _ => named(target.name) == Some(kind),
     }
+}
+
+/// Whether the user asked to erase the file that a window shows. `called` is all it may be called, beside
+/// the title.
+pub fn asks_to_erase(asked: &str, called: &str, title: &str) -> bool {
+    let target = Target { name: called, role: "button", ..Target::default() };
+    is_asked(Kind::Erase, &target, &Around { asked, title, ..Around::default() })
+}
+
+/// Whether these words name something that erases.
+pub fn says_erase(said: &str) -> bool {
+    named(said) == Some(Kind::Erase) || has(&plain(said), &["lixeira"])
 }
 
 /// Words that name a kind of thing, and not which one.

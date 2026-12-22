@@ -309,7 +309,7 @@ pub fn acts(request: &ClientRequest) -> bool {
 /// about how it was tried is closed, and it holds the fixed beginnings of what the Dive writes. A
 /// reason nobody put here is a rule.
 pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
-    const ABOUT_THE_WAY: [&str; 44] = [
+    const ABOUT_THE_WAY: [&str; 45] = [
         // the step as the model wrote it
         "ops must have ",
         "click needs ",
@@ -342,6 +342,7 @@ pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
         "the window did not say in time which field has the keyboard",
         "what is typed here cannot be read back",
         "a line break here is an Enter",
+        "refused: what erases the picture goes alone",
         "keyboard shortcuts are off ",
         "the address bar only takes ",
         "lume-comp input batch rejected: unknown keysym '",

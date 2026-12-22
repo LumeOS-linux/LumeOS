@@ -17,6 +17,7 @@ mod look;
 mod lumeos_apps;
 mod mcp_server;
 mod model_cli;
+mod named;
 mod open;
 mod peer;
 mod proof;

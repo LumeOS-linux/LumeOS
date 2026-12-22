@@ -22,13 +22,14 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::actions::{Seen, only_moves};
-use crate::confirm::{self, ASKING, Subject, Yes};
 use crate::daemon::{
     DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
     first_point, hands_off, in_front, input_lands, is_allowed_window_action, left_alone, may_be_shown, only_scrolls, shifted, shows_a_terminal, task_gen,
     update_wm_state,
 };
+use crate::confirm::{self, ASKING, Subject, Yes};
 use crate::glide::Halt;
+use crate::lumeos_apps::is_same_picture;
 use crate::risk::{is_unsaved, is_window_asked_for};
 use crate::scene::Element;
 use crate::terminals;
@@ -36,6 +37,8 @@ use crate::trace;
 
 /// How long `lume-comp` has to say which windows there are. Without an answer nothing goes out.
 const WINDOWS_WITHIN: Duration = Duration::from_secs(1);
+
+pub(crate) const ANOTHER_PICTURE: &str = "refused: the viewer shows another picture now, so nothing was erased. Look again";
 
 /// What is about to be done.
 #[derive(Debug)]
@@ -178,8 +181,14 @@ impl Brake {
         // target. What a model asks to close may not be saved.
         match action {
             Action::Input { ops, .. } if !only_moves(ops) => return Err("refused: nobody looked at what this would press".into()),
-            Action::Seen { seen, yes, .. } => {
+            Action::Seen { ops, only, seen, yes } => {
                 seen.holds(&st.wm_state)?;
+                let agreed = seen.asks.as_ref().map(|subject| subject.name.as_str());
+                // The window that gets it, whichever is in front.
+                let to = st.wm_state.windows.iter().find(|w| w.id == only.id).or_else(|| in_front(&st.wm_state));
+                if to.is_some_and(|to| !is_same_picture(to, ops, &st.asked, &st.typed_now(self.epoch), agreed)) {
+                    return Err(ANOTHER_PICTURE.into());
+                }
                 confirm::allows(seen.asks.as_ref(), *yes)?;
             }
             Action::Window(action, yes) => confirm::allows(confirm::closing(&st, action, false)?.as_ref(), *yes)?,

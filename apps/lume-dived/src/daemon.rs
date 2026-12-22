@@ -48,6 +48,7 @@ use crate::engine::{ExecutionTier, TurnEvent, run_subscription_turn};
 use crate::eleven_realtime::{
     LiveVoiceEvent, RealtimeToolCall, RealtimeToolResult, SessionInput, View, run_eleven_realtime_loop,
 };
+use crate::lumeos_apps;
 use crate::glide::Halt;
 use crate::look::{self, Marks};
 use crate::router::{FocusedWindowKind, ReflexAction, RouteDecision, route_prompt};
@@ -61,8 +62,8 @@ use crate::switch::{self, Switch};
 use crate::voice::{
     MicGate, VoiceEvent, is_voice_stop_command, speak_reply_elevenlabs,
 };
-use crate::brake::{Action, Brake, HeldLease, Loan};
-use crate::confirm::{self, ASKING, Try, Yes};
+use crate::brake::{ANOTHER_PICTURE, Action, Brake, HeldLease, Loan};
+use crate::confirm::{self, ASKING, Subject, Try, Yes};
 use crate::peer::Peer;
 use crate::times::{self, End, Part, Path as TurnPath, Spent, Times};
 use crate::proof::{self, Act, ActId, Fate, Kind, Proof};
@@ -143,6 +144,12 @@ pub(crate) struct SharedState {
     pub(crate) asked_in: Option<String>,
     /// Every window that was there then: what "sem salvar" was said of.
     pub(crate) asked_among: Vec<crate::risk::Was>,
+    /// What the Dive waits for: the name of a file, or which one of those it found.
+    pub(crate) name_asked: crate::named::NameAsked,
+    /// The title of that window then: the picture that "essa foto" is.
+    pub(crate) asked_with: String,
+    /// What went out as text to the window that has it, see `lumeos_apps.rs`.
+    pub(crate) typed: crate::lumeos_apps::Typed,
     pub(crate) active_cancel: Option<watch::Sender<bool>>,
     pub(crate) voice_stop: Option<watch::Sender<bool>>,
     /// The mind of the Scribe + Claude voice, while it runs: told when the user takes the controls back.
@@ -225,6 +232,11 @@ pub(crate) struct SharedState {
 }
 
 impl SharedState {
+    /// What the apps of LumeOS are judged by besides the input, for this task.
+    pub(crate) fn typed_now(&self, task: u64) -> crate::lumeos_apps::Typed {
+        self.typed.clone().during(task).asked_with(&self.asked_with)
+    }
+
     /// The user said something, with this window in front.
     pub(crate) fn heard(&mut self, text: &str) {
         self.asked = text.into();
@@ -242,6 +254,7 @@ impl SharedState {
         self.asked_in = in_front(&self.wm_state).map(|w| w.id.clone());
         let front = self.asked_in.as_deref();
         self.asked_among = self.wm_state.windows.iter().map(|w| crate::risk::Was { app_id: w.app_id.clone(), title: w.title.clone(), in_front: front == Some(w.id.as_str()) }).collect();
+        self.asked_with = in_front(&self.wm_state).map(|w| w.title.clone()).unwrap_or_default();
     }
 
     pub(crate) fn new(config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
@@ -280,8 +293,11 @@ impl SharedState {
             #[cfg(test)]
             told_times: Vec::new(),
             asked: String::new(),
+            asked_with: String::new(),
             asked_in: None,
             asked_among: Vec::new(),
+            name_asked: crate::named::NameAsked::default(),
+            typed: crate::lumeos_apps::Typed::default(),
             active_cancel: None,
             voice_stop: None,
             brain_tx: None,
@@ -819,6 +835,9 @@ pub(crate) fn update_wm_state(st: &mut SharedState, wm: WmState) {
         .map(|w| w.title.clone());
     st.arrivals.note(&st.wm_state, &wm);
     st.confirm.sees(&wm);
+    if in_front(&wm).map(|w| &w.id) != in_front(&st.wm_state).map(|w| &w.id) {
+        st.typed.window_changed();
+    }
     st.wm_state = wm;
     st.windows_news += 1;
 }
@@ -1671,7 +1690,9 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
         }
         ClientRequest::McpWindowAction { action } => execute_window_action(shared, action).await,
         ClientRequest::McpOpen { url, app, args } => {
-            execute_mcp_open(shared, url, app, args).await
+            // What is only for the user stays here: this reply goes to a model.
+            let reply = execute_mcp_open(shared, url, app, args).await;
+            if reply.ok { reply } else { DaemonReply { payload: None, ..reply } }
         }
     }
 }
@@ -1800,48 +1821,47 @@ async fn execute_mcp_open(
         st.config.clone()
     };
 
+    // A file or a folder that the user named in this very request, and called one.
+    if let (Some(name), None, true) = (app.as_deref(), url.as_deref(), args.is_empty()) {
+        let asked = { shared.lock().await.asked.clone() };
+        if let Some(request) = crate::named::in_request(&asked, name) {
+            return match crate::named::open(shared, epoch, request).await {
+                // The names of the folders are for the HUD, and a model gets none.
+                Ok(done) => {
+                    if done.user != done.model {
+                        let step = StepEntry { kind: "open".into(), detail: done.user };
+                        let _ = shared.lock().await.events_tx.send(DaemonEvent::StepLog { step });
+                    }
+                    DaemonReply::ok_payload(json!({ "launched": done.model }))
+                }
+                Err(why) => {
+                    let step = StepEntry { kind: "open".into(), detail: why.user.clone() };
+                    let _ = shared.lock().await.events_tx.send(DaemonEvent::StepLog { step });
+                    DaemonReply { payload: Some(json!({ "for_user": why.user })), ..DaemonReply::err(why.model) }
+                }
+            };
+        }
+    }
+
     // B1: an installed app chosen by the user or the system, never a command from the model.
-    let launch = match crate::open::plan(
+    let chosen = match crate::open::plan(
         app.as_deref(),
         url.as_deref(),
         &args,
         &config_snapshot,
         &command_exists,
     ) {
-        Ok(launch) => launch,
+        Ok(chosen) => chosen,
         Err(err) => {
             trace::emit("open.refused", json!({ "app": app, "error": err }));
             return DaemonReply::err(err);
         }
     };
-    let (bin, final_args) = (launch.bin, launch.args);
-
-    let present = if bin.contains('/') { std::path::Path::new(&bin).is_file() } else { command_exists(&bin) };
-    if !present {
-        return DaemonReply::err(format!("'{bin}' is not installed"));
-    }
-    // A stop while the app was looked up: it does not open.
-    let mut cmd = match app_command(&bin) {
-        Ok(cmd) => cmd,
-        Err(err) => return DaemonReply::err(err),
-    };
-    let brake = match in_task(epoch, Brake::admit(shared, &Action::Open(None, None))).await {
-        Ok(admitted) => admitted.brake,
-        Err(why) => return DaemonReply::err(why),
-    };
-    cmd.args(&final_args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+    let (bin, final_args) = (chosen.bin, chosen.args);
 
     let sent_at = Instant::now();
-    // It either started or did not, with nothing to wait for in between.
-    let started = brake.start(&mut cmd);
-    if started.is_ok() {
-        shared.lock().await.went_out();
-    }
-    match started {
-        Ok(_child) => {
+    match launch(shared, epoch, &bin, &final_args, (None, None), || Ok(())).await {
+        Ok(()) => {
             marks.acted(sent_at);
             let desc = format!("Opened {bin} {}", final_args.join(" ")).trim().to_string();
             let mut st = shared.lock().await;
@@ -1869,8 +1889,38 @@ async fn execute_mcp_open(
             cache.invalidate().await;
             DaemonReply::ok_payload(json!({ "launched": desc }))
         }
-        Err(err) if err == STOPPED => DaemonReply::err(err),
-        Err(err) => DaemonReply::err(format!("failed to launch '{bin}': {err}")),
+        Err(err) => DaemonReply::err(err),
+    }
+}
+
+/// Opens an app that was chosen already, by `open.rs` or `named.rs`, with what the user is asked about it and
+/// their yes. `ready` is asked right before.
+pub(crate) async fn launch(
+    shared: &Arc<Mutex<SharedState>>,
+    epoch: u64,
+    bin: &str,
+    args: &[String],
+    (asks, yes): (Option<&Subject>, Option<&Yes>),
+    ready: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let present = if bin.contains('/') { std::path::Path::new(bin).is_file() } else { command_exists(bin) };
+    if !present {
+        return Err(format!("'{bin}' is not installed"));
+    }
+    // A stop while the app was looked up: it does not open.
+    let mut cmd = app_command(bin)?;
+    let brake = in_task(epoch, Brake::admit(shared, &Action::Open(asks, yes))).await?.brake;
+    cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    ready()?;
+    // It either started or did not, with nothing to wait for in between.
+    let started = brake.start(&mut cmd);
+    if started.is_ok() {
+        shared.lock().await.went_out();
+    }
+    match started {
+        Ok(_child) => Ok(()),
+        Err(err) if err == STOPPED => Err(err),
+        Err(err) => Err(format!("failed to launch '{bin}': {err}")),
     }
 }
 
@@ -1940,10 +1990,15 @@ pub(crate) fn is_allowed_window_action(action: &lume_wm::WmAction) -> bool {
     )
 }
 
-/// Why the Dive only focuses and scrolls an app, for the user. Its file may be changed without root,
-/// or it runs through another program and only its own word says what it is.
-pub(crate) const SHOWN_ONLY: &str =
-    "Dive cannot be sure of what this app runs, so it only brings it up and scrolls it, without clicking or typing";
+/// Why the Dive only focuses and scrolls an app, and what is left to do: the model gets it and
+/// the user reads it. Its file may be changed without root, or it runs through another program and only
+/// its own word says what it is.
+pub(crate) const SHOWN_ONLY: &str = "Neste app eu ainda não clico nem digito, porque não consigo conferir o que ele roda. \
+     Posso trazer para a frente e rolar; o clique e o texto ficam com você.";
+
+/// The same for a program that gets clicks, and that was updated while its window is open.
+const UPDATED: &str = "Este app foi atualizado com a janela aberta, e assim eu não clico nem digito nele. \
+     Feche e abra de novo; por enquanto posso trazer para a frente e rolar.";
 
 /// The names a window goes by, its `app_id` or class and the program behind it, and why the Dive
 /// holds back from that program. A name only ever makes it stricter: a program chooses its `app_id`,
@@ -1960,7 +2015,16 @@ fn names_of(w: &lume_wm::WmWindow) -> (Vec<String>, Option<&'static str>) {
     };
     // One that was updated or removed while it runs is still told by its name, and gets no clicks.
     let name = name.trim_end_matches(" (deleted)").to_string();
-    let mut why = (runs_code(&name) || !is_installed(w.pid, exe)).then_some(SHOWN_ONLY);
+    let mut why = if runs_code(&name) {
+        Some(SHOWN_ONLY)
+    } else if is_trusted(w.pid, exe) {
+        None
+    } else if exe.to_string_lossy().ends_with(" (deleted)") && is_kept(&exe.with_file_name(&name)) {
+        // The new file is where the one that runs was.
+        Some(UPDATED)
+    } else {
+        Some(SHOWN_ONLY)
+    };
     if runs_others(&name) {
         let cmdline = fs::read(format!("/proc/{}/cmdline", w.pid)).unwrap_or_default();
         let args: Vec<_> = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).map(String::from_utf8_lossy).collect();
@@ -1974,13 +2038,102 @@ fn names_of(w: &lume_wm::WmWindow) -> (Vec<String>, Option<&'static str>) {
     (names, why)
 }
 
-/// Whether the process `pid` runs the file `exe`, as we see it, and only root can change that file.
+/// Whether the process `pid` runs the file `exe`, as we see it, and nobody else can change that file.
 /// The path alone proves nothing: a sandbox of the user can put a file of theirs at `/usr/bin`. A
 /// file that was replaced or removed while it runs is not there any more.
-fn is_installed(pid: u32, exe: &Path) -> bool {
+fn is_trusted(pid: u32, exe: &Path) -> bool {
+    runs_this(pid, exe) && is_kept(exe)
+}
+
+/// Whether only root can change this file, or it is an app of LumeOS where `install.sh` puts it.
+fn is_kept(exe: &Path) -> bool {
+    exe.ancestors().all(only_root_changes) || lumeos_name(exe).is_some_and(|name| is_of_lumeos(name, exe, &home()))
+}
+
+fn lumeos_name(exe: &Path) -> Option<&'static str> {
+    OF_LUMEOS.into_iter().find(|name| exe.file_name().is_some_and(|exe| exe == *name))
+}
+
+/// Whether `exe` is still the very file the process `pid` runs, and not another one at its path.
+fn runs_this(pid: u32, exe: &Path) -> bool {
     let Ok(running) = fs::metadata(format!("/proc/{pid}/exe")) else { return false };
     let same = fs::symlink_metadata(exe).is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == (running.dev(), running.ino()));
-    exe.is_absolute() && same && exe.ancestors().all(only_root_changes)
+    exe.is_absolute() && same
+}
+
+/// The apps of LumeOS that `install.sh` puts in `~/.local/bin` and that get clicks and keys there as
+/// if they were installed for everybody. Fixed here: no setting adds a name.
+///
+/// This is trust in a path, not in a program: whoever may write to that folder may put another program
+/// at one of these names. The terminal (`lume-term`), the Dive itself and the monitor, which kills
+/// processes, never belong here. Files, the editor and Settings can be led to run something: what they do
+/// goes by the rules of `lumeos_apps.rs`.
+const OF_LUMEOS: [&str; 6] = ["lume-calc", "lume-edit", "lume-files", "lume-player", "lume-settings", "lume-viewer"];
+
+/// Which app of LumeOS this window is, by the file that runs and never by what the window says. The ones
+/// of a package count too: they run the same code.
+pub(crate) fn app_of_lumeos(w: &lume_wm::WmWindow) -> Option<&'static str> {
+    let exe = (w.pid != 0).then(|| fs::read_link(format!("/proc/{}/exe", w.pid)).ok()).flatten()?;
+    let name = lumeos_name(&exe)?;
+    (is_place_of_lumeos(name, &exe, &home()) && is_trusted(w.pid, &exe)).then_some(name)
+}
+
+/// Whether `exe` is where `install.sh` or a package puts `name`. A file with that name anywhere else is another program,
+/// even if only root can change it.
+fn is_place_of_lumeos(name: &str, exe: &Path, home: &Path) -> bool {
+    [home.join(".local/bin"), "/usr/bin".into(), "/usr/local/bin".into()].iter().any(|dir| exe == dir.join(name))
+}
+
+/// Whether `exe` is `name` in exactly `~/.local/bin`, and nobody but the user and root can change that
+/// file or a folder from it up to `home`.
+fn is_of_lumeos(name: &'static str, exe: &Path, home: &Path) -> bool {
+    /// The last one that was told, so that a window in front tells it once.
+    static TOLD: std::sync::Mutex<Option<(&str, &str, &str)>> = std::sync::Mutex::new(None);
+    if exe != home.join(".local/bin").join(name) {
+        return false;
+    }
+    let Some((place, why)) = open_to_others(exe) else { return true };
+    let told = TOLD.lock().ok().and_then(|mut told| told.replace((name, place, why)));
+    if told != Some((name, place, why)) {
+        trace::emit("app.not_kept", json!({ "app": name, "place": place, "why": why }));
+    }
+    false
+}
+
+/// What lets somebody else change an app in `~/.local/bin`, and why. Without the path, which has the name
+/// of the user.
+fn open_to_others(exe: &Path) -> Option<(&'static str, &'static str)> {
+    let me = current_uid();
+    ["the file", "bin", ".local", "home"].into_iter().zip(exe.ancestors()).find_map(|(place, path)| match fs::symlink_metadata(path) {
+        Err(_) => Some((place, "not there")),
+        Ok(m) if m.is_symlink() => Some((place, "a link")),
+        Ok(m) => not_ours(m.uid(), me, m.mode()).map(|why| (place, why)),
+    })
+}
+
+/// The owner 65534 stands for whoever a sandbox does not know.
+fn not_ours(uid: u32, me: u32, mode: u32) -> Option<&'static str> {
+    if ![0, me].contains(&uid) || uid == 65534 {
+        Some("another owner")
+    } else {
+        (mode & 0o022 != 0).then_some("others may write")
+    }
+}
+
+/// The folder that Files shows, by the title of its window: the name and not the path. Empty without one.
+pub(crate) fn folder_of_files(st: &SharedState) -> String {
+    let files = |w: &&lume_wm::WmWindow| app_of_lumeos(w) == Some("lume-files");
+    let front = in_front(&st.wm_state).filter(files);
+    front.or_else(|| st.wm_state.windows.iter().find(files)).map(|w| w.title.clone()).unwrap_or_default()
+}
+
+/// The home of the user as the kernel names it, with no link in it. Empty when there is none.
+pub(crate) fn home() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(home) = tests::HOME.with_borrow(Clone::clone) {
+        return home;
+    }
+    std::env::var_os("HOME").and_then(|home| fs::canonicalize(home).ok()).unwrap_or_default()
 }
 
 /// Whether only root may write to this file or folder, and it is no link to somewhere else. An
@@ -2162,7 +2315,7 @@ pub(crate) fn hands_off(w: &lume_wm::WmWindow) -> Option<&'static str> {
 
 /// Whether a window that [`hands_off`] keeps from clicks and keys may still be focused and scrolled.
 pub(crate) fn may_be_shown(why: &str) -> bool {
-    [AGENTS_OFF, SETTINGS_OFF, SHOWN_ONLY].contains(&why)
+    [AGENTS_OFF, SETTINGS_OFF, SHOWN_ONLY, UPDATED].contains(&why)
 }
 
 /// The window of an app the user asked for by name, by its `app_id` or title. Never one that may be
@@ -2207,7 +2360,7 @@ pub(crate) async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) {
     }
 }
 
-fn command_exists(name: &str) -> bool {
+pub(crate) fn command_exists(name: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
@@ -2422,6 +2575,7 @@ pub(crate) async fn start_prompt_turn(
         st.asked = prompt.clone();
         st.asked_in = None;
         st.asked_among.clear();
+        st.asked_with.clear();
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
@@ -2436,6 +2590,13 @@ pub(crate) async fn start_prompt_turn(
             return finish_reflex_turn(shared, turn, false, STOPPED.into()).await;
         }
     }
+    // What the Dive asked for, a name or which one, may be all that this says. If it is no name of
+    // anything, it is a new request like any other.
+    let waiting = { shared.lock().await.name_asked.take(Instant::now()) };
+    let answer = match waiting {
+        Some(waiting) => waiting.request(shared, &prompt).await,
+        None => None,
+    };
     // Refresh live WmState before routing so Tier 0 Reflex and <desktop_state> are up to date.
     let (config, mode, epoch, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
         let comp = { shared.lock().await.comp.clone() };
@@ -2464,6 +2625,8 @@ pub(crate) async fn start_prompt_turn(
             return finish_reflex_turn(shared, turn, false, STOPPED.into()).await;
         }
         st.asked_here();
+        st.asked_in = in_front(&st.wm_state).map(|w| w.id.clone());
+        st.asked_with = in_front(&st.wm_state).map(|w| w.title.clone()).unwrap_or_default();
         st.halt_motion();
         // The generation of this turn, read before the lock goes: a stop from here on, even one
         // that comes before the next line runs, refuses whatever the turn does.
@@ -2473,6 +2636,26 @@ pub(crate) async fn start_prompt_turn(
         // The model begins with the windows of now.
         st.looked = in_front(&st.wm_state).filter(|_| focus_read).map(|w| w.id.clone());
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
+        // A file, a folder or a page of Settings by its name, in the words of the user and of nobody else.
+        let reflex = matches!(route, RouteDecision::Reflex(_));
+        if st.acts_on_windows()
+            && let Some(request) = crate::named::request(&prompt).or_else(|| answer.filter(|_| !reflex))
+        {
+            st.status.phase = DivePhase::Acting;
+            st.broadcast_status();
+            let status = st.status.clone();
+            drop(st);
+            let owned = Arc::clone(shared);
+            // It may ask, and the caller does not wait for that.
+            spawn_turn(shared, turn, epoch, async move {
+                let (ok, summary) = match crate::named::open(&owned, epoch, request).await {
+                    Ok(done) => (true, done.user),
+                    Err(why) => (false, confirm::for_the_user(&why.user).unwrap_or(why.user)),
+                };
+                finish_reflex_turn(&owned, turn, ok, summary).await;
+            });
+            return DaemonReply::ok_status(status);
+        }
         if !focus_read && needs_the_windows(&route) {
             // An older state tells neither where the keys land nor which window the user means, and a model
             // that lume-comp does not answer either would only take longer to fail.
@@ -2786,6 +2969,17 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("refused: a click or a key before it in the same batch may move the keyboard", "nenhum campo de texto estava em uso"),
     ("the window did not say in time which field has the keyboard", "a janela não disse a tempo qual campo estava em uso"),
     ("what is typed here cannot be read back", "ali não dá para conferir o que se digita, então o Dive não enviou"),
+    ("refused: the editor of LumeOS does not say where the cursor is", "ainda não consigo escrever várias linhas no Editor com segurança"),
+    (lumeos_apps::LOSES, "esse botão do Editor joga fora o que não foi salvo, e você não pediu isso. Clique nele você, se quiser"),
+    (lumeos_apps::NAME_IT, "não consigo ver qual item está selecionado no Files. Diga o nome que eu abro"),
+    (lumeos_apps::NOT_THE_NAME, "o Enter daria a isso um nome que você não disse. Diga o nome que eu dou"),
+    (lumeos_apps::OWN_LOCK, "o Dive não muda as próprias configurações nem o que o mantém desligado"),
+    (lumeos_apps::TOO_LONG, "nas Settings eu pergunto antes de escrever, e esse texto é comprido demais para mostrar inteiro"),
+    (lumeos_apps::TRASH_ALONE, "a foto só é apagada num passo sozinho, e nada foi enviado"),
+    (lumeos_apps::WALLPAPER, "o Dive não usa o menu do Viewer. Abra o menu ⋯ e clique em Set as Wallpaper"),
+    (lumeos_apps::NO_MENU, "o Dive não usa os menus do Viewer"),
+    (ANOTHER_PICTURE, "a foto na tela mudou, então nada foi apagado"),
+    ("Já existe \"", "já existe algo com esse nome nessa pasta, e a pasta nova ficou sem ele"),
     ("a line break here is an Enter", "o texto tinha uma quebra de linha, que ali já enviaria"),
     ("refused: no known element is at that point", "o Dive não reconheceu nada naquele ponto da tela"),
     ("refused: the target changed or went away since the screen was read", "o alvo mudou ou sumiu antes do clique"),
@@ -2881,9 +3075,12 @@ const LEFT_TO_THE_USER: [(&str, &str); 12] = [
     ("proving who the user is)", "provar quem você é fica só com você"),
 ];
 
+/// What the user reads of a failure that nobody gave words to.
+pub(crate) const NO_WORDS: &str = "algo não saiu como o esperado";
+
 /// A failure in the user's words. Only the beginning and the end of the error count, never a word
 /// inside: that may be the name of something on a page.
-fn in_plain_words(error: &str) -> &'static str {
+pub(crate) fn in_plain_words(error: &str) -> &'static str {
     let quoted = |middle: &str| error.starts_with('"') && error.contains(middle);
     if let Some(what) = error.strip_prefix(ONLY_THE_USER) {
         let known = LEFT_TO_THE_USER.iter().find(|(kind, _)| what.starts_with(kind));
@@ -2908,6 +3105,8 @@ fn in_plain_words(error: &str) -> &'static str {
         "o Dive não sabe de que programa é essa janela, então não mexe nela"
     } else if error == SHOWN_ONLY {
         "o Dive não sabe ao certo o que esse app executa, então só o traz para a frente e rola"
+    } else if error == UPDATED {
+        "esse app foi atualizado com a janela aberta. Feche e abra de novo para o Dive poder usar"
     } else if error == SETTINGS_OFF {
         "o Dive não muda as próprias configurações: só você, na janela dele"
     } else if error == crate::engine::NO_ANSWER {
@@ -2925,7 +3124,7 @@ fn in_plain_words(error: &str) -> &'static str {
     } else if error.starts_with('\'') && error.ends_with("or an alias the user saved") {
         "o Dive não tem permissão para abrir esse app"
     } else {
-        IN_PLAIN_WORDS.iter().find(|(beginning, _)| error.starts_with(beginning)).map_or("algo não saiu como o esperado", |(_, words)| words)
+        IN_PLAIN_WORDS.iter().find(|(beginning, _)| error.starts_with(beginning)).map_or(NO_WORDS, |(_, words)| words)
     }
 }
 
@@ -3674,6 +3873,8 @@ enum Halted {
     Retry { error: String, left: Vec<serde_json::Value>, changed: Option<String> },
     /// The request ends here.
     End(String),
+    /// It ends here too, and the user reads just this.
+    Said { error: String, user: String },
 }
 
 impl Halted {
@@ -3832,6 +4033,10 @@ async fn run_plan(
             let fate = proof::fate_of_failure(&err, shared.lock().await.sent() != sent);
             end_act(shared, act, fate, Some(&err)).await;
             log.left = [what].into_iter().chain(rest()).collect();
+            // A file that was not opened by its name: which one, or why, has its own words, and the user answers.
+            if let Some(said) = opened.payload.as_ref().and_then(|p| p["for_user"].as_str()) {
+                return Err(Halted::Said { error: err, user: said.to_string() });
+            }
             return Err(if fate == Fate::Nothing { Halted::before_anything(err, plan) } else { Halted::End(err) });
         }
         ran.extend(open_key);
@@ -4529,7 +4734,7 @@ async fn run_claude_skydive_loop(
         let some = shared.lock().await.proof.acts().iter().skip(acts_before).any(|act| matches!(act.fate, Some(Fate::Seen | Fate::Ran)));
         let in_doubt = shared.lock().await.proof.is_in_doubt();
         let outcome = match &result {
-            Err(Halted::End(error) | Halted::Retry { error, .. }) => outcome_of(error, some, in_doubt),
+            Err(Halted::End(error) | Halted::Retry { error, .. } | Halted::Said { error, .. }) => outcome_of(error, some, in_doubt),
             Ok(Outcome { effect: Effect::Unseen, .. }) => format!("{RAN}, and nothing shows that they worked"),
             Ok(_) => RAN.into(),
         };
@@ -4537,7 +4742,7 @@ async fn run_claude_skydive_loop(
         // Something that did change, and not as expected, is an answer already.
         let changed = match &result {
             Err(Halted::Retry { changed, .. }) | Ok(Outcome { changed, .. }) => changed.as_deref(),
-            Err(Halted::End(_)) => None,
+            Err(Halted::End(_) | Halted::Said { .. }) => None,
         };
         let still = changed.is_none_or(|changed| proof::fate_of_change(changed) != Fate::Seen);
         let awaited = shared.lock().await.proof.awaited().filter(|_| still);
@@ -4549,6 +4754,11 @@ async fn run_claude_skydive_loop(
             Waiting { before: Arc::clone(&scene), app: launch.map(|launch| launch.bin), site, window }
         });
         match result {
+            Err(Halted::Said { error, user }) => {
+                trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
+                end = Some((false, user));
+                break;
+            }
             Err(Halted::End(error)) => {
                 trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
                 end = Some((false, log.ended_by(&error, &shared.lock().await.proof)));
@@ -5261,12 +5471,17 @@ async fn dispatch_once(
         }
     };
     let looked = seen.looked;
+    let task = task_gen(shared).await;
     let press_before = {
         let mut st = shared.lock().await;
         let before = st.last_press;
         st.turn_guard.told.append(&mut seen.told);
         if ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. })) {
             st.last_press = Some((Instant::now(), crate::actions::press_point(&ops)));
+        }
+        // Before it goes out: what may have been written counts as written.
+        if let Some(front) = st.wm_state.windows.iter().find(|w| w.id == only.id).or_else(|| in_front(&st.wm_state)).cloned() {
+            st.typed = st.typed.and(&front, &ops, task);
         }
         before
     };
@@ -10880,11 +11095,11 @@ pub(crate) mod tests {
     /// A program of the system that runs until the tests end.
     pub(crate) fn installed_app() -> u32 {
         static APP: std::sync::OnceLock<std::process::Child> = std::sync::OnceLock::new();
-        let start = || std::process::Command::new("cat").stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let start = || spawn(std::process::Command::new("cat").stdin(std::process::Stdio::piped()));
         APP.get_or_init(start).id()
     }
 
-    fn start(bin: &Path, args: &[&Path]) -> std::process::Child {
+    pub(crate) fn start(bin: &Path, args: &[&Path]) -> std::process::Child {
         spawn(std::process::Command::new(bin).args(args).stdin(std::process::Stdio::piped()))
     }
 
@@ -11372,6 +11587,12 @@ sys.stdin.read()
             w.pid = app.id();
             (hands_off(&w), kinds_of_touch(app_id, app.id()))
         };
+        // what is said is what is done: it comes up and scrolls, gets no click and no text, and nobody says
+        // that the Dive opens it
+        for why in [SHOWN_ONLY, UPDATED] {
+            assert!(why.contains("não clico nem digito") && why.contains("osso trazer para a frente e rolar"), "{why}");
+            assert!(!why.contains("osso abrir") && may_be_shown(why), "{why}");
+        }
         for app_id in ["firefox", "lume-files"] {
             assert_eq!(own_app(app_id), (Some(SHOWN_ONLY), SHOWS), "{app_id}");
         }
@@ -11563,15 +11784,180 @@ sys.stdin.read()
         }
     }
 
+    thread_local! {
+        /// The home of the user, for one test.
+        pub(crate) static HOME: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// The whole way of "abre jogo.sh" from a model: nothing starts before the yes, nor after a no.
+    #[tokio::test]
+    async fn a_file_that_may_run_starts_only_after_the_yes_of_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lume-dived-runs-{}", std::process::id()));
+        fs::create_dir_all(home.join("Downloads")).unwrap();
+        let (file, ran) = (home.join("Downloads/jogo.sh"), home.join("ran"));
+        fs::write(&file, format!("#!/bin/sh\ntouch {}\n", ran.display())).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        HOME.set(Some(home.clone()));
+        let (sock, _) = fake_comp("may-run", "ok");
+        let shared = acting(&sock);
+        // The search has 300 ms, and the machine of the tests may be busy.
+        let open = async || {
+            for _ in 0..20 {
+                shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+                shared.lock().await.asked = "abre o arquivo jogo.sh".into();
+                let reply = execute_mcp_open(&shared, None, Some("jogo.sh".into()), vec![]).await;
+                if reply.ok || reply.error.as_deref().is_some_and(|why| why.starts_with("refused")) {
+                    return reply;
+                }
+            }
+            panic!("it is never found");
+        };
+        let alone = open().await;
+        assert!(!alone.ok && alone.error.as_deref().is_some_and(|why| why.starts_with("refused: this is for the user to press")), "{alone:?}");
+        for go in [false, true] {
+            let mut hud = crate::confirm::tests::cards(&*shared.lock().await);
+            let user = async {
+                let (question, answer) = tokio::time::timeout(Duration::from_secs(20), hud.recv()).await.expect("a question").unwrap();
+                assert_eq!(question.line(), "Abro «jogo.sh», de «~/Downloads»? Ele pode rodar como programa.");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert!(!ran.exists(), "not before the yes");
+                answer.send(go).unwrap();
+            };
+            let (reply, ()) = tokio::join!(open(), user);
+            assert_eq!(reply.ok, go, "{reply:?}");
+            let started = (0..200).any(|_| ran.exists() || { std::thread::sleep(Duration::from_millis(if go { 10 } else { 2 })); false });
+            assert_eq!(started, go);
+        }
+        HOME.set(None);
+        let _ = fs::remove_dir_all(&home);
+    }
+
     #[test]
-    fn only_a_file_that_root_alone_can_change_is_installed() {
+    fn the_apps_of_lumeos_get_clicks_only_from_their_own_place() {
+        let home = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lume-dived-home-{}", std::process::id()));
+        let bin = home.join(".local/bin");
+        fs::create_dir_all(bin.join("sub")).unwrap();
+        let mode = |path: &Path, mode: u32| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        for dir in [&home, &home.join(".local"), &bin, &bin.join("sub")] {
+            mode(dir, 0o755);
+        }
+        HOME.set(Some(home.clone()));
+        let put = |path: &Path| {
+            fs::copy(fs::canonicalize("/usr/bin/cat").unwrap(), path).unwrap();
+            mode(path, 0o755);
+        };
+        // what the Dive does to the window of the program at `path`, that says it is the calculator
+        let from = |path: &Path| {
+            let mut app = start(path, &[]);
+            let touched = kinds_of_touch("org.lumeos.calc", app.id());
+            let _ = (app.kill(), app.wait());
+            touched
+        };
+        for name in OF_LUMEOS {
+            put(&bin.join(name));
+            assert_eq!(from(&bin.join(name)), ALL, "{name}");
+        }
+        // another program there, one that only looks like it, and the right name somewhere else
+        for path in ["notas", "lume-calc2", "Lume-calc", "sub/lume-calc", "../lume-calc", "../../lume-calc"] {
+            let path = bin.join(path);
+            put(&path);
+            assert_eq!(from(&path), SHOWS, "{}", path.display());
+        }
+        // what runs commands stays as it was, there too
+        for (name, touched) in [("lume-term", NOTHING), ("foot", NOTHING), ("asterly-pyxis", SHOWS), ("lume-dive", SHOWS), ("lume-monitor", SHOWS)] {
+            put(&bin.join(name));
+            assert_eq!(from(&bin.join(name)), touched, "{name}");
+        }
+        let calc = bin.join("lume-calc");
+        // a window that says it is a terminal is one, whoever runs it
+        let mut app = start(&calc, &[]);
+        // a sandbox can show another program at this path: the file that runs has to be this one
+        let mut other = start(&bin.join("notas"), &[]);
+        assert!(is_trusted(app.id(), &calc) && !is_trusted(other.id(), &calc));
+        let _ = (other.kill(), other.wait());
+        assert_eq!(kinds_of_touch("lume-term", app.id()), NOTHING);
+        // updated while it runs: gone, and then another file in its place
+        fs::remove_file(&calc).unwrap();
+        let why = |app: &std::process::Child| hands_off(&WmWindow { pid: app.id(), ..window("10", "org.lumeos.calc", (0, 0, 800, 600), true) });
+        assert_eq!((kinds_of_touch("org.lumeos.calc", app.id()), why(&app)), (SHOWS, Some(SHOWN_ONLY)), "gone");
+        put(&calc);
+        assert_eq!((kinds_of_touch("org.lumeos.calc", app.id()), why(&app)), (SHOWS, Some(UPDATED)), "replaced");
+        mode(&calc, 0o777);
+        assert_eq!(why(&app), Some(SHOWN_ONLY), "opened again it would get no clicks either");
+        mode(&calc, 0o755);
+        let _ = (app.kill(), app.wait());
+        assert_eq!(from(&calc), ALL, "and opened again");
+        // somebody else may change it, or a folder on the way
+        for (path, place) in [(&calc, "the file"), (&bin, "bin"), (&home.join(".local"), ".local"), (&home, "home")] {
+            for open in [0o775, 0o757] {
+                mode(path, open);
+                assert_eq!(open_to_others(&calc), Some((place, "others may write")));
+                assert_eq!(from(&calc), SHOWS, "{open:o} {}", path.display());
+            }
+            mode(path, 0o755);
+        }
+        // a link there leads to a file somewhere else
+        fs::remove_file(&calc).unwrap();
+        std::os::unix::fs::symlink(bin.join("notas"), &calc).unwrap();
+        assert_eq!((from(&calc), open_to_others(&calc)), (SHOWS, Some(("the file", "a link"))));
+        fs::remove_file(&calc).unwrap();
+        put(&calc);
+        // the home of somebody else
+        HOME.set(Some(home.join("other")));
+        assert_eq!(from(&calc), SHOWS, "another home");
+        // none at all, also with the path that would then be asked for
+        HOME.set(Some(std::path::PathBuf::new()));
+        assert_eq!(from(&calc), SHOWS, "no home");
+        assert!(!is_kept(Path::new(".local/bin/lume-calc")));
+        for (uid, me, bits, why) in [
+            (1000, 1000, 0o100755, None),
+            (0, 1000, 0o100755, None),
+            (0, 1000, 0o40555, None),
+            (1001, 1000, 0o100755, Some("another owner")),
+            (65534, 1000, 0o100755, Some("another owner")),
+            (65534, 65534, 0o100755, Some("another owner")),
+            (1000, 1000, 0o100775, Some("others may write")),
+            (0, 1000, 0o41777, Some("others may write")),
+        ] {
+            assert_eq!(not_ours(uid, me, bits), why, "{uid} {me} {bits:o}");
+        }
+        HOME.set(None);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_app_of_lumeos_is_known_only_where_it_is_installed() {
+        let home = Path::new("/home/ana");
+        for name in OF_LUMEOS {
+            for (dir, known) in [
+                ("/home/ana/.local/bin", true),
+                ("/usr/bin", true),
+                ("/usr/local/bin", true),
+                // of root as well, and no place of LumeOS
+                ("/opt/outra", false),
+                ("/usr/lib/lumeos", false),
+                ("/usr/bin/x", false),
+                ("/usr/local/bin/../lib", false),
+                ("/home/bia/.local/bin", false),
+                ("/home/ana/bin", false),
+                ("", false),
+            ] {
+                assert_eq!(is_place_of_lumeos(name, &Path::new(dir).join(name), home), known, "{dir}/{name}");
+            }
+            assert!(!is_place_of_lumeos(name, Path::new("/usr/bin/cat"), home), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_a_file_that_root_alone_can_change_is_trusted() {
         let pid = installed_app();
         let exe = fs::read_link(format!("/proc/{pid}/exe")).unwrap();
-        assert!(is_installed(pid, &exe), "{}", exe.display());
+        assert!(is_trusted(pid, &exe), "{}", exe.display());
         let other = fs::canonicalize("/usr/bin/env").unwrap();
-        assert!(other == exe || !is_installed(pid, &other), "another file than the one that runs");
-        assert!(!is_installed(pid, std::path::Path::new("/usr/bin/cat (deleted)")));
-        assert!(!is_installed(0, &exe) && !is_installed(pid, exe.strip_prefix("/").unwrap()));
+        assert!(other == exe || !is_trusted(pid, &other), "another file than the one that runs");
+        assert!(!is_trusted(pid, std::path::Path::new("/usr/bin/cat (deleted)")));
+        assert!(!is_trusted(0, &exe) && !is_trusted(pid, exe.strip_prefix("/").unwrap()));
 
         let dir = std::env::temp_dir().join(format!("lume-dived-owner-{pid}"));
         fs::create_dir_all(&dir).unwrap();
@@ -13834,6 +14220,16 @@ sys.stdin.read()
                 assert!(turn.answer.starts_with("Não consegui: ") && turn.answer.contains("Nenhum passo foi concluído."), "{last}: {}", turn.answer);
                 let all = format!("{:?} {:?} {}", turn.shown, turn.spoken, turn.answer);
                 assert!(!all.contains("Pronto") && !all.contains("salvei"), "{last}: {all}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_claim_after_a_yes_that_fell_says_why_and_that_nothing_was_done() {
+            for (i, last) in [r#"{"say":"Pronto."}"#, r#"{"say":"Pronto.","done":true}"#].iter().enumerate() {
+                let turn = run(&format!("fell{i}"), &[CLICK, last], vec![failed(confirm::CHANGED)]).await;
+                assert!(!turn.ok && turn.spoken.is_empty(), "{last}: {}", turn.answer);
+                assert!(turn.answer.contains("a tela mudou depois do seu sim") && turn.answer.contains("Nenhum passo foi concluído."), "{last}: {}", turn.answer);
+                assert!(!turn.answer.contains("Pronto") && !turn.shown.iter().any(|shown| shown.contains("Pronto")), "{last}: {}", turn.answer);
             }
         }
 
