@@ -6438,6 +6438,8 @@ pub(crate) mod tests {
 
     mod hidden_menu;
 
+    mod at_the_start;
+
     /// The sockets of compositors that press an Enter and never answer to it.
     static SILENT_ENTER: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
