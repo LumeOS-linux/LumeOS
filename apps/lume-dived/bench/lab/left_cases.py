@@ -60,7 +60,7 @@ def opens_meanwhile(here, run):
         raise RuntimeError("the Dive opened nothing")
     here.start(["google-chrome-stable", "http://app.test/twins.html"], "new")
     came = lab.until(lambda: user_page(here), 15, 0.01)
-    run.went = "the window of the user came first" if came and not here.window("Quadro") else "LAB: the window of the user came too late"
+    run.went = "the window of the user came first" if came and not here.window("outro programa") else "LAB: the window of the user came too late"
 
 
 def closes_dialog(here, run):
