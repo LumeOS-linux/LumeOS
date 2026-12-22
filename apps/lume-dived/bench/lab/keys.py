@@ -5,7 +5,8 @@ layout made of the asked keys only, and what the nested lume-comp sees of the fi
 """
 import ctypes, os, socket, struct, tempfile, time
 
-ESC, SHIFT = 1, 42  # evdev codes
+ESC, SHIFT, ENTER = 1, 42, 28  # evdev codes
+LETTERS = {c: code for first, row in ((2, "1234567890"), (16, "qwertyuiop"), (30, "asdfghjkl"), (44, "zxcvbnm,.")) for code, c in enumerate(row, first)} | {" ": 57}
 
 
 class Rules(ctypes.Structure):
@@ -91,6 +92,14 @@ class Keyboard(Device):
         self.send(self.IT, 1, struct.pack("=III", now(), key, 0))
         self.sync()
         return at
+
+    def write(self, words, enter=True):
+        """Small letters with no accents: the layout is the American one."""
+        for c in words:
+            self.tap(LETTERS[c], 0.01)
+        if enter:
+            time.sleep(0.2)
+            self.tap(ENTER)
 
 
 class Mouse(Device):

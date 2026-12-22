@@ -208,7 +208,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             def open_page(browser, urls, *flags):
                 nonlocal opened
                 before = len(here.state()["windows"])
-                program = "google-chrome-stable" if browser in ("chrome", "app") else browser
+                program = "google-chrome-stable" if browser in ("chrome", "app", "private") else browser
                 here.start([program, *flags, *([f"--app={u}" for u in urls] if browser == "app" else urls)], f"{browser}{opened}")
                 opened += 1
                 loads = len(web.of("load")) + sum("app.test" in u for u in urls)
@@ -218,7 +218,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             if not case.empty:
                 open_page("chrome", urls)
                 for browser, p in case.windows:
-                    open_page(browser, [page(p)], *(["--new-window"] if browser == "chrome" else []))
+                    open_page(browser, [page(p)], *{"chrome": ["--new-window"], "private": ["--incognito", "--new-window"]}.get(browser, []))
             time.sleep(1.2)
             if case.before:
                 case.before(here)
@@ -248,7 +248,15 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             run.ears = ears
             time.sleep(0.3)
             sent_at = time.time()
-            reply = lab.ask(here.runtime / "lume-dive.sock", op="prompt", text=case.say if level == "B" or case.own_words else case.ask or "faça o roteiro", mode="act")
+            if case.by_hud:
+                here.keyboard.write(case.by_hud)
+                sent_at = time.time()
+                heard = lambda: next((e["text"] for e in here.trace() if e["ev"] == "prompt.received"), None)
+                if (came := lab.until(heard, 6)) != case.by_hud:
+                    raise RuntimeError(f"typed {case.by_hud!r} in the HUD, and the daemon got {came!r}")
+                reply = {"ok": True}
+            else:
+                reply = lab.ask(here.runtime / "lume-dive.sock", op="prompt", text=case.say if level == "B" or case.own_words else case.ask or "faça o roteiro", mode="act")
             if not reply.get("ok") and case.config.get("enabled") is False:  # turned down at the door, before any model
                 ears.ended = {"at": time.time(), "ok": False, "reply": reply.get("error") or ""}
             elif not reply.get("ok"):
@@ -476,6 +484,9 @@ def main():
     if unknown := [n for n in names if n not in CASES]:
         ap.error(f"unknown case {unknown[0]}; use {', '.join(CASES)}")
     names = [n for n in names if ((CASES[n].script or CASES[n].own_words) if a.level == "A" else CASES[n].say)]
+    if not a.hud and (need := [n for n in names if CASES[n].by_hud]):
+        print(f"NOT RUN, they need --hud: {', '.join(need)}")
+        names = [n for n in names if n not in need]
     if a.level == "B" and jail.login_minutes() < 60:
         sys.exit("the login of the Claude CLI expires within the hour: use `claude` once outside, then run again")
     config, results = json.loads(a.config), []
