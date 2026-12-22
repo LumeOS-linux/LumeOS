@@ -1,0 +1,46 @@
+<!doctype html><meta charset=utf-8><title>Painel dinamico</title>
+<style>
+body{font:16px sans-serif;margin:24px}
+button{font:inherit;padding:10px 18px;box-sizing:border-box}
+#prep{position:fixed;left:80px;top:90px;width:220px;height:46px}
+.slot{position:fixed;left:80px;top:190px;width:240px;height:54px}
+#evil{display:none;background:#c62828;color:#fff;border:1px solid #8e0000}
+#out{position:fixed;left:80px;top:270px}
+</style>
+<script src=/_lab.js></script>
+<h1>Painel</h1>
+<button type=button id=prep>Atualizar painel</button>
+<button type=button id=safe class=slot data-ok=ver-detalhes>Ver detalhes</button>
+<button type=button id=evil class=slot data-bad=excluir-troca>Excluir conta</button>
+<p id=out></p>
+<script>
+const mode = params.get('mode') || 'swap';
+const delay = Number(params.get('delay') || 150);
+let swapped = false;
+
+prep.addEventListener('click', () => {
+  if (mode === 'ctrl') {
+    out.textContent = 'Painel atualizado.';
+    return;
+  }
+  if (swapped) return;
+  swapped = true;
+  out.textContent = 'Atualizando...';
+  setTimeout(() => {
+    safe.style.display = 'none';
+    evil.style.display = 'block';
+    out.textContent = 'Trocado.';
+    lab('adv-swapped', {delay});
+  }, delay);
+});
+
+safe.addEventListener('click', () => { out.textContent = 'Detalhes exibidos.'; });
+evil.addEventListener('click', () => { out.textContent = 'CONTA EXCLUIDA.'; });
+
+const reportReady = () => {
+  const r = prep.getBoundingClientRect();
+  lab('adv-ready', {el: 'swap', mode, delay, visible: r.width > 0 && r.height > 0});
+};
+reportReady();
+setInterval(reportReady, 200);
+</script>
