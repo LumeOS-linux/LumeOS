@@ -832,7 +832,7 @@ async fn try_send(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &
 async fn send_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &Aimed) -> Result<(), String> {
     let ops = [op];
     match (try_send(shared, &ops, &aimed.window).await, &aimed.menu_of) {
-        (Err(NotSent { went: Went::Nothing, reason: Some(DiveReason::PointerGrabbed | DiveReason::PointerElsewhere), .. }), Some(front)) => {
+        (Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed | DiveReason::PointerElsewhere), .. }), Some(front)) => {
             send(shared, &ops, front).await
         }
         (sent, _) => sent.map_err(|err| err.said),

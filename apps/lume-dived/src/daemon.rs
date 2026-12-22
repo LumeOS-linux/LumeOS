@@ -2548,11 +2548,13 @@ pub(crate) struct NotSent {
     pub(crate) why: String,
     pub(crate) went: Went,
     pub(crate) reason: Option<DiveReason>,
+    /// lume-comp itself said that nothing went out.
+    pub(crate) surely_nothing: bool,
 }
 
 impl From<String> for NotSent {
     fn from(why: String) -> Self {
-        Self { said: why.clone(), why, went: Went::Nothing, reason: None }
+        Self { said: why.clone(), why, went: Went::Nothing, reason: None, surely_nothing: false }
     }
 }
 
@@ -2602,7 +2604,7 @@ pub(crate) async fn dispatch(
         let Some(refused) = InputRefused::of(&err) else {
             let said = err.to_string();
             let why = if said == STOPPED { said } else { format!("{NOT_KNOWN}: {said}") };
-            return NotSent { said: why.clone(), why, went: Went::Unknown, reason: None };
+            return NotSent { said: why.clone(), why, went: Went::Unknown, reason: None, surely_nothing: false };
         };
         let (ops, typed) = (refused.ops_done, refused.typed);
         NotSent {
@@ -2610,6 +2612,7 @@ pub(crate) async fn dispatch(
             why: format!("lume-comp input batch rejected: {}", refused.error),
             went: if ops + typed > 0 { Went::Part { ops, typed } } else { Went::Nothing },
             reason: refused.reason,
+            surely_nothing: refused.counted && ops + typed == 0,
         }
     })
 }
@@ -3269,6 +3272,14 @@ pub(crate) mod tests {
                             Some("dive_input") if !req["target_window_id"].is_string() || req["target_pinned"] != true => {
                                 json!({ "ok": false, "error": "refused: the target window was not pinned by the step", "reason": "target_not_pinned" })
                             }
+                            // turned down as well, and part of it may have gone out
+                            Some("dive_input") if req["target_window_id"] == "half" => {
+                                json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere", "ops_done": 1, "typed": 0 })
+                            }
+                            Some("dive_input") if req["target_window_id"] == "uncounted" => {
+                                json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere" })
+                            }
+                            Some("dive_input") if req["target_window_id"] == "hangs-up" => return,
                             // it never answers
                             Some("dive_input") if req["ops"].to_string().contains("mute") => std::future::pending().await,
                             // the user held a key all along
@@ -3293,7 +3304,7 @@ pub(crate) mod tests {
                                 json!({ "ok": false, "error": "unknown keysym 'bad'" })
                             }
                             Some("dive_input") if req["target_window_id"] == "grabbed" => {
-                                json!({ "ok": false, "error": "refused: pointer grabbed by the user", "reason": "pointer_grabbed" })
+                                json!({ "ok": false, "error": "refused: pointer grabbed by the user", "reason": "pointer_grabbed", "ops_done": 0, "typed": 0 })
                             }
                             Some("dive_input") if req["ops"][0]["keys"][0].as_str().is_some_and(|k| k.starts_with("fails: ")) => {
                                 json!({ "ok": false, "error": req["ops"][0]["keys"][0].as_str().unwrap().replacen("fails: ", "", 1) })
@@ -4014,6 +4025,15 @@ pub(crate) mod tests {
         let reply = dispatch_request(ask(), &acting(&sock)).await;
         let to: Vec<Value> = sent(&seen).iter().map(|r| r["target_window_id"].clone()).collect();
         assert!(reply.ok && to == ["grabbed", "1"], "{reply:?} {to:?}");
+        // only when lume-comp said that nothing went out: a click is never given twice
+        for beside in ["hangs-up", "half", "uncounted"] {
+            for kind in ["click", "hover"] {
+                let ask = ClientRequest::McpSteps { steps: vec![json!({ "type": kind, "x": 450, "y": 100 })], reason: None, coord_space: Some("global".into()) };
+                let (sock, seen) = fake_comp_showing(&format!("menu-{kind}-{beside}"), "ok", vec![Some(both(beside, "firefox"))]);
+                let reply = dispatch_request(ask, &acting(&sock)).await;
+                assert_eq!((reply.ok, inputs(&seen)), (false, 1), "{kind} {beside}: {reply:?}");
+            }
+        }
         // never over a terminal
         let (sock, seen) = fake_comp_showing("menu-terminal", "ok", vec![Some(both("2", "foot"))]);
         assert!(!dispatch_request(ask(), &acting(&sock)).await.ok);

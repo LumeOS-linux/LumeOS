@@ -76,6 +76,8 @@ pub struct InputRefused {
     pub error: String,
     pub ops_done: u64,
     pub typed: u64,
+    /// It said both numbers: only then is 0 the word of `lume-comp` that nothing went out.
+    pub counted: bool,
 }
 
 impl InputRefused {
@@ -727,6 +729,7 @@ impl DiveLeaseClient {
                 error: resp.error.unwrap_or_else(|| "lume-comp dive_input failed".into()),
                 ops_done: resp.ops_done.unwrap_or(0),
                 typed: resp.typed.unwrap_or(0),
+                counted: resp.ops_done.is_some() && resp.typed.is_some(),
             }))
         }
     }
@@ -1005,6 +1008,7 @@ mod tests {
                 error: resp.error.unwrap(),
                 ops_done: resp.ops_done.unwrap_or(0),
                 typed: resp.typed.unwrap_or(0),
+                counted: resp.ops_done.is_some() && resp.typed.is_some(),
             })
         };
         // the sentence says the opposite each time
