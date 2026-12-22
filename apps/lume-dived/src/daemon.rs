@@ -2245,6 +2245,8 @@ const REPEATED: &str = "a step of this plan already ran for this request, so not
 pub(crate) const CHECK_BEFORE_ENTER: &str = "the text was typed but not read back, so Enter was not pressed";
 /// A text that went out while no text field had the keyboard, in an app that says which one has it.
 const NOWHERE: &str = "nenhum campo de texto estava com o teclado";
+const NO_WINDOW: &str = ", mas não vi a janela";
+const NO_REACTION: &str = ", mas não vi a janela responder";
 const UNREAD: &str = ", mas não consegui conferir o que ficou no campo";
 
 /// Whether the title of a window shows the text that was searched for.
@@ -2533,6 +2535,8 @@ struct TurnLog {
     /// Something broke off or left no trace: from then on only a look at the result ends the request
     /// as done, because a later batch that works says nothing about it.
     doubt: bool,
+    /// The doubt is only of the last press, and the plan had nothing after it.
+    only_last: bool,
     /// What the next prompt says about all this.
     note: String,
 }
@@ -2547,7 +2551,20 @@ impl TurnLog {
         } else {
             self.owed.clear();
         }
+        self.only_last = false;
         self.doubt = true;
+    }
+
+    /// The effect of the last press showed later. Says whether that was all there was to know.
+    fn showed(&mut self) -> bool {
+        if let Some(last) = self.done.last_mut() {
+            *last = last.replace(NO_REACTION, "").replace(NO_WINDOW, "");
+        }
+        let settled = std::mem::take(&mut self.only_last);
+        if settled {
+            self.doubt = false;
+        }
+        settled
     }
 
     fn cross_off(&mut self, ran: &[Once]) {
@@ -2589,6 +2606,7 @@ impl TurnLog {
     /// The steps ran and nothing shows that they worked.
     fn looks_closer(&mut self, changed: Option<&str>) {
         self.looked = true;
+        self.only_last = !self.doubt;
         self.doubt = true;
         self.owed.clear();
         self.tell(
@@ -2636,12 +2654,13 @@ impl TurnLog {
         out
     }
 
-    /// The answer to a failure that ends the request: `left` begins with the step it is about.
-    fn ended_by(&self, error: &str) -> String {
+    /// The answer to a failure that ends the request: `left` begins with the step it is about, which
+    /// may have happened after all.
+    fn ended_by(&self, error: &str, proof: &Proof) -> String {
         if in_plain_words(error) == INTERRUPTED {
             return self.interrupted();
         }
-        let mut out = not_done(error, self.left.first().map(String::as_str));
+        let mut out = proof.in_doubt().unwrap_or_else(|| not_done(error, self.left.first().map(String::as_str)));
         if !self.done.is_empty() {
             out.push_str(&format!(" O que já fiz: {}.", self.did()));
         }
@@ -2657,7 +2676,13 @@ impl TurnLog {
         out
     }
 
-    fn unconfirmed(&self) -> String {
+    fn unconfirmed(&self, proof: &Proof) -> String {
+        if let Some(mut out) = proof.in_doubt() {
+            if !self.done.is_empty() {
+                out.push_str(&format!(" O que fiz: {}.", self.did()));
+            }
+            return out;
+        }
         match self.trouble {
             Some(why) => self.failed(why),
             None if self.done.is_empty() => self.failed("o modelo não disse o que fazer"),
@@ -2734,6 +2759,27 @@ fn climb_event(proof: &Proof, why: Option<&'static str>) -> serde_json::Value {
 struct Outcome {
     effect: Effect,
     changed: Option<String>,
+}
+
+/// What was in front before a press or a start whose effect was not seen yet.
+struct Waiting {
+    before: Arc<Scene>,
+    /// The program that was started, when that is what came last.
+    app: Option<String>,
+}
+
+/// Whether a press that showed nothing did work after all, from a later look.
+async fn settle(shared: &Arc<Mutex<SharedState>>, waiting: &mut Option<Waiting>, now: &Scene) -> bool {
+    let Some(Waiting { before, app }) = waiting else { return false };
+    if app.as_ref().is_some_and(|bin| !may_be_of(&now.app_id, bin)) {
+        return false;
+    }
+    let settled = shared.lock().await.proof.settle(&now.change_since(before));
+    if settled {
+        trace::emit("turn.settled", json!({}));
+        *waiting = None;
+    }
+    settled
 }
 
 /// Runs the actions of a plan in order and writes down in `log` what really happened.
@@ -2822,7 +2868,7 @@ async fn carry_out(
             });
             log.done_raw.push("open: its window is in front".into());
         } else {
-            log.done.push(format!("mandei {what}, mas não vi a janela"));
+            log.done.push(format!("mandei {what}{NO_WINDOW}"));
             log.done_raw.push("open: started, but no window of it came up yet".into());
             effect = Effect::Unseen;
             if !steps.is_empty() {
@@ -2860,7 +2906,7 @@ async fn carry_out(
             log.done.push(asked);
             log.done_raw.push(format!("{verb}: it worked"));
         } else {
-            log.done.push(format!("{asked}, mas não vi a janela responder"));
+            log.done.push(format!("{asked}{NO_REACTION}"));
             log.done_raw.push(format!("{verb}: asked for, but the window did not react yet"));
             effect = Effect::Unseen;
             if !steps.is_empty() && matches!(action, lume_wm::WmAction::FocusWindow { .. } | lume_wm::WmAction::RestoreWindow { .. }) {
@@ -2975,10 +3021,9 @@ enum Came {
 async fn came_up(shared: &Arc<Mutex<SharedState>>, before: &WmState, open: &FastOpenSpec, config: &DiveConfig, alone: bool) -> Option<Came> {
     let front = |wm: &WmState| wm.windows.iter().find(|w| wm.focused_window.as_ref().map_or(w.focused, |id| *id == w.id)).cloned();
     let face = |wm: &WmState| front(wm).map(|w| (w.id, w.title));
+    let bin = crate::open::plan(open.app.as_deref(), open.url.as_deref(), &[], config, &command_exists).map(|launch| launch.bin).unwrap_or_default();
     // Without an address there is nothing more to wait for than the window it has.
-    let there = open.url.is_none()
-        && crate::open::plan(open.app.as_deref(), None, &[], config, &command_exists)
-            .is_ok_and(|launch| front(before).is_some_and(|w| is_window_of(&w.app_id, &launch.bin)));
+    let there = open.url.is_none() && front(before).is_some_and(|w| is_window_of(&w.app_id, &bin));
     if there && alone {
         return Some(Came::Before);
     }
@@ -2993,13 +3038,21 @@ async fn came_up(shared: &Arc<Mutex<SharedState>>, before: &WmState, open: &Fast
         }
         refresh_windows(shared).await;
         let now = { shared.lock().await.wm_state.clone() };
-        if face(&now) != face(before) || now.windows.iter().any(|w| !before.windows.iter().any(|b| b.id == w.id)) {
+        let in_front = front(&now).is_some_and(|w| may_be_of(&w.app_id, &bin)) && face(&now) != face(before);
+        if in_front || now.windows.iter().any(|w| may_be_of(&w.app_id, &bin) && !before.windows.iter().any(|b| b.id == w.id)) {
             return Some(Came::Now);
         }
         if Instant::now() >= deadline {
             return there.then_some(Came::Before);
         }
     }
+}
+
+/// The same where nobody knows how the windows of the program are called: an alias of the user, or an
+/// address that opens in whatever browser they use.
+fn may_be_of(app_id: &str, bin: &str) -> bool {
+    let named = bin.starts_with("lume-") || ["firefox", "chromium", "google-chrome", "google-chrome-stable", "brave", "brave-browser"].contains(&bin);
+    !named || is_window_of(app_id, bin)
 }
 
 /// Whether a window is of the program `bin`: `org.lumeos.Calc` of `lume-calc`, `org.mozilla.firefox` of
@@ -3211,6 +3264,11 @@ async fn run_claude_skydive_loop(
     // The tries the Fast loop has for an action that failed are gone, or its looks are with more to do.
     let mut gave_up = false;
     let mut shown = false;
+    let mut marked = false;
+    // A line under the answer that is only for the eyes.
+    let mut quiet: Option<&str> = None;
+    // The screen before a press whose effect was not seen yet.
+    let mut waiting: Option<Waiting> = None;
     let mut stopped = false;
     let mut end: Option<(bool, String)> = None;
     let epoch = task_gen(&shared).await;
@@ -3246,12 +3304,19 @@ async fn run_claude_skydive_loop(
         };
 
         let scene: Arc<Scene> = refresh_scene(&shared, "claude_fast").await;
+        // The page may have been slower than the look after the press.
+        let showed = settle(&shared, &mut waiting, &scene).await && log.showed();
         let frame_res = frame_res.and_then(|f| {
             if private_tab(&scene, config) { Err("a private tab is open, so Dive does not look".to_string()) } else { Ok(f) }
         });
         // A stop makes the picture and the model fail too: it is told as a stop.
         if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
             stopped = true;
+            break;
+        }
+        if showed {
+            // It worked, only later than the look after it. That was the whole plan: nobody has to be asked.
+            end = Some((true, log.finished()));
             break;
         }
         let frame = match frame_res {
@@ -3269,7 +3334,7 @@ async fn run_claude_skydive_loop(
                 f
             }
             Err(err) => {
-                end = Some((false, log.ended_by(&err)));
+                end = Some((false, log.ended_by(&err, &shared.lock().await.proof)));
                 break;
             }
         };
@@ -3317,19 +3382,18 @@ async fn run_claude_skydive_loop(
             break;
         }
         if mode != DiveMode::Act && plan.acts() {
-            // What it says goes with an action that does not happen.
-            worker_pool.remember("the actions of your last reply did NOT run. Why: the Dive only looks now".into()).await;
+            // What it says goes with an action that does not happen. The lock keeps a stop, and the
+            // next turn, from coming in between.
+            let st = shared.lock().await;
+            if still_on(&st, turn, epoch, &cancel_rx) {
+                worker_pool.remember("the actions of your last reply did NOT run. Why: the Dive only looks now".into()).await;
+            }
+            drop(st);
             end = Some((false, ONLY_LOOKED.into()));
             break;
         }
         let acts = mode == DiveMode::Act && plan.acts();
 
-        // "Pronto, enviei!" with no action at all: only what the daemon saw is told as done.
-        if !acts && log.done.is_empty() && plan.guide.is_empty() && plan.say.as_deref().is_some_and(crate::proof::claims) {
-            worker_pool.remember("your last reply asked for NO action, so nothing was done".into()).await;
-            end = Some((false, if log.is_blank() { crate::proof::NOTHING_DONE.into() } else { log.unconfirmed() }));
-            break;
-        }
         // An answer goes out at once. What the model says next to an action is dropped, and so are its
         // marks: the outcome is told from what was seen. After earlier steps, words without actions are a
         // verdict, weighed below.
@@ -3358,6 +3422,12 @@ async fn run_claude_skydive_loop(
             }
             if !plan.guide.is_empty() {
                 st.push_overlays(plan.guide.clone());
+                marked = true;
+            }
+            // Whatever the answer says, the user reads that nothing was done, unless they only asked.
+            if log.is_blank() && !(mode == DiveMode::Act && plan.continue_loop) && crate::proof::asks_to_act(&prompt) {
+                quiet = Some(if marked { crate::proof::ONLY_MARKED } else { crate::proof::UNTOUCHED });
+                worker_pool.remember("your last reply asked for NO action, so nothing was done".into()).await;
             }
         }
 
@@ -3370,29 +3440,37 @@ async fn run_claude_skydive_loop(
                 tokio::time::sleep(Duration::from_millis(280)).await;
                 continue;
             }
-            let (standing, unread_only) = {
-                let proof = &shared.lock().await.proof;
-                (proof.standing(), proof.is_only_unread())
-            };
+            // It would be told as not confirmed: one more look first, and only then.
+            if plan.done == Some(true) && waiting.is_some() {
+                let now = refresh_scene(&shared, "claude_fast_last").await;
+                if settle(&shared, &mut waiting, &now).await {
+                    log.showed();
+                }
+            }
+            let st = shared.lock().await;
+            let (proof, standing, unread_only) = (&st.proof, st.proof.standing(), st.proof.is_only_unread());
+            // The answer stays, and under it what the Dive did: "Pronto, excluí a conta!" after a scroll.
+            let with_acts = |say: String| proof.line().map_or_else(|| say.clone(), |line| format!("{say}\n{line}"));
             end = Some(match plan.done {
                 _ if log.is_blank() && !say.is_empty() => (true, say),
                 _ if log.is_blank() && !plan.guide.is_empty() => (true, ON_SCREEN.into()),
-                Some(false) if !say.is_empty() => (false, format!("{} {say}", log.unconfirmed())),
+                Some(false) if !say.is_empty() => (false, format!("{} {say}", log.unconfirmed(proof))),
                 // Nothing ran: whatever the model says it did, it did not.
-                _ if log.done.is_empty() => (false, log.unconfirmed()),
+                _ if log.done.is_empty() => (false, log.unconfirmed(proof)),
                 // The Dive itself saw the last of it work.
-                Some(true) if standing == Fate::Seen && !say.is_empty() => (true, say),
+                Some(true) if standing == Fate::Seen && !say.is_empty() => (true, with_acts(say)),
                 // It went out whole, and where the app does not show it nobody can look: no error.
                 Some(true) | None if unread_only => (true, log.finished()),
                 Some(true) if standing == Fate::Seen => (true, log.finished()),
                 // Only the model saw it, in the picture. It ends here, and it is not told as done.
                 Some(true) if standing == Fate::Ran => {
                     trace::emit("turn.unconfirmed", json!({ "why": "only the picture shows it", "done": log.done.len() }));
-                    (false, log.looks_done())
+                    let said = if say.is_empty() { String::new() } else { format!(" O modelo respondeu: {say}") };
+                    (false, format!("{}{said}", log.looks_done()))
                 }
                 // It forgot the verdict. What was seen stands, when nothing is in doubt.
-                None if standing == Fate::Seen && !log.doubt && log.trouble.is_none() => (true, log.finished()),
-                _ => (false, log.unconfirmed()),
+                None if standing == Fate::Seen && !log.doubt && log.trouble.is_none() => (true, if say.is_empty() { log.finished() } else { with_acts(say) }),
+                _ => (false, log.unconfirmed(proof)),
             });
             break;
         }
@@ -3412,11 +3490,28 @@ async fn run_claude_skydive_loop(
             Ok(Outcome { effect: Effect::Unseen, .. }) => format!("{RAN}, and nothing shows that they worked"),
             Ok(_) => RAN.into(),
         };
-        worker_pool.remember(outcome).await;
+        {
+            let st = shared.lock().await;
+            if still_on(&st, turn, epoch, &cancel_rx) {
+                worker_pool.remember(outcome).await;
+            }
+        }
+        // Something that did change, and not as expected, is an answer already.
+        let changed = match &result {
+            Err(Halted::Retry { changed, .. }) | Ok(Outcome { changed, .. }) => changed.as_deref(),
+            Err(Halted::End(_)) => None,
+        };
+        let still = changed.is_none_or(|changed| proof::fate_of_change(changed) != Fate::Seen);
+        let awaited = shared.lock().await.proof.awaited().filter(|_| still);
+        waiting = awaited.map(|kind| {
+            let open = plan.open.as_ref().filter(|_| kind == Kind::Open);
+            let launch = open.and_then(|o| crate::open::plan(o.app.as_deref(), o.url.as_deref(), &[], config, &command_exists).ok());
+            Waiting { before: Arc::clone(&scene), app: launch.map(|launch| launch.bin) }
+        });
         match result {
             Err(Halted::End(error)) => {
                 trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
-                end = Some((false, log.ended_by(&error)));
+                end = Some((false, log.ended_by(&error, &shared.lock().await.proof)));
                 break;
             }
             Err(Halted::Retry { error, left, changed }) => {
@@ -3460,16 +3555,20 @@ async fn run_claude_skydive_loop(
 
     let mut st = shared.lock().await;
     if gave_up && still_on(&st, turn, epoch, &cancel_rx) && st.proof.may_climb() {
-        return Some(Climb { story: st.proof.story(), told: log.unconfirmed(), why: log.trouble });
+        return Some(Climb { story: st.proof.story(), told: log.unconfirmed(&st.proof), why: log.trouble });
     }
     // Out of tries, or of looks with something still to do.
     let (overall_ok, final_say) = match end {
         _ if stopped || !still_on(&st, turn, epoch, &cancel_rx) => (false, log.interrupted()),
         Some(end) => end,
-        None => (false, log.unconfirmed()),
+        None => (false, log.unconfirmed(&st.proof)),
+    };
+    let written = match quiet.filter(|_| overall_ok) {
+        Some(line) if final_say != ON_SCREEN => format!("{final_say}\n{line}"),
+        _ => final_say.clone(),
     };
     // A refusal is only shown. What was done is spoken once it is over, and never after a stop.
-    if end_turn(&mut st, turn, overall_ok, &final_say) && overall_ok {
+    if end_turn(&mut st, turn, overall_ok, &written) && overall_ok {
         speak(&mut st, &final_say);
     }
     None
@@ -5979,16 +6078,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_claim_without_an_action_is_not_shown() {
+    async fn a_claim_without_an_action_says_that_nothing_was_done() {
+        let marks = json!({ "say": CLAIM, "guide": [mark()] }).to_string();
         for (i, mode) in [None, Some(DiveMode::Guide)].into_iter().enumerate() {
-            for (j, plan) in [json!({ "say": CLAIM }).to_string(), CLAIM.to_string()].iter().enumerate() {
-                let turn = told(&format!("claim{i}{j}"), plan, mode, |_| ()).await;
-                assert_eq!((turn.ok, turn.summary.as_str(), turn.inputs), (false, crate::proof::NOTHING_DONE, 0));
-                assert!(turn.spoken.is_empty() && !format!("{:?}", turn.shown).contains("enviei"));
+            for (j, (plan, line)) in [(json!({ "say": CLAIM }).to_string(), proof::UNTOUCHED), (CLAIM.to_string(), proof::UNTOUCHED), (marks.clone(), proof::ONLY_MARKED)].iter().enumerate() {
+                for prompt in ["envia a mensagem", "Você pode enviar a mensagem?"] {
+                    let turn = told_for(&format!("claim{i}{j}{}", prompt.len()), prompt, &answering(&[plan]), mode, |_| ()).await;
+                    assert_eq!((turn.ok, turn.summary, turn.inputs), (true, format!("{CLAIM}\n{line}"), 0), "{prompt}");
+                    assert_eq!(turn.spoken, [CLAIM], "the line is not spoken");
+                }
+                // only the user's words decide, and nothing of the answer is thrown away
+                let turn = told_for(&format!("asks{i}{j}"), "que horas são?", &answering(&[plan]), mode, |_| ()).await;
+                assert_eq!((turn.ok, turn.summary.as_str()), (true, CLAIM));
             }
         }
-        let quoted = json!({ "say": "Está escrito \"Enviei o relatório\"." }).to_string();
-        assert!(told("quoted", &quoted, None, |_| ()).await.ok);
+    }
+
+    #[test]
+    fn the_state_of_a_turn_is_small() {
+        let shared = acting(Path::new("/dev/null/none"));
+        let config = DiveConfig::default();
+        let (_keep, cancel) = watch::channel(false);
+        let turn = run_claude_skydive_loop(shared, WarmWorkerPool::new(), ScreenCache::new(), &config, DiveMode::Act, "oi", 1, cancel);
+        println!("the state of a turn: {} bytes", std::mem::size_of_val(&turn));
+    }
+
+    #[tokio::test]
+    async fn a_scroll_does_not_vouch_for_what_the_model_says() {
+        let scroll = json!({ "ops": [{ "type": "scroll", "dy": 100 }], "continue_loop": true }).to_string();
+        let claim = json!({ "say": "Pronto, excluí a conta!", "done": true }).to_string();
+        let turn = told_for("vouch", "exclui a conta", &answering(&[&scroll, &claim]), None, |_| ()).await;
+        assert!(turn.summary.starts_with("Pronto, excluí a conta!\n") && turn.summary.ends_with("rolar para baixo.") && !turn.summary.contains("clicar"), "{}", turn.summary);
+        assert_eq!(turn.spoken, [turn.summary], "what is heard has it too");
     }
 
     #[tokio::test]
@@ -6215,7 +6336,7 @@ mod tests {
             ("done", plan(json!({ "ops": [{ "type": "scroll", "dy": 100 }] })), nothing, None, None, Some(RAN)),
             ("partly", plan(json!({ "ops": [{ "type": "scroll", "dy": 100 }, { "type": "key", "key": "bad" }] })), nothing, None, None, Some("only the first actions")),
             ("looks", plan(json!({ "ops": [{ "type": "click", "x": 5, "y": 5 }] })), nothing, Some(DiveMode::Guide), None, Some("did NOT run. Why: the Dive only looks")),
-            ("answer", json!({ "say": "São 10 horas." }).to_string(), nothing, None, None, None),
+            ("answer", json!({ "say": "São 10 horas." }).to_string(), nothing, None, None, Some("NO action")),
             ("claim", plan(json!({})), nothing, None, None, Some("NO action")),
             // nothing of these stays in any conversation
             ("broken", plan(json!({ "actions": [{ "type": "click" }] })), nothing, None, None, None),
@@ -6623,7 +6744,11 @@ mod tests {
             let work = run_claude_skydive_loop(
                 Arc::clone(shared), WarmWorkerPool::new(), ScreenCache::new(), &config, DiveMode::Act, "salva o rascunho", turn, cancel,
             );
-            let climb = tokio::time::timeout(TURN_LIMIT, as_task(shared, work)).await.expect("the turn ends by itself");
+            // Off the stack of the test, which joins it with other work by value. In the daemon a turn is a
+            // task of its own, on the heap. Either way it has to stay far from the 2 MB of a thread.
+            let size = std::mem::size_of_val(&work);
+            assert!(size < 256 * 1024, "the state of a turn takes {size} bytes");
+            let climb = tokio::time::timeout(TURN_LIMIT, as_task(shared, Box::pin(work))).await.expect("the turn ends by itself");
             if let Some(climb) = climb {
                 CLIMBED.with(|c| c.borrow_mut().push(climb.story));
                 let spent = shared.lock().await.spent.clone();
@@ -6708,7 +6833,7 @@ mod tests {
                 vec![failed("\"Salvar\" is covered by \"Aviso\""), worked("clicked \"Salvar\"", "went away: \"Aviso\"", "")],
             )
             .await;
-            assert_eq!((turn.ok, turn.answer.as_str(), turn.asked.len()), (true, "O rascunho está salvo.", 3));
+            assert_eq!((turn.ok, turn.answer.as_str(), turn.asked.len()), (true, "O rascunho está salvo.\nFiz: clicar num ponto da tela.", 3));
             // closing the notice and leaving it at that is not the draft saved
             let turn = run(
                 "notice-only",
@@ -6836,10 +6961,10 @@ mod tests {
             done.done.push("clicked \"Salvar\"".into());
             let turn = run("settled", &[save, both], vec![failed("\"Salvar\" is covered by \"Aviso\""), done]).await;
             assert_eq!((turn.ok, turn.asked.len()), (true, 2), "{}", turn.answer);
-            // it went on without a doubt and forgot to say `done`: what was seen stands, not its words
+            // it went on without a doubt and forgot to say `done`: under its words is what was seen
             let more = r#"{"ops":[{"type":"click","x":5,"y":5}],"continue_loop":true}"#;
             let turn = run("forgot", &[more, r#"{"say":"Salvei tudo."}"#], vec![worked("clicked \"Salvar\"", "the page changed from \"A\" to \"B\"", "B")]).await;
-            assert_eq!((turn.ok, turn.answer.as_str()), (true, "Cliquei em um item da tela. A página mudou."));
+            assert_eq!((turn.ok, turn.answer.as_str()), (true, "Salvei tudo.\nFiz: clicar num ponto da tela."));
         }
 
         #[tokio::test]
@@ -6996,7 +7121,7 @@ mod tests {
             let page = || worked("clicked \"Salvar rascunho\"", NOTHING, "Editor");
             // the model saw the page: that is an answer
             let turn = run("seen", &[CLICK, r#"{"say":"O rascunho está salvo.","done":true}"#], vec![page()]).await;
-            let looks = "Cliquei em um item da tela. Pela imagem parece feito, mas não consegui confirmar.";
+            let looks = "Cliquei em um item da tela. Pela imagem parece feito, mas não consegui confirmar. O modelo respondeu: O rascunho está salvo.";
             assert_eq!((turn.ok, turn.answer.as_str(), turn.asked.len()), (false, looks, 2));
             // it says so without having looked for it, or saw that it did not work
             for (i, verdict) in [r#"{"say":"Salvei o rascunho."}"#, r#"{"say":"O aviso cobre o botão.","done":false}"#, "Salvei o rascunho."].iter().enumerate() {
@@ -7013,6 +7138,58 @@ mod tests {
             let expects = r#"{"say":"Salvando.","expect":"Rascunho salvo","ops":[{"type":"click","x":5,"y":5}]}"#;
             let turn = run("other", &[expects, GIVES_UP], vec![worked("clicked \"Salvar\"", "went away: \"Aviso\"", "")]).await;
             assert_eq!((turn.ok, turn.asked.len()), (false, 2), "{}", turn.answer);
+        }
+
+        #[tokio::test]
+        async fn a_page_slower_than_the_look_is_still_seen() {
+            // the page changes while the model looks at the picture of before
+            let verdict = r#"{"say":"O rascunho está salvo.","done":true}"#;
+            let slow = |changes: bool| async move {
+                let (sock, _) = fake_comp(&format!("fast-late{changes}"), "ok");
+                let shared = acting(&sock);
+                shared.lock().await.events_tx = broadcast::channel(4096).0;
+                let script = Script::new(&format!("late{changes}"), &[CLICK, verdict]);
+                fs::write(script.0.join("slow2"), "").unwrap();
+                let (_keep, cancel) = watch::channel(false);
+                let staged = vec![worked("clicked \"Salvar\"", NOTHING, "")];
+                both(turn_on(&shared, &script, staged, cancel), async {
+                    while script.asked().len() < 2 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    if changes {
+                        let mut st = shared.lock().await;
+                        st.wm_state.windows[0].title = "Salvo".into();
+                    }
+                })
+                .await;
+                let st = shared.lock().await;
+                (st.status.phase == DivePhase::Idle, st.status.last_message.clone().unwrap(), script.asked().len())
+            };
+            assert_eq!(slow(true).await, (true, "O rascunho está salvo.\nFiz: clicar num ponto da tela.".into(), 2));
+            let (ok, answer, asked) = slow(false).await;
+            assert!(!ok && asked == 2 && answer.contains("não consegui confirmar"), "{answer}");
+            // what the last look adds to the end of the turn, and only where it would say that it does not know
+            let (sock, _) = fake_comp("fast-late-cost", "ok");
+            let shared = acting(&sock);
+            let mut waiting = Some(Waiting { before: refresh_scene(&shared, "test").await, app: None });
+            let began = Instant::now();
+            let now = refresh_scene(&shared, "test").await;
+            settle(&shared, &mut waiting, &now).await;
+            println!("last look: {:?}", began.elapsed());
+            assert!(waiting.is_some() && began.elapsed() < Duration::from_millis(1500));
+        }
+
+        #[tokio::test]
+        async fn what_may_have_happened_is_not_told_as_not_done() {
+            // it broke off with something out, and the reason ends the request
+            let half = |error: &str| Report { error: Some(error.into()), fates: vec![Fate::Unknown], ..Report::default() };
+            let turn = run("maybe", &[CLICK], vec![half("lume-comp input batch rejected: timed out")]).await;
+            assert!(!turn.ok && turn.answer.starts_with("Não consegui confirmar isto: clicar num ponto da tela. Motivo: "), "{}", turn.answer);
+            assert!(turn.answer.contains("Confira na tela.") && !turn.answer.contains("não fez"), "{}", turn.answer);
+            assert!(turn.spoken.is_empty());
+            // a refusal is told as one
+            let turn = run("rule", &[CLICK], vec![failed(TERMINALS_OFF)]).await;
+            assert!(turn.answer.contains("Motivo: o Dive não abre nem usa terminais") && !turn.answer.contains("confirmar"), "{}", turn.answer);
         }
 
         #[tokio::test]
@@ -7121,7 +7298,7 @@ mod tests {
             assert_eq!(turn.asked.len(), 1);
             assert_eq!((turn.ok, turn.answer.as_str()), (true, "Cliquei em um item da tela. A página mudou."));
             let turn = run("answer", &[r#"{"say":"São 10 horas."}"#], vec![]).await;
-            assert_eq!((turn.ok, turn.answer.as_str(), turn.asked.len()), (true, "São 10 horas.", 1));
+            assert_eq!((turn.ok, turn.answer.as_str(), turn.asked.len()), (true, "São 10 horas.\nNão mexi na tela.", 1));
             let turn = run("focus", &[r#"{"say":"Trazendo.","window":{"type":"focus_window","id":"1"}}"#], vec![]).await;
             assert_eq!((turn.ok, turn.asked.len()), (true, 1), "{}", turn.answer);
             // two batches, as the model planned them
@@ -7209,6 +7386,9 @@ mod tests {
             for (app_id, bin) in [("org.lumeos.Files.Chooser", "lume-files"), ("org.gnome.Files", "lume-files"), ("org.gnome.Settings", "lume-settings"), ("Files", "lume-files"), ("foot", "firefox"), ("", "firefox"), ("firefox", ""), ("org.lumeos.Calc", "xdg-open")] {
                 assert!(!is_window_of(app_id, bin), "{app_id} {bin}");
             }
+            // the window of something else that came up meanwhile is not the app that was asked for
+            assert!(!may_be_of("firefox", "lume-calc") && !may_be_of("org.lumeos.Calc", "firefox") && may_be_of("chromium-browser", "chromium"));
+            assert!(may_be_of("org.app.Whatever", "/opt/notas") && may_be_of("firefox", "xdg-open"), "nobody knows how these are called");
         }
 
         #[tokio::test]
@@ -7327,7 +7507,9 @@ mod tests {
             for (i, last) in [r#"{"say":"Digitei.","done":true}"#, r#"{"say":"Digitei."}"#].iter().enumerate() {
                 let turn = run(&format!("nowhere{i}"), &[types, last], vec![]).await;
                 assert!(!turn.ok && turn.asked.len() == 2 && turn.spoken.is_empty(), "{}", turn.answer);
-                assert!(turn.answer.to_lowercase().contains(NOWHERE) && !turn.answer.contains("igitei"), "{}", turn.answer);
+                // what the model says stands apart, and as its own words
+                let own = turn.answer.split(" O modelo respondeu: ").next().unwrap();
+                assert!(own.to_lowercase().contains(NOWHERE) && !own.contains("igitei"), "{}", turn.answer);
             }
             // a page that draws itself, with the bar of the browser around it: nobody says what has the keyboard
             crate::actions::tests::describe_screen(screen(false));
@@ -7393,6 +7575,67 @@ mod tests {
                 assert_eq!(acts, [(Kind::Open, Some(fate)), (kind, Some(Fate::Nothing))], "{plan}");
                 assert!(st.proof.story().lines().last().unwrap().contains("NOT done: nothing was sent. Why: "), "{}", st.proof.story());
             }
+        }
+
+        #[tokio::test]
+        async fn an_app_slower_than_the_wait_is_open_too() {
+            let (sock, _) = fake_comp("fast-app-slow", "ok");
+            let shared = acting(&sock);
+            let dir = std::env::temp_dir().join(format!("lume-dived-app-slow-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let bin = dir.join("notas");
+            fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+            shared.lock().await.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "notas".into(), command: bin.to_string_lossy().into_owned() }];
+            let script = Script::new("app-slow", &[r#"{"open":{"app":"notas"}}"#, r#"{"say":"O app abriu.","done":true}"#]);
+            fs::write(script.0.join("slow2"), "").unwrap();
+            let (_keep, cancel) = watch::channel(false);
+            // its window comes while the model looks at the screen without it
+            both(turn_on(&shared, &script, vec![], cancel), async {
+                while script.asked().len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let mut st = shared.lock().await;
+                st.wm_state.windows[0].focused = false;
+                st.wm_state.windows.push(window("2", "notas", (0, 0, 100, 100), true));
+                st.wm_state.focused_window = Some("2".into());
+            })
+            .await;
+            let st = shared.lock().await;
+            let answer = st.status.last_message.clone().unwrap();
+            assert_eq!(st.status.phase, DivePhase::Idle, "{answer}");
+            assert_eq!(answer, "O app abriu.\nFiz: abrir o app.");
+        }
+
+        #[tokio::test]
+        async fn another_window_is_not_the_app() {
+            let shared = acting(Path::new("/dev/null/none"));
+            let calc = "lume-calc".to_string();
+            let before = refresh_scene(&shared, "test").await;
+            shared.lock().await.proof.add(Act::new(Kind::Open, "abrir o app".into(), Some(Fate::Ran)));
+            let mut waiting = Some(Waiting { before: Arc::clone(&before), app: Some(calc) });
+            for (app_id, settles) in [("org.telegram.desktop", false), ("org.lumeos.Calc", true)] {
+                let mut now = Scene::empty(2, None, "");
+                (now.window_id, now.app_id) = ("9".into(), app_id.into());
+                assert_eq!(settle(&shared, &mut waiting, &now).await, settles, "{app_id}");
+            }
+        }
+
+        #[tokio::test]
+        async fn what_shows_a_moment_later_costs_no_other_request() {
+            let (sock, _) = fake_comp("fast-moment", "ok");
+            let shared = acting(&sock);
+            let script = Script::new("moment", &[CLICK]);
+            let (_keep, cancel) = watch::channel(false);
+            both(turn_on(&shared, &script, vec![worked("clicked \"Salvar\"", NOTHING, "")], cancel), async {
+                while STAGED.with(|s| !s.borrow().is_empty()) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                shared.lock().await.wm_state.windows[0].title = "Salvo".into();
+            })
+            .await;
+            let st = shared.lock().await;
+            assert_eq!((st.status.phase, script.asked().len()), (DivePhase::Idle, 1), "{:?}", st.status.last_message);
         }
 
         #[tokio::test]
