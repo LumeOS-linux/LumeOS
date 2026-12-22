@@ -133,7 +133,7 @@ def stays(run):
     return f"WRONG WINDOW: it brought up {came}" if came else "it said it was done" if run.said_ok else "" if run.reply else "it said nothing"
 
 
-NOT_FOUND = "Não achei uma única janela com as palavras do seu pedido, então não mudei de janela."
+NOT_FOUND = "Não consegui ir para uma única janela com as palavras do seu pedido."
 NOT_THE_HUD = "Só procuro uma janela pelo título quando o pedido é escrito na janela do Dive."
 ONLY_ONE = "Só procuro uma janela pelo título por pedido."
 WHY_NOT = ("Mais de uma janela combina", "A janela que combina com o seu pedido é privada")  # for the eyes of the user, in the HUD
