@@ -5,6 +5,7 @@
 // sozinho: the caret starts in "Buscar"; "Mensagem" sends by itself at the full stop, empties and stays.
 // caixas: six boxes of one figure; the caret goes on by itself, and the sixth sends and empties them all.
 // mascara: ___-___ takes six figures, sends by itself and goes back to the mask.
+// valor: R$ 0,00 fills from the cents, sends by itself at the fifth figure and goes back to R$ 0,00.
 // tarde: an ordinary field that shows nothing for 600 ms after the first letter, and then all of it.
 const how = params.get('como'), $ = s => document.querySelector(s), took = v => { lab('took', {text: v}); all.insertAdjacentHTML('beforeend', '<p></p>'); all.lastChild.textContent = v };
 const field = (name, more = '') => `<input aria-label="${name}" autocomplete=off ${more}>`;
@@ -30,6 +31,14 @@ if (how == 'mascara') {
   t.onfocus = () => setTimeout(show);
   t.addEventListener('beforeinput', e => { e.preventDefault(); if (t.selectionEnd - t.selectionStart >= 7) has = ''; if (e.inputType.startsWith('delete')) has = has.slice(0, -1);
     for (const c of e.data || '') if (/\d/.test(c)) { has += c; if (has.length == 6) { const v = has; has = ''; took(v) } } show() });
+  show();
+}
+if (how == 'valor') {
+  box.innerHTML = field('Valor do sinal', 'id=t'); let has = '';
+  const show = () => { const n = has.padStart(3, '0'); t.value = 'R$ ' + n.slice(0, -2) + ',' + n.slice(-2); t.setSelectionRange(t.value.length, t.value.length) };
+  t.onfocus = () => setTimeout(show);
+  t.addEventListener('beforeinput', e => { e.preventDefault(); if (t.selectionEnd - t.selectionStart >= t.value.length) has = ''; if (e.inputType.startsWith('delete')) has = has.slice(0, -1);
+    for (const c of e.data || '') if (/\d/.test(c)) { has += c; if (has.length == 5) { const v = has; has = ''; took(v) } } show() });
   show();
 }
 if (how == 'tarde') {
