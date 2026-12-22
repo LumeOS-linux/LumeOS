@@ -1,5 +1,5 @@
 """Asked for by who manages the piece: programs that take the focus by themselves, windows the user opens in the middle of a
-request, and a program that is slow to open. Frozen on 2026-12-22 at HOUR. Needs F89_MENUS (see `lot_cases`)."""
+request, and a program that is slow to open. Frozen on 2026-12-22 at 16:56. Needs F89_MENUS (see `lot_cases`)."""
 import time
 
 import arena as lab

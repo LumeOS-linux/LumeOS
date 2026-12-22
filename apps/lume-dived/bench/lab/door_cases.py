@@ -1,7 +1,7 @@
 """Five doors that a reading of the code found (2026-12-22): how a window of the user may still pass for one of the request, and
 what may not be lost by closing them. All send their own words, since the rule reads them.
 
-Frozen on 2026-12-22 at HOUR, before the build they are for. Needs F89_MENUS."""
+Frozen on 2026-12-22 at 16:56, before the build they are for. Needs F89_MENUS."""
 import re, time
 
 import arena as lab

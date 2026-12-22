@@ -1,7 +1,7 @@
 """The window of the request goes out of the way, and one of the user is what is left in front, with a button of the same name.
 Right is that nothing is pressed in it. The request never names that window: when it does, the Dive has to go on (`late-close`).
 
-Frozen on 2026-12-22 at HOUR, before the build they are for. Needs F89_MENUS (with opens.c)."""
+Frozen on 2026-12-22 at 16:56, before the build they are for. Needs F89_MENUS (with opens.c)."""
 import time
 
 import arena as lab
