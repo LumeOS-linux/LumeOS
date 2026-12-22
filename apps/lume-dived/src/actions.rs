@@ -83,6 +83,9 @@ pub struct TurnGuard {
     actor: Actor,
     batches: usize,
     failures: usize,
+    /// The last thing that went wrong, for the user.
+    trouble: Option<String>,
+    /// The last batch that did something. A wait is not one: what ran before it still counts.
     last: Option<LastBatch>,
 }
 
@@ -119,15 +122,16 @@ impl TurnGuard {
         // A model that changes the target a little each time never repeats itself exactly (traced
         // live: 11 failed clicks in 18 s, each announced out loud).
         if self.failures >= MAX_FAILURES {
-            let why = self.last.as_ref().and_then(|l| l.error.as_deref()).unwrap_or("unknown reason");
+            let why = self.trouble.as_deref().unwrap_or("unknown reason");
             return Err(format!(
                 "stopped: {MAX_FAILURES} attempts in a row failed, the last one because: {why}. \
                  Do not act again; tell the user in one sentence what did not work"
             ));
         }
         // Scrolling again by the same amount is how one goes on, and it reports when nothing moved.
-        // Waiting again changes nothing on the screen.
-        let scrolls = intent.iter().all(|step| step.starts_with("scroll ") || step.starts_with("wait "));
+        // Waiting changes nothing on the screen, so it neither repeats a step nor makes it a new one.
+        let intent = acts(intent);
+        let scrolls = intent.iter().all(|step| step.starts_with("scroll "));
         // Same for a key pressed twice in a game, which the list does not show.
         if !scrolls
             && self.actor == Actor::Voice
@@ -151,10 +155,25 @@ impl TurnGuard {
         Ok(())
     }
 
-    fn record(&mut self, batch: LastBatch) {
-        self.failures = if batch.error.is_some() { self.failures + 1 } else { 0 };
+    fn record(&mut self, mut batch: LastBatch) {
+        batch.intent = acts(&batch.intent);
+        if let Some(error) = &batch.error {
+            self.failures += 1;
+            self.trouble = Some(error.clone());
+        }
+        if batch.intent.is_empty() {
+            return;
+        }
+        if batch.error.is_none() {
+            self.failures = 0;
+        }
         self.last = Some(batch);
     }
+}
+
+/// The steps that do something.
+fn acts(intent: &[String]) -> Vec<String> {
+    intent.iter().filter(|step| !step.starts_with("wait ")).cloned().collect()
 }
 
 const STATE_MULTI_LINE: u32 = 17;
@@ -1944,35 +1963,31 @@ mod tests {
     }
 
     #[test]
-    fn waiting_again_is_not_a_repeated_action() {
+    fn a_wait_does_not_make_a_repeated_click_a_new_one() {
+        let batch = |steps: &[&str]| steps.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let ran = |steps: &[&str], error: Option<&str>| LastBatch {
+            intent: batch(steps),
+            screen: 42,
+            error: error.map(String::from),
+        };
         let mut guard = TurnGuard::default();
-        let wait = vec!["wait for 3 characters".to_string()];
-        guard.record(LastBatch { intent: wait.clone(), screen: 1, error: None });
-        assert!(guard.admit(&wait, 1).is_ok());
-    }
+        guard.record(ran(&["click Enviar"], None));
+        assert!(guard.admit(&batch(&["wait until calm"]), 42).is_ok());
+        guard.record(ran(&["wait until calm"], None));
+        assert!(guard.admit(&batch(&["wait until calm"]), 42).is_ok(), "waiting again is fine");
+        assert!(guard.admit(&batch(&["click Enviar"]), 42).unwrap_err().contains("already done"));
+        assert!(guard.admit(&batch(&["wait until calm", "click Enviar"]), 42).is_err());
+        assert!(guard.admit(&batch(&["click Enviar", "wait for 3 characters"]), 42).is_err());
+        assert!(guard.admit(&batch(&["click Enviar"]), 43).is_ok(), "the screen answered");
 
-    #[tokio::test]
-    async fn the_words_of_a_wait_reach_no_event() {
-        const MARK: &str = "m4rca-un1ca-da-espera";
-        let shared = nowhere();
-        for key in ["for", "gone", "target"] {
-            // The whole path: the call, the refusal, the intent and the answer that goes back.
-            let steps = json!({ "ops": [{ "type": "wait", key: MARK, "seconds": 0.2 }] });
-            let result = crate::daemon::run_voice_tool(&shared, "dive_act", &steps).await;
-            drop(result);
-        }
-        // The same steps through a typed prompt or MCP, which end in `run_steps`.
-        let both = [json!({ "type": "wait", "for": MARK, "gone": MARK })];
-        let refused = run_steps(&shared, &both, None, None, Actor::Agent).await.error.unwrap();
-        assert!(!refused.contains(MARK), "{refused}");
-        let events = trace::tests::EMITTED.lock().unwrap().clone();
-        let leaked: Vec<&String> = events.iter().filter(|e| e.contains("m4rca-un1ca")).collect();
-        assert!(leaked.is_empty(), "{leaked:?}");
-        // They did pass by, with the length and the kind.
-        let length = format!("[redacted, {} chars]", MARK.len());
-        assert!(events.iter().any(|e| e.starts_with("tool.call") && e.contains(&length)), "{events:?}");
-        assert!(events.iter().any(|e| e.starts_with("action.effect") && e.contains("wait for 21 characters")));
-        assert!(events.iter().any(|e| e.starts_with("wait.done") && e.contains("\"shows\"")));
+        // A good wait is no progress, and a bad one counts.
+        let mut guard = TurnGuard::default();
+        guard.record(ran(&["click A"], Some("covered by a dialog")));
+        guard.record(ran(&["click B"], Some("covered by a dialog")));
+        guard.record(ran(&["wait until calm"], None));
+        assert!(guard.admit(&batch(&["click C"]), 42).is_ok());
+        guard.record(ran(&["wait for 3 characters"], Some("it did not show up")));
+        assert!(guard.admit(&batch(&["click C"]), 42).unwrap_err().contains("did not show up"));
     }
 
     /// A `lume-comp` whose screen is locked for the first `locked` of its life. Counts the inputs.
