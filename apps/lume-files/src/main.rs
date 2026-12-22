@@ -31,6 +31,8 @@ mod icons;
 #[cfg(test)]
 mod identity_tests;
 mod layout;
+#[cfg(test)]
+mod listing_tests;
 mod marquee;
 mod motion;
 mod menu;
@@ -5606,7 +5608,7 @@ mod args_tests {
         );
     }
 
-    fn make_test_app() -> App {
+    pub(crate) fn make_test_app() -> App {
         let flags = Flags {
             layout: Layout::default(),
             layout_from_settings: false,

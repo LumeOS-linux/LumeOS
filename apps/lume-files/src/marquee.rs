@@ -57,9 +57,17 @@ pub struct ScrollFilter {
     has_sent: bool,
     pending: Option<(u64, f32, f32)>,
     last_change: Option<Instant>,
+    /// The part of the content that has its rows built (`Marquee::built`).
+    built: Option<(f32, f32)>,
 }
 
 impl ScrollFilter {
+    /// What is built around the viewport: past it `App` is told at once, so
+    /// the frame that shows the new part has its rows.
+    pub fn set_built(&mut self, built: Option<(f32, f32)>) {
+        self.built = built;
+    }
+
     /// Synchronizes with `App` when the active tab or scan generation changed,
     /// or `App` moved `scroll_y` externally (navigation, zoom, keyboard reveal,
     /// auto-scroll). Echoes of our own emitted `Message::Scrolled` leave
@@ -130,7 +138,8 @@ impl ScrollFilter {
 
         let viewport_changed = !self.has_sent || (h - self.last_sent_h).abs() >= 1.0;
         let band_crossed = watch_thumbs && (y - self.last_sent_y).abs() >= Self::band(h);
-        if viewport_changed || band_crossed {
+        let past_built = self.built.is_some_and(|(top, end)| y < top || y + h > end);
+        if viewport_changed || band_crossed || past_built {
             self.has_sent = true;
             self.last_sent_y = y;
             self.last_sent_h = h;
@@ -253,6 +262,7 @@ pub struct Marquee<'a, M> {
     scope: (u64, u64),
     scroll_y: f32,
     watch_thumbs: bool,
+    built: Option<(f32, f32)>,
     sticky_top: f32,
     extract_scroll: fn(&M) -> Option<(u64, f32, f32)>,
     make_scrolled: fn(u64, f32, f32) -> M,
@@ -314,6 +324,13 @@ impl<'a, M> Marquee<'a, M> {
         self
     }
 
+    /// The content is built from one offset to another only: scrolled past
+    /// either, the app hears of it before the frame is drawn.
+    pub fn built(mut self, built: Option<(f32, f32)>) -> Self {
+        self.built = built;
+        self
+    }
+
     pub fn file_drag(mut self, drag: Option<FileDrag<'a, M>>) -> Self {
         self.drag = drag;
         self
@@ -356,6 +373,7 @@ pub fn marquee<'a, M: 'a>(
         scope,
         scroll_y,
         watch_thumbs,
+        built: None,
         sticky_top,
         extract_scroll,
         make_scrolled,
@@ -716,6 +734,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         let bounds = layout.bounds();
         let state = tree.state.downcast_mut::<State>();
         state.scroll.sync_from_app(self.scope, self.scroll_y);
+        state.scroll.set_built(self.built);
 
         if let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event
             && let Some(on_zoom) = &self.on_zoom

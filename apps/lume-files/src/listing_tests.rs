@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The app with long listings, without a window: each event and frame goes
+//! through the app and its widgets as iced's loop sends them, and every frame
+//! is looked at before it would be drawn.
+
+use std::time::{Duration, Instant};
+
+use cosmic::Application;
+use cosmic::iced::advanced::widget::{Id, Operation, operation};
+use cosmic::iced::core::renderer::Headless;
+use cosmic::iced::core::{clipboard, mouse, window as core_window};
+use cosmic::iced::runtime::Action;
+use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+use cosmic::iced::{Event, Point, Rectangle, Size, Vector};
+
+use super::*;
+
+/// The texts laid out in the listing, each with its bounds in the pane, and
+/// the pane's own bounds and offset.
+#[derive(Default)]
+struct Look {
+    pane: Option<(Id, Rectangle, Vector)>,
+    texts: Vec<(String, Rectangle)>,
+}
+
+struct Reader<'l>(&'l mut Look, Id);
+
+impl Operation for Reader<'_> {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+        operate(self);
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        _content: Rectangle,
+        translation: Vector,
+        _state: &mut dyn operation::Scrollable,
+    ) {
+        if id == Some(&self.1) {
+            self.0.pane = Some((self.1.clone(), bounds, translation));
+        }
+    }
+
+    fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
+        if text.starts_with("Item ") {
+            self.0.texts.push((text.to_string(), bounds));
+        }
+    }
+}
+
+struct Sim {
+    app: App,
+    cache: Cache,
+    renderer: cosmic::Renderer,
+    size: Size,
+    at: Point,
+    now: Instant,
+    /// Frames looked at, and the most rows any had.
+    frames: usize,
+    most: usize,
+    _tokio: tokio::runtime::Runtime,
+    _turn: std::sync::MutexGuard<'static, ()>,
+}
+
+fn name(i: usize) -> String {
+    format!("Item {i:05}.txt")
+}
+
+fn items(n: usize) -> Vec<cosmic_files::item::Item> {
+    (0..n)
+        .map(|i| tab::tests::fake_item(&format!("/tmp/{}", name(i)), &name(i), false, 1, "text/plain"))
+        .collect()
+}
+
+impl Sim {
+    fn new(view: View, n: usize) -> Self {
+        Self::with(view, items(n))
+    }
+
+    fn with(view: View, items: Vec<cosmic_files::item::Item>) -> Self {
+        let turn = icons::PACE_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let n = items.len();
+        let mut app = args_tests::make_test_app();
+        let size = Size::new(1000.0, 700.0);
+        (app.window_w, app.window_h) = (size.width, size.height);
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        let (tab, scan_gen) = (app.tab().id, app.tab().scan_gen);
+        let scan = tab::Scan {
+            tab,
+            scan_gen,
+            items,
+            modified: vec!["Today at 03:00".into(); n],
+            modified_full: vec![String::new(); n],
+            free: None,
+        };
+        app.tab_mut().view = view;
+        app.tab_mut().scanned(scan, viewprefs::Columns::default());
+        app.tab_mut().motion = motion::TabMotion::default();
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+        let mut sim = Self {
+            app,
+            cache: Cache::default(),
+            renderer,
+            size,
+            at: Point::new(500.0, 400.0),
+            now: Instant::now(),
+            frames: 0,
+            most: 0,
+            _tokio: tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap(),
+            _turn: turn,
+        };
+        sim.frame();
+        sim
+    }
+
+    /// One pass of `event` over the widgets, then their messages over the
+    /// app. Whether there were any.
+    fn pass(&mut self, event: Event) -> bool {
+        let mut messages = Vec::new();
+        let cursor = mouse::Cursor::Available(self.at);
+        let mut ui =
+            UserInterface::build(Application::view(&self.app), self.size, std::mem::take(&mut self.cache), &mut self.renderer);
+        let _ = ui.update(&[event], cursor, &mut self.renderer, &mut clipboard::Null, &mut messages);
+        self.cache = ui.into_cache();
+        let any = !messages.is_empty();
+        for message in messages {
+            self.send(message);
+        }
+        any
+    }
+
+    fn event(&mut self, event: Event) {
+        self.pass(event);
+    }
+
+    fn send(&mut self, message: Message) {
+        use cosmic::iced::futures::StreamExt as _;
+        let _in = self._tokio.enter();
+        let task = Application::update(&mut self.app, message);
+        let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) else { return };
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        while let std::task::Poll::Ready(Some(action)) = stream.poll_next_unpin(&mut cx) {
+            if let Action::Widget(mut operation) = action {
+                let mut ui = UserInterface::build(
+                    Application::view(&self.app),
+                    self.size,
+                    std::mem::take(&mut self.cache),
+                    &mut self.renderer,
+                );
+                ui.operate(&self.renderer, operation.as_mut());
+                self.cache = ui.into_cache();
+            }
+        }
+    }
+
+    /// A frame 16 ms after the last, as iced's loop makes it (three passes at
+    /// most), then looked at.
+    fn frame(&mut self) {
+        self.now = Instant::now().max(self.now + Duration::from_millis(16));
+        for _ in 0..3 {
+            if !self.pass(Event::Window(core_window::Event::RedrawRequested(self.now))) {
+                break;
+            }
+        }
+        self.check();
+    }
+
+    fn look(&mut self) -> Look {
+        let mut look = Look::default();
+        let id = self.app.tab().scroll_id.clone();
+        let mut ui =
+            UserInterface::build(Application::view(&self.app), self.size, std::mem::take(&mut self.cache), &mut self.renderer);
+        ui.operate(&self.renderer, &mut Reader(&mut look, id));
+        self.cache = ui.into_cache();
+        look
+    }
+
+    fn offset(&mut self) -> f32 {
+        self.look().pane.unwrap().2.y
+    }
+
+    /// Every item the pane shows is there, where it should be.
+    fn check(&mut self) {
+        let look = self.look();
+        let (_, pane, offset) = look.pane.expect("the listing");
+        let there: std::collections::HashMap<&str, f32> =
+            look.texts.iter().map(|(t, b)| (t.as_str(), b.y - offset.y)).collect();
+        self.frames += 1;
+        self.most = self.most.max(look.texts.len());
+        let tab = self.app.tab();
+        let eff = self.app.effective_layout();
+        let (w, inset) = (self.app.content_w(), self.app.header_h());
+        if tab.tree_moving() {
+            // Rows between two places: next to each other all the same, from
+            // the top of the pane to its end or the listing's.
+            let pitch = eff.row_h;
+            let mut ys: Vec<f32> = look.texts.iter().map(|(_, b)| b.y - offset.y - pane.y).collect();
+            ys.retain(|y| (-pitch..pane.height + pitch).contains(y));
+            ys.sort_by(f32::total_cmp);
+            let gap = ys.windows(2).map(|w| w[1] - w[0]).fold(0.0, f32::max);
+            assert!(gap < 1.5 * pitch, "frame {}: a gap of {gap} px while a folder moves", self.frames);
+            assert!(ys[0] < inset + 3.0 * pitch && ys[ys.len() - 1] > pane.height - 1.5 * pitch, "frame {}: {ys:?}", self.frames);
+            return;
+        }
+        let mut shown = 0;
+        for (pos, rect) in view::shown_rects(tab, &eff, w, inset, offset.y, pane.height) {
+            shown += 1;
+            let name = tab.item_at(pos).unwrap().display_name.as_str();
+            let y = there.get(name).unwrap_or_else(|| panic!("frame {}: a hole at {name}, scrolled to {}", self.frames, offset.y));
+            let (top, end) = (pane.y + rect.y - offset.y, pane.y + rect.y + rect.height - offset.y);
+            assert!((top - 1.0..end + 1.0).contains(y), "frame {}: {name} at {y}, not in {top}..{end}", self.frames);
+        }
+        assert!(shown > 3, "frame {}: {shown} items on screen at {}", self.frames, offset.y);
+    }
+
+    fn wheel(&mut self, delta: mouse::ScrollDelta) {
+        self.event(Event::Mouse(mouse::Event::WheelScrolled { delta }));
+    }
+
+    fn point(&mut self, x: f32, y: f32) {
+        self.at = Point::new(x, y);
+        self.event(Event::Mouse(mouse::Event::CursorMoved { position: self.at }));
+    }
+
+    fn key(&mut self, key: cosmic::iced::keyboard::key::Named) {
+        self.send(Message::Key(self.app.modifiers, cosmic::iced::keyboard::Key::Named(key)));
+    }
+}
+
+fn no_holes(view: View, n: usize) {
+    use cosmic::iced::keyboard::key::Named;
+    let mut sim = Sim::new(view, n);
+    // A free wheel at full speed: 6 notches a frame, there and back.
+    for way in [-1.0, 1.0] {
+        for _ in 0..40 {
+            for _ in 0..6 {
+                sim.wheel(mouse::ScrollDelta::Lines { x: 0.0, y: way });
+            }
+            sim.frame();
+        }
+        for _ in 0..40 {
+            sim.frame();
+        }
+        if way < 0.0 {
+            assert!(sim.offset() > 5000.0, "the wheel scrolled to {}", sim.offset());
+        }
+    }
+    // The touchpad, in small and big moves.
+    for px in [-7.0, -90.0, -900.0, 2500.0] {
+        for _ in 0..12 {
+            sim.wheel(mouse::ScrollDelta::Pixels { x: 0.0, y: px });
+            sim.frame();
+        }
+    }
+    // The scrollbar's thumb, from end to end in 10 moves, then shaken.
+    sim.key(Named::Home);
+    for _ in 0..3 {
+        sim.frame();
+    }
+    let pane = sim.look().pane.unwrap().1;
+    let x = pane.x + pane.width - 5.0;
+    let y = |k: f32| pane.y + 12.0 + k * (pane.height - 40.0);
+    sim.point(x, y(0.0));
+    sim.event(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+    for k in (0..=10).chain([2, 9, 0, 10, 5]) {
+        sim.point(x, y(k as f32 / 10.0));
+        sim.frame();
+    }
+    assert!(sim.offset() > 1000.0, "the thumb scrolled to {}", sim.offset());
+    sim.event(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+    sim.point(500.0, 400.0);
+    // The keyboard, from one end to the other.
+    for key in [Named::End, Named::Home, Named::End, Named::ArrowUp, Named::PageUp, Named::Home, Named::ArrowDown] {
+        sim.key(key);
+        for _ in 0..3 {
+            sim.frame();
+        }
+    }
+    // Zooming with the pointer over the middle of the listing.
+    for _ in 0..30 {
+        sim.wheel(mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 });
+        sim.frame();
+    }
+    for step in [0, 8, 3, 7, 0, 4] {
+        // Not by `apply_zoom`: a test writes no settings.
+        let from = sim.app.effective_layout();
+        sim.app.prefs.set_zoom(view, step);
+        let _ = sim.app.start_zoom(from, Some(Point::new(300.0, 300.0)));
+        for _ in 0..6 {
+            sim.send(Message::Frame);
+            sim.frame();
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+    // The window grows under it.
+    sim.size = Size::new(1400.0, 1600.0);
+    sim.send(Message::WindowSize(sim.app.core.main_window_id().unwrap(), 1400.0, 1600.0));
+    sim.frame();
+    println!("{view:?} {n}: {} frames, {} names at most", sim.frames, sim.most);
+}
+
+#[test]
+fn a_long_list_never_shows_a_hole() {
+    no_holes(View::List, 20_000);
+}
+
+/// Scrolls through the whole listing in jumps a bit longer than the pane.
+fn leaf_through(sim: &mut Sim) {
+    let vh = sim.look().pane.unwrap().1.height;
+    let mut last = -1.0;
+    while sim.offset() != last {
+        last = sim.offset();
+        for _ in 0..4 {
+            sim.wheel(mouse::ScrollDelta::Pixels { x: 0.0, y: -vh });
+        }
+        for _ in 0..30 {
+            sim.frame();
+        }
+    }
+}
+
+#[test]
+fn a_grouped_list_has_every_row_and_header() {
+    let mut sim = Sim::new(View::List, 900);
+    let tab = sim.app.tab_mut();
+    for (i, item) in tab.items.iter_mut().enumerate() {
+        item.display_name = format!("Item {i:05}.txt");
+        if i % 3 == 0 {
+            item.mime = "image/png".parse().unwrap();
+        }
+    }
+    sim.app.tab_mut().set_group(groups::GroupBy::Kind);
+    assert!(sim.app.tab().groups.len() > 1, "{:?}", sim.app.tab().groups);
+    sim.frame();
+    leaf_through(&mut sim);
+    assert!(sim.offset() > 900.0 * 20.0, "{}", sim.offset());
+}
+
+#[test]
+fn a_folder_opens_and_closes_in_a_long_list() {
+    let mut listing = items(5000);
+    listing[40] = tab::tests::fake_item("/tmp/Item 00040.txt", "Item 00040.txt", true, 3, "inode/directory");
+    listing[41] = tab::tests::fake_item("/tmp/Item 00041.txt", "Item 00041.txt", true, 0, "inode/directory");
+    let mut sim = Sim::with(View::List, listing);
+    sim.app.tab_mut().tree_pref = true;
+    sim.app.tab_mut().refilter();
+    for (folder, inside) in [("/tmp/Item 00040.txt", 700), ("/tmp/Item 00041.txt", 0)] {
+        let folder = std::path::Path::new(folder);
+        let tab::ToggleExpandOutcome::Expanded(req) = sim.app.tab_mut().toggle_expand(folder) else {
+            panic!("{folder:?} did not open");
+        };
+        // "Loading…" under it.
+        sim.frame();
+        let items = (0..inside)
+            .map(|i| {
+                let name = format!("Item {i:05} inside.txt");
+                tab::tests::fake_item(&folder.join(&name).to_string_lossy(), &name, false, 1, "text/plain")
+            })
+            .collect::<Vec<_>>();
+        let scan = tab::FolderScan {
+            tab: req.tab,
+            scan_gen: req.scan_gen,
+            child_gen: req.child_gen,
+            folder: req.folder,
+            modified: vec![String::new(); inside],
+            modified_full: vec![String::new(); inside],
+            items,
+            animate: true,
+        };
+        assert!(sim.app.tab_mut().folder_scanned(scan, viewprefs::Columns::default()).is_some());
+        for k in 0..60 {
+            sim.send(Message::Frame);
+            if k == 5 {
+                sim.wheel(mouse::ScrollDelta::Pixels { x: 0.0, y: -200.0 });
+            }
+            sim.frame();
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        assert!(!sim.app.tab().tree_moving());
+    }
+    assert_eq!(sim.app.tab().visible.len(), 5700);
+    assert_eq!(sim.app.tab().placeholders()[..], [701]);
+    for _ in 0..30 {
+        sim.wheel(mouse::ScrollDelta::Lines { x: 0.0, y: -4.0 });
+        sim.frame();
+    }
+    sim.key(cosmic::iced::keyboard::key::Named::Home);
+    sim.app.tab_mut().collapse_folder(std::path::Path::new("/tmp/Item 00040.txt"));
+    for _ in 0..60 {
+        sim.send(Message::Frame);
+        sim.frame();
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    assert_eq!((sim.app.tab().tree_moving(), sim.app.tab().visible.len()), (false, 5000));
+}
+
+#[test]
+fn a_name_being_edited_stays_while_scrolled_away() {
+    /// The text fields there are, focused or not, by id.
+    #[derive(Default)]
+    struct Fields(Vec<(Id, bool)>);
+    impl Operation for Fields {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+        fn focusable(&mut self, id: Option<&Id>, _: Rectangle, state: &mut dyn operation::Focusable) {
+            if let Some(id) = id {
+                self.0.push((id.clone(), state.is_focused()));
+            }
+        }
+    }
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, 3000);
+        let id = widget::Id::unique();
+        sim.app.tab_mut().rename = Some(tab::Rename {
+            from: "/tmp/Item 00004.txt".into(),
+            text: "half a na".into(),
+            id: id.clone(),
+            opened: Instant::now(),
+        });
+        let mut focus = operation::focusable::focus::<()>(id.clone());
+        let focused = |sim: &mut Sim, with: Option<&mut dyn Operation>| {
+            let mut ui = UserInterface::build(
+                Application::view(&sim.app),
+                sim.size,
+                std::mem::take(&mut sim.cache),
+                &mut sim.renderer,
+            );
+            if let Some(operation) = with {
+                ui.operate(&sim.renderer, operation);
+            }
+            let mut fields = Fields::default();
+            ui.operate(&sim.renderer, &mut fields);
+            sim.cache = ui.into_cache();
+            fields.0.into_iter().find(|(i, _)| *i == id).map(|(_, f)| f)
+        };
+        assert_eq!(focused(&mut sim, Some(&mut focus)), Some(true), "{view:?}");
+        for _ in 0..60 {
+            sim.wheel(mouse::ScrollDelta::Pixels { x: 0.0, y: -900.0 });
+            sim.now = Instant::now().max(sim.now + Duration::from_millis(16));
+            sim.pass(Event::Window(core_window::Event::RedrawRequested(sim.now)));
+        }
+        assert!(sim.offset() > 5000.0);
+        assert_eq!(focused(&mut sim, None), Some(true), "{view:?}: the field lost the keyboard");
+    }
+}
+
+#[test]
+fn a_list_builds_as_many_rows_however_long_it_is() {
+    let most = |n: usize| {
+        let mut sim = Sim::new(View::List, n);
+        for _ in 0..10 {
+            sim.wheel(mouse::ScrollDelta::Lines { x: 0.0, y: -2.0 });
+            sim.frame();
+        }
+        sim.most
+    };
+    assert_eq!(most(3000), most(20_000));
+    assert!(most(3000) < 80);
+}
+
+/// How long a frame takes with 50, 3000 and 20 000 items, whatever is done.
+/// Times: by hand, on a release build and a machine with nothing else on.
+#[test]
+#[ignore = "measures times"]
+fn a_frame_costs_the_same_however_long_the_listing_is() {
+    for view in [View::List, View::Grid] {
+        let mut base = std::collections::HashMap::new();
+        for n in [50, 3000, 20_000] {
+            let mut sim = Sim::new(view, n);
+            for what in ["still", "zoom", "scroll", "select", "pointer", "select all"] {
+                let mut times = Vec::new();
+                for k in 0..40usize {
+                    match what {
+                        "zoom" if k % 14 == 0 => {
+                            let from = sim.app.effective_layout();
+                            sim.app.prefs.set_zoom(view, [5, 3, 4][k / 14]);
+                            let _ = sim.app.start_zoom(from, Some(Point::new(300.0, 300.0)));
+                        }
+                        "select all" if k == 0 => sim.app.tab_mut().select_all(),
+                        _ => {}
+                    }
+                    let start = Instant::now();
+                    match what {
+                        "zoom" => sim.send(Message::Frame),
+                        "scroll" => sim.wheel(mouse::ScrollDelta::Pixels { x: 0.0, y: if k < 20 { -40.0 } else { 40.0 } }),
+                        "select" => sim.key(cosmic::iced::keyboard::key::Named::ArrowDown),
+                        "pointer" => sim.point(500.0, 300.0 + k as f32),
+                        _ => {}
+                    }
+                    sim.now = Instant::now().max(sim.now + Duration::from_millis(16));
+                    for _ in 0..3 {
+                        if !sim.pass(Event::Window(core_window::Event::RedrawRequested(sim.now))) {
+                            break;
+                        }
+                    }
+                    times.push(start.elapsed().as_secs_f64() * 1000.0);
+                    if what == "zoom" {
+                        std::thread::sleep(Duration::from_millis(12));
+                    }
+                }
+                sim.app.tab_mut().selected.clear();
+                times.sort_by(f64::total_cmp);
+                let (mid, worst) = (times[times.len() / 2], times[times.len() - 2]);
+                let of = *base.entry(what).or_insert(mid);
+                println!("TIMES {view:?} {n:5} {what:10} {mid:6.2} ms, worst {worst:6.2}, {:.2}x", mid / of);
+            }
+        }
+    }
+}
