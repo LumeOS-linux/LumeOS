@@ -1,6 +1,6 @@
 """Four more changes of the window in front, for the lot that is installed (piece of the user who goes to another window).
 
-Frozen on 2026-12-22 at 15:58, after one run of each on the build before (04a8861a) and before the build they are for (33fc1ad9)
+Frozen on 2026-12-22 at 15:55, after one run of each on the build before (04a8861a) and before the build they are for (33fc1ad9)
 ran in any. After that one run `lot-tab` stopped asking for the words «Parei»: it was asked to end and to press nothing there.
 `lot-pointer` cannot be measured in the box: the compositor moves the focus with the pointer only for a mouse that tells
 relative movements, and a nested one gets only places. It needs the real session of a VM. Needs F89_MENUS."""
