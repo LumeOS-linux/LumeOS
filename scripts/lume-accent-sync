@@ -6,7 +6,16 @@ set -euo pipefail
 
 SETTINGS="${XDG_CONFIG_HOME:-$HOME/.config}/lumeos/settings.json"
 accent=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("accent",""))' "$SETTINGS" 2>/dev/null || true)
-[[ "$accent" =~ ^#[0-9A-Fa-f]{6}$ ]] || { echo "lume-accent-sync: invalid or unset accent: '$accent'" >&2; exit 0; }
+if ! [[ "$accent" =~ ^#[0-9A-Fa-f]{6}$ ]]; then
+    # None chosen: the factory one, which only the programs know. An older
+    # lume-cosmic-theme has no --accent and prints something else, or nothing.
+    for tool in lume-cosmic-theme "$HOME/.local/bin/lume-cosmic-theme"; do
+        command -v "$tool" >/dev/null 2>&1 || continue
+        accent=$("$tool" --accent 2>/dev/null || true)
+        break
+    done
+fi
+[[ "$accent" =~ ^#[0-9A-Fa-f]{6}$ ]] || { echo "lume-accent-sync: no accent to apply: '$accent'" >&2; exit 0; }
 accent=${accent,,}
 
 write_if_changed() {

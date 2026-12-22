@@ -10,9 +10,13 @@ const FILE: &str = include_str!("../tokens.toml");
 /// constants, built in, until its widgets are written again.
 const FOLLOWED: [&str; 2] = ["palette.", "text.style."];
 
+/// Agreed with the compositor, which was built with them too: never one side
+/// alone.
+const AGREED: &str = "popup_glass";
+
 /// Who keeps the value built in of a token that the rest of the screen
 /// follows. lume-ui's `tests/followed.rs` checks both lists against the code.
-const EXCEPT: [(&str, &[&str]); 2] = [
+const EXCEPT: [(&str, &[&str]); 3] = [
     (
         "in the popups of the glass material, which have their own",
         &[
@@ -25,6 +29,8 @@ const EXCEPT: [(&str, &[&str]); 2] = [
         ],
     ),
     ("in Settings, the Calculator and the Editor", &["palette.fg", "palette.fg_subtle"]),
+    // lume-cosmic-theme writes theirs.
+    ("in the apps of COSMIC, GTK and Qt", &["palette.accent"]),
 ];
 
 /// Where a token, changed live, still shows the value built in: everywhere,
@@ -57,6 +63,9 @@ pub fn tried(tuning: &str) -> Result<Tried, String> {
         None => return Ok(Tried { set: crate::set::FACTORY.clone(), not_followed: Vec::new() }),
         Some(t) => t.as_table().ok_or("`tokens` is a table")?,
     };
+    if over.contains_key(AGREED) {
+        return Err(format!("{AGREED}: agreed with the compositor, it takes a build of both"));
+    }
     let built = read(FILE, Some(values::VISUAL), None)?;
     let read = read(FILE, Some(values::VISUAL), Some(over))?;
     let not_followed = if read.visual == values::VISUAL {

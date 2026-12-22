@@ -13,6 +13,24 @@ impl Color {
     pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Color {
         Color { r, g, b, a }
     }
+
+    /// `#rrggbb` or `#rgb`.
+    pub fn parse(hex: &str) -> Option<Color> {
+        let h = hex.trim().strip_prefix('#').filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit()))?;
+        let n = u32::from_str_radix(h, 16).ok()?;
+        let of = |r: u32, g: u32, b: u32| Color::new((r & 0xff) as f32 / 255.0, (g & 0xff) as f32 / 255.0, (b & 0xff) as f32 / 255.0, 1.0);
+        match h.len() {
+            6 => Some(of(n >> 16, n >> 8, n)),
+            3 => Some(of((n >> 8) * 17, ((n >> 4) & 15) * 17, (n & 15) * 17)),
+            _ => None,
+        }
+    }
+
+    /// `#RRGGBB`, without the alpha.
+    pub fn hex(self) -> String {
+        let part = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        format!("#{:02X}{:02X}{:02X}", part(self.r), part(self.g), part(self.b))
+    }
 }
 
 /// One value for the dark theme and one for the light.

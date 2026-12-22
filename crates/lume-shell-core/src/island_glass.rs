@@ -21,7 +21,7 @@ use lume_settings_core::store::Store;
 pub const TRANSPARENCY_KEY: &str = "island_transparency";
 pub const BLUR_KEY: &str = "island_blur_strength";
 /// «Forte» (21/12): the card's opacity.
-pub const TRANSPARENCY_DEFAULT: f32 = 0.26;
+pub const TRANSPARENCY_DEFAULT: f32 = lume_tokens::values::island::OPACITY;
 /// Never quite clear, so that lume-comp's tint has a card to work with: the
 /// clearest of the preview, «Máxima».
 pub const TRANSPARENCY_MIN: f32 = 0.2;

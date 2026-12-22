@@ -5616,6 +5616,7 @@ dependencies = [
  "base64 0.22.1",
  "cosmic-config",
  "cosmic-theme",
+ "lume-tokens",
  "serde_json",
 ]
 
@@ -5908,6 +5909,7 @@ dependencies = [
  "lume-settings-core",
  "lume-shell-core",
  "lume-switcher",
+ "lume-tokens",
  "lume-ui",
  "resvg 0.45.1",
  "serde_json",
@@ -5943,6 +5945,7 @@ dependencies = [
  "libc",
  "log",
  "lume-settings-core",
+ "lume-tokens",
  "lume-wm",
  "memmap2 0.9.12",
  "png 0.18.1",

@@ -111,7 +111,7 @@ impl Look {
         }
     }
 
-    /// From the running system theme and the shell's accent.
+    /// From the running system theme and the accent chosen, if any.
     pub fn read(accent: Option<&str>) -> Look {
         Look::from_theme(cosmic::theme::active().cosmic(), accent)
     }
@@ -120,7 +120,7 @@ impl Look {
     /// NEW one, while `theme::active()` still answers the old until the
     /// update returns (a light/dark switch would paint the previous mode).
     pub fn from_theme(cosmic: &cosmic::cosmic_theme::Theme, accent: Option<&str>) -> Look {
-        let accent = accent.and_then(parse_hex).unwrap_or_else(|| cosmic.accent_color().into());
+        let accent = lume_ui::theme::accent(accent, cosmic.is_dark);
         Look::new(cosmic.is_dark, accent)
     }
 }

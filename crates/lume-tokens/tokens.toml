@@ -527,6 +527,28 @@ glyph_alpha = 0.55
 height = 28.0
 
 # ---------------------------------------------------------------------------
+# How opaque each surface is until Settings > Appearance says otherwise: a
+# key that is missing in settings.json means these, and nobody writes them
+# there.
+
+# `popup_transparency`. Agreed with lume-comp, which works out the glass for
+# a card this opaque (`Tint::BASE`): change both, and never live.
+[popup_glass]
+opacity = 0.55
+
+# `shell_opacity`.
+[shell]
+opacity = 1.0
+
+# `dock_transparency`.
+[dock]
+opacity = 0.335
+
+# `island_transparency`; lume-comp's `IslandLens::FORTE` is the same.
+[island]
+opacity = 0.26
+
+# ---------------------------------------------------------------------------
 # The raw colours more than one token takes. Programs never see these names;
 # a colour used once is written in its token.
 [base]
@@ -553,6 +575,9 @@ line-light = "#BABABA"
 # How opaque the panel, the card, the pill, the plates and the peek are is
 # the Settings' choice, and is worked out in Rust.
 [palette]
+# Until the user picks one in Settings (settings.json `accent`, which is
+# never written with this).
+accent = { dark = "#4DA7F5", light = "#4DA7F5" }
 panel = { dark = [0.078, 0.086, 0.110], light = [0.965, 0.973, 0.988] }
 rule = { dark = { over = "panel", with = "white", amount = 0.065 }, light = { over = "panel", with = "black", amount = 0.10 } }
 pill = { dark = [0.14, 0.15, 0.19], light = "white" }
@@ -671,6 +696,7 @@ ink-2-light = "#4C4E54"
 ink-bar-light = "#1A1B1E"
 
 [nevoa.palette]
+accent = { dark = "#ABB1FF", light = "#4149BE" }
 danger = { dark = "#FFB4AC", light = "#A8201A" }
 success = { dark = "#8FE0A6", light = "#1A6530" }
 rule = { dark = { over = "panel", with = "white", amount = 0.13 }, light = { over = "panel", with = "#14161E", amount = 0.13 } }

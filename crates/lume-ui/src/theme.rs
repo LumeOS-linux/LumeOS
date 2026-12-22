@@ -9,8 +9,7 @@
 //!   and the app is built with libcosmic's portal (lume-ui's `xdg-portal`
 //!   feature), else COSMIC's mode, `com.system76.CosmicTheme.Mode/v1/is_dark`
 //!   (toggle-theme writes it on every flip);
-//! - the accent: settings.json `accent` (Theme.accent = Settings.accent),
-//!   else the COSMIC theme's;
+//! - the accent: settings.json `accent`, else the token's;
 //! - the shell opacity knob: settings.json `shell_opacity`;
 //! - the popups' material (F70): settings.json `popup_transparency`, with
 //!   `blur_enabled` (without blur lume-comp has no glass for it), and only
@@ -84,18 +83,9 @@ pub fn is_dark() -> bool {
     }
 }
 
-/// `#rrggbb` (or `#rgb`) to a colour.
-fn parse_hex(s: &str) -> Option<Color> {
-    let h = s.trim().strip_prefix('#')?;
-    if !h.is_ascii() {
-        return None;
-    }
-    let v = |i: usize, n: usize| u8::from_str_radix(h.get(i..i + n)?, 16).ok();
-    match h.len() {
-        6 => Some(Color::from_rgb8(v(0, 2)?, v(2, 2)?, v(4, 2)?)),
-        3 => Some(Color::from_rgb8(v(0, 1)? * 17, v(1, 1)? * 17, v(2, 1)? * 17)),
-        _ => None,
-    }
+/// The accent the user chose (settings.json `accent`), or the token's.
+pub fn accent(chosen: Option<&str>, dark: bool) -> Color {
+    crate::tokens::color(lume_tokens::accent(chosen, dark))
 }
 
 /// settings.json, parsed (None if missing or broken).
@@ -109,18 +99,16 @@ pub fn read() -> Inputs {
     // So that `strings` on any program says which tokens it was built with.
     std::hint::black_box(lume_tokens::values::STAMP);
     let settings = settings();
-    let accent = settings
-        .as_ref()
-        .and_then(|v| parse_hex(v.get("accent")?.as_str()?))
-        .unwrap_or_else(|| cosmic::theme::active().cosmic().accent_color().into());
+    let dark = is_dark();
+    let accent = accent(settings.as_ref().and_then(|v| v.get("accent")?.as_str()), dark);
     let shell_opacity =
-        settings.as_ref().and_then(|v| v.get("shell_opacity")?.as_f64()).map_or(1.0, |o| o.clamp(0.5, 1.0) as f32);
+        settings.as_ref().and_then(|v| v.get("shell_opacity")?.as_f64()).map_or(crate::tokens::shell::OPACITY, |o| o.clamp(0.5, 1.0) as f32);
     let blur_enabled = settings.as_ref().and_then(|v| v.get("blur_enabled")?.as_bool()).unwrap_or(false);
     // Only where lume-comp says it has the material (B3 of R-F70): an older
     // one would take the clear card for a shadow and leave it without glass.
     let popup_opacity = crate::palette::popup_opacity_of(settings.as_ref())
         .filter(|_| blur_enabled && crate::tone::material_confirmed());
-    Inputs { dark: is_dark(), accent, shell_opacity, blur_enabled, popup_opacity }
+    Inputs { dark, accent, shell_opacity, blur_enabled, popup_opacity }
 }
 
 /// The palette now.
@@ -308,19 +296,6 @@ fn watch(mode: &Path, settings: &Path, tx: &mpsc::UnboundedSender<()>, wake: Uni
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hex() {
-        assert_eq!(parse_hex("#3E86BE"), Some(Color::from_rgb8(0x3E, 0x86, 0xBE)));
-        assert_eq!(parse_hex("#fff"), Some(Color::WHITE));
-        assert_eq!(parse_hex("3E86BE"), None);
-        assert_eq!(parse_hex("#3E86B"), None);
-        // Multi-byte UTF-8 strings with byte length 3 or 6 must return None without panicking.
-        assert_eq!(parse_hex("#ééé"), None);
-        assert_eq!(parse_hex("#😀ab"), None);
-        assert_eq!(parse_hex("#éa"), None);
-        assert_eq!(parse_hex("#🚀"), None);
-    }
 
     fn block_on<F: std::future::Future>(fut: F, limit: std::time::Duration) -> Option<F::Output> {
         use std::sync::Arc;

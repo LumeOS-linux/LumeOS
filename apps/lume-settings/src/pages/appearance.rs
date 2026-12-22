@@ -21,6 +21,13 @@ use crate::widgets::{FONT_ROW, FONT_SUB, RADIUS_TOOLBAR, SLIDER_COMPACT_W, card,
 use lume_shell_core::{dock, hypr, island_glass, popup_glass};
 use lume_shell_core::monitors::lume_wm;
 
+/// The accent as the page shows it and lume-comp is told: the one chosen, or
+/// the token's, which stays out of settings.json.
+fn accent_hex(store: &lume_settings_core::store::Store, dark: bool) -> String {
+    let chosen = store.get("accent").and_then(serde_json::Value::as_str).filter(|s| parse_hex(s).is_some());
+    chosen.map_or_else(|| lume_tokens::accent(None, dark).hex(), str::to_string)
+}
+
 /// The accent swatches (the QML's list, in its order).
 const SWATCHES: [&str; 9] =
     ["#0088FF", "#3E86BE", "#009688", "#4CAF50", "#FF7043", "#E53935", "#E91E63", "#7E57C2", "#607D8B"];
@@ -376,7 +383,7 @@ impl Page {
     }
 
     /// Writes the Popup transparency slider let go (a transparency, in %) as the cards' opacity,
-    /// at least popup_glass::TRANSPARENCY_MIN, if it changed (or the key was not there yet).
+    /// at least popup_glass::TRANSPARENCY_MIN, if it changed.
     /// Whether it wrote.
     fn write_popup_transparency(&mut self, ctx: &mut Ctx) -> bool {
         let Some(v) = self.popup_transparency.take() else { return false };
@@ -453,7 +460,7 @@ impl Page {
     pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
         let page = Page {
             sys: System { dark: ctx.look.dark, cursor_size: 24, ..Default::default() },
-            hex: ctx.store.str("accent", "").to_string(),
+            hex: accent_hex(&ctx.store, ctx.look.dark),
             transparency: None,
             blur_level: None,
             dock_transparency: None,
@@ -470,7 +477,7 @@ impl Page {
     }
 
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
-        self.hex = ctx.store.str("accent", "").to_string();
+        self.hex = accent_hex(&ctx.store, ctx.look.dark);
         self.picker = None;
         read()
     }
@@ -489,11 +496,10 @@ impl Page {
             Msg::Dark(on) => {
                 toggle_theme(on);
                 self.sys.dark = on;
-                ctx.look = Look::new(on, ctx.look.accent);
-                let accent = {
-                    let stored = ctx.store.str("accent", "");
-                    if stored.is_empty() { "#0088FF".to_string() } else { stored.to_string() }
-                };
+                // Without a choice, each theme has its own.
+                let accent = accent_hex(&ctx.store, on);
+                self.hex.clone_from(&accent);
+                ctx.look = Look::new(on, lume_ui::theme::accent(Some(&accent), on));
                 return send_lume_action(lume_wm::WmAction::SetTheme { dark: on, accent });
             }
             Msg::Accent(hex) => return self.set_accent(hex, ctx),
@@ -504,7 +510,7 @@ impl Page {
                 if t.len() == 7 && parse_hex(&t).is_some() {
                     return self.set_accent(&t.to_uppercase(), ctx);
                 } else {
-                    self.hex = ctx.store.str("accent", "").to_string();
+                    self.hex = accent_hex(&ctx.store, ctx.look.dark);
                 }
             }
             Msg::OpenPicker => {
@@ -532,7 +538,7 @@ impl Page {
                     let opacity = ((1.0 - v as f64 / 100.0).clamp(0.5, 1.0) * 100.0).round() / 100.0;
                     // Only a real change is written, as the QML does: each
                     // write rewrites settings.json, which the shell reloads.
-                    if (opacity - ctx.store.f64("shell_opacity", 1.0)).abs() > 0.001 {
+                    if (opacity - ctx.store.f64("shell_opacity", f64::from(lume_ui::tokens::shell::OPACITY))).abs() > 0.001 {
                         ctx.set("shell_opacity", json!(opacity));
                     }
                 }
@@ -736,7 +742,7 @@ impl Page {
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
         let store = &ctx.store;
-        let accent = store.str("accent", "");
+        let accent = accent_hex(store, look.dark);
 
         // Theme visual cards (Light / Dark) + Accent color (matches docs/settings-lume.html).
         let theme_cards = widget::row::with_children(vec![
@@ -801,7 +807,7 @@ impl Page {
                 look,
             ));
         } else {
-            let opacity = store.f64("shell_opacity", 1.0).clamp(0.5, 1.0) as f32;
+            let opacity = store.f64("shell_opacity", f64::from(lume_ui::tokens::shell::OPACITY)).clamp(0.5, 1.0) as f32;
             let transparency = self.transparency.unwrap_or(((1.0 - opacity) * 100.0).round());
             let blur = store.bool("blur_enabled", is_lume);
             let level = self.blur_level.unwrap_or(store.i64("blur_intensity", 5).clamp(1, 10) as f32);
@@ -1332,15 +1338,39 @@ mod tests {
             std::fs::remove_dir_all(dir).unwrap();
         }
 
+        /// Without a choice the page shows the token's accent, and lume-comp is told it; a theme
+        /// changed, or the page opened again, writes nothing.
+        #[test]
+        fn the_factory_accent_is_shown_and_never_written() {
+            use super::super::accent_hex;
+            use serde_json::json;
+            let (mut page, mut ctx, dir) = page_and_ctx("{}");
+            for dark in [true, false] {
+                assert_eq!(accent_hex(&ctx.store, dark), lume_tokens::accent(None, dark).hex());
+                ctx.look.dark = dark;
+                let _ = page.shown(&ctx);
+                assert_eq!(page.hex, lume_tokens::accent(None, dark).hex());
+            }
+            assert!(ctx.store.get("accent").is_none());
+            ctx.set("accent", json!("#006ECE"));
+            assert_eq!(accent_hex(&ctx.store, true), "#006ECE");
+            ctx.set("accent", json!(""));
+            assert_eq!(accent_hex(&ctx.store, true), lume_tokens::accent(None, true).hex());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
         /// Popup transparency (a transparency, in %) is written as the cards' OPACITY, the
         /// convention of `dock_transparency` and what lume-comp reads, never under the floor;
-        /// written even at the default when the key was missing (that turns the material on).
+        /// without a choice it shows the token's, which is never written.
         #[test]
         fn the_popup_transparency_is_written_as_an_opacity_with_its_floor() {
             let (mut page, mut ctx, dir) = page_and_ctx("{}");
             assert!(!page.write_popup_transparency(&mut ctx), "nothing let go, nothing written");
+            page.popup_transparency = Some((1.0 - popup_glass::TRANSPARENCY_DEFAULT) * 100.0);
+            assert!(!page.write_popup_transparency(&mut ctx), "let go where it was: no choice");
+            assert!(ctx.store.get("popup_transparency").is_none());
             page.popup_transparency = Some(67.0);
-            assert!(page.write_popup_transparency(&mut ctx), "no key yet: written");
+            assert!(page.write_popup_transparency(&mut ctx), "another than the token's: written");
             assert_eq!(ctx.store.f64("popup_transparency", 0.0), 0.33);
             page.popup_transparency = Some(67.0);
             assert!(!page.write_popup_transparency(&mut ctx), "the same: not written again");
