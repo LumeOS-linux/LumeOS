@@ -1471,6 +1471,8 @@ enum Field {
     Holds(String),
     /// It stopped growing with something else in it.
     Differs(String),
+    /// It is empty, shows less of the text than it did, or only its end: the page took the rest, or lost it. With what is left.
+    Gone(String),
     /// The time ran out while it still grew, or while it did not answer.
     Growing,
     /// It does not say.
@@ -1498,10 +1500,13 @@ async fn watch_field<F: Future<Output = Option<String>>>(
     patience: &Patience,
     // It was read before the text went in: silence is an app that is busy with it.
     reads: bool,
+    text: &str,
 ) -> Field {
     let began = Instant::now();
     let mut grew = began;
     let mut length = None;
+    let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let (typed, mut most, mut fewer) = (letters(text), 0, false);
     loop {
         if stopped() {
             return Field::Stopped;
@@ -1521,6 +1526,11 @@ async fn watch_field<F: Future<Output = Option<String>>>(
             return Field::Holds(shown);
         }
         let now = shown.chars().count();
+        let part = letters(&shown);
+        fewer |= part.chars().count() < most;
+        if typed.contains(&part) {
+            most = most.max(part.chars().count());
+        }
         if length.is_some_and(|before| now > before) {
             grew = Instant::now();
         }
@@ -1528,7 +1538,15 @@ async fn watch_field<F: Future<Output = Option<String>>>(
         let same = length.replace(now) == Some(now);
         // A short text has one limit for both, and is judged by what it holds.
         if same && grew.elapsed() >= patience.still || began.elapsed() >= patience.most && patience.most == patience.still {
-            return Field::Differs(shown);
+            // What is left of it after a comma, too: the beginning is not in the field, and somebody has it.
+            let left = !part.is_empty() && typed.contains(&part) && (fewer || !typed.starts_with(&part));
+            // Letters still come, one by one: typed again now, both would be there.
+            const STILL_COMING: Duration = Duration::from_millis(150);
+            if part.len() < typed.len() && !part.is_empty() && typed.starts_with(&part) && !fewer && grew > began && grew.elapsed() < STILL_COMING {
+                return Field::Growing;
+            }
+            let gone = !text.trim().is_empty() && (shown.trim().is_empty() || left);
+            return if gone { Field::Gone(shown) } else { Field::Differs(shown) };
         }
         if began.elapsed() >= patience.most {
             return Field::Growing;
@@ -1658,12 +1676,19 @@ async fn type_into(
     };
     let holds = |shown: &String| holds_text(shown, text, replace);
     let shown = loop {
-        match watch_field(&read, &holds, &stopped, &patience, before.is_some()).await {
+        match watch_field(&read, &holds, &stopped, &patience, before.is_some(), text).await {
             Field::Stopped => return Err(STOPPED.into()),
             // It is still coming in: nobody can say yet, and typing again would double it.
             Field::Growing => {
                 trace::emit("text.checked", json!({ "element": element.name, "verified": null, "growing": true, "ms": started.elapsed().as_millis() as u64 }));
                 return Ok(None);
+            }
+            // Typed again, it would be in the conversation twice, or in the race.
+            Field::Gone(left) => {
+                trace::emit("text.checked", json!({ "element": element.name, "verified": null, "gone": true, "retried": retried, "ms": started.elapsed().as_millis() as u64 }));
+                shared.lock().await.text_is_unsure(true);
+                let now = if left.trim().is_empty() { "is empty now" } else { "holds only a part of it now" };
+                return Err(format!("{GONE}{now}{GONE_WHERE}"));
             }
             Field::Unread => break None,
             Field::Holds(shown) => break Some(shown),
@@ -1719,9 +1744,13 @@ fn has_lines(text: &str) -> bool {
 /// Whether nothing of `text` was sent when its step failed with `err`. With lines nobody knows: each of them may
 /// have been an Enter.
 fn only_enter_is_missing(err: &str, text: &str) -> bool {
-    let left = [CHECK_BEFORE_ENTER, ENTER_LEFT].iter().any(|left| err.starts_with(left)) || err.starts_with('"') && (err.ends_with(NOT_PRESSED) || err.ends_with(THERE));
+    let left = [CHECK_BEFORE_ENTER, ENTER_LEFT, GONE].iter().any(|left| err.starts_with(left)) || err.starts_with('"') && (err.ends_with(NOT_PRESSED) || err.ends_with(THERE));
     left && !has_lines(text)
 }
+
+/// The text went out and is no longer in its field. It says neither that it worked nor that it failed.
+pub(crate) const GONE: &str = "the text was typed, and its field ";
+const GONE_WHERE: &str = ": the page may have taken it, or lost it. Look at what the screen says of it, and do not type it again; Enter was not pressed";
 
 /// The end of an error after which nobody has to ask whether the Enter went out.
 const NOT_PRESSED: &str = "; Enter was not pressed";
@@ -2396,7 +2425,7 @@ pub(crate) mod tests {
             async move { Some(shown) }
         };
         let began = Instant::now();
-        let field = watch_field(&read, &|s: &String| holds_text(s, text, false), &|| reads.get() >= stops_after, &patience, false).await;
+        let field = watch_field(&read, &|s: &String| holds_text(s, text, false), &|| reads.get() >= stops_after, &patience, false, "bom dia").await;
         (field, reads.get(), began.elapsed())
     }
 
@@ -2424,11 +2453,11 @@ pub(crate) mod tests {
             }
         };
         let patience = Patience { still: Duration::from_millis(60), most: Duration::from_secs(5), between: Duration::from_millis(5) };
-        assert!(matches!(watch_field(&slow, &|s: &String| holds_text(s, &long, false), &|| false, &patience, false).await, Field::Holds(_)));
+        assert!(matches!(watch_field(&slow, &|s: &String| holds_text(s, &long, false), &|| false, &patience, false, "bom dia").await, Field::Holds(_)));
         // a stop is not kept waiting
         let (field, reads, _) = watch(&long, 1, usize::MAX, 3).await;
         assert_eq!((field, reads), (Field::Stopped, 3));
-        assert_eq!(watch_field(&|| async { None }, &|_: &String| false, &|| false, &Patience::of("x"), false).await, Field::Unread);
+        assert_eq!(watch_field(&|| async { None }, &|_: &String| false, &|| false, &Patience::of("x"), false, "bom dia").await, Field::Unread);
     }
 
     #[tokio::test]
@@ -2442,9 +2471,9 @@ pub(crate) mod tests {
             let shown = match reads.get() { 1 => Some("a".to_string()), 2..=10 => None, _ => Some(whole.clone()) };
             async move { shown }
         };
-        assert!(matches!(watch_field(&lags, &|s: &String| *s == whole, &|| false, &patience, false).await, Field::Holds(_)));
+        assert!(matches!(watch_field(&lags, &|s: &String| *s == whole, &|| false, &patience, false, "bom dia").await, Field::Holds(_)));
         // it could be read before the text, and not after it: nobody knows, and that is no "cannot be read"
-        assert_eq!(watch_field(&|| async { None }, &|_: &String| false, &|| false, &patience, true).await, Field::Growing);
+        assert_eq!(watch_field(&|| async { None }, &|_: &String| false, &|| false, &patience, true, "bom dia").await, Field::Growing);
         // and no text is waited for longer than half a minute
         assert_eq!(Patience::of(&"x".repeat(1_000_000)).most, Duration::from_secs(30));
     }
@@ -2474,8 +2503,8 @@ pub(crate) mod tests {
         let stopped = || began.elapsed() > Duration::from_millis(50);
         let patience = Patience { still: Duration::from_secs(9), most: Duration::from_secs(9), between: Duration::from_secs(5) };
         // between two readings, and in one that does not come back
-        assert_eq!(watch_field(&|| async { Some(String::new()) }, &|_: &String| false, &stopped, &patience, true).await, Field::Stopped);
-        assert_eq!(watch_field(&std::future::pending, &|_: &String| false, &stopped, &patience, true).await, Field::Stopped);
+        assert_eq!(watch_field(&|| async { Some(String::new()) }, &|_: &String| false, &stopped, &patience, true, "bom dia").await, Field::Stopped);
+        assert_eq!(watch_field(&std::future::pending, &|_: &String| false, &stopped, &patience, true, "bom dia").await, Field::Stopped);
         assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
     }
 
@@ -2485,7 +2514,7 @@ pub(crate) mod tests {
         assert_eq!((short.still, short.most), (TEXT_TIMEOUT, TEXT_TIMEOUT));
         // it is there at once
         let began = Instant::now();
-        assert!(matches!(watch_field(&|| async { Some("bom dia".to_string()) }, &|s: &String| s == "bom dia", &|| false, &short, false).await, Field::Holds(_)));
+        assert!(matches!(watch_field(&|| async { Some("bom dia".to_string()) }, &|s: &String| s == "bom dia", &|| false, &short, false, "bom dia").await, Field::Holds(_)));
         assert!(began.elapsed() < Duration::from_millis(15));
         // it grows for ever: the limit is the one it had, and what it holds is wrong
         let reads = std::cell::Cell::new(0);
@@ -2495,7 +2524,7 @@ pub(crate) mod tests {
             async move { Some(shown) }
         };
         let began = Instant::now();
-        assert!(matches!(watch_field(&grows, &|_: &String| false, &|| false, &short, false).await, Field::Differs(_)));
+        assert!(matches!(watch_field(&grows, &|_: &String| false, &|| false, &short, false, "bom dia").await, Field::Differs(_)));
         assert!(began.elapsed() < TEXT_TIMEOUT + Duration::from_millis(100), "{:?}", began.elapsed());
         // 20 000 characters took up to seven seconds, and no limit goes on for minutes
         let long = Patience::of(&"x".repeat(20_000));
@@ -2601,7 +2630,7 @@ pub(crate) mod tests {
             }
         };
         let patience = Patience::of(&text);
-        assert!(matches!(watch_field(&field(2200), &|s: &String| *s == text, &|| false, &patience, true).await, Field::Holds(_)));
+        assert!(matches!(watch_field(&field(2200), &|s: &String| *s == text, &|| false, &patience, true, "bom dia").await, Field::Holds(_)));
         for letters in [500, 5000, 20_000, 1_000_000] {
             let patience = Patience::of(&"x".repeat(letters));
             assert!(patience.still <= Duration::from_secs(10) && patience.most > patience.still, "{letters}");

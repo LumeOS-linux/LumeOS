@@ -689,8 +689,12 @@ async fn a_button_that_was_pressed_is_known_when_it_is_found_again() {
 async fn a_field_that_went_empty_is_not_typed_into_again() {
     for (name, shows, times) in [
         ("gone-at-once", &[""][..], 1), ("gone-half", &["bom", "bom d", ""], 1), ("gone-part", &["bom dia a tod", "bom"], 1),
+        // it empties in the middle, at every comma, and the last word is left in it; or it sends at the sixth number
+        ("gone-commas", &["bom", "", "dia", "", "a todos"], 1), ("gone-sends", &["bom dia a tod", "", ""], 1),
         // what was there before, or a mask: once more, as ever
         ("other-rest", &["antigo"], 2),
+        // it lost letters in the middle, and does so again; or they come so slowly that nobody saw all of them
+        ("lost-middle", &["bom a todos"], 2), ("slow", &["b", "b", "b", "b", "b", "bo", "bo", "bo", "bo", "bo", "bom", "bom", "bom", "bom", "bom", "bom d", "bom d", "bom d", "bom d", "bom d", "bom di", "bom di", "bom di", "bom di", "bom di", "bom dia", "bom dia", "bom dia", "bom dia", "bom dia", "bom dia a", "bom dia a", "bom dia a", "bom dia a", "bom dia a", "bom dia a t"], 1),
     ] {
         for insists in [false, true] {
             let name = format!("{name}-{insists}");
@@ -721,8 +725,10 @@ async fn a_field_that_went_empty_is_not_typed_into_again() {
             FIELD.set(None);
             describe_screen(None);
             assert_eq!((typed(&typing.seen).len(), typing.enters()), (times, 0), "{name}: {said}");
-            if times == 1 {
-                assert!(said.contains("digit") && !said.contains("não mostra") && !said.starts_with("Pronto"), "{name}: {said}");
+            assert!(!said.starts_with("Pronto") && !said.starts_with("Enviei"), "{name}: {said}");
+            if times == 1 && !name.starts_with("slow") {
+                let left = if ["gone-part", "gone-commas"].iter().any(|part| name.starts_with(part)) { "só mostra uma parte dele" } else { "está vazio" };
+                assert!(said.contains(&format!("o campo {left} agora; confira se foi enviado")) && !said.contains("não mostra"), "{name}: {said}");
             }
         }
     }

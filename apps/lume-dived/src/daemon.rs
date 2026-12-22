@@ -2975,6 +2975,8 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("unknown step type ", NOT_UNDERSTOOD),
     (REPEATED, "o passo seguinte seria repetir o que já foi feito"),
     (REPEATED_LATER, "o passo seguinte seria repetir o que já foi feito"),
+    ("the text was typed, and its field is empty now", "digitei o texto, e o campo está vazio agora; confira se foi enviado"),
+    (crate::actions::GONE, "digitei o texto, e o campo só mostra uma parte dele agora; confira se foi enviado"),
     (NOT_IN_FRONT, "a janela não veio para a frente"),
     (crate::actions::PAGE_SILENT, "a página ainda não respondeu; tente de novo em alguns segundos"),
     (NO_SUCH_WINDOW, "o alvo não está mais na tela, ou não foi encontrado"),
@@ -4184,12 +4186,18 @@ async fn run_plan(
             note_steps(shared, act, &steps, scene, words, &report, Some(&error)).await;
             log.cross_off(&ran);
             spend(shared, turn, ran, true).await;
-            log.left = steps[count..].iter().map(|s| step_words(s, scene, prompt)).collect();
+            // A text whose field is empty now went out all the same: it is no step that is left.
+            let gone = usize::from(error.starts_with(crate::actions::GONE));
+            if gone == 1 {
+                log.done.push(in_plain_words(&error).into());
+                log.done_raw.push(error.clone());
+            }
+            log.left = steps[count + gone..].iter().map(|s| step_words(s, scene, prompt)).collect();
             if !retry {
                 return Err(Halted::End(error));
             }
             log.owes(owed);
-            return Err(Halted::Retry { error, left: plan.ops[count..].to_vec(), changed });
+            return Err(Halted::Retry { error, left: plan.ops[count + gone..].to_vec(), changed });
         }
         let on_screen = if astray { Effect::Unseen } else { effect_of(&steps, &report, scene, plan.expect.as_deref(), prompt) };
         if effect != Effect::Unseen {

@@ -323,7 +323,7 @@ pub fn acts(request: &ClientRequest) -> bool {
 /// about how it was tried is closed, and it holds the fixed beginnings of what the Dive writes. A
 /// reason nobody put here is a rule.
 pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
-    const ABOUT_THE_WAY: [&str; 41] = [
+    const ABOUT_THE_WAY: [&str; 43] = [
         crate::actions::PAGE_SILENT,
         // the step as the model wrote it
         "ops must have ",
@@ -367,6 +367,8 @@ pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
         "the window changed its size since",
         "the click was done, but another window came in front",
         "a step of this plan already ran for this request",
+        crate::daemon::REPEATED_LATER,
+        crate::actions::GONE,
         "NOT done: ",
         "already done: ",
     ];
