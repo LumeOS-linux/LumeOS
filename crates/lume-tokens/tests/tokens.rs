@@ -1,17 +1,29 @@
 //! `tokens.toml` as a file: what the build refuses, and what it cannot see.
+//! `tests/live.rs` has what is tried out with the program open.
 
-#[path = "../generate.rs"]
-mod generate;
+#[path = "../emit.rs"]
+#[allow(dead_code)]
+mod emit;
+#[path = "../src/read.rs"]
+#[allow(dead_code)]
+mod read;
+#[path = "../src/types.rs"]
+#[allow(dead_code)]
+mod types;
 
-use generate::generate;
+use lume_tokens::values::{STAMP, VISUAL};
 
 const FILE: &str = include_str!("../tokens.toml");
 
+fn generate(text: &str, visual: Option<&str>) -> Result<String, String> {
+    read::read(text, visual, None).map(|r| emit::values(&r))
+}
+
 #[test]
 fn the_constants_are_the_file_s() {
-    let rust = generate(FILE, option_env!("LUME_VISUAL").filter(|v| !v.is_empty())).unwrap();
-    assert!(rust.contains(lume_tokens::values::STAMP), "the program was built with other tokens");
-    assert!(lume_tokens::values::STAMP.starts_with("lume-tokens "));
+    let rust = generate(FILE, Some(VISUAL)).unwrap();
+    assert!(rust.contains(STAMP), "the program was built with other tokens");
+    assert!(STAMP.starts_with(&format!("lume-tokens {VISUAL} ")));
 }
 
 /// A small file with `lines` in it.
@@ -26,9 +38,9 @@ fn a_value_becomes_a_constant_of_its_type() {
         ("icon = 16", "pub const ICON: u16 = 16;"),
         ("pad = [8.0, 14.0]", "pub const PAD: [f32; 2] = [8.0, 14.0];"),
         ("size = { w = 36.0, h = 20.0 }", "pub const SIZE: (f32, f32) = (36.0, 20.0);"),
-        ("edge = { dark = 0.3, light = 0.24 }", "pub const EDGE: Pair<f32> = Pair { dark: 0.3, light: 0.24 };"),
-        ("fill = \"white\"", "pub const FILL: Color = Color::new(1.0, 1.0, 1.0, 1.0);"),
-        ("veil = { color = \"black\", alpha = 0.5 }", "pub const VEIL: Color = Color::new(0.0, 0.0, 0.0, 0.5);"),
+        ("edge = { dark = 0.3, light = 0.24 }", "pub const EDGE: crate::Pair<f32> = Pair { dark: 0.3, light: 0.24 };"),
+        ("fill = \"white\"", "pub const FILL: crate::Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };"),
+        ("veil = { color = \"black\", alpha = 0.5 }", "pub const VEIL: crate::Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.5 };"),
     ] {
         let out = small(line).unwrap();
         assert!(out.contains(rust), "{line} gave\n{out}");
@@ -55,11 +67,28 @@ fn a_wrong_value_stops_the_build_and_says_where() {
     assert!(with("ink = \"#010203\"", "").contains("base.ink: no token takes it"));
     assert!(with("", "a = { dark = \"b\", light = \"b\" }\nb = { dark = \"a\", light = \"a\" }").contains("itself another colour's name"));
     assert!(with("", "a = { dark = { over = \"sky\", with = \"white\", amount = 0.1 }, light = \"white\" }").contains("palette.a: dark: `over` is"));
+    assert!(with("", "panel = { dark = { accent = 1.0 }, light = \"white\" }").contains("palette.panel: this one is a plain colour"));
 }
 
 #[test]
-fn a_set_that_is_not_there_stops_the_build() {
+fn a_set_only_changes_what_is_there() {
     assert_eq!(generate(FILE, Some("azul")).unwrap_err(), "there is no set called `azul`");
+    let set = |lines: &str| generate(&format!("{FILE}\n[nevoa.menu]\n{lines}\n"), None);
+    // Wrong in the set that is not in use, and the build stops all the same.
+    assert!(set("row_hh = 28.0").unwrap_err().contains("nevoa: menu.row_hh: no token is called this"));
+    assert!(set("row_h = 28").unwrap_err().contains("nevoa: menu.row_h: it is a f32, not a u16"));
+    assert_eq!(set("row_h = 28.0").unwrap(), generate(FILE, None).unwrap(), "today's stay as they are");
+}
+
+#[test]
+fn nevoa_takes_its_own_and_today_s_for_the_rest() {
+    let (today, nevoa) = (read::read(FILE, Some("hoje"), None).unwrap(), read::read(FILE, Some("nevoa"), None).unwrap());
+    assert!(today.values.keys().eq(nevoa.values.keys()));
+    let differ: Vec<&str> = today.values.iter().filter(|(k, v)| nevoa.values[*k] != **v).map(|(k, _)| k.as_str()).collect();
+    for path in ["palette.danger", "palette.fg", "palette.track_filled", "palette.card.row_hover", "unified.title_dark"] {
+        assert!(differ.contains(&path), "{path} is the same in both: {differ:?}");
+    }
+    assert!(!differ.iter().any(|p| p.starts_with("menu.") || p.starts_with("text.")), "{differ:?}");
 }
 
 #[test]

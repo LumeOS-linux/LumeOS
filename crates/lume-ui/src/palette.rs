@@ -10,9 +10,9 @@
 
 use cosmic::iced::{Color, Shadow, Vector};
 use lume_tokens::values::palette as values;
-use lume_tokens::{Ground, Ink, Pair, Paint};
+use lume_tokens::{Ground, Ink, Pair, Paint, Set};
 
-use crate::tokens::color;
+use crate::tokens::{self, color};
 
 pub use crate::relief::{Edge, Lens, Relief};
 
@@ -28,25 +28,13 @@ pub const FRAME_LINE_LIGHT: Color = plain(values::frame::LINE.light);
 pub const FRAME_LINE_DARK: Color = plain(values::frame::LINE.dark);
 
 /// A colour of the palette that is one by itself, before any accent or
-/// opacity.
+/// opacity. The reader of `tokens.toml` refuses these as a mix (its `PLAIN`).
 const fn plain(p: Paint) -> Color {
     match p {
         Paint::Color { opaque, .. } => color(opaque),
         _ => panic!("tokens.toml: this one has to be a plain colour"),
     }
 }
-
-/// The ones `plain` meets while a program runs: the build stops, not the
-/// program, when one of them is written as a mix.
-const _: () = {
-    let sides = [values::PANEL, values::PILL, values::card::BG, values::card::SHADOW, values::popup::EDGE];
-    let mut i = 0;
-    while i < sides.len() {
-        plain(sides[i].dark);
-        plain(sides[i].light);
-        i += 1;
-    }
-};
 
 /// The frame of the shell's cards (`frame.rs`): the line, and the rim
 /// inside it, both opaque whatever the panel's opacity.
@@ -60,8 +48,12 @@ impl FrameColors {
     /// The frame of a panel of `panel`: the rim is the panel made opaque,
     /// some of the way to white (`[palette.frame]`).
     pub fn new(dark: bool, panel: Color) -> Self {
-        let outer = if dark { FRAME_LINE_DARK } else { FRAME_LINE_LIGHT };
-        Self { outer, inner: over(Color { a: 1.0, ..panel }, Color::WHITE, values::frame::RIM.get(dark)) }
+        Self::of(tokens::now(), dark, panel)
+    }
+
+    fn of(set: &Set, dark: bool, panel: Color) -> Self {
+        let frame = &set.palette.frame;
+        Self { outer: plain(frame.line.get(dark)), inner: over(Color { a: 1.0, ..panel }, Color::WHITE, frame.rim.get(dark)) }
     }
 }
 
@@ -133,6 +125,8 @@ pub struct Palette {
     /// The popups' material, on the look of a popup ([`Palette::popup_look`])
     /// while it is on; None everywhere else.
     pub glass: Option<PopupGlass>,
+    /// The set of tokens it was made of (`tokens::generation`).
+    pub tokens: u64,
 }
 
 /// Unified frosted popup surface tokens shared by every LumeOS popup/menu
@@ -163,15 +157,20 @@ pub fn popup_alpha(shell_opacity: f32, blur_enabled: bool) -> f32 {
 
 impl PopupSurface {
     pub fn new(dark: bool, shell_opacity: f32, blur_enabled: bool) -> Self {
+        Self::of(tokens::now(), dark, shell_opacity, blur_enabled)
+    }
+
+    /// Of the tokens of `set`.
+    pub fn of(set: &Set, dark: bool, shell_opacity: f32, blur_enabled: bool) -> Self {
         let a = popup_alpha(shell_opacity, blur_enabled);
         let of = |p: Pair<Paint>, blurred| match p.get(dark) {
             Paint::Color { blurred: c, .. } if blurred => color(c),
             p => plain(p),
         };
         Self {
-            bg: Color { a, ..of(values::card::BG, blur_enabled) },
-            edge: of(values::popup::EDGE, blur_enabled),
-            shadow: of(values::card::SHADOW, true),
+            bg: Color { a, ..of(set.palette.card.bg, blur_enabled) },
+            edge: of(set.palette.popup.edge, blur_enabled),
+            shadow: of(set.palette.card.shadow, true),
             dark,
         }
     }
@@ -247,6 +246,14 @@ impl Palette {
     }
 
     pub fn new_with_blur(dark: bool, accent: Color, shell_opacity: f32, blur_enabled: bool) -> Palette {
+        // Before the set: one that comes in between is told again.
+        let generation = tokens::generation();
+        Palette { tokens: generation, ..Palette::of(tokens::now(), dark, accent, shell_opacity, blur_enabled) }
+    }
+
+    /// Of the tokens of `set`.
+    pub fn of(set: &Set, dark: bool, accent: Color, shell_opacity: f32, blur_enabled: bool) -> Palette {
+        let values = &set.palette;
         let shell = shell_opacity.clamp(0.0, 1.0);
         let surface = if blur_enabled { 1.0 - (1.0 - shell) * (1.0 - shell) } else { 1.0 };
         // Unified popup/card alpha across lume-bar, lume-launcher-ui and lume-settings.
@@ -255,9 +262,9 @@ impl Palette {
         let plate_a = if blur_enabled { shell } else { 1.0 };
         let with = |c: Color, a: f32| Color { a, ..c };
         // The three the others are laid over.
-        let panel = with(plain(values::PANEL.get(dark)), panel_a);
-        let pill = with(plain(values::PILL.get(dark)), plate_a);
-        let bg = with(plain(values::card::BG.get(dark)), glass);
+        let panel = with(plain(values.panel.get(dark)), panel_a);
+        let pill = with(plain(values.pill.get(dark)), plate_a);
+        let bg = with(plain(values.card.bg.get(dark)), glass);
         // What `tokens.toml` says a colour is made of, with this accent.
         let paint = |p: Pair<Paint>| match p.get(dark) {
             Paint::Color { opaque, blurred } => color(if blur_enabled { blurred } else { opaque }),
@@ -284,50 +291,51 @@ impl Palette {
             shell,
             surface,
             panel,
-            rule: paint(values::RULE),
+            rule: paint(values.rule),
             pill,
-            pill_edge: with(paint(values::PILL_EDGE), plate_a),
-            pill_shadow: paint(values::PILL_SHADOW),
-            hover: paint(values::HOVER),
-            fg: paint(values::FG),
-            fg_subtle: paint(values::FG_SUBTLE),
-            active_bg: paint(values::ACTIVE_BG),
-            active_edge: paint(values::ACTIVE_EDGE),
-            danger: paint(values::DANGER),
-            divider: paint(values::DIVIDER),
+            pill_edge: with(paint(values.pill_edge), plate_a),
+            pill_shadow: paint(values.pill_shadow),
+            hover: paint(values.hover),
+            fg: paint(values.fg),
+            fg_subtle: paint(values.fg_subtle),
+            active_bg: paint(values.active_bg),
+            active_edge: paint(values.active_edge),
+            danger: paint(values.danger),
+            divider: paint(values.divider),
             card: CardColors {
                 bg,
-                edge: paint(values::card::EDGE),
-                frame: FrameColors::new(dark, bg),
-                shadow: paint(values::card::SHADOW),
-                divider: paint(values::card::DIVIDER),
-                track: paint(values::card::TRACK),
-                row_hover: paint(values::card::ROW_HOVER),
-                row_pressed: paint(values::card::ROW_PRESSED),
+                edge: paint(values.card.edge),
+                frame: FrameColors::of(set, dark, bg),
+                shadow: paint(values.card.shadow),
+                divider: paint(values.card.divider),
+                track: paint(values.card.track),
+                row_hover: paint(values.card.row_hover),
+                row_pressed: paint(values.card.row_pressed),
             },
-            plate: with(paint(values::PLATE), plate_a),
-            plate_hover: with(paint(values::PLATE_HOVER), plate_a),
-            plate_pressed: with(paint(values::PLATE_PRESSED), plate_a),
-            button: paint(values::BUTTON),
-            button_hover: paint(values::BUTTON_HOVER),
-            button_pressed: paint(values::BUTTON_PRESSED),
-            track_filled: paint(values::TRACK_FILLED),
-            chevron: paint(values::CHEVRON),
-            chevron_pressed: paint(values::CHEVRON_PRESSED),
-            notif_peek: with(paint(values::NOTIF_PEEK), surface),
-            fg_on_accent: paint(values::FG_ON_ACCENT),
-            accent_soft: paint(values::ACCENT_SOFT),
-            accent_soft_hover: paint(values::ACCENT_SOFT_HOVER),
-            accent_outline: paint(values::ACCENT_OUTLINE),
-            success: paint(values::SUCCESS),
-            link: paint(values::LINK),
-            selection: paint(values::SELECTION),
-            glyph_bg: paint(values::GLYPH_BG),
-            separator: paint(values::SEPARATOR),
-            row_veil: paint(values::ROW_VEIL),
-            row_veil_pressed: paint(values::ROW_VEIL_PRESSED),
+            plate: with(paint(values.plate), plate_a),
+            plate_hover: with(paint(values.plate_hover), plate_a),
+            plate_pressed: with(paint(values.plate_pressed), plate_a),
+            button: paint(values.button),
+            button_hover: paint(values.button_hover),
+            button_pressed: paint(values.button_pressed),
+            track_filled: paint(values.track_filled),
+            chevron: paint(values.chevron),
+            chevron_pressed: paint(values.chevron_pressed),
+            notif_peek: with(paint(values.notif_peek), surface),
+            fg_on_accent: paint(values.fg_on_accent),
+            accent_soft: paint(values.accent_soft),
+            accent_soft_hover: paint(values.accent_soft_hover),
+            accent_outline: paint(values.accent_outline),
+            success: paint(values.success),
+            link: paint(values.link),
+            selection: paint(values.selection),
+            glyph_bg: paint(values.glyph_bg),
+            separator: paint(values.separator),
+            row_veil: paint(values.row_veil),
+            row_veil_pressed: paint(values.row_veil_pressed),
             popup_opacity: None,
             glass: None,
+            tokens: 0,
         }
     }
 }
@@ -888,7 +896,8 @@ pub fn contrast(a: Color, b: Color) -> f64 {
 /// it is also what is written on the danger red and on dark toolbars.
 pub fn on_accent(accent: Color) -> Color {
     let white = contrast(Color::WHITE, accent);
-    if white < ON_ACCENT_CONTRAST && contrast(LIGHT_FG, accent) > white { LIGHT_FG } else { Color::WHITE }
+    let ink = plain(tokens::now().palette.fg.light);
+    if white < ON_ACCENT_CONTRAST && contrast(ink, accent) > white { ink } else { Color::WHITE }
 }
 
 /// `accent` as the colour of text (a «Scan», a link) on the popups' glass,
