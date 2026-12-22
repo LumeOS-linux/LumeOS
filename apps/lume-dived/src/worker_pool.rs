@@ -52,11 +52,18 @@ pub struct FastVisionPlan {
     #[serde(default)]
     pub ops: Vec<Value>,
     #[serde(default)]
-    pub reason: Option<String>,
-    #[serde(default)]
     pub guide: Vec<OverlayItem>,
     #[serde(default)]
     pub continue_loop: bool,
+    /// The answer was meant to be a plan and cannot be read. Nothing of it is said or done.
+    #[serde(skip)]
+    pub broken: bool,
+}
+
+impl FastVisionPlan {
+    pub fn acts(&self) -> bool {
+        self.open.is_some() || self.window.is_some() || !self.ops.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -414,7 +421,6 @@ fn build_claude_fast_vision_prompt(
          Output ONLY ONE valid JSON object (NO markdown code fences, NO extra prose):\n\
          {{\n\
            \"say\": \"short 1-sentence spoken confirmation in user's language\",\n\
-           \"reason\": \"2-4 word cursor tag like 'Click search bar'\",\n\
            \"open\": null or {{\"app\":\"chrome\"|\"asterly-graphee\"|...,\"url\":\"https://...\",\"args\":[]}},\n\
            \"window\": null or {{\"type\":\"focus_window\",\"id\":\"win-1\"}},\n\
            \"ops\": [\n\
@@ -454,7 +460,12 @@ pub fn parse_fast_vision_plan(raw: &str) -> FastVisionPlan {
     {
         return plan;
     }
-    // 3. Fallback: treat raw text as spoken reply
+    // 3. A plan that cannot be read is not an answer: read out loud, it says that it did something.
+    let field = ["\"say\"", "\"ops\"", "\"open\"", "\"window\"", "\"guide\""].iter().any(|key| trimmed.contains(key));
+    if trimmed.starts_with('{') || trimmed.contains("```json") || trimmed.contains('{') && field {
+        return FastVisionPlan { broken: true, ..Default::default() };
+    }
+    // 4. Fallback: treat raw text as spoken reply
     FastVisionPlan {
         say: Some(trimmed.chars().take(240).collect()),
         ..Default::default()
@@ -499,5 +510,19 @@ mod tests {
         assert_eq!(plan.say.as_deref(), Some("Pesquisando agora."));
         assert_eq!(plan.ops.len(), 3);
         assert!(!plan.continue_loop);
+    }
+
+    #[test]
+    fn a_broken_plan_is_not_an_answer() {
+        for raw in [
+            r#"{"say":"Pronto, enviei!","ops":[{"type":"click","element":7}"#,
+            r#"Vou abrir: {"window":{"type":"close_window","id":1}"#,
+            "```json\n{\"open\":{\"app\":\"firefox\"\n```",
+            r#"{"say":"Pronto, enviei!","ops":"click"}"#,
+        ] {
+            let plan = parse_fast_vision_plan(raw);
+            assert!(plan.broken && plan.say.is_none() && !plan.acts(), "{raw}");
+        }
+        assert_eq!(parse_fast_vision_plan("São 10 horas.").say.as_deref(), Some("São 10 horas."));
     }
 }

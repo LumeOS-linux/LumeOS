@@ -38,8 +38,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
 use crate::actions::{
-    AIM_CAPTURE_DIM, Actor, Report, TurnGuard, after_opening, private_tab, refresh_scene, run_steps, scene_for_lookup,
-    scene_now,
+    AIM_CAPTURE_DIM, Actor, Report, Step, Target, TurnGuard, after_opening, parse_step, private_tab, refresh_scene, run_steps,
+    scene_for_lookup, scene_now,
 };
 use crate::aim::VisionAimer;
 use crate::capture::{CapturedFrame, ScreenCache, capture_screen, still_shareable};
@@ -50,7 +50,7 @@ use crate::eleven_realtime::{
 use crate::glide::Halt;
 use crate::look::{self, Marks};
 use crate::router::{FocusedWindowKind, ReflexAction, RouteDecision, route_prompt};
-use crate::scene::{Scene, SceneClient};
+use crate::scene::{Element, Scene, SceneClient};
 use crate::session;
 use crate::trace;
 use crate::usage::credits;
@@ -61,7 +61,7 @@ use crate::voice::{
 };
 use crate::brake::{Action, Brake, HeldLease};
 use crate::peer::Peer;
-use crate::worker_pool::WarmWorkerPool;
+use crate::worker_pool::{FastVisionPlan, WarmWorkerPool};
 
 
 pub(crate) struct TimedOverlay {
@@ -1497,6 +1497,7 @@ async fn finish_reflex_turn(
     summary: String,
     already_spoke: bool,
 ) -> DaemonReply {
+    let summary = if ok { summary } else { not_done(&summary, None) };
     let ended = end_turn(&mut *shared.lock().await, turn, ok, &summary);
     if ended && ok && !already_spoke {
         spawn_tts_if_enabled(shared, summary).await;
@@ -1835,9 +1836,296 @@ async fn start_prompt_turn(
     DaemonReply::ok_status(st.status.clone())
 }
 
+/// Refusals and failures by their fixed beginning, in the user's words. What is not here is told as
+/// "a step failed": the error itself is in English, and parts of it may come from a page.
+const IN_PLAIN_WORDS: &[(&str, &str)] = &[
+    ("refused: the Dive is off", "o Dive está desligado (ligue no HUD, em Control)"),
+    ("refused: stopped by the user", INTERRUPTED),
+    ("refused: that task is over", "o pedido já tinha terminado"),
+    ("stopped before this step", INTERRUPTED),
+    ("refused: this session cannot carry out what Dive does", "esta sessão é antiga demais para o Dive: saia e entre de novo no LumeOS"),
+    ("refused: no focused window", "não há janela em uso para receber isso"),
+    ("refused: no text field has the keyboard, so this key ", "nenhum campo de texto estava em uso"),
+    ("no text field has the keyboard, so ", "nenhum campo de texto estava em uso"),
+    ("refused: a click or a key before it in the same batch may move the keyboard", "nenhum campo de texto estava em uso"),
+    ("the window did not say in time which field has the keyboard", "a janela não disse a tempo qual campo estava em uso"),
+    ("what is typed here cannot be read back", "ali não dá para conferir o que se digita, então o Dive não enviou"),
+    ("a line break here is an Enter", "o texto tinha uma quebra de linha, que ali já enviaria"),
+    ("refused: no known element is at that point", "o Dive não reconheceu nada naquele ponto da tela"),
+    ("refused: the target changed or went away since the screen was read", "o alvo mudou ou sumiu antes do clique"),
+    ("the text was typed but not read back, so Enter was not pressed", "o texto foi digitado, mas não deu para conferir, então o Enter não foi apertado"),
+    ("refused: another window came to the front during this step", "outra janela apareceu na frente no meio do passo; parte do texto pode ter ido para ela"),
+    ("refused: outside a text field this key erases what is selected", "fora de um campo de texto, essa tecla apaga o que está selecionado"),
+    ("refused: the Dive does not press this shortcut", "o Dive não usa esse atalho de teclado"),
+    ("this app does not say what has the keyboard", "esse app não diz qual campo está em uso, então o Dive não digita nele"),
+    ("refused: this needs the user's click on the HUD", "isso precisa do seu clique, e o Lume Dive não está na tela. Abra o Lume Dive e peça de novo"),
+    ("refused: the user did not allow it on the HUD", "você não autorizou"),
+    ("refused: the user did not answer on the HUD in time", "a sua confirmação não veio a tempo"),
+    ("refused: Dive is waiting for the user's click on the HUD", "o Dive ainda espera a sua confirmação de outra ação"),
+    ("refused: the screen changed after the user's click", "a tela mudou depois da sua confirmação, então o Dive não fez"),
+    ("refused: that window is gone", "a janela não está mais aberta"),
+    ("lume-comp refused the input: refused: session locked", "a tela está bloqueada"),
+    ("lume-comp refused the scroll: refused: session locked", "a tela está bloqueada"),
+    ("lume-comp input batch rejected: refused: session locked", "a tela está bloqueada"),
+    ("lume-comp refused the scroll: refused: stopped by the user", INTERRUPTED),
+    ("lume-comp refused ", "o sistema recusou o controle da tela"),
+    ("lume-comp input batch rejected: ", "o sistema não confirmou o passo, que pode ter acontecido em parte"),
+    ("lume-comp window action failed: ", "a janela não aceitou o comando"),
+    ("a private ", "há um app ou uma aba privada na tela, e o Dive não mexe nem olha"),
+    ("capture blocked: ", "há um app ou uma aba privada na tela, e o Dive não mexe nem olha"),
+    ("looking at the screen is turned off", "olhar a tela está desligado no HUD (Picture)"),
+    ("Guide mode is on", "o Dive está no modo que só olha"),
+    ("dive_open denied: ", "o Dive está no modo que só olha"),
+    ("dive_act_batch denied: ", "o Dive está no modo que só olha"),
+    ("window actions need Act mode", "o Dive está no modo que só olha"),
+    ("dive_act_batch blocked: ", "há um app ou uma aba privada na tela, e o Dive não mexe nem olha"),
+    ("keyboard shortcuts are off ", "o Dive não usa atalhos de teclado"),
+    ("the address bar only takes ", "a barra de endereço só aceita o endereço de um site"),
+    ("the Dive only focuses, moves, ", "o Dive só foca, move, minimiza, restaura, fecha e põe janelas em tela cheia"),
+    ("dive_open only takes an http", "o Dive só abre endereços comuns de sites"),
+    ("dive_open takes no arguments", "o Dive abre apps só pelo nome, sem comandos junto"),
+    ("the alias '", "esse apelido precisa ser o nome de um app, e não um comando"),
+    ("screen capture ", "não consegui ver a tela"),
+    ("already done: ", "o Dive já tinha feito isso, e nada mudou"),
+    ("NOT done: ", "o Dive já tinha tentado isso, sem sucesso"),
+    ("stopped: ", "foram tentativas demais"),
+    ("ops must have ", NOT_UNDERSTOOD),
+    ("click needs ", NOT_UNDERSTOOD),
+    ("hover needs ", NOT_UNDERSTOOD),
+    ("scroll needs ", NOT_UNDERSTOOD),
+    ("scroll cannot go ", NOT_UNDERSTOOD),
+    ("type_text needs ", NOT_UNDERSTOOD),
+    ("key needs ", NOT_UNDERSTOOD),
+    ("key_combo needs ", NOT_UNDERSTOOD),
+    ("unknown step type ", NOT_UNDERSTOOD),
+    (BROKEN_PLAN, "a resposta do modelo veio quebrada, e nada foi feito"),
+];
+const INTERRUPTED: &str = "o pedido foi interrompido";
+const NOT_UNDERSTOOD: &str = "o modelo pediu um passo que o Dive não entende";
+const BROKEN_PLAN: &str = "the plan could not be read, so nothing of it ran";
+
+/// What is the user's to press, by the words the refusal has between brackets.
+const ONLY_THE_USER: &str = "refused: this is for the user to press (";
+const LEFT_TO_THE_USER: [(&str, &str); 9] = [
+    ("erases something)", "isso apaga alguma coisa"),
+    ("sends something)", "isso envia alguma coisa"),
+    ("buys something)", "isso faz uma compra"),
+    ("changes an account or a permission)", "isso muda uma conta ou uma permissão"),
+    ("closes something that may not be saved)", "isso pode fechar algo sem salvar"),
+    ("does something the Dive cannot tell)", "o Dive não sabe ao certo o que isso faz"),
+    ("paying and moving money)", "pagar e transferir dinheiro fica só com você"),
+    ("changing a password)", "trocar senha fica só com você"),
+    ("proving who the user is)", "provar quem você é fica só com você"),
+];
+
+/// A failure in the user's words. Only the beginning and the end of the error count, never a word
+/// inside: that may be the name of something on a page.
+fn in_plain_words(error: &str) -> &'static str {
+    let quoted = |middle: &str| error.starts_with('"') && error.contains(middle);
+    if let Some(what) = error.strip_prefix(ONLY_THE_USER) {
+        let known = LEFT_TO_THE_USER.iter().find(|(kind, _)| what.starts_with(kind));
+        known.map_or("essa ação fica só com você", |(_, words)| words)
+    } else if quoted("\" is covered by \"") {
+        "outra coisa na tela cobre o alvo"
+    } else if quoted("\" lost the keyboard while the text was typed") {
+        "o campo perdeu o teclado no meio da digitação, e parte do texto pode ter ido para outro lugar"
+    } else if quoted("\" does not show the requested text (") {
+        "o texto não ficou como pedido no campo"
+    } else if quoted("\" did not receive keyboard focus") {
+        "o campo não ficou pronto para digitar"
+    } else if quoted("\" is not visible on this window")
+        || ["element ", "the target window was closed", "window geometry changed"].iter().any(|b| error.starts_with(b))
+    {
+        "o alvo não está mais na tela, ou não foi encontrado"
+    } else if error == TERMINALS_OFF {
+        "o Dive não abre nem usa terminais"
+    } else if error == AGENTS_OFF {
+        "o Dive não clica nem digita em editores e apps de agentes de IA"
+    } else if error == UNKNOWN_PROGRAM {
+        "o Dive não sabe de que programa é essa janela, então não mexe nela"
+    } else if error == crate::engine::NO_ANSWER {
+        "o Claude demorou demais para responder"
+    } else if error.starts_with("lume-comp ") && error.contains("text_not_typeable") {
+        "esse app erraria parte dos caracteres, então o Dive não digitou"
+    } else if error.starts_with("scrolled ") && (error.ends_with("unless they ask") || error.ends_with("something else")) {
+        "você retomou o controle"
+    } else if error.ends_with("is on the sensitive-app blocklist") {
+        "há um app ou uma aba privada na tela, e o Dive não mexe nem olha"
+    } else if error.ends_with("is not installed") {
+        "o app não está instalado"
+    } else if error.ends_with("does not take an address") {
+        "esse app não abre endereços"
+    } else if error.starts_with('\'') && error.ends_with("or an alias the user saved") {
+        "o Dive não tem permissão para abrir esse app"
+    } else {
+        IN_PLAIN_WORDS.iter().find(|(beginning, _)| error.starts_with(beginning)).map_or("algo não saiu como o esperado", |(_, words)| words)
+    }
+}
+
+/// Whether the Dive keeps out of this by rule, while the user is free to do it: the answer says so.
+/// Not for what the user decided or can change, such as a no on the HUD or a Dive that is off.
+fn is_for_the_user(error: &str) -> bool {
+    const BY_RULE: [&str; 6] = [
+        ONLY_THE_USER,
+        "refused: outside a text field this key erases what is selected",
+        "refused: the Dive does not press this shortcut",
+        "keyboard shortcuts are off ",
+        "this app does not say what has the keyboard",
+        "the Dive only focuses, moves, ",
+    ];
+    [TERMINALS_OFF, AGENTS_OFF, UNKNOWN_PROGRAM].contains(&error)
+        || BY_RULE.iter().any(|b| error.starts_with(b))
+        || error.starts_with("lume-comp ") && error.contains("text_not_typeable")
+        || error.ends_with("is on the sensitive-app blocklist")
+        || error.starts_with('\'') && error.ends_with("or an alias the user saved")
+}
+
+/// What the user reads when `what` was not done.
+fn not_done(error: &str, what: Option<&str>) -> String {
+    let why = in_plain_words(error);
+    if why == INTERRUPTED {
+        return "O pedido foi interrompido.".into();
+    }
+    match (is_for_the_user(error), what) {
+        (true, Some(what)) => format!("O Dive não fez isto: {what}. Motivo: {why}. {BY_HAND}"),
+        (true, None) => format!("O Dive não fez o que você pediu. Motivo: {why}. {BY_HAND}"),
+        (false, Some(what)) => format!("Não consegui {what}: {why}."),
+        (false, None) => format!("Não consegui: {why}."),
+    }
+}
+
+const BY_HAND: &str = "Se quiser, faça você mesmo, com o mouse ou o teclado.";
+
+/// A name from the screen, short and on one line.
+fn quoted(name: &str) -> String {
+    let flat = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = flat.chars().filter(|c| !c.is_control()).take(60).collect();
+    if short.len() < flat.len() { format!("\"{short}…\"") } else { format!("\"{short}\"") }
+}
+
+fn element_of<'a>(at: &Target, scene: &'a Scene) -> Option<&'a Element> {
+    at.element.and_then(|id| scene.find(id)).or_else(|| scene.find_by_name(at.text.as_deref()?))
+}
+
+/// A step in the user's words. Typed text is not repeated: it may be a secret.
+fn step_words(step: &Step, scene: &Scene) -> String {
+    let name = |at: &Target| element_of(at, scene).map(|e| e.name.as_str()).or(at.text.as_deref()).map(quoted);
+    match step {
+        Step::Click { at, .. } => name(at).map_or("clicar num ponto da tela".into(), |n| format!("clicar em {n}")),
+        Step::Type { submit: true, .. } => "digitar o texto e apertar Enter".into(),
+        Step::Type { .. } => "digitar o texto".into(),
+        Step::Scroll { .. } => "rolar a página".into(),
+        Step::Keys { keys } => format!("apertar {}", quoted(&keys.join("+"))),
+        _ => "seguir com o passo".into(),
+    }
+}
+
+/// How many of `steps` are behind `done` lines: scrolls that follow each other in one direction run
+/// as one and share a line, as `join_scrolls` puts them together.
+fn steps_behind(done: usize, steps: &[Step]) -> usize {
+    use crate::glide::Reach;
+    let mut at = 0;
+    for _ in 0..done {
+        let first = steps.get(at);
+        at += 1;
+        let Some(Step::Scroll { at: spot, reach: Reach::By { dx, dy }, pace }) = first else { continue };
+        let (mut dx, mut dy) = (*dx, *dy);
+        while let Some(Step::Scroll { at: next, reach: Reach::By { dx: more_x, dy: more_y }, pace: next_pace }) = steps.get(at) {
+            let anywhere = next.element.is_none() && next.text.is_none() && next.point.is_none();
+            if pace != next_pace || !(anywhere || spot == next) || dx * more_x < 0.0 || dy * more_y < 0.0 {
+                break;
+            }
+            (dx, dy) = (dx + more_x, dy + more_y);
+            at += 1;
+        }
+    }
+    at.min(steps.len())
+}
+
+/// A window action in the user's words.
+fn window_words(action: &lume_wm::WmAction, wm: &WmState) -> String {
+    use lume_wm::WmAction as A;
+    let (what, id) = match action {
+        A::FocusWindow { id } => ("trazer para a frente a janela", id),
+        A::CloseWindow { id } => ("fechar a janela", id),
+        A::MinimizeWindow { id } => ("minimizar a janela", id),
+        A::RestoreWindow { id } => ("restaurar a janela", id),
+        A::ToggleFloat { id } => ("soltar ou encaixar a janela", id),
+        A::ToggleFullscreen { id } => ("mudar a tela cheia da janela", id),
+        A::MoveWindowToWorkspace { id, .. } => ("levar para outra área de trabalho a janela", id),
+        A::FocusWorkspace { .. } => return "ir para outra área de trabalho".into(),
+        _ => return "mexer no sistema".into(),
+    };
+    let title = wm.windows.iter().find(|w| w.id == *id).map(|w| quoted(&w.title));
+    format!("{what} {}", title.unwrap_or_default()).trim_end().to_string()
+}
+
+/// Runs the actions of a plan and stops at the first that fails, which it tells in the user's words.
+async fn carry_out(shared: &Arc<Mutex<SharedState>>, plan: &FastVisionPlan, scene: &Scene) -> Result<(), String> {
+    let mut before = false;
+    let told = |error: &str, what: &str, before: bool| {
+        let rest = if before { " O que vinha antes disso já foi feito." } else { "" };
+        not_done(error, Some(what)) + rest
+    };
+    if let Some(open) = &plan.open {
+        let opened = execute_mcp_open(shared, open.url.clone(), open.app.clone(), open.args.clone()).await;
+        if let Some(err) = opened.error {
+            let what = open.app.as_deref().or(open.url.as_deref()).map_or("abrir o app".into(), |w| format!("abrir {}", quoted(w)));
+            return Err(told(&err, &what, before));
+        }
+        before = true;
+    }
+    if let Some(raw) = &plan.window {
+        // One that cannot be read was skipped without a word, and the model's "closed!" stood.
+        let Ok(action) = serde_json::from_value::<lume_wm::WmAction>(raw.clone()) else {
+            return Err(told(BROKEN_PLAN, "mexer na janela", before));
+        };
+        let what = window_words(&action, &shared.lock().await.wm_state);
+        if let Some(err) = execute_window_action(shared, action).await.error {
+            return Err(told(&err, &what, before));
+        }
+        before = true;
+    }
+    if !plan.ops.is_empty() {
+        // The cursor shows the name of each target, not a tag written by the model.
+        let report = run_steps(shared, &plan.ops, None, Some("capture"), Actor::Voice).await;
+        if let Some(err) = report.error {
+            let steps: Option<Vec<Step>> = plan.ops.iter().map(|raw| parse_step(raw).ok()).collect();
+            let what = steps.as_ref().and_then(|s| s.get(steps_behind(report.done.len(), s))).map(|s| step_words(s, scene));
+            return Err(told(&err, what.as_deref().unwrap_or("seguir com o passo"), before || !report.done.is_empty()));
+        }
+    }
+    Ok(())
+}
+
+async fn say_aloud(shared: &Arc<Mutex<SharedState>>, words: String) {
+    #[cfg(test)]
+    return tests::heard(shared, words).await;
+    #[cfg(not(test))]
+    spawn_tts_if_enabled(shared, words).await;
+}
+
+/// The model's own process failed. What it wrote goes to the log.
+fn model_failure(error: &str) -> String {
+    let lower = error.to_lowercase();
+    let why = if error == crate::engine::NO_ANSWER {
+        in_plain_words(error)
+    } else if lower.contains("limit") {
+        "o limite de uso do Claude acabou por enquanto"
+    } else if lower.contains("login") || lower.contains("api key") || lower.contains("authentic") {
+        "o Claude pede para entrar na conta de novo"
+    } else {
+        "o Claude não conseguiu responder"
+    };
+    format!("Não consegui: {why}.")
+}
+
 /// Skydive-style 1-roundtrip inline-vision execution loop on the pre-warmed Claude worker:
 /// captures screen (0ms cache hit if speculative capture finished), sends base64 JPEG inline,
-/// gets compact JSON plan in ~1.9s, and executes actions + ElevenLabs TTS IN PARALLEL!
+/// gets compact JSON plan in ~1.9s and executes its actions.
+///
+/// What the model says next to an action was written before it: it is shown and spoken only once
+/// the action went through, and never when it was refused.
 async fn run_claude_skydive_loop(
     shared: Arc<Mutex<SharedState>>,
     worker_pool: WarmWorkerPool,
@@ -1851,11 +2139,12 @@ async fn run_claude_skydive_loop(
     let mut final_say = String::new();
     let mut spoke_early = false;
     let mut overall_ok = true;
+    let mut stopped = false;
+    let epoch = task_gen(&shared).await;
 
     for step_idx in 0..5usize {
         if *cancel_rx.borrow() {
-            overall_ok = false;
-            final_say = "Cancelled by user.".into();
+            stopped = true;
             break;
         }
 
@@ -1902,7 +2191,7 @@ async fn run_claude_skydive_loop(
             }
             Err(err) => {
                 overall_ok = false;
-                final_say = err;
+                final_say = not_done(&err, None);
                 break;
             }
         };
@@ -1922,13 +2211,43 @@ async fn run_claude_skydive_loop(
         {
             Ok(p) => p,
             Err(err) => {
+                log::warn!("lume-dived: the Fast worker failed: {err}");
                 overall_ok = false;
-                final_say = err;
+                final_say = model_failure(&err);
                 break;
             }
         };
 
-        // Start speaking IMMEDIATELY in parallel while executing desktop ops!
+        // Stop or Esc twice while the model answered: nothing of it is shown, spoken or done. In Guide
+        // there is nothing to do, and the answer stands.
+        if *cancel_rx.borrow() || shared.lock().await.halt.load(Ordering::Acquire) != epoch {
+            stopped = true;
+            break;
+        }
+        if plan.broken {
+            overall_ok = false;
+            final_say = not_done(BROKEN_PLAN, None);
+            break;
+        }
+
+        let mutated_ui = mode == DiveMode::Act && plan.acts();
+        if mutated_ui {
+            let outcome = carry_out(&shared, &plan, &scene).await;
+            if *cancel_rx.borrow() || shared.lock().await.halt.load(Ordering::Acquire) != epoch {
+                stopped = true;
+                break;
+            }
+            if let Err(why) = outcome {
+                overall_ok = false;
+                final_say = why;
+                break;
+            }
+        } else if !plan.guide.is_empty() {
+            // Next to an action the labels are left out: they are the model's words too.
+            let mut st = shared.lock().await;
+            st.push_overlays(plan.guide.clone());
+        }
+
         if let Some(ref say) = plan.say
             && !say.trim().is_empty()
         {
@@ -1941,58 +2260,7 @@ async fn run_claude_skydive_loop(
             }
             if !spoke_early && !plan.continue_loop {
                 spoke_early = true;
-                spawn_tts_if_enabled(&shared, final_say.clone()).await;
-            }
-        }
-
-        // Apply Guide overlays if any
-        if !plan.guide.is_empty() {
-            let mut st = shared.lock().await;
-            st.push_overlays(plan.guide.clone());
-        }
-
-        // Stop or Esc twice while the model answered: nothing it planned happens.
-        let epoch = task_gen(&shared).await;
-        if *cancel_rx.borrow() || !shared.lock().await.may_act(epoch) {
-            overall_ok = false;
-            final_say = "Cancelled by user.".into();
-            break;
-        }
-
-        // Execute window action / open app / pointer+keyboard ops in Act mode
-        let mut mutated_ui = false;
-        if mode == DiveMode::Act {
-            if let Some(ref open) = plan.open {
-                let opened =
-                    execute_mcp_open(&shared, open.url.clone(), open.app.clone(), open.args.clone()).await;
-                // The user must read why nothing opened, not "opening it".
-                if let Some(err) = opened.error {
-                    overall_ok = false;
-                    final_say = err;
-                    break;
-                }
-                mutated_ui = true;
-            }
-            if let Some(ref win_val) = plan.window
-                && let Ok(act) = serde_json::from_value::<lume_wm::WmAction>(win_val.clone())
-            {
-                let done = execute_window_action(&shared, act).await;
-                mutated_ui = true;
-                if let Some(err) = done.error {
-                    overall_ok = false;
-                    final_say = err;
-                    break;
-                }
-            }
-            if !plan.ops.is_empty() {
-                let res =
-                    run_steps(&shared, &plan.ops, plan.reason.clone(), Some("capture"), Actor::Voice).await;
-                mutated_ui = true;
-                if let Some(err) = res.error {
-                    overall_ok = false;
-                    final_say = err;
-                    break;
-                }
+                say_aloud(&shared, final_say.clone()).await;
             }
         }
 
@@ -2007,6 +2275,10 @@ async fn run_claude_skydive_loop(
         tokio::time::sleep(Duration::from_millis(280)).await;
     }
 
+    if stopped {
+        overall_ok = false;
+        final_say = "Cancelled by user.".into();
+    }
     if final_say.is_empty() {
         final_say = if overall_ok {
             "Done.".into()
@@ -2019,8 +2291,9 @@ async fn run_claude_skydive_loop(
         return;
     }
 
-    if overall_ok && !spoke_early {
-        spawn_tts_if_enabled(&shared, final_say).await;
+    // A refusal is spoken too: silence would sound like it was done.
+    if !stopped && !spoke_early || !overall_ok && !stopped {
+        say_aloud(&shared, final_say).await;
     }
 }
 
@@ -3432,7 +3705,8 @@ mod tests {
     #[tokio::test]
     async fn the_plan_of_the_model_moves_no_window_while_the_dive_is_off() {
         let (ok, summary, closed) = plan_that_closes_a_window("plan-off", false).await;
-        assert_eq!((ok, summary.as_str(), closed), (false, DIVE_OFF, 0));
+        assert_eq!((ok, closed), (false, 0));
+        assert!(summary.contains(in_plain_words(DIVE_OFF)) && !summary.contains("Fechei"), "{summary}");
         // the same plan does close it when the Dive is on, so the test looks at the right thing
         let (ok, summary, closed) = plan_that_closes_a_window("plan-on", true).await;
         assert_eq!((ok, summary.as_str(), closed), (true, "Fechei.", 1));
@@ -3494,7 +3768,7 @@ mod tests {
                 break summary;
             }
         };
-        assert!(summary.contains("stopped"), "{summary}");
+        assert_eq!(summary, "O pedido foi interrompido.");
         assert!(shared.lock().await.lease.is_none());
         let asked: Vec<Value> = seen.lock().unwrap().iter().filter(|r| r["op"] != "snapshot").cloned().collect();
         assert!(asked.is_empty(), "nothing reached the compositor: {asked:?}");
@@ -4376,5 +4650,227 @@ mod tests {
         // 1920 + 0.7113 * 2560 = 3740.9, 0.2438 * 1440 = 351.1
         assert!((x - 3740.9).abs() < 0.5, "x={x}");
         assert!((y - 351.1).abs() < 0.5, "y={y}");
+    }
+
+    thread_local! {
+        static HEARD: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Stands for the voice: no test speaks.
+    pub(super) async fn heard(_: &Arc<Mutex<SharedState>>, words: String) {
+        HEARD.with(|h| h.borrow_mut().push(words));
+    }
+
+    const CLAIM: &str = "Pronto, enviei!";
+
+    struct Told {
+        ok: bool,
+        summary: String,
+        /// All the HUD got before the end, in order.
+        shown: Vec<DaemonEvent>,
+        spoken: Vec<String>,
+        inputs: usize,
+    }
+
+    /// A request answered by `plan`, from the prompt to its end.
+    async fn told(name: &str, plan: &str, mode: Option<DiveMode>, prepare: impl FnOnce(&mut SharedState)) -> Told {
+        let (sock, seen) = fake_comp(&format!("told-{name}"), "ok");
+        let shared = acting(&sock);
+        let answer = format!("cat <<'END'\n{}\nEND", json!({ "type": "result", "result": plan }));
+        let claude = FakeCli::saying(&format!("told-{name}"), &answer);
+        HEARD.with(|h| h.borrow_mut().clear());
+        let (mut events, screen) = {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx = broadcast::channel(4096).0;
+            prepare(&mut st);
+            (st.events_tx.subscribe(), st.screen_cache.clone())
+        };
+        let picture = CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..Default::default() };
+        screen.store(picture).await;
+        assert!(start_prompt_turn(&shared, "o que tem nessa tela?".into(), mode, None).await.ok);
+        let mut shown = Vec::new();
+        let (ok, summary) = loop {
+            let event = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("the turn ends").unwrap();
+            match event {
+                DaemonEvent::TurnFinished { ok, summary } => break (ok, summary),
+                other => shown.push(other),
+            }
+        };
+        // the outcome is spoken right after the end
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Told { ok, summary, shown, spoken: HEARD.with(|h| h.borrow().clone()), inputs: inputs(&seen) }
+    }
+
+    fn mark() -> OverlayItem {
+        OverlayItem::HighlightBox {
+            id: "m".into(), x: 1.0, y: 1.0, width: 9.0, height: 9.0, label: Some("Enviado".into()), color: OverlayColor::Cyan, ttl_ms: 900,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_action_is_never_called_done() {
+        let terminal = |st: &mut SharedState| {
+            st.wm_state.windows[0].app_id = "foot".into();
+            st.wm_state.windows[0].title = "minha sessão".into();
+        };
+        let by_hand = "Se quiser, faça você mesmo, com o mouse ou o teclado.";
+        let plan = |rest: Value| {
+            let mut plan = json!({ "say": CLAIM, "reason": "Enviado", "guide": [mark()] });
+            plan.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+            plan.to_string()
+        };
+        // turned down by the door
+        let refused = [
+            (json!({ "ops": [{ "type": "click", "x": 5, "y": 5 }] }), "clicar num ponto da tela"),
+            (json!({ "ops": [{ "type": "key", "key": "Tab" }] }), "apertar \"Tab\""),
+            (json!({ "ops": [{ "type": "type_text", "text": "segredo" }] }), "digitar o texto"),
+            (json!({ "window": { "type": "focus_window", "id": "1" } }), "trazer para a frente a janela \"minha sessão\""),
+            (json!({ "open": { "app": "terminal" } }), "abrir \"terminal\""),
+        ];
+        for (i, (action, what)) in refused.into_iter().enumerate() {
+            let turn = told(&format!("no{i}"), &plan(action), None, terminal).await;
+            let all = format!("{:?} {:?} {}", turn.shown, turn.spoken, turn.summary);
+            assert!(!all.contains("enviei") && !all.contains("Enviado") && !all.contains("segredo"), "{what}: {all}");
+            assert_eq!((turn.ok, turn.inputs), (false, 0), "{what}");
+            // typing may be turned down before the window is looked at: no test has an accessibility tree
+            if what == "digitar o texto" {
+                assert!(turn.summary.contains(what), "{}", turn.summary);
+            } else {
+                assert_eq!(turn.summary, format!("O Dive não fez isto: {what}. Motivo: o Dive não abre nem usa terminais. {by_hand}"));
+            }
+            assert_eq!(turn.spoken, [turn.summary.clone()], "{what}: the refusal is heard, once");
+        }
+        // turned down by the compositor, not understood, or broken on the way
+        for (i, (plan, words)) in [
+            (plan(json!({ "ops": [{ "type": "key", "key": "bad" }] })), "apertar \"bad\""),
+            (plan(json!({ "ops": [{ "type": "scroll" }] })), NOT_UNDERSTOOD),
+            (plan(json!({ "window": { "type": "close_windw", "id": "1" } })), "Não consegui mexer na janela: "),
+            (plan(json!({ "ops": [{ "type": "scroll", "dy": 100 }, { "type": "key", "key": "bad" }] })), "O que vinha antes disso já foi feito."),
+            (format!(r#"{{"say":"{CLAIM}","ops":[{{"type":"click","x":5}}"#), "nada foi feito"),
+        ].into_iter().enumerate() {
+            let turn = told(&format!("bad{i}"), &plan, None, |_| ()).await;
+            let all = format!("{:?} {:?} {}", turn.shown, turn.spoken, turn.summary);
+            assert!(!all.contains("enviei") && !all.contains("Enviado"), "{plan}: {all}");
+            assert!(!turn.ok && turn.summary.contains(words), "{plan}: {}", turn.summary);
+            assert_eq!(turn.spoken, [turn.summary.clone()], "{plan}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_the_model_says_comes_after_the_action() {
+        let plan = json!({ "say": CLAIM, "ops": [{ "type": "scroll", "dy": 100 }] }).to_string();
+        let turn = told("after", &plan, None, |_| ()).await;
+        assert_eq!((turn.ok, turn.summary.as_str(), turn.inputs > 0), (true, CLAIM, true));
+        assert_eq!(turn.spoken, [CLAIM]);
+        let said = turn.shown.iter().position(|e| matches!(e, DaemonEvent::AssistantDelta { text } if text == CLAIM)).unwrap();
+        let acting = |e: &DaemonEvent| matches!(e, DaemonEvent::Status { status } if status.phase == DivePhase::Acting);
+        let acted = turn.shown.iter().rposition(acting).unwrap();
+        assert!(acted < said, "{:?}", turn.shown);
+    }
+
+    #[tokio::test]
+    async fn an_answer_stands_in_guide_and_goes_out_at_once() {
+        for (name, mode) in [("guide", Some(DiveMode::Guide)), ("act", None)] {
+            let plan = json!({ "say": "São 10 horas.", "guide": [mark()] }).to_string();
+            let turn = told(name, &plan, mode, |_| ()).await;
+            assert_eq!((turn.ok, turn.summary.as_str()), (true, "São 10 horas."), "{name}");
+            assert_eq!(turn.spoken, ["São 10 horas."], "{name}");
+            assert!(format!("{:?}", turn.shown).contains("Enviado"), "{name}: its marks are shown");
+        }
+        // in Guide an action is not carried out
+        let plan = json!({ "say": "Clique em Enviar.", "ops": [{ "type": "click", "x": 5, "y": 5 }] }).to_string();
+        let turn = told("guide-acts", &plan, Some(DiveMode::Guide), |_| ()).await;
+        assert_eq!((turn.ok, turn.inputs), (true, 0));
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_the_model_answers_shows_and_says_nothing_of_it() {
+        for (i, plan) in [json!({ "say": CLAIM, "guide": [mark()] }), json!({ "say": CLAIM, "ops": [{ "type": "click", "x": 5, "y": 5 }] })].iter().enumerate() {
+            let (sock, seen) = fake_comp(&format!("told-stop{i}"), "ok");
+            let shared = acting(&sock);
+            let answer = format!("sleep 1\ncat <<'END'\n{}\nEND", json!({ "type": "result", "result": plan.to_string() }));
+            let claude = FakeCli::saying(&format!("told-stop{i}"), &answer);
+            HEARD.with(|h| h.borrow_mut().clear());
+            let (mut events, screen) = {
+                let mut st = shared.lock().await;
+                st.config.claude_bin = Some(claude.bin.clone());
+                st.events_tx = broadcast::channel(4096).0;
+                (st.events_tx.subscribe(), st.screen_cache.clone())
+            };
+            screen.store(CapturedFrame { width: 8, height: 8, logical_width: 8, logical_height: 8, ..Default::default() }).await;
+            assert!(start_prompt_turn(&shared, "o que tem nessa tela?".into(), None, None).await.ok);
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            // nobody cancels the turn: only what moves is stopped, as when the Dive is turned off
+            shared.lock().await.halt_motion();
+            let mut all = String::new();
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("the turn ends").unwrap();
+                all.push_str(&format!("{event:?}"));
+                if let DaemonEvent::TurnFinished { ok, .. } = event {
+                    assert!(!ok);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!all.contains("enviei") && !all.contains("Enviado"), "{all}");
+            assert!(HEARD.with(|h| h.borrow().is_empty()));
+            assert_eq!(inputs(&seen), 0);
+        }
+    }
+
+    #[test]
+    fn every_known_refusal_has_its_own_words() {
+        let unknown = in_plain_words("something nobody thought of");
+        for error in [
+            TERMINALS_OFF, AGENTS_OFF, UNKNOWN_PROGRAM, DIVE_OFF, STOPPED, OLD_SESSION, crate::engine::NO_ANSWER,
+            "refused: no focused window to send this input to",
+            "lume-comp input batch rejected: refused: session locked",
+            "'org.keepassxc.KeePassXC' is on the sensitive-app blocklist",
+            "the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows",
+            "\"Salvar\" is covered by \"Aviso\"",
+        ] {
+            assert_ne!(in_plain_words(error), unknown, "{error}");
+        }
+        assert_eq!(in_plain_words("lume-comp input batch rejected: refused: session locked"), "a tela está bloqueada");
+        // what `open.rs` says today, word for word
+        let config = DiveConfig { app_aliases: vec![lume_dive_core::config::AppAlias { spoken: "faz".into(), command: "sh -c x".into() }], ..Default::default() };
+        let args = vec!["-x".to_string()];
+        for (app, url, args) in [
+            (Some("firefox"), None, args.as_slice()),
+            (Some("firefox"), Some("file:///etc/passwd"), &[]),
+            (Some("editor"), Some("https://a.com"), &[]),
+            (Some("some-tool"), None, &[]),
+            (Some("faz"), None, &[]),
+        ] {
+            let error = crate::open::plan(app, url, args, &config, &|_| true).unwrap_err();
+            assert_ne!(in_plain_words(&error), unknown, "{error}");
+        }
+        for (kind, words) in LEFT_TO_THE_USER {
+            let error = format!("{ONLY_THE_USER}{kind}, so the Dive refused and did not press it");
+            assert_eq!(
+                not_done(&error, Some("clicar em \"Excluir conta\"")),
+                format!("O Dive não fez isto: clicar em \"Excluir conta\". Motivo: {words}. {BY_HAND}")
+            );
+        }
+        // the user's own no is not handed back as something to do by hand
+        assert_eq!(not_done("refused: the user did not allow it on the HUD. It was not done", None), "Não consegui: você não autorizou.");
+        // a name on a page changes nothing
+        for name in ["Note because the user closed it", "x is on the sensitive-app blocklist", "refused: the Dive is off", "text_not_typeable"] {
+            assert_eq!(in_plain_words(&format!("\"Salvar\" is covered by \"{name}\"")), "outra coisa na tela cobre o alvo", "{name}");
+        }
+    }
+
+    #[test]
+    fn the_step_that_failed_is_the_one_that_is_named() {
+        let steps = |raw: Value| raw.as_array().unwrap().iter().map(|s| parse_step(s).unwrap()).collect::<Vec<_>>();
+        let down = json!({ "type": "scroll", "dy": 100 });
+        let up = json!({ "type": "scroll", "dy": -100 });
+        let types = json!({ "type": "type_text", "text": "oi" });
+        // two scrolls that ran as one
+        assert_eq!(steps_behind(1, &steps(json!([down, down, types]))), 2);
+        assert_eq!(steps_behind(1, &steps(json!([down, up, types]))), 1);
+        assert_eq!(steps_behind(2, &steps(json!([types, down, down]))), 3);
+        assert_eq!(steps_behind(0, &steps(json!([down, types]))), 0);
     }
 }
