@@ -2958,6 +2958,8 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("dive_open takes no arguments", "o Dive abre apps só pelo nome, sem comandos junto"),
     ("the alias '", "esse apelido precisa ser o nome de um app, e não um comando"),
     ("screen capture ", "não consegui ver a tela"),
+    // `TurnGuard::admit`, for a text that its field no longer holds.
+    ("already done: the text was typed, and its field ", "o texto já foi digitado, e não sei se foi enviado"),
     ("already done: ", "o Dive já tinha feito isso, e nada mudou"),
     ("NOT done: ", "o Dive já tinha tentado isso, sem sucesso"),
     ("stopped: ", "foram tentativas demais"),
@@ -3105,6 +3107,30 @@ fn quoted(name: &str) -> String {
 
 fn element_of<'a>(at: &Target, scene: &'a Scene) -> Option<&'a Element> {
     at.element.and_then(|id| scene.find(id)).or_else(|| scene.find_by_name(at.text.as_deref()?))
+}
+
+/// The point of the screen that a target means, and what is there.
+fn aimed_at<'a>(at: &Target, scene: &'a Scene, capture: Option<&LastCaptureBounds>) -> (Option<(f64, f64)>, Option<&'a Element>) {
+    let point = at.point.map(|(mut x, mut y)| {
+        if let Some(capture) = capture {
+            remap_point(capture, Some("capture"), &mut x, &mut y);
+        }
+        (x, y)
+    });
+    let under = |(x, y)| {
+        let hit = scene.elements.iter().filter(|e| !e.offscreen && e.rect.contains(x, y));
+        hit.min_by(|a, b| (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h)))
+    };
+    (point, element_of(at, scene).or_else(|| point.and_then(under)))
+}
+
+/// The field that has the keyboard after `steps`, as far as they say: `None` when none of them gives it to anything.
+fn given_by<'a>(steps: &[Step], scene: &'a Scene, capture: Option<&LastCaptureBounds>) -> Option<Option<&'a Element>> {
+    steps.iter().rev().find_map(|step| match step {
+        Step::Click { at, .. } => Some(at),
+        Step::Type { at, .. } if !at.is_empty() => Some(at),
+        _ => None,
+    }).map(|at| aimed_at(at, scene, capture).1.filter(|e| e.is_editable()))
 }
 
 /// A step in the user's words. Typed text is not repeated: it may be a secret. Neither is a name of
@@ -3365,20 +3391,46 @@ impl Page {
     fn is_of_another_thing(&self, other: &Self) -> bool {
         let (Some(a), Some(b)) = (&self.about, &other.about) else { return false };
         let beside = matches!((self.among, other.among), (Some((a, all)), Some((b, now))) if a != b && all == now);
+        let whole = |about: &About| about.heading.as_deref().map(crate::router::normalize_pt).filter(|heading| !heading.is_empty() && !is_a_notice(heading));
+        let same_heading = whole(a).zip(whole(b)).map(|(a, b)| a == b);
         beside || match (&a.address, &b.address) {
-            (Some(a), Some(b)) => is_another_address(a, b),
-            (None, None) => {
-                let whole = |about: &About| about.heading.as_deref().map(crate::router::normalize_pt).filter(|heading| !heading.is_empty() && !is_a_notice(heading));
-                whole(a).zip(whole(b)).is_some_and(|(a, b)| a != b)
-            }
+            // A shop writes what it likes after `?`: the size, the session.
+            (Some(a), Some(b)) => is_another_address(a, b) && !(path_of(a) == path_of(b) && same_heading == Some(true)),
+            (None, None) => same_heading == Some(false),
             _ => false,
         }
+    }
+
+    /// Whether this is another step of a form than that one. `None` where nobody asked yet, right before the press.
+    fn is_another_step(&self, other: &Self) -> Option<bool> {
+        let there = other.about.as_ref()?;
+        let here = self.about.as_ref().and_then(|about| about.address.as_deref());
+        Some(here.zip(there.address.as_deref()).is_some_and(|(a, b)| path_of(a) != path_of(b)))
     }
 }
 
 /// Whether a heading only tells what became of a click.
 fn is_a_notice(heading: &str) -> bool {
     heading.split(' ').any(|word| word.starts_with("adicionad") || ["added", "carrinho", "sacola", "cart", "bag"].contains(&word))
+}
+
+/// An address without what comes after `?` and `#`.
+fn path_of(url: &str) -> String {
+    same_address(url.split(['?', '#']).next().unwrap_or_default())
+}
+
+/// Whether a button called `now` may do once more what the one called `before` did: "Enviar", and "Reenviar" or "Tentar
+/// novamente".
+fn does_it_again(before: &[String], now: &[String]) -> bool {
+    const AGAIN: &[&str] = &["novo", "nova", "novamente", "outra", "tentar", "tente", "repetir", "again", "retry", "try", "resend"];
+    const SMALL: &[&str] = &["para", "com", "dos", "das", "por", "the", "and", "for"];
+    let words = |names: &[String]| -> Vec<String> {
+        let all = names.iter().map(|name| crate::router::normalize_pt(name)).collect::<Vec<_>>().join(" ");
+        all.split(' ').filter(|word| word.len() > 1 && !SMALL.contains(word)).map(String::from).collect()
+    };
+    let (before, now) = (words(before), words(now));
+    let alike = |a: &String, b: &String| a == b || a.len().min(b.len()) > 3 && (a.contains(b.as_str()) || b.contains(a.as_str()));
+    now.iter().any(|word| AGAIN.contains(&word.as_str()) || before.iter().any(|old| alike(old, word)))
 }
 
 /// Whether two addresses show different things. What comes after `#` is a place of the page, and what is only in one of them
@@ -3441,20 +3493,23 @@ impl Once {
         Self::Text { text: text.into(), field: field.map(|e| known_as(&e.name)), sent, on }
     }
 
+    /// A click or another text of the same batch gives the keyboard to `field` first, whatever had it before. For a text one that
+    /// is not known may be any.
+    fn goes_to(&mut self, given: Option<&Element>, scene: &Scene) {
+        match self {
+            Self::Text { field, on, .. } => {
+                *field = given.map(|e| known_as(&e.name));
+                on.among = given.and_then(|e| scene.among(e.role, &e.name, e.rect.center()));
+            }
+            Self::Key { field, on, .. } if given.is_some() => (*field, *on) = (given.map(|e| known_as(&e.name)), None),
+            _ => {}
+        }
+    }
+
     /// A click at `at`, also the one that gives a step the keyboard to type. None on a text field, where it
     /// does nothing.
     fn click(at: &Target, scene: &Scene, capture: Option<&LastCaptureBounds>) -> Option<Self> {
-        let point = at.point.map(|(mut x, mut y)| {
-            if let Some(capture) = capture {
-                remap_point(capture, Some("capture"), &mut x, &mut y);
-            }
-            (x, y)
-        });
-        let under = |(x, y)| {
-            let hit = scene.elements.iter().filter(|e| !e.offscreen && e.rect.contains(x, y));
-            hit.min_by(|a, b| (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h)))
-        };
-        let element = element_of(at, scene).or_else(|| point.and_then(under));
+        let (point, element) = aimed_at(at, scene, capture);
         if element.is_some_and(Element::is_editable) {
             return None;
         }
@@ -3543,11 +3598,18 @@ impl Once {
         if free {
             return false;
         }
-        // Another page has other buttons where the first one was. One that may have sent something leaves only what opens:
-        // "Enviar" may be called "Enviar de novo" by now.
+        // Another page has other buttons where the first one was. One that may have sent something leaves only what opens, or
+        // at another address what is called otherwise: "Continuar", and then "Finalizar". One that added leaves no other one
+        // that does: "Adicionar mais um".
         let another_button = || {
             let (Self::Click { names: here, .. }, Self::Click { names: now, on: next, .. }) = (self, next) else { return false };
-            let known = on.presses.zip(next.presses).is_some_and(|(old, new)| old != Presses::Once || new == Presses::Opens);
+            let Some((old, new)) = on.presses.zip(next.presses) else { return false };
+            let added = || now.iter().any(|name| ["adicionad", "added"].iter().any(|begins| name.starts_with(begins)));
+            let known = match old {
+                Presses::Once => new == Presses::Opens || on.is_another_step(next) != Some(false) && !does_it_again(here, now),
+                Presses::Adds => new != Presses::Adds && !added(),
+                Presses::Opens | Presses::Leaves => true,
+            };
             known && !here.is_empty() && !now.is_empty() && !here.iter().any(|name| now.contains(name))
         };
         if another_page && another_button() {
@@ -3889,6 +3951,9 @@ impl TurnLog {
             format!("Não consegui: {why}. Nenhum passo foi concluído.")
         } else {
             // It may be the last of what was done.
+            if self.left.is_empty() && proof::TAKEN.contains(&why) && self.done.iter().any(|line| line == why) {
+                return format!("{}.", first_up(&self.did()));
+            }
             let why = if self.done.last().is_some_and(|line| line == why) { String::new() } else { format!(": {why}") };
             format!("Não terminei{why}. O que fiz: {}.", self.did())
         };
@@ -4113,6 +4178,12 @@ async fn run_plan(
     let open_key = plan.open.as_ref().map(|open| Once::opening(open, &config));
     let window_key = action.as_ref().filter(|a| !matches!(a, lume_wm::WmAction::FocusWindow { .. })).map(|a| Once::Window(format!("{a:?}")));
     let mut step_keys: Vec<Option<Once>> = steps.iter().map(|s| Once::of(s, scene, capture.as_ref())).collect();
+    for (i, key) in step_keys.iter_mut().enumerate() {
+        let says_where = matches!(&steps[i], Step::Type { at, .. } if !at.is_empty());
+        if let (Some(key), Some(field)) = (key, given_by(&steps[..i], scene, capture.as_ref()).filter(|_| !says_where)) {
+            key.goes_to(field, scene);
+        }
+    }
     // The same words for a field of the same name: which page this is tells whether it is that one.
     let typed_before = |key: &Once| matches!(key, Once::Text { .. }) && spent.iter().any(|old| matches!(old, Once::Text { .. }) && old.is_again(key));
     if step_keys.iter().flatten().any(typed_before) {

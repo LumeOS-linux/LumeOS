@@ -183,7 +183,8 @@ impl TurnGuard {
         {
             // Telling a failure apart matters: "already done" made the assistant announce a
             // search that never happened.
-            return Err(match last.error.as_deref().filter(|error| !error.starts_with(GONE)) {
+            return Err(match last.error.as_deref() {
+                Some(error) if error.starts_with(GONE) => format!("already done: {error}"),
                 None => "already done: this exact action ran a moment ago and the screen is the same. \
                          Do not repeat it; tell the user what was done"
                     .into(),
@@ -483,6 +484,8 @@ struct Hand {
     known: Vec<(String, u32)>,
     /// This step ended with an Enter whose field says what became of the text.
     entered: Option<Entered>,
+    /// An Enter goes after the text of this step, with it or as the next one.
+    enters: bool,
 }
 
 #[derive(Debug)]
@@ -1429,6 +1432,15 @@ struct Patience {
     /// In all, however it grows.
     most: Duration,
     between: Duration,
+    /// Seen whole before this, it is looked at once more: the tree shows a text before the page has done anything with it.
+    stays: Duration,
+}
+
+/// How long a text has to stay in its field before an Enter goes after it.
+const STAYS: Duration = Duration::from_millis(80);
+
+fn is_enter(step: &Step) -> bool {
+    matches!(step, Step::Keys { keys } if ["enter", "return", "kp_enter"].contains(&keys.join("+").trim().to_lowercase().as_str()))
 }
 
 /// From here on a text is long: it takes its app a while to put it on the screen.
@@ -1474,13 +1486,13 @@ impl Patience {
         const AT_MOST: Duration = Duration::from_secs(30);
         let length = text.chars().count();
         if length < LONG {
-            return Self { still: TEXT_TIMEOUT, most: TEXT_TIMEOUT, between: Duration::from_millis(15) };
+            return Self { still: TEXT_TIMEOUT, most: TEXT_TIMEOUT, between: Duration::from_millis(15), stays: Duration::ZERO };
         }
         let letters = u32::try_from(length).unwrap_or(u32::MAX);
         // A page that is busy with its keys says nothing new of the field until it is through with them: 5000
         // letters, and 5 s of the same 8 on the screen.
         let still = (TEXT_TIMEOUT * 3 + Duration::from_millis(1).saturating_mul(letters)).min(Duration::from_secs(10));
-        Self { still, most: (TEXT_TIMEOUT * 3 + Duration::from_micros(600).saturating_mul(letters)).max(still + TEXT_TIMEOUT).min(AT_MOST), between: Duration::from_millis(100) }
+        Self { still, most: (TEXT_TIMEOUT * 3 + Duration::from_micros(600).saturating_mul(letters)).max(still + TEXT_TIMEOUT).min(AT_MOST), between: Duration::from_millis(100), stays: Duration::ZERO }
     }
 }
 
@@ -1550,7 +1562,14 @@ async fn watch_field<F: Future<Output = Option<String>>>(
             continue;
         };
         if holds(&shown) {
-            return Field::Holds(shown);
+            let left = patience.stays.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                return Field::Holds(shown);
+            }
+            // Whatever it shows less of from now on is gone.
+            (most, length) = (typed.chars().count(), Some(shown.chars().count()));
+            or_stopped(tokio::time::sleep(left), stopped).await;
+            continue;
         }
         let now = shown.chars().count();
         let part = letters(&shown);
@@ -1690,6 +1709,7 @@ async fn type_into(
     window: &Pinned,
     element: &Element,
     text: &str,
+    enters: bool,
 ) -> Result<Option<String>, String> {
     let client = { shared.lock().await.scene_client.clone() };
     let secret = element.is_password();
@@ -1708,7 +1728,7 @@ async fn type_into(
     let mut retried = false;
     let (halt, epoch) = ({ Arc::clone(&shared.lock().await.halt) }, task_gen(shared).await);
     let stopped = || halt.load(Ordering::Acquire) != epoch;
-    let patience = Patience::of(text);
+    let patience = Patience { stays: if enters { STAYS } else { Duration::ZERO }, ..Patience::of(text) };
     let read = || {
         let (client, element) = (client.clone(), element.clone());
         async move { client.read_text(&element).await }
@@ -2025,6 +2045,7 @@ async fn steps_now(
         hand.sent = shared.lock().await.sent();
         hand.saw = Saw::default();
         hand.entered = None;
+        hand.enters = matches!(step, Step::Type { submit: true, .. }) || steps.get(i + 1).is_some_and(is_enter);
         // A tip is no control: only the texts of the window tell of it.
         let points = matches!(step, Step::Hover { .. }) && i + 1 == steps.len() && actor == Actor::Voice;
         let words = if points { shown_now(shared).await } else { None };
@@ -2225,7 +2246,14 @@ async fn aims_again(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, aimed: &A
     let scene = tests::screen().or(scene);
     hand.aims(aimed, &shared.lock().await.wm_state, scene.as_deref());
     let Some(aim) = &mut hand.saw.aim else { return false };
-    if let Some(scene) = scene.filter(|_| aim.presses() == Presses::Adds) {
+    // What sends or goes on is another button only at another address, and that is told by pages alone.
+    const AT_MOST: Duration = Duration::from_millis(100);
+    let adds = aim.presses() == Presses::Adds;
+    let in_page = aim.known().is_some() && aimed.element.as_ref().is_none_or(|e| e.page.is_some());
+    if let Some(scene) = scene.as_ref().filter(|_| !adds && in_page && aim.presses() == Presses::Once) {
+        aim.about = tokio::time::timeout(AT_MOST, client.about(scene)).await.ok();
+    }
+    if let Some(scene) = scene.filter(|_| adds) {
         aim.about = Some(client.about(&scene).await);
         if let Some((role, name, area)) = aim.known() {
             aim.among = scene.among(role, name, area.center());
@@ -2396,7 +2424,7 @@ async fn run_step(
                 let scene = scene.filter(|scene| scene.window_id == window.id)?;
                 tokio::time::timeout(AT_MOST, client.about(&scene)).await.ok()
             };
-            let (shown, words, on) = tokio::join!(type_into(shared, &window, &element, text), words, on);
+            let (shown, words, on) = tokio::join!(type_into(shared, &window, &element, text, hand.enters), words, on);
             hand.saw.typed_on = on;
             // Nobody asked for an Enter: that it was not pressed is no news.
             let shown = shown.map_err(|err| if *submit { err } else { err.strip_suffix(NOT_PRESSED).map_or_else(|| err.clone(), String::from) }).map_err(said)?;
@@ -2481,7 +2509,7 @@ pub(crate) mod tests {
 
     /// A field that shows `text` bit by bit, and stops after `most` characters.
     async fn watch(text: &str, per_read: usize, most: usize, stops_after: usize) -> (Field, usize, Duration) {
-        let patience = Patience { still: Duration::from_millis(60), most: Duration::from_millis(600), between: Duration::from_millis(5) };
+        let patience = Patience { still: Duration::from_millis(60), most: Duration::from_millis(600), between: Duration::from_millis(5), stays: Duration::ZERO };
         let reads = std::cell::Cell::new(0);
         let read = || {
             reads.set(reads.get() + 1);
@@ -2516,7 +2544,7 @@ pub(crate) mod tests {
                 Some(shown)
             }
         };
-        let patience = Patience { still: Duration::from_millis(60), most: Duration::from_secs(5), between: Duration::from_millis(5) };
+        let patience = Patience { still: Duration::from_millis(60), most: Duration::from_secs(5), between: Duration::from_millis(5), stays: Duration::ZERO };
         assert!(matches!(watch_field(&slow, &|s: &String| holds_text(s, &long, false), &|| false, &patience, false, "bom dia").await, Field::Holds(_)));
         // a stop is not kept waiting
         let (field, reads, _) = watch(&long, 1, usize::MAX, 3).await;
@@ -2526,7 +2554,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_field_that_is_slow_to_answer_is_not_one_that_cannot_be_read() {
-        let patience = Patience { still: Duration::from_millis(60), most: Duration::from_millis(300), between: Duration::from_millis(5) };
+        let patience = Patience { still: Duration::from_millis(60), most: Duration::from_millis(300), between: Duration::from_millis(5), stays: Duration::ZERO };
         let whole = "a palavra ".repeat(100);
         // it answers, goes silent while it takes the text in, and answers again
         let reads = std::cell::Cell::new(0);
@@ -2565,7 +2593,7 @@ pub(crate) mod tests {
     async fn a_stop_cuts_a_pause_and_a_reading_short() {
         let began = Instant::now();
         let stopped = || began.elapsed() > Duration::from_millis(50);
-        let patience = Patience { still: Duration::from_secs(9), most: Duration::from_secs(9), between: Duration::from_secs(5) };
+        let patience = Patience { still: Duration::from_secs(9), most: Duration::from_secs(9), between: Duration::from_secs(5), stays: Duration::ZERO };
         // between two readings, and in one that does not come back
         assert_eq!(watch_field(&|| async { Some(String::new()) }, &|_: &String| false, &stopped, &patience, true, "bom dia").await, Field::Stopped);
         assert_eq!(watch_field(&std::future::pending, &|_: &String| false, &stopped, &patience, true, "bom dia").await, Field::Stopped);
@@ -2791,7 +2819,8 @@ pub(crate) mod tests {
         let step = vec!["type submit=true entry \"Mensagem\"".to_string()];
         let mut guard = TurnGuard::default();
         guard.record(LastBatch { intent: step.clone(), screen: 2, moved_on: false, error: Some(format!("{GONE}is empty now{GONE_WHERE}")) });
-        assert!(guard.admit(&step, 2).unwrap_err().starts_with("already done"));
+        let refusal = guard.admit(&step, 2).unwrap_err();
+        assert!(refusal.starts_with("already done") && refusal.contains(GONE_WHERE) && !refusal.contains("tell the user what was done"), "{refusal}");
     }
 
     #[test]
