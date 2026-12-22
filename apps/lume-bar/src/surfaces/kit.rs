@@ -30,6 +30,78 @@ pub fn title<M: 'static>(s: &str, color: Color) -> Element<'static, M> {
     text(s.to_string()).size(lume_ui::text::px(14.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(color)).into()
 }
 
+/// A one-line title in `font` at `size` that steps down to `smaller` when it
+/// does not fit its width, and only then ends in an ellipsis: a Control
+/// Center tile's title in any language. Both lines are laid out by iced's
+/// own text (shaped once, kept in the tree); the smaller only when needed.
+pub fn fitted_title<'a, M: 'a>(s: impl Into<String>, size: f32, smaller: f32, font: cosmic::font::Font, color: Color) -> Element<'a, M> {
+    let s: String = s.into();
+    let line = |size: f32| {
+        text(s.clone())
+            .size(lume_ui::text::px(size))
+            .font(font)
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .class(cosmic::style::Text::Color(color))
+    };
+    let full = line(size).into();
+    let small = line(smaller)
+        .width(Length::Fill)
+        .ellipsize(cosmic::iced::core::text::Ellipsize::End(cosmic::iced::core::text::EllipsizeHeightLimit::Lines(1)))
+        .into();
+    Element::new(Fitted { lines: [full, small] })
+}
+
+/// See [`fitted_title`]: the title at its size, or the smaller one.
+struct Fitted<'a, M> {
+    lines: [Element<'a, M>; 2],
+}
+
+/// Whether the smaller line is the one laid out.
+#[derive(Default)]
+struct FittedState {
+    small: bool,
+}
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Fitted<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<FittedState>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(FittedState::default())
+    }
+    fn children(&self) -> Vec<Tree> {
+        self.lines.iter().map(Tree::new).collect()
+    }
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(&mut self.lines);
+    }
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Shrink)
+    }
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        let max = limits.max();
+        // Measured on one unbounded line.
+        let free = layout::Limits::new(Size::ZERO, Size::new(1.0e5, max.height));
+        let full = self.lines[0].as_widget_mut().layout(&mut tree.children[0], renderer, &free);
+        let small = full.size().width > max.width + 0.01;
+        tree.state.downcast_mut::<FittedState>().small = small;
+        if small { self.lines[1].as_widget_mut().layout(&mut tree.children[1], renderer, limits) } else { full }
+    }
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let i = usize::from(tree.state.downcast_ref::<FittedState>().small);
+        self.lines[i].as_widget().draw(&tree.children[i], renderer, theme, style, layout, cursor, viewport);
+    }
+}
+
 pub fn section<M: 'static>(s: &str, color: Color) -> Element<'static, M> {
     container(text(s.to_string()).size(lume_ui::text::px(11.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(color)))
         .height(18)
@@ -447,12 +519,22 @@ pub fn well_row<M: Clone + 'static>(
     container(row_veil(look, button, 10.0)).padding([0.0, 6.0]).into()
 }
 
+/// A segmented control on the popups' material (approved 21/12, `#bordas`):
+/// a sunken capsule 32 tall (`PopupGlass::segment`), 4 in, the segments 24
+/// tall and 2 apart, the active one a raised pill (`PopupGlass::pill`)
+/// concentric with it (12 = 16 − 4). No border: the lens's light is the edge.
+const SEG_H: f32 = 32.0;
+const SEG_PAD: f32 = 4.0;
+const SEG_BUTTON_H: f32 = SEG_H - 2.0 * SEG_PAD;
+
 /// LumeOS segmented control (`html[data-design="lume"] .seg`): 10 px track
-/// radius with subtle 1 px border and floating 7.5 px active pill.
+/// radius with subtle 1 px border and floating 7.5 px active pill. On the
+/// popups' material, a capsule ([`SEG_H`]).
 pub fn segmented<M: Clone + 'static>(
     look: &Look,
     items: Vec<(Option<&'static str>, String, bool, M)>,
 ) -> Element<'static, M> {
+    let glass = look.glass;
     let track_bg = if look.dark {
         Color::from_rgba(120.0 / 255.0, 120.0 / 255.0, 128.0 / 255.0, 0.24)
     } else {
@@ -495,11 +577,19 @@ pub fn segmented<M: Clone + 'static>(
             );
             let inner = container(widget::row::with_children(parts).spacing(4).align_y(Alignment::Center))
                 .width(Length::Fill)
-                .height(24)
+                .height(SEG_BUTTON_H)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center);
             let btn_style = move |is_active: bool, is_hover: bool| {
                 let mut s = widget::button::Style::new();
+                if glass.is_some() {
+                    // The pill under it is the active one's plate.
+                    s.border_radius = (SEG_BUTTON_H / 2.0).into();
+                    let c = if is_active { active_fg } else if is_hover { hover_fg } else { idle_fg };
+                    s.text_color = Some(c);
+                    s.icon_color = Some(c);
+                    return s;
+                }
                 s.border_radius = 7.5.into();
                 if is_active {
                     s.background = Some(Background::Color(active_bg));
@@ -515,7 +605,7 @@ pub fn segmented<M: Clone + 'static>(
                 }
                 s
             };
-            widget::button::custom(inner)
+            let button = widget::button::custom(inner)
                 .width(Length::Fill)
                 .padding(0)
                 .class(cosmic::style::Button::Custom {
@@ -524,10 +614,24 @@ pub fn segmented<M: Clone + 'static>(
                     hovered: Box::new(move |_, _| btn_style(active, true)),
                     pressed: Box::new(move |_, _| btn_style(active, true)),
                 })
-                .on_press(msg)
-                .into()
+                .on_press(msg);
+            match glass {
+                Some(g) if active => lume_ui::relief::relief(button, g.pill, SEG_BUTTON_H / 2.0).into(),
+                _ => button.into(),
+            }
         })
         .collect();
+
+    if let Some(g) = glass {
+        let track = container(widget::row::with_children(buttons).spacing(2).width(Length::Fill))
+            .padding(Padding::from(SEG_PAD))
+            .width(Length::Fill)
+            .height(SEG_H);
+        return container(lume_ui::relief::relief(track, g.segment, SEG_H / 2.0))
+            .padding([0, PAD as u16])
+            .width(Length::Fill)
+            .into();
+    }
 
     container(
         container(widget::row::with_children(buttons).spacing(2).width(Length::Fill))
@@ -643,10 +747,10 @@ pub fn obsidian_popup_look(base: &Look, content_alpha: f32) -> Look {
 /// a window (`lume_ui::frame`).
 ///
 /// On the popups' material (F70) the card is the material's (`look.card`
-/// from `Palette::popup_look`: the 246 or 34 gray at Popup transparency, a
-/// light rim inside, a dark wire outside) and it casts the material's two
-/// short contact shadows instead of the wide one, light enough for lume-comp
-/// to never take them for card.
+/// from `Palette::popup_look`: the 246 or 34 gray at Popup transparency, the
+/// light of lume-comp's lens inside its edge, a dark wire outside) and it
+/// casts the material's two short contact shadows instead of the wide one,
+/// light enough for lume-comp to never take them for card.
 pub fn card_frame<'a, M: 'a>(width: impl Into<Length>, radius: f32, look: &Look, content: Element<'a, M>) -> Element<'a, M> {
     let card = look.card;
     let framed = lume_ui::frame::framed(
@@ -657,7 +761,7 @@ pub fn card_frame<'a, M: 'a>(width: impl Into<Length>, radius: f32, look: &Look,
         card_shadow(look),
     );
     match look.glass {
-        Some(g) => framed.and_shadow(g.contact[1]).into(),
+        Some(g) => framed.and_shadow(g.contact[1]).lens(g.tone).into(),
         None => framed.into(),
     }
 }

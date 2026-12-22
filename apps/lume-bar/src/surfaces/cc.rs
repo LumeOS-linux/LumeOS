@@ -6,8 +6,9 @@
 //! shelf, and off-thread `settings.json` persistence), and the Audio outputs
 //! sub-view.
 //!
-//! Layout and sizing match the live `ControlCenter.qml` (340 px wide, 15 px
-//! side margins, four 70 px columns with 10 px column gaps and 20 px row gaps,
+//! Layout and sizing match the live `ControlCenter.qml` (340 px wide there,
+//! 364 here since 21/12 for the tiles' titles to fit; 15 px side margins,
+//! four 76 px columns with 10 px column gaps and 20 px row gaps,
 //! 54 px tall pills/circles, 26 px radius Display and Sound slider plates,
 //! 375 px tall Audio sub-view). All service state comes from `shared.sv`;
 //! `settings.json` layout keys (`cc_tile_order`, `cc_hidden_tiles`,
@@ -62,8 +63,10 @@ use super::kit;
 use super::{Cx, Placement, Screen, Shared, Surface, run};
 use crate::{F7_SCALE, Look};
 
-/// Card width (`ControlCenter.qml`: `ccW`).
-const CC_W: f32 = 340.0;
+/// Card width (`ControlCenter.qml`: `ccW`, 340): 364 since 21/12, so that the
+/// wide tiles' titles fit with room to spare (`cc_folga`, approved): «Modo de
+/// Energia» in 11 bold is ~92 of the 94 a title has.
+const CC_W: f32 = 364.0;
 /// Outer padding of `mainCol` (`ControlCenter.qml`: `ccSideMargin` / margins).
 const CC_MARGIN: f32 = 15.0;
 /// Horizontal gap between tile columns (`ControlCenter.qml`: `tileGap`).
@@ -72,9 +75,9 @@ const TILE_GAP: f32 = 10.0;
 const TILE_ROW_GAP: f32 = 20.0;
 /// Number of columns in the tile grid.
 const GRID_COLS: usize = 4;
-/// Inner width of the 4-column tile grid: `340 - 15 * 2 = 310`.
+/// Inner width of the 4-column tile grid: `364 - 15 * 2 = 334`.
 const GRID_W: f32 = CC_W - CC_MARGIN * 2.0;
-/// Width of one grid column: `(340 - 15 * 2 - 10 * 3) / 4 = 70`.
+/// Width of one grid column: `(364 - 15 * 2 - 10 * 3) / 4 = 76`.
 const TILE_COL_W: f32 = (GRID_W - TILE_GAP * (GRID_COLS as f32 - 1.0)) / GRID_COLS as f32;
 /// Tile height (`ControlCenter.qml`: `tileH`).
 const TILE_H: f32 = 54.0;
@@ -82,6 +85,9 @@ const TILE_H: f32 = 54.0;
 const DISC_SIZE: f32 = 40.0;
 /// Left/top inset of the icon disc inside a wide tile: `(54 - 40) / 2 = 7`.
 const DISC_INSET: f32 = (TILE_H - DISC_SIZE) / 2.0;
+/// Room right of a wide tile's text: at least 7 from the curved edge, as the
+/// disc on the left.
+const TEXT_PAD_R: f32 = 12.0;
 /// Corner radius of the Display and Sound plates (LumeOS balanced 18 px, matches topbar-tahoe.html).
 const GROUP_RADIUS: f32 = 18.0;
 /// Tile corner radius (LumeOS balanced 18 px).
@@ -1555,12 +1561,7 @@ impl ControlCenter {
             };
             let labels = container(
                 widget::column::with_children(vec![
-                    text(slot.id.title())
-                        .size(lume_ui::text::px(11.0))
-                        .font(cosmic::font::bold())
-                        .wrapping(Wrapping::None)
-                        .class(cosmic::style::Text::Color(look.fg))
-                        .into(),
+                    kit::fitted_title(slot.id.title(), 11.0, 10.5, cosmic::font::bold(), look.fg),
                     text(sub_text)
                         .size(lume_ui::text::px(10.0))
                         .wrapping(Wrapping::None)
@@ -1587,7 +1588,7 @@ impl ControlCenter {
                 .width(tile_w)
                 .height(TILE_H)
                 .align_y(Alignment::Center)
-                .padding(Padding { top: 0.0, right: 12.0, bottom: 0.0, left: DISC_INSET })
+                .padding(Padding { top: 0.0, right: TEXT_PAD_R, bottom: 0.0, left: DISC_INSET })
                 .into()
         };
 
@@ -1702,12 +1703,9 @@ impl ControlCenter {
         };
         let labels = container(
             widget::column::with_children(vec![
-                text(slot.id.title())
-                    .size(lume_ui::text::px(11.0))
-                    .font(cosmic::font::bold())
-                    .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(look.fg))
-                    .into(),
+                // A step smaller where a language's title does not fit, an
+                // ellipsis only past that.
+                kit::fitted_title(slot.id.title(), 11.0, 10.5, cosmic::font::bold(), look.fg),
                 text(sub_text)
                     .size(lume_ui::text::px(10.0))
                     .wrapping(Wrapping::None)
@@ -1739,7 +1737,7 @@ impl ControlCenter {
                     .width(Length::Fill)
                     .height(TILE_H)
                     .align_y(Alignment::Center)
-                    .padding(Padding { top: 0.0, right: 10.0, bottom: 0.0, left: 9.0 }),
+                    .padding(Padding { top: 0.0, right: TEXT_PAD_R, bottom: 0.0, left: 9.0 }),
             )
             .width(Length::Fill)
             .height(TILE_H)
@@ -1798,7 +1796,7 @@ impl ControlCenter {
         .width(wide_w)
         .height(TILE_H)
         .align_y(Alignment::Center)
-        .padding(Padding { top: 0.0, right: 10.0, bottom: 0.0, left: DISC_INSET });
+        .padding(Padding { top: 0.0, right: TEXT_PAD_R, bottom: 0.0, left: DISC_INSET });
 
         let button = widget::button::custom(content)
             .width(wide_w)
@@ -2754,12 +2752,14 @@ mod tests {
         let slots = vec![slot(TileId::Wifi, 0, 0, 2), slot(TileId::PowerMode, 0, 2, 1)];
         // Badge at (-5, -5) with 4 px hit pad.
         assert_eq!(hit_test_grid(Point::new(-4.0, -4.0), &slots), Some(GridHit::Badge(TileId::Wifi)));
-        // Right-edge resize handle on wide Wifi (width 150 -> x in 138..150).
-        assert_eq!(hit_test_grid(Point::new(145.0, 27.0), &slots), Some(GridHit::Resize(TileId::Wifi, 0, 2)));
+        // Right-edge resize handle on wide Wifi (width 162 -> x in 150..162).
+        assert_eq!(hit_test_grid(Point::new(145.0, 27.0), &slots), Some(GridHit::Tile(TileId::Wifi, 0, 0)));
+        assert_eq!(hit_test_grid(Point::new(157.0, 27.0), &slots), Some(GridHit::Resize(TileId::Wifi, 0, 2)));
         // Body of wide Wifi.
         assert_eq!(hit_test_grid(Point::new(60.0, 27.0), &slots), Some(GridHit::Tile(TileId::Wifi, 0, 0)));
-        // Right-edge resize handle on compact PowerMode (x 160..230 -> grip 218..230).
-        assert_eq!(hit_test_grid(Point::new(225.0, 27.0), &slots), Some(GridHit::Resize(TileId::PowerMode, 2, 1)));
+        // Right-edge resize handle on compact PowerMode (x 172..248 -> grip 236..248).
+        assert_eq!(hit_test_grid(Point::new(225.0, 27.0), &slots), Some(GridHit::Tile(TileId::PowerMode, 0, 2)));
+        assert_eq!(hit_test_grid(Point::new(242.0, 27.0), &slots), Some(GridHit::Resize(TileId::PowerMode, 2, 1)));
         // Empty column 3.
         assert_eq!(hit_test_grid(Point::new(275.0, 27.0), &slots), None);
     }

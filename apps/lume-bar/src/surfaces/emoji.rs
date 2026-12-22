@@ -36,6 +36,8 @@ const CELL: f32 = 38.0;
 const GLYPH: f32 = 22.4;
 const MAX_ROWS: usize = 7;
 const HEADER_H: f32 = 52.0;
+/// The search field's height: a capsule of radius 15 on the popups' material.
+const FIELD_H: f32 = 30.0;
 const SECTION_H: f32 = 26.0;
 const GRID_H: f32 = MAX_ROWS as f32 * CELL + 10.0;
 const TABS_H: f32 = 42.0;
@@ -361,16 +363,23 @@ impl Emoji {
                 .align_y(Alignment::Center),
         )
         .padding(Padding { left: 9.0, right: 10.0, ..Padding::ZERO })
-        .height(30)
+        .height(FIELD_H)
         .width(Length::Fill)
-        .align_y(Alignment::Center)
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border { radius: 7.0.into(), width: 1.0, color: line },
-            ..Default::default()
-        })));
+        .align_y(Alignment::Center);
+        // On the popups' material: a sunken capsule, the lens's light its
+        // edge (approved 21/12, `#bordas`).
+        let field: Element<'a, Msg> = match look.glass {
+            Some(g) => lume_ui::relief::relief(field, g.well, FIELD_H / 2.0).into(),
+            None => field
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(Background::Color(bg)),
+                    border: Border { radius: 7.0.into(), width: 1.0, color: line },
+                    ..Default::default()
+                })))
+                .into(),
+        };
         container(field)
-            .padding(Padding { left: 12.0, right: 12.0, top: HEADER_H - 30.0, bottom: 0.0 })
+            .padding(Padding { left: 12.0, right: 12.0, top: HEADER_H - FIELD_H, bottom: 0.0 })
             .height(HEADER_H)
             .into()
     }
