@@ -8,7 +8,14 @@ const FILE: &str = include_str!("../tokens.toml");
 
 /// The tables a program reads from `now()`; the rest it takes from the
 /// constants, built in, until its widgets are written again.
-const FOLLOWED: [&str; 5] = ["palette.", "text.style.", "control.", "switch.", "slider.tahoe_"];
+const FOLLOWED: [&str; 6] = [
+    "palette.",
+    "text.style.",
+    "control.",
+    "switch.",
+    "slider.tahoe_",
+    "stepper.",
+];
 
 /// Agreed with the compositor, which was built with them too: never one side
 /// alone.

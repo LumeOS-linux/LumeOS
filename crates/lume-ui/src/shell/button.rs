@@ -143,6 +143,11 @@ pub(crate) fn lifted(set: &Set, p: &Palette) -> Relief {
     }
 }
 
+/// A raised control's plate, from `top` to `base`, with its shadows.
+pub(crate) fn raised(set: &Set, p: &Palette, [top, base]: [Color; 2]) -> Relief {
+    Relief { fill: [top, crate::palette::mix(top, base, 0.5), base], ..lifted(set, p) }
+}
+
 /// A button that says `label`.
 pub fn button<'a, M: Clone + 'static>(label: impl Into<Cow<'a, str>>, palette: Palette) -> Button<'a, M> {
     Button { label: Some(label.into()), icon: None, kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, on_press: None, palette }

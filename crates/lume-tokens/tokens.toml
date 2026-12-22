@@ -350,25 +350,36 @@ list_pad_y = 6.0
 list_gap = 4.0
 list_edge_w = 1.0
 
-# The − / + stepper (`shell::stepper`, `SettingsStepper.qml`).
+# The − / + stepper (`shell::stepper`): the value between its two buttons, on
+# one plate.
 [stepper]
-# Diameter of each round button (`Theme.qml`: `settingsStepperButtonW/H: 30`).
-button_size = 30.0
-# Light buttons: rest, hover, pressed (text colour over the card; dark
-# takes the palette's button fills).
-light_rest = 0.10
-light_hover = 0.16
-light_pressed = 0.22
-# The button's hairline (text colour over its fill), and its width.
-edge = { dark = 0.07, light = 0.05 }
-edge_w = 0.5
-# Disabled: the number at 40 % over the card, the sign at 30 % over the button.
-disabled_text = 0.4
-disabled_sign = 0.30
-# The sign's size, the number's side inset, between number and buttons.
-sign = 10.0
-value_pad_x = 4.0
-spacing = 8.0
+height = 28.0
+radius = 9.0
+pad = [2.0, 3.0]
+button = 22.0
+button_radius = 6.5
+sign = 9.0
+# The value: at least this wide, its side inset and its size.
+value_min_w = 0.0
+value_pad_x = 7.0
+text = 12.0
+gap = 2.0
+# The plate, its edge and the hairlines between its three parts (none in
+# `nevoa`, whose plate is a control's).
+plate = { dark = "#2F333F", light = "#FBFCFE" }
+edge = { dark = { color = "white", alpha = 0.13 }, light = { color = "#0F172A", alpha = 0.12 } }
+edge_w = 1.0
+divider = { dark = { color = "white", alpha = 0.09 }, light = { color = "#0F172A", alpha = 0.09 } }
+divider_h = 12.0
+shadow = { dark = { color = "black", alpha = 0.20 }, light = { color = "#0A1426", alpha = 0.06 } }
+shadow_y = 1.0
+shadow_blur = 4.0
+# A button under the pointer and pressed, and its sign when off.
+hover = { dark = { color = "white", alpha = 0.10 }, light = { color = "#0F172A", alpha = 0.08 } }
+pressed = { dark = { color = "white", alpha = 0.16 }, light = { color = "#0F172A", alpha = 0.13 } }
+off = 0.30
+# The value when all of it is off, over the card.
+off_text = 0.4
 
 # The switch (`shell::switch`): a track and a knob that travels in it.
 [switch]
@@ -795,6 +806,16 @@ tahoe_knob = { w = 16.0, h = 16.0 }
 tahoe_height = 24.0
 tahoe_tick_drop = 11.0
 tahoe_knob_edge_w = 1.0
+
+[nevoa.stepper]
+height = 30.0
+pad = [0.0, 0.0]
+button = 30.0
+button_radius = 12.0
+value_min_w = 52.0
+value_pad_x = 4.0
+gap = 0.0
+off = 0.35
 
 [nevoa.palette]
 accent = { dark = "#ABB1FF", light = "#4149BE" }
