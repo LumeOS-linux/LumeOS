@@ -237,7 +237,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
     result = {"case": name, "level": level, "ok": False, "why": "", "side": []}
     here = run = None
     try:
-        with lab.arena(re.sub(r"\W", "-", name), comp, case.scale, blind=case.blind, late=case.late, apps=case.apps, files=case.files, settled=bool(hud) or name.startswith("menu-")) as here:
+        with lab.arena(re.sub(r"\W", "-", name), comp, case.scale, blind=case.blind, late=case.late, apps=case.apps, files=case.files, settled=bool(hud) or case.settled or name.startswith("menu-")) as here:
             root, web = here.root, here.web
             config = {**jail.ON, "engine": engine,
                       **json.loads((box / "config.json").read_text()), **case.config}
