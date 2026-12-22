@@ -263,7 +263,9 @@ struct Over(u128);
 impl Over {
     fn new(sim: &mut Sim) -> Self {
         let rects = sim.ui(|ui, renderer, _| ui.dnd_rectangles(0, renderer).into_rectangles());
-        Self(rects.iter().map(|r| r.id).find(|id| id >> 100 == 1).expect("the pane's"))
+        // The largest: the sidebar's rows are the others.
+        let area = |r: &&cosmic::iced::clipboard::dnd::DndDestinationRectangle| r.rectangle.width * r.rectangle.height;
+        Self(rects.iter().max_by(|a, b| area(a).total_cmp(&area(b))).expect("the pane's").id)
     }
 
     fn offer(&self, sim: &mut Sim, event: OfferEvent<cosmic::iced::clipboard::dnd::DndSurface>) {
@@ -426,6 +428,26 @@ fn a_new_drag_at_the_same_place_is_a_movement() {
             over.let_go(&mut sim);
             assert_eq!(over.data(&mut sim), sim.folder(&there), "{view:?}, a press between: {pressed}");
         }
+    }
+}
+
+/// A drag dropped here whose files never came does not hold the next one.
+#[test]
+fn a_drop_that_never_came_is_over_with_a_press() {
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, true);
+        let over = Over::new(&mut sim);
+        let (_, at) = sim.middle();
+        over.at(&mut sim, at);
+        over.let_go(&mut sim);
+        sim.press(at);
+        sim.event(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+        sim.turn_around();
+        sim.frame();
+        let there = sim.there(at);
+        over.at(&mut sim, at);
+        over.let_go(&mut sim);
+        assert_eq!(over.data(&mut sim), sim.folder(&there), "{view:?}");
     }
 }
 

@@ -226,7 +226,7 @@ struct Hover {
 }
 
 /// Drop rectangle ids of our own, far from libcosmic's (`Id::unique`, `DragId`).
-fn next_drop_id() -> u128 {
+pub fn next_drop_id() -> u128 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     (1u128 << 100) + u128::from(NEXT.fetch_add(1, Ordering::Relaxed))
 }
@@ -509,7 +509,7 @@ impl<M> Marquee<'_, M> {
     fn aim(&self, state: &mut State, bounds: Rectangle, at: Point) -> bool {
         let (mut hit, mut to) = self.target(state, bounds, at);
         match &state.aimed {
-            Some((from, meant)) if from.distance(at) < 1.0 => {
+            Some((from, meant)) if from.distance(at) < crate::drop_spot::STILL => {
                 if *meant != to {
                     (hit, to) = (Hit::None, None);
                 }
@@ -774,7 +774,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
             self.keep_aim(state, bounds);
         }
-        if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) && state.hover.is_none() {
+        if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) && state.hover.as_ref().is_none_or(|h| h.dropped) {
             // A drag of ours that never told how it ended. One over the pane
             // is still on: another button is pressed in the middle of it.
             state.own = None;
