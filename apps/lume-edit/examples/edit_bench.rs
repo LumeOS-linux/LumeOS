@@ -34,9 +34,7 @@ fn frame(tab: &EditorTab) {
     let mut editor = tab.editor.lock().unwrap();
     let mut fonts = font_system().write().unwrap();
     editor.shape_as_needed(fonts.raw(), true);
-    let rows: usize =
-        editor.with_buffer(|b| b.lines.iter().filter_map(|l| l.layout_opt().map(|l| l.len())).sum());
-    std::hint::black_box(rows);
+    std::hint::black_box(editor.with_buffer(|b| b.layout_runs().count()));
     editor.shape_as_needed(fonts.raw(), true);
     editor.set_redraw(false);
 }

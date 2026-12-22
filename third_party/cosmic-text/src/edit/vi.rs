@@ -4,7 +4,7 @@ use modit::{Event, Key, Parser, TextObject, WordIter};
 
 use crate::{
     Action, AttrsList, BorrowedWithFontSystem, BufferRef, Change, Color, Cursor, Edit, FontSystem,
-    Motion, Renderer, Selection, SyntaxEditor, SyntaxTheme,
+    Motion, Renderer, Scroll, Selection, SyntaxEditor, SyntaxTheme,
 };
 
 pub use modit::{ViMode, ViParser};
@@ -566,6 +566,14 @@ impl<'buffer> Edit<'buffer> for ViEditor<'_, 'buffer> {
 
     fn buffer_ref_mut(&mut self) -> &mut BufferRef<'buffer> {
         self.editor.buffer_ref_mut()
+    }
+
+    fn set_redraw(&mut self, redraw: bool) {
+        self.editor.set_redraw(redraw);
+    }
+
+    fn set_scroll(&mut self, scroll: Scroll) {
+        self.editor.set_scroll(scroll);
     }
 
     fn cursor(&self) -> Cursor {

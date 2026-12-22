@@ -17,7 +17,7 @@ use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
 use crate::{
     Action, AttrsList, BorrowedWithFontSystem, Buffer, BufferLine, BufferRef, Change, Color, Cursor, Edit, Editor,
-    FontSystem, Renderer, Selection, Shaping, Style, UnderlineStyle, Weight,
+    FontSystem, Renderer, Scroll, Selection, Shaping, Style, UnderlineStyle, Weight,
 };
 
 pub use syntect::highlighting::Theme as SyntaxTheme;
@@ -149,6 +149,10 @@ pub struct SyntaxEditor<'syntax_system, 'buffer> {
     /// Where the lines above the ones in view are highlighted to, while
     /// they are not all: the next line, and the state it starts from.
     pending: Option<(usize, LineState)>,
+    /// The lines before this one stand as they are highlighted, each from the
+    /// state the one above it ends in: nothing looks at them again until one
+    /// of them is edited ([`Self::touch`]).
+    clean: usize,
     #[cfg(feature = "std")]
     job: Option<Job>,
 }
@@ -208,6 +212,7 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
             highlighted: Vec::new(),
             base: 0,
             pending: None,
+            clean: 0,
             #[cfg(feature = "std")]
             job: None,
         })
@@ -378,11 +383,19 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
     fn forget(&mut self) {
         self.base += self.highlighted.len();
         self.highlighted.clear();
+        self.clean = 0;
         self.pending = None;
         #[cfg(feature = "std")]
         {
             self.job = None;
         }
+    }
+
+    /// The line at `line` is about to be edited, taken out, or have others put
+    /// in at it. One past the end is put in after the last, that is then too.
+    fn touch(&mut self, line: usize) {
+        let last = self.editor.with_buffer(|buffer| buffer.lines.len()).saturating_sub(1);
+        self.clean = self.clean.min(line).min(last);
     }
 
     /// Lets go of what lines since edited or removed left behind.
@@ -406,6 +419,7 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
         });
         self.highlighted = kept;
         self.base = base;
+        self.clean = 0;
     }
 
     /// Highlights the lines in view, and lays them out, after those above
@@ -422,6 +436,7 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
         *pending = None;
         #[cfg(feature = "std")]
         let (job, mut worked) = (&mut self.job, false);
+        let clean = &mut self.clean;
         let mut in_view = false;
         editor.with_buffer_mut(|buffer| {
             let metrics = buffer.metrics();
@@ -431,7 +446,17 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
             // The state is that after the entry `above`, or `first`.
             let mut above: Option<usize> = None;
             let mut start_state = Arc::clone(&first);
-            let mut line_i = 0;
+            let mut line_i = (*clean).min(scroll.line).min(buffer.lines.len());
+            if line_i > 0 {
+                above = buffer.lines[line_i - 1]
+                    .metadata()
+                    .and_then(|m| m.checked_sub(*base))
+                    .filter(|&i| i < highlighted.len());
+                if above.is_none() {
+                    // Not as it was left.
+                    (line_i, *clean) = (0, 0);
+                }
+            }
             while line_i < buffer.lines.len() {
                 let visible = line_i >= scroll.line;
                 if visible && total_height >= scroll_end {
@@ -456,8 +481,9 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
                     let state = &Arc::clone(state);
                     #[cfg(feature = "std")]
                     if !visible {
-                        // The colours of a line follow from its text and the
-                        // state it starts from alone, so what the thread did
+                        // The colours of a line follow from its text, the
+                        // attributes it has by default and the state it starts
+                        // from alone, so what the thread did
                         // stands as far as these are what it was given.
                         drop(job.take_if(|j| j.first != line_i || !same(&j.from, state)));
                         let mut busy = false;
@@ -468,9 +494,15 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
                             Some(Ok(done)) => {
                                 *job = None;
                                 let before = line_i;
-                                let lines = buffer.lines[..scroll.line].iter_mut().skip(line_i);
+                                let lines = buffer
+                                    .lines
+                                    .iter_mut()
+                                    .take(scroll.line)
+                                    .skip(line_i);
                                 for (line, (text, attrs_list, entry)) in lines.zip(done) {
-                                    if line.text() != text {
+                                    if line.text() != text
+                                        || line.attrs_list().defaults() != attrs_list.defaults()
+                                    {
                                         break;
                                     }
                                     line.set_attrs_list(attrs_list);
@@ -525,6 +557,8 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
                 }
                 line_i += 1;
             }
+            // Past a gap, only what is before it.
+            *clean = (*clean).max(pending.as_ref().map_or(line_i, |(line, _)| *line));
             if in_view {
                 buffer.set_redraw(true);
             }
@@ -640,7 +674,17 @@ impl<'buffer> Edit<'buffer> for SyntaxEditor<'_, 'buffer> {
     }
 
     fn buffer_ref_mut(&mut self) -> &mut BufferRef<'buffer> {
+        // Whoever has it may do anything to any line.
+        self.clean = 0;
         self.editor.buffer_ref_mut()
+    }
+
+    fn set_redraw(&mut self, redraw: bool) {
+        self.editor.set_redraw(redraw);
+    }
+
+    fn set_scroll(&mut self, scroll: Scroll) {
+        self.editor.set_scroll(scroll);
     }
 
     fn cursor(&self) -> Cursor {
@@ -686,10 +730,12 @@ impl<'buffer> Edit<'buffer> for SyntaxEditor<'_, 'buffer> {
     }
 
     fn delete_range(&mut self, start: Cursor, end: Cursor) {
+        self.touch(start.line);
         self.editor.delete_range(start, end);
     }
 
     fn insert_at(&mut self, cursor: Cursor, data: &str, attrs_list: Option<AttrsList>) -> Cursor {
+        self.touch(cursor.line);
         self.editor.insert_at(cursor, data, attrs_list)
     }
 
@@ -698,10 +744,16 @@ impl<'buffer> Edit<'buffer> for SyntaxEditor<'_, 'buffer> {
     }
 
     fn delete_selection(&mut self) -> bool {
+        if let Some((start, _)) = self.selection_bounds() {
+            self.touch(start.line);
+        }
         self.editor.delete_selection()
     }
 
     fn apply_change(&mut self, change: &Change) -> bool {
+        for item in &change.items {
+            self.touch(item.start.line);
+        }
         self.editor.apply_change(change)
     }
 
@@ -714,6 +766,25 @@ impl<'buffer> Edit<'buffer> for SyntaxEditor<'_, 'buffer> {
     }
 
     fn action(&mut self, font_system: &mut FontSystem, action: Action) {
+        match action {
+            Action::Insert(_)
+            | Action::Enter
+            | Action::Backspace
+            | Action::Delete
+            | Action::Indent
+            | Action::Unindent => {
+                let start = self.selection_bounds().map_or(self.cursor(), |(start, _)| start);
+                // Backspace at its start joins it to the one above.
+                self.touch(start.line.min(self.cursor().line).saturating_sub(1));
+            }
+            Action::Motion(_)
+            | Action::Escape
+            | Action::Click { .. }
+            | Action::DoubleClick { .. }
+            | Action::TripleClick { .. }
+            | Action::Drag { .. }
+            | Action::Scroll { .. } => (),
+        }
         self.editor.action(font_system, action);
     }
 
@@ -1008,5 +1079,112 @@ mod tests {
         let after = states(&e);
         assert!((6..before.len()).all(|i| Arc::ptr_eq(&before[i], &after[i])));
         as_new(&system, &mut fonts, &e);
+    }
+
+    #[test]
+    fn a_text_made_shorter_than_the_scroll_while_a_thread_is_at_it() {
+        let (system, mut fonts) = (system(), fonts());
+        for left in [0, 1, 100, 19_000] {
+            for undo in [false, true] {
+                let mut e = editor(system, &mut fonts, &CODE.repeat(4000));
+                scroll_to(&mut e, 20_000);
+                e.shape_as_needed(&mut fonts, true);
+                assert!(e.highlight_on_thread(5_000));
+                thread_done(&mut e);
+                // To the end, below the first line of the job or above it.
+                let from = Cursor::new(e.job.as_ref().unwrap().first + left, 0);
+                let from = if undo { Cursor::new(left, 0) } else { from };
+                let end = e.with_buffer(|b| b.lines.len() - 1);
+                e.delete_range(from, Cursor::new(end, 0));
+                assert!(e.with_buffer(|b| undo == false || b.lines.len() <= b.scroll().line));
+                settle_on_threads(&mut e, &mut fonts);
+                as_new(system, &mut fonts, &e);
+            }
+        }
+    }
+
+    #[test]
+    fn the_lines_passed_over_are_those_that_stand() {
+        let (system, mut fonts) = (system(), fonts());
+        let mut e = editor(system, &mut fonts, &CODE.repeat(300));
+        // No crate for this here; the same numbers each time.
+        let mut seed = 7_usize;
+        let mut random = |below: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % below.max(1)
+        };
+        let texts = ["x", "/*", "*/", "\"", "\n", "/* a\nb\n", "}\nfn c() {\n", CODE];
+        let mut changes = Vec::new();
+        for step in 0..1500 {
+            let lines = e.with_buffer(|b| b.lines.len());
+            let place = |random: &mut dyn FnMut(usize) -> usize| Cursor::new(random(lines), 0);
+            let mut action = |e: &mut SyntaxEditor, action| e.action(&mut fonts, action);
+            e.start_change();
+            match random(13) {
+                0 | 1 => {
+                    let (at, text) = (place(&mut random), texts[random(texts.len())]);
+                    e.insert_at(at, text, None);
+                }
+                2 => {
+                    let start = place(&mut random);
+                    let end = Cursor::new((start.line + random(9)).min(lines - 1), 0);
+                    e.delete_range(start, end);
+                }
+                3 => e.insert_at(Cursor::new(lines + random(3), 0), "/* past", None).line = 0,
+                4 => {
+                    let at = place(&mut random);
+                    e.set_selection(Selection::Normal(at));
+                    e.set_cursor(Cursor::new((at.line + 3).min(lines - 1), 0));
+                    let edits = [Action::Backspace, Action::Indent, Action::Unindent, Action::Enter];
+                    action(&mut e, edits[random(4)]);
+                    e.set_selection(Selection::None);
+                }
+                5..=8 => {
+                    let at = place(&mut random);
+                    e.set_selection(Selection::None);
+                    e.set_cursor(at);
+                    let edits = [Action::Backspace, Action::Delete, Action::Insert('"'), Action::Enter];
+                    action(&mut e, edits[random(4)]);
+                }
+                9 => {
+                    let line = random(lines);
+                    e.with_buffer_mut(|b| b.lines.swap(line, 0));
+                }
+                10 => action(&mut e, Action::Scroll { pixels: random(9000) as f32 - 4500.0 }),
+                _ => {
+                    let change: Option<Change> = changes.pop();
+                    if let Some(mut change) = change.filter(|_| step % 2 == 0) {
+                        change.reverse();
+                        e.finish_change();
+                        e.apply_change(&change);
+                        e.start_change();
+                    }
+                }
+            }
+            match e.finish_change() {
+                Some(change) if !change.items.is_empty() => changes = vec![change],
+                _ => (),
+            }
+            // Only the last can be undone: what comes between moves the lines.
+            if random(3) == 0 {
+                e.set_scroll(Scroll::new(random(lines), 0.0, 0.0));
+            }
+            e.shape_as_needed(&mut fonts, true);
+            if random(4) == 0 {
+                e.highlight_on_thread(50);
+            }
+            // What a walk from the top would find.
+            let first: LineState = Arc::new(Between(ParseState::new(e.syntax), ScopeStack::new()));
+            e.with_buffer(|b| {
+                let mut state = &first;
+                for (i, line) in b.lines[..e.clean].iter().enumerate() {
+                    let entry = &e.highlighted[line.metadata().unwrap() - e.base];
+                    assert!(same(&entry.from, state), "step {step}, line {i} of {}", e.clean);
+                    state = &entry.to;
+                }
+            });
+        }
+        settle_on_threads(&mut e, &mut fonts);
+        as_new(system, &mut fonts, &e);
     }
 }

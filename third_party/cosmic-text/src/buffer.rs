@@ -347,6 +347,10 @@ pub struct Buffer {
     hinting: Hinting,
     /// Dirty flags tracking which properties changed since last layout
     dirty: DirtyFlags,
+    /// The lines shaped since the last prune are among these, while there are
+    /// as many lines as then (the last number): all that pruning looks at. A
+    /// miss costs memory, nothing else.
+    shaped: (usize, usize, usize),
 }
 
 impl Clone for Buffer {
@@ -364,6 +368,7 @@ impl Clone for Buffer {
             tab_width: self.tab_width,
             hinting: self.hinting,
             dirty: self.dirty,
+            shaped: self.shaped,
         }
     }
 }
@@ -395,6 +400,7 @@ impl Buffer {
             tab_width: 8,
             hinting: Hinting::default(),
             dirty: DirtyFlags::empty(),
+            shaped: (0, 0, 0),
         }
     }
 
@@ -427,7 +433,7 @@ impl Buffer {
         let dirty = self.dirty;
         if dirty.is_empty() {
             // individual lines may have been externally invalidated
-            if self.lines.iter().any(|line| line.needs_reshaping()) {
+            if !self.view_is_laid_out() {
                 self.redraw = true;
                 return true;
             }
@@ -456,6 +462,35 @@ impl Buffer {
         self.redraw = true;
         self.dirty = DirtyFlags::empty();
         true
+    }
+
+    /// Whether [`Self::shape_until_scroll`] would find nothing to do: every
+    /// line that shows is laid out, and they fill the view or are all there
+    /// is. It looks at these lines only.
+    fn view_is_laid_out(&self) -> bool {
+        if self.scroll.line >= self.lines.len() {
+            return self.lines.is_empty();
+        }
+        let scroll_end = self.scroll.vertical + self.height_opt.unwrap_or(f32::INFINITY);
+        let mut total_height = 0.0;
+        for line in &self.lines[self.scroll.line..] {
+            if total_height > scroll_end {
+                return true;
+            }
+            let (Some(_), Some(layout)) = (line.shape_opt(), line.layout_opt()) else {
+                return false;
+            };
+            for layout_line in layout {
+                total_height += layout_line.line_height_opt.unwrap_or(self.metrics.line_height);
+            }
+        }
+        total_height >= scroll_end || self.scroll.line == 0
+    }
+
+    fn note_shaped(&mut self, line_i: usize) {
+        let (from, to, _) = &mut self.shaped;
+        *from = (*from).min(line_i);
+        *to = (*to).max(line_i + 1);
     }
 
     /// Shape lines until cursor, also scrolling to include cursor in view
@@ -609,18 +644,22 @@ impl Buffer {
             let scroll_start = self.scroll.vertical;
             let scroll_end = scroll_start + self.height_opt.unwrap_or(f32::INFINITY);
 
+            let lines = self.lines.len();
+            let shaped = match self.shaped {
+                (from, to, then) if then == lines => from..to.min(lines),
+                _ => 0..lines,
+            };
             if prune {
-                for line_i in 0..self.scroll.line {
+                for line_i in shaped.start..shaped.end.min(self.scroll.line) {
                     self.lines[line_i].reset_shaping();
                 }
             }
+            let first = self.scroll.line;
+            let mut end = lines;
             let mut total_height = 0.0;
             for line_i in self.scroll.line..self.lines.len() {
                 if total_height > scroll_end {
-                    if prune {
-                        self.lines[line_i].reset_shaping();
-                        continue;
-                    }
+                    end = line_i;
                     break;
                 }
 
@@ -639,6 +678,13 @@ impl Buffer {
                     self.scroll.line += 1;
                     self.scroll.vertical -= layout_height;
                 }
+            }
+
+            if prune {
+                for line_i in end.max(shaped.start)..shaped.end {
+                    self.lines[line_i].reset_shaping();
+                }
+                self.shaped = (first, end, lines);
             }
 
             if total_height < scroll_end && self.scroll.line > 0 {
@@ -693,6 +739,7 @@ impl Buffer {
         font_system: &mut FontSystem,
         line_i: usize,
     ) -> Option<&ShapeLine> {
+        self.note_shaped(line_i);
         let line = self.lines.get_mut(line_i)?;
         Some(line.shape(font_system, self.tab_width))
     }
@@ -703,6 +750,7 @@ impl Buffer {
         font_system: &mut FontSystem,
         line_i: usize,
     ) -> Option<&[LayoutLine]> {
+        self.note_shaped(line_i);
         let line = self.lines.get_mut(line_i)?;
         Some(line.layout(
             font_system,
@@ -1789,5 +1837,57 @@ impl BorrowedWithFontSystem<'_, Buffer> {
         F: FnMut(i32, i32, u32, u32, Color),
     {
         self.inner.draw(self.font_system, cache, color, f);
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+
+    fn buffer(fonts: &mut FontSystem, lines: usize) -> Buffer {
+        let mut buffer = Buffer::new(fonts, Metrics::new(15.0, 24.0));
+        buffer.set_size(Some(800.0), Some(240.0));
+        buffer.set_text(&"one line\n".repeat(lines - 1), &Attrs::new(), Shaping::Basic, None);
+        buffer.shape_until_scroll(fonts, true);
+        buffer
+    }
+
+    #[test]
+    fn only_the_lines_in_view_stay_shaped_and_all_of_them_are() {
+        let font = include_bytes!("../../libcosmic/iced/graphics/fonts/FiraSans-Regular.ttf");
+        let mut db = fontdb::Database::new();
+        db.load_font_data(font.to_vec());
+        db.set_sans_serif_family("Fira Sans");
+        let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        let mut b = buffer(&mut fonts, 1000);
+        let steps: [fn(&mut Buffer, &mut FontSystem); 9] = [
+            |b, _| b.set_scroll(Scroll::new(500, 0.0, 0.0)),
+            |b, _| b.set_scroll(Scroll::new(495, 0.0, 0.0)),
+            |b, _| b.set_scroll(Scroll::new(999, 0.0, 0.0)),
+            |b, fonts| b.shape_until_cursor(fonts, Cursor::new(200, 0), true),
+            // Changed under it, with nothing said: in the view, a line more
+            // and a line less, and the view past the end.
+            |b, _| b.lines[202].reset(),
+            |b, _| {
+                let line = BufferLine::empty();
+                b.lines.insert(203, line);
+            },
+            |b, _| drop(b.lines.remove(203)),
+            |b, _| b.lines.truncate(205),
+            |b, _| b.lines.truncate(30),
+        ];
+        for (i, step) in steps.into_iter().enumerate() {
+            step(&mut b, &mut fonts);
+            b.shape_until_scroll(&mut fonts, true);
+            let shaped: Vec<_> = (0..b.lines.len()).filter(|&i| b.lines[i].layout_opt().is_some()).collect();
+            let (first, last) = (b.scroll().line, b.layout_runs().last().unwrap().line_i);
+            assert!((9..=11).contains(&(last + 1 - first)), "{i}: {first} to {last}");
+            assert!((first..=last).all(|line| shaped.contains(&line)), "{i}");
+            assert!(shaped.len() <= 13, "{i}: {shaped:?}");
+            // And that is that.
+            b.set_redraw(false);
+            b.shape_until_scroll(&mut fonts, true);
+            assert!(!b.redraw(), "{i}");
+        }
     }
 }

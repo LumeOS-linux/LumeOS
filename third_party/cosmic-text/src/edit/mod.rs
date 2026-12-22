@@ -4,7 +4,7 @@ use alloc::{string::String, vec::Vec};
 use core::cmp;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{AttrsList, BorrowedWithFontSystem, Buffer, Cursor, FontSystem, Motion};
+use crate::{AttrsList, BorrowedWithFontSystem, Buffer, Cursor, FontSystem, Motion, Scroll};
 
 pub use self::editor::*;
 mod editor;
@@ -198,6 +198,11 @@ pub trait Edit<'buffer> {
     /// Set the [`Buffer`] redraw flag
     fn set_redraw(&mut self, redraw: bool) {
         self.with_buffer_mut(|buffer| buffer.set_redraw(redraw));
+    }
+
+    /// Set the [`Buffer`] scroll
+    fn set_scroll(&mut self, scroll: Scroll) {
+        self.with_buffer_mut(|buffer| buffer.set_scroll(scroll));
     }
 
     /// Get the current cursor

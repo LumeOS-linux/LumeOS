@@ -449,14 +449,8 @@ where
             .shape_as_needed(true);
 
         editor.with_buffer(|buffer| {
-            let mut layout_lines = 0;
-            for line in buffer.lines.iter() {
-                if let Some(layout) = line.layout_opt() {
-                    layout_lines += layout.len()
-                }
-            }
-
-            let height = layout_lines as f32 * buffer.metrics().line_height;
+            // Those that show: the rest is not laid out.
+            let height = buffer.layout_runs().count() as f32 * buffer.metrics().line_height;
             let size = Size::new(limits.max().width, height);
 
             layout::Node::new(limits.resolve(Length::Fill, Length::Fill, size))
@@ -632,14 +626,12 @@ where
             editor.set_redraw(true);
         }
 
-        // Set metrics and size
-        editor.with_buffer_mut(|buffer| {
-            buffer.set_metrics_and_size(
-                metrics,
-                Some((image_w - editor_offset_x) as f32),
-                Some(image_h as f32),
-            )
-        });
+        // Set metrics and size, if they are others: with the buffer in hand
+        // every line may have changed, for all the editor knows.
+        let size = (Some((image_w - editor_offset_x) as f32), Some(image_h as f32));
+        if editor.with_buffer(|buffer| (buffer.metrics(), buffer.size()) != (metrics, size)) {
+            editor.with_buffer_mut(|buffer| buffer.set_metrics_and_size(metrics, size.0, size.1));
+        }
 
         // Shape and layout as needed
         editor.shape_as_needed(font_system.raw(), true);
@@ -1385,19 +1377,18 @@ where
                             } else if x_logical >= scrollbar_v_rect.x
                                 && x_logical < (scrollbar_v_rect.x + scrollbar_v_rect.width)
                             {
-                                editor.with_buffer_mut(|buffer| {
+                                let scroll = editor.with_buffer(|buffer| {
                                     let mut scroll = buffer.scroll();
                                     //TODO: if buffer height is undefined, what should this do?
                                     let scroll_line = ((y / buffer.size().1.unwrap_or(1.0))
                                         * buffer.lines.len() as f32)
                                         as i32;
                                     scroll.line = scroll_line.try_into().unwrap_or_default();
-                                    buffer.set_scroll(scroll);
-                                    state.dragging = Some(Dragging::ScrollbarV {
-                                        start_y: y,
-                                        start_scroll: buffer.scroll(),
-                                    });
+                                    scroll
                                 });
+                                editor.set_scroll(scroll);
+                                state.dragging =
+                                    Some(Dragging::ScrollbarV { start_y: y, start_scroll: scroll });
                             }
                         }
                     }
@@ -1456,7 +1447,7 @@ where
                                 start_y,
                                 start_scroll,
                             } => {
-                                editor.with_buffer_mut(|buffer| {
+                                let scroll = editor.with_buffer(|buffer| {
                                     let mut scroll = buffer.scroll();
                                     //TODO: if buffer size is undefined, what should this do?
                                     let scroll_offset = (((y - start_y)
@@ -1466,14 +1457,15 @@ where
                                     scroll.line = (start_scroll.line as i32 + scroll_offset)
                                         .try_into()
                                         .unwrap_or_default();
-                                    buffer.set_scroll(scroll);
+                                    scroll
                                 });
+                                editor.set_scroll(scroll);
                             }
                             Dragging::ScrollbarH {
                                 start_x,
                                 start_scroll,
                             } => {
-                                editor.with_buffer_mut(|buffer| {
+                                let scroll = editor.with_buffer(|buffer| {
                                     //TODO: store this in state?
                                     let mut max_line_width = 0.0;
                                     for run in buffer.layout_runs() {
@@ -1488,8 +1480,9 @@ where
                                     scroll.horizontal = (start_scroll.horizontal + scroll_offset)
                                         .min(max_line_width - buffer_w)
                                         .max(0.0);
-                                    buffer.set_scroll(scroll);
+                                    scroll
                                 });
+                                editor.set_scroll(scroll);
                             }
                         }
                     }
@@ -1501,7 +1494,7 @@ where
                     let line_height = editor.with_buffer(|buffer| buffer.metrics().line_height);
                     let (x, y) = scroll_delta_physical(*delta, line_height, scale_factor);
                     editor.action(Action::Scroll { pixels: y });
-                    editor.with_buffer_mut(|buffer| {
+                    let scroll = editor.with_buffer(|buffer| {
                         //TODO: store this in state?
                         let mut max_line_width = 0.0;
                         for run in buffer.layout_runs() {
@@ -1515,8 +1508,9 @@ where
                         scroll.horizontal = (scroll.horizontal + x)
                             .min(max_line_width - buffer_w)
                             .max(0.0);
-                        buffer.set_scroll(scroll);
+                        scroll
                     });
+                    editor.set_scroll(scroll);
                     shell.capture_event();
                 }
             }
