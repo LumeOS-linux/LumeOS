@@ -110,16 +110,49 @@ fn send_sync_cli_request(req: &ClientRequest) -> bool {
     stream.write_all(line.as_bytes()).is_ok() && stream.flush().is_ok()
 }
 
-fn ensure_systemd_services_started() {
-    if session::reach().is_err() {
-        return;
+const SERVICES: [&str; 2] = ["lume-dived.service", "lume-dive.service"];
+const LOCKED_SERVICE: &str = "Lume Dive was turned off in the system services, and this shortcut does not turn it back on.";
+const NO_SERVICE: &str = "Lume Dive is not set up to start on this computer.";
+
+/// Why the shortcut may not start the services, by what `systemctl is-enabled` says of each: it starts
+/// only what starts at login anyway. Whoever disabled or masked one did not want it back by a key.
+fn not_startable(told: &str) -> Option<&'static str> {
+    let states: Vec<&str> = told.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    if states.iter().any(|state| state.starts_with("disabled") || state.starts_with("masked")) {
+        return Some(LOCKED_SERVICE);
     }
-    let _ = StdCommand::new("systemctl")
-        .args(["--user", "start", "lume-dived.service", "lume-dive.service"])
+    let known = states.len() == SERVICES.len() && states.iter().all(|state| ["enabled", "enabled-runtime"].contains(state));
+    (!known).then_some(NO_SERVICE)
+}
+
+/// Starts the services when nobody answers, for a shortcut or the app menu. That does not turn the Dive on:
+/// off, it comes up as the panel that says so, with the button. Whether they started.
+fn ensure_systemd_services_started() -> bool {
+    if session::reach().is_err() {
+        return false;
+    }
+    let told = StdCommand::new("systemctl")
+        .args(["--user", "is-enabled"])
+        .args(SERVICES)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    if let Some(why) = not_startable(&told) {
+        eprintln!("lume-dive: {why}");
+        // The panel is not there to say it.
+        let _ = StdCommand::new("notify-send").args(["-a", "Lume Dive", "Lume Dive", why]).stdin(Stdio::null()).status();
+        return false;
+    }
+    StdCommand::new("systemctl")
+        .args(["--user", "start"])
+        .args(SERVICES)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .status()
+        .is_ok_and(|done| done.success())
 }
 
 fn main() -> cosmic::iced::Result {
@@ -142,8 +175,7 @@ fn main() -> cosmic::iced::Result {
                 return Ok(());
             }
             "open" | "settings" => {
-                if !send_sync_cli_request(&ClientRequest::HudSettings) {
-                    ensure_systemd_services_started();
+                if !send_sync_cli_request(&ClientRequest::HudSettings) && ensure_systemd_services_started() {
                     std::thread::sleep(Duration::from_millis(450));
                     let _ = send_sync_cli_request(&ClientRequest::HudSettings);
                 }
@@ -2117,6 +2149,18 @@ mod tests {
         let _ = hud.update(event(DaemonEvent::TurnFinished { ok: true, summary: answer.clone() }));
         assert_eq!(hud.current_bubble().as_deref(), Some(answer.as_str()), "nothing is cut");
         assert_eq!(hud.engine_note.as_deref(), Some("why"));
+    }
+
+    #[test]
+    fn a_shortcut_starts_only_what_starts_at_login() {
+        assert_eq!(not_startable("enabled\nenabled\n"), None);
+        for off in ["disabled\nenabled\n", "enabled\ndisabled\n", "masked\nenabled\n", "enabled\nmasked-runtime\n"] {
+            assert_eq!(not_startable(off), Some(LOCKED_SERVICE), "{off:?}");
+        }
+        // one that is not there says so only on the error output, and an answer nobody knows is no yes
+        for unknown in ["", "enabled\n", "not-found\nenabled\n", "static\nenabled\n", "enabled\nof-the-future\n"] {
+            assert_eq!(not_startable(unknown), Some(NO_SERVICE), "{unknown:?}");
+        }
     }
 
     #[test]

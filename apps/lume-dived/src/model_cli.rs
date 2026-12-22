@@ -337,7 +337,7 @@ pub(crate) mod tests {
     }
 
     /// Every program Dive starts, by file; a new one must be looked at before it is added here.
-    const PROGRAMS: [(&str, &str); 10] = [
+    const PROGRAMS: [(&str, &str); 11] = [
         ("model_cli.rs", "bin"),
         ("capture.rs", "\"grim\""),
         ("daemon.rs", "bin"), // an app, chosen by `open::plan`
@@ -348,6 +348,7 @@ pub(crate) mod tests {
         ("speaker.rs", "\"pw-play\""),
         ("tray.rs", "\"systemctl\""),
         ("hud/main.rs", "\"systemctl\""), // the daemon: start and quit
+        ("hud/main.rs", "\"notify-send\""), // why it did not start
     ];
 
     /// The programs `code` starts, or what it may not do.
