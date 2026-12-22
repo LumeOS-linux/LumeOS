@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::capture::{CapturedFrame, capture_screen};
-use crate::daemon::{SharedState, as_task, dispatch_ops, native_input, remap_point, task_gen, update_wm_state};
+use crate::daemon::{SharedState, as_task, dispatch_ops, hands_off, native_input, remap_point, task_gen, update_wm_state};
 use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
 use crate::scene::{Element, Scene, scene_event};
@@ -795,7 +795,13 @@ async fn press(
         && count == 1
         && !native_input(shared).await
     {
-        let client = { shared.lock().await.scene_client.clone() };
+        let client = {
+            let st = shared.lock().await;
+            if let Some(why) = focused_window(&st.wm_state).and_then(hands_off) {
+                return Err(why.into());
+            }
+            st.scene_client.clone()
+        };
         let started = Instant::now();
         let outcome = client.activate(element).await;
         trace::emit(
@@ -1004,7 +1010,7 @@ async fn steps_now(
     {
         let wm = fresh_wm(shared).await;
         let mut st = shared.lock().await;
-        if st.status.mode != DiveMode::Act {
+        if st.mode() != DiveMode::Act {
             return Report::fail("Guide mode is on: switch the HUD to Act mode to allow control");
         }
         if let Some(win) = focused_window(&wm)

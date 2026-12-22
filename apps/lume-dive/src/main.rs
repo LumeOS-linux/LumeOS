@@ -47,6 +47,14 @@ const SETTINGS_W: f32 = 468.0;
 const SETTINGS_H: f32 = 550.0;
 const BUBBLE_MAX_W: f32 = 420.0;
 const BUBBLE_TTL: Duration = Duration::from_secs(9);
+/// On top of that, the time it takes to read a longer answer.
+const READING: Duration = Duration::from_millis(60);
+/// A longer answer scrolls.
+pub const ANSWER_MAX_H: f32 = 320.0;
+const ANSWER_LINE_H: f32 = 18.0;
+const ANSWER_PAD: f32 = 14.0;
+/// Characters that surely fit in one line of an answer.
+const ANSWER_COLS: usize = 50;
 /// Time for a new surface to reach the screen before the one it replaces goes away.
 const HANDOVER: Duration = Duration::from_millis(30);
 /// Guide surfaces outlive their last item this long, since a turn draws many in a row.
@@ -202,7 +210,6 @@ enum Msg {
     ToggleSharePictures,
     ToggleEnabled,
     ToggleKeepPictures,
-    ToggleStrictMcp,
     ToggleSettings,
     Stop,
     HideHud,
@@ -263,6 +270,8 @@ struct DiveApp {
     active_task: Option<String>,
     bubble_text: String,
     bubble_updated_at: Option<Instant>,
+    /// Why another engine answers; the daemon says it once and it stays apart from the answer.
+    engine_note: Option<String>,
     voice_partial: String,
     voice_level: f32,
     anim_phase: f32,
@@ -383,6 +392,10 @@ impl DiveApp {
                 SETTINGS_H + 56.0,
             ));
         }
+        // Only a long answer takes the pointer, to scroll.
+        if self.bubble_height() >= ANSWER_MAX_H {
+            rects.push(centred(panel::TOP + PILL_H + 8.0, BUBBLE_MAX_W, ANSWER_MAX_H));
+        }
         rects
     }
 
@@ -445,7 +458,7 @@ impl DiveApp {
             tasks.push(self.drop_leaving());
         }
         let at = self.panel_at();
-        let size = panel::size(self.settings_open);
+        let size = panel::size(self.settings_open, self.bubble_height());
         // Hidden, it stays as an empty surface: without any, iced drops the GPU context and takes
         // half a second to show the pill again.
         let blank = !self.hud_visible;
@@ -556,7 +569,7 @@ impl DiveApp {
         self.anchor_top = spot.y;
 
         let at = self.panel_at();
-        let size = panel::size(self.settings_open);
+        let size = panel::size(self.settings_open, self.bubble_height());
         if let Some(ghost) = self.ghost.as_mut().filter(|g| g.output == monitor.name) {
             let mut tasks = Vec::new();
             let margin = panel::margin(monitor.area().size(), at, size);
@@ -688,11 +701,20 @@ impl DiveApp {
         if !self.bubble_text.trim().is_empty()
             && self
                 .bubble_updated_at
-                .is_none_or(|t| t.elapsed() <= BUBBLE_TTL)
+                .is_none_or(|t| t.elapsed() <= bubble_ttl(&self.bubble_text))
         {
-            return Some(truncate_chars(self.bubble_text.trim(), 72));
+            return Some(self.bubble_text.trim().to_string());
         }
         None
+    }
+
+    /// Room the bubble takes under the pill.
+    fn bubble_height(&self) -> f32 {
+        let Some(mut said) = self.current_bubble().filter(|_| !self.settings_open) else { return 0.0 };
+        if let Some(note) = &self.engine_note {
+            said = format!("{said}\n\n{note}");
+        }
+        answer_height(&said)
     }
 
     fn push_config_update(&self) -> Task<Msg> {
@@ -701,6 +723,17 @@ impl DiveApp {
             Msg::RequestResult(send_request(ClientRequest::UpdateConfig { config: cfg }).await)
         })
     }
+}
+
+/// How long an answer stays: long enough to read it.
+fn bubble_ttl(text: &str) -> Duration {
+    BUBBLE_TTL + READING * u32::try_from(text.chars().count()).unwrap_or(u32::MAX).min(10_000)
+}
+
+/// At least as tall as the card of `text`, up to where it scrolls.
+fn answer_height(text: &str) -> f32 {
+    let lines: usize = text.lines().map(|l| l.chars().count().div_ceil(ANSWER_COLS).max(1)).sum();
+    (lines as f32 * ANSWER_LINE_H + ANSWER_PAD).min(ANSWER_MAX_H)
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -808,6 +841,7 @@ impl Application for DiveApp {
             active_task: None,
             bubble_text: String::new(),
             bubble_updated_at: None,
+            engine_note: None,
             voice_partial: String::new(),
             voice_level: 0.0,
             anim_phase: 0.0,
@@ -867,10 +901,16 @@ impl Application for DiveApp {
                 DaemonEvent::AssistantDelta { text } => {
                     self.bubble_text.push_str(&text);
                     self.bubble_updated_at = Some(Instant::now());
+                    return self.sync_panel();
                 }
                 DaemonEvent::StepLog { step } => {
+                    if step.kind == "engine" {
+                        self.engine_note = Some(step.detail);
+                        return Task::none();
+                    }
                     if step.kind == "fast" || step.kind == "deep" || step.kind == "prompt" {
                         self.active_task = Some(step.detail);
+                        self.engine_note = None;
                         return self.sync_panel();
                     }
                 }
@@ -920,6 +960,7 @@ impl Application for DiveApp {
                 }
                 self.prompt.clear();
                 self.bubble_text.clear();
+                self.engine_note = None;
                 self.active_task = Some(prompt.clone());
                 self.settings_open = false;
                 let mode = self.status.mode;
@@ -940,7 +981,7 @@ impl Application for DiveApp {
             }
             Msg::SelectEngine(engine) => {
                 self.config.engine = engine;
-                self.status.engine = engine;
+                self.status.engine = engine.answering().0;
                 return self.push_config_update();
             }
             Msg::SelectMode(mode) => {
@@ -1152,10 +1193,6 @@ impl Application for DiveApp {
                 self.config.keep_pictures = !self.config.keep_pictures;
                 return self.push_config_update();
             }
-            Msg::ToggleStrictMcp => {
-                self.config.strict_mcp = !self.config.strict_mcp;
-                return self.push_config_update();
-            }
             Msg::ToggleSettings => {
                 self.settings_open = !self.settings_open;
                 return self.sync_panel();
@@ -1290,10 +1327,12 @@ impl Application for DiveApp {
                 if !self.bubble_text.is_empty()
                     && self
                         .bubble_updated_at
-                        .is_some_and(|t| t.elapsed() > BUBBLE_TTL)
+                        .is_some_and(|t| t.elapsed() > bubble_ttl(&self.bubble_text))
                 {
                     self.bubble_text.clear();
                     self.bubble_updated_at = None;
+                    self.engine_note = None;
+                    return self.sync_panel();
                 }
             }
             Msg::RequestResult(Err(err)) => {
@@ -1559,12 +1598,20 @@ impl DiveApp {
         if self.settings_open {
             col = col.push(self.view_settings_card());
         } else if let Some(bubble) = self.current_bubble() {
-            let speech = container(
-                text(bubble)
+            let words = |said: String, alpha: f32| {
+                text(said)
                     .size(13.0)
-                    .class(cosmic::theme::Text::Color(Color::from_rgba(0.95, 0.97, 1.0, 0.96))),
-            )
-            .padding(Padding::from([7, 14]))
+                    .line_height(cosmic::iced::widget::text::LineHeight::Absolute(ANSWER_LINE_H.into()))
+                    .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+                    .class(cosmic::theme::Text::Color(Color::from_rgba(0.95, 0.97, 1.0, alpha)))
+            };
+            let note = self.engine_note.clone().map(|note| words(note, 0.72));
+            let speech = container(cosmic::widget::scrollable(
+                container(column![words(bubble, 0.96)].push_maybe(note).spacing(ANSWER_LINE_H))
+                    .padding(Padding::from([ANSWER_PAD * 0.5, 14.0])),
+            ))
+            .max_width(BUBBLE_MAX_W)
+            .max_height(ANSWER_MAX_H)
             .style(|_| container::Style {
                 background: Some(Background::Color(Color::from_rgba(0.05, 0.06, 0.09, 0.90))),
                 border: Border {
@@ -1612,6 +1659,9 @@ impl DiveApp {
         ]
         .spacing(6)
         .align_y(Alignment::Center);
+
+        // The chosen engine may not be the one that answers.
+        let engine_note = self.config.engine.answering().1.map(|why| text(why).size(11.5).class(cosmic::theme::Text::Color(muted)));
 
         // Mode row
         let mode_row = row![
@@ -1767,23 +1817,6 @@ impl DiveApp {
             }
         }
 
-        // MCP isolation toggle
-        let mcp_row = row![
-            section_label("MCPs"),
-            chip(
-                "Fast: lume-dive only",
-                self.config.strict_mcp,
-                Msg::ToggleStrictMcp,
-            ),
-            chip(
-                "All MCPs",
-                !self.config.strict_mcp,
-                Msg::ToggleStrictMcp,
-            ),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
-
         // Spoken App Aliases ("graphee, grafi" -> "asterly-graphee")
         let mut aliases_col = column![
             text("App pronunciation aliases (how you speak -> command)")
@@ -1859,7 +1892,7 @@ impl DiveApp {
 
         let mut content = column![
             prompt_bar,
-            engine_row,
+            column![engine_row].push_maybe(engine_note).spacing(4),
             mode_row,
             fast_row,
             deep_row,
@@ -1869,7 +1902,6 @@ impl DiveApp {
             pictures_row,
             tts_voice_row,
             tts_model_row,
-            mcp_row,
         ]
         .spacing(9);
         if self.outputs.iter().filter(|o| !o.name.starts_with("Virtual")).count() > 1 {
@@ -1999,5 +2031,36 @@ fn glass_input_style() -> cosmic::theme::TextInput {
         focused: make(Color::from_rgba(0.32, 0.72, 1.0, 0.78), 0.11),
         error: make(Color::from_rgba(0.96, 0.32, 0.36, 0.85), 0.08),
         disabled: make(Color::from_rgba(1.0, 1.0, 1.0, 0.08), 0.03),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_gets_the_room_and_the_time_it_needs() {
+        assert_eq!(answer_height("ok"), ANSWER_LINE_H + ANSWER_PAD);
+        assert_eq!(answer_height("a\n\nb"), 3.0 * ANSWER_LINE_H + ANSWER_PAD);
+        assert_eq!(answer_height(&"palavra ".repeat(400)), ANSWER_MAX_H);
+        let note = lume_dive_core::config::GEMINI_OFF;
+        for said in ["ok".to_string(), format!("ok\n\n{note}"), "palavra ".repeat(400)] {
+            let height = panel::size(false, answer_height(&said)).height;
+            assert!(height >= panel::TOP + PILL_H + 8.0 + answer_height(&said), "{said}");
+        }
+        assert_eq!(panel::size(false, 0.0), panel::size(false, answer_height("ok")), "a short one needs no resize");
+        assert!(bubble_ttl("ok") < Duration::from_secs(10) && bubble_ttl(&"x".repeat(1000)) > Duration::from_secs(60));
+    }
+
+    #[test]
+    fn the_answer_shows_whole_with_the_notice_apart() {
+        let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+        let event = |event| Msg::Daemon(DaemonSignal::Event(event));
+        let step = lume_dive_core::protocol::StepEntry { kind: "engine".into(), detail: "why".into() };
+        let _ = hud.update(event(DaemonEvent::StepLog { step }));
+        let answer = format!("Primeira linha.\n{}\nÚltima linha.", "palavra ".repeat(60));
+        let _ = hud.update(event(DaemonEvent::TurnFinished { ok: true, summary: answer.clone() }));
+        assert_eq!(hud.current_bubble().as_deref(), Some(answer.as_str()), "nothing is cut");
+        assert_eq!(hud.engine_note.as_deref(), Some("why"));
     }
 }

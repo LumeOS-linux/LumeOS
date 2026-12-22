@@ -222,6 +222,7 @@ pub async fn capture_screen(
             .args(&args)
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -271,6 +272,7 @@ pub async fn capture_screen(
             .args(&png_args)
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .output(),
     )
     .await
