@@ -78,7 +78,7 @@ pub(crate) fn read(v: &Value) -> Result<Diagram, String> {
             Value::Null => return Ok(String::new()),
             v => word(v).or_else(|| (v == "").then(String::new)).ok_or(format!("the text of {what} is not a text"))?,
         };
-        let text: String = text.replace("\r\n", "\n").chars().filter(|c| *c == '\n' || !c.is_control()).collect();
+        let text: String = text.replace("\r\n", "\n").replace('\t', " ").chars().filter(|c| *c == '\n' || !c.is_control()).collect();
         if text.chars().count() > LONGEST_TEXT {
             return Err(format!("the text of {what} has more than {LONGEST_TEXT} letters"));
         }
