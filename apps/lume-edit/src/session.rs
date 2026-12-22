@@ -46,8 +46,15 @@ static LATEST_SEQ: AtomicU64 = AtomicU64::new(0);
 pub enum Msg {
     /// Fired when a one-shot 3 s delay finishes.
     Flush(u64),
-    /// A session was written, or why not.
-    Written(Result<(), io::ErrorKind>),
+    /// What became of the session of this number.
+    Written(u64, Result<Outcome, io::ErrorKind>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Outcome {
+    Written,
+    /// A newer one was taken meanwhile: this one says nothing of the disk.
+    Skipped,
 }
 
 pub struct Restored {
@@ -69,7 +76,9 @@ pub struct State {
     taken: Vec<(String, Option<usize>)>,
     /// What taking the texts held the window up for.
     took: Duration,
-    /// Why the last one was not written.
+    /// The newest of which it is known what became of it.
+    heard: u64,
+    /// Why that one was not written.
     pub failed: Option<io::ErrorKind>,
 }
 
@@ -100,9 +109,12 @@ impl State {
         match msg {
             Msg::Flush(generation) if generation == self.debounce_gen => self.save_async(docs, active, zoom),
             Msg::Flush(_) => Task::none(),
-            Msg::Written(done) => {
+            Msg::Written(seq, done) => {
                 self.writing = self.writing.saturating_sub(1);
-                self.failed = done.err();
+                if done != Ok(Outcome::Skipped) && seq > self.heard {
+                    self.heard = seq;
+                    self.failed = done.err();
+                }
                 // Typed in while it was being written. Tried again after an
                 // error only once more is typed.
                 if self.failed.is_none() && self.taken != unsaved(docs) { self.schedule_draft() } else { Task::none() }
@@ -127,7 +139,7 @@ impl State {
         cosmic::task::future(async move {
             let done = tokio::task::spawn_blocking(move || write_blocking(snapshot, seq)).await;
             let done = done.unwrap_or_else(|e| Err(io::Error::other(e)));
-            crate::Message::Session(Msg::Written(done.map_err(|e| e.kind())))
+            crate::Message::Session(Msg::Written(seq, done.map_err(|e| e.kind())))
         })
     }
 
@@ -443,16 +455,16 @@ fn restore_cursor(doc: &mut Doc, pos: CursorPos) {
     doc.pending_cursor = Some(target);
 }
 
-fn write_blocking(snapshot: Snapshot, seq: u64) -> io::Result<()> {
+fn write_blocking(snapshot: Snapshot, seq: u64) -> io::Result<Outcome> {
     let Some(dir) = state_dir() else {
         log::warn!("no XDG state directory available; session not saved");
         return Err(io::ErrorKind::NotFound.into());
     };
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if seq < LATEST_SEQ.load(Ordering::Acquire) {
-        return Ok(());
+        return Ok(Outcome::Skipped);
     }
-    write_to_dir(&dir, snapshot)
+    write_to_dir(&dir, snapshot).map(|()| Outcome::Written)
 }
 
 /// All that can be written is; the first error is told.
@@ -560,11 +572,21 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     // Nobody else's to read: a draft may be of a file that is not either.
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    // A link leads to a folder that is somebody's own, and is as they want it.
+    if std::fs::symlink_metadata(dir).is_ok_and(|dir| dir.is_dir()) {
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    // A file made here and now: never one that a crash left, nor through a link.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (tmp, mut file) = loop {
+        let tmp = dir.join(format!(".{name}.{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            file => break (tmp, file?),
+        }
+    };
     let result = (|| {
-        let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         std::fs::rename(&tmp, path)
@@ -603,7 +625,11 @@ mod tests {
             drop(editor);
             doc.refresh();
         };
-        let written = |state: &mut State, docs: &[Doc], done| drop(state.update(Msg::Written(done), docs, 0, 0));
+        let mut seq = 0;
+        let mut written = |state: &mut State, docs: &[Doc], done| {
+            seq += 1;
+            drop(state.update(Msg::Written(seq, done), docs, 0, 0));
+        };
         // All keys of one wait are in one draft: none starts it over.
         key(&mut docs[0]);
         let _ = state.schedule_draft();
@@ -619,10 +645,10 @@ mod tests {
         let _ = state.schedule_draft();
         assert_eq!((state.timer, state.writing), (false, 1));
         // What was typed then, in any tab, is in the next one.
-        written(&mut state, &docs, Ok(()));
+        written(&mut state, &docs, Ok(Outcome::Written));
         assert_eq!((state.timer, state.writing), (true, 0));
         let _ = state.update(Msg::Flush(state.debounce_gen), &docs, 0, 0);
-        written(&mut state, &docs, Ok(()));
+        written(&mut state, &docs, Ok(Outcome::Written));
         assert!(!state.draft_waits(), "nothing typed, nothing to wait for");
         // Not written: it says so, and is tried again with the next key.
         key(&mut docs[0]);
@@ -632,6 +658,54 @@ mod tests {
         assert_eq!((state.draft_waits(), state.failed), (false, Some(io::ErrorKind::StorageFull)));
         let _ = state.schedule_draft();
         assert!(state.draft_waits());
+    }
+
+    #[test]
+    fn an_older_session_that_comes_late_says_nothing_of_the_newer_one() {
+        let full = Some(io::ErrorKind::StorageFull);
+        let mut state = State { writing: 3, ..State::default() };
+        let mut hear = |state: &mut State, seq, done| drop(state.update(Msg::Written(seq, done), &[], 0, 0));
+        // The newer one failed. The older finds that it is not the newest.
+        let newest = LATEST_SEQ.fetch_add(2, Ordering::AcqRel) + 2;
+        let skipped = write_blocking(Snapshot::capture(&[], 0, 0), newest - 1).unwrap();
+        assert_eq!(skipped, Outcome::Skipped);
+        hear(&mut state, newest, Err(io::ErrorKind::StorageFull));
+        hear(&mut state, newest - 1, Ok(skipped));
+        assert_eq!((state.failed, state.writing), (full, 1));
+        // Nor if it was written, or failed, and is only heard of late.
+        hear(&mut state, newest - 1, Ok(Outcome::Written));
+        assert_eq!((state.failed, state.draft_waits()), (full, false));
+        hear(&mut state, newest + 1, Ok(Outcome::Written));
+        hear(&mut state, newest, Err(io::ErrorKind::StorageFull));
+        assert_eq!(state.failed, None);
+    }
+
+    #[test]
+    fn a_draft_goes_through_a_linked_folder_and_past_what_a_crash_left() {
+        let root = std::env::temp_dir().join(format!("lume-edit-linked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let theirs = root.join("theirs");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&theirs, &link).unwrap();
+        let victim = root.join("victim");
+        std::fs::write(&victim, "whole").unwrap();
+        // Of this very process number, by an older version and by this one: a
+        // file others may read, and links to another.
+        let pid = std::process::id();
+        std::fs::write(theirs.join(format!(".a.txt.{pid}.tmp")), "left").unwrap();
+        for n in 0..200 {
+            std::os::unix::fs::symlink(&victim, theirs.join(format!(".a.txt.{pid}.{n}.tmp"))).unwrap();
+        }
+        write_atomic(&link.join("a.txt"), b"draft").unwrap();
+        let draft = theirs.join("a.txt");
+        assert_eq!(std::fs::read(&draft).unwrap(), b"draft");
+        assert!(!std::fs::symlink_metadata(&draft).unwrap().is_symlink());
+        assert_eq!((mode(&draft), mode(&theirs)), (0o600, 0o755));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"whole");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
