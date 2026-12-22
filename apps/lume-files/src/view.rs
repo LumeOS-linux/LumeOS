@@ -1249,7 +1249,7 @@ fn tahoe_top_fade<'a>(fade_h: f32, hold: f32) -> Element<'a, Message> {
 
 /// Above the first row of the scrolled content, `rows`' own pads aside: the
 /// toolbar and, in the list, its header.
-fn rows_inset(view: View, top_inset: f32) -> f32 {
+pub fn rows_inset(view: View, top_inset: f32) -> f32 {
     match view {
         View::List => top_inset + HEADER_ROW_H,
         View::Grid => top_inset,
