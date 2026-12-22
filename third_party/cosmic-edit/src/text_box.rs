@@ -86,6 +86,8 @@ pub struct Look {
     pub number_size: f32,
     /// Behind the current line, from edge to edge.
     pub line: Color,
+    /// The current match's text, if not the syntax's own colours.
+    pub current_match: Option<Color>,
     /// The scrollbar, shown while the pointer is over the text.
     pub scrollbar: Color,
     /// Room between the text and the right edge, besides the scrollbar's.
@@ -106,6 +108,98 @@ const FADE: f32 = 14.0;
 /// A match's corners, and how much shorter than its line it is.
 const MATCH_RADIUS: f32 = 3.0;
 const MATCH_INSET: f32 = 2.5;
+
+/// The scrollbar of a [`Look`], where it is drawn and so where it is held.
+#[derive(Clone, Copy, Debug)]
+struct Bar {
+    /// Relative to the text box.
+    bounds: Rectangle,
+    /// What it travels, and the lines that scrolls by.
+    travel: f32,
+    lines: usize,
+}
+
+impl Bar {
+    /// For the text box of `size` that shows `shown` lines out of `lines`,
+    /// from the one at `first` on.
+    fn new(size: Size, first: usize, shown: usize, lines: usize) -> Self {
+        // As tall as what shows of the text, but never too short to be seen;
+        // then its travel is what is left.
+        let room = (size.height - 2.0 * BAR_MARGIN).max(0.0);
+        let height = (shown as f32 / lines.max(1) as f32 * room).clamp(BAR_MIN.min(room), room);
+        let hidden = lines.saturating_sub(shown);
+        let travel = room - height;
+        let y = BAR_MARGIN + (first as f32 / hidden.max(1) as f32).min(1.0) * travel;
+        Self {
+            bounds: Rectangle::new(
+                Point::new(size.width - BAR_MARGIN - BAR_W, y),
+                Size::new(BAR_W, height),
+            ),
+            travel,
+            lines: hidden,
+        }
+    }
+
+    /// Whether `p` is over the column it is in.
+    fn beside(&self, p: Point) -> bool {
+        p.x >= self.bounds.x - BAR_MARGIN
+    }
+
+    /// The first line with it moved by `by`, from the one at `line`.
+    fn dragged(&self, line: usize, by: f32) -> usize {
+        // Negative ones are 0.
+        (line as f32 + by / self.travel.max(1.0) * self.lines as f32).round() as usize
+    }
+
+    /// The first line with it centred at `y`.
+    fn jumped(&self, y: f32) -> usize {
+        self.dragged(0, y - self.bounds.height / 2.0 - BAR_MARGIN).min(self.lines)
+    }
+}
+
+/// The current match's line once more, in the colour its text is drawn in.
+#[derive(Default)]
+struct MatchLine {
+    from: Option<(BufferLine, Metrics, (Option<f32>, Option<f32>), cosmic_text::Color)>,
+    buffer: Option<Arc<Buffer>>,
+}
+
+impl MatchLine {
+    /// Shaped only when it is not what it was.
+    fn sync(
+        &mut self,
+        font_system: &mut FontSystem,
+        whole: &Buffer,
+        line: usize,
+        color: cosmic_text::Color,
+    ) -> Option<&Arc<Buffer>> {
+        let line = whole.lines.get(line)?;
+        let size = (whole.size().0, None);
+        let same = self.from.as_ref().is_some_and(|(from, metrics, at, was)| {
+            from.text() == line.text()
+                && from.attrs_list() == line.attrs_list()
+                && (*metrics, *at, *was) == (whole.metrics(), size, color)
+        });
+        if !same {
+            let mut attrs = AttrsList::new(&line.attrs_list().defaults().color(color));
+            for (range, span) in line.attrs_list().spans_iter() {
+                attrs.add_span(range.clone(), &span.as_attrs().color(color));
+            }
+            let copy = BufferLine::new(line.text(), line.ending(), attrs, Shaping::Advanced);
+            let mut buffer = Buffer::new_empty(whole.metrics());
+            buffer.set_wrap(whole.wrap());
+            buffer.set_tab_width(whole.tab_width());
+            buffer.set_size(size.0, size.1);
+            buffer.lines = vec![copy];
+            buffer.shape_until_scroll(font_system, false);
+            let attrs = line.attrs_list().clone();
+            let from = BufferLine::new(line.text(), line.ending(), attrs, Shaping::Advanced);
+            self.from = Some((from, whole.metrics(), size, color));
+            self.buffer = Some(Arc::new(buffer));
+        }
+        self.buffer.as_ref()
+    }
+}
 
 pub struct TextBox<'a, Message> {
     editor: &'a Mutex<ViEditor<'static, 'static>>,
@@ -458,6 +552,8 @@ struct CustomRenderer<'a> {
     renderer: &'a mut Renderer,
     pos: Point,
     caret: Option<Caret>,
+    /// The left edge of what shows of the text.
+    left: f32,
     /// A selection not to draw: the current match's, which has a plate.
     hidden: Option<cosmic_text::Color>,
 }
@@ -469,6 +565,38 @@ struct Caret {
     color: Color,
     width: f32,
     inset: f32,
+    shown: bool,
+}
+
+/// Where a match's plate goes, that is at `x` and `w` wide in `run`.
+fn match_plate(
+    pos: Point,
+    run: &cosmic_text::LayoutRun,
+    x: f32,
+    w: f32,
+    scale_factor: f32,
+) -> Rectangle {
+    let inset = (MATCH_INSET * scale_factor).round();
+    Rectangle::new(
+        pos + Vector::new(x, run.line_top.round() + inset),
+        Size::new(w.max(1.0), run.line_height - 2.0 * inset),
+    )
+}
+
+fn fill_plate(
+    renderer: &mut Renderer,
+    bounds: Rectangle,
+    scale_factor: f32,
+    color: cosmic_text::Color,
+) {
+    renderer.fill_quad(
+        Quad {
+            bounds,
+            border: Border { radius: (MATCH_RADIUS * scale_factor).into(), ..Default::default() },
+            ..Default::default()
+        },
+        Color::from_rgba8(color.r(), color.g(), color.b(), f32::from(color.a()) / 255.0),
+    );
 }
 
 impl<'a> cosmic_text::Renderer for CustomRenderer<'a> {
@@ -477,11 +605,18 @@ impl<'a> cosmic_text::Renderer for CustomRenderer<'a> {
             return;
         }
         if let Some(caret) = self.caret.as_ref().filter(|c| w == 1 && color == c.theme) {
-            let at = self.pos + Vector::new(x as f32 - (caret.width / 2.0).floor(), y as f32);
+            if !caret.shown {
+                return;
+            }
+            let mut at = self.pos + Vector::new(x as f32 - (caret.width / 2.0).floor(), y as f32);
+            // Whole in the first column too.
+            if at.x + caret.width > self.left {
+                at.x = at.x.max(self.left);
+            }
             self.renderer.fill_quad(
                 Quad {
                     bounds: Rectangle::new(
-                        Point::new(at.x.max(0.0), at.y + caret.inset),
+                        Point::new(at.x, at.y + caret.inset),
                         Size::new(caret.width, h as f32 - 2.0 * caret.inset),
                     ),
                     border: Border {
@@ -582,7 +717,13 @@ where
             return mouse::Interaction::Grabbing;
         }
 
-        if let Some(scrollbar_v_rect) = state.scrollbar_v_rect.get()
+        if let Some(bar) = state.bar.get()
+            && cursor_position.position_in(layout.bounds()).is_some_and(|p| bar.beside(p))
+        {
+            return mouse::Interaction::Grab;
+        }
+        if let Some(scrollbar_v_rect) =
+            state.scrollbar_v_rect.get().filter(|_| self.look.is_none())
             && let Some(p) = cursor_position.position_in(layout.bounds())
         {
             let x = p.x - self.padding.left;
@@ -823,8 +964,13 @@ where
                         ),
                     );
                     state.scrollbar_v_rect.set(Some(rect));
+                    state.bar.set(self.look.map(|_| {
+                        let shown = end_line + 1 - start_line;
+                        Bar::new(layout.bounds().size(), start_line, shown, lines)
+                    }));
                 } else {
                     state.scrollbar_v_rect.set(None);
+                    state.bar.set(None);
                 }
 
                 let (buffer_w_opt, buffer_h_opt) = buffer.size();
@@ -988,20 +1134,20 @@ where
                 let clip_bounds = Rectangle::new(Point::new(editor_offset_x as f32, 0.0), size);
                 renderer.with_layer(clip_bounds, |renderer| {
                     // Create custom renderer for rectangles
+                    let current = self.find_matches.and_then(|(_, current, ..)| current);
+                    let at_match = current.is_some() && current == editor.selection_bounds();
                     let caret = self.look.map(|look| Caret {
                         theme: editor.cursor_color(),
                         color: look.caret,
                         width: (look.caret_width * scale_factor).round().max(1.0),
                         inset: (MATCH_INSET * scale_factor).round(),
+                        // One caret at a time: another field may have it, and
+                        // what is selected has none.
+                        shown: state.is_focused && !at_match,
                     });
-                    let hidden = self
-                        .find_matches
-                        .is_some_and(|(_, current, ..)| {
-                            current.is_some() && current == editor.selection_bounds()
-                        })
-                        .then(|| editor.selection_color())
-                        .filter(|_| self.look.is_some());
-                    let mut custom_renderer = CustomRenderer { renderer, pos, caret, hidden };
+                    let hidden = (at_match && self.look.is_some()).then(|| editor.selection_color());
+                    let left = clip_bounds.x;
+                    let mut custom_renderer = CustomRenderer { renderer, pos, left, caret, hidden };
 
                     // Draw line highlight
                     if self.highlight_current_line && self.look.is_none() {
@@ -1039,10 +1185,13 @@ where
                     if let Some((matches, current, other_color, current_color)) = self.find_matches {
                         editor.with_buffer(|buffer| {
                             for run in buffer.layout_runs() {
-                                for &(start, end) in matches {
-                                    if run.line_i < start.line || run.line_i > end.line {
-                                        continue;
-                                    }
+                                // They are in the order of the text.
+                                let first =
+                                    matches.partition_point(|(_, end)| end.line < run.line_i);
+                                for &(start, end) in matches[first..]
+                                    .iter()
+                                    .take_while(|(start, _)| start.line <= run.line_i)
+                                {
                                     let color = if current == Some((start, end)) {
                                         current_color
                                     } else {
@@ -1050,32 +1199,11 @@ where
                                     };
                                     for (x, w) in run.highlight(start, end) {
                                         if self.look.is_some() {
-                                            let inset = (MATCH_INSET * scale_factor).round();
-                                            custom_renderer.renderer.fill_quad(
-                                                Quad {
-                                                    bounds: Rectangle::new(
-                                                        pos + Vector::new(
-                                                            x,
-                                                            run.line_top.round() + inset,
-                                                        ),
-                                                        Size::new(
-                                                            w.max(1.0),
-                                                            run.line_height - 2.0 * inset,
-                                                        ),
-                                                    ),
-                                                    border: Border {
-                                                        radius: (MATCH_RADIUS * scale_factor)
-                                                            .into(),
-                                                        ..Default::default()
-                                                    },
-                                                    ..Default::default()
-                                                },
-                                                Color::from_rgba8(
-                                                    color.r(),
-                                                    color.g(),
-                                                    color.b(),
-                                                    f32::from(color.a()) / 255.0,
-                                                ),
+                                            fill_plate(
+                                                custom_renderer.renderer,
+                                                match_plate(pos, &run, x, w, scale_factor),
+                                                scale_factor,
+                                                color,
                                             );
                                             continue;
                                         }
@@ -1109,7 +1237,49 @@ where
                             log::error!("cosmic-text buffer not an Arc");
                         }
                     }
-                })
+                });
+
+                // The current match once more, over the text in the syntax's
+                // colours: its plate, opaque, and the text in its own.
+                if let Some(look) = self.look
+                    && let Some(color) = look.current_match
+                    && let Some((_, Some((start, end)), _, plate)) = self.find_matches
+                {
+                    editor.with_buffer(|buffer| {
+                        let mut runs =
+                            buffer.layout_runs().filter(|run| run.line_i == start.line).peekable();
+                        if runs.peek().is_none() {
+                            return;
+                        }
+                        let mut line = state.match_line.lock().unwrap();
+                        let Some(own) =
+                            line.sync(font_system.raw(), buffer, start.line, text_color(color))
+                        else {
+                            return;
+                        };
+                        for run in runs {
+                            let first = |run: &cosmic_text::LayoutRun| run.glyphs.first().map(|g| g.start);
+                            let Some(same) = own.layout_runs().find(|r| first(r) == first(&run)) else {
+                                continue;
+                            };
+                            for (x, w) in run.highlight(start, end) {
+                                let bounds = match_plate(pos, &run, x, w, scale_factor);
+                                let Some(clip) = bounds.intersection(&clip_bounds) else {
+                                    continue;
+                                };
+                                renderer.with_layer(clip, |renderer| {
+                                    fill_plate(renderer, bounds, scale_factor, plate);
+                                    renderer.fill_raw(Raw {
+                                        buffer: Arc::downgrade(own),
+                                        position: pos + Vector::new(0.0, run.line_top - same.line_top),
+                                        color,
+                                        clip_bounds: clip,
+                                    });
+                                });
+                            }
+                        }
+                    });
+                }
             })
         });
 
@@ -1140,22 +1310,10 @@ where
                     );
                 }
                 let dragged = matches!(&state.dragging, Some(Dragging::ScrollbarV { .. }));
-                if let Some(rect) = state.scrollbar_v_rect.get().filter(|_| state.hovered || dragged) {
-                    // As tall as what shows of the text, but never too short
-                    // to be seen; then its travel is what is left.
-                    let room = bounds.height - 2.0 * BAR_MARGIN;
-                    let height = rect.height.clamp(BAR_MIN.min(room), room);
-                    let travel = (scaled_h - rect.height).max(f32::EPSILON);
-                    let y = (rect.y / travel).clamp(0.0, 1.0) * (room - height);
+                if let Some(bar) = state.bar.get().filter(|_| state.hovered || dragged) {
                     renderer.fill_quad(
                         Quad {
-                            bounds: Rectangle::new(
-                                Point::new(
-                                    bounds.x + bounds.width - BAR_MARGIN - BAR_W,
-                                    bounds.y + BAR_MARGIN + y,
-                                ),
-                                Size::new(BAR_W, height),
-                            ),
+                            bounds: bar.bounds + Vector::new(bounds.x, bounds.y),
                             border: Border {
                                 radius: (BAR_W / 2.0).into(),
                                 ..Default::default()
@@ -1601,6 +1759,21 @@ where
                         if matches!(state.dragging, Some(Dragging::ScrollbarH { .. })) {
                             // The horizontal scrollbar is on top of the buffer,
                             // so we need to ignore clicks when it is being dragged
+                        } else if let Some(bar) = state.bar.get().filter(|bar| bar.beside(p)) {
+                            editor.with_buffer_mut(|buffer| {
+                                let mut scroll = buffer.scroll();
+                                // Held where it is, or brought under the pointer.
+                                let bounds = bar.bounds;
+                                if p.y < bounds.y || p.y >= bounds.y + bounds.height {
+                                    scroll.line = bar.jumped(p.y);
+                                    scroll.vertical = 0.0;
+                                    buffer.set_scroll(scroll);
+                                }
+                                state.dragging = Some(Dragging::ScrollbarV {
+                                    start_y: y,
+                                    start_scroll: scroll,
+                                });
+                            });
                         } else if x >= 0.0
                             && x < buffer_size.0.unwrap_or(0.0)
                             && y >= 0.0
@@ -1747,6 +1920,14 @@ where
                             } => {
                                 editor.with_buffer_mut(|buffer| {
                                     let mut scroll = buffer.scroll();
+                                    if let Some(bar) = state.bar.get() {
+                                        let by = (y - start_y) / scale_factor;
+                                        let last = buffer.lines.len().saturating_sub(1);
+                                        scroll.line = bar.dragged(start_scroll.line, by).min(last);
+                                        scroll.vertical = 0.0;
+                                        buffer.set_scroll(scroll);
+                                        return;
+                                    }
                                     //TODO: if buffer size is undefined, what should this do?
                                     let scroll_offset = (((y - start_y)
                                         / buffer.size().1.unwrap_or(1.0))
@@ -1864,6 +2045,9 @@ pub struct State {
     emit_focus: bool,
     scale_factor: Cell<f32>,
     scrollbar_v_rect: Cell<Option<Rectangle<f32>>>,
+    /// The scrollbar instead, with a [`Look`].
+    bar: Cell<Option<Bar>>,
+    match_line: Mutex<MatchLine>,
     scrollbar_h_rect: Cell<Option<Rectangle<f32>>>,
     gutter: Mutex<GutterState>,
     shift_anchor: Mutex<Option<Cursor>>,
@@ -1888,6 +2072,8 @@ impl State {
             emit_focus: false,
             scale_factor: Cell::new(1.0),
             scrollbar_v_rect: Cell::new(None),
+            bar: Cell::new(None),
+            match_line: Mutex::default(),
             scrollbar_h_rect: Cell::new(None),
             gutter: Mutex::new(GutterState::new()),
             shift_anchor: Mutex::new(None),
@@ -1938,6 +2124,29 @@ mod tests {
     }
 
     #[test]
+    fn the_scrollbar_goes_from_end_to_end_and_the_text_with_it() {
+        let size = Size::new(900.0, 600.0);
+        for (lines, shown) in [(50_000usize, 25usize), (40, 25), (26, 25)] {
+            let bar = |line: usize| Bar::new(size, line, shown, lines);
+            let (top, end) = (bar(0), bar(lines - shown));
+            assert_eq!(top.bounds.y, BAR_MARGIN);
+            assert!((end.bounds.y + end.bounds.height - (size.height - BAR_MARGIN)).abs() < 0.1);
+            assert!(top.bounds.height >= BAR_MIN);
+            // Held at the top and taken to the end, and back; past either.
+            assert_eq!(top.dragged(0, top.travel), lines - shown);
+            assert_eq!(end.dragged(lines - shown, -top.travel), 0);
+            assert_eq!(end.dragged(lines - shown, -5000.0), 0);
+            // A press beside it brings it there.
+            let y = size.height * 0.5;
+            let there = bar(top.jumped(y)).bounds;
+            let line = top.travel / top.lines as f32;
+            assert!((there.y + there.height / 2.0 - y).abs() <= line.max(1.0), "{lines}");
+            assert!(top.jumped(size.height) <= lines - shown);
+            assert!(top.beside(Point::new(899.0, 0.0)) && !top.beside(Point::new(880.0, 0.0)));
+        }
+    }
+
+    #[test]
     fn gutter_reuses_buffer_when_unchanged_and_rotates_on_scroll() {
         let mut font_system = FontSystem::new();
         let mut gutter = GutterState::new();
@@ -1945,25 +2154,25 @@ mod tests {
 
         let initial: Vec<Option<usize>> = (1..=30).map(Some).collect();
         set_rows(&mut gutter, &initial);
-        assert_eq!(gutter.sync(&mut font_system, metrics, 48, 2, 0.0), 30);
+        assert_eq!(gutter.sync(&mut font_system, metrics, 48, 2, 0.0, None), 30);
         assert_eq!(buffer_texts(&gutter)[0], " 1");
         assert_eq!(buffer_texts(&gutter)[29], "30");
 
         // Same visible rows (e.g., cursor edit without scrolling): zero updates.
         set_rows(&mut gutter, &initial);
-        assert_eq!(gutter.sync(&mut font_system, metrics, 48, 2, 0.0), 0);
+        assert_eq!(gutter.sync(&mut font_system, metrics, 48, 2, 0.0, None), 0);
 
         // Scroll down 4 lines: only the 4 newly entering bottom lines update.
         let down: Vec<Option<usize>> = (5..=34).map(Some).collect();
         set_rows(&mut gutter, &down);
-        assert_eq!(gutter.sync(&mut font_system, metrics, 48, 2, 0.0), 4);
+        assert_eq!(gutter.sync(&mut font_system, metrics, 48, 2, 0.0, None), 4);
         assert_eq!(buffer_texts(&gutter)[0], " 5");
         assert_eq!(buffer_texts(&gutter)[29], "34");
 
         // Scroll up 3 lines: only the 3 newly entering top lines update.
         let up: Vec<Option<usize>> = (2..=31).map(Some).collect();
         set_rows(&mut gutter, &up);
-        assert_eq!(gutter.sync(&mut font_system, metrics, 48, 2, -6.0), 3);
+        assert_eq!(gutter.sync(&mut font_system, metrics, 48, 2, -6.0, None), 3);
         assert_eq!(buffer_texts(&gutter)[0], " 2");
         assert_eq!(buffer_texts(&gutter)[29], "31");
         assert_eq!(gutter.first_line_top, -6.0);
@@ -1976,8 +2185,16 @@ mod tests {
         let metrics = Metrics::new(21.0, 30.0);
 
         set_rows(&mut gutter, &[Some(9), None, None, Some(10), None]);
-        assert_eq!(gutter.sync(&mut font_system, metrics, 48, 2, 0.0), 2);
+        assert_eq!(gutter.sync(&mut font_system, metrics, 48, 2, 0.0, None), 2);
         assert_eq!(buffer_texts(&gutter), vec![" 9", "", "", "10", ""]);
+
+        // The current line's number has a colour of its own: going from one
+        // line to the next changes two.
+        let current = |n| Some((n, cosmic_text::Color::rgb(1, 2, 3)));
+        for (n, changed) in [(9, 1), (9, 0), (10, 2)] {
+            set_rows(&mut gutter, &[Some(9), None, None, Some(10), None]);
+            assert_eq!(gutter.sync(&mut font_system, metrics, 48, 2, 0.0, current(n)), changed);
+        }
         assert!(
             gutter
                 .buffer
@@ -1991,7 +2208,7 @@ mod tests {
         // Growing from 2 digits to 3 digits rebuilds all visible labels with
         // the new right-alignment width.
         set_rows(&mut gutter, &[Some(99), Some(100)]);
-        assert_eq!(gutter.sync(&mut font_system, metrics, 64, 3, 0.0), 2);
+        assert_eq!(gutter.sync(&mut font_system, metrics, 64, 3, 0.0, None), 2);
         assert_eq!(buffer_texts(&gutter), vec![" 99", "100"]);
 
         // Disabling line numbers releases the gutter buffer completely.

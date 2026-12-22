@@ -4,7 +4,8 @@ use modit::{Event, Key, Parser, TextObject, WordIter};
 
 use crate::{
     Action, AttrsList, BorrowedWithFontSystem, BufferRef, Change, Color, Cursor, Edit, FontSystem,
-    Motion, Renderer, Selection, SyntaxEditor, SyntaxTheme,
+    LineEnding, Motion, Renderer, Selection, SyntaxEditor, SyntaxTheme,
+    with_new_lines,
 };
 
 pub use modit::{ViMode, ViParser};
@@ -593,6 +594,14 @@ impl<'buffer> Edit<'buffer> for ViEditor<'_, 'buffer> {
         self.editor.auto_indent()
     }
 
+    fn new_line(&self) -> LineEnding {
+        self.editor.new_line()
+    }
+
+    fn set_new_line(&mut self, new_line: LineEnding) {
+        self.editor.set_new_line(new_line);
+    }
+
     fn set_auto_indent(&mut self, auto_indent: bool) {
         self.editor.set_auto_indent(auto_indent);
     }
@@ -756,7 +765,8 @@ impl<'buffer> Edit<'buffer> for ViEditor<'_, 'buffer> {
                                         });
                                         editor.set_cursor(cursor);
                                     }
-                                    editor.insert_at(cursor, data, None);
+                                    let data = with_new_lines(data, editor.new_line());
+                                    editor.insert_at(cursor, &data, None);
                                 }
                                 Selection::Line(_) => {
                                     let mut cursor = editor.cursor();
@@ -773,8 +783,9 @@ impl<'buffer> Edit<'buffer> for ViEditor<'_, 'buffer> {
                                     cursor.index = 0;
 
                                     // Insert text
-                                    editor.insert_at(cursor, "\n", None);
-                                    editor.insert_at(cursor, data, None);
+                                    let new_line = editor.new_line();
+                                    editor.insert_at(cursor, new_line.as_str(), None);
+                                    editor.insert_at(cursor, &with_new_lines(data, new_line), None);
 
                                     //TODO: Hack to allow immediate up/down
                                     editor.shape_as_needed(font_system, false);

@@ -19,7 +19,7 @@ use cosmic::widget;
 use cosmic::Element;
 use cosmic_edit::Config;
 use cosmic_edit::tab::EditorTab;
-use cosmic_text::{Cursor, Edit, Selection};
+use cosmic_text::{Cursor, Edit, Selection, with_new_lines};
 use lume_ui::glass;
 use lume_ui::symbol::{Symbol, sym, symbol};
 use lume_ui::text::{self, Style};
@@ -164,8 +164,8 @@ impl Find {
     }
 
     /// The bar is on its way: frames are wanted.
-    pub fn moving(&self) -> bool {
-        self.slide.running(Instant::now())
+    pub fn moving(&self, now: Instant) -> bool {
+        self.slide.running(now)
     }
 
     /// Recomputes the cached match count when the active buffer changes or
@@ -210,8 +210,13 @@ impl Find {
                 return (widget::text_input::focus(self.goto_id.clone()), false);
             }
             Message::ToggleReplace => {
-                let to = if self.mode == Mode::Replace { Message::OpenFind } else { Message::OpenReplace };
-                return self.update(to, tab, config, text_box_id);
+                if self.mode != Mode::Replace {
+                    return self.update(Message::OpenReplace, tab, config, text_box_id);
+                }
+                // The search goes on as it is.
+                self.set_mode(Mode::Find);
+                self.in_replace = false;
+                return (widget::text_input::focus(self.search_id.clone()), false);
             }
             Message::Close => {
                 if self.close() {
@@ -705,6 +710,7 @@ fn replace_one(tab: &EditorTab, regex: &Regex, replacement: &str, use_regex: boo
             let after = if repl.is_empty() {
                 start_cursor
             } else {
+                let repl = with_new_lines(&repl, editor.new_line());
                 editor.insert_at(start_cursor, &repl, None)
             };
             editor.set_cursor(after);
@@ -758,7 +764,8 @@ fn replace_all(tab: &EditorTab, regex: &Regex, replacement: &str, use_regex: boo
         final_cursor = if repl.is_empty() {
             start_cursor
         } else {
-            editor.insert_at(start_cursor, &repl, None)
+            let repl = with_new_lines(&repl, editor.new_line());
+                editor.insert_at(start_cursor, &repl, None)
         };
     }
     editor.set_cursor(final_cursor);

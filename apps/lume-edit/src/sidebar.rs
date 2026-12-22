@@ -42,6 +42,8 @@ const PROJECT: [&str; 7] =
 #[derive(Clone, Debug)]
 pub enum Message {
     Toggle,
+    /// The project of a document of another one, with the folders down to it.
+    Project { path: PathBuf, root: PathBuf, read: Vec<(PathBuf, Vec<Item>)> },
     /// Folders read, for the root they were asked for.
     Read(PathBuf, Vec<(PathBuf, Vec<Item>)>),
     Recent(Vec<recent::Entry>),
@@ -63,6 +65,10 @@ pub struct Sidebar {
     /// The folder at the top.
     root: Option<PathBuf>,
     title: String,
+    /// The document last followed.
+    following: Option<PathBuf>,
+    /// What was read is to be read again.
+    stale: bool,
     expanded: BTreeSet<PathBuf>,
     read: BTreeMap<PathBuf, Vec<Item>>,
     recent: Vec<recent::Entry>,
@@ -76,6 +82,8 @@ impl Sidebar {
             slide: Slide::at(if open { WIDTH } else { 0.0 }),
             root: None,
             title: String::new(),
+            following: None,
+            stale: true,
             expanded: BTreeSet::new(),
             read: BTreeMap::new(),
             recent: Vec::new(),
@@ -87,8 +95,8 @@ impl Sidebar {
         self.slide.value(now)
     }
 
-    pub fn moving(&self) -> bool {
-        self.slide.running(Instant::now())
+    pub fn moving(&self, now: Instant) -> bool {
+        self.slide.running(now)
     }
 
     pub fn toggle(&mut self, handler: Option<&cosmic_config::Config>) {
@@ -101,37 +109,58 @@ impl Sidebar {
         }
     }
 
+    /// What was read may be old: all of it again, the next [`Self::follow`].
+    pub fn again(&mut self) {
+        self.stale = true;
+    }
+
     /// The current document is `path` now (or was saved, or the sidebar just
-    /// opened): its project, with the folders down to it open.
+    /// opened): its project, with the folders down to it open. Going from one
+    /// tab to another of the same project reads nothing.
     pub fn follow(&mut self, path: Option<&Path>) -> Task<crate::Message> {
         if !self.open {
             return Task::none();
         }
-        let recent = cosmic::task::future(async {
-            let entries = tokio::task::spawn_blocking(recent::load_entries).await.unwrap_or_default();
-            crate::Message::Sidebar(Message::Recent(entries))
+        let stale = std::mem::take(&mut self.stale);
+        self.following = path.map(Path::to_path_buf);
+        let recent = path.is_some_and(|path| self.recent.iter().all(|entry| entry.path != path));
+        let recent = if stale || recent {
+            cosmic::task::future(async {
+                let entries = tokio::task::spawn_blocking(recent::load_entries).await.unwrap_or_default();
+                crate::Message::Sidebar(Message::Recent(entries))
+            })
+        } else {
+            Task::none()
+        };
+        let Some(path) = path else {
+            self.stale = stale;
+            return recent;
+        };
+        let Some(root) = self.root.clone().filter(|root| path.starts_with(root)) else {
+            let path = path.to_path_buf();
+            let project = cosmic::task::future(async move {
+                let project = tokio::task::spawn_blocking(move || {
+                    let root = root_of(&path);
+                    let read = down_to(&path, &root).map(|f| (f.to_path_buf(), items(f))).collect();
+                    Message::Project { path, root, read }
+                });
+                project.await.map_or(crate::Message::Nop, crate::Message::Sidebar)
+            });
+            return Task::batch([project, recent]);
+        };
+        self.expanded.extend(down_to(path, &root).map(Path::to_path_buf));
+        // A file just saved is in a folder read before it was there.
+        let new = path.parent().filter(|folder| {
+            self.read.get(*folder).is_none_or(|items| items.iter().all(|item| item.path != path))
         });
-        if let Some(path) = path {
-            let inside = self.root.as_deref().is_some_and(|root| path.starts_with(root));
-            if !inside {
-                let root = root_of(path);
-                self.title = root
-                    .file_name()
-                    .map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned());
-                self.root = Some(root);
-                self.expanded.clear();
-                self.read.clear();
-            }
-            if let Some(root) = &self.root {
-                let folders = path.ancestors().skip(1).take_while(|p| p.starts_with(root));
-                self.expanded.extend(folders.map(Path::to_path_buf));
-            }
-        }
-        Task::batch([self.load(self.expanded.iter().cloned().collect()), recent])
+        let wanted = self.expanded.iter().filter(|folder| {
+            stale || Some(folder.as_path()) == new || !self.read.contains_key(*folder)
+        });
+        Task::batch([self.load(wanted.cloned().collect()), recent])
     }
 
     fn load(&self, folders: Vec<PathBuf>) -> Task<crate::Message> {
-        let Some(root) = self.root.clone() else { return Task::none() };
+        let Some(root) = self.root.clone().filter(|_| !folders.is_empty()) else { return Task::none() };
         cosmic::task::future(async move {
             let read = tokio::task::spawn_blocking(move || {
                 folders.into_iter().map(|folder| (folder.clone(), items(&folder))).collect()
@@ -146,6 +175,17 @@ impl Sidebar {
     pub fn update(&mut self, message: Message) -> Task<crate::Message> {
         match message {
             Message::Toggle | Message::Open(_) => {}
+            Message::Project { path, root, read } => {
+                // Not if another document came to the front meanwhile.
+                if self.following.as_ref() == Some(&path) {
+                    self.title = root
+                        .file_name()
+                        .map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned());
+                    self.expanded = down_to(&path, &root).map(Path::to_path_buf).collect();
+                    self.root = Some(root);
+                    self.read = read.into_iter().collect();
+                }
+            }
             Message::Read(root, read) => {
                 // Another project's, by the time it was read.
                 if self.root.as_ref() == Some(&root) {
@@ -310,20 +350,40 @@ fn root_of(path: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-/// What is in `folder`: folders first, by name, nothing hidden.
+/// The folders `path` is in, from its own up to `root`.
+fn down_to<'a>(path: &'a Path, root: &'a Path) -> impl Iterator<Item = &'a Path> {
+    path.ancestors().skip(1).take_while(move |folder| folder.starts_with(root))
+}
+
+/// What is in `folder`: folders first, by name, nothing hidden, [`MOST`] of
+/// them. Links that lead nowhere, or back to a folder this one is in, are not.
 fn items(folder: &Path) -> Vec<Item> {
     let Ok(read) = std::fs::read_dir(folder) else { return Vec::new() };
+    let real = std::cell::LazyCell::new(|| std::fs::canonicalize(folder).ok());
     let mut items: Vec<_> = read
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                return None;
+            }
             let path = entry.path();
-            (!name.starts_with('.')).then(|| Item { folder: path.is_dir(), name, path })
+            let mut kind = entry.file_type().ok()?;
+            if kind.is_symlink() {
+                kind = std::fs::metadata(&path).ok()?.file_type();
+                if kind.is_dir() && real.as_ref()?.starts_with(std::fs::canonicalize(&path).ok()?) {
+                    return None;
+                }
+            }
+            Some(((!kind.is_dir(), name.to_lowercase()), Item { folder: kind.is_dir(), name, path }))
         })
         .collect();
-    items.sort_by_cached_key(|item| (!item.folder, item.name.to_lowercase()));
-    items.truncate(MOST);
-    items
+    if items.len() > MOST {
+        items.select_nth_unstable_by(MOST, |a, b| a.0.cmp(&b.0));
+        items.truncate(MOST);
+    }
+    items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    items.into_iter().map(|(_, item)| item).collect()
 }
 
 #[cfg(test)]
@@ -345,18 +405,55 @@ mod tests {
         assert_eq!(names(&proj), ["src", "Cargo.toml", "README.md"]);
         assert_eq!(names(&proj.join("src")), ["Deep", "main.rs"]);
 
+        // What a worker thread reads for a document of another project.
+        let project = |path: PathBuf| {
+            let root = root_of(&path);
+            let read = down_to(&path, &root).map(|f| (f.to_path_buf(), items(f))).collect();
+            Message::Project { path, root, read }
+        };
+        let (main, alone) = (proj.join("src/main.rs"), top.join("alone.txt"));
         let mut s = Sidebar::new(None);
-        let _ = s.follow(Some(&proj.join("src/main.rs")));
-        assert!(s.root.is_none(), "nothing is read while it does not show");
+        let _ = s.follow(Some(&main));
+        assert!(s.following.is_none(), "nothing is read while it does not show");
         s.toggle(None);
-        let _ = s.follow(Some(&proj.join("src/main.rs")));
+        let _ = s.follow(Some(&main));
+        let _ = s.update(project(main.clone()));
         assert_eq!(s.title, "proj");
         assert!(s.expanded.contains(&proj) && s.expanded.contains(&proj.join("src")));
-        let _ = s.follow(Some(&top.join("alone.txt")));
+        assert_eq!(s.read.len(), 2);
+        // A document of another project, but the first one is back by the
+        // time its own was read.
+        let _ = s.follow(Some(&alone));
+        let _ = s.follow(Some(&main));
+        let _ = s.update(project(alone.clone()));
+        assert_eq!(s.title, "proj");
+        let _ = s.follow(Some(&alone));
+        let _ = s.update(project(alone.clone()));
         assert_eq!((s.root.as_deref(), s.expanded.len()), (Some(top.as_path()), 1));
         // Read for a project left meanwhile: not this one's.
-        let _ = s.update(Message::Read(proj.clone(), vec![(proj, Vec::new())]));
-        assert!(s.read.is_empty());
+        let _ = s.update(Message::Read(proj.clone(), vec![(proj.clone(), Vec::new())]));
+        assert!(!s.read.contains_key(&proj));
+
+        // Links: to a folder, back up, and to nothing.
+        #[cfg(unix)]
+        {
+            let link = |to: &Path, at: &str| std::os::unix::fs::symlink(to, proj.join("src/Deep").join(at)).unwrap();
+            std::fs::create_dir(top.join("other")).unwrap();
+            link(&top.join("other"), "away");
+            link(Path::new("."), "loop");
+            link(&proj, "up");
+            link(Path::new("nowhere"), "lost");
+            assert_eq!(names(&proj.join("src/Deep")), ["away"]);
+        }
+        let many = top.join("many");
+        std::fs::create_dir(&many).unwrap();
+        for i in 0..MOST + 50 {
+            std::fs::write(many.join(format!("{i:04}")), "").unwrap();
+        }
+        std::fs::create_dir(many.join("zz")).unwrap();
+        let first = names(&many);
+        assert_eq!((first.len(), first[0].as_str(), first[1].as_str()), (MOST, "zz", "0000"));
+        assert_eq!(first[MOST - 1], format!("{:04}", MOST - 2));
         std::fs::remove_dir_all(top).unwrap();
     }
 }

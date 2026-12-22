@@ -216,6 +216,9 @@ pub struct App {
     focus_pending: bool,
     recent: recent::State,
     sidebar: sidebar::Sidebar,
+    /// Something is on its way, as of the last message: the frame that shows
+    /// it where it stops is asked for by the one before.
+    moving: bool,
     /// The auto-scroll speed and a counter that restarts its timer.
     auto_scroll: Option<(f32, u32)>,
     find: find::Find,
@@ -276,6 +279,11 @@ impl App {
     }
 
     /// After the current tab changed: redraw it, retitle, give it the keyboard.
+    fn note_motion(&mut self) {
+        let now = Instant::now();
+        self.moving = self.tab_motion.running(now) || self.find.moving(now) || self.sidebar.moving(now);
+    }
+
     fn after_switch(&mut self) -> Task<Message> {
         self.context_open = false;
         self.recent.close();
@@ -538,6 +546,7 @@ impl Application for App {
             focus_pending: true,
             recent: recent::State::default(),
             sidebar,
+            moving: false,
             auto_scroll: None,
             find: find::Find::new(),
             close: close::State::default(),
@@ -558,6 +567,7 @@ impl Application for App {
             tasks.push(app.open_path(path));
         }
         tasks.push(app.after_switch());
+        app.tab_motion.snap(app.active, app.docs.len(), Instant::now());
         (app, Task::batch(tasks))
     }
 
@@ -591,6 +601,7 @@ impl Application for App {
             return widget::text_input::focus(self.text_box_id.clone());
         }
         if self.recent.close() || self.find.close() {
+            self.note_motion();
             return widget::text_input::focus(self.text_box_id.clone());
         }
         Task::none()
@@ -599,6 +610,7 @@ impl Application for App {
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
         self.tab_motion.sync(self.active, self.docs.len(), Instant::now());
+        self.note_motion();
         task
     }
 
@@ -708,7 +720,7 @@ impl Application for App {
             );
         }
         // Frames only while something animates.
-        if self.menu_anim.is_some() || self.tab_motion.running(Instant::now()) || self.find.moving() || self.sidebar.moving() {
+        if self.menu_anim.is_some() || self.moving {
             subscriptions.push(iced::window::frames().map(|_| Message::Frame));
         }
         // One frame, only while the current tab waits for its restored cursor.
@@ -812,7 +824,9 @@ impl App {
                 }
                 if saved {
                     let title = if index == self.active { self.update_title() } else { Task::none() };
-                    return Task::batch([record, title, self.save_session()]);
+                    let path = self.doc().path().map(PathBuf::from);
+                    let sidebar = self.sidebar.follow(path.as_deref());
+                    return Task::batch([record, title, sidebar, self.save_session()]);
                 }
             }
             Message::Copy => {
@@ -1005,6 +1019,7 @@ impl App {
             },
             Message::Sidebar(sidebar::Message::Toggle) => {
                 self.sidebar.toggle(self.config_handler.as_ref());
+                self.sidebar.again();
                 let path = self.doc().path().map(PathBuf::from);
                 return self.sidebar.follow(path.as_deref());
             }
