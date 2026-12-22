@@ -159,3 +159,77 @@ fn drag_ghost_pill(title: String, is_dark: bool) -> Element<'static, ()> {
         .height(Length::Fixed(28.0))
         .into()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::clipboard::{Clipboard, DndSource as From, DynIconSurface, IconSurface};
+    use cosmic::iced::advanced::layout::Limits;
+    use cosmic::iced::advanced::widget::Tree;
+    use cosmic::iced::core::renderer::Headless;
+    use cosmic::iced::core::{clipboard, mouse};
+    use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+    use cosmic::iced::{Event, Point};
+
+    /// The icon of the drag that starts.
+    #[derive(Default)]
+    struct Board(Option<IconSurface<Element<'static, ()>>>);
+
+    impl Clipboard for Board {
+        fn read(&self, _: clipboard::Kind) -> Option<String> {
+            None
+        }
+
+        fn write(&mut self, _: clipboard::Kind, _: String) {}
+
+        fn start_dnd(
+            &mut self,
+            _: bool,
+            _: Option<From>,
+            icon: Option<DynIconSurface>,
+            _: Box<dyn AsMimeTypes + Send + 'static>,
+            _: DndAction,
+        ) {
+            self.0 = icon.map(|icon| icon.downcast::<cosmic::Theme, cosmic::Renderer>());
+        }
+    }
+
+    /// A tab dragged has its ghost: the app went down as it was laid out.
+    #[test]
+    fn a_tab_is_dragged_with_its_ghost() {
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+        let (_, pane) = pane_grid::State::new(());
+        let entity = segmented_button::Model::<segmented_button::SingleSelect>::default().insert().id();
+        for title in ["Terminal", "", "gabriel@lumeos: a title that is much longer than the pill is wide"] {
+            let tab = widget::Space::new().width(180.0).height(28.0).into();
+            let tab = drag_source(tab, pane, entity, 1, title.to_string(), None, true);
+            let size = Size::new(400.0, 100.0);
+            let mut ui = UserInterface::build(tab, size, Cache::default(), &mut renderer);
+            let mut board = Board::default();
+            let mut messages = Vec::new();
+            for (x, event) in [
+                (20.0, mouse::Event::CursorMoved { position: Point::new(20.0, 10.0) }),
+                (20.0, mouse::Event::ButtonPressed(mouse::Button::Left)),
+                (40.0, mouse::Event::CursorMoved { position: Point::new(40.0, 10.0) }),
+                (60.0, mouse::Event::CursorMoved { position: Point::new(60.0, 10.0) }),
+            ] {
+                let cursor = mouse::Cursor::Available(Point::new(x, 10.0));
+                let _ = ui.update(&[Event::Mouse(event)], cursor, &mut renderer, &mut board, &mut messages);
+            }
+            // As iced_winit draws it.
+            let mut icon = board.0.expect("a drag");
+            let mut tree = Tree {
+                id: icon.element.as_widget().id(),
+                tag: icon.element.as_widget().tag(),
+                state: icon.state,
+                children: icon.element.as_widget().children(),
+            };
+            icon.element.as_widget_mut().diff(&mut tree);
+            let limits = Limits::new(Size::ZERO, Size::new(800.0, 600.0));
+            let laid = icon.element.as_widget_mut().layout(&mut tree, &renderer, &limits).size();
+            assert!(laid.width > 0.0 && laid.height > 0.0, "{title:?}: {laid:?}");
+        }
+    }
+}
