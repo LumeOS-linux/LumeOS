@@ -2012,6 +2012,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (NOT_IN_FRONT, "a janela não veio para a frente"),
     (NO_SUCH_WINDOW, "o alvo não está mais na tela, ou não foi encontrado"),
     (BROKEN_PLAN, "a resposta do modelo veio quebrada, e nada dela foi feito"),
+    (MISPLACED, "o modelo apontou para fora da tela, e nada foi feito"),
 ];
 const ONLY_LOOKED: &str = "O Dive está no modo que só olha, então não fez nada na tela. Para ele agir, mude para Act no HUD.";
 const ON_SCREEN: &str = "Marquei na tela.";
@@ -2020,6 +2021,8 @@ const NOT_UNDERSTOOD: &str = "o modelo pediu um passo que o Dive não entende";
 const OPEN_OPTIONS: &str = "refused: the Dive opens an app without options, so nothing of the plan ran";
 const OUT_OF_LOOKS: &str = "ran out of looks";
 const BROKEN_PLAN: &str = "the plan could not be read, so nothing of it ran";
+/// Only Gemini is told this one: it points across the picture, and not in pixels.
+const MISPLACED: &str = "a place in the plan was not a pair of numbers from 0 to 1000, so nothing of it ran";
 
 /// What is the user's to press, by the words the refusal has between brackets.
 const ONLY_THE_USER: &str = "refused: this is for the user to press (";
@@ -3251,7 +3254,7 @@ async fn run_claude_skydive_loop(
             }
         };
         if plan.broken {
-            if log.goes_on_after(BROKEN_PLAN, &[], None) {
+            if log.goes_on_after(if plan.misplaced { MISPLACED } else { BROKEN_PLAN }, &[], None) {
                 continue;
             }
             break;
@@ -4572,6 +4575,23 @@ mod tests {
         }
         assert!(line(&asked[2], "2. ", ": UNKNOWN"), "{}", asked[2]);
         assert_eq!(others.each_ref().map(FakeCli::count), [0, 0]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn gemini_hears_that_it_pointed_outside_the_picture() {
+        let plan = |plan: Value| crate::gemini::tests::answer(&plan.to_string());
+        let (shared, fake, _others, dir) = with_gemini("misplaced", vec![
+            plan(json!({ "ops": [{ "type": "click", "x": 1536, "y": 500 }], "continue_loop": false })),
+            crate::gemini::tests::answer("{\"ops\":["),
+            plan(json!({ "say": "Não achei.", "done": false, "continue_loop": false })),
+        ])
+        .await;
+        assert!(!ask(&shared, "clica em Enviar").await.0);
+        let asked = asked_of(&fake);
+        assert!(asked[1].contains(MISPLACED) && !asked[1].contains(BROKEN_PLAN), "{}", asked[1]);
+        assert!(asked[2].contains(BROKEN_PLAN) && !asked[2].contains(MISPLACED), "{}", asked[2]);
+        assert_eq!(in_plain_words(MISPLACED), "o modelo apontou para fora da tela, e nada foi feito");
         let _ = std::fs::remove_dir_all(dir);
     }
 

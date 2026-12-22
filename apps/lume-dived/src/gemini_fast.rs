@@ -76,7 +76,7 @@ impl Planner {
             most_tokens: if model.effort <= Effort::Low { 4_096 } else { 16_384 },
         };
         let (answer, _) = self.engine.ask(&question, config.gemini_month_limit, time).await.map_err(|(fault, _)| fault)?;
-        let plan = parse_fast_vision_plan(&in_pixels(&answer, frame));
+        let plan = read(&answer, frame);
         // What is no plan is not repeated to it as if it had been one: a page may have written it.
         if !plan.broken {
             let mut memory = self.memory.lock().await;
@@ -145,12 +145,19 @@ fn plan_shape() -> Value {
     })
 }
 
+fn read(answer: &str, frame: &CapturedFrame) -> FastVisionPlan {
+    match in_pixels(answer, frame) {
+        Some(plan) => parse_fast_vision_plan(&plan),
+        None => FastVisionPlan::misplaced(),
+    }
+}
+
 /// The same plan with its points in pixels of `frame`, and its marks where they are on the desktop.
 /// What cannot be read is left as it is, for the reader of plans to turn down. A place outside the
-/// picture makes the whole plan one: moved to the edge it would press something nobody asked for, and
-/// as it is it may be on another monitor.
-fn in_pixels(answer: &str, frame: &CapturedFrame) -> String {
-    let Ok(mut plan) = serde_json::from_str::<Value>(answer) else { return answer.into() };
+/// picture gives `None` for the whole plan: moved to the edge it would press something nobody asked for,
+/// and as it is it may be on another monitor.
+fn in_pixels(answer: &str, frame: &CapturedFrame) -> Option<String> {
+    let Ok(mut plan) = serde_json::from_str::<Value>(answer) else { return Some(answer.into()) };
     let (mut outside, mut half) = (false, false);
     let mut scale = |value: &mut Value, size: f64, from: f64| match value.as_f64() {
         Some(at) if (0.0..=ACROSS).contains(&at) => *value = json!(from + at * size / ACROSS),
@@ -177,7 +184,7 @@ fn in_pixels(answer: &str, frame: &CapturedFrame) -> String {
         mark.insert("kind".into(), json!("highlight_box"));
     }
     if outside || half {
-        return String::new();
+        return None;
     }
     // `null` is how it says that it opens nothing, or opens it without arguments.
     if let Some(open) = plan["open"].as_object_mut() {
@@ -190,7 +197,7 @@ fn in_pixels(answer: &str, frame: &CapturedFrame) -> String {
     if let Some(plan) = plan.as_object_mut() {
         plan.retain(|_, value| !value.is_null());
     }
-    plan.to_string()
+    Some(plan.to_string())
 }
 
 const AIM_RULES: &str = "You locate UI elements in screenshots for a desktop assistant. \
@@ -260,7 +267,7 @@ mod tests {
     fn points_become_pixels_and_marks_land_on_the_desktop() {
         let plan = r#"{"ops":[{"type":"click","x":500,"y":250},{"type":"click","element":7}],
             "guide":[{"x":100,"y":0,"width":500,"height":100,"label":"aqui"}],"continue_loop":false}"#;
-        let plan = parse_fast_vision_plan(&in_pixels(plan, &frame()));
+        let plan = read(plan, &frame());
         assert!(!plan.broken);
         assert_eq!(plan.ops[0], json!({ "type": "click", "x": 640.0, "y": 180.0 }));
         assert_eq!(plan.ops[1], json!({ "type": "click", "element": 7 }));
@@ -271,11 +278,11 @@ mod tests {
 
     #[test]
     fn a_place_outside_the_picture_turns_the_plan_down() {
-        let read = |plan: Value| parse_fast_vision_plan(&in_pixels(&plan.to_string(), &frame()));
+        let read = |plan: Value| read(&plan.to_string(), &frame());
         let click = |x: Value, y: Value| read(json!({ "ops": [{ "type": "click", "element": 1 }, { "type": "click", "x": x, "y": y }], "continue_loop": false }));
         for (x, y) in [(json!(1200), json!(432)), (json!(-1), json!(5)), (json!(5), json!(1001)), (json!("5"), json!(5)), (json!(null), json!(5))] {
             let plan = click(x.clone(), y.clone());
-            assert!(plan.broken && !plan.acts(), "{x},{y}");
+            assert!(plan.broken && plan.misplaced && !plan.acts(), "{x},{y}");
         }
         for half in [json!({ "type": "click", "element": 1, "x": 5 }), json!({ "type": "click", "x": 5, "y": null })] {
             assert!(read(json!({ "ops": [half], "continue_loop": false })).broken, "{half}");
@@ -295,7 +302,7 @@ mod tests {
 
     #[test]
     fn what_a_plan_leaves_out_may_be_null() {
-        let read = |plan: Value| parse_fast_vision_plan(&in_pixels(&plan.to_string(), &frame()));
+        let read = |plan: Value| read(&plan.to_string(), &frame());
         let plan = read(json!({
             "say": null, "open": null, "window": null, "guide": null, "expect": null, "done": null, "continue_loop": false,
             "ops": [
@@ -318,9 +325,10 @@ mod tests {
     #[test]
     fn what_is_no_plan_stays_one_dive_turns_down() {
         for bad in ["{\"ops\":[", "", "{\"continue_loop\":false}", "{\"actions\":[{\"type\":\"click\"}],\"continue_loop\":false}"] {
-            assert!(parse_fast_vision_plan(&in_pixels(bad, &frame())).broken, "{bad}");
+            let plan = read(bad, &frame());
+            assert!(plan.broken && !plan.misplaced, "{bad}");
         }
-        assert_eq!(parse_fast_vision_plan(&in_pixels("{\"say\":\"Oi\",\"continue_loop\":false}", &frame())).say.as_deref(), Some("Oi"));
+        assert_eq!(read("{\"say\":\"Oi\",\"continue_loop\":false}", &frame()).say.as_deref(), Some("Oi"));
     }
 
     #[tokio::test]

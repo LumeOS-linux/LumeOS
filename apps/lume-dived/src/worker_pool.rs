@@ -67,12 +67,19 @@ pub struct FastVisionPlan {
     /// The answer was meant to be a plan and cannot be read. Nothing of it is said or done.
     #[serde(skip)]
     pub broken: bool,
+    /// It could be read, and a place in it is not on the picture.
+    #[serde(skip)]
+    pub misplaced: bool,
     /// Fields the plan does not have.
     #[serde(flatten)]
     extra: serde_json::Map<String, Value>,
 }
 
 impl FastVisionPlan {
+    pub fn misplaced() -> Self {
+        Self { broken: true, misplaced: true, ..Self::default() }
+    }
+
     pub fn acts(&self) -> bool {
         self.open.is_some() || self.window.is_some() || !self.ops.is_empty()
     }
