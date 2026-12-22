@@ -235,7 +235,7 @@ pub fn send_test_clip() -> Result<String, String> {
     }
 }
 
-fn pipe_to_command(program: &str, args: &[&str], data: &[u8]) -> Result<(), String> {
+pub(crate) fn pipe_to_command(program: &str, args: &[&str], data: &[u8]) -> Result<(), String> {
     // wl-copy forks a long-lived background daemon that serves the selection and
     // inherits stderr; pass stdin via memfd_create in app.slice with null stderr.
     let capture_stderr = Path::new(program).file_name().and_then(|s| s.to_str()) != Some("wl-copy");
@@ -302,15 +302,19 @@ fn pipe_to_command(program: &str, args: &[&str], data: &[u8]) -> Result<(), Stri
     }
 }
 
+/// Copies the relay token as a secret, or not at all ([`crate::clipboard::copy_secret`]).
 pub fn copy_token_to_clipboard() -> Result<(), String> {
-    let token_path = lume_token_path();
-    let token = std::fs::read_to_string(&token_path)
+    copy_token(&lume_token_path(), crate::clipboard::copy_secret)
+}
+
+fn copy_token(token_path: &Path, copy: impl FnOnce(&str) -> Result<(), String>) -> Result<(), String> {
+    let token = std::fs::read_to_string(token_path)
         .map_err(|e| format!("cannot read {}: {e}", token_path.display()))?;
     let trimmed = token.trim();
     if trimmed.is_empty() {
         return Err("lume-connect token file is empty".into());
     }
-    pipe_to_command("wl-copy", &["--type", "text/plain;charset=utf-8"], trimmed.as_bytes())
+    copy(trimmed)
 }
 
 pub fn open_syncthing_ui() -> Result<(), String> {
@@ -1252,6 +1256,23 @@ mod tests {
             .unwrap();
         let _ = std::fs::remove_file(&pid_file);
         assert!(!is_own_child(pid), "child {pid} must be reaped after error ({err})");
+    }
+
+    #[test]
+    fn the_token_is_copied_as_a_secret_or_not_at_all() {
+        use crate::clipboard::{copy_secret_with, fake::WlCopy};
+        for knows_the_mark in [true, false] {
+            let wl_copy = WlCopy::new(&format!("token-{knows_the_mark}"), knows_the_mark);
+            let token = wl_copy.dir().join("token");
+            std::fs::write(&token, "relay-token-f96\n").unwrap();
+            let got = copy_token(&token, |t| copy_secret_with(&wl_copy.program(), t));
+            assert_eq!(got.is_ok(), knows_the_mark, "{got:?}");
+            assert!(!format!("{got:?}").contains("relay-token"), "{got:?}");
+            assert_eq!(wl_copy.copied().as_deref(), knows_the_mark.then_some("relay-token-f96"));
+            let calls = wl_copy.calls();
+            assert!(!calls.is_empty() && calls.iter().all(|c| c.ends_with(" --sensitive")), "{calls:?}");
+            assert!(!calls.concat().contains("relay-token"), "{calls:?}");
+        }
     }
 
     #[test]
