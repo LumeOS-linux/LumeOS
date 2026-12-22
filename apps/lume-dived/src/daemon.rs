@@ -11600,7 +11600,7 @@ pub(crate) mod tests {
     /// A program of the system that runs until the tests end.
     pub(crate) fn installed_app() -> u32 {
         static APP: std::sync::OnceLock<std::process::Child> = std::sync::OnceLock::new();
-        let start = || std::process::Command::new("cat").stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let start = || spawn(std::process::Command::new("cat").stdin(std::process::Stdio::piped()));
         APP.get_or_init(start).id()
     }
 
@@ -11691,7 +11691,7 @@ pub(crate) mod tests {
         // an old dive.json brings its own list of blocked apps, without terminals
         let config = DiveConfig { blocked_app_ids: vec!["bitwarden".into()], ..DiveConfig::default() };
         let mut hidden = window("30", "notes", (0, 900, 800, 100), false);
-        let mut other = std::process::Command::new("sleep").arg("20").spawn().unwrap();
+        let mut other = spawn(std::process::Command::new("sleep").arg("20"));
         hidden.pid = other.id();
         let mut wm = WmState {
             windows: vec![window("10", "firefox", (0, 0, 800, 600), true), window("20", "lume-term", (800, 0, 800, 600), false), hidden],
