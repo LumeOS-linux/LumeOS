@@ -97,6 +97,15 @@ const HEIGHT: u32 = (BLEED_TOP + CARD_H + BLEED_BOTTOM) as u32;
 const BAR_H: f64 = 32.0;
 const RADIUS_OUTER: f32 = 27.0;
 const POPOVER_RADIUS: f32 = 18.0;
+/// The floor of the secondary ink's alpha on the popups' material (section
+/// titles, subtitles, kinds, keycaps), light and dark: 0.60 and 0.65 gave
+/// 4.4:1 over a bright wallpaper.
+const SECONDARY_INK_FLOOR: (f32, f32) = (0.68, 0.74);
+/// The selected row's secondary ink on the material, light and dark.
+const SELECTED_SECONDARY_INK: (f32, f32) = (0.76, 0.86);
+/// How much of the bubble's light the selection keeps on the dark tone: its
+/// white 0.17 gave 3:1 under the kind, a light veil under white text.
+const DARK_SELECTION_VEIL: f32 = 0.6;
 
 fn inline_svg(w: u32, h: u32, body: &str) -> svg::Handle {
     let doc = format!(
@@ -1413,6 +1422,11 @@ struct Look {
     selection: Color,
     selection_edge: Color,
     selection_shadow: Color,
+    /// The selected row's secondary ink (its subtitle and kind), stronger
+    /// than `sub` and `kind`: the selection's veil sits under it.
+    sel_sub: Color,
+    /// On the popups' material: the selection, a bubble of its glass.
+    selection_relief: Option<lume_ui::relief::Relief>,
     header_rule: Color,
     hover: Color,
     shadow: Color,
@@ -1445,17 +1459,33 @@ impl Look {
     /// pills are bubbles of the same glass.
     fn glass(p: &Palette) -> Option<Look> {
         let g = p.glass?;
+        let t = g.tone.clamp(0.0, 1.0);
+        let lerp = |(light, dark): (f32, f32)| light + (dark - light) * t;
+        // The card is glass: the wallpaper shows through it, so the
+        // material's secondary ink gets a floor here, and the selected row's
+        // a stronger one (WCAG 4.5:1 on the VM's worst wallpaper, F70).
+        let secondary = Color { a: p.fg_subtle.a.max(lerp(SECONDARY_INK_FLOOR)), ..p.fg_subtle };
+        let sel_sub = Color { a: lerp(SELECTED_SECONDARY_INK), ..p.fg };
+        // On the dark tone the selection's veil lightens less than the
+        // material's bubble, so the text on it keeps its contrast.
+        let veil = 1.0 - (1.0 - DARK_SELECTION_VEIL) * t;
+        let selection_relief = lume_ui::relief::Relief {
+            fill: g.bubble.fill.map(|c| Color { a: c.a * veil, ..c }),
+            ..g.bubble
+        };
         Some(Look {
             dark: p.dark,
             accent: p.accent,
             plate: p.card.bg,
             fg: p.fg,
-            sub: p.fg_subtle,
-            section: p.fg_subtle,
-            kind: p.fg_subtle,
-            selection: g.bubble.fill[0],
+            sub: secondary,
+            section: secondary,
+            kind: secondary,
+            selection: selection_relief.fill[0],
             selection_edge: g.bubble.ring,
             selection_shadow: g.contact[0].color,
+            sel_sub,
+            selection_relief: Some(selection_relief),
             header_rule: g.divider,
             hover: g.hover,
             shadow: g.contact[0].color,
@@ -1464,7 +1494,7 @@ impl Look {
             pop_frame: p.card.frame,
             kbd_bg: g.bubble.fill[1],
             kbd_border: g.bubble.ring,
-            kbd_fg: p.fg_subtle,
+            kbd_fg: secondary,
             pop_bg: p.card.bg,
             pop_divider: g.separator,
             pill_fill: g.bubble.fill[1],
@@ -1506,6 +1536,8 @@ impl Look {
                 selection: Color::from_rgb8(0x26, 0x2C, 0x38),
                 selection_edge: w(0.11),
                 selection_shadow: b(0.32),
+                sel_sub: w(0.86),
+                selection_relief: None,
                 header_rule: w(0.075),
                 hover: w(0.048),
                 shadow: b(0.56),
@@ -1538,6 +1570,8 @@ impl Look {
                 selection: Color::WHITE,
                 selection_edge: Color::from_rgba(0.059, 0.090, 0.165, 0.075),
                 selection_shadow: Color::from_rgba(0.059, 0.090, 0.165, 0.095),
+                sel_sub: Color::from_rgba(0.078, 0.094, 0.129, 0.76),
+                selection_relief: None,
                 header_rule: Color::from_rgba(0.059, 0.090, 0.165, 0.075),
                 hover: b(0.032),
                 shadow: Color::from_rgba(0.059, 0.090, 0.165, 0.24),
@@ -2377,7 +2411,7 @@ impl Application for Launcher {
                         bg: look.selection,
                         edge: look.selection_edge,
                         shadow: look.selection_shadow,
-                        relief: look.glass.map(|g| g.bubble),
+                        relief: look.selection_relief,
                     }),
                 );
             }
@@ -3366,6 +3400,8 @@ impl Launcher {
         };
 
         // Single-line horizontal Raycast Tahoe content: Title (canonical WEIGHT_ROW) + inline muted subtitle
+        // (on the selected row, stronger: the selection's veil sits under it)
+        let (sub_color, kind_color) = if is_selected { (look.sel_sub, look.sel_sub) } else { (look.sub, look.kind) };
         let title_font = cosmic::iced::Font {
             weight: lume_ui::text::WEIGHT_ROW,
             ..lume_ui::text::Style::Body.font()
@@ -3380,7 +3416,7 @@ impl Launcher {
         if !r.sub.is_empty() && r.sub != r.name {
             main_items.push(
                 lume_ui::text::body(r.sub.as_str())
-                    .class(cosmic::style::Text::Color(look.sub))
+                    .class(cosmic::style::Text::Color(sub_color))
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .into(),
             );
@@ -3390,11 +3426,7 @@ impl Launcher {
             .clip(true);
 
         // Right-aligned kind label + contextual action button on hover/selection
-        let kind_color = if is_selected {
-            if look.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.56) } else { Color::from_rgba(0.08, 0.09, 0.10, 0.58) }
-        } else {
-            look.kind
-        };
+
         let mut right_items: Vec<Element<'a, Message>> = vec![
             lume_ui::text::callout(kind_label(r))
                 .class(cosmic::style::Text::Color(kind_color))
@@ -3892,6 +3924,65 @@ mod tests {
             msgs.iter().any(|m| matches!(m, Message::Activate(i) if *i == edge_row)),
             "just above the band the row is the list's: {msgs:?}"
         );
+    }
+
+    /// WCAG contrast of the card's ink over the VM's worst backgrounds at
+    /// 1.6 (`resto16`, the glass at its old values: light floor 0.44, dark
+    /// ceiling 0.08), blended the way the renderer does, in sRGB.
+    #[test]
+    fn the_inks_pass_4_5_over_the_worst_wallpaper() {
+        fn lin(c: f32) -> f32 {
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        }
+        fn lum(c: [f32; 3]) -> f32 {
+            0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+        }
+        fn over(bg: [f32; 3], ink: Color) -> [f32; 3] {
+            let i = [ink.r, ink.g, ink.b];
+            std::array::from_fn(|k| bg[k] + (i[k] - bg[k]) * ink.a)
+        }
+        fn ratio(ink: Color, bg: [f32; 3]) -> f32 {
+            let (a, b) = (lum(over(bg, ink)), lum(bg));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        }
+        let rgb = |r: u8, g: u8, b: u8| [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
+        let inputs = lume_ui::theme::Inputs {
+            dark: false,
+            accent: Color::from_rgb8(0x3E, 0x86, 0xBE),
+            shell_opacity: 1.0,
+            blur_enabled: true,
+            popup_opacity: Some(0.335),
+        };
+        let on = palette_of(&inputs);
+        let light = Look::glass(&on.popup_look(0.0)).unwrap();
+        let dark = Look::glass(&on.popup_look(1.0)).unwrap();
+
+        // The card over the wallpaper, under Favorites, Suggestions and a kind.
+        for bg in [rgb(97, 193, 229), rgb(102, 189, 217), rgb(195, 202, 207)] {
+            for ink in [light.section, light.sub, light.kind, light.fg] {
+                assert!(ratio(ink, bg) >= 4.5, "light {ink:?} over {bg:?}: {}", ratio(ink, bg));
+            }
+        }
+        // The light selection (its veil is unchanged): the row's kind, subtitle.
+        for bg in [rgb(240, 233, 231), rgb(158, 218, 239)] {
+            assert!(ratio(light.sel_sub, bg) >= 4.5, "light selected over {bg:?}: {}", ratio(light.sel_sub, bg));
+        }
+        for bg in [rgb(14, 86, 118), rgb(80, 81, 88)] {
+            for ink in [dark.section, dark.sub, dark.kind, dark.fg] {
+                assert!(ratio(ink, bg) >= 4.5, "dark {ink:?} over {bg:?}: {}", ratio(ink, bg));
+            }
+        }
+        // The dark selection: the card's pixels under it, with the selection's
+        // veil at the text's height (between its top and middle).
+        let sel = dark.selection_relief.unwrap();
+        let veil = Color { a: (sel.fill[0].a + sel.fill[1].a) / 2.0, ..sel.fill[0] };
+        assert!(veil.a < 0.17 * 0.75, "the dark selection lightens less than the bubble");
+        for base in [rgb(11, 82, 113), rgb(83, 75, 76)] {
+            let bg = over(base, veil);
+            for ink in [dark.sel_sub, dark.fg] {
+                assert!(ratio(ink, bg) >= 4.5, "dark selected {ink:?} over {bg:?}: {}", ratio(ink, bg));
+            }
+        }
     }
 
     #[test]
