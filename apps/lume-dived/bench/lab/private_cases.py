@@ -41,7 +41,7 @@ def place(where):
             put(MINE, 6)
         if where == "covered":
             left, top, *_ = box(here, VAULT)
-            put(MINE, left - 4, top - 2)
+            put(MINE, left - 3, top)  # as high as the vault and wider: at the same height it hides it whole
         front = VAULT if where == "front" else MINE
         here.action(type="focus_window", id=here.window(front)["id"])
         lab.time.sleep(.6)
