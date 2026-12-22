@@ -717,11 +717,9 @@ fn go_to_line(tab: &EditorTab, line_1: usize, col_1: Option<usize>) {
     if same {
         // `set_cursor` only flags a scroll when the cursor changes; if the
         // user scrolled away from the current line, scroll back explicitly.
-        editor.with_buffer_mut(|buffer| {
-            let mut scroll = buffer.scroll();
-            scroll.line = target.line;
-            buffer.set_scroll(scroll);
-        });
+        let mut scroll = editor.with_buffer(|buffer| buffer.scroll());
+        scroll.line = target.line;
+        editor.set_scroll(scroll);
     }
     editor.set_redraw(true);
 }
