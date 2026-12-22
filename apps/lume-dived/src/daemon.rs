@@ -8,7 +8,7 @@
 //! - Active click-through overlay items with automatic TTL expiration
 //! - Persistent subscription-backed AI turns (`agy` / `claude`)
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -2660,6 +2660,16 @@ const PRESSED_ALONE: &str = "refused: a key or a button never goes down without 
 /// and with none the batch is refused: `lume-comp` then refuses it if the pointer or the focus is
 /// somewhere else when it arrives. A batch never goes out without a window (R2-B6b).
 pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp]) -> Result<Option<String>, String> {
+    input_lands(wm, config, ops).map(|(target, _)| target)
+}
+
+/// The same, with every program that would get a click or a key, for `terminals.rs` to look at. A
+/// batch that only scrolls has none.
+pub(crate) fn input_lands(
+    wm: &WmState,
+    config: &DiveConfig,
+    ops: &[DiveInputOp],
+) -> Result<(Option<String>, BTreeSet<u32>), String> {
     if ops.iter().any(|op| matches!(op, DiveInputOp::KeySym { .. } | DiveInputOp::PointerButton { .. })) {
         return Err(PRESSED_ALONE.into());
     }
@@ -2674,8 +2684,14 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
     // Looking further down in Pyxis gives no order; in a terminal nothing is harmless enough.
     let only_scrolls =
         ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. }));
-    let refused =
-        |w: &lume_wm::WmWindow| hands_off(w).filter(|why| !(only_scrolls && may_be_shown(why)));
+    let programs = std::cell::RefCell::new(BTreeSet::new());
+    let refused = |w: &lume_wm::WmWindow| {
+        let why = hands_off(w).filter(|why| !(only_scrolls && may_be_shown(why)));
+        if why.is_none() && !only_scrolls {
+            programs.borrow_mut().insert(w.pid);
+        }
+        why
+    };
     let mut target: Option<&lume_wm::WmWindow> = None;
     let mut needs_focused = false;
     let mut keys = false;
@@ -2707,8 +2723,8 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
         // Every point, not only the first: a right click and "paste" runs a command too. One that
         // floats there may cover the focused window, unless that one floats too and is on top.
         let on_top = |w: &lume_wm::WmWindow| w.floating && focused.is_some_and(|f| f.id == w.id);
-        let floating = wm.windows.iter().filter(shown).filter(inside).filter(|w| w.floating).find_map(refused);
-        if let Some(why) = under.and_then(refused).or(floating.filter(|_| !under.is_some_and(on_top))) {
+        let floating = || wm.windows.iter().filter(shown).filter(inside).filter(|w| w.floating).find_map(refused);
+        if let Some(why) = under.and_then(refused).or_else(|| if under.is_some_and(on_top) { None } else { floating() }) {
             return Err(why.into());
         }
         if target.is_none() {
@@ -2728,7 +2744,7 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
         }
         target = target.or(Some(win));
     }
-    Ok(target.map(|w| w.id.clone()))
+    Ok((target.map(|w| w.id.clone()), programs.into_inner()))
 }
 
 /// What the model gets back after a batch.
@@ -4782,13 +4798,18 @@ pub(crate) mod tests {
     }
 
     fn start(bin: &Path, args: &[&Path]) -> std::process::Child {
-        loop {
-            // another test may be starting a program with this file still open for writing
-            match std::process::Command::new(bin).args(args).stdin(std::process::Stdio::piped()).spawn() {
+        spawn(std::process::Command::new(bin).args(args).stdin(std::process::Stdio::piped()))
+    }
+
+    /// Another test may be starting a program while it still has this file open for writing.
+    fn spawn(cmd: &mut std::process::Command) -> std::process::Child {
+        for _ in 0..400 {
+            match cmd.spawn() {
                 Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy => std::thread::sleep(Duration::from_millis(5)),
                 app => return app.unwrap(),
             }
         }
+        panic!("still busy after two seconds: {cmd:?}");
     }
 
     fn window(id: &str, app: &str, rect: (i32, i32, i32, i32), focused: bool) -> WmWindow {
@@ -5130,14 +5151,9 @@ print(os.__file__, flush=True)
 sys.stdin.read()
 "#;
         fs::write(&script, code).unwrap();
-        let mut app = loop {
-            let mut cmd = std::process::Command::new(python);
-            cmd.arg(&script).arg("x".repeat(300)).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
-            match cmd.spawn() {
-                Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy => std::thread::sleep(Duration::from_millis(5)),
-                app => break app.unwrap(),
-            }
-        };
+        let mut cmd = std::process::Command::new(python);
+        cmd.arg(&script).arg("x".repeat(300)).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+        let mut app = spawn(&mut cmd);
         let mut installed = String::new();
         std::io::BufReader::new(app.stdout.take().unwrap()).read_line(&mut installed).unwrap();
         let said = fs::read_to_string(format!("/proc/{}/cmdline", app.id())).unwrap();
@@ -5273,6 +5289,145 @@ sys.stdin.read()
         fs::write(&own, "").unwrap();
         assert_eq!(own_app("lume-files"), (Some(SHOWN_ONLY), SHOWS));
         let _ = (app.kill(), app.wait(), fs::remove_dir_all(&dir));
+    }
+
+    /// Whether `pid` runs `cat`, and has the file `opened`.
+    fn is_cat_with(pid: u32, opened: &Path) -> bool {
+        let cat = fs::canonicalize("/usr/bin/cat").unwrap();
+        // `/dev/ptmx` is a link in a container
+        let opened = fs::canonicalize(opened).unwrap();
+        let files = fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten();
+        fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == cat)
+            && files.filter_map(|file| fs::read_link(file.path()).ok()).any(|to| to == opened)
+    }
+
+    fn wait_for(what: &str, there: impl Fn() -> bool) {
+        assert!((0..400).any(|_| there() || { std::thread::sleep(Duration::from_millis(5)); false }), "{what}");
+    }
+
+    fn a_click() -> [DiveInputOp; 1] {
+        [DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: lume_wm::DiveMouseButton::Left, count: 1 }]
+    }
+
+    #[tokio::test]
+    async fn a_program_with_a_terminal_open_is_one_whatever_its_name() {
+        let dir = std::env::temp_dir().join(format!("lume-dived-pty-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let named_alike = fs::canonicalize(&dir).unwrap().join("ptmx");
+        fs::write(&named_alike, "").unwrap();
+        let run = |opened: &Path| {
+            let script = format!("exec 3<>{}; exec cat", opened.display());
+            let app = spawn(std::process::Command::new("/bin/sh").args(["-c", &script]).stdin(std::process::Stdio::piped()));
+            wait_for("the shell did not become cat", || is_cat_with(app.id(), opened));
+            app
+        };
+        let (mut term, mut plain) = (run(Path::new("/dev/ptmx")), run(&named_alike));
+        let (sock, seen) = fake_comp("pty", "ok");
+        let shared = acting(&sock);
+        let wheel = [DiveInputOp::PointerScroll { dx: 0.0, dy: 10.0 }];
+        for (pid, ops, refused) in [
+            (plain.id(), &a_click()[..], None),
+            (plain.id(), &key()[..], None),
+            (term.id(), &a_click()[..], Some(AGENTS_OFF)),
+            (term.id(), &key()[..], Some(AGENTS_OFF)),
+            (term.id(), &wheel[..], None),
+        ] {
+            shared.lock().await.wm_state.windows[0].pid = pid;
+            let before = inputs(&seen);
+            let said = as_task(&shared, dispatch_ops(&shared, ops)).await;
+            assert_eq!(said.err().as_deref(), refused, "{ops:?}");
+            assert_eq!(inputs(&seen) - before, usize::from(refused.is_none()), "{ops:?}");
+        }
+        // the keyboard through the accessibility tree
+        shared.lock().await.wm_state.windows[0].pid = term.id();
+        let element = crate::scene::tests::element("Comando", 0.0, 0.0, false);
+        for (touch, refused) in [(Touch::Focus, Some(AGENTS_OFF)), (Touch::Reveal, None)] {
+            let action = Action::Element { element: &element, touch };
+            let said = as_task(&shared, Brake::admit(&shared, &action)).await;
+            assert_eq!(said.err().as_deref(), refused, "{touch:?}");
+        }
+        for app in [&mut term, &mut plain] {
+            let _ = (app.kill(), app.wait());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_terminal_that_opens_between_two_steps_gets_nothing_of_the_second() {
+        let dir = std::env::temp_dir().join(format!("lume-dived-between-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let gate = dir.join("gate");
+        assert!(std::process::Command::new("mkfifo").arg(&gate).status().unwrap().success());
+        // it waits at the gate, and opens the terminal once somebody went through
+        let mut app = start(Path::new("/usr/bin/cat"), &[&gate, Path::new("/dev/ptmx")]);
+        let (sock, seen) = fake_comp("pty-between", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.wm_state.windows[0].pid = app.id();
+        let (first, second) = as_task(&shared, async {
+            let first = dispatch_ops(&shared, &a_click()).await;
+            drop(fs::OpenOptions::new().write(true).open(&gate).unwrap());
+            wait_for("it opened no terminal", || is_cat_with(app.id(), Path::new("/dev/ptmx")));
+            (first, dispatch_ops(&shared, &[DiveInputOp::TypeText { text: "id".into() }]).await)
+        })
+        .await;
+        let _ = (app.kill(), app.wait(), fs::remove_dir_all(&dir));
+        assert_eq!((first, second), (Ok("lume-comp"), Err(AGENTS_OFF.to_string())));
+        assert_eq!(inputs(&seen), 1);
+    }
+
+    #[tokio::test]
+    async fn the_state_is_free_while_the_open_files_are_read() {
+        use crate::terminals::tests::during_the_look;
+        let (sock, seen) = fake_comp("pty-look", "ok");
+        let shared = acting(&sock);
+        let mut app = start(Path::new("/usr/bin/cat"), &[]);
+        let mut other = start(Path::new("/usr/bin/cat"), &[]);
+        let (pid, another) = (app.id(), other.id());
+        shared.lock().await.wm_state.windows[0].pid = pid;
+
+        // free, so Esc twice gets it
+        let (told, free) = std::sync::mpsc::channel();
+        let state = Arc::clone(&shared);
+        during_the_look(pid, move || told.send(state.try_lock().is_ok()).unwrap());
+        assert_eq!(as_task(&shared, dispatch_ops(&shared, &key())).await, Ok("lume-comp"));
+        assert_eq!(free.try_recv(), Ok(true));
+
+        // the window became one of another program meanwhile
+        let state = Arc::clone(&shared);
+        during_the_look(pid, move || state.blocking_lock().wm_state.windows[0].pid = another);
+        assert_eq!(as_task(&shared, dispatch_ops(&shared, &key())).await, Err(UNKNOWN_PROGRAM.into()));
+        shared.lock().await.wm_state.windows[0].pid = pid;
+
+        // it takes too long
+        let slow = || std::thread::sleep(Duration::from_millis(900));
+        during_the_look(pid, slow);
+        let at = Instant::now();
+        assert_eq!(as_task(&shared, dispatch_ops(&shared, &key())).await, Err(UNKNOWN_PROGRAM.into()));
+        assert!(at.elapsed() < Duration::from_millis(700), "{:?}", at.elapsed());
+
+        // and the user stops it before that
+        let state = Arc::clone(&shared);
+        during_the_look(pid, move || {
+            state.blocking_lock().halt.fetch_add(1, Ordering::AcqRel);
+            std::thread::sleep(Duration::from_millis(900));
+        });
+        let at = Instant::now();
+        assert_eq!(as_task(&shared, dispatch_ops(&shared, &key())).await, Err(STOPPED.into()));
+        assert!(at.elapsed() < Duration::from_millis(190), "{:?}", at.elapsed());
+        assert_eq!(inputs(&seen), 1);
+
+        // what asks for no click and no key looks at nothing
+        let (told, looked) = std::sync::mpsc::channel();
+        during_the_look(pid, move || told.send(()).unwrap());
+        let wheel = [DiveInputOp::PointerScroll { dx: 0.0, dy: 10.0 }];
+        assert_eq!(as_task(&shared, dispatch_ops(&shared, &wheel)).await, Ok("lume-comp"));
+        for action in [Action::Lease, Action::Open] {
+            as_task(&shared, Brake::admit(&shared, &action)).await.unwrap();
+        }
+        assert!(looked.try_recv().is_err());
+        for app in [&mut app, &mut other] {
+            let _ = (app.kill(), app.wait());
+        }
     }
 
     #[test]
