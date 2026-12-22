@@ -7,7 +7,7 @@ use super::*;
 use crate::actions::tests::describe_screen;
 use crate::proof::{GIVEN, GIVEN_AND_TOLD};
 use crate::scene::tests::{FIELD, WORDS, element, says};
-use crate::scene::{Element, Scene, Words};
+use crate::scene::{Element, Scene};
 
 const PLACE: (i32, i32, i32, i32) = (0, 0, 800, 600);
 
@@ -375,4 +375,44 @@ async fn a_message_that_left_its_field_takes_one_question() {
         assert_eq!((asked, ok), (2, false), "{name}: {said}");
         assert!(!said.contains("nviei"), "{name}: {said}");
     }
+}
+
+/// A compositor that carries out the Enter and never says so, and the request after it.
+#[tokio::test]
+async fn an_enter_nobody_confirmed_is_told_to_the_user_and_to_the_next_request() {
+    let typing = Typing::into_an(SLOW, "enter-lost");
+    SILENT_ENTER.lock().unwrap().push(typing.sock.clone());
+    let asked = typing.sock.with_file_name("asked");
+    let _ = fs::remove_file(&asked);
+    let line = |plan: Value| format!("cat <<'END'\n{}\nEND\n", json!({ "type": "result", "result": plan.to_string() }));
+    let act = line(json!({ "ops": [{ "type": "type_text", "text": "bom dia", "submit": true }] }));
+    let model = format!(
+        "while IFS= read -r l; do\nprintf '%s\\n' \"$l\" >> '{0}'\nif [ $(wc -l < '{0}') = 1 ]; then {act}else {1}fi\ndone",
+        asked.display(),
+        line(json!({ "say": "Não sei." }))
+    );
+    let claude = FakeCli::saying("enter-lost", &model);
+    let mut events = {
+        let mut st = typing.shared.lock().await;
+        st.config.claude_bin = Some(claude.bin.clone());
+        st.events_tx = broadcast::channel(4096).0;
+        st.events_tx.subscribe()
+    };
+    let mut said = Vec::new();
+    for prompt in ["manda bom dia na conversa", "o que aconteceu?", "e agora?"] {
+        picture_taken(&typing.shared).await;
+        assert!(start_prompt_turn(&typing.shared, prompt.into(), None, None).await.ok);
+        said.push(finished(&mut events).await);
+    }
+    FIELD.set(None);
+    WORDS.set(None);
+    describe_screen(None);
+    assert_eq!(typing.enters(), 1);
+    assert_eq!(said[0], (false, "Mandei o Enter e perdi o controle antes de confirmar: confira na tela antes de pedir de novo.".into()));
+    let asked = fs::read_to_string(&asked).unwrap();
+    let asked: Vec<&str> = asked.lines().collect();
+    assert_eq!(asked.len(), 3, "{said:?}");
+    assert!(!asked[0].contains(crate::proof::MAY_HAVE_HAPPENED));
+    assert!(asked[1].contains(crate::proof::MAY_HAVE_HAPPENED), "{}", asked[1]);
+    assert!(!asked[2].contains("the request before this one"), "only the next one: {}", asked[2]);
 }

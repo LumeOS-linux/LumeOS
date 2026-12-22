@@ -279,6 +279,15 @@ impl Proof {
         Some(format!("Não consegui confirmar isto: {}.{why} Confira na tela.", act.what))
     }
 
+    /// The same when the controls were lost before the answer to it came.
+    pub fn lost_in_doubt(&self) -> Option<String> {
+        let act = self.acts.iter().find(|act| matches!(act.fate, None | Some(Fate::Unknown)))?;
+        Some(match act.why {
+            Some(ENTER_SENT) => format!("{}: confira na tela antes de pedir de novo.", LOST_ENTER),
+            _ => format!("Perdi o controle da tela antes de confirmar isto: {}. Confira na tela antes de pedir de novo.", act.what),
+        })
+    }
+
     /// Whether something may have happened and nobody knows.
     pub fn is_in_doubt(&self) -> bool {
         self.acts.iter().any(|act| matches!(act.fate, None | Some(Fate::Unknown)))
@@ -376,6 +385,10 @@ pub const GIVEN: &str = "the field held the whole text before Enter and is empty
 /// The same, and the page says something that may be a refusal. It begins like nothing that counts as seen.
 pub const GIVEN_AND_TOLD: &str = "after Enter the field is empty, but the window shows a notice, an error or a sign-in: look at what \
      it says before you say that the text was sent, and do NOT type it again";
+
+/// Why an Enter is in doubt, in the user's words.
+pub const ENTER_SENT: &str = "mandei o Enter, e o sistema não confirmou";
+const LOST_ENTER: &str = "Mandei o Enter e perdi o controle antes de confirmar";
 
 /// What the screen says of a press, from the line of `Scene::change_since`. Only the changes listed
 /// here count: an app that does not describe its screen tells nothing, and neither does the focus.

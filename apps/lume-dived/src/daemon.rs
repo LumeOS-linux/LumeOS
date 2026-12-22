@@ -169,6 +169,8 @@ pub(crate) struct SharedState {
     ran_once: Vec<Once>,
     /// The last text of the turn may not be whole where it went: no Enter follows it.
     unsure_text: bool,
+    /// What may have happened in the request before, which lost the controls. The next one begins with it.
+    unsettled: Option<(String, Instant)>,
     pub(crate) agent_guard: TurnGuard,
     agent_guard_at: Instant,
     /// The screen before the last action of the voice model, and when that was.
@@ -271,6 +273,7 @@ impl SharedState {
             sent: Arc::default(),
             ran_once: Vec::new(),
             unsure_text: false,
+            unsettled: None,
             agent_guard: TurnGuard::for_agent(),
             agent_guard_at: Instant::now(),
             before_action: None,
@@ -2181,7 +2184,20 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     // as if all went well, before it hears of it.
     let cut = ok && st.mode() == DiveMode::Act && !st.may_act(st.turn_gen);
     let stopped = st.stopped_by.take().or(cut.then_some(LOST));
-    let (ok, summary) = (ok && stopped.is_none(), stopped.unwrap_or(summary));
+    // A press that was on its way when lume-comp stopped answering: the user would ask for it again.
+    let doubt = if stopped == Some(LOST) { st.proof.lost_in_doubt() } else { None };
+    if doubt.is_some() {
+        st.unsettled = Some((
+            format!(
+                "BEFORE THIS (written by Lume Dive): the request before this one lost the controls, and its last action is {}, unless \
+                 the user has looked and asks for it again. What it did:\n{}\n",
+                proof::MAY_HAVE_HAPPENED,
+                st.proof.story()
+            ),
+            Instant::now(),
+        ));
+    }
+    let (ok, summary) = (ok && stopped.is_none(), doubt.as_deref().or(stopped).unwrap_or(summary));
     st.halt_motion();
     st.ran_once.clear();
     st.unsure_text = false;
@@ -2198,6 +2214,14 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
         trace::end_turn(if ok { "completed" } else { "failed" });
     }
     Some(ok)
+}
+
+/// What the first question of a request begins with, once: see `SharedState::unsettled`. Nothing after a while,
+/// for by then the user has seen it.
+async fn unsettled(shared: &Arc<Mutex<SharedState>>) -> String {
+    const KEPT: Duration = Duration::from_secs(600);
+    let before = shared.lock().await.unsettled.take();
+    before.filter(|(_, at)| at.elapsed() < KEPT).map(|(words, _)| words).unwrap_or_default()
 }
 
 /// Writes down where the time of the typed request went. `false` when there is none.
@@ -2608,6 +2632,7 @@ async fn start_prompt_turn(
         let mut at_work = Some(times.of(Some(epoch)).part(Part::Model));
         let (tx, mut rx) = mpsc::channel::<TurnEvent>(64);
         let switch = shared_clone.lock().await.switch.clone();
+        let prompt = format!("{}{prompt}", unsettled(&shared_clone).await);
         tokio::spawn(switch.while_on(run_subscription_turn(config, mode, tier, wm_state, prompt, cancel_rx.clone(), epoch, tx)));
 
         while let Some(ev) = rx.recv().await {
@@ -2675,6 +2700,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("refused: no known element is at that point", "o Dive não reconheceu nada naquele ponto da tela"),
     ("refused: the target changed or went away since the screen was read", "o alvo mudou ou sumiu antes do clique"),
     (CHECK_BEFORE_ENTER, LEFT_WRITTEN),
+    ("the text was typed, and it is not known whether Enter was pressed", proof::ENTER_SENT),
     (LOOK_AGAIN, ALWAYS_ANOTHER),
     (PICTURE_OLD, ALWAYS_ANOTHER),
     (RESIZED, "a janela mudou de tamanho toda vez que o Dive ia agir"),
@@ -4156,7 +4182,7 @@ async fn run_claude_skydive_loop(
     turn: u64,
     cancel_rx: watch::Receiver<bool>,
 ) -> Option<Climb> {
-    let mut log = TurnLog::default();
+    let mut log = TurnLog { note: unsettled(&shared).await, ..TurnLog::default() };
     // The tries the Fast loop has for an action that failed are gone, or its looks are with more to do.
     let mut gave_up = false;
     let mut shown = false;
@@ -5763,6 +5789,9 @@ pub(crate) mod tests {
 
     mod typing_together;
 
+    /// The sockets of compositors that press an Enter and never answer to it.
+    static SILENT_ENTER: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
     fn after_inputs(socket: &Path, count: usize, state: WmState) {
         TURNS.lock().unwrap().push((socket.to_path_buf(), count, state));
     }
@@ -5826,6 +5855,10 @@ pub(crate) mod tests {
                             if let Some(wait) = wait {
                                 tokio::time::sleep(wait).await;
                             }
+                        }
+                        let enter = || req["ops"].as_array().is_some_and(|ops| ops.iter().any(|op| op["keys"][0] == "Return"));
+                        if req["op"] == "dive_input" && enter() && SILENT_ENTER.lock().unwrap().contains(&socket) {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
                         }
                         let reply = match req["op"].as_str() {
                             Some("snapshot") => match screen {
