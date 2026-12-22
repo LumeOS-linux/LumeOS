@@ -4807,42 +4807,63 @@ pub(crate) mod tests {
         }
     }
 
+    /// The picture of the screen, which nobody can take in a test. Without it the quick way ends before the model.
+    async fn picture_taken(shared: &Arc<Mutex<SharedState>>) {
+        let screen = crate::capture::CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..Default::default() };
+        let cache = shared.lock().await.screen_cache.clone();
+        cache.store(screen).await;
+    }
+
     #[tokio::test]
     async fn in_an_older_session_no_model_is_asked() {
-        let (sock, seen) = fake_comp("comp25-model", "comp25");
+        // the way with tools, and the quick one
+        for (way, said) in [("deep", "compara os dois projetos"), ("fast", "o que tem nessa tela?")] {
+            let (sock, seen) = fake_comp(&format!("comp25-{way}"), "comp25");
+            let shared = acting(&sock);
+            let cli = FakeCli::new(&format!("comp25-{way}"));
+            shared.lock().await.config.claude_bin = Some(cli.bin.clone());
+            let mut events = shared.lock().await.events_tx.subscribe();
+            picture_taken(&shared).await;
+            start_prompt_turn(&shared, said.into(), None, None).await;
+            assert_eq!(finished(&mut events).await, (false, SIGN_OUT.to_string()), "{way}");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!((cli.count(), carried_out(&seen)), (0, vec![]), "{way}");
+            assert!(!shared.lock().await.turn_open, "{way}");
+
+            // in a session that can do it all the same words get to the model: the test would see it
+            let (sock, _) = fake_comp(&format!("comp26-{way}"), "ok");
+            let shared = acting(&sock);
+            let cli = FakeCli::mute(&format!("comp26-{way}"));
+            shared.lock().await.config.claude_bin = Some(cli.bin.clone());
+            picture_taken(&shared).await;
+            start_prompt_turn(&shared, said.into(), None, None).await;
+            for _ in 0..200 {
+                if cli.count() > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(cli.count() > 0, "{way}: the model is asked");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_session_still_answers_who_only_looks() {
+        let (sock, seen) = fake_comp("comp25-looks", "comp25");
         let shared = acting(&sock);
         let plan = json!({ "say": "Um navegador.", "window": { "type": "close_window", "id": "1" } }).to_string();
-        let cli = FakeCli::saying("comp25-model", &format!("echo '{}'", json!({ "type": "result", "result": plan })));
-        shared.lock().await.config.claude_bin = Some(cli.bin.clone());
-        let mut events = shared.lock().await.events_tx.subscribe();
-        for said in ["organiza as minhas fotos por data", "clica no botão enviar"] {
-            start_prompt_turn(&shared, said.into(), None, None).await;
-            assert_eq!(finished(&mut events).await, (false, SIGN_OUT.to_string()), "{said}");
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!((cli.count(), carried_out(&seen)), (0, vec![]));
-        assert!(!shared.lock().await.turn_open);
-        // who only looks needs no controls: the model is asked, and its answer is what the user reads
-        shared.lock().await.status.mode = DiveMode::Guide;
-        let screen = crate::capture::CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..Default::default() };
-        shared.lock().await.screen_cache.clone().store(screen).await;
+        let cli = FakeCli::saying("comp25-looks", &format!("echo '{}'", json!({ "type": "result", "result": plan })));
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.status.mode = DiveMode::Guide;
+            st.config.claude_bin = Some(cli.bin.clone());
+            st.events_tx.subscribe()
+        };
+        picture_taken(&shared).await;
         start_prompt_turn(&shared, "o que tem nessa tela?".into(), None, None).await;
         assert_eq!(finished(&mut events).await, (true, "Um navegador.".to_string()));
         assert!(cli.count() > 0);
         assert_eq!(carried_out(&seen), Vec::<Value>::new(), "whatever the model planned");
-        // and in a session that can do it all the same words get to the model: the test would see it
-        let (sock, _) = fake_comp("comp26-model", "ok");
-        let shared = acting(&sock);
-        let cli = FakeCli::mute("comp26-model");
-        shared.lock().await.config.claude_bin = Some(cli.bin.clone());
-        start_prompt_turn(&shared, "organiza as minhas fotos por data".into(), None, None).await;
-        for _ in 0..200 {
-            if cli.count() > 0 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        panic!("the model is asked");
     }
 
     /// A turn that only looks, stopped by `stop` while the model still thinks; it answers after that.
@@ -4859,8 +4880,7 @@ pub(crate) mod tests {
             st.config.claude_bin = Some(cli.bin.clone());
             st.events_tx.subscribe()
         };
-        let screen = crate::capture::CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..Default::default() };
-        shared.lock().await.screen_cache.clone().store(screen).await;
+        picture_taken(&shared).await;
         assert!(start_prompt_turn(&shared, "o que tem nessa tela?".into(), None, None).await.ok);
         for _ in 0..200 {
             if cli.count() > 0 {
