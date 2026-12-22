@@ -58,9 +58,9 @@ export PULSE_SERVER=unix:/dev/null/no-session-in-tests
 export LUME_COMP_SOCK=/dev/null/no-session-in-tests
 export DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null/no-session-in-tests
 export DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS
-own=$(mktemp -d -- "${TMPDIR:-/tmp}/lume-test-XXXXXX") || fail "no folder of its own"
-[ -n "$own" ] && [ -d "$own" ] || fail "no folder of its own"
-trap 'rm -rf -- "$own"' EXIT
+# Before there is a folder, as a signal may come while it is made.
+own=
+trap '[ -z "$own" ] || rm -rf -- "$own"' EXIT
 # A shell that a signal ends does not go through EXIT by itself, and the test is in a process group of
 # its own, that of `timeout`, so it is killed from here. At once, as Ctrl+C is not to wait for a test
 # that does not heed it, and before the wait: from then on the number may be of another group. The
@@ -74,6 +74,8 @@ kill_test() {
 trap 'kill_test; exit 130' INT
 trap 'kill_test; exit 143' TERM
 trap 'kill_test; exit 129' HUP
+own=$(mktemp -d -- "${TMPDIR:-/tmp}/lume-test-XXXXXX") || fail "no folder of its own"
+[ -n "$own" ] && [ -d "$own" ] || fail "no folder of its own"
 # Settings and state too: a test may write there, or remove what it cannot read. By HOME, and not by
 # the XDG_* ones, as a test that brings its own HOME expects to find them below it.
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
