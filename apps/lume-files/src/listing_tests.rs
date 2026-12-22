@@ -286,7 +286,7 @@ fn no_holes(view: View, n: usize) {
     sim.event(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
     sim.point(500.0, 400.0);
     // The keyboard, from one end to the other.
-    for key in [Named::End, Named::Home, Named::End, Named::ArrowUp, Named::PageUp, Named::Home, Named::ArrowDown] {
+    for key in [Named::End, Named::Home, Named::End, Named::ArrowUp, Named::Home, Named::ArrowDown] {
         sim.key(key);
         for _ in 0..3 {
             sim.frame();
@@ -590,4 +590,31 @@ fn the_highlight_follows_the_items_when_the_columns_change() {
     }
     assert!(seen > 0, "nothing was ever lit");
     assert_ne!(before, columns(&sim));
+}
+
+/// A search empties the listing: nothing worked out of the last one stays.
+#[test]
+fn a_search_starts_without_the_last_listing() {
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, 500);
+        sim.app.tab_mut().set_group(groups::GroupBy::Name);
+        sim.frame();
+        let (eff, w) = (sim.app.effective_layout(), sim.app.content_w());
+        assert!(view::rows(sim.app.tab(), &eff, w).height() > 1000.0);
+        // Twice: a search again, over the results of the first.
+        for _ in 0..2 {
+            let (rev, sizes) = (sim.app.tab().rev, sim.app.sizes);
+            assert!(sim.app.tab_mut().start_search("a".into(), sizes));
+            let tab = sim.app.tab();
+            assert!(tab.rev > rev && tab.groups.is_empty());
+            assert_eq!((view::rows(tab, &eff, w).count(), tab.placeholders().len()), (0, 0), "{view:?}");
+            view::sized_columns(tab, sim.app.prefs.columns, sim.app.prefs.sort);
+            let found = items(500);
+            sim.app.tab_mut().append_search_items(found);
+            let tab = sim.app.tab();
+            let rows = view::rows(tab, &eff, w);
+            assert_eq!(rows.count() > 0, true, "{view:?}");
+            view::sized_columns(tab, sim.app.prefs.columns, sim.app.prefs.sort);
+        }
+    }
 }

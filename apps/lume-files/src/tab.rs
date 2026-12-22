@@ -579,6 +579,10 @@ pub struct Tab {
     /// The columns' natural widths, with the listing's fingerprint they
     /// were measured for (`view::sized_columns`).
     pub natural_widths: std::cell::RefCell<Option<(u64, [f32; crate::viewprefs::COLUMN_COUNT])>>,
+    /// What each cache kept by `rev` was last worked out of, by its name: the
+    /// cache's key and a hash (`recheck`).
+    #[cfg(debug_assertions)]
+    rechecks: std::cell::RefCell<HashMap<&'static str, (u64, u64)>>,
     /// Goes up whenever what is listed (or an open folder) changes: what was
     /// worked out of the whole listing is good while it stays.
     pub rev: u64,
@@ -669,6 +673,8 @@ impl Tab {
             folder_columns: None,
             extra_dates: HashMap::new(),
             natural_widths: std::cell::RefCell::new(None),
+            #[cfg(debug_assertions)]
+            rechecks: Default::default(),
             rev: 0,
             placeholder_rows: std::cell::RefCell::new(None),
             grid_tops: std::cell::RefCell::new(None),
@@ -867,6 +873,23 @@ impl Tab {
                 if has_visible { None } else { Some("Empty") }
             }
         }
+    }
+
+    /// In debug builds, that nothing the cache `what` is worked out of
+    /// (`inputs`) changed under the same `key`: a change that forgot `rev`.
+    /// Not in the longest listings, where reading it all is most of a frame.
+    pub fn recheck(&self, what: &'static str, key: u64, inputs: impl FnOnce(&mut std::hash::DefaultHasher)) {
+        #[cfg(debug_assertions)]
+        if self.visible.len() <= 5000 {
+            let mut h = std::hash::DefaultHasher::new();
+            inputs(&mut h);
+            let now = std::hash::Hasher::finish(&h);
+            if let Some((k, was)) = self.rechecks.borrow_mut().insert(what, (key, now)) {
+                assert!(k != key || was == now, "{what}: the listing changed without its rev");
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = (what, key, inputs);
     }
 
     /// The positions of the open folders that have a [`Self::folder_placeholder`].
@@ -1158,6 +1181,7 @@ impl Tab {
         self.modified_full.clear();
         self.extra_dates.clear();
         self.visible.clear();
+        self.groups.clear();
         self.has_thumb_items = false;
         self.selected.clear();
         self.forget_marquee_places();
@@ -1205,6 +1229,7 @@ impl Tab {
         let Some(location) = search::location_for(&self.location) else {
             return false;
         };
+        self.rev += 1;
         self.items.clear();
         self.modified.clear();
         self.item_meta.clear();
@@ -1212,6 +1237,7 @@ impl Tab {
         self.modified_full.clear();
         self.extra_dates.clear();
         self.visible.clear();
+        self.groups.clear();
         self.has_thumb_items = false;
         self.selected.clear();
         self.forget_marquee_places();
