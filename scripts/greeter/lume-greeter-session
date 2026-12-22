@@ -104,7 +104,11 @@ export XCURSOR_THEME="$cursor" XCURSOR_SIZE=24
 # ---- run it, watched ----
 READY="$BASE/ready"
 export LUME_GREETER_READY="$READY"
-"$LIB/lume-comp" "$LIB/lume-greeter" --greetd &
+# Its messages go to the journal: on this console they would flash between
+# the login screen and the desktop.
+quiet=()
+command -v systemd-cat >/dev/null && [[ -S /run/systemd/journal/stdout ]] && quiet=(systemd-cat -t lume-greeter)
+"${quiet[@]}" "$LIB/lume-comp" "$LIB/lume-greeter" --greetd &
 pid=$!
 trap 'kill "$pid" 2>/dev/null; wait "$pid"; exit 0' TERM HUP INT
 
