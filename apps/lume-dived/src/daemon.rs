@@ -5533,9 +5533,10 @@ sys.stdin.read()
             let held = hold_shortcut(route_prompt(said, true, &[]), None, &config);
             assert!(matches!(held, RouteDecision::Fast { .. }), "{said} with the compositor silent");
         }
-        // The steps read the windows by themselves.
-        let scroll = hold_shortcut(route_prompt("desce", true, &[]), None, &config);
-        assert!(matches!(scroll, RouteDecision::Reflex(_)));
+        // A scroll is for the window of when it was asked for, so that one has to be known.
+        let scroll = |wm: Option<&WmState>| hold_shortcut(route_prompt("desce", true, &[]), wm, &config);
+        assert!(matches!(scroll(Some(&focused_on("firefox"))), RouteDecision::Reflex(_)));
+        assert!(matches!(scroll(None), RouteDecision::Fast { .. }));
     }
 
     /// Says `prompt` while the Dive last knew of a browser and the compositor shows `states`. Gives
@@ -5570,7 +5571,7 @@ sys.stdin.read()
         let (browser, terminal) = (focused_on("firefox"), focused_on("foot"));
         assert_eq!(says("copy-browser", "copia", vec![Some(browser.clone())]).await, (false, 1, true));
         assert_eq!(says("copy-terminal", "copia", vec![Some(terminal.clone())]).await, (true, 0, false), "not what it knew before");
-        assert_eq!(says("copy-silent", "copia", vec![]).await, (true, 0, false), "an old state is no answer");
+        assert_eq!(says("copy-silent", "copia", vec![None]).await, (true, 0, false), "an old state is no answer");
         assert_eq!(says("copy-moved", "copia", vec![Some(browser), Some(terminal)]).await, (false, 0, false), "the focus moved on the way");
     }
 
