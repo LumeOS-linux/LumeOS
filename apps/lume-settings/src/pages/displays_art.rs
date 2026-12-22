@@ -805,6 +805,9 @@ pub struct Device {
     pub glyph_color: Color,
     /// What it sits on (a faded device is veiled with it).
     pub ground: Color,
+    /// The badge's size against the body's (1: as drawn on the table; a
+    /// device shrunk into the tray keeps its badge at its size).
+    pub badge: f32,
 }
 
 /// The body's size and bezel: a phone 70 px tall, a tablet 92 px wide, the
@@ -1113,13 +1116,24 @@ pub fn device(
     }
     // The badge.
     let b = Point::new(x + sz.width - 1.0, y + 1.0);
-    let disc = Path::circle(b, 8.0);
-    frame.fill(&disc, pal.card);
-    frame.stroke(
-        &disc,
-        Stroke::default().with_color(pal.card_edge).with_width(1.0),
-    );
-    glyph(frame, d.glyph, b, d.glyph_color);
+    let badge = |frame: &mut Frame<cosmic::Renderer>, b: Point| {
+        let disc = Path::circle(b, 8.0);
+        frame.fill(&disc, pal.card);
+        frame.stroke(
+            &disc,
+            Stroke::default().with_color(pal.card_edge).with_width(1.0),
+        );
+        glyph(frame, d.glyph, b, d.glyph_color);
+    };
+    if d.badge == 1.0 {
+        badge(frame, b);
+    } else {
+        frame.with_save(|f| {
+            f.translate(Vector::new(b.x, b.y));
+            f.scale(d.badge);
+            badge(f, Point::ORIGIN);
+        });
+    }
     // Off: the whole device at 72 %, as one layer would be. Drawn whole and
     // then veiled with what it sits on (`.72·device + .28·ground`) over the
     // union of its parts (one winding, non-zero), nothing counts twice.
@@ -1134,7 +1148,8 @@ pub fn device(
                 radius + 2.5,
             );
             rr_in(p, x, y, sz.width, sz.height, radius);
-            rr_in(p, b.x - 8.6, b.y - 8.6, 17.2, 17.2, 8.6);
+            let r = 8.6 * d.badge;
+            rr_in(p, b.x - r, b.y - r, 2.0 * r, 2.0 * r, r);
             match d.kind {
                 Kind::Phone => rr_in(
                     p,

@@ -61,9 +61,10 @@ const TRAY_H: f32 = 152.0;
 const CARD_W: f32 = 200.0;
 const CARD_H: f32 = TRAY_H - 34.0;
 const CARD_GAP: f32 = 12.0;
-/// The slot, from the card's left edge.
-const SLOT_X: f32 = 6.0;
-const SLOT_W: f32 = 56.0;
+/// The slot, from the card's left edge (centred where the device sat
+/// before; narrow enough for the badge, at its size, to clear the text).
+const SLOT_X: f32 = 10.0;
+const SLOT_W: f32 = 48.0;
 const SLOT_H: f32 = CARD_H - 16.0;
 /// Where the text starts, from the card's left edge, and its right margin.
 const TEXT_X: f32 = 70.0;
@@ -1659,7 +1660,7 @@ impl Arrange {
     /// A device as drawn where it sits: in the tray, shrunk to its slot.
     fn draw_device(&self, frame: &mut Frame<cosmic::Renderer>, c: Point, t: &Tile, selected: bool, pass: Pass) {
         let k = if t.links.is_empty() { Self::tray_scale(Self::size_of(t)) } else { 1.0 };
-        let d = self.art_of(t);
+        let d = art::Device { badge: 1.0 / k, ..self.art_of(t) };
         if k == 1.0 {
             art::device(frame, c, &d, &self.pal, self.wall.as_ref(), selected, false, pass);
             return;
@@ -2410,6 +2411,7 @@ impl Arrange {
             glyph: st.glyph,
             glyph_color: self.tone(st.tone),
             ground,
+            badge: 1.0,
         }
     }
 
@@ -2832,8 +2834,10 @@ mod tests {
             let sz = art::device_size(kind, panel).0;
             let k = Arrange::tray_scale(sz);
             assert!(sz.width * k <= SLOT_W + 0.01 && sz.height * k <= SLOT_H + 0.01, "{kind:?} {panel:?}: {sz:?} × {k}");
-            // Left of the text, inside the card.
-            assert!(SLOT_X + SLOT_W / 2.0 + sz.width * k / 2.0 <= TEXT_X - 4.0);
+            // Left of the text with its badge (radius 8, at its size, on the
+            // body's top right corner), inside the card.
+            assert!(SLOT_X + SLOT_W / 2.0 + sz.width * k / 2.0 + 8.0 <= TEXT_X - 4.0, "{kind:?}");
+            assert!(SLOT_X + SLOT_W / 2.0 - sz.width * k / 2.0 >= 4.0);
         }
     }
 
