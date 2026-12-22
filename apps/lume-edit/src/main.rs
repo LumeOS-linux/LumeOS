@@ -1065,12 +1065,12 @@ impl App {
                     self.watcher.sync(&self.docs);
                 }
                 watch::Msg::Changed(paths) => {
-                    let waits = watch::handle_changed(&mut self.docs, &paths);
+                    let waits = watch::handle_changed(&mut self.docs, &paths, Instant::now());
                     return Task::batch(waits.into_iter().map(settle_later));
                 }
                 watch::Msg::Settle(wait) => {
                     let before: Vec<_> = self.docs.iter().map(|d| (d.dirty, d.disk_stamp)).collect();
-                    if let Some(again) = watch::settle(&mut self.docs, &wait) {
+                    if let Some(again) = watch::settle(&mut self.docs, &wait, Instant::now()) {
                         return settle_later(again);
                     }
                     let reloaded = self

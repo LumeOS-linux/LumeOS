@@ -7,7 +7,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use cosmic_edit::Config;
 use cosmic_edit::tab::EditorTab;
@@ -68,8 +68,9 @@ pub struct Doc {
     pub disk_stamp: Option<DiskStamp>,
     /// True when the file changed on disk while this tab had unsaved edits.
     pub disk_changed: bool,
-    /// It changed to this, and is read again once it stops changing (`watch.rs`).
-    pub settling: Option<DiskStamp>,
+    /// It changed to this, first at that time, and is read again once it stops
+    /// changing (`watch.rs`).
+    pub settling: Option<(DiskStamp, Instant)>,
     /// Saving was asked for with the file changed on disk: nothing is written
     /// until the notice is told to.
     pub save_over: bool,
@@ -119,6 +120,7 @@ impl Doc {
         {
             self.disk_stamp = Some(stamp);
             self.disk_changed = true;
+            self.settling = None;
         }
         self.save_over = self.disk_changed;
         self.save_over
@@ -126,6 +128,7 @@ impl Doc {
 
     /// The text here is the one to keep: the notice goes.
     pub fn ignore_disk(&mut self) {
+        self.settling = None;
         self.disk_changed = false;
         self.save_over = false;
     }
@@ -153,6 +156,7 @@ impl Doc {
             self.tab.path_opt = Some(canon);
         }
         self.disk_stamp = self.path().and_then(DiskStamp::read);
+        self.settling = None;
         self.disk_changed = false;
         self.save_over = false;
     }
@@ -196,6 +200,7 @@ impl Doc {
     }
 
     fn reloaded(&mut self, done: io::Result<()>) -> io::Result<()> {
+        self.settling = None;
         self.disk_changed = done.is_err();
         self.save_over = false;
         self.tab.editor.lock().unwrap().set_redraw(true);
@@ -637,8 +642,8 @@ mod tests {
         let mut doc = Doc::open(&config, path.clone()).unwrap();
         std::fs::write(&path, latin1).unwrap();
         let docs = std::slice::from_mut(&mut doc);
-        let wait = crate::watch::handle_changed(docs, std::slice::from_ref(&path)).pop().unwrap();
-        assert!(crate::watch::settle(docs, &wait).is_none());
+        let wait = crate::watch::handle_changed(docs, std::slice::from_ref(&path), Instant::now()).pop().unwrap();
+        assert!(crate::watch::settle(docs, &wait, Instant::now()).is_none());
         assert!(doc.disk_changed);
         assert_eq!(doc.text(), "ol\u{e1}\n");
         assert_eq!(doc.reload().unwrap_err().kind(), io::ErrorKind::InvalidData);
