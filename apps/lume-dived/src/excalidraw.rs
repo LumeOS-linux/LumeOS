@@ -1147,50 +1147,7 @@ pub(crate) mod tests {
         serde_json::from_str(body).unwrap_or_else(|_| panic!("{what}: {all}"))
     }
 
-    /// An idea on trial: whoever keeps a history hears that a copy was asked for, and then the sum of the one that
-    /// came. That one is left out, and nothing that the user copies is.
-    struct Told {
-        lent: Lent,
-        place: std::path::PathBuf,
-    }
-
-    fn tells(place: &std::path::Path, what: &str) {
-        let new = place.with_extension("new");
-        std::fs::write(&new, what).and_then(|()| std::fs::rename(&new, place)).unwrap();
-    }
-
-    impl Board for Told {
-        async fn offer(&mut self, text: &str) -> Result<(), String> {
-            self.lent.offer(text).await
-        }
-
-        async fn pressing(&mut self) -> Result<(), String> {
-            self.lent.pressing().await
-        }
-
-        async fn was_read(&mut self, within: Duration) -> bool {
-            self.lent.was_read(within).await
-        }
-
-        fn expect(&self, is: fn(&str) -> bool, within: Duration) -> impl Future<Output = Option<String>> + Send {
-            let until = (std::time::SystemTime::now() + within).duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
-            tells(&self.place, &format!("asks {until}\n"));
-            let (copied, place) = (self.lent.expect(is, within), self.place.clone());
-            async move {
-                let text = copied.await;
-                let sum = text.as_ref().map(|text| {
-                    use std::io::Write;
-                    let mut sum = std::process::Command::new("sha256sum").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
-                    sum.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
-                    String::from_utf8(sum.wait_with_output().unwrap().stdout).unwrap()[..64].to_string()
-                });
-                tells(&place, &format!("came {}\n", sum.unwrap_or_default()));
-                text
-            }
-        }
-    }
-
-    async fn hands(layout: &str) -> (Real, Told, (f64, f64)) {
+    async fn hands(layout: &str) -> (Real, Lent, (f64, f64)) {
         let comp = std::path::PathBuf::from(var("DIVE_AREA_COMP"));
         let state = lume_wm::lume_comp::snapshot_at(&comp).await.unwrap();
         let w = state.windows.iter().find(|w| w.focused).expect("a window has the focus");
@@ -1200,7 +1157,7 @@ pub(crate) mod tests {
         let lease = ask(&mut line, json!({ "op": "dive_acquire", "mode": "act", "holder": "d15b" })).await.unwrap()["lease_id"].as_u64().unwrap();
         let borrowed = crate::clipboard::borrow_at(var("DIVE_AREA_SOCKET").into(), var("DIVE_AREA_PHONE").into()).await.unwrap();
         let over = (f64::from(w.x) + f64::from(w.width) * 2.0 / 3.0, f64::from(w.y) + f64::from(w.height) / 3.0);
-        (Real { line, lease, comp, window: w.id.clone(), ops: Vec::new(), trip: None, looked: 0 }, Told { lent: Lent { borrowed, to }, place: std::path::Path::new(&var("DIVE_AREA_PHONE")).with_file_name("lume-dive-asks") }, over)
+        (Real { line, lease, comp, window: w.id.clone(), ops: Vec::new(), trip: None, looked: 0 }, Lent { borrowed, to }, over)
     }
 
     fn wanted(placed: &Placed) -> Value {
@@ -1228,7 +1185,7 @@ pub(crate) mod tests {
                 let start = tokio::time::Instant::now();
                 let done = draw(&mut hands, &mut board, over, &placed).await;
                 let took = start.elapsed().as_millis();
-                let back = board.lent.borrowed.give_back().await;
+                let back = board.borrowed.give_back().await;
                 let gave = start.elapsed().as_millis();
                 let (sent, copies) = (hands.ops.len(), hands.pressed(Key::Copy));
                 drop(hands.line);
@@ -1270,7 +1227,7 @@ pub(crate) mod tests {
                     tokio::time::sleep(Duration::from_millis(700)).await;
                     undone = page("scene").await;
                 }
-                let back = board.lent.borrowed.give_back().await;
+                let back = board.borrowed.give_back().await;
                 println!("VISTA {}", json!({
                     "layout": layout, "trip": trip, "done": format!("{done:?}"), "shows": shows, "shapes": order().shapes.len(),
                     "scene": scene, "again": again, "undone": undone, "back": format!("{back:?}"),
@@ -1314,7 +1271,7 @@ pub(crate) mod tests {
                     } else {
                         format!("{:?}", take_back(&mut hands, &board, &before, &after).await)
                     };
-                    let back = board.lent.borrowed.give_back().await;
+                    let back = board.borrowed.give_back().await;
                     drop(hands.line);
                     tokio::time::sleep(Duration::from_millis(700)).await;
                     let ids = ids_in(&page("scene").await);
