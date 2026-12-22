@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod capture;
+pub mod consent;
 pub mod control;
 pub mod crypt;
 pub mod dmabuf;

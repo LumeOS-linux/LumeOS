@@ -68,7 +68,7 @@ pub fn addresses(nets: &[Interface]) -> Vec<String> {
 /// some have a name to be told by, too.
 fn parse(routes: &Value, addrs: &Value, card: impl Fn(&str) -> bool) -> Nets {
     let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
-    let vpn = |d: &str| ["tun", "tap", "wg", "ppp"].iter().any(|p| d.starts_with(p));
+    let vpn = |d: &str| ["tun", "tap", "wg", "ppp", "bnep"].iter().any(|p| d.starts_with(p));
     let default: BTreeSet<String> =
         list(routes).iter().filter_map(|r| r["dev"].as_str()).map(str::to_string).collect();
     let mut nets = Nets::default();
@@ -308,6 +308,13 @@ mod tests {
         assert_eq!(nets.heard, []);
         assert_eq!(nets.left_out, [("eth1".to_string(), LeftOut::NoDefaultRoute)], "and it is told");
         assert_eq!(parse(&Value::Null, &Value::Null, |_| true), Nets::default());
+    }
+
+    /// The Bluetooth adapter behind it may make it look like a card.
+    #[test]
+    fn bluetooth_is_not_the_home_network() {
+        let routes = json!([{"dst": "default", "dev": "bnep0"}]);
+        assert_eq!(parse(&routes, &json!([addr(7, "bnep0", "192.168.44.2")]), |_| true).heard, []);
     }
 
     /// A VPN that takes the default route, whatever it is called.

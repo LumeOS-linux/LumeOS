@@ -44,20 +44,22 @@ Knowing the pairing token is not enough: the relay has it too. After the token i
 desktop's user is asked once for each device, address and way in (`src/door.rs`), and nothing changes
 for a device that was not let in: not the choice of cable or Wi-Fi, not the session that is on.
 
-- **Home network and Tailscale:** remembered for 30 days without use in
-  `~/.config/lume-connect/sidecar-known.json` (0600, no secret). A file missing or broken: nobody is
-  known, and the user is asked again.
-- **Cable:** holds while the cable is in (two minutes out do not count), and is never written. The
-  cable does not prove which program of the phone dialled.
-- **The device does not wait for the answer.** It is refused with what to do next, and comes in on
-  the next try, up to two minutes after the «Allow».
+- **Once for each new device and place.** It is remembered for 30 days without use in
+  `~/.config/lume-connect/sidecar-known.json` (0600, no secret): by its address on the home network
+  or Tailscale, or by the serial number of the phone on the cable. A broken file: nobody is known.
+- **The cable does not prove which program of the phone dialled.** Once a phone was let in, any
+  program on it that has the token comes in too.
+- **The device waits for the answer** and comes in on the same connection. The app dials again by
+  itself for about 15 seconds; after that it is told to open Sidecar again, and an «Allow» still
+  holds for two minutes.
 - **After a no, or no answer,** nobody is asked about for 1, 5, 30, then 120 minutes. Who is known
   still comes in.
 - **The input channel** is taken only from the device of the session, at the same address and way.
 
-The question itself belongs to the bar and the compositor (the `lume-consent` card). **Until that is
-there, a device nobody let in before is refused** with "This computer can't ask yet: update LumeOS.",
-on the device and on the desktop.
+The question is a card of the bar (`apps/lume-bar/src/consent.rs`), on lume-comp only. A program's
+click on «Allow» does not count: the card asks for the keyboard after the click, and lume-comp gives
+it only for a click of the user. Without the bar beside this program, a device nobody let in is
+refused with "This computer can't ask yet: update LumeOS.", on the device and on the desktop.
 
 ```bash
 lume-sidecar status                # who was let in, and the networks listened on or left out

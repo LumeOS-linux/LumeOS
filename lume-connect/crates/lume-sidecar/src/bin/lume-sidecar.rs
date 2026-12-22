@@ -239,8 +239,7 @@ async fn main() {
         }
     };
     let (_lock, runtime) = runtime;
-    // The consent card of the bar is not there yet: until then nobody new comes in.
-    let door = Door::that_cannot_ask();
+    let door = Door::new(door::known_path(), lume_sidecar::consent::asker());
     let there = match &announced {
         Announced::Interfaces(there) => Some(there.clone()),
         _ => None,

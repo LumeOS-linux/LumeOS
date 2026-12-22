@@ -1,17 +1,19 @@
 //! Who may come in. Knowing the pairing token is not enough (the relay has it too): until the
-//! pair has a key of its own, the desktop asks its user once for each device, address and way.
+//! pair has a key of its own, the desktop asks its user once for each new device and place: its
+//! address on the home network or Tailscale, or its cable.
 //!
 //! The order is: the token is proved, then this, and only then does a connection change anything
 //! (the choice of cable or Wi-Fi, the session that is on, the screen). A refused one changed
 //! nothing.
 //!
-//! - A device let in over the home network or Tailscale is remembered for [`UNUSED_DAYS`] days
-//!   without use, in `sidecar-known.json` (0600, no secret in it). A file missing or broken:
-//!   nobody is known.
-//! - Over the cable it holds while the cable is in, and is never written: the cable does not
-//!   prove which program of the phone dialled.
-//! - The connection does not wait for the user: it is refused with what to do, and the next one,
-//!   within [`PERMIT`], comes in.
+//! - A device let in is remembered for [`UNUSED_DAYS`] days without use, in `sidecar-known.json`
+//!   (0600, no secret in it): by its address, or by the serial number of the phone on the cable. A
+//!   file broken: nobody is known. The cable does not prove which program of the phone dialled: once
+//!   its user let a phone in, any program on it that has the token comes in too.
+//! - The connection waits a while for the answer, and an «Allow» makes it the session. The app
+//!   gives up on one that waits longer than [`WAIT`], and dials again by itself for a time
+//!   ([`APP_TRIES`]): each finds the same question. After that it is refused with what to do next,
+//!   and an «Allow» still holds for its next try ([`PERMIT`]).
 //! - One question at a time. After a no, or no answer, nobody is asked about for a while
 //!   ([`WAITS`]); who is known still comes in, and the Settings open the question again for two
 //!   minutes ([`Door::allow_new`]).
@@ -28,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tracing::{info, warn};
 
 use crate::nets::Way;
@@ -37,8 +39,6 @@ const MINUTE: u64 = 60_000;
 pub const UNUSED_DAYS: u64 = 30;
 /// How long an «Allow» waits for the device to come back.
 const PERMIT: u64 = 2 * MINUTE;
-/// A cable out for less than this was never out.
-const CABLE_BACK: u64 = 2 * MINUTE;
 /// How long nobody is asked about after the first, second, third and later no in a row.
 const WAITS: [u64; 4] = [MINUTE, 5 * MINUTE, 30 * MINUTE, 120 * MINUTE];
 /// A no this long ago does not count for the next wait.
@@ -46,8 +46,11 @@ const FORGIVEN: u64 = 24 * 60 * MINUTE;
 const ALLOW_NEW: u64 = 2 * MINUTE;
 /// The question may take a minute; past this whoever asks is stuck.
 const ANSWER_LIMIT: Duration = Duration::from_secs(65);
-/// What needs nobody (the screen is locked, nothing can ask) is answered by then.
-const AT_ONCE: Duration = Duration::from_millis(800);
+/// How long a connection waits for the answer: the app reads for 6 s at most.
+const WAIT: Duration = Duration::from_secs(5);
+/// A connection closed without a word before this long after the first is dialled again by the
+/// app, which does so for 15 s.
+const APP_TRIES: Duration = Duration::from_millis(13_500);
 /// How long the connections of a forgotten device have to end.
 const END_LIMIT: Duration = Duration::from_secs(3);
 /// What `adb` said a moment ago holds: many connections at once ask it once.
@@ -95,6 +98,8 @@ pub enum Why {
     Unlock,
     No,
     CannotAsk,
+    /// The question is on the screen: closed without a word, the app dials again.
+    Waiting,
 }
 
 impl Why {
@@ -105,8 +110,8 @@ impl Why {
 
     fn text_in(self, pt: bool) -> &'static str {
         match (self, pt) {
-            (Self::Allow, false) => "Allow this device on the computer, then open Sidecar again.",
-            (Self::Allow, true) => "Permita este aparelho no computador e abra o Sidecar de novo.",
+            (Self::Allow | Self::Waiting, false) => "Allow this device on the computer, then open Sidecar again.",
+            (Self::Allow | Self::Waiting, true) => "Permita este aparelho no computador e abra o Sidecar de novo.",
             (Self::Unlock, false) => "Unlock the computer, then open Sidecar again.",
             (Self::Unlock, true) => "Desbloqueie o computador e abra o Sidecar de novo.",
             (Self::No, false) => "The computer did not allow this device.",
@@ -169,13 +174,16 @@ fn boot_ms() -> u64 {
     t.tv_sec as u64 * 1000 + t.tv_nsec as u64 / 1_000_000
 }
 
-/// A device let in over the home network or Tailscale.
+/// A device let in, and from where.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Known {
     pub device_id: String,
     pub name: String,
     pub addr: IpAddr,
     pub way: Way,
+    /// Of the phone on the cable it came through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
     /// Unix seconds.
     pub last_seen: u64,
 }
@@ -190,10 +198,15 @@ impl Known {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct KnownFile {
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct List {
     v: u32,
     devices: Vec<Known>,
+}
+
+/// Whether there is an id to know it by.
+fn nameable(device_id: &str) -> bool {
+    !device_id.trim().is_empty() && device_id.len() <= MAX_ID
 }
 
 /// `sidecar-known.json`, next to `sidecar.json`.
@@ -204,31 +217,27 @@ pub fn known_path() -> Option<PathBuf> {
 /// The devices let in and not yet out of date.
 pub fn known_in(path: &Path) -> Vec<Known> {
     let wall = Now::read().wall;
-    read_known(path).into_iter().filter(|k| k.fresh(wall)).collect()
+    read_known(path).devices.into_iter().filter(|k| k.fresh(wall)).collect()
 }
 
-fn read_known(path: &Path) -> Vec<Known> {
+fn read_known(path: &Path) -> List {
     let raw = match std::fs::read(path) {
         Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return List { v: 1, ..List::default() },
         Err(e) => {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                warn!(error = %e, "the known Sidecar devices could not be read: nobody is known");
-            }
-            return Vec::new();
+            warn!(error = %e, "the known Sidecar devices could not be read: nobody is known");
+            return List::default();
         }
     };
-    match serde_json::from_slice::<KnownFile>(&raw) {
-        Ok(f) => f.devices.into_iter().filter(|k| k.way != Way::Cable).collect(),
-        Err(_) => {
-            warn!("the list of known Sidecar devices is broken: nobody is known");
-            Vec::new()
-        }
-    }
+    serde_json::from_slice(&raw).unwrap_or_else(|_| {
+        warn!("the list of known Sidecar devices is broken: nobody is known");
+        List::default()
+    })
 }
 
 /// Writes the list whole. Only who holds the service's lock ([`crate::control`]) writes it.
-fn write_known(path: &Path, devices: Vec<Known>) -> std::io::Result<()> {
-    let raw = serde_json::to_vec_pretty(&KnownFile { v: 1, devices }).map_err(std::io::Error::other)?;
+fn write_known(path: &Path, list: &List) -> std::io::Result<()> {
+    let raw = serde_json::to_vec_pretty(list).map_err(std::io::Error::other)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -247,12 +256,11 @@ fn is_of(device_id: &str, addr: Option<IpAddr>, id: &str, at: IpAddr) -> bool {
 
 /// [`Door::forget`] with the service stopped (its lock held by the caller): only the list.
 pub fn forget_in(path: &Path, device_id: &str, addr: Option<IpAddr>) -> std::io::Result<usize> {
-    let mut all = read_known(path);
-    let before = all.len();
-    all.retain(|k| !is_of(device_id, addr, &k.device_id, k.addr));
-    let gone = before - all.len();
-    if gone > 0 {
-        write_known(path, all)?;
+    let mut list = read_known(path);
+    let was = list.clone();
+    let gone = list.forget(device_id, addr);
+    if list != was {
+        write_known(path, &list)?;
     }
     Ok(gone)
 }
@@ -263,14 +271,6 @@ struct Permit {
     until: u64,
 }
 
-/// A device let in through the cable of `serial`.
-struct Cabled {
-    device_id: String,
-    serial: String,
-    /// Since when the cable is out.
-    out: Option<u64>,
-}
-
 /// A connection that proved the token, from before the door to its end.
 struct Live {
     caller: Caller,
@@ -278,39 +278,66 @@ struct Live {
     notify: Arc<Notify>,
 }
 
+#[derive(Clone)]
+struct OnScreen {
+    caller: Caller,
+    since: tokio::time::Instant,
+    answer: watch::Receiver<Option<Answer>>,
+}
+
 /// Everything here is decided under one lock, and nothing under it waits: not the disk, not `adb`.
 #[derive(Default)]
 struct State {
-    known: Vec<Known>,
+    list: List,
     live: BTreeMap<u64, Live>,
     next: u64,
     /// A question is on the screen.
-    asked: bool,
-    /// The same, until that device is forgotten: the answer is then of nobody.
+    asked: Option<OnScreen>,
+    /// Who it is about, until that device is forgotten: the answer is then of nobody.
     asking: Option<Caller>,
     /// Until when a no is not waited out, for one question.
     allow_new: u64,
     permits: Vec<Permit>,
-    cabled: Vec<Cabled>,
     /// Noes in a row, and until when nobody is asked about.
     noes: usize,
     wait_until: u64,
     told: Option<u64>,
 }
 
-impl State {
-    fn remember(&mut self, caller: &Caller, name: &str, now: Now) {
-        self.known.retain(|k| k.fresh(now.wall) && !k.is(caller));
-        self.known.push(Known {
+impl List {
+    /// `caller`, by the cable of `serial` if it came by one, was let in now.
+    fn remember(&mut self, caller: &Caller, serial: Option<&String>, name: &str, now: Now) {
+        let same = |k: &Known| k.is(caller) && k.serial.as_ref() == serial;
+        self.devices.retain(|k| k.fresh(now.wall) && !same(k));
+        self.devices.push(Known {
             device_id: caller.device_id.clone(),
             name: clean(name),
             addr: caller.addr,
             way: caller.way,
+            serial: serial.cloned(),
             last_seen: now.wall,
         });
         // The longest unused go first.
-        self.known.sort_by_key(|k| std::cmp::Reverse(k.last_seen));
-        self.known.truncate(MAX_KNOWN);
+        self.devices.sort_by_key(|k| std::cmp::Reverse(k.last_seen));
+        self.devices.truncate(MAX_KNOWN);
+    }
+
+    /// Whether `caller` was let in from where it is. The loopback does not tell which phone of two
+    /// on a cable dialled: it has to have been let in through each.
+    fn knows(&self, caller: &Caller, serials: &BTreeSet<String>, now: Now) -> bool {
+        let known = |serial: Option<&String>| {
+            self.devices.iter().any(|k| k.is(caller) && k.fresh(now.wall) && k.serial.as_ref() == serial)
+        };
+        match caller.way {
+            Way::Cable => !serials.is_empty() && serials.iter().all(|s| known(Some(s))),
+            Way::Wifi | Way::Tailscale => known(None),
+        }
+    }
+
+    fn forget(&mut self, device_id: &str, addr: Option<IpAddr>) -> usize {
+        let had = self.devices.len();
+        self.devices.retain(|k| !is_of(device_id, addr, &k.device_id, k.addr));
+        had - self.devices.len()
     }
 }
 
@@ -347,7 +374,10 @@ impl Drop for Connection {
 #[derive(Debug, PartialEq, Eq)]
 enum Step {
     In,
+    /// A question to put on the screen.
     Ask,
+    /// The question about this very device is there.
+    Wait,
     Out(Why),
 }
 
@@ -367,7 +397,8 @@ pub struct Door(Arc<Inner>);
 impl Door {
     /// `known` is the list's file, read now and only now.
     pub fn new(known: Option<PathBuf>, ask: Asker) -> Self {
-        let state = State { known: known.as_deref().map(read_known).unwrap_or_default(), ..State::default() };
+        let list = known.as_deref().map(read_known).unwrap_or_default();
+        let state = State { list, ..State::default() };
         Self(Arc::new(Inner {
             path: known,
             ask,
@@ -385,7 +416,7 @@ impl Door {
     /// The devices let in and not yet out of date.
     pub fn known(&self) -> Vec<Known> {
         let wall = Now::read().wall;
-        self.state().known.iter().filter(|k| k.fresh(wall)).cloned().collect()
+        self.state().list.devices.iter().filter(|k| k.fresh(wall)).cloned().collect()
     }
 
     /// A connection of `caller`, before anything is decided about it: forgetting the device ends
@@ -399,19 +430,14 @@ impl Door {
         Connection { door: self.clone(), id, stop, notify }
     }
 
-    /// Forgets a device at `addr`, or at every address: it is not known, not allowed and not in by
-    /// the cable any more, and its connections end. An error when that is not done: what was
+    /// Forgets a device at `addr`, or at every address: it is not known and not allowed any more,
+    /// and its connections end. An error when that is not done: what was
     /// decided holds for the next connections all the same.
     pub async fn forget(&self, device_id: &str, addr: Option<IpAddr>) -> Result<usize, &'static str> {
         let (gone, ending) = {
             let mut st = self.state();
-            let before = st.known.len();
-            st.known.retain(|k| !is_of(device_id, addr, &k.device_id, k.addr));
-            let gone = before - st.known.len();
+            let gone = st.list.forget(device_id, addr);
             st.permits.retain(|p| !is_of(device_id, addr, &p.caller.device_id, p.caller.addr));
-            if addr.is_none_or(|a| a.is_loopback()) {
-                st.cabled.retain(|c| c.device_id != device_id);
-            }
             // An «Allow» on its way is of before.
             st.asking.take_if(|c| is_of(device_id, addr, &c.device_id, c.addr));
             let ending: Vec<u64> = st
@@ -454,8 +480,8 @@ impl Door {
     async fn save(&self) -> std::io::Result<()> {
         let Some(path) = self.0.path.clone() else { return Ok(()) };
         let _one = self.0.disk.lock().await;
-        let list = self.state().known.clone();
-        let written = tokio::task::spawn_blocking(move || write_known(&path, list))
+        let list = self.state().list.clone();
+        let written = tokio::task::spawn_blocking(move || write_known(&path, &list))
             .await
             .unwrap_or_else(|e| Err(std::io::Error::other(e)));
         if let Err(e) = &written {
@@ -487,23 +513,8 @@ impl Door {
             return said.clone();
         }
         let said: Option<BTreeSet<String>> = adb.await.map(|s| s.into_iter().collect());
-        if let Some(serials) = &said {
-            self.cables_at(serials, Now::read());
-        }
         *last = Some((tokio::time::Instant::now(), said.clone()));
         said
-    }
-
-    fn cables_at(&self, serials: &BTreeSet<String>, now: Now) {
-        self.state().cabled.retain_mut(|c| {
-            let back = c.out.is_none_or(|out| now.boot.saturating_sub(out) <= CABLE_BACK);
-            if serials.contains(&c.serial) {
-                c.out = None;
-            } else {
-                c.out.get_or_insert(now.boot);
-            }
-            back
-        });
     }
 
     /// Lets `caller` in, or says why not.
@@ -513,81 +524,88 @@ impl Door {
             Way::Wifi | Way::Tailscale => BTreeSet::new(),
         };
         match self.step(&caller, name, &serials, Now::read()) {
-            Step::In => {
-                if caller.way != Way::Cable {
-                    let door = self.clone();
-                    tokio::spawn(async move { door.save().await });
-                }
-                return Ok(());
-            }
+            Step::In => return Ok(self.let_in()),
             Step::Out(why) => return Err(why),
-            Step::Ask => {}
+            Step::Ask => self.ask(&caller, name, &serials),
+            Step::Wait => {}
         }
-        info!(addr = %caller.addr, way = ?caller.way, "asking the user about a new Sidecar device");
-        let question = Question { name: clean(name), addr: caller.addr, way: caller.way };
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let Some(mut on) = self.state().asked.clone() else { return Err(Why::Waiting) };
+        let answered = tokio::time::timeout(WAIT, on.answer.wait_for(Option::is_some)).await;
+        let answer = match answered {
+            Ok(Ok(a)) => (*a).unwrap_or(Answer::CannotAsk),
+            Ok(Err(_)) => Answer::CannotAsk,
+            Err(_) if on.since.elapsed() < APP_TRIES => return Err(Why::Waiting),
+            Err(_) => return Err(Why::Allow),
+        };
+        match answer {
+            Answer::Allow => match self.step(&caller, name, &serials, Now::read()) {
+                Step::In => Ok(self.let_in()),
+                // Forgotten meanwhile, or another cable.
+                _ => Err(Why::Allow),
+            },
+            Answer::Busy => Err(Why::Allow),
+            Answer::Locked => Err(Why::Unlock),
+            Answer::CannotAsk => Err(Why::CannotAsk),
+            Answer::Deny | Answer::Timeout => Err(Why::No),
+        }
+    }
+
+    fn let_in(&self) {
         let door = self.clone();
+        tokio::spawn(async move { door.save().await });
+    }
+
+    /// Asks the user, whatever becomes of the connection.
+    fn ask(&self, caller: &Caller, name: &str, serials: &BTreeSet<String>) {
+        info!(addr = %caller.addr, way = ?caller.way, "asking the user about a new Sidecar device");
+        let (tx, rx) = watch::channel(None);
+        let since = tokio::time::Instant::now();
+        self.state().asked = Some(OnScreen { caller: caller.clone(), since, answer: rx });
+        let mut asked = Asked {
+            door: self.clone(),
+            of: Some((caller.clone(), serials.clone())),
+            answer: Answer::CannotAsk,
+            tell: tx,
+        };
+        let question = Question { name: clean(name), addr: caller.addr, way: caller.way };
         tokio::spawn(async move {
-            let mut asked = Asked { door, of: Some((caller, serials)), answer: Answer::CannotAsk };
             let ask = (asked.door.0.ask)(question);
             asked.answer = tokio::time::timeout(ANSWER_LIMIT, ask).await.unwrap_or(Answer::Timeout);
-            let answer = asked.answer;
-            drop(asked);
-            let _ = tx.send(answer);
         });
-        Err(match tokio::time::timeout(AT_ONCE, rx).await {
-            Ok(Ok(Answer::Locked)) => Why::Unlock,
-            Ok(Ok(Answer::CannotAsk) | Err(_)) => Why::CannotAsk,
-            Ok(Ok(Answer::Deny | Answer::Timeout)) => Why::No,
-            // On the screen now, or behind another question.
-            Ok(Ok(Answer::Allow | Answer::Busy)) | Err(_) => Why::Allow,
-        })
     }
 
     fn step(&self, caller: &Caller, name: &str, serials: &BTreeSet<String>, now: Now) -> Step {
-        // Without an id, or with one that is not one, there is nothing to know it by.
-        let nameable = !caller.device_id.trim().is_empty() && caller.device_id.len() <= MAX_ID;
-        if !nameable {
+        if !nameable(&caller.device_id) {
             return Step::Out(Why::No);
         }
         let mut st = self.state();
-        let known = match caller.way {
-            Way::Cable => {
-                !serials.is_empty()
-                    && serials.iter().all(|s| {
-                        st.cabled.iter().any(|c| c.device_id == caller.device_id && c.serial == *s)
-                    })
-            }
-            _ => st.known.iter().any(|k| k.is(caller) && k.fresh(now.wall)),
-        };
+        let known = st.list.knows(caller, serials, now);
         let permit = st.permits.iter().position(|p| {
             p.until > now.boot && p.caller == *caller && (caller.way != Way::Cable || p.serials == *serials)
         });
         if !known && permit.is_none() {
-            if st.asked {
-                return Step::Out(Why::Allow);
+            if st.asking.is_some() || st.asked.is_some() {
+                // Another device's: its turn has not come.
+                let mine = st.asked.as_ref().is_some_and(|a| a.caller == *caller);
+                return if mine { Step::Wait } else { Step::Out(Why::Allow) };
             }
             if now.boot < st.wait_until && now.boot >= st.allow_new {
                 return Step::Out(Why::No);
             }
             // The two minutes were for one question, not for as many as somebody sends.
             st.allow_new = 0;
-            st.asked = true;
             st.asking = Some(caller.clone());
             return Step::Ask;
         }
         if let Some(i) = permit {
             st.permits.remove(i);
         }
-        if caller.way != Way::Cable {
-            st.remember(caller, name, now);
-        } else if !known {
-            st.cabled.retain(|c| c.device_id != caller.device_id);
-            st.cabled.extend(serials.iter().map(|s| Cabled {
-                device_id: caller.device_id.clone(),
-                serial: s.clone(),
-                out: None,
-            }));
+        if caller.way == Way::Cable {
+            for serial in serials {
+                st.list.remember(caller, Some(serial), name, now);
+            }
+        } else {
+            st.list.remember(caller, None, name, now);
         }
         Step::In
     }
@@ -595,7 +613,7 @@ impl Door {
     fn answered(&self, caller: Caller, serials: BTreeSet<String>, answer: Answer, now: Now) {
         info!(?answer, way = ?caller.way, "the user was asked about a Sidecar device");
         let mut st = self.state();
-        st.asked = false;
+        st.asked = None;
         let still = st.asking.take().is_some();
         match answer {
             Answer::Allow if !still => {}
@@ -633,12 +651,15 @@ struct Asked {
     door: Door,
     of: Option<(Caller, BTreeSet<String>)>,
     answer: Answer,
+    tell: watch::Sender<Option<Answer>>,
 }
 
 impl Drop for Asked {
     fn drop(&mut self) {
         if let Some((caller, serials)) = self.of.take() {
             self.door.answered(caller, serials, self.answer, Now::read());
+            // After it counts: who waits comes in with it.
+            self.tell.send_replace(Some(self.answer));
         }
     }
 }
@@ -687,9 +708,7 @@ mod tests {
 
     impl Bench {
         fn step(&self, c: &Caller, s: &[&str], now: Now) -> Step {
-            let s = cables(s);
-            self.door.cables_at(&s, now);
-            self.door.step(c, "Tab", &s, now)
+            self.door.step(c, "Tab", &cables(s), now)
         }
 
         fn answer(&self, c: &Caller, s: &[&str], a: Answer, now: Now) {
@@ -747,21 +766,18 @@ mod tests {
         assert_eq!(b.step(&tab, &[], at(3)), Step::Ask);
     }
 
-    #[test]
-    fn the_cable_holds_while_it_is_in() {
+    /// The same phone, plugged in again: no other question.
+    #[tokio::test]
+    async fn a_phone_on_the_cable_is_asked_about_once() {
         let b = silent("cable");
         let tab = who("tab", "127.0.0.1", Way::Cable);
-        b.step(&tab, &["A"], at(0));
+        assert_eq!(b.step(&tab, &["A"], at(0)), Step::Ask);
         b.answer(&tab, &["A"], Answer::Allow, at(0));
         assert_eq!(b.step(&tab, &["A"], at(1)), Step::In);
-        assert_eq!(b.step(&tab, &["A"], at(600)), Step::In);
-        // Out for a minute: never out.
-        b.door.cables_at(&cables(&[]), at(601));
-        assert_eq!(b.step(&tab, &["A"], at(602)), Step::In);
-        // Out for longer.
-        b.door.cables_at(&cables(&[]), at(603));
-        assert_eq!(b.step(&tab, &["A"], at(606)), Step::Ask);
-        assert_eq!(b.door.state().known, [], "never written");
+        b.door.save().await.unwrap();
+        assert_eq!(b.again().step(&tab, "Tab", &cables(&["A"]), at(9000)), Step::In);
+        assert_eq!(b.again().step(&tab, "Tab", &cables(&["B"]), at(1)), Step::Ask, "another phone");
+        assert_eq!(b.step(&who("other", "127.0.0.1", Way::Cable), &["A"], at(1)), Step::Ask);
     }
 
     /// Which device of two dialled is not told by the loopback.
@@ -980,6 +996,48 @@ mod tests {
             assert_eq!(b.door.enter(tab, "Tab").await, Err(why), "{answer:?}");
         }
         assert_eq!(Why::Allow.text_in(true), "Permita este aparelho no computador e abra o Sidecar de novo.");
+    }
+
+    fn answers_after(secs: u64, answer: Answer) -> Asker {
+        Arc::new(move |_| {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                answer
+            })
+        })
+    }
+
+    /// The one connection the device made, with the card up for three seconds.
+    #[tokio::test(start_paused = true)]
+    async fn an_allow_lets_in_the_connection_that_waits() {
+        let b = bench("same", answers_after(3, Answer::Allow));
+        let tab = who("tab", "192.168.0.20", Way::Wifi);
+        assert_eq!(b.door.enter(tab, "Tab").await, Ok(()));
+    }
+
+    /// As the app does: it dials again by itself while the user makes up his mind, and nobody
+    /// touches the tablet.
+    #[tokio::test(start_paused = true)]
+    async fn the_app_dialling_again_finds_the_same_question() {
+        for (secs, end) in [(10, Ok(())), (15, Ok(())), (40, Err(Why::Allow))] {
+            let b = bench("again-by-itself", answers_after(secs, Answer::Allow));
+            let tab = who("tab", "192.168.0.20", Way::Wifi);
+            let started = tokio::time::Instant::now();
+            let mut last = Err(Why::Waiting);
+            for pause in [250, 500, 1_000, 2_000, 2_000] {
+                last = b.door.enter(tab.clone(), "Tab").await;
+                if last != Err(Why::Waiting) || started.elapsed() >= Duration::from_secs(15) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(pause)).await;
+            }
+            assert_eq!(last, end, "answered after {secs} s");
+            // Another device does not take that question for its own.
+            if secs == 40 {
+                let other = who("other", "192.168.0.21", Way::Wifi);
+                assert_eq!(b.door.enter(other, "O").await, Err(Why::Allow));
+            }
+        }
     }
 
     #[tokio::test]

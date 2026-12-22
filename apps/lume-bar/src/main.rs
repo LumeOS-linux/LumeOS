@@ -12,6 +12,7 @@
 //! reached over its IPC. `lume-bar msg <toggle|open|close> <surface>` asks
 //! the running bar for one.
 
+mod consent;
 mod glyphs;
 mod halo;
 mod hover;
@@ -248,6 +249,8 @@ pub enum Message {
     Noop,
     /// Close every surface (from the topbar: drags, menus).
     ClosePopup,
+    /// The consent card (consent.rs).
+    Consent(consent::Msg),
     /// The surfaces' host (surfaces/mod.rs).
     Surfaces(surfaces::Event),
     /// Native touchpad / touchscreen gesture streamed by `lume-comp`.
@@ -328,6 +331,7 @@ struct Bar {
     boot_ready: bool,
     animations: bool,
     surfaces: surfaces::Registry,
+    consent: consent::Consent,
     media: media::State,
     topbar: topbar::Topbar,
     /// lume-comp asked for the island's lenses' tones (R-25A).
@@ -1007,6 +1011,7 @@ impl Application for Bar {
             boot_ready: false,
             animations: read_animations(),
             surfaces: surfaces::Registry::default(),
+            consent: consent::Consent::default(),
             media: media::State::default(),
             topbar: topbar::Topbar::new(look),
             lens_ask: Default::default(),
@@ -1093,6 +1098,7 @@ impl Application for Bar {
                 Subscription::none()
             },
             self.surfaces.subscription_for(ready),
+            if ready { self.consent.subscription() } else { Subscription::none() },
         ])
     }
 
@@ -1414,6 +1420,10 @@ impl Application for Bar {
                 let again = self.ask_lens_tones_again();
                 return Task::batch([self.sample_wallpaper(), overlays, again]);
             }
+            Message::Consent(msg) => {
+                let screens = self.screens();
+                return self.consent.update(msg, &screens);
+            }
             Message::Look(look) => {
                 let remeasure = self.surfaces.remeasure();
                 // Even with the same look: lume-comp's material may have come or
@@ -1441,6 +1451,9 @@ impl Application for Bar {
     }
 
     fn view_window(&self, id: window::Id) -> Element<'_, Message> {
+        if let Some(view) = self.consent.view(id, &self.look) {
+            return view;
+        }
         if let Some(view) = self.surfaces.view(id, &shared!(self)) {
             return view;
         }

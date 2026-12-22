@@ -541,6 +541,11 @@ async fn handle_client(
         entered = door.enter(caller.clone(), &hello.device_name) => entered,
     };
     if let Err(why) = entered {
+        if why == Why::Waiting {
+            // Without a word: the app dials again and finds the question still there.
+            debug!(%peer, "the user did not answer yet");
+            return Ok(());
+        }
         warn!(%peer, ?way, ?why, "Sidecar device not let in");
         if why == Why::CannotAsk && door.tells_the_desktop() {
             tell_pc(crate::door::notice_title(), why.text());
@@ -2415,11 +2420,8 @@ mod entering {
 
     /// The other side of the test above: one let in does take its place.
     #[tokio::test]
-    async fn an_allowed_device_takes_its_place_on_the_next_try() {
+    async fn an_allowed_device_takes_its_place_on_the_same_connection() {
         let d = desk(Answer::Allow).await;
-        let (_, _, hello) = dial(&d, "new", "video", Way::Wifi).await;
-        assert_eq!(hello.error.as_deref(), Some(Why::Allow.text()));
-        assert!(!d.stop.load(Ordering::Relaxed));
         let (_, _, hello) = dial(&d, "new", "video", Way::Wifi).await;
         assert_ne!(hello.error.as_deref(), Some(Why::Allow.text()));
         assert!(d.stop.load(Ordering::Relaxed), "let in, it takes the place of the one before");
@@ -2448,7 +2450,12 @@ mod entering {
     #[tokio::test]
     async fn waiting_at_the_door_takes_a_place() {
         let gate = Gate::default();
-        let ask: Asker = Arc::new(|_| Box::pin(std::future::pending()));
+        let ask: Asker = Arc::new(|_| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Answer::Busy
+            })
+        });
         let d = Desk { door: Door::new(None, ask), ..desk(Answer::Allow).await };
         // All the places but one.
         let ip = "127.0.0.1".parse().unwrap();

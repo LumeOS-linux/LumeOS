@@ -80,6 +80,7 @@ pub fn usage() -> String {
     names.push("glass");
     names.push("symbols");
     names.push("switches");
+    names.push("consent");
     format!(
         "usage: lume-bar --preview <name> [--light|--dark] [--header] [--size WxH] [--screen WxH] [--shot FILE.pam [--scale N]]\nnames: {}",
         names.join(", ")
@@ -338,6 +339,7 @@ impl Application for Preview {
             None if self.flags.name == "glass" => glass_sample(self.look.dark),
             None if self.flags.name == "symbols" => symbol_sheet(self.look),
             None if self.flags.name == "switches" => switch_sheet(self.look),
+            None if self.flags.name == "consent" => crate::consent::sample(&self.look),
             None => self
                 .surfaces
                 .preview_view(&self.flags.name, &self.flags.screen, &shared)
