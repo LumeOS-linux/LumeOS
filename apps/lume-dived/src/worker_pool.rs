@@ -23,7 +23,7 @@ use crate::capture::CapturedFrame;
 use crate::engine::NO_ANSWER;
 use crate::gemini::Fault;
 use crate::gemini_engine::Engine;
-use crate::gemini_fast::{POINTS, Planner};
+use crate::gemini_fast::{Planner, UNITS};
 use crate::model_cli::{Reach, claude, claude_bin};
 use crate::scene::Scene;
 
@@ -277,8 +277,8 @@ impl WarmWorkerPool {
     ) -> Result<FastVisionPlan, String> {
         if config.engine == DiveEngine::Gemini {
             let gemini = self.gemini.as_ref().ok_or("nobody to ask for a plan")?;
-            let rules = fast_rules(mode, config, POINTS);
-            let asked = fast_question(user_prompt, so_far, mode, wm_state, scene, frame, step_index);
+            let rules = fast_rules(mode, config, &UNITS);
+            let asked = fast_question(user_prompt, so_far, mode, wm_state, scene, "", step_index);
             let plan = gemini.plan(config, &rules, &asked, user_prompt, frame, STEP_LIMIT);
             return tokio::select! {
                 // Dropping the question hangs up on the service.
@@ -496,10 +496,12 @@ fn build_claude_fast_vision_prompt(
 ) -> String {
     // This process has the schema already, from the first question of the session.
     if continuing {
-        return fast_question(user_prompt, so_far, mode, wm, scene, frame, step_index);
+        let size = format!(" IMAGE={}x{}", frame.width, frame.height);
+        return fast_question(user_prompt, so_far, mode, wm, scene, &size, step_index);
     }
     let points = format!("in pixels of the attached {}x{} image", frame.width, frame.height);
-    let (rules, windows, elements) = (fast_rules(mode, config, &points), list_of(wm), scene.to_prompt());
+    let units = Units { points: &points, scroll: "pixels, positive is down" };
+    let (rules, windows, elements) = (fast_rules(mode, config, &units), list_of(wm), scene.to_prompt());
     format!("{rules}WINDOWS:\n{windows}{elements}{so_far}STEP={step_index} USER: {user_prompt}")
 }
 
@@ -512,30 +514,36 @@ fn list_of(wm: &WmState) -> String {
     windows
 }
 
-/// One look at the screen, for a model that has the rules.
+/// One look at the screen, for a model that has the rules. `size` is of the picture, for one that
+/// points in pixels.
 fn fast_question(
     user_prompt: &str,
     so_far: &str,
     mode: DiveMode,
     wm: &WmState,
     scene: &Scene,
-    frame: &CapturedFrame,
+    size: &str,
     step_index: usize,
 ) -> String {
     let (windows, elements) = (list_of(wm), scene.to_prompt());
     format!(
-        "MODE={mode:?} IMAGE={}x{}\n\
+        "MODE={mode:?}{size}\n\
          WINDOWS:\n{windows}\
          {elements}\
          {so_far}\
          STEP={step_index} USER: {user_prompt}\n\
-         Reply with ONLY valid compact JSON matching the schema (no markdown fences).",
-        frame.width, frame.height
+         Reply with ONLY valid compact JSON matching the schema (no markdown fences)."
     )
 }
 
-/// What a plan is. `points` says how the model gives a place in the image.
-fn fast_rules(mode: DiveMode, config: &DiveConfig, points: &str) -> String {
+/// How a model says where something is in the image, and how far to scroll.
+pub struct Units<'a> {
+    pub points: &'a str,
+    pub scroll: &'a str,
+}
+
+/// What a plan is.
+fn fast_rules(mode: DiveMode, config: &DiveConfig, Units { points, scroll }: &Units<'_>) -> String {
     let aliases: Vec<String> = config.app_aliases.iter().map(|a| format!("{} -> {}", a.spoken, a.command)).collect();
     let aliases = aliases.join("; ");
     let mode_rule = match mode {
@@ -556,7 +564,7 @@ fn fast_rules(mode: DiveMode, config: &DiveConfig, points: &str) -> String {
              {{\"type\":\"type_text\",\"element\":1007,\"text\":\"hello\",\"submit\":true}},\n\
              {{\"type\":\"click\",\"x\":820,\"y\":431}},\n\
              {{\"type\":\"key\",\"key\":\"Enter\"}} (one key, never a shortcut),\n\
-             {{\"type\":\"scroll\",\"dy\":500}} (pixels, positive is down) or {{\"type\":\"scroll\",\"to\":\"end\",\"speed\":\"slow\"}} (to: start|end, speed: slow|normal|fast)\n\
+             {{\"type\":\"scroll\",\"dy\":500}} ({scroll}) or {{\"type\":\"scroll\",\"to\":\"end\",\"speed\":\"slow\"}} (to: start|end, speed: slow|normal|fast)\n\
            ],\n\
            \"expect\": null or \"a word or two that will newly show on a button, a link or the window title if this works\" (null when unsure),\n\
            \"done\": null, or true|false in a reply without actions after earlier steps: does the attached image show the request done?,\n\
@@ -603,6 +611,22 @@ pub fn parse_fast_vision_plan(raw: &str) -> FastVisionPlan {
 mod tests {
     use super::*;
     use crate::model_cli::tests::FakeCli;
+
+    #[test]
+    fn gemini_is_told_nothing_in_pixels_and_claude_is() {
+        let config = DiveConfig::default();
+        let frame = CapturedFrame { width: 1536, height: 864, ..CapturedFrame::default() };
+        for mode in [DiveMode::Act, DiveMode::Guide] {
+            let asked = fast_question("x", "", mode, &WmState::default(), &Scene::empty(1, None, ""), "", 0);
+            let all = fast_rules(mode, &config, &UNITS) + &asked;
+            for word in ["pixel", "1536", "864", "IMAGE="] {
+                assert!(!all.contains(word), "{word}: {all}");
+            }
+            assert!(all.contains("from 0 to 1000 across and down the attached image"));
+        }
+        let claude = |continuing| build_claude_fast_vision_prompt("x", "", DiveMode::Act, &config, &WmState::default(), &Scene::empty(1, None, ""), &frame, 0, continuing);
+        assert!(claude(false).contains("in pixels of the attached 1536x864 image") && claude(true).contains("IMAGE=1536x864"));
+    }
 
     #[tokio::test]
     async fn a_worker_that_hangs_is_killed_and_the_step_ends() {

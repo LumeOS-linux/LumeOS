@@ -17,6 +17,7 @@ use tokio::sync::Mutex;
 use crate::capture::CapturedFrame;
 use crate::gemini::{Fault, Picture, Question};
 use crate::gemini_engine::Engine;
+use crate::worker_pool::Units;
 
 /// Exchanges that go with the next question.
 const REMEMBERED: usize = 6;
@@ -24,8 +25,12 @@ const REMEMBERED: usize = 6;
 const CLIP: usize = 400;
 const ACROSS: f64 = 1000.0;
 
-/// How it points, for the rules of the plan.
-pub const POINTS: &str = "from 0 to 1000 across and down the attached image";
+/// How it points and measures, for the rules of the plan. No size of the picture and no pixel is told:
+/// it would answer in them.
+pub const UNITS: Units = Units {
+    points: "from 0 to 1000 across and down the attached image",
+    scroll: "how far, positive is down: 500 is about half a screen",
+};
 
 #[derive(Default)]
 struct Memory {
@@ -96,6 +101,7 @@ fn plan_shape() -> Value {
     let text = json!({ "type": "string" });
     let whole = json!({ "type": "integer" });
     let flag = json!({ "type": "boolean" });
+    let place = json!({ "type": "integer", "minimum": 0, "maximum": 1000 });
     json!({
         "type": "object",
         "properties": {
@@ -106,14 +112,14 @@ fn plan_shape() -> Value {
                 "type": "object",
                 "properties": {
                     "type": { "type": "string", "enum": ["click", "type_text", "key", "scroll", "hover"] },
-                    "element": whole, "x": whole, "y": whole, "text": text, "submit": flag, "key": text,
+                    "element": whole, "x": place, "y": place, "text": text, "submit": flag, "key": text,
                     "button": text, "count": whole, "dy": whole, "to": text, "speed": text,
                 },
                 "required": ["type"],
             } },
             "guide": { "type": "array", "description": "marks on the image, from 0 to 1000 across and down it", "items": {
                 "type": "object",
-                "properties": { "x": whole, "y": whole, "width": whole, "height": whole, "label": text },
+                "properties": { "x": place, "y": place, "width": place, "height": place, "label": text },
                 "required": ["x", "y", "width", "height"],
             } },
             "expect": text,
@@ -125,13 +131,15 @@ fn plan_shape() -> Value {
 }
 
 /// The same plan with its points in pixels of `frame`, and its marks where they are on the desktop.
-/// What cannot be read is left as it is, for the reader of plans to turn down.
+/// What cannot be read is left as it is, for the reader of plans to turn down. A place outside the
+/// picture makes the whole plan one: moved to the edge it would press something nobody asked for, and
+/// as it is it may be on another monitor.
 fn in_pixels(answer: &str, frame: &CapturedFrame) -> String {
     let Ok(mut plan) = serde_json::from_str::<Value>(answer) else { return answer.into() };
-    let scale = |value: &mut Value, size: f64, from: f64| {
-        if let Some(at) = value.as_f64() {
-            *value = json!(from + at * size / ACROSS);
-        }
+    let mut outside = false;
+    let mut scale = |value: &mut Value, size: f64, from: f64| match value.as_f64() {
+        Some(at) if (0.0..=ACROSS).contains(&at) => *value = json!(from + at * size / ACROSS),
+        _ => outside = true,
     };
     for op in plan["ops"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
         for (name, size) in [("x", frame.width), ("y", frame.height)] {
@@ -149,6 +157,9 @@ fn in_pixels(answer: &str, frame: &CapturedFrame) -> String {
             }
         }
         mark.insert("kind".into(), json!("highlight_box"));
+    }
+    if outside {
+        return String::new();
     }
     // Looking for these two put a `null` where there was nothing.
     if let Some(plan) = plan.as_object_mut() {
@@ -232,6 +243,27 @@ mod tests {
         let mark = serde_json::to_value(&plan.guide[0]).unwrap();
         assert_eq!((&mark["x"], &mark["y"]), (&json!(2176.0), &json!(100.0)));
         assert_eq!((&mark["width"], &mark["height"], &mark["label"]), (&json!(1280.0), &json!(144.0), &json!("aqui")));
+    }
+
+    #[test]
+    fn a_place_outside_the_picture_turns_the_plan_down() {
+        let read = |plan: Value| parse_fast_vision_plan(&in_pixels(&plan.to_string(), &frame()));
+        let click = |x: Value, y: Value| read(json!({ "ops": [{ "type": "click", "element": 1 }, { "type": "click", "x": x, "y": y }], "continue_loop": false }));
+        for (x, y) in [(json!(1200), json!(432)), (json!(-1), json!(5)), (json!(5), json!(1001)), (json!("5"), json!(5)), (json!(null), json!(5))] {
+            let plan = click(x.clone(), y.clone());
+            assert!(plan.broken && !plan.acts(), "{x},{y}");
+        }
+        for edge in [0, 1000] {
+            let plan = click(json!(edge), json!(edge));
+            assert!(!plan.broken && plan.ops.len() == 2, "{edge}");
+        }
+        assert!(read(json!({ "guide": [{ "x": 0, "y": 0, "width": 2000, "height": 5 }], "continue_loop": false })).broken);
+        let shape = plan_shape();
+        let ops = &shape["properties"]["ops"]["items"]["properties"];
+        let mark = &shape["properties"]["guide"]["items"]["properties"];
+        for place in [&ops["x"], &ops["y"], &mark["x"], &mark["y"], &mark["width"], &mark["height"]] {
+            assert_eq!((&place["minimum"], &place["maximum"]), (&json!(0), &json!(1000)));
+        }
     }
 
     #[test]
