@@ -392,6 +392,7 @@ impl SharedState {
         self.comp_turn = None;
         // Nobody listens to lume-comp now: what acts waits for its next word.
         self.deaf = true;
+        (self.looked, self.last_look) = (None, None);
         self.status.phase = DivePhase::Idle;
         self.clear_overlays();
         if let Some(voice) = self.voice_stop.take() {
@@ -4188,7 +4189,6 @@ async fn run_claude_skydive_loop(
             Ok(f) => {
                 let mut st = shared.lock().await;
                 st.last_look = f.sight.clone();
-                st.last_look = f.sight.clone();
                 st.last_capture = Some(LastCaptureBounds {
                     image_w: f64::from(f.width),
                     image_h: f64::from(f.height),
@@ -7187,8 +7187,8 @@ pub(crate) mod tests {
         assert!(press().await.ok);
         assert_eq!(targets(&seen), ["dropped"]);
         // the fast tier looks again by itself
-        let ended = interrupted_by("drag-fast", &[PRESSES], vec![Some(held)], vec![out, dropped]).await;
-        assert_eq!(ended.3.first(), Some(&json!("dropped")), "{}, asked {}", ended.1, ended.2);
+        let ended = interrupted_by("drag-fast", &[PRESSES, PRESSES, PRESSES, r#"{"done":true}"#], vec![Some(held)], vec![out, dropped]).await;
+        assert_eq!(ended.3, ["dropped"], "{}, asked {}", ended.1, ended.2);
     }
 
     #[tokio::test]
@@ -8071,6 +8071,129 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_step_that_names_no_place_is_for_the_window_of_the_step_before() {
+        let before = || {
+            let mut both = alone("1", "firefox", PLACE);
+            both.windows.push(WmWindow { pid: 7, ..window("2", "thunderbird", (800, 0, 400, 600), false) });
+            both
+        };
+        let in_front = |id: &str, pid: Option<u32>| {
+            let mut now = before();
+            if id == "3" {
+                let own = window("3", "firefox", PLACE, false);
+                now.windows.push(WmWindow { pid: pid.unwrap_or(own.pid), ..own });
+            }
+            now.windows.iter_mut().for_each(|w| w.focused = w.id == id);
+            now.focused_window = Some(id.into());
+            now
+        };
+        let key = |keys: &[&str]| json!({ "type": "key_combo", "keys": keys });
+        let text = |text: &str, submit: bool| json!({ "type": "type_text", "text": text, "submit": submit });
+        let at = |mut step: Value| {
+            (step["x"], step["y"]) = (json!(100), json!(100));
+            step
+        };
+        let scroll = || json!({ "type": "scroll", "dy": 300 });
+        // what each batch did, and where, with the ones of a scroll as one
+        let did = |seen: &std::sync::Mutex<Vec<Value>>| {
+            let mut all: Vec<String> = sent(seen)
+                .iter()
+                .map(|r| {
+                    let op = &r["ops"][0];
+                    let what = op["text"].as_str().or(op["keys"][0].as_str()).unwrap_or(if op["op"] == "pointer_click" { "click" } else { "moves" });
+                    format!("{what} {}", r["target_window_id"].as_str().unwrap())
+                })
+                .collect();
+            all.dedup();
+            all
+        };
+        // the steps, what goes out while nothing happens, and whether a new window of the same program may be of the first
+        let cases = [
+            ("keys", vec![key(&["Down"]), key(&["Return"])], vec!["Down", "Return"], true),
+            ("shortcut-text", vec![key(&["ctrl", "o"]), text("nome", true)], vec!["ctrl", "nome", "Return"], true),
+            ("tab-text", vec![key(&["Tab"]), text("sim", true)], vec!["Tab", "sim", "Return"], true),
+            ("enter-key", vec![text("oi", true), key(&["Tab"])], vec!["oi", "Return", "Tab"], true),
+            ("click-scroll", vec![at(json!({ "type": "click" })), scroll()], vec!["click", "moves"], true),
+            ("hover-key", vec![at(json!({ "type": "hover" })), key(&["Return"])], vec!["moves", "Return"], false),
+            ("scroll-key", vec![scroll(), key(&["Return"])], vec!["moves", "Return"], false),
+            ("scroll-at-key", vec![at(scroll()), key(&["Return"])], vec!["moves", "Return"], false),
+            ("key-scroll-key", vec![key(&["Down"]), scroll(), key(&["Return"])], vec!["Down", "moves", "Return"], false),
+            // a text that clicked by itself, or one before, leaves nothing to follow
+            ("text-text", vec![at(text("a", false)), text("b", true)], vec!["click", "a", "b", "Return"], false),
+        ];
+        for (name, steps, does, opens) in cases {
+            // the last step, and what it does
+            let last = if steps.last().unwrap()["submit"] == true { 2 } else { 1 };
+            let mut first = 0;
+            for (how, now, to) in [
+                ("stays", in_front("1", None), Some("1")),
+                ("opened", in_front("3", None), Some("3").filter(|_| opens)),
+                ("raised", in_front("2", None), None),
+                ("foreign", in_front("3", Some(8)), None),
+            ] {
+                let (sock, seen) = fake_comp_showing(&format!("inherits-{name}-{how}"), "ok", vec![Some(before())]);
+                describes_nothing("1");
+                if how != "stays" {
+                    // once all of the steps before the last one went out
+                    after_inputs(&sock, first, now);
+                    let (seen, to) = (Arc::clone(&seen), to.unwrap_or("1").to_string());
+                    crate::actions::tests::WHILE_READING.set(Some(Box::new(move || describes_once(seen, first, to))));
+                }
+                let request = ClientRequest::McpSteps { steps: steps.clone(), reason: None, coord_space: Some("global".into()) };
+                let reply = dispatch_request(request, &acting(&sock)).await;
+                let kept = does.len() - last;
+                let mut all: Vec<String> = does[..kept].iter().map(|what| format!("{what} 1")).collect();
+                all.extend(to.iter().flat_map(|to| does[kept..].iter().map(move |what| format!("{what} {to}"))));
+                assert_eq!((reply.ok, did(&seen)), (to.is_some(), all), "{name} {how}: {reply:?}");
+                if how == "stays" {
+                    let of_last = if name == "click-scroll" { inputs(&seen) - 1 } else { last };
+                    first = inputs(&seen) - of_last;
+                } else if to.is_none() {
+                    assert!(reply.error.as_deref().is_some_and(|err| proof::fate_of_failure(err, false) == Fate::Nothing), "{name} {how}: it looks again");
+                }
+                crate::actions::tests::WHILE_READING.set(None);
+            }
+        }
+        crate::actions::tests::describe_screen(None);
+    }
+
+    /// The app that has no tree is the one of the window `to`, once so many batches went out.
+    fn describes_once(seen: Arc<std::sync::Mutex<Vec<Value>>>, batches: usize, to: String) {
+        if inputs(&seen) >= batches {
+            describes_nothing(&to);
+        } else {
+            crate::actions::tests::WHILE_READING.set(Some(Box::new(move || describes_once(seen, batches, to))));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_text_stays_with_the_first_and_not_with_the_click_before_it() {
+        // the click opened the window 3, the first text went there, and the one of the click is back in front
+        let two = |front: &str| {
+            let mut two = alone("1", "firefox", PLACE);
+            two.windows.push(window("3", "firefox", PLACE, false));
+            two.windows.iter_mut().for_each(|w| w.focused = w.id == front);
+            two.focused_window = Some(front.into());
+            two
+        };
+        for (name, back, all) in [("stays", "3", vec!["1", "3", "3", "3"]), ("back", "1", vec!["1", "3"])] {
+            describes_nothing("3");
+            let (sock, seen) = fake_comp_showing(&format!("second-text-{name}"), "ok", vec![Some(alone("1", "firefox", PLACE))]);
+            after_inputs(&sock, 1, two("3"));
+            after_inputs(&sock, 2, two(back));
+            let steps = vec![
+                json!({ "type": "click", "x": 100, "y": 100 }),
+                json!({ "type": "type_text", "text": "a" }),
+                json!({ "type": "type_text", "text": "b", "submit": true }),
+            ];
+            let request = ClientRequest::McpSteps { steps, reason: None, coord_space: Some("global".into()) };
+            let reply = dispatch_request(request, &acting(&sock)).await;
+            assert_eq!((reply.ok, targets(&seen)), (back == "3", all.iter().map(|to| json!(to)).collect()), "{name}: {reply:?}");
+        }
+        crate::actions::tests::describe_screen(None);
+    }
+
+    #[tokio::test]
     async fn keys_after_a_click_or_a_text_stay_in_its_window() {
         describes_nothing("1");
         let click = json!({ "type": "click", "x": 100, "y": 100 });
@@ -8752,7 +8875,7 @@ pub(crate) mod tests {
         let sent = inputs(seen);
         // what the model asks for next, before anybody was told
         assert_eq!(in_task(epoch, dispatch_ops(shared, &key())).await, Err(STOPPED.into()), "{how}");
-        in_task(epoch, arm_kill_switch(shared)).await;
+        let _ = in_task(epoch, arm_kill_switch(shared)).await;
         let end = tokio::time::timeout(Duration::from_secs(2), finished(events)).await;
         assert_eq!(end.expect(how), (false, LOST.to_string()), "{how}");
         assert_eq!((acquired(seen), inputs(seen)), (1, sent), "{how}: no other lease in silence");
