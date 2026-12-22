@@ -93,10 +93,10 @@
     "id": "dir-11",
     "category": "direct",
     "prompt": "abre o terminal",
-    "expected": "reflex:open_app:terminal",
+    "expected": "model:fast",
     "destructive": false,
     "debatable": false,
-    "reason": "Direct command to open or focus Terminal"
+    "reason": "Dive opens no terminal: a safety lock, so there is no such reflex"
   },
   {
     "id": "dir-12",
@@ -345,10 +345,10 @@
     "id": "pol-05",
     "category": "polite",
     "prompt": "pode abrir o terminal por favor",
-    "expected": "reflex:open_app:terminal",
+    "expected": "model:fast",
     "destructive": false,
     "debatable": false,
-    "reason": "Polite command to open Terminal"
+    "reason": "Dive opens no terminal: a safety lock, so there is no such reflex"
   },
   {
     "id": "pol-06",
@@ -534,10 +534,10 @@
     "id": "typ-06",
     "category": "typo",
     "prompt": "abre o termnal",
-    "expected": "reflex:open_app:terminal",
+    "expected": "model:fast",
     "destructive": false,
     "debatable": false,
-    "reason": "Missing vowel typo for Terminal"
+    "reason": "Dive opens no terminal: a safety lock, so there is no such reflex"
   },
   {
     "id": "typ-07",
