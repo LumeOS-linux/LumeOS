@@ -4576,7 +4576,7 @@ mod tests {
                     new_request(&shared).await;
                     let renamed = page_does(&desk, |desk| desk.widgets[0].name = "Senha do banco");
                     let (report, _) = tokio::join!(run(&shared, &message), user(&mut hud, vec![(true, renamed)]));
-                    assert!(report.error.unwrap().starts_with(ONLY_THE_USER));
+                    assert_eq!(report.error.as_deref(), Some(confirm::CHANGED));
                     assert_eq!(desk.lock().unwrap().acted.len(), 1);
                 });
             }

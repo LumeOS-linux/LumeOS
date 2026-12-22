@@ -981,7 +981,7 @@ pub(crate) mod tests {
             if go {
                 shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
             }
-            let (done, ()) = tokio::join!(act(&shared, vec![Some(asks)]), user);
+            let (done, ()) = tokio::join!(act(&shared, vec![Some(asks), None]), user);
             assert_eq!(done.is_ok(), go, "{done:?}");
         }
         let desk = shared.lock().await.confirm.clone();
