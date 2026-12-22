@@ -15,13 +15,20 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use lume_dive_core::safety::AGENTS_OFF;
-use lume_wm::lume_comp::{DiveLeaseClient, LumeCompBackend};
+use lume_wm::lume_comp::{DiveLeaseClient, InputReason, InputRefused, LumeCompBackend, PinnedWindow};
 use lume_wm::{DiveInputOp, WmAction};
 use tokio::sync::Mutex;
 
-use crate::daemon::{DIVE_OFF, STOPPED, SharedState, hands_off, input_target, is_allowed_window_action, shows_a_terminal, task_gen};
+use crate::daemon::{DIVE_OFF, OLD_SESSION, STOPPED, SharedState, hands_off, is_allowed_window_action, refresh_windows, shows_a_terminal, task_gen};
 use crate::glide::Halt;
 use crate::scene::Element;
+use crate::window::{NO_STEP, focused_id, note_sent, step_in_front, step_window, window_changed, window_for};
+
+/// How long a menu, or the user's own hand, gets to let go of the pointer before the screen is read
+/// again, and how long a batch waits for the one before it to end, each time.
+const GRAB_PAUSE: Duration = Duration::from_millis(250);
+const BATCH_PAUSE: Duration = Duration::from_millis(80);
+const BATCH_WAITS: u32 = 10;
 
 /// What is about to be done.
 #[derive(Debug)]
@@ -57,7 +64,7 @@ pub(crate) struct Brake {
 #[derive(Debug)]
 pub(crate) struct Admitted {
     pub(crate) brake: Brake,
-    pub(crate) target: Option<String>,
+    pub(crate) target: Option<PinnedWindow>,
 }
 
 impl Brake {
@@ -65,6 +72,17 @@ impl Brake {
     /// generation is the one of now, so whoever has to wait before the action reads it first and
     /// calls this with `in_task`.
     pub(crate) async fn admit(shared: &Arc<Mutex<SharedState>>, action: &Action<'_>) -> Result<Admitted, String> {
+        match Self::rules(shared, action).await {
+            // A click of the step may have moved the focus, and that news may still be on its way.
+            Err(why) if window_changed(&why) => {
+                refresh_windows(shared).await;
+                Self::rules(shared, action).await
+            }
+            outcome => outcome,
+        }
+    }
+
+    async fn rules(shared: &Arc<Mutex<SharedState>>, action: &Action<'_>) -> Result<Admitted, String> {
         let epoch = task_gen(shared).await;
         let st = shared.lock().await;
         // 1. The Dive is on.
@@ -75,7 +93,7 @@ impl Brake {
         if !st.may_act(epoch) {
             return Err(STOPPED.into());
         }
-        // 3. The window and its program.
+        // 3. The window and its program: for input, the one its step began with (`window.rs`).
         let target = window_of(&st, action)?;
         // 4. The focus and the field: `field_of(&st, action)?` goes here.
         // 5. The risk of the target: `risk_of(&st, action)?` goes here.
@@ -113,19 +131,23 @@ impl Brake {
 }
 
 /// The window the input of `action` is for, or why the Dive leaves that window alone.
-fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<String>, String> {
+fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<PinnedWindow>, String> {
     match action {
-        Action::Input(ops) => input_target(&st.wm_state, &st.config, ops),
+        Action::Input(ops) => window_for(st, ops),
         Action::Window(action) | Action::Shortcut(action) if !is_allowed_window_action(action) => {
             Err("the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows".into())
         }
         Action::Window(action) => shows_a_terminal(&st.wm_state, action).map_or(Ok(None), |why| Err(why.into())),
         Action::Element { touch, .. } => {
             let wm = &st.wm_state;
-            let named = wm.focused_window.as_deref().and_then(|id| wm.windows.iter().find(|w| w.id == id));
-            let front = named.or_else(|| wm.windows.iter().find(|w| w.focused));
+            // The keyboard goes to an element only while the window of the step is in front.
+            if *touch == Touch::Focus {
+                step_in_front(wm)?;
+            }
+            let held = step_window();
+            let home = held.as_deref().or_else(|| focused_id(wm)).and_then(|id| wm.windows.iter().find(|w| w.id == id));
             // An app that only takes no orders may still scroll.
-            let why = front.and_then(hands_off).filter(|why| !(*touch == Touch::Reveal && *why == AGENTS_OFF));
+            let why = home.and_then(hands_off).filter(|why| !(*touch == Touch::Reveal && *why == AGENTS_OFF));
             why.map_or(Ok(None), |why| Err(why.into()))
         }
         Action::Lease | Action::Shortcut(_) | Action::Open => Ok(None),
@@ -143,16 +165,48 @@ impl HeldLease {
         Self { client, brake }
     }
 
-    /// Sends one batch. A stop while the compositor carries it out ends the wait, and the lease must
+    /// Sends one batch to the window it was admitted for, and only where the compositor can hold it to
+    /// that window. Waits for a batch that is still being delivered, and gives a pointer that is held a
+    /// moment before the caller looks at the screen again. A stop while the compositor carries it out ends the wait, and the lease must
     /// be dropped then, which closes its socket: `return_lease` does so for every stopped task.
-    pub(crate) async fn send(&mut self, ops: Vec<DiveInputOp>, target: Option<String>) -> std::io::Result<()> {
+    pub(crate) async fn send(&mut self, ops: Vec<DiveInputOp>, target: Option<&PinnedWindow>) -> std::io::Result<()> {
         let stopped = || std::io::Error::other(STOPPED);
-        self.brake.check().map_err(|_| stopped())?;
-        tokio::select! {
-            biased;
-            sent = self.client.send_input_to(ops, target) => sent,
-            () = self.brake.pulled() => Err(stopped()),
+        let Self { client, brake } = self;
+        brake.check().map_err(|_| stopped())?;
+        if !ops.is_empty() {
+            if target.is_none() {
+                return Err(std::io::Error::other(NO_STEP));
+            }
+            if !client.pins_target() {
+                return Err(std::io::Error::other(OLD_SESSION));
+            }
         }
+        let sending = async {
+            let mut waits = 0;
+            loop {
+                brake.check().map_err(|_| stopped())?;
+                let sent = client.send_input_to(ops.clone(), target).await;
+                let refused = sent.as_ref().err().and_then(InputRefused::of);
+                match refused.and_then(|r| r.reason) {
+                    Some(InputReason::BatchRunning) if waits < BATCH_WAITS && refused.is_some_and(InputRefused::sent_nothing) => {
+                        waits += 1;
+                        tokio::time::sleep(BATCH_PAUSE).await;
+                    }
+                    Some(InputReason::PointerGrabbed) => {
+                        tokio::time::sleep(GRAB_PAUSE).await;
+                        return sent;
+                    }
+                    _ => return sent,
+                }
+            }
+        };
+        let sent = tokio::select! {
+            biased;
+            sent = sending => sent,
+            () = brake.pulled() => Err(stopped()),
+        };
+        note_sent(&ops, &sent);
+        sent
     }
 
     pub(crate) fn into_client(self) -> DiveLeaseClient {
@@ -182,6 +236,9 @@ mod tests {
                 let around = [".send_action(", ".send_input_to(", ".send_input("].iter().any(|call| line.contains(call))
                     || name == "daemon.rs" && line.contains("cmd.spawn()");
                 assert!(!around, "{name}:{}: goes around brake.rs: {}", at + 1, line.trim());
+                // Only a step chooses the window its input is for.
+                let chosen = name == "window.rs" || !line.contains("chosen_as_the_step_began(");
+                assert!(chosen, "{name}:{}: chooses a window outside a step: {}", at + 1, line.trim());
                 // What the accessibility tree does needs the check on the line before it.
                 if line.contains("\"GrabFocus\"") || line.contains("\"ScrollTo\"") {
                     assert!(lines[at - 1].contains("brake.check()"), "{name}:{}: no brake: {}", at + 1, line.trim());

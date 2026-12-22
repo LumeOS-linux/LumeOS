@@ -4,7 +4,7 @@
 //! Every pointer step goes through the same pipeline, and every stage is traced:
 //! 1. **resolve** the target: scene element id → exact name → visual specialist → raw point
 //! 2. **re-check** it live: moved? scrolled away? covered by something?
-//! 3. **act** through `lume-comp`
+//! 3. **act** through `lume-comp` and only there: it holds each input to the window of the step
 //! 4. **confirm**: text is only typed after the intended field owns keyboard focus, and Enter
 //!    is only pressed after the field was read back and holds that text
 //!
@@ -33,6 +33,7 @@ use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
 use crate::scene::{Element, Leaving, Scene, SceneClient, scene_event};
 use crate::trace;
+use crate::window::{focused_id, hold_step_to, hold_step_to_focus, in_step, step_window};
 
 /// Resolution sent to the visual specialist. Windows up to this size are sent 1:1.
 pub const AIM_CAPTURE_DIM: u32 = 1536;
@@ -935,6 +936,7 @@ async fn aim_at_element(
     wm: &WmState,
     method: &str,
 ) -> Result<Aimed, String> {
+    hold_step_to(&scene.window_id)?;
     let client = { shared.lock().await.scene_client.clone() };
     let reveal = Action::Element { element, touch: Touch::Reveal };
     let brake = Brake::admit(shared, &reveal).await?.brake;
@@ -967,6 +969,9 @@ async fn aim_visually(
     let started = Instant::now();
     let window = focused_window(wm);
     let window_id = window.map(|w| w.id.clone());
+    if let Some(id) = &window_id {
+        hold_step_to(id).map_err(Missed::Final)?;
+    }
     if private_tab(scene, &config) {
         return Err(Missed::Final("a private tab is open, so Dive does not look".into()));
     }
@@ -1038,7 +1043,10 @@ async fn resolve(
     // The picture, the look at the app and the scroll to the target all end with the user's stop.
     let outcome = unless_stopped(
         shared,
-        tokio::time::timeout(MOST_PER_TARGET.min(trail.left()), resolve_inner(shared, target, space, &wm, trail)),
+        tokio::time::timeout(MOST_PER_TARGET.min(trail.left()), async {
+            hold_to_target(shared, target).await?;
+            Box::pin(resolve_inner(shared, target, space, &wm, trail)).await
+        }),
     )
     .await
     .and_then(|found| found.unwrap_or_else(|_| Err("it did not show up in time".into())));
@@ -1073,6 +1081,21 @@ async fn resolve(
     outcome
 }
 
+/// Settles the window of the step before its target is looked for: the one the element was listed
+/// in, or the one with the focus as the step began for a name, a description or a mark on a picture.
+/// A plain point tells it by where it lands.
+async fn hold_to_target(shared: &Arc<Mutex<SharedState>>, target: &Target) -> Result<(), String> {
+    if let Some(id) = target.element.filter(|id| *id <= MARK_BASE) {
+        let client = { shared.lock().await.scene_client.clone() };
+        if let Some((scene, element)) = client.lookup(id).await
+            && target.name.as_ref().is_none_or(|name| element.is_called(name))
+        {
+            return hold_step_to(&scene.window_id);
+        }
+    }
+    if target.element.is_some() || target.text.is_some() { hold_step_to_focus() } else { Ok(()) }
+}
+
 async fn resolve_inner(
     shared: &Arc<Mutex<SharedState>>,
     target: &Target,
@@ -1091,6 +1114,9 @@ async fn resolve_inner(
     }
     if let Some(id) = target.element.filter(|id| *id > MARK_BASE) {
         let window = focused_window(wm).map(|w| w.id.as_str());
+        if let Some(window) = window {
+            hold_step_to(window)?;
+        }
         let (point, label) = shared.lock().await.marks.point(id, target.cell, window)?;
         if target.cell.is_none() {
             // A mark on a known button clicks the button itself. A cell is never a button.
@@ -1255,6 +1281,7 @@ async fn send(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) -> Result<(
     outcome.map(|_| ())
 }
 
+/// Clicks an aimed target.
 async fn press(
     shared: &Arc<Mutex<SharedState>>,
     aimed: &Aimed,
@@ -1417,7 +1444,7 @@ pub async fn run_steps(
 ) -> Report {
     // Under the generation it starts with (or its turn's): a stop from now on refuses its input.
     let turn = { shared.lock().await.turns };
-    let report = as_task(shared, steps_now(shared, raw, reason, space, actor)).await;
+    let report = as_task(shared, Box::pin(steps_now(shared, raw, reason, space, actor))).await;
     let mut st = shared.lock().await;
     if st.status.phase == DivePhase::Acting && st.turns == turn {
         // A refused or finished batch leaves nothing acting.
@@ -1478,7 +1505,11 @@ async fn steps_now(
         st.broadcast_status();
     }
 
-    let before = scene_for_lookup(shared, &fresh_wm(shared).await).await;
+    // Where a step without a target of its own goes: the window in front as the batch began, and then
+    // the one the batch itself clicked or typed in. Never one that came up in between.
+    let wm = fresh_wm(shared).await;
+    let mut front = focused_id(&wm).map(String::from);
+    let before = scene_for_lookup(shared, &wm).await;
     let mut intent = Vec::with_capacity(steps.len());
     for step in &steps {
         intent.push(describe(shared, step).await);
@@ -1512,7 +1543,21 @@ async fn steps_now(
         }
         last_step = i;
         trail.more = i + 1 < steps.len();
-        match run_step(shared, step, reason.as_deref(), space, actor, &mut trail).await {
+        let held = front.clone().filter(|_| !aims(step));
+        if held.is_none() && matches!(step, Step::Type { .. } | Step::Keys { .. } | Step::Scroll { .. }) && !aims(step) {
+            report.error = Some("refused: no window had the focus when this began".into());
+            break;
+        }
+        let (ran, window) =
+            in_step(shared, held, run_step(shared, step, reason.as_deref(), space, actor, &mut trail)).await;
+        if takes_the_keyboard(step) {
+            front = window.or(front);
+        } else if ran.is_ok() && matches!(step, Step::Wait { .. }) {
+            // It was at the window that was waited for, which may have opened meanwhile.
+            let client = { shared.lock().await.scene_client.clone() };
+            front = client.latest().await.map(|s| s.window_id.clone()).filter(|id| !id.is_empty()).or(front);
+        }
+        match ran {
             Ok(line) => report.done.push(line),
             Err(err) => {
                 report.error = Some(err);
@@ -1567,7 +1612,12 @@ async fn steps_now(
 
 /// Whether a click landed on the address bar of a browser: a field of the window, not of the page.
 async fn in_address_bar(shared: &Arc<Mutex<SharedState>>, aimed: &Aimed) -> bool {
-    let app = { focused_window(&shared.lock().await.wm_state).map(|w| w.app_id.clone()).unwrap_or_default() };
+    let app = {
+        let st = shared.lock().await;
+        // The window the element is in, not one that came to the front since.
+        let held = step_window().and_then(|id| st.wm_state.windows.iter().find(|w| w.id == id));
+        held.or_else(|| focused_window(&st.wm_state)).map(|w| w.app_id.clone()).unwrap_or_default()
+    };
     is_browser(&app) && aimed.element.as_ref().is_some_and(|e| e.is_editable() && e.page.is_none())
 }
 
@@ -1581,6 +1631,19 @@ fn expectation(step: &Step, clicked: Option<&Aimed>) -> Expect {
         }
         _ => Expect::Little,
     }
+}
+
+/// Whether a step says itself where it goes.
+fn aims(step: &Step) -> bool {
+    match step {
+        Step::Click { at, .. } | Step::Hover { at } | Step::Scroll { at, .. } | Step::Type { at, .. } => !at.is_empty(),
+        Step::Keys { .. } | Step::Wait { .. } => false,
+    }
+}
+
+/// Whether the keyboard is, after a step, in the window that step was for.
+fn takes_the_keyboard(step: &Step) -> bool {
+    matches!(step, Step::Click { .. } | Step::Type { .. } | Step::Keys { .. })
 }
 
 fn changes_page(step: &Step) -> bool {
@@ -1670,8 +1733,10 @@ async fn run_step(
         }
         Step::Scroll { at, reach, pace } => {
             let point = if at.is_empty() {
+                // The window of the step, which may not be the one in front any more.
+                let held = step_window();
                 let st = shared.lock().await;
-                focused_window(&st.wm_state).map(|w| {
+                st.wm_state.windows.iter().find(|w| Some(&w.id) == held.as_ref()).map(|w| {
                     (
                         f64::from(w.x) + f64::from(w.width) * 0.5,
                         f64::from(w.y) + f64::from(w.height) * 0.55,
@@ -1680,9 +1745,9 @@ async fn run_step(
             } else {
                 Some(resolve(shared, at, space, trail).await?.point)
             };
-            let (x, y) = point.ok_or("no focused window to scroll")?;
+            let (x, y) = point.ok_or("the window to scroll is gone, or no window had the focus")?;
             show_cursor(shared, (x, y), reason.unwrap_or("Scroll"), false).await;
-            glide::scroll(shared, (x, y), *reach, *pace).await
+            Box::pin(glide::scroll(shared, (x, y), *reach, *pace)).await
         }
         Step::Type { at, text, submit } => {
             if !at.is_empty() {
@@ -2115,7 +2180,7 @@ mod tests {
                             Some("dive_acquire") if born.elapsed() < locked => {
                                 json!({ "ok": false, "error": "refused: session locked" })
                             }
-                            Some("dive_acquire") => json!({ "ok": true, "lease_id": 1 }),
+                            Some("dive_acquire") => json!({ "ok": true, "lease_id": 1, "features": ["pinned_target"] }),
                             Some("dive_input") => {
                                 count.fetch_add(1, Ordering::AcqRel);
                                 json!({ "ok": true })

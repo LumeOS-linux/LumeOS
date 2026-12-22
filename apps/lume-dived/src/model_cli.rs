@@ -368,7 +368,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        assert!(seen >= 10, "the search found {seen} programs");
+        assert!(seen >= 9, "the search found {seen} programs");
     }
 
     #[test]

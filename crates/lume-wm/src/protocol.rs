@@ -37,11 +37,14 @@ pub enum WmRequest {
         /// op would land on another window or the keyboard focus is elsewhere.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_window_id: Option<String>,
+        /// The id above is the window the step was for when it began, not whatever has the focus now.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        target_pinned: bool,
     },
 }
 
 /// Single-line response to `snapshot`, `action`, or `dive_*`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WmResponse {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,7 +53,25 @@ pub struct WmResponse {
     pub lease_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// What this `lume-comp` can do with a lease ([`PINNED_TARGET`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    /// Why `dive_input` was refused, for programs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<crate::lume_comp::InputReason>,
+    /// How much of a `dive_input` was sent before it ended: whole operations and characters. Sent is
+    /// not received: an app may have dropped or changed them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ops_done: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<u32>,
+    /// Who had the keyboard when it was refused; absent when no window had it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_window_id: Option<String>,
 }
+
+/// `lume-comp` checks each input against the window it is for at the moment it delivers it.
+pub const PINNED_TARGET: &str = "pinned_target";
 
 /// Streaming event emitted after `{"op":"subscribe"}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

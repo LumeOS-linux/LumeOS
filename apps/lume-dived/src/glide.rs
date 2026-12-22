@@ -17,8 +17,9 @@ use tokio::sync::Mutex;
 
 use crate::actions::{refresh_scene, scene_for_lookup};
 use crate::brake::{Action, Brake};
-use crate::daemon::{OLD_SESSION, SharedState, return_lease, take_lease, task_gen};
-use lume_wm::lume_comp::{DiveFailure, classify_dive_error};
+use crate::daemon::{SharedState, no_lease, return_lease, take_lease, task_gen};
+use crate::window::input_failed;
+use lume_wm::lume_comp::{InputRefused, lease_survives};
 use crate::scene::{Mark, travel};
 use crate::trace;
 
@@ -123,8 +124,11 @@ enum Stop {
     Edge,
     /// The user talked or pressed Stop.
     Halted,
-    /// The compositor took the control back: the user moved the mouse or pressed a key.
+    /// The controls were taken back: Esc twice, a locked screen, or another holder.
     Takeover,
+    /// The wheel was turned down: the window is gone or covered, a menu holds the pointer, or the
+    /// compositor did not answer.
+    Refused,
     TooLong,
 }
 
@@ -160,9 +164,8 @@ pub async fn scroll(
     let target = Brake::admit(shared, &Action::Input(&aim)).await?.target;
     let lease = match take_lease(shared).await {
         Ok(lease) => lease,
-        Err(err) if classify_dive_error(&err) == DiveFailure::NoDiveProtocol => return Err(OLD_SESSION.into()),
         // A refusal (the user stopped, the screen is locked) is final.
-        Err(err) => return Err(format!("lume-comp refused the scroll: {err}")),
+        Err(err) => return Err(no_lease(&err)),
     };
     let started = Instant::now();
     let view = View {
@@ -171,8 +174,15 @@ pub async fn scroll(
         blind: AtomicBool::new(marks.is_empty()),
     };
 
-    // The task was stopped, or the compositor took the controls back.
-    let refused = || if halt.load(Ordering::Acquire) == halted_before { Stop::Takeover } else { Stop::Halted };
+    let why_stop = |err: &std::io::Error| {
+        if halt.load(Ordering::Acquire) != halted_before {
+            Stop::Halted
+        } else if InputRefused::of(err).is_some_and(InputRefused::ends_the_task) {
+            Stop::Takeover
+        } else {
+            Stop::Refused
+        }
+    };
     let drive = async {
         let (mut lease, _turn) = (lease, turn);
         let mut motion = Motion::new(pace.cruise(), distance);
@@ -183,16 +193,14 @@ pub async fn scroll(
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last = Instant::now();
         let aim = DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 };
-        let mut stop = match lease.send(vec![aim], target.clone()).await {
-            Ok(()) => None,
-            Err(_) => Some(refused()),
-        };
+        let mut failed = lease.send(vec![aim], target.as_ref()).await.err();
+        let mut stop = failed.as_ref().map(why_stop);
         trace::emit(
             "input.sent",
             json!({
                 "backend": "lume-comp",
                 "ops": [{ "type": "glide", "reach": format!("{reach:?}"), "pace": format!("{pace:?}") }],
-                "error": stop.map(|_| "the compositor refused the input"),
+                "error": failed.as_ref().map(ToString::to_string),
             }),
         );
         while stop.is_none() {
@@ -211,8 +219,10 @@ pub async fn scroll(
                 let op = DiveInputOp::PointerScroll { dx: direction.0 * units, dy: direction.1 * units };
                 sent += pixels;
                 ticks += 1;
-                let ok = units == 0.0 || lease.send(vec![op], target.clone()).await.is_ok();
-                (!ok).then(refused)
+                if units != 0.0 {
+                    failed = lease.send(vec![op], target.as_ref()).await.err();
+                }
+                failed.as_ref().map(why_stop)
             } else {
                 Some(Stop::Arrived)
             };
@@ -220,14 +230,19 @@ pub async fn scroll(
         let stop = stop.unwrap_or(Stop::Arrived);
         // The controls go back at once, before anybody looks at how far it went. Halted means the
         // user spoke or stopped: the lease does not outlive that.
-        return_lease(shared, matches!(stop, Stop::Arrived | Stop::Edge | Stop::TooLong).then_some(lease)).await;
+        let keep = stop != Stop::Halted && failed.as_ref().is_none_or(lease_survives);
+        return_lease(shared, keep.then_some(lease)).await;
         view.finished.store(true, Ordering::Release);
-        (stop, ticks, sent)
+        let refusal = match failed.filter(|_| stop != Stop::Halted) {
+            Some(err) => Some(input_failed(shared, &err).await),
+            None => None,
+        };
+        (stop, ticks, sent, refusal)
     };
     let watch = follow(shared, marks, point, horizontal, &view);
     tokio::pin!(drive, watch);
     let mut seen = None;
-    let (stop, ticks, sent) = loop {
+    let (stop, ticks, sent, refusal) = loop {
         tokio::select! {
             biased;
             end = &mut drive => break end,
@@ -254,7 +269,12 @@ pub async fn scroll(
         }),
     );
     let line = describe(stop, distance, moved, direction);
-    if matches!(stop, Stop::Halted | Stop::Takeover) { Err(line) } else { Ok(line) }
+    match refusal {
+        // Why comes first, with the words that tell whether it can be tried again.
+        Some(why) => Err(format!("{why}; {line}")),
+        None if stop == Stop::Halted => Err(line),
+        None => Ok(line),
+    }
 }
 
 /// What the one that scrolls and the one that watches tell each other.
@@ -339,9 +359,11 @@ fn describe(stop: Stop, asked: Option<f64>, moved: Option<f64>, (dx, dy): (f64, 
              Go on only if they did not ask for something else"
         ),
         Stop::Takeover => format!(
-            "scrolled {way} {far}, then stopped because the user took the mouse or the keyboard. \
-             Do not scroll again unless they ask"
+            "scrolled {way} {far}, then stopped because the controls were taken back. \
+             Do not scroll again unless the user asks"
         ),
+        Stop::Refused if moved.is_none_or(|px| px < 1.0) => "the scroll did not get anywhere".into(),
+        Stop::Refused => format!("scrolled {way} {far} before that"),
         _ if moved.is_some_and(|px| px < 1.0) => {
             format!("nothing moved: it is already at the {edge}, or this spot does not scroll")
         }

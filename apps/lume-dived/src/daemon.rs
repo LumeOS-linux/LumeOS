@@ -58,9 +58,10 @@ use crate::scribe;
 use crate::voice::{
     MicGate, VoiceEvent, is_voice_stop_command, speak_reply_elevenlabs,
 };
-use crate::brake::{Action, Admitted, Brake, HeldLease};
+use crate::brake::{Action, Brake, HeldLease};
 #[cfg(test)]
 use crate::brake::Touch;
+use crate::window::{WINDOW_GONE, WINDOW_LOST, focused_id, in_step, input_failed};
 use crate::peer::Peer;
 use crate::worker_pool::WarmWorkerPool;
 
@@ -280,7 +281,7 @@ impl SharedState {
         }
     }
 
-    fn halt_motion(&self) {
+    pub(crate) fn halt_motion(&self) {
         self.halt.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -877,7 +878,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             ops,
             reason,
             coord_space,
-        } => execute_mcp_act_batch(shared, ops, reason, coord_space).await,
+        } => execute_mcp_act_batch(shared, None, ops, reason, coord_space).await,
         ClientRequest::McpSteps { steps, reason, coord_space } => {
             let report = run_steps(shared, &steps, reason, coord_space.as_deref(), Actor::Agent).await;
             let payload = report_payload(&report, true);
@@ -1165,7 +1166,7 @@ pub(crate) fn shows_a_terminal(wm: &WmState, action: &lume_wm::WmAction) -> Opti
 }
 
 /// The windows as they are now, and not as the last event left them.
-async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) {
+pub(crate) async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) {
     let comp = { shared.lock().await.comp.clone() };
     if let Ok(now) = comp.snapshot().await {
         update_wm_state(&mut *shared.lock().await, now);
@@ -1372,9 +1373,11 @@ async fn start_prompt_turn(
                         },
                     );
                 }
+                // The window the shortcut was checked for, and no other that comes up on the way.
+                let held = focused_id(&st.wm_state).map(String::from);
                 drop(st);
                 let exec_res =
-                    in_task(epoch, execute_mcp_act_batch(shared, ops, Some(badge), Some("global".into()))).await;
+                    in_task(epoch, execute_mcp_act_batch(shared, held, ops, Some(badge), Some("global".into()))).await;
                 let ok = exec_res.ok;
                 let summary = if ok {
                     reply
@@ -1795,14 +1798,16 @@ async fn run_claude_skydive_loop(
     }
 }
 
+/// `held` is the window the batch is for when that was settled before, as a shortcut was chosen.
 async fn execute_mcp_act_batch(
     shared: &Arc<Mutex<SharedState>>,
+    held: Option<String>,
     ops: Vec<DiveInputOp>,
     reason: Option<String>,
     coord_space: Option<String>,
 ) -> DaemonReply {
     let turn = { shared.lock().await.turns };
-    let reply = as_task(shared, act_batch_now(shared, ops, reason, coord_space)).await;
+    let (reply, _) = as_task(shared, in_step(shared, held, act_batch_now(shared, ops, reason, coord_space))).await;
     let mut st = shared.lock().await;
     if st.status.phase == DivePhase::Acting && st.turns == turn {
         st.status.phase = DivePhase::Idle;
@@ -2100,40 +2105,50 @@ pub(crate) async fn return_lease(shared: &Arc<Mutex<SharedState>>, lease: Option
     st.set_lease_active(active);
 }
 
-/// Sends raw input through the `lume-comp` lease. A refusal is final. Returns the backend.
+/// Sends raw input through the `lume-comp` lease. There is no other way: only `lume-comp` holds an
+/// input to its window. A refusal is final. Returns the backend.
+///
+/// What may go out, and to which window, is for [`Brake::admit`].
 pub(crate) async fn dispatch_ops(
     shared: &Arc<Mutex<SharedState>>,
     ops: &[DiveInputOp],
 ) -> Result<&'static str, String> {
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
-    let Admitted { brake, target } = Brake::admit(shared, &Action::Input(ops)).await?;
+    let window = Brake::admit(shared, &Action::Input(ops)).await?.target;
     let mut lease = match take_lease(shared).await {
         Ok(lease) => lease,
         Err(err) => {
-            let own = err.to_string();
-            if own == DIVE_OFF || own == STOPPED {
-                // The daemon's own refusal: lume-comp was never asked.
-                return Err(own);
-            }
-            if classify_dive_error(&err) == DiveFailure::NoDiveProtocol {
-                shared.lock().await.set_lease_active(false);
-                return Err(OLD_SESSION.into());
-            }
-            return Err(format!("lume-comp refused the input: {err}"));
+            shared.lock().await.set_lease_active(false);
+            return Err(no_lease(&err));
         }
     };
-    let result = lease.send(ops.to_vec(), target).await;
-    let keep = match &result {
-        Ok(()) => true,
-        // Cut in the middle of a batch: what comes next on that socket is the answer to it.
-        Err(err) => lease_survives(err) && err.to_string() != STOPPED,
-    };
+    let result = lease.send(ops.to_vec(), window.as_ref()).await;
+    // Cut in the middle of a batch, what comes next on that socket is the answer to it.
+    let keep = result.as_ref().err().is_none_or(|err| lease_survives(err) && err.to_string() != STOPPED);
     return_lease(shared, keep.then_some(lease)).await;
-    result.map(|()| "lume-comp").map_err(|err| match err.to_string() {
-        own if own == STOPPED => own,
-        err => format!("lume-comp input batch rejected: {err}"),
-    })
+    match result {
+        Ok(()) => Ok("lume-comp"),
+        Err(err) => Err(input_failed(shared, &err).await),
+    }
+}
+
+/// Why there is no lease to send input with.
+pub(crate) fn no_lease(err: &io::Error) -> String {
+    let own = err.to_string();
+    if own == DIVE_OFF || own == STOPPED {
+        // The daemon's own refusal: lume-comp was never asked.
+        return own;
+    }
+    match classify_dive_error(err) {
+        DiveFailure::NoDiveProtocol => OLD_SESSION.into(),
+        _ => format!("lume-comp refused the input: {err}"),
+    }
+}
+
+/// [`input_target_of`] for input whose window was not chosen yet.
+pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp]) -> Result<Option<String>, String> {
+    input_target_of(wm, config, ops, None)
 }
 
 /// The window a batch is for, checked against the blocklist where it lands: a pointer op on a
@@ -2142,7 +2157,21 @@ pub(crate) async fn dispatch_ops(
 /// is) and points on no known window (a popup past its parent's box) go to the focused window,
 /// and with none the batch is refused: `lume-comp` then refuses it if the pointer or the focus is
 /// somewhere else when it arrives. A batch never goes out without a window (R2-B6b).
-pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp]) -> Result<Option<String>, String> {
+///
+/// With `held`, the window was chosen before: `ops` go to it or nowhere.
+pub(crate) fn input_target_of(
+    wm: &WmState,
+    config: &DiveConfig,
+    ops: &[DiveInputOp],
+    held: Option<&str>,
+) -> Result<Option<String>, String> {
+    let held = match held {
+        None => None,
+        Some(id) => match wm.windows.iter().find(|w| w.id == id && !w.minimized) {
+            None => return Err(WINDOW_GONE.into()),
+            found => found,
+        },
+    };
     let shown_ws: Vec<i32> = wm.workspaces.iter().filter(|w| w.active).map(|w| w.id).collect();
     let shown = |w: &&lume_wm::WmWindow| !w.minimized && (shown_ws.is_empty() || shown_ws.contains(&w.workspace_id));
     let focused = wm
@@ -2156,10 +2185,15 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
         ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. }));
     let refused =
         |w: &lume_wm::WmWindow| hands_off(w).filter(|why| !(only_scrolls && *why == AGENTS_OFF));
-    let mut target: Option<&lume_wm::WmWindow> = None;
+    let mut target: Option<&lume_wm::WmWindow> = held;
     let mut needs_focused = false;
     let mut keys = false;
+    // a click of this batch brings the keyboard along
+    let mut clicked = false;
     for op in ops {
+        if !keys {
+            clicked |= matches!(op, DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. });
+        }
         let point = match op {
             DiveInputOp::PointerMoveAbs { x, y } | DiveInputOp::PointerClick { x: Some(x), y: Some(y), .. } => (*x, *y),
             DiveInputOp::KeySym { .. } | DiveInputOp::KeyCombo { .. } | DiveInputOp::TypeText { .. } => {
@@ -2180,9 +2214,12 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
         if let Some(w) = wm.windows.iter().filter(shown).filter(inside).find(|w| blocked(w)) {
             return Err(format!("refused: '{}' is on the sensitive-app blocklist", w.app_id));
         }
-        let under = focused
+        // What floats is above the tiles, whoever has the focus. The compositor lists it top first.
+        let under = held
             .filter(|w| shown(w) && inside(w))
+            .or_else(|| focused.filter(|w| (w.floating || w.fullscreen) && shown(w) && inside(w)))
             .or_else(|| wm.windows.iter().filter(shown).filter(inside).find(|w| w.floating))
+            .or_else(|| focused.filter(|w| shown(w) && inside(w)))
             .or_else(|| wm.windows.iter().filter(shown).find(inside));
         // Every point, not only the first: a right click and "paste" runs a command too. One that
         // floats there may cover the focused window, unless that one floats too and is on top.
@@ -2190,6 +2227,11 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
         let floating = wm.windows.iter().filter(shown).filter(inside).filter(|w| w.floating).find_map(refused);
         if let Some(why) = under.and_then(refused).or(floating.filter(|_| !under.is_some_and(on_top))) {
             return Err(why.into());
+        }
+        if let (Some(held), Some(under)) = (held, under)
+            && held.id != under.id
+        {
+            return Err(format!("{WINDOW_LOST}: it is for '{}', and that point is on '{}' now", held.app_id, under.app_id));
         }
         if target.is_none() {
             target = under;
@@ -2206,7 +2248,23 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
         if let Some(why) = refused(win) {
             return Err(why.into());
         }
+        if let Some(held) = held
+            && keys
+            && !clicked
+            && held.id != win.id
+        {
+            return Err(format!("{WINDOW_LOST}: it is for '{}', and '{}' has the keyboard now", held.app_id, win.app_id));
+        }
         target = target.or(Some(win));
+    }
+    // A window that takes no input takes none here either, whoever has the focus.
+    if let Some(held) = held.filter(|_| !ops.is_empty()) {
+        if blocked(held) {
+            return Err(format!("refused: '{}' is on the sensitive-app blocklist", held.app_id));
+        }
+        if let Some(why) = refused(held) {
+            return Err(why.into());
+        }
     }
     Ok(target.map(|w| w.id.clone()))
 }
@@ -2669,6 +2727,7 @@ async fn show_looking(shared: &Arc<Mutex<SharedState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::window::{NO_STEP, WINDOW_CHANGED_MIDWAY, hold_step_to, hold_step_to_focus};
     use crate::model_cli::tests::FakeCli;
     use lume_dive_core::config::GEMINI_OFF;
     use lume_wm::{WmWindow, WmWorkspace};
@@ -2681,6 +2740,9 @@ mod tests {
     }
 
     /// The same, with an answer to `snapshot`: each state once, in order, and then the last one.
+    /// `acquire` can also be "unpinned" (no window lock), "steal" (the next state comes with each
+    /// input that is taken, not with each look), or "refuse R" and "once R": every wheel and key, or
+    /// the first one, is turned down for the reason R.
     fn fake_comp_showing(
         name: &str,
         acquire: &'static str,
@@ -2704,22 +2766,34 @@ mod tests {
                     let mut lines = BufReader::new(read).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let req: Value = serde_json::from_str(&line).unwrap();
-                        log.lock().unwrap().push(req.clone());
+                        if req["op"] != "snapshot" {
+                            log.lock().unwrap().push(req.clone());
+                        }
+                        let refuse = acquire.strip_prefix("refuse ").or_else(|| acquire.strip_prefix("once ").filter(|_| inputs(&log) == 1));
+                        let refuse = refuse.filter(|_| ["pointer_scroll", "key_combo"].iter().any(|op| req["ops"].to_string().contains(op)));
                         let shown = || {
                             let mut states = states.lock().unwrap();
-                            if states.len() > 1 { states.pop_front() } else { states.front().cloned() }
+                            if states.len() > 1 && acquire != "steal" { states.pop_front() } else { states.front().cloned() }
                         };
                         let reply = match req["op"].as_str() {
                             Some("snapshot") if let Some(state) = shown() => json!({ "ok": true, "state": state }),
-                            Some("dive_acquire") if acquire != "ok" => json!({ "ok": false, "error": acquire }),
-                            Some("dive_acquire") => json!({ "ok": true, "lease_id": id }),
+                            Some("dive_acquire") if acquire == "unpinned" => json!({ "ok": true, "lease_id": id }),
+                            Some("dive_acquire") if acquire.starts_with("refused:") || acquire.starts_with("invalid") => json!({ "ok": false, "error": acquire }),
+                            Some("dive_acquire") => json!({ "ok": true, "lease_id": id, "features": ["pinned_target"] }),
                             Some("dive_input") if req["ops"].to_string().contains("bad") => {
                                 json!({ "ok": false, "error": "unknown keysym 'bad'" })
                             }
+                            Some("dive_input") if let Some(reason) = refuse => json!({
+                                "ok": false, "error": "refused: a word for people", "reason": reason,
+                                "ops_done": 0, "typed": 0, "focused_window_id": "2",
+                            }),
                             // the window "bad" takes nothing
                             _ if req.to_string().contains("\"bad\"") => json!({ "ok": false, "error": "turned down" }),
                             _ => json!({ "ok": true }),
                         };
+                        if acquire == "steal" && req["op"] == "dive_input" && states.lock().unwrap().len() > 1 {
+                            states.lock().unwrap().pop_front();
+                        }
                         if write.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
                             break;
                         }
@@ -2751,7 +2825,7 @@ mod tests {
         let (sock, seen) = fake_comp("off", "ok");
         let shared = acting(&sock);
         shared.lock().await.config.enabled = false;
-        let refused = dispatch_ops(&shared, &key()).await.unwrap_err();
+        let refused = sent(&shared, &key()).await.unwrap_err();
         assert_eq!(refused, DIVE_OFF, "the daemon refuses, not lume-comp");
         assert!(seen.lock().unwrap().is_empty(), "nothing reached the compositor");
         arm_kill_switch(&shared).await;
@@ -2851,6 +2925,11 @@ mod tests {
         seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").count()
     }
 
+    /// Sends `ops` as a step of their own.
+    async fn sent(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) -> Result<&'static str, String> {
+        in_step(shared, None, dispatch_ops(shared, ops)).await.0
+    }
+
     fn key() -> Vec<DiveInputOp> {
         vec![DiveInputOp::KeyCombo { keys: vec!["Tab".into()] }]
     }
@@ -2861,9 +2940,9 @@ mod tests {
         let (sock, seen) = fake_comp("stop", "ok");
         let shared = acting(&sock);
         let after_stop = as_task(&shared, async {
-            assert_eq!(dispatch_ops(&shared, &key()).await, Ok("lume-comp"));
+            assert_eq!(sent(&shared, &key()).await, Ok("lume-comp"));
             shared.lock().await.cancel_turn_and_drop_lease(DivePhase::Idle, Some("Parei.".into()));
-            dispatch_ops(&shared, &key()).await
+            sent(&shared, &key()).await
         })
         .await;
         assert_eq!(after_stop.unwrap_err(), STOPPED);
@@ -2885,9 +2964,9 @@ mod tests {
         // Guide mode refuses as well, and a new task after the stop acts again
         let shared = acting(&sock);
         shared.lock().await.status.mode = DiveMode::Guide;
-        assert!(dispatch_ops(&shared, &key()).await.unwrap_err().contains("stopped by the user"));
+        assert!(sent(&shared, &key()).await.unwrap_err().contains("stopped by the user"));
         shared.lock().await.status.mode = DiveMode::Act;
-        assert_eq!(as_task(&shared, dispatch_ops(&shared, &key())).await, Ok("lume-comp"));
+        assert_eq!(as_task(&shared, sent(&shared, &key())).await, Ok("lume-comp"));
     }
 
     #[tokio::test]
@@ -2903,7 +2982,7 @@ mod tests {
             assert!(shared.lock().await.status.lease_active);
             // the model is still thinking when the user presses Esc twice
             on_lease_aborted(&mut *shared.lock().await, id, DiveAbortReason::DoubleEscape);
-            dispatch_ops(&shared, &key()).await
+            sent(&shared, &key()).await
         })
         .await;
         assert!(late_step.unwrap_err().contains("stopped by the user"));
@@ -3228,10 +3307,10 @@ mod tests {
         // B4
         let (sock, _seen) = fake_comp("keep", "ok");
         let shared = acting(&sock);
-        dispatch_ops(&shared, &key()).await.unwrap();
+        sent(&shared, &key()).await.unwrap();
         let id = shared.lock().await.lease.as_ref().unwrap().lease_id();
         let bad = vec![DiveInputOp::KeyCombo { keys: vec!["bad".into()] }];
-        assert!(dispatch_ops(&shared, &bad).await.is_err());
+        assert!(sent(&shared, &bad).await.is_err());
         assert_eq!(shared.lock().await.lease.as_ref().map(DiveLeaseClient::lease_id), Some(id), "kept");
 
         let (cancel_tx, _cancel_rx) = watch::channel(false);
@@ -3256,12 +3335,259 @@ mod tests {
     async fn without_lume_comp_nothing_goes_out() {
         let (sock, _seen) = fake_comp("locked", "refused: session locked");
         let shared = acting(&sock);
-        let refused = dispatch_ops(&shared, &key()).await.unwrap_err();
+        let refused = sent(&shared, &key()).await.unwrap_err();
         assert!(refused.contains("refused the input") && refused.contains("session locked"), "{refused}");
         let old = fake_comp("old", "invalid request: unknown variant `dive_acquire`").0;
-        assert_eq!(dispatch_ops(&acting(&old), &key()).await, Err(OLD_SESSION.into()));
+        assert_eq!(sent(&acting(&old), &key()).await, Err(OLD_SESSION.into()));
         let none = std::env::temp_dir().join("lume-dived-test-no-such.sock");
-        assert_eq!(dispatch_ops(&acting(&none), &key()).await, Err(OLD_SESSION.into()));
+        assert_eq!(sent(&acting(&none), &key()).await, Err(OLD_SESSION.into()));
+        // It knows the lease, but cannot hold an input to its window.
+        let (unpinned, seen) = fake_comp("unpinned", "unpinned");
+        assert_eq!(sent(&acting(&unpinned), &key()).await, Err(OLD_SESSION.into()));
+        assert_eq!(inputs(&seen), 0);
+    }
+
+    #[tokio::test]
+    async fn a_step_never_follows_the_focus_to_another_window() {
+        let (sock, seen) = fake_comp("thief", "ok");
+        let shared = acting(&sock);
+        let mail = window("2", "thunderbird", (800, 0, 800, 600), false);
+        shared.lock().await.wm_state.windows.push(mail);
+        let steal = async || {
+            let mut st = shared.lock().await;
+            st.wm_state.focused_window = Some("2".into());
+            for w in &mut st.wm_state.windows {
+                w.focused = w.id == "2";
+            }
+        };
+        // before the first key, and between the text and the Enter
+        let first = in_step(&shared, None, async {
+            steal().await;
+            dispatch_ops(&shared, &key()).await
+        });
+        assert!(first.await.0.unwrap_err().contains("'thunderbird' has the keyboard now"));
+        assert_eq!(inputs(&seen), 0);
+        shared.lock().await.wm_state.focused_window = Some("1".into());
+        let enter = in_step(&shared, None, async {
+            dispatch_ops(&shared, &[DiveInputOp::TypeText { text: "oi".into() }]).await.unwrap();
+            steal().await;
+            dispatch_ops(&shared, &key()).await
+        });
+        assert!(enter.await.0.unwrap_err().contains("'thunderbird' has the keyboard now"));
+        let sent: Vec<Value> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").cloned().collect();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!((&sent[0]["target_window_id"], &sent[0]["target_pinned"]), (&json!("1"), &json!(true)));
+
+        // a click of the step itself takes the keyboard along, and the next keys go there
+        shared.lock().await.wm_state.focused_window = Some("1".into());
+        let click = DiveInputOp::PointerClick { x: Some(900.0), y: Some(50.0), button: lume_wm::DiveMouseButton::Left, count: 1 };
+        let typed = in_step(&shared, None, async {
+            dispatch_ops(&shared, &[click.clone()]).await.unwrap();
+            steal().await;
+            dispatch_ops(&shared, &key()).await
+        });
+        assert_eq!(typed.await, (Ok("lume-comp"), Some("2".into())));
+        assert_eq!(seen.lock().unwrap().last().unwrap()["target_window_id"], json!("2"));
+
+        // the window closed meanwhile
+        let gone = in_step(&shared, None, async {
+            dispatch_ops(&shared, &key()).await.unwrap();
+            shared.lock().await.wm_state.windows.retain(|w| w.id != "2");
+            dispatch_ops(&shared, &key()).await
+        });
+        assert!(gone.await.0.unwrap_err().starts_with(WINDOW_CHANGED_MIDWAY));
+    }
+
+    /// The browser on the left and the mail on the right, one of them in front.
+    fn side_by_side(front: &str) -> WmState {
+        WmState {
+            windows: vec![
+                window("1", "firefox", (0, 0, 800, 600), front == "1"),
+                window("2", "thunderbird", (800, 0, 800, 600), front == "2"),
+            ],
+            focused_window: Some(front.into()),
+            ..WmState::default()
+        }
+    }
+
+    fn sent_ops(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<Value> {
+        seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").cloned().collect()
+    }
+
+    async fn agent_runs(shared: &Arc<Mutex<SharedState>>, steps: &[Value]) -> Report {
+        run_steps(shared, steps, None, Some("global"), Actor::Agent).await
+    }
+
+    #[tokio::test]
+    async fn input_outside_a_step_is_not_sent() {
+        // R-JANELA M3: nobody can say that its window was chosen before
+        let (sock, seen) = fake_comp("no-step", "ok");
+        let shared = acting(&sock);
+        assert_eq!(dispatch_ops(&shared, &key()).await, Err(NO_STEP.to_string()));
+        assert_eq!(inputs(&seen), 0);
+        assert_eq!(dispatch_ops(&shared, &[]).await, Ok("lume-comp"), "holding the lease needs no window");
+        let empty = &sent_ops(&seen)[0];
+        assert!(empty.get("target_window_id").is_none() && empty.get("target_pinned").is_none(), "{empty}");
+    }
+
+    #[tokio::test]
+    async fn a_window_that_comes_up_between_two_steps_gets_neither_text_nor_enter() {
+        // R-JANELA B4: a click in the browser, and the mail comes to the front before the text
+        for (name, first) in [
+            ("click-type", json!({ "type": "click", "x": 100, "y": 100 })),
+            ("key-type", json!({ "type": "key", "key": "Tab" })),
+        ] {
+            let (sock, seen) = fake_comp_showing(name, "steal", vec![side_by_side("1"), side_by_side("2")]);
+            let shared = acting(&sock);
+            let report = agent_runs(&shared, &[first, json!({ "type": "type_text", "text": "segredo", "submit": true })]).await;
+            let error = report.error.expect("refused");
+            assert!(error.contains("'thunderbird' has the keyboard now") && !error.contains("segredo"), "{error}");
+            assert_eq!(report.done.len(), 1);
+            let sent = sent_ops(&seen);
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!((&sent[0]["target_window_id"], &sent[0]["target_pinned"]), (&json!("1"), &json!(true)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_window_that_comes_up_before_the_first_step_gets_nothing() {
+        let (sock, seen) = fake_comp_showing("early", "ok", vec![side_by_side("1"), side_by_side("1"), side_by_side("2")]);
+        let shared = acting(&sock);
+        let report = agent_runs(&shared, &[json!({ "type": "key", "key": "Return" })]).await;
+        assert!(report.error.unwrap().contains("'thunderbird' has the keyboard now"));
+        assert_eq!(inputs(&seen), 0);
+    }
+
+    #[tokio::test]
+    async fn a_batch_that_stays_in_its_window_runs_whole() {
+        let (sock, seen) = fake_comp_showing("whole", "steal", vec![side_by_side("1"), side_by_side("2")]);
+        let shared = acting(&sock);
+        // the click itself brings the mail to the front, so the text belongs there
+        let steps = [json!({ "type": "click", "x": 900, "y": 100 }), json!({ "type": "type_text", "text": "oi", "submit": true })];
+        let report = agent_runs(&shared, &steps).await;
+        assert_eq!(report.error, None);
+        let sent = sent_ops(&seen);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent.iter().all(|r| r["target_window_id"] == "2" && r["target_pinned"] == true), "{sent:?}");
+    }
+
+    #[tokio::test]
+    async fn a_scroll_stays_on_the_window_it_was_for() {
+        // R-JANELA B4: the point came from the window in front at that moment
+        let (sock, seen) = fake_comp_showing("scroll-stays", "steal", vec![side_by_side("1"), side_by_side("2")]);
+        let shared = acting(&sock);
+        let steps = [json!({ "type": "key", "key": "Tab" }), json!({ "type": "scroll", "dy": 60 })];
+        let report = agent_runs(&shared, &steps).await;
+        assert_eq!(report.error, None);
+        let sent = sent_ops(&seen);
+        assert!(sent.len() > 2 && sent.iter().all(|r| r["target_window_id"] == "1"), "{sent:?}");
+        assert_eq!(sent[1]["ops"][0]["x"], json!(400.0));
+    }
+
+    #[tokio::test]
+    async fn a_target_is_looked_for_in_the_window_the_step_began_with() {
+        let (sock, _seen) = fake_comp("looked-for", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.wm_state = side_by_side("1");
+        let named = in_step(&shared, None, async {
+            hold_step_to_focus()?;
+            // the mail is in front now, and has something with that name
+            hold_step_to("2")
+        });
+        let (refused, window) = named.await;
+        assert!(refused.unwrap_err().contains("'thunderbird' has come to the front"));
+        assert_eq!(window.as_deref(), Some("1"));
+        // an element listed in a window behind stays with that window
+        let listed = in_step(&shared, None, async { hold_step_to("2").and_then(|()| hold_step_to("2")) }).await;
+        assert_eq!(listed, (Ok(()), Some("2".into())));
+        shared.lock().await.wm_state = WmState::default();
+        assert!(in_step(&shared, None, async { hold_step_to_focus() }).await.0.unwrap_err().contains("no window had the focus"));
+    }
+
+    #[tokio::test]
+    async fn a_click_without_the_lock_presses_nothing() {
+        // R-JANELA B2: the app's own action was a way around it
+        let old = "invalid request: unknown variant `dive_acquire`";
+        for (name, acquire) in [("click-old", old), ("click-unpinned", "unpinned")] {
+            let (sock, seen) = fake_comp_showing(name, acquire, vec![side_by_side("1")]);
+            let shared = acting(&sock);
+            for step in [json!({ "type": "click", "x": 100, "y": 100 }), json!({ "type": "scroll", "dy": 60 })] {
+                let error = agent_runs(&shared, &[step]).await.error.unwrap();
+                assert!(error.starts_with(OLD_SESSION), "{name}: {error}");
+            }
+            assert_eq!(inputs(&seen), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn each_refusal_says_what_happened_and_only_the_user_ends_the_task() {
+        for (reason, says, kept, goes_on) in [
+            ("focus_elsewhere", "'thunderbird' has the keyboard now", true, true),
+            ("pointer_elsewhere", "something else is at that point", true, true),
+            ("target_gone", "is gone", true, true),
+            ("pointer_grabbed", "holds the pointer", true, true),
+            ("target_not_pinned", "a word for people", false, true),
+            ("lease_lost", "taken back", false, false),
+            ("session_locked", "is locked", false, false),
+        ] {
+            let acquire: &'static str = format!("refuse {reason}").leak();
+            let scroll = json!({ "type": "scroll", "dy": 60 });
+            for (kind, step) in [("key", json!({ "type": "key", "key": "Tab" })), ("scroll", scroll)] {
+                let (sock, _seen) = fake_comp_showing(&format!("{reason}-{kind}"), acquire, vec![side_by_side("1")]);
+                let shared = acting(&sock);
+                let halt = shared.lock().await.halt.load(Ordering::Acquire);
+                let error = agent_runs(&shared, &[step]).await.error.unwrap();
+                assert!(error.starts_with("refused: ") && error.contains(says), "{reason} {kind}: {error}");
+                // only a stop tells the model not to try again
+                assert_eq!(error.contains("Do not scroll again"), kind == "scroll" && !goes_on, "{reason}: {error}");
+                let st = shared.lock().await;
+                assert_eq!(st.lease.is_some(), kept, "{reason} {kind}");
+                assert_eq!(st.halt.load(Ordering::Acquire) == halt, goes_on, "{reason} {kind}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn whoever_tries_again_knows_whether_something_was_sent() {
+        let (sock, _seen) = fake_comp("again", "ok");
+        let shared = acting(&sock);
+        let go = async |front: &str| shared.lock().await.wm_state = side_by_side(front);
+        let aim = [DiveInputOp::PointerMoveAbs { x: 100.0, y: 100.0 }];
+        for (first, says) in [(&aim[..], WINDOW_LOST), (&key()[..], WINDOW_CHANGED_MIDWAY)] {
+            go("1").await;
+            let step = in_step(&shared, None, async {
+                dispatch_ops(&shared, first).await?;
+                go("2").await;
+                dispatch_ops(&shared, &key()).await
+            });
+            let err = step.await.0.unwrap_err();
+            assert!(err.starts_with(says) && err.contains("'thunderbird'"), "{first:?}: {err}");
+        }
+        for (first, says) in [(&aim[..], WINDOW_GONE), (&key()[..], WINDOW_CHANGED_MIDWAY)] {
+            go("1").await;
+            let step = in_step(&shared, None, async {
+                dispatch_ops(&shared, first).await?;
+                shared.lock().await.wm_state.windows.remove(0);
+                dispatch_ops(&shared, &key()).await
+            });
+            assert!(step.await.0.unwrap_err().starts_with(says), "{first:?}");
+        }
+        // a privacy or safety refusal keeps its own words: that one is final
+        let mut st = shared.lock().await;
+        st.wm_state = side_by_side("1");
+        st.wm_state.windows[0].app_id = "foot".into();
+        drop(st);
+        assert_eq!(sent(&shared, &key()).await, Err(TERMINALS_OFF.to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_batch_waits_for_the_one_before_it() {
+        let (sock, seen) = fake_comp("running", "once batch_running");
+        assert_eq!(sent(&acting(&sock), &key()).await, Ok("lume-comp"));
+        assert_eq!(inputs(&seen), 2);
+        let (sock, seen) = fake_comp("grabbed", "once pointer_grabbed");
+        assert!(sent(&acting(&sock), &key()).await.is_err(), "the screen is looked at again, not the input repeated");
+        assert_eq!(inputs(&seen), 1);
     }
 
     fn window(id: &str, app: &str, rect: (i32, i32, i32, i32), focused: bool) -> WmWindow {
@@ -3324,6 +3650,31 @@ mod tests {
         wm.windows.iter_mut().for_each(|w| w.focused = false);
         assert!(input_target(&wm, &config, &bare[0]).unwrap_err().contains("no focused window"));
         assert_eq!(input_target(&wm, &config, &[]), Ok(None));
+    }
+
+    #[test]
+    fn a_point_is_on_the_window_that_is_on_top_there() {
+        // R-JANELA B3
+        let config = DiveConfig::default();
+        let click = [DiveInputOp::PointerClick { x: Some(700.0), y: Some(450.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
+        let mut wm = WmState {
+            windows: vec![
+                window("1", "firefox", (0, 0, 1920, 1080), true),
+                window("2", "lume-calc", (500, 300, 400, 300), false),
+                window("3", "lume-files", (500, 300, 900, 700), false),
+            ],
+            focused_window: Some("1".into()),
+            ..WmState::default()
+        };
+        assert_eq!(input_target(&wm, &config, &click), Ok(Some("1".into())), "tiles: the one in front");
+        wm.windows[1].floating = true;
+        wm.windows[2].floating = true;
+        assert_eq!(input_target(&wm, &config, &click), Ok(Some("2".into())), "a dialog over the focused tile");
+        wm.windows[0].floating = true;
+        assert_eq!(input_target(&wm, &config, &click), Ok(Some("1".into())), "the focused one floats on top");
+        wm.windows[0].floating = false;
+        wm.windows[0].fullscreen = true;
+        assert_eq!(input_target(&wm, &config, &click), Ok(Some("1".into())), "or covers the screen");
     }
 
     #[tokio::test]
@@ -3408,6 +3759,11 @@ mod tests {
         let focus = lume_wm::WmAction::FocusWindow { id: "10".into() };
         assert_eq!(shows_a_terminal(&wm(0), &focus), Some(UNKNOWN_PROGRAM));
         assert_eq!(input_target(&wm(0), &DiveConfig::default(), &key()), Err(UNKNOWN_PROGRAM.to_string()));
+        // R-JANELA B1: it may be a terminal, where not even the wheel is harmless
+        let (aim, scroll) = (DiveInputOp::PointerMoveAbs { x: 5.0, y: 5.0 }, DiveInputOp::PointerScroll { dx: 0.0, dy: 10.0 });
+        for ops in [vec![aim.clone()], vec![aim, scroll.clone()], vec![scroll]] {
+            assert_eq!(input_target(&wm(0), &DiveConfig::default(), &ops), Err(UNKNOWN_PROGRAM.to_string()), "{ops:?}");
+        }
 
         // behind a runtime, what it runs decides
         let dir = std::env::temp_dir().join(format!("lume-dived-wrap-{}", std::process::id()));
@@ -3447,7 +3803,7 @@ mod tests {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                     return_lease(&state, Some(lease)).await;
-                    dispatch_ops(&state, &key()).await
+                    sent(&state, &key()).await
                 })
                 .await
             })
@@ -3490,7 +3846,7 @@ mod tests {
         let (sock, seen) = fake_comp("terminal", "ok");
         let shared = acting(&sock);
         shared.lock().await.wm_state.windows[0].app_id = "foot".into();
-        assert_eq!(dispatch_ops(&shared, &key()).await, Err(TERMINALS_OFF.to_string()));
+        assert_eq!(sent(&shared, &key()).await, Err(TERMINALS_OFF.to_string()));
         assert_eq!(inputs(&seen), 0);
         let opened = execute_mcp_open(&shared, None, Some("terminal".into()), Vec::new()).await;
         assert_eq!(opened.error.as_deref(), Some(TERMINALS_OFF));
@@ -3561,6 +3917,8 @@ mod tests {
         assert_eq!(says("copy-terminal", "copia", vec![terminal.clone()]).await, (true, 0, false), "not what it knew before");
         assert_eq!(says("copy-silent", "copia", vec![]).await, (true, 0, false), "an old state is no answer");
         assert_eq!(says("copy-moved", "copia", vec![browser, terminal]).await, (false, 0, false), "the focus moved on the way");
+        let mail = vec![side_by_side("1"), side_by_side("2")];
+        assert_eq!(says("copy-mail", "copia", mail).await, (false, 0, false), "not even where keys may go: it was chosen for the browser");
     }
 
     #[tokio::test]

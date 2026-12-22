@@ -25,6 +25,7 @@ mod trace;
 mod tray;
 mod usage;
 mod voice;
+mod window;
 mod worker_pool;
 
 use lume_dive_core::config::DiveEngine;
