@@ -10,7 +10,7 @@
 
 use cosmic::iced::{Color, Shadow, Vector};
 
-pub use crate::relief::Relief;
+pub use crate::relief::{Lens, Relief};
 
 /// Canonical text ink colors shared across every LumeOS desktop app.
 pub const LIGHT_FG: Color = Color::from_rgb8(0x1D, 0x1D, 0x1F);
@@ -511,6 +511,16 @@ fn mix_relief(a: Relief, b: Relief, t: f32) -> Relief {
         bottom: mix(a.bottom, b.bottom, t),
         wire: mix(a.wire, b.wire, t),
         shadows: [mix_shadow(a.shadows[0], b.shadows[0], t), mix_shadow(a.shadows[1], b.shadows[1], t)],
+        lens: match (a.lens, b.lens) {
+            (Some(x), Some(y)) => Some(Lens { sunken: x.sunken, tone: x.tone + (y.tone - x.tone) * t }),
+            (x, y) => {
+                if t < 0.5 {
+                    x
+                } else {
+                    y
+                }
+            }
+        },
     }
 }
 
@@ -580,6 +590,11 @@ pub struct PopupGlass {
     /// A slider's track, a little concave, and its white fill.
     pub track: Relief,
     pub fill: Relief,
+    /// A text field: a sunken capsule (the Emoji picker's search).
+    pub well: Relief,
+    /// A segmented control's sunken track, and its active segment on it.
+    pub segment: Relief,
+    pub pill: Relief,
     /// The veils of a row or a bubble under the pointer, and pressed.
     pub hover: Color,
     pub pressed: Color,
@@ -617,6 +632,9 @@ impl PopupGlass {
             disc: mix_relief(light.disc, dark.disc, t),
             track: mix_relief(light.track, dark.track, t),
             fill: mix_relief(light.fill, dark.fill, t),
+            well: mix_relief(light.well, dark.well, t),
+            segment: mix_relief(light.segment, dark.segment, t),
+            pill: mix_relief(light.pill, dark.pill, t),
             hover: c(black(0.06), white(0.08)),
             pressed: c(black(0.10), white(0.13)),
         }
@@ -639,6 +657,8 @@ impl PopupGlass {
             // White 0.40 at the top, 0.24 past the middle, 0.20 at the bottom;
             // a specular pixel on top (0.85), a fainter one below (0.22); a
             // light ring (0.30), a dark wire outside (0.06) and a short contact.
+            // Its edge is the lens's light (approved 21/12, `#bordas`): it
+            // takes the place of the ring and the wire.
             bubble: Relief {
                 fill: [white(0.40), white(0.24), white(0.20)],
                 mid: 0.55,
@@ -647,6 +667,7 @@ impl PopupGlass {
                 bottom: white(0.22),
                 wire: black(0.06),
                 shadows: [shadow(1.0, 1.5, black(0.07)), shadow(2.5, 6.0, black(0.06))],
+                lens: Some(Lens::raised(0.0)),
             },
             // The disc: black 0.075 under a white 0.30 → black 0.05 sheen.
             disc: Relief {
@@ -661,6 +682,7 @@ impl PopupGlass {
                 bottom: black(0.07),
                 wire: Color::TRANSPARENT,
                 shadows: [shadow(0.6667, 1.5, black(0.10)), none],
+                lens: None,
             },
             // Concave: shaded along the top, a faint light pixel along the
             // bottom (0.22: at 0.35 it read as a line of its own).
@@ -672,6 +694,7 @@ impl PopupGlass {
                 bottom: white(0.22),
                 wire: Color::TRANSPARENT,
                 shadows: [none, none],
+                lens: None,
             },
             fill: Relief {
                 fill: [Color::WHITE, Color::from_rgb8(0xFA, 0xFA, 0xFB), Color::from_rgb8(0xF6, 0xF6, 0xF7)],
@@ -681,6 +704,40 @@ impl PopupGlass {
                 bottom: Color::TRANSPARENT,
                 wire: Color::TRANSPARENT,
                 shadows: [shadow(0.6667, 1.0, black(0.12)), shadow(1.0, 3.0, black(0.14))],
+                lens: None,
+            },
+            // A text field: flat, a faint ink, the lens sunken.
+            well: Relief {
+                fill: [black(0.055); 3],
+                mid: 0.5,
+                ring: Color::TRANSPARENT,
+                top: Color::TRANSPARENT,
+                bottom: Color::TRANSPARENT,
+                wire: Color::TRANSPARENT,
+                shadows: [none, none],
+                lens: Some(Lens::sunken(0.0)),
+            },
+            // A segmented control: rgba(120, 120, 128, 0.16) sunken, the
+            // active segment white on it, a little raised.
+            segment: Relief {
+                fill: [ink(Color::from_rgb8(120, 120, 128), 0.16); 3],
+                mid: 0.5,
+                ring: Color::TRANSPARENT,
+                top: Color::TRANSPARENT,
+                bottom: Color::TRANSPARENT,
+                wire: Color::TRANSPARENT,
+                shadows: [none, none],
+                lens: Some(Lens::sunken(0.0)),
+            },
+            pill: Relief {
+                fill: [white(0.94); 3],
+                mid: 0.5,
+                ring: Color::TRANSPARENT,
+                top: Color::TRANSPARENT,
+                bottom: Color::TRANSPARENT,
+                wire: Color::TRANSPARENT,
+                shadows: [shadow(0.625, 1.5, black(0.14)), none],
+                lens: Some(Lens::raised(0.0)),
             },
             hover: Color::TRANSPARENT,
             pressed: Color::TRANSPARENT,
@@ -699,6 +756,7 @@ impl PopupGlass {
                 bottom: Color::TRANSPARENT,
                 wire: Color::TRANSPARENT,
                 shadows: [shadow(0.6667, 1.5, black(0.20)), none],
+                lens: Some(Lens::raised(1.0)),
             },
             disc: Relief {
                 fill: [white(0.18), white(0.125), white(0.07)],
@@ -708,6 +766,7 @@ impl PopupGlass {
                 bottom: black(0.18),
                 wire: Color::TRANSPARENT,
                 shadows: [shadow(0.6667, 1.5, black(0.28)), none],
+                lens: None,
             },
             track: Relief {
                 fill: [atop(black(0.12), white(0.13)), white(0.13), white(0.13)],
@@ -717,10 +776,26 @@ impl PopupGlass {
                 bottom: white(0.07),
                 wire: Color::TRANSPARENT,
                 shadows: [none, none],
+                lens: None,
             },
             fill: Relief {
                 shadows: [shadow(0.6667, 1.0, black(0.30)), shadow(1.0, 3.0, black(0.30))],
                 ..PopupGlass::light(opacity, _ceiling).fill
+            },
+            well: Relief {
+                fill: [white(0.08); 3],
+                lens: Some(Lens::sunken(1.0)),
+                ..PopupGlass::light(opacity, _ceiling).well
+            },
+            segment: Relief {
+                fill: [ink(Color::from_rgb8(120, 120, 128), 0.24); 3],
+                lens: Some(Lens::sunken(1.0)),
+                ..PopupGlass::light(opacity, _ceiling).segment
+            },
+            pill: Relief {
+                fill: [white(0.20); 3],
+                lens: Some(Lens::raised(1.0)),
+                ..PopupGlass::light(opacity, _ceiling).pill
             },
             ..PopupGlass::light(opacity, _ceiling)
         }
@@ -739,6 +814,7 @@ impl PopupGlass {
             bottom: mix(black(0.10), black(0.18), t),
             wire: Color::TRANSPARENT,
             shadows: [shadow(0.6667, 2.0, mix(black(0.16), black(0.30), t)), Shadow::default()],
+            lens: None,
         }
     }
 }
@@ -890,6 +966,31 @@ mod popup_material {
         // The rest of the track as it was.
         assert_eq!(l.track.top, Color { a: 0.10, ..Color::BLACK });
         assert_eq!(d.track.top, Color { a: 0.30, ..Color::BLACK });
+    }
+
+    #[test]
+    fn the_bubbles_and_the_wells_have_the_lens_on_their_edge() {
+        let (l, d) = (PopupGlass::new(0.335, 0.0), PopupGlass::new(0.335, 1.0));
+        assert_eq!(l.bubble.lens, Some(Lens::raised(0.0)));
+        assert_eq!(d.bubble.lens, Some(Lens::raised(1.0)));
+        for g in [l, d] {
+            assert_eq!((g.disc.lens, g.track.lens, g.fill.lens), (None, None, None), "as they were");
+            assert!(g.well.lens.unwrap().sunken && g.segment.lens.unwrap().sunken && !g.pill.lens.unwrap().sunken);
+            for r in [g.well, g.segment, g.pill] {
+                assert_eq!((r.top.a, r.bottom.a, r.ring.a, r.wire.a), (0.0, 0.0, 0.0, 0.0), "no crescents");
+            }
+        }
+        assert_eq!(l.well.fill[0], Color { a: 0.055, ..Color::BLACK });
+        assert_eq!(d.well.fill[0], Color { a: 0.08, ..Color::WHITE });
+        assert_eq!(l.segment.fill[1], Color::from_rgba8(120, 120, 128, 0.16));
+        assert_eq!(d.segment.fill[1], Color::from_rgba8(120, 120, 128, 0.24));
+        assert_eq!(l.pill.fill[2], Color { a: 0.94, ..Color::WHITE });
+        assert_eq!(d.pill.fill[2], Color { a: 0.20, ..Color::WHITE });
+        assert_eq!(l.pill.shadows[0], shadow(0.625, 1.5, black(0.14)));
+        // Turning, the lens's tone with it.
+        let half = PopupGlass::new(0.335, 0.3);
+        assert!(half.bubble.lens.is_some_and(|l| (l.tone - 0.3).abs() < 1e-6 && !l.sunken));
+        assert!(half.segment.lens.is_some_and(|l| (l.tone - 0.3).abs() < 1e-6 && l.sunken));
     }
 
     #[test]
