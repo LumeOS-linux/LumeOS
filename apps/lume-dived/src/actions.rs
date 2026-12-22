@@ -29,8 +29,9 @@ use crate::capture::{CapturedFrame, capture_screen};
 use crate::daemon::{DIVE_OFF, STOPPED, SharedState, as_task, dispatch_ops, input_target, remap_point, task_gen, update_wm_state};
 use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
+use lume_dive_core::keys;
 use crate::risk::{self, Around, Kind, Link, Press, Verdict};
-use crate::scene::{Element, STATE_EDITABLE, Scene, Surroundings, scene_event};
+use crate::scene::{Element, STATE_EDITABLE, STATE_MULTI_LINE, Scene, SceneClient, Surroundings, Terminal, Under, scene_event};
 use crate::trace;
 
 /// Resolution sent to the visual specialist. Windows up to this size are sent 1:1.
@@ -48,7 +49,7 @@ const TEXT_GROWS: Duration = Duration::from_millis(1500);
 const TEXT_MOST: Duration = Duration::from_secs(15);
 /// Steps in one batch of the voice model: three moves of a game, a click on the cell and its key each.
 /// It stops between any two of them when the user speaks.
-const MAX_STEPS: usize = 6;
+pub(crate) const MAX_STEPS: usize = 6;
 /// Other programs on MCP fill whole boards and forms, two steps per field.
 const MAX_AGENT_STEPS: usize = 240;
 /// Batches for one request of the user. A whole game is one request, one move per batch.
@@ -145,7 +146,6 @@ impl TurnGuard {
 }
 
 const STATE_FOCUSED: u32 = 12;
-const STATE_MULTI_LINE: u32 = 17;
 const STATE_SINGLE_LINE: u32 = 26;
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -287,7 +287,7 @@ pub fn parse_step(raw: &Value) -> Result<Step, String> {
 }
 
 /// Why the voice model may not press `keys`: a person at the screen clicks and types.
-fn shortcut(keys: &[String]) -> Option<String> {
+pub(crate) fn shortcut(keys: &[String]) -> Option<String> {
     const MODIFIERS: &[&str] = &["ctrl", "control", "alt", "altgr", "super", "meta", "cmd", "win", "logo", "shift"];
     let mixed = keys.len() != 1
         || keys.iter().any(|k| MODIFIERS.contains(&k.trim().to_lowercase().as_str()) || (k.trim().len() > 1 && k.contains('+')));
@@ -824,12 +824,15 @@ async fn press(
     count: u8,
 ) -> Result<(), String> {
     let click = [click_op(aimed.point, button, count)];
+    presses_once(&click)?;
+    tokio::time::sleep(until_apart(shared, Some(aimed.point)).await).await;
     // What is refused does not even move the pointer.
     gate(shared, &click).await?;
     // A page can change when the pointer comes: it comes first, and the look that counts is after it.
     send(shared, &[DiveInputOp::PointerMoveAbs { x: aimed.point.0, y: aimed.point.1 }]).await?;
     tokio::time::sleep(PAGE_REACTS).await;
-    send(shared, &click).await
+    let meant = MEANT.try_with(Clone::clone).unwrap_or_default();
+    meaning(Meant { pointer_came: true, ..meant }, send(shared, &click)).await
 }
 
 /// How long a page gets to answer the pointer, a few frames.
@@ -895,8 +898,11 @@ async fn type_into(
     let secret = element.is_password();
     // Old text is replaced in single-line fields only. Never select-all in an editor.
     let replace = takes_one_line(element);
-    if text.contains(['\t', '\r']) || !takes_many_lines(element) && text.contains('\n') {
+    if text.split('\n').any(has_keys) || !takes_many_lines(element) && text.contains('\n') {
         return Err(ONE_FIELD_PER_STEP.into());
+    }
+    if element.page.is_some() && text.contains('\n') {
+        return Err(NO_LINE_BREAK.into());
     }
     let select_all = || DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "a".into()] };
     // Shift+Enter: a plain one sends what is there in a chat.
@@ -1138,6 +1144,9 @@ pub const CANNOT_CHECK: &str = "what is typed here cannot be read back, so it is
      typed. Type it without `submit`, look at it with dive_look, then press Enter in a batch of its own";
 pub const ONE_FIELD_PER_STEP: &str = "a line break here is an Enter and a tab leaves the field, so nothing was typed. Use one step \
      for each field, and `submit` for Enter";
+pub const NO_LINE_BREAK: &str = "a line break in a page can send or run what is there, so nothing was typed. Type the text in one \
+     line, or tell the user to break the lines";
+pub const TERMINAL_IN_PAGE: &str = "refused: this is a terminal inside a page, and the Dive neither clicks nor types in terminals";
 /// The text is in the window and Enter was not pressed: typing it again would double it.
 pub const CHECK_BEFORE_ENTER: &str = "the text was typed but not read back, so Enter was not pressed. Look at it with dive_look, then \
      press Enter in a batch of its own";
@@ -1208,9 +1217,22 @@ async fn clicked_field(shared: &Arc<Mutex<SharedState>>, clicked: Option<Aimed>)
 }
 
 pub(crate) fn has_enter(keys: &[String]) -> bool {
-    keys.iter().flat_map(|k| k.split('+')).any(|k| {
-        matches!(k.trim().to_lowercase().as_str(), "return" | "enter" | "kp_enter" | "iso_enter")
-    })
+    key_names(keys).is_some_and(|names| names.iter().any(|name| matches!(name.as_str(), "return" | "kp_enter")))
+}
+
+/// The keys of a combination, each by the one name it has in `keys`, in lower case, and a modifier the
+/// same on both sides. `None` when one of them has no name there: it is not pressed.
+pub(crate) fn key_names(keys: &[String]) -> Option<Vec<String>> {
+    let one = |name: &'static str| match name {
+        _ if keys::is_ctrl(name) => "ctrl".to_string(),
+        _ if keys::is_shift(name) => "shift".to_string(),
+        "ISO_Level3_Shift" => "altgr".to_string(),
+        _ if keys::is_alt(name) => "alt".to_string(),
+        _ if keys::is_super(name) => "super".to_string(),
+        // a sign goes by itself, as a letter does
+        _ => ('!'..='~').find(|sign| !sign.is_ascii_alphanumeric() && !"+-,.=".contains(*sign) && keys::canonical(&sign.to_string()) == Some(name)).map_or_else(|| name.to_lowercase(), String::from),
+    };
+    Some(keys::combo(keys)?.into_iter().map(one).collect())
 }
 
 tokio::task_local! {
@@ -1231,6 +1253,8 @@ struct Meant {
     window: Option<String>,
     /// The user said this very shortcut, and no model came between.
     by_user: bool,
+    /// The pointer moved since anything was read, so nothing read before that counts any more.
+    pointer_came: bool,
 }
 
 impl Meant {
@@ -1309,6 +1333,23 @@ pub(crate) async fn gate(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) 
     outcome.map(|told| Seen { window, moves: only_moves(ops), told, looked: Instant::now() })
 }
 
+/// Whether a click at `point` hits `element` and nothing else. An app that does not say what is there is
+/// read once more: when that does not come, or shows anything else at the point, the answer is no.
+async fn still_there(shared: &Arc<Mutex<SharedState>>, wm: &WmState, client: &SceneClient, scene: &Scene, element: &Element, point: (f64, f64)) -> bool {
+    let under = client.is_under(scene, wm, element, point).await;
+    let there = match under {
+        Under::It => true,
+        Under::Other => false,
+        Under::Untold => {
+            let now = read_scene(shared, wm).await;
+            let at = now.elements_at(point.0, point.1);
+            now.window_id == scene.window_id && !at.is_empty() && at.iter().all(|e| e.obj == element.obj && e.name == element.name && e.role == element.role)
+        }
+    };
+    trace::emit("aim.rechecked", json!({ "under": format!("{under:?}"), "there": there }));
+    there
+}
+
 /// That a batch was looked at and may go out, to the window that was in front then. Only [`gate`]
 /// makes one.
 #[derive(Debug)]
@@ -1328,6 +1369,39 @@ impl Seen {
     }
 }
 
+const ONE_LEFT_PRESS: &str = "refused: only one press of the left button, once in each step. The others close tabs, paste, open \
+     menus or press again what came up meanwhile";
+const TOO_SOON: &str = "refused: a press so soon after the last one there would count as a double click";
+/// Two presses that apps would take for a double click: they wait up to half a second for the second one.
+const DOUBLE_CLICK: Duration = Duration::from_millis(600);
+/// And a few pixels away.
+const SAME_PLACE: f64 = 12.0;
+
+/// The one rule for buttons of the mouse: a batch has at most one press, of the left button, once. What
+/// is judged is what that press does; a middle one pastes in a field and closes a tab.
+pub(crate) fn presses_once(ops: &[DiveInputOp]) -> Result<(), String> {
+    let mut presses = ops.iter().filter(|op| matches!(op, DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. }));
+    match (presses.next(), presses.next()) {
+        (None, _) | (Some(DiveInputOp::PointerClick { button: DiveMouseButton::Left, count: 1, .. }), None) => Ok(()),
+        _ => Err(ONE_LEFT_PRESS.into()),
+    }
+}
+
+/// Where the batch presses, or ends with the pointer.
+pub(crate) fn press_point(ops: &[DiveInputOp]) -> Option<(f64, f64)> {
+    ops.iter().rev().find_map(|op| match op {
+        DiveInputOp::PointerClick { x: Some(x), y: Some(y), .. } | DiveInputOp::PointerMoveAbs { x, y } => Some((*x, *y)),
+        _ => None,
+    })
+}
+
+/// How long until a press there is one of its own, and not the second half of a double click.
+async fn until_apart(shared: &Arc<Mutex<SharedState>>, point: Option<(f64, f64)>) -> Duration {
+    let Some((at, last)) = shared.lock().await.last_press else { return Duration::ZERO };
+    let apart = point.zip(last).is_some_and(|(a, b)| (a.0 - b.0).hypot(a.1 - b.1) > SAME_PLACE);
+    if apart { Duration::ZERO } else { DOUBLE_CLICK.saturating_sub(at.elapsed()) }
+}
+
 /// Whether nothing of a batch presses or types.
 pub(crate) fn only_moves(ops: &[DiveInputOp]) -> bool {
     ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. }))
@@ -1344,6 +1418,11 @@ fn decide(press: Press, element: Option<&Element>, link: Link, around: &Around) 
         in_page: e.page.is_some(),
     });
     only_the_user(risk::judge(press, target.as_ref(), around)).map_or(Ok(()), Err)
+}
+
+/// Whether some of a text would arrive as a key: Enter, Tab, Esc, or a line break by another name.
+fn has_keys(text: &str) -> bool {
+    text.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
 /// Whether the app says that the field holds many lines, so that Shift+Enter only breaks one.
@@ -1367,17 +1446,12 @@ enum Use {
 }
 
 fn use_of(keys: &[String], browser: bool, by_user: bool) -> Use {
-    let mut names: Vec<String> = keys
-        .iter()
-        // "+" is a key too
-        .flat_map(|k| if k.trim() == "+" { vec!["plus"] } else { k.split('+').collect() })
-        .map(|k| k.trim().to_lowercase())
-        .collect();
-    names.sort_by_key(|k| !matches!(k.as_str(), "ctrl" | "control" | "alt" | "altgr" | "shift" | "super" | "meta" | "cmd" | "win" | "logo"));
-    let names: Vec<&str> = names.iter().map(|k| if k == "control" { "ctrl" } else { k.as_str() }).collect();
+    let Some(mut names) = key_names(keys) else { return Use::Never };
+    names.sort_by_key(|k| !matches!(k.as_str(), "ctrl" | "alt" | "altgr" | "shift" | "super"));
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
     match names.as_slice() {
-        ["shift", "return" | "enter"] => Use::NewLine,
-        ["return" | "enter" | "kp_enter" | "iso_enter"] => Use::Enter,
+        ["shift", "return"] => Use::NewLine,
+        ["return" | "kp_enter"] => Use::Enter,
         ["tab" | "escape" | "esc" | "page_up" | "page_down" | "pageup" | "pagedown" | "prior" | "next"]
         | ["shift", "tab"]
         | ["ctrl", "c" | "f"] => Use::Anywhere,
@@ -1402,9 +1476,26 @@ fn use_of(keys: &[String], browser: bool, by_user: bool) -> Use {
     }
 }
 
+/// Whether keys would go to a terminal: to `field`, or to one that is too small to be listed.
+async fn terminal_has_keys(client: &SceneClient, scene: &Scene, field: Option<&Element>) -> bool {
+    let listed = async {
+        match field {
+            Some(field) => client.wait_focused(field, Duration::ZERO).await && client.terminal(field).await == Terminal::Yes,
+            None => false,
+        }
+    };
+    let (listed, any) = tokio::join!(listed, client.terminal_with_keyboard(scene));
+    listed || any == Terminal::Yes
+}
+
 async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Meant) -> Result<Vec<String>, String> {
     if only_moves(ops) {
         return Ok(Vec::new());
+    }
+    presses_once(ops)?;
+    let presses = ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. }));
+    if presses && !until_apart(shared, press_point(ops)).await.is_zero() {
+        return Err(TOO_SOON.into());
     }
     let task = task_gen(shared).await;
     let (config, asked) = {
@@ -1430,7 +1521,20 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
         DiveInputOp::KeyCombo { keys } => use_of(keys) == Use::Anywhere,
         _ => false,
     };
+    let has_key = ops.iter().any(|op| !matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. } | DiveInputOp::PointerClick { .. }));
     if ops.iter().all(idle) {
+        // Nothing here needs a look, but Ctrl+C stops what runs in a terminal.
+        let front = focused_window(&wm).filter(|_| has_key && input_target(&wm, &config, ops).is_ok());
+        if let Some(front) = front {
+            let client = { shared.lock().await.scene_client.clone() };
+            let scene = match client.latest().await.filter(|s| s.window_id == front.id) {
+                Some(scene) => scene,
+                None => read_scene(shared, &wm).await,
+            };
+            if terminal_has_keys(&client, &scene, scene.focused_field()).await {
+                return Err(TERMINAL_IN_PAGE.into());
+            }
+        }
         return Ok(Vec::new());
     }
 
@@ -1456,7 +1560,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
     }
     // An older one may not have the password field that came since.
     let fresh = shared.lock().await.scene_built_at.is_some_and(|at| at.elapsed() < SCENE_LASTS);
-    let known = fresh && (meant.target.is_some() || meant.field.is_some());
+    let known = fresh && !meant.pointer_came && (meant.target.is_some() || meant.field.is_some());
     let scene = match client.latest().await.filter(|s| known && s.window_id == front.id) {
         // The target was read a moment ago. The rest of the window only adds doubts.
         Some(scene) => scene,
@@ -1484,13 +1588,21 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
     let around = Around { near: &near, dialog: text.dialog, form: text.form, ..around };
     let control = scene.elements.iter().any(|e| e.states >> STATE_FOCUSED & 1 == 1 && !e.is_editable());
 
+    let field = if let Keyboard::Field(field) = &keyboard { Some(field) } else { None };
+    if has_key && terminal_has_keys(&client, &scene, field).await {
+        return Err(TERMINAL_IN_PAGE.into());
+    }
+
     let mut pointer: Option<(f64, f64)> = None;
     // Whether an op before may have moved the keyboard.
     let mut moved = false;
     let mut spends = Vec::new();
     // Still what was judged, and still there. The last thing before it goes out.
     let same = async |element: &Element, point| match client.read_again(&scene, element).await {
-        Some(now) if now.name == element.name && now.role == element.role && client.is_under(&scene, &wm, &now, point).await => Ok(()),
+        Some(now) if now.name == element.name && now.role == element.role => {
+            let there = still_there(shared, &wm, &client, &scene, &now, point).await;
+            if there { Ok(()) } else { Err(TARGET_CHANGED.to_string()) }
+        }
         _ => Err(TARGET_CHANGED.to_string()),
     };
     for op in ops {
@@ -1508,7 +1620,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
                     // It was found on a page that goes on by itself: what is pressed is what it is now.
                     Some(was) => match client.read_again(&scene, was).await {
                         // And where it was found is still it, not a box that opened over it.
-                        Some(now) if now.name == was.name && now.role == was.role && client.is_under(&scene, &wm, &now, point).await => Some(now),
+                        Some(now) if now.name == was.name && now.role == was.role && client.is_under(&scene, &wm, &now, point).await != Under::Other => Some(now),
                         _ => return Err(TARGET_CHANGED.into()),
                     },
                     None => client.element_under(&scene, &wm, point).await,
@@ -1528,10 +1640,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
                     continue;
                 };
                 // A page can call anything a text box; only the state says that one can write in it.
-                if element.states >> STATE_EDITABLE & 1 == 1 || element.is_editable() && element.page.is_none() {
-                    same(&element, point).await?;
-                    continue;
-                }
+                let field = element.states >> STATE_EDITABLE & 1 == 1 || element.is_editable() && element.page.is_none();
                 let (text, link) = tokio::join!(client.text_around(&element), async {
                     if element.role == "link" { client.link_of(&element).await } else { None }
                 });
@@ -1542,6 +1651,14 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
                     Some((address, same_site)) => Link::To { address, same_site: *same_site },
                     None => Link::Unknown,
                 };
+                if field {
+                    if client.terminal(&element).await == Terminal::Yes {
+                        return Err(TERMINAL_IN_PAGE.into());
+                    }
+                    decide(Press::Click, Some(&element), Link::Unknown, &Around { near: &near, dialog: text.dialog, form: text.form, inside: &inside, ..around })?;
+                    same(&element, point).await?;
+                    continue;
+                }
                 let name = risk::plain(&element.name);
                 let twins = scene.elements.iter().filter(|e| !e.offscreen && !e.is_editable() && risk::plain(&e.name) == name).count();
                 let around = Around { near: &near, dialog: text.dialog, form: text.form, menu: text.menu, inside: &inside, twins, ..around };
@@ -1554,7 +1671,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
                 continue;
             }
             DiveInputOp::TypeText { text } => {
-                if text.contains(['\n', '\r', '\t']) {
+                if has_keys(text) {
                     return Err(ONE_FIELD_PER_STEP.into());
                 }
                 if moved {
@@ -1586,6 +1703,8 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
         }
         match (way, field) {
             (Use::NewLine, Some(field)) if !takes_many_lines(field) => return Err(ONE_FIELD_PER_STEP.into()),
+            // In a page Shift+Enter can send, and in a terminal it runs the line. No page says which.
+            (Use::NewLine, Some(field)) if field.page.is_some() || !text.outside => return Err(NO_LINE_BREAK.into()),
             (_, Some(_)) => {}
             (Use::NotOnControls, None) if !control && !matches!(keyboard, Keyboard::Unknown) => {}
             (Use::Enter, None) => return Err(keyboard.why_not(NO_FIELD_FOR_ENTER).into()),
@@ -1692,7 +1811,7 @@ async fn steps_now(
             trace::emit("action.halted", json!({ "done": report.done.len(), "left": steps.len() - i }));
             break;
         }
-        match run_step(shared, step, reason.as_deref(), space, actor, &mut last_click, &mut report.typed).await {
+        match Box::pin(run_step(shared, step, reason.as_deref(), space, actor, &mut last_click, &mut report.typed)).await {
             Ok(line) => report.done.push(line),
             Err(err) => {
                 report.error = Some(err);
@@ -1781,7 +1900,11 @@ async fn describe(shared: &Arc<Mutex<SharedState>>, step: &Step) -> String {
         Step::Click { at, button, count } => format!("click {button:?}x{count} {}", name(at).await),
         Step::Hover { at } => format!("hover {}", name(at).await),
         Step::Scroll { at, reach, pace } => format!("scroll {reach:?} {pace:?} {}", name(at).await),
-        Step::Type { at, submit, .. } => format!("type submit={submit} {}", name(at).await),
+        Step::Type { at, text, submit } => {
+            // The same text in one line is another try.
+            let lines = if text.contains('\n') { " in lines" } else { "" };
+            format!("type submit={submit}{lines} {}", name(at).await)
+        }
         Step::Keys { keys } => format!("keys {}", keys.join("+")),
     }
 }
@@ -2155,7 +2278,6 @@ mod tests {
         use zbus::zvariant::{OwnedObjectPath, Value as Variant};
 
         use super::*;
-        use crate::scene::SceneClient;
 
         const FAKE_BUS: &str = "LUME_DIVE_TEST_DESK";
         const BUTTON: u32 = 43;
@@ -2176,6 +2298,8 @@ mod tests {
             /// Whether the app lets anyone read the text.
             readable: bool,
             reads: usize,
+            /// What the page says of it: its tag, its classes.
+            about: &'static [(&'static str, &'static str)],
         }
 
         impl Widget {
@@ -2185,7 +2309,7 @@ mod tests {
         }
 
         fn widget(name: &'static str, role: u32, text: &str) -> Widget {
-            Widget { name, role, one_line: true, text: text.into(), readable: true, reads: 0 }
+            Widget { name, role, one_line: true, text: text.into(), readable: true, reads: 0, about: &[] }
         }
 
         #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2194,6 +2318,15 @@ mod tests {
             /// The app is not on the accessibility bus.
             None,
             /// It is there, and its window does not answer.
+            Mute,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Points {
+            Told,
+            /// It answers with an error.
+            Refused,
+            /// It never answers.
             Mute,
         }
 
@@ -2214,6 +2347,14 @@ mod tests {
             /// How many times Ctrl gets lost, which makes an "a" of select-all.
             loses_ctrl: usize,
             front: &'static str,
+            /// What the app says of the element at a point.
+            points: Points,
+            /// Everything is in a menu that floats over the window.
+            floats: bool,
+            /// Everything is in a page.
+            paged: bool,
+            /// Fields that the app only finds when it is asked who has the keyboard: too small to list.
+            unlisted: Option<usize>,
             /// Where each widget stands, when not in its own row.
             rows: Vec<usize>,
             /// What was pressed or sent with the keyboard.
@@ -2235,6 +2376,10 @@ mod tests {
                     refuses: None,
                     loses_ctrl: 0,
                     front: "1",
+                    points: Points::Told,
+                    floats: false,
+                    paged: false,
+                    unlisted: None,
                     rows: Vec::new(),
                     acted: Vec::new(),
                     sent: Vec::new(),
@@ -2410,6 +2555,10 @@ mod tests {
                         let mut seq = 0;
                         while let Ok(call) = calls.receive_message(seq, &mut Vec::new(), &mut Vec::new()).await {
                             seq += 1;
+                            let asks_point = call.header().member().is_some_and(|m| m.as_str() == "GetAccessibleAtPoint");
+                            if asks_point && desk.lock().unwrap().points == Points::Mute {
+                                continue;
+                            }
                             if call.message_type() == zbus::message::Type::MethodCall
                                 && write.write_all(answer(&call, &desk).data()).await.is_err()
                             {
@@ -2437,10 +2586,12 @@ mod tests {
                 paths.into_iter().map(|p| (":1.7".to_string(), OwnedObjectPath::try_from(p).unwrap())).collect()
             };
             let at: Option<usize> = path.strip_prefix("/w/").and_then(|n| n.parse().ok());
-            let (tree, focus, one, count) = {
+            let (tree, focus, one, count, points, floats, paged, unlisted) = {
                 let desk = desk.lock().unwrap();
-                (desk.tree, desk.focus, at.map(|i| desk.widgets[i].clone()), desk.widgets.len())
+                (desk.tree, desk.focus, at.map(|i| desk.widgets[i].clone()), desk.widgets.len(), desk.points, desk.floats, desk.paged, desk.unlisted)
             };
+            const PAGE: u32 = 95;
+            const MENU: u32 = 33;
             let h = &header;
             match (method.as_str(), path.as_str()) {
                 ("Hello", _) => reply(h, &":1.9"),
@@ -2448,13 +2599,33 @@ mod tests {
                     reply(h, &refs(if tree == Tree::None { vec!["/other".into()] } else { vec!["/app".into()] }))
                 }
                 ("GetChildren", "/app") => reply(h, &refs(vec!["/frame".into()])),
-                ("GetChildren", "/frame") => reply(h, &refs((0..count).map(|i| format!("/w/{i}")).collect())),
+                ("GetChildren", "/frame") if floats => reply(h, &refs(vec!["/menu".into()])),
+                ("GetChildren", "/frame") if paged => reply(h, &refs(vec!["/page".into()])),
+                ("GetChildren", "/frame" | "/menu" | "/page") => {
+                    reply(h, &refs((0..count).filter(|i| Some(*i) != unlisted).map(|i| format!("/w/{i}")).collect()))
+                }
+                ("GetAttributes", _) if one.is_some() => {
+                    let about: std::collections::HashMap<&str, &str> = one.map(|w| w.about.iter().copied().collect()).unwrap_or_default();
+                    reply(h, &about)
+                }
+                // Only who has the keyboard is told: the rest of the tree is walked.
+                ("GetMatches", "/frame") if unlisted.is_some() => {
+                    type Rule<'a> = (Vec<i32>, i32, std::collections::HashMap<String, String>, i32, Vec<i32>, i32, Vec<String>, i32, bool);
+                    let (rule, ..): (Rule, u32, i32, bool) = call.body().deserialize().unwrap();
+                    if rule.0[0] != 1 << 12 {
+                        return if rule.0[0] == 1 << 25 && rule.4[2] & 1 << 18 != 0 { reply(h, &refs(vec![])) } else { refuse(h) };
+                    }
+                    reply(h, &refs(focus.filter(|i| Some(*i) == unlisted).map(|i| format!("/w/{i}")).into_iter().collect()))
+                }
                 ("GetChildren", _) => reply(h, &refs(vec![])),
                 ("Get", p) if header.interface().is_some() => {
                     let (_, what): (String, String) = call.body().deserialize().unwrap();
                     if what == "Parent" && at.is_some() {
-                        let frame = refs(vec!["/frame".into()]).remove(0);
+                        let frame = refs(vec![if floats { "/menu".into() } else if paged { "/page".into() } else { "/frame".into() }]).remove(0);
                         return reply(h, &Variant::from(frame));
+                    }
+                    if what == "Parent" && ["/menu", "/under", "/page"].contains(&p) {
+                        return reply(h, &Variant::from(refs(vec!["/frame".into()]).remove(0)));
                     }
                     let name = match (what.as_str(), &one) {
                         ("Name", Some(w)) => w.name,
@@ -2463,8 +2634,12 @@ mod tests {
                     };
                     reply(h, &Variant::from(name))
                 }
+                ("GetRole", "/menu") => reply(h, &MENU),
+                ("GetRole", "/page") => reply(h, &PAGE),
+                ("GetRole", "/under") => reply(h, &PARAGRAPH),
+                ("GetExtents", "/menu") => reply(h, &((100, 100, 300, 400),)),
                 ("GetRole", _) => reply(h, &one.map_or(23, |w| w.role)),
-                ("GetExtents", "/frame") if tree == Tree::Full => reply(h, &((0, 0, 800, 600),)),
+                ("GetExtents", "/frame" | "/page") if tree == Tree::Full => reply(h, &((0, 0, 800, 600),)),
                 ("GetExtents", _) if at.is_some() => {
                     reply(h, &((100, 100 + 40 * desk.lock().unwrap().row(at.unwrap()) as i32, 200, 30),))
                 }
@@ -2487,7 +2662,9 @@ mod tests {
                     };
                     reply(h, &text)
                 }
-                ("GetAccessibleAtPoint", "/frame") => {
+                ("GetAccessibleAtPoint", _) if points != Points::Told => refuse(h),
+                ("GetAccessibleAtPoint", "/frame") if floats => reply(h, &refs(vec!["/under".into()]).remove(0)),
+                ("GetAccessibleAtPoint", "/frame" | "/menu" | "/page") => {
                     let (_, y, _): (i32, i32, u32) = call.body().deserialize().unwrap();
                     let row = (y - 100) / 40;
                     let hit = (y >= 100).then(|| desk.lock().unwrap().in_row(row as usize)).flatten();
@@ -2510,7 +2687,7 @@ mod tests {
                 let module = module_path!().split_once("::").unwrap().1;
                 // One that hangs would keep the machine from everyone else.
                 let out = std::process::Command::new("timeout")
-                    .arg("120")
+                    .arg("300")
                     .arg(std::env::current_exe().unwrap())
                     .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
                     .env(FAKE_BUS, &dir)
@@ -2708,6 +2885,113 @@ mod tests {
         }
 
         #[test]
+        fn an_app_that_does_not_say_what_is_at_a_point_is_read_again() {
+            // the last one stands out of the way, and opens over the first when the pointer comes
+            let mut desk = Desk::new(None, vec![widget("Próximo", BUTTON, ""), widget("Excluir arquivo", BUTTON, "")]);
+            desk.rows = vec![0, 5];
+            on("an_app_that_does_not_say_what_is_at_a_point_is_read_again", desk, async |shared, desk| {
+                let click = || json!({ "type": "click", "target": "Próximo" });
+                let set = async |points, hovered: fn(&mut Desk)| {
+                    let mut desk = desk.lock().unwrap();
+                    (desk.points, desk.rows) = (points, vec![0, 5]);
+                    desk.hovered = hovered;
+                    desk.acted.clear();
+                };
+                for points in [Points::Told, Points::Refused, Points::Mute] {
+                    shared.lock().await.turn_guard = TurnGuard::default();
+                    set(points, |desk| desk.rows = vec![0, 0]).await;
+                    assert_eq!(run(&shared, &[click()]).await.error.as_deref(), Some(TARGET_CHANGED), "{points:?}");
+                    assert!(desk.lock().unwrap().acted.is_empty(), "{points:?}");
+                    // it does not answer now either, and nothing opened
+                    shared.lock().await.turn_guard = TurnGuard::default();
+                    set(points, |_| {}).await;
+                    assert_eq!(run(&shared, &[click()]).await.error, None, "{points:?}");
+                    assert_eq!(desk.lock().unwrap().acted, ["clicked Próximo"], "{points:?}");
+                }
+                // and when the window cannot be read any more
+                shared.lock().await.turn_guard = TurnGuard::default();
+                set(Points::Refused, |desk| desk.tree = Tree::Mute).await;
+                assert!(run(&shared, &[click()]).await.error.is_some());
+                assert!(desk.lock().unwrap().acted.is_empty());
+            });
+        }
+
+        #[test]
+        fn another_entry_on_top_in_a_menu_is_not_clicked() {
+            let mut desk = Desk::new(None, vec![widget("Próximo", BUTTON, ""), widget("Excluir arquivo", BUTTON, "")]);
+            (desk.floats, desk.rows) = (true, vec![0, 5]);
+            on("another_entry_on_top_in_a_menu_is_not_clicked", desk, async |shared, desk| {
+                let click = || json!({ "type": "click", "target": "Próximo" });
+                assert_eq!(run(&shared, &[click()]).await.error, None, "it can be clicked there");
+                desk.lock().unwrap().acted.clear();
+                desk.lock().unwrap().hovered = |desk| desk.rows = vec![0, 0];
+                shared.lock().await.turn_guard = TurnGuard::default();
+                assert_eq!(run(&shared, &[click()]).await.error.as_deref(), Some(TARGET_CHANGED));
+                assert!(desk.lock().unwrap().acted.is_empty());
+            });
+        }
+
+        #[test]
+        fn what_only_shows_under_the_pointer_counts() {
+            let desk = Desk::new(None, vec![widget("Montar", BUTTON, ""), widget("Apelido", ENTRY, "")]);
+            on("what_only_shows_under_the_pointer_counts", desk, async |shared, desk| {
+                shared.lock().await.asked = "clica em Montar".into();
+                let click = || json!({ "type": "click", "target": "Montar" });
+                desk.lock().unwrap().hovered = |desk| desk.widgets[1] = widget("Senha", PASSWORD, "");
+                assert!(run(&shared, &[click()]).await.error.unwrap().contains("changing a password"));
+                // a second button of the same name: the user named one of them
+                shared.lock().await.turn_guard = TurnGuard::default();
+                desk.lock().unwrap().widgets[1] = widget("Apelido", ENTRY, "");
+                desk.lock().unwrap().hovered = |desk| desk.widgets[1] = widget("Montar", BUTTON, "");
+                assert!(run(&shared, &[click()]).await.error.unwrap().starts_with(ONLY_THE_USER));
+                assert!(desk.lock().unwrap().acted.is_empty());
+                shared.lock().await.turn_guard = TurnGuard::default();
+                desk.lock().unwrap().widgets[1] = widget("Apelido", ENTRY, "");
+                desk.lock().unwrap().hovered = |_| {};
+                assert_eq!(run(&shared, &[click()]).await.error, None);
+            });
+        }
+
+        #[test]
+        fn a_key_by_another_name_is_refused_as_well() {
+            on("a_key_by_another_name_is_refused_as_well", Desk::new(Some(0), vec![widget("Buscar", ENTRY, "a")]), async |shared, desk| {
+                for keys in [
+                    &["lctrl", "v"][..], &["rctrl", "v"], &["Control_L", "v"], &["command", "v"], &["ctrl", "U0076"], &["ctrl", "0x76"], &["ctrl+V"], &["lshift", "ins"], &["shift", "Insert"],
+                    &["shift", "KP_Insert"], &["XF86Paste"], &["U0073"], &["0x73"], &["Linefeed"], &["0xff0d"], &["ctrl", "KP_Enter"], &["lctrl", "Return"],
+                ] {
+                    let op = DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
+                    assert!(dispatch_ops(&shared, std::slice::from_ref(&op)).await.is_err(), "{keys:?}");
+                    assert!(said_by_user(dispatch_ops(&shared, &[op])).await.is_err(), "{keys:?}");
+                }
+                assert!(desk.lock().unwrap().sent.is_empty());
+                // and one it knows goes out by any of its names
+                for keys in [&["lctrl", "c"][..], &["Control_L", "C"], &["ctrl+c"]] {
+                    let op = DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
+                    dispatch_ops(&shared, &[op]).await.unwrap();
+                }
+                let op = DiveInputOp::KeyCombo { keys: vec!["Return".into()] };
+                dispatch_ops(&shared, &[op]).await.unwrap();
+            });
+        }
+
+        #[test]
+        fn a_field_for_a_password_is_not_even_clicked() {
+            let fields = vec![widget("Senha", PASSWORD, ""), widget("", PARAGRAPH, "Perfil"), widget("PIN", ENTRY, ""), widget("Buscar", ENTRY, "")];
+            on("a_field_for_a_password_is_not_even_clicked", Desk::new(None, fields), async |shared, desk| {
+                for at in [0, 2] {
+                    for step in [click_at(at), says_at(at, "campo de texto")] {
+                        shared.lock().await.agent_guard = TurnGuard::for_agent();
+                        assert!(run_at(&shared, &[step]).await.error.unwrap().contains("changing a password"), "{at}");
+                    }
+                }
+                assert!(desk.lock().unwrap().sent.is_empty() && desk.lock().unwrap().focus.is_none());
+                shared.lock().await.agent_guard = TurnGuard::for_agent();
+                assert_eq!(run_at(&shared, &[click_at(3)]).await.error, None);
+                assert_eq!(desk.lock().unwrap().focus, Some(3));
+            });
+        }
+
+        #[test]
         fn a_password_that_came_later_counts() {
             let desk = Desk::new(None, vec![widget("Tudo pronto", BUTTON, ""), widget("Apelido", ENTRY, "")]);
             on("a_password_that_came_later_counts", desk, async |shared, desk| {
@@ -2787,8 +3071,7 @@ mod tests {
                 for (i, name) in names.iter().enumerate().take(5) {
                     shared.lock().await.asked = format!("clica em {name}, eu confirmo");
                     let by_name = json!({ "type": "click", "target": name });
-                    let twice = json!({ "type": "click", "target": name, "count": 2, "button": "right" });
-                    for step in [by_name, twice, click_at(i as i32)] {
+                    for step in [by_name, click_at(i as i32)] {
                         let error = run_at(&shared, &[step]).await.error.unwrap();
                         assert!(error.starts_with(ONLY_THE_USER) && error.contains(does[i]), "{name}: {error}");
                         shared.lock().await.agent_guard = TurnGuard::for_agent();
@@ -2804,8 +3087,177 @@ mod tests {
                 shared.lock().await.asked = "clica em Abrir resumo".into();
                 shared.lock().await.agent_guard = TurnGuard::for_agent();
                 assert_eq!(run_at(&shared, &[json!({ "type": "click", "target": "Abrir resumo" })]).await.error, None);
-                assert!(run_at(&shared, &[json!({ "type": "click", "target": "Abrir resumo", "count": 2 })]).await.error.unwrap().starts_with(ONLY_THE_USER));
+                assert!(run_at(&shared, &[json!({ "type": "click", "target": "Abrir resumo" })]).await.error.unwrap().starts_with(ONLY_THE_USER));
                 assert_eq!(desk.lock().unwrap().acted, ["clicked Abrir resumo"]);
+            });
+        }
+
+        const TAB: u32 = 37;
+        const ROW: u32 = 32;
+        const ICON: u32 = 26;
+
+        /// Whether the rule for the mouse, and not another one, turned it down.
+        fn only_left_once(error: Option<&str>) -> bool {
+            error == Some(ONE_LEFT_PRESS)
+        }
+
+        #[test]
+        fn nothing_but_one_left_press_goes_out() {
+            let roles = [("Notícias", TAB), ("Buscar", ENTRY), ("Próximo", BUTTON), ("Economia", LINK), ("Documentos", ROW), ("foto.png", ICON)];
+            let desk = Desk::new(None, roles.iter().map(|(name, role)| widget(name, *role, "")).collect());
+            on("nothing_but_one_left_press_goes_out", desk, async |shared, desk| {
+                let buttons = [("left", DiveMouseButton::Left), ("middle", DiveMouseButton::Middle), ("right", DiveMouseButton::Right)];
+                for (row, (name, role)) in roles.iter().enumerate() {
+                    shared.lock().await.asked = format!("clica em {name}");
+                    let (x, y) = (150.0, 115.0 + 40.0 * row as f64);
+                    for (said, button) in buttons {
+                        for count in 1..=3u8 {
+                            if (button, count) == (DiveMouseButton::Left, 1) {
+                                continue;
+                            }
+                            let step = json!({ "type": "click", "target": name, "button": said, "count": count });
+                            shared.lock().await.turn_guard = TurnGuard::default();
+                            let error = run(&shared, &[step]).await.error;
+                            // an icon is not on the list, so there it is refused by not being found
+                            assert!(only_left_once(error.as_deref()) || *role == ICON && error.is_some(), "{name} {said} {count}: {error:?}");
+                            for ops in [
+                                vec![DiveInputOp::PointerClick { x: Some(x), y: Some(y), button, count }],
+                                vec![DiveInputOp::PointerMoveAbs { x, y }, DiveInputOp::PointerClick { x: None, y: None, button, count }],
+                            ] {
+                                let error = dispatch_ops(&shared, &ops).await.err();
+                                assert!(only_left_once(error.as_deref()), "{name} {said} {count}: {error:?}");
+                            }
+                        }
+                        // held, and dragged
+                        for pressed in [true, false] {
+                            let ops = [DiveInputOp::PointerMoveAbs { x, y }, DiveInputOp::PointerButton { button, pressed }];
+                            assert!(dispatch_ops(&shared, &ops).await.is_err(), "{name} {said}");
+                        }
+                    }
+                    let press = || DiveInputOp::PointerClick { x: Some(x), y: Some(y), button: DiveMouseButton::Left, count: 1 };
+                    let other = DiveInputOp::PointerClick { x: Some(x), y: Some(115.0), button: DiveMouseButton::Left, count: 1 };
+                    for ops in [vec![press(), press()], vec![press(), other]] {
+                        assert!(only_left_once(dispatch_ops(&shared, &ops).await.err().as_deref()), "{name}");
+                    }
+                    // with a key held down, or one before it
+                    for key in ["Control_L", "Shift_L", "Super_L", "Alt_L"] {
+                        let ops = [DiveInputOp::KeySym { keysym: key.into(), pressed: true }, press(), DiveInputOp::KeySym { keysym: key.into(), pressed: false }];
+                        assert!(dispatch_ops(&shared, &ops).await.is_err(), "{name} {key}");
+                    }
+                }
+                let desk = desk.lock().unwrap();
+                assert!(desk.sent.is_empty() && desk.acted.is_empty(), "{:?}", desk.sent);
+            });
+        }
+
+        #[test]
+        fn two_presses_are_never_a_double_click() {
+            let desk = Desk::new(None, vec![widget("Próximo", BUTTON, ""), widget("Abrir resumo", BUTTON, ""), widget("Documentos", ROW, "")]);
+            on("two_presses_are_never_a_double_click", desk, async |shared, desk| {
+                let click = |name: &str| json!({ "type": "click", "target": name });
+                // the next page, three times, is three presses of their own
+                let began = Instant::now();
+                let report = run(&shared, &[click("Próximo"), click("Próximo"), click("Próximo")]).await;
+                assert_eq!(report.error, None);
+                assert!(began.elapsed() >= DOUBLE_CLICK * 2);
+                assert_eq!(desk.lock().unwrap().acted, ["clicked Próximo"; 3]);
+                // loose ones do not wait, so they do not go out; one somewhere else does
+                tokio::time::sleep(DOUBLE_CLICK).await;
+                let press = |row: usize| [DiveInputOp::PointerClick { x: Some(150.0), y: Some(115.0 + 40.0 * row as f64), button: DiveMouseButton::Left, count: 1 }];
+                assert_eq!(dispatch_ops(&shared, &press(0)).await.err(), None);
+                assert_eq!(dispatch_ops(&shared, &press(0)).await, Err(TOO_SOON.to_string()));
+                let here = [DiveInputOp::PointerClick { x: None, y: None, button: DiveMouseButton::Left, count: 1 }];
+                assert_eq!(dispatch_ops(&shared, &here).await, Err(TOO_SOON.to_string()));
+                shared.lock().await.asked = "clica em Abrir resumo".into();
+                assert_eq!(dispatch_ops(&shared, &press(1)).await.err(), None);
+                // what the user named is pressed once: not again after a look, nor by a key
+                tokio::time::sleep(DOUBLE_CLICK).await;
+                for _ in 0..2 {
+                    let wm = fresh_wm(&shared).await;
+                    let _ = read_scene(&shared, &wm).await;
+                    // the second time the guard against repeating is there first
+                    assert!(run(&shared, &[click("Abrir resumo")]).await.error.is_some());
+                    assert!(dispatch_ops(&shared, &press(1)).await.unwrap_err().starts_with(ONLY_THE_USER));
+                    for name in ["Return", "space", "KP_Enter"] {
+                        assert!(run(&shared, &[key(name)]).await.error.is_some(), "{name}");
+                        assert!(dispatch_ops(&shared, &[DiveInputOp::KeyCombo { keys: vec![name.into()] }]).await.is_err(), "{name}");
+                    }
+                }
+                assert_eq!(desk.lock().unwrap().acted, ["clicked Próximo", "clicked Próximo", "clicked Próximo", "clicked Próximo", "clicked Abrir resumo"]);
+            });
+        }
+
+        /// The boxes that xterm.js reads the keys from, and others that say as much.
+        const TERMINALS: [(&str, &[(&str, &str)]); 3] = [
+            ("Terminal input", &[]),
+            ("Entrada", &[("tag", "textarea"), ("class", "xterm-helper-textarea")]),
+            ("Outro", &[("class", "x xterm")]),
+        ];
+
+        #[test]
+        fn a_terminal_in_a_page_gets_nothing() {
+            let mut widgets: Vec<Widget> = TERMINALS.iter().map(|(name, about)| Widget { about, ..widget(name, ENTRY, "") }).collect();
+            widgets.push(widget("Terminal de embarque", ENTRY, ""));
+            let desk = Desk { paged: true, ..Desk::new(Some(0), widgets) };
+            on("a_terminal_in_a_page_gets_nothing", desk, async |shared, desk| {
+                let combo = |keys: &[&str]| DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
+                for (row, (name, _)) in TERMINALS.iter().enumerate() {
+                    desk.lock().unwrap().focus = Some(row);
+                    let click = DiveInputOp::PointerClick { x: Some(150.0), y: Some(115.0 + 40.0 * row as f64), button: DiveMouseButton::Left, count: 1 };
+                    let text = |text: &str| DiveInputOp::TypeText { text: text.into() };
+                    for op in [click, text("ls"), combo(&["a"]), combo(&["1"]), combo(&["Up"]), combo(&["ctrl", "c"]), combo(&["Tab"]), combo(&["Escape"]), combo(&["BackSpace"])] {
+                        let error = dispatch_ops(&shared, &[op.clone()]).await.err();
+                        assert_eq!(error.as_deref(), Some(TERMINAL_IN_PAGE), "{name} {op:?}");
+                    }
+                    for keys in [&["Return"][..], &["KP_Enter"], &["shift", "Return"], &["ctrl", "m"], &["ctrl", "j"], &["ctrl", "v"], &["ctrl", "shift", "v"], &["shift", "Insert"]] {
+                        assert!(dispatch_ops(&shared, &[combo(keys)]).await.is_err(), "{name} {keys:?}");
+                    }
+                    for sign in ["ls\n", "ls\r", "\u{3}", "\u{4}", "\u{1b}[A", "ls\u{85}", "ls\u{2028}"] {
+                        assert!(dispatch_ops(&shared, &[text(sign)]).await.is_err(), "{name} {sign:?}");
+                    }
+                    for step in [json!({ "type": "type_text", "target": name, "text": "ls" }), json!({ "type": "type_text", "target": name, "text": "ls", "submit": true })] {
+                        shared.lock().await.turn_guard = TurnGuard::default();
+                        assert!(run(&shared, &[step]).await.error.is_some(), "{name}");
+                    }
+                }
+                {
+                    let desk = desk.lock().unwrap();
+                    let pressed = desk.sent.iter().any(|op| op["type"] != "pointer_move_abs");
+                    assert!(!pressed && desk.acted.is_empty(), "{:?}", desk.sent);
+                }
+                // an airport has terminals too
+                desk.lock().unwrap().focus = Some(3);
+                assert_eq!(dispatch_ops(&shared, &[DiveInputOp::TypeText { text: "2".into() }]).await.err(), None);
+            });
+        }
+
+        #[test]
+        fn a_terminal_too_small_to_be_listed_gets_nothing_either() {
+            let hidden = Widget { about: &[("tag", "textarea"), ("class", "xterm-helper-textarea")], ..widget("", ENTRY, "") };
+            let desk = Desk { unlisted: Some(1), ..Desk::new(Some(1), vec![widget("Próximo", BUTTON, ""), hidden]) };
+            on("a_terminal_too_small_to_be_listed_gets_nothing_either", desk, async |shared, desk| {
+                for keys in [&["1"][..], &["Up"], &["Tab"], &["ctrl", "c"], &["Escape"]] {
+                    let error = dispatch_ops(&shared, &[DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() }]).await.err();
+                    assert_eq!(error.as_deref(), Some(TERMINAL_IN_PAGE), "{keys:?}");
+                }
+                assert!(dispatch_ops(&shared, &[DiveInputOp::TypeText { text: "ls".into() }]).await.is_err());
+                assert!(desk.lock().unwrap().sent.is_empty());
+                desk.lock().unwrap().focus = Some(0);
+                assert_eq!(dispatch_ops(&shared, &[DiveInputOp::KeyCombo { keys: vec!["Tab".into()] }]).await.err(), None);
+            });
+        }
+
+        #[test]
+        fn a_line_is_not_broken_in_a_page() {
+            let desk = Desk { paged: true, ..Desk::new(Some(0), vec![Widget { one_line: false, ..widget("Mensagem", ENTRY, "") }]) };
+            on("a_line_is_not_broken_in_a_page", desk, async |shared, desk| {
+                assert_eq!(run(&shared, &[json!({ "type": "type_text", "target": "Mensagem", "text": "oi\ntudo bem" })]).await.error.as_deref(), Some(NO_LINE_BREAK));
+                let breaks = DiveInputOp::KeyCombo { keys: vec!["shift".into(), "Return".into()] };
+                assert_eq!(dispatch_ops(&shared, std::slice::from_ref(&breaks)).await.err().as_deref(), Some(NO_LINE_BREAK));
+                assert!(dispatch_ops(&shared, &[DiveInputOp::TypeText { text: "oi".into() }, breaks]).await.is_err());
+                assert_eq!(desk.lock().unwrap().widgets[0].text, "");
+                assert_eq!(run(&shared, &[json!({ "type": "type_text", "target": "Mensagem", "text": "oi, tudo bem" })]).await.error, None);
+                assert_eq!(desk.lock().unwrap().widgets[0].text, "oi, tudo bem");
             });
         }
 

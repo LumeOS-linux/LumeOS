@@ -137,6 +137,8 @@ pub(crate) struct SharedState {
     pub(crate) screen_cache: ScreenCache,
     pub(crate) scene_client: SceneClient,
     pub(crate) scene_built_at: Option<Instant>,
+    /// When and where the mouse was pressed last.
+    pub(crate) last_press: Option<(Instant, Option<(f64, f64)>)>,
     pub(crate) aimer: VisionAimer,
     /// Answers the voice model about the picture of the window (`dive_look`).
     pub(crate) eyes: VisionAimer,
@@ -208,6 +210,7 @@ impl SharedState {
             screen_cache: ScreenCache::new(),
             scene_client: SceneClient::default(),
             scene_built_at: None,
+            last_press: None,
             aimer: VisionAimer::new(),
             eyes: VisionAimer::with(look::INSTRUCTIONS),
             marks: Marks::default(),
@@ -2458,7 +2461,13 @@ async fn dispatch_to(
         }
     };
     let looked = seen.looked;
-    shared.lock().await.turn_guard.told.append(&mut seen.told);
+    {
+        let mut st = shared.lock().await;
+        st.turn_guard.told.append(&mut seen.told);
+        if ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. })) {
+            st.last_press = Some((Instant::now(), crate::actions::press_point(ops)));
+        }
+    }
     let before = looked.elapsed();
     let result = lease.send(ops.to_vec(), target).await;
     // How old the last look was when the batch left, and when lume-comp had it.
