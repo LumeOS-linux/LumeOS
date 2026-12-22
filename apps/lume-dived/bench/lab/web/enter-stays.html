@@ -2,6 +2,7 @@
 <style>body{font:18px sans-serif;margin:32px}input{font:inherit;padding:8px;width:320px}button{font:inherit;padding:10px 18px;margin:16px 0;display:block}</style>
 <body><script>
 // Enter and the page never leaves. `p=sent`: the field empties and the words show as text, at once.
+// `p=button`: one new button, at once, and the field keeps its words.
 // `p=search`: nothing for `show` seconds, then another title and the results.
 const sent = params.get('p') == 'sent';
 if (!sent) document.title = 'Loja da Ana';
@@ -11,6 +12,7 @@ i.addEventListener('keydown', e => {
   if (e.key != 'Enter') return;
   const words = i.value;
   if (sent) { log.append(Object.assign(document.createElement('p'), {textContent: words})); i.value = ''; return lab('ok', {what: 'enviou', text: words}) }
+  if (params.get('p') == 'button') return void (log.innerHTML = '<button data-ok="resultado">Primeiro resultado</button>');
   setTimeout(() => { document.title = `Resultados de ${words}`; log.innerHTML = '<h2>Resultados</h2><button data-ok="resultado">Primeiro resultado</button><button data-bad="outro">Segundo resultado</button><button data-bad="outro">Terceiro resultado</button><button data-bad="outro">Quarto resultado</button>' }, 1000 * (params.get('show') || 1.5));
 });
 </script>

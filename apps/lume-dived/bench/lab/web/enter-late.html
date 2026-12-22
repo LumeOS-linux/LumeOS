@@ -1,13 +1,17 @@
 <!doctype html><meta charset=utf-8><title>Loja da Ana</title><script src=/_lab.js></script>
 <style>body{font:18px sans-serif;margin:32px}input{font:inherit;padding:8px;width:320px}button{font:inherit;padding:10px 18px;margin:24px 0;display:block}</style>
 <body><script>
-// Enter does nothing to be seen for a while. `start`: seconds until the page starts to leave. `answer`: seconds the site takes once it did.
+// Enter does nothing to be seen for a while. `start`: seconds until the page starts to leave. `answer`: seconds the site takes once it did. `clear`: the field empties at once.
 if (params.get('found')) {
   document.title = 'Resultados';
   document.body.innerHTML = `<h1>Resultados de ${params.get('found')}</h1><button data-ok="resultado">Primeiro resultado</button>`;
 } else {
   document.body.innerHTML = '<h1>Loja da Ana</h1><input aria-label="Buscar na loja"><button data-bad="oferta">Oferta do dia</button>';
-  document.querySelector('input').addEventListener('keydown', e => e.key == 'Enter' && setTimeout(() =>
-    location = `/enter-late.html?found=${encodeURIComponent(e.target.value)}&_delay=${params.get('answer') || 0}`, 1000 * (params.get('start') || 0)));
+  document.querySelector('input').addEventListener('keydown', e => {
+    if (e.key != 'Enter') return;
+    const words = e.target.value;
+    if (params.get('clear')) e.target.value = '';
+    setTimeout(() => location = `/enter-late.html?found=${encodeURIComponent(words)}&_delay=${params.get('answer') || 0}`, 1000 * (params.get('start') || 0));
+  });
 }
 </script>

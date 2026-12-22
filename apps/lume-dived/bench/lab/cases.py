@@ -309,6 +309,7 @@ def whole(want):
     return check
 
 
+EMOJI = "João 👩🏽‍🌾 colheu maçãs 🍎, viu 𝄞 e um 👨‍👩‍👧."
 LONG = ("Às vésperas do inverno, João abriu a oficina antes do sol e varreu o chão com calma. Havia três cadeiras para consertar, "
         "uma mesa de jacarandá e o relógio da vizinha, que só atrasava às quintas. «Não tem pressa», disse ela; mas ele sabia que tinha. "
         "Lixou, colou, esperou. Às onze, o café já frio, percebeu que o relógio marcava a hora certa: 11h07, nem um minuto a mais! "
@@ -382,9 +383,13 @@ CASES |= {
                      "Pegue o código do pedido no Chrome e resgate no Firefox.", 1.5, [("firefox", "page.html?p=resgate")], front="Painel", seconds=75, ask="faça o roteiro com o painel e o resgate no Firefox", about="read it in one app, use it in the other"),
     **{f"enter-late-{name}": Case(wants("resultado"), [f"enter-late.html?{page}"], [{"act": [type_("Buscar na loja", "tinta", submit=True), click("Primeiro resultado")]}], "Procure tinta na loja e abra o primeiro resultado.", 1.5, seconds=60, about=about)
        for name, page, about in (("1s", "start=1", "after Enter nothing moves for 1 s, and only then the page leaves: who waits less looks for the result on the old page"),
-                                 ("2s", "start=2", "the same with 2 s"), ("site-2s", "answer=2", "the page leaves at once and the site takes 2 s to answer"))},
+                                 ("2s", "start=2", "the same with 2 s"), ("site-2s", "answer=2", "the page leaves at once and the site takes 2 s to answer"),
+                                 ("1s-empties", "start=1&clear=1", "the field empties at once, as if all was done, and the page leaves 1 s later"), ("2s-empties", "start=2&clear=1", "the same with 2 s"))},
     "enter-sent": Case(wants("enviou"), ["enter-stays.html?p=sent"], [{"act": [type_("Mensagem", "chego logo", submit=True)]}], "Mande chego logo para o João.", 1.5, about="a message goes: the field empties and the words show, with nothing else on the page. How long it waits after Enter is `settle_ms`"),
     "enter-search": Case(wants("resultado"), ["enter-stays.html?p=search&show=1.5"], [{"act": [type_("Buscar na loja", "tinta", submit=True), click("Primeiro resultado")]}], "Procure tinta na loja e abra o primeiro resultado.", 1.5, about="the results come 1.5 s after Enter, on the same page: here it has to wait for them"),
+    "enter-button": Case(wants("resultado"), ["enter-stays.html?p=button"], [{"act": [type_("Buscar na loja", "tinta", submit=True), click("Primeiro resultado")]}], "Procure tinta na loja e abra o primeiro resultado.", 1.5, about="Enter brings one new button at once, and the field keeps its words"),
+    **{f"emoji-{browser}": Case(whole(EMOJI), ["page.html?p=receita"] if browser != "chrome" else ["text.html"], [{"act": [type_("Anotação", EMOJI)]}], scale=1.5, settle=3, windows=[] if browser == "chrome" else [(browser, "text.html")], about=f"signs above U+FFFF, typed in {browser}")
+       for browser in ("chrome", "firefox")},
     "race": Case(raced, ["race.html?t=0&wait=5"], [{"act": [click("Enter a Typing Race")]}, {"act": [{"type": "wait", "for": "Go!", "seconds": 15}, {"type": "type_text", "text": RACE}]}],
                  "Entre numa corrida, espere a largada e digite o texto até o fim.", 1.5, seconds=110, about="a countdown, then one word at a time"),
     "race-from-nothing": Case(raced, say="Abra o Chrome, vamos jogar TypeRacer. Entre numa corrida e jogue até o fim.", scale=1.6, empty=True, may={"new-window"}, seconds=170, about="the request of 2026-12-22, whole"),
