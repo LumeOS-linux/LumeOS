@@ -250,7 +250,12 @@ impl Doc {
                 let now = self.path().and_then(DiskStamp::read);
                 match refusal(&e) {
                     Some(Refusal::Changed) => {
-                        self.asks_to_save();
+                        // Taken away, there is nothing to ask of; what is here
+                        // is all there is of it.
+                        if !self.asks_to_save() && now.is_none() {
+                            self.disk_stamp = None;
+                            self.tab.editor.lock().unwrap().set_changed(true);
+                        }
                     }
                     // What is here is all there is of it: not to be taken for
                     // saved, nor read again over.

@@ -51,7 +51,8 @@ pub enum Refusal {
     Unreadable,
     /// Only the administrator may write it, and others may change its folder.
     Shared,
-    /// Another is being put in the same folder, and does not get done.
+    /// Another is being written there, or in the same folder, and does not get
+    /// done.
     Busy,
     /// It is not whole, and what it had is in this file.
     Kept(PathBuf),
@@ -64,7 +65,7 @@ impl fmt::Display for Refusal {
             Self::Special => write!(f, "it’s a pipe or a device, not a file"),
             Self::Unreadable => write!(f, "it can’t be read, so what it has couldn’t be kept"),
             Self::Shared => write!(f, "only the administrator may write it, and it has other names or isn’t in a folder of the system"),
-            Self::Busy => write!(f, "another file is still being saved in its folder"),
+            Self::Busy => write!(f, "something else is still being saved there"),
             Self::Kept(copy) => write!(f, "it’s only partly written. What it had is in {}", copy.display()),
         }
     }
@@ -210,17 +211,25 @@ impl Drop for Named {
 /// file as it was, and the last one would win unasked. Where folders cannot be
 /// locked, or not be read, it is as if none were there.
 fn one_at_a_time(folder: &Path) -> io::Result<Option<File>> {
-    const PATIENCE: Duration = Duration::from_secs(60);
     let Ok(lock) = File::open(folder) else { return Ok(None) };
+    Ok(lock_within(&lock, PATIENCE)?.then_some(lock))
+}
+
+/// How long to wait for another to get done.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Whether `file` is locked, for as long as it is open. An error if another
+/// holds it for longer than `patience`.
+fn lock_within(file: &File, patience: Duration) -> io::Result<bool> {
     let since = Instant::now();
     loop {
-        match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => return Ok(Some(lock)),
-            Err(rustix::io::Errno::WOULDBLOCK) if since.elapsed() < PATIENCE => {
+        match flock(file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(true),
+            Err(rustix::io::Errno::WOULDBLOCK) if since.elapsed() < patience => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(rustix::io::Errno::WOULDBLOCK) => return Err(Refusal::Busy.into()),
-            Err(_) => return Ok(None),
+            Err(_) => return Ok(false),
         }
     }
 }
@@ -364,7 +373,7 @@ fn fgetxattr_all(file: &File, name: &OsStr) -> io::Result<Vec<u8>> {
 /// it fails, and stays if even that does, or the process is killed half way.
 fn write_in_place(path: &Path, (file, was): (&File, &Metadata), text: &[u8]) -> io::Result<()> {
     // Another may be here too: one after the other, and the second is told.
-    let _ = flock(file, FlockOperation::LockExclusive);
+    lock_within(file, PATIENCE)?;
     if !same(was, &file.metadata()?) {
         return Err(Refusal::Changed.into());
     }
@@ -926,6 +935,11 @@ mod tests {
             };
             let both = [save(b"first"), save(b"second")];
             std::thread::sleep(Duration::from_millis(300));
+            assert!(both.iter().all(|save| !save.is_finished()), "{name}: one did not wait");
+            // Nor do they for ever.
+            let other = File::open(if links == 2 { &path } else { &dir }).unwrap();
+            let busy = lock_within(&other, Duration::from_millis(50)).unwrap_err();
+            assert!(matches!(refusal(&busy), Some(Refusal::Busy)));
             drop(held);
             let done = both.map(|save| save.join().unwrap());
             let told = |done: &io::Result<_>| done.as_ref().is_err_and(|e| matches!(refusal(e), Some(Refusal::Changed)));
