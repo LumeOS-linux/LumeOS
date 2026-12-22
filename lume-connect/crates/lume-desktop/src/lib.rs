@@ -1,4 +1,5 @@
 pub mod clipboard;
+mod image_head;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -22,6 +23,16 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 const PING_INTERVAL_SECS: u64 = 25;
+
+/// Why a secret clip goes nowhere: neither link proves who is at the other end. The relay reads
+/// what it carries, and a direct peer only shows the token, which the relay has too.
+const SECRET_STAYS: &str = "a secret clip is not sent: no link proves the other device yet";
+
+/// A frame that did not parse, for the log: where and what kind, never what was in it (serde's
+/// own message quotes the value).
+fn parse_error(e: &serde_json::Error) -> String {
+    format!("{:?} error at column {}", e.classify(), e.column())
+}
 
 #[derive(Clone)]
 pub struct DaemonConfig {
@@ -127,7 +138,12 @@ impl DaemonState {
 
     /// Sends a message to a specific target (preferring direct WS over VPS relay),
     /// or broadcasts to all connected peers if `target` is None.
+    ///
+    /// Every message out of here passes through this, so this is where a secret clip stops.
     pub async fn send_message(&self, mut msg: Message) -> Result<(), String> {
+        if msg.carries_secret() {
+            return Err(SECRET_STAYS.into());
+        }
         msg.stamp_from(&self.cfg.device_id);
         let raw = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
 
@@ -282,16 +298,25 @@ impl DaemonState {
                 secret,
                 ..
             } => {
-                info!(%from, ?kind, %hash, secret, "received clip from peer");
-                self.clipboard
+                info!(%from, ?kind, secret, "received clip from peer");
+                let applied = self
+                    .clipboard
                     .apply_remote_clip(&from, kind, text, mime, data_b64, hash.clone(), secret)
                     .await;
+                if let Err(reason) = applied {
+                    warn!(%from, reason, "clip not applied");
+                }
+                // The answer may take the relay when the clip did not, and the hash of a
+                // password is enough to find a short one.
+                if secret {
+                    return;
+                }
                 let ack = Message::ClipAck {
                     from: self.cfg.device_id.clone(),
                     to: Some(from),
                     hash,
-                    delivered_to: vec![self.cfg.device_id.clone()],
-                    reason: None,
+                    delivered_to: applied.is_ok().then(|| self.cfg.device_id.clone()).into_iter().collect(),
+                    reason: applied.err().map(Into::into),
                 };
                 let _ = self.send_message(ack).await;
             }
@@ -813,7 +838,7 @@ async fn handle_direct_ws(
                     msg.stamp_from(&device_id);
                     state.handle_incoming_message(msg).await;
                 }
-                Err(e) => warn!(%device_id, error = %e, "invalid json from direct peer"),
+                Err(e) => warn!(%device_id, error = %parse_error(&e), "invalid json from direct peer"),
             },
             Ok(WsMessage::Close(_)) => break,
             Ok(_) => {}
@@ -896,7 +921,7 @@ async fn run_relay_uplink(url: String, state: DaemonState) {
                                 }
                             }
                             Ok(msg) => state.handle_incoming_message(msg).await,
-                            Err(e) => warn!(error = %e, "invalid json from relay"),
+                            Err(e) => warn!(error = %parse_error(&e), "invalid json from relay"),
                         },
                         Ok(WsMessage::Close(_)) => break,
                         Ok(_) => {}

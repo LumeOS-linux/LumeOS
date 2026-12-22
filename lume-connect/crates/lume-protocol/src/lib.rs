@@ -9,6 +9,8 @@ pub const MAX_CLIP_CHARS: usize = 1_000_000;
 /// that comes online.
 pub const SIDECAR_HOSTS_TOPIC: &str = "sidecar_hosts";
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+/// The most pixels an image from another device may claim: a phone's 50 MP photo fits.
+pub const MAX_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -398,6 +400,39 @@ impl Message {
             | Message::SidecarOffer { to, .. }
             | Message::SidecarAnswer { to, .. } => Some(to.as_str()),
             _ => None,
+        }
+    }
+
+    /// Whether this carries something its source marked as secret (a password manager's copy).
+    ///
+    /// Every kind of message is named here, with no `_` arm: a new one does not compile until
+    /// someone says whether it can carry copied content, and how it tells a secret.
+    pub fn carries_secret(&self) -> bool {
+        match self {
+            Message::Clip { secret, .. } => *secret,
+            // Sent before an image that is no secret; a secret one is not announced at all.
+            Message::ClipIncoming { .. }
+            | Message::ClipAck { .. }
+            | Message::Hello { .. }
+            | Message::Welcome { .. }
+            | Message::Devices { .. }
+            | Message::Ping { .. }
+            | Message::Pong { .. }
+            | Message::Error { .. }
+            | Message::ShellReq { .. }
+            | Message::ShellRes { .. }
+            | Message::PhoneStatusReq { .. }
+            | Message::PhoneStatusRes { .. }
+            | Message::RadioSetReq { .. }
+            | Message::RadioSetRes { .. }
+            | Message::BtReq { .. }
+            | Message::BtRes { .. }
+            | Message::HeadsetSwitchReq { .. }
+            | Message::HeadsetState { .. }
+            | Message::SidecarOffer { .. }
+            | Message::SidecarAnswer { .. }
+            | Message::SidecarStop { .. }
+            | Message::Bus { .. } => false,
         }
     }
 

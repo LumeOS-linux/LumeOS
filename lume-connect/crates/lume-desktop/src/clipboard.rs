@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use lume_protocol::{ClipKind, MAX_CLIP_CHARS, MAX_IMAGE_BYTES, Message, PeerInfo, content_hash};
+use lume_protocol::{
+    ClipKind, MAX_CLIP_CHARS, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, Message, PeerInfo, content_hash,
+};
 use serde::Serialize;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -16,11 +18,20 @@ use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
 use crate::DaemonState;
+use crate::image_head;
 
 const MAX_HISTORY_ITEMS: usize = 50;
 const LOCAL_DUP_WINDOW: Duration = Duration::from_millis(1500);
 const REMOTE_DUP_WINDOW: Duration = Duration::from_secs(2);
 const WATCHER_BOOT_SUPPRESS: Duration = Duration::from_millis(1200);
+/// What a password manager offers along with the text it copies.
+const SECRET_HINT: &str = "x-kde-passwordManagerHint";
+/// A copy is looked at again this long after it was read, and goes out only if it is still the
+/// same offer: one replaced by another, marked this time, is the other's to deal with.
+const SETTLE: Duration = Duration::from_millis(150);
+const MASKED: &str = "••••••••";
+/// How long an image from another device may take to become a PNG.
+const CONVERT_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HistoryEntry {
@@ -94,10 +105,13 @@ impl ClipboardManager {
             ClipKind::Text => "text",
             ClipKind::Image => "image",
         };
-        self.record_event(now_ms, "in", kind_str, size, "", from, &[], "incoming", "")
+        self.record_event(now_ms, "in", kind_str, size, "", from, &[], "incoming", "", "")
             .await;
     }
 
+    /// Puts a clip from another device on the clipboard. `Err` says why it was left out, in a
+    /// word that goes to the log, to the sender and to the shell's toast.
+    #[allow(clippy::too_many_arguments)]
     pub async fn apply_remote_clip(
         &self,
         from: &str,
@@ -107,25 +121,52 @@ impl ClipboardManager {
         data_b64: Option<String>,
         hash: String,
         secret: bool,
-    ) {
+    ) -> Result<(), &'static str> {
+        let kind_str = match kind {
+            ClipKind::Text => "text",
+            ClipKind::Image => "image",
+        };
+        let applied = self.apply_checked(from, kind, text, mime, data_b64, hash, secret).await;
+        if let Err(reason) = applied {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            self.record_event(now_ms, "in", kind_str, 0, "", from, &[], "refused", "", reason)
+                .await;
+        }
+        applied
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_checked(
+        &self,
+        from: &str,
+        kind: ClipKind,
+        text: Option<String>,
+        mime: Option<String>,
+        data_b64: Option<String>,
+        hash: String,
+        secret: bool,
+    ) -> Result<(), &'static str> {
         {
             let cur = self.last_remote.read().await;
             if let Some((prev, at)) = cur.as_ref()
                 && *prev == hash
                 && at.elapsed() < REMOTE_DUP_WINDOW
             {
-                return;
+                return Ok(());
             }
         }
         let Some(wd) = resolve_wayland_display(&self.runtime_dir) else {
             warn!(%from, "no active Wayland display found; cannot apply remote clip");
-            return;
+            return Err("no-display");
         };
 
         let now_ms = chrono::Utc::now().timestamp_millis();
         match kind {
             ClipKind::Text => {
-                let Some(t) = text else { return };
+                let t = text.filter(|t| !t.is_empty()).ok_or("invalid")?;
+                if t.chars().count() > MAX_CLIP_CHARS {
+                    return Err("too-big");
+                }
                 let applied_hash = content_hash(t.as_bytes());
                 *self.echo_hash.write().await = Some(applied_hash);
                 if let Err(e) =
@@ -134,23 +175,20 @@ impl ClipboardManager {
                 {
                     *self.echo_hash.write().await = None;
                     warn!(error = %e, wayland_display = %wd, "wl-copy text failed");
-                    return;
+                    return Err("not-copied");
                 }
                 *self.last_remote.write().await = Some((hash, Instant::now()));
-                let preview = if secret {
-                    "••••••••".to_string()
-                } else {
-                    t.chars().take(120).collect()
-                };
+                let (preview, size) = shown(&t, secret);
                 self.record_event(
                     now_ms,
                     "in",
                     "text",
-                    t.chars().count(),
+                    size,
                     &preview,
                     from,
                     &[],
                     "received",
+                    "",
                     "",
                 )
                 .await;
@@ -161,7 +199,7 @@ impl ClipboardManager {
                     para: vec![self.self_device_id.clone()],
                     kind: "text".into(),
                     mime: String::new(),
-                    size: t.chars().count(),
+                    size,
                     previa: preview,
                     segredo: secret,
                     disponivel: !secret,
@@ -171,46 +209,56 @@ impl ClipboardManager {
                 .await;
             }
             ClipKind::Image => {
-                let Some(b64) = data_b64 else { return };
-                let Ok(bytes) = B64.decode(b64.as_bytes()) else {
-                    warn!("invalid base64 image from {from}");
-                    return;
-                };
-                let mime_str = mime.unwrap_or_else(|| "image/png".into());
+                let b64 = data_b64.filter(|b| !b.is_empty()).ok_or("invalid")?;
+                // The length first: what is too big is not even decoded from base64.
+                if b64.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
+                    return Err("too-big");
+                }
+                let bytes = B64.decode(b64.as_bytes()).map_err(|_| "invalid")?;
+                if bytes.len() > MAX_IMAGE_BYTES {
+                    return Err("too-big");
+                }
+                let (found, width, height) = image_head::head(&bytes).ok_or("unsupported")?;
+                if width == 0 || height == 0 {
+                    return Err("invalid");
+                }
+                if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+                    return Err("too-big");
+                }
                 // Convert non-PNG/GIF images to PNG via python Pillow if available (Chrome/Electron require image/png).
-                let (copy_mime, copy_bytes) = if mime_str == "image/png" || mime_str == "image/gif" {
-                    (mime_str.clone(), bytes)
+                let (copy_mime, copy_bytes) = if found == "image/png" || found == "image/gif" {
+                    (found.to_string(), bytes)
                 } else {
-                    match convert_to_png(&bytes).await {
+                    match convert_to_png(found, &bytes).await {
                         Some(png) => ("image/png".to_string(), png),
-                        None => (mime_str.clone(), bytes),
+                        None => (mime.unwrap_or_else(|| found.into()), bytes),
                     }
                 };
                 // Store hash of the bytes actually placed on Wayland so wl-paste --watch doesn't echo back.
                 let applied_hash = content_hash(&copy_bytes);
                 *self.echo_hash.write().await = Some(applied_hash);
                 if let Err(e) =
-                    wl_copy_bytes(&self.runtime_dir, &wd, &copy_mime, &copy_bytes, false).await
+                    wl_copy_bytes(&self.runtime_dir, &wd, &copy_mime, &copy_bytes, secret).await
                 {
                     *self.echo_hash.write().await = None;
                     warn!(error = %e, wayland_display = %wd, "wl-copy image failed");
-                    return;
+                    return Err("not-copied");
                 }
                 *self.last_remote.write().await = Some((hash, Instant::now()));
-                let img_path = self.runtime_dir.join(format!("clipsync-img-{now_ms}.png"));
-                let _ = tokio::fs::write(&img_path, &copy_bytes).await;
-                let img_path_str = img_path.to_string_lossy().to_string();
-
+                let img_path = self.keep_image(now_ms, &copy_bytes, secret).await;
+                let size = if secret { 0 } else { copy_bytes.len() };
+                let preview = if secret { MASKED } else { "" };
                 self.record_event(
                     now_ms,
                     "in",
                     "image",
-                    copy_bytes.len(),
-                    "",
+                    size,
+                    preview,
                     from,
                     &[],
                     "received",
-                    &img_path_str,
+                    img_path.as_deref().unwrap_or(""),
+                    "",
                 )
                 .await;
                 self.push_history(HistoryEntry {
@@ -220,16 +268,27 @@ impl ClipboardManager {
                     para: vec![self.self_device_id.clone()],
                     kind: "image".into(),
                     mime: copy_mime,
-                    size: copy_bytes.len(),
-                    previa: String::new(),
-                    segredo: false,
-                    disponivel: true,
-                    miniatura_arquivo: Some(img_path_str),
+                    size,
+                    previa: preview.into(),
+                    segredo: secret,
+                    disponivel: !secret,
+                    miniatura_arquivo: img_path,
                     raw_text: None,
                 })
                 .await;
             }
         }
+        Ok(())
+    }
+
+    /// Keeps an image for the shell's thumbnails and gives its path. A secret one is not kept.
+    async fn keep_image(&self, now_ms: i64, bytes: &[u8], secret: bool) -> Option<String> {
+        if secret {
+            return None;
+        }
+        let path = self.runtime_dir.join(format!("clipsync-img-{now_ms}.png"));
+        let _ = tokio::fs::write(&path, bytes).await;
+        Some(path.to_string_lossy().to_string())
     }
 
     async fn should_skip_local(&self, hash: &str, is_boot: bool) -> bool {
@@ -274,13 +333,14 @@ impl ClipboardManager {
         if types.is_empty() {
             return;
         }
-        let secret = types
-            .iter()
-            .any(|t| t == "x-kde-passwordManagerHint");
+        // Whatever else it offers: a password, the QR code of one, rich text, a file's path.
+        let secret = types.iter().any(|t| t.eq_ignore_ascii_case(SECRET_HINT));
 
         let online = state.online_devices().await;
         let peer_ids: Vec<String> = online.iter().map(|p| p.device_id.clone()).collect();
         let now_ms = chrono::Utc::now().timestamp_millis();
+        // A secret stays here; that is worth a word only when it could have gone somewhere.
+        let reason = if secret && !peer_ids.is_empty() { "sensitive" } else { "" };
 
         let first_is_image = types
             .first()
@@ -303,16 +363,16 @@ impl ClipboardManager {
             if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
                 return;
             }
+            if !self.still_offers(wayland_display, &types).await {
+                return;
+            }
             let hash = content_hash(&bytes);
             if self.should_skip_local(&hash, is_boot).await {
                 return;
             }
 
-            let img_path = self.runtime_dir.join(format!("clipsync-img-{now_ms}.png"));
-            let _ = tokio::fs::write(&img_path, &bytes).await;
-            let img_path_str = img_path.to_string_lossy().to_string();
-
-            let sent = if !peer_ids.is_empty() {
+            let img_path = self.keep_image(now_ms, &bytes, secret).await;
+            let sent = if !secret && !peer_ids.is_empty() {
                 let _ = state
                     .send_message(Message::ClipIncoming {
                         from: String::new(),
@@ -331,7 +391,7 @@ impl ClipboardManager {
                         mime: Some(mime.clone()),
                         data_b64: Some(B64.encode(&bytes)),
                         hash: hash.clone(),
-                        secret: false,
+                        secret,
                     })
                     .await
                     .is_ok()
@@ -339,17 +399,20 @@ impl ClipboardManager {
                 false
             };
 
-            info!(kind = "image", %mime, bytes = bytes.len(), sent, peers = ?peer_ids, "processed local clip");
+            let size = if secret { 0 } else { bytes.len() };
+            let preview = if secret { MASKED } else { "" };
+            info!(kind = "image", %mime, bytes = size, secret, sent, peers = ?peer_ids, "processed local clip");
             self.record_event(
                 now_ms,
                 "out",
                 "image",
-                bytes.len(),
-                "",
+                size,
+                preview,
                 "",
                 if sent { &peer_ids } else { &[] },
                 if sent { "sent" } else { "local" },
-                &img_path_str,
+                img_path.as_deref().unwrap_or(""),
+                reason,
             )
             .await;
             self.push_history(HistoryEntry {
@@ -359,11 +422,11 @@ impl ClipboardManager {
                 para: if sent { peer_ids } else { vec![] },
                 kind: "image".into(),
                 mime,
-                size: bytes.len(),
-                previa: String::new(),
-                segredo: false,
-                disponivel: true,
-                miniatura_arquivo: Some(img_path_str),
+                size,
+                previa: preview.into(),
+                segredo: secret,
+                disponivel: !secret,
+                miniatura_arquivo: img_path,
                 raw_text: None,
             })
             .await;
@@ -382,12 +445,15 @@ impl ClipboardManager {
             if text.is_empty() || text.chars().count() > MAX_CLIP_CHARS {
                 return;
             }
+            if !self.still_offers(wayland_display, &types).await {
+                return;
+            }
             let hash = content_hash(text.as_bytes());
             if self.should_skip_local(&hash, is_boot).await {
                 return;
             }
 
-            let sent = if !peer_ids.is_empty() {
+            let sent = if !secret && !peer_ids.is_empty() {
                 state
                     .send_message(Message::Clip {
                         from: String::new(),
@@ -405,23 +471,19 @@ impl ClipboardManager {
                 false
             };
 
-            let preview = if secret {
-                "••••••••".to_string()
-            } else {
-                text.chars().take(120).collect()
-            };
-
-            info!(kind = "text", chars = text.chars().count(), secret, sent, peers = ?peer_ids, "processed local clip");
+            let (preview, size) = shown(&text, secret);
+            info!(kind = "text", chars = size, secret, sent, peers = ?peer_ids, "processed local clip");
             self.record_event(
                 now_ms,
                 "out",
                 "text",
-                text.chars().count(),
+                size,
                 &preview,
                 "",
                 if sent { &peer_ids } else { &[] },
                 if sent { "sent" } else { "local" },
                 "",
+                reason,
             )
             .await;
             self.push_history(HistoryEntry {
@@ -431,7 +493,7 @@ impl ClipboardManager {
                 para: if sent { peer_ids } else { vec![] },
                 kind: "text".into(),
                 mime: String::new(),
-                size: text.chars().count(),
+                size,
                 previa: preview,
                 segredo: secret,
                 disponivel: !secret,
@@ -440,6 +502,15 @@ impl ClipboardManager {
             })
             .await;
         }
+    }
+
+    /// Whether the clipboard still offers what it did when it was read ([`SETTLE`]). When it
+    /// does not, the watcher tells of the new offer by itself.
+    async fn still_offers(&self, wayland_display: &str, types: &[String]) -> bool {
+        tokio::time::sleep(SETTLE).await;
+        list_wayland_mime_types(&self.runtime_dir, wayland_display)
+            .await
+            .is_ok_and(|now| now == types)
     }
 
     async fn push_history(&self, entry: HistoryEntry) {
@@ -486,6 +557,7 @@ impl ClipboardManager {
         to: &[String],
         state: &str,
         image: &str,
+        reason: &str,
     ) {
         let to_names: Vec<&str> = to.iter().map(|id| display_name(id)).collect();
         let payload = json!({
@@ -496,7 +568,7 @@ impl ClipboardManager {
             "toNames": to_names,
             "from": from,
             "fromName": if from.is_empty() { "" } else { display_name(from) },
-            "reason": "",
+            "reason": reason,
             "dir": dir,
             "kind": kind,
             "size": size,
@@ -505,6 +577,11 @@ impl ClipboardManager {
         });
         atomic_write_json(&self.runtime_dir.join("clipsync-event.json"), &payload).await;
     }
+}
+
+/// What the shell may show of a text, and its size: neither, for a secret.
+fn shown(text: &str, secret: bool) -> (String, usize) {
+    if secret { (MASKED.into(), 0) } else { (text.chars().take(120).collect(), text.chars().count()) }
 }
 
 pub fn resolve_wayland_display(runtime_dir: &Path) -> Option<String> {
@@ -675,26 +752,37 @@ async fn wl_copy_with(
     Ok(())
 }
 
-async fn convert_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+/// `bytes`, an image whose head says `mime`, as a PNG. Pillow opens it as that format and no
+/// other (it knows some that run programs), measures it again before it decodes, and has a limit
+/// of memory and of time.
+async fn convert_to_png(mime: &str, bytes: &[u8]) -> Option<Vec<u8>> {
+    const SCRIPT: &str = "\
+import sys,io,resource
+resource.setrlimit(resource.RLIMIT_AS,(2<<30,2<<30))
+from PIL import Image,ImageOps
+im=Image.open(io.BytesIO(sys.stdin.buffer.read()),formats=[sys.argv[1]])
+if im.size[0]*im.size[1]>int(sys.argv[2]): sys.exit(3)
+o=io.BytesIO()
+ImageOps.exif_transpose(im).save(o,'PNG')
+sys.stdout.buffer.write(o.getvalue())
+";
+    let format = mime.strip_prefix("image/")?.to_ascii_uppercase();
     let mut child = Command::new("python3")
-        .args([
-            "-c",
-            "import sys,io; from PIL import Image,ImageOps; im=ImageOps.exif_transpose(Image.open(io.BytesIO(sys.stdin.buffer.read()))); o=io.BytesIO(); im.save(o,'PNG'); sys.stdout.buffer.write(o.getvalue())",
-        ])
+        .args(["-c", SCRIPT, &format, &MAX_IMAGE_PIXELS.to_string()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(bytes).await.ok()?;
-    }
-    let out = child.wait_with_output().await.ok()?;
-    if out.status.success() && !out.stdout.is_empty() {
-        Some(out.stdout)
-    } else {
-        None
-    }
+    let converted = async {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(bytes).await.ok()?;
+        }
+        let out = child.wait_with_output().await.ok()?;
+        (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
+    };
+    tokio::time::timeout(CONVERT_TIMEOUT, converted).await.ok()?
 }
 
 async fn atomic_write_json(path: &Path, val: &serde_json::Value) -> bool {
