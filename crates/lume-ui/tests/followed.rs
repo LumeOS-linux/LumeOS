@@ -3,7 +3,7 @@
 
 mod source;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cosmic::iced::Color;
 use lume_tokens::live::{kept, paths, tried};
@@ -11,7 +11,9 @@ use lume_ui::palette::Palette;
 use source::{Source, rust_files, workspace};
 
 const GLASS: &str = "in the popups of the glass material";
-const APPS: &str = "in Settings, the Calculator and the Editor";
+/// The programs that may keep one, as the log calls them. One that is not
+/// here goes by its crate's name, and the test fails until the log says it.
+const APPS: [(&str, &str); 3] = [("lume-settings", "Settings"), ("lume-calc", "the Calculator"), ("lume-edit", "the Editor")];
 
 #[test]
 fn the_popups_of_the_glass_material_keep_what_the_log_says() {
@@ -45,22 +47,68 @@ fn the_popups_of_the_glass_material_keep_what_the_log_says() {
     }
 }
 
+/// `code` has the word `name`, with a path before it or without.
+fn says(code: &str, name: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    code.match_indices(name).any(|(at, _)| !code[..at].ends_with(part) && !code[at + name.len()..].starts_with(part))
+}
+
+/// The constants of `palette.rs` that are a token of `[palette]` as built,
+/// each with its token: `DARK_FG`, `palette.fg`. One made of another of them
+/// too.
+fn built_in(palette: &str) -> BTreeMap<String, String> {
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
+    for item in palette.split("const ").skip(1) {
+        let Some((name, value)) = item.split(';').next().and_then(|i| i.split_once(':')) else { continue };
+        let token = if let Some((before, path)) = value.split_once("values::") {
+            if before.ends_with("lume_tokens::") {
+                // Another table's, never followed.
+                continue;
+            }
+            let path: String = path.chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | ':')).collect();
+            format!("palette.{}", path.replace("::", ".").to_lowercase())
+        } else if let Some((_, token)) = found.iter().find(|(known, _)| says(value, known)) {
+            String::clone(token)
+        } else {
+            continue;
+        };
+        found.insert(name.trim().to_string(), token);
+    }
+    found
+}
+
+#[test]
+fn a_new_constant_is_found_however_it_is_imported() {
+    let found = built_in(
+        "pub const DARK_FG: Color = plain(values::FG.dark);\npub const LINK_DARK: Color =\n    plain(values::LINK.dark);\n\
+         pub const LINE: Color = plain(values::frame::LINE.dark);\npub const URL: Color = LINK_DARK;\n\
+         pub const OPACITY: f32 = lume_tokens::values::popup_glass::OPACITY;\npub const MAX: u8 = 10;\n",
+    );
+    let found: Vec<_> = found.iter().map(|(name, token)| (name.as_str(), token.as_str())).collect();
+    let want = [("DARK_FG", "palette.fg"), ("LINE", "palette.frame.line"), ("LINK_DARK", "palette.link"), ("URL", "palette.link")];
+    assert_eq!(found, want);
+    assert!(says("use lume_ui::palette::{DARK_FG, LINK_DARK};", "LINK_DARK") && says("palette::DARK_FG", "DARK_FG"));
+    assert!(!says("palette::DARK_FG_SUBTLE", "DARK_FG"));
+}
+
 #[test]
 fn the_apps_that_take_an_ink_built_in_are_the_ones_the_log_names() {
     let root = workspace();
-    let mut apps = BTreeSet::new();
-    for f in rust_files(&root) {
-        let rel = f.strip_prefix(&root).unwrap().to_string_lossy().to_string();
-        if rel.starts_with("crates/lume-ui/") {
-            continue;
-        }
-        let code = Source::new(&std::fs::read_to_string(&f).unwrap()).code;
-        if ["palette::DARK_FG", "palette::LIGHT_FG", "palette::FRAME_LINE"].iter().any(|c| code.contains(c)) {
-            apps.insert(rel.split('/').nth(1).unwrap().to_string());
+    let read = |f: &std::path::Path| Source::new(&std::fs::read_to_string(f).unwrap()).code;
+    let own = root.join("crates/lume-ui/src/palette.rs");
+    let constants = built_in(&read(&own));
+    assert!(constants.contains_key("DARK_FG") && constants.contains_key("FRAME_LINE_DARK"), "{constants:?}");
+    let mut kept_by: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for f in rust_files(&root).into_iter().filter(|f| *f != own) {
+        let code = read(&f);
+        let program = f.strip_prefix(&root).unwrap().iter().nth(1).unwrap().to_string_lossy().to_string();
+        for (_, token) in constants.iter().filter(|(name, _)| says(&code, name)) {
+            kept_by.entry(token).or_default().insert(program.clone());
         }
     }
-    assert_eq!(apps.into_iter().collect::<Vec<_>>(), ["lume-calc", "lume-edit", "lume-settings"]);
     for path in paths() {
-        assert_eq!(kept(&path).is_some_and(|n| n.contains(APPS)), ["palette.fg", "palette.fg_subtle"].contains(&path.as_str()), "{path}");
+        let note = kept(&path).unwrap_or_default();
+        let named: BTreeSet<String> = APPS.iter().filter(|(_, name)| note.contains(name)).map(|(program, _)| program.to_string()).collect();
+        assert_eq!(kept_by.get(path.as_str()).cloned().unwrap_or_default(), named, "{path}: who keeps it, and who the log names");
     }
 }

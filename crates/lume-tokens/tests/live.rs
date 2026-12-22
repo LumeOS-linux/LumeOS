@@ -77,7 +77,9 @@ mod live {
             for path in ["glass.dark.fg takes a build to show", "unified.title_dark takes a build to show", "palette.fg takes a build to show in the popups"] {
                 assert!(ink.iter().any(|n| n.starts_with(path)), "{path}: {ink:?}");
             }
-            assert!(ink.iter().any(|n| n.starts_with("palette.fg ") && n.ends_with("in Settings, the Calculator and the Editor")), "{ink:?}");
+            assert!(ink.iter().any(|n| n.starts_with("palette.fg ") && n.ends_with("in Settings")), "{ink:?}");
+            let subtle = notes("[tokens.base]\nink-2-dark = \"#112233\"\n");
+            assert!(subtle.iter().any(|n| n.starts_with("palette.fg_subtle ") && n.ends_with("in Settings, the Calculator and the Editor")), "{subtle:?}");
         }
         let other = if VISUAL == "hoje" { "nevoa" } else { "hoje" };
         let t = tried(&format!("[tokens]\nvisual = {other:?}\n")).unwrap();
