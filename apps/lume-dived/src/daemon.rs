@@ -152,6 +152,10 @@ pub(crate) struct SharedState {
     pub(crate) escaped: crate::brake::Escaped,
     /// The window whose open menu held a step for another one back, for as long as that menu is there.
     menu_met: Option<String>,
+    /// That menu was given its time to close.
+    menu_waited: bool,
+    /// How often the model looked at the screen.
+    pub(crate) looks: u64,
     /// [`crate::brake::POPUP_RULE`]; only a test changes it.
     pub(crate) popup_rule: bool,
     /// How often the user turned the Dive on or off.
@@ -292,6 +296,8 @@ impl SharedState {
             voice_ready: VOICE_READY,
             escaped: crate::brake::Escaped::No,
             menu_met: None,
+            menu_waited: false,
+            looks: 0,
             popup_rule: crate::brake::POPUP_RULE,
             clicks: 0,
             mic_gate: Arc::new(MicGate::default()),
@@ -561,8 +567,20 @@ impl SharedState {
         if self.menu_met.replace(of.into()).as_deref() == Some(of) { crate::actions::MENU_OF_ANOTHER } else { FRONT_CHANGED }
     }
 
-    /// The model saw the screen with this window in front. Empty or none: no window was.
+    /// Whether a step waits for the menu of another window that held one back before. Not after `enough`.
+    pub(crate) fn waits_for_a_menu(&mut self, enough: bool) -> bool {
+        self.menu_waited |= enough && self.menu_met.is_some();
+        self.menu_met.is_some() && !self.menu_waited
+    }
+
+    /// The model looked at the screen, with this window in front. Empty or none: no window was.
     pub(crate) fn looks_at(&mut self, id: Option<String>) {
+        self.looks += 1;
+        self.shows(id);
+    }
+
+    /// The same for the screen that comes with an answer, whether the model reads it or not.
+    pub(crate) fn shows(&mut self, id: Option<String>) {
         let id = id.filter(|id| !id.is_empty());
         if id.is_some() {
             self.looked_under.clone_from(&id);
@@ -1033,7 +1051,13 @@ pub(crate) fn update_wm_state(st: &mut SharedState, wm: WmState) {
     st.arrivals.note(&st.wm_state, &wm);
     st.follow_the_front(&wm);
     if st.menu_met.is_some() && wm.popup_window.as_ref().and_then(Option::as_ref) != st.menu_met.as_ref() {
-        st.menu_met = None;
+        (st.menu_met, st.menu_waited) = (None, false);
+    }
+    let menu = |wm: &WmState| wm.popup_window.as_ref().is_some_and(Option::is_some);
+    if menu(&st.wm_state) && !menu(&wm) {
+        // What was turned down for it may go on.
+        st.turn_guard.way_is_free();
+        st.agent_guard.way_is_free();
     }
     st.wm_state = wm;
     st.windows_news += 1;
@@ -2237,7 +2261,7 @@ async fn act_on_window(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmActi
         Ok(()) => {
             // The model chose this one, so what it does next is for it.
             if let lume_wm::WmAction::FocusWindow { id } | lume_wm::WmAction::RestoreWindow { id } = &action {
-                shared.lock().await.looks_at(Some(id.clone()));
+                shared.lock().await.shows(Some(id.clone()));
             }
             DaemonReply::ok()
         }
@@ -2953,7 +2977,7 @@ async fn start_prompt_turn(
         st.lease = None;
         st.let_go_of_turn();
         st.front = Front::default();
-        (st.escaped, st.menu_met) = (crate::brake::Escaped::No, None);
+        (st.escaped, st.menu_met, st.menu_waited) = (crate::brake::Escaped::No, None, false);
         st.turn_of_outside = OUTSIDE.try_with(|_| ()).is_ok().then(|| st.sent());
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);

@@ -69,9 +69,13 @@ pub struct TurnGuard {
     actor: Actor,
     batches: usize,
     failures: usize,
-    /// Batches in a row of which nothing went out because the windows had changed, and how many there may be.
-    held: usize,
-    may_hold: usize,
+    /// Batches in a row of which nothing went out for what the user has open: a menu, another window in front, or an
+    /// Escape that found no way. That is no mistake of the model, so it is not in `failures`.
+    turned_down: usize,
+    /// When the last one was, and how often the model had looked by then.
+    last_down: Option<(Instant, u64)>,
+    /// The same for a window that has another size each time.
+    resized: usize,
     /// Clicks and scrolls with something else under the pointer, since a click last showed on the screen: neither
     /// a look nor another step that works gives more of them.
     pub(crate) missed: usize,
@@ -115,6 +119,12 @@ impl TurnGuard {
         self.record(LastBatch { intent: Vec::new(), screen: 0, error: Some("failed".into()) });
     }
 
+    /// As if the last one had been this moment, for a test that must not go by how fast it runs.
+    #[cfg(test)]
+    pub(crate) fn at_once_again(&mut self) {
+        self.last_down = self.last_down.map(|(_, looks)| (Instant::now(), looks));
+    }
+
     /// Refuses the batch when it would repeat the previous one on an unchanged screen.
     #[cfg(test)]
     fn admit(&mut self, intent: &[String], screen: u64) -> Result<(), String> {
@@ -131,11 +141,19 @@ impl TurnGuard {
         }
         // A model that changes the target a little each time never repeats itself exactly (traced
         // live: 11 failed clicks in 18 s, each announced out loud).
-        if self.failures >= MAX_FAILURES || self.missed >= MAX_FAILURES {
-            if closes_menu && self.escape == Escape::Left {
-                self.escape = Escape::Going;
-                return Ok(());
-            }
+        let over = self.failures >= MAX_FAILURES || self.missed >= MAX_FAILURES;
+        if closes_menu && self.escape == Escape::Left && (over || self.turned_down >= MAX_FAILURES) {
+            self.escape = Escape::Going;
+            return Ok(());
+        }
+        if self.turned_down >= MAX_FAILURES || self.resized >= MAX_RESIZES {
+            return Err(format!(
+                "stopped: the windows changed {} times in a row before anything could be done, or a menu was open. \
+                 Do not act again; tell the user in one sentence what did not work",
+                self.turned_down.max(self.resized)
+            ));
+        }
+        if over {
             if self.missed >= MAX_FAILURES {
                 return Err(format!(
                     "stopped: {MAX_FAILURES} times in this request something else was under the pointer. \
@@ -146,13 +164,6 @@ impl TurnGuard {
             return Err(format!(
                 "stopped: {MAX_FAILURES} attempts in a row failed, the last one because: {why}. \
                  Do not act again; tell the user in one sentence what did not work"
-            ));
-        }
-        if self.held > 0 && self.held >= self.may_hold {
-            return Err(format!(
-                "stopped: the windows changed {} times in a row before anything could be done. \
-                 Do not act again; tell the user in one sentence what did not work",
-                self.held
             ));
         }
         // Scrolling again by the same amount is how one goes on, and it reports when nothing moved.
@@ -180,6 +191,31 @@ impl TurnGuard {
         Ok(())
     }
 
+    /// Nothing of a batch went out for what the user has open. Several calls in one answer of the model are one try, for
+    /// it knows no more at the last than at the first: the next counts after a look (`looks`) or a while. `at_once`: it
+    /// used a picture that is known to be old, which no wait makes right.
+    fn turn_down(&mut self, looks: u64, at_once: bool) {
+        /// So long takes no model from one answer to the next.
+        const AGAIN: Duration = if cfg!(test) { Duration::from_millis(150) } else { Duration::from_secs(1) };
+        if at_once || self.last_down.is_none_or(|(at, seen)| seen != looks || at.elapsed() >= AGAIN) {
+            self.turned_down += 1;
+            self.last_down = Some((Instant::now(), looks));
+        }
+        self.kept_back();
+    }
+
+    /// The last Escape did not go out, and may try again: as often as anything else.
+    fn kept_back(&mut self) {
+        if self.escape == Escape::Going {
+            self.escape = if self.turned_down < MAX_FAILURES { Escape::Left } else { Escape::Gone };
+        }
+    }
+
+    /// Something went out, or what was in the way is gone.
+    pub(crate) fn way_is_free(&mut self) {
+        (self.turned_down, self.last_down, self.resized) = (0, None, 0);
+    }
+
     fn record(&mut self, batch: LastBatch) {
         if self.escape == Escape::Going {
             // It gives no more tries.
@@ -187,7 +223,6 @@ impl TurnGuard {
             return;
         }
         self.failures = if batch.error.is_some() { self.failures + 1 } else { 0 };
-        self.held = 0;
         self.last = Some(batch);
     }
 }
@@ -546,6 +581,17 @@ fn focused_window(wm: &WmState) -> Option<&WmWindow> {
 async fn fresh_wm(shared: &Arc<Mutex<SharedState>>) -> WmState {
     refresh_windows(shared).await;
     shared.lock().await.wm_state.clone()
+}
+
+/// Whoever reads a menu of another app closes it in a moment, and the request need not end for that. The first time the
+/// model hears of it at once and looks; when it comes back and that menu is still there, it waits, once for each menu.
+async fn wait_for_the_user(shared: &Arc<Mutex<SharedState>>, epoch: u64) {
+    const READS_WITHIN: Duration = if cfg!(test) { Duration::from_millis(600) } else { Duration::from_secs(4) };
+    let by = Instant::now() + READS_WITHIN;
+    while shared.lock().await.waits_for_a_menu(Instant::now() >= by) && !is_over(shared, epoch).await {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        refresh_windows(shared).await;
+    }
 }
 
 /// The same, once the menu that the last Escape was for is gone. It has as long as before a click.
@@ -1976,6 +2022,8 @@ async fn steps_now(
         st.broadcast_status();
     }
 
+    let sent_before = shared.lock().await.sent();
+    wait_for_the_user(shared, halted_before).await;
     // A key is for the window that has the keyboard again once the menu is gone.
     let wm = if names_no_place(&steps[0]) && !is_escape(&steps[0]) { wm_after_escape(shared).await } else { fresh_wm(shared).await };
     let before = scene_for_lookup(shared, &wm).await;
@@ -2005,19 +2053,16 @@ async fn steps_now(
         let menu = st.menu_seen().filter(|_| front.is_none() && steps.first().is_some_and(is_escape)).map(|w| Pinned::anywhere(&w.id));
         if menu.is_some() {
             began = menu;
-        } else if front.is_none() || front.as_ref().map(|w| &w.id) != st.looked.as_ref() {
+        } else if front.is_none() || front.as_ref().map(|w| w.id.as_str()) != st.last_seen() {
+            // (A menu over the window that it saw, and that is gone by now, makes it no other window.)
             // It gets the screen of now with the answer.
             let seen = st.last_seen().map(String::from);
             let why = if front.is_none() { held_by_a_menu(&mut st, seen.as_deref()) } else { None };
             let why = why.filter(|why| *why != FRONT_CHANGED).unwrap_or(LOOK_AGAIN);
-            st.looks_at(Some(before.window_id.clone()));
+            st.shows(Some(before.window_id.clone()));
             // Turned down is a try as well: a model that asks for the same for ever has an end here too.
-            let guard = st.guard(actor);
-            if why == LOOK_AGAIN {
-                (guard.held, guard.may_hold) = (guard.held + 1, MAX_FAILURES);
-            } else {
-                guard.record(LastBatch { intent: intent.clone(), screen: before.signature(), error: Some(why.into()) });
-            }
+            let looks = st.looks;
+            st.guard(actor).turn_down(looks, false);
             drop(st);
             trace::emit("step.held", json!({ "intent": intent, "error": why }));
             return Report { scene: Some(before), ..Report::fail(why) };
@@ -2186,7 +2231,7 @@ async fn steps_now(
     }
     trace::emit("action.effect", json!({ "intent": intent, "changed": changed, "title": after.title }));
     let mut st = shared.lock().await;
-    st.looks_at(Some(after.window_id.clone()));
+    st.shows(Some(after.window_id.clone()));
     if !after.menu_open() {
         st.menu_came = None;
     } else if !before.menu_open() {
@@ -2203,13 +2248,23 @@ async fn steps_now(
     }
     // A step held back for another window in front is no failed try: the same one may be right after a look. But
     // that has an end as well.
-    if report.held_back() {
-        let guard = st.guard(actor);
-        guard.held += 1;
+    let nothing = st.sent() == sent_before;
+    // One that lume-comp tells of, for then it is seen as well when the menu is gone.
+    let menu = st.wm_state.popup_window.as_ref().is_some_and(Option::is_some)
+        && report.error.as_deref().is_some_and(|err| [MENU_OPEN, MENU_STAYED, MENU_OF_ANOTHER].contains(&err));
+    let looks = st.looks;
+    let guard = st.guard(actor);
+    if !nothing {
+        guard.way_is_free();
+    }
+    if report.held_back() && report.error.as_deref() == Some(RESIZED) {
         // A window that changes its size is the user's doing, and the plan is right: that gets a little longer.
-        guard.may_hold = if report.error.as_deref() == Some(RESIZED) { MAX_RESIZES } else { MAX_FAILURES };
+        guard.resized += 1;
+        guard.kept_back();
+    } else if report.held_back() || nothing && (menu || guard.escape == Escape::Going) {
+        guard.turn_down(looks, report.error.as_deref() == Some(PICTURE_OLD));
     } else if !report.missed_whole() {
-        st.guard(actor).record(LastBatch {
+        guard.record(LastBatch {
             intent,
             screen: after.signature(),
             error: report.error.clone(),
