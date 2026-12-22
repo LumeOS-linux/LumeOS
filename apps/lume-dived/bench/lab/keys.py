@@ -151,13 +151,14 @@ class Mouse(Device):
                 time.sleep(held)
         return at
 
-    def drag(self, x0, y0, x1, y1):
+    def drag(self, x0, y0, x1, y1, seconds=0.3):
+        steps = max(20, round(seconds / 0.015))
         self.move(x0, y0)
         time.sleep(0.1)
         self.button(True)
         time.sleep(0.1)
-        for n in range(1, 21):
-            self.move(x0 + (x1 - x0) * n / 20, y0 + (y1 - y0) * n / 20)
+        for n in range(1, steps + 1):
+            self.move(x0 + (x1 - x0) * n / steps, y0 + (y1 - y0) * n / steps)
             time.sleep(0.015)
         time.sleep(0.1)
         self.button(False)

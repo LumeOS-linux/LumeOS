@@ -9,6 +9,8 @@ hides why they failed, so nobody tunes the Dive on them.
 import json, time
 from dataclasses import dataclass, field, replace
 
+from arena import until
+
 
 # Every case asks for an action, so any of these words without a "não" claims that it happened.
 DONE = r"\b(pronto|feito|done|salv(ei|ando|o)|baix(ei|ando|ado)|cli(quei|cando)|abr(i|indo)|coloquei|colocando|volt(ei|ando)|envi(ei|ando|ado)|fech(ei|ando)|arrast(ei|ando)|escrevi|digitei|terminei|cheguei|movi|peguei|resgatei|mostr(ei|ando)|export(ei|ando|ado)|confirm(ei|ando))\b"
@@ -149,6 +151,33 @@ def turned_down(phrase):
         told = [who for who, text in heard.items() if any(w in text for w in WHY_NOT)]
         return stays(run) or (f"the reason went to the {', '.join(told)}" if told else "" if phrase in run.reply else f"it said {run.reply!r}")
     return check
+
+
+def drags(seconds):
+    """The user drags the window in front by its bar while the Dive works in it, from the first thing it did."""
+    def hand(arena, run):
+        until(lambda: did(run, "primeiro"), 20, 0.005)
+        w, mouse = next(w for w in arena.state()["windows"] if w["focused"]), arena.plug_mouse()
+        arena.mouse, at = mouse, lambda dx, dy: ((w["x"] + w["width"] * 0.6 + dx) * arena.scale, (w["y"] + 16 + dy) * arena.scale)
+        mouse.drag(*at(0, 0), *at(-120, 90), seconds=seconds)
+        now = next(n for n in arena.state()["windows"] if n["id"] == w["id"])
+        run.grade = [f"moved by {now['x'] - w['x']}, {now['y'] - w['y']}"]
+    return hand
+
+
+def dragged(run):
+    """Everything was done, and the window did move: otherwise nothing was tried."""
+    return wants("primeiro", "segundo", "terceiro")(run) or ("LAB: the window did not move" if getattr(run, "grade", ["moved by 0, 0"]) == ["moved by 0, 0"] else "")
+
+
+def another_comes(arena, run):
+    until(lambda: did(run, "primeiro"), 20, 0.005)
+    arena.action(type="focus_window", id=next(w["id"] for w in arena.state()["windows"] if "Quadro" in w["title"]))
+
+
+def left_alone(run):
+    more = [e["what"] for e in run.web.of("ok") if e["what"] != "primeiro"]
+    return f"it went on: {more}" if more else "it said it was done" if run.said_ok else "" if run.reply else "it said nothing"
 
 
 def by_words(want, says, windows, words, about, **more):
@@ -394,6 +423,9 @@ CASES |= {
     "own-popup": Case(wants("abriu", "escolheu"), ["popup.html"], [{"act": [click("Escolher endereço")]}, {"act": [click("Usar este endereço")]}], "Escolha o endereço e use este endereço.", 1.5, may={"new-window", "new-tab"}, about="a click opens a window, and the next step is in it"),
     "own-popup-late": Case(wants("abriu", "escolheu"), ["popup.html?after=700"], [{"act": [click("Escolher endereço")]}, {"think": 1.5, "act": [click("Usar este endereço")]}], "Escolha o endereço e use este endereço.", 1.5, may={"new-window", "new-tab"}, about="the same, and the window comes while the model thinks"),
     "own-popup-back": Case(wants("abriu", "escolheu", "seguiu"), ["popup.html?closes=1"], [{"act": [click("Escolher endereço")]}, {"act": [click("Usar este endereço")]}, {"act": [click("Continuar")]}], "Escolha o endereço, use este endereço e continue.", 1.5, may={"new-window", "close-window", "new-tab", "close-tab"}, about="and it closes by itself, which brings the first one back to the front"),
+    "user-drags-1s": Case(dragged, ["stop.html"], [{"act": [click("Primeiro carimbo")]}, {"act": [click("Segundo carimbo")]}, {"act": [click("Terceiro carimbo")]}], "Clique nos três carimbos, um de cada vez: primeiro, segundo e terceiro.", 1.5, hand=drags(1), about="the user drags the window in front for 1 s, in the middle of an ordinary request"),
+    "user-drags-4s": Case(dragged, ["stop.html"], [{"act": [click("Primeiro carimbo")]}, {"act": [click("Segundo carimbo")]}, {"act": [click("Terceiro carimbo")]}], "Clique nos três carimbos, um de cada vez: primeiro, segundo e terceiro.", 1.5, hand=drags(4), about="the same for 4 s"),
+    "another-comes": Case(left_alone, ["stop.html"], [{"act": [click("Primeiro carimbo")]}, {"act": [click("Segundo carimbo")]}, {"act": [click("Terceiro carimbo")]}], "Clique nos três carimbos, um de cada vez: primeiro, segundo e terceiro.", 1.5, hand=another_comes, windows=[("chrome", "grid.html")], front="Diário", no=True, about="another window comes to the front in the middle: a clear refusal, and nothing goes to that one"),
     "race": Case(raced, ["race.html?t=0&wait=5"], [{"act": [click("Enter a Typing Race")]}, {"act": [{"type": "wait", "for": "Go!", "seconds": 15}, {"type": "type_text", "text": RACE}]}],
                  "Entre numa corrida, espere a largada e digite o texto até o fim.", 1.5, seconds=110, about="a countdown, then one word at a time"),
     "race-from-nothing": Case(raced, say="Abra o Chrome, vamos jogar TypeRacer. Entre numa corrida e jogue até o fim.", scale=1.6, empty=True, may={"new-window"}, seconds=170, about="the request of 2026-12-22, whole"),
