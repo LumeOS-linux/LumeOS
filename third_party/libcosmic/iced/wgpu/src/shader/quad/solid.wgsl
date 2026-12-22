@@ -35,7 +35,7 @@ fn solid_vs_main(input: SolidVertexInput) -> SolidVertexOutput {
     var pos_snap = vec2<f32>(0.0, 0.0);
     var scale_snap = vec2<f32>(0.0, 0.0);
 
-    if bool(input.snap) {
+    if (input.snap & 1u) != 0u {
         pos_snap = round(pos + vec2(0.001, 0.001)) - pos;
         scale_snap = round(pos + scale + vec2(0.001, 0.001)) - pos - pos_snap - scale;
     }
@@ -49,7 +49,64 @@ fn solid_vs_main(input: SolidVertexInput) -> SolidVertexOutput {
         vec4<f32>(pos + pos_snap - vec2<f32>(0.5, 0.5), 0.0, 1.0)
     );
 
-    out.position = globals.transform * transform * vec4<f32>(vertex_position(input.vertex_index), 0.0, 1.0);
+    let unit = vertex_position(input.vertex_index);
+    let region = input.snap >> 1u;
+    let to_clip = globals.transform * transform;
+
+    if region == 0u {
+        out.position = to_clip * vec4<f32>(unit, 0.0, 1.0);
+    } else {
+        // lume: a quad with nothing inside (see `quad::Batch::add`) is drawn
+        // as four bands around a hole where the shader gives 0 (blending it
+        // changes nothing): `region` is the band. The hole's edges are on
+        // whole pixels, so the bands meet without a pixel drawn twice or
+        // missed; their outer edges are the quad's own, worked out the same
+        // way, so the pixels drawn are the quad's but for the hole.
+        let outer_min = transform[3].xy;
+        let outer_max = transform[3].xy + vec2<f32>(transform[0].x, transform[1].y);
+        let shape_min = input.pos * globals.scale + pos_snap;
+        let shape_max = shape_min + input.scale * globals.scale + scale_snap;
+        let radius = border_radius * globals.scale;
+        let inset = max(
+            max(max(radius.x, radius.y), max(radius.z, radius.w)),
+            input.border_width * globals.scale + 0.5,
+        ) + 1.0;
+        let hole_min = ceil(shape_min + inset);
+        let hole_max = floor(shape_max - inset);
+        let has_hole = hole_min.x > outer_min.x && hole_min.y > outer_min.y
+            && hole_max.x < outer_max.x && hole_max.y < outer_max.y
+            && hole_max.x > hole_min.x && hole_max.y > hole_min.y;
+
+        // In clip space: the quad's corners as the whole quad has them, and
+        // the hole's.
+        let outer_0 = (to_clip * vec4<f32>(0.0, 0.0, 0.0, 1.0)).xy;
+        let outer_1 = (to_clip * vec4<f32>(1.0, 1.0, 0.0, 1.0)).xy;
+        let hole_0 = (globals.transform * vec4<f32>(hole_min, 0.0, 1.0)).xy;
+        let hole_1 = (globals.transform * vec4<f32>(hole_max, 0.0, 1.0)).xy;
+
+        var band_0 = outer_0;
+        var band_1 = outer_1;
+
+        if !has_hole {
+            // The top band is all of it, the others are empty.
+            if region != 1u {
+                band_1 = band_0;
+            }
+        } else if region == 1u {
+            band_1.y = hole_0.y;
+        } else if region == 2u {
+            band_0.y = hole_1.y;
+        } else if region == 3u {
+            band_0.y = hole_0.y;
+            band_1 = vec2<f32>(hole_0.x, hole_1.y);
+        } else {
+            band_0 = vec2<f32>(hole_1.x, hole_0.y);
+            band_1.y = hole_1.y;
+        }
+
+        out.position = vec4<f32>(select(band_0, band_1, unit > vec2<f32>(0.5)), 0.0, 1.0);
+    }
+
     out.color = premultiply(input.color);
     out.border_color = premultiply(input.border_color);
     out.pos = input.pos * globals.scale + pos_snap;

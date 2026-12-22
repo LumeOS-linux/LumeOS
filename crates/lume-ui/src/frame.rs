@@ -23,8 +23,12 @@
 //! quad and would round each edge on its own at rest. The shadow goes in a
 //! quad of its own, off the grid: the shader would snap a quad by the corner
 //! of its shadow.
+//!
+//! On the popups' material the rim is the light of lume-comp's lens instead
+//! ([`Framed::lens`], `crate::relief::draw_lens`), inside the line.
 
 use cosmic::iced::advanced::clipboard::DndDestinationRectangles;
+use cosmic::iced::advanced::image;
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::renderer;
 use cosmic::iced::advanced::widget::operation::Operation;
@@ -179,6 +183,27 @@ pub fn draw_lines<R: renderer::Renderer>(renderer: &mut R, g: &FrameGeometry, co
     });
 }
 
+/// Draws a card's line and, inside it instead of the rim, the light of a
+/// raised lens at `tone` (the popups' material), over what the card holds,
+/// in the window's logical pixels.
+pub fn draw_line_and_lens<R>(renderer: &mut R, g: &FrameGeometry, line: Color, tone: f32, scale: f32)
+where
+    R: renderer::Renderer + image::Renderer<Handle = image::Handle>,
+{
+    renderer.with_layer(g.outer.expand(1.0), |renderer| {
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: g.outer,
+                border: Border { radius: g.outer_radius.into(), width: g.line_width, color: line },
+                shadow: Shadow::default(),
+                snap: true,
+            },
+            Background::Color(Color::TRANSPARENT),
+        );
+        crate::relief::draw_lens(renderer, g.inner, g.inner_radius, crate::relief::Lens::raised(tone), scale);
+    });
+}
+
 /// A card: `content` (a container that lays it out and clips it) over its
 /// panel and in its frame. Everything but the drawing is the content's.
 pub struct Framed<'a, Message, Theme = cosmic::Theme, R = cosmic::Renderer> {
@@ -189,6 +214,8 @@ pub struct Framed<'a, Message, Theme = cosmic::Theme, R = cosmic::Renderer> {
     shadow: Shadow,
     /// A second shadow under the first (the popups' material casts two short ones).
     also: Option<Shadow>,
+    /// The lens's light at this tone instead of the rim (the popups' material).
+    lens: Option<f32>,
 }
 
 /// `content` drawn as a card: a panel of `background` with corners of
@@ -212,7 +239,7 @@ impl<'a, Message, Theme, R> Framed<'a, Message, Theme, R> {
         colors: FrameColors,
         shadow: Shadow,
     ) -> Self {
-        Self { content: content.into(), background, radius, colors, shadow, also: None }
+        Self { content: content.into(), background, radius, colors, shadow, also: None, lens: None }
     }
 
     /// A second shadow, drawn with the first: the popups' material's contact
@@ -222,9 +249,22 @@ impl<'a, Message, Theme, R> Framed<'a, Message, Theme, R> {
         self.also = Some(shadow);
         self
     }
+
+    /// The light of lume-comp's lens on a widget, at `tone` (0 light, 1
+    /// dark), inside the line instead of the rim: a card of the popups'
+    /// material (approved 21/12, `#bordas`). The line keeps to its pixel.
+    /// None: the rim, as without the material.
+    #[must_use]
+    pub fn lens(mut self, tone: impl Into<Option<f32>>) -> Self {
+        self.lens = tone.into();
+        self
+    }
 }
 
-impl<Message, Theme, R: renderer::Renderer> Widget<Message, Theme, R> for Framed<'_, Message, Theme, R> {
+impl<Message, Theme, R> Widget<Message, Theme, R> for Framed<'_, Message, Theme, R>
+where
+    R: renderer::Renderer + image::Renderer<Handle = image::Handle>,
+{
     fn tag(&self) -> tree::Tag {
         self.content.as_widget().tag()
     }
@@ -305,7 +345,7 @@ impl<Message, Theme, R: renderer::Renderer> Widget<Message, Theme, R> for Framed
             bounds * transformation,
             self.radius * zoom,
             style.scale_factor as f32,
-            renderer.opacity() < 1.0,
+            renderer.opacity() < 1.0 || self.lens.is_some(),
         );
         let zoomed = |s: Shadow| Shadow { offset: s.offset * zoom, blur_radius: s.blur_radius * zoom, ..s };
         let shadow = zoomed(self.shadow);
@@ -314,7 +354,10 @@ impl<Message, Theme, R: renderer::Renderer> Widget<Message, Theme, R> for Framed
         }
         in_window(renderer, transformation, |renderer| draw_panel(renderer, &g, self.background, shadow));
         self.content.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
-        in_window(renderer, transformation, |renderer| draw_lines(renderer, &g, self.colors));
+        in_window(renderer, transformation, |renderer| match self.lens {
+            None => draw_lines(renderer, &g, self.colors),
+            Some(tone) => draw_line_and_lens(renderer, &g, self.colors.outer, tone, style.scale_factor as f32),
+        });
     }
 
     fn overlay<'b>(
@@ -357,8 +400,9 @@ impl<Message, Theme, R: renderer::Renderer> Widget<Message, Theme, R> for Framed
     }
 }
 
-impl<'a, Message: 'a, Theme: 'a, R: renderer::Renderer + 'a> From<Framed<'a, Message, Theme, R>>
-    for cosmic::iced::Element<'a, Message, Theme, R>
+impl<'a, Message: 'a, Theme: 'a, R> From<Framed<'a, Message, Theme, R>> for cosmic::iced::Element<'a, Message, Theme, R>
+where
+    R: renderer::Renderer + image::Renderer<Handle = image::Handle> + 'a,
 {
     fn from(framed: Framed<'a, Message, Theme, R>) -> Self {
         cosmic::iced::Element::new(framed)
@@ -382,6 +426,8 @@ mod tests {
         Quad(renderer::Quad, Background),
         Layer(Rectangle),
         LayerEnd,
+        /// An image's bounds and opacity.
+        Image(Rectangle, f32),
     }
 
     #[derive(Default)]
@@ -450,6 +496,20 @@ mod tests {
             ) + Send
             + 'static,
         ) {
+        }
+    }
+
+    impl image::Renderer for Recorder {
+        type Handle = image::Handle;
+        fn load_image(&self, _handle: &image::Handle) -> Result<image::Allocation, image::Error> {
+            Err(image::Error::Empty)
+        }
+        fn measure_image(&self, _handle: &image::Handle) -> Option<Size<u32>> {
+            None
+        }
+        fn draw_image(&mut self, image: image::Image, bounds: Rectangle, _clip_bounds: Rectangle) {
+            let bounds = bounds * self.transformation();
+            self.drawn.push(Drawn::Image(bounds, image.opacity));
         }
     }
 
@@ -692,6 +752,47 @@ mod tests {
                         assert!((q.shadow.offset.y - 10.0 * zoom).abs() < 1e-4, "{what}");
                         assert!((q.shadow.blur_radius - 24.0 * zoom).abs() < 1e-4, "{what}");
                     }
+                }
+            }
+        }
+    }
+
+    /// On the popups' material: the line, one physical pixel, and inside it
+    /// the lens's light instead of the rim, in the frame's layer.
+    #[test]
+    fn on_the_material_the_lens_is_the_rim() {
+        let size = Size::new(340.0, 593.0);
+        let card = Rectangle::new([0.0, 0.0].into(), size);
+        let bg = Color::from_rgba(246.0 / 255.0, 246.0 / 255.0, 246.0 / 255.0, 0.335);
+        let colors = FrameColors { outer: Color { a: 0.08, ..Color::BLACK }, inner: Color { a: 0.34, ..Color::WHITE } };
+        for scale in [1.0, 1.25, 1.5, 1.6, 2.0] {
+            let px = 1.0 / scale;
+            for tone in [0.0, 0.4, 1.0] {
+                let mut framed: cosmic::iced::Element<'_, (), (), Recorder> =
+                    Framed::new(cosmic::iced::Element::new(Filler), bg, 36.0, colors, Shadow::default()).lens(tone).into();
+                let mut r = Recorder::default();
+                let mut tree = Tree::new(&framed);
+                let node = framed.as_widget_mut().layout(&mut tree, &r, &layout::Limits::new(Size::ZERO, size));
+                let style = renderer::Style { scale_factor: f64::from(scale), ..renderer::Style::default() };
+                framed.as_widget().draw(&tree, &mut r, &(), &style, Layout::new(&node), mouse::Cursor::Unavailable, &card);
+                let quads = r.quads();
+                assert!(quads.iter().all(|(q, _)| q.border.color != colors.inner), "no rim: {quads:?}");
+                let line: Vec<_> = quads.iter().filter(|(q, _)| q.border.color == colors.outer).collect();
+                assert_eq!(line.len(), 1);
+                assert!((line[0].0.border.width * scale - 1.0).abs() < 1e-4, "the line keeps to its pixel");
+                let layer = r.drawn.iter().position(|d| matches!(d, Drawn::Layer(_))).unwrap();
+                let end = r.drawn.iter().position(|d| *d == Drawn::LayerEnd).unwrap();
+                let images: Vec<(Rectangle, f32)> = r.drawn[layer..end]
+                    .iter()
+                    .filter_map(|d| if let Drawn::Image(b, o) = d { Some((*b, *o)) } else { None })
+                    .collect();
+                assert_eq!(images.len(), if tone == 0.4 { 16 } else { 8 }, "{scale} {tone}");
+                let inner = card.shrink(px);
+                for (b, _) in &images {
+                    assert!(
+                        b.x >= inner.x - 1e-3 && b.y >= inner.y - 1e-3 && b.x + b.width <= inner.x + inner.width + 1e-3,
+                        "{scale}: {b:?} inside {inner:?}"
+                    );
                 }
             }
         }

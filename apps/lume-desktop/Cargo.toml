@@ -20,6 +20,13 @@ rustix = { version = "1", features = ["fs", "event", "process", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 open = "5"
+# The bare wallpaper's covers (`bare`): a connection of their own, below iced.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+# Where the windows are (`bare`): a menu's second right click opens it again
+# only over the bare desk, not over a window.
+cosmic-protocols = { git = "https://github.com/pop-os/cosmic-protocols", default-features = false, features = ["client"] }
 
 [dev-dependencies]
 # The widgets drawn as iced draws them (its resvg, with text), without SF Pro.

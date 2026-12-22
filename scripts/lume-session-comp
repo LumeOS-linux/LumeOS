@@ -419,23 +419,73 @@ if [[ -n "$PORTAL_DROPIN" ]] && command -v systemctl >/dev/null 2>&1; then
     fi
 fi
 
-# 1. Polkit authentication agent (standard Wayland/Qt — works without Hyprland)
-if [[ -n "${LUME_POLKIT_AGENT+x}" ]]; then
-    _polkit_candidates=("$LUME_POLKIT_AGENT")
-else
-    # hyprpolkitagent only as the last resort: it belongs to Hyprland.
-    _polkit_candidates=(
-        /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1
-        /usr/lib/polkit-kde-authentication-agent-1
-        /usr/lib/hyprpolkitagent/hyprpolkitagent
-    )
-fi
-for pa in "${_polkit_candidates[@]}"; do
-    if [[ -n "$pa" && -x "$pa" ]]; then
-        _spawn "$LOGDIR/polkit.log" "$pa"
-        break
-    fi
+# 1. Polkit authentication agent: LumeOS's own (lume-polkit-agent, the
+#    password prompt on the popups' glass), watched by _polkit_supervise so
+#    the session falls back to a stock agent whenever it does not register or
+#    goes away: never no agent at all. LUME_POLKIT_AGENT=<path> runs only that
+#    one (as before); LUME_OWN_POLKIT=0 skips ours.
+# hyprpolkitagent only as the last resort: it belongs to Hyprland.
+_polkit_fallback=""
+for pa in ${LUME_POLKIT_FALLBACK-/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1 /usr/lib/polkit-kde-authentication-agent-1 /usr/lib/hyprpolkitagent/hyprpolkitagent}; do
+    if [[ -n "$pa" && -x "$pa" ]]; then _polkit_fallback=$pa; break; fi
 done
+_polkit_own="$(command -v lume-polkit-agent 2>/dev/null || true)"
+
+# _polkit_supervise <own> <fallback> <ready file> <setpriv> <ticks of 0.1 s>:
+# runs <own>; it writes its pid to <ready file> once polkitd has it. If it
+# exits first, does not get there in time, or exits later, <fallback> takes
+# its place (exec, keeping this process's parent-death signal).
+_polkit_supervise() {
+    local own=$1 fallback=$2 ready=$3 sp=$4 ticks=$5 pid i rc sock
+    sock=${WAYLAND_DISPLAY:-wayland-0}
+    [[ $sock == /* ]] || sock=${XDG_RUNTIME_DIR:-}/$sock
+    _fall() {
+        # Without the compositor's socket the session is ending (the agent
+        # lost its display): no other agent then.
+        if [[ ! -S $sock ]]; then
+            echo "lume-session: lume-polkit-agent $1; the session is ending" >&2
+            exit 0
+        fi
+        echo "lume-session: lume-polkit-agent $1; starting ${fallback:-no other agent}" >&2
+        [[ -n "$fallback" ]] && exec "$fallback"
+        exit 1
+    }
+    # TERM, and KILL if it is still there 2 s later.
+    _stop() {
+        kill "$pid" 2>/dev/null
+        for (( i = 0; i < 20; i++ )); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        kill -KILL "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+    }
+    rm -f "$ready" 2>/dev/null || true
+    if [[ -n "$sp" ]]; then "$sp" --pdeathsig=TERM -- "$own" & else "$own" & fi
+    pid=$!
+    trap 'kill "$pid" 2>/dev/null; exit 0' TERM HUP INT
+    for (( i = 0; i < ticks; i++ )); do
+        [[ "$(cat "$ready" 2>/dev/null)" == "$pid" ]] && break
+        if ! kill -0 "$pid" 2>/dev/null; then
+            wait "$pid" 2>/dev/null; rc=$?
+            _fall "exited before registering (status $rc)"
+        fi
+        sleep 0.1
+    done
+    if [[ "$(cat "$ready" 2>/dev/null)" != "$pid" ]]; then
+        _stop
+        _fall "did not register in time"
+    fi
+    wait "$pid"; rc=$?
+    rm -f "$ready" 2>/dev/null || true
+    _fall "exited (status $rc)"
+}
+
+if [[ -n "${LUME_POLKIT_AGENT+x}" ]]; then
+    [[ -n "$LUME_POLKIT_AGENT" && -x "$LUME_POLKIT_AGENT" ]] && _spawn "$LOGDIR/polkit.log" "$LUME_POLKIT_AGENT"
+elif [[ -n "$_polkit_own" && "${LUME_OWN_POLKIT:-1}" != 0 ]]; then
+    _spawn "$LOGDIR/polkit.log" "${BASH:-bash}" -c "$(declare -f _polkit_supervise); _polkit_supervise \"\$@\"" _ \
+        "$_polkit_own" "$_polkit_fallback" "$XDG_RUNTIME_DIR/lume-polkit-agent.ready" "$SETPRIV" "${LUME_POLKIT_READY_TICKS:-50}"
+elif [[ -n "$_polkit_fallback" ]]; then
+    _spawn "$LOGDIR/polkit.log" "$_polkit_fallback"
+fi
 
 # 2. Wallpaper (read persisted wallpaper from ~/.config/lumeos/wallpaper.conf or ~/.config/lumeos/wallpaper;
 #    the old ~/.config/hypr/wallpaper.conf is copied over once, then left alone)

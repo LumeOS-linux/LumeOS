@@ -35,6 +35,47 @@ fn gradient_vs_main(input: GradientVertexInput) -> GradientVertexOutput {
     return output;
 }
 
+/// One stop of [`gradient`]'s walk (lume): what the loop over the stops did
+/// for stop `i`, given the stops it reads, so no array is indexed by a
+/// variable. Such an index makes the shader keep both arrays in memory
+/// instead of registers, for every pixel; this runs the same steps in the
+/// same order, so the colour is the same.
+fn gradient_step(
+    color: vec4<f32>,
+    coord_offset: f32,
+    run: bool,
+    first_offset: f32,
+    first_color: vec4<f32>,
+    curr_offset: f32,
+    next_offset: f32,
+    from_: vec4<f32>,
+    to_: vec4<f32>,
+    last_offset: f32,
+    last_color: vec4<f32>,
+) -> vec4<f32> {
+    if (!run) {
+        return color;
+    }
+
+    var stepped = color;
+
+    if (coord_offset <= first_offset) {
+        stepped = first_color;
+    }
+
+    if (curr_offset <= coord_offset && coord_offset <= next_offset) {
+        let factor = smoothstep(curr_offset, next_offset, coord_offset);
+
+        stepped = interpolate_color(from_, to_, factor);
+    }
+
+    if (coord_offset >= last_offset) {
+        stepped = last_color;
+    }
+
+    return stepped;
+}
+
 /// Returns the current interpolated color with a max 8-stop gradient
 fn gradient(
     raw_position: vec2<f32>,
@@ -51,35 +92,50 @@ fn gradient(
     let unit = normalize(v1);
     let coord_offset = dot(unit, v2) / length(v1);
 
-    //need to store these as a var to use dynamic indexing in a loop
-    //this is already added to wgsl spec but not in wgpu yet
-    var colors_arr = colors;
-    var offsets_arr = offsets;
+    // The last stop, picked without indexing by a variable (see
+    // `gradient_step`); it is only read when some stop is walked.
+    var last_offset = offsets[0];
+    var last_color = colors[0];
+    if (last_index == 1) {
+        last_offset = offsets[1];
+        last_color = colors[1];
+    }
+    if (last_index == 2) {
+        last_offset = offsets[2];
+        last_color = colors[2];
+    }
+    if (last_index == 3) {
+        last_offset = offsets[3];
+        last_color = colors[3];
+    }
+    if (last_index == 4) {
+        last_offset = offsets[4];
+        last_color = colors[4];
+    }
+    if (last_index == 5) {
+        last_offset = offsets[5];
+        last_color = colors[5];
+    }
+    if (last_index == 6) {
+        last_offset = offsets[6];
+        last_color = colors[6];
+    }
+    if (last_index == 7) {
+        last_offset = offsets[7];
+        last_color = colors[7];
+    }
 
     var color: vec4<f32>;
 
     let noise_granularity: f32 = 0.3/255.0;
 
-    for (var i: i32 = 0; i < last_index; i++) {
-        let curr_offset = offsets_arr[i];
-        let next_offset = offsets_arr[i+1];
-
-        if (coord_offset <= offsets_arr[0]) {
-            color = colors_arr[0];
-        }
-
-        if (curr_offset <= coord_offset && coord_offset <= next_offset) {
-            let from_ = colors_arr[i];
-            let to_ = colors_arr[i+1];
-            let factor = smoothstep(curr_offset, next_offset, coord_offset);
-
-            color = interpolate_color(from_, to_, factor);
-        }
-
-        if (coord_offset >= offsets_arr[last_index]) {
-            color = colors_arr[last_index];
-        }
-    }
+    color = gradient_step(color, coord_offset, 0 < last_index, offsets[0], colors[0], offsets[0], offsets[1], colors[0], colors[1], last_offset, last_color);
+    color = gradient_step(color, coord_offset, 1 < last_index, offsets[0], colors[0], offsets[1], offsets[2], colors[1], colors[2], last_offset, last_color);
+    color = gradient_step(color, coord_offset, 2 < last_index, offsets[0], colors[0], offsets[2], offsets[3], colors[2], colors[3], last_offset, last_color);
+    color = gradient_step(color, coord_offset, 3 < last_index, offsets[0], colors[0], offsets[3], offsets[4], colors[3], colors[4], last_offset, last_color);
+    color = gradient_step(color, coord_offset, 4 < last_index, offsets[0], colors[0], offsets[4], offsets[5], colors[4], colors[5], last_offset, last_color);
+    color = gradient_step(color, coord_offset, 5 < last_index, offsets[0], colors[0], offsets[5], offsets[6], colors[5], colors[6], last_offset, last_color);
+    color = gradient_step(color, coord_offset, 6 < last_index, offsets[0], colors[0], offsets[6], offsets[7], colors[6], colors[7], last_offset, last_color);
 
     return color + mix(-noise_granularity, noise_granularity, random(raw_position));
 }
@@ -100,7 +156,7 @@ fn gradient_fs_main(input: GradientVertexOutput) -> @location(0) vec4<f32> {
     let offsets_1: vec4<f32> = unpack_u32(input.offsets.xy);
     let offsets_2: vec4<f32> = unpack_u32(input.offsets.zw);
 
-    var offsets = array<f32, 8>(
+    let offsets = array<f32, 8>(
         offsets_1.x,
         offsets_1.y,
         offsets_1.z,
@@ -112,11 +168,31 @@ fn gradient_fs_main(input: GradientVertexOutput) -> @location(0) vec4<f32> {
     );
 
     var last_index = 7;
-    for (var i: i32 = 0; i <= 7; i++) {
-        if (offsets[i] >= 1.0) {
-            last_index = i;
-            break;
-        }
+    // The first stop past the end, without indexing by a variable: checked
+    // from the last stop down, so the first one found is the one that stays.
+    if (offsets_2.w >= 1.0) {
+        last_index = 7;
+    }
+    if (offsets_2.z >= 1.0) {
+        last_index = 6;
+    }
+    if (offsets_2.y >= 1.0) {
+        last_index = 5;
+    }
+    if (offsets_2.x >= 1.0) {
+        last_index = 4;
+    }
+    if (offsets_1.w >= 1.0) {
+        last_index = 3;
+    }
+    if (offsets_1.z >= 1.0) {
+        last_index = 2;
+    }
+    if (offsets_1.y >= 1.0) {
+        last_index = 1;
+    }
+    if (offsets_1.x >= 1.0) {
+        last_index = 0;
     }
 
     return gradient(input.raw_position, input.direction, colors, offsets, last_index);

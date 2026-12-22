@@ -716,6 +716,57 @@ pub fn material_card(w: f64, h: f64, p: &Params, m: &Material) -> String {
     document(ww, hh, &defs, &body)
 }
 
+/// The deeper shadow of a widget picked up (macOS's): this far down, this
+/// soft, this dark on the light glass and on the dark one. It fits in
+/// [`MARGIN`]: at the margin's edge its tail is 2 % of it, under 2/255.
+pub const LIFT_Y: f64 = 14.0;
+pub const LIFT_BLUR: f64 = 26.0;
+pub const LIFT_A: f64 = 0.14;
+pub const LIFT_A_DARK: f64 = 0.30;
+
+/// What a widget picked up adds to its card's shadow, in the card's
+/// document (`w + 2 MARGIN` by `h + 2 MARGIN`): kept outside the card, so
+/// that the glass is not darker for it. Shown more or less opaque while it
+/// rises and settles.
+pub fn lift_shadow(w: f64, h: f64, p: &Params, dark: bool) -> String {
+    let (ww, hh) = (w + 2.0 * MARGIN, h + 2.0 * MARGIN);
+    let path = squircle(w, h, p.radius, p.smooth, 0.0);
+    let defs = format!(
+        "<mask id=\"o\" maskUnits=\"userSpaceOnUse\" x=\"{x}\" y=\"{x}\" width=\"{ww}\" height=\"{hh}\">\
+         <rect x=\"{x}\" y=\"{x}\" width=\"{ww}\" height=\"{hh}\" fill=\"#ffffff\"/><path d=\"{path}\" fill=\"#000000\"/></mask>\
+         <filter id=\"l\" x=\"-50%\" y=\"-50%\" width=\"200%\" height=\"200%\"><feGaussianBlur stdDeviation=\"{}\"/></filter>",
+        n2(LIFT_BLUR / 2.0),
+        x = -MARGIN,
+    );
+    let body = format!(
+        "<g mask=\"url(#o)\"><path d=\"{path}\" fill=\"#000000\" fill-opacity=\"{}\" transform=\"translate(0 {})\" filter=\"url(#l)\"/></g>",
+        n2(if dark { LIFT_A_DARK } else { LIFT_A }),
+        n2(LIFT_Y),
+    );
+    document(ww, hh, &defs, &body)
+}
+
+/// Around the outline of where a dragged widget lands, logical px.
+pub const OUTLINE_PAD: f64 = 2.0;
+/// Its line: this wide, white this opaque (macOS's, light on any wallpaper).
+pub const OUTLINE_W: f64 = 2.0;
+pub const OUTLINE_A: f64 = 0.6;
+
+/// The outline of where a dragged widget lands: the card's own shape, a
+/// light line just inside it, in a document `OUTLINE_PAD` larger than the
+/// card on every side.
+pub fn outline(w: f64, h: f64, p: &Params) -> String {
+    let (ww, hh) = (w + 2.0 * OUTLINE_PAD, h + 2.0 * OUTLINE_PAD);
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{ww}\" height=\"{hh}\" viewBox=\"0 0 {ww} {hh}\">\
+         <g transform=\"translate({OUTLINE_PAD} {OUTLINE_PAD})\"><path d=\"{}\" fill=\"none\" stroke=\"#ffffff\" stroke-opacity=\"{}\" \
+         stroke-width=\"{}\"/></g></svg>",
+        squircle(w, h, p.radius, p.smooth, OUTLINE_W / 2.0),
+        n2(OUTLINE_A),
+        n2(OUTLINE_W),
+    )
+}
+
 fn document(w: f64, h: f64, defs: &str, body: &str) -> String {
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\"><defs>{defs}</defs>\
@@ -1341,6 +1392,52 @@ mod tests {
     /// A document as usvg reads it (an empty font list: the XML is what is checked).
     fn parse(svg: &str) -> resvg::usvg::Tree {
         resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).unwrap_or_else(|e| panic!("{e}: {svg}"))
+    }
+
+    /// `svg` drawn at 1:1, as alpha by (x, y).
+    fn alpha(svg: &str) -> impl Fn(u32, u32) -> u8 + use<> {
+        let tree = parse(svg);
+        let size = tree.size().to_int_size();
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(size.width(), size.height()).unwrap();
+        resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+        move |x, y| pixmap.pixel(x, y).map_or(0, |p| p.alpha())
+    }
+
+    #[test]
+    fn the_lift_shadow_is_all_outside_the_card_and_deepest_below_it() {
+        for (w, h) in [(170.0, 170.0), (360.0, 170.0), (360.0, 360.0)] {
+            for (p, dark) in [(&A, false), (&A, true), (&M, false), (&M, true)] {
+                let a = alpha(&lift_shadow(w, h, p, dark));
+                let (m, cx) = (MARGIN as u32, (MARGIN + w / 2.0) as u32);
+                // Never on the glass: its inside, and just inside its edges.
+                for (x, y) in [(cx, m + (h / 2.0) as u32), (cx, m + 2), (cx, m + h as u32 - 3), (m + 2, m + (h / 2.0) as u32)] {
+                    assert_eq!(a(x, y), 0, "{w}x{h} dark {dark}: shadow on the card at ({x}, {y})");
+                }
+                // Below the card more than above it (it is cast down), and
+                // fading out to nothing at the document's edge.
+                let (below, above) = (a(cx, m + h as u32 + 6), a(cx, m - 6));
+                assert!(below > above && below > 8, "{w}x{h}: below {below}, above {above}");
+                assert!(a(cx, (2.0 * MARGIN + h) as u32 - 1) <= 3, "{w}x{h}: cut at the bottom");
+                assert!(a(0, m + (h / 2.0) as u32) <= 3, "{w}x{h}: cut at the left");
+            }
+        }
+    }
+
+    #[test]
+    fn the_outline_is_a_thin_light_line_around_an_empty_place() {
+        for (w, h) in [(170.0, 170.0), (360.0, 170.0)] {
+            let svg = outline(w, h, &A);
+            let tree = parse(&svg);
+            assert_eq!((tree.size().width(), tree.size().height()), ((w + 2.0 * OUTLINE_PAD) as f32, (h + 2.0 * OUTLINE_PAD) as f32));
+            let a = alpha(&svg);
+            let (pad, cy) = (OUTLINE_PAD as u32, (OUTLINE_PAD + h / 2.0) as u32);
+            // On the card's edge, the line; inside it and outside it, nothing.
+            assert!(a(pad, cy) > 100, "no line on the left edge");
+            assert!(a(pad + (w / 2.0) as u32, pad) > 100, "no line on the top edge");
+            assert_eq!(a(pad + (w / 2.0) as u32, cy), 0, "filled");
+            assert_eq!(a(pad + 4, cy), 0, "a thick line");
+            assert_eq!(a(0, cy), 0, "outside the card");
+        }
     }
 
     #[test]

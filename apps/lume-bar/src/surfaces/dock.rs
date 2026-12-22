@@ -20,10 +20,10 @@
 //! on the Top layer, so a fullscreen window covers it, strip included.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use cosmic::Element;
 use cosmic::app::Task;
@@ -44,7 +44,8 @@ use lume_shell_core::{desks, hypr, icons, overview};
 use lume_ui::anim::ease;
 use lume_ui::pace::{FrameClock, paced_with_pointer};
 use lume_ui::shell::menu_plate::MenuPlate;
-use resvg::{tiny_skia, usvg};
+
+mod raster;
 
 use super::{Geometry, Overlay, OverlayCx, Screen, Shared, kit, run};
 use crate::{Look, glyphs};
@@ -88,6 +89,10 @@ const NAME_PAD: f32 = 10.0;
 const NAME_RADIUS: f32 = 9.0;
 /// The plate floats this far off the edge.
 const BOTTOM: f32 = 8.0;
+/// An app's icon in the head of its windows' card.
+const MENU_ICON: f32 = 20.0;
+/// The largest an icon stands in for a window with no picture yet, in the windows' card.
+const PEEK_ICON_MAX: f32 = 72.0;
 const MENU_W: f32 = 240.0;
 /// A menu row (kit::row_item).
 const MENU_ROW_H: f32 = lume_ui::tokens::menu::ROW_H;
@@ -171,7 +176,9 @@ pub enum Msg {
     Check(u64),
     /// Where Hyprland has the pointer.
     Cursor(u64, Option<(i32, i32)>),
-    Installed(Arc<Index>),
+    /// The installed apps read again, and the classes whose icon file
+    /// changed on disk since it was drawn (R-F57d M2).
+    Installed(Arc<Index>, Vec<String>),
     /// The pointer rested on this app.
     Rest(u64, String),
     /// One window thumbnail captured while the dock was up for the `u64`th time.
@@ -180,8 +187,8 @@ pub enum Msg {
     CapturerReady(Option<Capturer>),
     /// Releases expired thumbnail handles from RAM/GPU atlas while idle.
     EvictThumbs(u64),
-    /// Icons by class, drawn for a scale.
-    Icons(f32, Vec<(String, Option<image::Handle>)>),
+    /// Icons drawn in the background, by class.
+    Icons(Vec<DrawnIcons>),
     /// From the socket: show (true), hide (false) or toggle, on the focused
     /// monitor.
     Show(Option<bool>),
@@ -215,6 +222,26 @@ pub enum Msg {
 }
 
 /// A value on its way: from, to, since when, for how long.
+/// The file an icon is drawn from, and when it last changed.
+type IconSrc = (PathBuf, Option<SystemTime>);
+
+/// One app's icons, drawn in the background.
+#[derive(Debug, Clone)]
+pub struct DrawnIcons {
+    class: String,
+    /// The sizes asked for: back, drawn or not.
+    asked: Vec<u32>,
+    /// What they were drawn from; None for one of ours.
+    src: Option<IconSrc>,
+    /// Each size drawn; None for an app without an icon.
+    drawn: Option<Vec<(u32, image::Handle)>>,
+}
+
+/// The most sizes drawn for one monitor's spring: beyond it (a high
+/// magnifier at 2×) every few pixels, the ones between from the next larger
+/// (R-F57d B2).
+const MAX_SPRING_SIZES: u32 = 32;
+
 #[derive(Debug, Clone, Copy)]
 struct Glide {
     from: f32,
@@ -338,6 +365,10 @@ pub struct Dock {
     /// not on every frame under the pointer.
     arrows: RefCell<Vec<(glyphs::Toward, [u32; 8], svg::Handle)>>,
     heights: RefCell<HashMap<String, f32>>,
+    /// The plate's light ([`plate_light`]) for the plate it was drawn for.
+    light: RefCell<Option<([u32; 8], Rectangle, image::Handle)>>,
+    /// The plate's lights let go of in `view`, to evict from the GPU.
+    light_stale: RefCell<Vec<image_cache::Id>>,
     up: Option<Up>,
     favorites: Vec<String>,
     /// The running apps, in the order they appeared.
@@ -345,10 +376,17 @@ pub struct Dock {
     apps: Vec<App>,
     index: Arc<Index>,
     index_at: Option<Instant>,
-    /// By class: each app's icon, None for an app without one. A class not
-    /// here yet has its icon under way.
-    icons: HashMap<String, Option<image::Handle>>,
-    /// The sharpest monitor's scale: what the icons are drawn for.
+    /// By class: each app's icon at every whole pixel size it is drawn at
+    /// (`icon_px`), None for an app without one. A class not here yet has
+    /// its icon under way.
+    icons: HashMap<String, Option<BTreeMap<u32, image::Handle>>>,
+    /// The icons asked for and not back yet, by class and size.
+    icons_asked: HashSet<(String, u32)>,
+    /// What each class's icon was drawn from: drawn again when it changes.
+    /// The icon theme is the session's (`QS_ICON_THEME`, read once by
+    /// `lume_shell_core::icons`), so it never changes under a running bar.
+    icon_src: HashMap<String, IconSrc>,
+    /// The sharpest monitor's scale: what the thumbnails are captured for.
     scale: f32,
     /// The wait to show under way: on which output, and its number.
     dwell: Option<(String, u64)>,
@@ -377,8 +415,8 @@ pub struct Dock {
     cfg: core::DockConfig,
     /// Last evaluated auto-hide state for the active monitor/workspace.
     auto_hiding: bool,
-    /// Pixel size last used to rasterize icons (invalidates cache on resize).
-    icon_px: u32,
+    /// The sizes, in pixels, an icon is drawn at ([`Dock::icon_sizes`]).
+    icon_px: BTreeSet<u32>,
     /// The cards over the plate are of the popups' material: lume-comp gives
     /// them its popups' glass (`set_material_region`) and the material is on
     /// (`tone::look_for`). Otherwise they are drawn, and have glass, as the
@@ -682,6 +720,23 @@ impl Dock {
             core::DockPosition::Left => Point::new(BOTTOM + DOT_ROOM, slot.x),
             core::DockPosition::Right => Point::new(self.sidebar_layer_w(output) - BOTTOM - DOT_ROOM - slot.size, slot.x),
         }
+    }
+
+    /// [`Dock::icon_origin`] as the icon is drawn: its corner and its side on
+    /// whole pixels of `output`, the side its own size rounded and the
+    /// corner where that puts its middle and its foot (F57d). Pixel for pixel
+    /// of its bitmap, as wide as it is tall in every frame of the spring.
+    fn icon_rect(&self, output: &str, slot: core::Slot) -> (Point, f32) {
+        let s = self.pixels(output);
+        let side = (slot.size * s).round();
+        let along = ((slot.x + slot.size / 2.0) * s - side / 2.0).round();
+        let o = self.icon_origin(output, slot);
+        let (x, y) = match self.position(output) {
+            core::DockPosition::Bottom => (along, ((o.y + slot.size) * s).round() - side),
+            core::DockPosition::Left => ((o.x * s).round(), along),
+            core::DockPosition::Right => (((o.x + slot.size) * s).round() - side, along),
+        };
+        (Point::new(x / s, y / s), side / s)
     }
 
     /// How far the name's bubble is from the plate's bottom: TIP_AIR off the
@@ -1003,44 +1058,220 @@ impl Dock {
         usize::from(self.apps.first().is_some_and(|a| a.key == core::LAUNCHPAD_KEY))
     }
 
-    /// The apps as Hyprland is now; the task draws the icons not had yet.
+    /// The apps as Hyprland is now; the task draws the icons not had yet
+    /// and lets go of the ones no longer shown.
     fn rebuild(&mut self, st: &hypr::State) -> Task<Msg> {
         self.build_apps(st);
         self.publish_dock_targets(st);
-        let scale = st.monitors.iter().map(|m| m.scale as f32).fold(1.0, f32::max);
-        let px = (self.icon_size() * (1.0 + self.magnify_scale()) * scale).ceil().max(48.0) as u32;
-        if scale != self.scale || px != self.icon_px {
-            self.scale = scale;
-            self.icon_px = px;
-            self.icons.clear();
-        }
-        // The places (Downloads, Trash) are their drawing alone, loose as on
-        // macOS; the apps all share the squircle.
-        let wanted: Vec<(String, bool)> = self
-            .apps
-            .iter()
-            .filter(|a| !self.icons.contains_key(&a.class))
-            .map(|a| (a.class.clone(), core::is_place(&a.key)))
-            .collect();
+        // As `icon_sizes` has it, so the card's and the menu's icons are
+        // drawn at a size it drew (R-F57d M1).
+        self.scale =
+            st.monitors.iter().map(|m| lume_shell_core::monitors::snap_scale(m.scale) as f32).fold(1.0, f32::max);
+        self.icon_px = self.icon_sizes(&st.monitors);
+        let evict = self.prune_icons();
+        let wanted = self.missing_icons();
+        // All of them drawn at all their sizes: nothing to do (F57d: a Dock at rest costs nothing).
         if wanted.is_empty() {
-            return Task::none();
+            return evict;
         }
-        cosmic::task::future(async move {
+        for (class, _, sizes) in &wanted {
+            self.icons_asked.extend(sizes.iter().map(|&px| (class.clone(), px)));
+        }
+        let draw = cosmic::task::future(async move {
             let drawn = tokio::task::spawn_blocking(move || {
-                let draw = |(class, loose): (String, bool)| {
-                    let icon = if loose {
-                        icons::for_class(&class).and_then(|p| draw_loose(&p, px))
-                    } else {
-                        lume_ui::lume_icons::svg_for_class(&class)
-                            .and_then(|bytes| draw_svg_bytes(bytes, px, false))
-                            .or_else(|| icons::for_class(&class).and_then(|p| draw_icon(&p, px)))
+                let draw = |(class, loose, asked): (String, bool, Vec<u32>)| {
+                    let most = asked.iter().copied().max().unwrap_or(0);
+                    let file = |p: PathBuf| {
+                        let at = std::fs::metadata(raster::largest_sibling(&p)).and_then(|m| m.modified()).ok();
+                        (p, at)
                     };
-                    (class, icon)
+                    // The places (Downloads, Trash) are their drawing alone, loose as on
+                    // macOS; the apps all share the squircle.
+                    let (src, source) = if loose {
+                        let src = icons::for_class(&class).map(file);
+                        let source = src.as_ref().and_then(|(p, _)| raster::Source::file(p, true, most));
+                        (src, source)
+                    } else if let Some(own) = lume_ui::lume_icons::svg_for_class(&class).and_then(raster::Source::own) {
+                        (None, Some(own))
+                    } else {
+                        let src = icons::for_class(&class).map(file);
+                        let source = src.as_ref().and_then(|(p, _)| raster::Source::file(p, false, most));
+                        (src, source)
+                    };
+                    let drawn = source.map(|source| {
+                        asked
+                            .iter()
+                            .filter_map(|&px| Some((px, image::Handle::from_rgba(px, px, source.draw(px)?))))
+                            .collect()
+                    });
+                    DrawnIcons { class, asked, src, drawn }
                 };
                 wanted.into_iter().map(draw).collect()
             });
-            Msg::Icons(scale, drawn.await.unwrap_or_default())
-        })
+            Msg::Icons(drawn.await.unwrap_or_default())
+        });
+        Task::batch([evict, draw])
+    }
+
+    /// Lets go of the icons of apps no longer in the Dock and of the sizes
+    /// no longer drawn, in RAM and on the GPU (R-F57d B2).
+    fn prune_icons(&mut self) -> Task<Msg> {
+        let shown: HashSet<&str> = self.apps.iter().map(|a| a.class.as_str()).collect();
+        let mut gone = Vec::new();
+        self.icons.retain(|class, set| {
+            let keep = shown.contains(class.as_str());
+            if let Some(set) = set {
+                set.retain(|px, h| {
+                    let drawn = keep && self.icon_px.contains(px);
+                    if !drawn {
+                        gone.push(h.id());
+                    }
+                    drawn
+                });
+            }
+            keep
+        });
+        self.icons_asked.retain(|(class, px)| shown.contains(class.as_str()) && self.icon_px.contains(px));
+        self.icon_src.retain(|class, _| shown.contains(class.as_str()));
+        gone.extend(self.light_stale.take());
+        image_cache::evict(gone)
+    }
+
+    /// Every icon let go of, as the Dock is turned off.
+    fn drop_icons(&mut self) -> Task<Msg> {
+        let mut gone: Vec<image_cache::Id> =
+            self.icons.drain().flat_map(|(_, set)| set.into_iter().flatten().map(|(_, h)| h.id())).collect();
+        self.icons_asked.clear();
+        self.icon_src.clear();
+        self.icon_px.clear();
+        gone.extend(self.light.take().map(|(_, _, h)| h.id()));
+        gone.extend(self.light_stale.take());
+        image_cache::evict(gone)
+    }
+
+    /// The whole pixel sizes the icons are drawn at, on every monitor: from
+    /// the icon at rest to the magnifier's peak, the menu's and the largest
+    /// in the windows' card. Each is drawn once, pixel for pixel, so nothing
+    /// is resampled on screen (F57d).
+    fn icon_sizes(&self, monitors: &[hypr::Monitor]) -> BTreeSet<u32> {
+        let groups = self.groups();
+        let magnify = self.magnify_scale();
+        let mut sizes = BTreeSet::new();
+        let one = [hypr::Monitor { scale: 1.0, ..Default::default() }];
+        for m in if monitors.is_empty() { &one[..] } else { monitors } {
+            let s = lume_shell_core::monitors::snap_scale(m.scale) as f32;
+            let (mw, mh) = m.logical_size();
+            let pos = core::dock_position_for(&self.cfg, monitors, &m.name);
+            let axis = if pos.is_vertical() { mh } else { mw };
+            // A long dock on a small screen has smaller icons; with no apps,
+            // none (R-F57d M3).
+            let icon = if groups.iter().sum::<usize>() == 0 {
+                continue;
+            } else if axis > 0.0 {
+                core::layout_groups(&groups, axis, self.icon_size(), magnify, s, None).icon
+            } else {
+                self.icon_size()
+            };
+            let px = |size: f32| (size * s).round() as u32;
+            let (lo, hi) = (px(icon).max(1), px(icon * (1.0 + magnify)).max(1));
+            // Every pixel of the spring, or every few past MAX_SPRING_SIZES.
+            let step = (hi - lo).div_ceil(MAX_SPRING_SIZES - 1).max(1);
+            sizes.extend((lo..hi).step_by(step as usize));
+            sizes.insert(hi);
+            sizes.insert(px(MENU_ICON));
+            sizes.insert(px(PEEK_ICON_MAX));
+        }
+        sizes
+    }
+
+    /// The icons not drawn yet nor under way, at the sizes they lack: by
+    /// class, whether it is a place, and the sizes.
+    fn missing_icons(&self) -> Vec<(String, bool, Vec<u32>)> {
+        let mut seen = HashSet::new();
+        self.apps
+            .iter()
+            .filter(|a| seen.insert(a.class.as_str()))
+            .filter_map(|a| {
+                let have = match self.icons.get(&a.class) {
+                    Some(None) => return None,
+                    Some(Some(set)) => Some(set),
+                    None => None,
+                };
+                let sizes: Vec<u32> = self
+                    .icon_px
+                    .iter()
+                    .copied()
+                    .filter(|px| !have.is_some_and(|set| set.contains_key(px)))
+                    .filter(|&px| !self.icons_asked.contains(&(a.class.clone(), px)))
+                    .collect();
+                (!sizes.is_empty()).then(|| (a.class.clone(), core::is_place(&a.key), sizes))
+            })
+            .collect()
+    }
+
+    /// The icons drawn in the background, into the cache: only the sizes
+    /// still drawn of the apps still shown (a scale may have changed on the
+    /// way, an app closed); the rest let go of. Only the sizes this draw
+    /// asked for are no longer under way, and an app without an icon never
+    /// takes the place of one drawn (R-F57d B2).
+    fn take_icons(&mut self, drawn: Vec<DrawnIcons>) -> Task<Msg> {
+        let mut gone = Vec::new();
+        for DrawnIcons { class, asked, src, drawn } in drawn {
+            for px in asked {
+                self.icons_asked.remove(&(class.clone(), px));
+            }
+            let shown = self.apps.iter().any(|a| a.class == class);
+            let Some(drawn) = drawn else {
+                if shown {
+                    self.icons.entry(class).or_insert(None);
+                }
+                continue;
+            };
+            if !shown {
+                gone.extend(drawn.into_iter().map(|(_, h)| h.id()));
+                continue;
+            }
+            if let Some(src) = src {
+                self.icon_src.insert(class.clone(), src);
+            }
+            let set = self.icons.entry(class).or_insert(None).get_or_insert_with(BTreeMap::new);
+            for (px, h) in drawn {
+                if !self.icon_px.contains(&px) {
+                    gone.push(h.id());
+                } else if let Some(old) = set.insert(px, h) {
+                    gone.push(old.id());
+                }
+            }
+        }
+        image_cache::evict(gone)
+    }
+
+    /// The classes whose icon file changed on disk since it was drawn.
+    fn changed_icons(src: &HashMap<String, IconSrc>) -> Vec<String> {
+        src.iter()
+            .filter(|(_, (path, at))| {
+                std::fs::metadata(raster::largest_sibling(path)).and_then(|m| m.modified()).ok() != *at
+            })
+            .map(|(class, _)| class.clone())
+            .collect()
+    }
+
+    /// Lets go of the icons to look for again: the classes given and the
+    /// apps that had none (one may have been installed since).
+    fn forget_icons(&mut self, classes: &[String]) -> Task<Msg> {
+        let mut gone = Vec::new();
+        self.icons.retain(|class, set| {
+            let keep = set.is_some() && !classes.contains(class);
+            if !keep {
+                gone.extend(set.iter().flat_map(|set| set.values().map(|h| h.id())));
+            }
+            keep
+        });
+        for class in classes {
+            self.icon_src.remove(class);
+        }
+        icons::forget_misses();
+        image_cache::evict(gone)
     }
 
     /// Publishes each app's exact Dock icon `(x, y)` in monitor-local logical coords
@@ -1236,8 +1467,12 @@ impl Dock {
             return Task::batch([evict, icons]);
         }
         self.index_at = Some(Instant::now());
+        let src = self.icon_src.clone();
         let installed = cosmic::task::future(async move {
-            Msg::Installed(Arc::new(tokio::task::spawn_blocking(Index::load).await.unwrap_or_default()))
+            let (index, changed) = tokio::task::spawn_blocking(move || (Index::load(), Self::changed_icons(&src)))
+                .await
+                .unwrap_or_default();
+            Msg::Installed(Arc::new(index), changed)
         });
         Task::batch([evict, icons, installed])
     }
@@ -1995,17 +2230,15 @@ impl Overlay for Dock {
                     }
                 });
             }
-            Msg::Installed(index) => {
+            Msg::Installed(index, changed) => {
                 self.index = index;
+                let forget = self.forget_icons(&changed);
                 if self.up.as_ref().is_some_and(|u| u.press.is_none()) {
-                    return self.rebuild(&cx.shared.sv.hypr);
+                    return Task::batch([forget, self.rebuild(&cx.shared.sv.hypr)]);
                 }
+                return forget;
             }
-            Msg::Icons(scale, drawn) => {
-                if scale == self.scale {
-                    self.icons.extend(drawn);
-                }
-            }
+            Msg::Icons(drawn) => return self.take_icons(drawn),
             Msg::Show(on) => {
                 let up = self.up.as_ref().is_some_and(|u| !u.hiding);
                 return match (on.unwrap_or(!up), up) {
@@ -2106,7 +2339,8 @@ impl Overlay for Dock {
                     self.dwell = None;
                     self.auto_hiding = false;
                     let evict = self.drain_thumbs();
-                    return Task::batch([evict, self.sync_edge_barrier()]);
+                    let icons = self.drop_icons();
+                    return Task::batch([evict, icons, self.sync_edge_barrier()]);
                 }
                 self.refresh_monitors();
                 if let (Some(prev_pos), Some(up_out)) = (prev_up_pos, self.up.as_ref().map(|u| u.output.clone()))
@@ -2127,15 +2361,15 @@ impl Overlay for Dock {
                     || self.cfg.auto_sidebar_side != prev.auto_sidebar_side;
                 let vis_task = self.sync_autohide(cx);
         let barrier_task = self.sync_edge_barrier();
+                // Another edge has another length, and a long Dock another icon (R-F57d M1).
                 let icons_task = if (self.cfg.icon_size - prev.icon_size).abs() > 0.1
                     || self.cfg.magnify != prev.magnify
                     || (self.cfg.magnify_scale - prev.magnify_scale).abs() > 0.01
+                    || placement_changed
+                    || !prev.enabled
                 {
                     self.rebuild(&cx.shared.sv.hypr)
                 } else {
-                    if placement_changed {
-                        self.publish_dock_targets(&cx.shared.sv.hypr);
-                    }
                     Task::none()
                 };
                 return Task::batch([evict_task, vis_task, barrier_task, icons_task]);
@@ -2433,14 +2667,41 @@ impl Dock {
             .y(plate_y)
             .into(),
         );
-        // The highlight (dark only): one pixel inside the rim, between the corners.
-        let along = (l.width - 2.0 * radius).max(0.0);
+        // The highlight (dark only): on the rim itself along the side away
+        // from the edge, fading out round the corners (F57d), drawn once per
+        // plate and pixel for pixel.
         if m.highlight.a > 0.0 {
-            layers.push(match pos {
-                core::DockPosition::Bottom => fill(l.x + radius, plate_top + 1.0, along, 1.0, 0.0, m.highlight),
-                core::DockPosition::Left => fill(BOTTOM + plate_h - 2.0, l.x + radius, 1.0, along, 0.0, m.highlight),
-                core::DockPosition::Right => fill(plate_left_right + 1.0, l.x + radius, 1.0, along, 0.0, m.highlight),
-            });
+            let plate = Rectangle::new(Point::new(plate_x, plate_y), Size::new(plate_w, plate_h_dim));
+            let px = self.pixels(&up.output);
+            let key = [
+                pos as u32,
+                plate.x.to_bits(),
+                plate.y.to_bits(),
+                plate.width.to_bits(),
+                plate.height.to_bits(),
+                radius.to_bits(),
+                px.to_bits(),
+                m.highlight.a.to_bits(),
+            ];
+            let mut light = self.light.borrow_mut();
+            if light.as_ref().is_none_or(|(k, _, _)| *k != key) {
+                let new = plate_light(pos, plate, radius, px, m.highlight).map(|(at, h)| (key, at, h));
+                if let Some((_, _, old)) = std::mem::replace(&mut *light, new) {
+                    self.light_stale.borrow_mut().push(old.id());
+                }
+            }
+            if let Some((_, at, h)) = light.as_ref() {
+                layers.push(
+                    pin(image(h.clone())
+                        .width(at.width)
+                        .height(at.height)
+                        .content_fit(ContentFit::Fill)
+                        .filter_method(image::FilterMethod::Nearest))
+                    .x(at.x)
+                    .y(at.y)
+                    .into(),
+                );
+            }
         }
         let inset = (SEPARATOR_INSET * plate_h).round();
         for &sep in &l.separators {
@@ -2465,14 +2726,16 @@ impl Dock {
             let (app, slot) = (&self.apps[i], l.slots[place]);
             let dragged = up.drag.as_ref().is_some_and(|d| d.from == i);
             let pressed = up.press.is_some_and(|(p, _)| p == i) && up.drag.is_none();
-            let Point { x, y } = self.icon_origin(&up.output, slot);
-            // The dragged icon goes with the pointer along the edge.
+            let (Point { x, y }, side) = self.icon_rect(&up.output, slot);
+            // The dragged icon goes with the pointer along the edge, on whole pixels too.
+            let px = self.pixels(&up.output);
+            let whole = |at: f32| ((at - side / 2.0) * px).round() / px;
             let (x, y) = match up.pointer {
-                Some(p) if dragged && pos.is_vertical() => (x, p.y - slot.size / 2.0),
-                Some(p) if dragged => (p.x - slot.size / 2.0, y),
+                Some(p) if dragged && pos.is_vertical() => (x, whole(p.y)),
+                Some(p) if dragged => (whole(p.x), y),
                 _ => (x, y),
             };
-            let icon = self.icon(app, slot.size, if pressed { 0.6 } else { 1.0 }, look);
+            let icon = self.icon(app, side, if pressed { 0.6 } else { 1.0 }, look, px);
             let icon: Element<'a, Msg> = pin(icon).x(x).y(y).into();
             if dragged {
                 held = Some(icon);
@@ -2722,7 +2985,7 @@ impl Dock {
                     .border_radius([THUMB_RADIUS; 4])
                     .opacity(alpha)
                     .into(),
-                None => container(self.icon(app, (thumb_h * 0.34).clamp(40.0, 72.0), alpha, look))
+                None => container(self.icon(app, (thumb_h * 0.34).clamp(40.0, PEEK_ICON_MAX), alpha, look, self.scale))
                     .center_x(tw)
                     .center_y(thumb_h)
                     .into(),
@@ -2964,7 +3227,7 @@ impl Dock {
 
         let head = container(
             widget::row::with_children(vec![
-                self.icon(app, 20.0, 1.0, look),
+                self.icon(app, MENU_ICON, 1.0, look, self.scale),
                 ui_text::emphasized(&app.name, TextStyle::Subheadline)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .ellipsize(cosmic::iced::widget::text::Ellipsize::End(
@@ -2989,15 +3252,27 @@ impl Dock {
         kit::card_frame(width, PEEK_RADIUS, look, container(content).padding(PEEK_PAD).height(peek_h).into())
     }
 
-    fn icon<'a>(&self, app: &App, size: f32, opacity: f32, look: &Look) -> Element<'a, Msg> {
+    /// An app's icon `size` a side on a display of `px` pixels per logical
+    /// one: its bitmap of that many pixels, drawn pixel for pixel (nearest,
+    /// so a corner off the pixel grid takes nothing from its neighbour). A
+    /// size not drawn (yet) takes the nearest larger one, filtered.
+    fn icon<'a>(&self, app: &App, size: f32, opacity: f32, look: &Look, px: f32) -> Element<'a, Msg> {
         let radius = (size * 0.22).max(6.0);
-        match self.icons.get(&app.class) {
-            Some(Some(h)) => image(h.clone())
-                .width(size)
-                .height(size)
-                .content_fit(ContentFit::Contain)
-                // The places are their drawing to its edges (draw_loose): no corner to round.
-                .border_radius([if core::is_place(&app.key) { 0.0 } else { radius }; 4])
+        let want = (size * px).round() as u32;
+        let set = self.icons.get(&app.class).map(|set| {
+            set.as_ref().and_then(|set| {
+                set.get(&want)
+                    .map(|h| (h, true))
+                    .or_else(|| set.range(want..).next().or_else(|| set.iter().next_back()).map(|(_, h)| (h, false)))
+            })
+        });
+        match set {
+            Some(Some((h, exact))) => image(h.clone())
+                // Its own pixels: the size they make, to the pixel.
+                .width(if exact { want as f32 / px } else { size })
+                .height(if exact { want as f32 / px } else { size })
+                .content_fit(if exact { ContentFit::Fill } else { ContentFit::Contain })
+                .filter_method(if exact { image::FilterMethod::Nearest } else { image::FilterMethod::Linear })
                 .opacity(opacity)
                 .into(),
             Some(None) => {
@@ -3054,96 +3329,64 @@ fn peek_hovered_addr<'a>(
     None
 }
 
-fn draw_svg_bytes(bytes: &[u8], px: u32, squircle: bool) -> Option<image::Handle> {
-    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default()).ok()?;
-    let size = tree.size();
-    let k = px as f32 / size.width().max(size.height());
-    let (x, y) = ((px as f32 - size.width() * k) / 2.0, (px as f32 - size.height() * k) / 2.0);
-    let mut bitmap = tiny_skia::Pixmap::new(px, px)?;
-    resvg::render(&tree, tiny_skia::Transform::from_translate(x, y).pre_scale(k, k), &mut bitmap.as_mut());
-    let raw: Vec<u8> = bitmap
-        .pixels()
-        .iter()
-        .flat_map(|p| {
-            let c = p.demultiply();
-            [c.red(), c.green(), c.blue(), c.alpha()]
-        })
-        .collect();
-    let rgba = if squircle { lume_ui::lume_icons::squircle_mask_rgba(&raw, px, px, px) } else { raw };
-    Some(image::Handle::from_rgba(px, px, rgba))
-}
-
 /// An app's icon as one bitmap, `px` a side, masked to the uniform One UI
-/// squircle silhouette so every third-party app matches our native icons.
+/// squircle silhouette so every third-party app matches our native icons
+/// ([`raster`]: its body only, reduced by area, with our icons' rim).
 pub(crate) fn draw_icon(path: &Path, px: u32) -> Option<image::Handle> {
-    let data = std::fs::read(path).ok()?;
-    if path.extension().is_some_and(|e| e == "svg") {
-        return draw_svg_bytes(&data, px, true);
-    }
-    if let Ok(pm) = tiny_skia::Pixmap::decode_png(&data) {
-        let raw: Vec<u8> = pm
-            .pixels()
-            .iter()
-            .flat_map(|p| {
-                let c = p.demultiply();
-                [c.red(), c.green(), c.blue(), c.alpha()]
-            })
-            .collect();
-        let rgba = lume_ui::lume_icons::squircle_mask_rgba(&raw, pm.width(), pm.height(), px);
-        return Some(image::Handle::from_rgba(px, px, rgba));
-    }
-    Some(image::Handle::from_path(path))
+    let source = raster::Source::file(path, false, px)?;
+    Some(image::Handle::from_rgba(px, px, source.draw(px)?))
 }
 
-/// A drawing as it is, without the squircle or its plate (the places):
-/// its transparent margin cut away and the rest fitted into `px` a side,
-/// centred, so it is as large as the apps' squircles.
-fn draw_loose(path: &Path, px: u32) -> Option<image::Handle> {
-    let data = std::fs::read(path).ok()?;
-    let pixmap = if path.extension().is_some_and(|e| e == "svg") {
-        let tree = usvg::Tree::from_data(&data, &usvg::Options::default()).ok()?;
-        let size = tree.size();
-        // Twice the side, for the margin it loses.
-        let k = 2.0 * px as f32 / size.width().max(size.height());
-        let mut pm = tiny_skia::Pixmap::new((size.width() * k).ceil() as u32, (size.height() * k).ceil() as u32)?;
-        resvg::render(&tree, tiny_skia::Transform::from_scale(k, k), &mut pm.as_mut());
-        pm
-    } else {
-        tiny_skia::Pixmap::decode_png(&data).ok()?
+/// The plate's light on a display of `px` pixels per logical one: `color`
+/// on its rim, the very pixels the quad shader gives the plate's 1 px
+/// border (`plate` with `radius`, not snapped), along the side away from
+/// the edge (the top of a Dock at the bottom), fading out round each
+/// corner to nothing where the side turns square to it. One rim lit from
+/// above, with no straight line past the corners (F57d, the owner, 21/12:
+/// "arrume essa linha aqui na dock"). Where to draw it, in logical pixels on
+/// whole device ones, and the bitmap.
+fn plate_light(
+    pos: core::DockPosition,
+    plate: Rectangle,
+    radius: f32,
+    px: f32,
+    color: Color,
+) -> Option<(Rectangle, image::Handle)> {
+    let (x, y, w, h) = (plate.x * px, plate.y * px, plate.width * px, plate.height * px);
+    let r = (radius * px).min(w.min(h) / 2.0);
+    if r <= 0.0 || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let border = px;
+    // The band it is in, on whole pixels: the side, as deep as the corners.
+    let (x0, y0, x1, y1) = match pos {
+        core::DockPosition::Bottom => (x.floor(), y.floor(), (x + w).ceil(), (y + r).ceil()),
+        core::DockPosition::Left => ((x + w - r).floor(), y.floor(), (x + w).ceil(), (y + h).ceil()),
+        core::DockPosition::Right => (x.floor(), y.floor(), (x + r).ceil(), (y + h).ceil()),
     };
-    let (w, h) = (pixmap.width(), pixmap.height());
-    let raw: Vec<u8> = pixmap
-        .pixels()
-        .iter()
-        .flat_map(|p| {
-            let c = p.demultiply();
-            [c.red(), c.green(), c.blue(), c.alpha()]
-        })
-        .collect();
-    let rgba = fit_loose(&::image::RgbaImage::from_raw(w, h, raw)?, px);
-    Some(image::Handle::from_rgba(px, px, rgba.into_raw()))
-}
-
-/// [`draw_loose`]'s fit: the opaque part (alpha over 12, as the squircle
-/// mask's) scaled to `px` along its longer side, in the middle of a square.
-fn fit_loose(src: &::image::RgbaImage, px: u32) -> ::image::RgbaImage {
-    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
-    for (x, y, p) in src.enumerate_pixels() {
-        if p[3] > 12 {
-            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+    let (bw, bh) = ((x1 - x0) as u32, (y1 - y0) as u32);
+    let (cx, cy, hx, hy) = (x + w / 2.0, y + h / 2.0, w / 2.0 - r, h / 2.0 - r);
+    let mut rgba = Vec::with_capacity((bw * bh * 4) as usize);
+    let [red, green, blue] = [color.r, color.g, color.b].map(|c| (c * 255.0).round() as u8);
+    for j in 0..bh {
+        for i in 0..bw {
+            let (fx, fy) = (x0 + i as f32 + 0.5, y0 + j as f32 + 0.5);
+            // iced's rounded_box_sdf and the solid quad's border and edge.
+            let (qx, qy) = ((fx - cx).abs() - hx, (fy - cy).abs() - hy);
+            let d = qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - r;
+            let rim = (0.5 + d + border).clamp(0.0, 1.0) * (0.5 - d).clamp(0.0, 1.0);
+            let t = match pos {
+                core::DockPosition::Bottom => (fy - y) / r,
+                core::DockPosition::Left => (x + w - fx) / r,
+                core::DockPosition::Right => (fx - x) / r,
+            }
+            .clamp(0.0, 1.0);
+            let fade = 1.0 - t * t * (3.0 - 2.0 * t);
+            rgba.extend_from_slice(&[red, green, blue, (color.a * rim * fade * 255.0).round() as u8]);
         }
     }
-    let mut out = ::image::RgbaImage::new(px, px);
-    if x0 > x1 || y0 > y1 {
-        return out;
-    }
-    let (bw, bh) = (x1 - x0 + 1, y1 - y0 + 1);
-    let k = px as f32 / bw.max(bh) as f32;
-    let (tw, th) = (((bw as f32 * k).round() as u32).clamp(1, px), ((bh as f32 * k).round() as u32).clamp(1, px));
-    let part = ::image::imageops::crop_imm(src, x0, y0, bw, bh).to_image();
-    let scaled = ::image::imageops::resize(&part, tw, th, ::image::imageops::FilterType::Lanczos3);
-    ::image::imageops::overlay(&mut out, &scaled, i64::from((px - tw) / 2), i64::from((px - th) / 2));
-    out
+    let at = Rectangle::new(Point::new(x0 / px, y0 / px), Size::new(bw as f32 / px, bh as f32 / px));
+    Some((at, image::Handle::from_rgba(bw, bh, rgba)))
 }
 
 /// The corners of a plate `depth` deep: a third of it, the circle closest to the reference's
@@ -3890,25 +4133,6 @@ mod tests {
         }
     }
 
-    /// A place's drawing loses its margin and fills the icon along its
-    /// longer side, in the middle, with no plate behind it.
-    #[test]
-    fn a_loose_drawing_fills_the_icon_without_a_plate() {
-        let mut src = ::image::RgbaImage::new(100, 100);
-        for y in 30..60 {
-            for x in 10..90 {
-                src.put_pixel(x, y, ::image::Rgba([200, 120, 40, 255]));
-            }
-        }
-        let out = fit_loose(&src, 40);
-        assert_eq!(out.dimensions(), (40, 40));
-        assert_eq!(out.get_pixel(0, 20)[3], 255, "the long side reaches the edge");
-        assert_eq!(out.get_pixel(39, 20)[3], 255);
-        assert_eq!(out.get_pixel(20, 0)[3], 0, "no plate above it");
-        assert_eq!(out.get_pixel(20, 39)[3], 0, "nor below");
-        assert_eq!(out.get_pixel(20, 20)[3], 255);
-    }
-
     /// The glass is the plate's rounded region as it is drawn, and the plate
     /// does not move under the pointer (the owner, 21/12: "sem aumento na
     /// barra, só o magnify"): every frame of a hover, wherever the pointer goes,
@@ -4388,6 +4612,233 @@ mod tests {
         let up = dock.up.as_ref().unwrap();
         assert!(up.glass.iter().all(|g| *g == 0.0) && dock.glass_to(up).iter().all(|g| *g == 0.0));
         assert!(!dock.busy(up), "no frames where nothing grows");
+    }
+
+    /// Every frame of the spring, at the bottom and at either side, on
+    /// displays of 1, 1.25, 1.5 and 2 pixels a point: each icon is drawn as
+    /// wide as it is tall, its corner and its side on whole pixels, at a
+    /// size drawn beforehand, so its bitmap is put on the screen pixel for
+    /// pixel and never resampled (F57d: no "barriga" on hover).
+    #[test]
+    fn every_frame_of_the_spring_draws_square_icons_pixel_for_pixel() {
+        for position in [core::DockPosition::Bottom, core::DockPosition::Left, core::DockPosition::Right] {
+            for scale in [1.0, 1.2, 1.25, 1.5, 1.6, 2.0] {
+                let mut dock = Dock {
+                    apps: (0..9)
+                        .map(|i| App {
+                            key: format!("app{i}"),
+                            class: format!("app{i}"),
+                            name: format!("app{i}"),
+                            entry: None,
+                            windows: Vec::new(),
+                            pinned: true,
+                        })
+                        .collect(),
+                    ..Default::default()
+                };
+                dock.hypr_monitors =
+                    vec![hypr::Monitor { name: "DP-1".into(), width: 3840, height: 2160, scale, ..Default::default() }];
+                dock.cfg.primary_position = position;
+                dock.cfg.magnify = true;
+                dock.cfg.magnify_scale = 0.25;
+                let sizes = dock.icon_sizes(&dock.hypr_monitors);
+                let mut up = Up::new("DP-1".into(), Glide::still(1.0));
+                up.magnify = true;
+                dock.up = Some(up);
+                let s = dock.pixels("DP-1");
+                let flat = dock.layout("DP-1", None);
+                let side_w = dock.sidebar_layer_w("DP-1");
+                let row = (BOTTOM + DOT_ROOM + flat.icon / 2.0).round();
+                let layer_h = dock.layer_h();
+                let at = |c: f32| match position {
+                    core::DockPosition::Bottom => Point::new(c, layer_h - row),
+                    core::DockPosition::Left => Point::new(row, c),
+                    core::DockPosition::Right => Point::new(side_w - row, c),
+                };
+                let whole = |v: f32| (v * s - (v * s).round()).abs() < 1e-3;
+                let mut frames = 0;
+                // In over one icon, across to another a third of a gap off its middle, out.
+                for target in [Some((4, 0.0)), Some((6, 0.37)), Some((2, -0.21)), None] {
+                    let p = target.map(|(i, off)| at(flat.slots[i].x + flat.slots[i].size / 2.0 + off * flat.icon));
+                    dock.up.as_mut().unwrap().pointer = p;
+                    for _ in 0..40 {
+                        dock.up.as_mut().unwrap().glass_clock.stop();
+                        dock.step();
+                        frames += 1;
+                        let up = dock.up.as_ref().unwrap();
+                        for slot in dock.layout_now(up).slots {
+                            let (o, side) = dock.icon_rect("DP-1", slot);
+                            let what = format!("{position:?} at {scale}: {slot:?} drawn at {o:?}, {side}");
+                            assert!(whole(o.x) && whole(o.y) && whole(side), "{what}: on whole pixels");
+                            // What iced's snap gives the quad, each edge to its pixel.
+                            let w = (o.x * s + side * s).round() - (o.x * s).round();
+                            let h = (o.y * s + side * s).round() - (o.y * s).round();
+                            assert_eq!(w, h, "{what}: as wide as tall");
+                            assert_eq!(w, (side * s).round(), "{what}: its bitmap's side");
+                            assert!(sizes.contains(&(w as u32)), "{what}: a size drawn beforehand, in {sizes:?}");
+                            assert!((side - slot.size).abs() <= 0.5 / s + 1e-4, "{what}: its own size to the pixel");
+                        }
+                    }
+                }
+                assert!(frames >= 160);
+            }
+        }
+    }
+
+    /// The icons are drawn at the sizes the Dock shows them at once, in the
+    /// background; when they are back nothing is drawn again, nothing asked
+    /// twice while under way, and a Dock at rest costs nothing (F57d).
+    #[test]
+    fn icons_are_drawn_once_at_every_size_and_never_again() {
+        let mut dock = Dock {
+            apps: (0..3)
+                .map(|i| App {
+                    key: format!("app{i}"),
+                    class: format!("app{i}"),
+                    name: format!("app{i}"),
+                    entry: None,
+                    windows: Vec::new(),
+                    pinned: true,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        dock.hypr_monitors =
+            vec![hypr::Monitor { name: "DP-1".into(), width: 3840, height: 2160, scale: 1.5, ..Default::default() }];
+        dock.cfg.magnify = true;
+        dock.cfg.magnify_scale = 0.25;
+        let icon = dock.icon_size();
+        dock.icon_px = dock.icon_sizes(&dock.hypr_monitors);
+        let want: Vec<u32> = dock.icon_px.iter().copied().collect();
+        // From the icon at rest to the peak, every whole pixel; the menu's and the card's too.
+        let px = |v: f32| (v * 1.5).round() as u32;
+        assert!((px(icon)..=px(icon * 1.25)).all(|p| dock.icon_px.contains(&p)));
+        assert!(dock.icon_px.contains(&px(MENU_ICON)) && dock.icon_px.contains(&px(PEEK_ICON_MAX)));
+        let missing = dock.missing_icons();
+        assert_eq!(missing.len(), 3);
+        assert!(missing.iter().all(|(_, place, sizes)| !place && *sizes == want));
+        // Under way: not asked again.
+        for (class, _, sizes) in &missing {
+            dock.icons_asked.extend(sizes.iter().map(|&p| (class.clone(), p)));
+        }
+        assert!(dock.missing_icons().is_empty(), "nothing asked twice");
+        // Back: all there, nothing more to draw.
+        let one = || image::Handle::from_rgba(1, 1, vec![0; 4]);
+        let back = |class: &str, asked: &[u32], drawn: Option<&[u32]>| DrawnIcons {
+            class: class.into(),
+            asked: asked.to_vec(),
+            src: None,
+            drawn: drawn.map(|d| d.iter().map(|&p| (p, one())).collect()),
+        };
+        // Half of app0's sizes come back first: the other half is still under way.
+        let (first, rest) = want.split_at(want.len() / 2);
+        let _ = dock.take_icons(vec![back("app0", first, Some(first))]);
+        assert!(rest.iter().all(|&p| dock.icons_asked.contains(&("app0".to_string(), p))), "the rest still under way");
+        assert!(dock.missing_icons().is_empty(), "nothing asked twice");
+        let _ = dock.take_icons(vec![back("app0", rest, Some(rest))]);
+        let _ = dock.take_icons(
+            missing.iter().skip(1).map(|(class, _, sizes)| back(class, sizes, Some(sizes))).collect(),
+        );
+        assert!(dock.icons_asked.is_empty());
+        assert!(dock.missing_icons().is_empty(), "a Dock at rest draws nothing");
+        assert!(dock.icons.values().all(|set| set.as_ref().is_some_and(|set| set.len() == want.len())));
+        // A late answer of no icon never takes the place of one drawn.
+        let _ = dock.take_icons(vec![back("app0", &want, None)]);
+        assert!(dock.icons["app0"].as_ref().is_some_and(|set| set.len() == want.len()));
+        // An app without an icon is not tried again.
+        dock.icons.remove("app1");
+        let _ = dock.take_icons(vec![back("app1", &want, None)]);
+        assert!(matches!(dock.icons.get("app1"), Some(None)));
+        assert!(dock.missing_icons().is_empty());
+        // Until the apps are read again: then it is looked for once more.
+        let _ = dock.forget_icons(&[]);
+        assert_eq!(dock.missing_icons().len(), 1);
+        // Another scale: only the sizes it lacks; the ones it no longer has go.
+        let before = dock.icon_px.clone();
+        dock.hypr_monitors[0].scale = 2.0;
+        let after = dock.icon_sizes(&dock.hypr_monitors);
+        dock.icon_px = after.clone();
+        let _ = dock.prune_icons();
+        assert!(dock.icons.values().flatten().all(|set| set.keys().all(|p| after.contains(p))));
+        for (class, _, sizes) in dock.missing_icons() {
+            // app1, forgotten above, is looked for at all of them.
+            let new = |p: &u32| class == "app1" || !before.contains(p);
+            assert!(sizes.iter().all(|p| after.contains(p) && new(p)), "{class}: {sizes:?}");
+        }
+        // An app closed: its icons go, and one drawn for it on the way is let go of.
+        dock.apps.retain(|a| a.class != "app2");
+        let _ = dock.prune_icons();
+        assert!(!dock.icons.contains_key("app2"));
+        let _ = dock.take_icons(vec![back("app2", &[after.first().copied().unwrap()], Some(&[after.first().copied().unwrap()]))]);
+        assert!(!dock.icons.contains_key("app2"));
+        // The Dock turned off: nothing kept.
+        let _ = dock.drop_icons();
+        assert!(dock.icons.is_empty() && dock.icons_asked.is_empty() && dock.icon_px.is_empty());
+    }
+
+    /// However high the magnifier at 2×, one monitor's spring is drawn at no
+    /// more than MAX_SPRING_SIZES sizes, its ends always among them
+    /// (R-F57d B2).
+    #[test]
+    fn a_high_magnifier_draws_a_bounded_number_of_sizes() {
+        let mut dock = Dock {
+            apps: vec![App {
+                key: "app".into(),
+                class: "app".into(),
+                name: "app".into(),
+                entry: None,
+                windows: Vec::new(),
+                pinned: true,
+            }],
+            ..Default::default()
+        };
+        let monitors = [hypr::Monitor { name: "DP-1".into(), width: 3840, height: 2160, scale: 2.0, ..Default::default() }];
+        dock.cfg.icon_size = 64.0;
+        dock.cfg.magnify = true;
+        dock.cfg.magnify_scale = 1.0;
+        let icon = dock.icon_size();
+        let sizes = dock.icon_sizes(&monitors);
+        let px = |v: f32| (v * 2.0).round() as u32;
+        assert!(sizes.contains(&px(icon)) && sizes.contains(&px(icon * (1.0 + dock.magnify_scale()))));
+        assert!(sizes.len() as u32 <= MAX_SPRING_SIZES + 2, "{} sizes", sizes.len());
+        assert!(!sizes.contains(&0));
+        // With no apps, no sizes at all.
+        dock.apps.clear();
+        assert!(dock.icon_sizes(&monitors).is_empty());
+    }
+
+    /// The plate's light is on its rim and nowhere else, as bright as the
+    /// highlight over the straight side, fading round each corner to nothing
+    /// where the side turns, the same at both ends (F57d: "arrume essa linha").
+    #[test]
+    fn the_plates_light_follows_its_rim_round_the_corners() {
+        let s = 1.5;
+        let (radius, depth) = (21.0, 62.0);
+        let plate = Rectangle::new(Point::new(100.0, 40.0), Size::new(400.0, depth));
+        let light = Color { a: 0.22, ..Color::WHITE };
+        let (at, h) = plate_light(core::DockPosition::Bottom, plate, radius, s, light).expect("a light");
+        assert!(at.height <= radius + 1.0, "only along the top, as deep as the corners: {at:?}");
+        let image::Handle::Rgba { width, height, pixels, .. } = h else { panic!("rgba") };
+        let a = |x: u32, y: u32| pixels[((y * width + x) * 4 + 3) as usize];
+        // The straight top: the rim's pixel row lit, the row inside it not (no second line).
+        let mid = width / 2;
+        let top = (plate.y * s - at.y * s).round() as u32;
+        assert!(a(mid, top) >= 50, "lit on the rim: {}", a(mid, top));
+        assert_eq!(a(mid, top + 2), 0, "nothing inside the rim");
+        // Round the corners, fading: down the left end's arc it gets fainter, nothing at its foot.
+        let left = |y: u32| (0..width / 4).map(|x| a(x, y)).max().unwrap();
+        let rows: Vec<u8> = (top..height).map(left).collect();
+        assert!(rows.windows(2).skip(1).all(|w| w[1] <= w[0] + 1), "fading down the arc: {rows:?}");
+        assert!(*rows.last().unwrap() <= 2, "nothing where the side turns: {rows:?}");
+        // The same at both ends.
+        for y in 0..height {
+            for x in 0..width {
+                assert!(a(x, y).abs_diff(a(width - 1 - x, y)) <= 1, "both ends alike at {x}, {y}");
+            }
+        }
+        // Nothing outside the plate's rounded edge: past the corner, no straight line.
+        assert_eq!(a(0, 0), 0);
+        assert_eq!(a(width - 1, 0), 0);
     }
 
     /// The room that takes the pointer is all of the plate and of the icons

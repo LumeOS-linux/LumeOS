@@ -382,7 +382,14 @@ pub mod tahoe {
                 };
                 let (track, filled) = glass_rects(b, self.fraction());
                 crate::relief::draw(renderer, track, GLASS_H / 2.0, &dim(g.track), scale);
-                crate::relief::draw(renderer, filled, GLASS_H / 2.0, &dim(g.fill), scale);
+                // The fill in a layer of its own, over all of the track: iced
+                // draws a layer's quads before its images, and the track's
+                // corners would land on the fill's (7m1 of R-F70). Room for
+                // its shadows.
+                let room = g.fill.shadows.iter().map(|s| s.offset.y.abs() + s.blur_radius).fold(1.0, f32::max);
+                renderer.with_layer(filled.expand(room), |renderer| {
+                    crate::relief::draw(renderer, filled, GLASS_H / 2.0, &dim(g.fill), scale);
+                });
                 return;
             }
             let dim = |c: Color| if enabled { c } else { palette::over(p.card.bg, c, t::TAHOE_DISABLED) };

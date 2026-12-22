@@ -417,7 +417,8 @@ fn glass_card<'a, M: 'static>(
         .height(CARD_H)
         .padding(Padding { top: 0.0, bottom: 0.0, left: pad_l, right: pad_r })
         .align_y(Alignment::Center);
-    let capsule = lume_ui::frame::framed(content, g.card, CARD_H / 2.0, look.card.frame, g.contact[0]).and_shadow(g.contact[1]);
+    let capsule =
+        lume_ui::frame::framed(content, g.card, CARD_H / 2.0, look.card.frame, g.contact[0]).and_shadow(g.contact[1]).lens(g.tone);
     let (dy, sc) = osd.motion_offset_scale(opacity);
     let capsule = widget::motion(capsule).opacity(opacity).scale(sc).offset(Vector::new(0.0, dy));
     container(capsule)

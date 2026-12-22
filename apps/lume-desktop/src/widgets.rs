@@ -34,7 +34,11 @@ pub enum Kind {
 
 /// The side of a small widget, and the room between two, logical px.
 const S: f32 = glass::A.s as f32;
-const GAP: f32 = glass::A.gap as f32;
+/// Between two widgets side by side.
+pub const GAP: f32 = glass::A.gap as f32;
+/// The step of the widgets' grid a dragged one lands on: a small widget and
+/// the gap after it.
+pub const PITCH: f32 = S + GAP;
 
 /// A widget's size: small, medium, large (macOS's three).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -208,11 +212,32 @@ thread_local! {
     /// material, one a size and its last tone (a turn replaces it).
     static CARDS: RefCell<HashMap<(u32, u32, bool), svg::Handle>> = RefCell::new(HashMap::new());
     static MATERIAL_CARDS: RefCell<HashMap<(u32, u32), (glass::Material, svg::Handle)>> = RefCell::new(HashMap::new());
-    /// Each kind and size's content as last drawn: a tick replaces it, so
-    /// nothing piles up, and a view built again with the same data draws
-    /// nothing new. (Equal bytes are the same image to iced: a document
-    /// that did not change is not rasterized again.)
-    static CONTENT: RefCell<HashMap<(Kind, Span), Drawn>> = RefCell::new(HashMap::new());
+    /// Each kind, size and look's content as last drawn (on the material or
+    /// not: the gallery's previews are not, the desk's may be, and each
+    /// keeps its own): a tick replaces it, so nothing piles up, and a view
+    /// built again with the same data draws nothing new. (Equal bytes are
+    /// the same image to iced: a document that did not change is not
+    /// rasterized again.)
+    static CONTENT: RefCell<HashMap<(Kind, Span, bool), Drawn>> = RefCell::new(HashMap::new());
+    /// The shadow a widget picked up adds, and the outline of where it
+    /// lands: one a size (and look), never let go.
+    static LIFTS: RefCell<HashMap<(u32, u32, bool, bool), svg::Handle>> = RefCell::new(HashMap::new());
+    static OUTLINES: RefCell<HashMap<(u32, u32, bool), svg::Handle>> = RefCell::new(HashMap::new());
+}
+
+fn card_size(span: Span) -> (u32, u32) {
+    let size = span.size();
+    (f64::from(size.width) as u32, f64::from(size.height) as u32)
+}
+
+/// Lets go of what was drawn for widgets no longer shown (the gallery's
+/// previews, once it closes): `in_use` is each widget still shown, as its
+/// kind, its size and whether it is drawn on the material.
+pub fn keep_only(in_use: &[(Kind, Span, bool)]) {
+    let sized = |material: bool, w: u32, h: u32| in_use.iter().any(|(_, s, m)| *m == material && card_size(*s) == (w, h));
+    CONTENT.with_borrow_mut(|m| m.retain(|k, _| in_use.contains(k)));
+    CARDS.with_borrow_mut(|m| m.retain(|(w, h, _), _| sized(false, *w, *h)));
+    MATERIAL_CARDS.with_borrow_mut(|m| m.retain(|(w, h), _| sized(true, *w, *h)));
 }
 
 fn card(w: f64, h: f64, dark: bool, material: Option<glass::Material>) -> svg::Handle {
@@ -245,8 +270,9 @@ fn content(kind: Kind, span: Span, d: &Data, material: Option<glass::Material>) 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (dark, look.material, d.lang, &shown).hash(&mut hasher);
     let key = hasher.finish();
+    let slot = (kind, span, material.is_some());
     CONTENT.with_borrow_mut(|m| {
-        if let Some(x) = m.get(&(kind, span))
+        if let Some(x) = m.get(&slot)
             && x.key == key
         {
             return (x.base.clone(), x.pieces.clone());
@@ -261,7 +287,7 @@ fn content(kind: Kind, span: Span, d: &Data, material: Option<glass::Material>) 
             })
             .collect();
         let base = svg::Handle::from_memory(parts.base.into_bytes());
-        m.insert((kind, span), Drawn { key, base: base.clone(), pieces: pieces.clone() });
+        m.insert(slot, Drawn { key, base: base.clone(), pieces: pieces.clone() });
         (base, pieces)
     })
 }
@@ -271,18 +297,56 @@ fn content(kind: Kind, span: Span, d: &Data, material: Option<glass::Material>) 
 pub const MARGIN: f32 = glass::MARGIN as f32;
 
 /// The widget: its card and its content, `MARGIN` larger than the card on
-/// every side.
+/// every side. (The desktop draws its cards with [`lifted`].)
+#[allow(dead_code)]
 pub fn view<'a, M: Clone + 'static>(kind: Kind, span: Span, d: &Data) -> Element<'a, M> {
+    lifted(kind, span, d, None)
+}
+
+/// [`view`], picked up `lift` of the way (0 at rest, 1 up): the deeper
+/// shadow of [`glass::lift_shadow`] that much opaque under it. A card that
+/// can be picked up has it even at 0, unseen: so it is drawn already when
+/// the card rises, not in that first frame.
+pub fn lifted<'a, M: Clone + 'static>(kind: Kind, span: Span, d: &Data, lift: Option<f32>) -> Element<'a, M> {
     let size = span.size();
     let material = d.material();
     let card = card(f64::from(size.width), f64::from(size.height), d.palette.dark, material);
     let (base, pieces) = content(kind, span, d, material);
     let (vw, vh) = (size.width + 2.0 * MARGIN, size.height + 2.0 * MARGIN);
-    let mut layers: Vec<Element<'a, M>> = vec![widget::svg(card).width(vw).height(vh).into(), widget::svg(base).width(vw).height(vh).into()];
+    let mut layers: Vec<Element<'a, M>> = Vec::with_capacity(3 + pieces.len());
+    if let Some(lift) = lift {
+        let dark = material.map_or(d.palette.dark, |m| m.dark());
+        let look = if material.is_some() { &glass::M } else { &glass::A };
+        let key = (size.width as u32, size.height as u32, dark, look.material);
+        let shadow = LIFTS.with_borrow_mut(|m| {
+            m.entry(key)
+                .or_insert_with(|| {
+                    svg::Handle::from_memory(glass::lift_shadow(f64::from(size.width), f64::from(size.height), look, dark).into_bytes())
+                })
+                .clone()
+        });
+        layers.push(widget::svg(shadow).width(vw).height(vh).opacity(lift.clamp(0.0, 1.0)).into());
+    }
+    layers.push(widget::svg(card).width(vw).height(vh).into());
+    layers.push(widget::svg(base).width(vw).height(vh).into());
     for (r, handle) in pieces {
         layers.push(pin(widget::svg(handle).width(r.width).height(r.height)).position(Point::new(MARGIN + r.x, MARGIN + r.y)).into());
     }
     stack(layers).width(vw).height(vh).into()
+}
+
+/// The outline of where a widget of `span` dragged lands, [`glass::OUTLINE_PAD`]
+/// larger than its card on every side.
+pub fn outline<'a, M: Clone + 'static>(span: Span, material: bool) -> Element<'a, M> {
+    let size = span.size();
+    let look = if material { &glass::M } else { &glass::A };
+    let handle = OUTLINES.with_borrow_mut(|m| {
+        m.entry((size.width as u32, size.height as u32, material))
+            .or_insert_with(|| svg::Handle::from_memory(glass::outline(f64::from(size.width), f64::from(size.height), look).into_bytes()))
+            .clone()
+    });
+    let pad = glass::OUTLINE_PAD as f32;
+    widget::svg(handle).width(size.width + 2.0 * pad).height(size.height + 2.0 * pad).into()
 }
 
 #[cfg(test)]
@@ -388,6 +452,47 @@ mod tests {
         assert_eq!((dm.grey, dm.alpha, dm.dark()), (34, 335, true));
         assert_ne!(card(170.0, 170.0, true, Some(dm)).id(), light.id());
         assert_ne!(content(Kind::Clock, Span::S, &d, Some(dm)).0.id(), base.id());
+    }
+
+    /// B3 of R-F75: the gallery's previews (not of the material) and the
+    /// desk's widget of the same kind and size (of it) keep a document each,
+    /// and what the gallery drew goes when only the desk's are kept.
+    #[test]
+    fn the_gallery_and_the_desk_keep_their_own_content_until_let_go() {
+        let (b, hist, load) = (Batteries::default(), [], Load::default());
+        let mut d = data(&load, &hist, &b);
+        d.palette = d.palette.with_popup_material(Some(0.335));
+        let m = d.material().expect("the material");
+        let desk = content(Kind::Clock, Span::S, &d, Some(m)).0;
+        let gallery = content(Kind::Clock, Span::S, &d, None).0;
+        assert_ne!(desk.id(), gallery.id());
+        // Drawn in turn, as with the gallery open over the desk: neither
+        // replaces the other.
+        for _ in 0..3 {
+            assert_eq!(content(Kind::Clock, Span::S, &d, Some(m)).0.id(), desk.id());
+            assert_eq!(content(Kind::Clock, Span::S, &d, None).0.id(), gallery.id());
+        }
+        // (An id is its bytes': that each is kept, not drawn again, is its slot.)
+        let slots = || {
+            let mut k = CONTENT.with_borrow(|c| c.keys().copied().collect::<Vec<_>>());
+            k.sort_by_key(|(_, _, m)| *m);
+            k
+        };
+        assert_eq!(slots(), vec![(Kind::Clock, Span::S, false), (Kind::Clock, Span::S, true)]);
+        let desk_card = card(170.0, 170.0, false, Some(m)).id();
+        let _ = card(170.0, 170.0, false, None);
+        let _ = content(Kind::Calendar, Span::L, &d, None);
+        let _ = card(f64::from(Span::L.size().width), f64::from(Span::L.size().height), false, None);
+        // The gallery closes: only the desk's clock is left.
+        keep_only(&[(Kind::Clock, Span::S, true)]);
+        assert_eq!(slots(), vec![(Kind::Clock, Span::S, true)]);
+        assert!(CARDS.with_borrow(|c| c.is_empty()));
+        assert_eq!(MATERIAL_CARDS.with_borrow(|c| c.len()), 1);
+        assert_eq!(content(Kind::Clock, Span::S, &d, Some(m)).0.id(), desk.id());
+        assert_eq!(card(170.0, 170.0, false, Some(m)).id(), desk_card);
+        // Nothing shown: nothing kept.
+        keep_only(&[]);
+        assert!(CONTENT.with_borrow(|c| c.is_empty()) && MATERIAL_CARDS.with_borrow(|c| c.is_empty()));
     }
 
     #[test]

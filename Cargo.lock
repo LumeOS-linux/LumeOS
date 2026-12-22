@@ -5599,6 +5599,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "cosmic-files",
+ "cosmic-protocols",
  "env_logger",
  "libcosmic",
  "log",
@@ -5611,6 +5612,9 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]
@@ -5812,6 +5816,22 @@ dependencies = [
  "tokio",
  "url",
  "zbus 5.19.0",
+]
+
+[[package]]
+name = "lume-polkit-agent"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "libc",
+ "libcosmic",
+ "log",
+ "lume-shell-core",
+ "lume-ui",
+ "lume-wm",
+ "tokio",
+ "zbus 5.19.0",
+ "zeroize",
 ]
 
 [[package]]

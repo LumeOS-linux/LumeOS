@@ -283,6 +283,11 @@ impl State {
 }
 
 impl Pipeline {
+    /// lume: whether meshes are drawn multisampled.
+    pub fn has_msaa(&self) -> bool {
+        self.msaa.is_some()
+    }
+
     pub fn new(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,

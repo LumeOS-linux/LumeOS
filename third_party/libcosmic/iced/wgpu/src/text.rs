@@ -21,6 +21,21 @@ const COLOR_MODE: cryoglyph::ColorMode = if color::GAMMA_CORRECTION {
 
 pub type Batch = Vec<Item>;
 
+/// lume: counts the texts and the area they show (see [`crate::prof`]).
+pub fn tally(batch: &Batch, clip: Rectangle, scale: f32, tally: &mut crate::prof::Tally) {
+    for item in batch {
+        let (texts, transformation): (&[Text], Transformation) = match item {
+            Item::Group { transformation, text } => (text, *transformation),
+            Item::Cached { transformation, cache } => (&cache.text, *transformation),
+        };
+        for text in texts {
+            if let Some(bounds) = text.visible_bounds() {
+                tally.add(bounds * transformation, clip, scale);
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Item {
     Group {

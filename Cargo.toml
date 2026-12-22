@@ -27,6 +27,7 @@ members = [
     "apps/lume-lock",
     "apps/lume-monitor",
     "apps/lume-player",
+    "apps/lume-polkit-agent",
     "apps/lume-settings",
     "apps/lume-term",
     "apps/lume-viewer",
