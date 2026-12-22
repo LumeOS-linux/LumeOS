@@ -2935,7 +2935,7 @@ fn open_words(open: &FastOpenSpec, prompt: &str) -> String {
     // An address may carry a password or a path: it is never repeated.
     match open.app.as_deref().filter(|app| was_said(app, prompt)) {
         Some(app) => format!("abrir {}", quoted(app)),
-        None if open.app.is_none() && open.url.is_some() => "abrir esse endereço".into(),
+        None if open.url.is_some() => "abrir esse endereço".into(),
         None => "abrir o app".into(),
     }
 }
@@ -3018,6 +3018,7 @@ pub(crate) const CHECK_BEFORE_ENTER: &str = "the text was typed but not read bac
 /// A text that went out while no text field had the keyboard, in an app that says which one has it.
 const NOWHERE: &str = "nenhum campo de texto estava com o teclado";
 const NO_WINDOW: &str = ", mas não vi a janela";
+const NO_PAGE: &str = ", mas não vi a página";
 const NO_REACTION: &str = ", mas não vi a janela responder";
 /// After a scroll nobody could follow: the page may be where it was.
 const UNMEASURED: &str = ", mas não deu para medir se a página andou";
@@ -3343,7 +3344,7 @@ impl TurnLog {
     /// The effect of the last press showed later. Says whether that was all there was to know.
     fn showed(&mut self) -> bool {
         if let Some(last) = self.done.last_mut() {
-            *last = last.replace(NO_REACTION, "").replace(NO_WINDOW, "");
+            *last = last.replace(NO_REACTION, "").replace(NO_WINDOW, "").replace(NO_PAGE, "");
         }
         let settled = std::mem::take(&mut self.only_last);
         if settled {
@@ -3569,11 +3570,11 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, waiting: &mut Option<Waiting>,
         let st = &mut *shared.lock().await;
         is_as_asked(&st.wm_state, action, was) && st.proof.came()
     } else {
-        if app.as_ref().is_some_and(|bin| !may_be_of(&now.app_id, bin)) {
+        if app.as_ref().is_some_and(|bin| if *site { !may_show_site(&now.app_id, bin) } else { !may_be_of(&now.app_id, bin) }) {
             return false;
         }
         let changed = now.change_since(before);
-        let page = *site && changed.starts_with("the page changed from ") && crate::actions::is_browser(&now.app_id);
+        let page = *site && changed.starts_with("the page changed from ") && is_another_page(&before.title, &now.title);
         let proof = &mut shared.lock().await.proof;
         if page { proof.came() } else { proof.settle(&changed) }
     };
@@ -3688,8 +3689,13 @@ async fn run_plan(
             });
             log.done_raw.push("open: its window is in front".into());
         } else {
-            log.done.push(format!("mandei {what}{NO_WINDOW}"));
-            log.done_raw.push("open: started, but no window of it came up yet".into());
+            let (unseen, raw) = if open.url.is_some() {
+                (NO_PAGE, "open: asked for, but no page of it came up yet")
+            } else {
+                (NO_WINDOW, "open: started, but no window of it came up yet")
+            };
+            log.done.push(format!("mandei {what}{unseen}"));
+            log.done_raw.push(raw.into());
             effect = Effect::Unseen;
             if !steps.is_empty() {
                 // They were meant for that app, not for the window in front now.
@@ -3851,10 +3857,28 @@ async fn came_up(shared: &Arc<Mutex<SharedState>>, before: &WmState, open: &Fast
     let face = |wm: &WmState| front(wm).map(|w| (w.id, w.title));
     let bin = crate::open::plan(open.app.as_deref(), open.url.as_deref(), &[], config, &command_exists).map(|launch| launch.bin).unwrap_or_default();
     // Without an address there is nothing more to wait for than the window it has.
+    let program = bin.clone();
     let there = open.url.is_none() && front(before).is_some_and(|w| is_window_of(&w.app_id, &bin));
     if there && alone {
         return Some(Came::Before);
     }
+    let site = open.url.is_some();
+    // The window had an empty tab since: whatever fills it is the page, also the same one again.
+    let mut emptied = false;
+    let mut shows = move |now: &WmState, was: &WmState| {
+        let own = front(now).map(|w| w.id);
+        let mut pages = now.windows.iter().filter_map(|w| was.windows.iter().find(|b| b.id == w.id).map(|b| (w, b)));
+        pages.any(|(w, b)| {
+            // With steps to come, only the one in front will do.
+            let in_front = own.as_ref() == Some(&w.id);
+            if !may_show_site(&w.app_id, &bin) || !in_front && !alone {
+                return false;
+            }
+            let blank = page_of(&w.title).is_empty();
+            emptied |= in_front && blank && !page_of(&b.title).is_empty();
+            !blank && (in_front && (emptied || front(was).map(|f| f.id) != own) || is_another_page(&b.title, &w.title))
+        })
+    };
     let epoch = task_gen(shared).await;
     let halt = { Arc::clone(&shared.lock().await.halt) };
     let deadline = Instant::now() + if there { WINDOW_PATIENCE } else { APP_PATIENCE };
@@ -3866,14 +3890,36 @@ async fn came_up(shared: &Arc<Mutex<SharedState>>, before: &WmState, open: &Fast
         }
         refresh_windows(shared).await;
         let now = { shared.lock().await.wm_state.clone() };
-        let in_front = front(&now).is_some_and(|w| may_be_of(&w.app_id, &bin)) && face(&now) != face(before);
-        if in_front || now.windows.iter().any(|w| may_be_of(&w.app_id, &bin) && !before.windows.iter().any(|b| b.id == w.id)) {
+        let shown = if site { shows(&now, before) } else { front(&now).is_some_and(|w| may_be_of(&w.app_id, &program)) && face(&now) != face(before) };
+        if shown || now.windows.iter().any(|w| (may_be_of(&w.app_id, &program) || site && may_show_site(&w.app_id, &program)) && !before.windows.iter().any(|b| b.id == w.id)) {
             return Some(Came::Now);
         }
         if Instant::now() >= deadline {
             return there.then_some(Came::Before);
         }
     }
+}
+
+/// The page that the title of a browser window names. Empty while there is none, as in a tab that was just opened.
+/// Without counters and clocks, which change by themselves.
+fn page_of(title: &str) -> String {
+    const NONE: &[&str] = &["untitled", "sem título", "new tab", "nova guia", "nova aba", "novo separador", "about:blank", "loading", "loading…", "loading...", "carregando", "carregando…", "carregando..."];
+    let title = [" - ", " — ", " – "].iter().find_map(|dash| title.rsplit_once(dash).filter(|(_, app)| crate::actions::is_browser(app))).map_or(title, |(page, _)| page);
+    let words = title.split_whitespace().filter(|word| word.chars().any(char::is_alphabetic));
+    let page = words.collect::<Vec<_>>().join(" ").to_lowercase();
+    if NONE.contains(&page.as_str()) || crate::actions::is_browser(&page) && !page.contains(' ') { String::new() } else { page }
+}
+
+fn is_another_page(before: &str, now: &str) -> bool {
+    let now = page_of(now);
+    !now.is_empty() && now != page_of(before)
+}
+
+/// Whether a window may be the one where `bin` shows an address: of a browser, and of that one when it has a name.
+/// A Chromium goes by the name of Chrome on some systems, and tells its own.
+fn may_show_site(app_id: &str, bin: &str) -> bool {
+    let chrome = |name: &str| name.to_lowercase().contains("chrom");
+    crate::actions::is_browser(app_id) && (may_be_of(app_id, bin) || chrome(app_id) && chrome(bin))
 }
 
 /// The same where nobody knows how the windows of the program are called: an alias of the user, or an
@@ -12183,7 +12229,7 @@ sys.stdin.read()
         for (i, (action, what)) in [
             (json!({ "open": { "url": secret } }), "abrir esse endereço"),
             (json!({ "open": { "url": "file:///home/ana/.ssh/id_rsa" } }), "abrir esse endereço"),
-            (json!({ "open": { "app": "some-tool", "url": secret } }), "abrir o app"),
+            (json!({ "open": { "app": "some-tool", "url": secret } }), "abrir esse endereço"),
             (json!({ "window": { "type": "focus_window", "id": "2" } }), "trazer a janela para a frente"),
             (json!({ "window": { "type": "restore_window", "id": "2" } }), "restaurar a janela"),
             (json!({ "ops": [{ "type": "key", "key": "bad senha" }] }), "apertar uma tecla"),
@@ -13279,6 +13325,72 @@ sys.stdin.read()
                     }
                 }
             }
+        }
+
+        /// What is seen of `open` when the windows go from the first of `states` through the others.
+        async fn comes(name: &str, open: Value, alone: bool, states: &[&[(&str, &str, &str)]]) -> (Option<Came>, Duration) {
+            let all: Vec<WmState> = states
+                .iter()
+                .map(|windows| {
+                    let at = |(i, (id, app, title)): (usize, &(&str, &str, &str))| WmWindow { title: (*title).into(), ..window(id, app, (0, 0, 800, 600), i == 0) };
+                    WmState { windows: windows.iter().enumerate().map(at).collect(), focused_window: windows.first().map(|w| w.0.into()), ..WmState::default() }
+                })
+                .collect();
+            let (sock, _) = fake_comp_showing(&format!("comes-{name}"), "ok", all.iter().skip(1).cloned().map(Some).collect());
+            let shared = acting(&sock);
+            let open: FastOpenSpec = serde_json::from_value(open).unwrap();
+            let began = Instant::now();
+            (came_up(&shared, &all[0], &open, &DiveConfig::default(), alone).await, began.elapsed())
+        }
+
+        #[tokio::test]
+        async fn a_site_is_open_when_its_page_shows_in_the_browser_that_was_there() {
+            let site = || json!({ "app": "chrome", "url": "https://loja.test/" });
+            let any = || json!({ "url": "https://loja.test/" });
+            let here = ("1", "google-chrome", "Diário - Google Chrome");
+            let same = |title: &'static str| ("1", "google-chrome", title);
+            let editor = ("2", "org.gnome.TextEditor", "Notas");
+            let seen: [(&str, Value, bool, &[&[(&str, &str, &str)]]); 7] = [
+                ("tab", site(), false, &[&[here], &[same("Untitled - Google Chrome")], &[same("Loja - Google Chrome")]]),
+                ("chromium", site(), false, &[&[("1", "chromium", "Diário - Chromium")], &[("1", "chromium", "Loja - Chromium")]]),
+                ("default", any(), false, &[&[("1", "firefox", "Diário — Mozilla Firefox")], &[("1", "firefox", "Loja — Mozilla Firefox")]]),
+                // the page it was on already, once more
+                ("again", site(), false, &[&[here], &[same("Untitled - Google Chrome")], &[here]]),
+                ("front", site(), false, &[&[editor, here], &[here, editor]]),
+                // asked for alone, it may stay behind
+                ("behind", site(), true, &[&[editor, here], &[editor, same("Loja - Google Chrome")]]),
+                ("window", site(), false, &[&[editor], &[("3", "google-chrome", "Untitled - Google Chrome"), editor]]),
+            ];
+            for (name, open, alone, states) in seen {
+                let (came, took) = comes(name, open, alone, states).await;
+                assert_eq!(came, Some(Came::Now), "{name}");
+                assert!(took < Duration::from_millis(600), "{name}: the wait ends with it: {took:?}");
+            }
+            let unseen: [(&str, Value, bool, &[&[(&str, &str, &str)]]); 8] = [
+                ("nothing", site(), true, &[&[here], &[here]]),
+                // an address that hangs
+                ("blank", site(), true, &[&[here], &[same("Untitled - Google Chrome")]]),
+                ("counter", site(), true, &[&[same("(1) Correio - Google Chrome")], &[same("(2) Correio - Google Chrome")]]),
+                ("clock", site(), true, &[&[same("Ponto 10:31:07 - Google Chrome")], &[same("Ponto 10:31:08 - Google Chrome")]]),
+                // the steps are for the page in front
+                ("steps", site(), false, &[&[editor, here], &[editor, same("Loja - Google Chrome")]]),
+                ("other-browser", site(), true, &[&[("1", "firefox", "Diário — Mozilla Firefox")], &[("1", "firefox", "Loja — Mozilla Firefox")]]),
+                ("other-app", any(), true, &[&[editor], &[("2", "org.gnome.TextEditor", "Notas novas")]]),
+                // no address, so nothing of this counts
+                ("app", json!({ "app": "firefox" }), false, &[&[here], &[same("Loja - Google Chrome")]]),
+            ];
+            for (name, open, alone, states) in unseen {
+                assert_eq!(comes(name, open, alone, states).await.0, None, "{name}");
+            }
+        }
+
+        #[test]
+        fn an_address_is_told_as_one() {
+            let open = |raw: Value| serde_json::from_value::<FastOpenSpec>(raw).unwrap();
+            // the name of the browser is of the model
+            assert_eq!(open_words(&open(json!({ "app": "chrome", "url": "https://loja.test/" })), "abre a loja"), "abrir esse endereço");
+            assert_eq!(open_words(&open(json!({ "app": "chrome", "url": "https://loja.test/" })), "abre a loja no chrome"), "abrir \"chrome\"");
+            assert_eq!(open_words(&open(json!({ "app": "notas" })), "abre aquilo"), "abrir o app");
         }
 
         #[tokio::test]
