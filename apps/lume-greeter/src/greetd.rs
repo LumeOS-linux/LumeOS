@@ -267,10 +267,8 @@ pub async fn authenticate_and_start(
 fn format_greetd_error(error_type: ErrorType, description: &str, said: &[String]) -> String {
     match error_type {
         ErrorType::AuthError => {
-            if let Some(lockout) = lockout_text(said) {
-                return lockout;
-            }
-            "Incorrect password".to_string()
+            // Anything else a module says next to a refusal is not worth more.
+            refusal_text(said).unwrap_or_else(|| "Incorrect password".to_string())
         }
         ErrorType::Error => {
             if description.trim().is_empty() {
@@ -282,20 +280,26 @@ fn format_greetd_error(error_type: ErrorType, description: &str, said: &[String]
     }
 }
 
-/// pam_faillock says "The account is locked due to 5 failed logins." and
-/// "(1 minute left to unlock)". Anything else a module says next to a
-/// refusal is not worth more than "Incorrect password".
-fn lockout_text(said: &[String]) -> Option<String> {
+/// Why an account is refused whatever its password, when the PAM modules said
+/// so; in the words of Linux-PAM or of its Portuguese translation, which one it
+/// is depends on the system. pam_faillock: "The account is locked due to 5
+/// failed logins." and "(1 minute left to unlock)".
+fn refusal_text(said: &[String]) -> Option<String> {
     let all = said.join(" ");
-    if !all.to_lowercase().contains("locked") {
+    let low = all.to_lowercase();
+    if low.contains("account has expired") || low.contains("conta expirou") || low.contains("usuário expirou") {
+        return Some("This account has expired".to_string());
+    }
+    if !low.contains("locked") && !low.contains("bloquead") {
         return None;
     }
-    let left = all
-        .split_once('(')
-        .and_then(|(_, rest)| rest.split_once(" left to unlock"))
-        .map(|(time, _)| time.trim().to_string());
-    Some(match left {
-        Some(time) => format!("Too many attempts. Try again in {time}"),
+    let minutes = low
+        .split('(')
+        .find(|part| part.contains("left to unlock") || part.contains("para desbloquear"))
+        .and_then(|part| part.split(|c: char| !c.is_ascii_digit()).find(|n| !n.is_empty()));
+    Some(match minutes {
+        Some("1") => "Too many attempts. Try again in 1 minute".to_string(),
+        Some(n) => format!("Too many attempts. Try again in {n} minutes"),
         None => "Too many attempts. Try again in a moment".to_string(),
     })
 }
@@ -503,6 +507,24 @@ mod tests {
         assert_eq!(format_greetd_error(ErrorType::AuthError, "", &said), "Too many attempts. Try again in 1 minute");
         assert_eq!(format_greetd_error(ErrorType::AuthError, "", &said[..1]), "Too many attempts. Try again in a moment");
         assert_eq!(format_greetd_error(ErrorType::AuthError, "x", &["Welcome".to_string()]), "Incorrect password");
+    }
+
+    /// The very lines of Linux-PAM's pt_BR catalogue.
+    #[test]
+    fn refusals_are_understood_in_portuguese_too() {
+        let of = |said: &[&str]| {
+            let said: Vec<String> = said.iter().map(|s| s.to_string()).collect();
+            format_greetd_error(ErrorType::AuthError, "", &said)
+        };
+        let locked = "Conta bloqueada devido a 3 falhas de login.";
+        assert_eq!(of(&[locked, "(1 minuto restante para desbloquear)"]), "Too many attempts. Try again in 1 minute");
+        assert_eq!(of(&[locked, "(10 minutos restante para desbloquear)"]), "Too many attempts. Try again in 10 minutes");
+        assert_eq!(of(&[locked, "(minutos restantes para desbloquear: 7)"]), "Too many attempts. Try again in 7 minutes");
+        assert_eq!(of(&[locked]), "Too many attempts. Try again in a moment");
+        let expired = "This account has expired";
+        assert_eq!(of(&["Your account has expired; please contact your system administrator."]), expired);
+        assert_eq!(of(&["Sua conta expirou; entre em contato com o administrador do sistema."]), expired);
+        assert_eq!(of(&["Sua senha não expirou."]), "Incorrect password");
     }
 
     /// The password goes only to a prompt that hides it.

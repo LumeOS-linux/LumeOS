@@ -37,6 +37,31 @@ note() { printf '  \033[33m--\033[0m    %s\n' "$*"; }
 bad()  { printf '  \033[31mNO\033[0m    %s\n' "$*"; BAD=$((BAD + 1)); }
 die()  { printf '\033[31mStopped:\033[0m %s\n' "$*" >&2; exit 1; }
 BAD=0
+TMPS=()       # directories to remove at the end
+CHANGING=0    # 1 from the first change of an installation to its last
+
+# Whatever ends the script early comes through here: a command that failed
+# (set -e), die, Ctrl+C or a closed terminal. An installation is whole or it is
+# undone.
+finish() {
+    local rc=$?
+    trap - EXIT
+    trap '' INT TERM HUP
+    set +e
+    (( ${#TMPS[@]} == 0 )) || rm -rf "${TMPS[@]}"
+    if (( CHANGING )); then
+        (( rc )) || rc=1
+        printf '\033[31mStopped:\033[0m the installation failed (the reason is above). Putting everything back...\n' >&2
+        if rollback; then echo "Everything was put back: the login screen is the old one, as before." >&2
+        else echo "NOT everything was put back, see above. Do not restart before asking for help." >&2; fi
+    fi
+    exit "$rc"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+tmpdir() { TMP="$(mktemp -d)"; TMPS+=("$TMP"); }
 
 U="${ASSUME_USER:-${SUDO_USER:-$(id -un)}}"
 if [[ "$MODE" != rollback ]]; then
@@ -73,7 +98,7 @@ verify_package() {
     (cd "$HERE" && md5sum --quiet -c MD5SUMS) || die "the package is damaged (a file does not match MD5SUMS)"
     local f
     for f in "${FILES[@]}"; do
-        grep -q "  ${f%%|*}\$" "$HERE/MD5SUMS" || die "${f%%|*} is not in MD5SUMS"
+        cut -c35- "$HERE/MD5SUMS" | grep -qxF -- "${f%%|*}" || die "${f%%|*} is not in MD5SUMS"
     done
 }
 
@@ -85,7 +110,7 @@ s = sys.stdin.read()
 def get(k):
     m = re.search(k + r"\s*:\s*(?:Some\()?\"([^\"]*)\"", s)
     v = m.group(1) if m else ""
-    return re.sub(r"[^A-Za-z0-9_,:()+-]", "", v)
+    return re.sub(r"[^A-Za-z0-9_,:()+-]", "", v).lstrip("-")
 for k in ("layout", "variant", "model", "options"):
     print(get(k))'
 }
@@ -158,12 +183,11 @@ check() {
         b="$(sed -n 's/^Exec=//p' /usr/share/wayland-sessions/lumeos-comp.desktop | head -n1)"
         if as_user test -x "${b%% *}"; then ok "the desktop session: $b"; else bad "the desktop session does not run: $b"; fi
     else bad "no LumeOS session in /usr/share/wayland-sessions"; fi
-    local t; t="$(mktemp -d)"
+    local t; tmpdir; t="$TMP"
     gather "$t"
     if compiles "$t"; then ok "keyboard: $(paste -sd' ' "$t/keyboard")"; fi
     if [[ -f "$t/outputs.ron" ]]; then ok "monitor layout found"; else note "no monitor layout: the login screen will place them itself"; fi
     ok "fonts: $(find "$t/fonts" -name '*.otf' | wc -l) SF Pro files"
-    rm -rf "$t"
     echo "Files it writes:"
     local e src dst rest
     for e in "${FILES[@]}"; do
@@ -197,13 +221,13 @@ put() { # SRC DST MODE, whole or not at all (the running one keeps its inode)
 }
 
 sync_from_user() {
-    local t; t="$(mktemp -d)"
+    local t; tmpdir; t="$TMP"
     gather "$t"
     rm -rf "$ETC.new"
     install -d -m 0755 /etc/lumeos
     cp -r "$t" "$ETC.new"
     chown -R root:root "$ETC.new"; chmod -R u=rwX,go=rX "$ETC.new"
-    rm -rf "$ETC"; mv "$ETC.new" "$ETC"; rm -rf "$t"
+    rm -rf "$ETC"; mv "$ETC.new" "$ETC"
     install -d -m 0755 -o root -g root "$VAR"
     install -d -m 0755 -o greeter -g greeter "$VAR/_state"
     install -d -m 0755 -o "$U" -g "$(id -gn "$U")" "$VAR/$U"
@@ -219,9 +243,14 @@ install_all() {
     id -u greeter >/dev/null 2>&1 || systemd-sysusers || true
     id -u greeter >/dev/null 2>&1 || die "the greeter account does not exist; nothing was changed"
 
+    CHANGING=1
     install -d -m 0700 "$BACKUP"
     install -d -m 0755 "$BACKUP/original"
-    [[ -f "$BACKUP/original/login-manager" ]] || login_manager > "$BACKUP/original/login-manager"
+    if [[ ! -s "$BACKUP/original/login-manager" ]]; then
+        local dm; dm="$(login_manager)"
+        [[ -n "$dm" && "$dm" != greetd.service ]] || dm=sddm.service
+        echo "$dm" > "$BACKUP/original/login-manager"
+    fi
     local e src dst mode
     for e in "${FILES[@]}"; do
         IFS='|' read -r src dst mode <<< "$e"
@@ -235,40 +264,70 @@ install_all() {
     rm -f /run/lume-greeter/fails /run/lume-greeter/rescue
 
     systemctl daemon-reload
-    systemctl enable lume-greeter-rescue.path 2>/dev/null
+    systemctl enable --quiet lume-greeter-rescue.path
     # Swaps the display-manager link in one step: there is never a moment
     # with no login screen for the next boot.
-    systemctl enable --force greetd.service 2>/dev/null
-    [[ "$(login_manager)" == greetd.service ]] || { rollback; die "greetd did not become the login screen; everything was put back"; }
+    systemctl enable --quiet --force greetd.service
+    [[ "$(login_manager)" == greetd.service ]] || die "greetd did not become the login screen"
+    installed || die "a file is not as it should be"
+    CHANGING=0
     echo
     echo "Done. Nothing changes until you restart the computer."
     echo "Way back, from any text console (Ctrl+Alt+F3):"
     echo "    sudo $LIB/install-greeter.sh --rollback && sudo reboot"
 }
 
+# installed: every file is there and is the package's own.
+installed() {
+    local e src dst rest
+    for e in "${FILES[@]}"; do
+        IFS='|' read -r src dst rest <<< "$e"
+        cmp -s "$HERE/$src" "$dst" || { echo "    differs: $dst" >&2; return 1; }
+    done
+}
+
+# rollback: everything as it was before the first installation. Goes on after a
+# failure, says what is left and returns 1; running it again takes it up there.
 rollback() {
-    local d="$BACKUP/original" dm how f
-    dm="$(cat "$d/login-manager" 2>/dev/null || true)"
+    local d="$BACKUP/original" dm how f left=0
+    set +e
+    left() { echo "    not put back: $*" >&2; left=1; }
+    dm="$(cat "$d/login-manager" 2>/dev/null)"
     [[ -n "$dm" ]] || dm=sddm.service
     # The login screen first: whatever fails after this, the next boot has one.
-    systemctl enable --force "$dm" 2>/dev/null || systemctl enable --force sddm.service
-    systemctl disable lume-greeter-rescue.path 2>/dev/null || true
-    [[ "$(login_manager)" != greetd.service ]] || die "$dm did not become the login screen"
+    systemctl enable --quiet --force "$dm"
+    if [[ "$(login_manager)" == greetd.service || -z "$(login_manager)" ]]; then
+        [[ -f "/usr/lib/systemd/system/$dm" ]] || dm=sddm.service
+        ln -sfn "/usr/lib/systemd/system/$dm" "$UNITS/display-manager.service"
+    fi
+    [[ "$(login_manager)" == "$dm" ]] || left "the old login screen ($dm)"
+    if [[ -e "$UNITS/lume-greeter-rescue.path" ]]; then
+        systemctl disable --quiet --now lume-greeter-rescue.path
+    fi
+    rm -f "$UNITS"/*.wants/lume-greeter-rescue.path
     if [[ -f "$d/manifest" ]]; then
         while read -r how f; do
+            rm -f "$f".new.*
             case "$how" in
-                had) cp -a "$d/files$f" "$f.new.$$" && mv -f "$f.new.$$" "$f" ;;
-                none) rm -f "$f" ;;
+                had) cmp -s "$d/files$f" "$f" || { cp -a "$d/files$f" "$f.new.$$" && mv -f "$f.new.$$" "$f"; }
+                     cmp -s "$d/files$f" "$f" || left "$f" ;;
+                none) rm -f "$f"; [[ ! -e "$f" ]] || left "$f" ;;
             esac
         done < "$d/manifest"
-        mv "$d" "$BACKUP/undone-$(date +%Y%m%d-%H%M%S)"
     fi
-    rmdir "$UNITS/greetd.service.d" 2>/dev/null || true
-    rm -rf "$ETC"
-    systemctl daemon-reload
-    echo "Back to $(login_manager). It counts from the next restart."
+    rmdir "$UNITS/greetd.service.d" 2>/dev/null
+    rm -rf "$ETC" "$ETC.new" "$VAR" /run/lume-greeter
+    for f in "$ETC" "$ETC.new" "$VAR" /run/lume-greeter; do [[ ! -e "$f" ]] || left "$f"; done
+    systemctl daemon-reload || left "systemd did not read its files again (a restart does it)"
     # The copy this may be running from: bash has read it all by now.
-    rm -f "$LIB/install-greeter.sh"; rmdir "$LIB" /etc/lumeos 2>/dev/null || true
+    (( left )) || rm -f "$LIB/install-greeter.sh"
+    rmdir "$LIB" /etc/lumeos 2>/dev/null
+    if (( left )); then
+        echo "The login screen for the next restart: $(login_manager)." >&2
+        return 1
+    fi
+    if [[ -d "$d" ]]; then mv "$d" "$BACKUP/undone-$(date +%Y%m%d-%H%M%S)-$$"; fi
+    echo "Back to $(login_manager). It counts from the next restart."
 }
 
 main() {

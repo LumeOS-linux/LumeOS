@@ -20,4 +20,14 @@ done
 echo "the LumeOS login screen failed: starting SDDM for this boot" >&2
 systemctl stop greetd.service
 systemctl reset-failed sddm.service 2>/dev/null
-exec systemctl start sddm.service
+systemctl start sddm.service
+# SDDM may start and give up right after, for the same reason as the login
+# screen (no graphics). Then this console gets a text login, not a black screen.
+for _ in 1 2 3 4 5; do
+    sleep 1
+    systemctl is-active --quiet sddm.service || break
+done
+if ! systemctl is-active --quiet sddm.service; then
+    echo "SDDM did not stay up either: text login on this console" >&2
+    exec systemctl start getty@tty1.service
+fi

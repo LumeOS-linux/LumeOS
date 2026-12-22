@@ -54,7 +54,7 @@ use cosmic::iced::platform_specific::shell::wayland::keyboard_layout;
 use cosmic::iced::widget::{column, row, stack};
 use cosmic::iced::{
     self, Alignment, Background, Color, ContentFit, Event, Length, Limits, Padding, Rectangle, Size, Subscription,
-    keyboard, mouse, window,
+    keyboard, mouse, touch, window,
 };
 use cosmic::widget::{self, button, container, image, svg, text};
 use cosmic::{Application, Element, executor};
@@ -275,6 +275,8 @@ enum Message {
     PowerPressed(PowerAction),
     PowerFinished(Result<(), String>),
     PointerOnSurface(window::Id),
+    /// A button or a finger went down, on any output.
+    Pressed,
     SurfaceSized(window::Id, Size),
     OutputCreated(WlOutput),
     OutputRemoved(WlOutput),
@@ -299,6 +301,8 @@ struct GreeterApp {
     active: Option<ObjectId>,
     /// The controls the active ones take over from, until those are there.
     old_controls: Option<window::Id>,
+    /// Where the pointer went on to while the controls were still moving.
+    wanted: Option<ObjectId>,
 
     users: Vec<UserEntry>,
     selected_user: usize,
@@ -445,8 +449,13 @@ impl GreeterApp {
     /// (Exclusive to None, None to Exclusive) leaves nobody with it when
     /// lume-comp sees the first half before the second.
     fn activate(&mut self, oid: ObjectId) -> Task<Message> {
-        // One move at a time: the next motion of the pointer asks again.
-        if self.active.as_ref() == Some(&oid) || self.old_controls.is_some() || self.leaving {
+        if self.active.as_ref() == Some(&oid) || self.leaving {
+            self.wanted = None;
+            return Task::none();
+        }
+        // One move at a time: the last one asked for follows it.
+        if self.old_controls.is_some() {
+            self.wanted = Some(oid);
             return Task::none();
         }
         let Some(target) = self.monitors.get_mut(&oid) else {
@@ -927,6 +936,7 @@ impl Application for GreeterApp {
             waiting: Some(Vec::new()),
             active: None,
             old_controls: None,
+            wanted: None,
             users,
             selected_user,
             avatar: None,
@@ -975,6 +985,9 @@ impl Application for GreeterApp {
                 },
                 Event::Mouse(mouse::Event::CursorEntered | mouse::Event::CursorMoved { .. }) => {
                     Some(Message::PointerOnSurface(id))
+                }
+                Event::Mouse(mouse::Event::ButtonPressed(_)) | Event::Touch(touch::Event::FingerPressed { .. }) => {
+                    Some(Message::Pressed)
                 }
                 Event::Window(window::Event::Opened { size, .. } | window::Event::Resized(size)) => {
                     Some(Message::SurfaceSized(id, size))
@@ -1102,12 +1115,16 @@ impl Application for GreeterApp {
                 }
                 let mut tasks = vec![self.sync_glass(), focus_password()];
                 tasks.extend(self.old_controls.take().map(destroy_layer_surface));
+                tasks.extend(self.wanted.take().map(|oid| self.activate(oid)));
                 if !self.ready {
                     self.ready = true;
                     tasks.push(Task::perform(tokio::time::sleep(READY_AFTER), |()| cosmic::Action::App(Message::Ready)));
                 }
                 return Task::batch(tasks);
             }
+            // A press beside the field takes its focus away, and what is typed
+            // next would be lost: there is nothing else to type into here.
+            Message::Pressed => return focus_password(),
             Message::Ready if !self.leaving => tell_script("ready"),
             Message::Ready => {}
             Message::OutputCreated(output) if self.mode == RunMode::Greetd => match &mut self.waiting {
