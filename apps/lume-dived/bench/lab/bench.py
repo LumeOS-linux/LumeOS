@@ -238,6 +238,8 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             if not reply.get("ok"):
                 raise RuntimeError(f"the prompt was refused: {reply.get('error')}")
             over = lambda: ears.ended
+            if case.hand:
+                case.hand(here, run)
             if case.stop:
                 run.stop = stop(lab, here, ears, case, sent_at, root)
             finished = lab.until(over, case.seconds, 0.2)

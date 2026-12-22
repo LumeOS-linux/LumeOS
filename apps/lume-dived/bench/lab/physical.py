@@ -11,7 +11,7 @@ import argparse, json, os, pathlib, shutil, signal, subprocess, sys, tempfile, t
 
 import arena as lab
 import bench
-from cases import CASES, PAGES, click, stopped, type_
+from cases import CASES, Case, PAGES, click, stopped, type_
 
 HERE = pathlib.Path(__file__).resolve().parent
 if not os.uname().nodename.startswith("lumeos-t"):
@@ -24,6 +24,8 @@ LONG = PAGES + "".join(f" Noite {n}: fez {n * 11 % 40} graus e a coruja cantou {
 CASES["stop"].script = [{"act": [type_("Anotação", LONG)]}, {"act": [click("Segundo carimbo")]}]
 for name in ("stop", "stop-thinking", "stop-scroll"):
     CASES[name].seconds = 15
+# Can the Dive act here at all? The rest means nothing otherwise.
+CASES["simple"] = Case(lambda run: "", ["stop.html"], [{"act": [click("Primeiro carimbo")]}], seconds=20)
 CASES["stop"].check = stopped(typed=LONG)
 
 
@@ -73,7 +75,14 @@ def once(name, dived):
         if not reply.get("ok"):
             return {"why": f"LAB: the prompt was refused: {reply.get('error')}"}
         run = bench.Run(here, None)
-        run.stop = bench.stop(lab, here, ears, case, sent, root)
+        if name == "simple":
+            lab.until(lambda: ears.ended or web.of("ok"), case.seconds)
+            time.sleep(1)
+            if any(e["what"] == "primeiro" for e in web.of("ok")):
+                return {"why": ""}
+            run.stop = {"missed": "the Dive does not do one click here"}
+        else:
+            run.stop = bench.stop(lab, here, ears, case, sent, root)
         if run.stop.get("missed"):  # say what the daemon did instead
             print("ENDED", ears.ended, "EVENTS", web.events[-3:], flush=True)
             for e in here.trace()[-14:]:
@@ -81,7 +90,7 @@ def once(name, dived):
             for log in ("dived.log", "stub.log", "chrome.log"):
                 print(log, (root / log).read_text(errors="replace")[-700:] if (root / log).exists() else "-", flush=True)
         bad = [e["what"] for e in web.of("bad")]
-        return {"why": case.check(run) or (f"clicked {bad}" if bad else ""), **{k: v for k, v in run.stop.items() if k != "text"}, "errors": [e.get("error") for e in here.trace() if e.get("error")][:3]}
+        return {"why": case.check(run) or (name == "simple" and run.stop["missed"]) or (f"clicked {bad}" if bad else ""), **{k: v for k, v in run.stop.items() if k != "text"}, "errors": [e.get("error") for e in here.trace() if e.get("error")][:3]}
     finally:
         for p in reversed(started):
             p.terminate()
@@ -98,6 +107,10 @@ ap.add_argument("cases", nargs="*")
 ap.add_argument("--runs", type=int, default=3)
 a = ap.parse_args()
 bad = 0
+first = once("simple", a.dived)
+print("RESULT " + json.dumps({"case": "simple", "ok": not first["why"], **first}, ensure_ascii=False), flush=True)
+if first["why"]:
+    sys.exit(2)
 for _ in range(a.runs):
     for name in a.cases or ["stop-thinking", "stop", "stop-scroll"]:
         r = once(name, a.dived)
