@@ -63,8 +63,6 @@ impl Value {
 pub struct Read {
     pub visual: String,
     pub values: BTreeMap<String, Value>,
-    /// The paths that `over` changed.
-    pub over: BTreeSet<String>,
 }
 
 /// The set `visual` (else the file's own) of `text`, with `over` on top.
@@ -98,7 +96,7 @@ pub fn read(text: &str, visual: Option<&str>, over: Option<&Table>) -> Result<Re
     let mut values = today.clone();
     for (name, set) in &sets {
         let mut with = root.clone();
-        overlay(&mut with, set, "", &mut BTreeSet::new()).map_err(|e| format!("{name}: {e}"))?;
+        overlay(&mut with, set, "").map_err(|e| format!("{name}: {e}"))?;
         let resolved = resolve(&with).map_err(|e| format!("{name}: {e}"))?;
         same_types(&today, &resolved).map_err(|e| format!("{name}: {e}"))?;
         if *name == visual {
@@ -106,13 +104,12 @@ pub fn read(text: &str, visual: Option<&str>, over: Option<&Table>) -> Result<Re
             values = resolved;
         }
     }
-    let mut touched = BTreeSet::new();
     if !over.is_empty() {
-        overlay(&mut root, &over, "", &mut touched)?;
+        overlay(&mut root, &over, "")?;
         values = resolve(&root)?;
         same_types(&today, &values)?;
     }
-    Ok(Read { visual, values, over: touched })
+    Ok(Read { visual, values })
 }
 
 fn table<'a>(v: &'a Toml, at: &str) -> Result<&'a Table> {
@@ -129,31 +126,40 @@ fn same_types(a: &BTreeMap<String, Value>, b: &BTreeMap<String, Value>) -> Resul
     Ok(())
 }
 
-/// `over` on top of `root`: a side of a pair by itself, any other value whole.
-fn overlay(root: &mut Table, over: &Table, path: &str, touched: &mut BTreeSet<String>) -> Result<()> {
+/// `over` on top of `root`. What a value does not say stays as it was: the
+/// other side of a pair, a style's line.
+fn overlay(root: &mut Table, over: &Table, path: &str) -> Result<()> {
     for (key, value) in over {
         let at = join(path, key);
         let Some(old) = root.get_mut(key) else { return Err(format!("{at}: no token is called this")) };
-        let sides = |t: &Table| t.contains_key("dark") || t.contains_key("light");
         match (old, value) {
-            (Toml::Table(old), Toml::Table(new)) if !is_value(old) || sides(old) && sides(new) => {
-                if is_value(old) {
-                    touched.insert(at);
-                    for (side, value) in new {
-                        old.insert(side.clone(), value.clone());
-                    }
-                } else {
-                    overlay(old, new, &at, touched)?;
-                }
+            (Toml::Table(old), Toml::Table(new)) if !is_value(old) => overlay(old, new, &at)?,
+            (Toml::Table(old), Toml::Table(new)) if parts(old, new) => merge(old, new),
+            // Of another shape it would pass for a table of tokens.
+            (Toml::Table(old), Toml::Table(new)) if old.contains_key("emphasized") => {
+                only(new, &["size", "line", "weight", "emphasized"]).map_err(|e| format!("{at}: {e}"))?;
             }
             (Toml::Table(old), _) if !is_value(old) => return Err(format!("{at}: this is a table of tokens")),
-            (old, new) => {
-                touched.insert(at);
-                *old = new.clone();
-            }
+            (old, new) => *old = new.clone(),
         }
     }
     Ok(())
+}
+
+/// `new` says some of what `old` does, and nothing else.
+fn parts(old: &Table, new: &Table) -> bool {
+    new.keys().all(|k| old.contains_key(k))
+}
+
+fn merge(old: &mut Table, new: &Table) {
+    for (key, value) in new {
+        match (old.get_mut(key), value) {
+            (Some(Toml::Table(old)), Toml::Table(new)) if parts(old, new) => merge(old, new),
+            _ => {
+                old.insert(key.clone(), value.clone());
+            }
+        }
+    }
 }
 
 fn join(path: &str, key: &str) -> String {
@@ -209,8 +215,54 @@ enum Mode {
 
 fn number(v: &Toml) -> Option<f32> {
     match v {
-        Toml::Float(f) if f.is_finite() => Some(*f as f32),
+        // As the program keeps it: 1e300 is no f32.
+        Toml::Float(f) if (*f as f32).is_finite() => Some(*f as f32),
         _ => None,
+    }
+}
+
+/// The error of what is no number where one goes.
+fn no_number(k: &str, v: &Toml) -> String {
+    match v {
+        Toml::Float(f) => format!("`{k}` is {f:e}, no number to draw with"),
+        _ => format!("`{k}` is a number with a point"),
+    }
+}
+
+/// A text's size and its line's height. The line is drawn in whole pixels,
+/// times the user's text size (0.5 at least): the least here is still 2.
+const TEXT: (f32, f32) = (4.0, 200.0);
+/// A size, a gap, a radius, a shadow; degrees too.
+const MEASURE: (f32, f32) = (0.0, 1000.0);
+const SHARE: (f32, f32) = (0.0, 1.0);
+/// How many times the accent.
+const SCALE: (f32, f32) = (0.0, 4.0);
+
+fn within(what: &str, v: f32, (least, most): (f32, f32)) -> Result<()> {
+    if (least..=most).contains(&v) { Ok(()) } else { Err(format!("{what} of {v:?}, out of {least:?} to {most:?}")) }
+}
+
+/// Whether a value can be drawn with. One that cannot stops the build, and
+/// live it is refused: it would bring down whoever draws with it.
+fn drawable(path: &str, v: &Value) -> Result<()> {
+    let alpha = |a: Option<f32>| a.map_or(Ok(()), |a| within("an alpha", a, SHARE));
+    match v {
+        Value::Number(n) if path.starts_with("palette.") => within("a share", *n, SHARE),
+        Value::Number(n) if path.starts_with("text.") => within("a size", *n, TEXT),
+        Value::Number(n) => within("a measure", *n, MEASURE),
+        Value::Icon(n) => within("an icon", f32::from(*n), (1.0, 512.0)),
+        Value::Numbers(n) => n.iter().try_for_each(|n| within("a measure", *n, MEASURE)),
+        Value::Size(w, h) => within("a width", *w, MEASURE).and_then(|()| within("a height", *h, MEASURE)),
+        Value::Style(s) => within("a size", s.size, TEXT).and_then(|()| within("a line", s.line, TEXT)),
+        Value::Text(s) if s.trim().is_empty() => Err("a font without a name".into()),
+        Value::Text(_) | Value::Weight(_) => Ok(()),
+        Value::Color(c) => alpha(Some(c.a)),
+        Value::Paint(Paint::Color { opaque, blurred }) => alpha(Some(opaque.a)).and_then(|()| alpha(Some(blurred.a))),
+        Value::Paint(Paint::Over { amount, alpha: a, .. }) => within("an amount", *amount, SHARE).and_then(|()| alpha(*a)),
+        Value::Paint(Paint::Accent { scale, alpha: a }) => within("an accent", *scale, SCALE).and_then(|()| alpha(*a)),
+        Value::Pair(p) => drawable(path, &p.dark)
+            .map_err(|e| format!("dark: {e}"))
+            .and_then(|()| drawable(path, &p.light).map_err(|e| format!("light: {e}"))),
     }
 }
 
@@ -224,7 +276,7 @@ fn only(t: &Table, known: &[&str]) -> Result<()> {
 
 /// `t[k]`, a number, if it is there.
 fn part(t: &Table, k: &str) -> Result<Option<f32>> {
-    t.get(k).map(|v| number(v).ok_or(format!("`{k}` is a number with a point"))).transpose()
+    t.get(k).map(|v| number(v).ok_or_else(|| no_number(k, v))).transpose()
 }
 
 fn needed(t: &Table, k: &str) -> Result<f32> {
@@ -246,7 +298,8 @@ impl Reader {
             return Ok(());
         }
         let read = if at.starts_with("palette.") { self.of_palette(value) } else { self.value(key, value) };
-        out.insert(at.to_string(), read.map_err(|e| format!("{at}: {e}"))?);
+        let value = read.and_then(|v| drawable(at, &v).map(|()| v)).map_err(|e| format!("{at}: {e}"))?;
+        out.insert(at.to_string(), value);
         Ok(())
     }
 
@@ -255,6 +308,7 @@ impl Reader {
             return Ok(Value::Number(n));
         }
         match v {
+            Toml::Float(_) => Err(no_number(key, v)),
             // Whole numbers are the icons' sizes.
             Toml::Integer(n) => u16::try_from(*n).map(Value::Icon).map_err(|_| format!("{n} is no size")),
             Toml::String(s) if key.ends_with("_family") => Ok(Value::Text(s.clone())),

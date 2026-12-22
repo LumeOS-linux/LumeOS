@@ -59,6 +59,9 @@ fn a_wrong_value_stops_the_build_and_says_where() {
         ("veil = { color = \"ink\", alfa = 0.5 }", "veil: `alfa` means nothing here"),
         ("Row = 1.0", "Row: a name is lower case"),
         ("a = 1.0\na = 2.0", "duplicate key"),
+        ("row_h = 1e300", "row_h: `row_h` is 1e300, no number to draw with"),
+        ("row_h = -1.0", "row_h: a measure of -1.0, out of 0.0 to 1000.0"),
+        ("body = { size = 13.0, line = 0.0, weight = \"bold\", emphasized = \"bold\" }", "body: a line of 0.0, out of 4.0 to 200.0"),
     ] {
         let e = small(line).unwrap_err();
         assert!(e.contains(says), "{line} said {e}");

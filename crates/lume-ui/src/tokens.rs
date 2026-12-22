@@ -48,8 +48,10 @@ pub fn generation() -> u64 {
 /// Reads `[tokens]` of `file` again, whether the values changed. What does
 /// not parse, or has a wrong value, is ignored: the last good ones stay.
 pub fn refresh(file: &Path) -> bool {
-    static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The text as last read: settings.json changes far more often, and what
+    // was refused is said once.
+    static LAST: Mutex<Option<String>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let text = match std::fs::read_to_string(file) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -58,18 +60,23 @@ pub fn refresh(file: &Path) -> bool {
             return false;
         }
     };
+    if last.as_ref() == Some(&text) {
+        return false;
+    }
     let tried = match lume_tokens::live::tried(&text) {
         Ok(tried) => tried,
         Err(e) => {
             log::warn!("tokens: {} ignored, the values stay as they were: {e}", file.display());
+            *last = Some(text);
             return false;
         }
     };
+    *last = Some(text);
     if tried.set == *now() {
         return false;
     }
-    for token in &tried.not_followed {
-        log::warn!("tokens: {token} is right, but no widget follows it live yet: change it in tokens.toml and build");
+    for note in &tried.not_followed {
+        log::warn!("tokens: {note}: change it in tokens.toml");
     }
     lume_tokens::install(tried.set);
     GENERATION.fetch_add(1, Ordering::AcqRel);

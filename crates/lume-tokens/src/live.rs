@@ -6,11 +6,43 @@ use crate::{Color, Pair, Paint, Set, TextStyle, Weight, values};
 
 const FILE: &str = include_str!("../tokens.toml");
 
-/// What the screen follows with the program open, for now: a program takes
-/// the rest from the constants, built in, until its widgets read `now()`.
-const FOLLOWED: [&str; 3] = ["palette.", "text.style.", "base."];
+/// The tables a program reads from `now()`; the rest it takes from the
+/// constants, built in, until its widgets are written again.
+const FOLLOWED: [&str; 2] = ["palette.", "text.style."];
 
-/// A set to install, and what it changes that takes a build to show.
+/// Who keeps the value built in of a token that the rest of the screen
+/// follows. lume-ui's `tests/followed.rs` checks both lists against the code.
+const EXCEPT: [(&str, &[&str]); 2] = [
+    (
+        "in the popups of the glass material, which have their own",
+        &[
+            "palette.fg", "palette.fg_subtle", "palette.pill", "palette.pill_edge", "palette.hover", "palette.plate",
+            "palette.plate_hover", "palette.plate_pressed", "palette.button", "palette.button_hover", "palette.button_pressed",
+            "palette.track_filled", "palette.chevron", "palette.chevron_pressed", "palette.notif_peek", "palette.link",
+            "palette.selection", "palette.glyph_bg", "palette.separator", "palette.row_veil", "palette.row_veil_pressed",
+            "palette.card.bg", "palette.card.edge", "palette.card.shadow", "palette.card.divider", "palette.card.track",
+            "palette.card.row_hover", "palette.card.row_pressed", "palette.frame.line", "palette.frame.rim",
+        ],
+    ),
+    ("in Settings, the Calculator and the Editor", &["palette.fg", "palette.fg_subtle"]),
+];
+
+/// Where a token, changed live, still shows the value built in: everywhere,
+/// in some places, or (None) nowhere.
+pub fn kept(path: &str) -> Option<String> {
+    if !FOLLOWED.iter().any(|f| path.starts_with(f)) {
+        return Some(format!("{path} takes a build to show"));
+    }
+    let places: Vec<&str> = EXCEPT.iter().filter(|(_, paths)| paths.contains(&path)).map(|(place, _)| *place).collect();
+    (!places.is_empty()).then(|| format!("{path} takes a build to show {}", places.join(", and ")))
+}
+
+/// The name of every token.
+pub fn paths() -> Vec<String> {
+    read(FILE, Some(values::VISUAL), None).map(|r| r.values.into_keys().collect()).unwrap_or_default()
+}
+
+/// A set to install, and what of it takes a build to show.
 #[derive(Debug, PartialEq)]
 pub struct Tried {
     pub set: Set,
@@ -25,16 +57,36 @@ pub fn tried(tuning: &str) -> Result<Tried, String> {
         None => return Ok(Tried { set: crate::set::FACTORY.clone(), not_followed: Vec::new() }),
         Some(t) => t.as_table().ok_or("`tokens` is a table")?,
     };
+    let built = read(FILE, Some(values::VISUAL), None)?;
     let read = read(FILE, Some(values::VISUAL), Some(over))?;
-    let mut not_followed: Vec<String> = read.over.iter().filter(|p| !FOLLOWED.iter().any(|f| p.starts_with(f))).cloned().collect();
-    if read.visual != values::VISUAL {
-        not_followed.push(format!("visual = {:?} (colours and texts alone)", read.visual));
-    }
+    let not_followed = if read.visual == values::VISUAL {
+        // By what changed, not by what was written: one raw colour of
+        // `[base]` is in several tokens, some of them constants.
+        let changed = read.values.iter().filter(|(path, value)| built.values.get(*path) != Some(value));
+        changed.filter_map(|(path, _)| kept(path)).collect()
+    } else {
+        vec![format!("the set {:?} shows in part, colours and texts: the whole of it takes a build", read.visual)]
+    };
     Ok(Tried { set: Set::of(&read)?, not_followed })
 }
 
 pub(crate) fn take<T: Take>(read: &Read, path: &str) -> Result<T, String> {
     read.values.get(path).and_then(T::of).ok_or(format!("{path}: not a value this program knows"))
+}
+
+/// `s` for as long as the program: the sets are never given back. A name
+/// already kept is the same one, however many times the file is read.
+fn forever(s: &str) -> &'static str {
+    use std::collections::BTreeSet;
+    use std::sync::{Mutex, PoisonError};
+    static NAMES: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(name) = names.get(s) {
+        return name;
+    }
+    let name: &'static str = s.to_owned().leak();
+    names.insert(name);
+    name
 }
 
 pub(crate) trait Take: Sized {
@@ -57,8 +109,7 @@ macro_rules! take {
 take! {
     f32: Value::Number(n) => *n;
     u16: Value::Icon(n) => *n;
-    // As long as the set it is in, which is never given back.
-    &'static str: Value::Text(s) => s.clone().leak();
+    &'static str: Value::Text(s) => forever(s);
     Weight: Value::Weight(w) => *w;
     Color: Value::Color(c) => *c;
     (f32, f32): Value::Size(w, h) => (*w, *h);

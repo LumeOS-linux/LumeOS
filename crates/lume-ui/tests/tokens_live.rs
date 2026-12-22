@@ -69,14 +69,34 @@ fn a_saved_token_reaches_the_screens() {
 
     // Half written, or wrong: the last good ones stay.
     let held = tokens::now();
-    for bad in ["[tokens.palette.danger\ndark", "[tokens.palette]\ndangr = { dark = \"#445566\" }\n", "[tokens.menu]\nrow_h = 30\n"] {
+    for bad in [
+        "[tokens.palette.danger\ndark",
+        "[tokens.palette]\ndangr = { dark = \"#445566\" }\n",
+        "[tokens.menu]\nrow_h = 30\n",
+        // Each of these used to bring down whoever drew a text next.
+        "[tokens.text.style.body]\nline = 0.0\n",
+        "[tokens.text.style.body]\nline = 0.4\n",
+        "[tokens.text.style.body]\nsize = -13.0\n",
+        "[tokens.text.style.body]\nline = 1e300\n",
+        "[tokens.text.style.body]\nline = nan\n",
+    ] {
         save(&tuning, bad);
         assert_eq!(next(&mut s, QUIET), None, "{bad}");
         assert!(std::ptr::eq(held, tokens::now()), "{bad}");
     }
 
+    // The least line there is, at the least text size of Settings, is drawn.
+    save(&tuning, "[tokens.text.style.body]\nsize = 4.0\nline = 4.0\n");
+    next(&mut s, SOON).expect("told of the least text");
+    for scale in [0.5, 0.51, 1.0, 3.0] {
+        lume_ui::text::set_scale(scale);
+        assert!(Style::Body.line_height() >= 1.0, "at {scale}: {}", Style::Body.line_height());
+        assert!(lume_ui::text::width("a", Style::Body.font(), Style::Body.size()) > 0.0);
+    }
+    lume_ui::text::set_scale(1.0);
+
     // A text's size, which no colour shows: the screens are told all the same.
-    let before = Style::Body.size();
+    let before = built.text.style.body.size;
     save(&tuning, "[tokens.text.style.body]\nsize = 20.0\nline = 26.0\nweight = \"bold\"\nemphasized = \"bold\"\n");
     let p = next(&mut s, SOON).expect("told of a new text");
     assert_eq!((Style::Body.size(), Style::Body.line_height()), (20.0, 26.0));
@@ -85,8 +105,8 @@ fn a_saved_token_reaches_the_screens() {
     assert_ne!(held.palette.danger, tokens::now().palette.danger);
     assert_eq!(held.palette.danger.dark, held.palette.danger.light);
 
-    // The file gone: everything as built.
-    std::fs::remove_file(&tuning).unwrap();
+    // The file gone, by another name: everything as built.
+    std::fs::rename(&tuning, tuning.with_extension("bak")).unwrap();
     let p = next(&mut s, SOON).expect("told that the file is gone");
     assert_eq!(*tokens::now(), built);
     assert_eq!(Style::Body.size(), before);

@@ -218,6 +218,12 @@ pub fn stream_watching(mode: PathBuf, settings: PathBuf) -> impl cosmic::iced::f
     })
 }
 
+/// Made by a link, symbolic or not: nobody is writing it.
+fn is_link(file: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(file).is_ok_and(|m| m.is_symlink() || m.nlink() > 1)
+}
+
 /// Blocks on inotify over the mode folder and the settings folder; sends a
 /// tick when one of the two files changes. Returns as soon as the stream drops
 /// (`wake` closes) or the receiver is gone.
@@ -239,10 +245,11 @@ fn watch(mode: &Path, settings: &Path, tx: &mpsc::UnboundedSender<()>, wake: Uni
             dir.as_path(),
             inotify::WatchFlags::CLOSE_WRITE
                 | inotify::WatchFlags::MOVED_TO
+                | inotify::WatchFlags::MOVED_FROM
                 | inotify::WatchFlags::CREATE
                 | inotify::WatchFlags::DELETE,
         )?;
-        wds.push((wd, name.clone()));
+        wds.push((wd, dir.join(name)));
     }
     let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
     loop {
@@ -280,9 +287,11 @@ fn watch(mode: &Path, settings: &Path, tx: &mpsc::UnboundedSender<()>, wake: Uni
                     }
                     let wd = event.wd();
                     if let Some(name) = event.file_name()
-                        && wds.iter().any(|(w, n)| *w == wd && name.to_bytes() == n.as_bytes())
+                        && let Some((_, file)) = wds.iter().find(|(w, f)| *w == wd && f.file_name().is_some_and(|n| n.as_bytes() == name.to_bytes()))
                     {
-                        hit = true;
+                        // A new file is still empty: it is read once its
+                        // writer closes it. A link comes whole.
+                        hit |= !event.events().contains(inotify::ReadFlags::CREATE) || is_link(file);
                     }
                 }
                 Err(rustix::io::Errno::INTR) => continue,
@@ -424,6 +433,45 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         std::fs::write(&settings, "{}").unwrap();
         assert_eq!(block_on(rx.next(), Duration::from_secs(2)), Some(Some(())));
+
+        drop(wake_tx);
+        drop(rx);
+        handle.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_file_is_told_once_it_is_whole_and_one_taken_away_too() {
+        use std::io::Write;
+        use std::time::Duration;
+
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("lume-theme-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("lumeos")).unwrap();
+        let (tuning, settings) = (dir.join("lumeos/tuning.toml"), dir.join("lumeos/settings.json"));
+        let (wake_tx, wake_rx) = UnixStream::pair().unwrap();
+        let (tx, mut rx) = mpsc::unbounded::<()>();
+        let (m, s) = (dir.join("mode"), settings.clone());
+        let handle = std::thread::spawn(move || watch(&m, &s, &tx, wake_rx));
+        let start = std::time::Instant::now();
+        while !dir.join("mode").exists() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let (soon, quiet) = (Duration::from_secs(2), Duration::from_millis(300));
+
+        let mut f = std::fs::File::create(&tuning).unwrap();
+        f.write_all(b"[tokens.palette").unwrap();
+        assert_eq!(block_on(rx.next(), quiet), None, "half written: nothing to read yet");
+        f.write_all(b"]\n").unwrap();
+        drop(f);
+        assert_eq!(block_on(rx.next(), soon), Some(Some(())), "whole");
+
+        std::fs::rename(&tuning, dir.join("lumeos/tuning.toml.bak")).unwrap();
+        assert_eq!(block_on(rx.next(), soon), Some(Some(())), "taken away");
+        std::os::unix::fs::symlink(dir.join("lumeos/tuning.toml.bak"), &tuning).unwrap();
+        assert_eq!(block_on(rx.next(), soon), Some(Some(())), "a link");
 
         drop(wake_tx);
         drop(rx);

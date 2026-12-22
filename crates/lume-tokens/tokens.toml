@@ -24,8 +24,8 @@
 
 # To try a value with the programs open, write it in `[tokens]` of
 # ~/.config/lumeos/tuning.toml, by the same names: `palette.danger.dark = ..`.
-# For now the screen follows `[palette]`, `[text.style]` and `[base]` that
-# way; the rest is taken, and the log says that it takes a build.
+# For now the screen follows `[palette]` and `[text.style]` that way; for the
+# rest, and where a part of them stays, the log says that it takes a build.
 
 # The set of values in use: `hoje`, this file's own, or one of the tables at
 # its end. The variable LUME_VISUAL, when building, wins.
