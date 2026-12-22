@@ -322,6 +322,8 @@ struct Aimed {
     window: Pinned,
     /// The one in front, for a point on another: a menu of it may be over that one.
     menu_of: Option<Pinned>,
+    /// A menu was open as the picture was taken, so the point may be in it.
+    in_menu: bool,
 }
 
 impl Aimed {
@@ -346,6 +348,8 @@ pub struct Report {
     /// What is different on screen after the batch.
     pub changed: Option<String>,
     pub scene: Option<Arc<Scene>>,
+    /// A click in a menu, and nothing on the screen that says it was chosen.
+    pub(crate) unseen: bool,
 }
 
 /// What a step was aimed at and how far it got.
@@ -443,7 +447,8 @@ impl Hand {
 }
 
 impl Report {
-    /// Nothing was done, because the windows are not the ones the model saw.
+    /// Nothing was done, because the windows are not the ones the model saw. What waits for a look at a menu is a
+    /// try like any other: its click went out, and a menu that never shows that it closed would be clicked for ever.
     pub(crate) fn held_back(&self) -> bool {
         self.done.is_empty() && self.error.as_deref().is_some_and(|err| [FRONT_CHANGED, LOOK_AGAIN, PICTURE_OLD, RESIZED].contains(&err))
     }
@@ -772,6 +777,17 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>, expect: E
     }
 }
 
+/// The rest of a batch was worked out before the menu was there.
+pub(crate) const MENU_OPENED: &str = "the click opened a menu, and what comes next was chosen before it was there, so \
+     that was not done: look at the menu, and then choose";
+
+pub(crate) const TWO_ENTRIES: &str = "the open menu has more than one entry with that name, so nothing was clicked: look at the menu \
+     and click on the point of the right one, or tell the user: \"Há mais de uma opção com esse nome no menu. Qual delas?\"";
+
+/// Of a menu that is not over its window nobody knows whose it is.
+pub(crate) const MENU_ELSEWHERE: &str = "no window has the keyboard, as while a menu is open, and the point is on none of them, so \
+     nothing was clicked. Tell the user: \"Não consigo escolher neste menu. Escolha você, e eu continuo.\"";
+
 pub async fn scene_for_lookup(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene> {
     let (client, built_at) = {
         let st = shared.lock().await;
@@ -779,7 +795,7 @@ pub async fn scene_for_lookup(shared: &Arc<Mutex<SharedState>>, wm: &WmState) ->
     };
     if let Some(scene) = client.latest().await
         && built_at.is_some_and(|t| t.elapsed() < SCENE_FRESH)
-        && focused_window(wm).is_some_and(|w| w.id == scene.window_id && w.title == scene.title)
+        && focused_window(wm).is_some_and(|w| scene.is_of(w))
     {
         return scene;
     }
@@ -797,6 +813,15 @@ async fn aim_at_element(
     _: &WmState,
     method: &str,
 ) -> Result<Aimed, String> {
+    if element.menu {
+        // Its place is from the corner of the menu, and on the window something else is there.
+        return aim_visually(shared, scene, &element.name, true).await;
+    }
+    aim_at_place(shared, scene, element, method).await
+}
+
+/// For an element that stands where its app says.
+async fn aim_at_place(shared: &Arc<Mutex<SharedState>>, scene: &Scene, element: &Element, method: &str) -> Result<Aimed, String> {
     let client = { shared.lock().await.scene_client.clone() };
     let reveal = Action::Element { element, on: &scene.window_id, touch: Touch::Reveal };
     let brake = Brake::admit(shared, &reveal).await?.brake;
@@ -805,7 +830,7 @@ async fn aim_at_element(
     if tests::screen().is_some() {
         tests::TOUCHED.with_borrow_mut(|touched| touched.push(element.name.clone()));
         let window = pinned(wm, &scene.window_id)?;
-        return Ok(Aimed { point: element.rect.center(), element: Some(element.clone()), method: method.into(), hit_test: "pass", window, menu_of: None });
+        return Ok(Aimed { point: element.rect.center(), element: Some(element.clone()), method: method.into(), hit_test: "pass", window, menu_of: None, in_menu: false });
     }
     let live = client.resolve_live(scene, element, wm, Some(&brake)).await?;
     if live.hit_test == "covered" {
@@ -820,6 +845,7 @@ async fn aim_at_element(
         hit_test: live.hit_test,
         window: pinned(wm, &scene.window_id)?,
         menu_of: None,
+        in_menu: false,
     })
 }
 
@@ -827,7 +853,11 @@ async fn aim_visually(
     shared: &Arc<Mutex<SharedState>>,
     scene: &Scene,
     description: &str,
+    in_menu: bool,
 ) -> Result<Aimed, String> {
+    if in_menu && scene.entries_called(description).count() > 1 {
+        return Err(TWO_ENTRIES.into());
+    }
     let (config, aimer, comp, arrivals) = {
         let st = shared.lock().await;
         (st.config.clone(), st.aimer.clone(), st.comp.clone(), st.arrivals.clone())
@@ -844,9 +874,13 @@ async fn aim_visually(
     let sight = frame.sight.clone().ok_or(PICTURE_OLD)?;
     let wm = &sight.windows;
     let capture_ms = started.elapsed().as_millis() as u64;
+    // The page behind may have the same words.
+    let only_there = "an entry of the menu that is open over the window. The same words anywhere else do not count, \
+        and neither does an entry that only looks like it: if it is not in that menu, or there is more than one, it was not found";
+    let question = if in_menu { format!("\"{description}\", {only_there}") } else { description.to_string() };
     let aim = {
         let _time = times::part(shared, Part::Aim).await;
-        aimer.locate(&config, &frame, description).await
+        aimer.locate(&config, &frame, &question).await
     };
     trace::emit(
         "aim.vision",
@@ -873,17 +907,27 @@ async fn aim_visually(
     let client = { shared.lock().await.scene_client.clone() };
     if let Some(element) = client.element_under(scene, wm, (x, y)).await
         && let Ok(aimed) =
-            aim_at_element(shared, scene, &element, wm, &format!("vision:{}+snap", aim.model)).await
+            aim_at_place(shared, scene, &element, &format!("vision:{}+snap", aim.model)).await
     {
         return Ok(aimed.by_picture(&sight));
     }
+    let window = match focused_window(wm) {
+        Some(front) => Pinned::at(front),
+        // As with a point that the model gives itself: a menu of GTK leaves no window with the keyboard, and what
+        // of it is over its window is taken for that one.
+        None => {
+            let on = Pinned::for_ops(wm, &config, &[DiveInputOp::PointerMoveAbs { x, y }]);
+            Pinned { in_front: false, ..on.map_err(|err| if err == NO_FRONT { MENU_ELSEWHERE.into() } else { err })? }
+        }
+    };
     let aimed = Aimed {
         point: (x, y),
         element: None,
         method: format!("vision:{}", aim.model),
         hit_test: "unknown",
-        window: focused_window(wm).map(Pinned::at).ok_or(NO_FRONT)?,
+        window,
         menu_of: None,
+        in_menu: false,
     };
     Ok(aimed.by_picture(&sight))
 }
@@ -895,6 +939,28 @@ async fn still_good(shared: &Arc<Mutex<SharedState>>, sight: &Sight) -> Result<W
     if sight.outdated(&wm, &shared.lock().await.arrivals) { Err(PICTURE_OLD.into()) } else { Ok(wm) }
 }
 
+/// The last screen that was read of the window in front.
+async fn last_scene(shared: &Arc<Mutex<SharedState>>) -> Option<Arc<Scene>> {
+    #[cfg(test)]
+    if let Some(screen) = tests::seen() {
+        return Some(screen);
+    }
+    let client = { shared.lock().await.scene_client.clone() };
+    client.latest().await
+}
+
+/// A point of a picture with a menu in it is on the window underneath once the menu is gone.
+async fn look_at_menu(shared: &Arc<Mutex<SharedState>>, mut aimed: Aimed) -> Result<Aimed, String> {
+    let Some(seen) = aimed.window.seen.clone() else { return Ok(aimed) };
+    let listed = last_scene(shared).await.is_some_and(|scene| scene.menu_open() && scene.window_id == aimed.window.id);
+    // What our own click closed is no news.
+    if listed && !seen.confirmed() && !scene_now(shared).await.menu_open() {
+        return Err(PICTURE_OLD.into());
+    }
+    aimed.in_menu = listed || focused_window(&seen.windows).is_none();
+    Ok(aimed)
+}
+
 async fn resolve(
     shared: &Arc<Mutex<SharedState>>,
     target: &Target,
@@ -903,7 +969,10 @@ async fn resolve(
     let started = Instant::now();
     let wm = fresh_wm(shared).await;
     let app = focused_window(&wm).map(|w| w.app_id.clone()).unwrap_or_default();
-    let outcome = resolve_inner(shared, target, space, &wm).await;
+    let outcome = match resolve_inner(shared, target, space, &wm).await {
+        Ok(aimed) => look_at_menu(shared, aimed).await,
+        failed => failed,
+    };
     let ms = started.elapsed().as_millis() as u64;
     match &outcome {
         Ok(a) => trace::emit(
@@ -966,7 +1035,7 @@ async fn resolve_inner(
         }
         let method = if target.cell.is_some() { "look:cell" } else { "look:mark" };
         trace::emit("aim.mark", json!({ "id": id, "label": label, "point": point }));
-        return Ok(Aimed { point, element: None, method: method.into(), hit_test: "unknown", window: on, menu_of: None });
+        return Ok(Aimed { point, element: None, method: method.into(), hit_test: "unknown", window: on, menu_of: None, in_menu: false });
     }
     if let Some(id) = target.element {
         match client.lookup(id).await {
@@ -984,7 +1053,7 @@ async fn resolve_inner(
             Some((scene, element)) => {
                 match aim_at_element(shared, &scene, &element, wm, "element").await {
                     Ok(aimed) => return Ok(aimed),
-                    Err(err) if err.contains("covered") || err.contains("closed") || err == FRONT_CHANGED => return Err(err),
+                    Err(err) if element.menu || err.contains("covered") || err.contains("closed") || err == FRONT_CHANGED => return Err(err),
                     Err(err) => {
                         // The page re-rendered: the same label usually exists as a new object.
                         let scene = refresh_scene(shared, "relocate").await;
@@ -1010,7 +1079,7 @@ async fn resolve_inner(
     }
     if let Some(text) = &target.text {
         let scene = scene_for_lookup(shared, wm).await;
-        if let Some(element) = scene.find_by_name(text).cloned() {
+        if let Some(element) = scene.find_by_name(text).filter(|e| !e.menu).cloned() {
             match aim_at_element(shared, &scene, &element, wm, "name").await {
                 Err(err) if !err.contains("covered") && err != FRONT_CHANGED => {
                     log::debug!("name match for '{text}' failed ({err}); trying vision");
@@ -1018,7 +1087,8 @@ async fn resolve_inner(
                 other => return other,
             }
         }
-        return aim_visually(shared, &scene, text).await;
+        let in_menu = scene.menu_open() && scene.entries_called(text).next().is_some();
+        return aim_visually(shared, &scene, text, in_menu).await;
     }
     if let Some((mut x, mut y)) = target.point {
         let space = space.map(|space| space.trim().to_ascii_lowercase());
@@ -1054,6 +1124,7 @@ async fn resolve_inner(
             hit_test: "unknown",
             window,
             menu_of,
+            in_menu: false,
         };
         return Ok(match &then {
             Some(sight) => aimed.by_picture(sight),
@@ -1733,6 +1804,10 @@ async fn steps_now(
     }
     let mut now = Arc::clone(&before);
     let mut expect = Expect::Little;
+    let mut in_menu = false;
+    // What a click before may have opened, and whether a menu was open already. Kept until a point of the picture
+    // comes, for a key may come between the two.
+    let mut may_open = (Opens::Nothing, false);
     for (i, step) in steps.iter().enumerate() {
         // The user talked: what they say now decides the next step.
         // The first step too: a stop can come while the screen is read.
@@ -1741,7 +1816,11 @@ async fn steps_now(
             trace::emit("action.halted", json!({ "done": report.done.len(), "left": steps.len() - i }));
             break;
         }
-        hand.sent = shared.lock().await.sent();
+        let front_before = {
+            let st = shared.lock().await;
+            hand.sent = st.sent();
+            focused_window(&st.wm_state).map(|w| w.id.clone())
+        };
         hand.saw = Saw::default();
         hand.entered = None;
         let ran = run_step(shared, step, reason.as_deref(), space, actor, &mut hand, began.take()).await;
@@ -1771,6 +1850,47 @@ async fn steps_now(
         }
         report.saw.push(std::mem::take(&mut hand.saw));
         expect = expectation(step, hand.last_click.as_ref());
+        in_menu |= matches!(step, Step::Click { .. }) && hand.last_click.as_ref().is_some_and(|aimed| aimed.in_menu);
+        // The picture that the next point is of does not show the menu that this click opened.
+        let next_by_picture = steps.get(i + 1).is_some_and(|next| goes_by_picture(next, space));
+        // A submenu may open inside of the same menu: no window comes, and the keyboard stays where it was. So a click
+        // in a menu is looked at without waiting for any news.
+        let this = may_open_a_menu(step, hand.last_click.as_ref(), &now);
+        if this != Opens::Nothing {
+            may_open = (this, now.menu_open());
+        }
+        let (opens, had_menu) = if next_by_picture { std::mem::replace(&mut may_open, (Opens::Nothing, false)) } else { (Opens::Nothing, false) };
+        if opens != Opens::Nothing {
+            let shown = if opens == Opens::Unknown {
+                // No list to look at, and a menu of most apps takes the keyboard from the window.
+                let by = Instant::now() + MENU_WITHIN;
+                while focused_window(&fresh_wm(shared).await).is_some() && Instant::now() < by {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Arc::clone(&now)
+            } else {
+                settle(shared, &now, expect).await
+            };
+            let front = { focused_window(&shared.lock().await.wm_state).is_some() };
+            if shown.menu_open() && (opens == Opens::Submenu || !had_menu) || !front {
+                // Nothing of the next one went out.
+                report.fates.push(Fate::Nothing);
+                report.saw.push(Saw::default());
+                report.error = Some(MENU_OPENED.into());
+                break;
+            }
+            now = shown;
+        } else if next_by_picture && matches!(step, Step::Click { .. }) {
+            // What lume-comp said by now costs no wait: the keyboard is where it was, or where the click went.
+            let front = { focused_window(&shared.lock().await.wm_state).map(|w| w.id.clone()) };
+            let clicked = hand.last_click.as_ref().map(|aimed| aimed.window.id.clone());
+            if front.is_none() || front != front_before && front != clicked {
+                report.fates.push(Fate::Nothing);
+                report.saw.push(Saw::default());
+                report.error = Some(if front.is_none() { MENU_OPENED } else { PICTURE_OLD }.into());
+                break;
+            }
+        }
         // The next target may be on the page that this click opens.
         if changes_page(step) && steps.get(i + 1).is_some_and(looks_for_something) {
             // Its target would be looked for on a page that is about to leave.
@@ -1784,6 +1904,11 @@ async fn steps_now(
     let after = settle(shared, &now, expect, entered.as_ref()).await;
     trace::emit("scene.built", scene_event(&after, "after_action"));
     let mut changed = after.change_since(&before);
+    // The menu closes for a click beside it too.
+    report.unseen = in_menu && report.ok() && !after.differs_beside_menus(&before);
+    if report.unseen {
+        changed = "the click was in a menu, and nothing shows that the entry was chosen: look before saying that it is done".into();
+    }
     if expect == Expect::Page && report.ok() && after.content() == before.content() {
         changed = "NOTHING happened after Enter, so the search or form was probably not sent".into();
     }
@@ -1834,6 +1959,46 @@ fn expectation(step: &Step, clicked: Option<&Aimed>) -> Expect {
             Expect::Link
         }
         _ => Expect::Little,
+    }
+}
+
+/// How long the keyboard may take to go to a menu that a click opened. PROVISIONAL: nobody measured it yet.
+const MENU_WITHIN: Duration = Duration::from_millis(120);
+
+/// What a click may open that the picture does not show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opens {
+    Nothing,
+    Menu,
+    /// It was in a menu already.
+    Submenu,
+    /// The app lists nothing.
+    Unknown,
+}
+
+/// By what is listed where the click went. Most clicks open none, and cost no look.
+fn may_open_a_menu(step: &Step, clicked: Option<&Aimed>, scene: &Scene) -> Opens {
+    let (Step::Click { button, .. }, Some(aimed)) = (step, clicked) else { return Opens::Nothing };
+    let listed = || match &aimed.element {
+        Some(element) => element.may_open_a_menu(),
+        None => scene.elements_at(aimed.point.0, aimed.point.1).iter().any(|e| e.may_open_a_menu()),
+    };
+    match () {
+        () if aimed.in_menu => Opens::Submenu,
+        () if *button == DiveMouseButton::Right || listed() => Opens::Menu,
+        () if scene.elements.is_empty() => Opens::Unknown,
+        () => Opens::Nothing,
+    }
+}
+
+/// Whether a step is for a point of the picture, or a mark on it.
+fn goes_by_picture(step: &Step, space: Option<&str>) -> bool {
+    match step {
+        Step::Click { at, .. } | Step::Hover { at } | Step::Scroll { at, .. } | Step::Type { at, .. } => {
+            at.element.is_some_and(|id| id > MARK_BASE)
+                || at.element.is_none() && at.text.is_none() && at.point.is_some() && !space.is_some_and(|s| s.trim().eq_ignore_ascii_case("global"))
+        }
+        Step::Keys { .. } => false,
     }
 }
 
@@ -2092,6 +2257,11 @@ pub(crate) mod tests {
         if let Some(then) = WHILE_READING.take() {
             then();
         }
+        SCREEN.with(|s| s.borrow().clone())
+    }
+
+    /// The same, for who does not read it again.
+    pub(super) fn seen() -> Option<Arc<Scene>> {
         SCREEN.with(|s| s.borrow().clone())
     }
 
