@@ -6439,7 +6439,8 @@ pub(crate) mod tests {
                             assert_eq!(run_at(&shared, &press).await.error, None);
                         } else {
                             let (report, cards) = tokio::join!(run_at(&shared, &press), user(&mut hud, vec![(false, nothing())]));
-                            assert_eq!(cards[0].line(), "Clico em «Descartar»?");
+                            let line = cards[0].line();
+                            assert!(line.starts_with("Clico em «Descartar»") && line.ends_with("? O que não foi salvo se perde."), "{line}");
                             assert_eq!(report.error.as_deref(), Some(confirm::SAID_NO));
                         }
                         assert_eq!(desk.lock().unwrap().acted.len(), 1 + usize::from(second_goes), "{asked}");

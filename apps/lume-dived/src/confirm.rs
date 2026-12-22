@@ -206,8 +206,13 @@ impl Subject {
         self.role != "window" && self.app.as_ref().is_none_or(|app| app.does != Does::InApp(InApp::OpenProgram))
     }
 
-    /// Whether this closes what shows that it is not saved. A dialog says so itself.
+    /// Whether this closes what shows that it is not saved, or is the button that throws it away.
     fn loses(&self) -> bool {
+        let near: Vec<&str> = self.near.iter().map(String::as_str).collect();
+        let target = risk::Target { name: &self.name, role: &self.role, ..Default::default() };
+        if self.role == "button" && self.keys.is_none() && risk::answers_for_what_is_not_saved(&target, &risk::Around { near: &near, dialog: self.dialog, ..Default::default() }) {
+            return true;
+        }
         self.kind == Kind::Close && !self.dialog && self.near.iter().chain([&self.title]).any(|text| risk::is_unsaved(text))
     }
 
@@ -2034,5 +2039,17 @@ pub(crate) mod tests {
         let hidden = Subject { private: true, keys: None, role: "window".into(), ..keys.clone() };
         assert!(line(&hidden).starts_with("Fecho a janela que está na frente? O que não foi salvo se perde."), "{}", line(&hidden));
         assert!(!line(&Subject { title: "ata.md".into(), ..keys }).contains("se perde"));
+        // the button that throws it away, and no button of another box
+        for (kind, near, name, told) in [
+            (Kind::Close, "Deseja salvar as alterações em ata.md?", "Não", true),
+            (Kind::Close, "Save changes to minutes.md before closing?", "Discard", true),
+            (Kind::Erase, "Excluir o álbum Praia?", "Excluir", false),
+            (Kind::Close, "Encerrar a sessão?", "Encerrar", false),
+        ] {
+            for dialog in [true, false] {
+                let press = Subject { kind, name: name.into(), near: vec![near.into()], dialog, ..delete_album() };
+                assert_eq!(line(&press).contains("? O que não foi salvo se perde."), told, "{}", line(&press));
+            }
+        }
     }
 }

@@ -1039,7 +1039,7 @@ const KEEPS_IT: &[&str] = &[
 
 /// Whether this is a button of such a question that is neither to save nor to go back. Its name may be only "Não" or
 /// "OK": what it does stands beside it.
-fn answers_for_what_is_not_saved(target: &Target, around: &Around) -> bool {
+pub fn answers_for_what_is_not_saved(target: &Target, around: &Around) -> bool {
     if target.role != "button" && !target.role.is_empty() {
         return false;
     }
