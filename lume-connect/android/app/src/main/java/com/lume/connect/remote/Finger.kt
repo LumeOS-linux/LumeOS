@@ -91,9 +91,10 @@ class Finger(private val send: (Piece) -> Unit) {
                 scroll = 0f to 0f
                 piece(to, SCROLL_MS, last = false)
             } else {
-                // It stands still before it goes up: a wheel step is no fling.
+                // It stands still before it goes up: a wheel step is no fling. The last px is
+                // what tells: some Androids look at the pause only when a move ends it.
                 scrolling = false
-                piece(at, HOLD_MS, last = true)
+                piece(at.first to at.second + 1f, HOLD_MS, last = true)
             }
             return
         }
@@ -127,6 +128,7 @@ class Finger(private val send: (Piece) -> Unit) {
         /** One frame at 120 Hz: a drag follows the pointer frame by frame. */
         const val STEP_MS = 8L
         const val SCROLL_MS = 60L
-        const val HOLD_MS = 45L
+        /** Android takes 40 ms without a move for a stop: twice that, whatever the frames add. */
+        const val HOLD_MS = 80L
     }
 }

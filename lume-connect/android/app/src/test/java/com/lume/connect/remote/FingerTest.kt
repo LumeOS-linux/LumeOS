@@ -74,9 +74,9 @@ class FingerTest {
         f.done()
         f.wheel(100f, 500f, 0f, -120f)
         drain()
-        assertEquals(260f, sent.last().y1)
-        // Still before it goes up: no fling.
-        assertEquals(sent.last().y0, sent.last().y1)
+        assertEquals(260f, sent.last().y0)
+        // Still before it goes up, but for a px: no fling.
+        assertEquals(Finger.HOLD_MS to 261f, sent.last().ms to sent.last().y1)
         assertTrue(sent.last().last && sent.dropLast(1).none { it.last })
         checkChain()
     }
