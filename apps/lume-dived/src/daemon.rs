@@ -148,6 +148,8 @@ pub(crate) struct SharedState {
     pub(crate) tts_cancel: Option<watch::Sender<bool>>,
     /// [`VOICE_READY`]; only a test changes it.
     voice_ready: bool,
+    /// The last input was an Escape alone, and a menu may still be there.
+    pub(crate) escaped: crate::brake::Escaped,
     /// [`crate::brake::POPUP_RULE`]; only a test changes it.
     pub(crate) popup_rule: bool,
     /// How often the user turned the Dive on or off.
@@ -283,6 +285,7 @@ impl SharedState {
             realtime_input: None,
             tts_cancel: None,
             voice_ready: VOICE_READY,
+            escaped: crate::brake::Escaped::No,
             popup_rule: crate::brake::POPUP_RULE,
             clicks: 0,
             mic_gate: Arc::new(MicGate::default()),
@@ -3275,6 +3278,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (crate::actions::POINTER_ELSEWHERE, "o ponteiro caiu sobre outra coisa, então o Dive não clicou nem rolou ali"),
     (crate::actions::POINTER_LEFT, "parte do passo saiu e o resto não, porque o ponteiro caiu sobre outra coisa"),
     (crate::actions::BUTTON_HELD, "o botão do mouse ficou apertado, ou há um menu de outra janela aberto, então o Dive não mexeu ali"),
+    (crate::actions::MENU_STAYED, "um menu continua aberto na tela, e o Esc não o fechou"),
     (crate::actions::MENU_OPEN, "um menu ficou aberto na tela; o Esc o fecha"),
     (crate::actions::MENU_OPENED, "um menu abriu e ficou aberto, e o que vinha depois foi escolhido antes de ele aparecer; o Esc o fecha"),
     (crate::actions::TWO_ENTRIES, "há mais de uma opção com esse nome no menu; diga qual delas"),
@@ -5765,6 +5769,9 @@ pub(crate) async fn dispatch(
     }
     let nothing = on_its_way.0.is_none();
     drop(on_its_way);
+    if !nothing {
+        shared.lock().await.escaped = if crate::brake::escapes(&ops) { crate::brake::Escaped::Just } else { crate::brake::Escaped::No };
+    }
     if result.is_ok() {
         marks.acted(sent_at);
     }

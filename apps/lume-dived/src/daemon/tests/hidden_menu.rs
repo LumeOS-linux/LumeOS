@@ -2,9 +2,9 @@
 //! A menu that has the keyboard and that the app does not list ([`crate::brake::POPUP_RULE`]).
 
 use super::*;
-use crate::actions::MENU_OPEN;
+use crate::actions::{MENU_OPEN, MENU_STAYED};
 use crate::actions::tests::{MENUS_ASKED, describe_screen};
-use crate::brake::{MENUS_TOLD, POPUP_RULE};
+use crate::brake::{MENU_GONE_WITHIN, MENUS_TOLD, POPUP_RULE};
 use crate::scene::tests::{element, entry};
 use crate::scene::{Element, Scene};
 
@@ -105,4 +105,94 @@ fn a_lume_comp_that_does_not_tell_whose_menu_it_is_is_understood() {
         assert_eq!(again.get("popup_window"), serde_json::from_str::<Value>(raw).unwrap().get("popup_window"), "{raw}");
     }
     assert!(!lume_wm::lume_comp::NEEDED.contains(&"popup_window"), "the Dive turns on without it");
+}
+
+fn a_click() -> Vec<DiveInputOp> {
+    vec![DiveInputOp::PointerClick { x: Some(100.0), y: Some(100.0), button: lume_wm::DiveMouseButton::Left, count: 1 }]
+}
+
+/// F88: the click came to the menu that the Escape before it had not closed yet, and lume-comp said that all went well.
+#[tokio::test]
+async fn what_comes_after_an_escape_waits_until_the_menu_is_gone() {
+    let (open, none) = (|| Some(with_popup(Some(Some("1")))), || Some(with_popup(Some(None))));
+    let escape = || press(&["Escape"]);
+    // the screen at each question, what goes out, how each ends, and how often lume-comp is asked
+    for (name, screens, steps, ends, asked) in [
+        ("closes", vec![open(), open(), open(), none()], vec![escape(), a_click()], vec![true, true], 4),
+        ("text", vec![open(), open(), none()], vec![escape(), vec![DiveInputOp::TypeText { text: "oi".into() }]], vec![true, true], 3),
+        ("over-another", vec![open(), Some(with_popup(Some(Some("2")))), none()], vec![escape(), a_click()], vec![true, true], 3),
+        ("hover", vec![open(), open(), none()], vec![escape(), vec![DiveInputOp::PointerMoveAbs { x: 9.0, y: 9.0 }]], vec![true, true], 3),
+        // nobody waits for nothing
+        ("no-menu", vec![none()], vec![escape(), a_click()], vec![true, true], 2),
+        ("untold", vec![Some(with_popup(None))], vec![escape(), a_click()], vec![true, true], 2),
+        ("no-escape", vec![open()], vec![press(&["Down"]), a_click()], vec![true, true], 2),
+        ("escape-again", vec![open()], vec![escape(), escape()], vec![true, true], 2),
+        // once it is gone, the menu that a click opens is another one
+        ("another-menu", vec![open(), none(), open()], vec![escape(), a_click(), a_click()], vec![true, true, true], 3),
+    ] {
+        let (sock, seen) = fake_comp_showing(&format!("escape-{name}"), "ok", screens);
+        let shared = acting(&sock);
+        let mut ended = Vec::new();
+        for step in &steps {
+            ended.push(dispatch_to(&shared, step, &Pinned::anywhere("1")).await.is_ok());
+        }
+        assert_eq!((ended, snapshots(&seen)), (ends, asked), "{name}");
+        assert_eq!(inputs(&seen), steps.len(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn until_a_menu_that_an_escape_did_not_close_is_gone_only_another_escape_goes_out() {
+    let (sock, seen) = fake_comp_showing("escape-stays", "ok", vec![Some(with_popup(Some(Some("1"))))]);
+    let shared = acting(&sock);
+    let window = Pinned::anywhere("1");
+    dispatch_to(&shared, &press(&["Escape"]), &window).await.unwrap();
+    let began = Instant::now();
+    assert_eq!(dispatch_to(&shared, &a_click(), &window).await, Err(MENU_STAYED.into()));
+    assert!((MENU_GONE_WITHIN..MENU_GONE_WITHIN * 5).contains(&began.elapsed()), "{:?}", began.elapsed());
+    // the second one would be taken by the menu as well: it does not go out either, and nobody waits again
+    for (what, ops) in [("click", a_click()), ("key", press(&["Down"])), ("text", vec![DiveInputOp::TypeText { text: "oi".into() }])] {
+        let asked = snapshots(&seen);
+        assert_eq!(dispatch_to(&shared, &ops, &window).await, Err(MENU_STAYED.into()), "{what}");
+        assert_eq!(snapshots(&seen), asked + 1, "{what}: at once");
+    }
+    assert_eq!(inputs(&seen), 1, "only the Escape went out");
+    assert_eq!(proof::fate_of_failure(MENU_STAYED, false), Fate::Nothing, "the model looks again");
+    assert!(in_plain_words(MENU_STAYED).contains("menu continua aberto"));
+    // another Escape goes out, and this one closes it
+    dispatch_to(&shared, &press(&["Escape"]), &window).await.unwrap();
+    after_inputs(&sock, 2, with_popup(Some(None)));
+    dispatch_to(&shared, &a_click(), &window).await.unwrap();
+    assert_eq!(inputs(&seen), 3);
+}
+
+#[tokio::test]
+async fn a_menu_that_stayed_holds_nothing_back_once_it_is_gone() {
+    // the user closes it, one of another window comes, or lume-comp does not tell any more
+    for (name, then) in [("gone", Some(None)), ("another", Some(Some("2"))), ("untold", None)] {
+        let (sock, seen) = fake_comp_showing(&format!("escape-then-{name}"), "ok", vec![Some(with_popup(Some(Some("1"))))]);
+        let shared = acting(&sock);
+        let window = Pinned::anywhere("1");
+        dispatch_to(&shared, &press(&["Escape"]), &window).await.unwrap();
+        assert_eq!(dispatch_to(&shared, &a_click(), &window).await, Err(MENU_STAYED.into()), "{name}");
+        after_inputs(&sock, 1, with_popup(then));
+        assert!(dispatch_to(&shared, &a_click(), &window).await.is_ok(), "{name}");
+        assert_eq!(inputs(&seen), 2, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_stop_does_not_wait_for_a_menu_to_close() {
+    let (sock, seen) = fake_comp_showing("escape-stop", "ok", vec![Some(with_popup(Some(Some("1"))))]);
+    let shared = acting(&sock);
+    dispatch_to(&shared, &press(&["Escape"]), &Pinned::anywhere("1")).await.unwrap();
+    let epoch = task_gen(&shared).await;
+    let click = tokio::spawn({
+        let shared = Arc::clone(&shared);
+        in_task(epoch, async move { dispatch_to(&shared, &a_click(), &Pinned::anywhere("1")).await })
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    shared.lock().await.halt_motion();
+    let said = tokio::time::timeout(Duration::from_millis(150), click).await.expect("at once").unwrap();
+    assert_eq!((said, inputs(&seen)), (Err(STOPPED.into()), 1));
 }
