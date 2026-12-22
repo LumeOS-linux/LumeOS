@@ -8,6 +8,9 @@
 # `cargo run` is left as it was. A test that is for a real session runs in a VM that has one to
 # spare, with LUME_TEST_SESSION=1.
 #
+# A test binary has LUME_TEST_LIMIT_SECS to end, 20 minutes if not set and any time if 0. Past them it
+# is killed with all it started in its process group, and fails with 124.
+#
 # The network is left open, as there are tests that talk to themselves over 127.0.0.1. Cargo does
 # not read .cargo/config.toml, and so does not come through here, when it is called from outside
 # the repository with --manifest-path.
@@ -35,6 +38,14 @@ if [ -n "${LUME_TEST_SESSION:-}" ]; then
     exec "$@"
 fi
 
+limit=${LUME_TEST_LIMIT_SECS:-1200}
+case $limit in
+*[!0-9]*)
+    echo "cargo-runner: LUME_TEST_LIMIT_SECS is '$limit', not a number of seconds; the test was not run" >&2
+    exit 1
+    ;;
+esac
+
 unset WAYLAND_DISPLAY WAYLAND_SOCKET DISPLAY HYPRLAND_INSTANCE_SIGNATURE AT_SPI_BUS_ADDRESS \
     LUME_COMP_SOCKET LUME_DIVE_SOCK XAUTHORITY SWAYSOCK I3SOCK XDG_SESSION_ID XDG_SEAT XDG_VTNR \
     SSH_AUTH_SOCK SSH_AGENT_PID PULSE_RUNTIME_PATH PULSE_COOKIE PULSE_CLIENTCONFIG PULSE_SINK \
@@ -49,14 +60,40 @@ export DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null/no-session-in-tests
 export DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS
 own=$(mktemp -d "${TMPDIR:-/tmp}/lume-test-XXXXXX") || fail "no folder of its own"
 trap 'rm -rf "$own"' EXIT
-# A shell that a signal ends does not go through EXIT by itself.
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+# A shell that a signal ends does not go through EXIT by itself, and the test is in a process group of
+# its own, that of `timeout`, so it is told from here.
+pid=
+kill_test() {
+    [ -n "$pid" ] || return
+    kill "$pid" 2>/dev/null
+    wait "$pid"
+    kill -s KILL -- "-$pid" 2>/dev/null
+}
+trap 'kill_test; exit 130' INT
+trap 'kill_test; exit 143' TERM
+trap 'kill_test; exit 129' HUP
 # Settings and state too: a test may write there, or remove what it cannot read. By HOME, and not by
 # the XDG_* ones, as a test that brings its own HOME expects to find them below it.
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 unset XDG_CONFIG_HOME XDG_STATE_HOME XDG_DATA_HOME XDG_CACHE_HOME || fail "the environment could not be cleaned"
 export XDG_RUNTIME_DIR="$own/run" HOME="$own/home"
 mkdir -m 700 "$XDG_RUNTIME_DIR" "$HOME" || fail "no folder of its own"
-"$@"
+
+# In the background, so that the traps above do not wait for the test. A shell has what it leaves
+# there ignore SIGINT and read nothing, which the test is spared.
+started=$(date +%s)
+exec 3<&0
+env --default-signal=INT,QUIT timeout --kill-after=10 "$limit" "$@" <&3 3<&- &
+pid=$!
+wait "$pid"
+code=$?
+if [ "$limit" -gt 0 ] && [ $(($(date +%s) - started)) -ge "$limit" ]; then
+    case $code in
+    124 | 137)
+        kill -s KILL -- "-$pid" 2>/dev/null
+        echo "cargo-runner: $1 did not end in $limit s (LUME_TEST_LIMIT_SECS) and was killed" >&2
+        code=124
+        ;;
+    esac
+fi
+exit "$code"

@@ -64,3 +64,33 @@ fn an_ended_test_leaves_no_folder() {
         assert_eq!((started, left, ended.code()), (2, 1, Some(code)), "{signal}");
     }
 }
+
+/// A test that never ends is killed with what it started, and does not pass for one that did.
+#[test]
+fn a_test_that_never_ends_is_killed() {
+    let runner = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/cargo-runner.sh");
+    let tmp = std::env::temp_dir().join(format!("lume-runner-limit-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    // Its child does not heed SIGTERM.
+    let stuck = "(trap '' TERM; exec sleep 60) & echo $! > \"$TMPDIR/child\"; exec sleep 60";
+    let run = std::process::Command::new(runner)
+        .args(["sh", "-c", stuck])
+        .env("TMPDIR", &tmp)
+        .env("LUME_TEST_LIMIT_SECS", "2")
+        .env_remove("LUME_TEST_SESSION")
+        // The child would keep a pipe open, were it left behind.
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(tmp.join("said")).unwrap())
+        .status()
+        .unwrap();
+    let said = std::fs::read_to_string(tmp.join("said")).unwrap();
+    let child = std::fs::read_to_string(tmp.join("child")).unwrap();
+    // Killed, it may still wait for its new parent to take note.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.trim())).unwrap_or_default();
+    let left = std::fs::read_dir(&tmp).unwrap().count();
+    std::fs::remove_dir_all(&tmp).unwrap();
+    assert_eq!((run.code(), left), (Some(124), 2), "{said}");
+    assert!(said.contains("sh did not end in 2 s"), "{said}");
+    assert!(stat.is_empty() || stat.contains(") Z "), "{stat}");
+}
