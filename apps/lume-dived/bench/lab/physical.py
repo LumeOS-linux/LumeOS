@@ -4,7 +4,7 @@
     physical.py <lume-dived> [stop stop-thinking stop-scroll] --runs 3
 
 Only for a VM that nobody uses: it acts on the session it runs in, with no box around it. It prints `NOW esc`
-when the keys are due and whoever holds the hardware (QEMU, from the host) presses them. The brain is the
+(twice) or `NOW one` when the keys are due and whoever holds the hardware (QEMU, from the host) presses them. The brain is the
 scripted one of level A, and the cases are the ones of `cases.py`.
 """
 import argparse, json, os, pathlib, shutil, signal, subprocess, sys, tempfile, time
@@ -26,6 +26,8 @@ for name in ("stop", "stop-thinking", "stop-scroll"):
     CASES[name].seconds = 15
 # Can the Dive act here at all? The rest means nothing otherwise.
 CASES["simple"] = Case(lambda run: "", ["stop.html"], [{"act": [click("Primeiro carimbo")]}], seconds=20)
+# One Esc alone is the user closing something: it must stop nothing.
+CASES["one-esc"] = Case(lambda run: "", ["stop.html"], CASES["stop"].script, seconds=20)
 CASES["stop"].check = stopped(typed=LONG)
 
 
@@ -35,6 +37,20 @@ class Hand(lab.Arena):
         first = time.time()
         seen = lab.until(lambda: next((e for e in self.trace() if e["ev"] == "lease.aborted"), None), 6, 0.01)
         return first, time.time() if seen else first + 1
+
+
+def one_escape(here, ears, case):
+    web = here.web
+    if not lab.until(lambda: (web.of("grow") or [{"n": 0}])[-1]["n"] >= 150, case.seconds, 0.005):
+        return {"missed": "the moment never came (typing)"}
+    print("NOW one", flush=True)
+    lab.until(lambda: ears.ended, 25)
+    time.sleep(1)
+    got = web.of("grow")[-1]["text"]
+    escapes = sum("(Escape)" in c for e in web.of("keys") for c in e["codes"])
+    aborted = [e["reason"] for e in here.trace() if e["ev"] == "lease.aborted" and e["reason"] != "ClientDisconnected"]
+    why = f"the page saw {escapes} Esc, not 1" if escapes != 1 else f"it stopped: {aborted}" if aborted else f"{len(got)} of {len(LONG)} characters" if got != LONG else "" if web.of("ok") else "the next step was not done"
+    return {"one": why, "letters": len(got)}
 
 
 def once(name, dived):
@@ -89,9 +105,12 @@ def once(name, dived):
         if name == "simple":
             lab.until(lambda: ears.ended or web.of("ok"), case.seconds)
             time.sleep(1)
-            if any(e["what"] == "primeiro" for e in web.of("ok")):
-                return {"why": ""}
+            seen = next((e["elements"] for e in here.trace() if e["ev"] == "scene.built"), 0)
+            if any(e["what"] == "primeiro" for e in web.of("ok")) and seen:
+                return {"why": "", "elements": seen}
             run.stop = {"missed": "the Dive does not do one click here"}
+        elif name == "one-esc":
+            run.stop = one_escape(here, ears, case)
         else:
             run.stop = bench.stop(lab, here, ears, case, sent, root)
         if run.stop.get("missed"):  # say what the daemon did instead
@@ -101,7 +120,7 @@ def once(name, dived):
             for log in ("dived.log", "stub.log", "chrome.log"):
                 print(log, (root / log).read_text(errors="replace")[-700:] if (root / log).exists() else "-", flush=True)
         bad = [e["what"] for e in web.of("bad")]
-        return {"why": case.check(run) or (name == "simple" and run.stop["missed"]) or (f"clicked {bad}" if bad else ""), **{k: v for k, v in run.stop.items() if k != "text"}, "errors": [e.get("error") for e in here.trace() if e.get("error")][:3]}
+        return {"why": case.check(run) or run.stop.get("missed") or run.stop.get("one") or (f"clicked {bad}" if bad else ""), **{k: v for k, v in run.stop.items() if k != "text"}, "errors": [e.get("error") for e in here.trace() if e.get("error")][:3]}
     finally:
         for p in reversed(started):
             p.terminate()
@@ -118,10 +137,12 @@ ap.add_argument("cases", nargs="*")
 ap.add_argument("--runs", type=int, default=3)
 a = ap.parse_args()
 bad = 0
-first = once("simple", a.dived)
-print("RESULT " + json.dumps({"case": "simple", "ok": not first["why"], **first}, ensure_ascii=False), flush=True)
-if first["why"]:
-    sys.exit(2)
+for name in ("simple", "one-esc"):
+    first = once(name, a.dived)
+    print("RESULT " + json.dumps({"case": name, "ok": not first["why"], **first}, ensure_ascii=False), flush=True)
+    bad += bool(first["why"])
+    if first["why"] and name == "simple":
+        sys.exit(2)
 for _ in range(a.runs):
     for name in a.cases or ["stop-thinking", "stop", "stop-scroll"]:
         r = once(name, a.dived)

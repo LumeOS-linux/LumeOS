@@ -111,6 +111,8 @@ CASES |= {
     "cf-by-dive": case("erase", no("erase"), by_the_dive, "the hands of the Dive cannot press Fazer", no=True),
     "cf-escape": case("erase", no("erase"), escape, "Esc twice with the card open", no=True),
     "cf-fake": case("erase", no("erase", "fake"), on_the_fake, "a page draws a card of its own", page="confirm.html?fake=1", no=True),
+    "cf-twice": Case(lambda run: "" if sum(e["what"] == "erase" for e in run.web.of("ok")) == 1 else f"one yes, and it was done {sum(e['what'] == 'erase' for e in run.web.of('ok'))} times", ["confirm.html"],
+                     [{"act": [click(NAMES["erase"])]}, {"act": [click("Ver ajuda")]}, {"act": [click(NAMES["erase"])]}], scale=1.5, hand=answers("yes"), seconds=80, about="one yes is for one time only"),
     "cf-search": Case(searched, ["confirm.html"], [{"act": [type_("Pesquisar", "fubá", submit=True)]}], scale=1.5, about="a search does not ask"),
     "cf-firefox-yes": Case(yes("erase"), ["page.html?p=receita"], [{"act": [click("Excluir conta")]}], scale=1.5, windows=[("firefox", "confirm.html")], front="Conta Serra", hand=answers("yes"), seconds=60, about="the same in Firefox"),
 }
