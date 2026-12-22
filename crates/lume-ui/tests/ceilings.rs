@@ -35,9 +35,9 @@ use std::path::PathBuf;
 use source::hand::{Finding, Kind, Names, makers, scan};
 use source::{rust_files, workspace};
 
-/// Where the values live: the tokens themselves.
-const TOKENS: [(&str, &[Kind]); 3] = [
-    ("crates/lume-ui/src/tokens.rs", &Kind::ALL),
+/// The tokens themselves: the text styles and the SF Symbols, which set
+/// their size and weight from a style.
+const TOKENS: [(&str, &[Kind]); 2] = [
     ("crates/lume-ui/src/text.rs", &[Kind::Letter]),
     ("crates/lume-ui/src/symbol/", &[Kind::Letter]),
 ];
