@@ -14,6 +14,9 @@ M = [
  ("um clique dá tudo", cfg, "let may = |what| granted == Some(what);", "let may = |_what| granted.is_some();", [C, D]),
  ("gerenciador de arquivos aceito", saf, "PARTS.iter().any(|part| name.contains(part)) || name.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))\n}\n\n/// Why the Dive leaves", "let _ = (PARTS, WORDS, name);\n    false\n}\n\n/// Why the Dive leaves", [C, D]),
  ("diálogo aceito", dae, "dialog_refusal(shared, target.as_deref(), ops).await", "dialog_refusal(shared, target.as_deref(), &[]).await", [D]),
+ ("sem a camada do portal", dae, "if SceneClient::portal_programs().await.is_none_or(|programs| comes_from(window.pid, &programs)) {", "if false {", [D]),
+ ("erro do barramento ignorado", "apps/lume-dived/src/scene.rs", "matches!(answer, Err(zbus::fdo::Error::NameHasNoOwner(_)))", "answer.is_err()", [D]),
+ ("sem a última conferência", dae, "Ok(now) => (now.target != target).then(|| ANOTHER_IN_FRONT.to_string()),\n            Err(why) => Some(why),", "_ => None,", [D]),
  ("lote sem olhar de novo", dae, "update_wm_state(&mut *shared.lock().await, now);\n            }\n        }", "let _ = now;\n            }\n        }", [D]),
  ("lote enviado aos pedaços", dae, "    Brake::admit(shared, &Action::Input(ops)).await?;\n", "", [D]),
  ("atalhos de arquivo aceitos", dae, "if handles_files(keys) => return", "if handles_files(keys) && false => return", [D]),
@@ -30,6 +33,9 @@ ruim = 0
 if "--ensaio" in sys.argv:
     for n, f, a, b, _ in M: print(open(f).read().count(a), n)
     sys.exit()
+rc, out, s = test(["-p", C, "-p", D, "-p", W, "-p", "lume-dive", "--lib", "--bins"], 1500)
+print("SUÍTE", rc, f"{s:.0f}s", *re.findall(r"^(?:     Running .*|test result.*|test .*FAILED|error.*)$", out, re.M), sep="\n  ", flush=True); ruim += rc != 0
+if rc: print(out[-6000:]); sys.exit(1)
 rc, out, s = test(["-p", D, "a_dive_turned_on_under_other_safety_rules_comes_up_off_until_the_click"], 900)
 print("PELO NOME", rc, *re.findall(r"^(?:running 1 test|test daemon.*)$", out, re.M), f"{s:.0f}s", flush=True); ruim += rc != 0
 for n, f, a, b, pk in M:
