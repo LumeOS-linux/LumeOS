@@ -25,7 +25,7 @@ use tokio::sync::Mutex;
 
 use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, capture_screen};
-use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, STOPPED, FRONT_CHANGED, SharedState, as_task, dispatch_to, remap_point, task_gen, update_wm_state};
+use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, STOPPED, FRONT_CHANGED, SharedState, as_task, dispatch_to, input_target, remap_point, task_gen, update_wm_state};
 use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
@@ -366,6 +366,8 @@ struct Hand {
     unsure_text: bool,
     /// The window it went to, for an Enter that comes as a step of its own.
     typed_in: Option<String>,
+    /// The window the last click was for: a text without a target goes there.
+    clicked_in: Option<String>,
 }
 
 /// Sends the Enter of a text when it may go, and keeps for a later one whether it may.
@@ -886,6 +888,12 @@ async fn send_to(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: Op
         }),
     );
     outcome.map(|_| ())
+}
+
+/// The window a click is for.
+async fn window_under(shared: &Arc<Mutex<SharedState>>, aimed: &Aimed) -> Option<String> {
+    let st = shared.lock().await;
+    input_target(&st.wm_state, &st.config, &[click_op(aimed.point, DiveMouseButton::Left, 1)]).ok().flatten()
 }
 
 async fn press(
@@ -1425,6 +1433,7 @@ async fn run_step(
             hand.aims(&aimed);
             let name = name_of(&aimed, at);
             show_cursor(shared, aimed.point, reason.unwrap_or(&name), true).await;
+            hand.clicked_in = window_under(shared, &aimed).await;
             press(shared, &aimed, *button, *count).await?;
             hand.last_click = Some(aimed);
             Ok(format!("clicked \"{name}\""))
@@ -1454,24 +1463,24 @@ async fn run_step(
             glide::scroll(shared, (x, y), *reach, *pace).await
         }
         Step::Type { at, text, submit } => {
-            let mut began = None;
             if !at.is_empty() {
                 let aimed = resolve(shared, at, space).await?;
-                began = focused_window(&shared.lock().await.wm_state).map(|w| w.id.clone());
                 hand.aims(&aimed);
                 if actor == Actor::Voice && !is_address(text) && in_address_bar(shared, &aimed).await {
                     return Err(ADDRESS_BAR_ONLY.into());
                 }
                 show_cursor(shared, aimed.point, reason.unwrap_or("Typing"), true).await;
+                hand.clicked_in = window_under(shared, &aimed).await;
                 press(shared, &aimed, DiveMouseButton::Left, 1).await?;
                 // Clicked, and nothing typed yet. In a text field that click changes nothing.
                 hand.sent = shared.lock().await.sent();
                 hand.saw.clicked = !aimed.element.as_ref().is_some_and(Element::is_editable);
                 hand.last_click = Some(aimed);
             }
-            // Where it begins, and it stays there. After a click that is the window with the field, which the
-            // click may have opened.
-            let mut only = if at.is_empty() && hand.last_click.is_none() { front_id(shared).await } else { began };
+            // Where it begins, and it stays there. After a click on a field that is the window of the click, also
+            // when the click was a step of its own. After any other click it is the window with the field, which the
+            // click may have opened: see below.
+            let mut only = if hand.last_click.is_none() { front_id(shared).await } else { hand.clicked_in.clone() };
             let typing = DiveInputOp::TypeText { text: text.clone() };
             let enter = DiveInputOp::KeyCombo { keys: vec!["Return".into()] };
             let clicked = hand.last_click.as_ref().and_then(|aimed| aimed.element.clone());

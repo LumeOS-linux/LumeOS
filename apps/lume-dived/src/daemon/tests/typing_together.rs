@@ -29,6 +29,8 @@ struct App {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Moves {
+    /// Between the click on the field and the text, which are two steps.
+    AfterTheClick,
     BeforeTheText,
     /// The field shows something else, and it would be typed again.
     BeforeTheSecondTry,
@@ -52,6 +54,9 @@ impl Typing {
         let line = if app.moves == Some(Moves::BeforeTheSecondTry) { 1 << 26 } else { 1 << 17 };
         scene.elements = vec![Element { id: 8, role: "text", states: 1 << 7 | 1 << 12 | line, ..element("Mensagem", 80.0, 200.0, false) }];
         describe_screen(Some(scene));
+        if app.moves == Some(Moves::AfterTheClick) {
+            after_inputs(&sock, 1, in_front_is("2"));
+        }
         let (sent, mut began, socket) = (Arc::clone(&seen), None, sock.clone());
         let moves_at = move |when| if app.moves == Some(when) { after_inputs(&socket, 0, in_front_is("2")) };
         FIELD.set(Some(Box::new(move || {
@@ -76,7 +81,10 @@ impl Typing {
     }
 
     async fn types(&self, text: &str) -> DaemonReply {
-        let steps = vec![json!({ "type": "type_text", "text": text, "submit": true })];
+        self.does(vec![json!({ "type": "type_text", "text": text, "submit": true })]).await
+    }
+
+    async fn does(&self, steps: Vec<Value>) -> DaemonReply {
         let ask = ClientRequest::McpSteps { steps, reason: None, coord_space: None };
         let reply = tokio::time::timeout(Duration::from_secs(60), dispatch_request(ask, &self.shared)).await.expect("it ends");
         FIELD.set(None);
@@ -159,6 +167,18 @@ async fn whatever_was_to_come_next_never_goes_to_another_window() {
         let reply = typing.types("bom dia").await;
         assert!(!reply.ok, "{moves:?}");
         assert_eq!((typed(&typing.seen).len(), typing.enters()), (texts, 0), "{moves:?}: {:?}", reply.error);
+        assert!(typing.sent().iter().all(|r| r["target_window_id"] == "1"), "{moves:?}: nothing for the other window");
+    }
+}
+
+#[tokio::test]
+async fn a_text_after_a_click_stays_in_the_window_of_the_click() {
+    let click = || json!({ "type": "click", "element": 8 });
+    let text = || json!({ "type": "type_text", "text": "bom dia", "submit": true });
+    for (moves, texts, enters) in [(None, 1, 1), (Some(Moves::AfterTheClick), 0, 0), (Some(Moves::BeforeTheText), 0, 0), (Some(Moves::BeforeTheEnter), 1, 0)] {
+        let typing = Typing::into_an(App { moves, ..SLOW }, &format!("clicked-{moves:?}"));
+        let reply = typing.does(vec![click(), text()]).await;
+        assert_eq!((typed(&typing.seen).len(), typing.enters(), reply.ok), (texts, enters, moves.is_none()), "{moves:?}: {:?}", reply.error);
         assert!(typing.sent().iter().all(|r| r["target_window_id"] == "1"), "{moves:?}: nothing for the other window");
     }
 }
