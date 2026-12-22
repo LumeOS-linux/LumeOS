@@ -10,12 +10,14 @@
 use std::collections::BTreeMap;
 #[cfg(not(test))]
 use std::sync::LazyLock;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use lume_dive_core::config::DiveConfig;
 use lume_dive_core::safety::{AGENTS_OFF, UNKNOWN_PROGRAM, commands_agents, is_terminal, is_window_blocked};
 use lume_wm::{WmAction, WmState, WmWindow};
+use reqwest::Url;
 use serde_json::Value;
 
 use crate::daemon::{hands_off, names_of};
@@ -586,42 +588,73 @@ pub(crate) fn title(w: &WmWindow) -> String {
     without_addresses(&w.title)
 }
 
+/// What is written where an address was and its domain could not be told for certain.
+const NO_DOMAIN: &str = "…";
+/// Schemes that are of no site, told by themselves. Any other could be anything, so it is not.
+const NO_SITE: [&str; 12] =
+    ["data", "file", "blob", "javascript", "about", "chrome", "view-source", "magnet", "tel", "sms", "intent", "content"];
+
 /// All that is told of an address: the domain somebody registered. No user, password, subdomain,
-/// port, path or parameter; for anything but a site, only its scheme.
-pub(crate) fn site(address: &str) -> String {
+/// port, path or parameter; for anything but a site, only its scheme. Nothing when the address does
+/// not read whole: what is left of one that was cut by hand may be the secret.
+pub(crate) fn site(address: &str) -> Option<String> {
     let (scheme, rest) = address.split_once("://").unwrap_or(("http", address));
-    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
-        return format!("{scheme}:");
+    let scheme = scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp") {
+        return NO_SITE.contains(&scheme.as_str()).then(|| format!("{scheme}:"));
     }
-    let host = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
-    let host = host.rsplit('@').next().unwrap_or_default();
-    let host = match host.find(']') {
-        Some(end) if host.starts_with('[') => &host[..=end],
-        _ => host.split(':').next().unwrap_or_default(),
-    };
-    let host = host.trim_end_matches('.');
+    let read = Url::parse(&format!("{scheme}://{rest}")).ok()?;
+    // The library decodes and folds a host, so one with anything else in it is told by nobody: it must
+    // be written as it reads. A name only this network knows is not a domain.
+    let authority = rest.split(['/', '\\', '?', '#']).next()?.rsplit('@').next()?;
+    if let Some((ip, _)) = authority.strip_prefix('[').and_then(|host| host.split_once(']')) {
+        let ip: Ipv6Addr = ip.parse().ok()?;
+        return (read.host_str()? == format!("[{ip}]")).then(|| format!("[{ip}]"));
+    }
+    let host = authority.split(':').next()?.trim_end_matches('.');
+    if host.is_empty() || !host.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+        return None;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some("localhost".into());
+    }
+    let same = Url::parse(&format!("{scheme}://{host}")).ok()?;
+    if same.host_str()? != read.host_str()?.trim_end_matches('.') {
+        return None;
+    }
+    // `http://12345678/` reads as an address of numbers too
+    if read.host_str()?.parse::<Ipv4Addr>().is_ok() {
+        return host.parse::<Ipv4Addr>().ok().map(|ip| ip.to_string());
+    }
     let labels: Vec<&str> = host.split('.').collect();
-    if host.starts_with('[') || labels.iter().all(|l| l.chars().all(|c| c.is_ascii_digit())) {
-        return host.to_string();
+    if labels.len() < 2 || labels.iter().any(|label| label.is_empty()) {
+        return None;
     }
     // `com.br`, `co.uk`: below a country a short name, or one of these, is not somebody's yet.
     let shared = |name: &str| name.chars().count() <= 3 || matches!(name, "info" | "blog" | "mobi" | "coop" | "asso");
     let country = labels.last().is_some_and(|l| l.chars().count() == 2);
     let keep = if country && labels.len() > 2 && shared(labels[labels.len() - 2]) { 3 } else { 2 };
-    labels[labels.len().saturating_sub(keep)..].join(".")
+    Some(labels[labels.len().saturating_sub(keep)..].join("."))
 }
 
 /// `text` without the addresses in it. A word goes as it is only when it is clearly plain text or a
 /// bare domain. Any other, with a scheme, an `@`, a slash or a colon inside, leaves the [`site`] that is
-/// in it, or nothing at all.
+/// in it, or nothing at all. An address ends only at a space: what follows it is taken for a part of it.
 pub(crate) fn without_addresses(text: &str) -> String {
-    let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '`');
+    // The words of a JSON are its strings: read as one text, a comma would be a part of the address.
+    if text.starts_with(['{', '['])
+        && let Ok(v) = serde_json::from_str::<Value>(text)
+        && keys_are_plain(&v)
+    {
+        let told = texts(v.clone(), &without_addresses);
+        return if told == v { text.to_string() } else { told.to_string() };
+    }
     let around = |c: char| c.is_ascii_punctuation() && !matches!(c, '[' | ']' | '/' | '\\' | '@' | '%' | '=') || "«»“”‘’…".contains(c);
-    text.split_inclusive(ends)
+    text.split_inclusive(char::is_whitespace)
         .map(|word| {
-            let word_only = word.strip_suffix(ends).unwrap_or(word);
+            let word_only = word.trim_end_matches(char::is_whitespace);
             let core = word_only.trim_matches(around);
-            if is_plain(core) || is_plain(core.trim_matches(['[', ']'])) {
+            if is_plain(core) || is_plain(core.trim_matches(['[', ']'])) || is_plain_quoted(core) {
                 return word.to_string();
             }
             let at = word_only.find(core).unwrap_or(0);
@@ -630,11 +663,26 @@ pub(crate) fn without_addresses(text: &str) -> String {
         .collect()
 }
 
+fn keys_are_plain(v: &Value) -> bool {
+    match v {
+        Value::Array(items) => items.iter().all(keys_are_plain),
+        Value::Object(map) => map.iter().all(|(key, v)| without_addresses(key) == *key && keys_are_plain(v)),
+        _ => true,
+    }
+}
+
 /// Words of the Dive itself that look like an address.
 const OWN_WORDS: [&str; 9] = [
     "look:mark", "look:cell", "coords:auto", "coords:global", "coords:capture", "coords:norm1000", "vision:haiku", "vision:haiku+snap",
     "vision:haiku+snap+scroll",
 ];
+
+/// Whether `word` has a separator that is not written as one: encoded, once or more, or in one of the
+/// characters that look like it. Nobody can tell what is the host there.
+fn hides_a_separator(word: &str) -> bool {
+    let encoded = word.as_bytes().windows(3).any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit());
+    encoded || word.contains(['／', '＼', '⁄', '∕', '⧸', '⟋', '╱', '：', '∶', '＠', '？', '＃', '＆', '＝', '；', '％'])
+}
 
 /// Whether nothing in `word` can be more of an address than its domain.
 fn is_plain(word: &str) -> bool {
@@ -648,8 +696,7 @@ fn is_plain(word: &str) -> bool {
     if !word.contains(char::is_alphanumeric) || word.parse::<std::net::IpAddr>().is_ok() || OWN_WORDS.contains(&word) {
         return true;
     }
-    let lower = word.to_ascii_lowercase();
-    if word.contains(['\\', '／', '⁄', '∕', '：', '＠', '？']) || ["%2f", "%3a", "%3d", "%40"].iter().any(|code| lower.contains(code)) {
+    if word.contains('\\') || hides_a_separator(word) {
         return false;
     }
     // the name of a person on a site
@@ -667,29 +714,50 @@ fn is_plain(word: &str) -> bool {
         // e/ou, km/h, 22/12/2026
         return word.split('/').count() <= 3 && word.split('/').all(|part| digits(part) && part.len() <= 4 || letters(part) && part != "localhost");
     }
-    // `site.com?token=...`
-    let host = word.split(['?', '#']).next().unwrap_or_default();
-    host.len() == word.len() || !(host.contains('.') || host == "localhost")
+    if !word.contains('.') && !word.to_ascii_lowercase().contains("localhost") {
+        return true;
+    }
+    // With a dot it may be a host, and then nothing but a name may be there: `site.com`, `notas.txt`,
+    // `v1.2.3`, and not `site.com?token=...`. Or it is a number: `R$3.50`, `99.9%`.
+    word.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_')) || digits(word.trim_matches(['R', '$', '€', '£', '%', '+', '-', '~', '±']))
+}
+
+/// The same for pieces of a JSON or of HTML that lost its end, as `"notas.txt","type":"click"`. A quote
+/// may also be inside an address, so nothing may come after a domain that could go on from it.
+fn is_plain_quoted(word: &str) -> bool {
+    let quote = |c: char| matches!(c, '"' | '<' | '>' | '`');
+    let mut host = None;
+    word.contains(quote)
+        && word.split(quote).enumerate().all(|(at, piece)| {
+            let goes_on = host.is_some_and(|host| {
+                piece.contains(['?', '#', '&', '=', ';', '/']) || at == host + 1 && piece.starts_with(char::is_alphanumeric)
+            });
+            if piece.contains('.') {
+                host = Some(at);
+            }
+            !goes_on && is_plain(piece.trim_matches([',', ':', '{', '}', '[', ']', '(', ')', '=', ' ']))
+        })
 }
 
 /// What is told of an address: its site, the scheme when it is of no site, or that there was one.
 fn what_is_left(word: &str) -> String {
-    const NO_SITE: [&str; 12] =
-        ["data", "file", "blob", "javascript", "about", "chrome", "view-source", "magnet", "tel", "sms", "intent", "content"];
     let named = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
     if let Some(at) = word.find("://") {
         let from = word[..at].rfind(|c: char| !named(c)).map_or(0, |i| i + word[i..].chars().next().map_or(1, char::len_utf8));
-        return site(&word[from..]);
+        return site(&word[from..]).unwrap_or_else(|| NO_DOMAIN.into());
     }
     if let Some((scheme, _)) = word.split_once(':')
         && NO_SITE.contains(&scheme.to_ascii_lowercase().as_str())
     {
         return format!("{scheme}:");
     }
+    if hides_a_separator(word) {
+        return NO_DOMAIN.into();
+    }
     let rest = word.strip_prefix("//").unwrap_or(word);
     let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
     let host = authority.rsplit('@').next().unwrap_or_default();
-    if let Some((ip, _)) = host.trim_start_matches('[').split_once(']').filter(|(ip, _)| ip.parse::<std::net::Ipv6Addr>().is_ok()) {
+    if let Some((ip, _)) = host.trim_start_matches('[').split_once(']').filter(|(ip, _)| ip.parse::<Ipv6Addr>().is_ok()) {
         return format!("[{ip}]");
     }
     // a word before the host, as in `url:site.com`, or a port after it
@@ -697,7 +765,10 @@ fn what_is_left(word: &str) -> String {
         let named = part.contains('.') && part.split('.').all(|label| !label.is_empty() && label.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_'));
         named || *part == "localhost"
     };
-    host.split([':', '=', '(', '[', ',', ';', '\'']).rfind(is_host).map_or_else(|| "…".into(), site)
+    let mut hosts = host.split([':', '=', '(', '[', ',', ';', '&', '"', '<', '>', '`', '\'']).filter(is_host);
+    // with two, nobody can tell which of them is the host
+    let only = hosts.next().filter(|_| hosts.next().is_none());
+    only.and_then(site).unwrap_or_else(|| NO_DOMAIN.into())
 }
 
 /// Every text in `v`, as `told` writes it.
@@ -784,7 +855,7 @@ mod tests {
             ("http://[::1]:3000/x", "[::1]"),
             ("file:///home/ana/senhas.txt", "file:"),
         ] {
-            assert_eq!(site(address), told, "{address}");
+            assert_eq!(site(address).as_deref(), Some(told), "{address}");
             assert_eq!(without_addresses(&format!("abre \"{address}\" já")), format!("abre \"{told}\" já"));
         }
         assert_eq!(without_addresses("vê loja.com/a?chave=1\ne x@loja.com e/ou 22/12, 3.5/2"), "vê loja.com\ne loja.com e/ou 22/12, 3.5/2");
@@ -838,6 +909,77 @@ mod tests {
         }
         let plain = "Olá, @ana! Reunião às 10:30 (16:9) e/ou 22/12/2026; km/h, TCP/IP. C# é nº 1: \"notas.txt\" v1.2.3 192.168.0.1 50% a+b=c R$ 3,50 «sim» / … 2026-12-22T06:28:33.123-03:00";
         assert_eq!(without_addresses(plain), plain);
+    }
+
+    #[test]
+    fn an_address_that_does_not_read_whole_leaves_nothing() {
+        // R-SAIDAS2 S2: the five of the review, and what else hides where the host ends
+        for (address, told) in [
+            ("https://conta.banco.com.br%2Fextrato%3Ftoken%3Dsegredo-123", "…"),
+            ("https://conta.banco.com.br／extrato？token=segredo-123", "…"),
+            ("https://conta.banco.com.br？token=segredo-123", "…"),
+            ("http://[segredo-123]/x", "…"),
+            ("https://banco.com.br/a\"b/segredo", "banco.com.br"),
+            ("https://banco.com.br%252Fsegredo", "…"),
+            ("https%253A%252F%252Fbanco.com.br%252Fsegredo", "…"),
+            ("https://banco.com.br:segredo/x", "…"),
+            ("https://ana:segredo/123@banco.com.br/x", "…"),
+            ("https://segredo-123/x", "…"),
+            ("https://123456789/x", "…"),
+            ("https://banco.com.br⁄segredo-123", "…"),
+            ("segredo-123://banco.com.br/x", "…"),
+            ("banco.com.br;token=segredo.abc", "…"),
+            ("https://banco.com.br/x\",\"segredo\":\"y", "banco.com.br"),
+        ] {
+            assert_eq!(without_addresses(&format!("vê ({address}), já")), format!("vê ({told}), já"), "{address}");
+        }
+        // JSON is read as such, with nothing lost after an address
+        let json = r#"{"act":[{"type":"click","name":"https://a.banco.com.br/segredo"}],"why":"abrir notas.txt"}"#;
+        let read = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        assert_eq!(read(&without_addresses(json)), read(&json.replace("https://a.banco.com.br/segredo", "banco.com.br")));
+        assert_eq!(without_addresses(r#"{"https://a.com/segredo":1}"#).find("segredo"), None);
+        for plain in [r#"{"act":[{"type":"click","element":7,"name":"notas.txt"},{"ty"#, "R$3.50 99.9% v1.2.3 1.234,56 loja.com.br U.S.A."] {
+            assert_eq!(without_addresses(plain), plain);
+        }
+    }
+
+    #[test]
+    fn no_secret_leaves_in_any_mix_of_scheme_separator_and_encoding() {
+        const SECRET: &str = "girafa-9137";
+        let code = |text: &str| text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+        let schemes = ["", "//", "url:", "http://", "https://", "HTTPS://", "wss://", "ftp://", "view-source:https://", "x-app://", "https:／／"];
+        let users = [String::new(), format!("{SECRET}@"), format!("ana:{SECRET}@"), format!("{SECRET}:{SECRET}@"), format!("a@{SECRET}@")];
+        let hosts = ["banco.com.br", "conta.banco.com.br", "banco.com.br.", "localhost", "192.168.0.1", "[::1]", "яндекс.рф"];
+        let separators = [
+            "/", "\\", "?", "#", ":", ";", "&", "=", "//", "/a\"", "/a<", "/a'", "／", "＼", "？", "＃", "：", "＆", "＝", "；", "⁄", "∕", "⧸", "?t=", "/?t=", ":80/", ";t=", ":443?t=",
+        ];
+        let mut tried = 0;
+        for scheme in schemes {
+            for user in &users {
+                for host in hosts {
+                    for separator in separators {
+                        let plain = format!("{scheme}{user}{host}{separator}{SECRET}");
+                        // only the separator, encoded once and twice, and then all of it
+                        let (once, twice) = (code(separator), code(&code(separator)));
+                        let mixes = [
+                            format!("{scheme}{user}{host}{once}{SECRET}"),
+                            format!("{scheme}{user}{host}{twice}{SECRET}"),
+                            code(&plain),
+                            code(&code(&plain)),
+                            plain,
+                        ];
+                        for address in mixes {
+                            for text in [address.clone(), format!("abre \"{address}\", já"), format!("<a href=\"{address}\">x</a>"), serde_json::json!({ "url": address }).to_string()] {
+                                let told = without_addresses(&text);
+                                assert!(!told.contains("girafa") && !told.contains("9137"), "{text} -> {told}");
+                                tried += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(tried, schemes.len() * users.len() * hosts.len() * separators.len() * 5 * 4);
     }
 
     #[test]
