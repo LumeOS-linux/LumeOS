@@ -2361,7 +2361,10 @@ async fn start_prompt_turn(
                         return;
                     }
                     let report = run_steps(&owned, &steps, Some(badge), None, Actor::Voice).await;
-                    let summary = report.error.clone().unwrap_or(reply);
+                    // What it did, and not what was asked of it: a page may not have moved.
+                    let scrolled = report.done.last().filter(|line| line.starts_with("scrolled") || line.starts_with("nothing moved"));
+                    let did = scrolled.map(|line| format!("{}.", first_up(&told(line, true, ""))));
+                    let summary = report.error.clone().or(did).unwrap_or(reply);
                     finish_reflex_turn(&owned, turn, report.ok(), summary).await;
                 });
                 return DaemonReply::ok_status(status);
@@ -7656,7 +7659,7 @@ pub(crate) mod tests {
         let shared = acting(&sock);
         let mut events = shared.lock().await.events_tx.subscribe();
         assert!(start_prompt_turn(&shared, "rola pra baixo".into(), None, None).await.ok);
-        assert_eq!(finished(&mut events).await, (true, "Rolei para baixo.".into()), "and the user reads nothing of it");
+        assert_eq!(finished(&mut events).await, (true, "Rolei para baixo, mas não deu para medir se a página andou.".into()), "and the user reads nothing of it");
         let seen = seen.lock().unwrap();
         assert!(seen.iter().filter(|r| r["op"] == "dive_acquire").all(|r| r["turn"].is_null()));
     }
@@ -9717,7 +9720,7 @@ sys.stdin.read()
         assert_eq!((turn.ok, turn.summary.as_str()), (true, "O total é 40.\nFiz, sem ver o efeito: rolar a página."));
         assert_eq!(turn.spoken, [turn.summary], "what is heard has it too");
         // the scroll was the whole plan
-        let turn = told_for("vouch-one", "desce a página", &answering(&[&json!({ "ops": [{ "type": "scroll", "dy": 100 }] }).to_string()]), None, |_| ()).await;
+        let turn = told_for("vouch-one", "mostra o resto disso", &answering(&[&json!({ "ops": [{ "type": "scroll", "dy": 100 }] }).to_string()]), None, |_| ()).await;
         assert!(turn.summary.contains("mas não deu para medir se a página andou"), "{}", turn.summary);
     }
 
@@ -9881,7 +9884,7 @@ sys.stdin.read()
             assert!(!turn.summary.contains("enviei") && turn.spoken.is_empty(), "{second}");
         }
         let turn = told_for("long", "o que tem embaixo?", &answering(&[&scroll, r#"{"say":"Olhando.","continue_loop":true}"#]), None, |_| ()).await;
-        assert_eq!((turn.ok, turn.summary.as_str()), (false, format!("Não terminei: {TOO_MANY_LOOKS}. O que fiz: rolei para baixo.").as_str()));
+        assert_eq!((turn.ok, turn.summary.as_str()), (false, format!("Não terminei: {TOO_MANY_LOOKS}. O que fiz: rolei para baixo{UNMEASURED}.").as_str()));
         let said: String = turn.shown.iter().filter_map(|e| if let DaemonEvent::AssistantDelta { text } = e { Some(text.as_str()) } else { None }).collect();
         assert!(!said.contains("Rolei.") && !said.contains("Olhando."), "after an action nothing of it is shown: {said}");
     }
@@ -9911,7 +9914,7 @@ sys.stdin.read()
         }
         // with no words of the model, "I did it" is only for what ran
         let ran = told("silent-ran", &json!({ "ops": [scroll] }).to_string(), None, |_| ()).await;
-        assert!(ran.ok && ran.inputs > 0 && ran.summary.starts_with("Rolei para baixo."), "{}", ran.summary);
+        assert!(ran.ok && ran.inputs > 0 && ran.summary.starts_with("Rolei para baixo"), "{}", ran.summary);
         for (i, plan) in ["{}", "", r#"{"say":""}"#, r#"{"ops":[],"window":null}"#].into_iter().enumerate() {
             let turn = told(&format!("silent{i}"), plan, None, |_| ()).await;
             assert!(!turn.ok && turn.inputs == 0 && turn.summary.starts_with("Não consegui"), "{plan}: {}", turn.summary);
@@ -10860,7 +10863,9 @@ sys.stdin.read()
             let turn = run("half", &[batch, batch, GIVES_UP], vec![]).await;
             assert_eq!(turn.inputs, 1, "the first click happened once");
             assert_eq!(turn.asked.len(), 3);
-            assert!(turn.asked[1].contains(r#""done":["clicked"#) && turn.asked[1].contains(r#""not_done":[{"element":77"#), "{}", turn.asked[1]);
+            // whatever order the fields come in: that is up to who else is built along
+            let left = turn.asked[1].split(r#""not_done":[{"#).nth(1).and_then(|rest| rest.split('}').next()).unwrap_or_default();
+            assert!(turn.asked[1].contains(r#""done":["clicked"#) && left.contains(r#""element":77"#), "{}", turn.asked[1]);
             assert!(!turn.ok && turn.answer.contains("O que fiz: cliquei em um ponto da tela"), "{}", turn.answer);
             // Enter and typed text neither
             for (i, step) in [r#"{"type":"key","key":"Return"}"#, r#"{"type":"type_text","text":"oi"}"#].iter().enumerate() {
@@ -11023,7 +11028,7 @@ sys.stdin.read()
             silent(&turn, "done");
             // an answer without actions goes out at once, and once
             let turn = run("claim-answer", &[r#"{"say":"São 10 horas."}"#], vec![]).await;
-            assert_eq!((turn.shown.join(""), turn.spoken), ("São 10 horas.".to_string(), vec!["São 10 horas.".to_string()]));
+            assert_eq!((turn.shown.join(""), turn.spoken), ("São 10 horas.".to_string(), vec![format!("São 10 horas.\n{}", proof::UNTOUCHED)]));
         }
 
         #[tokio::test]
