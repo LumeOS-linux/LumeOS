@@ -224,49 +224,109 @@ enum Fate {
 type Seen = Arc<watch::Sender<Fate>>;
 
 /// What `lume-clip-store` reads before it puts a scene in the history: that a copy was asked for, and the sums of the
-/// ones that came. Never what is in them. All of it ends by itself, so a Dive that is gone changes nothing.
+/// ones that are ours. Never what is in them. All of it ends by itself, so a Dive that is gone changes nothing.
+///
+/// Nothing on the clipboard says who copied, and the user may copy a scene right then. So a scene is ours only when
+/// what is in it proves it, or when it came twice, and never more of them than were asked for. What stands out is of
+/// the user: the history keeps it, and the clipboard has it at the end.
 struct Notice {
     file: PathBuf,
-    /// Each until when, in milliseconds since 1970.
+    /// Until when the history waits to hear, in milliseconds since 1970.
     asks: Option<u128>,
-    came: std::collections::VecDeque<(String, u128)>,
+    told: std::collections::VecDeque<(String, u128)>,
+    /// How many were asked for and did not come, and how many of the ones asked for were not told yet.
+    owed: usize,
+    left: usize,
+    /// The sums of what is ours.
+    known: Vec<String>,
+    unproven: Vec<(String, Formats)>,
+    /// One of the user that is the same as ours.
+    same: Option<Formats>,
 }
 
 /// How long the history has to come and look at a sum, and how many there are at once.
 const TOLD: Duration = Duration::from_secs(5);
 const MOST_TOLD: usize = 16;
+/// How long it takes at most to prove whose a copy is. `lume-clip-store` waits no longer.
+const PROOF: Duration = Duration::from_secs(2);
 
 impl Notice {
     /// Beside the socket of the phone, in the directory of the session.
     fn beside(phone: &Path) -> Self {
-        Self { file: phone.with_file_name("lume-dive-copies"), asks: None, came: std::collections::VecDeque::new() }
+        let file = phone.with_file_name("lume-dive-copies");
+        Self { file, asks: None, told: std::collections::VecDeque::new(), owed: 0, left: 0, known: Vec::new(), unproven: Vec::new(), same: None }
     }
 
     fn at(after: Duration) -> u128 {
         (std::time::SystemTime::now() + after).duration_since(std::time::UNIX_EPOCH).map_or(0, |at| at.as_millis())
     }
 
+    fn sum(copy: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(copy).iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
     /// A copy is asked for, and is read within this time or not at all.
     fn asks(&mut self, within: Duration) {
-        self.asks = Some(Self::at(within));
+        self.asks = Some(Self::at(within + PROOF));
+        self.owed += 1;
+        self.left += 1;
         self.tell();
     }
 
-    fn came(&mut self, copy: &[u8]) {
-        use sha2::{Digest, Sha256};
-        let sum = Sha256::digest(copy).iter().map(|byte| format!("{byte:02x}")).collect();
-        self.asks = None;
-        self.came.push_back((sum, Self::at(TOLD)));
-        while self.came.len() > MOST_TOLD {
-            self.came.pop_front();
+    /// Whether the next scene may be one of ours: one is still to come, or one that came may be of the user.
+    fn waits(&self) -> bool {
+        self.owed > 0 || !self.unproven.is_empty()
+    }
+
+    fn came(&mut self, copy: &[u8], formats: Formats) {
+        let sum = Self::sum(copy);
+        self.owed = self.owed.saturating_sub(1);
+        let again = self.known.contains(&sum) || self.unproven.iter().any(|(one, _)| *one == sum);
+        self.unproven.push((sum.clone(), formats));
+        if again {
+            self.is_ours(sum);
+        }
+    }
+
+    fn is_ours(&mut self, sum: String) {
+        for (_, formats) in self.unproven.extract_if(.., |(one, _)| *one == sum) {
+            if self.left == 0 {
+                self.same = Some(formats);
+                continue;
+            }
+            self.left -= 1;
+            // Each is told apart, for one that is told counts for one copy and no more.
+            let until = Self::at(TOLD).max(self.told.back().map_or(0, |(_, last)| last + 1));
+            self.told.push_back((sum.clone(), until));
+        }
+        while self.told.len() > MOST_TOLD {
+            self.told.pop_front();
+        }
+        if !self.known.contains(&sum) {
+            self.known.push(sum);
+        }
+        if self.unproven.is_empty() {
+            self.asks = None;
         }
         self.tell();
+    }
+
+    /// It is over. What the user copied meanwhile, when it was taken for one of ours.
+    fn ends(&mut self) -> Option<Formats> {
+        // One alone, asked for and with nothing to hold it against, is most likely the drawing.
+        let stands_out = !self.known.is_empty() || self.unproven.len() > 1;
+        let last = self.unproven.drain(..).next_back().filter(|_| stands_out);
+        if self.asks.take().is_some() {
+            self.tell();
+        }
+        last.map(|(_, formats)| formats).or(self.same.take())
     }
 
     /// When it cannot be written the history keeps the copy, as it always did.
     fn tell(&self) {
         use std::os::unix::fs::OpenOptionsExt;
-        let sums = self.came.iter().map(|(sum, until)| format!("sha256 {sum} {until}\n"));
+        let sums = self.told.iter().map(|(sum, until)| format!("sha256 {sum} {until}\n"));
         let all: String = sums.chain(self.asks.map(|until| format!("asks {until}\n"))).collect();
         let new = self.file.with_extension("new");
         let open = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new);
@@ -412,6 +472,18 @@ impl Borrowed {
         let (reply, copied) = oneshot::channel();
         let _ = self.orders.send(Order::Expect(is, reply));
         async move { tokio::time::timeout(within, copied).await.ok()?.ok()? }
+    }
+
+    /// Whether a copy that came is the one asked for, and not one of the user: `proven` by what is in it, or because
+    /// it came before. When it is not, to ask once more tells.
+    pub(crate) fn is_ours(&self, copied: &str, proven: bool) -> bool {
+        let Ok(mut notice) = self.notice.lock() else { return false };
+        let sum = Notice::sum(copied.as_bytes());
+        let ours = proven || notice.known.contains(&sum);
+        if ours {
+            notice.is_ours(sum);
+        }
+        ours
     }
 
     pub(crate) async fn give_back(self) -> Back {
@@ -719,23 +791,28 @@ impl Desk {
             let _ = tell.send(Back::Untouched);
             return;
         }
+        let theirs = self.notice.lock().ok().and_then(|mut notice| notice.ends());
+        let (was, back) = theirs.map_or((was, Back::Restored), |theirs| (theirs, Back::UserCopied));
         let empty = was.is_empty();
         let there = self.put(was, BACK, To::AllBut(self.phone.clone())) && if empty { self.state.now.is_none() } else { self.state.has(BACK) };
-        let _ = tell.send(if there { Back::Restored } else { Back::Failed });
+        let _ = tell.send(if there { back } else { Back::Failed });
         while self.state.ours.is_some() && self.wait(&line).await {}
     }
 
     /// Whether the user copied something, or emptied it, since all was read. What was asked for is handed out and covered.
     fn look(&mut self, asked: &mut Option<Asked>) -> bool {
         if std::mem::take(&mut self.state.changed) && !self.state.has(OURS) && *self.seen.borrow() != Fate::Replaced {
-            let is_asked = asked.as_mut().is_some_and(|(is, reply)| {
+            // Excalidraw marks nothing as a secret, so what is marked is of the user and is not even read.
+            let waits = !self.state.has(SECRET.0) && self.notice.lock().is_ok_and(|notice| notice.waits());
+            let is_asked = asked.as_mut().filter(|_| waits).is_some_and(|(is, reply)| {
                 let mime = TEXTS.iter().find(|mime| self.state.has(mime));
-                let text = mime.and_then(|mime| self.receive(mime, MOST_BYTES).ok()).and_then(|bytes| String::from_utf8(bytes).ok());
-                let text = text.filter(|text| is(text));
+                let formats = mime.and_then(|_| self.all().ok()).unwrap_or_default();
+                let bytes = formats.iter().find(|(one, _)| mime.is_some_and(|mime| one == mime)).map(|(_, bytes)| bytes.to_vec());
+                let text = bytes.and_then(|bytes| String::from_utf8(bytes).ok()).filter(|text| is(text));
                 // One that comes when nobody waits for it any more was asked for all the same.
                 let ours = text.is_some();
                 if let (Some(text), Ok(mut notice)) = (&text, self.notice.lock()) {
-                    notice.came(text.as_bytes());
+                    notice.came(text.as_bytes(), formats);
                 }
                 if let Some(reply) = reply.take() {
                     let _ = reply.send(text);
@@ -749,6 +826,9 @@ impl Desk {
                 self.state.changed &= !self.state.has(OURS);
             } else {
                 self.seen.send_replace(Fate::Replaced);
+                if let Ok(mut notice) = self.notice.lock() {
+                    drop(notice.ends());
+                }
             }
         }
         *self.seen.borrow() == Fate::Replaced
@@ -1686,6 +1766,8 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 fake.copy(Content::App(formats(&[("text/plain;charset=utf-8", format!("cena {n}").as_bytes())])));
                 assert_eq!(copied.await, Some(format!("cena {n}")));
+                assert_eq!((told().lines().count(), told().contains("asks")), (n, true), "not proven yet: {}", told());
+                lent.is_ours(&format!("cena {n}"), true);
                 assert_eq!((told().lines().count(), told().contains("asks")), (n, false), "{}", told());
             }
             let sum = |text: &str| {
@@ -1703,11 +1785,79 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(30)).await;
             fake.copy(Content::App(formats(&[("text/plain;charset=utf-8", b"do usuario")])));
             assert_eq!(copied.await, None);
-            assert!(!told().contains(&sum("do usuario")));
+            assert!(!told().contains(&sum("do usuario")) && !told().contains("asks"), "{}", told());
             assert_eq!(lent.give_back().await, Back::UserCopied);
             std::fs::remove_dir_all(&dir).unwrap();
         })
         .await;
+    }
+
+    /// Nothing tells a scene of the user from the one that was asked for but what is in it, and how many came. `|` is
+    /// where the Dive asks, and what comes after it are copies: the one of the Dive (d), and two of the user, of
+    /// which one is the same (D) as the one of the Dive.
+    #[tokio::test]
+    async fn a_scene_of_the_user_stays_on_the_clipboard_and_in_the_history() {
+        let (long, short) = (Duration::from_secs(2), Duration::from_millis(1));
+        for (n, (what, theirs)) in [
+            ("before ours |ud|d", Some("cena da pessoa")),
+            ("with ours |du|d", Some("cena da pessoa")),
+            ("after ours |d|du", Some("cena da pessoa")),
+            ("in place of ours, which is late |u|d|d", Some("cena da pessoa")),
+            ("when ours never came -|u|d|d", Some("cena da pessoa")),
+            ("the same before ours |Dd|d", Some("cena do Dive")),
+            ("the same after ours |d|dD", Some("cena do Dive")),
+            ("none |d|d|d", None),
+            ("none, and nothing to hold it against |d", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            soon(async {
+                let dir = std::env::temp_dir().join(format!("dive-theirs-{}-{n}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let told = || std::fs::read_to_string(dir.join("lume-dive-copies")).unwrap_or_default();
+                let mut fake = Fake::with(Content::App(old()));
+                fake.phone = dir.join("lume-connect.sock");
+                let connect = fake.connect();
+                let lent = Borrowed::take_from(connect).await.unwrap();
+                let scene = |text: &str| formats(&[("text/plain;charset=utf-8", text.as_bytes()), ("text/html", b"<b>")]);
+                let plan = what.rsplit(' ').next().unwrap();
+                let (mut asks, mut ours) = (0, 0);
+                for (at, round) in plan.split('|').enumerate() {
+                    if at == 0 && round.is_empty() {
+                        continue;
+                    }
+                    asks += 1;
+                    let copied = lent.expect(|text| text.starts_with("cena"), if at == 0 { short } else { long });
+                    for one in round.chars().filter(|one| *one != '-') {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        ours += usize::from(one == 'd');
+                        fake.copy(Content::App(scene(if one == 'u' { "cena da pessoa" } else { "cena do Dive" })));
+                    }
+                    if let Some(text) = copied.await {
+                        lent.is_ours(&text, false);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let back = lent.give_back().await;
+                let of = |text: &str| told().matches(&Notice::sum(text.as_bytes())).count();
+                assert_eq!(of("cena da pessoa"), 0, "{what}: {}", told());
+                assert_eq!(of("cena do Dive"), if ours > 1 { ours } else { 0 }, "{what}: {}", told());
+                assert!(!told().contains("asks") && asks >= ours, "{what}: {}", told());
+                match theirs {
+                    Some(theirs) => {
+                        assert_eq!(back, Back::UserCopied, "{what}");
+                        assert!(scene(theirs).iter().all(|one| fake.pasted().contains(one)), "{what}: {:?}", fake.pasted());
+                    }
+                    None => {
+                        assert_eq!(back, Back::Restored, "{what}");
+                        fake.comes_back(&old()).await;
+                    }
+                }
+                std::fs::remove_dir_all(&dir).unwrap();
+            })
+            .await;
+        }
     }
 
     #[tokio::test]

@@ -51,6 +51,14 @@ tell "sha256 $(sum one) $(( $(now) + 5000 ))" "sha256 $(sum two) $(( $(now) + 50
 is 0 "two copies in a row, the first" scene one
 is 0 "two copies in a row, the second" scene two
 
+# a line counts for one copy, so the same scene copied by the user stays
+again; tell "sha256 $(sum same) $(( $(now) + 5000 ))"
+scene same | "$SCRIPT"; scene same | "$SCRIPT"; sleep 0.4
+is 1 "the same scene twice and one of the Dive: one is kept" scene same
+sleep 6; [[ -z $(find "$BOX/run" -name 'lume-clip.*') ]] && ok "the line that was taken leaves nothing" || no "left: $(find "$BOX/run" -name 'lume-clip.*')"
+again; tell "asks $(( $(now) + 1500 ))"; scene killed | "$SCRIPT"; sleep 0.1
+[[ -z $(find "$BOX/run" -name 'lume-clip.*') ]] && ok "a scene that waits has no name on the disk" || no "it has: $(find "$BOX/run" -name 'lume-clip.*')"
+
 again; tell "asks $(( $(now) + 300 ))"; scene dead | "$SCRIPT"; sleep 0.8
 is 1 "the Dive ended before it read: kept" scene dead
 again; tell "sha256 $(sum old) $(( $(now) - 1 ))"; scene old | "$SCRIPT"; sleep 0.3
@@ -80,7 +88,7 @@ printf secret | CLIPBOARD_STATE=sensitive "$SCRIPT"; CLIPBOARD_STATE=nil "$SCRIP
 
 # ---- the line that the session runs, taken from the session itself
 LINE=$(sed -n "s/.*--type text --watch sh -c '\\(.*\\)'.*/\\1/p" "$REPO_ROOT/scripts/lume-session-comp")
-[[ $LINE == *"|| cliphist store < \"\$f\"" ]] && ok "the session falls back to cliphist: $LINE" || no "the line of the session is «$LINE»"
+[[ $LINE == *'|| cliphist store < $f' ]] && ok "the session falls back to cliphist: $LINE" || no "the line of the session is «$LINE»"
 lua=$(sed -n "s/.*--type text --watch sh -c '\\(.*\\)'.*/\\1/p" "$REPO_ROOT/hypr/config/autostart.lua")
 [[ $lua == "$LINE" ]] && ok "the session of Hyprland has the same line" || no "Hyprland has «$lua»"
 helper() { printf '%s\n' "$@" > "$BOX/bin/lume-clip-store"; chmod +x "$BOX/bin/lume-clip-store"; }
@@ -93,6 +101,12 @@ helper '#!/usr/bin/env bash' 'kill -SEGV $$'; through "the helper crashes"
 helper '#!/bin/sh' 'head -c 5 > /dev/null' 'exit 1'; through "the helper took a piece of it and failed"
 helper '#!/bin/sh' 'cat > /dev/null' 'exit 1'; through "the helper took all of it and failed"
 helper '#!/bin/sh' 'head -c 5 > /dev/null' 'sleep 60'; through "the helper took a piece of it and hangs"
+# while the helper has it: nothing with a name, only for the user, and in the directory of the session
+helper '#!/bin/sh' "stat -Lc %a /proc/self/fd/0 > '$BOX/mode'; readlink /proc/self/fd/0 > '$BOX/where'; find '$BOX/run' -type f > '$BOX/named'; exit 1"
+through "the helper looks at the file it gets"
+[[ $(cat "$BOX/mode") == 600 && $(cat "$BOX/where") == "$BOX/run/"*"(deleted)" && ! -s $BOX/named ]] && ok "the copy is in a file with no name, only for the user" || no "the file: $(cat "$BOX/mode" "$BOX/where" "$BOX/named")"
+helper '#!/bin/sh' 'kill -KILL $PPID; kill -KILL $(ps -o ppid= -p $PPID)'; again; text | sh -c "$LINE" 2>/dev/null || true
+[[ -z $(find "$BOX/run" -type f) ]] && ok "nothing is left when all of it is killed" || no "left: $(find "$BOX/run" -type f)"
 helper '#!/bin/sh' 'sleep 60'; start=$(now); through "the helper hangs"; took=$(( $(now) - start ))
 (( took < 6000 )) && ok "and is given up after ${took} ms" || no "it hung for $took ms"
 cp "$SCRIPT" "$BOX/bin/lume-clip-store"; through "the helper as it is"

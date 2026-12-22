@@ -301,6 +301,8 @@ pub(crate) trait Board {
     async fn pressing(&mut self) -> Result<(), String>;
     async fn was_read(&mut self, within: Duration) -> bool;
     fn expect(&self, is: fn(&str) -> bool, within: Duration) -> impl Future<Output = Option<String>> + Send;
+    /// Whether a copy that came is ours: `proven` by what is in it, or because it came before.
+    fn is_ours(&self, copied: &str, proven: bool) -> bool;
 }
 
 /// The clipboard, lent for the program of one window.
@@ -335,6 +337,10 @@ impl Board for Lent {
     fn expect(&self, is: fn(&str) -> bool, within: Duration) -> impl Future<Output = Option<String>> + Send {
         self.borrowed.expect(is, within)
     }
+
+    fn is_ours(&self, copied: &str, proven: bool) -> bool {
+        self.borrowed.is_ours(copied, proven)
+    }
 }
 
 fn patience() -> Duration {
@@ -348,6 +354,8 @@ fn moment() -> Duration {
 
 const LOOKS: usize = 6;
 const TRIES: usize = 4;
+/// One may be of the user, and then the same has to come twice.
+const ANSWERS: usize = 3;
 /// No new try starts after this long. One that started ends, or something half done would stay there.
 const LONGEST: Duration = Duration::from_secs(12);
 
@@ -423,7 +431,7 @@ async fn drawing<H: Hands, B: Board>(hands: &mut H, board: &mut B, view: View, p
     if matches!(hands.focus().await?, Focus::Nowhere) {
         hands.send(vec![DiveInputOp::PointerClick { x: Some(over.0), y: Some(over.1), button: lume_wm::DiveMouseButton::Left, count: 1 }]).await?;
     }
-    let before = look(hands, board).await?.ok_or("Excalidraw did not hand out its drawing, so nothing was drawn")?;
+    let before = look(hands, board, Drawing::is_empty).await?.ok_or("Excalidraw did not hand out its drawing, so nothing was drawn")?;
     let (mut asked, mut missing) = ((0.0, 0.0), None::<(f64, f64)>);
     for _ in 0..TRIES {
         if started.elapsed() > LONGEST {
@@ -479,30 +487,44 @@ async fn drawing<H: Hands, B: Board>(hands: &mut H, board: &mut B, view: View, p
 }
 
 /// What is on the canvas now, or `None` when Excalidraw does not say.
-async fn look<H: Hands, B: Board>(hands: &mut H, board: &B) -> Result<Option<Drawing>, String> {
+async fn look<H: Hands, B: Board>(hands: &mut H, board: &B, ours: impl Fn(&Drawing) -> bool) -> Result<Option<Drawing>, String> {
     press(hands, Key::All).await?;
-    selected(hands, board).await
+    selected(hands, board, ours).await
 }
 
-/// What is selected now. To ask changes nothing.
-async fn selected<H: Hands, B: Board>(hands: &mut H, board: &B) -> Result<Option<Drawing>, String> {
-    // It listens before the key goes out, or the answer could be missed.
-    let copied = board.expect(|text| Drawing::read(text).is_some(), patience());
-    press(hands, Key::Copy).await?;
-    Ok(copied.await.as_deref().and_then(Drawing::read))
+/// What is selected now. To ask changes nothing. `ours` says whether what came proves that it is the answer, and not
+/// a scene that the user copied right then. When it does not, one that comes twice is.
+async fn selected<H: Hands, B: Board>(hands: &mut H, board: &B, ours: impl Fn(&Drawing) -> bool) -> Result<Option<Drawing>, String> {
+    let mut now = None;
+    for _ in 0..ANSWERS {
+        // It listens before the key goes out, or the answer could be missed.
+        let copied = board.expect(|text| Drawing::read(text).is_some(), patience());
+        press(hands, Key::Copy).await?;
+        let Some(copied) = copied.await else { return Ok(None) };
+        now = Drawing::read(&copied);
+        if board.is_ours(&copied, now.as_ref().is_some_and(&ours)) {
+            break;
+        }
+    }
+    Ok(now)
 }
 
 /// Looks until the diagram is there, or for as long as it may take to come. The last is whether it was seen to be
 /// what is selected.
 async fn settled<H: Hands, B: Board>(hands: &mut H, board: &B, before: &Drawing, placed: &Placed) -> Result<(Drawing, Outcome, bool), String> {
+    let with = |now: &Drawing| {
+        let mut after = before.clone();
+        after.elements.extend(now.elements.clone());
+        after
+    };
+    let ours = |now: &Drawing| matches!(compare(before, &with(now), placed), Outcome::Done | Outcome::Over { .. } | Outcome::Wrong { ours: true, .. });
     let mut last = None;
     for _ in 0..LOOKS {
         tokio::time::sleep(moment()).await;
         // A paste selects what it pasted. To ask for that alone keeps the rest of the drawing off the clipboard.
-        let Some(now) = selected(hands, board).await? else { continue };
+        let Some(now) = selected(hands, board, ours).await? else { continue };
         let only_new = now.elements.keys().all(|id| !before.elements.contains_key(id));
-        let mut after = before.clone();
-        after.elements.extend(now.elements);
+        let after = with(&now);
         let outcome = compare(before, &after, placed);
         if outcome == Outcome::Nothing {
             continue;
@@ -515,7 +537,7 @@ async fn settled<H: Hands, B: Board>(hands: &mut H, board: &B, before: &Drawing,
         last = Some(after);
     }
     // Nothing new is selected, which is not yet that nothing is there.
-    let after = look(hands, board).await?.ok_or("Excalidraw did not hand out its drawing, so nobody knows whether the diagram is there")?;
+    let after = look(hands, board, ours).await?.ok_or("Excalidraw did not hand out its drawing, so nobody knows whether the diagram is there")?;
     let outcome = compare(before, &after, placed);
     Ok((after, outcome, false))
 }
@@ -524,38 +546,41 @@ async fn settled<H: Hands, B: Board>(hands: &mut H, board: &B, before: &Drawing,
 /// else. What it took of others is put back.
 async fn take_back<H: Hands, B: Board>(hands: &mut H, board: &B, before: &Drawing, seen: &Drawing) -> Result<(), String> {
     let left = |why: &str| format!("the diagram did not come out right and is still there, {why}");
-    if look(hands, board).await?.is_none_or(|now| now.elements.len() != seen.elements.len() || now.changed_since(seen).is_some()) {
+    let ours = |id: &String| seen.elements.contains_key(id) && !before.elements.contains_key(id);
+    let has_ours = |now: &Drawing| now.elements.keys().any(ours);
+    if look(hands, board, has_ours).await?.is_none_or(|now| now.elements.len() != seen.elements.len() || now.changed_since(seen).is_some()) {
         return Err(left("for somebody changed the drawing meanwhile"));
     }
-    let ours = |id: &String| seen.elements.contains_key(id) && !before.elements.contains_key(id);
     // Once more right before the undo, for somebody may have drawn since.
-    let Some(mut others) = look(hands, board).await? else { return Err(left("for Excalidraw stopped to show its drawing")) };
+    let Some(mut others) = look(hands, board, has_ours).await? else { return Err(left("for Excalidraw stopped to show its drawing")) };
     others.elements.retain(|id, _| !ours(id));
+    // With the diagram gone, the rest as it was says the same.
+    let known = |now: &Drawing| has_ours(now) || now.elements.len() == others.elements.len() && now.changed_since(&others).is_none();
     press(hands, Key::Undo).await?;
     let mut steps = 1;
     // To select is a step of its own for Excalidraw, and our Ctrl+A after the paste was one whenever something
     // else was there. What is selected now is then the diagram, as the paste left it: it is still there, and
     // one more takes it back. Otherwise one more could take what is not ours.
-    if selected(hands, board).await?.is_some_and(|now| now.elements.keys().any(ours)) {
+    if selected(hands, board, known).await?.is_some_and(|now| has_ours(&now)) {
         press(hands, Key::Undo).await?;
         steps += 1;
     }
     tokio::time::sleep(moment()).await;
     let unseen = "the diagram did not come out right, and Excalidraw did not show whether it was taken back";
-    let now = look(hands, board).await?.ok_or(unseen)?;
+    let now = look(hands, board, known).await?.ok_or(unseen)?;
     let whole = |now: &Drawing| now.changed_since(&others).is_none() && now.changed_since(before).is_none();
     if !whole(&now) {
         for _ in 0..steps {
             press(hands, Key::Redo).await?;
         }
         tokio::time::sleep(moment()).await;
-        return Err(if look(hands, board).await?.is_some_and(|now| whole(&now)) {
+        return Err(if look(hands, board, known).await?.is_some_and(|now| whole(&now)) {
             left("for to undo it took more than the diagram, which was put back")
         } else {
             "the diagram did not come out right, and to undo it changed something that is not ours. Look at the drawing".into()
         });
     }
-    if now.elements.keys().any(ours) { Err(left("for to undo it did not work")) } else { Ok(()) }
+    if has_ours(&now) { Err(left("for to undo it did not work")) } else { Ok(()) }
 }
 
 #[cfg(test)]
@@ -742,6 +767,15 @@ pub(crate) mod tests {
         /// Somebody draws along, from another computer, right after so many batches. The hand of the user at
         /// this one takes the controls away, which is a stop.
         draws_after: Option<usize>,
+        /// The user copies a scene right before ours comes, the so many-th time that one is asked for.
+        user_copies_at: Option<usize>,
+        asked: usize,
+        /// Each scene that came, and whether it was taken for ours.
+        came: Vec<(String, bool)>,
+    }
+
+    fn users_scene() -> String {
+        copied(&pasted(&Drawing::default(), &paste(&talk()), (3.0, 4.0), 77))
     }
 
     enum Step {
@@ -885,17 +919,30 @@ pub(crate) mod tests {
 
         fn expect(&self, is: fn(&str) -> bool, within: Duration) -> impl Future<Output = Option<String>> + Send {
             let canvas = Arc::clone(&self.0);
-            canvas.lock().unwrap().copied = None;
+            let theirs = {
+                let mut canvas = canvas.lock().unwrap();
+                canvas.copied = None;
+                canvas.asked += 1;
+                (canvas.user_copies_at == Some(canvas.asked)).then(users_scene)
+            };
             async move {
                 let until = tokio::time::Instant::now() + within;
                 while tokio::time::Instant::now() < until {
                     if let Some(text) = canvas.lock().unwrap().copied.take() {
+                        let text = theirs.unwrap_or(text);
                         return Some(text).filter(|text| is(text));
                     }
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 None
             }
+        }
+
+        fn is_ours(&self, copied: &str, proven: bool) -> bool {
+            let came = &mut self.0.lock().unwrap().came;
+            let ours = proven || came.iter().any(|(one, _)| one == copied);
+            came.push((copied.to_string(), ours));
+            ours
         }
     }
 
@@ -915,6 +962,23 @@ pub(crate) mod tests {
             assert_eq!((done, canvas.pastes), (Ok(Shown::InView), 1));
             assert!(!canvas.sent.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. })));
             assert_eq!(compare(&Drawing::default(), &canvas.now, &placed), Outcome::Done);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scene_that_the_user_copies_meanwhile_is_not_taken_for_the_drawing() {
+        let old = pasted(&Drawing::default(), &paste(&talk()), (9000.0, 0.0), 90);
+        let spoils: fn(&mut Drawing) = |now| now.elements.retain(|id, _| !id.ends_with("a0") || id.starts_with("new-90"));
+        for (now, spoils) in [(Drawing::default(), None), (old.clone(), None), (old, Some(spoils))] {
+            let (done, plain) = drawn(Canvas { now: now.clone(), spoils, ..Canvas::default() }, &order()).await;
+            assert!(plain.asked >= 2 && plain.came.last().unwrap().1);
+            for at in 1..=plain.asked {
+                let (with, canvas) = drawn(Canvas { now: now.clone(), spoils, user_copies_at: Some(at), ..Canvas::default() }, &order()).await;
+                assert_eq!((&with, canvas.pastes), (&done, plain.pastes), "at {at}");
+                assert!(canvas.now == plain.now, "at {at}");
+                let theirs: Vec<bool> = canvas.came.iter().filter(|(text, _)| *text == users_scene()).map(|(_, ours)| *ours).collect();
+                assert_eq!(theirs, [false], "at {at}");
+            }
         }
     }
 
@@ -1323,7 +1387,7 @@ pub(crate) mod tests {
                 for theirs in ["nobody", "before the last look", "without a look"] {
                     page(if old { "old" } else { "clear" }).await;
                     let (mut hands, mut board, view) = hands("br").await;
-                    let before = look(&mut hands, &board).await.unwrap().expect("the drawing before");
+                    let before = look(&mut hands, &board, |_| true).await.unwrap().expect("the drawing before");
                     board.offer(&paste(&order())).await.unwrap();
                     board.pressing().await.unwrap();
                     press_at(&mut hands, Some(view.free()), Key::Paste).await.unwrap();
@@ -1338,7 +1402,7 @@ pub(crate) mod tests {
                     let said = if theirs == "without a look" {
                         let mut undos = 1;
                         press(&mut hands, Key::Undo).await.unwrap();
-                        let now = selected(&mut hands, &board).await.unwrap();
+                        let now = selected(&mut hands, &board, |_| true).await.unwrap();
                         if now.is_some_and(|now| now.elements.keys().any(|id| after.elements.contains_key(id) && !before.elements.contains_key(id))) {
                             press(&mut hands, Key::Undo).await.unwrap();
                             undos += 1;
