@@ -110,6 +110,8 @@ impl Presses {
             "expandir", "recolher", "next", "next page", "next step", "previous", "previous page", "back", "search", "home", "view", "show more", "show less", "see more", "load more", "details", "view details",
             "read more", "open", "close", "edit", "skip", "expand", "collapse",
         ];
+        /// Before one of these it is done, and not looked at: "Fazer pedido".
+        const DOES: &[&str] = &["fazer", "faca", "realizar", "efetuar", "criar", "novo", "nova", "refazer", "repetir", "place", "make", "new"];
         const LEAVES: &[&str] = &["salvar", "salvar alteracoes", "save", "save changes", "arquivar", "archive"];
         /// How these begin: the name of the thing may follow.
         const ADDS: &[&str] = &["adicionar ", "add ", "colocar no ", "colocar na ", "por no ", "por na "];
@@ -118,14 +120,19 @@ impl Presses {
         /// In the name of a link these are what it leads to.
         const THINGS: &[&str] = &["pedido", "pedidos", "agenda", "assinatura", "pagamento", "pagamentos", "transferencia", "payment", "order"];
         let name = bare(name);
+        let does_something = || {
+            let things = name.split(' ').any(|word| DOES.contains(&word)) && asks_for_a_deed(&name);
+            things || asks_for_a_deed(&name.split(' ').filter(|word| !THINGS.contains(word)).collect::<Vec<_>>().join(" "))
+        };
         let is = |names: &[&str]| names.contains(&name.as_str());
         if is(OPENS) {
             Self::Opens
         } else if is(LEAVES) {
             Self::Leaves
         } else if ADDS.iter().any(|begins| format!("{name} ").starts_with(begins)) {
-            Self::Adds
-        } else if role == "link" && !name.is_empty() && !is(UNSURE) && !asks_for_a_deed(&name.split(' ').filter(|word| !THINGS.contains(word)).collect::<Vec<_>>().join(" ")) {
+            // "Adicionar e pagar".
+            if asks_for_a_deed(&name) { Self::Once } else { Self::Adds }
+        } else if role == "link" && !name.is_empty() && !is(UNSURE) && !does_something() {
             Self::Leaves
         } else {
             Self::Once

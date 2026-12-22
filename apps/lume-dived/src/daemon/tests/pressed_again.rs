@@ -268,6 +268,19 @@ async fn a_text_that_is_gone_is_told_at_the_end() {
     }
 }
 
+/// What the VM showed: the page that a link opened has its button where the link was.
+#[tokio::test]
+async fn another_button_in_the_same_place_is_another_one() {
+    let list = || ("Entrada", vec![("link", "Boleto", 200.0, 100.0)]);
+    let mail = |name| ("Boleto", vec![("button", name, 200.0, 100.0)]);
+    let (pressed, said) = clicks("same-place", "arquiva o boleto", vec![list(), mail("Arquivar")], &[target("Boleto"), target("Arquivar")]).await;
+    assert_eq!(pressed.len(), 2, "{said}");
+    // it sent something, and calls itself otherwise now
+    let form = |title, name| (title, vec![("button", name, 200.0, 100.0)]);
+    let (pressed, said) = clicks("renamed", "envia o convite", vec![form("Convite", "Enviar"), form("Convite enviado", "Enviar de novo")], &[target("Enviar"), target("Enviar de novo")]).await;
+    assert_eq!(pressed.len(), 1, "{said}");
+}
+
 /// M2: whole words, with their forms, and not whatever begins like one.
 #[test]
 fn a_word_that_begins_like_a_deed_is_none() {

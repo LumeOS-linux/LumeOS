@@ -3543,6 +3543,16 @@ impl Once {
             return false;
         }
         const AS_HIGH: f64 = 30.0;
+        // Another page has other buttons where the first one was. One that may have sent something leaves only what opens:
+        // "Enviar" may be called "Enviar de novo" by now.
+        let another_button = || {
+            let (Self::Click { names: here, .. }, Self::Click { names: now, on: next, .. }) = (self, next) else { return false };
+            let known = on.presses.zip(next.presses).is_some_and(|(old, new)| old != Presses::Once || new == Presses::Opens);
+            known && !here.is_empty() && !now.is_empty() && !here.iter().any(|name| now.contains(name))
+        };
+        if another_page && another_button() {
+            return false;
+        }
         let as_high = || at.zip(there.and_then(|(at, ..)| at)).is_some_and(|(a, b)| (a.1 - b.1).abs() < AS_HIGH);
         let blank = on.blank || there.is_some_and(|(_, _, next)| next.blank);
         // The button to send stands beside the field.

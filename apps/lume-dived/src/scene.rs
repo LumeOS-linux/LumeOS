@@ -481,13 +481,13 @@ impl Scene {
         new
     }
 
-    /// The field that has the keyboard, if the app says so.
     /// Which one it is of those that are called the same, and how many there are.
     pub(crate) fn among(&self, role: &str, name: &str, at: (f64, f64)) -> Option<(usize, usize)> {
         let same: Vec<&Element> = self.elements.iter().filter(|e| e.role == role && e.name == name).collect();
         Some((same.iter().position(|e| e.rect.contains(at.0, at.1))?, same.len()))
     }
 
+    /// The field that has the keyboard, if the app says so.
     pub fn focused_field(&self) -> Option<&Element> {
         self.elements.iter().find(|e| e.has(STATE_FOCUSED) && e.is_editable())
     }
