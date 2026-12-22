@@ -520,8 +520,8 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
     if !config.share_pictures {
         return Err("looking at the screen is turned off in the HUD (Picture)".into());
     }
-    if is_window_blocked(&win.app_id, &win.title, &config) || covers_private(&wm, win, &config) {
-        return Err("a private window is on screen, so Dive does not look".into());
+    if is_window_blocked(&win.app_id, &win.title, &config) {
+        return Err("a private window is in front, so Dive does not look".into());
     }
     let started = Instant::now();
     let (comp, arrivals) = {
@@ -547,20 +547,6 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
     }
     let frame = keep_public(shared, &scene, Some(frame), "look").await.ok_or("a private tab is open, so Dive does not look")?;
     Ok((frame, win.id.clone()))
-}
-
-/// Whether a window the user wants kept private is in the picture of `win`. The capture is of a
-/// region of the screen, so anything floating above is in it too.
-fn covers_private(wm: &WmState, win: &WmWindow, config: &DiveConfig) -> bool {
-    wm.windows.iter().any(|w| {
-        is_window_blocked(&w.app_id, &w.title, config)
-            && !w.minimized
-            && w.workspace_id == win.workspace_id
-            && w.x < win.x + win.width
-            && win.x < w.x + w.width
-            && w.y < win.y + win.height
-            && win.y < w.y + w.height
-    })
 }
 
 /// Whether a password manager is open in a tab or side bar of the window `scene` reads: no picture
@@ -3548,31 +3534,6 @@ pub(crate) mod tests {
         assert!(matches!(down, Step::Scroll { reach: Reach::By { .. }, pace: Pace::Normal, .. }));
         assert!(parse_step(&json!({"type": "scroll"})).unwrap_err().contains("dy"));
         assert!(parse_step(&json!({"type": "scroll", "to": "moon"})).unwrap_err().contains("moon"));
-    }
-
-    #[test]
-    fn takes_no_picture_under_a_password_manager() {
-        let window = |app: &str, x: i32, workspace: i32, minimized: bool| WmWindow {
-            app_id: app.into(),
-            title: app.into(),
-            workspace_id: workspace,
-            x,
-            width: 500,
-            height: 500,
-            minimized,
-            ..WmWindow::default()
-        };
-        let config = DiveConfig::default();
-        let page = window("firefox", 0, 1, false);
-        let covered = |other: WmWindow| {
-            let wm = WmState { windows: vec![page.clone(), other], ..WmState::default() };
-            covers_private(&wm, &page, &config)
-        };
-        assert!(covered(window("1password", 400, 1, false)));
-        assert!(!covered(window("1password", 500, 1, false)));
-        assert!(!covered(window("1password", 400, 2, false)));
-        assert!(!covered(window("1password", 400, 1, true)));
-        assert!(!covered(window("kitty", 400, 1, false)));
     }
 
     #[test]

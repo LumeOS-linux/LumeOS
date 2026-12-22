@@ -1634,7 +1634,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             // One from before the windows changed shows some that are gone, and none that came.
             let capture_res = match cached.filter(|frame| frame.shows(&wm_state, &arrivals)) {
                 // A frame from the cache is checked again against now (R2-B6b).
-                Some(frame) => still_shareable(&wm_state, &config, &frame).map(|()| frame),
+                Some(frame) => still_shareable(&wm_state, &config).map(|()| frame),
                 None => {
                     let res = picture_of_now(&comp, &arrivals, &wm_state, &config, window_id.as_deref(), max_dim).await;
                     if let Ok(ref frame) = res
@@ -3014,14 +3014,14 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("lume-comp refused ", "o sistema recusou o controle da tela"),
     ("lume-comp input batch rejected: ", "o sistema não confirmou o passo, que pode ter acontecido em parte"),
     ("lume-comp window action failed: ", "a janela não aceitou o comando"),
-    ("a private ", "há um app ou uma aba privada na tela, e o Dive não mexe nem olha"),
-    ("capture blocked: ", "há um app ou uma aba privada na tela, e o Dive não mexe nem olha"),
+    ("a private ", "há um app ou uma aba privada na frente, e o Dive não mexe nem olha"),
+    ("capture blocked: ", "há um app ou uma aba privada na frente, e o Dive não mexe nem olha"),
     ("looking at the screen is turned off", "olhar a tela está desligado no HUD (Picture)"),
     ("Guide mode is on", "o Dive está no modo que só olha"),
     ("dive_open denied: ", "o Dive está no modo que só olha"),
     ("dive_act_batch denied: ", "o Dive está no modo que só olha"),
     ("window actions need Act mode", "o Dive está no modo que só olha"),
-    ("dive_act_batch blocked: ", "há um app ou uma aba privada na tela, e o Dive não mexe nem olha"),
+    ("dive_act_batch blocked: ", "há um app ou uma aba privada na frente, e o Dive não mexe nem olha"),
     ("keyboard shortcuts are off ", "o Dive não usa atalhos de teclado"),
     ("the address bar only takes ", "a barra de endereço só aceita o endereço de um site"),
     ("the Dive only focuses, moves, ", "o Dive só foca, move, minimiza, restaura, fecha e põe janelas em tela cheia"),
@@ -3116,7 +3116,7 @@ pub(crate) fn in_plain_words(error: &str) -> &'static str {
     } else if error.starts_with("scrolled ") && (error.ends_with("unless they ask") || error.ends_with("something else")) {
         "você retomou o controle"
     } else if error.ends_with("is on the sensitive-app blocklist") {
-        "há um app ou uma aba privada na tela, e o Dive não mexe nem olha"
+        "há um app ou uma aba privada na frente, e o Dive não mexe nem olha"
     } else if error.ends_with("is not installed") {
         "o app não está instalado"
     } else if error.ends_with("does not take an address") {
@@ -4437,7 +4437,7 @@ async fn picture_now(
     let asked = Instant::now();
     #[cfg(test)]
     {
-        still_shareable(wm, config, &tests::blank())?;
+        still_shareable(wm, config)?;
         crate::capture::PICTURE.with_borrow_mut(|given| given.get_or_insert_with(tests::blank).sight = None);
     }
     loop {
@@ -4530,7 +4530,7 @@ async fn run_claude_skydive_loop(
                 st.wm_state.clone()
             };
             let fr = match cached.filter(|f| f.shows(&wm_now, &arrivals)) {
-                Some(f) => still_shareable(&wm_now, config, &f).map(|()| f),
+                Some(f) => still_shareable(&wm_now, config).map(|()| f),
                 None => picture_now(&comp, &arrivals, &wm_now, config, goes_on).await,
             };
             (wm_now, fr)
@@ -7988,6 +7988,63 @@ pub(crate) mod tests {
         };
         let frame = picture_of_now(&comp, &arrivals, &out, &config, None, None).await.unwrap();
         assert_eq!((frame.base64.as_str(), frame.sight.is_some()), ("newer", true), "the first one shows the window that is gone");
+    }
+
+    #[tokio::test]
+    async fn a_private_window_stops_the_picture_only_while_it_is_the_one_in_front() {
+        // the page on the left, the vault on the right, both in sight
+        let page = |focused| window("page", "firefox", (0, 0, 800, 600), focused);
+        let both = |vault: bool| WmState {
+            windows: vec![page(!vault), window("vault", "org.keepassxc.KeePassXC", (800, 0, 800, 600), vault)],
+            focused_window: Some(if vault { "vault" } else { "page" }.into()),
+            ..WmState::default()
+        };
+        for (name, front, comes, gets) in [
+            ("vault-beside", false, None, true),
+            ("vault-in-front", true, None, false),
+            ("vault-comes", false, Some(true), false),
+            ("vault-leaves", true, Some(false), false),
+        ] {
+            let (sock, _) = fake_comp_showing(name, "ok", vec![Some(both(front))]);
+            let shared = acting(&sock);
+            hears(&shared, &[&both(front)]).await;
+            a_picture();
+            crate::capture::AFTER_SHOT.set(comes.map(|vault| {
+                let (sock, then) = (sock.clone(), both(vault));
+                Box::new(move || after_inputs(&sock, 0, then)) as Box<dyn FnOnce()>
+            }));
+            let reply = dispatch_request(a_look(), &shared).await;
+            assert_eq!(reply.ok, gets, "{name}: {:?}", reply.error);
+            if !gets {
+                let error = reply.error.unwrap();
+                assert!(error.starts_with("capture blocked: ") && in_plain_words(&error).contains("na frente"), "{name}: {error}");
+            }
+            crate::capture::AFTER_SHOT.set(None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_private_window_that_comes_to_the_front_during_the_last_try_stops_the_picture() {
+        let page = |x, focused| window("page", "firefox", (x, 0, 800, 600), focused);
+        let vault = |focused| window("vault", "org.keepassxc.KeePassXC", (800, 0, 800, 600), focused);
+        let with = |x, front: &str| WmState {
+            windows: vec![page(x, front == "page"), vault(front == "vault")],
+            focused_window: Some(front.into()),
+            ..WmState::default()
+        };
+        let (sock, _) = fake_comp_showing("vault-comes-last", "ok", vec![Some(with(0, "page"))]);
+        let shared = acting(&sock);
+        hears(&shared, &[&with(0, "page")]).await;
+        a_picture();
+        // the page moves during the first one, so it is taken again, and that is the last time
+        let (first, last) = ((sock.clone(), with(20, "page")), (sock.clone(), with(20, "vault")));
+        crate::capture::AFTER_SHOT.set(Some(Box::new(move || {
+            after_inputs(&first.0, 0, first.1);
+            crate::capture::AFTER_SHOT.set(Some(Box::new(move || after_inputs(&last.0, 0, last.1))));
+        })));
+        let reply = dispatch_request(a_look(), &shared).await;
+        assert!(crate::capture::AFTER_SHOT.take().is_none(), "two were taken");
+        assert!(reply.error.is_some_and(|error| error.starts_with("capture blocked: ")), "the last one shows the vault in front");
     }
 
     #[tokio::test]
@@ -13742,7 +13799,7 @@ sys.stdin.read()
                 "refused: 'bitwarden' is on the sensitive-app blocklist",
                 "refused: 'x\" is covered by \"y' is on the sensitive-app blocklist",
                 "a private tab is open, so Dive does not look",
-                "capture blocked: the private window 'bitwarden' is in the picture",
+                "capture blocked: the private window 'bitwarden' is in front",
                 "Guide mode is on: switch the HUD to Act mode to allow control",
                 "refused: that task is over",
                 "refused: no focused window to send this input to",

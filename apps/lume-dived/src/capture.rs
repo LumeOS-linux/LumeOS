@@ -186,6 +186,10 @@ pub async fn picture_of_now(
         let asked = Instant::now();
         let after = comp.snapshot().await.ok();
         us += asked.elapsed();
+        if let Some(after) = &after {
+            // It may have come to the front meanwhile.
+            still_shareable(after, config)?;
+        }
         let (Some(before), Some(after)) = (before, after) else { return Ok(frame) };
         let same = same_windows(&before, &after);
         let count = after.windows.len();
@@ -259,31 +263,20 @@ impl ScreenCache {
     }
 }
 
-/// A window the user keeps private that would be in a picture of `region` (x, y, width, height):
-/// shown on an active workspace and overlapping it, floating above the target or beside it.
-pub fn private_in<'a>(wm: &'a WmState, config: &DiveConfig, region: (i32, i32, i32, i32)) -> Option<&'a WmWindow> {
-    let (x, y, w, h) = region;
-    let shown_ws: Vec<i32> = wm.workspaces.iter().filter(|ws| ws.active).map(|ws| ws.id).collect();
-    wm.windows.iter().find(|win| {
-        is_window_blocked(&win.app_id, &win.title, config)
-            && !win.minimized
-            && (shown_ws.is_empty() || shown_ws.contains(&win.workspace_id))
-            && win.x < x + w
-            && x < win.x + win.width
-            && win.y < y + h
-            && y < win.y + win.height
-    })
+/// The window in use, when it is one the user keeps private. One behind it, beside it or on another screen stops
+/// nothing: what it shows is in the picture, and the user chose that over a Dive that does not look.
+fn private_in_front<'a>(wm: &'a WmState, config: &DiveConfig) -> Option<&'a WmWindow> {
+    crate::daemon::in_front(wm).filter(|win| is_window_blocked(&win.app_id, &win.title, config))
 }
 
 /// Whether a frame taken earlier (the cache keeps them up to 1.8 s) may still go to a model now:
-/// looking may have been turned off, or a private window opened over the region, since.
-pub fn still_shareable(wm: &WmState, config: &DiveConfig, frame: &CapturedFrame) -> Result<(), String> {
+/// looking may have been turned off, or a private window come to the front, since.
+pub fn still_shareable(wm: &WmState, config: &DiveConfig) -> Result<(), String> {
     if !config.share_pictures {
         return Err("looking at the screen is turned off in the HUD (Picture)".into());
     }
-    let region = (frame.logical_x, frame.logical_y, frame.logical_width, frame.logical_height);
-    match private_in(wm, config, region) {
-        Some(w) => Err(format!("capture blocked: the private window '{}' is in the picture", w.app_id)),
+    match private_in_front(wm, config) {
+        Some(w) => Err(format!("capture blocked: the private window '{}' is in front", w.app_id)),
         None => Ok(()),
     }
 }
@@ -305,8 +298,19 @@ pub async fn capture_screen(
     max_dim_override: Option<u32>,
 ) -> Result<CapturedFrame, String> {
     // Every picture for a model comes from here, so the user's switch is checked here.
-    if !config.share_pictures {
-        return Err("looking at the screen is turned off in the HUD (Picture)".into());
+    still_shareable(wm_state, config)?;
+    // The one that was asked for, in front or not.
+    let target_window = match window_id {
+        Some(id) => wm_state.windows.iter().find(|w| w.id == id),
+        None => crate::daemon::in_front(wm_state),
+    };
+    if let Some(win) = target_window
+        && is_window_blocked(&win.app_id, &win.title, config)
+    {
+        return Err(format!(
+            "capture blocked: sensitive window '{}' ({}) is on the privacy blocklist",
+            win.title, win.app_id
+        ));
     }
     // A test must never take a picture of the screen of whoever runs it.
     #[cfg(test)]
@@ -322,26 +326,6 @@ pub async fn capture_screen(
         .unwrap_or(config.max_capture_dim)
         .clamp(320, 2560);
     let quality = config.jpeg_quality.clamp(40, 95);
-
-    // Check focused or requested window against sensitive-app blocklist.
-    let target_window: Option<&WmWindow> = if let Some(id) = window_id {
-        wm_state.windows.iter().find(|w| w.id == id)
-    } else {
-        wm_state
-            .focused_window
-            .as_deref()
-            .and_then(|fid| wm_state.windows.iter().find(|w| w.id == fid))
-            .or_else(|| wm_state.windows.iter().find(|w| w.focused))
-    };
-
-    if let Some(win) = target_window
-        && is_window_blocked(&win.app_id, &win.title, config)
-    {
-        return Err(format!(
-            "capture blocked: sensitive window '{}' ({}) is on the privacy blocklist",
-            win.title, win.app_id
-        ));
-    }
 
     let (logical_x, logical_y, logical_width, logical_height, target_desc, geom_or_out) =
         if let (Some(_req_id), Some(win)) = (window_id, target_window)
@@ -373,10 +357,6 @@ pub async fn capture_screen(
         } else {
             (0, 0, 1920, 1080, "desktop".to_string(), CaptureTarget::Desktop)
         };
-
-    if let Some(w) = private_in(wm_state, config, (logical_x, logical_y, logical_width, logical_height)) {
-        return Err(format!("capture blocked: the private window '{}' is in the picture", w.app_id));
-    }
 
     // Fast path: ask `grim` to downscale and emit JPEG directly in native libjpeg-turbo,
     // skipping the slow 4K PNG decode + Rust CPU resize + re-encode!
@@ -544,27 +524,43 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_private_window_in_the_picture_is_found_wherever_it_floats() {
-        // B6: every capture, not only dive_look, checks what is in its region
+    #[tokio::test]
+    async fn only_a_private_window_in_front_keeps_the_picture_from_being_taken() {
         let config = DiveConfig::default();
-        let wm = WmState {
-            workspaces: vec![
-                WmWorkspace { id: 1, active: true, ..WmWorkspace::default() },
-                WmWorkspace { id: 2, active: false, ..WmWorkspace::default() },
-            ],
-            windows: vec![
-                win("1", "firefox", 1, (0, 0, 1920, 1080)),
-                win("2", "org.keepassxc.KeePassXC", 1, (1500, 800, 400, 300)),
-                win("3", "1password", 2, (0, 0, 800, 600)),
-            ],
-            ..WmState::default()
+        let shot = |front: &str, asked: Option<&'static str>, vault: (i32, i32, i32, i32), workspace: i32| {
+            let wm = WmState {
+                focused_window: Some(front.into()),
+                workspaces: [1, 2].map(|id| WmWorkspace { id, active: true, ..WmWorkspace::default() }).into(),
+                windows: vec![
+                    win("page", "firefox", 1, (0, 0, 1920, 1080)),
+                    win("vault", "org.keepassxc.KeePassXC", workspace, vault),
+                ],
+                ..WmState::default()
+            };
+            PICTURE.set(Some(CapturedFrame::default()));
+            let config = config.clone();
+            async move { capture_screen(&wm, &config, asked, None).await.map(|_| ()) }
         };
-        assert_eq!(private_in(&wm, &config, (0, 0, 1920, 1080)).map(|w| w.id.as_str()), Some("2"));
-        assert!(private_in(&wm, &config, (0, 0, 1000, 700)).is_none(), "the other workspace is not shown");
+        for (at, place, workspace) in [
+            ("behind", (100, 100, 400, 300), 1),
+            ("beside", (1920, 0, 600, 1080), 1),
+            ("half over the edge", (1500, 800, 800, 600), 1),
+            ("on another screen", (3000, 0, 1920, 1080), 2),
+        ] {
+            assert_eq!(shot("page", None, place, workspace).await, Ok(()), "{at}");
+            assert_eq!(shot("page", Some("page"), place, workspace).await, Ok(()), "{at}, asked for the page");
+            assert!(shot("vault", None, place, workspace).await.unwrap_err().contains("is in front"), "{at}");
+            assert!(shot("vault", Some("page"), place, workspace).await.unwrap_err().contains("is in front"), "{at}");
+            assert!(shot("page", Some("vault"), place, workspace).await.unwrap_err().contains("blocklist"), "{at}");
+        }
+        assert_eq!(shot("none", None, (0, 0, 800, 600), 1).await, Ok(()), "nothing is in use");
+        PICTURE.set(None);
+    }
+
+    #[tokio::test]
+    async fn looking_turned_off_takes_no_picture() {
         let off = DiveConfig { share_pictures: false, ..DiveConfig::default() };
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let refused = rt.block_on(capture_screen(&WmState::default(), &off, None, None));
+        let refused = capture_screen(&WmState::default(), &off, None, None).await;
         assert!(refused.unwrap_err().contains("turned off"));
     }
 
@@ -582,20 +578,15 @@ mod tests {
 
     #[test]
     fn a_cached_frame_is_checked_again() {
-        // R2-B6b: a frame from the cache, after looking was turned off or a private window opened
-        let frame = CapturedFrame {
-            logical_x: 0,
-            logical_y: 0,
-            logical_width: 1920,
-            logical_height: 1080,
-            ..CapturedFrame::default()
-        };
+        // R2-B6b: a frame from the cache, after looking was turned off or a private window came to the front
         let config = DiveConfig::default();
         let mut wm = WmState::default();
-        assert!(still_shareable(&wm, &config, &frame).is_ok());
+        assert!(still_shareable(&wm, &config).is_ok());
         wm.windows.push(win("2", "org.keepassxc.KeePassXC", 0, (100, 100, 400, 300)));
-        assert!(still_shareable(&wm, &config, &frame).is_err());
+        assert!(still_shareable(&wm, &config).is_ok(), "behind");
+        wm.focused_window = Some("2".into());
+        assert!(still_shareable(&wm, &config).is_err());
         let off = DiveConfig { share_pictures: false, ..DiveConfig::default() };
-        assert!(still_shareable(&WmState::default(), &off, &frame).unwrap_err().contains("turned off"));
+        assert!(still_shareable(&WmState::default(), &off).unwrap_err().contains("turned off"));
     }
 }
