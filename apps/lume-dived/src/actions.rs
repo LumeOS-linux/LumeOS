@@ -913,13 +913,21 @@ fn click_op((x, y): (f64, f64), button: DiveMouseButton, count: u8) -> DiveInput
 
 /// Confirms that typing will reach `element`. If focus did not arrive, asks the app for it: a
 /// second click in the same place would be a double click, which maximizes a window by its titlebar.
+/// With another window than `only` in front there is nothing to wait for, nor to ask.
 async fn ensure_focus(
     shared: &Arc<Mutex<SharedState>>,
     element: &Element,
+    only: Option<&str>,
 ) -> Result<(), String> {
     let client = { shared.lock().await.scene_client.clone() };
     let started = Instant::now();
-    let mut focused = client.wait_focused(element, FOCUS_TIMEOUT).await;
+    let mut focused = client.wait_focused(element, Duration::ZERO).await;
+    if !focused {
+        if only.is_some() && front_id(shared).await.as_deref() != only {
+            return Err(FRONT_CHANGED.into());
+        }
+        focused = client.wait_focused(element, FOCUS_TIMEOUT).await;
+    }
     let mut retried = false;
     if !focused {
         retried = true;
@@ -1528,7 +1536,7 @@ async fn run_step(
                 // Announced as done, this was a search in a list of categories.
                 return Ok(format!("{}, but no known text field had the keyboard: check with dive_look", typed_line(*submit)));
             };
-            ensure_focus(shared, &element).await?;
+            ensure_focus(shared, &element, only.as_deref()).await?;
             let shown = type_into(shared, &element, text, only.as_deref()).await?;
             hand.saw.read = shown.is_some();
             let alone = shown.is_some_and(|shown| replaces(&element) || is_alone(&shown, text));
