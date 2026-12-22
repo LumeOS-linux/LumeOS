@@ -9,6 +9,7 @@ license.workspace = true
 libcosmic.workspace = true
 lume-ui.workspace = true
 lume-emoji = { path = "../lume-emoji" }
+log = "0.4"
 unicode-normalization = "0.1"
 zeroize = { version = "1", features = ["std"] }
 

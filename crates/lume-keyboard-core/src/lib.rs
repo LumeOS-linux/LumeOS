@@ -21,9 +21,11 @@ pub mod board;
 mod compose;
 pub mod layout;
 pub mod look;
+mod quiet;
 mod typed;
 mod view;
 
 pub use board::{Board, Field, KeyName, Modifier, Modifiers, Output, Size};
+pub use quiet::limit_log;
 pub use typed::Typed;
 pub use view::{keyboard, size};
