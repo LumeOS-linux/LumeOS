@@ -138,7 +138,7 @@ async fn read_windows_again(shared: &Arc<Mutex<SharedState>>, epoch: u64) {
             let mut st = shared.lock().await;
             // An event may have said it meanwhile, and it is the newer one. If more was missed, this
             // answer may be of before that.
-            if st.stale && st.misses == misses {
+            if st.stale && !st.deaf && st.misses == misses {
                 update_wm_state(&mut st, now);
             }
         }

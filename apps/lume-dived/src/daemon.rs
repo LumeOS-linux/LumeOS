@@ -304,14 +304,21 @@ impl SharedState {
     }
 
     /// What the HUD lets the Dive do. When that is to act no more, what is under way loses the
-    /// controls now, not at its next step.
+    /// controls now, not at its next step, and its model stops: nobody waits for what it would say.
+    /// A turn that only looks goes on, unless the Dive is turned off.
     fn allow(&mut self, mode: DiveMode, enabled: bool) {
+        let ends = self.turn_open && if enabled { self.acts_on_windows() } else { self.config.enabled };
         self.status.mode = mode;
         self.config.enabled = enabled;
-        if mode == DiveMode::Guide || !enabled {
-            if self.turn_open {
-                self.stopped_by = Some(if enabled { LOOKS_ONLY } else { TURNED_OFF });
-            }
+        if mode == DiveMode::Act && enabled {
+            return;
+        }
+        if ends {
+            // The user may have stopped it already, and reads that.
+            let why = *self.stopped_by.get_or_insert(if enabled { LOOKS_ONLY } else { TURNED_OFF });
+            self.cancel_turn_and_drop_lease(DivePhase::Idle, Some(why.into()));
+            self.clear_overlays();
+        } else {
             self.halt_motion();
             self.lease = None;
             self.status.lease_active = false;
@@ -345,6 +352,8 @@ impl SharedState {
     /// The user took the controls back: whatever runs stops.
     fn user_stopped(&mut self, reason: DiveAbortReason) {
         let why = if reason == DiveAbortReason::SessionLocked { LOCKED } else { ESCAPED };
+        // What stopped the turn before this stays, unless it was only that the lease went: Esc took it.
+        let why = self.stopped_by.filter(|before| self.turn_open && *before != LOST).unwrap_or(why);
         self.stopped_by = Some(why);
         if self.active_cancel.is_some() {
             log::warn!("lume-comp stopped the Dive: {reason:?}");
@@ -689,7 +698,7 @@ async fn open_comp_turn(shared: &Arc<Mutex<SharedState>>, turn: u64) {
     let known = opened.as_ref().err().is_none_or(|err| classify_dive_error(err) != DiveFailure::NoDiveProtocol);
     trace::emit("turn.watched", json!({ "known": known, "error": opened.as_ref().err().map(ToString::to_string) }));
     let mut st = shared.lock().await;
-    if st.turns != turn || !st.turn_open {
+    if st.turns != turn || !st.turn_open || st.stopped_by.is_some() || !st.acts_on_windows() {
         return;
     }
     match opened {
@@ -1736,9 +1745,9 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
         return None;
     }
     // Whatever the task was told when it was stopped, the user reads why. The model may answer all the same,
-    // as if all went well, before it hears of it: only one that was left to look may do so.
+    // as if all went well, before it hears of it.
     let cut = ok && st.mode() == DiveMode::Act && !st.may_act(st.turn_gen);
-    let stopped = st.stopped_by.take().or(cut.then_some(LOST)).filter(|why| !ok || *why != LOOKS_ONLY);
+    let stopped = st.stopped_by.take().or(cut.then_some(LOST));
     let (ok, summary) = (ok && stopped.is_none(), stopped.unwrap_or(summary));
     st.halt_motion();
     st.active_cancel = None;
@@ -1853,6 +1862,14 @@ async fn start_prompt_turn(
         (st.turns, st.stops)
     };
     open_comp_turn(shared, turn).await;
+    {
+        let st = shared.lock().await;
+        if st.turns == turn && (st.stops != stops || st.stopped_by.is_some()) {
+            // It is over before it began: a lume-comp that does not answer is not asked again.
+            drop(st);
+            return finish_reflex_turn(shared, turn, false, STOPPED.into()).await;
+        }
+    }
     // Refresh live WmState before routing so Tier 0 Reflex and <desktop_state> are up to date.
     let (config, mode, epoch, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
         let comp = { shared.lock().await.comp.clone() };
@@ -3330,7 +3347,7 @@ pub(crate) mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
-        let (new, cut) = (name.starts_with("turn-"), name == "turn-cut");
+        let (new, cut, refused) = (name.starts_with("turn-"), name == "turn-cut", name == "turn-refused");
         tokio::spawn(async move {
             let mut next_id = 0u64;
             while let Ok((stream, _)) = listener.accept().await {
@@ -3355,6 +3372,7 @@ pub(crate) mod tests {
                                 Some(state) => json!({ "ok": true, "state": state }),
                                 None => json!({ "ok": false, "error": "no answer" }),
                             },
+                            Some("dive_turn") if refused => json!({ "ok": false, "error": "refused: session locked" }),
                             Some("dive_turn") if !new => json!({ "ok": false, "error": "invalid request: unknown variant `dive_turn`" }),
                             Some("dive_acquire") if log.lock().unwrap().iter().any(|r| r["op"] == "esc_twice") => {
                                 json!({ "ok": false, "error": STOPPED })
@@ -3383,7 +3401,7 @@ pub(crate) mod tests {
                         if write.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
                             break;
                         }
-                        if req["op"] == "dive_turn" && new {
+                        if req["op"] == "dive_turn" && new && !refused {
                             if cut {
                                 tokio::time::sleep(Duration::from_millis(80)).await;
                             } else {
@@ -4374,7 +4392,7 @@ pub(crate) mod tests {
             ("lost a moment ago", false, LOST),
             ("lost, and it is known", false, LOST),
             ("asked", false, ASKED),
-            ("only to look from now on", true, "Done."),
+            ("only to look from now on", false, LOOKS_ONLY),
             ("nothing", true, "Done."),
         ] {
             let (sock, _seen) = fake_comp("answers-late", "ok");
@@ -5065,18 +5083,62 @@ pub(crate) mod tests {
             };
             turn_that_waits(&shared).await;
             assert!(dispatch_request(ask.clone(), &shared).await.ok);
-            if matches!(ask, ClientRequest::SetMode { .. }) {
-                // the model goes on looking; what it says when it fails is why it stopped
-                let mut st = shared.lock().await;
-                let turn = st.turns;
-                end_turn(&mut st, turn, false, STOPPED);
-            }
             assert_eq!(finished(&mut events).await, (false, why.to_string()), "{ask:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn to_turn_the_dive_off_or_let_it_only_look_stops_the_model_at_once() {
+        for (mode, enabled, why) in [(DiveMode::Act, false, TURNED_OFF), (DiveMode::Guide, true, LOOKS_ONLY)] {
+            let (sock, seen) = fake_comp("turn-less", "ok");
+            let shared = acting(&sock);
+            let cli = FakeCli::mute("turn-less");
+            shared.lock().await.config.claude_bin = Some(cli.bin.clone());
+            let mut events = shared.lock().await.events_tx.subscribe();
+            let lease = turn_that_waits(&shared).await;
+            let began = Instant::now();
+            {
+                let mut st = shared.lock().await;
+                let turn = st.comp_turn.as_ref().expect("lume-comp knows it").number;
+                st.allow(mode, enabled);
+                assert!(st.comp_turn.is_none() && st.lease.is_none() && st.active_cancel.is_none(), "{why}");
+                // Esc twice for a dialog, heard late: it is not what stopped the turn
+                on_aborted(&mut st, 0, DiveAbortReason::DoubleEscape, Some(turn));
+            }
+            assert_eq!(finished(&mut events).await, (false, why.to_string()));
+            assert!(began.elapsed() < Duration::from_secs(2), "{why}: the model is not waited for");
+            let_go(&seen, lease).await;
+            let over = async {
+                while !seen.lock().unwrap().iter().any(|r| r["op"] == "turn_over") {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(2), over).await.expect("lume-comp hears that the turn is over");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_only_looks_goes_on_when_the_settings_are_saved() {
+        let (sock, _seen) = fake_comp("looks-on", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("looks-on").bin);
+        assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), Some(DiveMode::Guide), None).await.ok);
         let mut st = shared.lock().await;
-        st.turn_open = true;
-        st.allow(DiveMode::Act, false);
-        assert_eq!(st.stopped_by, Some(TURNED_OFF));
+        st.allow(DiveMode::Guide, true);
+        assert!(st.turn_open && st.active_cancel.is_some() && st.stopped_by.is_none());
+        st.allow(DiveMode::Guide, false);
+        assert!(st.active_cancel.is_none() && st.stopped_by == Some(TURNED_OFF));
+    }
+
+    #[tokio::test]
+    async fn a_lume_comp_that_refuses_the_turn_is_not_asked_for_anything_else() {
+        let (sock, seen) = fake_comp("turn-refused", "ok");
+        let shared = acting(&sock);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await;
+        assert_eq!(finished(&mut events).await, (false, LOCKED.to_string()));
+        let asked: Vec<Value> = seen.lock().unwrap().iter().map(|r| r["op"].clone()).collect();
+        assert_eq!(asked, ["dive_turn"]);
     }
 
     #[tokio::test]
