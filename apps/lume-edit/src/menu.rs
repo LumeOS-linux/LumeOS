@@ -6,15 +6,15 @@
 //! material's card (`popup.rs`): drawn in the window, it would have nothing
 //! of lume-comp's glass behind it.
 //!
-//! The view options are kept in cosmic-config (`org.lumeos.Edit`, keys
-//! `word_wrap`, `line_numbers`, `highlight_current_line`); unset keys keep
-//! the GNOME defaults of `editor_config`.
+//! The view options are kept in cosmic-config (`org.lumeos.Edit`): see
+//! [`Options`].
 
 use cosmic::Element;
 use cosmic::cosmic_config::{self, ConfigGet, ConfigSet};
 use cosmic::iced::{Alignment, Length};
 use cosmic::widget;
 use cosmic_edit::Config;
+use cosmic_text::Edit;
 
 use crate::{App, Message};
 
@@ -29,54 +29,78 @@ pub enum Toggle {
     HighlightLine,
 }
 
-impl Toggle {
-    fn key(self) -> &'static str {
-        match self {
-            Toggle::WordWrap => "word_wrap",
-            Toggle::LineNumbers => "line_numbers",
-            Toggle::HighlightLine => "highlight_current_line",
-        }
-    }
+/// The view options kept: wrapping for every document; line numbers and the
+/// current line for code and for plain text, each its own (code opens with
+/// both, text with neither).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// Line numbers: in code, in text.
+    pub numbers: [bool; 2],
+    pub line: [bool; 2],
+}
 
-    fn field(self, config: &mut Config) -> &mut bool {
-        match self {
-            Toggle::WordWrap => &mut config.word_wrap,
-            Toggle::LineNumbers => &mut config.line_numbers,
-            Toggle::HighlightLine => &mut config.highlight_current_line,
-        }
+impl Default for Options {
+    fn default() -> Self {
+        Options { numbers: [true, false], line: [true, false] }
     }
 }
 
-const TOGGLES: [Toggle; 3] = [Toggle::WordWrap, Toggle::LineNumbers, Toggle::HighlightLine];
+const NUMBERS: [&str; 2] = ["code_line_numbers", "text_line_numbers"];
+const LINE: [&str; 2] = ["code_highlight_line", "text_highlight_line"];
+const WRAP: &str = "word_wrap";
 
 pub fn config_handler() -> Option<cosmic_config::Config> {
     cosmic_config::Config::new("org.lumeos.Edit", 1).map_err(|e| log::warn!("no config: {e}")).ok()
 }
 
 /// Overrides the defaults with the options saved earlier.
-pub fn load(handler: Option<&cosmic_config::Config>, config: &mut Config) {
-    let Some(handler) = handler else { return };
-    for toggle in TOGGLES {
-        if let Ok(value) = handler.get::<bool>(toggle.key()) {
-            *toggle.field(config) = value;
+pub fn load(handler: Option<&cosmic_config::Config>, config: &mut Config) -> Options {
+    let mut options = Options::default();
+    let Some(handler) = handler else { return options };
+    let get = |key: &str, value: &mut bool| {
+        if let Ok(saved) = handler.get::<bool>(key) {
+            *value = saved;
         }
+    };
+    get(WRAP, &mut config.word_wrap);
+    for kind in 0..2 {
+        get(NUMBERS[kind], &mut options.numbers[kind]);
+        get(LINE[kind], &mut options.line[kind]);
     }
+    options
 }
 
 impl App {
-    /// Flips a view option, saves it and applies it to every tab.
+    /// Whether the current document shows line numbers and its current line.
+    pub(crate) fn shows(&self) -> (bool, bool) {
+        let kind = usize::from(self.doc().is_text());
+        (self.options.numbers[kind], self.options.line[kind])
+    }
+
+    /// Flips a view option (for documents of the current one's kind) and
+    /// saves it.
     pub(crate) fn toggle(&mut self, toggle: Toggle) {
-        let value = !*toggle.field(&mut self.config);
-        *toggle.field(&mut self.config) = value;
+        let kind = usize::from(self.doc().is_text());
+        let (key, value) = match toggle {
+            Toggle::WordWrap => (WRAP, &mut self.config.word_wrap),
+            Toggle::LineNumbers => (NUMBERS[kind], &mut self.options.numbers[kind]),
+            Toggle::HighlightLine => (LINE[kind], &mut self.options.line[kind]),
+        };
+        *value = !*value;
         if let Some(handler) = &self.config_handler
-            && let Err(e) = handler.set(toggle.key(), value)
+            && let Err(e) = handler.set(key, *value)
         {
-            log::warn!("failed to save {}: {e}", toggle.key());
+            log::warn!("failed to save {key}: {e}");
         }
-        self.apply_config();
+        if matches!(toggle, Toggle::WordWrap) {
+            self.apply_config();
+        } else {
+            self.doc().tab.editor.lock().unwrap().set_redraw(true);
+        }
     }
 
     pub(crate) fn menu_view(&self) -> Element<'_, Message> {
+        let (numbers, line) = self.shows();
         let p = self.menu_anim.map(|a| a.value()).unwrap_or(1.0);
         let zoom = widget::row::with_children(vec![
             lume_ui::circle_button(lume_ui::icons::remove(), Some(Message::ZoomOut)),
@@ -108,8 +132,8 @@ impl App {
             item("Save As…", "Shift+Ctrl+S", Message::SaveAsDialog),
             lume_ui::separator(),
             check("Wrap Text", self.config.word_wrap, Toggle::WordWrap),
-            check("Show Line Numbers", self.config.line_numbers, Toggle::LineNumbers),
-            check("Highlight Current Line", self.config.highlight_current_line, Toggle::HighlightLine),
+            check("Show Line Numbers", numbers, Toggle::LineNumbers),
+            check("Highlight Current Line", line, Toggle::HighlightLine),
         ]);
         let card = lume_ui::popover_card(content).width(Length::Fixed(280.0));
         // A press on the card itself must not reach the scrim below.
@@ -119,7 +143,7 @@ impl App {
         widget::mouse_area(
             widget::container(card)
                 // Under the ⋯, the last control before the `⌄`.
-                .padding([lume_ui::framed::STRIP_H - 2.0, lume_ui::framed::END_X + 1.0, 0.0, 0.0])
+                .padding([lume_ui::framed::STRIP_H - 2.0, crate::chrome::MORE_X, 0.0, 0.0])
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(Alignment::End),
