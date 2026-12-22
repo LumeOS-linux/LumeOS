@@ -1,7 +1,8 @@
 //! Sidecar TCP streaming server (`LMSC` v3).
 //!
 //! Coordinates per-session:
-//! 1. Authentication (ephemeral offer token or shared `~/.config/lume-connect/token`)
+//! 1. Authentication (ephemeral offer token or shared `~/.config/lume-connect/token`), then whether
+//!    the user lets the device in ([`crate::door`]); nothing changes before both
 //! 2. Hyprland virtual display creation (`HEADLESS-sidecar`) or mirror attachment
 //! 3. `/dev/uinput` multitouch + stylus + pointer/keyboard creation & Hyprland output binding
 //! 4. Wayland `zwlr_screencopy` capture -> GStreamer VA-API encode -> TCP_NODELAY stream
@@ -16,13 +17,14 @@ use std::time::{Duration, Instant};
 
 use lume_protocol::SidecarCodec;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::capture::{CapturedFrame, OutputCapturer};
 use crate::crypt::{SealedReader, SealedWriter, SessionKeys};
 use crate::dmabuf;
+use crate::door::{Caller, Door, Why};
 use crate::encoder::{
     EncodedUnit, IDLE_IDR_MIN_QUIET, IdrGate, NO_GPU_ENCODER, SharedFrame, SoftwareEncoderPref,
     VideoEncoder, idle_idr_wait, pull_unit_from_sink,
@@ -41,6 +43,7 @@ use crate::lumecomp::{
     CompEvent, CompKeyMessage, CompPenMessage, MAX_TEXT_COMMIT, PointerState, ScreenMap, TouchState,
     pen_as_pointer, pen_pointer_packets, text_commit_too_long,
 };
+use crate::nets::{Incoming, Way};
 use crate::uinput::{DeviceNames, InputInjector};
 
 #[derive(Clone)]
@@ -285,7 +288,8 @@ impl FrameSource {
     }
 }
 
-type ActiveInputSlot = Arc<RwLock<Option<(String, mpsc::Sender<RawFrame>)>>>;
+/// The session on: its id, whose it is, and where its input goes.
+type ActiveInputSlot = Arc<RwLock<Option<(String, Caller, mpsc::Sender<RawFrame>)>>>;
 type ActiveCancelSlot = Arc<Mutex<Option<(Arc<AtomicBool>, Arc<Notify>)>>>;
 
 /// Connections the server holds at once, in any state. A session takes two (video and input).
@@ -360,30 +364,17 @@ impl Drop for Pending {
     }
 }
 
-/// Runs the Sidecar TCP server on `bind_addr`. Supports dual-channel sessions:
+/// Serves the connections of `incoming` ([`crate::nets`]) that `door` lets in. Supports dual-channel sessions:
 /// - Primary socket (`channel = "video"`): 100% unidirectional Video stream PC -> Android.
 /// - Secondary socket (`channel = "input"`): dedicated Touch / Stylus / Keyboard / Ping channel
 ///   attaching to the active `session_id`, preventing reverse traffic from triggering `adbd` Nagle
 ///   turnaround stalls on the video stream!
-pub async fn run_server(listener: TcpListener, auth: ServerAuth) -> std::io::Result<()> {
-    let addr: SocketAddr = listener.local_addr()?;
-    info!(%addr, "lume-sidecar server listening");
-
+pub async fn run_server(mut incoming: mpsc::Receiver<Incoming>, auth: ServerAuth, door: Door) {
     let active_cancel: ActiveCancelSlot = Arc::new(Mutex::new(None));
     let active_input: ActiveInputSlot = Arc::new(RwLock::new(None));
     let gate = Gate::default();
 
-    loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(e) => {
-                // Out of descriptors (EMFILE) or a connection reset before it was taken: wait a
-                // little and go on, the listener stays up.
-                warn!(error = %e, "accept failed");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            }
-        };
+    while let Some((stream, peer, way)) = incoming.recv().await {
         let Some((connection, pending)) = gate.admit(peer.ip()) else {
             // Dropped at once: no task, no buffer, nothing read.
             debug!(%peer, "too many connections at once, refused");
@@ -407,13 +398,14 @@ pub async fn run_server(listener: TcpListener, auth: ServerAuth) -> std::io::Res
             }
         }
         let auth = auth.clone();
+        let door = door.clone();
         let active_cancel = active_cancel.clone();
         let active_input = active_input.clone();
 
         tokio::spawn(async move {
             let _connection = connection;
             info!(%peer, "Sidecar client connected");
-            let result = handle_client(stream, peer, auth, active_cancel, active_input, pending).await;
+            let result = handle_client(stream, peer, way, auth, door, active_cancel, active_input, pending).await;
             if let Err(e) = result {
                 if e.starts_with(PREAMBLE_FAILED) && e.contains("eof") {
                     // The app dials every address at once and closes the ones it does not keep.
@@ -428,10 +420,13 @@ pub async fn run_server(listener: TcpListener, auth: ServerAuth) -> std::io::Res
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_client(
     stream: TcpStream,
     peer: SocketAddr,
+    way: Way,
     auth: ServerAuth,
+    door: Door,
     active_cancel: ActiveCancelSlot,
     active_input: ActiveInputSlot,
     pending: Pending,
@@ -445,15 +440,22 @@ async fn handle_client(
     let mut reader = SealedReader::new(reader, &keys.client);
     let mut writer = SealedWriter::new(writer, &keys.server);
 
-    // Secondary dedicated Input + Control channel attaching to the live video session.
+    let caller = Caller {
+        device_id: hello.device_id.clone(),
+        addr: peer.ip().to_canonical(),
+        way,
+    };
+
+    // Secondary dedicated Input + Control channel attaching to the live video session, only for
+    // the device the session let in, from the same address and the same way.
     if hello.channel.as_deref() == Some("input") {
         let req_sid = hello.session_id.clone().unwrap_or_default();
         let tx = {
             let guard = active_input.read().await;
             guard
                 .as_ref()
-                .filter(|(sid, _)| sid == &req_sid)
-                .map(|(_, tx)| tx.clone())
+                .filter(|(sid, owner, _)| sid == &req_sid && *owner == caller)
+                .map(|(_, _, tx)| tx.clone())
         };
         let Some(input_tx) = tx else {
             let reject = ServerHello {
@@ -472,7 +474,7 @@ async fn handle_client(
                 let _ = writer.write_frame(FrameType::ServerHello, 0, &raw).await;
                 let _ = writer.flush().await;
             }
-            return Err("input channel rejected: session_id mismatch".into());
+            return Err("input channel rejected: not of the session that is on".into());
         };
 
         let ok_reply = ServerHello {
@@ -523,6 +525,24 @@ async fn handle_client(
             }
         }
         return Ok(());
+    }
+
+    // Nothing on this desktop changes for a device its user did not let in: not the choice below,
+    // and not the session that is on.
+    let serials = match way {
+        Way::Cable => crate::usb::adb_connected_serials().await.into_iter().collect(),
+        Way::Wifi | Way::Tailscale => Default::default(),
+    };
+    if let Err(why) = door.enter(caller.clone(), &hello.device_name, serials).await {
+        warn!(%peer, ?way, ?why, "Sidecar device not let in");
+        if why == Why::CannotAsk && door.tells_the_desktop() {
+            tell_pc(crate::door::notice_title(), why.text());
+        }
+        if let Ok(raw) = serde_json::to_vec(&refusal(String::new(), why.text())) {
+            let _ = writer.write_frame(FrameType::ServerHello, 0, &raw).await;
+            let _ = writer.flush().await;
+        }
+        return Err("not let in by the user".into());
     }
 
     // How this device may come (cable, Wi-Fi, automatic): the last choice made, here or on it.
@@ -674,7 +694,7 @@ async fn handle_client(
     let session_id = uuid::Uuid::new_v4().simple().to_string();
     let (input_chan_tx, mut input_chan_rx) = mpsc::channel::<RawFrame>(256);
     {
-        *active_input.write().await = Some((session_id.clone(), input_chan_tx));
+        *active_input.write().await = Some((session_id.clone(), caller, input_chan_tx));
     }
 
     // Send ServerHello immediately so Android can prepare MediaCodec + Surface + Input channel.
@@ -1152,7 +1172,7 @@ async fn handle_client(
     session_stop.store(true, Ordering::Relaxed);
     {
         let mut guard = active_input.write().await;
-        if guard.as_ref().is_some_and(|(sid, _)| sid == &session_id) {
+        if guard.as_ref().is_some_and(|(sid, _, _)| sid == &session_id) {
             *guard = None;
         }
     }
@@ -2272,5 +2292,126 @@ mod tests {
         assert!(take_over(None, Transport::Wifi, &slot).await.is_ok());
         let auto = Some(TransportChoice { transport: Transport::Auto, changed_at_ms: 9 });
         assert!(take_over(auto, Transport::Wifi, &slot).await.is_ok());
+    }
+}
+
+/// What a device its user did not let in can do: nothing.
+#[cfg(test)]
+mod entering {
+    use super::*;
+    use crate::auth::{MAC_PLACEHOLDER, client_mac, hello_digest};
+    use crate::door::{Answer, Asker};
+    use crate::protocol::read_frame;
+    use tokio::io::AsyncReadExt;
+
+    const TOKEN: &str = "the-paired-token-of-the-tablet";
+
+    struct Desk {
+        door: Door,
+        cancel: ActiveCancelSlot,
+        input: ActiveInputSlot,
+        /// Of the session that is on.
+        stop: Arc<AtomicBool>,
+        got: mpsc::Receiver<RawFrame>,
+    }
+
+    fn caller(id: &str, way: Way) -> Caller {
+        Caller { device_id: id.into(), addr: "127.0.0.1".parse().unwrap(), way }
+    }
+
+    /// A session of `tab`, over the home network, is on.
+    async fn desk(answer: Answer) -> Desk {
+        let ask: Asker = Arc::new(move |_| Box::pin(async move { answer }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, got) = mpsc::channel(8);
+        Desk {
+            door: Door::new(None, None, ask),
+            cancel: Arc::new(Mutex::new(Some((stop.clone(), Arc::new(Notify::new()))))),
+            input: Arc::new(RwLock::new(Some(("s1".into(), caller("tab", Way::Wifi), tx)))),
+            stop,
+            got,
+        }
+    }
+
+    type Session = (SealedReader<tokio::net::tcp::OwnedReadHalf>, SealedWriter<tokio::net::tcp::OwnedWriteHalf>, ServerHello);
+
+    /// Dials as the app does, and comes in `way`.
+    async fn dial(desk: &Desk, id: &str, channel: &str, way: Way) -> Session {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut c = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        let (_, pending) = Gate::default().admit(peer.ip()).unwrap();
+        tokio::spawn(handle_client(
+            stream,
+            peer,
+            way,
+            ServerAuth::new(Some(TOKEN.into())),
+            desk.door.clone(),
+            desk.cancel.clone(),
+            desk.input.clone(),
+            pending,
+        ));
+        c.write_all(b"LMSC\x03").await.unwrap();
+        c.read_exact(&mut [0u8; 5]).await.unwrap();
+        let challenge: AuthChallenge =
+            serde_json::from_slice(&read_frame(&mut c).await.unwrap().payload).unwrap();
+        let cn = "ab".repeat(challenge.nonce.len() / 2);
+        let hello = serde_json::to_string(&serde_json::json!({
+            "device_id": id, "device_name": "Tab", "channel": channel, "session_id": "s1",
+            "width": 1280, "height": 800, "auth": { "nonce": cn, "mac": MAC_PLACEHOLDER },
+        }))
+        .unwrap();
+        let mac = client_mac(TOKEN, &challenge.nonce, &cn, channel, &hello_digest(hello.as_bytes()));
+        let hello = hello.replace(MAC_PLACEHOLDER, &mac);
+        write_frame(&mut c, FrameType::ClientHello, 0, hello.as_bytes()).await.unwrap();
+        c.flush().await.unwrap();
+        assert_eq!(read_frame(&mut c).await.unwrap().frame_type, FrameType::AuthProof);
+        let keys = crate::crypt::derive(TOKEN, &challenge.nonce, &cn, channel, hello.as_bytes());
+        let (r, w) = c.into_split();
+        let (mut r, w) = (SealedReader::new(r, &keys.server), SealedWriter::new(w, &keys.client));
+        let answer = serde_json::from_slice(&r.read_frame().await.unwrap().payload).unwrap();
+        (r, w, answer)
+    }
+
+    #[tokio::test]
+    async fn a_refused_device_leaves_the_session_on() {
+        for (answer, why) in [
+            (Answer::CannotAsk, Why::CannotAsk),
+            (Answer::Locked, Why::Unlock),
+            (Answer::Deny, Why::No),
+        ] {
+            let d = desk(answer).await;
+            let (_, _, hello) = dial(&d, "stranger", "video", Way::Wifi).await;
+            assert!(!hello.ok);
+            assert_eq!(hello.error.as_deref(), Some(why.text()));
+            assert!(!d.stop.load(Ordering::Relaxed), "{answer:?} stopped the session on");
+        }
+    }
+
+    /// The other side of the test above: one let in does take its place.
+    #[tokio::test]
+    async fn an_allowed_device_takes_its_place_on_the_next_try() {
+        let d = desk(Answer::Allow).await;
+        let (_, _, hello) = dial(&d, "new", "video", Way::Wifi).await;
+        assert_eq!(hello.error.as_deref(), Some(Why::Allow.text()));
+        assert!(!d.stop.load(Ordering::Relaxed));
+        let (_, _, hello) = dial(&d, "new", "video", Way::Wifi).await;
+        assert_ne!(hello.error.as_deref(), Some(Why::Allow.text()));
+        assert!(d.stop.load(Ordering::Relaxed), "let in, it takes the place of the one before");
+    }
+
+    /// The number of the session and the token are not enough for its touch and keys.
+    #[tokio::test]
+    async fn only_the_device_of_the_session_sends_input() {
+        let mut d = desk(Answer::CannotAsk).await;
+        for (id, way) in [("other", Way::Wifi), ("tab", Way::Cable), ("tab", Way::Tailscale)] {
+            let (_, _, hello) = dial(&d, id, "input", way).await;
+            assert!(!hello.ok, "{id} {way:?}");
+        }
+        let (_r, mut w, hello) = dial(&d, "tab", "input", Way::Wifi).await;
+        assert!(hello.ok, "{:?}", hello.error);
+        w.write_frame(FrameType::KeyEvent, 0, b"k").await.unwrap();
+        w.flush().await.unwrap();
+        assert_eq!(d.got.recv().await.unwrap().payload, b"k");
     }
 }

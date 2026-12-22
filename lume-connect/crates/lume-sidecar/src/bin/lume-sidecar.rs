@@ -4,7 +4,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use lume_desktop::{default_runtime_dir, send_local_request};
 use lume_protocol::{LocalRequest, SidecarCodec, SidecarMode};
 use lume_sidecar::DEFAULT_SIDECAR_PORT;
+use lume_sidecar::door::{self, Door};
 use lume_sidecar::mirror::{MirrorConfig, run_android_mirror};
+use lume_sidecar::nets;
 use lume_sidecar::server::{ServerAuth, run_server};
 use lume_sidecar::usb::{
     HOSTS_TOPIC, announced_ips, discover_host_ips, hosts_payload, remove_adb_reverse,
@@ -20,9 +22,10 @@ use uuid::Uuid;
     about = "Native low-latency Sidecar display host for LumeOS (Hyprland + VA-API + multitouch/stylus)"
 )]
 struct Cli {
-    /// TCP bind address for the binary streaming server.
-    #[arg(long, env = "LUME_SIDECAR_BIND", default_value = "0.0.0.0:4785")]
-    bind: String,
+    /// Only this address, for test benches. Without it: the cable, the home network and Tailscale,
+    /// each on its own interface.
+    #[arg(long, env = "LUME_SIDECAR_BIND")]
+    bind: Option<String>,
 
     /// Shared secret token (defaults to ~/.config/lume-connect/token).
     #[arg(long, env = "LUME_TOKEN")]
@@ -115,6 +118,17 @@ enum Cmd {
         #[arg(long)]
         new_display: Option<String>,
     },
+    /// The devices let in over the home network or Tailscale, as JSON.
+    Known,
+    /// Forget a device: the next time it is asked about. The session it may have goes on.
+    Forget {
+        device: String,
+        /// Only at this address.
+        #[arg(long)]
+        addr: Option<std::net::IpAddr>,
+    },
+    /// Ask about new devices for the next two minutes, also after a «Not now». Lets nobody in.
+    AllowNew,
     /// Check host readiness (Hyprland, /dev/uinput, GStreamer VA-API, ADB USB).
     Doctor,
 }
@@ -148,6 +162,14 @@ async fn main() {
 
     if matches!(cli.cmd, Some(Cmd::Doctor)) {
         run_doctor().await;
+        return;
+    }
+
+    if let Some(done) = manage_devices(&cli) {
+        if let Err(e) = done {
+            eprintln!("lume-sidecar: {e}");
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -186,22 +208,31 @@ async fn main() {
         return;
     }
 
-    let listener = match TcpListener::bind(&cli.bind).await {
+    let listening = match &cli.bind {
+        Some(bind) => TcpListener::bind(bind).await.and_then(|l| {
+            let addr = l.local_addr()?;
+            Ok((nets::listen_fixed(l), addr.port(), Announced::Fixed(addr.ip())))
+        }),
+        None => nets::listen(DEFAULT_SIDECAR_PORT)
+            .map(|(incoming, there)| (incoming, DEFAULT_SIDECAR_PORT, Announced::Interfaces(there))),
+    };
+    let (incoming, port, announced) = match listening {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("failed to bind Sidecar TCP listener on {}: {e}", cli.bind);
+            let on = cli.bind.as_deref().unwrap_or("the loopback");
+            eprintln!("failed to bind Sidecar TCP listener on {on}: {e}");
             std::process::exit(1);
         }
     };
-    let port = listener
-        .local_addr()
-        .map(|a| a.port())
-        .unwrap_or(DEFAULT_SIDECAR_PORT);
+    info!(port, "lume-sidecar server listening");
+    // The consent card of the bar is not there yet: until then nobody new comes in.
+    let door = Door::that_cannot_ask();
     // No session yet: whatever a previous run left pauses no device.
     lume_sidecar::presence::reset(port);
 
     let usb_serials = if cli.usb {
         let initial = setup_adb_reverse(port).await;
+        let door = door.clone();
         // Periodically refresh `adb reverse` so replugging USB-C restores wired Sidecar automatically.
         tokio::spawn(async move {
             let mut known: std::collections::HashSet<String> = initial.into_iter().collect();
@@ -212,6 +243,7 @@ async fn main() {
                         .await
                         .into_iter()
                         .collect();
+                door.cables(&current.iter().cloned().collect());
                 if current != known {
                     let refreshed = setup_adb_reverse(port).await;
                     known = refreshed.into_iter().collect();
@@ -283,14 +315,15 @@ async fn main() {
         });
     }
 
-    if let Ok(addr) = listener.local_addr() {
-        let sock = cli
-            .socket
-            .clone()
-            .unwrap_or_else(|| default_runtime_dir().join("lume-connect.sock"));
-        let fixed = cli.announce.as_deref().and_then(parse_announce);
-        tokio::spawn(announce_hosts(sock, addr.ip(), port, fixed));
-    }
+    let sock = cli
+        .socket
+        .clone()
+        .unwrap_or_else(|| default_runtime_dir().join("lume-connect.sock"));
+    let announced = match cli.announce.as_deref().and_then(parse_announce) {
+        Some((ips, port)) => Announced::Told(ips, port),
+        None => announced,
+    };
+    tokio::spawn(announce_hosts(sock, announced, port));
 
     // systemd stops it with SIGTERM: the reverse and the sessions file are
     // cleaned up then too (Universal Control resumes at once).
@@ -302,15 +335,15 @@ async fn main() {
             Err(_) => std::future::pending::<()>().await,
         }
     };
-    let server_res = tokio::select! {
-        r = run_server(listener, auth) => r,
+    let stopped_listening = tokio::select! {
+        () = run_server(incoming, auth, door) => true,
         _ = tokio::signal::ctrl_c() => {
             info!("received Ctrl-C, shutting down lume-sidecar");
-            Ok(())
+            false
         }
         _ = terminate => {
             info!("received SIGTERM, shutting down lume-sidecar");
-            Ok(())
+            false
         }
     };
 
@@ -319,10 +352,37 @@ async fn main() {
     }
     lume_sidecar::presence::reset(port);
 
-    if let Err(e) = server_res {
-        eprintln!("lume-sidecar exited with error: {e}");
+    if stopped_listening {
+        eprintln!("lume-sidecar stopped listening");
         std::process::exit(1);
     }
+}
+
+/// `known`, `forget` and `allow-new`; `None` for every other command.
+fn manage_devices(cli: &Cli) -> Option<std::io::Result<()>> {
+    let nowhere = || std::io::Error::other("no HOME or XDG_RUNTIME_DIR");
+    Some(match cli.cmd.as_ref()? {
+        Cmd::Known => door::known_path().ok_or_else(nowhere).and_then(|p| {
+            println!("{}", serde_json::to_string_pretty(&door::known_in(&p))?);
+            Ok(())
+        }),
+        Cmd::Forget { device, addr } => door::known_path()
+            .ok_or_else(nowhere)
+            .and_then(|p| door::forget(&p, device, *addr))
+            .map(|n| println!("{n}")),
+        Cmd::AllowNew => door::allow_new_path().ok_or_else(nowhere).and_then(|p| door::allow_new(&p)),
+        _ => return None,
+    })
+}
+
+/// Where the devices are told to dial.
+enum Announced {
+    /// `--announce`.
+    Told(Vec<String>, u16),
+    /// `--bind`.
+    Fixed(std::net::IpAddr),
+    /// The interfaces listened on now.
+    Interfaces(tokio::sync::watch::Receiver<Vec<nets::Interface>>),
 }
 
 /// Tells the paired devices, through lumed and the Lume Connect bus, where this Sidecar listens:
@@ -348,17 +408,17 @@ fn parse_announce(s: &str) -> Option<(Vec<String>, u16)> {
 
 async fn announce_hosts(
     sock: PathBuf,
-    bind: std::net::IpAddr,
+    announced: Announced,
     port: u16,
-    fixed: Option<(Vec<String>, u16)>,
 ) {
     const CHECK: std::time::Duration = std::time::Duration::from_secs(5);
     const AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
     let mut last: Option<(Vec<String>, std::time::Instant)> = None;
     loop {
-        let (ips, port) = match &fixed {
-            Some((ips, port)) => (ips.clone(), *port),
-            None => (announced_ips(bind, &discover_host_ips(false).await), port),
+        let (ips, port) = match &announced {
+            Announced::Told(ips, port) => (ips.clone(), *port),
+            Announced::Fixed(bind) => (announced_ips(*bind, &discover_host_ips(false).await), port),
+            Announced::Interfaces(there) => (nets::addresses(&there.borrow()), port),
         };
         let due = match &last {
             None => true,

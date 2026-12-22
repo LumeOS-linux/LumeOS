@@ -38,6 +38,38 @@ screen instead of making one (`src/lumecomp.rs`):
 
 The protocol is described in the lume-comp report of `feat/tela-virtual` (`sidecar_*` requests).
 
+## Who comes in
+
+Knowing the pairing token is not enough: the relay has it too. After the token is proved the
+desktop's user is asked once for each device, address and way in (`src/door.rs`), and nothing changes
+for a device that was not let in: not the choice of cable or Wi-Fi, not the session that is on.
+
+- **Home network and Tailscale:** remembered for 30 days without use in
+  `~/.config/lume-connect/sidecar-known.json` (0600, no secret). A file missing or broken: nobody is
+  known, and the user is asked again.
+- **Cable:** holds while the cable is in (two minutes out do not count), and is never written. The
+  cable does not prove which program of the phone dialled.
+- **The device does not wait for the answer.** It is refused with what to do next, and comes in on
+  the next try, up to two minutes after the «Allow».
+- **After a no, or no answer,** nobody is asked about for 1, 5, 30, then 120 minutes. Who is known
+  still comes in.
+- **The input channel** is taken only from the device of the session, at the same address and way.
+
+The question itself belongs to the bar and the compositor (the `lume-consent` card). **Until that is
+there, a device nobody let in before is refused** with "This computer can't ask yet: update LumeOS.",
+on the device and on the desktop.
+
+```bash
+lume-sidecar known                 # who was let in, as JSON
+lume-sidecar forget <id> [--addr]  # asked about again next time; the session on goes on
+lume-sidecar allow-new             # ask about new devices for 2 minutes, also after a no
+```
+
+**Where it listens** (`src/nets.rs`): the loopback for the cable, the interfaces of the home network
+(a default route and a private address) and `tailscale0`, each socket tied to its interface. A
+virtual machine or a container cannot reach it, not even at the desktop's home address.
+`LUME_SIDECAR_BIND` replaces all of it with one address, for test benches.
+
 ## Quick Start
 
 ### 1. Check host readiness
