@@ -10574,8 +10574,8 @@ pub(crate) mod tests {
         let epoch = shared.lock().await.turn_gen;
         in_task(epoch, dispatch_ops(&shared, &key())).await.unwrap();
         later(&mut *shared.lock().await, Duration::from_secs(2));
-        let (told, heard) = broadcast::channel(4);
-        told.send(DiveStreamEvent::State(showing(&["1", "2"], Some("2")))).unwrap();
+        let (told, heard) = lume_wm::dive_feed::dive_feed();
+        told.tell(DiveStreamEvent::State(showing(&["1", "2"], Some("2"))));
         let ended = tokio::select! {
             () = listen(&shared, heard) => panic!("it still listens"),
             ended = finished(&mut events) => ended,
