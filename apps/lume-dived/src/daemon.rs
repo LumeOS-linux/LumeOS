@@ -8161,6 +8161,48 @@ pub(crate) mod tests {
         let _ = (other.kill(), other.wait());
     }
 
+    #[tokio::test]
+    async fn a_text_after_a_shortcut_waits_for_the_dialog_that_it_opens() {
+        // a dialog of a portal is of another program
+        let mut portal = start(Path::new("/usr/bin/cat"), &[]);
+        let dialog = |pid: Option<u32>| {
+            let mut now = alone("1", "firefox", PLACE);
+            now.windows[0].focused = false;
+            let own = window("3", "firefox", PLACE, true);
+            now.windows.push(WmWindow { pid: pid.unwrap_or(own.pid), ..own });
+            now.focused_window = Some("3".into());
+            now
+        };
+        for (name, last, comes, to) in [
+            ("open", "o", Some(dialog(None)), vec!["1", "3", "3"]),
+            ("save-quietly", "s", None, vec!["1", "1", "1"]),
+            ("portal", "o", Some(dialog(Some(portal.id()))), vec!["1"]),
+            // it has a field for the text at once
+            ("address", "l", None, vec!["1", "1", "1"]),
+        ] {
+            describes_nothing(to.last().unwrap());
+            let (sock, seen) = fake_comp_showing(&format!("dialog-{name}"), "ok", vec![Some(alone("1", "firefox", PLACE))]);
+            let shared = acting(&sock);
+            let steps = vec![json!({ "type": "key_combo", "keys": ["ctrl", last] }), json!({ "type": "type_text", "text": "nome", "submit": true })];
+            let request = ClientRequest::McpSteps { steps, reason: None, coord_space: None };
+            let began = Instant::now();
+            let opens = async {
+                until_sent(&seen, 1).await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                if let Some(comes) = comes.clone() {
+                    after_inputs(&sock, 1, comes);
+                }
+            };
+            let (reply, ()) = tokio::join!(dispatch_request(request, &shared), opens);
+            assert_eq!((reply.ok, targets(&seen)), (to.len() == 3, to.iter().map(|to| json!(to)).collect()), "{name}: {reply:?}");
+            // for one of another program the model looks again, and the request goes on
+            assert!(reply.ok || reply.error.as_deref() == Some(FRONT_CHANGED), "{name}: {reply:?}");
+            assert!(name != "address" || began.elapsed() < Duration::from_millis(1000), "{name}: {:?}", began.elapsed());
+        }
+        crate::actions::tests::describe_screen(None);
+        let _ = (portal.kill(), portal.wait());
+    }
+
     /// The app that has no tree is the one of the window `to`, once so many batches went out.
     fn describes_once(seen: Arc<std::sync::Mutex<Vec<Value>>>, batches: usize, to: String) {
         if inputs(&seen) >= batches {

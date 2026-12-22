@@ -394,11 +394,13 @@ struct Kept {
     opens: bool,
     /// It was a click, on this element if one is known.
     click: Option<Option<Element>>,
+    /// It was a shortcut that opens a window as a rule, which may take until then to come.
+    comes_by: Option<Instant>,
 }
 
 impl Kept {
     fn at(window: &Pinned, opens: bool) -> Self {
-        Self { window: Pinned::anywhere(&window.id), opens, click: None }
+        Self { window: Pinned::anywhere(&window.id), opens, click: None, comes_by: None }
     }
 }
 
@@ -1447,6 +1449,24 @@ async fn follow(shared: &Arc<Mutex<SharedState>>, kept: &Kept, opens: bool, know
     }
 }
 
+/// How long a dialog may take to open.
+const DIALOG_WITHIN: Duration = Duration::from_secs(1);
+
+/// Whether these are the keys of a dialog or a new window in most programs: open, save, print, new. What comes next is
+/// for it, and would go to the document while it is not there yet.
+fn asks_for_a_window(keys: &[String]) -> bool {
+    let is = |key: &String, any: &[&str]| any.contains(&key.trim().to_lowercase().as_str());
+    keys.last().is_some_and(|key| is(key, &["o", "s", "p", "n"])) && keys.iter().any(|key| is(key, &["ctrl", "control"]))
+}
+
+/// Waits for the window that a shortcut asked for. Without one the next step stays where it was.
+async fn let_it_come(shared: &Arc<Mutex<SharedState>>, kept: Option<&Kept>) {
+    let Some((kept, by)) = kept.and_then(|kept| Some((kept, kept.comes_by?))) else { return };
+    while Instant::now() < by && focused_window(&fresh_wm(shared).await).is_some_and(|front| front.id == kept.window.id) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Whether a key may open a window: a shortcut, or one that presses what has the keyboard. Moving about does not.
 fn may_open_a_window(keys: &[String]) -> bool {
     let key = |key: &String| key.trim().to_lowercase();
@@ -1724,6 +1744,9 @@ async fn run_step(
 ) -> Result<String, String> {
     // The window of the click or the text before, for the keys that come right after it.
     let before = hand.kept.take();
+    if names_no_place(step) {
+        let_it_come(shared, before.as_ref()).await;
+    }
     let name_of = |aimed: &Aimed, at: &Target| {
         aimed.element.as_ref().map_or_else(|| at.label(), |e| e.name.clone())
     };
@@ -1866,7 +1889,8 @@ async fn run_step(
             let window = Pinned::anywhere(&window.id);
             hand.known = windows_now(shared).await;
             send(shared, &[DiveInputOp::KeyCombo { keys: keys.clone() }], &window).await.map_err(left)?;
-            hand.kept = Some(Kept::at(&window, may_open_a_window(keys)));
+            let comes_by = asks_for_a_window(keys).then(|| Instant::now() + DIALOG_WITHIN);
+            hand.kept = Some(Kept { comes_by, ..Kept::at(&window, may_open_a_window(keys)) });
             Ok(format!("pressed {}", keys.join("+")))
         }
     }
