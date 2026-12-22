@@ -11,19 +11,23 @@ use tracing::{debug, info, warn};
 /// (`._adb-tls-connect._tcp` / `ip:port`) NEVER overwrites the wired USB `adb reverse`
 /// tunnel with a high-jitter Wi-Fi TLS tunnel!
 pub async fn adb_connected_serials() -> Vec<String> {
-    let Ok(out) = Command::new("adb")
-        .args(["devices", "-l"])
-        .stdin(Stdio::null())
-        .output()
-        .await
-    else {
-        return Vec::new();
-    };
+    adb_serials().await.unwrap_or_default()
+}
+
+/// An `adb` whose server hangs answers nobody.
+const ADB_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// [`adb_connected_serials`], `None` when `adb` did not say.
+pub async fn adb_serials() -> Option<Vec<String>> {
+    let mut adb = Command::new("adb");
+    adb.args(["devices", "-l"]).stdin(Stdio::null()).kill_on_drop(true);
+    let out = tokio::time::timeout(ADB_LIMIT, adb.output()).await.ok()?.ok()?;
     if !out.status.success() {
-        return Vec::new();
+        return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    text.lines()
+    let serials = text
+        .lines()
         .skip(1)
         .filter_map(|line| {
             let mut cols = line.split_whitespace();
@@ -43,7 +47,8 @@ pub async fn adb_connected_serials() -> Vec<String> {
                 None
             }
         })
-        .collect()
+        .collect();
+    Some(serials)
 }
 
 /// Sets up `adb reverse tcp:<port> tcp:<port>` on all USB-connected Android devices

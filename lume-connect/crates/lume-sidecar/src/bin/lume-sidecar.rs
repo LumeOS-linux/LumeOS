@@ -4,6 +4,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use lume_desktop::{default_runtime_dir, send_local_request};
 use lume_protocol::{LocalRequest, SidecarCodec, SidecarMode};
 use lume_sidecar::DEFAULT_SIDECAR_PORT;
+use lume_sidecar::control;
 use lume_sidecar::door::{self, Door};
 use lume_sidecar::mirror::{MirrorConfig, run_android_mirror};
 use lume_sidecar::nets;
@@ -118,9 +119,9 @@ enum Cmd {
         #[arg(long)]
         new_display: Option<String>,
     },
-    /// The devices let in over the home network or Tailscale, as JSON.
-    Known,
-    /// Forget a device: the next time it is asked about. The session it may have goes on.
+    /// The devices let in, and the networks listened on or left out, as JSON.
+    Status,
+    /// Forget a device: its session ends now, and the next time it is asked about.
     Forget {
         device: String,
         /// Only at this address.
@@ -165,8 +166,8 @@ async fn main() {
         return;
     }
 
-    if let Some(done) = manage_devices(&cli) {
-        if let Err(e) = done {
+    if let Some(request) = control_request(&cli) {
+        if let Err(e) = tell_service(request).await {
             eprintln!("lume-sidecar: {e}");
             std::process::exit(1);
         }
@@ -225,8 +226,29 @@ async fn main() {
         }
     };
     info!(port, "lume-sidecar server listening");
+    let runtime = match control::dir().and_then(|d| Ok((control::lock(&d)?, d))) {
+        Ok((Some(lock), d)) => (lock, d),
+        Ok((None, _)) => {
+            eprintln!("another lume-sidecar is running");
+            std::process::exit(1);
+        }
+        // Without them a device could not be forgotten for sure.
+        Err(e) => {
+            eprintln!("the lock of lume-sidecar cannot be had: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (_lock, runtime) = runtime;
     // The consent card of the bar is not there yet: until then nobody new comes in.
     let door = Door::that_cannot_ask();
+    let there = match &announced {
+        Announced::Interfaces(there) => Some(there.clone()),
+        _ => None,
+    };
+    if let Err(e) = control::serve(&runtime, door.clone(), there) {
+        eprintln!("the control socket of lume-sidecar cannot be made: {e}");
+        std::process::exit(1);
+    }
     // No session yet: whatever a previous run left pauses no device.
     lume_sidecar::presence::reset(port);
 
@@ -239,11 +261,7 @@ async fn main() {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                 let current: std::collections::HashSet<String> =
-                    lume_sidecar::usb::adb_connected_serials()
-                        .await
-                        .into_iter()
-                        .collect();
-                door.cables(&current.iter().cloned().collect());
+                    door.cables(true).await.unwrap_or_default().into_iter().collect();
                 if current != known {
                     let refreshed = setup_adb_reverse(port).await;
                     known = refreshed.into_iter().collect();
@@ -358,21 +376,30 @@ async fn main() {
     }
 }
 
-/// `known`, `forget` and `allow-new`; `None` for every other command.
-fn manage_devices(cli: &Cli) -> Option<std::io::Result<()>> {
-    let nowhere = || std::io::Error::other("no HOME or XDG_RUNTIME_DIR");
-    Some(match cli.cmd.as_ref()? {
-        Cmd::Known => door::known_path().ok_or_else(nowhere).and_then(|p| {
-            println!("{}", serde_json::to_string_pretty(&door::known_in(&p))?);
+/// What a command asks of the running service; `None` for those that do not.
+fn control_request(cli: &Cli) -> Option<control::Request> {
+    match cli.cmd.as_ref()? {
+        Cmd::Status => Some(control::Request::Status),
+        Cmd::Forget { device, addr } => {
+            Some(control::Request::Forget { device_id: device.clone(), addr: *addr })
+        }
+        Cmd::AllowNew => Some(control::Request::AllowNew),
+        _ => None,
+    }
+}
+
+async fn tell_service(request: control::Request) -> Result<(), String> {
+    let known = door::known_path().ok_or("no HOME")?;
+    let dir = control::dir().map_err(|e| e.to_string())?;
+    let forgets = matches!(request, control::Request::Forget { .. });
+    match control::ask(&dir, &known, request).await {
+        Ok(reply) => {
+            println!("{reply}");
             Ok(())
-        }),
-        Cmd::Forget { device, addr } => door::known_path()
-            .ok_or_else(nowhere)
-            .and_then(|p| door::forget(&p, device, *addr))
-            .map(|n| println!("{n}")),
-        Cmd::AllowNew => door::allow_new_path().ok_or_else(nowhere).and_then(|p| door::allow_new(&p)),
-        _ => return None,
-    })
+        }
+        Err(e) if forgets => Err(format!("NOT finished, the device may still be in: {e}")),
+        Err(e) => Err(e),
+    }
 }
 
 /// Where the devices are told to dial.
@@ -382,7 +409,7 @@ enum Announced {
     /// `--bind`.
     Fixed(std::net::IpAddr),
     /// The interfaces listened on now.
-    Interfaces(tokio::sync::watch::Receiver<Vec<nets::Interface>>),
+    Interfaces(tokio::sync::watch::Receiver<nets::Nets>),
 }
 
 /// Tells the paired devices, through lumed and the Lume Connect bus, where this Sidecar listens:
@@ -418,7 +445,7 @@ async fn announce_hosts(
         let (ips, port) = match &announced {
             Announced::Told(ips, port) => (ips.clone(), *port),
             Announced::Fixed(bind) => (announced_ips(*bind, &discover_host_ips(false).await), port),
-            Announced::Interfaces(there) => (nets::addresses(&there.borrow()), port),
+            Announced::Interfaces(there) => (nets::addresses(&there.borrow().heard), port),
         };
         let due = match &last {
             None => true,

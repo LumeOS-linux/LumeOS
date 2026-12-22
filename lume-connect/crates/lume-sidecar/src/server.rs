@@ -24,7 +24,7 @@ use tracing::{debug, info, warn};
 use crate::capture::{CapturedFrame, OutputCapturer};
 use crate::crypt::{SealedReader, SealedWriter, SessionKeys};
 use crate::dmabuf;
-use crate::door::{Caller, Door, Why};
+use crate::door::{Caller, Connection, Door, Why};
 use crate::encoder::{
     EncodedUnit, IDLE_IDR_MIN_QUIET, IdrGate, NO_GPU_ENCODER, SharedFrame, SoftwareEncoderPref,
     VideoEncoder, idle_idr_wait, pull_unit_from_sink,
@@ -128,6 +128,7 @@ async fn send_json<W: AsyncWrite + Unpin, T: serde::Serialize>(
 /// The app gives up on a dial in 3 s; over Tailscale the handshake is well under one.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const PREAMBLE_FAILED: &str = "preamble failed";
+const FORGOTTEN: &str = "the device was forgotten";
 
 /// Protocol 3 up to an authenticated `ClientHello` (see [`crate::auth`]): the server's preamble
 /// and challenge, the client's proof, and the server's own proof; then the keys of the sealed
@@ -436,7 +437,6 @@ async fn handle_client(
     // Nothing else happens before both sides proved they know the token, and all that follows is
     // sealed (protocol 3).
     let (hello, keys) = handshake(&mut reader, &mut writer, &auth).await?;
-    drop(pending);
     let mut reader = SealedReader::new(reader, &keys.client);
     let mut writer = SealedWriter::new(writer, &keys.server);
 
@@ -445,6 +445,9 @@ async fn handle_client(
         addr: peer.ip().to_canonical(),
         way,
     };
+
+    // From here on, forgetting the device ends this connection.
+    let on = door.connected(&caller);
 
     // Secondary dedicated Input + Control channel attaching to the live video session, only for
     // the device the session let in, from the same address and the same way.
@@ -476,6 +479,7 @@ async fn handle_client(
             }
             return Err("input channel rejected: not of the session that is on".into());
         };
+        drop(pending);
 
         let ok_reply = ServerHello {
             ok: true,
@@ -501,12 +505,15 @@ async fn handle_client(
 
         info!(%peer, session_id = %req_sid, "dedicated Input/Control channel attached");
         loop {
-            let frame = match reader.read_frame().await {
-                Ok(f) => f,
-                Err(e) => {
-                    debug!(%peer, error = %e, "input channel closed");
-                    break;
-                }
+            let frame = tokio::select! {
+                () = on.ended() => break,
+                frame = reader.read_frame() => match frame {
+                    Ok(f) => f,
+                    Err(e) => {
+                        debug!(%peer, error = %e, "input channel closed");
+                        break;
+                    }
+                },
             };
             if frame.frame_type == FrameType::Ping {
                 // Answer Ping directly on the dedicated Input/Control socket (zero impact on video!).
@@ -528,12 +535,12 @@ async fn handle_client(
     }
 
     // Nothing on this desktop changes for a device its user did not let in: not the choice below,
-    // and not the session that is on.
-    let serials = match way {
-        Way::Cable => crate::usb::adb_connected_serials().await.into_iter().collect(),
-        Way::Wifi | Way::Tailscale => Default::default(),
+    // and not the session that is on. Until then it takes one of the places of its address.
+    let entered = tokio::select! {
+        () = on.ended() => return Err(FORGOTTEN.into()),
+        entered = door.enter(caller.clone(), &hello.device_name) => entered,
     };
-    if let Err(why) = door.enter(caller.clone(), &hello.device_name, serials).await {
+    if let Err(why) = entered {
         warn!(%peer, ?way, ?why, "Sidecar device not let in");
         if why == Why::CannotAsk && door.tells_the_desktop() {
             tell_pc(crate::door::notice_title(), why.text());
@@ -544,13 +551,14 @@ async fn handle_client(
         }
         return Err("not let in by the user".into());
     }
+    drop(pending);
 
     // How this device may come (cable, Wi-Fi, automatic): the last choice made, here or on it.
     // Checked before the session that is on is touched: a connection the wrong way is refused
     // and leaves it alone.
     let transport = settle_transport(&hello);
     let came = crate::transport::transport_of_peer(peer.ip());
-    let (session_stop, stop_notify) = match take_over(transport, came, &active_cancel).await {
+    let (session_stop, stop_notify) = match take_over(transport, came, &on, &active_cancel).await {
         Ok(session) => session,
         Err(why) => {
             warn!(%peer, device = %hello.device_name, "{why}");
@@ -653,6 +661,9 @@ async fn handle_client(
             return Err(err);
         }
     };
+    if on.stop.load(Ordering::Relaxed) {
+        return Err(FORGOTTEN.into());
+    }
     // Universal Control leaves this device alone until the session ends.
     let _universal_paused = crate::presence::Mark::new(&hello.device_id, &hello.device_name, hello.mode, &peer);
 
@@ -1645,13 +1656,17 @@ fn remember_size(width: u32, height: u32, scale: f32) {
 async fn take_over(
     transport: Option<crate::transport::TransportChoice>,
     came: crate::transport::Transport,
+    on: &Connection,
     active_cancel: &ActiveCancelSlot,
 ) -> Result<(Arc<AtomicBool>, Arc<Notify>), &'static str> {
     if let Some(why) = transport.and_then(|c| crate::transport::refusal(c.transport, came)) {
         return Err(why);
     }
-    let session_stop = Arc::new(AtomicBool::new(false));
-    let stop_notify = Arc::new(Notify::new());
+    if on.stop.load(Ordering::Relaxed) {
+        return Err(FORGOTTEN);
+    }
+    // The session ends as its connection does.
+    let (session_stop, stop_notify) = (on.stop.clone(), on.notify.clone());
     let mut guard = active_cancel.lock().await;
     if let Some((prev_stop, prev_notify)) = guard.replace((session_stop.clone(), stop_notify.clone())) {
         let was_stopped = prev_stop.swap(true, Ordering::Relaxed);
@@ -2277,21 +2292,27 @@ mod tests {
         let slot: ActiveCancelSlot = Arc::new(Mutex::new(Some((on_stop.clone(), on_notify.clone()))));
         let cable = Some(TransportChoice { transport: Transport::Usb, changed_at_ms: 5 });
 
-        let refused = take_over(cable, Transport::Wifi, &slot).await;
+        let door = Door::that_cannot_ask();
+        let on = || {
+            let (addr, way) = ("192.168.0.20".parse().unwrap(), Way::Wifi);
+            door.connected(&Caller { device_id: "tab".into(), addr, way })
+        };
+
+        let refused = take_over(cable, Transport::Wifi, &on(), &slot).await;
         assert!(refused.is_err(), "refused over Wi-Fi");
         assert!(!on_stop.load(Ordering::Relaxed), "the session on was not stopped");
         let kept = slot.lock().await.as_ref().map(|(stop, _)| Arc::ptr_eq(stop, &on_stop));
         assert_eq!(kept, Some(true), "still the one to stop next");
 
-        let (taken, _) = take_over(cable, Transport::Usb, &slot).await.expect("by the cable");
+        let (taken, _) = take_over(cable, Transport::Usb, &on(), &slot).await.expect("by the cable");
         assert!(on_stop.load(Ordering::Relaxed), "the one before is stopped");
         let now = slot.lock().await.as_ref().map(|(stop, _)| Arc::ptr_eq(stop, &taken));
         assert_eq!(now, Some(true), "the new one is the one to stop next");
 
         // No choice (an app of before) or automatic: any way takes the place.
-        assert!(take_over(None, Transport::Wifi, &slot).await.is_ok());
+        assert!(take_over(None, Transport::Wifi, &on(), &slot).await.is_ok());
         let auto = Some(TransportChoice { transport: Transport::Auto, changed_at_ms: 9 });
-        assert!(take_over(auto, Transport::Wifi, &slot).await.is_ok());
+        assert!(take_over(auto, Transport::Wifi, &on(), &slot).await.is_ok());
     }
 }
 
@@ -2325,7 +2346,7 @@ mod entering {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, got) = mpsc::channel(8);
         Desk {
-            door: Door::new(None, None, ask),
+            door: Door::new(None, ask),
             cancel: Arc::new(Mutex::new(Some((stop.clone(), Arc::new(Notify::new()))))),
             input: Arc::new(RwLock::new(Some(("s1".into(), caller("tab", Way::Wifi), tx)))),
             stop,
@@ -2337,10 +2358,14 @@ mod entering {
 
     /// Dials as the app does, and comes in `way`.
     async fn dial(desk: &Desk, id: &str, channel: &str, way: Way) -> Session {
+        dial_through(&Gate::default(), desk, id, channel, way).await
+    }
+
+    async fn dial_through(gate: &Gate, desk: &Desk, id: &str, channel: &str, way: Way) -> Session {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut c = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (stream, peer) = listener.accept().await.unwrap();
-        let (_, pending) = Gate::default().admit(peer.ip()).unwrap();
+        let (_, pending) = gate.admit(peer.ip()).unwrap();
         tokio::spawn(handle_client(
             stream,
             peer,
@@ -2398,6 +2423,44 @@ mod entering {
         let (_, _, hello) = dial(&d, "new", "video", Way::Wifi).await;
         assert_ne!(hello.error.as_deref(), Some(Why::Allow.text()));
         assert!(d.stop.load(Ordering::Relaxed), "let in, it takes the place of the one before");
+    }
+
+    /// Forgotten, it neither sends touch and keys nor gets in with what it had.
+    #[tokio::test]
+    async fn a_forgotten_device_is_cut_off() {
+        let d = desk(Answer::Allow).await;
+        let (mut r, _w, hello) = dial(&d, "tab", "input", Way::Wifi).await;
+        assert!(hello.ok, "{:?}", hello.error);
+        d.door.forget("tab", None).await.unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(2), r.read_frame()).await;
+        assert!(end.expect("the channel stays open").is_err());
+
+        // Forgotten between the door and the session: it does not become one.
+        let who = caller("tab", Way::Wifi);
+        let on = d.door.connected(&who);
+        on.stop.store(true, Ordering::Relaxed);
+        let taken = take_over(None, crate::transport::Transport::Wifi, &on, &d.cancel).await;
+        assert_eq!(taken.err(), Some(FORGOTTEN));
+        assert!(!d.stop.load(Ordering::Relaxed));
+    }
+
+    /// Who is not let in yet keeps one of the places of its address.
+    #[tokio::test]
+    async fn waiting_at_the_door_takes_a_place() {
+        let gate = Gate::default();
+        let ask: Asker = Arc::new(|_| Box::pin(std::future::pending()));
+        let d = Desk { door: Door::new(None, ask), ..desk(Answer::Allow).await };
+        // All the places but one.
+        let ip = "127.0.0.1".parse().unwrap();
+        let _others: Vec<_> = (1..PENDING_LOCAL).map(|_| gate.admit(ip).unwrap()).collect();
+        let waiting = dial_through(&gate, &d, "new", "video", Way::Wifi);
+        tokio::pin!(waiting);
+        // It waits for the user a while; meanwhile there is no place for one more.
+        assert!(tokio::time::timeout(Duration::from_millis(400), &mut waiting).await.is_err());
+        assert!(gate.admit(ip).is_none());
+        waiting.await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(gate.admit(ip).is_some());
     }
 
     /// The number of the session and the token are not enough for its touch and keys.

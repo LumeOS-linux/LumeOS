@@ -13,18 +13,22 @@
 //! - The connection does not wait for the user: it is refused with what to do, and the next one,
 //!   within [`PERMIT`], comes in.
 //! - One question at a time. After a no, or no answer, nobody is asked about for a while
-//!   ([`WAITS`]); the Settings open that again for two minutes ([`allow_new`]).
+//!   ([`WAITS`]); who is known still comes in, and the Settings open the question again for two
+//!   minutes ([`Door::allow_new`]).
+//! - Forgetting a device ends all it has here, at once ([`Door::forget`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use tracing::{info, warn};
 
 use crate::nets::Way;
@@ -44,6 +48,10 @@ const ALLOW_NEW: u64 = 2 * MINUTE;
 const ANSWER_LIMIT: Duration = Duration::from_secs(65);
 /// What needs nobody (the screen is locked, nothing can ask) is answered by then.
 const AT_ONCE: Duration = Duration::from_millis(800);
+/// How long the connections of a forgotten device have to end.
+const END_LIMIT: Duration = Duration::from_secs(3);
+/// What `adb` said a moment ago holds: many connections at once ask it once.
+const CABLES_HOLD: Duration = Duration::from_secs(1);
 const MAX_KNOWN: usize = 64;
 const MAX_NAME: usize = 40;
 const MAX_ID: usize = 128;
@@ -218,52 +226,35 @@ fn read_known(path: &Path) -> Vec<Known> {
     }
 }
 
-/// Changes the list whole, one writer at a time (the service, and `forget` from the Settings).
-fn edit_known(path: &Path, edit: impl FnOnce(&mut Vec<Known>)) -> std::io::Result<()> {
-    let private = |p: &Path| {
-        std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(p)
-    };
-    let lock = private(&path.with_extension("lock"))?;
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)?;
-    let mut devices = read_known(path);
-    edit(&mut devices);
+/// Writes the list whole. Only who holds the service's lock ([`crate::control`]) writes it.
+fn write_known(path: &Path, devices: Vec<Known>) -> std::io::Result<()> {
     let raw = serde_json::to_vec_pretty(&KnownFile { v: 1, devices }).map_err(std::io::Error::other)?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let tmp = path.with_extension("json.tmp");
-    // Left by one that died halfway, maybe with other permissions.
+    // Left by one that died halfway. What is put there meanwhile is an error, never followed.
     let _ = std::fs::remove_file(&tmp);
-    let mut out = private(&tmp)?;
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
     out.write_all(&raw)?;
     out.sync_all()?;
     std::fs::rename(&tmp, path)
 }
 
-/// Forgets a device at `addr`, or at every address: the next time it is asked about. The session
-/// it may have goes on.
-pub fn forget(path: &Path, device_id: &str, addr: Option<IpAddr>) -> std::io::Result<usize> {
-    if !path.exists() {
-        return Ok(0);
+fn is_of(device_id: &str, addr: Option<IpAddr>, id: &str, at: IpAddr) -> bool {
+    device_id == id && addr.is_none_or(|a| a.to_canonical() == at)
+}
+
+/// [`Door::forget`] with the service stopped (its lock held by the caller): only the list.
+pub fn forget_in(path: &Path, device_id: &str, addr: Option<IpAddr>) -> std::io::Result<usize> {
+    let mut all = read_known(path);
+    let before = all.len();
+    all.retain(|k| !is_of(device_id, addr, &k.device_id, k.addr));
+    let gone = before - all.len();
+    if gone > 0 {
+        write_known(path, all)?;
     }
-    let mut gone = 0;
-    edit_known(path, |all| {
-        let before = all.len();
-        all.retain(|k| k.device_id != device_id || addr.is_some_and(|a| a != k.addr));
-        gone = before - all.len();
-    })?;
     Ok(gone)
-}
-
-/// `$XDG_RUNTIME_DIR/lume-sidecar/allow-new`: until when, since the boot, a no is not waited out.
-pub fn allow_new_path() -> Option<PathBuf> {
-    Some(crate::presence::sessions_path()?.with_file_name("allow-new"))
-}
-
-/// Asks about new devices again for two minutes, whatever was answered before. It lets nobody
-/// in: the question still has to be answered.
-pub fn allow_new(path: &Path) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, (boot_ms() + ALLOW_NEW).to_string())
 }
 
 struct Permit {
@@ -280,15 +271,77 @@ struct Cabled {
     out: Option<u64>,
 }
 
+/// A connection that proved the token, from before the door to its end.
+struct Live {
+    caller: Caller,
+    stop: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+/// Everything here is decided under one lock, and nothing under it waits: not the disk, not `adb`.
 #[derive(Default)]
 struct State {
-    asking: bool,
+    known: Vec<Known>,
+    live: BTreeMap<u64, Live>,
+    next: u64,
+    /// A question is on the screen.
+    asked: bool,
+    /// The same, until that device is forgotten: the answer is then of nobody.
+    asking: Option<Caller>,
+    /// Until when a no is not waited out, for one question.
+    allow_new: u64,
     permits: Vec<Permit>,
     cabled: Vec<Cabled>,
     /// Noes in a row, and until when nobody is asked about.
     noes: usize,
     wait_until: u64,
     told: Option<u64>,
+}
+
+impl State {
+    fn remember(&mut self, caller: &Caller, name: &str, now: Now) {
+        self.known.retain(|k| k.fresh(now.wall) && !k.is(caller));
+        self.known.push(Known {
+            device_id: caller.device_id.clone(),
+            name: clean(name),
+            addr: caller.addr,
+            way: caller.way,
+            last_seen: now.wall,
+        });
+        // The longest unused go first.
+        self.known.sort_by_key(|k| std::cmp::Reverse(k.last_seen));
+        self.known.truncate(MAX_KNOWN);
+    }
+}
+
+/// A connection in [`Door::connected`]; out of it when dropped, however it ends.
+#[must_use]
+pub struct Connection {
+    door: Door,
+    id: u64,
+    /// Set when it has to end, and told on `notify`: those of its session too.
+    pub stop: Arc<AtomicBool>,
+    pub notify: Arc<Notify>,
+}
+
+impl Connection {
+    /// Returns when it has to end.
+    pub async fn ended(&self) {
+        loop {
+            // Made before the look: a word in between is not missed.
+            let told = self.notify.notified();
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            told.await;
+        }
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.door.state().live.remove(&self.id);
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -299,32 +352,146 @@ enum Step {
 }
 
 struct Inner {
-    known: Option<PathBuf>,
-    allow_new: Option<PathBuf>,
+    path: Option<PathBuf>,
     ask: Asker,
     state: Mutex<State>,
+    /// One writer at a time, each with the list as it is by then.
+    disk: tokio::sync::Mutex<()>,
+    /// What `adb` said and when; one call at a time.
+    cables: tokio::sync::Mutex<Option<(tokio::time::Instant, Option<BTreeSet<String>>)>>,
 }
 
 #[derive(Clone)]
 pub struct Door(Arc<Inner>);
 
 impl Door {
-    pub fn new(known: Option<PathBuf>, allow_new: Option<PathBuf>, ask: Asker) -> Self {
-        Self(Arc::new(Inner { known, allow_new, ask, state: Mutex::default() }))
+    /// `known` is the list's file, read now and only now.
+    pub fn new(known: Option<PathBuf>, ask: Asker) -> Self {
+        let state = State { known: known.as_deref().map(read_known).unwrap_or_default(), ..State::default() };
+        Self(Arc::new(Inner {
+            path: known,
+            ask,
+            state: Mutex::new(state),
+            disk: Default::default(),
+            cables: Default::default(),
+        }))
     }
 
     /// Nothing asks yet: who is not known is refused with [`Why::CannotAsk`].
     pub fn that_cannot_ask() -> Self {
-        Self::new(known_path(), allow_new_path(), Arc::new(|_| Box::pin(async { Answer::CannotAsk })))
+        Self::new(known_path(), Arc::new(|_| Box::pin(async { Answer::CannotAsk })))
+    }
+
+    /// The devices let in and not yet out of date.
+    pub fn known(&self) -> Vec<Known> {
+        let wall = Now::read().wall;
+        self.state().known.iter().filter(|k| k.fresh(wall)).cloned().collect()
+    }
+
+    /// A connection of `caller`, before anything is decided about it: forgetting the device ends
+    /// it from here on, wherever it is.
+    pub fn connected(&self, caller: &Caller) -> Connection {
+        let (stop, notify) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        let mut st = self.state();
+        let id = st.next;
+        st.next += 1;
+        st.live.insert(id, Live { caller: caller.clone(), stop: stop.clone(), notify: notify.clone() });
+        Connection { door: self.clone(), id, stop, notify }
+    }
+
+    /// Forgets a device at `addr`, or at every address: it is not known, not allowed and not in by
+    /// the cable any more, and its connections end. An error when that is not done: what was
+    /// decided holds for the next connections all the same.
+    pub async fn forget(&self, device_id: &str, addr: Option<IpAddr>) -> Result<usize, &'static str> {
+        let (gone, ending) = {
+            let mut st = self.state();
+            let before = st.known.len();
+            st.known.retain(|k| !is_of(device_id, addr, &k.device_id, k.addr));
+            let gone = before - st.known.len();
+            st.permits.retain(|p| !is_of(device_id, addr, &p.caller.device_id, p.caller.addr));
+            if addr.is_none_or(|a| a.is_loopback()) {
+                st.cabled.retain(|c| c.device_id != device_id);
+            }
+            // An «Allow» on its way is of before.
+            st.asking.take_if(|c| is_of(device_id, addr, &c.device_id, c.addr));
+            let ending: Vec<u64> = st
+                .live
+                .iter()
+                .filter(|(_, l)| is_of(device_id, addr, &l.caller.device_id, l.caller.addr))
+                .map(|(id, _)| *id)
+                .collect();
+            (gone, ending)
+        };
+        info!(gone, connections = ending.len(), "a Sidecar device is forgotten");
+        let ended = async {
+            loop {
+                {
+                    let st = self.state();
+                    let mut left = ending.iter().filter_map(|id| st.live.get(id)).peekable();
+                    if left.peek().is_none() {
+                        return;
+                    }
+                    for l in left {
+                        l.stop.store(true, Ordering::Relaxed);
+                        l.notify.notify_waiters();
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let (ended, written) = tokio::join!(tokio::time::timeout(END_LIMIT, ended), self.save());
+        ended.map_err(|_| "its session did not end")?;
+        written.map_err(|_| "the list could not be written")?;
+        Ok(gone)
+    }
+
+    /// Asks about new devices again for two minutes, whatever was answered before, once. It lets
+    /// nobody in: the question still has to be answered.
+    pub fn allow_new(&self) {
+        self.state().allow_new = boot_ms() + ALLOW_NEW;
+    }
+
+    async fn save(&self) -> std::io::Result<()> {
+        let Some(path) = self.0.path.clone() else { return Ok(()) };
+        let _one = self.0.disk.lock().await;
+        let list = self.state().known.clone();
+        let written = tokio::task::spawn_blocking(move || write_known(&path, list))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        if let Err(e) = &written {
+            warn!(error = %e, "the known Sidecar devices could not be written");
+        }
+        written
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.0.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The phones and tablets on a cable now, by serial number.
-    pub fn cables(&self, serials: &BTreeSet<String>) {
-        self.cables_at(serials, Now::read());
+    /// Asks `adb` which phones and tablets are on a cable; `None` when it did not say. `anew`
+    /// does not take what it said a moment ago.
+    pub async fn cables(&self, anew: bool) -> Option<BTreeSet<String>> {
+        self.cables_by(anew, crate::usb::adb_serials()).await
+    }
+
+    async fn cables_by(
+        &self,
+        anew: bool,
+        adb: impl Future<Output = Option<Vec<String>>>,
+    ) -> Option<BTreeSet<String>> {
+        let mut last = self.0.cables.lock().await;
+        if let Some((at, said)) = &*last
+            && !anew
+            && at.elapsed() < CABLES_HOLD
+        {
+            return said.clone();
+        }
+        let said: Option<BTreeSet<String>> = adb.await.map(|s| s.into_iter().collect());
+        if let Some(serials) = &said {
+            self.cables_at(serials, Now::read());
+        }
+        *last = Some((tokio::time::Instant::now(), said.clone()));
+        said
     }
 
     fn cables_at(&self, serials: &BTreeSet<String>, now: Now) {
@@ -339,10 +506,20 @@ impl Door {
         });
     }
 
-    /// Lets `caller` in, or says why not. `serials` are the devices on a cable now.
-    pub async fn enter(&self, caller: Caller, name: &str, serials: BTreeSet<String>) -> Result<(), Why> {
+    /// Lets `caller` in, or says why not.
+    pub async fn enter(&self, caller: Caller, name: &str) -> Result<(), Why> {
+        let serials = match caller.way {
+            Way::Cable => self.cables(false).await.unwrap_or_default(),
+            Way::Wifi | Way::Tailscale => BTreeSet::new(),
+        };
         match self.step(&caller, name, &serials, Now::read()) {
-            Step::In => return Ok(()),
+            Step::In => {
+                if caller.way != Way::Cable {
+                    let door = self.clone();
+                    tokio::spawn(async move { door.save().await });
+                }
+                return Ok(());
+            }
             Step::Out(why) => return Err(why),
             Step::Ask => {}
         }
@@ -368,7 +545,6 @@ impl Door {
     }
 
     fn step(&self, caller: &Caller, name: &str, serials: &BTreeSet<String>, now: Now) -> Step {
-        self.cables_at(serials, now);
         // Without an id, or with one that is not one, there is nothing to know it by.
         let nameable = !caller.device_id.trim().is_empty() && caller.device_id.len() <= MAX_ID;
         if !nameable {
@@ -382,28 +558,29 @@ impl Door {
                         st.cabled.iter().any(|c| c.device_id == caller.device_id && c.serial == *s)
                     })
             }
-            _ => self.0.known.as_deref().is_some_and(|p| {
-                read_known(p).iter().any(|k| k.is(caller) && k.fresh(now.wall))
-            }),
+            _ => st.known.iter().any(|k| k.is(caller) && k.fresh(now.wall)),
         };
         let permit = st.permits.iter().position(|p| {
             p.until > now.boot && p.caller == *caller && (caller.way != Way::Cable || p.serials == *serials)
         });
         if !known && permit.is_none() {
-            if st.asking {
+            if st.asked {
                 return Step::Out(Why::Allow);
             }
-            if now.boot < st.wait_until && !self.asks_again(now) {
+            if now.boot < st.wait_until && now.boot >= st.allow_new {
                 return Step::Out(Why::No);
             }
-            st.asking = true;
+            // The two minutes were for one question, not for as many as somebody sends.
+            st.allow_new = 0;
+            st.asked = true;
+            st.asking = Some(caller.clone());
             return Step::Ask;
         }
         if let Some(i) = permit {
             st.permits.remove(i);
         }
         if caller.way != Way::Cable {
-            self.remember(caller, name, now);
+            st.remember(caller, name, now);
         } else if !known {
             st.cabled.retain(|c| c.device_id != caller.device_id);
             st.cabled.extend(serials.iter().map(|s| Cabled {
@@ -415,39 +592,13 @@ impl Door {
         Step::In
     }
 
-    fn remember(&self, caller: &Caller, name: &str, now: Now) {
-        let Some(path) = &self.0.known else { return };
-        let written = edit_known(path, |all| {
-            all.retain(|k| k.fresh(now.wall) && !k.is(caller));
-            all.push(Known {
-                device_id: caller.device_id.clone(),
-                name: clean(name),
-                addr: caller.addr,
-                way: caller.way,
-                last_seen: now.wall,
-            });
-            // The longest unused go first.
-            all.sort_by_key(|k| std::cmp::Reverse(k.last_seen));
-            all.truncate(MAX_KNOWN);
-        });
-        if let Err(e) = written {
-            warn!(error = %e, "the Sidecar device could not be remembered: it is asked about again");
-        }
-    }
-
-    fn asks_again(&self, now: Now) -> bool {
-        let until = self.0.allow_new.as_deref().and_then(|p| std::fs::read_to_string(p).ok());
-        // No further than it can be set: a file of another boot does not hold for hours.
-        until
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .is_some_and(|u| u > now.boot && u <= now.boot + ALLOW_NEW)
-    }
-
     fn answered(&self, caller: Caller, serials: BTreeSet<String>, answer: Answer, now: Now) {
         info!(?answer, way = ?caller.way, "the user was asked about a Sidecar device");
         let mut st = self.state();
-        st.asking = false;
+        st.asked = false;
+        let still = st.asking.take().is_some();
         match answer {
+            Answer::Allow if !still => {}
             Answer::Allow => {
                 st.noes = 0;
                 st.wait_until = 0;
@@ -460,10 +611,6 @@ impl Door {
                 }
                 st.wait_until = now.boot + WAITS[st.noes.min(WAITS.len() - 1)];
                 st.noes += 1;
-                // The two minutes were for one question, not for as many as somebody sends.
-                if let Some(p) = &self.0.allow_new {
-                    let _ = std::fs::remove_file(p);
-                }
             }
             Answer::Locked | Answer::Busy | Answer::CannotAsk => {}
         }
@@ -522,7 +669,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lume-f92-door-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let door = Door::new(Some(dir.join("sidecar-known.json")), Some(dir.join("allow-new")), ask);
+        let door = Door::new(Some(dir.join("lume-connect/sidecar-known.json")), ask);
         Bench { dir, door }
     }
 
@@ -540,11 +687,22 @@ mod tests {
 
     impl Bench {
         fn step(&self, c: &Caller, s: &[&str], now: Now) -> Step {
-            self.door.step(c, "Tab", &cables(s), now)
+            let s = cables(s);
+            self.door.cables_at(&s, now);
+            self.door.step(c, "Tab", &s, now)
         }
 
         fn answer(&self, c: &Caller, s: &[&str], a: Answer, now: Now) {
             self.door.answered(c.clone(), cables(s), a, now);
+        }
+
+        fn list(&self) -> PathBuf {
+            self.dir.join("lume-connect/sidecar-known.json")
+        }
+
+        /// The same desktop, its service started again.
+        fn again(&self) -> Door {
+            Door::new(Some(self.list()), self.door.0.ask.clone())
         }
     }
 
@@ -603,7 +761,7 @@ mod tests {
         // Out for longer.
         b.door.cables_at(&cables(&[]), at(603));
         assert_eq!(b.step(&tab, &["A"], at(606)), Step::Ask);
-        assert!(!b.dir.join("sidecar-known.json").exists(), "never written");
+        assert_eq!(b.door.state().known, [], "never written");
     }
 
     /// Which device of two dialled is not told by the loopback.
@@ -657,44 +815,141 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_open_the_question_again_for_one_answer() {
-        let b = silent("again");
-        let tab = who("tab", "192.168.0.20", Way::Wifi);
-        let flag = b.dir.join("allow-new");
-        b.step(&tab, &[], at(0));
-        b.answer(&tab, &[], Answer::Deny, at(0));
-        std::fs::write(&flag, (T.boot + ALLOW_NEW).to_string()).unwrap();
-        assert_eq!(b.step(&tab, &[], at(0)), Step::Ask);
-        b.answer(&tab, &[], Answer::Deny, at(0));
-        assert_eq!(b.step(&tab, &[], at(0)), Step::Out(Why::No));
-        // Of another boot, or past.
-        std::fs::write(&flag, (T.boot + 600 * MINUTE).to_string()).unwrap();
-        assert_eq!(b.step(&tab, &[], at(0)), Step::Out(Why::No));
-        std::fs::write(&flag, T.boot.to_string()).unwrap();
-        assert_eq!(b.step(&tab, &[], at(0)), Step::Out(Why::No));
+    fn the_settings_open_the_question_again_for_one_question() {
+        for answer in [Answer::Deny, Answer::Allow] {
+            let b = silent("again");
+            let (tab, new) = (who("tab", "192.168.0.20", Way::Wifi), who("new", "192.168.0.9", Way::Wifi));
+            b.step(&tab, &[], at(0));
+            b.answer(&tab, &[], Answer::Deny, at(0));
+            b.door.state().allow_new = at(2).boot;
+            assert_eq!(b.step(&tab, &[], at(0)), Step::Ask);
+            b.answer(&tab, &[], answer, at(0));
+            // An allow starts over; the no right after it is waited out.
+            if answer == Answer::Allow {
+                assert_eq!(b.step(&new, &[], at(0)), Step::Ask);
+                b.answer(&new, &[], Answer::Deny, at(0));
+            }
+            assert_eq!(b.step(&new, &[], at(0)), Step::Out(Why::No), "after {answer:?}");
+            b.door.state().allow_new = at(0).boot;
+            assert_eq!(b.step(&new, &[], at(0)), Step::Out(Why::No), "the two minutes went by");
+        }
     }
 
-    #[test]
-    fn the_list_is_private_holds_no_secret_and_broken_knows_nobody() {
+    /// The folder is made too: nothing of the Sidecar may have written there yet.
+    #[tokio::test]
+    async fn the_list_is_private_holds_no_secret_and_broken_knows_nobody() {
         let b = silent("file");
         let tab = who("tab", "192.168.0.20", Way::Wifi);
         b.step(&tab, &[], at(0));
         b.answer(&tab, &[], Answer::Allow, at(0));
         b.step(&tab, &[], at(0));
-        let path = b.dir.join("sidecar-known.json");
+        b.door.save().await.unwrap();
+        let path = b.list();
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let mut keys: Vec<_> = v["devices"][0].as_object().unwrap().keys().cloned().collect();
         keys.sort();
         assert_eq!(keys, ["addr", "device_id", "last_seen", "name", "way"]);
+        assert_eq!(b.again().step(&tab, "Tab", &cables(&[]), at(0)), Step::In);
 
+        assert_eq!(forget_in(&path, "tab", Some("10.0.0.1".parse().unwrap())).unwrap(), 0);
+        assert_eq!(forget_in(&path, "tab", None).unwrap(), 1);
+        assert_eq!(b.again().step(&tab, "Tab", &cables(&[]), at(0)), Step::Ask);
         std::fs::write(&path, "{broken").unwrap();
+        assert_eq!(b.again().step(&tab, "Tab", &cables(&[]), at(0)), Step::Ask);
+    }
+
+    /// What somebody left at the temporary name is never written through.
+    #[tokio::test]
+    async fn the_list_does_not_follow_a_link() {
+        let b = silent("link");
+        b.door.save().await.unwrap();
+        let other = b.dir.join("other");
+        std::fs::write(&other, "mine").unwrap();
+        std::os::unix::fs::symlink(&other, b.list().with_extension("json.tmp")).unwrap();
+        b.door.save().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "mine");
+    }
+
+    #[tokio::test]
+    async fn forgetting_ends_what_the_device_has_here() {
+        let b = silent("forget");
+        let (tab, s22) = (who("tab", "192.168.0.20", Way::Wifi), who("s22", "192.168.0.21", Way::Wifi));
+        let cable = who("tab", "127.0.0.1", Way::Cable);
+        for c in [&tab, &s22] {
+            b.step(c, &[], at(0));
+            b.answer(c, &[], Answer::Allow, at(0));
+            assert_eq!(b.step(c, &[], at(0)), Step::In);
+        }
+        b.step(&cable, &["A"], at(0));
+        b.answer(&cable, &["A"], Answer::Allow, at(0));
+        assert_eq!(b.step(&cable, &["A"], at(0)), Step::In);
+        // Allowed, not back yet.
+        let moved = who("tab", "192.168.0.30", Way::Wifi);
+        b.step(&moved, &[], at(0));
+        b.answer(&moved, &[], Answer::Allow, at(0));
+        let (on, other) = (b.door.connected(&tab), b.door.connected(&s22));
+        let session = tokio::spawn(async move { on.ended().await });
+
+        assert_eq!(b.door.forget("tab", None).await, Ok(1));
+        session.await.unwrap();
+        assert!(!other.stop.load(Ordering::Relaxed), "another device's goes on");
+        assert_eq!(b.step(&s22, &[], at(0)), Step::In);
+        for (c, s) in [(&tab, &[][..]), (&cable, &["A"][..]), (&moved, &[][..])] {
+            assert_eq!(b.step(c, s, at(0)), Step::Ask, "{c:?}");
+            b.answer(c, s, Answer::Busy, at(0));
+        }
+        assert_eq!(b.again().step(&tab, "Tab", &cables(&[]), at(0)), Step::Ask, "on the disk too");
+    }
+
+    #[tokio::test]
+    async fn forgotten_while_the_user_is_asked_an_allow_is_of_nobody() {
+        let b = silent("void");
+        let tab = who("tab", "192.168.0.20", Way::Wifi);
         assert_eq!(b.step(&tab, &[], at(0)), Step::Ask);
+        b.door.forget("tab", None).await.unwrap();
+        assert_eq!(b.step(&tab, &[], at(0)), Step::Out(Why::Allow), "the question is still up");
         b.answer(&tab, &[], Answer::Allow, at(0));
-        assert_eq!(b.step(&tab, &[], at(0)), Step::In);
-        assert_eq!(forget(&path, "tab", Some("10.0.0.1".parse().unwrap())).unwrap(), 0);
-        assert_eq!(forget(&path, "tab", None).unwrap(), 1);
         assert_eq!(b.step(&tab, &[], at(0)), Step::Ask);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_does_not_end_is_told() {
+        let b = bench("stuck", Arc::new(|_| Box::pin(std::future::pending())));
+        let tab = who("tab", "192.168.0.20", Way::Wifi);
+        let _stuck = b.door.connected(&tab);
+        assert_eq!(b.door.forget("tab", None).await, Err("its session did not end"));
+    }
+
+    /// Sixteen phones at once, one `adb`; and one that hangs holds each of them once, not in line.
+    #[tokio::test(start_paused = true)]
+    async fn adb_is_asked_once_for_many_connections() {
+        use std::sync::atomic::AtomicUsize;
+        let b = silent("adb");
+        let calls = Arc::new(AtomicUsize::new(0));
+        for said in [Some(vec!["A".to_string()]), None] {
+            calls.store(0, Ordering::Relaxed);
+            tokio::time::sleep(CABLES_HOLD).await;
+            let started = tokio::time::Instant::now();
+            let all: Vec<_> = (0..16)
+                .map(|_| {
+                    let (door, calls, said) = (b.door.clone(), calls.clone(), said.clone());
+                    tokio::spawn(async move {
+                        let adb = async {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            said
+                        };
+                        door.cables_by(false, adb).await
+                    })
+                })
+                .collect();
+            for one in all {
+                assert_eq!(one.await.unwrap(), said.clone().map(|s| s.into_iter().collect()));
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(started.elapsed(), Duration::from_secs(2));
+        }
     }
 
     #[test]
@@ -722,7 +977,7 @@ mod tests {
         ] {
             let b = bench("next", Arc::new(move |_| Box::pin(async move { answer })));
             let tab = who("tab", "192.168.0.20", Way::Wifi);
-            assert_eq!(b.door.enter(tab, "Tab", BTreeSet::new()).await, Err(why), "{answer:?}");
+            assert_eq!(b.door.enter(tab, "Tab").await, Err(why), "{answer:?}");
         }
         assert_eq!(Why::Allow.text_in(true), "Permita este aparelho no computador e abra o Sidecar de novo.");
     }
@@ -732,7 +987,7 @@ mod tests {
         let b = bench("dies", Arc::new(|_| Box::pin(async { panic!("gone") })));
         for _ in 0..2 {
             let tab = who("tab", "192.168.0.20", Way::Wifi);
-            assert_eq!(b.door.enter(tab, "Tab", BTreeSet::new()).await, Err(Why::CannotAsk));
+            assert_eq!(b.door.enter(tab, "Tab").await, Err(Why::CannotAsk));
         }
     }
 }

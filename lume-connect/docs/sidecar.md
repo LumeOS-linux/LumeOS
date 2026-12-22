@@ -60,15 +60,20 @@ there, a device nobody let in before is refused** with "This computer can't ask 
 on the device and on the desktop.
 
 ```bash
-lume-sidecar known                 # who was let in, as JSON
-lume-sidecar forget <id> [--addr]  # asked about again next time; the session on goes on
+lume-sidecar status                # who was let in, and the networks listened on or left out
+lume-sidecar forget <id> [--addr]  # its session ends now; asked about again next time
 lume-sidecar allow-new             # ask about new devices for 2 minutes, also after a no
 ```
 
+They talk to the running service on `$XDG_RUNTIME_DIR/lume-sidecar/control.sock` (0600,
+`src/control.rs`). It holds `lock` in the same folder while it runs: `forget` fails and says so when
+the service is alive and does not confirm.
+
 **Where it listens** (`src/nets.rs`): the loopback for the cable, the interfaces of the home network
-(a default route and a private address) and `tailscale0`, each socket tied to its interface. A
+(a network card, with a default route and a private address: not a bridge nor a VPN) and `tailscale0`, each socket tied to its interface. A
 virtual machine or a container cannot reach it, not even at the desktop's home address.
-`LUME_SIDECAR_BIND` replaces all of it with one address, for test benches.
+A card without a default route (a cable straight to another computer) is left out; the log and
+`status` say so. `LUME_SIDECAR_BIND` replaces all of it with one address, for test benches.
 
 ## Quick Start
 
