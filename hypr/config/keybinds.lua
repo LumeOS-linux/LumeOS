@@ -111,7 +111,8 @@ hl.bind(mainMod .. " + ALT + E",       hl.dsp.exec_cmd(BIN .. "plume screen"), {
 hl.bind(mainMod .. " + ALT + G",       hl.dsp.exec_cmd(BIN .. "plume ghost"),  { description = "Plume: toggle click-through (Ghost)" })
 hl.bind(mainMod .. " + ALT + R",       hl.dsp.exec_cmd(BIN .. "plume listen"), { description = "Plume: toggle call listening" })
 hl.bind(mainMod .. " + ALT + D",       hl.dsp.exec_cmd(BIN .. "lume-dive toggle"), { description = "Lume Dive: show / hide" })
-hl.bind(mainMod .. " + ALT + V",       hl.dsp.exec_cmd(BIN .. "lume-dive voice"),  { description = "Lume Dive: toggle ElevenLabs voice" })
+-- off with the voice of the Dive (`voice_enabled` in dive.json):
+-- hl.bind(mainMod .. " + ALT + V",       hl.dsp.exec_cmd(BIN .. "lume-dive voice"),  { description = "Lume Dive: toggle ElevenLabs voice" })
 
 ---------------------------
 ---- HARDWARE CONTROLS ----

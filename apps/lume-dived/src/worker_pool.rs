@@ -34,7 +34,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::capture::CapturedFrame;
-use crate::engine::{ExecutionTier, TurnEvent, build_prompt_envelope, process_stream_json_line};
+use crate::engine::{CANCELLED, ExecutionTier, TurnEvent, build_prompt_envelope, process_stream_json_line};
 use crate::scene::Scene;
 
 static AGY_MCP_REGISTERED_POOL: AtomicBool = AtomicBool::new(false);
@@ -264,7 +264,7 @@ impl WarmWorkerPool {
                     if *cancel_rx.borrow() {
                         tokio::spawn(worker.kill());
                         self.prewarm_in_background(config.clone(), DiveEngine::Claude);
-                        return Err("Cancelled by user.".into());
+                        return Err(CANCELLED.into());
                     }
                 }
                 next = worker.stdout_lines.next_line() => {
@@ -418,7 +418,7 @@ impl WarmWorkerPool {
                         self.prewarm_in_background(config, DiveEngine::Gemini);
                         let _ = tx.send(TurnEvent::Finished {
                             ok: false,
-                            summary: "Cancelled by user.".into(),
+                            summary: CANCELLED.into(),
                         }).await;
                         return;
                     }
@@ -648,6 +648,7 @@ fn build_claude_fast_vision_prompt(
         );
     }
 
+    let spoken = if config.speaks() { "spoken " } else { "" };
     let mode_rule = match mode {
         DiveMode::Guide => "MODE=GUIDE: DO NOT populate `ops` or `open`. Only populate `say` and optional `guide` overlays.",
         DiveMode::Act => "MODE=ACT: Populate `ops` (and/or `open`/`window`) to immediately act on the attached screenshot.",
@@ -658,7 +659,7 @@ fn build_claude_fast_vision_prompt(
          {mode_rule}\n\
          Output ONLY ONE valid JSON object (NO markdown code fences, NO extra prose):\n\
          {{\n\
-           \"say\": \"short 1-sentence spoken confirmation in user's language\",\n\
+           \"say\": \"short 1-sentence {spoken}confirmation in user's language\",\n\
            \"reason\": \"2-4 word cursor tag like 'Click search bar'\",\n\
            \"open\": null or {{\"app\":\"chrome\"|\"asterly-graphee\"|...,\"url\":\"https://...\",\"args\":[]}},\n\
            \"window\": null or {{\"type\":\"focus_window\",\"id\":\"win-1\"}},\n\
@@ -699,9 +700,9 @@ pub fn parse_fast_vision_plan(raw: &str) -> FastVisionPlan {
     {
         return plan;
     }
-    // 3. Fallback: treat raw text as spoken reply
+    // 3. Fallback: the model answered in plain words, and all of them are the reply
     FastVisionPlan {
-        say: Some(trimmed.chars().take(240).collect()),
+        say: (!trimmed.is_empty()).then(|| trimmed.to_string()),
         ..Default::default()
     }
 }
@@ -717,5 +718,12 @@ mod tests {
         assert_eq!(plan.say.as_deref(), Some("Pesquisando agora."));
         assert_eq!(plan.ops.len(), 3);
         assert!(!plan.continue_loop);
+    }
+
+    #[test]
+    fn an_answer_in_plain_words_is_kept_whole() {
+        let long = "uma resposta longa. ".repeat(40);
+        assert_eq!(parse_fast_vision_plan(&long).say.as_deref(), Some(long.trim()));
+        assert_eq!(parse_fast_vision_plan(" ").say, None);
     }
 }

@@ -6,9 +6,11 @@ use std::time::Duration;
 use cosmic::iced::Subscription;
 use cosmic::iced::futures::SinkExt;
 use lume_dive_core::paths::socket_path;
-use lume_dive_core::protocol::{ClientRequest, DaemonEvent};
+use lume_dive_core::protocol::{ClientRequest, DaemonEvent, DaemonReply};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
+
+const REPLY_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub enum DaemonSignal {
@@ -60,7 +62,7 @@ pub fn daemon_subscription() -> Subscription<DaemonSignal> {
     })
 }
 
-/// Sends a one-shot [`ClientRequest`] to `lume-dived`.
+/// Sends a one-shot [`ClientRequest`] to `lume-dived`. What the daemon refuses comes back as an error.
 pub async fn send_request(req: ClientRequest) -> Result<(), String> {
     let sock = socket_path();
     let mut stream = UnixStream::connect(&sock)
@@ -73,5 +75,30 @@ pub async fn send_request(req: ClientRequest) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     stream.flush().await.map_err(|e| e.to_string())?;
-    Ok(())
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream);
+    match tokio::time::timeout(REPLY_WAIT, reader.read_line(&mut line)).await {
+        // Still at it (a reflex acts before it replies): the events tell how it ends.
+        Err(_) => Ok(()),
+        Ok(Err(err)) => Err(err.to_string()),
+        Ok(Ok(0)) => Err("lume-dived closed the connection before replying".into()),
+        Ok(Ok(_)) => refusal(&line).map_or(Ok(()), Err),
+    }
+}
+
+/// Why the daemon said no, if it did.
+fn refusal(line: &str) -> Option<String> {
+    let reply: DaemonReply = serde_json::from_str(line.trim()).ok()?;
+    (!reply.ok).then(|| reply.error.unwrap_or_else(|| "lume-dived refused it".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_is_an_error_and_an_ok_is_not() {
+        assert_eq!(refusal(r#"{"ok":false,"error":"Voice is off"}"#).as_deref(), Some("Voice is off"));
+        assert_eq!(refusal(r#"{"ok":true}"#), None);
+    }
 }

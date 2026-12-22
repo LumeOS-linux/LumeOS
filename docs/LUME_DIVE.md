@@ -2,6 +2,8 @@
 
 **Lume Dive** is LumeOS's native, 100% Rust real-time desktop co-pilot and computer-use subsystem—completely separate from `plume` / `plumed`—combining compositor-level control in `lume-comp`, a GPU-accelerated click-through guide overlay, a headless Rust orchestrator daemon, native bidirectional MCP support, and AI backends that run on the user's subscriptions. The realtime voice is the exception: it uses the ElevenLabs key and is billed by the second (section 5, "What it costs").
 
+> **Voice is off for now (22/12/2026): the Dive works by text.** One switch, `"voice_enabled"` in `dive.json`, comes `false`, and nothing on screen changes it. While it is off, `lume-dived` refuses `voice_start`, `voice_toggle` and `set_voice_reply`, opens no microphone and no connection to ElevenLabs, and does not even look for its key; the HUD and the tray show no voice. The code and the saved voice settings stay as they were, and what this page says about voice holds once the switch is `true` (restart both services). The voice action of `lume-dive.desktop` and the `Super+Alt+V` line of `keybinds.lua` have to be put back by hand; until then `lume-dive voice` opens the prompt.
+
 ---
 
 ## 1. Design Principles
@@ -105,7 +107,9 @@ Headless Tokio daemon with two modes:
 ### 4.3 `apps/lume-dive`
 Native Rust Wayland overlay built on `libcosmic` / `iced` (`wgpu`) + `lume-ui`:
 - **Guide canvas** (one full screen `Layer::Overlay` surface per monitor, 100% click-through): draws `GhostCursor`, `Arrow`, `HighlightBox`, `ClickPulse` and `Tooltip`. It exists only on the monitors an item touches, and goes away shortly after the last one.
-- **Pill** (`Layer::Overlay`, keyboard on demand when the settings are open): a surface just large enough for the pill, its bubble and its settings card, placed by its margins. Hidden, it stays as an empty surface, because iced drops the GPU context with its last window and takes half a second to come back.
+- **Prompt and answer**: opening the HUD (tray, shortcut, a click on the orb) brings the prompt under the pill, with the keyboard; after login there is only the pill. Enter sends. The answer appears whole under the prompt, scrolls when it is long, and stays until the next prompt; an error or a refusal has a red edge. If the Dive tried to act while it is off, the answer says so and how to turn it on.
+- **Whose keyboard**: `lume-comp` gives the keyboard to a surface that takes it when that surface appears, and surely takes it back only when it goes. So the pill gets a new surface when the prompt opens and another when it is sent, and the prompt leaves for the daemon only after that: the window has the keyboard again before the Dive types in it.
+- **Pill** (`Layer::Overlay`, keyboard on demand while the prompt or the settings are open): a surface just large enough for the pill, its prompt and answer or its settings card, placed by its margins. Hidden, it stays as an empty surface, because iced drops the GPU context with its last window and takes half a second to come back.
 - **Dragging**: Wayland reports the pointer relative to the surface that was pressed, so that surface stays still and a second one, the ghost, moves. On release the ghost becomes the pill's surface. Crossing monitors opens a new ghost there.
 - **Why not one full screen surface:** iced redraws every surface after every message. With the pill in a 4K one, just passing the pointer over it cost 135 ms of GPU per second, plus 83 in the compositor; now it costs 0.3 and 4.3. `bench/lab/hud.py` guards this.
 - Supports `--demo` mode to visually verify click-through guide rendering immediately without requiring an active AI turn.
@@ -183,7 +187,7 @@ Everything is measured in `~/.local/state/lumeos/dive/trace-YYYY-MM-DD.jsonl` (m
 |---|---|
 | Intent | `speech.*`, `prompt.received`, `feedback.negative` (the user complained about a turn) |
 | What the model saw | `scene.built`, `scene.injected`, `picture.taken` (with the file), `picture.failed` |
-| Decision | `tool.call`, `guard.refused`, `action.halted`, `model.response` (tokens) |
+| Decision | `turn.routed` (typed prompt: tier, model, mode, whether the Dive is on), `model.step`, `model.plan` (Claude fast: ms and what it said), `tool.call`, `guard.refused`, `action.halted`, `model.response` (tokens) |
 | Voice | `voice.listening`, `voice.connected`, `voice.connection` (Eleven Realtime: seconds and credits), `ears.connection` (Scribe: seconds and audio sent), `voice.stopped_by_user`, `voice.error` |
 | Mind | `brain.asked` (size of the message), `brain.answer` (ms, model, the JSON, usage) |
 | Eyes | `look` (question, answer, marks), `aim.mark` |
@@ -191,7 +195,7 @@ Everything is measured in `~/.local/state/lumeos/dive/trace-YYYY-MM-DD.jsonl` (m
 | Effect | `input.sent`, `scroll.done`, `focus.checked`, `text.checked`, `action.effect`, `tool.result` |
 | Reply | `assistant.reply`, `tts.first_audio`, `tts.paused`, `tts.ended`, `tts.failed` |
 | Microphone | `mic.opened` (is the echo canceller on?), `mic.talk_over`, `echo.checked` (per reply: echo, what was left of it) |
-| Total | `turn.summary`, with latencies counted from the end of speech |
+| Total | `turn.summary`, with latencies counted from the end of speech or from the prompt; `outcome` is `completed`, `error`, `refused` (the Dive is off), `cancelled` or `superseded`, and a typed prompt has its `model` and `reply` too |
 
 The loop:
 

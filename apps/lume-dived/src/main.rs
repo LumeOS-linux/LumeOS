@@ -33,7 +33,7 @@ use lume_wm::DiveMode;
 
 const USAGE: &str = "lume-dived                     run the daemon
   --prompt \"<text>\" [--mode guide|act] [--engine gemini|claude]
-  --voice-toggle               start or stop listening
+  --voice-toggle               start or stop listening (refused while `voice_enabled` is off)
   --stop                       stop the current turn
   --scene [--check]            what Dive can click in the focused window (sends no input)
   --trace [N]                  last N turns, step by step

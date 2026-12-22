@@ -130,6 +130,11 @@ pub struct DiveConfig {
     pub jpeg_quality: u8,
     #[serde(default = "default_blocked_app_ids")]
     pub blocked_app_ids: Vec<String>,
+    /// The one switch of everything spoken: microphone, transcription and spoken replies. It comes
+    /// off, and while it is off the Dive works only by text: the HUD offers no voice and
+    /// `lume-dived` refuses it. No screen changes it. The voice settings below are kept as they are.
+    #[serde(default)]
+    pub voice_enabled: bool,
     /// Active voice provider (`eleven_realtime` or `eleven_labs`).
     #[serde(default)]
     pub voice_provider: VoiceProvider,
@@ -241,6 +246,7 @@ impl Default for DiveConfig {
             max_capture_dim: default_max_capture_dim(),
             jpeg_quality: default_jpeg_quality(),
             blocked_app_ids: default_blocked_app_ids(),
+            voice_enabled: false,
             voice_provider: VoiceProvider::default(),
             realtime_model: default_realtime_model(),
             voice_language: default_voice_language(),
@@ -257,6 +263,11 @@ impl Default for DiveConfig {
 }
 
 impl DiveConfig {
+    /// Whether final replies are read aloud.
+    pub const fn speaks(&self) -> bool {
+        self.voice_enabled && self.voice_reply
+    }
+
     /// Resolves a spoken/written app name against user-defined `app_aliases`.
     pub fn resolve_alias(&self, raw: &str) -> Option<String> {
         let needle = raw.trim().to_ascii_lowercase();
@@ -382,6 +393,31 @@ mod tests {
         assert_eq!(serde_json::to_value(&old).unwrap()["enabled"], false);
         let on: DiveConfig = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
         assert_eq!(serde_json::to_value(&on).unwrap()["enabled"], true);
+    }
+
+    #[test]
+    fn voice_is_off_in_an_older_config_and_a_save_keeps_its_settings() {
+        let old = r#"{
+            "engine": "claude", "voice_provider": "eleven_realtime", "voice_reply": true,
+            "realtime_model": "eleven_realtime_v1_max", "voice_language": "en", "mic_device": "usb-mic",
+            "elevenlabs_voice_id": "a-voice", "elevenlabs_tts_model": "eleven_v4", "enabled": true
+        }"#;
+        let dir = std::env::temp_dir().join(format!("lume-dive-core-test-{}", std::process::id()));
+        let path = dir.join("dive.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, old).unwrap();
+        let config = DiveConfig::load_from(&path);
+        assert!(!config.voice_enabled && !config.speaks(), "voice stays off until it is asked for");
+        config.save_to(&path).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let before: serde_json::Value = serde_json::from_str(old).unwrap();
+        for (key, value) in before.as_object().unwrap() {
+            assert_eq!(&saved[key], value, "{key}");
+        }
+        assert_eq!(saved["voice_enabled"], false);
+        let on: DiveConfig = serde_json::from_str(r#"{"voice_enabled": true, "voice_reply": true}"#).unwrap();
+        assert!(on.speaks());
     }
 
     #[test]

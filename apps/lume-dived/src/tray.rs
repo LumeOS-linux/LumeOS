@@ -3,9 +3,9 @@
 //! for `lume-dived`.
 //!
 //! Appears directly in `lume-bar`'s topbar tray next to background apps:
-//! - Left click: Show / Hide floating Lume Dive orb
-//! - Middle click: Toggle live voice
-//! - Right click menu: Show/Hide, Toggle Voice, Settings, Quit Lume Dive
+//! - Left click: Show / Hide the HUD, with the prompt ready to type
+//! - Middle click: the same, or live voice when `voice_enabled` is on
+//! - Right click menu: Show/Hide, Settings, Quit Lume Dive (and Toggle Voice with `voice_enabled`)
 
 use std::collections::HashMap;
 use std::process::{Command as StdCommand, Stdio};
@@ -35,6 +35,7 @@ enum TrayAction {
 
 struct StatusNotifierItem {
     icon_theme_path: String,
+    voice: bool,
     action_tx: mpsc::UnboundedSender<TrayAction>,
 }
 
@@ -102,7 +103,8 @@ impl StatusNotifierItem {
 
     #[zbus(name = "SecondaryActivate")]
     fn secondary_activate(&self, _x: i32, _y: i32) {
-        let _ = self.action_tx.send(TrayAction::ToggleVoice);
+        let action = if self.voice { TrayAction::ToggleVoice } else { TrayAction::ToggleHud };
+        let _ = self.action_tx.send(action);
     }
 
     #[zbus(name = "ContextMenu")]
@@ -116,6 +118,7 @@ type MenuProps = HashMap<String, OwnedValue>;
 type MenuNode = (i32, MenuProps, Vec<OwnedValue>);
 
 struct DiveDbusMenu {
+    voice: bool,
     action_tx: mpsc::UnboundedSender<TrayAction>,
 }
 
@@ -168,13 +171,11 @@ impl DiveDbusMenu {
         if let Ok(v) = OwnedValue::try_from(Value::from("submenu")) {
             root_props.insert("children-display".into(), v);
         }
-        let children = vec![
-            menu_item(1, "Show / Hide Lume Dive"),
-            menu_item(2, "Toggle Voice"),
-            menu_item(3, "Settings"),
-            menu_separator(4),
-            menu_item(5, "Quit Lume Dive"),
-        ];
+        let mut children = vec![menu_item(1, "Show / Hide Lume Dive")];
+        if self.voice {
+            children.push(menu_item(2, "Toggle Voice"));
+        }
+        children.extend([menu_item(3, "Settings"), menu_separator(4), menu_item(5, "Quit Lume Dive")]);
         (1, (0, root_props, children))
     }
 
@@ -187,7 +188,7 @@ impl DiveDbusMenu {
             1 => {
                 let _ = self.action_tx.send(TrayAction::ToggleHud);
             }
-            2 => {
+            2 if self.voice => {
                 let _ = self.action_tx.send(TrayAction::ToggleVoice);
             }
             3 => {
@@ -202,7 +203,8 @@ impl DiveDbusMenu {
 }
 
 /// Spawns the background SNI tray icon + DBusMenu task so Lume Dive stays accessible in `lume-bar`.
-pub fn spawn_tray_icon() {
+/// `voice` says whether it offers the voice.
+pub fn spawn_tray_icon(voice: bool) {
     tokio::spawn(async move {
         let (action_tx, mut action_rx) = mpsc::unbounded_channel::<TrayAction>();
 
@@ -247,9 +249,10 @@ pub fn spawn_tray_icon() {
 
         let sni = StatusNotifierItem {
             icon_theme_path,
+            voice,
             action_tx: action_tx.clone(),
         };
-        let menu = DiveDbusMenu { action_tx };
+        let menu = DiveDbusMenu { voice, action_tx };
 
         if let Err(err) = conn.object_server().at(SNI_PATH, sni).await {
             log::warn!("lume-dived tray: failed to export SNI: {err}");
@@ -281,4 +284,30 @@ pub fn spawn_tray_icon() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tray_offers_voice_only_when_it_is_on() {
+        let labels = |voice| {
+            let menu = DiveDbusMenu { voice, action_tx: mpsc::unbounded_channel().0 };
+            format!("{:?}", menu.get_layout(0, -1, Vec::new()))
+        };
+        assert!(labels(true).contains("Toggle Voice"));
+        assert!(!labels(false).contains("Voice"));
+        assert!(labels(false).contains("Show / Hide Lume Dive"));
+
+        let (action_tx, mut clicks) = mpsc::unbounded_channel();
+        let menu = DiveDbusMenu { voice: false, action_tx: action_tx.clone() };
+        menu.event(2, "clicked", Value::from(0), 0);
+        assert!(clicks.try_recv().is_err(), "an old menu does not reach the voice either");
+        let item = StatusNotifierItem { icon_theme_path: String::new(), voice: false, action_tx };
+        item.activate(0, 0);
+        item.secondary_activate(0, 0);
+        assert!(matches!(clicks.try_recv(), Ok(TrayAction::ToggleHud)));
+        assert!(matches!(clicks.try_recv(), Ok(TrayAction::ToggleHud)));
+    }
 }
