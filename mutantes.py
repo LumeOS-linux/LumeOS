@@ -43,7 +43,7 @@ if "--ensaio" in sys.argv:
     sys.exit()
 import socket, pathlib
 print("COMMIT", pathlib.Path("COMMIT-ENTREGA").read_text().strip(), "em", socket.gethostname(), time.strftime("%d/%m %H:%M:%S"), flush=True)
-rc, out, s = test(["-p", D, "--bins"], 1500)
+rc, out, s = test(["-p", D], 1500)
 print("SUÍTE", rc, f"{s:.0f}s", *re.findall(r"^(?:     Running .*|test result.*|test .*FAILED|error.*)$", out, re.M), sep="\n  ", flush=True); ruim += rc != 0
 if rc: print(out[-6000:]); sys.exit(1)
 rc, out, s = test(["-p", D, "a_dive_turned_on_under_other_safety_rules_comes_up_off_until_the_click"], 900)
