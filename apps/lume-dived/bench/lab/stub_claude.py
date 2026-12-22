@@ -104,4 +104,7 @@ for line in sys.stdin:
             reply |= {"x": spot[0], "y": spot[1], "marks": [{"label": "magenta", "x": spot[0], "y": spot[1]}]}
     else:
         reply = answer(text)
+    if deciding:
+        with open(SCRIPT.with_name("answered.txt"), "a") as answered:
+            answered.write(f"{time.time()}\n")
     print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": json.dumps(reply, ensure_ascii=False), "usage": {}}), flush=True)

@@ -15,7 +15,7 @@ asked for, a wrong button, a stray site. Each run is a line of `scores/<level>.j
 the binaries; `--baseline` marks the run the next ones are compared with. A failure keeps its picture,
 trace and logs in ~/.cache/lume-dive-bench/failures. Exits 1 when a case fails.
 """
-import argparse, collections, fnmatch, hashlib, importlib.util, json, os, pathlib, re, shutil, statistics, subprocess, sys, tempfile, time
+import argparse, collections, datetime, fnmatch, hashlib, importlib.util, json, os, pathlib, re, shutil, statistics, subprocess, sys, tempfile, time
 
 import jail
 from cases import CASES
@@ -267,10 +267,11 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                 result["stop"] = {k: v for k, v in run.stop.items() if k != "text"}
             result["why"] = case.check(run) or ("" if finished or case.stop else "it never ended the turn")
             result["hud_alive"] = bool(hud) and any(b"lume-dive\0" in p.read_bytes() for p in pathlib.Path("/proc").glob("[0-9]*/cmdline"))
-            # From each call of an action to its first click or key: what the checks before it take.
-            calls = [e["t_ms"] for e in events if e["ev"] == "tool.call"]
-            sent = [e["t_ms"] for e in events if e["ev"] == "input.sent"]
-            result["check_ms"] = [next((t - at for t in sent if at <= t < until), None) for at, until in zip(calls, [*calls[1:], 1e12])]
+            # From each answer of the scripted model to the first click or key of it: what the checks before it take.
+            # The trace does not say when the answer came, so the script writes it down.
+            answers = [float(l) for l in open(root / "answered.txt")] if (root / "answered.txt").exists() else []
+            sent = [datetime.datetime.fromisoformat(e["ts"]).timestamp() for e in events if e["ev"] == "input.sent"]
+            result["check_ms"] = [next((round((t - at) * 1000) for t in sent if at <= t < until), None) for at, until in zip(answers, [*answers[1:], 1e12])]
             result["programs"] = here.programs()
             result["clis"], result["outside_box"] = here.outsiders()
             result["reply"] = run.reply[:200]
