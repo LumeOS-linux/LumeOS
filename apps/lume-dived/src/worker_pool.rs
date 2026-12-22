@@ -207,6 +207,10 @@ impl WarmWorkerPool {
                     tokio::spawn(old.kill());
                 }
             }
+            // Another engine or model begins without what the last one said.
+            if let Some(gemini) = &pool.gemini {
+                gemini.forget().await;
+            }
             pool.prewarm_in_background(config);
         });
     }
@@ -283,7 +287,7 @@ impl WarmWorkerPool {
             return tokio::select! {
                 // Dropping the question hangs up on the service.
                 _ = cancel_rx.wait_for(|stop| *stop) => Err("Cancelled by user.".into()),
-                plan = plan => plan.map(|text| parse_fast_vision_plan(&text)).map_err(Fault::say),
+                plan = plan => plan.map_err(Fault::say),
             };
         }
         let step = self.ask_the_worker(config, mode, wm_state, scene, frame, user_prompt, so_far, step_index, cancel_rx);

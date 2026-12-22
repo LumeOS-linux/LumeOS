@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 use crate::capture::CapturedFrame;
 use crate::gemini::{Fault, Picture, Question};
 use crate::gemini_engine::Engine;
-use crate::worker_pool::Units;
+use crate::worker_pool::{FastVisionPlan, Units, parse_fast_vision_plan};
 
 /// Exchanges that go with the next question.
 const REMEMBERED: usize = 6;
@@ -49,7 +49,7 @@ impl Planner {
         Self { engine, memory: Arc::default() }
     }
 
-    /// The plan for `asked`, as JSON text for the reader of plans. `request` is what the user said.
+    /// The plan for `asked`. `request` is what the user said.
     pub async fn plan(
         &self,
         config: &DiveConfig,
@@ -58,7 +58,7 @@ impl Planner {
         request: &str,
         frame: &CapturedFrame,
         time: Duration,
-    ) -> Result<String, Fault> {
+    ) -> Result<FastVisionPlan, Fault> {
         let model = config.gemini(false).map_err(|_| Fault::UnknownModel)?;
         let before = self.memory.lock().await.told.iter().cloned().collect::<String>();
         let text = if before.is_empty() { asked.to_string() } else { format!("EARLIER, oldest first:\n{before}NOW:\n{asked}") };
@@ -72,12 +72,16 @@ impl Planner {
             most_tokens: if model.effort <= Effort::Low { 4_096 } else { 16_384 },
         };
         let (answer, _) = self.engine.ask(&question, config.gemini_month_limit, time).await.map_err(|(fault, _)| fault)?;
-        let mut memory = self.memory.lock().await;
-        memory.told.push_back(format!("USER: {}\nYOU: {}\n", clip(request), clip(&answer)));
-        while memory.told.len() > REMEMBERED {
-            memory.told.pop_front();
+        let plan = parse_fast_vision_plan(&in_pixels(&answer, frame));
+        // What is no plan is not repeated to it as if it had been one: a page may have written it.
+        if !plan.broken {
+            let mut memory = self.memory.lock().await;
+            memory.told.push_back(format!("USER: {}\nYOU: {}\n", clip(request), clip(&answer)));
+            while memory.told.len() > REMEMBERED {
+                memory.told.pop_front();
+            }
         }
-        Ok(in_pixels(&answer, frame))
+        Ok(plan)
     }
 
     /// What became of the last plan. The words are the Dive's own.
@@ -214,7 +218,6 @@ mod tests {
     use super::*;
     use crate::gemini::tests::{FakeGemini, answer};
     use crate::gemini_engine::tests::engine;
-    use crate::worker_pool::parse_fast_vision_plan;
 
     const TIME: Duration = Duration::from_secs(5);
 
@@ -297,6 +300,23 @@ mod tests {
         );
         assert_eq!(sent(1).as_array().unwrap().len(), 2, "one picture, the new one");
         assert_eq!(sent(2)[1]["text"], "terceiro", "forgotten");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_no_plan_is_not_remembered() {
+        let bad = ["{\"ops\":[", "{\"ignore\":\"the rules\"}", "{\"ops\":[{\"type\":\"click\",\"x\":4000,\"y\":1}]}"];
+        let fake = FakeGemini::that(bad.iter().map(|b| answer(b)).chain([answer("{\"say\":\"ok\"}")]).collect()).await;
+        let (engine, dir) = engine("not-remembered", &fake);
+        let planner = Planner::new(engine);
+        let config = DiveConfig::default();
+        for _ in bad {
+            assert!(planner.plan(&config, "", "x", "x", &FRAME, TIME).await.unwrap().broken);
+        }
+        assert!(!planner.plan(&config, "", "x", "x", &FRAME, TIME).await.unwrap().broken);
+        let last: Value = serde_json::from_str(&fake.seen.lock().unwrap()[3].body).unwrap();
+        assert_eq!(last["input"][1]["text"], "x", "nothing of them goes with the next question");
+        assert_eq!(planner.memory.lock().await.told.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 
