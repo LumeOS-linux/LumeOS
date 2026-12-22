@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use cosmic::iced::Subscription;
 use cosmic::iced::futures::SinkExt;
-use lume_dive_core::paths::socket_path;
 use lume_dive_core::protocol::{ClientRequest, DaemonEvent};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
+
+use crate::session::daemon_socket;
 
 #[derive(Debug, Clone)]
 pub enum DaemonSignal {
@@ -24,7 +25,7 @@ pub fn daemon_subscription() -> Subscription<DaemonSignal> {
         cosmic::iced::stream::channel(
             64,
             |mut output: cosmic::iced::futures::channel::mpsc::Sender<DaemonSignal>| async move {
-            let sock = socket_path();
+            let sock = daemon_socket();
             let sub_line = format!(
                 "{}\n",
                 serde_json::to_string(&ClientRequest::Subscribe).unwrap_or_default()
@@ -62,7 +63,7 @@ pub fn daemon_subscription() -> Subscription<DaemonSignal> {
 
 /// Sends a one-shot [`ClientRequest`] to `lume-dived`.
 pub async fn send_request(req: ClientRequest) -> Result<(), String> {
-    let sock = socket_path();
+    let sock = daemon_socket();
     let mut stream = UnixStream::connect(&sock)
         .await
         .map_err(|e| format!("lume-dived offline ({}): {e}", sock.display()))?;
