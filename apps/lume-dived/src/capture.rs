@@ -16,11 +16,12 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use lume_dive_core::config::DiveConfig;
-use lume_dive_core::safety::is_window_blocked;
 use lume_wm::{WmState, WmWindow};
 use serde::Serialize;
 use tokio::process::Command;
 use tokio::sync::Mutex;
+
+use crate::privacy::is_private;
 
 /// Resolution of the capture shared by the voice model and the fast vision worker.
 pub const SHARED_CAPTURE_DIM: u32 = 1536;
@@ -90,13 +91,16 @@ impl ScreenCache {
     }
 }
 
+/// Why there is no picture. It says neither which window nor what it is.
+pub const PRIVATE_IN_PICTURE: &str = "capture blocked: a private window would be in the picture";
+
 /// A window the user keeps private that would be in a picture of `region` (x, y, width, height):
 /// shown on an active workspace and overlapping it, floating above the target or beside it.
 pub fn private_in<'a>(wm: &'a WmState, config: &DiveConfig, region: (i32, i32, i32, i32)) -> Option<&'a WmWindow> {
     let (x, y, w, h) = region;
     let shown_ws: Vec<i32> = wm.workspaces.iter().filter(|ws| ws.active).map(|ws| ws.id).collect();
     wm.windows.iter().find(|win| {
-        is_window_blocked(&win.app_id, &win.title, config)
+        is_private(win, config)
             && !win.minimized
             && (shown_ws.is_empty() || shown_ws.contains(&win.workspace_id))
             && win.x < x + w
@@ -114,14 +118,27 @@ pub fn still_shareable(wm: &WmState, config: &DiveConfig, frame: &CapturedFrame)
     }
     let region = (frame.logical_x, frame.logical_y, frame.logical_width, frame.logical_height);
     match private_in(wm, config, region) {
-        Some(w) => Err(format!("capture blocked: the private window '{}' is in the picture", w.app_id)),
+        Some(_) => Err(PRIVATE_IN_PICTURE.into()),
         None => Ok(()),
     }
 }
 
+/// [`take_picture`], and the windows are read again after it: a private one may have opened while the
+/// picture was taken, and when they cannot be read nobody knows.
+pub async fn capture_screen(
+    wm_state: &WmState,
+    config: &DiveConfig,
+    window_id: Option<&str>,
+    max_dim_override: Option<u32>,
+) -> Result<CapturedFrame, String> {
+    let frame = take_picture(wm_state, config, window_id, max_dim_override).await?;
+    let now = crate::session::comp().snapshot().await.map_err(|err| format!("no picture: cannot tell what is in it ({err})"))?;
+    still_shareable(&now, config, &frame).map(|()| frame)
+}
+
 /// Captures either a specific window (by `WmWindow::id`) or the focused output as compact JPEG.
 /// Refuses to capture blocklisted sensitive windows (password managers, lockscreens, polkit).
-pub async fn capture_screen(
+async fn take_picture(
     wm_state: &WmState,
     config: &DiveConfig,
     window_id: Option<&str>,
@@ -152,12 +169,9 @@ pub async fn capture_screen(
     };
 
     if let Some(win) = target_window
-        && is_window_blocked(&win.app_id, &win.title, config)
+        && is_private(win, config)
     {
-        return Err(format!(
-            "capture blocked: sensitive window '{}' ({}) is on the privacy blocklist",
-            win.title, win.app_id
-        ));
+        return Err(PRIVATE_IN_PICTURE.into());
     }
 
     let (logical_x, logical_y, logical_width, logical_height, target_desc, geom_or_out) =
@@ -191,8 +205,8 @@ pub async fn capture_screen(
             (0, 0, 1920, 1080, "desktop".to_string(), CaptureTarget::Desktop)
         };
 
-    if let Some(w) = private_in(wm_state, config, (logical_x, logical_y, logical_width, logical_height)) {
-        return Err(format!("capture blocked: the private window '{}' is in the picture", w.app_id));
+    if private_in(wm_state, config, (logical_x, logical_y, logical_width, logical_height)).is_some() {
+        return Err(PRIVATE_IN_PICTURE.into());
     }
 
     // Fast path: ask `grim` to downscale and emit JPEG directly in native libjpeg-turbo,
@@ -350,6 +364,7 @@ mod tests {
         WmWindow {
             id: id.into(),
             app_id: app.into(),
+            pid: std::process::id(),
             workspace_id: ws,
             x: rect.0,
             y: rect.1,

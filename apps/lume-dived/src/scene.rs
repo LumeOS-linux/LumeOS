@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt};
 use futures_util::future::join_all;
+use lume_dive_core::config::DiveConfig;
 use lume_wm::{WmState, WmWindow};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -23,6 +24,7 @@ use tokio::sync::Mutex;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 use crate::brake::Brake;
+use crate::privacy;
 
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const COMPONENT: &str = "org.a11y.atspi.Component";
@@ -250,6 +252,8 @@ pub struct Scene {
     pub note: Option<String>,
     /// The page is still arriving, so what is listed may be the old page or half of the new one.
     pub loading: bool,
+    /// A tab or side bar of the window holds something private, so nothing of it is here.
+    pub private_tab: bool,
     pub build_ms: u64,
     #[serde(skip)]
     frame: Option<ObjRef>,
@@ -291,11 +295,12 @@ impl Scene {
             rev,
             window_id: win.map(|w| w.id.clone()).unwrap_or_default(),
             app_id: win.map(|w| w.app_id.clone()).unwrap_or_default(),
-            title: win.map(|w| w.title.clone()).unwrap_or_default(),
+            title: win.map(privacy::title).unwrap_or_default(),
             mapping: None,
             elements: Vec::new(),
             note: Some(note.into()),
             loading: false,
+            private_tab: false,
             build_ms: 0,
             frame: None,
             toolkit: None,
@@ -419,6 +424,15 @@ impl Scene {
     /// Whether the window shows something private, such as a password manager in the side bar.
     pub fn shows_tab(&self, matches: impl Fn(&str) -> bool) -> bool {
         self.elements.iter().any(|e| e.role == "tab" && e.has(STATE_SELECTED) && matches(&e.name))
+    }
+
+    /// Takes out what is private: a tab nobody looks at loses its place in the list, and with one
+    /// that is open nothing of the window is left.
+    pub(crate) fn hide_private(&mut self, config: &DiveConfig) {
+        if self.shows_tab(|name| privacy::is_private_name(name, config)) {
+            *self = Self { private_tab: true, ..Self::empty(self.rev, None, "no focused window") };
+        }
+        self.elements.retain(|e| e.role != "tab" || !privacy::is_private_name(&e.name, config));
     }
 
     pub fn find(&self, id: u32) -> Option<&Element> {
@@ -606,7 +620,8 @@ impl SceneClient {
     }
 
     /// Builds the scene for the focused window. Never fails: problems end up in `Scene::note`.
-    pub async fn build(&self, wm: &WmState) -> Arc<Scene> {
+    /// A private window is never read: the scene is the one of a screen without a window.
+    pub async fn build(&self, wm: &WmState, config: &DiveConfig) -> Arc<Scene> {
         let started = Instant::now();
         let rev = {
             let mut st = self.inner.lock().await;
@@ -617,15 +632,18 @@ impl SceneClient {
             .focused_window
             .as_deref()
             .and_then(|fid| wm.windows.iter().find(|w| w.id == fid))
-            .or_else(|| wm.windows.iter().find(|w| w.focused));
+            .or_else(|| wm.windows.iter().find(|w| w.focused))
+            .filter(|w| !privacy::is_private(w, config));
+        let hidden: Vec<&str> = wm.windows.iter().filter(|w| privacy::is_private(w, config)).map(|w| w.title.trim()).collect();
         let mut scene = match win {
             None => Scene::empty(rev, None, "no focused window"),
-            Some(win) => match tokio::time::timeout(BUILD_TIMEOUT, self.build_for(rev, win, output_scale(wm, win))).await {
+            Some(win) => match tokio::time::timeout(BUILD_TIMEOUT, self.build_for(rev, win, output_scale(wm, win), &hidden)).await {
                 Ok(Ok(scene)) => scene,
                 Ok(Err(note)) => Scene::empty(rev, Some(win), note),
                 Err(_) => Scene::empty(rev, Some(win), "accessibility query timed out"),
             },
         };
+        scene.hide_private(config);
         scene.build_ms = started.elapsed().as_millis() as u64;
         let scene = Arc::new(scene);
         let mut st = self.inner.lock().await;
@@ -653,9 +671,9 @@ impl SceneClient {
             .find_map(|s| s.find(id).map(|e| (Arc::clone(s), e.clone())))
     }
 
-    async fn build_for(&self, rev: u32, win: &WmWindow, output_scale: f64) -> Result<Scene, String> {
+    async fn build_for(&self, rev: u32, win: &WmWindow, output_scale: f64, hidden: &[&str]) -> Result<Scene, String> {
         let conn = self.connection().await?;
-        let frame = find_frame(&conn, win)
+        let frame = find_frame(&conn, win, hidden)
             .await?
             .ok_or_else(|| format!("'{}' exposes no accessibility tree", win.app_id))?;
         let outer = extents(&conn, &frame)
@@ -688,11 +706,12 @@ impl SceneClient {
             rev,
             window_id: win.id.clone(),
             app_id: win.app_id.clone(),
-            title: win.title.clone(),
+            title: privacy::title(win),
             mapping: Some(mapping),
             elements,
             note,
             loading,
+            private_tab: false,
             build_ms: 0,
             frame: Some(frame),
             toolkit,
@@ -965,15 +984,16 @@ async fn read_role(conn: &zbus::Connection, obj: &ObjRef) -> Option<u32> {
     call(conn, obj, ACCESSIBLE, "GetRole", &()).await?.body().deserialize().ok()
 }
 
-/// Finds the toplevel whose title is the compositor's window title.
-async fn find_frame(conn: &zbus::Connection, win: &WmWindow) -> Result<Option<ObjRef>, String> {
+/// Finds the toplevel whose title is the compositor's window title. One called like a private window
+/// (`hidden`) may be that window, so it is not taken.
+async fn find_frame(conn: &zbus::Connection, win: &WmWindow, hidden: &[&str]) -> Result<Option<ObjRef>, String> {
     let root = ObjRef { bus: REGISTRY.into(), path: ROOT.into() };
     let apps = children(conn, &root).await;
     if apps.is_empty() {
         return Err("no application is exposing accessibility yet".into());
     }
     let wanted = win.title.trim().to_string();
-    let frames: Vec<(ObjRef, String)> = stream::iter(apps)
+    let mut frames: Vec<(ObjRef, String)> = stream::iter(apps)
         .map(|app| async move {
             let frames = children(conn, &app).await;
             stream::iter(frames)
@@ -989,6 +1009,7 @@ async fn find_frame(conn: &zbus::Connection, win: &WmWindow) -> Result<Option<Ob
         .flat_map(stream::iter)
         .collect()
         .await;
+    frames.retain(|(_, n)| !hidden.contains(&n.as_str()));
     if let Some((f, _)) = frames.iter().find(|(_, n)| !n.is_empty() && *n == wanted) {
         return Ok(Some(f.clone()));
     }
@@ -1429,6 +1450,21 @@ pub fn scene_event(scene: &Scene, trigger: &str) -> Value {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_private_tab_leaves_nothing_of_its_window() {
+        let tab = |name: &str, selected: bool| Element { role: "tab", states: u64::from(selected) << STATE_SELECTED, ..element(name, 0.0, 0.0, false) };
+        let config = DiveConfig::default();
+        let mut scene = Scene { title: "Loja".into(), ..Scene::empty(1, None, "") };
+        scene.elements = vec![tab("Loja", true), tab("Bitwarden: conta do banco", false), element("Comprar", 0.0, 0.0, false)];
+        scene.hide_private(&config);
+        let names: Vec<_> = scene.elements.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!((names, scene.private_tab), (vec!["Loja", "Comprar"], false));
+        scene.elements.push(tab("Bitwarden", true));
+        scene.hide_private(&config);
+        assert!(scene.private_tab && scene.elements.is_empty() && scene.title.is_empty());
+        assert!(crate::actions::private_tab(&scene, &config), "and it is still known that there is no looking");
+    }
 
     fn window(x: i32, y: i32, width: i32, height: i32) -> WmWindow {
         WmWindow { id: "w".into(), x, y, width, height, ..WmWindow::default() }

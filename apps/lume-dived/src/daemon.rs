@@ -61,6 +61,7 @@ use crate::voice::{
 };
 use crate::brake::{Action, Brake, HeldLease};
 use crate::peer::Peer;
+use crate::privacy;
 use crate::worker_pool::WarmWorkerPool;
 
 
@@ -173,7 +174,6 @@ impl SharedState {
             voice_listening: false,
             voice_reply: config.voice_reply,
             elevenlabs_ready: session::voice_key().is_some(),
-            active_window_title: None,
             last_message: None,
         };
         Self {
@@ -449,12 +449,6 @@ fn bind_socket(path: &Path) -> io::Result<UnixListener> {
 
 pub(crate) fn update_wm_state(st: &mut SharedState, wm: WmState) {
     st.status.compositor_connected = true;
-    st.status.active_window_title = wm
-        .focused_window
-        .as_deref()
-        .and_then(|fid| wm.windows.iter().find(|w| w.id == fid))
-        .or_else(|| wm.windows.iter().find(|w| w.focused))
-        .map(|w| w.title.clone());
     st.wm_state = wm;
 }
 
@@ -897,10 +891,9 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                 let comp = { shared.lock().await.comp.clone() };
                 let fresh = comp.snapshot().await;
                 let mut st = shared.lock().await;
-                if let Ok(snap) = fresh {
-                    update_wm_state(&mut st, snap);
-                }
-                st.wm_state.clone()
+                // What cannot be read is not told from memory.
+                let read = fresh.map(|snap| update_wm_state(&mut st, snap)).is_ok();
+                if read { st.wm_state.clone() } else { WmState::default() }
             };
 
             let a11y = if include_a11y {
@@ -910,15 +903,19 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                 None
             };
 
-            let mode = shared.lock().await.mode();
+            let (mode, config) = {
+                let st = shared.lock().await;
+                (st.mode(), st.config.clone())
+            };
+            let public = privacy::screen(&wm_state, &config);
             DaemonReply::ok_payload(json!({
                 "mode": mode,
-                "compositor": wm_state.compositor,
-                "focused_output": wm_state.focused_output,
-                "focused_window": wm_state.focused_window,
-                "outputs": wm_state.outputs,
-                "workspaces": wm_state.workspaces,
-                "windows": wm_state.windows,
+                "compositor": public.compositor,
+                "focused_output": public.focused_output,
+                "focused_window": public.focused_window,
+                "outputs": public.outputs,
+                "workspaces": public.workspaces,
+                "windows": public.windows,
                 "a11y": a11y,
             }))
         }
@@ -1056,9 +1053,21 @@ pub(crate) fn app_command(bin: &str) -> Result<tokio::process::Command, String> 
     if !(user_manager && command_exists("systemd-run")) {
         return Ok(tokio::process::Command::new(bin));
     }
+    Ok(scope_of(bin))
+}
+
+fn scope_of(bin: &str) -> tokio::process::Command {
+    debug_assert!(session::program(bin).is_ok());
     let mut cmd = tokio::process::Command::new("systemd-run");
-    cmd.args(["--user", "--scope", "--collect", "--quiet", "--slice=app.slice", "--", bin]);
-    Ok(cmd)
+    cmd.args(["--user", "--scope", "--collect", "--quiet", "--slice=app.slice"]);
+    // The journal gets this line: without it, the whole command, and the address in it.
+    cmd.args(["--description", bin, "--", bin]);
+    cmd
+}
+
+/// What is told of an app that opened: of the address, only whose it is.
+fn opened(bin: &str, url: Option<&str>) -> String {
+    format!("Opened {bin} {}", url.map(privacy::site).unwrap_or_default()).trim().to_string()
 }
 
 async fn execute_mcp_open(
@@ -1120,7 +1129,7 @@ async fn execute_mcp_open(
 
     match brake.start(&mut cmd) {
         Ok(_child) => {
-            let desc = format!("Opened {bin} {}", final_args.join(" ")).trim().to_string();
+            let desc = opened(&bin, url.as_deref());
             let mut st = shared.lock().await;
             let cache = st.screen_cache.clone();
             let (cx, cy) = focused_anchor_pos(&st.wm_state, st.agent_cursor_pos);
@@ -1217,7 +1226,7 @@ pub(crate) fn is_allowed_window_action(action: &lume_wm::WmAction) -> bool {
 
 /// The names a window goes by: its `app_id` or class, and the program behind it, since
 /// `foot --app-id=x` chooses the first. `None` when the program cannot be told for sure.
-fn names_of(w: &lume_wm::WmWindow) -> Option<Vec<String>> {
+pub(crate) fn names_of(w: &lume_wm::WmWindow) -> Option<Vec<String>> {
     let mut names = vec![w.app_id.clone()];
     if w.pid == 0 {
         return None;
@@ -2074,10 +2083,7 @@ async fn act_batch_now(
             .or_else(|| st.wm_state.windows.iter().find(|w| w.focused))
             && is_window_blocked(&win.app_id, &win.title, &st.config)
         {
-            return DaemonReply::err(format!(
-                "dive_act_batch blocked: focused window '{}' ({}) is on the sensitive-app blocklist",
-                win.title, win.app_id
-            ));
+            return DaemonReply::err("dive_act_batch blocked: the focused window is on the sensitive-app blocklist");
         }
         st.last_capture
     };
@@ -2440,8 +2446,8 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
                 && point.0 < f64::from(w.x) + f64::from(w.width)
                 && point.1 < f64::from(w.y) + f64::from(w.height)
         };
-        if let Some(w) = wm.windows.iter().filter(shown).filter(inside).find(|w| blocked(w)) {
-            return Err(format!("refused: '{}' is on the sensitive-app blocklist", w.app_id));
+        if wm.windows.iter().filter(shown).filter(inside).any(blocked) {
+            return Err("refused: a window at that point is on the sensitive-app blocklist".into());
         }
         let under = focused
             .filter(|w| shown(w) && inside(w))
@@ -2464,7 +2470,7 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
             return Err("refused: no focused window to send this input to".into());
         };
         if blocked(win) {
-            return Err(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", win.app_id));
+            return Err("refused: the window that has the focus is on the sensitive-app blocklist".into());
         }
         if let Some(why) = refused(win) {
             return Err(why.into());
@@ -2489,14 +2495,25 @@ fn report_payload(report: &Report, with_scene: bool) -> serde_json::Value {
 }
 
 async fn send_reply(writer: &mut tokio::net::unix::OwnedWriteHalf, reply: &DaemonReply) -> io::Result<()> {
-    let mut line = serde_json::to_string(reply).map_err(io::Error::other)?;
+    let mut reply = std::borrow::Cow::Borrowed(reply);
+    if reply.status.as_ref().is_some_and(|s| s.last_message.is_some()) {
+        let last = reply.to_mut().status.as_mut().and_then(|s| s.last_message.as_mut());
+        last.map(|said| *said = privacy::without_addresses(said));
+    }
+    let mut line = serde_json::to_string(&*reply).map_err(io::Error::other)?;
     line.push('\n');
     writer.write_all(line.as_bytes()).await?;
     writer.flush().await
 }
 
+/// Every client of the socket gets these, so an address in them is cut to its domain. The settings
+/// go as they are: they come back from the HUD to be saved.
 async fn send_event(writer: &mut tokio::net::unix::OwnedWriteHalf, event: &DaemonEvent) -> io::Result<()> {
-    let mut line = serde_json::to_string(event).map_err(io::Error::other)?;
+    let mut told = serde_json::to_value(event).map_err(io::Error::other)?;
+    if !matches!(event, DaemonEvent::ConfigUpdated { .. }) {
+        told = privacy::in_json(told);
+    }
+    let mut line = told.to_string();
     line.push('\n');
     writer.write_all(line.as_bytes()).await?;
     writer.flush().await
@@ -2941,6 +2958,11 @@ mod tests {
     /// A `lume-comp` that answers `dive_*` and writes down every request. `acquire` is its answer
     /// to `dive_acquire` ("ok" or an error); an op with "bad" in it is turned down.
     fn fake_comp(name: &str, acquire: &'static str) -> (std::path::PathBuf, Arc<std::sync::Mutex<Vec<Value>>>) {
+        fake_comp_showing(name, acquire, None)
+    }
+
+    /// The same with windows, for who asks what is on the screen.
+    fn fake_comp_showing(name: &str, acquire: &'static str, state: Option<WmState>) -> (std::path::PathBuf, Arc<std::sync::Mutex<Vec<Value>>>) {
         let dir = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("lume-comp.sock");
@@ -2952,7 +2974,7 @@ mod tests {
             let mut next_id = 0u64;
             while let Ok((stream, _)) = listener.accept().await {
                 next_id += 1;
-                let (id, log) = (next_id, Arc::clone(&log));
+                let (id, log, state) = (next_id, Arc::clone(&log), state.clone());
                 tokio::spawn(async move {
                     let (read, mut write) = stream.into_split();
                     let mut lines = BufReader::new(read).lines();
@@ -2960,6 +2982,7 @@ mod tests {
                         let req: Value = serde_json::from_str(&line).unwrap();
                         log.lock().unwrap().push(req.clone());
                         let reply = match req["op"].as_str() {
+                            Some("snapshot") if state.is_some() => json!({ "ok": true, "state": state }),
                             Some("dive_acquire") if acquire != "ok" => json!({ "ok": false, "error": acquire }),
                             Some("dive_acquire") => json!({ "ok": true, "lease_id": id }),
                             Some("dive_input") if req["ops"].to_string().contains("bad") => {
@@ -4376,5 +4399,253 @@ mod tests {
         // 1920 + 0.7113 * 2560 = 3740.9, 0.2438 * 1440 = 351.1
         assert!((x - 3740.9).abs() < 0.5, "x={x}");
         assert!((y - 351.1).abs() < 0.5, "y={y}");
+    }
+    /// In the title of every private window, and nowhere else.
+    const MARK: &str = "zebra-marca-7";
+
+    /// A public window, and private ones of every kind: from the blocklist, minimized, of a program
+    /// nobody can tell, without an app, and a browser with a password manager in it.
+    fn private_screen(focused: &str) -> WmState {
+        let mark = |id: &str, app: &str| WmWindow { title: format!("{MARK} {id}"), ..window(id, app, (900, 0, 300, 300), focused == id) };
+        WmState {
+            windows: vec![
+                WmWindow { title: "Relatorio de vendas".into(), ..window("1", "firefox", (0, 0, 800, 600), focused == "1") },
+                mark("2", "org.keepassxc.KeePassXC"),
+                WmWindow { minimized: true, ..mark("3", "bitwarden") },
+                WmWindow { pid: 0, ..mark("4", "quem-sera") },
+                mark("5", ""),
+                WmWindow { title: format!("{MARK} | Bitwarden Web Vault"), ..mark("6", "google-chrome") },
+            ],
+            workspaces: vec![WmWorkspace { id: 1, active: true, windows: 6, ..WmWorkspace::default() }],
+            focused_window: Some(focused.into()),
+            ..WmState::default()
+        }
+    }
+
+    /// A `claude` that keeps what it is told.
+    fn recorder(name: &str) -> (FakeCli, std::path::PathBuf) {
+        let told = std::env::temp_dir().join(format!("lume-dived-told-{}-{name}", std::process::id()));
+        let _ = fs::remove_file(&told);
+        let answer = r#"{"type":"result","result":"{\"say\":\"ok\"}"}"#;
+        (FakeCli::saying(name, &format!("while read -r line; do printf '%s\\n' \"$line\" >> {}; echo '{answer}'; done", told.display())), told)
+    }
+
+    async fn on_the_socket(shared: &Arc<Mutex<SharedState>>, requests: &[ClientRequest]) -> Vec<String> {
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(handle_client(server, Arc::clone(shared)));
+        let (read, mut write) = client.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let mut replies = Vec::new();
+        for request in requests {
+            write.write_all(format!("{}\n", serde_json::to_string(request).unwrap()).as_bytes()).await.unwrap();
+            let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line()).await.expect("it answers");
+            replies.push(line.unwrap().unwrap());
+        }
+        replies
+    }
+
+    /// Everything a subscribed client gets, but for the settings, which hold the blocklist itself.
+    async fn listen(shared: &Arc<Mutex<SharedState>>) -> Arc<std::sync::Mutex<Vec<String>>> {
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(handle_client(server, Arc::clone(shared)));
+        let (read, mut write) = client.into_split();
+        write.write_all(b"{\"op\":\"subscribe\"}\n").await.unwrap();
+        let mut lines = BufReader::new(read).lines();
+        for _ in 0..4 {
+            lines.next_line().await.unwrap().unwrap();
+        }
+        let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = Arc::clone(&got);
+        tokio::spawn(async move {
+            let _write = write;
+            while let Ok(Some(line)) = lines.next_line().await {
+                if !line.contains("\"config_updated\"") {
+                    kept.lock().unwrap().push(line);
+                }
+            }
+        });
+        got
+    }
+
+    /// Every way out of the daemon with the windows `wm`, by name, after `set` changed what the user
+    /// may change. `written` has what went to the trace and the journal, which all the tests share.
+    /// "quick prompt" and "deep prompt" ask the model directly, past `start_prompt_turn`.
+    async fn everything_told(name: &str, wm: WmState, set: impl FnOnce(&mut SharedState)) -> Vec<(String, String)> {
+        let (sock, _) = fake_comp_showing(name, "ok", Some(wm.clone()));
+        let shared = acting(&sock);
+        let (claude, told) = recorder(name);
+        let config = {
+            let mut st = shared.lock().await;
+            st.wm_state = wm.clone();
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.config.voice_reply = false;
+            set(&mut st);
+            st.config.clone()
+        };
+        let read = |path: &std::path::PathBuf| fs::read_to_string(path).unwrap_or_default();
+        let events = listen(&shared).await;
+        let mut out = Vec::new();
+
+        // the quick model
+        let scene = refresh_scene(&shared, "test").await;
+        let frame = CapturedFrame::default();
+        let (_keep, cancel) = watch::channel(false);
+        let pool = shared.lock().await.worker_pool.clone();
+        for step in [0, 1] {
+            pool.run_claude_inline_vision_step(&config, DiveMode::Act, &wm, &scene, &frame, "o que tem aqui?", step, cancel.clone()).await.unwrap();
+        }
+        out.push(("quick prompt".to_string(), read(&told)));
+        fs::remove_file(&told).unwrap();
+
+        // the one with tools
+        let (tx, mut rx) = mpsc::channel(64);
+        run_subscription_turn(config.clone(), DiveMode::Act, ExecutionTier::Deep, wm.clone(), "o que tem aqui?".into(), cancel, 1, tx).await;
+        while rx.recv().await.is_some() {}
+        out.push(("deep prompt".to_string(), read(&told)));
+        fs::remove_file(&told).unwrap();
+
+        // the tools, on the socket
+        let click = json!({ "type": "click", "x": 1000, "y": 100 });
+        let requests = [
+            ClientRequest::GetStatus,
+            ClientRequest::McpContext { include_a11y: false },
+            ClientRequest::McpContext { include_a11y: true },
+            ClientRequest::McpCapture { window_id: None, max_dim: None },
+            ClientRequest::McpCapture { window_id: Some("2".into()), max_dim: None },
+            ClientRequest::McpSteps { steps: vec![click.clone()], reason: None, coord_space: Some("global".into()) },
+            ClientRequest::McpSteps { steps: vec![json!({ "type": "key_combo", "keys": ["Tab"] })], reason: None, coord_space: None },
+        ];
+        for (request, reply) in requests.iter().zip(on_the_socket(&shared, &requests).await) {
+            out.push((format!("{request:?}"), reply));
+        }
+
+        // a shortcut, whose refusal the user reads
+        let batch = act_batch_now(&shared, key(), None, None).await;
+        out.push(("shortcut".to_string(), serde_json::to_string(&batch).unwrap()));
+        assert!(start_prompt_turn(&shared, "copia".into(), None, None).await.ok);
+
+        // the voice, though it is off: the screen, the session, the tools and the memory
+        let view = voice_view(&shared, "speech").await;
+        out.push(("voice session".to_string(), crate::eleven_realtime::instructions(&config, &[], Some(&view.list))));
+        for (tool, arguments) in [("dive_act", json!({ "ops": [click] })), ("dive_look", json!({ "question": "o que é isto?" }))] {
+            let result = run_voice_tool(&shared, tool, &arguments).await;
+            out.push((format!("voice {tool}"), format!("{} {:?}", result.output, result.scene)));
+            out.push((format!("voice memory {tool}"), crate::eleven_realtime::remembered(tool, &arguments, &result.output)));
+        }
+        let (brain, input) = mpsc::channel(4);
+        tokio::spawn(brain::run_brain(Arc::clone(&shared), config, input));
+        let stops = shared.lock().await.stops;
+        brain.send(BrainInput::Heard { text: "o que tem aqui?".into(), view: Some(view), stops }).await.unwrap();
+        for _ in 0..80 {
+            if read(&told).contains("[TELA]") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        out.push(("voice mind".to_string(), read(&told)));
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        out.push(("last message".to_string(), format!("{:?}", shared.lock().await.status)));
+        out.extend(events.lock().unwrap().iter().map(|e| ("event".to_string(), e.clone())));
+        out
+    }
+
+    /// Keeps what would go to the journal.
+    struct Journal(std::sync::Mutex<Vec<String>>);
+    static JOURNAL: Journal = Journal(std::sync::Mutex::new(Vec::new()));
+
+    impl log::Log for Journal {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record) {
+            self.0.lock().unwrap().push(record.args().to_string());
+        }
+        fn flush(&self) {}
+    }
+
+    fn keep_the_journal() {
+        let _ = log::set_logger(&JOURNAL);
+        log::set_max_level(log::LevelFilter::Trace);
+    }
+
+    fn written(mark: &str) -> Vec<(String, String)> {
+        let all = |kept: &std::sync::Mutex<Vec<String>>| kept.lock().unwrap().iter().filter(|l| l.contains(mark)).cloned().collect::<Vec<_>>();
+        let journal = all(&JOURNAL.0).into_iter().map(|l| ("journal".to_string(), l));
+        journal.chain(all(&trace::tests::KEPT).into_iter().map(|l| ("trace".to_string(), l))).collect()
+    }
+
+    #[tokio::test]
+    async fn nothing_of_a_private_window_leaves_the_daemon() {
+        keep_the_journal();
+        for focused in ["1", "2", "3", "4", "5", "6"] {
+            let mut told = everything_told(&format!("private-{focused}"), private_screen(focused), |_| {}).await;
+            assert!(told.len() > 15, "{told:#?}");
+            assert!(told.iter().any(|(way, text)| way == "voice mind" && text.contains("[TELA]")), "the mind was asked");
+            told.extend(written(MARK));
+            let shows = |text: &str| {
+                let text = text.to_lowercase();
+                [MARK, "keepass", "bitwarden", "quem-sera", "web vault"].iter().any(|word| text.contains(word))
+            };
+            let found: Vec<_> = told.iter().filter(|(_, text)| shows(text)).collect();
+            assert!(found.is_empty(), "window {focused} in front: {found:#?}");
+            if focused == "1" {
+                // what is public is still told, and the count of the workspace is of it alone
+                for (way, needed) in [("quick prompt", "Relatorio de vendas"), ("deep prompt", "firefox"), ("McpContext { include_a11y: false }", "Relatorio de vendas")] {
+                    let text = &told.iter().find(|(name, _)| name == way).unwrap().1;
+                    assert!(text.contains(needed), "{way}: {text}");
+                }
+                let context = &told.iter().find(|(name, _)| name == "McpContext { include_a11y: false }").unwrap().1;
+                let context: Value = serde_json::from_str(context).unwrap();
+                assert_eq!(context["payload"]["windows"].as_array().unwrap().len(), 1);
+                assert_eq!(context["payload"]["workspaces"][0]["windows"], 1);
+                assert_eq!(context["payload"]["focused_window"], "1");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_address_leaves_the_daemon_as_a_domain() {
+        keep_the_journal();
+        const SECRET: &str = "girafa-segredo-9";
+        let (sock, _) = fake_comp("addresses", "ok");
+        let shared = acting(&sock);
+        let claude = FakeCli::new("addresses");
+        {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.config.voice_reply = false;
+        }
+        let events = listen(&shared).await;
+        let mut ended = shared.lock().await.events_tx.subscribe();
+        let address = format!("https://ana:{SECRET}@{SECRET}.banco.com.br/{SECRET}?token={SECRET}#{SECRET}");
+        let prompt = format!("compara {address} com loja.com/a?chave={SECRET}");
+        assert!(start_prompt_turn(&shared, prompt, None, None).await.ok);
+        finished(&mut ended).await;
+        let open = |url: Option<String>, app: Option<String>| ClientRequest::McpOpen { url, app, args: vec![] };
+        let requests = [open(Some(address.clone()), None), open(None, Some(address.clone())), open(Some(address.clone()), Some("lume-calc".into())), ClientRequest::GetStatus];
+        let mut told: Vec<_> = on_the_socket(&shared, &requests).await.into_iter().map(|r| ("reply".to_string(), r)).collect();
+        // the words of a model about its step
+        let step = StepEntry { kind: "tool".into(), detail: format!("abrindo {address}") };
+        let _ = shared.lock().await.events_tx.send(DaemonEvent::StepLog { step });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        told.extend(events.lock().unwrap().iter().map(|e| ("event".to_string(), e.clone())));
+        assert!(told.iter().any(|(_, text)| text.contains("banco.com.br")), "the domain is still told: {told:#?}");
+        told.extend(written(SECRET));
+        let found: Vec<_> = told.iter().filter(|(_, text)| text.contains(SECRET)).collect();
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    #[test]
+    fn what_opened_is_told_and_logged_without_its_address() {
+        assert_eq!(opened("firefox", Some("https://a.banco.com.br/x?token=1")), "Opened firefox banco.com.br");
+        assert_eq!(opened("lume-calc", None), "Opened lume-calc");
+        // systemd writes the description of the scope to the journal, and the whole command without one
+        let bin = std::env::temp_dir().join("app");
+        let bin = bin.to_string_lossy();
+        let args: Vec<_> = scope_of(&bin).as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let at = args.iter().position(|a| a == "--description").expect("a description");
+        assert_eq!(args[at + 1], bin);
+        assert!(at < args.iter().position(|a| a == "--").unwrap());
     }
 }

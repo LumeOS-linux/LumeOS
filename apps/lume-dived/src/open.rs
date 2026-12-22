@@ -11,6 +11,8 @@ use std::path::Path;
 use lume_dive_core::config::DiveConfig;
 use lume_dive_core::{TERMINALS_OFF, is_terminal};
 
+use crate::privacy::without_addresses;
+
 /// What to run: the program and its arguments, all from trusted places.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
@@ -95,12 +97,12 @@ pub fn plan(
     if is_terminal(name) || alias.as_deref().is_some_and(|cmd| cmd.split_whitespace().any(program)) {
         return Err(TERMINALS_OFF.into());
     }
-    let refuse_url = |what: &str| format!("'{what}' does not take an address");
+    let refuse_url = |what: &str| format!("'{}' does not take an address", without_addresses(what));
 
     // 1. The user's own alias: their command, as a single program.
     if let Some(cmd) = alias {
         if cmd.split_whitespace().count() != 1 || is_interpreter(&cmd) {
-            return Err(format!("the alias '{name}' must name one app, not a command"));
+            return Err(format!("the alias '{}' must name one app, not a command", without_addresses(name)));
         }
         if url.is_some() {
             return Err(refuse_url(name));
@@ -109,7 +111,7 @@ pub fn plan(
     }
     // 2. The Lume apps and the browsers.
     let (bins, takes_url) = known(&lower).ok_or_else(|| {
-        format!("'{name}' is not an app the Dive may open: the Lume apps, a browser, or an alias the user saved")
+        format!("'{}' is not an app the Dive may open: the Lume apps, a browser, or an alias the user saved", without_addresses(name))
     })?;
     let bin = bins.iter().find(|b| installed(b)).unwrap_or(&bins[0]).to_string();
     if url.is_some() && !takes_url {

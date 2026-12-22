@@ -30,6 +30,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Map, Value, json};
 
 use crate::capture::CapturedFrame;
+use crate::privacy::in_json;
 
 const SCHEMA_VERSION: u32 = 1;
 const RETENTION: Duration = Duration::from_secs(14 * 24 * 3600);
@@ -220,7 +221,11 @@ pub fn end_turn(outcome: &str) {
 }
 
 /// Writes one event. `fields` must be a JSON object; its keys are merged into the envelope.
+/// Addresses in them are cut to their domain.
 pub fn emit(ev: &str, fields: Value) {
+    let fields = in_json(fields);
+    #[cfg(test)]
+    tests::KEPT.lock().unwrap().push(format!("{ev} {fields}"));
     let Some(tracer) = TRACER.get() else { return };
     let mut line = Map::new();
     line.insert("v".into(), json!(SCHEMA_VERSION));
@@ -384,6 +389,18 @@ fn is_negative_feedback(text: &str) -> bool {
     .any(|needle| t.contains(needle))
 }
 
+/// Traces of before `privacy.rs` have the title of a private window in these two refusals.
+fn without_old_titles(v: Value) -> Value {
+    match v {
+        Value::String(s) if s.contains("blocked: sensitive window '") || s.contains("blocked: focused window '") => {
+            json!("refused: a private window")
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(without_old_titles).collect()),
+        Value::Object(map) => Value::Object(map.into_iter().map(|(k, v)| (k, without_old_titles(v))).collect()),
+        other => other,
+    }
+}
+
 pub fn read_events(days: usize) -> Vec<Value> {
     let Ok(entries) = fs::read_dir(trace_dir()) else { return Vec::new() };
     let mut files: Vec<PathBuf> = entries
@@ -403,6 +420,7 @@ pub fn read_events(days: usize) -> Vec<Value> {
         .filter_map(|p| File::open(p).ok())
         .flat_map(|f| BufReader::new(f).lines().map_while(Result::ok))
         .filter_map(|l| serde_json::from_str(&l).ok())
+        .map(|event| without_old_titles(in_json(event)))
         .collect()
 }
 
@@ -525,8 +543,11 @@ pub fn print_stats(days: usize) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// What all the tests of this run wrote to the trace.
+    pub(crate) static KEPT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     #[test]
     fn recognizes_complaints_from_real_sessions() {
@@ -552,6 +573,16 @@ mod tests {
         assert!(turn.first_tool >= turn.speech_stopped);
         assert_eq!(turn.aims.len(), 1);
         assert_eq!(turn.errors, ["aim.failed: not found"]);
+    }
+
+    #[test]
+    fn an_old_trace_tells_no_title_or_address() {
+        let events = [
+            json!({ "turn": "a", "ev": "tool.result", "output": { "error": "capture blocked: sensitive window 'conta-secreta' (x) is on the privacy blocklist" } }),
+            json!({ "turn": "a", "ev": "turn.summary", "errors": ["input: dive_act_batch blocked: focused window 'conta-secreta' (x) is on it"], "heard": "abre https://a.com/conta-secreta" }),
+        ];
+        let text = json!(events.map(|e| without_old_titles(in_json(e)))).to_string();
+        assert!(!text.contains("conta-secreta") && text.contains("a.com") && text.contains("tool.result"), "{text}");
     }
 
     #[test]
