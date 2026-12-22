@@ -7332,12 +7332,27 @@ pub(crate) mod tests {
         assert_eq!((reply.error.as_deref(), sent.len()), (Some(wait::STILL_THERE), 0));
         // another window in front: the one that comes back is not typed in either
         let windows = [vec![Some(alone("1", "firefox", PLACE)); 8], vec![Some(alone("2", "firefox", PLACE))]].concat();
-        let (reply, sent, _) = waits("elsewhere", &["3"], windows, shows).await;
+        let long = after(json!({ "type": "wait", "for": "Largada da Ana", "seconds": 20 }));
+        let (reply, sent, took) = waits("elsewhere", &["3"], windows, long).await;
         assert_eq!((reply.error.as_deref(), sent.len()), (Some(wait::ELSEWHERE), 0));
+        assert!(took < Duration::from_secs(2), "it ends when the window comes, not at the limit: {took:?}");
         assert_eq!(proof::fate_of_failure(wait::ELSEWHERE, false), Fate::Refused, "the user went there: nothing is tried again");
         for error in [wait::NEVER, wait::STILL_THERE, wait::STILL_LOADING, wait::TELLS_NOTHING, wait::ALREADY] {
             assert_eq!(proof::fate_of_failure(error, false), Fate::Nothing, "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_window_that_does_not_tell_what_it_says_goes_back_to_the_model() {
+        let waits = r#"{"say":"Esperando.","ops":[{"type":"wait","for":"Go!","seconds":0.3},{"type":"type_text","text":"oi"}],"continue_loop":false}"#;
+        describes_nothing("1");
+        // the model is asked again, and what it does then goes out
+        let (_, said, asked, sent) = interrupted("wait-unread", &[waits, PRESSES, r#"{"done":true}"#], 0).await;
+        assert_eq!((asked, sent), (3, 1), "{said}");
+        // and a request that ends there does not say that it was typed
+        let (ok, said, asked, sent) = interrupted("wait-unread-ends", &[waits, r#"{"say":"Escrevi.","ops":[]}"#], 0).await;
+        assert_eq!((ok, asked, sent), (false, 2, 0), "{said}");
+        crate::actions::tests::describe_screen(None);
     }
 
     #[tokio::test]
