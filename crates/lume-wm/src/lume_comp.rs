@@ -18,6 +18,7 @@ use crate::protocol::{
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
+const FIRST_RECONNECT: Duration = Duration::from_millis(50);
 
 /// Returns the `lume-comp` IPC Unix socket path (`$LUME_COMP_SOCK` if set and
 /// non-empty, otherwise `$XDG_RUNTIME_DIR/lume-comp.sock`).
@@ -860,6 +861,7 @@ pub fn subscribe_dive_events_at(path: PathBuf) -> broadcast::Receiver<DiveStream
             Err(_) => return,
         };
 
+        let mut wait = FIRST_RECONNECT;
         loop {
             if tx.receiver_count() == 0 {
                 return;
@@ -867,13 +869,15 @@ pub fn subscribe_dive_events_at(path: PathBuf) -> broadcast::Receiver<DiveStream
             let stream = match UnixStream::connect(&path).await {
                 Ok(s) => s,
                 Err(_) => {
-                    tokio::time::sleep(RECONNECT_DELAY).await;
+                    tokio::time::sleep(wait).await;
+                    wait = longer(wait);
                     continue;
                 }
             };
             let (read_half, mut write_half) = stream.into_split();
             if write_half.write_all(subscribe_line.as_bytes()).await.is_err() {
-                tokio::time::sleep(RECONNECT_DELAY).await;
+                tokio::time::sleep(wait).await;
+                wait = longer(wait);
                 continue;
             }
             let _ = write_half.flush().await;
@@ -884,6 +888,7 @@ pub fn subscribe_dive_events_at(path: PathBuf) -> broadcast::Receiver<DiveStream
                 if trimmed.is_empty() {
                     continue;
                 }
+                wait = FIRST_RECONNECT;
                 match serde_json::from_str::<WmEvent>(trimmed) {
                     Ok(WmEvent::State { state }) => {
                         let _ = tx.send(DiveStreamEvent::State(state));
@@ -898,10 +903,17 @@ pub fn subscribe_dive_events_at(path: PathBuf) -> broadcast::Receiver<DiveStream
                 }
             }
             let _ = tx.send(DiveStreamEvent::Disconnected);
-            tokio::time::sleep(RECONNECT_DELAY).await;
+            tokio::time::sleep(wait).await;
+            wait = longer(wait);
         }
     });
     rx
+}
+
+/// How long after `wait` to wait the next time: `lume-comp` is asked again soon after it was heard, for it
+/// may only have started again, and less often while it does not speak.
+fn longer(wait: Duration) -> Duration {
+    (wait * 2).min(RECONNECT_DELAY)
 }
 
 #[cfg(test)]
@@ -1535,5 +1547,11 @@ mod tests {
         let told = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
         assert_eq!(told.expect("it is told").unwrap(), DiveStreamEvent::Disconnected);
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn lume_comp_is_asked_again_soon_and_then_less_often() {
+        let waits = std::iter::successors(Some(FIRST_RECONNECT), |wait| Some(longer(*wait)));
+        assert_eq!(waits.take(6).map(|wait| wait.as_millis()).collect::<Vec<_>>(), [50, 100, 200, 400, 500, 500]);
     }
 }

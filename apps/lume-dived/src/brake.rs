@@ -71,6 +71,7 @@ impl Brake {
     /// calls this with `in_task`.
     pub(crate) async fn admit(shared: &Arc<Mutex<SharedState>>, action: &Action<'_>) -> Result<Admitted, String> {
         let epoch = task_gen(shared).await;
+        read_windows_again(shared).await;
         let st = shared.lock().await;
         // 1. The Dive is on.
         if !st.config.enabled {
@@ -80,8 +81,8 @@ impl Brake {
         if !st.may_act(epoch) {
             return Err(STOPPED.into());
         }
-        // And Esc twice would be heard.
-        if st.deaf {
+        // And Esc twice would be heard, and the windows are the ones of now.
+        if st.deaf || st.stale {
             return Err(DEAF.into());
         }
         // 3. The window and its program.
@@ -118,6 +119,24 @@ impl Brake {
     pub(crate) fn start(&self, cmd: &mut tokio::process::Command) -> Result<tokio::process::Child, String> {
         self.check()?;
         cmd.spawn().map_err(|err| err.to_string())
+    }
+}
+
+/// Reads the windows again when something of what lume-comp said was missed. If it does not answer, the
+/// door stays shut.
+async fn read_windows_again(shared: &Arc<Mutex<SharedState>>) {
+    let comp = {
+        let st = shared.lock().await;
+        if !st.stale || st.deaf {
+            return;
+        }
+        st.comp.clone()
+    };
+    let read = tokio::time::timeout(Duration::from_secs(1), comp.snapshot()).await;
+    let mut st = shared.lock().await;
+    // An event may have said it meanwhile, and it is the newer one.
+    if let (Ok(Ok(now)), true) = (read, st.stale) {
+        update_wm_state(&mut st, now);
     }
 }
 
