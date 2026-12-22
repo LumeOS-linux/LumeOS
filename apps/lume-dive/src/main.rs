@@ -32,7 +32,7 @@ use cosmic::widget::{Canvas, mouse_area, svg, text_input};
 use cosmic::{Application, Element, executor};
 use lume_dive_core::config::{AppAlias, DiveConfig, DiveEngine, REALTIME_MODELS, VoiceProvider};
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
-use lume_dive_core::protocol::{ClientRequest, DaemonEvent, DivePhase, DiveStatus};
+use lume_dive_core::protocol::{Accessibility, ClientRequest, DaemonEvent, DivePhase, DiveStatus};
 use lume_ui::palette::Palette;
 use lume_wm::DiveMode;
 
@@ -259,6 +259,7 @@ enum Msg {
     ToggleVoiceReply,
     ToggleSharePictures,
     ToggleEnabled,
+    GiveAccessibilityBack,
     ToggleKeepPictures,
     ToggleSettings,
     Stop,
@@ -784,16 +785,28 @@ impl DiveApp {
         if let Some(note) = &self.engine_note {
             said = format!("{said}\n\n{note}");
         }
-        answer_height(&said) + if self.offers_control() { TURN_ON_H } else { 0.0 }
+        answer_height(&said) + if self.offers_control() { TURN_ON_H * if self.offers_a11y_off() { 2.0 } else { 1.0 } } else { 0.0 }
     }
 
     /// What the user reads while the Dive is off, and why it is when they did not turn it off.
     fn off_text(&self) -> Option<String> {
         let off = self.daemon_connected && !self.config.enabled;
-        off.then(|| match &self.status.off_notice {
-            Some(why) => format!("{DIVE_OFF}\n{why}"),
-            None => DIVE_OFF.into(),
+        off.then(|| {
+            let why = self.status.off_notice.as_deref();
+            [Some(DIVE_OFF), why, self.status.accessibility.and_then(a11y_text)].into_iter().flatten().collect::<Vec<_>>().join("\n")
         })
+    }
+
+    /// Whether the user may take back the accessibility that the Dive turned on.
+    fn offers_a11y_off(&self) -> bool {
+        self.daemon_connected && !self.config.enabled
+            && matches!(self.status.accessibility, Some(Accessibility::StillOn | Accessibility::SettingOn | Accessibility::NotOff))
+    }
+
+    /// What the user reads while the Dive is on and something about it is not as it should be.
+    fn on_text(&self) -> Option<&'static str> {
+        let no_way_back = self.daemon_connected && self.config.enabled && self.status.accessibility == Some(Accessibility::NoWayBack);
+        self.outside_text().or(no_way_back.then_some(A11Y_NO_WAY_BACK))
     }
 
     /// The button that turns it on, and what comes back with it.
@@ -810,7 +823,7 @@ impl DiveApp {
     }
 
     fn tell_off(&mut self) {
-        if let Some(off) = self.off_text().or_else(|| self.outside_text().map(Into::into)) {
+        if let Some(off) = self.off_text().or_else(|| self.on_text().map(Into::into)) {
             self.bubble_text = off;
             self.bubble_updated_at = Some(Instant::now());
         }
@@ -837,9 +850,35 @@ impl DiveApp {
 const OUTSIDE_SHUT: &str = "Other programs may not act now: you pressed Esc twice, the screen was locked, or Dive lost it and cannot tell. \
      Write a request here, or turn Control off and on, to let them.";
 
-const DIVE_OFF: &str = "Dive is off. Nothing on your screen is read or sent.";
+const DIVE_OFF: &str = "Dive is off. Nothing on your screen is read or sent.\nTurning it on also turns on accessibility: apps then \
+     describe what their windows show, and every program of your account can read that.";
+
+/// What there is to say of accessibility under the notice that the Dive is off, over the button that takes it back.
+const fn a11y_text(what: Accessibility) -> Option<&'static str> {
+    Some(match what {
+        Accessibility::StillOn => A11Y_STILL_ON,
+        Accessibility::SettingOn => A11Y_SETTING_ON,
+        Accessibility::GoingOff => "Turning accessibility off…",
+        Accessibility::NotOff => "Could not confirm that accessibility is off. Try again.",
+        Accessibility::ReaderOn => "Accessibility stays on: the screen reader is on and needs it.",
+        Accessibility::ReaderUnknown => "Accessibility stays on: Dive could not check whether a screen reader needs it.",
+        Accessibility::NoWayBack => return None,
+    })
+}
+
+const A11Y_STILL_ON: &str = "Accessibility is still on. It was off before Dive turned it on, and the setting stays on after you sign out. \
+     If you use a screen reader or another tool that needs it, leave it on.";
+
+const A11Y_SETTING_ON: &str = "The accessibility setting is still on, but this session does not use it. It was off before Dive turned it on. \
+     If you use a screen reader or another tool that needs it, leave it on.";
+
+/// `Accessibility::NoWayBack`, while the Dive is on.
+const A11Y_NO_WAY_BACK: &str = "Accessibility is on, but Dive could not tell or write down how it was before, so it cannot offer \
+     to turn it off later. By hand: gsettings set org.gnome.desktop.interface toolkit-accessibility false, and sign in again.";
 
 const NOT_RUNNING: &str = "Not running: its service is stopped or locked.";
+
+const A11Y_OFF: &str = "Turn accessibility off";
 
 /// The button under the notice that the Dive is off, with the space above it.
 const TURN_ON_H: f32 = 46.0;
@@ -995,7 +1034,10 @@ impl Application for DiveApp {
                 DaemonEvent::Status { status } => {
                     let was_busy = self.is_busy();
                     let was = std::mem::replace(&mut self.status, status);
-                    if self.status.off_notice != was.off_notice || self.status.outside_shut && !was.outside_shut {
+                    // An offer waits in the bubble that is there, and opens none at every login.
+                    let a11y = self.status.accessibility != was.accessibility
+                        && (self.status.accessibility == Some(Accessibility::NoWayBack) || self.off_text().is_some() && self.current_bubble().is_some());
+                    if self.status.off_notice != was.off_notice || self.status.outside_shut && !was.outside_shut || a11y {
                         self.tell_off();
                     }
                     if !self.is_busy() && was_busy {
@@ -1319,6 +1361,9 @@ impl Application for DiveApp {
                 return cosmic::task::future(async move {
                     Msg::RequestResult(send_request(ClientRequest::SetControl { on }).await)
                 });
+            }
+            Msg::GiveAccessibilityBack => {
+                return cosmic::task::future(async move { Msg::RequestResult(send_request(ClientRequest::GiveAccessibilityBack).await) });
             }
             Msg::ToggleSharePictures => {
                 self.config.share_pictures = !self.config.share_pictures;
@@ -1745,7 +1790,10 @@ impl DiveApp {
                     .class(cosmic::theme::Text::Color(Color::from_rgba(0.95, 0.97, 1.0, alpha)))
             };
             let note = self.engine_note.clone().map(|note| words(note, 0.72));
-            let turn_on = self.offers_control().then(|| chip(self.turn_on_label(), true, Msg::ToggleEnabled));
+            let turn_on = self.offers_control().then(|| {
+                let a11y_off = self.offers_a11y_off().then(|| chip(A11Y_OFF, false, Msg::GiveAccessibilityBack));
+                column![chip(self.turn_on_label(), true, Msg::ToggleEnabled)].push_maybe(a11y_off).spacing(ANSWER_LINE_H)
+            });
             let speech = container(cosmic::widget::scrollable(
                 container(column![words(bubble, 0.96)].push_maybe(note).push_maybe(turn_on).spacing(ANSWER_LINE_H))
                     .padding(Padding::from([ANSWER_PAD * 0.5, 14.0])),
@@ -1913,11 +1961,13 @@ impl DiveApp {
         } else {
             text(NOT_RUNNING).size(12.0).class(cosmic::theme::Text::Color(muted)).into()
         };
+        let a11y_off = self.offers_a11y_off().then(|| chip(A11Y_OFF, false, Msg::GiveAccessibilityBack));
         let control_row = row![section_label("Control"), control]
+        .push_maybe(a11y_off)
         .spacing(5)
         .align_y(Alignment::Center);
 
-        let off_notice = self.off_text().or_else(|| self.outside_text().map(Into::into)).map(|why| text(why).size(11.5).class(cosmic::theme::Text::Color(muted)));
+        let off_notice = self.off_text().or_else(|| self.on_text().map(Into::into)).map(|why| text(why).size(11.5).class(cosmic::theme::Text::Color(muted)));
 
         let pictures_row = row![
             section_label("Picture"),
@@ -2269,6 +2319,10 @@ mod tests {
         let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
         let pill_only = hud.interactive_rects().len();
         assert_eq!((hud.capsule_label().as_str(), hud.current_bubble()), ("Dive is off", None), "no word at every login");
+        let still = DiveStatus { accessibility: Some(Accessibility::StillOn), ..DiveStatus::default() };
+        let _ = hud.update(event(DaemonEvent::Status { status: still }));
+        assert_eq!(hud.current_bubble(), None, "not for the accessibility either");
+        let _ = hud.update(event(status(None)));
         // it was on before the update
         let _ = hud.update(event(status(Some("why"))));
         assert_eq!(hud.current_bubble(), Some(format!("{DIVE_OFF}\nwhy")));
@@ -2294,6 +2348,35 @@ mod tests {
         assert!(hud.offers_control());
         let _ = hud.update(event(DaemonEvent::HudVisibility { visible: true }));
         assert_eq!(hud.current_bubble().as_deref(), Some(DIVE_OFF));
+        // what it turned on may go off again, and that is offered where the user already reads
+        let a11y = |accessibility| DaemonEvent::Status { status: DiveStatus { accessibility, ..DiveStatus::default() } };
+        let room = hud.bubble_height();
+        let _ = hud.update(event(a11y(Some(Accessibility::StillOn))));
+        assert!(hud.offers_a11y_off() && hud.current_bubble().is_some_and(|said| said.ends_with(A11Y_STILL_ON)));
+        assert!(hud.bubble_height() >= room + TURN_ON_H, "with room for its button");
+        // the click says what comes of it, and there is no button for what cannot be done
+        for (what, says, again) in [
+            (Accessibility::SettingOn, "this session does not use it", true),
+            (Accessibility::GoingOff, "Turning accessibility off", false),
+            (Accessibility::NotOff, "Could not confirm", true),
+            (Accessibility::ReaderOn, "the screen reader is on", false),
+            (Accessibility::ReaderUnknown, "could not check", false),
+        ] {
+            let _ = hud.update(event(a11y(Some(what))));
+            assert!(hud.current_bubble().is_some_and(|said| said.contains(says)), "{what:?}: {:?}", hud.current_bubble());
+            assert_eq!(hud.offers_a11y_off(), again, "{what:?}");
+        }
+        assert!([A11Y_STILL_ON, A11Y_SETTING_ON].iter().all(|text| text.contains("another tool that needs it, leave it on")));
+        let _ = hud.update(event(a11y(None)));
+        assert_eq!((hud.offers_a11y_off(), hud.current_bubble().as_deref()), (false, Some(DIVE_OFF)));
+        assert!(DIVE_OFF.contains("also turns on accessibility") && DIVE_OFF.contains("every program of your account"));
+        // on, it only says that it will not be able to offer that
+        let _ = hud.update(event(config(true)));
+        let _ = hud.update(event(a11y(Some(Accessibility::StillOn))));
+        assert!(!hud.offers_a11y_off() && hud.current_bubble().is_none());
+        let _ = hud.update(event(a11y(Some(Accessibility::NoWayBack))));
+        assert_eq!((hud.current_bubble().as_deref(), hud.offers_control()), (Some(A11Y_NO_WAY_BACK), false));
+        let _ = hud.update(event(config(false)));
         // with the service gone or locked there is nothing to offer
         let _ = hud.update(Msg::Daemon(DaemonSignal::Disconnected));
         assert_eq!((hud.capsule_label().as_str(), hud.offers_control()), ("Offline", false));

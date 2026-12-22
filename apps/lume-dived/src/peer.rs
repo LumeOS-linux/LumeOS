@@ -54,6 +54,7 @@ pub fn acts(req: &ClientRequest) -> bool {
         | R::GetConfig
         | R::UpdateConfig { .. }
         | R::SetControl { .. }
+        | R::GiveAccessibilityBack
         | R::SetMode { .. }
         | R::SetEngine { .. }
         | R::SetVoiceReply { .. }
@@ -121,6 +122,7 @@ impl Peer {
                 Self::NewHud,
                 R::UpdateConfig { .. }
                 | R::SetControl { .. }
+                | R::GiveAccessibilityBack
                 | R::SetMode { .. }
                 | R::SetEngine { .. }
                 | R::SetVoiceReply { .. }
@@ -131,7 +133,7 @@ impl Peer {
             ) => Some(RESTART),
             (
                 Self::Other,
-                R::UpdateConfig { .. } | R::SetControl { .. } | R::SetMode { .. } | R::SetEngine { .. } | R::SetVoiceReply { .. },
+                R::UpdateConfig { .. } | R::SetControl { .. } | R::GiveAccessibilityBack | R::SetMode { .. } | R::SetEngine { .. } | R::SetVoiceReply { .. },
             ) => Some(ONLY_THE_HUD),
             _ => None,
         }
@@ -186,9 +188,21 @@ pub fn turn_of(pid: u32) -> Option<u64> {
 }
 
 /// When the process began, in ticks since the start of the machine: its number may be given to another one later.
-fn began(pid: u32) -> Option<u64> {
+pub fn began(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Now, in the ticks of [`began`]: a hundred of them are a second.
+pub fn ticks_now() -> Option<u64> {
+    let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
+    let seconds: f64 = uptime.split_whitespace().next()?.parse().ok()?;
+    Some((seconds * 100.0) as u64)
+}
+
+/// How long this process runs, to ten milliseconds.
+pub fn own_age_ms() -> Option<u64> {
+    Some(ticks_now()?.saturating_sub(began(std::process::id())?) * 10)
 }
 
 /// This binary, also after an update replaced it on disk.
@@ -440,7 +454,7 @@ mod tests {
     #[test]
     fn a_new_window_with_the_old_daemon_reads_that_it_has_to_begin_again() {
         use ClientRequest as R;
-        for req in [R::Prompt { text: "x".into(), mode: None, engine: None }, R::SetControl { on: true }, R::SetMode { mode: DiveMode::Act }] {
+        for req in [R::Prompt { text: "x".into(), mode: None, engine: None }, R::SetControl { on: true }, R::GiveAccessibilityBack, R::SetMode { mode: DiveMode::Act }] {
             assert_eq!(Peer::NewHud.refusal(&req), Some(RESTART), "{req:?}");
             assert!(!Peer::NewHud.lets_programs_act(&req));
         }
@@ -460,6 +474,7 @@ mod tests {
         for req in [
             R::SetControl { on: true },
             R::SetControl { on: false },
+            R::GiveAccessibilityBack,
             R::SetMode { mode: DiveMode::Act },
             R::SetMode { mode: DiveMode::Guide },
             R::SetEngine { engine: DiveEngine::Claude },
@@ -472,6 +487,7 @@ mod tests {
         for req in [
             settings,
             R::SetControl { on: true },
+            R::GiveAccessibilityBack,
             R::Subscribe,
             R::GetConfig,
             R::SetMode { mode: DiveMode::Act },

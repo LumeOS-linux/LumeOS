@@ -83,6 +83,7 @@ const RECENT_SCENES: usize = 40;
 const MAX_NEWS: usize = 16;
 
 const NO_TREE: &str = "exposes no accessibility tree";
+const NO_APP: &str = "no application is exposing accessibility yet";
 
 /// `(AtspiRole, short label shown to the model)`.
 const INTERACTIVE_ROLES: &[(u32, &str)] = &[
@@ -332,6 +333,16 @@ pub fn travel(
 }
 
 impl Scene {
+    /// The app of the window has no tree, or no app at all has one.
+    pub(crate) fn is_blind(&self) -> bool {
+        self.no_tree || self.note.as_deref() == Some(NO_APP)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of_no_app(win: &WmWindow) -> Self {
+        Self::empty(1, Some(win), NO_APP)
+    }
+
     pub(crate) fn empty(rev: u32, win: Option<&WmWindow>, note: impl Into<String>) -> Self {
         Self {
             rev,
@@ -669,11 +680,28 @@ pub struct SceneClient {
 }
 
 impl SceneClient {
-    /// Tells toolkits that an accessibility client is present. Session-scoped: it is never
-    /// written to disk and disappears at logout.
-    pub async fn enable_session_accessibility() -> Result<(), String> {
+    /// Whether apps are told that somebody asks them to describe their windows.
+    pub(crate) async fn session_accessibility() -> Result<bool, String> {
+        crate::session::reach("accessibility bus")?;
+        let session = zbus::Connection::session().await.map_err(|e| e.to_string())?;
+        let reply = session
+            .call_method(Some("org.a11y.Bus"), "/org/a11y/bus", Some("org.freedesktop.DBus.Properties"), "Get", &("org.a11y.Status", "IsEnabled"))
+            .await
+            .map_err(|e| e.to_string())?;
+        let value: zbus::zvariant::OwnedValue = reply.body().deserialize().map_err(|e| e.to_string())?;
+        bool::try_from(value).map_err(|e| e.to_string())
+    }
+
+    /// Tells them, or takes it back. `at-spi-bus-launcher` writes it into the settings of the desktop too, where it
+    /// stays after the Dive and after the session: only `a11y.rs` calls this, which writes down what it was like.
+    pub(crate) async fn set_session_accessibility(on: bool) -> Result<(), String> {
         #[cfg(test)]
-        tests::A11Y_ASKED.with(|asked| asked.set(asked.get() + 1));
+        {
+            tests::A11Y_ASKED.with(|asked| asked.set(asked.get() + usize::from(on)));
+            if crate::a11y::tests::NOW.get().is_some() {
+                return Ok(());
+            }
+        }
         crate::session::reach("accessibility bus")?;
         let session = zbus::Connection::session().await.map_err(|e| e.to_string())?;
         session
@@ -682,7 +710,7 @@ impl SceneClient {
                 "/org/a11y/bus",
                 Some("org.freedesktop.DBus.Properties"),
                 "Set",
-                &("org.a11y.Status", "IsEnabled", zbus::zvariant::Value::from(true)),
+                &("org.a11y.Status", "IsEnabled", zbus::zvariant::Value::from(on)),
             )
             .await
             .map(|_| ())
@@ -751,6 +779,22 @@ impl SceneClient {
             st.recent.remove(0);
         }
         scene
+    }
+
+    /// Whether the process shows any window on the accessibility bus. `None`: the bus did not say.
+    pub(crate) async fn describes_itself(&self, pid: u32) -> Option<bool> {
+        #[cfg(test)]
+        if let Some(says) = tests::DESCRIBES.get() {
+            tests::DESCRIBES_ASKED.set(tests::DESCRIBES_ASKED.get() + 1);
+            return says;
+        }
+        let conn = self.connection().await.ok()?;
+        for app in children(&conn, &ObjRef { bus: REGISTRY.into(), path: ROOT.into() }).await {
+            if process_of(&conn, &app.bus).await == Some(pid) && !children(&conn, &app).await.is_empty() {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     /// Whether the app of `win` lists a menu that is open over it. Only that is asked, and not what is on the window.
@@ -1273,7 +1317,7 @@ async fn find_frame(conn: &zbus::Connection, win: &WmWindow, wm: &WmState) -> Re
     let root = ObjRef { bus: REGISTRY.into(), path: ROOT.into() };
     let apps = children(conn, &root).await;
     if apps.is_empty() {
-        return Err("no application is exposing accessibility yet".into());
+        return Err(NO_APP.into());
     }
     let wanted = win.title.trim().to_string();
     let frames: Vec<(ObjRef, String)> = stream::iter(apps)
@@ -1771,6 +1815,9 @@ pub(crate) mod tests {
     thread_local! {
         /// How often the apps of the session were to be asked to describe their windows.
         pub(crate) static A11Y_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// What `describes_itself` says, and how often it was asked.
+        pub(crate) static DESCRIBES: std::cell::Cell<Option<Option<bool>>> = const { std::cell::Cell::new(None) };
+        pub(crate) static DESCRIBES_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     thread_local! {

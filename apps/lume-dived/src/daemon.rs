@@ -112,6 +112,14 @@ pub(crate) struct SharedState {
     pub(crate) switch: Switch,
     /// Where `config` is saved.
     settings_file: PathBuf,
+    /// One at a time turns the accessibility of the session on or off.
+    pub(crate) a11y_gate: Arc<Mutex<()>>,
+    /// Accessibility that was asked for before there was any state.
+    pub(crate) a11y_asked: Option<crate::a11y::Asked>,
+    /// Since when it is on, in ticks of the machine.
+    pub(crate) a11y_since: Option<u64>,
+    /// See `a11y::came_too_early`.
+    pub(crate) a11y_blind: crate::a11y::Blinds,
     /// Where it stands that the user stopped the programs outside: see `shut_outside`.
     esc_mark: PathBuf,
     pub(crate) status: DiveStatus,
@@ -265,11 +273,16 @@ impl SharedState {
             last_message: None,
             off_notice: None,
             outside_shut: false,
+            accessibility: None,
         };
         let switch = Switch::new(config.enabled);
         Self {
             config,
             settings_file: session::settings_file(),
+            a11y_gate: Arc::default(),
+            a11y_asked: None,
+            a11y_since: None,
+            a11y_blind: HashMap::new(),
             esc_mark: session::esc_mark(),
             status,
             wm_state: WmState::default(),
@@ -432,6 +445,11 @@ impl SharedState {
         if !enabled {
             self.go_dark();
         }
+    }
+
+    /// Where it stands what the accessibility of the session was like before the Dive.
+    pub(crate) fn a11y_note(&self) -> PathBuf {
+        crate::a11y::note_beside(&self.settings_file)
     }
 
     /// Writes down whether the Dive is on.
@@ -878,17 +896,17 @@ fn comes_up_shut(mark: &Path) -> bool {
 
 /// Starts the resident `lume-dived` daemon.
 pub async fn run_daemon() -> io::Result<()> {
+    // Before accessibility, for a second daemon ends here and has nothing to ask for.
     let sock_path = session::daemon_socket();
     let listener = bind_socket(&sock_path)?;
-    log::info!("lume-dived listening on {}", sock_path.display());
-    trace::init();
-
     // Whoever connects meanwhile is answered in the loop below, once all of this is done.
-    let shared = start_from(&session::settings_file(), |state| {
+    let shared = start_from(&session::settings_file(), trace::init, |state| {
         state.status.outside_shut = state.outside_may_act && comes_up_shut(&state.esc_mark);
         crate::peer::know_the_hud();
     })
     .await;
+
+    log::info!("lume-dived listening on {}", sock_path.display());
 
     // Background task: expire timed overlay items every 250ms.
     spawn_overlay_sweeper(Arc::clone(&shared));
@@ -908,17 +926,22 @@ pub async fn run_daemon() -> io::Result<()> {
     }
 }
 
-/// From the settings to a Dive that hears lume-comp. `with` finishes the state before anything goes by it.
-async fn start_from(settings: &Path, with: impl FnOnce(&mut SharedState)) -> Arc<Mutex<SharedState>> {
+/// From the settings to a Dive that hears lume-comp. Accessibility goes first; then `init`, for what else the daemon
+/// needs, and `with`, which finishes the state before anything goes by it.
+async fn start_from(settings: &Path, init: impl FnOnce(), with: impl FnOnce(&mut SharedState)) -> Arc<Mutex<SharedState>> {
+    let asked = crate::a11y::at_once(settings);
+    init();
     let (config, off_notice) = come_up(settings);
     let mut state = SharedState::new(config, broadcast::channel::<DaemonEvent>(256).0);
     state.status.off_notice = off_notice;
+    state.a11y_asked = asked.filter(|_| state.config.enabled);
     with(&mut state);
     let socket = state.comp.socket_path().to_path_buf();
     let shared = Arc::new(Mutex::new(state));
 
     // The HUD connects at once; what needs the windows waits for them (`awake`).
     wake_soon(&shared).await;
+    offer_soon(&shared);
 
     // Background task: live lume-comp event stream (WmState + DiveLease + hardware DiveAborted).
     spawn_compositor_watcher(Arc::clone(&shared), socket);
@@ -965,10 +988,16 @@ async fn awake(shared: &Arc<Mutex<SharedState>>, req: &ClientRequest, at_most: D
 }
 
 async fn get_ready(shared: &Arc<Mutex<SharedState>>) {
-    // Without this flag no app publishes where its buttons are. Session-scoped, never persisted.
+    // Without this flag no app publishes where its buttons are. It outlives the Dive (`a11y.rs`).
+    let (came_on, clicked) = { let st = shared.lock().await; (st.came_on, st.clicks > 0) };
     let flag = async {
-        match SceneClient::enable_session_accessibility().await {
-            Ok(()) => trace::emit("a11y.enabled", json!({})),
+        match crate::a11y::light_up(shared, clicked).await {
+            // How long an app that opened with the session had to ask in vain.
+            // From the start of the process as well: until it asked, and until the bus had answered.
+            Ok(times) => {
+                let (asked, answered) = times.unwrap_or_default();
+                trace::emit("a11y.enabled", json!({ "ms": came_on.map(|at| at.elapsed().as_millis() as u64), "asked_ms": asked, "answered_ms": answered }));
+            }
             Err(err) => {
                 log::warn!("cannot enable session accessibility: {err}");
                 trace::emit("a11y.enabled", json!({ "error": err }));
@@ -989,6 +1018,12 @@ async fn get_ready(shared: &Arc<Mutex<SharedState>>) {
     if flagged.is_err() {
         flag.await;
     }
+}
+
+/// Asks the user about the accessibility that a Dive that is off left on. Nobody waits for it.
+fn offer_soon(shared: &Arc<Mutex<SharedState>>) {
+    let shared = Arc::clone(shared);
+    tokio::spawn(async move { crate::a11y::offer(&shared).await });
 }
 
 /// Ends the models that wait for the next turn, once the Dive is off.
@@ -1155,6 +1190,7 @@ async fn turn_off_for_update(shared: &Arc<Mutex<SharedState>>) {
         st.turn(config, Some(if saved.is_ok() { NEEDS_UPDATE.into() } else { format!("{NEEDS_UPDATE} {OFF_NOT_SAVED}") }));
     }
     // Whoever called this ends with the Dive.
+    offer_soon(shared);
     let shared = Arc::clone(shared);
     tokio::spawn(async move { rest(&shared).await });
 }
@@ -1603,6 +1639,7 @@ fn takes_controls(req: &ClientRequest) -> bool {
         | R::GetConfig
         | R::UpdateConfig { .. }
         | R::SetControl { .. }
+        | R::GiveAccessibilityBack
         | R::SetMode { .. }
         | R::SetEngine { .. }
         | R::SetVoiceReply { .. }
@@ -1821,6 +1858,7 @@ fn begins_work(req: &ClientRequest, st: &SharedState) -> bool {
         | ClientRequest::GetConfig
         | ClientRequest::UpdateConfig { .. }
         | ClientRequest::SetControl { .. }
+        | ClientRequest::GiveAccessibilityBack
         | ClientRequest::SetMode { .. }
         | ClientRequest::SetEngine { .. }
         | ClientRequest::VoiceStop
@@ -1898,6 +1936,7 @@ async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply 
     if on {
         wake_soon(shared).await;
     } else {
+        offer_soon(shared);
         rest(shared).await;
     }
     match saved {
@@ -1990,10 +2029,14 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                 .events_tx
                 .send(DaemonEvent::ConfigUpdated { config: config.clone() });
             drop(st);
+            if !config.enabled {
+                offer_soon(shared);
+            }
             rest(shared).await;
             DaemonReply::ok_payload(serde_json::to_value(&config).unwrap_or_default())
         }
         ClientRequest::SetControl { on } => set_control(shared, on).await,
+        ClientRequest::GiveAccessibilityBack => crate::a11y::give_back(shared).await,
         ClientRequest::SetMode { mode } => {
             let mut st = shared.lock().await;
             let enabled = st.config.enabled;
@@ -2836,7 +2879,11 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
             Instant::now(),
         ));
     }
-    let (ok, summary) = (ok && stopped.is_none(), doubt.as_deref().or(stopped).unwrap_or(summary));
+    let front = in_front(&st.wm_state).map(|w| w.id.clone());
+    // Whoever stopped it reads that alone.
+    let blind = if stopped.is_none() { crate::a11y::tell_blind(&mut st.a11y_blind, front.as_deref()) } else { None };
+    let blind = blind.map(|line| if summary.is_empty() { line } else { format!("{summary}\n{line}") });
+    let (ok, summary) = (ok && stopped.is_none(), doubt.as_deref().or(stopped).or(blind.as_deref()).unwrap_or(summary));
     st.halt_motion();
     st.ran_once.clear();
     st.unsure_text = false;
@@ -6694,6 +6741,8 @@ pub(crate) mod tests {
     mod hidden_menu;
 
     mod at_the_start;
+
+    mod accessibility;
 
     /// The sockets of compositors that press an Enter and never answer to it.
     static SILENT_ENTER: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());

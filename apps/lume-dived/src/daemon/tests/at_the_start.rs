@@ -40,7 +40,9 @@ fn session_with(name: &str, text: &str) -> (PathBuf, PathBuf) {
 /// The daemon as `run_daemon` starts it, with that file and that lume-comp.
 async fn go(name: &str, file: &Path, socket: &Path) -> Arc<Mutex<SharedState>> {
     A11Y_ASKED.set(0);
-    start_from(file, |st| {
+    // a session that answers, or it is asked a second time
+    crate::a11y::tests::NOW.set(Some(crate::a11y::State { enabled: false, setting: Some(false) }));
+    start_from(file, || {}, |st| {
         st.settings_file = file.to_path_buf();
         st.comp = LumeCompBackend::with_socket(socket);
         st.config.claude_bin = Some(FakeCli::mute(name).bin);
