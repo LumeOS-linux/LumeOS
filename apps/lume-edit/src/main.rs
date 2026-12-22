@@ -185,6 +185,8 @@ pub enum Message {
     UnreadSeen,
     /// And the one of a file that could not be saved.
     UnsavedSeen,
+    /// Closing waits for a save since a while.
+    StillSaving,
     /// The text of the tab of this id was written, or not.
     Saved(String, Arc<Save>, doc::Written),
     /// The copy a cut save left: shown in a tab of its own, or taken away.
@@ -252,10 +254,13 @@ pub struct App {
     /// The files last asked for that could not be read, and why, until OK is
     /// pressed or others are asked for.
     unread: Vec<(PathBuf, std::io::ErrorKind)>,
-    /// What could not be saved, until the notice of it is closed.
-    unsaved: Option<(PathBuf, Arc<std::io::Error>)>,
+    /// What could not be saved, the last one last, until the notice of it is
+    /// closed or its tab is saved.
+    unsaved: Vec<Unsaved>,
     /// The app goes once what is being saved is.
     leaving: bool,
+    /// The window or a tab has waited for that long enough to say so.
+    waited: bool,
     /// Something is on its way, as of the last message: the frame that shows
     /// it where it stops is asked for by the one before.
     moving: bool,
@@ -391,7 +396,7 @@ impl App {
     fn close_tab(&mut self, index: usize) -> Task<Message> {
         if let Some(saving) = self.docs.get_mut(index).and_then(|doc| doc.saving.as_mut()) {
             saving.close = true;
-            return Task::none();
+            return still_saving_later();
         }
         if self.close.request_tab(&self.docs, index) {
             return self.activate(index);
@@ -460,7 +465,7 @@ impl App {
     fn saved(&mut self, id: &str, save: &Save, done: doc::Written) -> Task<Message> {
         // The tab may have moved, or be gone.
         let Some(index) = self.docs.iter().position(|doc| doc.draft_id == id) else {
-            self.unsaved = done.err().map(|e| (save.path.clone(), e));
+            self.unsaved.extend(done.err().map(|e| Unsaved::new(id, save, e)));
             return Task::none();
         };
         let doc = &mut self.docs[index];
@@ -476,7 +481,7 @@ impl App {
             self.watcher.sync(&self.docs);
         }
         let ok = done.is_ok();
-        self.unsaved = None;
+        self.unsaved.retain(|unsaved| unsaved.tab != id);
         match done {
             Ok(()) => {
                 tasks.extend(path.clone().map(recent::record));
@@ -485,7 +490,7 @@ impl App {
             // The tab asks what to do.
             Err(e) if matches!(refusal(&e), Some(Refusal::Changed)) => tasks.push(self.activate(index)),
             Err(e) => {
-                self.unsaved = Some((save.path.clone(), e));
+                self.unsaved.push(Unsaved::new(id, save, e));
                 if dirty {
                     tasks.push(self.session.schedule_draft());
                 }
@@ -508,10 +513,16 @@ impl App {
             _ if ok && saving.close && !self.leaving => tasks.push(self.close_tab(index)),
             _ => {}
         }
+        self.waited &= self.closing_waits();
         if self.leaving && !self.docs.iter().any(|doc| doc.saving.is_some()) {
             tasks.push(self.finish_close(close::Outcome::Exit));
         }
         Task::batch(tasks)
+    }
+
+    /// Whether the window, or a tab, closes once a save is done.
+    fn closing_waits(&self) -> bool {
+        self.docs.iter().filter_map(|doc| doc.saving.as_ref()).any(|saving| self.leaving || saving.close)
     }
 
     fn open_save_as(&mut self, index: usize) -> Option<Task<Message>> {
@@ -546,7 +557,7 @@ impl App {
             close::Outcome::Exit if !self.leaving && self.docs.iter().any(|doc| doc.saving.is_some()) => {
                 self.leaving = true;
                 self.session.save_now(&self.docs, self.active, self.zoom);
-                Task::none()
+                still_saving_later()
             }
             close::Outcome::Exit => {
                 self.session.save_sync(&self.docs, self.active, self.zoom);
@@ -649,6 +660,28 @@ impl App {
     }
 }
 
+/// A save that failed: of the tab of this id, to this file.
+struct Unsaved {
+    tab: String,
+    path: PathBuf,
+    why: Arc<std::io::Error>,
+}
+
+impl Unsaved {
+    fn new(tab: &str, save: &Save, why: Arc<std::io::Error>) -> Self {
+        Self { tab: tab.to_string(), path: save.path.clone(), why }
+    }
+}
+
+/// One timer, only when closing waits for a save: most are done by then, and
+/// nothing is said of them.
+fn still_saving_later() -> Task<Message> {
+    cosmic::task::future(async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        Message::StillSaving
+    })
+}
+
 /// One timer, only for a file that has just changed.
 fn settle_later(wait: watch::Wait) -> Task<Message> {
     cosmic::task::future(async move {
@@ -747,8 +780,9 @@ impl Application for App {
             recent: recent::State::default(),
             sidebar,
             unread: Vec::new(),
-            unsaved: None,
+            unsaved: Vec::new(),
             leaving: false,
+            waited: false,
             moving: false,
             auto_scroll: None,
             find: find::Find::new(),
@@ -765,6 +799,7 @@ impl Application for App {
         if app.docs.is_empty() {
             app.docs.push(app.new_doc());
         }
+        std::thread::spawn(cosmic_edit::write::expire);
         let mut tasks = Vec::new();
         tasks.push(app.open_paths(flags.paths));
         tasks.push(app.after_switch());
@@ -851,19 +886,24 @@ impl Application for App {
         if numbers {
             text = text.line_numbers();
         }
-        let banner: Element<'_, Message> = if doc.save_over {
+        let banner: Element<'_, Message> = if self.waited && self.leaving {
+            let what = "Still saving. Closing again quits now: what isn’t saved is kept, and is here when you’re back.";
+            chrome::notice(what, vec![("Quit Now", Message::Quit)], &look)
+        } else if self.waited && doc.saving.as_ref().is_some_and(|saving| saving.close) {
+            chrome::notice("Still saving. This tab closes once it’s saved.", Vec::new(), &look)
+        } else if doc.save_over {
             let buttons = vec![
                 ("Cancel", Message::Watch(watch::Msg::Later)),
                 ("Reload", Message::Watch(watch::Msg::Reload)),
                 ("Save Anyway", Message::Watch(watch::Msg::SaveOver)),
             ];
             chrome::notice("The file has changed on disk. Save over it?", buttons, &look)
-        } else if let Some((path, e)) = &self.unsaved {
+        } else if let Some(Unsaved { tab, path, why }) = self.unsaved.last() {
             let mut buttons = vec![("OK", Message::UnsavedSeen)];
-            if doc.path().is_none_or(|own| own == path) {
+            if *tab == doc.draft_id {
                 buttons.insert(0, ("Save As…", Message::SaveAsDialog));
             }
-            chrome::notice(unsaved_notice(path, e), buttons, &look)
+            chrome::notice(unsaved_notice(path, why), buttons, &look)
         } else if !self.unread.is_empty() {
             chrome::notice(unread_notice(&self.unread), vec![("OK", Message::UnreadSeen)], &look)
         } else if doc.kept.is_some() {
@@ -1296,8 +1336,9 @@ impl App {
                 }
             }
             Message::Nop => {}
+            Message::StillSaving => self.waited = self.closing_waits(),
             Message::UnsavedSeen => {
-                self.unsaved = None;
+                self.unsaved.pop();
                 return widget::text_input::focus(self.text_box_id.clone());
             }
             Message::UnreadSeen => {

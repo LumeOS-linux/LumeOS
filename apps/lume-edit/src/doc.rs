@@ -147,7 +147,7 @@ impl Doc {
             let Some(text) = copy.and_then(|copy| std::fs::read_to_string(copy).ok()) else { return Err(e) };
             doc.tab.show(&text);
             doc.tab.editor.lock().unwrap().set_changed(true);
-            doc.tab.path_opt = Some(path);
+            doc.tab.path_opt = Some(std::fs::canonicalize(&path).unwrap_or(path));
             doc.disk_changed = true;
         }
         doc.disk_stamp = stamp;
@@ -203,6 +203,11 @@ impl Doc {
         self.saving = None;
         match done {
             Ok((path, stamp)) => {
+                // The file is whole again. Saved elsewhere, the copy is still
+                // of the one it was.
+                if self.kept.take().is_some() && self.path() == Some(path.as_path()) {
+                    write::settled(&path);
+                }
                 self.tab.saved(save);
                 self.tab.path_opt = Some(path);
                 self.disk_stamp = Some(stamp);
@@ -219,7 +224,10 @@ impl Doc {
                     }
                     // What is here is all there is of it: not to be taken for
                     // saved, nor read again over.
-                    kept if now.is_none() && self.disk_stamp.is_some() || matches!(kept, Some(Refusal::Kept(_))) => {
+                    why if now.is_none() && self.disk_stamp.is_some() || matches!(why, Some(Refusal::Kept(_))) => {
+                        if let Some(Refusal::Kept(copy)) = why {
+                            self.kept = Some(copy.clone());
+                        }
                         self.disk_stamp = now;
                         self.tab.editor.lock().unwrap().set_changed(true);
                     }
@@ -417,6 +425,29 @@ mod tests {
         assert!(doc.dirty);
         assert!(close::State::default().request_tab(std::slice::from_ref(&doc), 0));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_copy_of_a_cut_save_goes_when_the_file_is_saved_and_not_elsewhere() {
+        cosmic_edit::init();
+        let config = Config::default();
+        let (dir, path) = temp_file("cut-save", "half\n");
+        // As a killed editor leaves them.
+        let copies = dirs::state_dir().unwrap().join("lume-edit/kept");
+        std::fs::create_dir_all(&copies).unwrap();
+        let copy = copies.join(next_draft_id());
+        std::fs::write(&copy, "half\nand the rest\n").unwrap();
+        std::fs::write(copy.with_extension("path"), path.to_str().unwrap()).unwrap();
+
+        let mut doc = Doc::open(&config, path.clone()).unwrap();
+        assert_eq!(doc.kept.as_ref(), Some(&copy));
+        doc.save_as(dir.join("other.txt")).unwrap();
+        assert_eq!((doc.kept.as_ref(), copy.exists()), (None, true));
+
+        let mut doc = Doc::open(&config, path).unwrap();
+        doc.save().unwrap();
+        assert_eq!((doc.kept.as_ref(), copy.exists(), copy.with_extension("path").exists()), (None, false, false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
