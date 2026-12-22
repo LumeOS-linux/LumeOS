@@ -181,12 +181,16 @@ impl Proof {
         }
     }
 
-    /// What was done but to open a menu, as [`Proof::line`] tells it, and whether all of that was seen to work. A
-    /// scroll that nobody saw is no doubt.
+    /// What was done but to open a menu, told as in [`Proof::line`], and whether all of that was seen to work. A scroll
+    /// that nobody saw is no doubt.
     pub fn beside_the_menu(&self) -> (Option<String>, bool) {
-        let mut others = self.acts.iter().filter(|act| !act.opened_a_menu && act.fate != Some(Fate::Nothing)).peekable();
-        let line = if others.peek().is_some() { self.line() } else { None };
-        (line, others.all(|act| act.fate == Some(Fate::Seen) || act.fate == Some(Fate::Ran) && matches!(act.kind, Kind::Hover | Kind::Scroll)))
+        let other = |act: &Act| !act.opened_a_menu;
+        let sure = |act: &Act| match act.fate {
+            Some(Fate::Seen | Fate::Nothing) => true,
+            Some(Fate::Ran) => matches!(act.kind, Kind::Hover | Kind::Scroll),
+            _ => false,
+        };
+        (self.line_of(other), self.acts.iter().filter(|act| other(act)).all(sure))
     }
 
     pub fn acts(&self) -> &[Act] {
@@ -272,8 +276,12 @@ impl Proof {
     /// What was done, for the user to read under an answer of the model. What was seen to work comes
     /// first. `None` when nothing went out.
     pub fn line(&self) -> Option<String> {
+        self.line_of(|_| true)
+    }
+
+    fn line_of(&self, told: fn(&Act) -> bool) -> Option<String> {
         let list = |wanted: fn(Option<Fate>) -> bool| {
-            let mut all: Vec<&str> = self.acts.iter().filter(|act| wanted(act.fate)).map(|act| act.what.as_str()).collect();
+            let mut all: Vec<&str> = self.acts.iter().filter(|act| told(act) && wanted(act.fate)).map(|act| act.what.as_str()).collect();
             all.dedup();
             let skipped = all.len().saturating_sub(6);
             let list = all[skipped..].join("; ");

@@ -1042,6 +1042,8 @@ async fn an_open_menu_does_not_hide_what_was_done_before_it() {
     let nothing = || r#"{"say":"","done":true}"#.to_string();
     let open = || page(entries());
     for (name, says, later, turns, sure, told) in [
+        ("seen-gtk", vec![first.clone(), menu.clone(), nothing()], vec![(1, page(vec![on()])), (2, hidden())], Some((2, gtk())), true, "Fiz: "),
+        ("one-plan-gtk", vec![both.clone(), nothing()], vec![(2, hidden())], Some((2, gtk())), false, "Fiz, sem ver o efeito: "),
         ("seen", vec![first.clone(), menu.clone(), nothing()], vec![(1, page(vec![on()])), (2, page([vec![on()], entries()].concat()))], None, true, "Fiz: "),
         ("in-doubt", vec![first, menu, nothing()], vec![(2, open())], None, false, "Fiz, sem ver o efeito: "),
         ("one-plan", vec![both, nothing()], vec![(2, open())], None, false, "Fiz, sem ver o efeito: "),
@@ -1051,6 +1053,8 @@ async fn an_open_menu_does_not_hide_what_was_done_before_it() {
         let says: Vec<&str> = says.iter().map(String::as_str).collect();
         let (ok, answer, asked) = loop_over(&format!("menu-after-{name}"), "põe em negrito e abre o menu Arquivo", &says, page(vec![]), later, turns).await;
         assert_eq!((ok, asked), (sure, says.len()), "{name}: {answer}");
+        // one of the two is told, and the click on the menu is in the fact already
+        assert!(answer.matches("clicar").count() == usize::from(!told.is_empty()) && !answer.contains("Arquivo"), "{name}: {answer}");
         assert!(answer.contains(told) && answer.ends_with(OURS) && (answer == OURS) == told.is_empty(), "{name}: {answer}");
     }
 }
