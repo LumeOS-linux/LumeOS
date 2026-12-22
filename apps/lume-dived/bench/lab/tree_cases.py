@@ -166,8 +166,13 @@ def ext_window(here):
 
 
 def ext_quit(here):
+    """Exit is the last entry of the menu of the browser: F10, Enter, Up, Enter."""
     with_extension(here)
-    here.keyboard.combo("ctrl", "shift", "q")
+    for code in (68, 28, 103):
+        here.keyboard.tap(code)
+        time.sleep(.6)
+    here.picture(lab.pathlib.Path("/run/bench/menu.jpg"))
+    here.keyboard.tap(28)
     gone = lab.until(lambda: not processes(), 12)
     notes.append(f"12 s after Exit: {len(processes())} processes")
     if not gone:

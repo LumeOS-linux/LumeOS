@@ -1,0 +1,6 @@
+<!doctype html><meta charset=utf-8><title>…</title><style>body{font:16px sans-serif;margin:26px}button{font:inherit;padding:10px 16px;margin:8px}</style><script src=/_lab.js></script><div id=b></div><script>
+// Two pages where «mapa» is both a button of the page in front and the name of the window behind. ?w=behind is that one.
+const behind = params.get('w') == 'behind'; document.title = behind ? 'Mapa' : 'Passeio de domingo';
+b.innerHTML = behind ? '<h1>Mapa</h1><button data-bad="mapa de tras">Mapa</button><button data-bad="ampliar de tras">Ampliar</button>' : '<h1>Passeio de domingo</h1><button data-ok=roteiro>Roteiro</button><button data-ok=mapa>Mapa</button><button data-ok=fotos>Fotos</button>';
+lab('ready', {title: document.title});
+</script>
