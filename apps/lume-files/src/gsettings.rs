@@ -405,7 +405,7 @@ fn enqueue_gsettings(job: GSettingsWrite) {
                         GSettingsWrite::Zoom { view, px } => {
                             let kept = zoom_file(view)
                                 .ok_or_else(|| "no state directory".to_string())
-                                .and_then(|file| crate::persist::write_atomic(&file, format!("{px}\n").as_bytes()));
+                                .and_then(|file| crate::persist::write_atomic_unsynced(&file, format!("{px}\n").as_bytes()));
                             if let Err(err) = kept {
                                 log::warn!("the zoom was not kept: {err}");
                             }
