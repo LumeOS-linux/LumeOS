@@ -179,6 +179,20 @@ fn the_keys_scroll_every_tab() {
     }
 }
 
+/// Also back in a tab that was open already, as often as one likes.
+#[test]
+fn the_keys_scroll_a_tab_come_back_to() {
+    for view in [View::List, View::Grid] {
+        let mut sim = sim(view);
+        sim.open(view, 400);
+        for tab in [0, 1, 0, 1] {
+            sim.send(Message::TabActivate(tab));
+            assert!(sim.key(Named::End) > 5000.0, "{view:?}, back in tab {tab}: End");
+            assert!(sim.key(Named::Home) < 60.0, "{view:?}, back in tab {tab}: Home");
+        }
+    }
+}
+
 #[test]
 fn a_tab_is_where_it_was_left() {
     for view in [View::List, View::Grid] {
