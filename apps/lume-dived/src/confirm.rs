@@ -751,12 +751,12 @@ fn bare_title<'a>(title: &'a str, closes: bool) -> (String, Vec<(u32, bool)>) {
     const NEWS: &[&str] = &["nova", "novas", "novo", "novos", "new", "unread", "nao", "mensagem", "mensagens", "message", "messages", "notificacao", "notificacoes", "notification", "notifications"];
     let marks: &[char] = if closes { &[] } else { &['*', '●', '•'] };
     let mut rest = title.trim();
-    // "(3) Inbox", "*(3) Inbox" and "[3] Slack". The last one may as well be a number of a document: when the
-    // window would close, it counts.
+    // "(3) Inbox", "*(3) Inbox" and "[3] Slack". It may as well be a number of a document: when the window would
+    // close, it counts.
     let count = |rest: &'a str| {
         let rest = rest.trim_start_matches(marks).trim_start();
         let round = rest.strip_prefix('(').and_then(|rest| rest.split_once(')'));
-        round.or_else(|| rest.strip_prefix('[').filter(|_| !closes)?.split_once(']'))
+        round.or_else(|| rest.strip_prefix('[')?.split_once(']')).filter(|_| !closes)
     };
     while let Some((count, next)) = count(rest) {
         if count.trim_end_matches('+').parse::<u32>().is_err() || next.trim().is_empty() {
@@ -1454,7 +1454,7 @@ pub(crate) mod tests {
         for (a, b) in [("[3] Slack", "[4] Slack"), ("Slack", "[1] Slack"), ("*[3] nota", "[4] nota")] {
             assert!(same_title(a, b, false) && !same_title(a, b, true), "{a} {b}");
         }
-        for (a, b) in [("[1] Contrato", "[2] Contrato"), ("Contrato [1]", "Contrato [2]"), ("Contrato (1)", "Contrato (2)"), ("WhatsApp (3)", "WhatsApp (4)")] {
+        for (a, b) in [("[1] Contrato", "[2] Contrato"), ("(1) Contrato", "(2) Contrato"), ("Contrato", "(1) Contrato"), ("Contrato [1]", "Contrato [2]"), ("Contrato (1)", "Contrato (2)"), ("WhatsApp (3)", "WhatsApp (4)")] {
             assert!(!same_title(a, b, true), "{a} {b}");
         }
         assert!(!same_title("WhatsApp (3)", "WhatsApp (4)", false) && !same_title("[1]", "[2]", false) && !same_title("[a] nota", "nota", false));
@@ -1465,7 +1465,7 @@ pub(crate) mod tests {
         let close = Subject { kind: Kind::Close, title: "nota".into(), ..delete_album() };
         let now = |title: &str| Subject { title: title.into(), ..close.clone() };
         let yes = Yes(close.clone());
-        assert!(yes.covers(&now("(1) nota")) && !yes.covers(&now("*nota")) && !yes.covers(&now("nota *")));
+        assert!(yes.covers(&now("nota")) && !yes.covers(&now("(1) nota")) && !yes.covers(&now("*nota")) && !yes.covers(&now("nota *")));
         let editor = Yes(now("nota.txt - Editor"));
         assert!(!editor.covers(&now("nota.txt * - Editor")));
         let yes = Yes(delete_album());
