@@ -97,10 +97,10 @@ pub fn commands_agents(name: &str) -> bool {
 
 /// Why the Dive keeps its hands off file managers and file dialogs, for the user and for the model:
 /// there it would reach any file, the one with its own permissions too.
-pub const FILES_OFF: &str = "Ainda não mexo no gerenciador de arquivos nem na janela de salvar. Posso abrir e rolar.";
+pub const FILES_OFF: &str = "Dive doesn't handle files yet.";
 
 /// The same for its own window and settings.
-pub const SETTINGS_OFF: &str = "Não mexo nas minhas próprias configurações: só você muda isso, na minha janela.";
+pub const SETTINGS_OFF: &str = "Dive doesn't change its own settings: only you do, in its window.";
 
 /// Whether an `app_id`, an X11 class or a program name is the Dive's own window.
 pub fn is_own_window(name: &str) -> bool {
@@ -116,9 +116,31 @@ pub fn manages_files(name: &str) -> bool {
         "lume-files", "lumeos.files", "xdg-desktop-portal", "nautilus", "gnome.files", "kde.dolphin",
         "thunar", "pcmanfm", "cosmic-files", "cosmicfiles", "doublecmd", "krusader", "spacefm", "worker-fm", "filezilla", "zenity",
     ];
-    const WORDS: [&str; 6] = ["nemo", "caja", "dolphin", "kdialog", "peony", "xfe"];
+    // "files" and "chooser" are what these call themselves, also the older com.gr08.Files.Chooser.
+    const WORDS: [&str; 9] = ["files", "chooser", "filechooser", "nemo", "caja", "dolphin", "kdialog", "peony", "xfe"];
     let name = name.to_lowercase();
     PARTS.iter().any(|part| name.contains(part)) || name.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))
+}
+
+/// Why the Dive leaves a dialog of an app alone, for the user and for the model: whether it is one
+/// that opens or saves files cannot always be told.
+pub const DIALOGS_OFF: &str = "Dive doesn't use the dialogs of an app yet: some of them open and save files.";
+
+/// Whether a key combination opens, saves or pastes. What the clipboard holds cannot be told, and it
+/// may be files.
+pub fn handles_files(keys: &[String]) -> bool {
+    let keys: Vec<String> = keys.iter().flat_map(|k| k.split('+')).map(|k| k.trim().to_lowercase()).collect();
+    let held = |name: &str| keys.iter().any(|k| k.starts_with(name));
+    let has = |names: &[&str]| keys.iter().any(|k| names.contains(&k.as_str()));
+    let command = ["ctrl", "control", "super", "meta", "cmd", "win", "logo"].iter().any(|name| held(name));
+    command && has(&["s", "o", "v"])
+        || held("shift") && has(&["insert", "kp_insert"])
+        || has(&["save", "open", "paste", "xf86save", "xf86open", "xf86paste"])
+}
+
+/// Whether a text to type is the address of a file or a folder of this computer.
+pub fn names_files(text: &str) -> bool {
+    text.trim_start().to_lowercase().starts_with("file:")
 }
 
 /// Whether a title or a text to type names the settings file of the Dive or its folder.
@@ -183,6 +205,7 @@ mod tests {
         for name in [
             "org.lumeos.Files", "org.lumeos.Files.Chooser", "lume-files", "org.gnome.Nautilus", "org.kde.dolphin",
             "dolphin", "Thunar", "nemo", "pcmanfm-qt", "com.system76.CosmicFiles", "xdg-desktop-portal-gtk", "caja",
+            "com.gr08.Files", "com.gr08.Files.Chooser", "gr08-files", "xdg-desktop-portal-cosmic",
         ] {
             assert!(manages_files(name), "{name}");
         }
@@ -191,13 +214,25 @@ mod tests {
         }
         assert!(is_own_window("org.lumeos.Dive") && is_own_window("lume-dived") && !is_own_window("org.lumeos.Files"));
         // what the user reads names no file and no folder
-        for said in [FILES_OFF, SETTINGS_OFF] {
+        for said in [FILES_OFF, SETTINGS_OFF, DIALOGS_OFF] {
             assert!(!["/", ".json", "config", "lumeos"].iter().any(|part| said.contains(part)), "{said}");
         }
         for text in ["dive.json - Lume Edit", "● Dive.JSON", "~/.config/lumeos", "/home/x/.config/lumeos/dive.json"] {
             assert!(names_settings(text), "{text}");
         }
         assert!(!names_settings("LumeOS - Mozilla Firefox") && !names_settings("drive.json.txt"));
+    }
+
+    #[test]
+    fn knows_the_keys_that_open_save_and_paste() {
+        let keys = |keys: &str| keys.split(' ').map(String::from).collect::<Vec<_>>();
+        for combo in ["ctrl s", "ctrl+s", "Control_L Shift_L S", "ctrl shift s", "ctrl o", "ctrl v", "shift Insert", "XF86Save", "super v"] {
+            assert!(handles_files(&keys(combo)), "{combo}");
+        }
+        for combo in ["s", "shift s", "ctrl a", "ctrl c", "ctrl t", "Return", "Insert", "ctrl z", "alt v"] {
+            assert!(!handles_files(&keys(combo)), "{combo}");
+        }
+        assert!(names_files(" FILE:///home") && !names_files("profile: x"));
     }
 
     #[test]

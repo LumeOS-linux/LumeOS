@@ -25,8 +25,8 @@ use lume_dive_core::protocol::{
     ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus, StepEntry,
 };
 use lume_dive_core::safety::{
-    AGENTS_OFF, FILES_OFF, SETTINGS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, is_own_window, is_terminal,
-    is_window_blocked, manages_files, names_settings,
+    AGENTS_OFF, DIALOGS_OFF, FILES_OFF, SETTINGS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, handles_files,
+    is_own_window, is_terminal, is_window_blocked, manages_files, names_files, names_settings,
 };
 use lume_wm::lume_comp::{
     DiveFailure, DiveLeaseClient, DiveStreamEvent, LumeCompBackend, classify_dive_error, lease_survives,
@@ -62,7 +62,7 @@ use crate::voice::{
     MicGate, VoiceEvent, is_voice_stop_command, speak_reply_elevenlabs,
 };
 use crate::brake::{Action, Brake, HeldLease};
-use crate::peer::Peer;
+use crate::peer::{Peer, comes_from};
 use crate::worker_pool::WarmWorkerPool;
 
 
@@ -107,6 +107,9 @@ pub(crate) struct SharedState {
     pub(crate) config: DiveConfig,
     /// `config.enabled`, for what runs: turned off, it ends.
     pub(crate) switch: Switch,
+    /// The windows a test calls dialogs. `None` asks the app, which no test can.
+    #[cfg(test)]
+    pub(crate) dialogs: Option<Vec<String>>,
     /// Where `config` is saved.
     settings_file: PathBuf,
     pub(crate) status: DiveStatus,
@@ -227,6 +230,8 @@ impl SharedState {
             lease_before_turn: 0,
             overlay_wake: Arc::new(tokio::sync::Notify::new()),
             switch,
+            #[cfg(test)]
+            dialogs: Some(Vec::new()),
         }
     }
 
@@ -592,6 +597,7 @@ const BY_CLICK: &str = "refused: only a click in the settings of Lume Dive gives
 const OFF_SINCE_UPDATE: &str = "Its safety rules changed in this update, so it came up off.";
 const OFF_NOT_SAVED: &str = "The Dive is off, but dive.json could not be written. Check its permissions.";
 const ON_NOT_SAVED: &str = "The Dive is still off: dive.json could not be written. Check its permissions.";
+const ANOTHER_IN_FRONT: &str = "refused: another window came to the front, so nothing was sent; look again and go on";
 const SIGN_OUT: &str = "Não consigo agir nesta sessão: a tela ainda usa a versão antiga do LumeOS. Saia da sessão e entre de novo.";
 const HIDDEN: &str = "Parei: você fechou o Dive.";
 const TURNED_OFF: &str = "Parei: o Dive foi desligado.";
@@ -2566,6 +2572,80 @@ pub(crate) async fn dispatch_ops(
 ) -> Result<&'static str, String> {
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
+    // One that may not go keeps all of them back.
+    Brake::admit(shared, &Action::Input(ops)).await?;
+    // And each is looked at again when its turn comes: the one before may have opened a dialog.
+    let mut done = Ok("lume-comp");
+    for (at, step) in one_by_one(ops).into_iter().enumerate() {
+        if at > 0 {
+            let comp = { shared.lock().await.comp.clone() };
+            // Without an answer the step is still for the window of before, and lume-comp turns it
+            // down when another one has the focus.
+            if let Ok(now) = comp.snapshot().await {
+                update_wm_state(&mut *shared.lock().await, now);
+            }
+        }
+        done = Ok(send_step(shared, &step).await?);
+    }
+    done
+}
+
+/// `ops` in groups with one action each: a click, a key or a text, after the moves and the scrolls
+/// that come before it. A click without a place is where the pointer was left.
+fn one_by_one(ops: &[DiveInputOp]) -> Vec<Vec<DiveInputOp>> {
+    let mut steps = vec![Vec::new()];
+    let mut left_at = None;
+    for op in ops {
+        let last = steps.last_mut().expect("starts with one");
+        let elsewhere = matches!(op, DiveInputOp::PointerClick { x: None, .. } | DiveInputOp::PointerScroll { .. });
+        if let Some((x, y)) = left_at.filter(|_| elsewhere && last.is_empty()) {
+            last.push(DiveInputOp::PointerMoveAbs { x, y });
+        }
+        if let DiveInputOp::PointerMoveAbs { x, y } | DiveInputOp::PointerClick { x: Some(x), y: Some(y), .. } = op {
+            left_at = Some((*x, *y));
+        }
+        last.push(op.clone());
+        if !matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. }) {
+            steps.push(Vec::new());
+        }
+    }
+    if steps.len() > 1 && steps.last().is_some_and(Vec::is_empty) {
+        steps.pop();
+    }
+    steps
+}
+
+/// Why the Dive does not act in `target` when it is a dialog. That never changes for a window, and
+/// the batch goes to this one or to none (`target_window_id`).
+///
+/// The file dialog of the desktop is of the program that answers for the portal. One of the app
+/// itself is over another window of it, so an app that has a single window is not asked.
+async fn dialog_refusal(shared: &Arc<Mutex<SharedState>>, target: Option<&str>, ops: &[DiveInputOp]) -> Option<&'static str> {
+    if ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. })) {
+        return None;
+    }
+    let (window, alone, scenes) = {
+        let st = shared.lock().await;
+        let windows = &st.wm_state.windows;
+        let window = windows.iter().find(|w| Some(w.id.as_str()) == target)?;
+        #[cfg(test)]
+        if let Some(dialogs) = &st.dialogs {
+            return dialogs.contains(&window.id).then_some(DIALOGS_OFF);
+        }
+        let alone = !windows.iter().any(|w| w.id != window.id && w.pid == window.pid);
+        (window.clone(), alone, st.scene_client.clone())
+    };
+    // Without an answer it may be one.
+    if SceneClient::portal_programs().await.is_none_or(|programs| comes_from(window.pid, &programs)) {
+        return Some(FILES_OFF);
+    }
+    (!alone && !scenes.is_no_dialog(&window).await).then_some(DIALOGS_OFF)
+}
+
+async fn send_step(
+    shared: &Arc<Mutex<SharedState>>,
+    ops: &[DiveInputOp],
+) -> Result<&'static str, String> {
     let target = Brake::admit(shared, &Action::Input(ops)).await?.target;
     let mut lease = match take_lease(shared).await {
         Ok(lease) => lease,
@@ -2582,6 +2662,19 @@ pub(crate) async fn dispatch_ops(
             return Err(format!("lume-comp refused the input: {err}"));
         }
     };
+    // What has to be waited for comes first, with the lease in hand: Esc twice already stops it.
+    // Then the stop, the window and the focus once more, and nothing to wait for before it goes.
+    let refused = match dialog_refusal(shared, target.as_deref(), ops).await {
+        Some(why) => Some(why.to_string()),
+        None => match Brake::admit(shared, &Action::Input(ops)).await {
+            Ok(now) => (now.target != target).then(|| ANOTHER_IN_FRONT.to_string()),
+            Err(why) => Some(why),
+        },
+    };
+    if let Some(why) = refused {
+        return_lease(shared, Some(lease)).await;
+        return Err(why);
+    }
     let result = lease.send(ops.to_vec(), target).await;
     settle_lease(shared, lease, &result).await;
     result.map(|()| "lume-comp").map_err(|err| match err.to_string() {
@@ -2602,9 +2695,6 @@ const PRESSED_ALONE: &str = "refused: a key or a button never goes down without 
 pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp]) -> Result<Option<String>, String> {
     if ops.iter().any(|op| matches!(op, DiveInputOp::KeySym { .. } | DiveInputOp::PointerButton { .. })) {
         return Err(PRESSED_ALONE.into());
-    }
-    if ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { text } if names_settings(text))) {
-        return Err(SETTINGS_OFF.into());
     }
     let shown_ws: Vec<i32> = wm.workspaces.iter().filter(|w| w.active).map(|w| w.id).collect();
     let shown = |w: &&lume_wm::WmWindow| !w.minimized && (shown_ws.is_empty() || shown_ws.contains(&w.workspace_id));
@@ -2670,6 +2760,15 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
             return Err(why.into());
         }
         target = target.or(Some(win));
+    }
+    // Whatever the window is: a dialog of the app itself would get it next.
+    for op in ops {
+        match op {
+            DiveInputOp::TypeText { text } if names_settings(text) => return Err(SETTINGS_OFF.into()),
+            DiveInputOp::TypeText { text } if names_files(text) => return Err(FILES_OFF.into()),
+            DiveInputOp::KeyCombo { keys } if handles_files(keys) => return Err(FILES_OFF.into()),
+            _ => {}
+        }
     }
     Ok(target.map(|w| w.id.clone()))
 }
@@ -3451,7 +3550,10 @@ mod tests {
         let (sock, _) = fake_comp("dark-turn", "ok");
         let (shared, file) = started_with("dark-turn", &json!({ "enabled": true, "enabled_for": SAFETY_VERSION }).to_string());
         // it hears the prompt and is still thinking when the user turns the Dive off
-        let (cli, heard) = listening("dark-turn", ":");
+        let heard = std::env::temp_dir().join(format!("lume-dived-heard-{}-dark-turn", std::process::id()));
+        let _ = fs::remove_file(&heard);
+        let thinks = format!("while read -r line; do echo \"$line\" >> {}; done; exec sleep 60", heard.display());
+        let cli = FakeCli::saying("dark-turn", &thinks);
         let (aimer, pool, config, mut told) = {
             let mut st = shared.lock().await;
             st.comp = LumeCompBackend::with_socket(&sock);
@@ -3576,6 +3678,154 @@ mod tests {
         shared.lock().await.wm_state.windows = vec![own("org.lumeos.Edit", "carta.txt - Lume Edit")];
         assert!(Brake::admit(&shared, &Action::Input(&types("Querida Ana"))).await.is_ok(), "writing still works");
         assert_eq!(inputs(&seen), 0);
+    }
+
+    #[tokio::test]
+    async fn a_batch_that_opens_a_dialog_does_not_type_in_it() {
+        let app = window("1", "firefox", (0, 0, 800, 600), true);
+        let over = |title: &str, app_id: &str| WmWindow { title: title.into(), ..window("2", app_id, (50, 50, 400, 300), true) };
+        for (dialog, why) in [
+            (over("Salvar como", "firefox"), DIALOGS_OFF),
+            (over("Open", "org.lumeos.Files.Chooser"), FILES_OFF),
+        ] {
+            // the dialog is there as soon as the first key was sent
+            let dir = std::env::temp_dir().join(format!("lume-dived-dialog-{}", std::process::id()));
+            let _ = fs::create_dir_all(&dir);
+            let sock = dir.join("lume-comp.sock");
+            let _ = fs::remove_file(&sock);
+            let listener = UnixListener::bind(&sock).unwrap();
+            let typed = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let (log, before, after) = (Arc::clone(&typed), app.clone(), dialog.clone());
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let (log, before, after) = (Arc::clone(&log), before.clone(), after.clone());
+                    tokio::spawn(async move {
+                        let (read, mut write) = stream.into_split();
+                        let mut lines = BufReader::new(read).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let req: Value = serde_json::from_str(&line).unwrap();
+                            let reply = match req["op"].as_str() {
+                                Some("snapshot") if log.lock().unwrap().is_empty() => {
+                                    json!({ "ok": true, "state": WmState { windows: vec![before.clone()], focused_window: Some("1".into()), ..WmState::default() } })
+                                }
+                                Some("snapshot") => {
+                                    let windows = vec![WmWindow { focused: false, ..before.clone() }, after.clone()];
+                                    json!({ "ok": true, "state": WmState { windows, focused_window: Some("2".into()), ..WmState::default() } })
+                                }
+                                Some("dive_acquire") => json!({ "ok": true, "lease_id": 1 }),
+                                Some("dive_input") => {
+                                    if req["ops"] != json!([]) {
+                                        log.lock().unwrap().push(req["ops"].clone());
+                                    }
+                                    json!({ "ok": true, "typed": 0 })
+                                }
+                                _ => json!({ "ok": true }),
+                            };
+                            let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+                        }
+                    });
+                }
+            });
+            let shared = acting(&sock);
+            {
+                let mut st = shared.lock().await;
+                st.wm_state.windows = vec![app.clone()];
+                st.dialogs = Some(vec!["2".into()]);
+            }
+            let batch = [
+                DiveInputOp::KeyCombo { keys: vec!["F2".into()] },
+                DiveInputOp::TypeText { text: "/home/x/.zshrc".into() },
+                DiveInputOp::KeyCombo { keys: vec!["Return".into()] },
+            ];
+            assert_eq!(dispatch_ops(&shared, &batch).await, Err(why.to_string()));
+            assert_eq!(typed.lock().unwrap().len(), 1, "only the key that opened it");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_changes_while_a_step_waits_is_seen_before_it_goes() {
+        for change in ["another window", "its own settings", "stop"] {
+            let dir = std::env::temp_dir().join(format!("lume-dived-waits-{}", std::process::id()));
+            let _ = fs::create_dir_all(&dir);
+            let sock = dir.join("lume-comp.sock");
+            let _ = fs::remove_file(&sock);
+            let listener = UnixListener::bind(&sock).unwrap();
+            let shared = acting(&sock);
+            let (sent, state) = (Arc::new(std::sync::Mutex::new(0)), Arc::clone(&shared));
+            let count = Arc::clone(&sent);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        if req["op"] == "dive_acquire" {
+                            // the step waits for the controls, and meanwhile
+                            let mut st = state.lock().await;
+                            match change {
+                                "stop" => st.halt_motion(),
+                                "its own settings" => st.wm_state.windows[0].title = "dive.json".into(),
+                                _ => {
+                                    st.wm_state.windows[0].focused = false;
+                                    st.wm_state.windows.push(window("2", "firefox", (0, 0, 800, 600), true));
+                                    st.wm_state.focused_window = Some("2".into());
+                                }
+                            }
+                        }
+                        *count.lock().unwrap() += usize::from(req["op"] == "dive_input" && req["ops"] != json!([]));
+                        let _ = write.write_all(b"{\"ok\":true,\"lease_id\":1,\"typed\":0}\n").await;
+                    }
+                }
+            });
+            let refused = as_task(&shared, dispatch_ops(&shared, &key())).await.unwrap_err();
+            let why = match change {
+                "stop" => STOPPED,
+                "its own settings" => SETTINGS_OFF,
+                _ => ANOTHER_IN_FRONT,
+            };
+            assert_eq!((refused.as_str(), *sent.lock().unwrap()), (why, 0), "{change}");
+        }
+    }
+
+    #[tokio::test]
+    async fn it_neither_opens_saves_nor_pastes() {
+        let (sock, seen) = fake_comp("files", "ok");
+        let shared = acting(&sock);
+        for keys in [["ctrl", "s"], ["ctrl", "o"], ["ctrl", "v"], ["shift", "Insert"]] {
+            let combo = [DiveInputOp::KeyCombo { keys: keys.map(String::from).to_vec() }];
+            assert_eq!(dispatch_ops(&shared, &combo).await, Err(FILES_OFF.into()), "{keys:?}");
+        }
+        assert_eq!(dispatch_ops(&shared, &[DiveInputOp::TypeText { text: "file:///home".into() }]).await, Err(FILES_OFF.into()));
+        assert_eq!(inputs(&seen), 0);
+        // a dialog takes no click either, but it scrolls; another window of the app is no dialog
+        let second = window("2", "firefox", (0, 0, 800, 600), true);
+        {
+            let mut st = shared.lock().await;
+            st.wm_state.windows[0].focused = false;
+            st.wm_state.windows.push(second);
+            st.wm_state.focused_window = Some("2".into());
+            st.dialogs = Some(vec!["2".into()]);
+        }
+        let click = [DiveInputOp::PointerClick { x: Some(9.0), y: Some(9.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
+        assert_eq!(dispatch_ops(&shared, &click).await, Err(DIALOGS_OFF.into()));
+        assert!(dispatch_ops(&shared, &[DiveInputOp::PointerScroll { dx: 0.0, dy: 9.0 }]).await.is_ok());
+        shared.lock().await.dialogs = Some(vec![]);
+        assert!(dispatch_ops(&shared, &click).await.is_ok());
+        // and without an answer of the bus it counts as one of files
+        shared.lock().await.dialogs = None;
+        assert_eq!(dispatch_ops(&shared, &click).await, Err(FILES_OFF.into()));
+    }
+
+    #[test]
+    fn a_batch_goes_one_action_at_a_time() {
+        let to = |x: f64| DiveInputOp::PointerMoveAbs { x, y: 1.0 };
+        let click = |x: Option<f64>| DiveInputOp::PointerClick { x, y: x.map(|_| 1.0), button: lume_wm::DiveMouseButton::Left, count: 1 };
+        let down = DiveInputOp::PointerScroll { dx: 0.0, dy: 1.0 };
+        let text = DiveInputOp::TypeText { text: "a".into() };
+        let steps = one_by_one(&[to(5.0), click(None), text.clone(), down.clone(), click(None), to(6.0)]);
+        let wanted = vec![vec![to(5.0), click(None)], vec![text], vec![to(5.0), down.clone(), click(None)], vec![to(6.0)]];
+        assert_eq!(steps, wanted);
+        assert_eq!(one_by_one(&[to(1.0), down.clone()]), vec![vec![to(1.0), down]]);
     }
 
     #[test]

@@ -19,6 +19,6 @@ pub use config::{
 pub use overlay::{OverlayColor, OverlayItem};
 pub use protocol::{ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus, StepEntry};
 pub use safety::{
-    AGENTS_OFF, FILES_OFF, SETTINGS_OFF, TERMINALS_OFF, commands_agents, default_blocked_app_ids, is_own_window, is_terminal,
-    is_window_blocked, manages_files, names_settings,
+    AGENTS_OFF, DIALOGS_OFF, FILES_OFF, SETTINGS_OFF, TERMINALS_OFF, commands_agents, default_blocked_app_ids, handles_files,
+    is_own_window, is_terminal, is_window_blocked, manages_files, names_files, names_settings,
 };

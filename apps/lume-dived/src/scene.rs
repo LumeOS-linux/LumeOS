@@ -54,6 +54,9 @@ const STATE_SHOWING: u32 = 25;
 const STATE_VISIBLE: u32 = 30;
 
 const ROLE_PASSWORD: u32 = 40;
+/// The two roles of a window of an app that is no dialog.
+const ROLE_FRAME: u32 = 23;
+const ROLE_WINDOW: u32 = 69;
 /// `DOCUMENT_FRAME`, `DOCUMENT_TEXT`, `DOCUMENT_WEB`, `DOCUMENT_EMAIL`.
 const DOCUMENT_ROLES: &[u32] = &[82, 94, 95, 96];
 /// Alert, dialog, menu, popup menu, window, list box: surfaces that open above the page.
@@ -579,6 +582,43 @@ impl SceneClient {
             .map_err(|e| e.to_string())
     }
 
+    /// The processes that show the file dialogs of the desktop: whoever answers for the portal owns
+    /// its name on the session bus, whatever the program is called. `None` when the bus does not say.
+    pub async fn portal_programs() -> Option<Vec<u32>> {
+        static BUS: Mutex<Option<zbus::Connection>> = Mutex::const_new(None);
+        crate::session::reach("session bus").ok()?;
+        let owners = async {
+            let mut kept = BUS.lock().await;
+            // Taken out, so that a connection that gave no answer is not asked again.
+            let bus = match kept.take() {
+                Some(bus) => bus,
+                None => zbus::Connection::session().await.ok()?,
+            };
+            let names = zbus::fdo::DBusProxy::new(&bus).await.ok()?;
+            let mut owners = Vec::new();
+            for name in names.list_names().await.ok()? {
+                if name.starts_with("org.freedesktop.impl.portal.desktop.") {
+                    owners.push(names.get_connection_unix_process_id(name.into_inner().into()).await);
+                }
+            }
+            let owners = owners_of(owners)?;
+            *kept = Some(bus);
+            Some(owners)
+        };
+        tokio::time::timeout(BUILD_TIMEOUT, owners).await.ok().flatten()
+    }
+
+    /// Whether the app says that `win` is a window of its own and no dialog. Not knowing is no.
+    pub async fn is_no_dialog(&self, win: &WmWindow) -> bool {
+        let role = async {
+            let conn = self.connection().await.ok()?;
+            let frame = find_frame(&conn, win).await.ok()??;
+            read_role(&conn, &frame).await
+        };
+        let role = tokio::time::timeout(BUILD_TIMEOUT, role).await.ok().flatten();
+        matches!(role, Some(ROLE_FRAME | ROLE_WINDOW))
+    }
+
     async fn connection(&self) -> Result<zbus::Connection, String> {
         // A test must never read the windows of whoever runs it.
         if cfg!(test) {
@@ -963,6 +1003,13 @@ async fn read_states(conn: &zbus::Connection, obj: &ObjRef) -> Option<u64> {
 
 async fn read_role(conn: &zbus::Connection, obj: &ObjRef) -> Option<u32> {
     call(conn, obj, ACCESSIBLE, "GetRole", &()).await?.body().deserialize().ok()
+}
+
+/// The processes in the answers of the bus. One that left since it was listed shows nothing; with
+/// any other error the list would be short, so there is none.
+fn owners_of(answers: Vec<zbus::fdo::Result<u32>>) -> Option<Vec<u32>> {
+    let known = answers.into_iter().filter(|answer| !matches!(answer, Err(zbus::fdo::Error::NameHasNoOwner(_))));
+    known.collect::<Result<_, _>>().ok()
 }
 
 /// Finds the toplevel whose title is the compositor's window title.
@@ -1448,6 +1495,17 @@ pub(crate) mod tests {
     }
 
     /// Values measured on `lume-comp`: Chrome draws a 10 px shadow and gets a 32 px titlebar.
+    #[test]
+    fn only_a_portal_that_left_may_be_missing_from_the_list() {
+        use zbus::fdo::Error;
+        let gone = || Err(Error::NameHasNoOwner("x".into()));
+        assert_eq!(owners_of(vec![Ok(1), gone(), Ok(2)]), Some(vec![1, 2]));
+        assert_eq!(owners_of(vec![gone()]), Some(vec![]));
+        for error in [Error::UnixProcessIdUnknown("x".into()), Error::AccessDenied("x".into()), Error::NoReply("x".into())] {
+            assert_eq!(owners_of(vec![Ok(1), Err(error)]), None);
+        }
+    }
+
     #[test]
     fn maps_chrome_surface_to_global() {
         let m = WindowMapping::derive(&window(214, 100, 852, 532), (0, 0, 872, 520)).unwrap();
