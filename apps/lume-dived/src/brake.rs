@@ -232,7 +232,13 @@ impl HeldLease {
         self.brake.check().map_err(|_| stopped())?;
         tokio::select! {
             biased;
-            sent = self.client.send_input_to(ops, &to.id) => sent,
+            sent = self.client.send_input_to(ops, &to.id) => {
+                // lume-comp lets nothing in while the user drags a window.
+                if let (Ok(()), Some(seen)) = (&sent, &to.seen) {
+                    seen.confirm();
+                }
+                sent
+            }
             () = self.brake.pulled() => Err(stopped()),
         }
     }

@@ -2657,9 +2657,6 @@ pub(crate) async fn dispatch(
     };
     let result = lease.send(ops, only).await;
     settle_lease(shared, lease, &result).await;
-    if result.is_ok() && let Some(seen) = &only.seen {
-        seen.confirm();
-    }
     result.map(|()| "lume-comp").map_err(|err| {
         let Some(refused) = InputRefused::of(&err) else {
             let said = err.to_string();
@@ -4737,6 +4734,30 @@ pub(crate) mod tests {
         assert!(dispatch_request(a_look(), &shared).await.ok);
         after_inputs(&sock, 0, opened);
         assert_eq!(dispatch_request(at_200("capture"), &shared).await.error.as_deref(), Some(PICTURE_OLD));
+    }
+
+    #[tokio::test]
+    async fn a_scroll_that_began_goes_on_when_a_window_opens_elsewhere() {
+        let then = alone("1", "firefox", PLACE);
+        let mut opened = then.clone();
+        opened.windows.push(window("2", "gimp", (800, 0, 400, 600), false));
+        let (sock, seen) = fake_comp_showing("scroll-opened", "ok", vec![Some(then)]);
+        let shared = acting(&sock);
+        a_picture();
+        assert!(dispatch_request(a_look(), &shared).await.ok);
+        after_inputs(&sock, 3, opened.clone());
+        let scroll = json!({ "type": "scroll", "x": 200, "y": 200, "dy": 3000 });
+        let request = ClientRequest::McpSteps { steps: vec![scroll.clone()], reason: None, coord_space: Some("capture".into()) };
+        let reply = dispatch_request(request, &shared).await;
+        let gone: f64 = sent(&seen).iter().filter_map(|r| r["ops"][0]["dy"].as_f64()).sum();
+        assert!(reply.ok && gone > 0.0, "{reply:?}");
+        assert!(!reply.payload.unwrap().to_string().contains("in front changed"), "it was not cut short");
+        assert!(inputs(&seen) > 20, "{} pieces", inputs(&seen));
+        // one that has not begun does not
+        assert!(dispatch_request(a_look(), &shared).await.ok);
+        after_inputs(&sock, 0, { let mut more = opened; more.windows.push(window("3", "gimp", (900, 0, 300, 300), false)); more });
+        let request = ClientRequest::McpSteps { steps: vec![scroll], reason: None, coord_space: Some("capture".into()) };
+        assert_eq!(dispatch_request(request, &shared).await.error.as_deref(), Some(PICTURE_OLD));
     }
 
     #[tokio::test]
