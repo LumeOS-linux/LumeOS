@@ -103,6 +103,9 @@ const NUMBER_COLUMN: f32 = 52.0;
 const BAR_W: f32 = 5.0;
 const BAR_MARGIN: f32 = 3.0;
 const BAR_MIN: f32 = 30.0;
+/// How far to its left it is held from as well: a press at the edge of a
+/// window, where it is, resizes the window (8 px of it in libcosmic).
+const BAR_HOLD: f32 = 7.0;
 /// How tall the fade at the top and at the bottom is.
 const FADE: f32 = 14.0;
 /// A match's corners, and how much shorter than its line it is.
@@ -140,9 +143,9 @@ impl Bar {
         }
     }
 
-    /// Whether `p` is over the column it is in.
+    /// Whether `p` is where it is held or pressed for.
     fn beside(&self, p: Point) -> bool {
-        p.x >= self.bounds.x - BAR_MARGIN
+        p.x >= self.bounds.x - BAR_HOLD
     }
 
     /// The first line with it moved by `by`, from the one at `line`.
