@@ -24,7 +24,7 @@ int main(int argc, char **argv) {
     if (i == 0) {
       auto *p = new QWidgetAction(menu); auto *b = new QPushButton; b->setFixedSize(150, 32); b->setStyleSheet("background:#ff00ff;border:0");
       p->setDefaultWidget(b); menu->addAction(p); QObject::connect(b, &QPushButton::clicked, [menu] { note("Rosa"); menu->close(); });
-      QMenu *more = menu->addMenu("Mais"); QObject::connect(more, &QMenu::aboutToShow, [] { note("(submenu aberto)"); });
+      QMenu *more = menu->addMenu("Mais"); QObject::connect(more, &QMenu::aboutToShow, [] { note("(submenu aberto)"); }); QObject::connect(more, &QMenu::aboutToHide, [] { note("(submenu fechado)"); });
       QObject::connect(more->addAction("Dentro"), &QAction::triggered, [] { note("Dentro"); });
     }
   }

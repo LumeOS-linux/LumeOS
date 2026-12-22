@@ -144,12 +144,58 @@ def by_user(how, y, downs=0):
             here.keyboard.tap(106)
         elif how == "jump":
             mouse.move(*point(1230, y))
+        elif how == "click-twice":
+            for _ in range(2):
+                mouse.click(*point(1230, y))
+                time.sleep(1)
         else:
             for n in range(41):
                 mouse.move(*point(1200 + n, 300 + (y - 300) * min(n, 30) / 30))
                 time.sleep(.015)
         lab.until(lambda: "(submenu aberto)" in log.read_text(), 3, 0.05)
+        if how == "glide-click":
+            time.sleep(1)
+            mouse.click(*point(1240, y))
+            time.sleep(1)
     return hand
+
+
+STATES = {8: "enabled", 9: "EXPANDABLE", 10: "EXPANDED", 5: "COLLAPSED", 41: "checkable", 42: "HAS_POPUP"}
+
+
+def tells(names):
+    """The menu is open and nothing was pointed at: what does the tree say of these entries, so that one with a menu in it can be told?"""
+    def hand(here, run):
+        lab.until(lambda: run.ears.ended, 20)
+        time.sleep(1)
+        call = lambda *a: subprocess.run(["gdbus", "call", *a], env=here.env, capture_output=True, text=True, timeout=5).stdout
+        bus = re.search(r"'(unix:[^']+)'", call("--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus", "--method", "org.a11y.Bus.GetAddress"))[1]
+        ask = lambda who, path, method, *a: call("--address", bus, "--dest", who, "--object-path", path, "--method", method, *a).strip()
+        kids = lambda who, path: re.findall(r"\('([^']+)', (?:objectpath )?'([^']+)'\)", ask(who, path, "org.a11y.atspi.Accessible.GetChildren"))
+        prop = lambda who, path, face, name: ask(who, path, "org.freedesktop.DBus.Properties.Get", face, name)
+        todo, seen, run.grade = kids("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root"), 0, []
+        while todo and seen < 500:
+            who, path = todo.pop(0)
+            seen += 1
+            inside = kids(who, path)
+            todo += inside
+            name = (re.search(r"<'(.*)'>", prop(who, path, "org.a11y.atspi.Accessible", "Name")) or ["", ""])[1]
+            if name not in names:
+                continue
+            low, high = ([int(n) for n in re.findall(r"\d+", ask(who, path, "org.a11y.atspi.Accessible.GetState").replace("uint32", ""))] + [0, 0])[:2]
+            on = [w for bit, w in STATES.items() if (low | high << 32) >> bit & 1]
+            faces = [f.rsplit(".", 1)[1] for f in re.findall(r"'(org\.a11y[^']+)'", ask(who, path, "org.a11y.atspi.Accessible.GetInterfaces"))]
+            role = ask(who, path, "org.a11y.atspi.Accessible.GetRoleName")
+            acts = ask(who, path, "org.a11y.atspi.Action.GetActions") if "Action" in faces else "none"
+            run.grade.append(f"{name}: role {role} states {on} children {len(inside)} attributes {ask(who, path, 'org.a11y.atspi.Accessible.GetAttributes')} actions {acts} interfaces {faces}")
+    return hand
+
+
+def stays_open(run):
+    """After all that was done the menu in the menu is still open."""
+    why = nested(run)
+    after = [g for g in run.grade if "submenu" in g or g == "(fechado)"]
+    return why or ("" if after[-1] == "(submenu aberto)" else f"it opened and then it was closed: {after}")
 
 
 def marked(downs):
@@ -299,6 +345,13 @@ for kind, y, downs in (("gtk", MORE["gtk"], (3,)), ("qt", MORE["qt"], (2, 3)), (
         **why("hover", [[top], [small(1230, y, "hover")]], "the Dive rests on it, once"),
         **why("hover-twice", [[top], [small(1230, y, "hover")], [small(1245, y + 3, "hover")]], "the Dive rests on it, and then moves inside of it"),
         **why("click", [[top], [small(1230, y)]], "3: the Dive clicks on it"),
+        **{k: replace(c, check=stays_open) for k, c in {
+            **why("click-stays", [[top], [small(1230, y)]], "the Dive clicks on it, once: does it stay open?"),
+            **why("click-again", [[top], [small(1230, y)], [small(1230, y)]], "the Dive clicks on it twice, in two batches"),
+            **why("twice", [[top]], "the user clicks on it twice", hand=by_user("click-twice", y)),
+            **why("open-click", [[top]], "resting opened it already, and then a click comes", hand=by_user("glide-click", y)),
+        }.items()},
+        **{k: replace(c, check=lambda run: "" if run.grade else "LAB: neither entry was in the tree") for k, c in why("tells", [[top]], "does the tree say which entry has a menu in it?", hand=tells(("Mais", "Dois"))).items()},
         **{k: c for n in downs for k, c in why(f"keys-{n}", [[top]], f"4: the user presses the arrow down {n} times, and then the one to the right", hand=by_user("keys", y, n)).items()},
     }
 for kind, more in (("gtk", 398), ("qt", 392), ("gtk4", 0)):

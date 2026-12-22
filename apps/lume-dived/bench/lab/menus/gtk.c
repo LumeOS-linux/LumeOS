@@ -41,7 +41,8 @@ int main(int argc, char **argv) {
       gtk_menu_item_set_submenu(GTK_MENU_ITEM(more), sub); gtk_menu_shell_append(GTK_MENU_SHELL(menu), more);
     }
   }
-  g_signal_connect(gtk_menu_item_get_submenu(GTK_MENU_ITEM(g_list_nth_data(gtk_container_get_children(GTK_CONTAINER(menu)), 2))), "show", G_CALLBACK(shown), "(submenu aberto)");
+  GtkWidget *nested = gtk_menu_item_get_submenu(GTK_MENU_ITEM(g_list_nth_data(gtk_container_get_children(GTK_CONTAINER(menu)), 2)));
+  g_signal_connect(nested, "show", G_CALLBACK(shown), "(submenu aberto)"); g_signal_connect(nested, "hide", G_CALLBACK(shown), "(submenu fechado)");
   g_signal_connect(menu, "show", G_CALLBACK(shown), "(aberto)"); g_signal_connect(menu, "hide", G_CALLBACK(shown), "(fechado)");
   gtk_menu_item_set_submenu(GTK_MENU_ITEM(top), menu); gtk_menu_shell_append(GTK_MENU_SHELL(bar), top);
   GtkWidget *b = gtk_button_new_with_label("Simples"); gtk_widget_set_valign(b, GTK_ALIGN_END); g_signal_connect(b, "clicked", G_CALLBACK(chosen), "Simples");
