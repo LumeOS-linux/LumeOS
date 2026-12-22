@@ -570,7 +570,9 @@ pub struct PopupGlass {
     pub tone: f32,
     /// The card: a 246 gray (light) or a 34 gray (dark), `opacity` opaque.
     pub card: Color,
-    /// Text: black at 0.86 and 0.60, white at 0.92 and 0.65.
+    /// Text: black at 0.86 and 0.60, white at 0.92 and 0.70 (0.69 the
+    /// least for the dark tone's secondary text to keep 4.5:1 over the
+    /// light glass under it, the preview's measure of 21/12).
     pub fg: Color,
     pub fg_subtle: Color,
     /// A light ring one physical pixel wide just inside the card's edge.
@@ -626,7 +628,7 @@ impl PopupGlass {
             tone: t,
             card: c(gray(246, opacity), gray(34, opacity)),
             fg: c(black(0.86), white(0.92)),
-            fg_subtle: c(black(0.60), white(0.65)),
+            fg_subtle: c(black(0.60), white(0.70)),
             rim: c(white(0.34), white(0.16)),
             wire: c(outside(0.08), outside(0.30)),
             contact: [
@@ -830,6 +832,12 @@ impl PopupGlass {
         self
     }
 
+    /// `accent` as the colour of text on this material ([`accent_text`]),
+    /// at its tone.
+    pub fn accent_text(&self, accent: Color) -> Color {
+        mix(accent_text(accent, false), accent_text(accent, true), self.tone)
+    }
+
     /// A disc lit in `color` (the accent, or Always Active's orange): its
     /// own colour, a little lighter at the top and deeper at the bottom.
     pub fn lit_disc(&self, color: Color) -> Relief {
@@ -848,7 +856,83 @@ impl PopupGlass {
     }
 }
 
+/// The OKLCH lightness text in the accent has the least on the dark tone's
+/// glass, and the most on the light one's: at least 3:1 over them (large
+/// button text), with the glass as lume-comp has it since 21/12 (the light
+/// one 0.52 white the least, the dark one 0.06 the most).
+pub const ACCENT_TEXT_DARK_L: f32 = 0.654;
+pub const ACCENT_TEXT_LIGHT_L: f32 = 0.509;
+
+/// `accent` as the colour of text (a «Scan», a link) on the popups' glass,
+/// the dark tone's (`dark`) or the light one's: its hue and its chroma in
+/// OKLCH, its lightness raised to [`ACCENT_TEXT_DARK_L`] or lowered to
+/// [`ACCENT_TEXT_LIGHT_L`] when it is not there already, the chroma
+/// lowered as little as it takes when that lightness has no such colour in
+/// sRGB. The default accent #3E86BE gives #4F97D0 and #1F6BA1.
+pub fn accent_text(accent: Color, dark: bool) -> Color {
+    let [l, a, b] = oklab(accent);
+    let target = if dark { f64::from(ACCENT_TEXT_DARK_L) } else { f64::from(ACCENT_TEXT_LIGHT_L) };
+    if (dark && l >= target) || (!dark && l <= target) {
+        return accent;
+    }
+    let (chroma, hue) = (a.hypot(b), b.atan2(a));
+    let at = |c: f64| linear_srgb([target, c * hue.cos(), c * hue.sin()]);
+    let fits = |v: [f64; 3]| v.iter().all(|x| (-1e-6..=1.0 + 1e-6).contains(x));
+    let mut c = chroma;
+    if !fits(at(c)) {
+        let (mut lo, mut hi) = (0.0, chroma);
+        for _ in 0..40 {
+            let mid = (lo + hi) / 2.0;
+            if fits(at(mid)) { lo = mid } else { hi = mid }
+        }
+        c = lo;
+    }
+    let [r, g, b] = at(c).map(|x| encode(x.clamp(0.0, 1.0)) as f32);
+    Color { r, g, b, a: accent.a }
+}
+
+/// sRGB's transfer, both ways.
+fn decode(v: f64) -> f64 {
+    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+fn encode(v: f64) -> f64 {
+    if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// A colour in OKLab (Björn Ottosson's matrices).
+fn oklab(c: Color) -> [f64; 3] {
+    let [r, g, b] = [c.r, c.g, c.b].map(|v| decode(f64::from(v.clamp(0.0, 1.0))));
+    let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
+    let m = (0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b).cbrt();
+    let s = (0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b).cbrt();
+    [
+        0.210_454_255_3 * l + 0.793_617_785_0 * m - 0.004_072_046_8 * s,
+        1.977_998_495_1 * l - 2.428_592_205_0 * m + 0.450_593_709_9 * s,
+        0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766_0 * s,
+    ]
+}
+
+/// An OKLab colour in linear sRGB (out of [0, 1] when out of gamut).
+fn linear_srgb([l, a, b]: [f64; 3]) -> [f64; 3] {
+    let l_ = (l + 0.396_337_777_4 * a + 0.215_803_757_3 * b).powi(3);
+    let m_ = (l - 0.105_561_345_8 * a - 0.063_854_172_8 * b).powi(3);
+    let s_ = (l - 0.089_484_177_5 * a - 1.291_485_548_0 * b).powi(3);
+    [
+        4.076_741_662_1 * l_ - 3.307_711_591_3 * m_ + 0.230_969_929_2 * s_,
+        -1.268_438_004_6 * l_ + 2.609_757_401_1 * m_ - 0.341_319_396_5 * s_,
+        -0.004_196_086_3 * l_ - 0.703_418_614_7 * m_ + 1.707_614_701_0 * s_,
+    ]
+}
+
 impl Palette {
+    /// The accent as the colour of text: on the popups' material
+    /// ([`PopupGlass::accent_text`]) its variant for the glass's tone, else
+    /// the accent itself.
+    pub fn accent_text(&self) -> Color {
+        self.glass.map_or(self.accent, |g| g.accent_text(self.accent))
+    }
+
     /// This palette with the popups' material on at `opacity` (None: off).
     #[must_use]
     pub fn with_popup_material(mut self, opacity: Option<f32>) -> Palette {
@@ -980,7 +1064,7 @@ mod popup_material {
         assert!(look.dark);
         assert_eq!(look.card.bg, Color::from_rgba8(34, 34, 34, 0.335));
         assert_eq!(look.fg, Color { a: 0.92, ..Color::WHITE });
-        assert_eq!(look.fg_subtle, Color { a: 0.65, ..Color::WHITE });
+        assert_eq!(look.fg_subtle, Color { a: 0.70, ..Color::WHITE });
         assert_eq!(g.bubble.fill[0], Color { a: 0.17, ..Color::WHITE });
         assert_eq!(g.bubble.fill[2], Color { a: 0.09, ..Color::WHITE });
         // The CSS's 0.30 wire is too dark for lume-comp: it stays a shadow.
@@ -1020,6 +1104,35 @@ mod popup_material {
         let half = PopupGlass::new(0.335, 0.3);
         assert!(half.bubble.lens.is_some_and(|l| (l.tone - 0.3).abs() < 1e-6 && !l.sunken));
         assert!(half.segment.lens.is_some_and(|l| (l.tone - 0.3).abs() < 1e-6 && l.sunken));
+    }
+
+    #[test]
+    fn the_accent_as_text_keeps_its_hue_on_either_glass() {
+        let hex = |c: Color| {
+            let q = |v: f32| (v * 255.0).round() as u8;
+            format!("#{:02X}{:02X}{:02X}", q(c.r), q(c.g), q(c.b))
+        };
+        assert_eq!(hex(accent_text(accent(), true)), "#4F97D0");
+        assert_eq!(hex(accent_text(accent(), false)), "#1F6BA1");
+        // Lightness to the bound, hue kept; an accent already past it as it is.
+        let dark = accent_text(accent(), true);
+        assert!((oklab(dark)[0] - f64::from(ACCENT_TEXT_DARK_L)).abs() < 1e-3);
+        let (h0, h1) = (oklab(accent()), oklab(dark));
+        assert!((h0[2].atan2(h0[1]) - h1[2].atan2(h1[1])).abs() < 0.02);
+        let pale = Color::from_rgb8(0x9C, 0xD4, 0xFF);
+        assert_eq!(accent_text(pale, true), pale);
+        let deep = Color::from_rgb8(0x10, 0x30, 0x60);
+        assert_eq!(accent_text(deep, false), deep);
+        // Out of gamut at that lightness (a saturated blue): less chroma, in sRGB.
+        let blue = accent_text(Color::from_rgb8(0x00, 0x30, 0xFF), true);
+        assert!([blue.r, blue.g, blue.b].iter().all(|v| (0.0..=1.0).contains(v)));
+        assert!((oklab(blue)[0] - f64::from(ACCENT_TEXT_DARK_L)).abs() < 2e-3);
+        // Its alpha kept; the material's at its tone, the palette's on it.
+        assert_eq!(accent_text(Color { a: 0.5, ..accent() }, true).a, 0.5);
+        let p = Palette::new_with_blur(false, accent(), 1.0, true).with_popup_material(Some(0.335));
+        assert_eq!(p.popup_look(1.0).accent_text(), dark);
+        assert_eq!(p.popup_look(0.0).accent_text(), accent_text(accent(), false));
+        assert_eq!(Palette::new_with_blur(false, accent(), 1.0, true).accent_text(), accent(), "off the material");
     }
 
     /// The widget's lens unless a topbar popup opts in: then its plates' lens

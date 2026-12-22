@@ -685,7 +685,7 @@ impl Surface for Bluetooth {
                         text(if self.scanning { "Stop" } else { "Scan" })
                             .size(lume_ui::text::px(11.0))
                             .font(cosmic::font::semibold())
-                            .class(cosmic::style::Text::Color(look.accent)),
+                            .class(cosmic::style::Text::Color(look.accent_text())),
                     )
                     .padding([2, 4]),
                 )
