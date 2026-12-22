@@ -1128,7 +1128,9 @@ async fn steps_now(
         expect = expectation(step, last_click.as_ref());
         // The next target may be on the page that this click opens.
         if changes_page(step) && steps.get(i + 1).is_some_and(looks_for_something) {
-            now = settle(shared, &now, expect, entered.as_mut()).await;
+            // Here a small sign is no end: a field may be empty at once and the page leave 2 s later, and the
+            // next target is only on the new one.
+            now = settle(shared, &now, expect, None).await;
         }
     }
     let cache = { shared.lock().await.screen_cache.clone() };
@@ -1328,13 +1330,18 @@ mod tests {
     /// The first look that ends the wait after Enter, in ms, when the page looks like `at(ms)` and the field is
     /// empty from `emptied` on. The screen is looked at as often as `settle` does it.
     fn waits(before: &Scene, typed: &Scene, emptied: Option<u64>, at: impl Fn(u64) -> Scene) -> u64 {
+        waits_for(before, typed, emptied, false, at)
+    }
+
+    /// The same, and whether another step looks for its target after it.
+    fn waits_for(before: &Scene, typed: &Scene, emptied: Option<u64>, goes_on: bool, at: impl Fn(u64) -> Scene) -> u64 {
         let field = Element { role: "entry", ..crate::scene::tests::element("Mensagem", 10.0, 400.0, false) };
         let mut entered = Entered { before: Arc::new(typed.clone()), field: Some((field, "Tinta azul".into())), emptied: false };
         let mut watch = Watch::new(before, Expect::Page);
         let mut ms = FIRST_LOOK_AFTER_ENTER.as_millis() as u64;
         loop {
             entered.emptied |= emptied.is_some_and(|from| ms >= from);
-            if watch.over(Duration::from_millis(ms), &at(ms), Some(&entered)) {
+            if watch.over(Duration::from_millis(ms), &at(ms), (!goes_on).then_some(&entered)) {
                 return ms;
             }
             assert!(ms < 10_000, "it never ends");
@@ -1370,6 +1377,16 @@ mod tests {
         loading.loading = true;
         let loads = |ms: u64| if ms < 200 { shop.clone() } else if ms < 1800 { loading.clone() } else { results.clone() };
         assert!(waits(&shop, &typed, Some(0), loads) >= 1800);
+    }
+
+    #[test]
+    fn a_step_that_looks_for_its_target_waits_for_the_page_that_leaves_late() {
+        // F89, enter-late-2s-empties: the field is empty at once, and the page leaves 2 s later
+        let shop = page("Loja", &["Entrar"]);
+        let results = page("tinta azul - Loja", &["Entrar", "Primeiro resultado"]);
+        let late = |ms: u64| if ms < 2000 { shop.clone() } else { results.clone() };
+        assert!(waits_for(&shop, &shop, Some(0), true, late) >= 2000);
+        assert!(waits(&shop, &shop, Some(0), late) <= 300, "with nothing after it there is nothing to miss");
     }
 
     /// The page with its suggestions and without the button that came with them.
