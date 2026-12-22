@@ -117,7 +117,10 @@ impl State {
                 let Some(doc) = docs.get_mut(index) else {
                     return Outcome::None;
                 };
-                if doc.path().is_some() {
+                if doc.asks_to_save() {
+                    // The tab stays, with the notice that asks.
+                    Outcome::UpdateTitle
+                } else if doc.path().is_some() {
                     let saved = doc.save();
                     doc.refresh();
                     if saved { Outcome::CloseTab(index) } else { Outcome::UpdateTitle }

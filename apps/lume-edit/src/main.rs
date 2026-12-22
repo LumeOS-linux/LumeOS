@@ -409,6 +409,9 @@ impl App {
         let Some(path) = self.doc().path().map(PathBuf::from) else {
             return self.update(Message::SaveAsDialog);
         };
+        if self.doc_mut().asks_to_save() {
+            return Task::none();
+        }
         let was = self.doc().dirty;
         let ok = self.doc_mut().save();
         let mut tasks = vec![self.changed(), recent::record(path)];
@@ -720,7 +723,14 @@ impl Application for App {
         if numbers {
             text = text.line_numbers();
         }
-        let banner: Element<'_, Message> = if !self.unread.is_empty() {
+        let banner: Element<'_, Message> = if doc.save_over {
+            let buttons = vec![
+                ("Cancel", Message::Watch(watch::Msg::Later)),
+                ("Reload", Message::Watch(watch::Msg::Reload)),
+                ("Save Anyway", Message::Watch(watch::Msg::SaveOver)),
+            ];
+            chrome::notice("The file has changed on disk. Save over it?", buttons, &look)
+        } else if !self.unread.is_empty() {
             chrome::notice(unread_notice(&self.unread), vec![("OK", Message::UnreadSeen)], &look)
         } else if doc.disk_changed {
             let buttons = vec![
@@ -1044,8 +1054,16 @@ impl App {
                     }
                     return Task::batch([self.changed(), widget::text_input::focus(self.text_box_id.clone())]);
                 }
+                watch::Msg::Later => {
+                    self.doc_mut().save_over = false;
+                    return widget::text_input::focus(self.text_box_id.clone());
+                }
+                watch::Msg::SaveOver => {
+                    self.doc_mut().ignore_disk();
+                    return Task::batch([self.save(), widget::text_input::focus(self.text_box_id.clone())]);
+                }
                 watch::Msg::Ignore => {
-                    self.doc_mut().disk_changed = false;
+                    self.doc_mut().ignore_disk();
                     return widget::text_input::focus(self.text_box_id.clone());
                 }
             },

@@ -41,7 +41,12 @@ pub enum Msg {
     Ready(WatcherHandle),
     Changed(Vec<PathBuf>),
     Reload,
+    /// The text here is kept; saving it asks nothing more.
     Ignore,
+    /// Not saved after all; the notice of the change stays.
+    Later,
+    /// Saved over what is on disk.
+    SaveOver,
 }
 
 pub struct Watcher {

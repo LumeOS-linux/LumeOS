@@ -62,6 +62,9 @@ pub struct Doc {
     pub disk_stamp: Option<DiskStamp>,
     /// True when the file changed on disk while this tab had unsaved edits.
     pub disk_changed: bool,
+    /// Saving was asked for with the file changed on disk: nothing is written
+    /// until the notice is told to.
+    pub save_over: bool,
     /// A cursor from the saved session, set on the tab's first frame: the
     /// text box shapes once before it knows its width, and a cursor set
     /// then scrolls the text sideways.
@@ -80,6 +83,7 @@ impl Doc {
             dirty: false,
             disk_stamp: None,
             disk_changed: false,
+            save_over: false,
             pending_cursor: None,
         };
         doc.refresh();
@@ -95,6 +99,26 @@ impl Doc {
         Ok(doc)
     }
 
+    /// Whether saving would write over what another program left in the file
+    /// since it was read, or told of; the notice asks then. The file itself
+    /// is looked at, as the watcher may not have said it yet.
+    pub fn asks_to_save(&mut self) -> bool {
+        if let Some(stamp) = self.path().and_then(DiskStamp::read)
+            && self.disk_stamp != Some(stamp)
+        {
+            self.disk_stamp = Some(stamp);
+            self.disk_changed = true;
+        }
+        self.save_over = self.disk_changed;
+        self.save_over
+    }
+
+    /// The text here is the one to keep: the notice goes.
+    pub fn ignore_disk(&mut self) {
+        self.disk_changed = false;
+        self.save_over = false;
+    }
+
     /// Saves to `tab.path_opt`, updating the disk stamp if the write succeeded.
     /// Returns true when the buffer is now clean.
     pub fn save(&mut self) -> bool {
@@ -107,6 +131,7 @@ impl Doc {
             }
             self.disk_stamp = self.path().and_then(DiskStamp::read);
             self.disk_changed = false;
+            self.save_over = false;
             true
         } else {
             false
@@ -122,6 +147,7 @@ impl Doc {
             self.disk_stamp = DiskStamp::read(path);
         }
         self.disk_changed = done.is_err();
+        self.save_over = false;
         self.tab.editor.lock().unwrap().set_redraw(true);
         done
     }
@@ -565,9 +591,32 @@ mod tests {
         assert_eq!(doc.text(), "ol\u{e1}\n");
         assert_eq!(doc.reload().unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(doc.disk_changed);
+        assert!(doc.asks_to_save() && doc.save_over);
+        assert_eq!(std::fs::read(&path).unwrap(), latin1);
         std::fs::write(&path, "ola\n").unwrap();
         doc.reload().unwrap();
-        assert!(!doc.disk_changed);
+        assert!(!doc.disk_changed && !doc.save_over);
+        // Nothing left to ask, until it changes again: the watcher need not
+        // have told, and closing the tab asks as well.
+        assert!(!doc.asks_to_save());
+        doc.tab.editor.lock().unwrap().insert_string("x", None);
+        doc.tab.editor.lock().unwrap().set_changed(true);
+        doc.refresh();
+        std::fs::write(&path, b"outro \xe1\n").unwrap();
+        let mut close = close::State::default();
+        let docs = std::slice::from_mut(&mut doc);
+        assert!(close.request_tab(docs, 0));
+        assert!(matches!(close.update(close::Msg::Save, docs, None), close::Outcome::UpdateTitle));
+        assert!(doc.save_over && doc.dirty);
+        assert_eq!(std::fs::read(&path).unwrap(), b"outro \xe1\n");
+        // Told to keep the text here, it is saved.
+        doc.ignore_disk();
+        assert!(!doc.asks_to_save());
+        assert!(doc.save());
+        assert_eq!(std::fs::read(&path).unwrap(), b"xola\n");
+        // Taken away, there is nothing to write over.
+        std::fs::remove_file(&path).unwrap();
+        assert!(!doc.asks_to_save());
 
         std::fs::write(&path, latin1).unwrap();
         assert_eq!(Doc::open(&config, path.clone()).err().unwrap().kind(), io::ErrorKind::InvalidData);
