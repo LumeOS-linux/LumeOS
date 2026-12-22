@@ -3,7 +3,7 @@
 //! the window is the one of something else (F89: "Reload" at 24,88, wrong 10 times out of 10).
 
 use super::*;
-use crate::actions::{BUTTON_HELD, MENU_OPEN, MENU_OPENED};
+use crate::actions::{BUTTON_HELD, MENU_OF_ANOTHER, MENU_OPEN, MENU_OPENED};
 use crate::actions::tests::{TOUCHED, WHILE_READING, describe_screen};
 use crate::scene::tests::{element, entry};
 use crate::scene::{Element, Scene, WindowMapping};
@@ -347,7 +347,34 @@ async fn a_button_that_the_user_holds_is_waited_for() {
     assert_eq!(reply.error.as_deref(), Some(BUTTON_HELD));
     assert!((600..2500).contains(&began.elapsed().as_millis()) && targets(&seen).len() > 1, "{:?}", began.elapsed());
     assert_eq!(proof::fate_of_failure(BUTTON_HELD, false), Fate::Refused);
-    assert!(in_plain_words(BUTTON_HELD).contains("botão do mouse"));
+    assert!(in_plain_words(BUTTON_HELD).contains("usando o mouse ou há um menu aberto em outra janela"));
+}
+
+#[tokio::test]
+async fn a_pointer_that_lume_comp_does_not_give_is_told_by_what_holds_it() {
+    let ask = |raw: Value| ClientRequest::McpSteps { steps: vec![raw], reason: None, coord_space: Some("global".into()) };
+    let steps = [
+        json!({ "type": "click", "x": 100, "y": 100 }),
+        json!({ "type": "click", "x": 100, "y": 100, "button": "right" }),
+        json!({ "type": "hover", "x": 100, "y": 100 }),
+    ];
+    for (name, popup, why) in [
+        ("another", Some(Some("2")), MENU_OF_ANOTHER),
+        // closed a moment ago, or a button that is down: which of the two, lume-comp does not say
+        ("none", Some(None), BUTTON_HELD),
+        ("untold", None, BUTTON_HELD),
+    ] {
+        for (i, step) in steps.iter().enumerate() {
+            let screen = WmState { popup_window: popup.map(|of| of.map(String::from)), ..alone("grabbed", "firefox", PLACE) };
+            let (sock, _) = fake_comp_showing(&format!("held-by-{name}-{i}"), "ok", vec![Some(screen)]);
+            let shared = acting(&sock);
+            let before = shared.lock().await.sent();
+            let reply = dispatch_request(ask(step.clone()), &shared).await;
+            assert!(!reply.ok && reply.error.as_deref() == Some(why), "{name} {i}: {reply:?}");
+            assert_eq!(shared.lock().await.sent(), before, "{name} {i}: nothing went out");
+            assert!(shared.lock().await.front.acted.is_none(), "{name} {i}");
+        }
+    }
 }
 
 #[tokio::test]
