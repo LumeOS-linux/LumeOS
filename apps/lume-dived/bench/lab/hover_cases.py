@@ -23,6 +23,7 @@ def rests(here):
         if lab.until(lambda: len(here.web.of("at")) > before, 1):
             at = here.web.of("at")[-1]
             if abs(at["x"] - place["x"]) < 3 and abs(at["y"] - place["y"]) < 3:
+                here.mouse_at = x * here.scale, y * here.scale
                 break
             x, y = x + place["x"] - at["x"], y + place["y"] - at["y"]
         else:
@@ -62,9 +63,21 @@ def three(name, page, over, goal, say, what):
     }
 
 
+def pressed(here):
+    """The user opened it and stays on it."""
+    rests(here)
+    here.mouse.click(*here.mouse_at)
+    time.sleep(1)
+
+
 CASES = {
     **three("menu", "menu", "Produtos", "Cadeiras", "Abra as cadeiras, no menu Produtos.", "cadeiras"),
     "hover-menu-click": case("menu", [[click("Produtos")], [click("Cadeiras")]], "Abra as cadeiras, no menu Produtos.", chosen("cadeiras"), "it clicks on the entry that opens by resting"),
+    **{k: c for after in (0, 300) for k, c in {
+        f"hover-press-{after}-then": case(f"press&after={after}", [[click("Conta")], [click("Meus pedidos")]], "Abra os meus pedidos, no menu Conta.", chosen("pedidos"), f"a menu that opens by a click, and closes {after} ms after the pointer left it"),
+        f"hover-press-{after}-same": case(f"press&after={after}", [[click("Conta"), click("Meus pedidos")]], "Abra os meus pedidos, no menu Conta.", chosen("pedidos"), "both in one batch"),
+        f"hover-press-{after}-user": case(f"press&after={after}", [[click("Meus pedidos")]], "Abra os meus pedidos, no menu Conta.", chosen("pedidos"), "control: the user opened it, and stays on it", before=pressed),
+    }.items()},
     **three("row", "rows&how=none", "Conta da Ana", "Arquivar Ana", "Arquive o e-mail da Ana.", "ana"),
     **three("faint", "rows&how=faint", "Conta da Ana", "Arquivar Ana", "Arquive o e-mail da Ana.", "ana"),
     "hover-tip-then": case("tip-of", [[rest("Ferramenta dois")]], "O que faz a ferramenta dois?", hinted, "the hint of a button, that comes after half a second"),

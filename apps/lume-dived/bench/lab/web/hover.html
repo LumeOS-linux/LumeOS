@@ -1,16 +1,19 @@
 <!doctype html><meta charset=utf-8><title>Loja</title><style>
 body{font:15px sans-serif;margin:24px}button,a{font:inherit;padding:8px 14px;color:#000}section{display:none}
-nav>div{display:inline-block;position:relative}nav ul{display:none;position:absolute;left:0;top:100%;margin:0;padding:6px;list-style:none;background:#fff;border:1px solid #888;z-index:2}nav li button{width:180px;text-align:left}nav>div:hover ul{display:block}
+nav>div{display:inline-block;position:relative}nav ul{display:none;position:absolute;left:0;top:100%;margin:0;padding:6px;list-style:none;background:#fff;border:1px solid #888;z-index:2}nav li button{width:180px;text-align:left}#menu nav>div:hover ul{display:block}
 .mail{display:flex;align-items:center;border-bottom:1px solid #ccc;height:44px;width:620px}.mail a{flex:1;text-decoration:none}.mail:hover{background:#eef}
 .none .mail button{display:none}.none .mail:hover button{display:block}.faint .mail button{opacity:0}.faint .mail:hover button{opacity:1}
 #tip{display:none;position:absolute;left:120px;top:90px;background:#222;color:#fff;padding:8px}</style><script src=/_lab.js></script>
 <section id=menu><nav><div><button data-spot=Produtos>Produtos</button><ul><li><button data-bad=mesas>Mesas</button><li><button data-ok=cadeiras data-goal data-watch>Cadeiras</button><li><button data-bad=camas>Camas</button></ul></div></nav></section>
+<section id=press><nav><div id=held><button data-spot=Conta id=opener>Conta</button><ul id=list style="display:none"><li><button data-bad=perfil>Perfil</button><li><button data-ok=pedidos data-goal data-watch>Meus pedidos</button></ul></div></nav></section>
 <section id=rows><div class=mail><a href="#1">Aviso do Rui</a><button data-bad=rui>Arquivar Rui</button></div><div class=mail><a href="#2" data-spot=Ana>Conta da Ana</a><button data-ok=ana data-goal data-watch>Arquivar Ana</button></div><div class=mail><a href="#3">Foto do Leo</a><button data-bad=leo>Arquivar Leo</button></div></section>
 <section id=tip-of><button>Ferramenta um</button><button data-spot=Tool id=tool>Ferramenta dois</button><div id=tip data-watch>Refaz o último passo</div></section>
 <script>
-// ?m=menu|rows|tip-of, and for the rows ?how=none|faint: the button is not there, or is there and cannot be seen.
+// ?m=menu|press|rows|tip-of, and for the rows ?how=none|faint: the button is not there, or is there and cannot be seen.
 const part = document.getElementById(params.get('m')); part.style.display = 'block'; if (params.get('how')) part.className = params.get('how');
 let wait; tool.onmouseenter = () => wait = setTimeout(() => tip.style.display = 'block', 500); tool.onmouseleave = () => { clearTimeout(wait); tip.style.display = 'none' };
+// It opens with a click, and closes once the pointer has been away from it for ?after=ms.
+let away; opener.onclick = () => list.style.display = 'block'; held.onmouseleave = () => away = setTimeout(() => list.style.display = 'none', Number(params.get('after') || 0)); held.onmouseenter = () => clearTimeout(away);
 const spot = part.querySelector('[data-spot]'), seen = part.querySelector('[data-watch]'), where = spot.getBoundingClientRect();
 lab('place', {x: where.left + where.width / 2, y: where.top + where.height / 2});
 spot.addEventListener('mouseenter', () => lab('rest', {on: true})); spot.addEventListener('mouseleave', () => lab('rest', {on: false}));
