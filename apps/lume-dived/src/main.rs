@@ -16,6 +16,8 @@ mod look;
 mod lumeos_apps;
 mod mcp_server;
 mod model_cli;
+#[cfg_attr(not(test), allow(dead_code))] // until the request of the user reaches it
+mod named;
 mod open;
 mod peer;
 mod review;
