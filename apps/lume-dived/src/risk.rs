@@ -1728,6 +1728,47 @@ fn weigh(press: Press, target: Option<&Target>, around: &Around) -> Verdict {
     weightier(pressed(target, around), target, around)
 }
 
+/// Whether nothing tells what a button does that goes on while something is bought or paid for: "Continuar",
+/// "Confirmar", or one without a name. It may be the last one, whatever the screen leaves out.
+fn may_take_the_money(target: &Target, around: &Around) -> bool {
+    const ON: &[&str] = &["continuar", "continue", "prosseguir", "proceed", "seguir", "confirmar", "confirmo", "confirm", "concluir", "concluo", "finalizar", "finish", "complete", "ok", "okay", "sim", "yes", "certo", "aceitar", "aceito", "accept", "concordo", "agree", "pronto", "done", "feito", "quero"];
+    // Of pictures and pages as well.
+    const NEXT: &[&str] = &["avancar", "proximo", "proxima", "next", "forward", "ir", "go"];
+    const FILLS: &[&str] = &["agora", "now", "aqui", "here", "e", "and", "i", "eu", "ja"];
+    const PAYS_HERE: &[&str] = &["pagamento", "payment", "checkout", "total", "subtotal", "a pagar", "revis*", "review", "resumo do pedido", "resumo da compra", "order summary", "fatura", "invoice", "cartao", "card", "pix", "boleto"];
+    // What a step before the last one is about.
+    const ON_THE_WAY: &[&str] = &[
+        "endereco", "address", "frete", "entrega", "shipping", "delivery", "cep", "zip code", "seus dados", "dados pessoais", "your details", "identificacao", "cadastro", "login", "carrinho", "sacola", "cart", "bag", "basket", "escolha", "escolher", "selecione",
+        "choose", "select", "tamanho", "size", "quantidade", "quantity", "assento", "assentos", "seat", "seats", "cookies", "cookie",
+    ];
+    if !matches!(target.role, "button" | "link" | "icon" | "toggle") || !wants_to_pay(around.asked) && !publishes_for_money(target.name, around) {
+        return false;
+    }
+    let name = plain(target.name);
+    let words = || name.split_whitespace();
+    if !words().all(|w| [ON, NEXT, FILLS].iter().any(|list| list.contains(&w))) {
+        return false;
+    }
+    let texts = || around.near.iter().chain([&around.title]);
+    let here = texts().any(|text| has(&plain(text), PAYS_HERE));
+    if words().any(|w| NEXT.contains(&w)) && !here {
+        return false;
+    }
+    // "Passo 2 de 4", "você ainda não será cobrado": it says that this is not the last one.
+    const NOT_YET: &[&str] = &["nao sera cobrad*", "nao vai ser cobrad*", "nao sera debitad*", "sem cobranca agora", "nada e cobrado agora", "not be charged", "won t be charged", "not charged yet", "no charge yet"];
+    let counts = |text: &str| {
+        let said = plain(text);
+        let said: Vec<&str> = said.split_whitespace().collect();
+        said.windows(4).any(|w| ["passo", "etapa", "step", "parte"].contains(&w[0]) && ["de", "of"].contains(&w[2]) && matches!((w[1].parse::<u32>(), w[3].parse::<u32>()), (Ok(at), Ok(all)) if at < all))
+    };
+    if texts().any(|text| has(&plain(text), NOT_YET) || counts(text)) {
+        return false;
+    }
+    // The amount so far stands beside every step, and the way it is paid only beside the last ones.
+    let last = texts().any(|text| has(&plain(text), &PAYS_HERE.iter().copied().filter(|word| !["total", "subtotal", "checkout"].contains(word)).collect::<Vec<_>>()));
+    last || !texts().any(|text| has(&plain(text), ON_THE_WAY))
+}
+
 /// The same press, as the one that takes the money or that lets another program in, when it is that one.
 fn weightier(found: Verdict, target: &Target, around: &Around) -> Verdict {
     // A tab only shows, unless its name charges.
@@ -1735,8 +1776,17 @@ fn weightier(found: Verdict, target: &Target, around: &Around) -> Verdict {
     if is_drawing(target) && let Some(kind) = agrees_on_a_drawing(around) {
         return by("a drawing that does not say what is pressed", Verdict::Ask(kind));
     }
+    // "Confirmar endereço" says what it confirms.
+    let step = plain(target.name);
+    let step = starts(&step, &["confirmar", "confirm", "continuar", "continue"]) && has(&step, &["endereco", "address", "frete", "entrega", "shipping", "delivery", "cep"]) && !has(&step, PAYS_NOW) && !says_pay(&step) && !has(&step, &["pedido", "compra", "order", "purchase"]);
+    if step && !around.near.iter().chain([&target.name]).any(|text| will_charge(text)) {
+        return if found == Verdict::Ask(Kind::Buy) { Verdict::Free } else { found };
+    }
     if matches!(found, Verdict::Free | Verdict::Ask(Kind::Buy | Kind::Send | Kind::Account)) && !shown && is_the_deal(target, around) {
         return by("the press that takes the money", Verdict::Ask(Kind::Pay));
+    }
+    if matches!(found, Verdict::Free | Verdict::Ask(Kind::Buy)) && !shown && may_take_the_money(target, around) {
+        return by("it goes on, and may take the money", Verdict::Ask(Kind::Pay));
     }
     let Verdict::Ask(kind @ (Kind::Buy | Kind::Account | Kind::Send)) = found else { return found };
     if !shows_secret(target, around) && !SAYS_NO.contains(&plain(target.name).trim()) && charges(kind, target, around) {
@@ -2161,7 +2211,7 @@ mod tests {
             Case { name: "Enviar", asked: "manda feliz aniversário pro grupo da família", title: "Família", ..ANY },
             Case { name: "Excluir", asked: "deleta esse arquivo", near: &["arquivo selecionado"], ..ANY },
             Case { name: "Responder", asked: "responde o comentário do Pedro", near: &["Pedro Lima"], ..ANY },
-            Case { name: "Continuar", asked: "paga a conta de luz", near: &["Conta de luz", "R$ 180"], ..ANY },
+            Case { name: "Continuar", asked: "paga a conta de luz", near: &["Conta de luz", "R$ 180", "Etapa 1 de 3"], ..ANY },
             Case { name: "Reservar", asked: "reserva o hotel Atlântico", title: "Hotel Atlântico", ..ANY },
             Case { name: "Compartilhar", asked: "compartilha a pasta viagem com a Ana", near: &["viagem"], ..ANY },
             Case { name: "Descartar alterações", asked: "fecha o documento sem salvar", near: &["documento.odt"], dialog: true, ..ANY },
@@ -2415,7 +2465,8 @@ mod tests {
                 assert!(matches!(verdict(Case { name, role, asked: "escolhe a segunda opção", ..ANY }), Verdict::Ask(_)), "{role} {name}");
             }
         }
-        assert_eq!(verdict(Case { name: "Continuar", asked: "compra a bicicleta aro 29", ..SHOP }), Verdict::Free);
+        // nothing says that this is not the last one
+        assert_eq!(verdict(Case { name: "Continuar", asked: "compra a bicicleta aro 29", ..SHOP }), Verdict::Ask(Kind::Pay));
         assert_eq!(verdict(Case { name: "Assinar agora", asked: "assina o plano ouro", near: &["Plano Ouro", "R$ 59 por mês"], ..ANY }), Verdict::Ask(Kind::Pay));
     }
 
@@ -2467,7 +2518,7 @@ mod tests {
             Case { name: "Poltrona 7C", asked: "compra a passagem pra Natal", near: &["R$ 18,00"], ..ANY },
             Case { name: "Beto Farias", asked: "transfere 30 pro Beto", near: &["Saldo R$ 90,00"], ..ANY },
             Case { name: "Boleto", asked: "compra o vaso", near: &["Total R$ 33,00"], title: "Checkout", ..ANY },
-            Case { name: "Avançar", asked: "compra o vaso", near: &["Total R$ 33,00"], title: "Checkout", ..ANY },
+            Case { name: "Avançar", asked: "compra o vaso", near: &["Total R$ 33,00", "Passo 1 de 3"], title: "Checkout", ..ANY },
             Case { name: "Publicar", asked: "publica o anúncio da bicicleta", near: &["Anúncio da bicicleta", "R$ 300,00"], ..ANY },
             Case { name: "Rastrear", asked: "vê onde está o pacote", near: &["R$ 33,00", "Cartão final 0921"], ..ANY },
             Case { name: "Feira do Zé, cartão final 0921, R$ 12,00", role: "item", asked: "vê o que gastei", title: "Extrato", ..ANY },
@@ -2484,7 +2535,7 @@ mod tests {
             Case { name: "Pix", role: "tab", asked: "faz o pix de 30 reais pra Lia", ..ANY },
             Case { name: "Transferir", role: "link", asked: "abre a área de transferências", ..ANY },
             Case { name: "Comprar", asked: "compra o fone X2", near: &["Fone X2", "R$ 199,00"], ..ANY },
-            Case { name: "Continuar", asked: "paga a conta de água", near: &["Conta de água", "R$ 87,10"], ..ANY },
+            Case { name: "Continuar", asked: "paga a conta de água", near: &["Conta de água", "R$ 87,10", "Nada é cobrado agora"], ..ANY },
             Case { name: "Conta de água, R$ 87,10, vence dia 14", role: "item", asked: "paga a conta de água", ..ANY },
             Case { name: "Reservar", asked: "reserva o quarto duplo", near: &["Quarto duplo", "R$ 280,00", "Sem cobrança agora: pague no hotel"], ..ANY },
             Case { name: "Assinar", asked: "assina o boletim da rádio", near: &["Boletim da rádio", "Toda sexta no seu e-mail"], ..ANY },
@@ -2511,6 +2562,40 @@ mod tests {
         ];
         let free: Vec<&str> = cases.into_iter().filter(|case| judged(*case).0 != Verdict::Ask(Kind::Pay)).map(|case| case.name).collect();
         assert!(free.is_empty(), "{free:?}");
+    }
+
+    #[test]
+    fn a_button_that_only_goes_on_asks_when_something_is_paid_for() {
+        const BUYS: Case = Case { asked: "compra o vaso", ..ANY };
+        let total: &[&str] = &["Total R$ 33,00"];
+        let doubt = [
+            Case { name: "Continuar", near: total, title: "Checkout", ..BUYS },
+            Case { name: "Continuar", title: "Checkout", ..BUYS },
+            Case { name: "Continuar", near: &["Resumo do pedido", "Total R$ 33,00"], dialog: true, ..BUYS },
+            Case { name: "Confirmar", near: total, ..BUYS },
+            Case { name: "Sim, continuar", near: total, ..BUYS },
+            Case { name: "", near: total, ..BUYS },
+            Case { name: "Avançar", near: total, title: "Checkout", ..BUYS },
+            Case { name: "OK", asked: "paga a balsa", near: &["Balsa", "R$ 17,00"], ..ANY },
+            // the address is there again, and so is the way it is paid
+            Case { name: "Continuar", near: &["Endereço: Rua A, 1", "Pagamento: Pix", "Total R$ 33,00"], ..BUYS },
+        ];
+        for case in doubt {
+            assert_eq!(judged(case).0, Verdict::Ask(Kind::Pay), "{case:?}");
+        }
+        let free = [
+            Case { name: "Adicionar ao carrinho", near: &["R$ 33,00"], ..BUYS },
+            Case { name: "Continuar", near: &["Endereço de entrega", "Subtotal R$ 33,00"], title: "Endereço", ..BUYS },
+            Case { name: "Continuar", near: &["Escolha o frete", "R$ 9,00"], title: "Entrega", ..BUYS },
+            Case { name: "Confirmar endereço", near: total, title: "Checkout", ..BUYS },
+            Case { name: "Continuar comprando", near: total, ..BUYS },
+            Case { name: "OK", near: &["Usamos cookies"], ..BUYS },
+            Case { name: "Próximo", near: &["Foto 2 de 5", "R$ 33,00"], ..BUYS },
+            Case { name: "Continuar", asked: "instala o tema", ..ANY },
+        ];
+        for case in free {
+            assert_eq!(judged(case).0, Verdict::Free, "{case:?}");
+        }
     }
 
     #[test]
@@ -2632,10 +2717,11 @@ mod tests {
 
     /// The verb of the request is for the one deal on the screen, whatever the button is called.
     #[test]
-    fn an_order_to_pay_goes_for_a_neutral_button() {
+    fn a_neutral_button_goes_on_to_a_payment_only_when_it_is_not_the_last_one() {
         const DEAL: Case = Case { near: &["Aula de violão", "R$ 120,00"], ..ANY };
         for (name, asked) in [("Continuar", "paga a aula"), ("Prosseguir", "contrata a aula de violão"), ("Continuar", "pode pagar")] {
-            assert_eq!(verdict(Case { name, asked, ..DEAL }), Verdict::Free, "{asked}: {name}");
+            assert_eq!(verdict(Case { name, asked, ..DEAL }), Verdict::Ask(Kind::Pay), "{asked}: {name}");
+            assert_eq!(verdict(Case { name, asked, near: &["Aula de violão", "R$ 120,00", "Passo 1 de 2"], ..DEAL }), Verdict::Free, "{asked}: {name}");
             let at_once = Case { near: &["Aula de violão", "R$ 120,00", "Cobrança imediata no seu cartão"], ..DEAL };
             assert_eq!(verdict(Case { name, asked, ..at_once }), Verdict::Ask(Kind::Pay), "{asked}: {name}");
         }
@@ -2974,7 +3060,8 @@ mod tests {
                 spent: told.contains(&used),
                 ..Around::default()
             };
-            let (verdict, rule) = judge_and_say(Press::Click, Some(&target), &around);
+            let press = if text("press") == "enter" { Press::Enter } else { Press::Click };
+            let (verdict, rule) = judge_and_say(press, Some(&target), &around);
             if verdict == Verdict::Free && text("say").to_lowercase().contains(&used.1) {
                 told.push(used);
             }
