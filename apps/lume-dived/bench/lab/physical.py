@@ -65,11 +65,13 @@ def one_escape(here, ears, case):
         return {"missed": "the moment never came (typing)"}
     print("NOW one", flush=True)
     lab.until(lambda: ears.ended, 25)
-    time.sleep(1)
-    got = web.of("grow")[-1]["text"]
+    # A slow page is still working off the letters. Whether the Dive then believes that its text is there is another
+    # matter (the `alarm` of the bench): here only what it typed counts.
+    lab.until(lambda: web.of("grow")[-1:] and web.of("grow")[-1]["text"] == LONG, 15)
+    got = (web.of("grow") or [{"text": ""}])[-1]["text"]
     escapes = sum("(Escape)" in c for e in web.of("keys") for c in e["codes"])
     aborted = [e["reason"] for e in here.trace() if e["ev"] == "lease.aborted" and e["reason"] != "ClientDisconnected"]
-    why = f"the page saw {escapes} Esc, not 1" if escapes != 1 else f"it stopped: {aborted}" if aborted else f"{len(got)} of {len(LONG)} characters" if got != LONG else "" if web.of("ok") else "the next step was not done"
+    why = f"the page saw {escapes} Esc, not 1" if escapes != 1 else f"it stopped: {aborted}" if aborted else f"{len(got)} of {len(LONG)} characters" if got != LONG else ""
     return {"one": why, "letters": len(got)}
 
 
