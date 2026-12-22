@@ -79,6 +79,10 @@ def one_escape(here, ears, case):
     return {"one": why, "letters": len(got)}
 
 
+def reply_of(ears, here):
+    return next((str(e.get("text") or e.get("say") or e)[:300] for e in reversed(here.trace()) if e["ev"] == "assistant.reply"), "")
+
+
 def once(name, dived):
     case, root = CASES[name], pathlib.Path(tempfile.mkdtemp(prefix="dive-physical-"))
     settings = pathlib.Path.home() / ".config/lumeos/dive.json"
@@ -106,7 +110,7 @@ def once(name, dived):
         subprocess.run(["gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus", "--method", "org.freedesktop.DBus.Properties.Set",
                         "org.a11y.Status", "IsEnabled", "<true>"], env=env, capture_output=True)
         stub = bin / "stub"
-        stub.write_text(f"#!/bin/sh\nexport BENCH_SCRIPT={root / 'script.json'}\nexec python3 {HERE / 'stub_claude.py'}\n")
+        stub.write_text(f"#!/bin/sh\nexport BENCH_SCRIPT={root / 'script.json'}\nexec python3 {HERE / 'stub_claude.py'} \"$@\"\n")
         stub.chmod(0o755)
         (root / "script.json").write_text(json.dumps(case.script))
         settings.parent.mkdir(parents=True, exist_ok=True)
@@ -137,6 +141,18 @@ def once(name, dived):
             run.stop = {"missed": "the Dive does not do one click here"}
         elif name == "one-esc":
             run.stop = one_escape(here, ears, case)
+        elif name.startswith("long-text"):
+            lab.until(lambda: ears.ended, 60)
+            want = case.script[0]["act"][0]["text"]
+            lab.until(lambda: web.of("text") and len(web.of("text")[-1]["text"]) >= len(want), 40)
+            time.sleep(1)
+            got = (web.of("text") or [{"text": ""}])[-1]["text"]
+            # Chromium keeps 16 bits of a key: a sign above U+FFFF comes cut, whoever types it. That is told apart from what is lost.
+            cut = "".join(chr(ord(c) & 0xffff) for c in want)
+            at = next((i for i, (x, y) in enumerate(zip(got, cut)) if x != y), min(len(got), len(cut)))
+            return {"why": "" if got in (want, cut) else f"{len(got)} of {len(want)} letters came; the first difference is at {at}", "letters": len(got), "signs_cut": got == cut != want,
+                    "parts": [(e.get("ms"), e.get("error")) for e in here.trace() if e["ev"] == "input.sent" and any(o["type"] == "type_text" for o in e["ops"])], "reply": reply_of(ears, here),
+                    "errors": [e for e in here.trace() if e.get("error")][:3]}
         else:
             run.stop = bench.stop(lab, here, ears, case, sent, root, moment=(lambda: typing_begins(here)) if name == "stop" else None)
         if run.stop.get("missed"):  # say what the daemon did instead
