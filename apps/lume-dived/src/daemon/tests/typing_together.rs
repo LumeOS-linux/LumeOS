@@ -435,3 +435,22 @@ async fn a_field_that_took_only_a_part_is_told_as_written_and_not_sent() {
     assert_eq!((typing.enters(), ok), (0, false));
     assert_eq!(said, "Escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi. Confira e envie você mesmo.");
 }
+
+#[tokio::test]
+async fn a_text_of_many_lines_is_not_sent_in_pieces() {
+    let at = |target: Option<&str>, submit: bool| {
+        let mut step = json!({ "type": "type_text", "text": "arroz\nfeijão\ncafé", "submit": submit });
+        if let Some(target) = target {
+            step["target"] = json!(target);
+        }
+        vec![step]
+    };
+    for (i, steps) in [at(None, true), at(None, false), at(Some("Mensagem"), true)].into_iter().enumerate() {
+        let typing = Typing::into_an(SLOW, &format!("lines-{i}"));
+        let reply = typing.does(steps).await;
+        let error = reply.error.unwrap();
+        assert!(error.starts_with("a line break here is an Enter"), "{error}");
+        assert!(typing.sent().is_empty(), "{i}: not a letter and not a click");
+        assert_eq!(crate::proof::fate_of_failure(&error, false), Fate::Nothing, "the model may say it in one line, or that it cannot");
+    }
+}

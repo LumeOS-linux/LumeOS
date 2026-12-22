@@ -1175,7 +1175,7 @@ struct Patience {
 const LONG: usize = 500;
 
 /// Turned down before any of the text is typed.
-const LINE_BREAK: &str = "a line break here is an Enter, and what is typed here cannot be read back, so nothing was typed. \
+const LINE_BREAK: &str = "a line break here is an Enter, which sends the text up to there in a conversation, so nothing was typed. \
      If the user asked for lines, a list or paragraphs, do NOT put it all in one line: answer that it could not be written \
      here. Only when they did not, write it without line breaks";
 
@@ -1471,6 +1471,17 @@ fn typed_line(submit: bool) -> String {
     if submit { "typed the text and pressed Enter".into() } else { "typed the text".into() }
 }
 
+fn has_lines(text: &str) -> bool {
+    text.contains(['\n', '\r'])
+}
+
+/// Whether nothing of `text` was sent when its step failed with `err`. With lines nobody knows: each of them may
+/// have been an Enter.
+fn only_enter_is_missing(err: &str, text: &str) -> bool {
+    let left = [CHECK_BEFORE_ENTER, ENTER_LEFT].iter().any(|left| err.starts_with(left)) || err.starts_with('"') && err.ends_with(NOT_PRESSED);
+    left && !has_lines(text)
+}
+
 /// The end of an error after which nobody has to ask whether the Enter went out.
 const NOT_PRESSED: &str = "; Enter was not pressed";
 
@@ -1714,8 +1725,7 @@ async fn steps_now(
             }
             Err(err) => {
                 // Nothing is missing but Enter: the text has gone, whole.
-                let left = [CHECK_BEFORE_ENTER, ENTER_LEFT].iter().any(|left| err.starts_with(left)) || err.starts_with('"') && err.ends_with(NOT_PRESSED);
-                let typed = left && matches!(step, Step::Type { .. });
+                let typed = matches!(step, Step::Type { text, .. } if only_enter_is_missing(&err, text));
                 hand.saw.typed = typed;
                 let sent = !typed && shared.lock().await.sent() != hand.sent;
                 // The windows are not the ones it saw: another look is all it takes.
@@ -1898,6 +1908,10 @@ async fn run_step(
             glide::scroll(shared, (x, y), &window, *reach, *pace).await
         }
         Step::Type { at, text, submit } => {
+            if has_lines(text) {
+                // In a conversation it would send the text up to there, and in a field too.
+                return Err(LINE_BREAK.into());
+            }
             // Of a step that says where, the text goes there. Without one, to the window that is in front now.
             let mut own = None;
             if !at.is_empty() {
@@ -1956,10 +1970,6 @@ async fn run_step(
                 let latest = { shared.lock().await.scene_client.clone() }.latest().await;
                 #[cfg(test)]
                 let latest = tests::screen().or(latest);
-                if text.contains(['\n', '\r']) {
-                    // It would send the text up to there, and nobody could look before.
-                    return Err(LINE_BREAK.into());
-                }
                 hand.saw.nowhere = latest.as_ref().is_some_and(|scene| scene.elements.iter().any(is_no_place_for_text));
                 type_all(shared, None, text, &window).await.map_err(said)?;
                 trace::emit("focus.checked", json!({ "element": null, "focused": false }));
@@ -2173,6 +2183,15 @@ pub(crate) mod tests {
         // 20 000 characters took up to seven seconds, and no limit goes on for minutes
         let long = Patience::of(&"x".repeat(20_000));
         assert!(long.most > Duration::from_secs(10) && long.most < Duration::from_secs(20) && long.still > TEXT_TIMEOUT);
+    }
+
+    #[test]
+    fn a_text_with_lines_may_have_been_sent_in_part() {
+        for err in [not_shown("Mensagem", "café"), CHECK_BEFORE_ENTER.into(), format!("{ENTER_LEFT}: busy")] {
+            assert!(only_enter_is_missing(&err, "arroz"), "{err}");
+            assert!(!only_enter_is_missing(&err, "arroz\ncafé") && !only_enter_is_missing(&err, "arroz\rcafé"), "{err}");
+        }
+        assert!(!only_enter_is_missing("\"Mensagem\" did not receive keyboard focus", "arroz"));
     }
 
     #[tokio::test]
