@@ -3,7 +3,8 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Display server kind for a desktop session entry.
@@ -354,12 +355,13 @@ const MAX_NAME_BYTES: u64 = 256;
 
 /// Loads the last selected session ID from a specific path. What is damaged counts as nothing.
 pub fn load_last_session_at(path: &Path) -> Option<String> {
-    // Not a pipe, which would hold the login screen.
-    if !fs::metadata(path).ok()?.is_file() {
+    // Only the file itself: no link, and no pipe, which would hold the login screen.
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let file = fs::OpenOptions::new().read(true).custom_flags(flags).open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
         return None;
     }
     let mut raw = String::new();
-    let file = fs::File::open(path).ok()?;
     if file.take(MAX_NAME_BYTES + 1).read_to_string(&mut raw).ok()? as u64 > MAX_NAME_BYTES {
         return None;
     }
@@ -392,8 +394,17 @@ pub fn save_last_session_at(path: &Path, session_id: &str) -> std::io::Result<()
         fs::create_dir_all(parent)?;
     }
     let new = path.with_extension("new");
-    fs::write(&new, format!("{session_id}\n"))?;
-    fs::rename(&new, path)
+    let _ = fs::remove_file(&new);
+    let saved = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&new)
+        .and_then(|mut file| file.write_all(format!("{session_id}\n").as_bytes()))
+        .and_then(|()| fs::rename(&new, path));
+    if saved.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    saved
 }
 
 #[cfg(test)]
@@ -504,6 +515,25 @@ Type=Application
         std::fs::write(&path, [0xff, 0xfe, 0]).unwrap();
         assert_eq!(load_last_session_at(&path), None);
         assert_eq!(load_last_session_at(path.parent().unwrap()), None);
+
+        // A link, even to a good one, and a pipe, which nobody writes to.
+        let dir = path.parent().unwrap();
+        let (good, link, pipe) = (dir.join("good"), dir.join("link"), dir.join("pipe"));
+        save_last_session_at(&good, "lumeos-comp").unwrap();
+        std::os::unix::fs::symlink(&good, &link).unwrap();
+        assert_eq!(load_last_session_at(&link), None);
+        let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: a path that lives for the whole call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (sender, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(load_last_session_at(&pipe)));
+        assert_eq!(ended.recv_timeout(std::time::Duration::from_secs(10)), Ok(None));
+
+        // What can't be saved leaves nothing behind.
+        let taken = dir.join("taken");
+        fs::create_dir_all(taken.join("full")).unwrap();
+        assert!(save_last_session_at(&taken, "x").is_err());
+        assert!(!taken.with_extension("new").exists());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
