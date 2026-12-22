@@ -58,7 +58,7 @@ impl fmt::Display for Refusal {
             Self::Changed => write!(f, "another program changed it meanwhile"),
             Self::Special => write!(f, "it’s a pipe or a device, not a file"),
             Self::Unreadable => write!(f, "it can’t be read, so what it has couldn’t be kept"),
-            Self::Shared => write!(f, "only the administrator may write it, and it isn’t in a folder of the system"),
+            Self::Shared => write!(f, "only the administrator may write it, and it has other names or isn’t in a folder of the system"),
             Self::Kept(copy) => write!(f, "it’s only partly written. What it had is in {}", copy.display()),
         }
     }
@@ -342,6 +342,7 @@ fn write_in_place(path: &Path, file: &File, text: &[u8]) -> io::Result<()> {
     (&*file).rewind()?;
     (&*file).read_to_end(&mut old)?;
     let copy = keep_copy(path, &old)?;
+    let was = file.metadata()?.modified();
     room_for(file, text.len() as u64)?;
     let Err(err) = overwrite(file, text) else { return Ok(()) };
     if let Err(back) = overwrite(file, &old) {
@@ -350,6 +351,8 @@ fn write_in_place(path: &Path, file: &File, text: &[u8]) -> io::Result<()> {
         std::mem::forget(copy);
         return Err(Refusal::Kept(kept).into());
     }
+    // As it was: not to be taken for changed by another program.
+    let _ = was.and_then(|was| file.set_modified(was));
     Err(err)
 }
 
@@ -440,19 +443,7 @@ fn keep_copy(path: &Path, old: &[u8]) -> io::Result<Copy> {
 /// that says the same as the file is of no use, and is taken away.
 pub fn kept(path: &Path) -> Option<PathBuf> {
     let path = target(path).ok()?;
-    let mut copies: Vec<_> = fs::read_dir(copies())
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|of| of.extension().is_some_and(|e| e == "path"))
-        .filter(|of| fs::read(of).is_ok_and(|kept| OsString::from_vec(kept) == path.as_os_str()))
-        .map(|of| of.with_extension(""))
-        // Who made it is writing still.
-        .filter(|copy| {
-            File::open(copy).is_ok_and(|file| flock(&file, FlockOperation::NonBlockingLockShared).is_ok())
-        })
-        .collect();
-    copies.sort();
+    let mut copies = left_of(&path);
     let has = fs::read(&path).ok();
     while let Some(copy) = copies.pop() {
         if fs::read(&copy).ok() != has {
@@ -461,6 +452,57 @@ pub fn kept(path: &Path) -> Option<PathBuf> {
         discard(&copy);
     }
     None
+}
+
+/// The copies of what `path` had, the newest last.
+fn left_of(path: &Path) -> Vec<PathBuf> {
+    let mut copies: Vec<_> = fs::read_dir(copies())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|of| of.extension().is_some_and(|e| e == "path"))
+        .filter(|of| fs::read(of).is_ok_and(|kept| OsString::from_vec(kept) == path.as_os_str()))
+        .map(|of| of.with_extension(""))
+        .filter(|copy| left(copy))
+        .collect();
+    copies.sort();
+    copies
+}
+
+/// Whether the one who made it is gone, and not writing still.
+fn left(copy: &Path) -> bool {
+    File::open(copy).is_ok_and(|file| flock(&file, FlockOperation::NonBlockingLockShared).is_ok())
+}
+
+/// `path` is whole again, as who edits it wants it: its copies go.
+pub fn settled(path: &Path) {
+    for copy in target(path).map(|path| left_of(&path)).unwrap_or_default() {
+        discard(&copy);
+    }
+}
+
+/// How long a copy waits for its file to be opened again.
+const COPY_LASTS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Takes away the copies nobody came back for.
+pub fn expire() {
+    for entry in fs::read_dir(copies()).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let old = |path: &Path| {
+            let age = fs::metadata(path).ok().and_then(|m| m.modified().ok()?.elapsed().ok());
+            age.is_some_and(|age| age >= COPY_LASTS)
+        };
+        // What says whose it is goes with the copy, or by itself without one.
+        let copy = path.with_extension("");
+        if path == copy {
+            if old(&path) && left(&path) {
+                discard(&path);
+            }
+        } else if old(&path) && !copy.exists() {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// Takes a copy away.
@@ -526,6 +568,12 @@ else
     chmod 644 -- "$t"
 fi
 sync -- "$t"
+# Once more: a long text takes a while to be on the disk.
+if [ -n "$was" ]; then
+    [ ! -L "$f" ] && [ "$(stat -c '%i %s %.9Y' -- "$f" 2>/dev/null)" = "$was" ] || no 4 "changed"
+else
+    [ ! -e "$f" ] && [ ! -L "$f" ] || no 4 "made meanwhile"
+fi
 mv -fT -- "$t" "$f"
 t=
 sync -- "$d/" || true
@@ -848,6 +896,40 @@ mod tests {
         // The file has the same: nothing was lost.
         fs::write(&path, "what it had").unwrap();
         assert_eq!((kept(&path), left.exists(), copies_of(&path)), (None, false, 0));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn copies_go_once_the_file_is_saved_or_a_month_passed() {
+        let dir = folder("expire");
+        let (path, other) = (dir.join("a"), dir.join("b"));
+        // As if killed, so many days ago.
+        let killed = |path: &Path, days: u64| {
+            let copy = keep_copy(path, b"had").unwrap();
+            let day = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60 + 60);
+            for path in [&copy.copy, &copy.of] {
+                File::open(path).unwrap().set_modified(day).unwrap();
+            }
+            flock(&copy._lock, FlockOperation::Unlock).unwrap();
+            let name = copy.copy.clone();
+            std::mem::forget(copy);
+            name
+        };
+        let writing = keep_copy(&path, b"had").unwrap();
+        File::open(&writing.copy).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        let (new, old, alone) = (killed(&path, 29), killed(&path, 30), killed(&path, 30));
+        fs::remove_file(&alone).unwrap();
+        expire();
+        let there = |copy: &Path| (copy.exists(), path_of(copy).exists());
+        assert_eq!((there(&new), there(&old), there(&alone)), ((true, true), (false, false), (false, false)));
+        assert_eq!(there(&writing.copy), (true, true));
+
+        // Saved: all of that file's, and of no other.
+        let (first, theirs) = (killed(&path, 1), killed(&other, 1));
+        settled(&path);
+        assert_eq!((there(&new), there(&first), there(&theirs)), ((false, false), (false, false), (true, true)));
+        assert_eq!(there(&writing.copy), (true, true));
+        settled(&other);
         fs::remove_dir_all(dir).unwrap();
     }
 
