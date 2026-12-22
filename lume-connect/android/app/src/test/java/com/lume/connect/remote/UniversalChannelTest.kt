@@ -1,12 +1,12 @@
 package com.lume.connect.remote
 
+import com.lume.connect.connection.HomeAddress
 import com.lume.connect.sidecar.SidecarAuth.hex
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
-import org.junit.Assert.assertFalse
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.DataInputStream
@@ -100,7 +100,7 @@ class UniversalChannelTest {
     @Test
     fun anAnnouncementNamesAddressesOrNone() {
         val h = UniversalHosts.parse("""{"host_ips":["192.168.0.102","evil.example"],"port":4786,"protocol":1}""")
-        assertEquals(UniversalHosts.Hosts(listOf("192.168.0.102"), 4786), h)
+        assertEquals(UniversalHosts.Hosts(listOf(at("192.168.0.102")), 4786), h)
         assertEquals(0, UniversalHosts.parse("""{"host_ips":[],"port":4786,"protocol":1}""")!!.hosts.size)
         assertNull(UniversalHosts.parse("""{"host_ips":["192.168.0.102"],"port":4786,"protocol":2}"""))
         assertNull(UniversalHosts.parse("x"))
@@ -113,18 +113,29 @@ class UniversalChannelTest {
         assertNull(PairKey.load())
         assertNull(UniversalHosts.Target.of(said, PairKey.load()))
         assertNull(UniversalHosts.Target.of(said, ""))
-        assertEquals(listOf("192.168.0.102"), UniversalHosts.Target.of(said, "k")!!.hosts)
+        assertEquals(listOf(at("192.168.0.102")), UniversalHosts.Target.of(said, "k")!!.hosts)
     }
+
+    private fun at(v4: String) = java.net.InetAddress.getByAddress(ByteArray(4) { v4.split('.')[it].toInt().toByte() })
 
     @Test
     fun onlyPrivateIpv4AddressesAreDialled() {
-        for (a in listOf("10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.0.102")) assertTrue(a, UniversalHosts.isHomeAddress(a))
+        for (a in listOf("10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.0.102", "10.255.255.254"))
+            assertEquals(a, HomeAddress.of(a, tailnet = false)?.hostAddress)
         for (a in listOf(
             "8.8.8.8", "203.0.113.7", "172.15.0.1", "172.32.0.1", "192.169.0.1", "100.64.0.1", "100.85.137.118",
             "169.254.1.1", "127.0.0.1", "0.0.0.0", "224.0.0.1", "10.0.0.256", "10.0.0", "fd00::1", "fe80::1",
             "::ffff:10.0.0.1", "2001:db8::1", "evil.example", "10.0.0.1.evil.example", " 10.0.0.1", "",
-        )) assertFalse(a, UniversalHosts.isHomeAddress(a))
-        val mixed = """{"host_ips":["203.0.113.7","100.64.0.1","fd00::1"],"port":4786,"protocol":1}"""
+            // Octal to some parsers, a name to others.
+            "010.0.0.1", "192.168.01.1", "192.168.001.001", "10.0.0.00", "0x0a.0.0.1", "0x0a000001", "167772161", "10.1",
+            "١٠.0.0.1", "10.0.0.+1", "10.0.0.-1", "10..0.1", "10.0.0.1.",
+            // Nobody has these.
+            "10.0.0.0", "10.255.255.255", "172.16.0.0", "172.31.255.255", "192.168.0.0", "192.168.255.255",
+        )) assertNull(a, HomeAddress.of(a, tailnet = false))
+        assertEquals("100.85.137.118", HomeAddress.of("100.85.137.118", tailnet = true)?.hostAddress)
+        for (a in listOf("100.63.0.1", "100.128.0.1", "100.64.0.0", "100.127.255.255", "8.8.8.8"))
+            assertNull(a, HomeAddress.of(a, tailnet = true))
+        val mixed = """{"host_ips":["203.0.113.7","100.64.0.1","fd00::1","010.0.0.1"],"port":4786,"protocol":1}"""
         assertNull(UniversalHosts.Target.of(mixed, "k"))
     }
 }

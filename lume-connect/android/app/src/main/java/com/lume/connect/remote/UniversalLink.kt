@@ -33,6 +33,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.DataInputStream
 import java.io.OutputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
@@ -169,6 +170,7 @@ class UniversalLink(
         val redial = Redial()
         while (currentCoroutineContext().isActive) {
             val key = PairKey.load()
+            if (key == null) UniversalHosts.forget(context)
             val target = UniversalHosts.target(context, key)
             val cfg = settings.load()
             _state.value = _state.value.copy(possible = key != null, wanted = target != null)
@@ -187,7 +189,7 @@ class UniversalLink(
                     Log.i(TAG, "sealed channel over: ${why?.message}")
                     break
                 }
-                Log.d(TAG, "$host: ${why?.message}")
+                Log.d(TAG, "${host.hostAddress}: ${why?.message}")
                 refused = refused || why is UniversalChannel.Refused
             }
             // The network and the desktop say when they change ([kick]). Away from any Wi-Fi
@@ -198,7 +200,7 @@ class UniversalLink(
         }
     }
 
-    private inner class Session(private val host: String, private val port: Int) {
+    private inner class Session(private val host: InetAddress, private val port: Int) {
         private val sock = Socket()
         private var sealer: UniversalChannel.Sealer? = null
         private var out: OutputStream? = null
@@ -232,7 +234,7 @@ class UniversalLink(
                 // Stopped meanwhile: nobody would close it.
                 if (job == null) return
                 _state.value = _state.value.copy(connected = true)
-                Log.i(TAG, "sealed channel to $host")
+                Log.i(TAG, "sealed channel to ${host.hostAddress}")
                 tellStatus()
                 val reader = UniversalChannel.Reader(keys.desktop, input)
                 sock.soTimeout = idleSilence()
