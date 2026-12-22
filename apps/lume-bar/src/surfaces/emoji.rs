@@ -5,10 +5,6 @@
 //! TYPES the emoji into the focused field (wtype) once the picker has given
 //! the keyboard back, without touching the clipboard (wl-copy without wtype).
 
-mod data;
-
-use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use cosmic::Element;
@@ -20,11 +16,12 @@ use cosmic::iced::widget::scrollable::{self, AbsoluteOffset};
 use cosmic::iced::widget::text::LineHeight;
 use cosmic::iced::{Alignment, Background, Border, Color, Font, Length, Padding, Subscription, font::Weight};
 use cosmic::widget::{self, container, mouse_area, text};
+use lume_emoji::font::{cached as cached_emoji_font, resolve as resolve_emoji_font, resolve_fast as try_resolve_emoji_font_fast};
+use lume_emoji::recents::{self, Recent};
+use lume_emoji::{CATEGORIES, CATEGORY_ICONS, EMOJIS};
 use lume_ui::shell::fast_wheel::fast_wheel;
 use lume_ui::virtual_list;
-use serde::{Deserialize, Serialize};
 
-use self::data::{CATEGORIES, EMOJIS};
 use super::clipboard::picker::{Slide, font, kind_fg, label, line_px, search_style};
 use super::kit;
 use super::{Cx, Placement, Screen, Shared, Surface};
@@ -43,18 +40,8 @@ const GRID_H: f32 = MAX_ROWS as f32 * CELL + 10.0;
 const TABS_H: f32 = 42.0;
 const CARD_W: f32 = COLUMNS as f32 * CELL + 24.0;
 const CARD_H: f32 = HEADER_H + SECTION_H + GRID_H + TABS_H;
-const RECENTS_CAP: usize = 48;
 /// Rows drawn past the visible ones (the grid is virtual: 1715 emoji).
 const ROW_SLACK: usize = 3;
-/// Categories' glyphs (emoji-data.js CATEGORY_ICONS); slot 0 is the recents.
-const CATEGORY_ICONS: [&str; 9] =
-    ["mood", "waving_hand", "pets", "restaurant", "directions_car", "sports_esports", "lightbulb", "tag", "flag"];
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Recent {
-    e: String,
-    n: String,
-}
 
 #[derive(Debug, Clone)]
 pub enum Msg {
@@ -94,7 +81,6 @@ pub struct Emoji {
     /// -1 = the recents, else an index into CATEGORIES.
     cat: i32,
     recents: Vec<Recent>,
-    loaded: bool,
     hovered: Option<usize>,
     hover_tab: Option<i32>,
     vlist: virtual_list::State,
@@ -111,7 +97,6 @@ impl Default for Emoji {
             selected: 0,
             cat: 0,
             recents: Vec::new(),
-            loaded: false,
             hovered: None,
             hover_tab: None,
             vlist: virtual_list::State::new(MAX_ROWS).with_slack(ROW_SLACK),
@@ -143,13 +128,11 @@ impl Surface for Emoji {
         self.cat = if self.recents.is_empty() { 0 } else { -1 };
         self.vlist.reset();
         let mut tasks = vec![widget::text_input::focus(self.search_id.clone()), self.snap_top()];
-        if !self.loaded {
-            tasks.push(cosmic::task::future(async { Msg::Recents(load_recents().await) }));
-        }
+        // Every time: the on-screen keyboard writes the same file.
+        tasks.push(cosmic::task::future(async { Msg::Recents(recents::load().await) }));
         if !try_resolve_emoji_font_fast() {
             tasks.push(cosmic::task::future(async {
-                let found = tokio::task::spawn_blocking(resolve_emoji_font_fc_list).await.ok().flatten();
-                let _ = EMOJI_FONT.set(found);
+                let _ = tokio::task::spawn_blocking(resolve_emoji_font).await;
                 Msg::FontResolved
             }));
         }
@@ -198,10 +181,10 @@ impl Emoji {
                 return self.snap_top();
             }
             Msg::Recents(r) => {
-                self.loaded = true;
-                if self.recents.is_empty() && !r.is_empty() {
+                let first = self.recents.is_empty();
+                if !r.is_empty() {
                     self.recents = r;
-                    if self.query.trim().is_empty() && self.cat == 0 {
+                    if first && self.query.trim().is_empty() && self.cat == 0 {
                         self.cat = -1;
                         self.vlist.reset();
                         return self.snap_top();
@@ -230,7 +213,7 @@ impl Emoji {
                 cx.close();
                 let recents = self.recents.clone();
                 return super::run(async move {
-                    save_recents(&recents).await;
+                    recents::save(&recents).await;
                     // After the picker parks and the keyboard goes back to
                     // the field (the exit plays first).
                     tokio::time::sleep(Duration::from_millis(lume_ui::anim::EXIT + 220)).await;
@@ -319,9 +302,7 @@ impl Emoji {
     }
 
     fn record(&mut self, e: &str, n: &str) {
-        self.recents.retain(|r| r.e != e);
-        self.recents.insert(0, Recent { e: e.to_string(), n: n.to_string() });
-        self.recents.truncate(RECENTS_CAP);
+        recents::record(&mut self.recents, e, n);
     }
 
     fn snap_top(&self) -> Task<Msg> {
@@ -532,111 +513,9 @@ impl Emoji {
     }
 }
 
-/// Known color emoji font families in priority order.
-const EMOJI_FAMILIES: [&str; 7] = [
-    "Noto Color Emoji",
-    "Twemoji",
-    "Twitter Color Emoji",
-    "Apple Color Emoji",
-    "Segoe UI Emoji",
-    "EmojiOne Color",
-    "OpenMoji",
-];
-
-static EMOJI_FONT: OnceLock<Option<String>> = OnceLock::new();
-
-fn pick_emoji_font_from(candidates: &[(&'static str, PathBuf)], fc_emoji_families: &str) -> Option<String> {
-    if let Some((family, _)) = candidates.iter().find(|(_, p)| p.is_file()) {
-        return Some((*family).to_string());
-    }
-    let mut first_other: Option<&str> = None;
-    for line in fc_emoji_families.lines() {
-        for part in line.split(',') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(&family) = EMOJI_FAMILIES.iter().find(|&&f| f.eq_ignore_ascii_case(trimmed)) {
-                return Some(family.to_string());
-            }
-            if first_other.is_none() {
-                first_other = Some(trimmed);
-            }
-        }
-    }
-    first_other.map(str::to_string)
-}
-
-/// Fast path checked in `on_open` (only `stat` calls, zero subprocesses).
-/// Returns `true` when `EMOJI_FONT` is already resolved; returns `false` when
-/// `on_open` should run `fc-list` off the UI thread.
-fn try_resolve_emoji_font_fast() -> bool {
-    if EMOJI_FONT.get().is_some() {
-        return true;
-    }
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let candidates = [
-        ("Noto Color Emoji", PathBuf::from("/usr/share/fonts/noto/NotoColorEmoji.ttf")),
-        ("Noto Color Emoji", PathBuf::from("/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf")),
-        ("Noto Color Emoji", PathBuf::from("/usr/share/fonts/noto-emoji/NotoColorEmoji.ttf")),
-        ("Noto Color Emoji", home.join(".local/share/fonts/NotoColorEmoji.ttf")),
-        ("Twemoji", PathBuf::from("/usr/share/fonts/twemoji/twemoji.ttf")),
-        ("Twemoji", home.join(".local/share/fonts/twemoji.ttf")),
-        ("Segoe UI Emoji", home.join(".local/share/fonts/microsoft/windows11/seguiemj.ttf")),
-    ];
-    if let Some(found) = pick_emoji_font_from(&candidates, "") {
-        let _ = EMOJI_FONT.set(Some(found));
-        return true;
-    }
-    false
-}
-
-/// Queries fontconfig off the UI thread for any installed color font covering
-/// emoji (`U+1F600`), so systems with custom emoji fonts (e.g. JoyPixels) work
-/// while systems without any emoji font still avoid the 664-font fallback scan.
-fn resolve_emoji_font_fc_list() -> Option<String> {
-    let fc = std::process::Command::new("fc-list")
-        .args([":color=true:charset=1f600", "family"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
-    pick_emoji_font_from(&[], &fc)
-}
-
-/// Non-blocking view lookup: never forks `fc-list` on the UI thread.
-fn cached_emoji_font() -> Option<&'static str> {
-    EMOJI_FONT.get().and_then(|f| f.as_deref())
-}
-
 /// The plate's corner in the grid for cell `i`.
 fn cell_at(i: usize) -> (f32, f32) {
     ((i % COLUMNS) as f32 * CELL + 2.0, (i / COLUMNS) as f32 * CELL + 2.0)
-}
-
-fn recents_path() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/lumeos/emoji-recents.json")
-}
-
-async fn load_recents() -> Vec<Recent> {
-    // A missing or broken file starts empty, quietly.
-    match tokio::fs::read_to_string(recents_path()).await {
-        Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
-        Err(_) => Vec::new(),
-    }
-}
-
-async fn save_recents(r: &[Recent]) {
-    let path = recents_path();
-    if let Some(dir) = path.parent() {
-        let _ = tokio::fs::create_dir_all(dir).await;
-    }
-    let Ok(json) = serde_json::to_string(r) else { return };
-    let tmp = path.with_extension("json.tmp");
-    if tokio::fs::write(&tmp, json).await.is_ok() {
-        let _ = tokio::fs::rename(&tmp, &path).await;
-    }
 }
 
 /// Types `s` into the focused field (wtype); without wtype, onto the clipboard.
@@ -719,35 +598,5 @@ mod tests {
         let clamped = e.vlist.range(search_rows);
         assert!(clamped.end <= search_rows);
         assert!(!clamped.is_empty());
-    }
-
-    #[test]
-    fn emoji_font_resolution_avoids_fallback_scan_when_missing() {
-        let dir = std::env::temp_dir().join(format!("lume-emoji-font-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // Missing files + empty fc-list emoji output -> None (never falls through to 664-font scan).
-        let missing = vec![("Noto Color Emoji", dir.join("NotoColorEmoji.ttf"))];
-        assert_eq!(pick_emoji_font_from(&missing, ""), None);
-
-        // Custom color emoji font outside the 7 known families (e.g. JoyPixels) still resolves.
-        assert_eq!(pick_emoji_font_from(&missing, "JoyPixels\n"), Some("JoyPixels".to_string()));
-
-        // Known family takes priority over an unlisted one when both are present.
-        assert_eq!(
-            pick_emoji_font_from(&missing, "JoyPixels\nTwemoji\n"),
-            Some("Twemoji".to_string())
-        );
-
-        // Present file hits fast path directly.
-        let present = dir.join("NotoColorEmoji.ttf");
-        std::fs::write(&present, b"stub").unwrap();
-        assert_eq!(
-            pick_emoji_font_from(&[("Noto Color Emoji", present)], ""),
-            Some("Noto Color Emoji".to_string())
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

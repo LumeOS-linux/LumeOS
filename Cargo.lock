@@ -5584,6 +5584,7 @@ dependencies = [
  "image",
  "libcosmic",
  "log",
+ "lume-emoji",
  "lume-resources",
  "lume-settings-core",
  "lume-shell-core",
@@ -5706,6 +5707,15 @@ dependencies = [
  "tokio",
  "url",
  "zbus 5.19.0",
+]
+
+[[package]]
+name = "lume-emoji"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

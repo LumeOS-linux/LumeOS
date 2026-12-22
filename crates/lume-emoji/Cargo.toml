@@ -1,0 +1,11 @@
+[package]
+name = "lume-emoji"
+description = "The emoji of LumeOS: the list, the ones used of late and the font they are drawn with"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-or-later"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs"] }
