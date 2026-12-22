@@ -631,11 +631,11 @@ pub(crate) mod tests {
             ("a shape somewhere else", spoil(&right, "s2", |e| e["y"] = json!(9000)), true),
             ("a shape more", more(json!({ "type": "ellipse", "x": 0, "y": 0, "width": 5, "height": 5 })), false),
             ("a drawing by hand more", more(json!({ "type": "freedraw", "x": 0, "y": 0, "width": 5, "height": 5 })), false),
-            ("nothing", empty.clone(), false),
         ] {
             let outcome = compare(&empty, &after, &placed);
             assert!(matches!(&outcome, Outcome::Wrong { ours: o, .. } if *o == ours), "{what}: {outcome:?}");
         }
+        assert_eq!(compare(&empty, &empty, &placed), Outcome::Nothing);
     }
 
     #[test]
