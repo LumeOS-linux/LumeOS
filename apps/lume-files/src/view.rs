@@ -1247,6 +1247,89 @@ fn tahoe_top_fade<'a>(fade_h: f32, hold: f32) -> Element<'a, Message> {
         .into()
 }
 
+/// Above the first row of the scrolled content, `rows`' own pads aside: the
+/// toolbar and, in the list, its header.
+fn rows_inset(view: View, top_inset: f32) -> f32 {
+    match view {
+        View::List => top_inset + HEADER_ROW_H,
+        View::Grid => top_inset,
+    }
+}
+
+/// What stays in place while the icons grow: a point of the items, `frac` of
+/// the way down the row of the one at `pos`, `at` px down the pane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hold {
+    pub pos: usize,
+    frac: f32,
+    at: f32,
+}
+
+fn row_of(tab: &Tab, layout: &Layout, content_w: f32, pos: usize) -> usize {
+    match tab.view {
+        View::List => pos,
+        View::Grid => {
+            let starts = tab.grid_row_starts(grid_columns(layout, content_w));
+            starts.partition_point(|&s| s <= pos).saturating_sub(1)
+        }
+    }
+}
+
+/// The item at `at` (in the pane), or the nearest one to it.
+pub fn hold_at(tab: &Tab, layout: &Layout, content_w: f32, top_inset: f32, at: cosmic::iced::Point) -> Option<Hold> {
+    if tab.visible.is_empty() {
+        return None;
+    }
+    let rows = rows(tab, layout, content_w);
+    let y = at.y + tab.scroll_y - rows_inset(tab.view, top_inset);
+    let row = rows.at(y);
+    let pos = match tab.view {
+        View::List => row,
+        View::Grid => {
+            let (columns, column_w) = grid_metrics(layout, content_w);
+            let starts = tab.grid_row_starts(columns);
+            let column = ((at.x - GRID_PAD) / (column_w + GRID_GAP)).max(0.0) as usize;
+            let first = *starts.get(row)?;
+            let end = starts.get(row + 1).copied().unwrap_or(tab.visible.len());
+            (first + column).min(end.saturating_sub(1)).max(first)
+        }
+    };
+    let (top, end) = (rows.top(row), rows.top(row + 1));
+    // Past the rows (short listings, the pads): the nearest edge of one.
+    let frac = if end > top { ((y - top) / (end - top)).clamp(0.0, 1.0) } else { 0.0 };
+    let at = rows_inset(tab.view, top_inset) + top + frac * (end - top) - tab.scroll_y;
+    Some(Hold { pos, frac, at })
+}
+
+/// The middle of the item at `pos`, if some of its row is on screen.
+pub fn hold_item(tab: &Tab, layout: &Layout, content_w: f32, top_inset: f32, pos: usize) -> Option<Hold> {
+    if pos >= tab.visible.len() {
+        return None;
+    }
+    let rows = rows(tab, layout, content_w);
+    let row = row_of(tab, layout, content_w, pos);
+    let inset = rows_inset(tab.view, top_inset);
+    let (top, end) = (inset + rows.top(row) - tab.scroll_y, inset + rows.top(row + 1) - tab.scroll_y);
+    (end > inset && top < tab.viewport_h).then_some(Hold { pos, frac: 0.5, at: (top + end) / 2.0 })
+}
+
+/// The first row on screen, by its top or what shows of it.
+pub fn hold_top(tab: &Tab, layout: &Layout, content_w: f32, top_inset: f32) -> Option<Hold> {
+    let at = cosmic::iced::Point::new(0.0, rows_inset(tab.view, top_inset));
+    hold_at(tab, layout, content_w, top_inset, at)
+}
+
+/// The scroll offset that keeps `hold` where it is in this `layout`, as far
+/// as the content goes.
+pub fn held_scroll(tab: &Tab, layout: &Layout, content_w: f32, top_inset: f32, viewport_h: f32, hold: &Hold) -> f32 {
+    let rows = rows(tab, layout, content_w);
+    let row = row_of(tab, layout, content_w, hold.pos);
+    let (top, end) = (rows.top(row), rows.top(row + 1));
+    let inset = rows_inset(tab.view, top_inset);
+    let max = (inset + rows.height() - viewport_h).max(0.0);
+    (inset + top + hold.frac * (end - top) - hold.at).clamp(0.0, max)
+}
+
 /// Returns the visible positions whose row/cell bounds intersect `rect`
 /// (in scrolled content-local coordinates, matching `marquee::Marquee`).
 pub fn items_in_rect(
@@ -1544,6 +1627,7 @@ pub fn items<'a>(
     locked: bool,
     allow_multi: bool,
     window: Option<cosmic::iced::window::Id>,
+    pin: lume_ui::shell::fast_wheel::Pin,
 ) -> Element<'a, Message> {
     if tab.is_other_locations() && !tab.showing_search() {
         return widget::container(other_locations(other))
@@ -1553,9 +1637,6 @@ pub fn items<'a>(
             .into();
     }
     let cols = sized_columns(tab, prefs.columns, prefs.sort);
-    let on_wheel = move |delta: cosmic::iced::mouse::ScrollDelta| {
-        ctrl.then_some(Message::ZoomWheel(delta))
-    };
     if tab.visible.is_empty() {
         let is_network = matches!(tab.location, Location::Network(..));
         let text = match (
@@ -1578,7 +1659,7 @@ pub fn items<'a>(
                 .padding([top_inset, 0.0, 0.0, 0.0])
                 .center(Length::Fill),
         )
-        .on_scroll(on_wheel)
+        .on_scroll(move |delta| ctrl.then_some(Message::ZoomWheel(delta, None)))
         .on_right_press(Message::ContextEmpty)
         .on_right_press_window_position();
         if window.is_none() {
@@ -1610,13 +1691,11 @@ pub fn items<'a>(
         View::List => list(tab, starred, layout, scale, cols, list_inset, locked),
         View::Grid => grid(tab, starred, layout, content_w, scale, top_inset, locked),
     };
-    // Intercept Ctrl+wheel inside the scrollable before it captures the wheel
-    // event to scroll; also attach outside for empty space below short lists.
-    let body = cosmic_files::mouse_area::MouseArea::new(body).on_scroll(on_wheel);
     let tab_id = tab.id;
     let scroll = lume_ui::shell::fast_wheel::fast_wheel(body)
         .id(tab.scroll_id.clone())
         .locked(locked)
+        .pin(pin)
         .on_scroll(move |v: lume_ui::shell::fast_wheel::Viewport| Message::Scrolled(tab_id, v.absolute_offset().y, v.bounds().height))
         .width(Length::Fill)
         .height(Length::Fill);
@@ -1644,7 +1723,9 @@ pub fn items<'a>(
         || Message::MarqueeEnd,
         || Message::MarqueeCancel,
         || Message::EmptyClick,
-    );
+    )
+    // Before the scrollable has the wheel.
+    .on_zoom(ctrl.then_some(|delta, at, scroll_y| Message::ZoomWheel(delta, Some((at, scroll_y)))));
     // Drags out and drops in: not in a file chooser (no window given).
     let wrapped: Element<'a, Message> = match window {
         Some(window) => {
@@ -1655,7 +1736,6 @@ pub fn items<'a>(
         None => wrapped.into(),
     };
     let area = cosmic_files::mouse_area::MouseArea::new(wrapped)
-        .on_scroll(on_wheel)
         .on_right_press(Message::ContextEmpty)
         .on_right_press_window_position();
     let shown: Element<'a, Message> = match tab.view {
@@ -2072,6 +2152,61 @@ mod tests {
             Columns::default(),
         );
         tab
+    }
+
+    #[test]
+    fn a_zoom_keeps_the_item_under_the_pointer_in_place() {
+        use crate::tab::tests::fake_item;
+        let (w, inset, vh) = (900.0, 52.0, 600.0);
+        for view in [View::List, View::Grid] {
+            let mut tab = Tab::new(1, Location::Path("/d".into()), view);
+            let scan_gen = tab.scan_gen;
+            let items: Vec<_> = (0..400)
+                .map(|i| fake_item(&format!("/d/f{i:03}"), &format!("f{i:03}"), false, 1, "text/plain"))
+                .collect();
+            let n = items.len();
+            tab.scanned(
+                crate::tab::Scan {
+                    tab: 1,
+                    scan_gen,
+                    items,
+                    modified: vec![String::new(); n],
+                    modified_full: vec![String::new(); n],
+                    free: None,
+                },
+                Columns::default(),
+            );
+            tab.viewport_h = vh;
+            let at = cosmic::iced::Point::new(300.0, 333.0);
+            let standard = Layout::standard_zoom(view);
+            let start = Layout::NAUTILUS.with_zoom(standard, standard);
+            tab.scroll_y = 1200.0;
+            let hold = hold_at(&tab, &start, w, inset, at).expect("an item");
+            assert!((hold.at - at.y).abs() < 0.01, "{view:?} {hold:?}");
+            assert_eq!(held_scroll(&tab, &start, w, inset, vh, &hold), 1200.0);
+            for step in 0..=Layout::max_zoom(view) {
+                let end = Layout::NAUTILUS.with_zoom(step, step);
+                for p in [0.0, 0.3, 0.7, 1.0] {
+                    let eff = end.zooming_from(&start, p);
+                    tab.scroll_y = held_scroll(&tab, &eff, w, inset, vh, &hold);
+                    let now = hold_at(&tab, &eff, w, inset, at).expect("an item");
+                    // The same row under it (the grid's columns change).
+                    let row = |pos| row_of(&tab, &eff, w, pos);
+                    assert_eq!(row(now.pos), row(hold.pos), "{view:?} step {step} at {p}");
+                    assert!((now.frac - hold.frac).abs() < 0.01, "{view:?} step {step} at {p}");
+                }
+            }
+            // At the top the listing stops it, never before its start.
+            tab.scroll_y = 0.0;
+            let hold = hold_at(&tab, &start, w, inset, at).unwrap();
+            assert_eq!(held_scroll(&tab, &Layout::NAUTILUS.with_zoom(0, 0), w, inset, vh, &hold), 0.0);
+            // The first row on screen stays when nothing is selected.
+            let top = hold_top(&tab, &start, w, inset).unwrap();
+            assert_eq!((top.pos, held_scroll(&tab, &Layout::NAUTILUS.with_zoom(9, 9), w, inset, vh, &top)), (0, 0.0));
+            // An item off screen holds nothing.
+            assert_eq!(hold_item(&tab, &start, w, inset, 399), None);
+            assert!(hold_item(&tab, &start, w, inset, 0).is_some());
+        }
     }
 
     #[test]

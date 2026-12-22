@@ -254,6 +254,7 @@ pub struct Marquee<'a, M> {
     on_empty_click: Box<dyn Fn() -> M + 'a>,
     drag: Option<FileDrag<'a, M>>,
     drop: Option<FileDrop<'a, M>>,
+    on_zoom: Option<Box<dyn Fn(mouse::ScrollDelta, Point, f32) -> M + 'a>>,
 }
 
 /// Dragging items out of the pane (to other apps, tabs and windows).
@@ -285,6 +286,13 @@ pub struct FileDrop<'a, M> {
 }
 
 impl<'a, M> Marquee<'a, M> {
+    /// The wheel zooms instead of scrolling: how far it turned, the pointer
+    /// in the pane and the live scroll offset.
+    pub fn on_zoom(mut self, on_zoom: Option<impl Fn(mouse::ScrollDelta, Point, f32) -> M + 'a>) -> Self {
+        self.on_zoom = on_zoom.map(|f| Box::new(f) as _);
+        self
+    }
+
     pub fn file_drag(mut self, drag: Option<FileDrag<'a, M>>) -> Self {
         self.drag = drag;
         self
@@ -338,6 +346,7 @@ pub fn marquee<'a, M: 'a>(
         on_empty_click: Box::new(on_empty_click),
         drag: None,
         drop: None,
+        on_zoom: None,
     }
 }
 
@@ -661,6 +670,15 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         let bounds = layout.bounds();
         let state = tree.state.downcast_mut::<State>();
         state.scroll.sync_from_app(self.scope, self.scroll_y);
+
+        if let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event
+            && let Some(on_zoom) = &self.on_zoom
+            && let Some(at) = cursor.position_in(bounds)
+        {
+            shell.publish(on_zoom(*delta, at, state.scroll.live_y()));
+            shell.capture_event();
+            return;
+        }
 
         if let Event::Dnd(dnd_event) = event {
             self.update_child(

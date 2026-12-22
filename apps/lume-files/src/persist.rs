@@ -72,6 +72,16 @@ pub fn with_lock<T>(
 /// (`create_new`, PID + sequence counter) + `rename`. Cleans up the temp file
 /// on error and never falls back to an in-place truncating write.
 pub fn write_atomic(file: &Path, content: &[u8]) -> Result<(), String> {
+    replace(file, content, true)
+}
+
+/// [`write_atomic`] without waiting for the disk, for what a power cut may
+/// take: readers still see the old content or the new one, never half.
+pub fn write_atomic_unsynced(file: &Path, content: &[u8]) -> Result<(), String> {
+    replace(file, content, false)
+}
+
+fn replace(file: &Path, content: &[u8], sync: bool) -> Result<(), String> {
     let parent = file
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -96,7 +106,7 @@ pub fn write_atomic(file: &Path, content: &[u8]) -> Result<(), String> {
         }
     };
 
-    let write_res = tmp_file.write_all(content).and_then(|()| tmp_file.sync_data());
+    let write_res = tmp_file.write_all(content).and_then(|()| if sync { tmp_file.sync_data() } else { Ok(()) });
     drop(tmp_file);
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
