@@ -15,7 +15,9 @@ use winit::event::{Ime, WindowEvent};
 use winit::window::{ImePurpose, WindowId};
 
 use crate::event_loop::state::SctkState;
-use crate::platform_specific::wayland::ime::{Commit, Outcome, Request, Target};
+use crate::platform_specific::wayland::ime::{
+    Commit, Outcome, Request, Target,
+};
 use crate::sctk_event::SctkEvent;
 
 pub struct TextInputManager {

@@ -11,9 +11,7 @@ use std::sync::{Arc, Mutex, atomic::AtomicU32};
 use winit::{
     dpi::{LogicalSize, PhysicalPosition},
     error::{NotSupportedError, RequestError},
-    window::{
-        ImeCapabilities, ImeRequest, ImeRequestError, WindowButtons,
-    },
+    window::{ImeCapabilities, ImeRequest, ImeRequestError, WindowButtons},
 };
 
 use crate::platform_specific::SurfaceIdWrapper;
