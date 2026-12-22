@@ -575,6 +575,11 @@ pub struct PopupGlass {
     /// light glass under it, the preview's measure of 21/12).
     pub fg: Color,
     pub fg_subtle: Color,
+    /// Secondary text on a bubble (a Control Center tile, the player,
+    /// Display and Sound): the bubble lightens the dark glass under it, so
+    /// white at 0.76 there for 4.5:1, measured at 4.2:1 at 0.70 (R-F70, VM at
+    /// 1.6 on 22/12). The light tone's is its `fg_subtle`.
+    pub fg_on_bubble: Color,
     /// A light ring one physical pixel wide just inside the card's edge.
     pub rim: Color,
     /// A dark ring one physical pixel wide just outside it, and the contact
@@ -629,6 +634,7 @@ impl PopupGlass {
             card: c(gray(246, opacity), gray(34, opacity)),
             fg: c(black(0.86), white(0.92)),
             fg_subtle: c(black(0.60), white(0.70)),
+            fg_on_bubble: c(black(0.60), white(0.76)),
             rim: c(white(0.34), white(0.16)),
             wire: c(outside(0.08), outside(0.30)),
             contact: [
@@ -663,6 +669,7 @@ impl PopupGlass {
             card: Color::TRANSPARENT,
             fg: Color::TRANSPARENT,
             fg_subtle: Color::TRANSPARENT,
+            fg_on_bubble: Color::TRANSPARENT,
             rim: Color::TRANSPARENT,
             wire: Color::TRANSPARENT,
             contact: [none; 2],
@@ -966,6 +973,12 @@ fn linear_srgb([l, a, b]: [f64; 3]) -> [f64; 3] {
 }
 
 impl Palette {
+    /// Secondary text on a bubble of the popups' material
+    /// ([`PopupGlass::fg_on_bubble`]), else `fg_subtle`.
+    pub fn subtle_on_bubble(&self) -> Color {
+        self.glass.map_or(self.fg_subtle, |g| g.fg_on_bubble)
+    }
+
     /// The accent as the colour of text: on the popups' material
     /// ([`PopupGlass::accent_text`]) its variant for the glass's tone, else
     /// the accent itself.
@@ -1090,6 +1103,7 @@ mod popup_material {
         assert_eq!(look.card.bg, Color::from_rgba8(246, 246, 246, 0.335));
         assert_eq!(look.fg, Color { a: 0.86, ..Color::BLACK });
         assert_eq!(look.fg_subtle, Color { a: 0.60, ..Color::BLACK });
+        assert_eq!(look.subtle_on_bubble(), look.fg_subtle, "the light tone's as it is");
         assert_eq!(g.bubble.fill[0], atop(Color { a: 0.40, ..Color::WHITE }, LIGHT_VEIL));
         assert_eq!(g.bubble.top, Color { a: 0.85, ..Color::WHITE });
         assert_eq!(look.card.frame.outer, Color { a: 0.08, ..Color::BLACK });
@@ -1105,6 +1119,8 @@ mod popup_material {
         assert_eq!(look.card.bg, Color::from_rgba8(34, 34, 34, 0.335));
         assert_eq!(look.fg, Color { a: 0.92, ..Color::WHITE });
         assert_eq!(look.fg_subtle, Color { a: 0.70, ..Color::WHITE });
+        // Stronger on a bubble, which lightens the glass under it.
+        assert_eq!(look.subtle_on_bubble(), Color { a: 0.76, ..Color::WHITE });
         assert_eq!(g.bubble.fill[0], Color { a: 0.17, ..Color::WHITE });
         assert_eq!(g.bubble.fill[2], Color { a: 0.09, ..Color::WHITE });
         // The CSS's 0.30 wire is too dark for lume-comp: it stays a shadow.

@@ -1286,7 +1286,7 @@ impl ControlCenter {
             let heading = widget::row::with_children(vec![
                 text("Display").size(lume_ui::text::px(12.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(look.fg)).into(),
                 widget::Space::new().width(Length::Fill).into(),
-                text(pct).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
+                text(pct).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(look.subtle_on_bubble())).into(),
             ])
             .align_y(Alignment::Center)
             .into();
@@ -1320,7 +1320,7 @@ impl ControlCenter {
             let heading = widget::row::with_children(vec![
                 text("Sound").size(lume_ui::text::px(12.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(look.fg)).into(),
                 widget::Space::new().width(Length::Fill).into(),
-                text(vol_pct).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
+                text(vol_pct).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(look.subtle_on_bubble())).into(),
             ])
             .align_y(Alignment::Center)
             .into();
@@ -1566,7 +1566,7 @@ impl ControlCenter {
                     text(sub_text)
                         .size(lume_ui::text::px(10.0))
                         .wrapping(Wrapping::None)
-                        .class(cosmic::style::Text::Color(look.fg_subtle))
+                        .class(cosmic::style::Text::Color(look.subtle_on_bubble()))
                         .into(),
                 ])
                 .spacing(0),
@@ -1710,7 +1710,7 @@ impl ControlCenter {
                 text(sub_text)
                     .size(lume_ui::text::px(10.0))
                     .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(look.fg_subtle))
+                    .class(cosmic::style::Text::Color(look.subtle_on_bubble()))
                     .into(),
             ])
             .spacing(0),
@@ -2074,7 +2074,7 @@ fn media_card<'a>(look: &Look, shared: &Shared<'a>) -> Element<'a, Msg> {
                 .wrapping(Wrapping::None)
                 .width(Length::Fill)
                 .ellipsize(one_line)
-                .class(cosmic::style::Text::Color(look.fg_subtle))
+                .class(cosmic::style::Text::Color(look.subtle_on_bubble()))
                 .into(),
         ])
         .spacing(1),
