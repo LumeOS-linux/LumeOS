@@ -391,6 +391,17 @@ fn spawn_all(commands: Vec<std::process::Command>) -> bool {
     ok
 }
 
+/// Starts one of the LumeOS apps with `args`, found as [`lume_app`] finds
+/// it and detached: nothing is left waiting on it, and no zombie. Whether
+/// it started. Blocking (it is looked for, and forked): call it off the UI
+/// thread.
+pub fn start_lume_app(name: &str, args: &[&str]) -> bool {
+    let Some(app) = lume_app(name) else { return false };
+    let mut c = std::process::Command::new(app);
+    c.args(args);
+    spawn_all(vec![c])
+}
+
 fn run_entry(d: &DesktopFile, location: Option<&Path>, files: &[PathBuf], terminal: bool) -> Result<(), Refusal> {
     let commands = entry_commands(d, location, files, terminal)?;
     if spawn_all(commands) { Ok(()) } else { Err(Refusal::NoApp) }
@@ -587,6 +598,11 @@ mod tests {
         assert_eq!(entry_commands(&missing, None, &[], true).err(), Some(Refusal::Missing));
         let here = DesktopFile { terminal: false, path: Some("/".into()), ..d };
         assert_eq!(entry_commands(&here, None, &[], false).unwrap()[0].get_current_dir(), Some(Path::new("/")));
+    }
+
+    #[test]
+    fn an_app_that_is_not_installed_is_not_started() {
+        assert!(!start_lume_app("lume-no-such-app", &["x"]));
     }
 
     fn temp(label: &str) -> PathBuf {

@@ -11,11 +11,13 @@
 //! when it is turned off and on, or plugged into another port; its
 //! connector only tells two of the same apart.
 
+use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::layout::Spot;
 use crate::widgets::{Kind, Span};
@@ -26,9 +28,66 @@ pub struct Store {
     pub monitors: BTreeMap<String, Monitor>,
     /// The next widget's id.
     pub next_id: u64,
+    /// The order the icons are kept in (the desktop menu's «Sort By»).
+    #[serde(skip_serializing_if = "Sort::is_none", deserialize_with = "any_sort")]
+    pub sort: Sort,
     /// The file was there and could not be read: it is not written over.
     #[serde(skip)]
     pub unreadable: bool,
+}
+
+/// The order the icons are kept in: where they were put (`None`), or one
+/// that a new file takes its place in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sort {
+    #[default]
+    None,
+    Name,
+    Kind,
+    Modified,
+    Size,
+}
+
+impl Sort {
+    pub fn is_none(&self) -> bool {
+        *self == Sort::None
+    }
+
+    /// Where `a` goes against `b`: folders first and by name (`None` too, as
+    /// Files lists them); by kind within that; newest first, folders among
+    /// the files; largest first, folders after the files, as macOS's.
+    pub fn order(self, a: &SortKey, b: &SortKey) -> Ordering {
+        let by_name = || cosmic_files::localize::LANGUAGE_SORTER.compare(a.label, b.label).then_with(|| a.name.cmp(b.name));
+        let dirs_first = b.dir.cmp(&a.dir);
+        match self {
+            Sort::None | Sort::Name => dirs_first.then_with(by_name),
+            Sort::Kind => dirs_first.then_with(|| a.kind.cmp(b.kind)).then_with(by_name),
+            Sort::Modified => Reverse(a.modified).cmp(&Reverse(b.modified)).then_with(by_name),
+            Sort::Size => dirs_first.reverse().then_with(|| Reverse(a.size).cmp(&Reverse(b.size))).then_with(by_name),
+        }
+    }
+}
+
+/// An order this desktop does not know (written by a newer one) is no
+/// order, rather than a file that cannot be read and loses everything.
+fn any_sort<'de, D: Deserializer<'de>>(d: D) -> Result<Sort, D::Error> {
+    let raw = serde_json::Value::deserialize(d)?;
+    Ok(Sort::deserialize(raw).unwrap_or_default())
+}
+
+/// What a file is put in order by.
+#[derive(Debug, Clone, Copy)]
+pub struct SortKey<'a> {
+    pub dir: bool,
+    /// What is shown under its icon.
+    pub label: &'a str,
+    pub name: &'a str,
+    /// Its type (`text/plain`).
+    pub kind: &'a str,
+    pub modified: Option<SystemTime>,
+    /// A folder's is 0.
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -234,6 +293,66 @@ mod tests {
         assert!(!serde_json::from_str::<Store>(old).unwrap().monitors["a"].widgets[0].hidden);
         // Shown ones are written as before.
         assert!(!raw.contains("\"hidden\":false"));
+    }
+
+    #[test]
+    fn the_order_is_kept_by_its_name_and_none_is_not_written() {
+        // From before «Sort By»: no order.
+        assert_eq!(serde_json::from_str::<Store>(r#"{"monitors":{},"next_id":3}"#).unwrap().sort, Sort::None);
+        let raw = serde_json::to_string(&Store::default()).unwrap();
+        assert!(!raw.contains("sort"), "{raw}");
+        for (sort, name) in [(Sort::Name, "name"), (Sort::Kind, "kind"), (Sort::Modified, "modified"), (Sort::Size, "size")] {
+            let s = Store { sort, ..Store::default() };
+            let raw = serde_json::to_string(&s).unwrap();
+            assert!(raw.contains(&format!("\"sort\":\"{name}\"")), "{raw}");
+            assert_eq!(serde_json::from_str::<Store>(&raw).unwrap(), s);
+        }
+        // One a newer desktop wrote, or not a name at all: no order, and the
+        // rest of the file is still read (and may be written).
+        for sort in [r#""date_added""#, "null", "7"] {
+            let raw = format!(r#"{{"monitors":{{"a":{{"icons":{{"x":[1,2]}}}}}},"sort":{sort}}}"#);
+            let s = serde_json::from_str::<Store>(&raw).unwrap();
+            assert_eq!(s.sort, Sort::None, "{sort}");
+            assert_eq!(s.monitors["a"].icons["x"], (1, 2));
+        }
+    }
+
+    #[test]
+    fn each_order_puts_the_files_as_macos_does() {
+        use std::time::Duration;
+        let at = |s: u64| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(s));
+        let key = |name: &'static str, dir: bool, kind: &'static str, modified: Option<SystemTime>, size: u64| SortKey {
+            dir,
+            label: name,
+            name,
+            kind,
+            modified,
+            size,
+        };
+        let files = [
+            key("delta", false, "image/png", at(30), 10),
+            key("alpha", false, "text/plain", at(10), 300),
+            key("pasta", true, "inode/directory", at(20), 0),
+            key("charlie", false, "text/plain", None, 200),
+            key("bravo", true, "inode/directory", at(40), 0),
+        ];
+        let sorted = |sort: Sort| {
+            let mut v = files.to_vec();
+            v.sort_by(|a, b| sort.order(a, b));
+            v.iter().map(|k| k.name).collect::<Vec<_>>()
+        };
+        // Folders first, then by name.
+        assert_eq!(sorted(Sort::None), ["bravo", "pasta", "alpha", "charlie", "delta"]);
+        assert_eq!(sorted(Sort::Name), sorted(Sort::None));
+        // Folders first, then by type, by name within one.
+        assert_eq!(sorted(Sort::Kind), ["bravo", "pasta", "delta", "alpha", "charlie"]);
+        // Newest first, folders among the files; no date last.
+        assert_eq!(sorted(Sort::Modified), ["bravo", "delta", "pasta", "alpha", "charlie"]);
+        // Largest first, folders after the files.
+        assert_eq!(sorted(Sort::Size), ["alpha", "charlie", "delta", "bravo", "pasta"]);
+        // Same name shown: the file's own name decides.
+        let (a, b) = (SortKey { name: "a.txt", ..key("x", false, "", None, 0) }, SortKey { name: "b.txt", ..key("x", false, "", None, 0) });
+        assert_eq!(Sort::Name.order(&a, &b), Ordering::Less);
     }
 
     #[test]
