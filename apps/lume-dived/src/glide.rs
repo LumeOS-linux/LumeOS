@@ -155,7 +155,7 @@ pub async fn scroll(
     };
     // Where it is from here on: it does not go along with a window that moves.
     let place = wm.windows.iter().find(|w| w.id == only.id).map(Pinned::at).ok_or(FRONT_CHANGED)?;
-    let only = &Pinned { in_front: only.in_front, ..place };
+    let only = &Pinned { in_front: only.in_front, seen: only.seen.clone(), ..place };
     // The generation of the task this scroll is part of: a stop before it started counts too.
     let halted_before = task_gen(shared).await;
     let scene = scene_for_lookup(shared, &wm).await;

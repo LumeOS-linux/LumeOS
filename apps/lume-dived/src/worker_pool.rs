@@ -484,6 +484,7 @@ mod tests {
             logical_width: 1,
             logical_height: 1,
             target: String::new(),
+            windows: None,
         };
         let step = pool
             .run_claude_inline_vision_step(&config, DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &frame, "x", 0, cancel)

@@ -43,7 +43,7 @@ use crate::actions::{
     scene_now,
 };
 use crate::aim::VisionAimer;
-use crate::capture::{CapturedFrame, ScreenCache, capture_screen, still_shareable};
+use crate::capture::{CapturedFrame, ScreenCache, picture_of_now, still_shareable};
 use crate::engine::{ExecutionTier, TurnEvent, run_subscription_turn};
 use crate::eleven_realtime::{
     LiveVoiceEvent, RealtimeToolCall, RealtimeToolResult, SessionInput, View, run_eleven_realtime_loop,
@@ -113,6 +113,9 @@ pub(crate) struct SharedState {
     pub(crate) last_capture: Option<LastCaptureBounds>,
     /// The windows as they were then: a point of that picture is for the one that was there.
     pub(crate) last_look: Option<Arc<WmState>>,
+    /// Input went out by that picture, so nobody was dragging a window as it was sent. A window that comes up
+    /// from here on was not in it because it is new, see [`Pinned::seen`].
+    pub(crate) look_confirmed: bool,
     /// The user already read why another engine answers.
     pub(crate) engine_notice_given: bool,
     /// Prompts so far, and the one that asked to only look, while it runs.
@@ -197,6 +200,7 @@ impl SharedState {
             agent_cursor_pos: (640.0, 420.0),
             last_capture: None,
             last_look: None,
+            look_confirmed: false,
             engine_notice_given: false,
             turns: 0,
             only_looks: None,
@@ -945,8 +949,8 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         ClientRequest::McpCapture { window_id, max_dim } => {
             // An agent that looks is about to act: Esc twice must already stop it (R2-B5a).
             arm_kill_switch(shared).await;
+            let comp = { shared.lock().await.comp.clone() };
             let (wm_state, config, screen_cache) = {
-                let comp = { shared.lock().await.comp.clone() };
                 let fresh = comp.snapshot().await;
                 let mut st = shared.lock().await;
                 if let Ok(snap) = fresh {
@@ -973,11 +977,12 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                 None
             };
 
-            let capture_res = match cached {
+            // One from before the windows changed shows some that are gone, and none that came.
+            let capture_res = match cached.filter(|frame| frame.shows(&wm_state)) {
                 // A frame from the cache is checked again against now (R2-B6b).
                 Some(frame) => still_shareable(&wm_state, &config, &frame).map(|()| frame),
                 None => {
-                    let res = capture_screen(&wm_state, &config, window_id.as_deref(), max_dim).await;
+                    let res = picture_of_now(&comp, &wm_state, &config, window_id.as_deref(), max_dim).await;
                     if let Ok(ref frame) = res
                         && window_id.is_none()
                     {
@@ -1008,7 +1013,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                         if window_id.is_none() || window_id == front {
                             st.looked = front;
                         }
-                        st.last_look = Some(Arc::new(wm_state));
+                        (st.last_look, st.look_confirmed) = (frame.windows.clone(), false);
                         st.last_capture = Some(LastCaptureBounds {
                             image_w: f64::from(frame.width),
                             image_h: f64::from(frame.height),
@@ -1654,6 +1659,9 @@ pub(crate) const FRONT_CHANGED: &str = "refused: the window in front changed aft
 /// For the model, not for the user: a look is all it takes to go on.
 pub(crate) const LOOK_AGAIN: &str = "the window in front is not the one you last saw, so nothing was sent: \
      look at the screen again, and then decide";
+/// The same, for a point of a picture.
+pub(crate) const PICTURE_OLD: &str = "the windows are not the ones of the picture, so nothing was sent: \
+     take another picture, and then decide";
 /// Why a point on a window counts no more.
 const RESIZED: &str = "the window changed its size since it was looked at, so nothing was sent: look again";
 pub(crate) const FRONT_UNREAD: &str = "refused: the window in front could not be read, so nothing was sent";
@@ -1874,7 +1882,7 @@ async fn start_prompt_turn(
 
         // Speculatively start a fresh screen capture RIGHT NOW in parallel if cache is stale!
         st.screen_cache
-            .trigger_speculative(st.wm_state.clone(), st.config.clone());
+            .trigger_speculative(st.comp.clone(), st.wm_state.clone(), st.config.clone());
 
         st.broadcast_status();
         let _ = st.events_tx.send(DaemonEvent::StepLog {
@@ -2003,9 +2011,9 @@ async fn run_claude_skydive_loop(
                 }
                 st.wm_state.clone()
             };
-            let fr = match cached {
+            let fr = match cached.filter(|f| f.shows(&wm_now)) {
                 Some(f) => still_shareable(&wm_now, &config, &f).map(|()| f),
-                None => capture_screen(&wm_now, &config, None, Some(AIM_CAPTURE_DIM)).await,
+                None => picture_of_now(&comp, &wm_now, &config, None, Some(AIM_CAPTURE_DIM)).await,
             };
             (wm_now, fr)
         };
@@ -2017,7 +2025,7 @@ async fn run_claude_skydive_loop(
         let frame = match frame_res {
             Ok(f) => {
                 let mut st = shared.lock().await;
-                st.last_look = Some(Arc::new(wm_state.clone()));
+                (st.last_look, st.look_confirmed) = (f.windows.clone(), false);
                 st.last_capture = Some(LastCaptureBounds {
                     image_w: f64::from(f.width),
                     image_h: f64::from(f.height),
@@ -2513,15 +2521,25 @@ pub(crate) struct Pinned {
     pub(crate) in_front: bool,
     /// Only a menu of the window that goes over its edge, never the window itself.
     pub(crate) menu: bool,
+    /// The windows of the picture a point comes from. lume-comp 25 and 26 do not list a window that is being
+    /// dragged, so a picture of a drag shows one that is not here, and its point seems to be on the one behind.
+    pub(crate) seen: Option<Arc<WmState>>,
 }
 
 impl Pinned {
+    /// Whether there is a window that the picture did not know of: the one that was dragged as it was taken, back
+    /// with the same id or another, wherever it was let go.
+    pub(crate) fn came_up_since(&self, wm: &WmState) -> bool {
+        let Some(seen) = &self.seen else { return false };
+        wm.windows.iter().any(|w| !seen.windows.iter().any(|then| then.id == w.id))
+    }
+
     pub(crate) fn at(w: &lume_wm::WmWindow) -> Self {
-        Self { id: w.id.clone(), place: Some([w.x, w.y, w.width, w.height]), in_front: true, menu: false }
+        Self { id: w.id.clone(), place: Some([w.x, w.y, w.width, w.height]), in_front: true, menu: false, seen: None }
     }
 
     pub(crate) fn anywhere(id: &str) -> Self {
-        Self { id: id.into(), place: None, in_front: true, menu: false }
+        Self { id: id.into(), place: None, in_front: true, menu: false, seen: None }
     }
 
     pub(crate) fn menu_of(w: &lume_wm::WmWindow) -> Self {
@@ -2632,6 +2650,12 @@ pub(crate) async fn dispatch(
     };
     let result = lease.send(ops, only).await;
     settle_lease(shared, lease, &result).await;
+    if result.is_ok() && let Some(seen) = &only.seen {
+        let mut st = shared.lock().await;
+        if st.last_look.as_ref().is_some_and(|look| Arc::ptr_eq(look, seen)) {
+            st.look_confirmed = true;
+        }
+    }
     result.map(|()| "lume-comp").map_err(|err| {
         let Some(refused) = InputRefused::of(&err) else {
             let said = err.to_string();
@@ -2673,8 +2697,8 @@ pub(crate) fn covers(w: &lume_wm::WmWindow, (x, y): (f64, f64)) -> bool {
     x >= left && y >= top && x < left + f64::from(w.width) && y < top + f64::from(w.height)
 }
 
-/// What the user reads when every look found another window in front.
-const ALWAYS_ANOTHER: &str = "Parei: a janela da frente mudou toda vez que eu ia agir.";
+/// What the user reads when every look found other windows.
+const ALWAYS_ANOTHER: &str = "Parei: as janelas mudaram toda vez que eu ia agir.";
 
 /// Nobody knows where the input would go.
 pub(crate) const NO_FRONT: &str = "refused: no focused window to send this input to";
@@ -4108,7 +4132,15 @@ pub(crate) mod tests {
     /// Asks the fast tier for something while another window comes in front at each of the first `changes` answers
     /// of the model. Gives back how the turn ended, how often the model was asked and what was sent.
     async fn interrupted(name: &str, plans: &[&str], changes: usize) -> (bool, String, usize, usize) {
-        let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(alone("1", "firefox", PLACE))]);
+        let shows = (0..changes).map(|change| alone(&(change + 2).to_string(), "firefox", PLACE)).collect();
+        let (ok, summary, asked, to) = interrupted_by(name, plans, vec![Some(alone("1", "firefox", PLACE))], shows).await;
+        (ok, summary, asked, to.len())
+    }
+
+    /// The same, with what is on the screen from each answer on. The last one of what it gives back is where the
+    /// input went.
+    async fn interrupted_by(name: &str, plans: &[&str], first: Vec<Option<WmState>>, shows: Vec<WmState>) -> (bool, String, usize, Vec<Value>) {
+        let (sock, seen) = fake_comp_showing(name, "ok", first);
         let shared = acting(&sock);
         let answers: String = plans
             .iter()
@@ -4143,11 +4175,11 @@ pub(crate) mod tests {
         let moves = tokio::spawn({
             let (sock, asked) = (sock.clone(), asked.clone());
             async move {
-                for change in 1..=changes {
-                    while asked() < change {
+                for (at, show) in shows.into_iter().enumerate() {
+                    while asked() <= at {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
-                    after_inputs(&sock, 0, alone(&(change + 1).to_string(), "firefox", PLACE));
+                    after_inputs(&sock, 0, show);
                 }
             }
         });
@@ -4176,7 +4208,7 @@ pub(crate) mod tests {
             }
         }
         let (ok, summary) = ended.expect("the turn ends");
-        (ok, summary, asked(), inputs(&seen))
+        (ok, summary, asked(), targets(&seen))
     }
 
     const PRESSES: &str = r#"{"say":"Pronto, fechei.","ops":[{"type":"key","key":"Return"}],"continue_loop":false}"#;
@@ -4209,6 +4241,223 @@ pub(crate) mod tests {
         let reply = dispatch_request(ClientRequest::McpSteps { steps, reason: None, coord_space: None }, &acting(&sock)).await;
         assert!(!reply.ok && reply.error.as_deref().is_some_and(|err| err.contains("blocklist")), "{reply:?}");
         assert_eq!(inputs(&seen), 0);
+    }
+
+    /// A window that floats over `behind`. While its title bar is dragged lume-comp 25 does not list it, and nothing
+    /// has the focus; where it is let go it has another id.
+    fn dragged(behind: &str) -> [WmState; 3] {
+        let back = window(behind, "firefox", PLACE, false);
+        let with = |id: &str, rect| WmState {
+            windows: vec![WmWindow { floating: true, ..window(id, "gimp", rect, true) }, back.clone()],
+            focused_window: Some(id.into()),
+            ..WmState::default()
+        };
+        let out = WmState { windows: vec![back.clone()], ..WmState::default() };
+        [with("held", (100, 100, 200, 200)), out, with("dropped", (500, 300, 200, 200))]
+    }
+
+    fn at_200(space: &str) -> ClientRequest {
+        let click = json!({ "type": "click", "x": 200, "y": 200 });
+        ClientRequest::McpSteps { steps: vec![click], reason: None, coord_space: Some(space.into()) }
+    }
+
+    fn a_picture() {
+        crate::capture::PICTURE.set(Some(CapturedFrame {
+            mime_type: "image/jpeg".into(),
+            base64: "x".into(),
+            width: 800,
+            height: 600,
+            logical_width: 800,
+            logical_height: 600,
+            ..CapturedFrame::default()
+        }));
+    }
+
+    fn a_look() -> ClientRequest {
+        ClientRequest::McpCapture { window_id: None, max_dim: None }
+    }
+
+    #[tokio::test]
+    async fn a_window_dragged_away_in_the_middle_gets_nothing_more() {
+        let [held, out, _] = dragged("behind");
+        // between the aim and the input
+        let (sock, seen) = fake_comp_showing("drag-aimed", "ok", vec![Some(out.clone())]);
+        let click = [DiveInputOp::PointerClick { x: Some(200.0), y: Some(200.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
+        for ops in [&click[..], &key()[..]] {
+            let said = dispatch_to(&acting(&sock), ops, &Pinned::at(&held.windows[0])).await;
+            assert_eq!((said.is_err(), inputs(&seen)), (true, 0), "{said:?}");
+        }
+        // between two steps of one batch
+        let (sock, seen) = fake_comp_showing("drag-steps", "ok", vec![Some(held)]);
+        after_inputs(&sock, 1, out);
+        let steps = vec![
+            json!({ "type": "click", "x": 200, "y": 200 }),
+            json!({ "type": "type_text", "text": "oi", "submit": true }),
+        ];
+        let request = ClientRequest::McpSteps { steps, reason: None, coord_space: Some("global".into()) };
+        let reply = dispatch_request(request, &acting(&sock)).await;
+        assert!(!reply.ok && targets(&seen) == ["held"], "{reply:?} {:?}", targets(&seen));
+    }
+
+    #[tokio::test]
+    async fn a_window_that_came_back_with_another_id_gets_the_key_after_a_look() {
+        let [held, out, dropped] = dragged("behind");
+        let (sock, seen) = fake_comp_showing("drag-back", "ok", vec![Some(out.clone())]);
+        let shared = acting(&sock);
+        shared.lock().await.looked = Some("held".into());
+        let press = || {
+            let steps = vec![json!({ "type": "key", "key": "Return" })];
+            dispatch_request(ClientRequest::McpSteps { steps, reason: None, coord_space: None }, &shared)
+        };
+        assert!(!press().await.ok);
+        after_inputs(&sock, 0, dropped.clone());
+        assert_eq!((press().await.error.as_deref(), inputs(&seen)), (Some(LOOK_AGAIN), 0));
+        assert!(press().await.ok);
+        assert_eq!(targets(&seen), ["dropped"]);
+        // the fast tier looks again by itself
+        let ended = interrupted_by("drag-fast", &[PRESSES], vec![Some(alone("1", "firefox", PLACE))], vec![held, out, dropped]).await;
+        assert_eq!((ended.0, ended.3), (true, vec![json!("dropped")]), "{}, asked {}", ended.1, ended.2);
+    }
+
+    #[tokio::test]
+    async fn a_point_of_a_picture_from_before_the_drag_is_not_for_the_window_behind() {
+        let [held, out, dropped] = dragged("behind");
+        for (name, now) in [("out", out), ("dropped", dropped)] {
+            let (sock, seen) = fake_comp_showing(&format!("drag-before-{name}"), "ok", vec![Some(held.clone())]);
+            let shared = acting(&sock);
+            shared.lock().await.wm_state = held.clone();
+            a_picture();
+            assert!(dispatch_request(a_look(), &shared).await.ok);
+            after_inputs(&sock, 0, now);
+            let reply = dispatch_request(at_200("capture"), &shared).await;
+            assert_eq!((reply.ok, inputs(&seen)), (false, 0), "{name}: {reply:?}");
+        }
+    }
+
+    /// Looks at the screen while it shows `then`, and clicks on a point of that picture once it shows `now`.
+    async fn look_then_click(name: &str, then: WmState, now: WmState) -> (DaemonReply, Vec<Value>) {
+        let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(then)]);
+        let shared = acting(&sock);
+        a_picture();
+        assert!(dispatch_request(a_look(), &shared).await.ok);
+        after_inputs(&sock, 0, now);
+        let reply = dispatch_request(at_200("capture"), &shared).await;
+        (reply, targets(&seen))
+    }
+
+    #[tokio::test]
+    async fn a_point_of_a_picture_from_the_middle_of_the_drag_is_not_for_the_window_behind() {
+        // The picture shows the dragged window at the point, and the list of windows only the one behind it.
+        let [held, out, dropped] = dragged("behind");
+        let mut same_id = dropped.clone();
+        same_id.windows[0].id = "held".into();
+        same_id.focused_window = Some("held".into());
+        let mut minimized = dropped.clone();
+        (minimized.windows[0].minimized, minimized.windows[0].focused, minimized.focused_window) = (true, false, None);
+        let mut elsewhere = minimized.clone();
+        (elsewhere.windows[0].minimized, elsewhere.windows[0].workspace_id) = (false, 2);
+        let worlds = [("new-id", dropped), ("same-id", same_id.clone()), ("minimized", minimized), ("elsewhere", elsewhere)];
+        for (name, now) in worlds {
+            let (reply, to) = look_then_click(&format!("drag-middle-{name}"), out.clone(), now).await;
+            assert_eq!((reply.error.as_deref(), to), (Some(PICTURE_OLD), vec![]), "{name}");
+        }
+        // one that lume-comp lists all along is known by its place, and the point goes along with it
+        let (reply, to) = look_then_click("drag-middle-listed", held, same_id).await;
+        assert!(reply.ok && to == ["held"], "{reply:?} {to:?}");
+        // while the button is down lume-comp turns the click down (`pointer_grabbed`)
+        let [_, out, _] = dragged("grabbed");
+        let (reply, to) = look_then_click("drag-middle-still", out.clone(), out).await;
+        assert!(!reply.ok && to == ["grabbed"], "{reply:?} {to:?}");
+    }
+
+    #[tokio::test]
+    async fn what_does_not_touch_the_point_does_not_hold_the_click() {
+        let mut then = alone("1", "firefox", PLACE);
+        then.windows.push(window("2", "gimp", (800, 0, 400, 600), false));
+        let (mut moved, mut closed, mut renamed) = (then.clone(), then.clone(), then.clone());
+        moved.windows[1].x = 900;
+        closed.windows.pop();
+        renamed.windows[0].title = "0:07".into();
+        for (name, now) in [("moved", moved), ("closed", closed), ("renamed", renamed)] {
+            let (reply, to) = look_then_click(&format!("beside-{name}"), then.clone(), now).await;
+            assert!(reply.ok && to == ["1"], "{name}: {reply:?} {to:?}");
+        }
+        // another one of the picture comes over the point
+        let [held, ..] = dragged("behind");
+        let mut raised = held.clone();
+        (raised.windows[0].focused, raised.windows[0].floating) = (false, false);
+        (raised.windows[1].focused, raised.focused_window) = (true, Some("behind".into()));
+        let (reply, to) = look_then_click("beside-raised", held, raised).await;
+        assert!(!reply.ok && to.is_empty(), "{reply:?} {to:?}");
+    }
+
+    #[tokio::test]
+    async fn a_window_that_our_own_click_opened_does_not_hold_the_next_one() {
+        let then = alone("1", "firefox", PLACE);
+        let mut opened = then.clone();
+        opened.windows.push(window("2", "gimp", (800, 0, 400, 600), false));
+        let (sock, seen) = fake_comp_showing("own-click", "ok", vec![Some(then)]);
+        let shared = acting(&sock);
+        a_picture();
+        assert!(dispatch_request(a_look(), &shared).await.ok);
+        after_inputs(&sock, 1, opened.clone());
+        let click = |x: u32| json!({ "type": "click", "x": x, "y": 200 });
+        let request = ClientRequest::McpSteps { steps: vec![click(200), click(300)], reason: None, coord_space: Some("capture".into()) };
+        let reply = dispatch_request(request, &shared).await;
+        assert!(reply.ok && targets(&seen) == ["1", "1"], "{reply:?} {:?}", targets(&seen));
+        // the next picture starts from nothing again
+        after_inputs(&sock, 0, alone("1", "firefox", PLACE));
+        assert!(dispatch_request(a_look(), &shared).await.ok);
+        after_inputs(&sock, 0, opened);
+        assert_eq!(dispatch_request(at_200("capture"), &shared).await.error.as_deref(), Some(PICTURE_OLD));
+    }
+
+    #[tokio::test]
+    async fn a_kept_picture_is_not_used_once_the_windows_changed() {
+        let [held, closed, _] = dragged("behind");
+        let mut minimized = held.clone();
+        (minimized.windows[0].minimized, minimized.windows[0].focused, minimized.focused_window) = (true, false, None);
+        for (name, now) in [("same", held.clone()), ("closed", closed), ("minimized", minimized)] {
+            let (sock, _) = fake_comp_showing(&format!("kept-{name}"), "ok", vec![Some(held.clone())]);
+            let shared = acting(&sock);
+            a_picture();
+            let shot = |reply: DaemonReply| reply.payload.unwrap()["base64"].clone();
+            assert_eq!(shot(dispatch_request(a_look(), &shared).await), "x");
+            after_inputs(&sock, 0, now);
+            crate::capture::PICTURE.with_borrow_mut(|given| given.as_mut().unwrap().base64 = "newer".into());
+            let expected = if name == "same" { "x" } else { "newer" };
+            assert_eq!(shot(dispatch_request(a_look(), &shared).await), expected, "{name}");
+        }
+        // the one that is taken while the user still talks, from windows that are not there any more
+        let (sock, _) = fake_comp_showing("kept-ahead", "ok", vec![Some(held.clone())]);
+        let (cache, comp) = (ScreenCache::new(), LumeCompBackend::with_socket(&sock));
+        a_picture();
+        cache.trigger_speculative(comp, WmState::default(), DiveConfig::default());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let kept = cache.get_fresh(Duration::from_secs(5)).await.expect("taken");
+        assert!(kept.shows(&held) && !kept.shows(&WmState::default()));
+    }
+
+    /// A window that is somewhere else at each answer.
+    fn restless() -> Vec<Option<WmState>> {
+        (0..400).map(|at| Some(alone("1", "firefox", (at % 2, 0, 800, 600)))).collect()
+    }
+
+    #[tokio::test]
+    async fn no_click_goes_by_a_picture_of_windows_that_do_not_stand_still() {
+        let (sock, seen) = fake_comp_showing("restless", "ok", restless());
+        let shared = acting(&sock);
+        a_picture();
+        assert!(dispatch_request(a_look(), &shared).await.ok, "to look at, it is as good as any");
+        let reply = dispatch_request(at_200("capture"), &shared).await;
+        assert_eq!((reply.error.as_deref(), inputs(&seen)), (Some(PICTURE_OLD), 0));
+        // the fast tier ends after its five looks, and says why
+        let clicks = r#"{"say":"Pronto.","ops":[{"type":"click","x":200,"y":200}],"continue_loop":false}"#;
+        let ended = interrupted_by("restless-fast", &[clicks], restless(), vec![]).await;
+        assert_eq!(ended, (false, ALWAYS_ANOTHER.into(), 5, vec![]));
+        // and clicks once they do
+        let ended = interrupted_by("restless-ends", &[clicks], restless(), vec![alone("1", "firefox", PLACE)]).await;
+        assert_eq!((ended.0, ended.3), (true, vec![json!("1")]), "{}, asked {}", ended.1, ended.2);
     }
 
     #[tokio::test]
@@ -4282,9 +4531,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_menu_is_of_the_window_in_the_picture_and_not_of_a_newer_one() {
-        let mut now = beside_a_menu();
+        let mut then = beside_a_menu();
+        then.windows.push(window("3", "firefox", (0, 0, 100, 100), false));
+        let mut now = then.clone();
         now.windows[0].focused = false;
-        now.windows.push(window("3", "firefox", (0, 0, 100, 100), true));
+        now.windows[2].focused = true;
         now.focused_window = Some("3".into());
         let (sock, seen) = fake_comp_showing("menu-newer", "ok", vec![Some(now)]);
         let shared = acting(&sock);
@@ -4299,7 +4550,7 @@ pub(crate) mod tests {
                 logical_h: 600.0,
                 captured_at: Instant::now(),
             });
-            st.last_look = Some(Arc::new(beside_a_menu()));
+            st.last_look = Some(Arc::new(then));
         }
         let click = json!({ "type": "click", "x": 450, "y": 100 });
         let request = ClientRequest::McpSteps { steps: vec![click], reason: None, coord_space: Some("capture".into()) };
@@ -4712,6 +4963,7 @@ pub(crate) mod tests {
         };
         // the picture of the screen, which nobody can take here
         let screen = crate::capture::CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..Default::default() };
+        let screen = crate::capture::CapturedFrame { windows: Some(Arc::new(shared.lock().await.wm_state.clone())), ..screen };
         shared.lock().await.screen_cache.clone().store(screen).await;
         assert!(start_prompt_turn(&shared, "o que tem nessa tela?".into(), None, None).await.ok);
         let (ok, summary) = finished(&mut events).await;

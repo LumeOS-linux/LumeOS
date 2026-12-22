@@ -25,8 +25,8 @@ use tokio::sync::Mutex;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::brake::{Action, Brake, Touch};
-use crate::capture::{CapturedFrame, capture_screen};
-use crate::daemon::{DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, Pinned, SharedState, Went, as_task, dispatch, remap_point, task_gen, update_wm_state};
+use crate::capture::{CapturedFrame, picture_of_now};
+use crate::daemon::{DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, SharedState, Went, as_task, dispatch, remap_point, task_gen, update_wm_state};
 use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
 use crate::scene::{Element, Scene, scene_event};
@@ -330,9 +330,9 @@ pub struct Report {
 }
 
 impl Report {
-    /// Nothing was done, because another window came in front since the model looked.
+    /// Nothing was done, because the windows are not the ones the model saw.
     pub(crate) fn held_back(&self) -> bool {
-        self.done.is_empty() && self.error.as_deref().is_some_and(|err| [FRONT_CHANGED, LOOK_AGAIN].contains(&err))
+        self.done.is_empty() && self.error.as_deref().is_some_and(|err| [FRONT_CHANGED, LOOK_AGAIN, PICTURE_OLD].contains(&err))
     }
 
     pub fn ok(&self) -> bool {
@@ -399,7 +399,8 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
         return Err("a private window is on screen, so Dive does not look".into());
     }
     let started = Instant::now();
-    let capture = capture_screen(&wm, &config, Some(&win.id), Some(AIM_CAPTURE_DIM));
+    let comp = { shared.lock().await.comp.clone() };
+    let capture = picture_of_now(&comp, &wm, &config, Some(&win.id), Some(AIM_CAPTURE_DIM));
     let (scene, capture) = tokio::join!(read_scene(shared, &wm), tokio::time::timeout(PICTURE_TIMEOUT, capture));
     let frame = match capture {
         Ok(Ok(frame)) => frame,
@@ -412,6 +413,10 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
             return Err("no picture: timed out".into());
         }
     };
+    // What is found in it gets clicked on later.
+    if frame.windows.is_none() {
+        return Err("no picture: the windows were moving".into());
+    }
     let frame = keep_public(shared, &scene, Some(frame), "look").await.ok_or("a private tab is open, so Dive does not look")?;
     Ok((frame, win.id.clone()))
 }
@@ -581,16 +586,19 @@ async fn aim_visually(
     description: &str,
     wm: &WmState,
 ) -> Result<Aimed, String> {
-    let (config, aimer) = {
+    let (config, aimer, comp) = {
         let st = shared.lock().await;
-        (st.config.clone(), st.aimer.clone())
+        (st.config.clone(), st.aimer.clone(), st.comp.clone())
     };
     let started = Instant::now();
     let window_id = focused_window(wm).map(|w| w.id.clone());
     if private_tab(scene, &config) {
         return Err("a private tab is open, so Dive does not look".into());
     }
-    let frame = capture_screen(wm, &config, window_id.as_deref(), Some(AIM_CAPTURE_DIM)).await?;
+    let frame = picture_of_now(&comp, wm, &config, window_id.as_deref(), Some(AIM_CAPTURE_DIM)).await?;
+    // The point is on the window as the picture shows it.
+    let shown = frame.windows.clone().ok_or(PICTURE_OLD)?;
+    let wm = &*shown;
     let capture_ms = started.elapsed().as_millis() as u64;
     let aim = aimer.locate(&config, &frame, description).await;
     trace::emit(
@@ -751,7 +759,7 @@ async fn resolve_inner(
     if let Some((mut x, mut y)) = target.point {
         let (capture, looked) = {
             let st = shared.lock().await;
-            (st.last_capture, st.last_look.clone())
+            (st.last_capture, st.last_look.clone().map(|look| (look, st.look_confirmed)))
         };
         let given = (x, y);
         match (space, capture) {
@@ -763,15 +771,19 @@ async fn resolve_inner(
         // A point of a picture is for the window that was there, wherever that one is now.
         let of_picture = matches!(space, Some("capture" | "norm1000")) || (x, y) != given;
         let config = { shared.lock().await.config.clone() };
-        let then = looked.filter(|_| of_picture);
-        let screen = then.as_deref().unwrap_or(wm);
+        // Nobody knows on which window a point is when the picture is from between two states.
+        let then = if of_picture { Some(looked.ok_or(PICTURE_OLD)?) } else { None };
+        let screen = then.as_ref().map_or(wm, |(look, _)| look);
         let mut window = Pinned::for_ops(screen, &config, &on)?;
-        if then.is_some() {
+        let mut seen = None;
+        if let Some((look, confirmed)) = &then {
             // A click of ours may have brought another one in front since, so it need not be there.
             window.in_front = false;
+            seen = Some(Arc::clone(look)).filter(|_| !confirmed);
+            window.seen = seen.clone();
         }
         // A menu that was seen is of the window that was in front there.
-        let menu_of = focused_window(screen).filter(|w| w.id != window.id).map(Pinned::menu_of);
+        let menu_of = focused_window(screen).filter(|w| w.id != window.id).map(|w| Pinned { seen, ..Pinned::menu_of(w) });
         return Ok(Aimed {
             point: (x, y),
             element: None,

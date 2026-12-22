@@ -21,7 +21,7 @@ use lume_wm::{DiveInputOp, WmAction};
 use tokio::sync::Mutex;
 
 use crate::daemon::{
-    DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, NO_FRONT, OLD_SESSION, Pinned, STOPPED, SharedState, covers, first_point, hands_off, in_front, input_target,
+    DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, first_point, hands_off, in_front, input_target,
     is_allowed_window_action, left_alone, may_be_shown, shifted, shows_a_terminal, task_gen, update_wm_state,
 };
 use crate::glide::Halt;
@@ -175,6 +175,9 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Vec<DiveInputOp>, 
     let nothing = Ok(Vec::new());
     match action {
         Action::Input { ops, only } => {
+            if first_point(ops).is_some() && only.came_up_since(&st.wm_state) {
+                return Err(PICTURE_OLD.into());
+            }
             // Before the reasons of the window that is there now, which may name its app.
             let ops = shifted(ops, only.moved(&st.wm_state)?);
             let target = input_target(&st.wm_state, &st.config, &ops)?;

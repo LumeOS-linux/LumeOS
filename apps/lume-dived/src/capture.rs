@@ -17,10 +17,14 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use lume_dive_core::config::DiveConfig;
 use lume_dive_core::safety::is_window_blocked;
+use lume_wm::lume_comp::LumeCompBackend;
 use lume_wm::{WmState, WmWindow};
 use serde::Serialize;
+use serde_json::json;
 use tokio::process::Command;
 use tokio::sync::Mutex;
+
+use crate::trace;
 
 /// Resolution of the capture shared by the voice model and the fast vision worker.
 pub const SHARED_CAPTURE_DIM: u32 = 1536;
@@ -36,6 +40,64 @@ pub struct CapturedFrame {
     pub logical_width: i32,
     pub logical_height: i32,
     pub target: String,
+    /// The windows that were there as it was taken. `None` when that is not known: such a picture is good to look
+    /// at, and no point of it is good to click on.
+    #[serde(skip)]
+    pub windows: Option<Arc<WmState>>,
+}
+
+impl CapturedFrame {
+    /// Whether every window is still where the picture shows it.
+    pub fn shows(&self, wm: &WmState) -> bool {
+        self.windows.as_ref().is_some_and(|then| same_windows(then, wm))
+    }
+}
+
+/// Whether the same windows are at the same places in the same order. A title says nothing of that.
+fn same_windows(a: &WmState, b: &WmState) -> bool {
+    fn places(wm: &WmState) -> impl Iterator<Item = impl PartialEq> {
+        wm.windows.iter().map(|w| {
+            let place = [w.x, w.y, w.width, w.height];
+            (&w.id, w.workspace_id, &w.output, place, w.focused, w.floating, w.fullscreen, w.minimized)
+        })
+    }
+    let shown = |wm: &WmState| -> Vec<i32> { wm.workspaces.iter().filter(|ws| ws.active).map(|ws| ws.id).collect() };
+    a.focused_window == b.focused_window && shown(a) == shown(b) && places(a).eq(places(b))
+}
+
+/// How often a picture is taken while the windows move, before it is one that no click can go by.
+const TRIES: usize = 2;
+
+/// [`capture_screen`], with the windows that were there as it was taken: they are read again after it, and a picture
+/// from between two states is taken once more. `wm` is what was read before it.
+pub async fn picture_of_now(
+    comp: &LumeCompBackend,
+    wm: &WmState,
+    config: &DiveConfig,
+    window_id: Option<&str>,
+    max_dim_override: Option<u32>,
+) -> Result<CapturedFrame, String> {
+    let mut before = Arc::new(wm.clone());
+    let mut tries = 1;
+    loop {
+        let mut frame = capture_screen(&before, config, window_id, max_dim_override).await?;
+        let asked = Instant::now();
+        let after = comp.snapshot().await.ok();
+        let us = asked.elapsed().as_micros() as u64;
+        let same = after.as_ref().is_some_and(|after| same_windows(&before, after));
+        let count = after.as_ref().map(|after| after.windows.len());
+        trace::emit("picture.windows", json!({ "us": us, "windows": count, "same": same, "try": tries }));
+        if same {
+            frame.windows = Some(before);
+            return Ok(frame);
+        }
+        let there = |after: &WmState| window_id.is_none_or(|id| after.windows.iter().any(|w| w.id == id));
+        match after.filter(there) {
+            Some(after) if tries < TRIES => before = Arc::new(after),
+            _ => return Ok(frame),
+        }
+        tries += 1;
+    }
 }
 
 #[derive(Clone)]
@@ -72,7 +134,7 @@ impl ScreenCache {
     }
 
     /// Fires a non-blocking speculative background capture (deduplicated) while the user speaks.
-    pub fn trigger_speculative(&self, wm_state: WmState, config: DiveConfig) {
+    pub fn trigger_speculative(&self, comp: LumeCompBackend, wm_state: WmState, config: DiveConfig) {
         let cache = self.clone();
         tokio::spawn(async move {
             // Skip if we already have a sub-700ms frame or another capture is already running.
@@ -82,7 +144,7 @@ impl ScreenCache {
             if cache.in_flight.swap(true, Ordering::AcqRel) {
                 return;
             }
-            if let Ok(frame) = capture_screen(&wm_state, &config, None, Some(SHARED_CAPTURE_DIM)).await {
+            if let Ok(frame) = picture_of_now(&comp, &wm_state, &config, None, Some(SHARED_CAPTURE_DIM)).await {
                 cache.store(frame).await;
             }
             cache.in_flight.store(false, Ordering::Release);
@@ -259,6 +321,7 @@ pub async fn capture_screen(
             logical_width,
             logical_height,
             target: target_desc,
+            windows: None,
         });
     }
 
@@ -310,6 +373,7 @@ pub async fn capture_screen(
         logical_width,
         logical_height,
         target: target_desc,
+        windows: None,
     })
 }
 
@@ -397,7 +461,7 @@ mod tests {
         assert_eq!(capture_screen(&wm, &config, None, None).await.unwrap_err(), "no pictures in tests");
         // What a prompt starts ahead of time goes through the same door.
         let cache = ScreenCache::new();
-        cache.trigger_speculative(wm, config);
+        cache.trigger_speculative(crate::session::comp(), wm, config);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(cache.get_fresh(Duration::from_secs(5)).await.is_none());
     }

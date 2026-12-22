@@ -89,7 +89,7 @@ impl Marks {
 
     /// The window they are on, where it was then.
     pub(crate) fn window(&self) -> Pinned {
-        Pinned { id: self.window_id.clone(), place: Some(self.rect), in_front: true, menu: false }
+        Pinned { id: self.window_id.clone(), place: Some(self.rect), in_front: true, menu: false, seen: None }
     }
 
     /// Where to click for mark `id`, or for cell `cell` (row, column from 1) of grid `id`.
@@ -285,6 +285,7 @@ mod tests {
             logical_width: 1600,
             logical_height: 1200,
             target: "window".into(),
+            windows: None,
         }
     }
 
