@@ -655,6 +655,48 @@ impl SharedState {
         !self.turn_open || self.mode() != DiveMode::Act || !self.front.known && self.front.ours.is_empty() || self.front.has(id)
     }
 
+    /// What the words of the request say of the windows, for the model that is about to work on it.
+    fn says(&mut self, prompt: &str) {
+        let said = crate::windows_said::Said::of(prompt).windows(&self.wm_state, self.front.last.as_deref());
+        self.front.began_in = self.front.last.clone();
+        (self.front.meant, self.front.keeps) = (said.only, said.keeps);
+    }
+
+    /// The window that the user said, if there is a single one and it is still open.
+    pub(crate) fn meant(&self) -> Option<String> {
+        self.front.meant.clone().filter(|meant| self.wm_state.windows.iter().any(|w| w.id == *meant))
+    }
+
+    /// Whether the user said another window than `id`. One that opened since the request began, and a dialog, may be of
+    /// the one that they said. A program outside knows of no request.
+    fn strays(&self, id: &str) -> bool {
+        let front = &self.front;
+        self.turn_open
+            && self.mode() == DiveMode::Act
+            && OUTSIDE.try_with(|_| ()).is_err()
+            && front.began.contains_key(id)
+            && (front.began_in.as_deref() == Some(id) || !front.ours.contains(id))
+            && self.meant().is_some_and(|meant| meant != id)
+    }
+
+    /// Refuses an act in the window `id` when the user said another one. Once in a request the model is led to that one, see
+    /// [`leads_to_what_was_said`]. When it acts beside it again the request ends, for nobody knows which is right.
+    pub(crate) fn keeps_to_what_was_said(&mut self, id: &str) -> Result<(), &'static str> {
+        if !self.strays(id) {
+            return Ok(());
+        }
+        if !self.front.led {
+            return Err(SAID_ANOTHER);
+        }
+        self.leave(Left::Elsewhere);
+        Err(STOPPED)
+    }
+
+    /// Whether the user said to leave the window `id` open.
+    pub(crate) fn stays_open(&self, id: &str) -> bool {
+        self.turn_open && OUTSIDE.try_with(|_| ()).is_err() && self.front.keeps.contains(id)
+    }
+
     /// The Dive closed the window `id`, or put it away.
     pub(crate) fn puts_away(&mut self, id: &str) {
         self.front.put_away |= self.front.has(id);
@@ -1384,6 +1426,12 @@ struct Front {
     went: HashSet<String>,
     refused: HashSet<String>,
     refuses: Option<String>,
+    /// The one window that the user said, whether the Dive was led there once, and the one that was in front.
+    meant: Option<String>,
+    led: bool,
+    began_in: Option<String>,
+    /// Those that the user said to leave open.
+    keeps: HashSet<String>,
     /// The Dive closed a window of the request, or put it away.
     put_away: bool,
     /// What came to the front because the one over it closed.
@@ -1569,6 +1617,7 @@ impl Front {
     fn instead_of(&mut self, id: &str) {
         self.ours.remove(id);
         self.went.remove(id);
+        self.meant.take_if(|meant| meant == id);
     }
 
     /// What the Dive opened shows in `w`, if it is of that program: only a splash may still come before its window.
@@ -1774,6 +1823,9 @@ const SWITCHED: &str = "Parei: você trocou de janela.";
 const FRONT_MOVED: &str = "Parei: a janela da frente mudou.";
 const CLOSED: &str = "Parei: a janela fechou, e na frente ficou outra.";
 const PUT_AWAY: &str = "Parei: a janela do pedido saiu da frente, e ficou outra.";
+/// For the model, which was led to the window that the user said.
+pub(crate) const SAID_ANOTHER: &str = "the user said another window, which is in front now, so nothing was sent: look at it, and do there what was asked for";
+pub(crate) const STAYS_OPEN: &str = "refused: the user said to leave that window open";
 /// For the model.
 pub(crate) const GO_FIRST: &str = "that window is not one this request works in, so nothing was sent: if the user asked for something in it, bring it up first with \
      focus_window in `window`, and then act; if not, finish and say what was done";
@@ -2677,6 +2729,31 @@ async fn execute_window_action(shared: &Arc<Mutex<SharedState>>, action: lume_wm
     act_on_window(shared, action).await
 }
 
+/// Brings the window that the user said to the front, once a step for another one ended with [`SAID_ANOTHER`]. Not
+/// before: while a step runs it has the controls, and may ask the same more than once. `error` is what the model reads,
+/// and what it reads when that window does not come: then it acts where it finds right.
+pub(crate) async fn leads_to_what_was_said(shared: &Arc<Mutex<SharedState>>, error: &mut Option<String>) -> bool {
+    if error.as_deref() != Some(SAID_ANOTHER) {
+        return false;
+    }
+    let meant = shared.lock().await.meant();
+    if let Some(id) = meant {
+        let led = act_on_window(shared, lume_wm::WmAction::FocusWindow { id }).await;
+        if led.ok {
+            shared.lock().await.front.led = true;
+            crate::actions::front_comes(shared).await;
+            return true;
+        }
+        if led.error.as_deref() == Some(STOPPED) {
+            *error = led.error;
+            return false;
+        }
+    }
+    shared.lock().await.front.meant = None;
+    *error = Some(LOOK_AGAIN.into());
+    false
+}
+
 /// The caller has just refreshed the windows.
 async fn act_on_window(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmAction) -> DaemonReply {
     let _time = times::part(shared, Part::Hands).await;
@@ -3491,6 +3568,9 @@ async fn start_prompt_turn(
         }
         let route = hold_shortcut(route, &st.wm_state, &st.config);
 
+        if !matches!(route, RouteDecision::Reflex(_)) {
+            st.says(&prompt);
+        }
         let path = match route {
             RouteDecision::Reflex(_) => TurnPath::Shortcut,
             RouteDecision::Fast { .. } => TurnPath::Fast,
@@ -3808,6 +3888,8 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("the text was typed, and it is not known whether Enter was pressed", proof::ENTER_SENT),
     (LOOK_AGAIN, ALWAYS_ANOTHER),
     (GO_FIRST, "o próximo passo seria em outra janela"),
+    (SAID_ANOTHER, "o próximo passo seria em outra janela"),
+    (STAYS_OPEN, "você pediu para deixar essa janela aberta"),
     (PICTURE_OLD, ALWAYS_ANOTHER),
     (crate::actions::POINTER_ELSEWHERE, "o ponteiro caiu sobre outra coisa, então o Dive não clicou nem rolou ali"),
     (crate::actions::POINTER_LEFT, "parte do passo saiu e o resto não, porque o ponteiro caiu sobre outra coisa"),
@@ -5859,7 +5941,12 @@ async fn execute_mcp_act_batch(
 ) -> DaemonReply {
     let turn = { shared.lock().await.turns };
     let _time = times::part(shared, Part::Hands).await;
-    let reply = as_task(shared, act_batch_now(shared, window, ops, reason, coord_space)).await;
+    let batch = async {
+        let mut reply = act_batch_now(shared, window, ops, reason, coord_space).await;
+        leads_to_what_was_said(shared, &mut reply.error).await;
+        reply
+    };
+    let reply = as_task(shared, Box::pin(batch)).await;
     let mut st = shared.lock().await;
     st.was_told(reply.error.as_deref());
     if st.status.phase == DivePhase::Acting && st.turns == turn {
@@ -12233,6 +12320,137 @@ pub(crate) mod tests {
             assert_eq!((st.keeps_off(id), st.keeps_off(id), st.active_cancel.is_some()), (first, first, true), "{before:?} {id}");
             st.was_told(first.err());
             assert_eq!((st.keeps_off(id), st.left), (second, why), "{before:?} {id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_in_another_window_than_the_one_said_is_led_there_once() {
+        let all = |front: &str| those(&[("1", "Rascunho", "notas"), ("2", "Agenda", "firefox"), ("3", "Mapa", "google-chrome")], front);
+        // what is asked for, where the model goes, and whether it is led to the window 2
+        for (name, prompt, goes, led) in [
+            ("wrong", "marca o almoço na agenda", Some("3"), true),
+            ("in-front", "marca o almoço na agenda", None, true),
+            ("right", "marca o almoço na agenda", Some("2"), false),
+            ("not-said", "marca o almoço", Some("3"), false),
+            ("one-order-more", "marca o almoço na agenda e responde a Ana", Some("3"), false),
+        ] {
+            let name = format!("led-{name}");
+            let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(all("1"))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
+            let mut events = shared.lock().await.events_tx.subscribe();
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            {
+                let mut st = shared.lock().await;
+                update_wm_state(&mut st, all("1"));
+                st.begins_in_front();
+                st.says(prompt);
+            }
+            if let Some(id) = goes {
+                let there = lume_wm::WmAction::FocusWindow { id: id.into() };
+                assert!(in_task(epoch, dispatch_request(ClientRequest::McpWindowAction { action: there }, &shared)).await.ok, "{name}");
+                after_inputs(&sock, 0, all(id));
+                update_wm_state(&mut *shared.lock().await, all(id));
+            }
+            let at = goes.unwrap_or("1");
+            let press = |id: &str, keys: &[&str]| {
+                let ops = vec![DiveInputOp::KeyCombo { keys: keys.iter().map(|key| (*key).to_string()).collect() }];
+                let (shared, id) = (Arc::clone(&shared), id.to_string());
+                async move { tokio::time::timeout(Duration::from_secs(10), in_task(epoch, execute_mcp_act_batch(&shared, &id, ops, None, None))).await.expect("it waits for nobody").error }
+            };
+            // what is there may be read and copied first
+            assert_eq!((press(at, &["ctrl", "c"]).await, inputs(&seen)), (None, 1), "{name}");
+            if !led {
+                assert_eq!((press(at, &["Return"]).await, inputs(&seen)), (None, 2), "{name}");
+                continue;
+            }
+            assert_eq!((press(at, &["Return"]).await.as_deref(), inputs(&seen)), (Some(SAID_ANOTHER), 1), "{name}: nothing is sent there");
+            assert!(shared.lock().await.front.went.contains("2"), "{name}: it is brought up");
+            after_inputs(&sock, 0, all("2"));
+            update_wm_state(&mut *shared.lock().await, all("2"));
+            assert_eq!((press("2", &["Return"]).await, inputs(&seen)), (None, 2), "{name}: and it goes on there");
+            // the second time the request ends
+            shared.lock().await.goes_to("3");
+            assert_eq!(shared.lock().await.keeps_to_what_was_said("3"), Err(STOPPED), "{name}");
+            assert!(finished(&mut events).await.1.starts_with(ELSEWHERE), "{name}");
+        }
+        assert_eq!(crate::proof::fate_of_failure(SAID_ANOTHER, false), Fate::Nothing);
+    }
+
+    #[tokio::test]
+    async fn only_a_window_that_was_there_is_beside_the_one_that_was_said() {
+        let all = || those(&[("1", "Rascunho", "notas"), ("2", "Agenda", "firefox"), ("3", "Mapa", "google-chrome")], "2");
+        let (sock, _seen) = fake_comp_showing("beside-said", "ok", vec![Some(all())]);
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("beside-said").bin);
+        turn_that_waits(&shared).await;
+        let epoch = shared.lock().await.turn_gen;
+        let mut st = shared.lock().await;
+        update_wm_state(&mut st, all());
+        st.begins_in_front();
+        st.says("marca o almoço na agenda");
+        assert_eq!(st.keeps_to_what_was_said("3"), Err(SAID_ANOTHER));
+        assert_eq!(st.keeps_to_what_was_said("3"), Err(SAID_ANOTHER), "one step may ask more than once");
+        // the agenda opens a window to write in, and the model goes there
+        st.acts(Brings::This("2".into()));
+        update_wm_state(&mut st, those(&[("1", "Rascunho", "notas"), ("2", "Agenda", "firefox"), ("3", "Mapa", "google-chrome"), ("4", "Novo evento", "firefox")], "4"));
+        st.goes_to("4");
+        assert_eq!((st.keeps_to_what_was_said("4"), st.keeps_off("4")), (Ok(()), Ok(())));
+        drop(st);
+        let outside = async { shared.lock().await.keeps_to_what_was_said("3") };
+        assert_eq!(in_task(epoch, OUTSIDE.scope(Arc::new(AtomicBool::new(false)), outside)).await, Ok(()));
+        // the one that was said closes: the model goes where it finds right
+        let mut st = shared.lock().await;
+        st.wm_state.windows.retain(|w| w.id != "2");
+        assert_eq!(st.keeps_to_what_was_said("3"), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_window_that_was_said_and_does_not_come_holds_nobody() {
+        // the Dive brings no terminal up, whatever it is called
+        let all = || those(&[("1", "Rascunho", "notas"), ("2", "Cofre", "kitty")], "1");
+        let (sock, seen) = fake_comp_showing("said-blocked", "ok", vec![Some(all())]);
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("said-blocked").bin);
+        turn_that_waits(&shared).await;
+        let epoch = shared.lock().await.turn_gen;
+        {
+            let mut st = shared.lock().await;
+            update_wm_state(&mut st, all());
+            st.begins_in_front();
+            st.says("anota o almoço no cofre");
+            assert_eq!(st.meant().as_deref(), Some("2"));
+        }
+        let press = || in_task(epoch, execute_mcp_act_batch(&shared, "1", key(), None, None));
+        let first = press().await;
+        assert_eq!((first.error.as_deref(), shared.lock().await.meant(), inputs(&seen)), (Some(LOOK_AGAIN), None, 0), "it is told to look, and no more");
+        assert_eq!((press().await.error, inputs(&seen)), (None, 1));
+    }
+
+    #[tokio::test]
+    async fn the_window_that_the_user_leaves_out_is_not_closed() {
+        let all = || those(&[("1", "Rascunho", "notas"), ("2", "Agenda", "firefox"), ("3", "Mapa", "google-chrome")], "1");
+        for (at, (prompt, id, closes)) in [
+            ("fecha tudo menos a agenda", "2", false), ("fecha tudo menos a agenda", "3", true), ("fecha tudo menos esta", "1", false), ("fecha tudo", "2", true), ("fecha isso, não preciso mais", "1", true),
+            ("marca o almoço na agenda", "3", true),
+        ].into_iter().enumerate() {
+            let name = format!("left-out-{at}");
+            let (sock, _seen) = fake_comp_showing(&name, "ok", vec![Some(all())]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            {
+                let mut st = shared.lock().await;
+                update_wm_state(&mut st, all());
+                st.begins_in_front();
+                st.says(prompt);
+            }
+            let close = lume_wm::WmAction::CloseWindow { id: id.into() };
+            let reply = in_task(epoch, dispatch_request(ClientRequest::McpWindowAction { action: close }, &shared)).await;
+            assert_eq!((reply.ok, reply.error.as_deref()), (closes, (!closes).then_some(STAYS_OPEN)), "{prompt} {id}");
+            assert!(shared.lock().await.active_cancel.is_some(), "{prompt}: it ends nothing");
         }
     }
 

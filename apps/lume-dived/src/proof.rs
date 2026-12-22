@@ -421,7 +421,7 @@ pub fn acts(request: &ClientRequest) -> bool {
 /// about how it was tried is closed, and it holds the fixed beginnings of what the Dive writes. A
 /// reason nobody put here is a rule.
 pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
-    const ABOUT_THE_WAY: [&str; 45] = [
+    const ABOUT_THE_WAY: [&str; 46] = [
         // the step as the model wrote it
         "ops must have ",
         "click needs ",
@@ -461,6 +461,7 @@ pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
         // the windows are not the ones it saw: a look is all it takes
         "the window in front is not the one you last saw",
         "that window is not one this request works in, so nothing was sent",
+        "the user said another window, which is in front now, so nothing was sent",
         "the windows are not the ones of the picture",
         "the window changed its size since",
         "the click was done, but another window came in front",

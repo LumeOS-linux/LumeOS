@@ -23,7 +23,7 @@ use tokio::sync::Mutex;
 
 use crate::actions::{MENU_OPEN, MENU_STAYED, lists_a_menu};
 use crate::daemon::{
-    ask_what_opened, Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, LOOK_AGAIN, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
+    ask_what_opened, Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, LOOK_AGAIN, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STAYS_OPEN, STOPPED, SharedState, covers, end_without_controls,
     first_point, hands_off, in_front, input_lands, is_allowed_window_action, left_alone, may_be_shown, only_scrolls, shifted, shows_a_terminal, task_gen,
     update_wm_state,
 };
@@ -282,11 +282,19 @@ impl Brake {
             return Err(why.into());
         }
         if let Some((id, false)) = acts_on(action) {
+            if !only_reads(action) {
+                st.keeps_to_what_was_said(id)?;
+            }
             st.keeps_off(id)?;
         }
         if matches!(action, Action::Input { .. }) && st.looks_first() {
             // It was decided on a window that closed since.
             return Err(LOOK_AGAIN.into());
+        }
+        if let Action::Window(WmAction::CloseWindow { id }) = action
+            && st.stays_open(id)
+        {
+            return Err(STAYS_OPEN.into());
         }
         // 4. The focus and the field: `field_of(st, action)?` goes here.
         // 5. The risk of the target: `risk_of(st, action)?` goes here.
@@ -382,6 +390,15 @@ fn acts_on<'a>(action: &Action<'a>) -> Option<(&'a str, bool)> {
         | Action::Lease
         | Action::Open => None,
     }
+}
+
+/// Whether `action` only scrolls, or copies: what is to be done in one window may first be read in another.
+fn only_reads(action: &Action<'_>) -> bool {
+    let copies = |keys: &[String]| {
+        let keys: Vec<String> = keys.iter().map(|key| key.trim().to_lowercase()).collect();
+        matches!(&keys[..], [ctrl, key] if ["ctrl", "control"].contains(&ctrl.as_str()) && ["a", "c"].contains(&key.as_str()))
+    };
+    matches!(action, Action::Input { ops, .. } if only_scrolls(ops) || ops.iter().all(|op| matches!(op, DiveInputOp::KeyCombo { keys } if copies(keys))))
 }
 
 /// Whether these keys ask for another window of the program: Ctrl+N, and Ctrl+Shift+N.

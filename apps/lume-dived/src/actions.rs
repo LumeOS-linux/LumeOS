@@ -26,7 +26,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::brake::{Action, Brake, Escaped, MENU_GONE_WITHIN, Touch, held_by_a_menu, menu_owner};
 use crate::capture::{CapturedFrame, Sight, picture_of_now};
-use crate::daemon::{GO_FIRST, known_front, CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, remap_point, refresh_windows, task_gen};
+use crate::daemon::{GO_FIRST, SAID_ANOTHER, leads_to_what_was_said, known_front, CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, remap_point, refresh_windows, task_gen};
 use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
@@ -613,7 +613,7 @@ impl Report {
     /// Nothing was done, because the windows are not the ones the model saw, or it has to go to one first. What waits for a look at a menu is a
     /// try like any other: its click went out, and a menu that never shows that it closed would be clicked for ever.
     pub(crate) fn held_back(&self) -> bool {
-        self.done.is_empty() && self.error.as_deref().is_some_and(|err| [FRONT_CHANGED, GO_FIRST, LOOK_AGAIN, PICTURE_OLD, RESIZED].contains(&err))
+        self.done.is_empty() && self.error.as_deref().is_some_and(|err| [FRONT_CHANGED, GO_FIRST, SAID_ANOTHER, LOOK_AGAIN, PICTURE_OLD, RESIZED].contains(&err))
     }
 
     /// Its first step was turned down for what was under the pointer, and lume-comp said that nothing of that step went
@@ -669,6 +669,19 @@ fn window_of_point(st: &SharedState, step: &Step, space: Option<&str>) -> Option
         remap_point(capture, space, &mut x, &mut y);
     }
     Pinned::for_ops(&st.wm_state, &st.config, &[DiveInputOp::PointerMoveAbs { x, y }]).ok().map(|on| on.id)
+}
+
+/// Waits until the window that the Dive went to is in front, and no longer than a click does.
+pub(crate) async fn front_comes(shared: &Arc<Mutex<SharedState>>) {
+    let by = Instant::now() + FOCUS_TIMEOUT;
+    while Instant::now() < by {
+        let wm = fresh_wm(shared).await;
+        let meant = shared.lock().await.meant();
+        if meant.is_none() || focused_window(&wm).map(|w| &w.id) == meant.as_ref() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// The same, once the menu that the last Escape was for is gone. It has as long as before a click.
@@ -1307,7 +1320,7 @@ async fn resolve_inner(
             Some((scene, element)) => {
                 match aim_at_element(shared, &scene, &element, wm, "element").await {
                     Ok(aimed) => return Ok(aimed),
-                    Err(err) if element.menu || err.contains("covered") || err.contains("closed") || [FRONT_CHANGED, GO_FIRST].contains(&err.as_str()) => return Err(err),
+                    Err(err) if element.menu || err.contains("covered") || err.contains("closed") || [FRONT_CHANGED, GO_FIRST, SAID_ANOTHER].contains(&err.as_str()) => return Err(err),
                     Err(err) => {
                         // The page re-rendered: the same label usually exists as a new object.
                         let scene = refresh_scene(shared, "relocate").await;
@@ -1341,7 +1354,7 @@ async fn resolve_inner(
         let in_menu = scene.menu_open() && scene.entries_called(text).next().is_some();
         if !in_menu && let Some(element) = scene.find_by_name(text).filter(|e| !e.menu).cloned() {
             match aim_at_element(shared, &scene, &element, wm, "name").await {
-                Err(err) if !err.contains("covered") && ![FRONT_CHANGED, GO_FIRST].contains(&err.as_str()) => {
+                Err(err) if !err.contains("covered") && ![FRONT_CHANGED, GO_FIRST, SAID_ANOTHER].contains(&err.as_str()) => {
                     log::debug!("name match for '{text}' failed ({err}); trying vision");
                 }
                 other => return other,
@@ -2071,7 +2084,16 @@ pub async fn run_steps(
     // Under the generation it starts with (or its turn's): a stop from now on refuses its input.
     let turn = { shared.lock().await.turns };
     let time = times::part(shared, Part::Hands).await;
-    let report = as_task(shared, Box::pin(steps_now(shared, raw, reason, space, actor, began))).await;
+    // All of it under one generation: a stop in between keeps the window where it is as well.
+    let steps = async {
+        let mut report = steps_now(shared, raw, reason, space, actor, began).await;
+        if leads_to_what_was_said(shared, &mut report.error).await {
+            // The model goes on from what is there now.
+            report.scene = Some(refresh_scene(shared, "led").await);
+        }
+        report
+    };
+    let report = as_task(shared, Box::pin(steps)).await;
     drop(time);
     let mut st = shared.lock().await;
     st.was_told(report.error.as_deref());
