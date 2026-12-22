@@ -47,6 +47,8 @@ static SEMAPHORE: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::const_new(ma
 struct TabRequests {
     scan_gen: u64,
     sizes: HashMap<PathBuf, u32>,
+    /// The items around the viewport: only these are worth a turn.
+    near: std::collections::HashSet<PathBuf>,
 }
 
 /// Per-tab highest thumbnail pixel size already requested for each path in the
@@ -141,6 +143,24 @@ pub fn forget(tab: &Tab) {
     REQUESTED.lock().unwrap_or_else(|e| e.into_inner()).remove(&tab.id);
 }
 
+/// Whether `path` was scrolled away before its turn came: it is asked for
+/// again if it comes back.
+fn left_behind(tab_id: u64, scan_gen: u64, path: &std::path::Path) -> bool {
+    let mut requested = REQUESTED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = requested.get_mut(&tab_id).filter(|entry| entry.scan_gen == scan_gen) else { return false };
+    let left = !entry.near.contains(path);
+    if left {
+        entry.sizes.remove(path);
+    }
+    left
+}
+
+#[cfg(test)]
+pub fn is_near(tab_id: u64, path: &std::path::Path) -> bool {
+    let requested = REQUESTED.lock().unwrap_or_else(|e| e.into_inner());
+    requested.get(&tab_id).is_some_and(|entry| entry.near.contains(path) && entry.sizes.contains_key(path))
+}
+
 /// Requests thumbnails for every visible, thumbnail-capable item in `tab` that
 /// has not been requested yet at `thumbnail_size_for(icon_px, scale)` or larger
 /// in the current scan generation.
@@ -161,7 +181,15 @@ pub fn request_visible(
     let pad = crate::marquee::ScrollFilter::band(vh);
     let rows = view::rows(tab, layout, content_w).visible((tab.scroll_y - pad).max(0.0), vh + 2.0 * pad);
     let len = tab.visible.len();
-    let range = (rows.start * columns).min(len)..(rows.end * columns).min(len);
+    // A group starts a row of its own: the rows before it may not be full.
+    let range = match tab.view {
+        View::List => rows.start.min(len)..rows.end.min(len),
+        View::Grid => {
+            let starts = tab.grid_row_starts(columns);
+            let at = |row: usize| starts.get(row).copied().unwrap_or(len);
+            at(rows.start)..at(rows.end)
+        }
+    };
     if range.is_empty() {
         return Task::none();
     }
@@ -180,11 +208,12 @@ pub fn request_visible(
         let mut requested = REQUESTED.lock().unwrap_or_else(|e| e.into_inner());
         let entry = requested
             .entry(tab_id)
-            .or_insert_with(|| TabRequests { scan_gen, sizes: HashMap::new() });
+            .or_insert_with(|| TabRequests { scan_gen, sizes: HashMap::new(), near: Default::default() });
         if entry.scan_gen != scan_gen {
             entry.scan_gen = scan_gen;
             entry.sizes.clear();
         }
+        entry.near.clear();
         for pos in range {
             let Some(&idx) = tab.visible.get(pos) else { continue };
             let Some(item) = tab.items.get(idx) else { continue };
@@ -192,6 +221,7 @@ pub fn request_visible(
                 continue;
             }
             let Some(path) = item.path_opt().cloned() else { continue };
+            entry.near.insert(path.clone());
             if entry.sizes.get(&path).copied().unwrap_or(0) >= target_px {
                 continue;
             }
@@ -230,7 +260,7 @@ pub fn request_visible(
                 let Ok(_permit) = SEMAPHORE.acquire().await else {
                     return Message::None;
                 };
-                if live_gen.load(Ordering::Relaxed) != scan_gen {
+                if live_gen.load(Ordering::Relaxed) != scan_gen || left_behind(tab_id, scan_gen, &path) {
                     return Message::None;
                 }
                 let p = path.clone();
