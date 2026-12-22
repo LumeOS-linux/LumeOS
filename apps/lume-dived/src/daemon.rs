@@ -550,7 +550,10 @@ impl SharedState {
     /// screen is locked, or it is over there. The turn ends here too. Returns whether it was one of these.
     fn turned_away(&mut self, err: &io::Error) -> bool {
         match err.to_string().as_str() {
-            STOPPED => self.user_stopped(DiveAbortReason::DoubleEscape),
+            STOPPED => {
+                self.shut_outside(true);
+                self.user_stopped(DiveAbortReason::DoubleEscape);
+            }
             "refused: session locked" => self.user_stopped(DiveAbortReason::SessionLocked),
             "refused: the turn is over" => self.lose_control(),
             "refused: dive is off in dive.json" => {
@@ -8692,13 +8695,12 @@ pub(crate) mod tests {
         shared.lock().await.settings_file = mark.with_file_name("dive.json");
         assert!(asks_as(&shared, Peer::Hud, &ClientRequest::SetControl { on: true }).await.ok);
         assert!(!shared.lock().await.status.outside_shut && !mark.exists());
-        let on = async {
-            while shared.lock().await.deaf {
-                update_wm_state(&mut *shared.lock().await, alone("1", "firefox", PLACE));
-                shared.lock().await.deaf = false;
-            }
-        };
-        on.await;
+        {
+            // lume-comp is heard again
+            let mut st = shared.lock().await;
+            update_wm_state(&mut st, alone("1", "firefox", PLACE));
+            st.deaf = false;
+        }
         assert!(asks_as(&shared, Peer::Other, &a_key()).await.ok);
         assert_eq!(inputs(&seen), 1);
     }
