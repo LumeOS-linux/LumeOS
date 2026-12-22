@@ -22,7 +22,7 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::daemon::{
-    DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
+    Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
     first_point, hands_off, in_front, input_lands, is_allowed_window_action, left_alone, may_be_shown, only_scrolls, shifted, shows_a_terminal, task_gen,
     update_wm_state,
 };
@@ -178,10 +178,11 @@ impl Brake {
         // 6. It goes out: `check` is asked again right before.
         match action {
             Action::Lease => {}
-            Action::Input { only, .. } => st.acts(Some(&only.id)),
-            Action::Element { on, .. } => st.acts(Some(on)),
-            Action::Window(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }) => st.acts(Some(id)),
-            Action::Window(_) | Action::Shortcut(_) | Action::Open => st.acts(None),
+            Action::Input { only, .. } => st.acts(Brings::This(only.id.clone())),
+            Action::Element { on, .. } => st.acts(Brings::This((*on).into())),
+            Action::Window(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }) => st.acts(Brings::This(id.clone())),
+            Action::Window(_) | Action::Shortcut(_) => st.acts(Brings::Any),
+            Action::Open => st.acts(Brings::Opened),
         }
         Ok(Admitted { brake: self.clone(), ops })
     }
