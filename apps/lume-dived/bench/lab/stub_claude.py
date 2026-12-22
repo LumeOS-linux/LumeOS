@@ -2,7 +2,9 @@
 """A `claude` that thinks by script, for the mechanics level: no model, no network, the same every time.
 
 It speaks the stream-json of the real CLI, so the daemon runs its whole path. `BENCH_SCRIPT` is a file
-with the turns: each one is a list of steps (`act`), or `say`, `open` or `window`; `think` is how many seconds it takes to answer, `until` what it must read before it goes on, and `while_listed` the name that has to leave the list first. A step names its target
+with the turns: each one is a list of steps (`act`), or `say`, `open` or `window`; `think` is how many seconds it takes to answer, `until` what it must read before it goes on, `while_listed` the name that has to leave the list first,
+`looks_for` for how many seconds it only looks again,
+and `go` the title of the window it goes to, once, when it is told to go there before it acts. A step names its target
 (`name`) and gets the element id from the list in the message; a name that is not there goes as a visual
 `target`; with `element_of`, the number is the one of that other element. Asked about a picture, it has perfect eyes for one thing: the block painted in pure magenta.
 That way what fails is the aim, the typing or the checks of the Dive, never the model.
@@ -77,11 +79,28 @@ def answer(text):
     size = size and (int(size[1]), int(size[2]))
     turns = json.loads(SCRIPT.read_text())
     at = int(STATE.read_text()) if STATE.exists() else 0
+    before = turns[at - 1] if 0 < at <= len(turns) else {}
+    went = SCRIPT.with_suffix(f".went{at}")
+    refused = text.split("so nothing was sent: ", 1)[1][:300] if "so nothing was sent: " in text else ""
+    if before.get("go") and refused and not went.exists():  # told to go to the window first, it goes and does that step again; told to look again, it does it again
+        went.touch()
+        STATE.write_text(str(at - 1))
+        if "focus_window" not in refused:
+            return answer(text)
+        window = {"type": "focus_window", "id": find_window(text, before["go"], "")}
+        brain = "[USUÁRIO]" in text or "[RESULTADO" in text or "[ERRO]" in text
+        return {"window": window} if brain else {"say": "", "reason": "roteiro", "ops": [], "window": window, "continue_loop": True}
     turn = turns[at] if at < len(turns) else {"say": "Pronto."}
     listed = [plain(n) for _, _, n in LINE.findall(text)]
     if turn.get("until") and turn["until"] not in text or turn.get("while_listed") and any(turn["while_listed"] in n for n in listed):  # it looks again, as a model that waits for something to show
         time.sleep(turn.get("each", 1.5))
         return {"say": "", "reason": "roteiro", "ops": [], "continue_loop": True}
+    if turn.get("looks_for"):  # it saw the start is not there yet, and looks again for so many seconds
+        since = SCRIPT.with_suffix(f".since{at}")
+        since.exists() or since.write_text(str(time.time()))
+        if time.time() - float(since.read_text()) < turn["looks_for"]:
+            time.sleep(turn.get("each", 1.5))
+            return {"say": "", "reason": "roteiro", "ops": [], "continue_loop": True}
     STATE.write_text(str(at + 1))
     if turn.get("think"):  # a slow model
         SCRIPT.with_suffix(".thinking").touch()
@@ -99,7 +118,7 @@ def answer(text):
             if value:
                 return {key: value, **({"why": "roteiro"} if key == "act" else {})}
         return {"say": turn.get("say", "Pronto.")}
-    plan = {"say": turn.get("say", ""), "reason": "roteiro", "ops": act, "continue_loop": more and "say" not in turn}
+    plan = {"say": turn.get("say", ""), "reason": "roteiro", "ops": act, "continue_loop": (more or bool(turn.get("go"))) and "say" not in turn}
     if turn.get("open"):
         plan["open"] = turn["open"] if isinstance(turn["open"], dict) else {"app": turn["open"]}
     if window:
