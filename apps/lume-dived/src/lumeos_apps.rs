@@ -236,6 +236,8 @@ enum Target {
     /// A folder, a file, a place, or a button that says it only goes or shows. What it says still has to
     /// pass the rules of every app: "delete the file" is about a file too.
     Told,
+    /// It opens a file nobody sees, as the "Open" of a menu does.
+    Opens,
     /// Nobody said what the press does.
     Untold,
 }
@@ -257,6 +259,14 @@ fn target(asked: &str, said: &str) -> Target {
     let words: Vec<String> = low(said).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
     let words = format!(" {} ", words.join(" "));
     let has = |list: &[&str]| list.iter().any(|known| words.contains(&format!(" {known} ")));
+    const OPENS: [&str; 16] = [
+        "abrir", "abre", "abra", "open", "opens", "executar", "executa", "execute", "rodar", "roda", "run", "launch", "iniciar", "start", "quick look",
+        "visualizacao rapida",
+    ];
+    // A folder may open unseen: it runs nothing.
+    if has(&OPENS) && !has(&["pasta", "pastas", "folder", "folders", "aba", "tab", "janela", "window"]) {
+        return Target::Opens;
+    }
     // The whole of it, apart from "the button": "back" goes back, "back up and delete" does not.
     let bare = words.replace(" botao ", " ").replace(" button ", " ").replace(" de ", " ");
     if GOES.contains(&bare.trim()) {
@@ -291,6 +301,7 @@ fn files(op: &DiveInputOp, folder: &str, asked: &str, said: &str) -> Say {
     let opens = || Say::Never(NAME_IT);
     match op {
         DiveInputOp::PointerClick { button: DiveMouseButton::Left, count: 0 | 1, .. } => match target(asked, said) {
+            Target::Opens => opens(),
             Target::Told => Say::Other,
             Target::Untold if said.trim().is_empty() => Say::Ask("Clico num botão do Files? Não consigo ver o que ele faz.".into()),
             Target::Untold => Say::Ask(format!("Clico em \"{}\" no Files? Não consigo ver o que esse botão faz.", shown(said))),
@@ -543,6 +554,10 @@ mod tests {
             assert_eq!(on("limpa isso", said), Say::Other, "{said:?}");
         }
         assert_eq!(on("seleciona Fotos", "Fotos"), Say::Other, "the user named it");
+        for said in ["Abrir", "Abrir arquivo", "Open With", "botão Abrir", "Open with lume-viewer", "Quick Look"] {
+            assert_eq!(on("abre isso", said), Say::Never(NAME_IT), "{said:?}");
+        }
+        assert_eq!(on("abre a pasta", "abrir a pasta Fotos"), Say::Other);
     }
 
     #[test]
