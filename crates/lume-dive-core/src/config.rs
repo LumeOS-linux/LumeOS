@@ -363,9 +363,11 @@ impl DiveConfig {
 
     pub fn load_from(path: &Path) -> Self {
         let mut config = match stored(path) {
+            // Without a mode the user saved it only looks: to act is a choice of theirs.
+            Stored::Read(file, config) if !file.contains_key("default_mode") => Self { default_mode: DiveMode::Guide, ..*config },
             Stored::Read(_, config) => *config,
-            Stored::Absent => Self::default(),
-            Stored::Unreadable => return Self { unreadable: true, ..Self::default() },
+            Stored::Absent => Self { default_mode: DiveMode::Guide, ..Self::default() },
+            Stored::Unreadable => return Self { unreadable: true, default_mode: DiveMode::Guide, ..Self::default() },
         };
         if config.enabled && config.enabled_for != Some(SAFETY_VERSION) {
             config.enabled = false;
@@ -540,7 +542,7 @@ mod tests {
     /// Nothing the daemon does with its settings touches the file at `path`, and the Dive is off.
     fn assert_left_alone(path: &Path, what: &str) {
         let config = DiveConfig::load_from(path);
-        assert!(config.unreadable && !config.enabled, "{what}");
+        assert!(config.unreadable && !config.enabled && config.default_mode == DiveMode::Guide, "{what}");
         let before = fs::read(path).ok();
         assert!(!DiveConfig::retire_switch(path).unwrap(), "{what}");
         let on = DiveConfig { enabled: true, enabled_for: Some(SAFETY_VERSION), ..DiveConfig::default() };
@@ -581,7 +583,7 @@ mod tests {
         let path = file("none", "");
         fs::remove_file(&path).unwrap();
         let mut config = DiveConfig::load_from(&path);
-        assert!(!config.unreadable && !config.enabled);
+        assert!(!config.unreadable && !config.enabled && config.default_mode == DiveMode::Guide);
         config.switch(true);
         config.save_switch_to(&path).unwrap();
         assert!(DiveConfig::load_from(&path).enabled);
@@ -594,15 +596,21 @@ mod tests {
         let mut config = DiveConfig::load_from(&path);
         config.switch(true);
         config.save_switch_to(&path).unwrap();
-        let now = json!({"enabled": true, "enabled_for": SAFETY_VERSION, "default_mode": "act", "voice_language": "en", "of_the_future": {"a": [1, 2]}});
+        let now = json!({"enabled": true, "enabled_for": SAFETY_VERSION, "default_mode": "guide", "voice_language": "en", "of_the_future": {"a": [1, 2]}});
         assert_eq!(on_disk(&path), now);
         let again = DiveConfig::load_from(&path);
         assert!(again.enabled && !again.off_since_update);
-        // only looking stays the user's choice too
-        config.default_mode = DiveMode::Guide;
-        config.switch(false);
-        config.switch(true);
-        assert_eq!(config.default_mode, DiveMode::Guide);
+        assert_eq!(again.default_mode, DiveMode::Guide, "no mode was saved");
+        // one that was saved is the one that comes back
+        for mode in ["act", "guide"] {
+            let path = file("click-mode", &format!(r#"{{"enabled": true, "default_mode": "{mode}"}}"#));
+            DiveConfig::retire_switch(&path).unwrap();
+            let mut config = DiveConfig::load_from(&path);
+            config.switch(true);
+            config.save_switch_to(&path).unwrap();
+            assert!(DiveConfig::load_from(&path).enabled);
+            assert_eq!(on_disk(&path)["default_mode"], mode);
+        }
     }
 
     #[test]
