@@ -3426,7 +3426,7 @@ pub(crate) mod tests {
         serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap()
     }
 
-    const ON_BEFORE: &str = r#"{"enabled": true, "of_the_future": 7}"#;
+    const ON_BEFORE: &str = r#"{"enabled": true, "default_mode": "act", "of_the_future": 7}"#;
 
     #[tokio::test]
     async fn a_dive_turned_on_under_other_safety_rules_comes_up_off_until_the_click() {
@@ -3448,6 +3448,7 @@ pub(crate) mod tests {
             let st = shared.lock().await;
             assert_eq!((st.config.enabled, st.switch.is_on(), st.status.off_notice.as_deref()), (true, true, None));
             assert_eq!(st.mode(), DiveMode::Act, "one click is enough");
+            assert_eq!(st.status.mode, DiveMode::Act, "and the HUD shows it beside the button");
         }
         assert_eq!(saved(&file)["enabled_for"], SAFETY_VERSION);
         assert_eq!(saved(&file)["of_the_future"], 7);

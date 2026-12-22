@@ -111,7 +111,7 @@ fn send_sync_cli_request(req: &ClientRequest) -> bool {
 }
 
 const SERVICES: [&str; 2] = ["lume-dived.service", "lume-dive.service"];
-const LOCKED_SERVICE: &str = "Lume Dive was turned off in the system services, and this shortcut does not turn it back on.";
+const LOCKED_SERVICE: &str = "Lume Dive is locked: its services were turned off on this computer, and this shortcut does not turn them back on.";
 const NO_SERVICE: &str = "Lume Dive is not set up to start on this computer.";
 
 /// Why the shortcut may not start the services, by what `systemctl is-enabled` says of each: it starts
@@ -125,34 +125,45 @@ fn not_startable(told: &str) -> Option<&'static str> {
     (!known).then_some(NO_SERVICE)
 }
 
+/// What `systemctl is-active` says when both run, or are about to.
+fn all_run(told: &str) -> bool {
+    let states: Vec<&str> = told.split_whitespace().collect();
+    states.len() == SERVICES.len() && states.iter().all(|state| ["active", "activating"].contains(state))
+}
+
+/// Says `why` where the user sees it while there is no panel to say it.
+fn tell_outside(why: &str) {
+    eprintln!("lume-dive: {why}");
+    let _ = StdCommand::new("notify-send").args(["-a", "Lume Dive", "Lume Dive", why]).stdin(Stdio::null()).status();
+}
+
 /// Starts the services when nobody answers, for a shortcut or the app menu. That does not turn the Dive on:
 /// off, it comes up as the panel that says so, with the button. Whether they started.
 fn ensure_systemd_services_started() -> bool {
     if session::reach().is_err() {
         return false;
     }
-    let told = StdCommand::new("systemctl")
-        .args(["--user", "is-enabled"])
-        .args(SERVICES)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default();
-    if let Some(why) = not_startable(&told) {
-        eprintln!("lume-dive: {why}");
-        // The panel is not there to say it.
-        let _ = StdCommand::new("notify-send").args(["-a", "Lume Dive", "Lume Dive", why]).stdin(Stdio::null()).status();
+    let systemctl = |what: &str| {
+        StdCommand::new("systemctl")
+            .args(["--user", what])
+            .args(SERVICES)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    if let Some(why) = not_startable(&systemctl("is-enabled")) {
+        tell_outside(why);
         return false;
     }
-    StdCommand::new("systemctl")
-        .args(["--user", "start"])
-        .args(SERVICES)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|done| done.success())
+    let _ = systemctl("start");
+    // One that is held back by a condition in its settings starts "well" and does not run.
+    let runs = all_run(&systemctl("is-active"));
+    if !runs {
+        tell_outside(LOCKED_SERVICE);
+    }
+    runs
 }
 
 fn main() -> cosmic::iced::Result {
@@ -767,6 +778,14 @@ impl DiveApp {
         })
     }
 
+    /// The button that turns it on, and what comes back with it.
+    fn turn_on_label(&self) -> &'static str {
+        match self.status.mode {
+            DiveMode::Act => "Turn on: it clicks and types for you",
+            DiveMode::Guide => "Turn on: it only looks",
+        }
+    }
+
     /// Whatever the bubble says while the Dive is off, the button that turns it on is under it.
     fn offers_control(&self) -> bool {
         self.off_text().is_some() && self.current_bubble().is_some()
@@ -788,6 +807,8 @@ impl DiveApp {
 }
 
 const DIVE_OFF: &str = "Dive is off. Nothing on your screen is read or sent.";
+
+const NOT_RUNNING: &str = "Not running: its service is stopped or locked.";
 
 /// The button under the notice that the Dive is off, with the space above it.
 const TURN_ON_H: f32 = 46.0;
@@ -1690,7 +1711,7 @@ impl DiveApp {
                     .class(cosmic::theme::Text::Color(Color::from_rgba(0.95, 0.97, 1.0, alpha)))
             };
             let note = self.engine_note.clone().map(|note| words(note, 0.72));
-            let turn_on = self.offers_control().then(|| chip("Turn on", true, Msg::ToggleEnabled));
+            let turn_on = self.offers_control().then(|| chip(self.turn_on_label(), true, Msg::ToggleEnabled));
             let speech = container(cosmic::widget::scrollable(
                 container(column![words(bubble, 0.96)].push_maybe(note).push_maybe(turn_on).spacing(ANSWER_LINE_H))
                     .padding(Padding::from([ANSWER_PAD * 0.5, 14.0])),
@@ -1852,14 +1873,13 @@ impl DiveApp {
 
         // Only the user turns it on: the Dive comes off, and nothing the model can call writes
         // `enabled`. Off is the daemon's to keep; here it is only shown.
-        let control_row = row![
-            section_label("Control"),
-            chip(
-                if self.config.enabled { "On" } else { "Turn on" },
-                self.config.enabled,
-                Msg::ToggleEnabled,
-            ),
-        ]
+        // Without the daemon a button would turn nothing on.
+        let control: Element<'_, Msg> = if self.daemon_connected {
+            chip(if self.config.enabled { "On" } else { self.turn_on_label() }, self.config.enabled, Msg::ToggleEnabled)
+        } else {
+            text(NOT_RUNNING).size(12.0).class(cosmic::theme::Text::Color(muted)).into()
+        };
+        let control_row = row![section_label("Control"), control]
         .spacing(5)
         .align_y(Alignment::Center);
 
@@ -2157,6 +2177,11 @@ mod tests {
         for off in ["disabled\nenabled\n", "enabled\ndisabled\n", "masked\nenabled\n", "enabled\nmasked-runtime\n"] {
             assert_eq!(not_startable(off), Some(LOCKED_SERVICE), "{off:?}");
         }
+        // a condition in its settings holds one back: it starts "well", and is not there
+        assert!(all_run("active\nactive\n") && all_run("activating\nactive\n"));
+        for held in ["inactive\nactive\n", "active\ninactive\n", "failed\nactive\n", "active\n", ""] {
+            assert!(!all_run(held), "{held:?}");
+        }
         // one that is not there says so only on the error output, and an answer nobody knows is no yes
         for unknown in ["", "enabled\n", "not-found\nenabled\n", "static\nenabled\n", "enabled\nof-the-future\n"] {
             assert_eq!(not_startable(unknown), Some(NO_SERVICE), "{unknown:?}");
@@ -2180,6 +2205,12 @@ mod tests {
         assert!(hud.offers_control());
         assert_eq!(hud.interactive_rects().len(), pill_only + 1, "the button takes the click");
         assert!(panel::size(false, hud.bubble_height()).height >= panel::TOP + PILL_H + 8.0 + hud.bubble_height());
+        // it says what comes back with it
+        for (mode, says) in [(DiveMode::Act, "clicks and types"), (DiveMode::Guide, "only looks")] {
+            let told = DiveStatus { mode, off_notice: Some("why".into()), ..DiveStatus::default() };
+            let _ = hud.update(event(DaemonEvent::Status { status: told }));
+            assert!(hud.turn_on_label().contains(says));
+        }
         // the click asks; only the daemon turns it on
         let _ = hud.update(Msg::ToggleEnabled);
         assert!(!hud.config.enabled);
@@ -2193,5 +2224,8 @@ mod tests {
         assert!(hud.offers_control());
         let _ = hud.update(event(DaemonEvent::HudVisibility { visible: true }));
         assert_eq!(hud.current_bubble().as_deref(), Some(DIVE_OFF));
+        // with the service gone or locked there is nothing to offer
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Disconnected));
+        assert_eq!((hud.capsule_label().as_str(), hud.offers_control()), ("Offline", false));
     }
 }
