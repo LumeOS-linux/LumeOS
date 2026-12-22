@@ -21,7 +21,7 @@ use tokio::sync::Mutex;
 
 use crate::daemon::{DIVE_OFF, STOPPED, SharedState, hands_off, input_target, is_allowed_window_action, shows_a_terminal, task_gen};
 use crate::actions::{Seen, only_moves};
-use crate::confirm::{self, ASKING, Yes};
+use crate::confirm::{self, ASKING, Subject, Yes};
 use crate::glide::Halt;
 use crate::scene::Element;
 
@@ -38,8 +38,8 @@ pub(crate) enum Action<'a> {
     Window(&'a WmAction, Option<&'a Yes>),
     /// A window action the user named in a shortcut, on the window they see in front.
     Shortcut(&'a WmAction, Option<&'a Yes>),
-    /// An app opens: which one is for `open.rs`.
-    Open,
+    /// An app opens: which one is for `open.rs`. With what the user has to be asked about it, and their yes.
+    Open(Option<&'a Subject>, Option<&'a Yes>),
     /// The app does it itself, asked through the accessibility tree.
     Element {
         /// For the rules of the field and of its risk.
@@ -102,6 +102,7 @@ impl Brake {
             }
             Action::Window(action, yes) => confirm::allows(confirm::closing(&st, action, false)?.as_ref(), *yes)?,
             Action::Shortcut(action, yes) => confirm::allows(confirm::closing(&st, action, true)?.as_ref(), *yes)?,
+            Action::Open(asks, yes) => confirm::allows(*asks, *yes)?,
             _ => {}
         }
         //
@@ -156,7 +157,7 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<String>, St
             let why = front.and_then(hands_off).filter(|why| !(*touch == Touch::Reveal && *why == AGENTS_OFF));
             why.map_or(Ok(None), |why| Err(why.into()))
         }
-        Action::Lease | Action::Shortcut(..) | Action::Open => Ok(None),
+        Action::Lease | Action::Shortcut(..) | Action::Open(..) => Ok(None),
     }
 }
 

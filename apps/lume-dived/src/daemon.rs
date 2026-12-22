@@ -1175,7 +1175,7 @@ async fn execute_mcp_open(
         Ok(cmd) => cmd,
         Err(err) => return DaemonReply::err(err),
     };
-    let brake = match in_task(epoch, Brake::admit(shared, &Action::Open)).await {
+    let brake = match in_task(epoch, Brake::admit(shared, &Action::Open(None, None))).await {
         Ok(admitted) => admitted.brake,
         Err(why) => return DaemonReply::err(why),
     };
@@ -3597,7 +3597,7 @@ pub(crate) mod tests {
         let click = [DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
         let keys = key();
         let button = crate::scene::tests::element("Excluir conta", 0.0, 0.0, false);
-        let mut actions = vec![Action::Lease, Action::Open, Action::Input(&click), Action::Input(&keys)];
+        let mut actions = vec![Action::Lease, Action::Open(None, None), Action::Input(&click), Action::Input(&keys)];
         actions.extend([Touch::Focus, Touch::Reveal].map(|touch| Action::Element { element: &button, touch }));
         actions.extend(windows.iter().flat_map(|a| [Action::Window(a, None), Action::Shortcut(a, None)]));
         for action in actions {

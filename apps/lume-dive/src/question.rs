@@ -182,7 +182,7 @@ fn button<'a, Msg: Clone + 'static>(label: &'a str, fill: Color, alpha: f32, go:
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use lume_dive_core::question::{Does, NAME_MAX};
+    use lume_dive_core::question::{Does, FILE_NAME_MAX, InApp, NAME_MAX};
 
     pub(crate) fn question(id: u64) -> Question {
         Question {
@@ -267,6 +267,11 @@ pub(crate) mod tests {
         }
         // letters that the font draws wide need more rows than as many narrow ones
         assert!(drawn(&"W".repeat(60)).height > drawn(&"i".repeat(60)).height);
+        let file = "W".repeat(FILE_NAME_MAX);
+        let program = Asked::new(Question { does: Does::InApp(InApp::OpenProgram), what: file.clone(), near: file, site: Vec::new(), ..question(1) });
+        let line = drawn(&program.question.line());
+        assert!(line.width <= room && program.buttons()[0].1 - FOOT_H * 0.5 >= PAD + line.height + GAP);
+        assert!(crate::panel::size(false, program.height()).height >= crate::panel::TOP + crate::PILL_H + 8.0 + program.height());
         let long = Asked::new(Question { what: "W".repeat(NAME_MAX), site: vec![bank.clone(), bank], ..question(1) });
         let size = crate::panel::size(false, long.height());
         assert!(size.height >= crate::panel::TOP + crate::PILL_H + 8.0 + long.height());

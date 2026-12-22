@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 /// Longest name of a target. A longer one is not cut, since its end may say what it does: it is refused.
 pub const NAME_MAX: usize = 160;
+/// The same for a file or a folder: as long as the disk takes one.
+pub const FILE_NAME_MAX: usize = 255;
 /// Longest title, or text beside the target.
 pub const TITLE_MAX: usize = 60;
 /// How much is shown of one text: of a dialog, of a button, of a field that would be sent.
@@ -29,6 +31,27 @@ pub enum Does {
     LetIn,
     /// Typing until the end of the request, in a window that does not say where the cursor is.
     TypeBlind,
+    /// In an app of LumeOS, which describes nothing it shows: the question says what is not known.
+    InApp(InApp),
+}
+
+/// What Dive asks about in the apps of LumeOS, where `what` is the name in the title or a guess of the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InApp {
+    PressInFiles,
+    PressInEditor,
+    PressInViewer,
+    PressUnseen,
+    /// `text` goes to `what`.
+    Write,
+    Trash,
+    Save,
+    Paste,
+    /// Enter in a window that opens or saves.
+    Confirm,
+    /// A file that may run, `what`, of the folder `near`.
+    OpenProgram,
 }
 
 /// What a payment takes and who gets it, as the screen tells it: nothing where it could not be read, and
@@ -98,7 +121,7 @@ impl Question {
 
 /// All that the user reads of a question, in Portuguese. Another language is another module like this one.
 pub mod pt {
-    use super::{Deal, Does, FORM_MAX, NAME_MAX, Question, TEXT_MAX, TITLE_MAX, quoted};
+    use super::{Deal, Does, FILE_NAME_MAX, FORM_MAX, InApp, Question, TEXT_MAX, TITLE_MAX, quoted};
 
     pub const YES: &str = "Sim";
     pub const NO: &str = "Não";
@@ -117,7 +140,11 @@ pub mod pt {
     pub const NOTHING_TO_SHOW: &str = "Não fiz: não sei o que há nesse ponto da tela.";
 
     pub fn line(question: &Question) -> String {
-        let what = quoted(&question.what, NAME_MAX);
+        // Whoever asks refuses a name that is longer than its kind may be; none is cut here.
+        let what = quoted(&question.what, FILE_NAME_MAX);
+        if let Does::InApp(does) = question.does {
+            return in_app(does, &what, question);
+        }
         if question.does == Does::TypeBlind {
             let site = question.site.last().map(|host| format!(" · {}", quoted(host, usize::MAX))).unwrap_or_default();
             let place = if what.is_empty() { "nesta janela".into() } else { format!("em «{what}»") };
@@ -169,6 +196,33 @@ pub mod pt {
             [frame, .., page] => format!(" · {}, dentro de {}", host(frame), host(page)),
         };
         format!("{act}{near}?{site}")
+    }
+
+    /// The apps of LumeOS. None of these passes a guess off as something that was seen.
+    fn in_app(does: InApp, what: &str, question: &Question) -> String {
+        let named = |none: &str| if what.is_empty() { none.to_string() } else { format!("«{what}»") };
+        let looks = if what.is_empty() { String::new() } else { format!("no que parece ser «{what}» ") };
+        match does {
+            InApp::PressInFiles if what.is_empty() => "Clico num botão do Files? Não consigo ver o que ele faz.".into(),
+            InApp::PressInFiles => format!("Clico {looks}no Files? Não consigo conferir o que é."),
+            InApp::PressInEditor => format!("Clico no editor com {} aberto? O clique pode salvar o arquivo.", named("um arquivo sem nome")),
+            InApp::PressInViewer if what.is_empty() => "Clico neste ponto do Viewer? Não vejo o que há ali.".into(),
+            InApp::PressInViewer => format!("Clico {looks}no Viewer? Não vejo o que há ali."),
+            InApp::PressUnseen => format!("Clico em {}? Não consigo conferir o que é.", if what.is_empty() { "algo".into() } else { format!("algo que parece ser «{what}»") }),
+            InApp::Write => match question.text.as_deref().map(|text| quoted(text, TEXT_MAX)) {
+                Some(text) if !text.is_empty() => format!("Escrevo «{text}» em {}?", named("um campo sem nome")),
+                _ => format!("Escrevo em {} um texto que não consigo mostrar?", named("um campo sem nome")),
+            },
+            InApp::Trash => format!("Mando {} para a lixeira?", named("algo que não sei o que é")),
+            InApp::Save => format!("Salvo o arquivo {}?", named("que está aberto")),
+            InApp::Paste => format!("Colo em {} o que foi copiado ou recortado? Não consigo ver o que é nem o caminho.", named("um lugar sem nome")),
+            InApp::Confirm => format!("Confirmo a janela {}? Não consigo ver o arquivo nem a pasta.", named("que está na frente")),
+            InApp::OpenProgram => {
+                let folder = quoted(&question.near, usize::MAX);
+                let folder = if folder.is_empty() { "uma pasta que não consegui ler".into() } else { format!("«{folder}»") };
+                format!("Abro {}, de {folder}? Ele pode rodar como programa.", named("um arquivo sem nome"))
+            }
+        }
     }
 
     /// "Pago R$ 142,30 para «Energia Sul»". It never says a number that nobody read.
@@ -278,6 +332,37 @@ mod tests {
         let keys = Question { keys: Some("ctrl+w".into()), ..close };
         assert_eq!(keys.line(), "Aperto ctrl+w e fecho «Conta»?");
         assert_eq!(Question { what: String::new(), ..keys }.line(), "Aperto ctrl+w e fecho o que está na frente?");
+    }
+
+    #[test]
+    fn an_app_that_tells_nothing_is_asked_about_as_that() {
+        let of = |does, what: &str| Question { does: Does::InApp(does), in_page: false, site: Vec::new(), ..press(what) };
+        for (does, what, line) in [
+            (InApp::PressInFiles, "", "Clico num botão do Files? Não consigo ver o que ele faz."),
+            (InApp::PressInFiles, "Opções", "Clico no que parece ser «Opções» no Files? Não consigo conferir o que é."),
+            (InApp::PressInEditor, ".zshrc", "Clico no editor com «.zshrc» aberto? O clique pode salvar o arquivo."),
+            (InApp::PressInViewer, "", "Clico neste ponto do Viewer? Não vejo o que há ali."),
+            (InApp::PressInViewer, "Mais", "Clico no que parece ser «Mais» no Viewer? Não vejo o que há ali."),
+            (InApp::PressUnseen, "Opções", "Clico em algo que parece ser «Opções»? Não consigo conferir o que é."),
+            (InApp::Trash, "praia.jpg", "Mando «praia.jpg» para a lixeira?"),
+            (InApp::Trash, "a» para o lixo? «b", "Mando «a para o lixo? b» para a lixeira?"),
+            (InApp::Save, ".zshrc", "Salvo o arquivo «.zshrc»?"),
+            (InApp::Paste, "bin", "Colo em «bin» o que foi copiado ou recortado? Não consigo ver o que é nem o caminho."),
+            (InApp::Confirm, "Save As", "Confirmo a janela «Save As»? Não consigo ver o arquivo nem a pasta."),
+        ] {
+            assert_eq!(of(does, what).line(), line);
+        }
+        let write = Question { text: Some("sh\n«a»".into()), ..of(InApp::Write, "Files") };
+        assert_eq!(write.line(), "Escrevo «sh a» em «Files»?");
+        for text in [None, Some("\u{200b}".into())] {
+            assert_eq!(Question { text, ..write.clone() }.line(), "Escrevo em «Files» um texto que não consigo mostrar?");
+        }
+        let program = Question { near: "~/Down»loads".into(), ..of(InApp::OpenProgram, "jogo.sh") };
+        assert_eq!(program.line(), "Abro «jogo.sh», de «~/Downloads»? Ele pode rodar como programa.");
+        assert_eq!(Question { near: String::new(), ..program }.line(), "Abro «jogo.sh», de uma pasta que não consegui ler? Ele pode rodar como programa.");
+        let name = format!("{}.sh", "x".repeat(FILE_NAME_MAX - 3));
+        assert!(of(InApp::Trash, &name).line().contains(&format!("«{name}»")), "whole");
+        assert_eq!(serde_json::to_string(&Does::InApp(InApp::OpenProgram)).unwrap(), r#"{"in_app":"open_program"}"#);
     }
 
     #[test]

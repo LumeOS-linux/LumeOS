@@ -17,10 +17,10 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use lume_dive_core::protocol::DaemonEvent;
-use lume_dive_core::question::{Deal, Does, FORM_MAX, NAME_MAX, Question, TEXT_MAX, TITLE_MAX, pt, quoted};
+use lume_dive_core::question::{Deal, Does, FILE_NAME_MAX, FORM_MAX, InApp, NAME_MAX, Question, TEXT_MAX, TITLE_MAX, pt, quoted};
 use lume_dive_core::safety::is_window_blocked;
 use futures_util::future::join_all;
-use lume_wm::{WmAction, WmState, WmWindow};
+use lume_wm::{DiveInputOp, WmAction, WmState, WmWindow};
 use serde_json::json;
 use tokio::sync::{Mutex, broadcast, oneshot};
 
@@ -100,9 +100,110 @@ pub struct Subject {
     pub text: Text,
     /// Typing in this window until the request ends, and not one act.
     pub blind: bool,
+    /// For an app of LumeOS, and for a file that may run.
+    pub app: Option<AppAsk>,
+}
+
+/// What stands in for an element where no app describes any: the act as it goes out and where its window is.
+/// It is compared whole, and what differs in it is another act: that one is dropped and not asked about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppAsk {
+    does: Does,
+    /// Of the raw title, the name in the question and the whole batch. The title alone is not enough:
+    /// [`same_title`] takes "(1) foto.jpg" and "(2) foto.jpg" for one window.
+    input: u64,
+    /// Of the window, for a click: a point says nothing once the window moved.
+    place: Option<(i32, i32, i32, i32)>,
+}
+
+/// What `lumeos_apps.rs` gives a question. The words around it are in `question.rs`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Asks {
+    pub does: Does,
+    /// The name in the title, or what the model calls the target when `does` says that it is a guess.
+    pub what: String,
+    pub keys: Option<String>,
+    pub text: Option<String>,
+}
+
+/// The words are the user's: they go to the HUD and to no log.
+impl std::fmt::Debug for Asks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Asks({:?})", self.does)
+    }
 }
 
 impl Subject {
+    /// A window and nothing in it.
+    fn of_window(kind: Kind, window: &WmWindow) -> Self {
+        Self {
+            kind,
+            window: window.id.clone(),
+            app_id: window.app_id.clone(),
+            title: window.title.clone(),
+            private: false,
+            page: Page::None,
+            object: None,
+            role: String::new(),
+            name: String::new(),
+            keys: None,
+            near: Vec::new(),
+            heads: Vec::new(),
+            about: String::new(),
+            dialog: false,
+            inside: String::new(),
+            written: Vec::new(),
+            deal: Deal::default(),
+            gains: Vec::new(),
+            alike: false,
+            again: false,
+            text: Text::None,
+            blind: false,
+            app: None,
+        }
+    }
+
+    /// For what an app of LumeOS would do with `ops`.
+    #[allow(dead_code)] // `lumeos_apps.rs` comes with its own branch
+    pub fn of_app(kind: Kind, window: &WmWindow, asks: Asks, ops: &[DiveInputOp]) -> Self {
+        let presses = ops.iter().any(|op| !matches!(op, DiveInputOp::KeySym { .. } | DiveInputOp::KeyCombo { .. } | DiveInputOp::TypeText { .. }));
+        let app = AppAsk {
+            does: asks.does,
+            input: fingerprint(&format!("{:?}", (&window.title, &asks.what, ops))),
+            place: presses.then_some((window.x, window.y, window.width, window.height)),
+        };
+        let text = asks.text.map(|text| Text::Read { fields: vec![Field { name: String::new(), text, code: false }], unread: false });
+        Self { name: asks.what, keys: asks.keys, text: text.unwrap_or_default(), app: Some(app), ..Self::of_window(kind, window) }
+    }
+
+    /// For the file `name` of `folder`, which may run. `starts` is the program and all that it gets, with the
+    /// path as the disk has it: the two that are shown may leave signs out.
+    #[allow(dead_code)] // `named.rs` comes with its own branch
+    pub fn of_program(name: &str, folder: &str, starts: &[String]) -> Self {
+        let app = AppAsk { does: Does::InApp(InApp::OpenProgram), input: fingerprint(&format!("{:?}", (name, folder, starts))), place: None };
+        Self { name: name.into(), about: folder.into(), app: Some(app), ..Self::of_window(Kind::Other, &WmWindow::default()) }
+    }
+
+    /// Whether its window has to be in front again for the act. One that closes needs no front, and a program
+    /// that opens is in no window yet.
+    fn needs_front(&self) -> bool {
+        self.role != "window" && self.app.as_ref().is_none_or(|app| app.does != Does::InApp(InApp::OpenProgram))
+    }
+
+    /// Whether the question shows all of it. Nothing is cut off one in silence, and what stands at the end may
+    /// be what matters.
+    fn fits(&self) -> bool {
+        let within = |text: &str, most: usize| quoted(text, usize::MAX).chars().count() <= most;
+        if self.app.is_none() {
+            return within(&self.name, NAME_MAX);
+        }
+        let text = match &self.text {
+            Text::Read { fields, .. } => fields.iter().all(|field| within(&field.text, TEXT_MAX)),
+            Text::None | Text::Unread => true,
+        };
+        text && within(&self.name, FILE_NAME_MAX) && within(&self.about, FILE_NAME_MAX)
+    }
+
     /// Whether this is the thing `asked` was about, whatever else about it changed.
     fn is_still(&self, asked: &Self) -> bool {
         self.kind == asked.kind
@@ -110,6 +211,7 @@ impl Subject {
             && self.object == asked.object
             && self.page == asked.page
             && self.keys == asked.keys
+            && self.app == asked.app
     }
 
     /// Whether a text still goes where it went when `asked` was shown. A chat gets messages while the user
@@ -122,6 +224,8 @@ impl Subject {
         let mut are = self.near.iter();
         self.kind == Kind::Send
             && self.keys.is_none()
+            && self.app.is_none()
+            && asked.app.is_none()
             && !(self.dialog || asked.dialog || asked.alike)
             && asked.text.is_whole()
             && asked.heads.iter().all(|head| self.heads.contains(head))
@@ -245,6 +349,7 @@ pub async fn subject(client: &SceneClient, at: Setting<'_>) -> Result<Subject, S
         alike: at.alike,
         text,
         blind: false,
+        app: None,
     })
 }
 
@@ -781,8 +886,8 @@ where
             let (said, front) = ask(shared, &now, asked.is_some()).await?;
             yes = Some(said);
             tokio::time::sleep(QUESTION_LEAVES).await;
-            // A window that closes needs no front, and one behind stays behind.
-            if now.role != "window" {
+            // One that stays behind is left there.
+            if now.needs_front() {
                 bring_back(shared, &now, front).await?;
             }
             asked = Some(now);
@@ -801,30 +906,7 @@ pub fn closing(st: &SharedState, action: &WmAction, by_user: bool) -> Result<Opt
     if by_user && !private && hands_off(window).is_none() {
         return Ok(None);
     }
-    Ok(Some(Subject {
-        kind: Kind::Close,
-        window: window.id.clone(),
-        app_id: window.app_id.clone(),
-        title: window.title.clone(),
-        private,
-        page: Page::None,
-        object: None,
-        role: "window".into(),
-        name: "a janela toda".into(),
-        keys: None,
-        near: Vec::new(),
-        heads: Vec::new(),
-        about: String::new(),
-        dialog: false,
-        inside: String::new(),
-        written: Vec::new(),
-        deal: Deal::default(),
-        gains: Vec::new(),
-        alike: false,
-        again: false,
-        text: Text::None,
-        blind: false,
-    }))
+    Ok(Some(Subject { private, role: "window".into(), name: "a janela toda".into(), ..Subject::of_window(Kind::Close, window) }))
 }
 
 /// What the compositor says is in front now.
@@ -949,8 +1031,7 @@ async fn open(
     let _turn = gate.lock().await;
     let mut st = shared.lock().await;
     may_ask(&st, epoch)?;
-    // Nothing is cut off a question in silence, and what stands at the end may be what matters.
-    if quoted(&subject.name, usize::MAX).chars().count() > NAME_MAX {
+    if !subject.fits() {
         return Err(TOO_LONG.into());
     }
     let in_turn = st.active_cancel.is_some();
@@ -979,12 +1060,38 @@ async fn open(
     Ok((asked, said))
 }
 
+/// What every question has in common.
+fn bare(id: u64, subject: &Subject) -> Question {
+    Question {
+        id,
+        does: Does::Press,
+        what: String::new(),
+        inside: String::new(),
+        near: String::new(),
+        dialog: false,
+        keys: subject.keys.clone(),
+        text: subject.text.shown(),
+        code: subject.text.has_code(),
+        deal: Deal::default(),
+        gains: Vec::new(),
+        in_page: subject.page != Page::None,
+        site: match &subject.page {
+            Page::At { hosts, .. } => hosts.clone(),
+            Page::None | Page::Unknown => Vec::new(),
+        },
+        ttl_ms: TTL.as_millis() as u64,
+    }
+}
+
 fn question(id: u64, subject: &Subject) -> Question {
+    if let Some(app) = &subject.app {
+        // `fits` let nothing through that would be cut here.
+        return Question { does: app.does, what: quoted(&subject.name, FILE_NAME_MAX), near: quoted(&subject.about, FILE_NAME_MAX), ..bare(id, subject) };
+    }
     // A button that closes is a click like any other, and has a name of its own.
     let closes = subject.kind == Kind::Close && (subject.keys.is_some() || subject.role == "window");
     let window = subject.blind || closes;
     Question {
-        id,
         does: match subject.kind {
             _ if subject.blind => Does::TypeBlind,
             _ if closes => Does::Close,
@@ -1009,17 +1116,9 @@ fn question(id: u64, subject: &Subject) -> Question {
             false => quoted(&subject.about, TEXT_MAX),
         },
         dialog: subject.dialog,
-        keys: subject.keys.clone(),
-        text: subject.text.shown(),
-        code: subject.text.has_code(),
         deal: subject.deal.clone(),
         gains: subject.gains.clone(),
-        in_page: subject.page != Page::None,
-        site: match &subject.page {
-            Page::At { hosts, .. } => hosts.clone(),
-            Page::None | Page::Unknown => Vec::new(),
-        },
-        ttl_ms: TTL.as_millis() as u64,
+        ..bare(id, subject)
     }
 }
 
@@ -1102,6 +1201,7 @@ pub(crate) mod tests {
             alike: false,
             again: false,
             blind: false,
+            app: None,
         }
     }
 
@@ -1540,7 +1640,7 @@ pub(crate) mod tests {
             assert_eq!(dispatch_ops(&shared, &[click]).await, Err(ASKING.into()));
             // nor anything else of Dive: a window over the card, an app that opens, a field
             let focus = WmAction::FocusWindow { id: "1".into() };
-            for action in [Action::Lease, Action::Open, Action::Window(&focus, None), Action::Shortcut(&focus, None)] {
+            for action in [Action::Lease, Action::Open(None, None), Action::Window(&focus, None), Action::Shortcut(&focus, None)] {
                 assert_eq!(Brake::admit(&shared, &action).await.unwrap_err(), ASKING, "{action:?}");
             }
             let field = crate::scene::tests::element("Nome", 1.0, 1.0, false);
@@ -1598,6 +1698,119 @@ pub(crate) mod tests {
                 assert_eq!((done, room.sent()), expected, "{i}");
             }
         }
+    }
+
+    fn photo(title: &str) -> WmWindow {
+        WmWindow { id: "1".into(), app_id: "lume-viewer".into(), title: title.into(), width: 800, height: 600, ..WmWindow::default() }
+    }
+
+    fn key(name: &str) -> [DiveInputOp; 1] {
+        [DiveInputOp::KeyCombo { keys: vec![name.into()] }]
+    }
+
+    /// Delete on the picture that the window shows.
+    fn trash(window: &WmWindow) -> Subject {
+        let asks = Asks { does: Does::InApp(InApp::Trash), what: window.title.clone(), keys: None, text: None };
+        Subject::of_app(Kind::Erase, window, asks, &key("Delete"))
+    }
+
+    fn program(path: &str) -> Subject {
+        Subject::of_program("jogo.sh", "~/Downloads", &["gio".into(), "launch".into(), path.into()])
+    }
+
+    /// The first screen, a yes to it, and then `now`: what comes of it, and the input that went out.
+    async fn after_a_yes(name: &str, asked: &Subject, now: Option<Subject>) -> (Result<(), String>, usize) {
+        let mut room = room(name).await;
+        let shared = Arc::clone(&room.shared);
+        let user = async {
+            let (_, answer) = room.asked().await;
+            answer.send(true).unwrap();
+        };
+        let (done, ()) = tokio::join!(act(&shared, vec![Some(asked.clone()), now]), user);
+        assert!(room.cards.none_came(), "{name}: another act is not asked about in its place");
+        (done, room.sent())
+    }
+
+    #[tokio::test]
+    async fn the_yes_to_an_app_that_tells_nothing_is_for_that_act_alone() {
+        let first = trash(&photo("(1) foto.jpg"));
+        assert!(same_title("(1) foto.jpg", "(2) foto.jpg", false), "the title alone takes them for one");
+        let app = first.app.clone().unwrap();
+        let with = |app: AppAsk| Some(Subject { app: Some(app), ..first.clone() });
+        let other_key = Subject::of_app(Kind::Erase, &photo("(1) foto.jpg"), Asks { does: app.does, what: first.name.clone(), keys: None, text: None }, &key("BackSpace"));
+        let changed = [
+            ("field-gone", Some(Subject { app: None, ..first.clone() })),
+            ("other-file", Some(trash(&photo("(2) foto.jpg")))),
+            // The name in the question is a guess of the model there, and the picture is another one.
+            ("other-title", Some(Subject { name: first.name.clone(), ..trash(&photo("(2) foto.jpg")) })),
+            ("other-key", Some(other_key)),
+            ("other-act", with(AppAsk { does: Does::InApp(InApp::Save), ..app.clone() })),
+            ("a-place", with(AppAsk { place: Some((0, 0, 800, 600)), ..app.clone() })),
+            ("nothing-asks", None),
+        ];
+        for (name, now) in changed {
+            assert_eq!(after_a_yes(&format!("app-{name}"), &first, now).await, (Err(CHANGED.into()), 0), "{name}");
+        }
+        assert_eq!(after_a_yes("app-same", &first, Some(first.clone())).await, (Ok(()), 1));
+        let plain = Subject { app: None, ..first.clone() };
+        assert_eq!(after_a_yes("app-field-came", &plain, Some(first)).await, (Err(CHANGED.into()), 0));
+    }
+
+    #[test]
+    fn a_click_is_for_where_its_window_was_and_a_key_goes_with_it() {
+        let click = [DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
+        let of = |window: &WmWindow, ops: &[DiveInputOp]| {
+            let asks = Asks { does: Does::InApp(InApp::PressInViewer), what: String::new(), keys: None, text: None };
+            Subject::of_app(Kind::Other, window, asks, ops)
+        };
+        let here = photo("foto.jpg");
+        for moved in [WmWindow { x: 9, ..here.clone() }, WmWindow { y: 9, ..here.clone() }, WmWindow { width: 9, ..here.clone() }, WmWindow { height: 9, ..here.clone() }] {
+            assert!(!still_stands(&of(&here, &click), &of(&moved, &click)));
+            assert!(still_stands(&of(&here, &key("Delete")), &of(&moved, &key("Delete"))));
+        }
+        assert!(!still_stands(&of(&here, &click), &of(&photo("gato.jpg"), &click)));
+    }
+
+    #[test]
+    fn a_text_for_an_app_never_goes_by_the_rule_of_a_chat() {
+        let asks = Asks { does: Does::InApp(InApp::Write), what: "nota".into(), keys: None, text: Some("oi".into()) };
+        let write = Subject { near: ["a", "b", "c"].map(String::from).to_vec(), ..Subject::of_app(Kind::Send, &photo("nota"), asks, &key("a")) };
+        assert_eq!(line(&write), "Escrevo «oi» em «nota»?");
+        let more = |of: &Subject| Subject { near: ["a", "b", "c", "d"].map(String::from).to_vec(), ..of.clone() };
+        assert!(!still_stands(&write, &more(&write)));
+        let chat = Subject { app: None, ..write };
+        assert!(still_stands(&chat, &more(&chat)), "one that is no app's still does");
+    }
+
+    #[tokio::test]
+    async fn a_program_opens_only_with_the_yes_to_that_file() {
+        let mut room = room("program").await;
+        let shared = Arc::clone(&room.shared);
+        let (asks, other) = (program("/home/a/Downloads/jogo.sh"), program("/home/a/Downloads/jogo.sh\u{200b}"));
+        assert_eq!(line(&asks), line(&other), "they look the same");
+        let opens = async |asks: Option<&Subject>, yes: Option<&Yes>| Brake::admit(&shared, &Action::Open(asks, yes)).await.map(|_| ());
+        assert_eq!(opens(Some(&asks), None).await, Err(NOT_ASKED.into()));
+        assert_eq!(opens(Some(&asks), Some(&Yes(other))).await, Err(CHANGED.into()));
+        assert_eq!(opens(None, Some(&Yes(asks.clone()))).await, Err(CHANGED.into()));
+        assert_eq!(opens(None, None).await, Ok(()), "an app that is no such file");
+        // It is in no window, so none has to come back for it.
+        let user = async {
+            let (ask, answer) = room.asked().await;
+            assert_eq!(ask.line(), "Abro «jogo.sh», de «~/Downloads»? Ele pode rodar como programa.");
+            answer.send(true).unwrap();
+        };
+        let run = until_done(&shared, |yes| {
+            let (asks, opens) = (&asks, &opens);
+            async move {
+                if yes.is_none() {
+                    return Ok(Try::Asks(asks.clone()));
+                }
+                opens(Some(asks), yes.as_ref()).await.map(Try::Done)
+            }
+        });
+        let (done, ()) = tokio::join!(run, user);
+        assert_eq!(done, Ok(()));
+        assert!(!program("/a").needs_front() && trash(&photo("a")).needs_front());
     }
 
     #[tokio::test]
@@ -1662,6 +1875,15 @@ pub(crate) mod tests {
         assert_eq!(can_ask(&room.shared).await, Ok(()));
         let long = Subject { name: format!("{} Excluir álbum", "Confirmar leitura ".repeat(20)), ..delete_album() };
         assert_eq!(act(&room.shared, vec![Some(long)]).await, Err(TOO_LONG.into()));
+        // A file may be called all that the disk takes, and what does not fit goes no further either.
+        let file = |name: usize, folder: usize| Subject::of_program(&"x".repeat(name), &"y".repeat(folder), &[]);
+        assert!(file(FILE_NAME_MAX, FILE_NAME_MAX).fits() && line(&file(FILE_NAME_MAX, 9)).contains(&"x".repeat(FILE_NAME_MAX)));
+        let text = |most: usize| Subject { text: words(&"z".repeat(most)), ..file(1, 1) };
+        assert!(text(TEXT_MAX).fits());
+        let element = Subject { app: None, name: "x".repeat(NAME_MAX + 1), ..file(1, 1) };
+        for long in [file(FILE_NAME_MAX + 1, 1), file(1, FILE_NAME_MAX + 1), text(TEXT_MAX + 1), element] {
+            assert_eq!(act(&room.shared, vec![Some(long)]).await, Err(TOO_LONG.into()));
+        }
         assert_eq!(room.sent(), 0);
     }
 
