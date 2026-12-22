@@ -99,7 +99,7 @@ def pictures(box, rounds=12):
         for _ in range(rounds):
             one = {"load": float(open("/proc/loadavg").read().split()[0])}
             for name, (x, y, wide, high) in places.items():
-                scale = min(1536 / max(wide, high), here.scale)
+                scale = min(1536 / max(wide, high), 1.0)  # the daemon never asks for more than one pixel per point
                 started = time.monotonic()
                 done = subprocess.run(["grim", "-t", "jpeg", "-q", "80", "-s", f"{scale:.3f}", "-g", f"{x},{y} {wide}x{high}", str(file)], env=here.env, capture_output=True)
                 one[name], one[f"{name}_kb"] = round((time.monotonic() - started) * 1000), done.returncode == 0 and round(file.stat().st_size / 1024)
