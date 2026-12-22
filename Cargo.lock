@@ -5684,6 +5684,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+ "unicode-segmentation",
  "wayland-client",
  "wayland-protocols",
  "wayland-server",
