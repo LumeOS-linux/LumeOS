@@ -12,8 +12,10 @@ static void note(const char *what) {
 static void chosen(GSimpleAction *a, GVariant *v, gpointer d) { (void)a; (void)d; note(g_variant_get_string(v, NULL)); }
 static void plain(GtkButton *b, gpointer d) { (void)b; (void)d; note("Simples"); }
 // The popover of the bar says when it opens, and when it slides to the menu in it.
-static void mapped(GtkWidget *w, gpointer d) { (void)w; (void)d; note("(aberto)"); }
-static void unmapped(GtkWidget *w, gpointer d) { (void)w; (void)d; note("(fechado)"); }
+// The menu in the menu is a popover of its own there, inside of the other one.
+static gboolean inner(GtkWidget *w) { GtkWidget *up = gtk_widget_get_parent(w); return up && gtk_widget_get_ancestor(up, GTK_TYPE_POPOVER_MENU); }
+static void mapped(GtkWidget *w, gpointer d) { (void)d; note(inner(w) ? "(submenu aberto)" : "(aberto)"); }
+static void unmapped(GtkWidget *w, gpointer d) { (void)d; note(inner(w) ? "(submenu fechado)" : "(fechado)"); }
 static void slid(GObject *o, GParamSpec *p, gpointer d) { (void)p; (void)d; char *name = NULL; g_object_get(o, "visible-submenu", &name, NULL); if (name) note(g_strcmp0(name, "main") ? "(submenu aberto)" : "(submenu fechado)"); g_free(name); }
 static void listen(GtkWidget *w) {
   if (GTK_IS_POPOVER_MENU(w)) { g_signal_connect(w, "map", G_CALLBACK(mapped), NULL); g_signal_connect(w, "unmap", G_CALLBACK(unmapped), NULL); g_signal_connect(w, "notify::visible-submenu", G_CALLBACK(slid), NULL); }
