@@ -163,8 +163,8 @@ pub struct There {
 
 #[cfg(test)]
 impl There {
-    pub fn new(name: &str, model: &str) -> There {
-        There { name: name.into(), model: model.into(), id: "R9".into(), way: Way::Adb("R9".into()) }
+    pub fn new(name: &str, model: &str, id: &str) -> There {
+        There { name: name.into(), model: model.into(), id: id.into(), way: Way::Adb(id.into()) }
     }
 }
 
@@ -300,11 +300,22 @@ pub fn adb(args: &[&str], patience: Duration) -> Result<String, Trouble> {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
     let mut why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if is_gone(&why) {
+        return Err(Trouble::Away);
+    }
     // It is read in the log.
     if let ["-s", serial, ..] = args {
         why = why.replace(serial, "the phone");
     }
     Err(Trouble::Failed(why))
+}
+
+/// Whether adb itself says that the phone is not there (anymore), and not a
+/// program on it. One that is unplugged while something runs says nothing.
+fn is_gone(why: &str) -> bool {
+    let ours = |line: &str| line.starts_with("adb: ") || line.starts_with("error: ");
+    let gone = |line: &str| ["not found", "offline", "no devices", "closed", "unauthorized"].iter().any(|s| line.contains(s));
+    why.is_empty() || why.lines().any(|line| ours(line) && gone(line))
 }
 
 fn output(program: &str, args: &[&str], patience: Duration) -> std::io::Result<Output> {
@@ -573,6 +584,16 @@ mod tests {
         std::fs::write(&path, "no json").unwrap();
         assert!(all_kept(&path).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_phone_that_is_unplugged_is_away_and_a_failure_on_it_is_not() {
+        for gone in ["", "adb: device 'R9' not found", "error: device offline", "adb: no devices/emulators found", "error: closed"] {
+            assert!(is_gone(gone), "{gone}");
+        }
+        for there in ["/system/bin/sh: app_process: not found", "sha256sum: no such file", "adb: error: cannot bind listener"] {
+            assert!(!is_gone(there), "{there}");
+        }
     }
 
     #[test]

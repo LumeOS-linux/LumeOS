@@ -94,9 +94,9 @@ impl Notice {
                 },
             ),
             Notice::Choose if who.others.len() == 1 => {
-                ("Choose Your Phone", format!("Is this your {phone}? It will be remembered."))
+                ("Choose Your Phone", format!("Is this your {phone}?\nIt will be remembered."))
             }
-            Notice::Choose => ("Choose Your Phone", format!("Which one is your {phone}? It will be remembered.")),
+            Notice::Choose => ("Choose Your Phone", format!("Which one is your {phone}?\nIt will be remembered.")),
             Notice::Connecting => ("Connecting…", phone),
             Notice::Locked => ("Phone Locked", format!("Unlock your {phone} to see its screen here.")),
         }
@@ -111,7 +111,7 @@ impl Notice {
             }
             Notice::Choose => {
                 let others = who.others.iter().enumerate();
-                let mut all: Vec<_> = others.map(|(i, other)| (named(other), false, Press::Pick(i))).collect();
+                let mut all: Vec<_> = others.map(|(i, other)| (named(other, who.others), false, Press::Pick(i))).collect();
                 all.push(button("Try Again", false, Press::Connect));
                 all
             }
@@ -121,9 +121,14 @@ impl Notice {
     }
 }
 
-/// Its name and its model: two may have the same one of either.
-fn named(phone: &There) -> String {
+/// Its name and its model; of two that have the same, how its serial ends,
+/// which is on the box and in its settings.
+fn named(phone: &There, all: &[There]) -> String {
     let (name, model) = (phone.name.as_str(), phone.model.as_str());
+    if all.iter().filter(|other| other.name == name && other.model == model).count() > 1 {
+        let end: String = phone.id.chars().skip(phone.id.chars().count().saturating_sub(4)).collect();
+        return format!("{} · …{end}", short(name, 20));
+    }
     if name == model { short(name, 28) } else { format!("{} · {}", short(name, 18), short(model, 12)) }
 }
 
@@ -196,7 +201,13 @@ pub fn notice<'a, M: Clone + 'a>(
     let glass = glass_of(look);
     let ink = |a: f32| faded(glass.fg, a * alpha);
     let icon: Element<'a, M> = match notice {
-        Notice::Off(_) | Notice::Choose => svg(icon!("phone-off"), ICON, ink(0.64), 0.0),
+        Notice::Off(_) => svg(icon!("phone-off"), ICON, ink(0.64), 0.0),
+        // The phone is drawn to stand in the ring.
+        Notice::Choose => cosmic::iced::widget::stack![
+            svg(icon!("ring"), ICON, ink(0.20), 0.0),
+            svg(icon!("phone"), ICON, ink(0.64), 0.0),
+        ]
+        .into(),
         Notice::Locked => svg(icon!("lock"), ICON, ink(0.64), 0.0),
         Notice::Connecting => {
             let turn = time.as_secs_f32() / TURN.as_secs_f32() % 1.0 * std::f32::consts::TAU;
@@ -370,15 +381,18 @@ mod tests {
     #[test]
     fn each_phone_there_is_has_a_button_with_its_name_and_model() {
         let others = [
-            There::new("Galaxy S22 Ultra", "SM-S908E"),
-            There::new("sdk_gphone64_x86_64", "sdk_gphone64_x86_64"),
-            There::new("The phone of somebody else", "SM-S908E"),
+            There::new("Galaxy S22 Ultra", "SM-S908E", "R5CT10ABCDE"),
+            There::new("sdk_gphone64_x86_64", "sdk_gphone64_x86_64", "EMU"),
+            There::new("The phone of somebody else", "SM-S908E", "Z3"),
         ];
         let who = Who { name: "phone", is_kept: false, others: &others };
         let all = Notice::Choose.buttons(who);
         let labels: Vec<_> = all.iter().map(|(label, ..)| label.as_str()).collect();
         assert_eq!(labels, ["Galaxy S22 Ultra · SM-S908E", "sdk_gphone64_x86_64", "The phone of some… · SM-S908E", "Try Again"]);
         assert_eq!((all[1].2, all[3].2), (Press::Pick(1), Press::Connect));
+        let twins = ["R5CT10ABCDE", "Z3"].map(|id| There::new("Galaxy S22 Ultra", "SM-S908E", id));
+        let labels = Notice::Choose.buttons(Who { others: &twins, ..who }).into_iter().map(|b| b.0).collect::<Vec<_>>();
+        assert_eq!(labels[..2], ["Galaxy S22 Ultra · …BCDE", "Galaxy S22 Ultra · …Z3"]);
         // Who has picked one can pick another.
         assert_eq!(Notice::Off(Why::Away).buttons(Who { is_kept: true, ..who })[0].2, Press::Other);
     }
