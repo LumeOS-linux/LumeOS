@@ -67,6 +67,7 @@ const TERMINAL_FIELDS: &[u32] = &[ROLE_TERMINAL, 61, 79];
 const DIALOG_ROLES: &[u32] = &[2, 16, 19, 69];
 const ROLE_FRAME: u32 = 23;
 const ROLE_FORM: u32 = 87;
+const ROLE_APPLICATION: u32 = 75;
 /// Menu, menu bar, popup menu, and the list that a combo box opens.
 const MENU_ROLES: &[u32] = &[33, 34, 41, 11];
 /// All the time the text around one element may take.
@@ -435,6 +436,11 @@ impl Scene {
         new
     }
 
+    /// Whether the app has a window on the accessibility bus.
+    pub fn describes_itself(&self) -> bool {
+        self.frame.is_some()
+    }
+
     /// The field that has the keyboard, if the app says so.
     pub fn focused_field(&self) -> Option<&Element> {
         self.elements.iter().find(|e| e.has(STATE_FOCUSED) && e.is_editable())
@@ -564,8 +570,6 @@ pub struct Surroundings {
     pub dialog: bool,
     pub form: bool,
     pub menu: bool,
-    /// The way up from the element ends in its window, with no page in between.
-    pub outside: bool,
     pub near: Vec<String>,
     /// Text of the element itself, which its name may not tell.
     pub inside: Vec<String>,
@@ -576,7 +580,7 @@ pub struct Surroundings {
 pub enum Terminal {
     Yes,
     No,
-    /// It did not say, or a terminal could look like this.
+    /// It did not say, and that is not a no.
     Untold,
 }
 
@@ -1016,23 +1020,28 @@ impl SceneClient {
         tokio::time::timeout(AROUND_TIMEOUT, text_around(&conn, &element.obj)).await.ok().flatten()
     }
 
+    /// Whether an element is part of a page. The list of a scene may have missed the page it is in, some
+    /// frames down, so what is not known to be in one has to prove that it is not.
+    pub async fn in_page(&self, element: &Element) -> bool {
+        if element.page.is_some() {
+            return true;
+        }
+        let Ok(conn) = self.connection().await else { return true };
+        let asked = Instant::now();
+        let outside = tokio::time::timeout(AROUND_TIMEOUT, is_outside(&conn, &element.obj)).await.unwrap_or(false);
+        crate::trace::emit("page.proved", serde_json::json!({ "outside": outside, "us": asked.elapsed().as_micros() as u64 }));
+        !outside
+    }
+
     /// Whether this is the field of a terminal, one inside a page too.
     pub async fn terminal(&self, element: &Element) -> Terminal {
         let Ok(conn) = self.connection().await else { return Terminal::Untold };
         tokio::time::timeout(AROUND_TIMEOUT, terminal_at(&conn, &element.obj)).await.unwrap_or(Terminal::Untold)
     }
 
-    /// Whether what has the keyboard in the window of `scene` is a terminal, listed or not.
-    pub async fn terminal_with_keyboard(&self, scene: &Scene) -> Terminal {
-        self.terminal_in(scene, STATE_FOCUSED).await
-    }
-
-    /// Whether a terminal is anywhere in the window of `scene`, in one of its pages too.
-    pub async fn terminal_on_screen(&self, scene: &Scene) -> Terminal {
-        self.terminal_in(scene, STATE_VISIBLE).await
-    }
-
-    async fn terminal_in(&self, scene: &Scene, state: u32) -> Terminal {
+    /// Whether a field with this state is a terminal, in the window of `scene` or in one of its pages.
+    /// It does not have to be listed: the one of xterm.js is too small.
+    pub async fn terminal_in(&self, scene: &Scene, state: u32) -> Terminal {
         let look = async {
             let conn = self.connection().await.ok()?;
             let mut places = vec![scene.frame.clone()?];
@@ -1267,6 +1276,22 @@ async fn address(conn: &zbus::Connection, page: &ObjRef) -> Option<String> {
     None
 }
 
+/// Whether the way up from an object ends in its window, with no page in between. What a page says of
+/// its parts does not change that; what does not answer is no proof.
+async fn is_outside(conn: &zbus::Connection, obj: &ObjRef) -> bool {
+    const LEVELS: usize = 64;
+    let mut at = obj.clone();
+    for _ in 0..LEVELS {
+        let Some(up) = parent(conn, &at).await else { return false };
+        match read_role(conn, &up).await {
+            Some(ROLE_FRAME | ROLE_APPLICATION) => return true,
+            Some(role) if !DOCUMENT_ROLES.contains(&role) => at = up,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Whether an object is where a terminal takes its keys. xterm.js, which nearly every page with a
 /// terminal is made of, draws the screen and reads the keys from a box that nobody sees.
 async fn terminal_at(conn: &zbus::Connection, obj: &ObjRef) -> Terminal {
@@ -1274,29 +1299,25 @@ async fn terminal_at(conn: &zbus::Connection, obj: &ObjRef) -> Terminal {
     const LEVELS: usize = 4;
     /// Smaller than this nobody reads what they type.
     const UNSEEN: i32 = 30;
-    let is_xterm = |of: &HashMap<String, String>| {
-        of.get("class").is_some_and(|class| class.split_whitespace().any(|c| c == "xterm" || c.starts_with("xterm-")))
+    let is_marked = |of: &HashMap<String, String>| {
+        let marks = ["class", "id"].iter().filter_map(|key| of.get(*key)).flat_map(|value| value.split_whitespace());
+        marks.into_iter().any(|mark| mark == "terminal" || mark.starts_with("xterm") || mark.starts_with("hterm"))
     };
-    let (role, name, states, area, about) = tokio::join!(
-        read_role(conn, obj),
-        property(conn, obj, "Name"),
-        read_states(conn, obj),
-        extents(conn, obj),
-        attributes(conn, obj),
-    );
+    let (role, name, area, about) =
+        tokio::join!(read_role(conn, obj), property(conn, obj, "Name"), extents(conn, obj), attributes(conn, obj));
     // "Terminal input", "Terminal 1, bash". An airport has terminals too.
     let called = name.is_some_and(|name| {
         let name = name.trim().to_lowercase();
         name.strip_prefix("terminal").is_some_and(|rest| rest.is_empty() || rest.starts_with(" input") || rest.contains(", "))
     });
-    if role == Some(ROLE_TERMINAL) || about.as_ref().is_some_and(is_xterm) || called {
+    if role == Some(ROLE_TERMINAL) || about.as_ref().is_some_and(is_marked) || called {
         return Terminal::Yes;
     }
     let mut at = obj.clone();
     for _ in 0..LEVELS {
         let Some(up) = parent(conn, &at).await else { break };
         let (role, about) = tokio::join!(read_role(conn, &up), attributes(conn, &up));
-        if role == Some(ROLE_TERMINAL) || about.as_ref().is_some_and(is_xterm) {
+        if role == Some(ROLE_TERMINAL) || about.as_ref().is_some_and(is_marked) {
             return Terminal::Yes;
         }
         if role.is_none_or(|role| role == ROLE_FRAME || DOCUMENT_ROLES.contains(&role)) {
@@ -1305,15 +1326,9 @@ async fn terminal_at(conn: &zbus::Connection, obj: &ObjRef) -> Terminal {
         at = up;
     }
     let Some(about) = about else { return Terminal::Untold };
-    // A box for many lines that says it takes one, and that nobody can see, only catches keys.
+    // A box for many lines where nobody can see one only catches keys.
     let many = about.get("tag").is_some_and(|tag| tag.eq_ignore_ascii_case("textarea"));
-    let unseen = area.is_none_or(|(_, _, w, _)| w < UNSEEN);
-    let one = states.is_some_and(|states| states >> STATE_MULTI_LINE & 1 == 0);
-    match (many && unseen, one) {
-        (true, true) => Terminal::Yes,
-        (true, false) => Terminal::Untold,
-        _ => Terminal::No,
-    }
+    if many && area.is_none_or(|(_, _, w, _)| w < UNSEEN) { Terminal::Yes } else { Terminal::No }
 }
 
 async fn attributes(conn: &zbus::Connection, obj: &ObjRef) -> Option<HashMap<String, String>> {
@@ -1329,7 +1344,7 @@ async fn text_around(conn: &zbus::Connection, element: &ObjRef) -> Option<Surrou
     let mut below = element.clone();
     let mut boxes = 0;
     let mut dialog = false;
-    let (mut form, mut menu, mut outside) = (false, false, false);
+    let (mut form, mut menu) = (false, false);
     for _ in 0..12 {
         let up = parent(conn, &below).await?;
         let role = read_role(conn, &up).await?;
@@ -1347,14 +1362,13 @@ async fn text_around(conn: &zbus::Connection, element: &ObjRef) -> Option<Surrou
         }
         boxes += 1;
         if role == ROLE_FRAME || DOCUMENT_ROLES.contains(&role) {
-            outside = role == ROLE_FRAME;
             break;
         }
         below = up;
     }
     let mut inside = if holds_input(conn, element).await { Vec::new() } else { texts_below(conn, children(conn, element).await, element).await };
     inside.extend(property(conn, element, "Description").await.filter(|text| !text.trim().is_empty()));
-    Some(Surroundings { dialog, form, menu, outside, near: texts_below(conn, level, element).await, inside })
+    Some(Surroundings { dialog, form, menu, near: texts_below(conn, level, element).await, inside })
 }
 
 /// Whether what an object holds is the user's: a field of any kind. One that does not say counts too.

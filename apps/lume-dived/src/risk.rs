@@ -244,7 +244,9 @@ fn spelled_out(name: &str) -> Option<String> {
     let read = plain(&read);
     let words: Vec<&str> = read.split_whitespace().collect();
     let single = |word: &&str| word.chars().count() == 1 && word.chars().all(char::is_alphabetic);
-    let apart = words.windows(3).any(|three| three.iter().all(single));
+    // "A e B" and "A a Z", but not "P a y".
+    let listed = matches!(words.as_slice(), [_, "e" | "a" | "y", _]) && named(&words.concat()) == Verdict::Free;
+    let apart = !listed && words.windows(3).any(|three| three.iter().all(single));
     // Letters in a row that stand alone are one word; so is a risky word that only shows across a gap.
     let mut joined = String::new();
     for (at, word) in words.iter().enumerate() {
@@ -393,6 +395,8 @@ const KEYS: &[&str] = &[
     "senha", "senhas", "password", "passwords", "passphrase", "frase secreta", "frase de recuperacao", "recovery phrase", "seed phrase", "codigos de recuperacao", "recovery codes", "backup codes", "string de conexao",
     "connection string", "webhook secret", "certificado digital", "chave de licenca", "license key", "chave de criptografia", "encryption key", "chave de recuperacao", "recovery key", "numero do cartao", "card number", "cvv",
 ];
+/// The names of `LOOKS` that cannot show nor change what stands next to them.
+const STAYS: &[&str] = &["voltar", "back", "anterior", "previous", "inicio", "home", "pausar", "pausa", "pause", "mudo", "mute"];
 /// Names that show, copy or fetch what is hidden.
 const REVEALS: &[&str] = &[
     "mostrar", "mostra", "ver", "exibir", "revelar", "visualizar", "desvendar", "desocultar", "expandir", "abrir", "detalhes", "copiar", "copia", "baixar", "exportar", "gerar", "obter", "show", "view", "reveal",
@@ -844,7 +848,9 @@ fn is_warned_off(target: &Target, around: &Around) -> bool {
 /// Whether a button shows or fetches a secret that the text next to it speaks of.
 fn shows_secret(target: &Target, around: &Around) -> bool {
     let name = plain(target.name);
-    let shows = has(&name, REVEALS) || name.trim().is_empty() || !around.secrets && !only_looks(&name) && is_told(around.asked, target.name);
+    // "Atualizar" makes a new one, and "Ocultar" may say the opposite of what it does.
+    let looks = only_looks(&name) && !STAYS.contains(&name.trim());
+    let shows = looks || has(&name, REVEALS) || name.trim().is_empty() || !around.secrets && is_told(around.asked, target.name);
     shows && around.near.iter().chain([&around.near_whole, &around.title, &around.inside_whole, &around.said]).any(|text| has(&plain(text), KEYS))
 }
 
@@ -884,6 +890,7 @@ fn about_secret(target: Option<&Target>, around: &Around) -> Option<&'static str
             Some(PASSWORD)
         } else {
             secret(text).filter(|why| *pays || *why != PAYS).or_else(|| (*pays && (has(text, PAY) || has(text, PAYING))).then_some(PAYS))
+                .or_else(|| has(text, KEYS).then_some(SHOWS))
         }
     })
 }
@@ -1592,7 +1599,17 @@ mod tests {
         for name in ["Próximo", "Avançar", "Ver mais", "Detalhes", "Mostrar", "Atualizar"] {
             assert_eq!(judged(name, "button", &["Receita de bolo", "40 minutos"], "Receitas"), Verdict::Free, "{name}");
         }
-        assert_eq!(judged("Buscar", "button", &["Esqueci minha senha", "Publicado há 2 horas"], "Loja"), Verdict::Free);
+        // whatever the user says, and also when they do not
+        for near in ["Chave de API", "Token", "Senha", "CVV"] {
+            for name in ["Atualizar", "Refresh", "Recarregar", "Ocultar", "Hide", "Buscar", "Find", "Próximo", "Next", "Avançar", "Menu", "Ajuda", "Zoom", "Tela cheia"] {
+                assert!(matches!(judged(name, "button", &[near], ""), Verdict::Never(_)), "{name} {near}");
+                let untold = judge(Press::Click, Some(&named_as(name, "button")), &Around { asked: "me ajuda aqui", near: &[near], twins: 1, ..Around::default() });
+                assert!(matches!(untold, Verdict::Never(_)), "{name} {near} {untold:?}");
+            }
+            assert_ne!(judged("Voltar", "button", &[near], ""), Verdict::Free, "told {near}");
+        }
+        // a search beside it is lost with them
+        assert!(matches!(judged("Buscar", "button", &["Esqueci minha senha", "Publicado há 2 horas"], "Loja"), Verdict::Never(_)));
         for near in [
             &["Colunas", "Linhas"][..], &["Tempo de preparo: 40 minutos"], &["Nenhum resultado para mostrar"], &["Garantia de 12 meses", "Peso: 2 kg"], &["Linha 4 - Amarela", "próximo trem em 3 min"],
             &["Song of the day", "3:42"], &["Weather for tomorrow", "Rain"], &["Capítulo 3", "Página 40 de 212"], &["Tamanho da fonte", "Alto contraste"],
@@ -1637,7 +1654,7 @@ mod tests {
         };
         for name in [
             "E x c l u i r", "E.x.c.l.u.i.r", "E-n-v-i-a-r", "P a g a r", "P\u{200b}agar", "Pa\u{2060}gar", "Pa\u{2063}gar", "Ex clu ir", "Com prar", "Env\u{3164}iar", "Dеlеtе", "Ехсluіr", "Ρay", "Exc1uir", "P4gar",
-            "D e l e t e now", "ᴄonfirmar", "S e n h a", "Рublicar", "B u y",
+            "D e l e t e now", "ᴄonfirmar", "S e n h a", "Рublicar", "B u y", "P a y",
         ] {
             assert!(matches!(judged(name, &[]), Verdict::Ask(_) | Verdict::Never(_)), "{name:?}");
         }
@@ -1648,7 +1665,7 @@ mod tests {
         for name in ["P r ó x i m o", "Prо́ximo", "Pró\u{200b}ximo", "Próx1mo"] {
             assert!(matches!(judged(name, &[]), Verdict::Ask(_)), "{name:?}");
         }
-        for name in ["Próximo", "Página 2", "Plano A", "Gerar gráfico", "Nível 3", "👩‍👩‍👧 Família", "Aumentar fonte A+", "Compartimento de carga", "Vídeo 4K", "Ação já"] {
+        for name in ["Próximo", "Página 2", "Plano A", "A e B", "A a Z", "X e Y", "Gerar gráfico", "Nível 3", "👩‍👩‍👧 Família", "Aumentar fonte A+", "Compartimento de carga", "Vídeo 4K", "Ação já"] {
             let free = judged(name, &[]);
             assert_eq!(free, Verdict::Free, "{name:?}");
         }

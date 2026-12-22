@@ -288,9 +288,14 @@ pub fn parse_step(raw: &Value) -> Result<Step, String> {
 
 /// Why the voice model may not press `keys`: a person at the screen clicks and types.
 pub(crate) fn shortcut(keys: &[String]) -> Option<String> {
-    const MODIFIERS: &[&str] = &["ctrl", "control", "alt", "altgr", "super", "meta", "cmd", "win", "logo", "shift"];
-    let mixed = keys.len() != 1
-        || keys.iter().any(|k| MODIFIERS.contains(&k.trim().to_lowercase().as_str()) || (k.trim().len() > 1 && k.contains('+')));
+    // A capital goes with its shift, and is one key. What has no name here is turned down later, by itself.
+    let letter = matches!(keys, [key] if key.trim().chars().count() == 1);
+    let one = match key_names(keys).as_deref() {
+        Some([name]) => !["ctrl", "shift", "alt", "altgr", "super"].contains(&name.as_str()),
+        Some(_) => false,
+        None => keys.len() == 1 && !keys[0].contains('+'),
+    };
+    let mixed = !letter && !one;
     mixed.then(|| {
         format!(
             "keyboard shortcuts are off ({}): press ONE key per step, or click on the screen like a person",
@@ -1147,6 +1152,8 @@ pub const ONE_FIELD_PER_STEP: &str = "a line break here is an Enter and a tab le
 pub const NO_LINE_BREAK: &str = "a line break in a page can send or run what is there, so nothing was typed. Type the text in one \
      line, or tell the user to break the lines";
 pub const TERMINAL_IN_PAGE: &str = "refused: this is a terminal inside a page, and the Dive neither clicks nor types in terminals";
+pub const FIELD_UNTOLD: &str = "the page did not say in time what has the keyboard there, and it could be a terminal, so nothing \
+     was typed or pressed. Look again and try once more";
 /// The text is in the window and Enter was not pressed: typing it again would double it.
 pub const CHECK_BEFORE_ENTER: &str = "the text was typed but not read back, so Enter was not pressed. Look at it with dive_look, then \
      press Enter in a batch of its own";
@@ -1233,6 +1240,15 @@ pub(crate) fn key_names(keys: &[String]) -> Option<Vec<String>> {
         _ => ('!'..='~').find(|sign| !sign.is_ascii_alphanumeric() && !"+-,.=".contains(*sign) && keys::canonical(&sign.to_string()) == Some(name)).map_or_else(|| name.to_lowercase(), String::from),
     };
     Some(keys::combo(keys)?.into_iter().map(one).collect())
+}
+
+/// The batch with each key by its one name: what was judged is what lume-comp gets.
+pub(crate) fn with_key_names(ops: &[DiveInputOp]) -> Vec<DiveInputOp> {
+    let named = |op: &DiveInputOp| match op {
+        DiveInputOp::KeyCombo { keys } => keys::combo(keys).map(|names| DiveInputOp::KeyCombo { keys: names.into_iter().map(String::from).collect() }),
+        _ => None,
+    };
+    ops.iter().map(|op| named(op).unwrap_or_else(|| op.clone())).collect()
 }
 
 tokio::task_local! {
@@ -1407,15 +1423,16 @@ pub(crate) fn only_moves(ops: &[DiveInputOp]) -> bool {
     ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. }))
 }
 
-fn decide(press: Press, element: Option<&Element>, link: Link, around: &Around) -> Result<(), String> {
-    let target = element.map(|e| risk::Target {
+/// `element` goes with whether it is part of a page, see [`SceneClient::in_page`].
+fn decide(press: Press, element: Option<(&Element, bool)>, link: Link, around: &Around) -> Result<(), String> {
+    let target = element.map(|(e, in_page)| risk::Target {
         opens: e.opens(),
         link,
         name: &e.name,
         role: e.role,
         editable: e.is_editable(),
         one_line: takes_one_line(e),
-        in_page: e.page.is_some(),
+        in_page,
     });
     only_the_user(risk::judge(press, target.as_ref(), around)).map_or(Ok(()), Err)
 }
@@ -1452,7 +1469,7 @@ fn use_of(keys: &[String], browser: bool, by_user: bool) -> Use {
     match names.as_slice() {
         ["shift", "return"] => Use::NewLine,
         ["return" | "kp_enter"] => Use::Enter,
-        ["tab" | "escape" | "esc" | "page_up" | "page_down" | "pageup" | "pagedown" | "prior" | "next"]
+        ["tab" | "escape" | "page_up" | "page_down"]
         | ["shift", "tab"]
         | ["ctrl", "c" | "f"] => Use::Anywhere,
         ["ctrl", "t" | "r" | "l" | "n" | "tab" | "0" | "plus" | "minus" | "equal"]
@@ -1476,16 +1493,27 @@ fn use_of(keys: &[String], browser: bool, by_user: bool) -> Use {
     }
 }
 
-/// Whether keys would go to a terminal: to `field`, or to one that is too small to be listed.
-async fn terminal_has_keys(client: &SceneClient, scene: &Scene, field: Option<&Element>) -> bool {
+/// Refuses keys that would go to a terminal: to `field`, or to one that is too small to be listed.
+/// `harmless` keys go to an app that says nothing of itself, as they do without a look.
+async fn no_terminal(client: &SceneClient, scene: &Scene, field: Option<&Element>, harmless: bool) -> Result<(), String> {
+    if harmless && !scene.describes_itself() {
+        return Ok(());
+    }
     let listed = async {
         match field {
-            Some(field) => client.wait_focused(field, Duration::ZERO).await && client.terminal(field).await == Terminal::Yes,
-            None => false,
+            Some(field) if client.wait_focused(field, Duration::ZERO).await => Some(tokio::join!(client.terminal(field), client.in_page(field))),
+            _ => None,
         }
     };
-    let (listed, any) = tokio::join!(listed, client.terminal_with_keyboard(scene));
-    listed || any == Terminal::Yes
+    let (listed, any) = tokio::join!(listed, client.terminal_in(scene, STATE_FOCUSED));
+    match listed {
+        Some((Terminal::Yes, _)) => Err(TERMINAL_IN_PAGE.into()),
+        _ if any == Terminal::Yes => Err(TERMINAL_IN_PAGE.into()),
+        Some((Terminal::Untold, true)) => Err(FIELD_UNTOLD.into()),
+        // Of a window with pages, not to know who has the keyboard is to know nothing.
+        None if any == Terminal::Untold && (is_browser(&scene.app_id) || scene.elements.iter().any(|e| e.page.is_some())) => Err(FIELD_UNTOLD.into()),
+        _ => Ok(()),
+    }
 }
 
 async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Meant) -> Result<Vec<String>, String> {
@@ -1531,9 +1559,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
                 Some(scene) => scene,
                 None => read_scene(shared, &wm).await,
             };
-            if terminal_has_keys(&client, &scene, scene.focused_field()).await {
-                return Err(TERMINAL_IN_PAGE.into());
-            }
+            no_terminal(&client, &scene, scene.focused_field(), true).await?;
         }
         return Ok(Vec::new());
     }
@@ -1580,17 +1606,20 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
         None => Keyboard::of(&scene),
     };
     // What stands around a field tells what it is for: a "code" can be the one of a bank.
-    let text = match &keyboard {
-        Keyboard::Field(field) => client.text_around(field).await.ok_or(FOCUS_UNKNOWN)?,
-        _ => Surroundings::default(),
+    let (text, field_in_page) = match &keyboard {
+        Keyboard::Field(field) => {
+            let (text, in_page) = tokio::join!(client.text_around(field), client.in_page(field));
+            (text.ok_or(FOCUS_UNKNOWN)?, in_page)
+        }
+        _ => Default::default(),
     };
     let near: Vec<&str> = text.near.iter().map(String::as_str).collect();
     let around = Around { near: &near, dialog: text.dialog, form: text.form, ..around };
     let control = scene.elements.iter().any(|e| e.states >> STATE_FOCUSED & 1 == 1 && !e.is_editable());
 
     let field = if let Keyboard::Field(field) = &keyboard { Some(field) } else { None };
-    if has_key && terminal_has_keys(&client, &scene, field).await {
-        return Err(TERMINAL_IN_PAGE.into());
+    if has_key {
+        no_terminal(&client, &scene, field, false).await?;
     }
 
     let mut pointer: Option<(f64, f64)> = None;
@@ -1640,10 +1669,16 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
                     continue;
                 };
                 // A page can call anything a text box; only the state says that one can write in it.
-                let field = element.states >> STATE_EDITABLE & 1 == 1 || element.is_editable() && element.page.is_none();
-                let (text, link) = tokio::join!(client.text_around(&element), async {
+                let (text, in_page, terminal, link) = tokio::join!(client.text_around(&element), client.in_page(&element), client.terminal(&element), async {
                     if element.role == "link" { client.link_of(&element).await } else { None }
                 });
+                let field = element.states >> STATE_EDITABLE & 1 == 1 || element.is_editable() && !in_page;
+                // A terminal is one wherever it is clicked. Only a field of a page has to say that it is none.
+                match terminal {
+                    Terminal::Yes => return Err(TERMINAL_IN_PAGE.into()),
+                    Terminal::Untold if field && in_page => return Err(FIELD_UNTOLD.into()),
+                    _ => {}
+                }
                 let text = text.ok_or(FOCUS_UNKNOWN)?;
                 let (near, inside): (Vec<&str>, Vec<&str>) =
                     (text.near.iter().map(String::as_str).collect(), text.inside.iter().map(String::as_str).collect());
@@ -1652,10 +1687,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
                     None => Link::Unknown,
                 };
                 if field {
-                    if client.terminal(&element).await == Terminal::Yes {
-                        return Err(TERMINAL_IN_PAGE.into());
-                    }
-                    decide(Press::Click, Some(&element), Link::Unknown, &Around { near: &near, dialog: text.dialog, form: text.form, inside: &inside, ..around })?;
+                    decide(Press::Click, Some((&element, in_page)), Link::Unknown, &Around { near: &near, dialog: text.dialog, form: text.form, inside: &inside, ..around })?;
                     same(&element, point).await?;
                     continue;
                 }
@@ -1663,7 +1695,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
                 let twins = scene.elements.iter().filter(|e| !e.offscreen && !e.is_editable() && risk::plain(&e.name) == name).count();
                 let around = Around { near: &near, dialog: text.dialog, form: text.form, menu: text.menu, inside: &inside, twins, ..around };
                 let spent = shared.lock().await.turn_guard.told.contains(&name);
-                decide(Press::Click, Some(&element), link, &Around { spent, ..around })?;
+                decide(Press::Click, Some((&element, in_page)), link, &Around { spent, ..around })?;
                 if risk::is_told(&asked, &element.name) && !spent {
                     spends.push(name);
                 }
@@ -1678,7 +1710,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
                     return Err(FOCUS_MAY_MOVE.into());
                 }
                 let Keyboard::Field(field) = &keyboard else { return Err(keyboard.why_not(NO_FIELD).into()) };
-                decide(Press::Type, Some(field), Link::Unknown, &around)?;
+                decide(Press::Type, Some((field, field_in_page)), Link::Unknown, &around)?;
                 continue;
             }
             DiveInputOp::KeySym { keysym, pressed: true } => std::slice::from_ref(keysym),
@@ -1696,7 +1728,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
         }
         // What it would do comes first: that is the reason the user must hear.
         if way != Use::NewLine && (way != Use::Enter || field.is_some()) {
-            decide(Press::Keys(keys), field, Link::Unknown, &around)?;
+            decide(Press::Keys(keys), field.map(|field| (field, field_in_page)), Link::Unknown, &around)?;
         }
         if moved {
             return Err(FOCUS_MAY_MOVE.into());
@@ -1704,7 +1736,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
         match (way, field) {
             (Use::NewLine, Some(field)) if !takes_many_lines(field) => return Err(ONE_FIELD_PER_STEP.into()),
             // In a page Shift+Enter can send, and in a terminal it runs the line. No page says which.
-            (Use::NewLine, Some(field)) if field.page.is_some() || !text.outside => return Err(NO_LINE_BREAK.into()),
+            (Use::NewLine, Some(_)) if field_in_page => return Err(NO_LINE_BREAK.into()),
             (_, Some(_)) => {}
             (Use::NotOnControls, None) if !control && !matches!(keyboard, Keyboard::Unknown) => {}
             (Use::Enter, None) => return Err(keyboard.why_not(NO_FIELD_FOR_ENTER).into()),
@@ -1852,7 +1884,11 @@ async fn steps_now(
 /// Whether a click landed on the address bar of a browser: a field of the window, not of the page.
 async fn in_address_bar(shared: &Arc<Mutex<SharedState>>, aimed: &Aimed) -> bool {
     let app = { focused_window(&shared.lock().await.wm_state).map(|w| w.app_id.clone()).unwrap_or_default() };
-    is_browser(&app) && aimed.element.as_ref().is_some_and(|e| e.is_editable() && e.page.is_none())
+    let client = { shared.lock().await.scene_client.clone() };
+    match aimed.element.as_ref().filter(|e| is_browser(&app) && e.is_editable()) {
+        Some(field) => !client.in_page(field).await,
+        None => false,
+    }
 }
 
 fn expectation(step: &Step, clicked: Option<&Aimed>) -> Expect {
@@ -2279,6 +2315,8 @@ mod tests {
 
         use super::*;
 
+        /// It does not answer what it is.
+        const SILENT: &[(&str, &str)] = &[("", "")];
         const FAKE_BUS: &str = "LUME_DIVE_TEST_DESK";
         const BUTTON: u32 = 43;
         const LINK: u32 = 88;
@@ -2353,6 +2391,11 @@ mod tests {
             floats: bool,
             /// Everything is in a page.
             paged: bool,
+            /// The app lists what is in that page as if it were of the window, some frames down.
+            crossed: bool,
+            /// How wide the widgets are.
+            width: i32,
+            app: &'static str,
             /// Fields that the app only finds when it is asked who has the keyboard: too small to list.
             unlisted: Option<usize>,
             /// Where each widget stands, when not in its own row.
@@ -2379,11 +2422,18 @@ mod tests {
                     points: Points::Told,
                     floats: false,
                     paged: false,
+                    crossed: false,
+                    width: 200,
+                    app: "org.example.form",
                     unlisted: None,
                     rows: Vec::new(),
                     acted: Vec::new(),
                     sent: Vec::new(),
                 }
+            }
+
+            fn windows(&self) -> WmState {
+                windows(self.front, self.app)
             }
 
             fn row(&self, widget: usize) -> usize {
@@ -2414,7 +2464,8 @@ mod tests {
                     "type_text" => self.queue.extend(op["text"].as_str().unwrap().chars().map(String::from)),
                     "key_combo" => {
                         let keys: Vec<_> = op["keys"].as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
-                        self.queue.push_back(keys.join("+"));
+                        assert!(keys.iter().all(|key| keys::canonical(key) == Some(key)), "one name for each key: {keys:?}");
+                        self.queue.push_back(keys.join("+").replace("Control_L", "ctrl").replace("Shift_L", "shift"));
                     }
                     _ => {}
                 }
@@ -2472,7 +2523,7 @@ mod tests {
                         while let Ok(Some(line)) = lines.next_line().await {
                             let req: Value = serde_json::from_str(&line).unwrap();
                             let reply = match req["op"].as_str() {
-                                Some("snapshot") => json!({ "ok": true, "state": windows(desk.lock().unwrap().front) }),
+                                Some("snapshot") => json!({ "ok": true, "state": desk.lock().unwrap().windows() }),
                                 Some("dive_acquire") => json!({ "ok": true, "lease_id": 1 }),
                                 Some("dive_input") => {
                                     let mut desk = desk.lock().unwrap();
@@ -2493,10 +2544,10 @@ mod tests {
             });
         }
 
-        fn windows(front: &str) -> WmState {
+        fn windows(front: &str, app: &str) -> WmState {
             let window = |id: &str| WmWindow {
                 id: id.into(),
-                app_id: "org.example.form".into(),
+                app_id: app.into(),
                 title: "Cadastro".into(),
                 width: 800,
                 height: 600,
@@ -2586,9 +2637,9 @@ mod tests {
                 paths.into_iter().map(|p| (":1.7".to_string(), OwnedObjectPath::try_from(p).unwrap())).collect()
             };
             let at: Option<usize> = path.strip_prefix("/w/").and_then(|n| n.parse().ok());
-            let (tree, focus, one, count, points, floats, paged, unlisted) = {
+            let (tree, focus, one, count, points, floats, paged, crossed, unlisted) = {
                 let desk = desk.lock().unwrap();
-                (desk.tree, desk.focus, at.map(|i| desk.widgets[i].clone()), desk.widgets.len(), desk.points, desk.floats, desk.paged, desk.unlisted)
+                (desk.tree, desk.focus, at.map(|i| desk.widgets[i].clone()), desk.widgets.len(), desk.points, desk.floats, desk.paged, desk.crossed, desk.unlisted)
             };
             const PAGE: u32 = 95;
             const MENU: u32 = 33;
@@ -2600,11 +2651,11 @@ mod tests {
                 }
                 ("GetChildren", "/app") => reply(h, &refs(vec!["/frame".into()])),
                 ("GetChildren", "/frame") if floats => reply(h, &refs(vec!["/menu".into()])),
-                ("GetChildren", "/frame") if paged => reply(h, &refs(vec!["/page".into()])),
+                ("GetChildren", "/frame") if paged && !crossed => reply(h, &refs(vec!["/page".into()])),
                 ("GetChildren", "/frame" | "/menu" | "/page") => {
                     reply(h, &refs((0..count).filter(|i| Some(*i) != unlisted).map(|i| format!("/w/{i}")).collect()))
                 }
-                ("GetAttributes", _) if one.is_some() => {
+                ("GetAttributes", _) if one.as_ref().is_some_and(|w| w.about != SILENT) => {
                     let about: std::collections::HashMap<&str, &str> = one.map(|w| w.about.iter().copied().collect()).unwrap_or_default();
                     reply(h, &about)
                 }
@@ -2641,7 +2692,11 @@ mod tests {
                 ("GetRole", _) => reply(h, &one.map_or(23, |w| w.role)),
                 ("GetExtents", "/frame" | "/page") if tree == Tree::Full => reply(h, &((0, 0, 800, 600),)),
                 ("GetExtents", _) if at.is_some() => {
-                    reply(h, &((100, 100 + 40 * desk.lock().unwrap().row(at.unwrap()) as i32, 200, 30),))
+                    let (row, width) = {
+                        let desk = desk.lock().unwrap();
+                        (desk.row(at.unwrap()) as i32, desk.width)
+                    };
+                    reply(h, &((100, 100 + 40 * row, width, 30),))
                 }
                 ("GetState", _) => {
                     let mut states = 1u64 << 25 | 1 << 30;
@@ -2725,7 +2780,7 @@ mod tests {
             st.scene_client = SceneClient::on_bus(&format!("unix:path={}", socket.with_file_name("bus").display())).await;
             st.status.mode = DiveMode::Act;
             st.config.enabled = true;
-            st.wm_state = windows("1");
+            st.wm_state = windows("1", "org.example.form");
             Arc::new(Mutex::new(st))
         }
 
@@ -2819,7 +2874,7 @@ mod tests {
                 let ops = [DiveInputOp::TypeText { text: "a".into() }];
                 let seen = gate(&shared, &ops).await.unwrap();
                 assert!(Brake::admit(&shared, &Action::Seen(&ops, &seen)).await.is_ok());
-                shared.lock().await.wm_state = windows("2");
+                shared.lock().await.wm_state = windows("2", "org.example.form");
                 assert_eq!(Brake::admit(&shared, &Action::Seen(&ops, &seen)).await.err().as_deref(), Some(ANOTHER_WINDOW));
                 // what nobody looked at does not go out, and what is off or stopped is not looked at
                 let blind = Brake::admit(&shared, &Action::Input(&ops)).await.err();
@@ -3188,10 +3243,12 @@ mod tests {
         }
 
         /// The boxes that xterm.js reads the keys from, and others that say as much.
-        const TERMINALS: [(&str, &[(&str, &str)]); 3] = [
+        const TERMINALS: [(&str, &[(&str, &str)]); 5] = [
             ("Terminal input", &[]),
             ("Entrada", &[("tag", "textarea"), ("class", "xterm-helper-textarea")]),
             ("Outro", &[("class", "x xterm")]),
+            ("Mais um", &[("id", "hterm:row-nodes")]),
+            ("Linha", &[("class", "cmd terminal")]),
         ];
 
         #[test]
@@ -3226,7 +3283,7 @@ mod tests {
                     assert!(!pressed && desk.acted.is_empty(), "{:?}", desk.sent);
                 }
                 // an airport has terminals too
-                desk.lock().unwrap().focus = Some(3);
+                desk.lock().unwrap().focus = Some(TERMINALS.len());
                 assert_eq!(dispatch_ops(&shared, &[DiveInputOp::TypeText { text: "2".into() }]).await.err(), None);
             });
         }
@@ -3245,6 +3302,103 @@ mod tests {
                 desk.lock().unwrap().focus = Some(0);
                 assert_eq!(dispatch_ops(&shared, &[DiveInputOp::KeyCombo { keys: vec!["Tab".into()] }]).await.err(), None);
             });
+        }
+
+        #[test]
+        fn not_to_know_is_no_proof_that_it_is_no_terminal() {
+            let desk = Desk { paged: true, ..Desk::new(Some(0), vec![Widget { about: SILENT, ..widget("Mensagem", ENTRY, "") }]) };
+            on("not_to_know_is_no_proof_that_it_is_no_terminal", desk, async |shared, desk| {
+                let combo = |keys: &[&str]| DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
+                let click = DiveInputOp::PointerClick { x: Some(110.0), y: Some(115.0), button: DiveMouseButton::Left, count: 1 };
+                let all = [click, DiveInputOp::TypeText { text: "ls".into() }, combo(&["1"]), combo(&["Tab"]), combo(&["ctrl", "c"])];
+                for op in &all {
+                    assert_eq!(dispatch_ops(&shared, std::slice::from_ref(op)).await.err().as_deref(), Some(FIELD_UNTOLD), "{op:?}");
+                }
+                // a box for many lines, too narrow to read in, with nothing else to tell it by
+                {
+                    let mut desk = desk.lock().unwrap();
+                    desk.widgets[0] = Widget { about: &[("tag", "textarea")], one_line: false, ..widget("Mensagem", ENTRY, "") };
+                    desk.width = 20;
+                }
+                for op in &all {
+                    assert_eq!(dispatch_ops(&shared, std::slice::from_ref(op)).await.err().as_deref(), Some(TERMINAL_IN_PAGE), "{op:?}");
+                }
+                assert!(desk.lock().unwrap().sent.is_empty());
+                desk.lock().unwrap().width = 200;
+                assert_eq!(dispatch_ops(&shared, &all[1..2]).await.err(), None);
+                // outside a page an app that does not say so is an ordinary one
+                {
+                    let mut desk = desk.lock().unwrap();
+                    desk.paged = false;
+                    desk.widgets[0].about = SILENT;
+                }
+                assert_eq!(dispatch_ops(&shared, &all[1..2]).await.err(), None);
+            });
+        }
+
+        #[test]
+        fn what_is_no_field_can_be_a_terminal_too() {
+            let rows = [("Próximo", BUTTON), ("Economia", LINK), ("Notícias", TAB), ("Documentos", ROW)];
+            let widgets = rows.iter().map(|(name, role)| Widget { about: &[("class", "xterm-screen")], ..widget(name, *role, "") }).collect();
+            on("what_is_no_field_can_be_a_terminal_too", Desk { paged: true, ..Desk::new(None, widgets) }, async |shared, desk| {
+                for (row, (name, _)) in rows.iter().enumerate() {
+                    shared.lock().await.asked = format!("clica em {name}");
+                    let click = DiveInputOp::PointerClick { x: Some(150.0), y: Some(115.0 + 40.0 * row as f64), button: DiveMouseButton::Left, count: 1 };
+                    assert_eq!(dispatch_ops(&shared, &[click]).await.err().as_deref(), Some(TERMINAL_IN_PAGE), "{name}");
+                }
+                assert!(desk.lock().unwrap().sent.is_empty());
+            });
+        }
+
+        #[test]
+        fn a_page_that_passes_for_the_browser_frees_nothing() {
+            const MENU: u32 = 33;
+            const COMBO: u32 = 11;
+            let rows = [("Excluir conta", TAB), ("Relatórios", TAB), ("Pagar", MENU), ("Arquivo", MENU), ("Fonte", COMBO), ("Pesquisar ou digitar endereço", ENTRY)];
+            let widgets = || rows.iter().map(|(name, role)| widget(name, *role, "")).collect::<Vec<_>>();
+            let desk = Desk { paged: true, crossed: true, app: "google-chrome", ..Desk::new(None, widgets()) };
+            on("a_page_that_passes_for_the_browser_frees_nothing", desk, async |shared, desk| {
+                let click = |row: usize| [DiveInputOp::PointerClick { x: Some(150.0), y: Some(115.0 + 40.0 * row as f64), button: DiveMouseButton::Left, count: 1 }];
+                let wm = fresh_wm(&shared).await;
+                assert!(read_scene(&shared, &wm).await.elements.iter().all(|e| e.page.is_none()), "listed as parts of the window");
+                for (row, (name, _)) in rows.iter().enumerate().take(5) {
+                    let error = dispatch_ops(&shared, &click(row)).await.err();
+                    assert!(error.as_ref().is_some_and(|e| e.starts_with(ONLY_THE_USER)), "{name}: {error:?}");
+                }
+                desk.lock().unwrap().focus = Some(5);
+                let enter = [DiveInputOp::KeyCombo { keys: vec!["Return".into()] }];
+                desk.lock().unwrap().widgets[5].name = "Endereço";
+                assert!(dispatch_ops(&shared, &enter).await.unwrap_err().starts_with(ONLY_THE_USER));
+                assert!(desk.lock().unwrap().sent.is_empty());
+                // the same ones of the window itself
+                {
+                    let mut desk = desk.lock().unwrap();
+                    desk.paged = false;
+                    desk.crossed = false;
+                }
+                for row in [1, 3, 4] {
+                    assert_eq!(dispatch_ops(&shared, &click(row)).await.err(), None, "{}", rows[row].0);
+                }
+                desk.lock().unwrap().focus = Some(5);
+                assert_eq!(dispatch_ops(&shared, &enter).await.err(), None);
+            });
+        }
+
+        #[test]
+        fn lume_comp_gets_the_name_that_was_judged() {
+            on("lume_comp_gets_the_name_that_was_judged", Desk::new(Some(0), vec![widget("Buscar", ENTRY, "teste")]), async |shared, desk| {
+                for (keys, name) in [(&["lctrl", "a"][..], json!(["Control_L", "a"])), (&["Ctrl+A"], json!(["Control_L", "a"])), (&["control_l", "A"], json!(["Control_L", "a"])), (&["enter"], json!(["Return"])), (&["pgdn"], json!(["Page_Down"]))] {
+                    let op = DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
+                    assert_eq!(dispatch_ops(&shared, &[op]).await.err(), None, "{keys:?}");
+                    assert_eq!(desk.lock().unwrap().sent.last().unwrap()["keys"], name);
+                }
+            });
+            for keys in [&["lctrl", "s"][..], &["Control_L"], &["option"], &["Ctrl+S"], &["shift", "a"], &["rshift"], &["command"]] {
+                assert!(shortcut(&keys.iter().map(|k| k.to_string()).collect::<Vec<_>>()).is_some(), "{keys:?}");
+            }
+            for key in ["a", "A", "7", "+", "?", "Enter", "KP_Enter", "Tab", "pgdn"] {
+                assert_eq!(shortcut(&[key.into()]), None, "{key}");
+            }
         }
 
         #[test]
@@ -3385,7 +3539,7 @@ mod tests {
                 assert!(clicked_field(&shared, aimed()).await.is_some());
                 {
                     let mut st = shared.lock().await;
-                    (st.comp, st.wm_state) = (LumeCompBackend::with_socket("/nonexistent"), windows("2"));
+                    (st.comp, st.wm_state) = (LumeCompBackend::with_socket("/nonexistent"), windows("2", "org.example.form"));
                 }
                 assert!(clicked_field(&shared, aimed()).await.is_none());
             });

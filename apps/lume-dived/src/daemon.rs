@@ -2469,7 +2469,7 @@ async fn dispatch_to(
         }
     }
     let before = looked.elapsed();
-    let result = lease.send(ops.to_vec(), target).await;
+    let result = lease.send(crate::actions::with_key_names(ops), target).await;
     // How old the last look was when the batch left, and when lume-comp had it.
     trace::emit("input.looked", json!({ "us_before": before.as_micros() as u64, "us_done": looked.elapsed().as_micros() as u64 }));
     settle_lease(shared, lease, &result).await;
@@ -4682,7 +4682,7 @@ mod tests {
     #[tokio::test]
     async fn the_keys_of_a_shortcut_are_the_users() {
         // A door that judges what a model presses still lets these through: the user named them.
-        for (said, keys) in [("fecha a aba", ["ctrl", "w"]), ("recarrega", ["ctrl", "r"]), ("nova aba", ["ctrl", "t"])] {
+        for (said, keys) in [("fecha a aba", ["Control_L", "w"]), ("recarrega", ["Control_L", "r"]), ("nova aba", ["Control_L", "t"])] {
             let (acts, end, _) = asks("by-user", said, vec![Some(two_windows("1"))]).await;
             assert_eq!(acts.len(), 1, "{said}: {end:?}");
             assert_eq!((&acts[0]["ops"][0]["keys"], &acts[0]["target_window_id"]), (&json!(keys), &json!("1")), "{said}");
