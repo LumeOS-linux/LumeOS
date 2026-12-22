@@ -1465,7 +1465,7 @@ pub(crate) async fn spawn_tts_if_enabled(shared: &Arc<Mutex<SharedState>>, text:
     };
     // A test reads `tts_cancel` to tell that something was said; it never calls the voice service.
     if let Some((voice_id, model_id, lang, spoken, flag, tts_rx)) = speak_cfg
-        && !cfg!(test)
+        && crate::session::reach("voice").is_ok()
     {
         tokio::spawn(speak_reply_elevenlabs(
             voice_id, model_id, lang, spoken, flag, tts_rx,
@@ -1493,26 +1493,19 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> bool {
     true
 }
 
-async fn finish_reflex_turn(
-    shared: &Arc<Mutex<SharedState>>,
-    turn: u64,
-    ok: bool,
-    summary: String,
-    already_spoke: bool,
-) -> DaemonReply {
-    let ended = end_turn(&mut *shared.lock().await, turn, ok, &summary);
-    if ended && ok && !already_spoke {
+/// Ends the turn of a shortcut and only now says what was done: never before it was, and not after a stop.
+async fn finish_reflex_turn(shared: &Arc<Mutex<SharedState>>, turn: u64, ok: bool, summary: String) -> DaemonReply {
+    let says = {
+        let mut st = shared.lock().await;
+        // `end_turn` moves the generation on, so this is asked first.
+        let stopped = !st.may_act(st.turn_gen);
+        end_turn(&mut st, turn, ok, &summary) && ok && !stopped
+    };
+    if says {
         spawn_tts_if_enabled(shared, summary).await;
     }
     let st = shared.lock().await;
     DaemonReply::ok_status(st.status.clone())
-}
-
-/// Speaks the confirmation of a shortcut while it is carried out, unless it was stopped already.
-async fn say_ahead(shared: &Arc<Mutex<SharedState>>, epoch: u64, reply: &str) {
-    if shared.lock().await.may_act(epoch) {
-        spawn_tts_if_enabled(shared, reply.to_string()).await;
-    }
 }
 
 /// Runs a turn in the background. Whatever way it breaks off, a panic included, the user reads that
@@ -1592,7 +1585,7 @@ async fn start_prompt_turn(
         if st.stops != stops {
             // Stopped while the windows were read, before the turn had anything to cancel.
             drop(st);
-            return finish_reflex_turn(shared, turn, false, STOPPED.into(), true).await;
+            return finish_reflex_turn(shared, turn, false, STOPPED.into()).await;
         }
         st.halt_motion();
         // The generation of this turn, read before the lock goes: a stop from here on, even one
@@ -1603,7 +1596,7 @@ async fn start_prompt_turn(
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
         let route = hold_shortcut(route, focus_read.then_some(&st.wm_state), &st.config);
 
-        // Tier 0 Reflex fast-path: execute in <30 ms with ZERO LLM round-trip + PARALLEL TTS!
+        // Tier 0 Reflex fast-path: execute in <30 ms with ZERO LLM round-trip!
         match route {
             RouteDecision::Reflex(ReflexAction::Input {
                 focus_click,
@@ -1632,8 +1625,7 @@ async fn start_prompt_turn(
                 } else {
                     exec_res.error.unwrap_or_else(|| "Action failed".into())
                 };
-                // "Copiado." is said once the compositor took the keys, never before.
-                return finish_reflex_turn(shared, turn, ok, summary, false).await;
+                return finish_reflex_turn(shared, turn, ok, summary).await;
             }
             RouteDecision::Reflex(ReflexAction::Steps { steps, badge, reply }) => {
                 st.status.phase = DivePhase::Acting;
@@ -1646,7 +1638,7 @@ async fn start_prompt_turn(
                     arm_kill_switch(&owned).await;
                     let report = run_steps(&owned, &steps, Some(badge), None, Actor::Voice).await;
                     let summary = report.error.clone().unwrap_or(reply);
-                    finish_reflex_turn(&owned, turn, report.ok(), summary, false).await;
+                    finish_reflex_turn(&owned, turn, report.ok(), summary).await;
                 });
                 return DaemonReply::ok_status(status);
             }
@@ -1673,8 +1665,6 @@ async fn start_prompt_turn(
                 }]);
                 drop(st);
 
-                // Speak confirmation in parallel while focusing or launching the app!
-                say_ahead(shared, epoch, &reply).await;
                 let (ok, err_msg) = if let Some(id) = existing_id {
                     let focus = lume_wm::WmAction::FocusWindow { id };
                     let done = window_action(shared, epoch, &comp, Action::Shortcut(&focus)).await;
@@ -1688,7 +1678,7 @@ async fn start_prompt_turn(
                 } else {
                     err_msg.unwrap_or_else(|| format!("Failed to open {display_name}"))
                 };
-                return finish_reflex_turn(shared, turn, ok, summary, true).await;
+                return finish_reflex_turn(shared, turn, ok, summary).await;
             }
             RouteDecision::Reflex(ReflexAction::FocusedWindow { kind, badge, reply }) => {
                 let comp = st.comp.clone();
@@ -1716,14 +1706,7 @@ async fn start_prompt_turn(
                 }]);
                 drop(st);
                 let Some(id) = focused_id else {
-                    return finish_reflex_turn(
-                        shared,
-                        turn,
-                        false,
-                        "No focused window.".into(),
-                        false,
-                    )
-                    .await;
+                    return finish_reflex_turn(shared, turn, false, "No focused window.".into()).await;
                 };
                 let action = match kind {
                     FocusedWindowKind::ToggleFullscreen => lume_wm::WmAction::ToggleFullscreen { id },
@@ -1734,7 +1717,7 @@ async fn start_prompt_turn(
                     Ok(()) => (true, reply),
                     Err(err) => (false, err),
                 };
-                return finish_reflex_turn(shared, turn, ok, summary, false).await;
+                return finish_reflex_turn(shared, turn, ok, summary).await;
             }
             _ => {}
         }
@@ -4425,6 +4408,8 @@ mod tests {
             let mut st = shared.lock().await;
             st.config.claude_bin = Some(claude.bin.clone());
             st.status.voice_reply = true;
+            // an app the Dive does not open
+            st.config.app_aliases.push(lume_dive_core::config::AppAlias { spoken: "linha de comando".into(), command: "terminal".into() });
             st.events_tx.subscribe()
         };
         start_prompt_turn(&shared, prompt.into(), None, None).await;
@@ -4456,11 +4441,35 @@ mod tests {
             vec![wm]
         };
         for said in KEY_SHORTCUTS {
-            assert_eq!(says("said-keys", said, turns_down()).await, (false, 1, false), "{said}");
+            // refused by the compositor, or by a check of the Dive before it
+            let (asked_model, _, spoke) = says("said-keys", said, turns_down()).await;
+            assert!(!asked_model && !spoke, "{said}");
         }
-        for said in ["minimiza", "fecha a janela", "tela cheia"] {
+        for said in ["minimiza", "fecha a janela", "tela cheia", "abre o firefox"] {
             assert_eq!(says("said-window", said, turns_down()).await, (false, 0, false), "{said}");
             assert_eq!(says("said-window", said, vec![focused_on("firefox")]).await, (false, 0, true), "{said}");
+        }
+        let not_open = says("said-open", "abre a linha de comando", vec![focused_on("firefox")]).await;
+        assert_eq!(not_open, (false, 0, false), "it did not open");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_said_after_a_stop() {
+        let (sock, _) = fake_comp("said-stopped", "ok");
+        for stopped in [false, true] {
+            let shared = acting(&sock);
+            {
+                let mut st = shared.lock().await;
+                st.status.voice_reply = true;
+                st.turns = 1;
+                st.turn_open = true;
+                st.turn_gen = st.halt.load(Ordering::Acquire);
+                if stopped {
+                    st.cancel_turn_and_drop_lease(DivePhase::Idle, None);
+                }
+            }
+            finish_reflex_turn(&shared, 1, true, "Copiado.".into()).await;
+            assert_eq!(shared.lock().await.tts_cancel.is_some(), !stopped, "stopped: {stopped}");
         }
     }
 
