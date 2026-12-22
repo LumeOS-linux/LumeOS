@@ -11,6 +11,8 @@ pub mod activation;
 
 /// layer surface actions
 pub mod layer_surface;
+/// lume: a part of a surface that is a lens of the compositor's
+pub mod lens;
 /// motion of whole surfaces
 pub mod motion;
 /// popup actions
