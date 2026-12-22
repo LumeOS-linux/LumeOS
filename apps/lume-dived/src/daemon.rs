@@ -151,10 +151,11 @@ pub(crate) struct SharedState {
     pub(crate) stops: u64,
     /// Why the turn that runs was stopped, as the user reads it.
     stopped_by: Option<&'static str>,
-    /// The newest lease so far, and the newest of before the turn: what is still said of that one
-    /// comes late and stops nothing.
+    /// The newest lease so far, and the newest that was over for good when the turn began: what is
+    /// still said of that one comes late and stops nothing.
     newest_lease: u64,
     lease_before_turn: u64,
+    lease_over_at: Option<Instant>,
     /// Wakes the overlay sweeper when an overlay with a new deadline arrives.
     overlay_wake: Arc<tokio::sync::Notify>,
 }
@@ -212,6 +213,7 @@ impl SharedState {
             stopped_by: None,
             newest_lease: 0,
             lease_before_turn: 0,
+            lease_over_at: None,
             overlay_wake: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -282,7 +284,7 @@ impl SharedState {
         self.config.enabled = enabled;
         if mode == DiveMode::Guide || !enabled {
             self.halt_motion();
-            self.lease = None;
+            self.drop_lease();
             self.status.lease_active = false;
         }
     }
@@ -293,6 +295,22 @@ impl SharedState {
             self.lease_before_turn = 0;
         }
         self.newest_lease = lease.lease_id();
+    }
+
+    fn drop_lease(&mut self) {
+        self.lease = None;
+        self.lease_over_at = Some(Instant::now());
+    }
+
+    /// The newest lease, if the user cannot have pressed Esc under it since the turn before ended:
+    /// nobody has it, and lume-comp had the time to see it go. In doubt none is old, and Esc stops.
+    fn old_lease(&self) -> u64 {
+        const SEEN: Duration = Duration::from_millis(100);
+        let over = !self.turn_open
+            && self.lease.is_none()
+            && self.lease_gate.try_lock().is_ok()
+            && self.lease_over_at.is_some_and(|at| at.elapsed() >= SEEN);
+        if over { self.newest_lease } else { 0 }
     }
 
     fn halt_motion(&self) {
@@ -334,7 +352,7 @@ impl SharedState {
         }
         // Dropping `DiveLeaseClient` immediately closes the lease socket, causing
         // `lume-comp` to revoke the lease and release any synthetically held inputs.
-        self.lease = None;
+        self.drop_lease();
         self.status.lease_active = false;
         self.status.phase = phase;
         if let Some(msg) = message {
@@ -472,11 +490,12 @@ const LOST: &str = "Parei: perdi o controle da tela.";
 fn on_lease_aborted(st: &mut SharedState, lease_id: u64, reason: DiveAbortReason) {
     let ours = st.lease.as_ref().is_some_and(|l| l.lease_id() == lease_id);
     if ours {
-        st.lease = None;
+        st.drop_lease();
         st.set_lease_active(false);
     }
     // Esc twice on a turn that ended may be heard only after the next one began.
-    let late = st.turn_open && lease_id <= st.lease_before_turn;
+    // Without a number it is of now.
+    let late = st.turn_open && lease_id != 0 && lease_id <= st.lease_before_turn;
     if !reason.is_user_stop() || late {
         return;
     }
@@ -493,7 +512,7 @@ fn on_lease_aborted(st: &mut SharedState, lease_id: u64, reason: DiveAbortReason
         // revokes it while nothing runs: what moves stops, without a word.
         st.halt_motion();
         st.stops += 1;
-        st.lease = None;
+        st.drop_lease();
         st.set_lease_active(false);
         if st.status.phase == DivePhase::Acting {
             st.status.phase = DivePhase::Idle;
@@ -636,7 +655,8 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
         {
             // Nobody says when a client outside a turn is done, so it does not keep the controls.
             let mut st = shared.lock().await;
-            if !st.turn_open && !st.status.voice_listening && st.lease.take().is_some() {
+            if !st.turn_open && !st.status.voice_listening && st.lease.is_some() {
+                st.drop_lease();
                 st.set_lease_active(false);
             }
         }
@@ -1388,7 +1408,7 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> bool {
     let summary = st.stopped_by.take().filter(|_| !ok).unwrap_or(summary);
     st.halt_motion();
     st.active_cancel = None;
-    st.lease = None;
+    st.drop_lease();
     st.only_looks = None;
     st.status.lease_active = false;
     st.status.phase = if ok { DivePhase::Idle } else { DivePhase::Error };
@@ -1450,11 +1470,11 @@ async fn start_prompt_turn(
             let _ = prev.send(true);
         }
         st.turns += 1;
+        st.lease_before_turn = st.old_lease();
         st.turn_open = true;
         st.stopped_by = None;
         // It begins with no lease of before.
-        st.lease = None;
-        st.lease_before_turn = st.newest_lease;
+        st.drop_lease();
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
         st.turn_guard = TurnGuard::default();
@@ -2215,6 +2235,7 @@ pub(crate) async fn take_lease(shared: &Arc<Mutex<SharedState>>) -> io::Result<H
     }
     if !st.may_act(epoch) {
         // Stopped while asking: dropping it closes the socket and lume-comp lets go of everything.
+        st.lease_over_at = Some(Instant::now());
         st.status.lease_active = false;
         return Err(io::Error::other(STOPPED));
     }
@@ -2230,6 +2251,9 @@ pub(crate) async fn return_lease(shared: &Arc<Mutex<SharedState>>, lease: Option
     let client = lease.filter(|_| st.may_act(epoch)).map(HeldLease::into_client);
     let active = client.is_some();
     st.lease = client;
+    if !active {
+        st.lease_over_at = Some(Instant::now());
+    }
     st.set_lease_active(active);
 }
 
@@ -2860,6 +2884,9 @@ mod tests {
                             Some("dive_acquire") => json!({ "ok": true, "lease_id": id }),
                             Some("dive_input") if req["ops"].to_string().contains("bad") => {
                                 json!({ "ok": false, "error": "unknown keysym 'bad'" })
+                            }
+                            Some("dive_input") if req["target_window_id"] == "grabbed" => {
+                                json!({ "ok": false, "error": "refused: pointer grabbed by the user" })
                             }
                             Some("dive_input") if req["ops"][0]["keys"][0].as_str().is_some_and(|k| k.starts_with("fails: ")) => {
                                 json!({ "ok": false, "error": req["ops"][0]["keys"][0].as_str().unwrap().replacen("fails: ", "", 1) })
@@ -3501,6 +3528,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_scroll_the_user_does_not_let_happen_keeps_the_watch_for_esc() {
+        let (sock, seen) = fake_comp("grabbed", "ok");
+        let shared = acting(&sock);
+        as_task(&shared, async {
+            arm_kill_switch(&shared).await;
+            let armed = shared.lock().await.lease.as_ref().unwrap().lease_id();
+            // the fake turns down what is for a window called "grabbed"
+            {
+                let mut st = shared.lock().await;
+                st.wm_state.windows[0].id = "grabbed".into();
+                st.wm_state.focused_window = Some("grabbed".into());
+            }
+            let reach = crate::glide::Reach::By { dx: 0.0, dy: 300.0 };
+            let said = crate::glide::scroll(&shared, (100.0, 100.0), reach, crate::glide::Pace::default()).await;
+            assert!(said.unwrap_err().contains("took the mouse"));
+            assert_eq!(shared.lock().await.lease.as_ref().map(DiveLeaseClient::lease_id), Some(armed));
+            assert_eq!(acquired(&seen), 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn a_lost_lease_ends_what_the_task_may_do() {
         let (sock, seen) = fake_comp("lost", "ok");
         let shared = acting(&sock);
@@ -3559,6 +3608,12 @@ mod tests {
         let shared = acting(&sock);
         shared.lock().await.config.claude_bin = Some(FakeCli::mute("late-esc").bin);
         let first = turn_that_waits(&shared).await;
+        {
+            let mut st = shared.lock().await;
+            let turn = st.turns;
+            end_turn(&mut st, turn, true, "done");
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
         let second = turn_that_waits(&shared).await;
         assert!(second > first, "a turn has a lease of its own");
         let mut st = shared.lock().await;
@@ -3569,6 +3624,33 @@ mod tests {
         st.newest_lease = second + 1;
         on_lease_aborted(&mut st, second, DiveAbortReason::DoubleEscape);
         assert!(st.active_cancel.is_none() && st.lease.is_none());
+    }
+
+    #[tokio::test]
+    async fn in_doubt_of_which_turn_esc_was_for_it_stops() {
+        // how the turn before gave way to this one, and what lume-comp says afterwards
+        for case in ["replaced", "just ended", "no number", "a scroll still has it"] {
+            let (sock, _seen) = fake_comp("doubt", "ok");
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute("doubt").bin);
+            let first = turn_that_waits(&shared).await;
+            if case != "replaced" {
+                let mut st = shared.lock().await;
+                let turn = st.turns;
+                end_turn(&mut st, turn, true, "done");
+            }
+            if case != "just ended" {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            let gate = Arc::clone(&shared.lock().await.lease_gate);
+            let held = if case == "a scroll still has it" { Some(gate.lock().await) } else { None };
+            assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
+            drop(held);
+            let mut st = shared.lock().await;
+            assert!(st.active_cancel.is_some());
+            on_lease_aborted(&mut st, if case == "no number" { 0 } else { first }, DiveAbortReason::DoubleEscape);
+            assert!(st.active_cancel.is_none(), "{case}");
+        }
     }
 
     #[tokio::test]
