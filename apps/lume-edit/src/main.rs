@@ -464,6 +464,27 @@ impl App {
         save.map_or_else(Task::none, |save| self.write(index, save))
     }
 
+    /// Two tabs of one file would write over each other: the tab `index` is not
+    /// saved to one that another has open, or is being saved to.
+    fn taken_by_another(&self, index: usize, path: &Path) -> Option<Unsaved> {
+        use std::os::unix::fs::MetadataExt;
+        // By whatever name: through a link, or another of the file's own.
+        let real = |path: &Path| cosmic_edit::write::target(path).unwrap_or_else(|_| path.to_path_buf());
+        let file = |path: &Path| std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+        let (to, its) = (real(path), file(path));
+        let same = |other: &Path| real(other) == to || its.is_some() && file(other) == its;
+        let has = |doc: &Doc| {
+            let saving = doc.saving.iter().flat_map(|saving| [Some(&saving.path), saving.next.as_ref().map(|n| &n.path)]);
+            doc.path().into_iter().chain(saving.flatten().map(PathBuf::as_path)).any(same)
+        };
+        let taken = self.docs.iter().enumerate().any(|(i, doc)| i != index && has(doc));
+        taken.then(|| Unsaved {
+            tab: self.docs[index].draft_id.clone(),
+            path: path.to_path_buf(),
+            why: Arc::new(std::io::Error::other("it’s open in another tab. Save there, or choose another name")),
+        })
+    }
+
     fn write(&self, index: usize, save: Save) -> Task<Message> {
         let (doc, save) = (&self.docs[index], Arc::new(save));
         let id = doc.draft_id.clone();
@@ -1183,7 +1204,13 @@ impl App {
                 self.dialog_open = false;
                 let close = self.close.take_pending();
                 return match path {
-                    Some(path) => self.start_save(index, Some(path), close),
+                    Some(path) => match self.taken_by_another(index, &path) {
+                        Some(refused) => {
+                            self.unsaved.push(refused);
+                            Task::none()
+                        }
+                        None => self.start_save(index, Some(path), close),
+                    },
                     None => widget::text_input::focus(self.text_box_id.clone()),
                 };
             }
@@ -1543,6 +1570,40 @@ mod tests {
         look_and_save(&mut app, Duration::ZERO);
         assert!(copy.exists());
         cosmic_edit::write::discard(&copy);
+    }
+
+    #[test]
+    fn a_tab_is_not_saved_over_the_file_of_another() {
+        cosmic_edit::init();
+        let dir = std::env::temp_dir().join(format!("lume-edit-taken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let (a, link, hard) = (dir.join("a.txt"), dir.join("link.txt"), dir.join("hard.txt"));
+        let round = dir.join("..").join(dir.file_name().unwrap()).join("a.txt");
+        std::fs::write(&a, "a\n").unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink("a.txt", &link).unwrap();
+        let _ = std::fs::remove_file(&hard);
+        std::fs::hard_link(&a, &hard).unwrap();
+        let (mut app, _) = App::init(Core::default(), Flags { paths: Vec::new() });
+        app.docs = vec![Doc::open(&app.config, a.clone()).unwrap(), app.new_doc()];
+        app.active = 1;
+        for path in [&a, &link, &hard, &round] {
+            let _ = app.handle(Message::SaveAsResult(1, Some(path.clone())));
+            assert!(app.docs[1].saving.is_none(), "{path:?}");
+            let said = app.unsaved.pop().unwrap();
+            assert_eq!((&said.tab, &said.path), (&app.docs[1].draft_id, path));
+        }
+        // Its own file, and one that nobody has, are written.
+        let _ = app.handle(Message::SaveAsResult(0, Some(a)));
+        let _ = app.handle(Message::SaveAsResult(1, Some(dir.join("b.txt"))));
+        assert!(app.unsaved.is_empty() && app.docs.iter().all(|doc| doc.saving.is_some()));
+        // Nor one that another is on its way to.
+        app.docs.push(app.new_doc());
+        let round = dir.join("..").join(dir.file_name().unwrap()).join("b.txt");
+        let _ = app.handle(Message::SaveAsResult(2, Some(round)));
+        assert!(app.docs[2].saving.is_none() && app.unsaved.len() == 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

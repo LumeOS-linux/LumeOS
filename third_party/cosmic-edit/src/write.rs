@@ -31,7 +31,7 @@ use std::{
         Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use rustix::fs::{
@@ -51,6 +51,8 @@ pub enum Refusal {
     Unreadable,
     /// Only the administrator may write it, and others may change its folder.
     Shared,
+    /// Another is being put in the same folder, and does not get done.
+    Busy,
     /// It is not whole, and what it had is in this file.
     Kept(PathBuf),
 }
@@ -62,6 +64,7 @@ impl fmt::Display for Refusal {
             Self::Special => write!(f, "it’s a pipe or a device, not a file"),
             Self::Unreadable => write!(f, "it can’t be read, so what it has couldn’t be kept"),
             Self::Shared => write!(f, "only the administrator may write it, and it has other names or isn’t in a folder of the system"),
+            Self::Busy => write!(f, "another file is still being saved in its folder"),
             Self::Kept(copy) => write!(f, "it’s only partly written. What it had is in {}", copy.display()),
         }
     }
@@ -124,7 +127,7 @@ fn write_as_user(path: &Path, text: &[u8]) -> io::Result<Metadata> {
     if !readable {
         return Err(Refusal::Unreadable.into());
     }
-    write_in_place(path, &old, text)?;
+    write_in_place(path, (&old, &meta), text)?;
     old.metadata()
 }
 
@@ -146,7 +149,7 @@ fn same(a: &Metadata, b: &Metadata) -> bool {
 }
 
 /// Where the links lead, to a file that may not be there yet.
-fn target(path: &Path) -> io::Result<PathBuf> {
+pub fn target(path: &Path) -> io::Result<PathBuf> {
     let mut path = path.to_path_buf();
     for _ in 0..40 {
         match fs::read_link(&path) {
@@ -202,6 +205,26 @@ impl Drop for Named {
     }
 }
 
+/// Until it is dropped, no other of us puts a file in `folder`, here, in another
+/// process or as root: of two that wait for the same disk, each would find the
+/// file as it was, and the last one would win unasked. Where folders cannot be
+/// locked, or not be read, it is as if none were there.
+fn one_at_a_time(folder: &Path) -> io::Result<Option<File>> {
+    const PATIENCE: Duration = Duration::from_secs(60);
+    let Ok(lock) = File::open(folder) else { return Ok(None) };
+    let since = Instant::now();
+    loop {
+        match flock(&lock, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => return Ok(Some(lock)),
+            Err(rustix::io::Errno::WOULDBLOCK) if since.elapsed() < PATIENCE => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(rustix::io::Errno::WOULDBLOCK) => return Err(Refusal::Busy.into()),
+            Err(_) => return Ok(None),
+        }
+    }
+}
+
 /// Puts a new file in the place of `old`. None, with nothing done, if there is
 /// an old one and no other can take its place.
 fn replace(path: &Path, old: Option<(&File, &Metadata)>, text: &[u8], unnamed: bool) -> io::Result<Option<Metadata>> {
@@ -248,6 +271,7 @@ fn replace(path: &Path, old: Option<(&File, &Metadata)>, text: &[u8], unnamed: b
         }
         named = Some(Named(name));
     }
+    let _one = one_at_a_time(folder)?;
     let unchanged = match (plain(path)?, old) {
         (None, None) => true,
         (Some(now), Some((_, meta))) => same(&now, meta),
@@ -338,9 +362,12 @@ fn fgetxattr_all(file: &File, name: &OsStr) -> io::Result<Vec<u8>> {
 /// Writes over what `file` has. Nothing is touched before there is room for
 /// all of it and a copy of what was there is on the disk; that is put back if
 /// it fails, and stays if even that does, or the process is killed half way.
-fn write_in_place(path: &Path, file: &File, text: &[u8]) -> io::Result<()> {
-    // Another process may be here too: one after the other.
+fn write_in_place(path: &Path, (file, was): (&File, &Metadata), text: &[u8]) -> io::Result<()> {
+    // Another may be here too: one after the other, and the second is told.
     let _ = flock(file, FlockOperation::LockExclusive);
+    if !same(was, &file.metadata()?) {
+        return Err(Refusal::Changed.into());
+    }
     let mut old = Vec::new();
     (&*file).rewind()?;
     (&*file).read_to_end(&mut old)?;
@@ -595,7 +622,7 @@ sync -- "$t"
 # find the file as it was, and the last one would win unasked. The other may be
 # of an editor that was closed meanwhile.
 exec 9< "$d/"
-flock -w 60 -E 75 9 || [ $? != 75 ] || no 4 "another is being saved"
+flock -w 60 -E 75 9 || [ $? != 75 ] || no 6 "another is being saved"
 # Once more: a long text takes a while to be on the disk.
 if [ -n "$was" ]; then
     [ ! -L "$f" ] && [ "$(stat -c '%i %s %.9Y' -- "$f" 2>/dev/null)" = "$was" ] || no 4 "changed"
@@ -631,6 +658,7 @@ fn write_elevated(mut shell: Command, path: &Path, old: Option<&Metadata>, text:
         Some(126 | 127) => io::ErrorKind::PermissionDenied.into(),
         Some(3) => Refusal::Shared.into(),
         Some(4) => Refusal::Changed.into(),
+        Some(6) => Refusal::Busy.into(),
         _ if said.contains("No space left") => io::ErrorKind::StorageFull.into(),
         _ if said.contains("quota exceeded") => io::ErrorKind::QuotaExceeded.into(),
         _ if said.contains("Read-only file system") => io::ErrorKind::ReadOnlyFilesystem.into(),
@@ -877,6 +905,36 @@ mod tests {
             assert_eq!(names(&dir), ["a"]);
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn of_two_saves_that_wait_for_the_same_disk_the_second_is_told() {
+        let dir = folder("two");
+        for (name, links) in [("a", 1), ("b", 2)] {
+            let path = dir.join(name);
+            fs::write(&path, "old").unwrap();
+            if links == 2 {
+                fs::hard_link(&path, dir.join("other")).unwrap();
+            }
+            // Both have looked at the file by the time the first may go on.
+            let file = File::open(&path).unwrap();
+            let held = [one_at_a_time(&dir).unwrap().unwrap(), file];
+            flock(&held[1], FlockOperation::LockExclusive).unwrap();
+            let save = |text: &'static [u8]| {
+                let path = path.clone();
+                std::thread::spawn(move || write_as_user(&path, text))
+            };
+            let both = [save(b"first"), save(b"second")];
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+            let done = both.map(|save| save.join().unwrap());
+            let told = |done: &io::Result<_>| done.as_ref().is_err_and(|e| matches!(refusal(e), Some(Refusal::Changed)));
+            assert_eq!((done.iter().filter(|d| d.is_ok()).count(), done.iter().filter(|d| told(d)).count()), (1, 1), "{name}");
+            let there: &[u8] = if done[0].is_ok() { b"first" } else { b"second" };
+            assert_eq!(fs::read(&path).unwrap(), there);
+        }
+        assert_eq!(names(&dir), ["a", "b", "other"]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
