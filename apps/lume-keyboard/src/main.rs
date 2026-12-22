@@ -724,6 +724,9 @@ fn harden() {
 
 fn main() -> cosmic::iced::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    // Whatever `RUST_LOG` says: at `trace` the text is told as it is drawn, and
+    // the accents of a key are drawn when it is held.
+    log::set_max_level(log::max_level().min(log::LevelFilter::Info));
     harden();
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("lume-keyboard {}", env!("CARGO_PKG_VERSION"));
