@@ -7,7 +7,7 @@ with the turns: each one is a list of steps (`act`), or `say`, `open` or `window
 `target`; with `element_of`, the number is the one of that other element. Asked about a picture, it has perfect eyes for one thing: the block painted in pure magenta.
 That way what fails is the aim, the typing or the checks of the Dive, never the model.
 """
-import base64, io, json, os, pathlib, re, sys, time
+import base64, io, json, os, pathlib, re, subprocess, sys, time
 
 sys.stderr = open(pathlib.Path(os.environ["BENCH_SCRIPT"]).with_name("stub.log"), "a")
 SCRIPT = pathlib.Path(os.environ["BENCH_SCRIPT"])
@@ -50,9 +50,13 @@ def plain(name):
     return json.loads('"' + re.sub(r"\\u\{([0-9a-f]+)\}", lambda m: json.dumps(chr(int(m[1], 16)))[1:-1], name).replace("\\'", "'").replace("\\0", "\\u0000") + '"')
 
 
-def fill(step, text):
-    """Puts the element id, or the window id, of what the step names."""
+def fill(step, text, size=None):
+    """Puts the element id, or the window id, of what the step names. `share` is a place of the monitor, in parts of it, for
+    a program that lists nothing: in pixels of the picture, or in thousandths for the slow model."""
     step = dict(step)
+    if share := step.pop("share", None):
+        wide, high = size or (1000, 1000)
+        return step | {"x": round(share[0] * wide), "y": round(share[1] * high)}
     name = step.pop("name", None)
     if name is None:
         return step
@@ -69,6 +73,8 @@ def fill(step, text):
 
 
 def answer(text):
+    size = re.search(r"(?:IMAGE=|attached )(\d+)x(\d+)", text)
+    size = size and (int(size[1]), int(size[2]))
     turns = json.loads(SCRIPT.read_text())
     at = int(STATE.read_text()) if STATE.exists() else 0
     turn = turns[at] if at < len(turns) else {"say": "Pronto."}
@@ -78,7 +84,7 @@ def answer(text):
         time.sleep(turn["think"])
     more = at + 1 < len(turns)
     brain = "[USUÁRIO]" in text or "[RESULTADO" in text or "[ERRO]" in text
-    act = [fill(s, text) for s in turn.get("act", [])]
+    act = [fill(s, text, size) for s in turn.get("act", [])]
     window = turn.get("window")
     if window and window["type"] != "focus_by_name":  # that one goes by the words of the user, with no id
         window = dict(window)
@@ -99,6 +105,65 @@ def answer(text):
     return plan
 
 
+class Tools:
+    """The tools of the Dive, as the slow model reaches them: the MCP server that its options name."""
+
+    def __init__(self):
+        config = json.loads(sys.argv[sys.argv.index("--mcp-config") + 1])["mcpServers"]["lume-dive"]
+        self.p = subprocess.Popen([config["command"], *config["args"]], env=os.environ | config.get("env", {}), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.n = 0
+        self.ask("initialize", protocolVersion="2024-11-05", capabilities={}, clientInfo={"name": "bench", "version": "1"})
+        self.p.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+
+    def ask(self, method, **params):
+        self.n += 1
+        self.p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params}) + "\n")
+        self.p.stdin.flush()
+        for line in self.p.stdout:
+            reply = json.loads(line)
+            if reply.get("id") == self.n:
+                return reply
+
+    def use(self, name, **arguments):
+        """What the tool said, and whether it went well."""
+        reply = self.ask("tools/call", name=name, arguments=arguments)
+        done = reply.get("result") or {}
+        words = " ".join(c.get("text", "") for c in done.get("content", [])) or json.dumps(reply.get("error"))
+        with open(SCRIPT.with_name("told.txt"), "a") as told:
+            told.write(words + "\n")
+        return words, not (done.get("isError") or "error" in reply)
+
+
+def slow():
+    """The whole script through the tools, as the slow model would. What the last thing that failed said, or that it is done."""
+    tools = Tools()
+    for turn in json.loads(SCRIPT.read_text()):
+        time.sleep(turn.get("think", 0))
+        if turn.get("say") and not (turn.get("act") or turn.get("open") or turn.get("window")):
+            return turn["say"]
+        words, _ = tools.use("dive_context", include_a11y=True)
+        try:
+            seen = json.loads(words)
+        except ValueError:
+            return words[:300]
+        listed = (seen.get("a11y") or {}).get("text") or ""
+        if turn.get("open"):
+            words, well = tools.use("dive_open", **(turn["open"] if isinstance(turn["open"], dict) else {"app": turn["open"]}))
+        elif turn.get("window"):
+            want = dict(turn["window"])
+            lines = "".join(f'- id={w["id"]} app={w["app_id"]} title={json.dumps(w.get("title") or "", ensure_ascii=False)}{" [FOCUSED]" if w.get("focused") else ""}\n' for w in seen.get("windows", []))
+            want["id"] = find_window(lines, want.pop("title", ""), want.pop("app", ""))
+            words, well = tools.use("dive_window_action", action=want)
+        else:
+            if any("share" in s for s in turn.get("act", [])):  # thousandths are of the last picture
+                tools.use("dive_see")
+            words, well = tools.use("dive_act_batch", ops=[fill(s, listed) for s in turn.get("act", [])], reason="roteiro", **({"coord_space": "norm1000"} if any("share" in s for s in turn.get("act", [])) else {}))
+        if not well:
+            return words[:300]
+    return "Pronto."
+
+
+SLOW = any("mcp__lume-dive" in a for a in sys.argv)
 for line in sys.stdin:
     try:
         content = json.loads(line)["message"]["content"]
@@ -109,6 +174,12 @@ for line in sys.stdin:
     picture = next((p["source"]["data"] for p in parts if p["type"] == "image"), None)
     with open(SCRIPT.with_name("told.txt"), "a") as told:
         told.write(text + "\n")
+    if SLOW or "USER:" in text:
+        with open(SCRIPT.with_name("route.txt"), "a") as route:
+            route.write("slow\n" if SLOW else "quick\n")
+    if SLOW:
+        print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": slow(), "usage": {}}, ensure_ascii=False), flush=True)
+        continue
     deciding = any(mark in text for mark in ("[USUÁRIO]", "[RESULTADO", "[ERRO]", "USER:"))
     if picture and not deciding:
         spot = magenta(picture)

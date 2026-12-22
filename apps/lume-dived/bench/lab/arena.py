@@ -50,6 +50,18 @@ user_pref("network.proxy.no_proxies_on", "");
 """
 
 
+def own_program(name):
+    """A program that the user keeps in their own folder, as WordCraft or Obsidian: a browser of its own, copied there, whose
+    file belongs to the user. For the Dive only the place and the owner of the file count."""
+    place = HOME / "Programas" / name
+    if not place.exists():
+        real = pathlib.Path(shutil.which("chromium")).resolve()
+        real = real.parent if real.parent.name == "chromium" else pathlib.Path("/usr/lib/chromium")
+        shutil.copytree(real, place)
+        (place / "chromium").rename(place / name.lower())
+    return place / name.lower()
+
+
 def until(check, seconds, step=0.1):
     deadline = time.time() + seconds
     while time.time() < deadline:
@@ -318,7 +330,7 @@ class Arena:
         return [json.loads(l) for f in sorted((self.root / "state").glob("lumeos/dive/trace-*.jsonl")) for l in open(f) if l.endswith("\n")]
 
 
-def programs(folder, web, blind):
+def programs(folder, web, blind, apps=()):
     """The browsers as the Dive finds them on PATH: the real ones, on an empty profile and the local web."""
     chrome = shutil.which("google-chrome-stable") or shutil.which("chromium")
     firefox = shutil.which("firefox")
@@ -341,6 +353,9 @@ def programs(folder, web, blind):
             (bin / name).chmod(0o755)
     # The other apps the Dive may open: here they only leave a note that somebody opened them.
     for name in ("lume-term", "lume-files", "lume-settings", "lume-edit", "lume-calc", "lume-viewer", "lume-player", "lume-monitor"):
+        if name in apps:
+            (bin / name).symlink_to(HOME / ".local/bin" / name)
+            continue
         (bin / name).write_text(f"#!/bin/sh\necho {name} >> {folder / 'opened'}\n")
         (bin / name).chmod(0o755)
     # The Dive opens a bare address with it.
@@ -350,7 +365,7 @@ def programs(folder, web, blind):
 
 
 @contextlib.contextmanager
-def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False, late=False):
+def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False, late=False, apps=(), files=()):
     """`late` leaves accessibility off for the daemon to turn on, when the browser is already there."""
     root = pathlib.Path(tempfile.mkdtemp(prefix=f"dive-{name}-"))
     runtime, config, state = root / "run", root / "config", root / "state"
@@ -360,7 +375,10 @@ def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False, late=False):
     sway = shutil.which("sway") or str(SWAY / "bin/sway")
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "LUME_COMP_SOCK", "SWAYSOCK")}
     env |= {"XDG_RUNTIME_DIR": str(runtime), "XDG_CONFIG_HOME": str(config), "XDG_STATE_HOME": str(state), "GTK_USE_PORTAL": "0",
-            "LUME_DIVE_SOCK": f"{runtime}/lume-dive.sock", "MOZ_ENABLE_WAYLAND": "1", "PATH": f"{programs(root, web, blind or late)}:{os.environ['PATH']}"}
+            "LUME_DIVE_SOCK": f"{runtime}/lume-dive.sock", "MOZ_ENABLE_WAYLAND": "1", "PATH": f"{programs(root, web, blind or late, apps)}:{os.environ['PATH']}"}
+    for path, words in dict(files).items():
+        (HOME / path).parent.mkdir(parents=True, exist_ok=True)
+        (HOME / path).write_bytes(words if isinstance(words, bytes) else words.encode())
     width, height = (round(v * scale) for v in size)
     (root / "sway.conf").write_text(f"output HEADLESS-1 mode {width}x{height}@60Hz scale 1\nxwayland disable\ndefault_border none\n")
     started = []
@@ -383,7 +401,7 @@ def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False, late=False):
             raise RuntimeError("lume-comp did not start")
         env["WAYLAND_DISPLAY"] = inner[0]
         here = Arena(root, env, start, web, scale)
-        here.comp = running
+        here.comp, here.size = running, size
         here.keyboard = keys.Keyboard(runtime / env["OUTER"])
         here.plug_mouse = lambda: keys.Mouse(runtime / env["OUTER"], (width, height))  # only for the cases that need it
         if scale != 1:

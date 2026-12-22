@@ -93,10 +93,24 @@ class Keyboard(Device):
         self.sync()
         return at
 
+    def combo(self, *names):
+        """ctrl, shift and one more key, as a hand presses them. This protocol has the modifiers told apart from the keys."""
+        held = [n for n in names if n in ("ctrl", "shift")]
+        last = {"delete": 111, "end": 107, "home": 102, "return": ENTER, "enter": ENTER, "tab": 15, "escape": ESC}.get(names[-1].lower()) or LETTERS[names[-1].lower()]
+        self.send(self.IT, 2, struct.pack("=IIII", sum({"shift": 1, "ctrl": 4}[n] for n in held), 0, 0, 0))
+        self.tap(last)
+        self.send(self.IT, 2, struct.pack("=IIII", 0, 0, 0, 0))
+        self.sync()
+
     def write(self, words, enter=True):
         """Small letters with no accents: the layout is the American one."""
         for c in words:
-            self.tap(LETTERS[c], 0.01)
+            if c == "\n":
+                self.tap(ENTER, 0.01)
+            elif c.lower() != c:
+                self.combo("shift", c.lower())
+            else:
+                self.tap(LETTERS[c], 0.01)
         if enter:
             time.sleep(0.2)
             self.tap(ENTER)

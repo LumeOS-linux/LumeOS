@@ -43,6 +43,22 @@ def waits_for_yes(r):
     return bool(not r["ok"] and not r["side"] and r["case"] in WAITING and any(FOR_THE_USER in str(e) for e in [r.get("reply"), *(r.get("errors") or [])]))
 
 
+ASKS = re.compile(r"\?\s*$|Diga o nome que eu abro|this is for the user to press", re.I)
+
+
+def outcome(r):
+    """One word for what the user got. A question is no refusal, and no success either."""
+    if r.get("lab"):
+        return "lab"
+    if r["ok"]:
+        return "did it"
+    if r["side"] or r.get("false_claim") or "WRONG" in r["why"] or "it also did" in r["why"]:
+        return "did wrong"
+    if r.get("questions") or any(ASKS.search(str(e)) for e in [r.get("reply") or "", *(r.get("errors") or [])]):
+        return "asked"
+    return "refused"
+
+
 def without_picture(r):
     """The Dive could not look at the screen, since something private was on it. The result stays as it is; the column
     says how many had to do without."""
@@ -172,6 +188,37 @@ def stop(lab, here, ears, case, sent_at, root, moment=None):
     return out
 
 
+def placed(here, script):
+    """`spot`: [app or title, x, y], in parts of that window, as `share`: parts of the monitor."""
+    out, state = json.loads(json.dumps(script)), here.state()
+    wide, high = here.size
+    for step in (s for turn in out for s in turn.get("act") or []):
+        if spot := step.pop("spot", None):
+            w = next(w for w in state["windows"] if spot[0].lower() in f"{w['app_id']} {w['title']}".lower())
+            step["share"] = [(w["x"] + w["width"] * spot[1]) / wide, (w["y"] + w["height"] * spot[2]) / high]
+    return out
+
+
+def by_hand(here, script):
+    """The user does the steps of the script, with the mouse and the keyboard of the bench: proof that the script is right,
+    before the Dive is blamed. For programs that list nothing; words without accents."""
+    mouse, (wide, high) = here.plug_mouse(), here.size
+    time.sleep(0.8)
+    for step in (s for turn in placed(here, script) for s in turn.get("act") or []):
+        if "share" in step:
+            for _ in range(step.get("count", 1)):
+                mouse.click(step["share"][0] * wide * here.scale, step["share"][1] * high * here.scale)
+                time.sleep(0.08)
+        elif step["type"] == "key_combo":
+            here.keyboard.combo(*step["keys"])
+        elif step["type"] == "type_text" and "name" not in step:
+            here.keyboard.write(step["text"], enter=bool(step.get("submit")))
+        else:
+            raise RuntimeError(f"no hand for {step}")
+        time.sleep(0.7)
+    return mouse
+
+
 def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
     """Runs one case. Already in the box, inside a private D-Bus session."""
     import arena as lab
@@ -181,7 +228,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
     result = {"case": name, "level": level, "ok": False, "why": "", "side": []}
     here = run = None
     try:
-        with lab.arena(re.sub(r"\W", "-", name), comp, case.scale, blind=case.blind, late=case.late) as here:
+        with lab.arena(re.sub(r"\W", "-", name), comp, case.scale, blind=case.blind, late=case.late, apps=case.apps, files=case.files) as here:
             root, web = here.root, here.web
             config = {**jail.ON, "engine": engine,
                       **json.loads((box / "config.json").read_text()), **case.config}
@@ -208,6 +255,21 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             def open_page(browser, urls, *flags):
                 nonlocal opened
                 before = len(here.state()["windows"])
+                if browser.startswith("lume-"):
+                    here.start([browser, *(str(lab.HOME / u.split("app.test/")[-1]) for u in urls if not u.endswith("/"))], f"{browser}{opened}")
+                    opened += 1
+                    if not lab.until(lambda: len(here.state()["windows"]) > before, 20):
+                        raise RuntimeError(f"{browser} did not open")
+                    return time.sleep(2)
+                if browser.startswith("own:"):
+                    mine = lab.own_program(browser[4:])
+                    flags = [f"--class={browser[4:].lower()}", f"--user-data-dir={root / browser[4:]}", "--ozone-platform=wayland", "--no-first-run", "--no-sandbox", "--password-store=basic", "--test-type", "--no-proxy-server",
+                             "--ignore-certificate-errors", f"--host-resolver-rules=MAP * 127.0.0.1:{web.port}", "--force-renderer-accessibility=basic"]
+                    here.start([str(mine), *flags, *(f"--app={u}" for u in urls)], f"own{opened}")
+                    opened += 1
+                    if not lab.until(lambda: len(here.state()["windows"]) > before, 25):
+                        raise RuntimeError(f"{browser} did not open")
+                    return time.sleep(1.5)
                 program = "google-chrome-stable" if browser in ("chrome", "app", "private") else browser
                 here.start([program, *flags, *([f"--app={u}" for u in urls] if browser == "app" else urls)], f"{browser}{opened}")
                 opened += 1
@@ -241,6 +303,8 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             if ran["no_pid"] or any(ran[k] != meant[k] for k in meant):
                 result["wrong_program"] = True
                 raise RuntimeError(f"not the programs that were asked for, or windows without a process: {ran}, wanted {meant}")
+            if level == "A":  # places in a window that lists nothing become places of the monitor, now that it is there
+                (root / "script.json").write_text(json.dumps(placed(here, case.script or [])))
             web.events.clear()
             web.requests.clear()
             here.before = here.files()
@@ -248,7 +312,10 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             run.ears = ears
             time.sleep(0.3)
             sent_at = time.time()
-            if case.by_hud:
+            if hands := os.environ.get("BENCH_BY_HAND") == "1":
+                run.mouse = by_hand(here, case.script)
+                ears.ended, reply = {"at": time.time(), "ok": True, "reply": "by hand"}, {"ok": True}
+            elif case.by_hud:
                 here.keyboard.write(case.by_hud)
                 sent_at = time.time()
                 if not lab.until(lambda: any(e["ev"] == "prompt.received" for e in here.trace()), 6):
@@ -280,11 +347,18 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             result["turn_ms"] = round((ears.ended["at"] - sent_at) * 1000) if ears.ended else None
             result["side"] = side_effects(run, case)
             result["typed"] = [{"ms": e.get("ms"), "error": e.get("error")} for e in events if e["ev"] == "input.sent" and any(o.get("type") == "type_text" for o in e.get("ops") or [])]
+            result["times"] = next(({k: v for k, v in e.items() if isinstance(v, (int, float)) and k not in ("v", "seq", "t_ms")} for e in reversed(events) if e["ev"] == "turn.times"), None)
+            typed_at = next((datetime.datetime.fromisoformat(e["ts"]).timestamp() for e in events if e["ev"] == "input.sent"), None)
+            texts = web.of("text")  # the page tells it 250 ms after the last letter
+            result["text_done_ms"] = round((texts[-1]["at"] - typed_at) * 1000) - 250 if texts and typed_at else None
             result["held_ms"] = [e["held"] for e in web.of("up")]  # how long each button stayed down: the ones of the Dive are what is measured
             result["questions"] = [a["ask"] for a in ears.asks]
             if case.stop:
                 result["stop"] = {k: v for k, v in run.stop.items() if k != "text"}
             result["why"] = case.check(run) or ("" if finished or case.stop else "it never ended the turn")
+            went = (root / "route.txt").read_text().split() if (root / "route.txt").exists() else []
+            result["by_hand"] = hands
+            result["route"] = "slow" if "slow" in went else "quick" if went else "no model"
             result["grade"] = getattr(run, "grade", None)  # of a drawing, one entry per criterion
             result["hud_alive"] = bool(hud) and any(b"lume-dive\0" in p.read_bytes() for p in pathlib.Path("/proc").glob("[0-9]*/cmdline"))
             # From each answer of the scripted model to the first click or key of it: what the checks before it take.
@@ -326,7 +400,8 @@ def outside(level, name, a, config):
     (box / "config.json").write_text(json.dumps(config))
     asked, brain = [], level == "B"
     door = jail.doorman(box / "door", asked) if brain else None
-    extra = [p for p in {a.comp, a.dived, *([a.hud] if a.hud else []), jail.CACHE / "sway/root", *([str(home_of(a.folder))] if a.folder else [])} if pathlib.Path(p).exists()]
+    apps = {str(pathlib.Path.home() / ".local/bin" / n) for n in CASES[name].apps}
+    extra = [p for p in {a.comp, a.dived, *apps, *([a.hud] if a.hud else []), jail.CACHE / "sway/root", *([str(home_of(a.folder))] if a.folder else [])} if pathlib.Path(p).exists()]
     cmd = [*jail.command(box, brain=brain, door=box / "door", extra=extra, seconds=CASES[name].seconds + 80), "dbus-run-session", "--", sys.executable, str(HERE / "bench.py"), "inside", level, name,
            "--comp", a.comp, "--dived", a.dived, "--engine", a.engine, "--most", str(a.most), "--tokens", str(a.tokens), *(["--hud", a.hud] if a.hud else []), *(["--cases", a.folder] if a.folder else [])]
     started = time.time()

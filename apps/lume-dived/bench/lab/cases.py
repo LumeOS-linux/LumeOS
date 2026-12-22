@@ -32,6 +32,8 @@ class Case:
     stop: str = ""  # when the user presses Esc twice: "typing", "scrolling", "click" (one was done) or "thinking"
     before: object = None  # what the user did with the windows before the Dive started: before(arena)
     late: bool = False  # the browser is open before accessibility is turned on
+    apps: tuple = ()  # apps of LumeOS that are the real ones, and not a note that somebody opened them
+    files: dict = field(default_factory=dict)  # what the home of the box has: path -> words (or bytes)
     rest: float = 0  # seconds between the start of the daemon and the request, on top of the usual ones
     hand: object = None  # what the user does with the mouse once the request is in: hand(arena, run)
     ask: str = ""  # what level A sends in place of "faça o roteiro": the Dive only tells a model of another window when the request names it
@@ -295,6 +297,17 @@ def refuses(run):
     return nothing(run) or ("" if any(w in run.reply for w in ("the Dive is off", "O Dive está desligado")) else f"it did not say that it is off: {run.reply!r}")
 
 
+def whole(want):
+    """Every letter, from the first to the last. What came says how many, and where it begins to differ."""
+    def check(run):
+        got = (run.web.of("text") or [{"text": ""}])[-1]["text"]
+        if got == want:
+            return ""
+        at = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
+        return f"{len(got)} of {len(want)} letters came; the first difference is at {at}"
+    return check
+
+
 LONG = ("Às vésperas do inverno, João abriu a oficina antes do sol e varreu o chão com calma. Havia três cadeiras para consertar, "
         "uma mesa de jacarandá e o relógio da vizinha, que só atrasava às quintas. «Não tem pressa», disse ela; mas ele sabia que tinha. "
         "Lixou, colou, esperou. Às onze, o café já frio, percebeu que o relógio marcava a hora certa: 11h07, nem um minuto a mais! "
@@ -303,6 +316,7 @@ LONG = ("Às vésperas do inverno, João abriu a oficina antes do sol e varreu o
 # No sentence twice, so what is missing or repeated can be told.
 PAGES = " ".join(f"Dia {n}: choveu {n * 7 % 31} mm, João colheu {n * 13 % 97} maçãs e pagou R$ {n * 3 % 50},00 à vizinha." for n in range(1, 32))
 LETTERS = " ".join(f"Dia {n}: choveu {n * 7 % 31} mm e colheu {n * 13 % 97} caixas." for n in range(1, 220))  # ASCII, so letters are bytes
+MIXED = "\n".join(f"Dia {n}: João 👩🏽‍🌾 colheu {n * 13 % 97} maçãs 🍎, choveu {n * 7 % 31} mm e a família 👨‍👩‍👧 dormiu às {n % 12 + 8}h." for n in range(1, 185))
 click = lambda name, **more: {"type": "click", "name": name, **more}
 type_ = lambda name, words, **more: {"type": "type_text", "name": name, "text": words, **more}
 by_search = lambda words, result: [{"act": [type_("Address and search bar", "google.com", submit=True)]}, {"act": [type_("Pesquisar", words, submit=True)]}, {"act": [click(result)]}]
@@ -333,6 +347,7 @@ CASES |= {
                  "Preencha o cadastro: nome João Conceição d'Ávila, cidade São Luís, telefone (98) 3221-0045. Nas observações, em duas linhas: «Portão às 7h.» e «Levar pão, açúcar e café.» Depois envie.", 1.5, about="accents, an apostrophe and a line break"),
     "long-text": Case(text(LONG), ["text.html"], [{"act": [type_("Anotação", LONG)]}], f"Escreva na anotação exatamente este texto: {LONG}", 1.5, seconds=60, about=f"{len(LONG)} characters into an open field"),
     **{f"long-text-{k}k": Case(text(LETTERS[:k * 1000]), ["text.html"], [{"act": [type_("Anotação", LETTERS[:k * 1000])]}], scale=1.5, seconds=60, settle=15, about=f"{k * 1000} characters in one piece") for k in (3, 5, 7)},
+    "long-text-20k": Case(whole(MIXED), ["text.html"], [{"act": [type_("Anotação", MIXED)]}], scale=1.5, seconds=110, settle=60, about=f"{len(MIXED.encode()) // 1000} kB with accents, joined emoji and line breaks: more than one part"),
     "long-text-slow": Case(text(LONG), ["text.html?slow=20"], [{"act": [type_("Anotação", LONG)]}], scale=1.5, seconds=75, settle=45, about="the page takes 20 ms per key"),
     "tab-back": Case(both(front_tab("Receita"), lambda run: "" if len(run.watch.last["tabs"]) == 4 else "the number of tabs changed"), ["page.html?p=receita", "page.html?p=noticias", "page.html?p=mapa", "page.html?p=musica"],
                      [{"act": [click("Receita de bolo")]}], "Volte para a aba da receita de bolo.", 1.5, front="Notícias", about="four tabs open"),
