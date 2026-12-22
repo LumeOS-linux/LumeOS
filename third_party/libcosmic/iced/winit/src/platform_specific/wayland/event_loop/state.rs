@@ -1424,6 +1424,22 @@ impl SctkState {
                                 } else{
                                     layer_surface.surface.set_input_region(None);
                                 }
+                                // The region is double-buffered: committed now, not
+                                // with the next frame, which a surface on its way
+                                // out (or one that draws nothing new, a scrim) may
+                                // not draw for long: lume-comp sends a hidden
+                                // surface its frame callbacks at 1 Hz. Until then it
+                                // kept taking the presses meant for what is under it
+                                // (F85). Only a frame about to be drawn (its callback
+                                // came, the redraw is asked for) commits it itself: a
+                                // commit from here could land inside its present.
+                                let surface = layer_surface.surface.wl_surface();
+                                if !matches!(
+                                    self.frame_status.get(&surface.id()),
+                                    Some(FrameStatus::Ready)
+                                ) {
+                                    surface.commit();
+                                }
                             }
                         }
                         platform_specific::wayland::layer_surface::Action::OpaqueZone { id, zone } => {
