@@ -57,6 +57,9 @@ print("SUÍTE", rc, f"{s:.0f}s", *re.findall(r"^(?:     Running .*|test result.*
 if rc: print("\n".join(re.findall(r"^thread .*panicked at.*(?:\n.*){4}", out, re.M))); print(out[-3000:]); sys.exit(1)
 PERTO = ["another_comp", "hidden_menu", "at_the_start", "older_", "the_whole_request", "turning_", "first_click_on", "settings_", "what_acts_right", "esc_twice", "on_a_locked", "a_dive_turned", "a_shortcut_shows", "off_nothing", "::menus::"]
 print("LOTE %d a %d de %d" % (LO, HI, len(M)), flush=True)
+rc, out, s = test(["-p", D, "--bin", "lume-dived", "--", *PERTO], 300)
+print("TRECHO SEM DEFEITO", rc, f"{s:.0f}s", *re.findall(r"^test result.*$", out, re.M), flush=True)
+if rc: print(out[-3000:]); sys.exit(1)
 for n, f, a, b, pk in M[LO:HI]:
     intactos(n); antes = inicio[f]; assert antes.count(a) == 1, (n, antes.count(a))
     open(f, "w").write(antes.replace(a, b))
@@ -72,5 +75,8 @@ for n, f, a, b, pk in M[LO:HI]:
     como = "PEGO" if rc and caiu else "TEMPO" if rc is None else "NÃO COMPILOU" if rc else "SOBREVIVEU"
     ruim += como != "PEGO"
     print(f"{como} | {n} | {s:.0f}s | {', '.join(c.split('::')[-1] for c in caiu)}", flush=True)
+    # Por que cada teste caiu: a afirmação que não valeu, com os dois lados.
+    for m in re.finditer(r"^thread '([^']+)'[^\n]* panicked at ([^\n]+):\n((?:[^\n]+\n){1,3})", out, re.M):
+        print("   CAIU", m[1].split("::")[-1], "|", m[2], "|", " ".join(m[3].split())[:260], flush=True)
     if como == "NÃO COMPILOU": print("\n".join(re.findall(r"^error.*$", out, re.M)[:4]), flush=True)
 sys.exit(bool(ruim))
