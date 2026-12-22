@@ -182,6 +182,11 @@ impl Proof {
         if any(|act| matches!(act.fate, None | Some(Fate::Unknown))) {
             return Fate::Unknown;
         }
+        // A text after the last press, which nobody could read, is not seen because the press was.
+        let since = self.acts.iter().rposition(|act| act.kind.presses() && act.fate != Some(Fate::Nothing)).map_or(0, |i| i + 1);
+        if self.acts[since..].iter().any(|act| act.kind == Kind::Type && act.fate == Some(Fate::Ran)) {
+            return Fate::Ran;
+        }
         let last = self.acts.last().and_then(|act| act.fate);
         if last == Some(Fate::Nothing) {
             return Fate::Nothing;
@@ -202,9 +207,11 @@ impl Proof {
     }
 
     /// Whether all that nobody saw is a text that went out whole into the window in front. That is as
-    /// far as it goes where an app does not describe its screen, and no error.
+    /// far as it goes where an app does not describe its screen, and no error. One that went where no
+    /// field had the keyboard says so in its `why`, and is no such text.
     pub fn is_only_unread(&self) -> bool {
-        self.standing() == Fate::Ran && !self.acts.iter().any(|act| act.kind.presses() && act.fate == Some(Fate::Ran))
+        let astray = |act: &Act| act.fate == Some(Fate::Ran) && (act.kind.presses() || act.why.is_some());
+        self.standing() == Fate::Ran && !self.acts.iter().any(astray)
     }
 
     /// The last action was seen to work after all.
@@ -432,6 +439,15 @@ mod tests {
             assert!(!of(&[(kind, Some(Fate::Ran)), (Kind::Type, Some(Fate::Ran))]).is_only_unread(), "{kind:?}");
         }
         assert!(!of(&[(Kind::Type, Some(Fate::Unknown))]).is_only_unread() && !Proof::default().is_only_unread());
+        // R-VISTO M3: the click before it was seen, and the text was not
+        let after_a_click = of(&[(Kind::Click, Some(Fate::Seen)), (Kind::Type, Some(Fate::Ran))]);
+        assert_eq!((after_a_click.standing(), after_a_click.is_only_unread()), (Fate::Ran, true));
+        assert_eq!(of(&[(Kind::Type, Some(Fate::Ran)), (Kind::Click, Some(Fate::Seen))]).standing(), Fate::Seen);
+        let mut astray = Act::new(Kind::Type, "digitar o texto".into(), Some(Fate::Ran));
+        astray.why = Some("nenhum campo de texto estava com o teclado");
+        let mut proof = Proof::default();
+        proof.add(astray);
+        assert!(!proof.is_only_unread() && proof.standing() == Fate::Ran);
     }
 
     #[test]

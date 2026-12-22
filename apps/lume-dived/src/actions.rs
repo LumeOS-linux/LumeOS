@@ -150,7 +150,7 @@ pub struct Target {
 }
 
 impl Target {
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.element.is_none() && self.text.is_none() && self.point.is_none()
     }
 
@@ -335,8 +335,13 @@ pub struct Saw {
     pub aim: Option<Aim>,
     /// The field was read and holds the text.
     pub read: bool,
-    /// What went out of a step that failed later. Its fate is of the rest.
-    pub began: Option<Began>,
+    /// The click that gives the keyboard went out, on something that is no known text field. When the
+    /// step failed, its fate is of the rest.
+    pub clicked: bool,
+    /// The whole text went out, and only its Enter is missing.
+    pub typed: bool,
+    /// The app describes its screen, and no text field had the keyboard when the text went out.
+    pub nowhere: bool,
 }
 
 /// The spot a step ended up at, and what is there.
@@ -346,14 +351,6 @@ pub struct Aim {
     pub role: &'static str,
     pub name: String,
     pub area: Option<Rect>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Began {
-    /// The click that gives the keyboard, on something that is not a text field.
-    Clicked,
-    /// The whole text. Only its Enter is missing.
-    Typed,
 }
 
 /// What one step of a batch leaves for the next, and for the report.
@@ -413,6 +410,10 @@ pub async fn refresh_scene(shared: &Arc<Mutex<SharedState>>, trigger: &str) -> A
 }
 
 async fn read_scene(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene> {
+    #[cfg(test)]
+    if let Some(screen) = tests::screen() {
+        return screen;
+    }
     let (client, blocked) = {
         let st = shared.lock().await;
         let blocked = focused_window(wm)
@@ -594,6 +595,10 @@ async fn aim_at_element(
     wm: &WmState,
     method: &str,
 ) -> Result<Aimed, String> {
+    #[cfg(test)]
+    if tests::screen().is_some() {
+        return Ok(Aimed { point: element.rect.center(), element: Some(element.clone()), method: method.into(), hit_test: "same" });
+    }
     let client = { shared.lock().await.scene_client.clone() };
     let reveal = Action::Element { element, touch: Touch::Reveal };
     let brake = Brake::admit(shared, &reveal).await?.brake;
@@ -1110,9 +1115,7 @@ async fn steps_now(
             Err(err) => {
                 // Nothing is missing but Enter: the text has gone, whole.
                 let typed = err.starts_with(CHECK_BEFORE_ENTER);
-                if typed {
-                    hand.saw.began = Some(Began::Typed);
-                }
+                hand.saw.typed = typed;
                 report.fates.push(proof::fate_of_failure(&err, !typed && shared.lock().await.sent() != hand.sent));
                 report.saw.push(std::mem::take(&mut hand.saw));
                 report.error = Some(err);
@@ -1268,7 +1271,7 @@ async fn run_step(
                 press(shared, &aimed, DiveMouseButton::Left, 1).await?;
                 // Clicked, and nothing typed yet. In a text field that click changes nothing.
                 hand.sent = shared.lock().await.sent();
-                hand.saw.began = (!aimed.element.as_ref().is_some_and(Element::is_editable)).then_some(Began::Clicked);
+                hand.saw.clicked = !aimed.element.as_ref().is_some_and(Element::is_editable);
                 hand.last_click = Some(aimed);
             }
             let typing = DiveInputOp::TypeText { text: text.clone() };
@@ -1279,6 +1282,12 @@ async fn run_step(
                 None => field_after_click(shared).await,
             };
             let Some(element) = field else {
+                let latest = { shared.lock().await.scene_client.clone() }.latest().await;
+                hand.saw.nowhere = latest.is_some_and(|scene| !scene.elements.is_empty());
+                #[cfg(test)]
+                if let Some(screen) = tests::screen() {
+                    hand.saw.nowhere = !screen.elements.is_empty();
+                }
                 let ops = if *submit { vec![typing, enter] } else { vec![typing] };
                 send(shared, &ops).await?;
                 trace::emit("focus.checked", json!({ "element": null, "focused": false }));
@@ -1300,8 +1309,22 @@ async fn run_step(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        static SCREEN: std::cell::RefCell<Option<Arc<Scene>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// An app that describes its screen, for a test. It stands for the accessibility bus, which no test
+    /// has: nothing can be read or focused through it.
+    pub(crate) fn describe_screen(screen: Option<Scene>) {
+        SCREEN.with(|s| *s.borrow_mut() = screen.map(Arc::new));
+    }
+
+    pub(super) fn screen() -> Option<Arc<Scene>> {
+        SCREEN.with(|s| s.borrow().clone())
+    }
 
     #[test]
     fn accepts_ids_as_numbers_or_strings() {
