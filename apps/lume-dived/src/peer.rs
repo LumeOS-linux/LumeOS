@@ -248,7 +248,7 @@ mod tests {
 
         // the very file of the HUD, but a model started it, or it left the daemon behind
         let hud = own_exe().unwrap().with_file_name("lume-dive");
-        std::fs::copy("/bin/sh", &hud).unwrap();
+        crate::model_cli::tests::program_at(&hud, "/bin/sh");
         for mark in [Some("7"), Some("none"), None] {
             let mut run = std::process::Command::new(&hud);
             run.args(["-c", "read wait"]).stdin(std::process::Stdio::piped());
