@@ -211,6 +211,11 @@ impl<'syntax_system, 'buffer> ViEditor<'syntax_system, 'buffer> {
         }
     }
 
+    /// [`SyntaxEditor::syntax_name`].
+    pub fn syntax_name(&self) -> &str {
+        self.editor.syntax_name()
+    }
+
     /// [`SyntaxEditor::syntax_cache_len`].
     pub fn syntax_cache_len(&self) -> usize {
         self.editor.syntax_cache_len()

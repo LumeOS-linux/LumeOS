@@ -60,6 +60,8 @@ pub fn init() {
         for (theme_name, theme_data) in &[
             ("COSMIC Dark", cosmic_syntax_theme::COSMIC_DARK_TM_THEME),
             ("COSMIC Light", cosmic_syntax_theme::COSMIC_LIGHT_TM_THEME),
+            ("Lume Dark", include_str!("../res/themes/lume-dark.tmTheme")),
+            ("Lume Light", include_str!("../res/themes/lume-light.tmTheme")),
         ] {
             let mut cursor = io::Cursor::new(theme_data);
             match syntect::highlighting::ThemeSet::load_from_reader(&mut cursor) {

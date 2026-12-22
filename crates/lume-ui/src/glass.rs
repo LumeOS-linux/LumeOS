@@ -76,6 +76,8 @@ pub struct Look {
     /// Text and symbolic icons on the capsule.
     pub fg: Color,
     pub dark: bool,
+    /// The light along a widget's edge in place of the rim ([`Look::lensed`]).
+    pub lens: Option<crate::relief::Lens>,
 }
 
 impl Look {
@@ -97,6 +99,7 @@ impl Look {
                     pressed: over(fill, Color::WHITE, d::PRESSED),
                     fg: d::FG,
                     dark,
+                    lens: None,
                 }
             }
             Material::Opaque => {
@@ -116,9 +119,21 @@ impl Look {
                     pressed: over(fill, Color::BLACK, l::PRESSED),
                     fg: l::FG,
                     dark,
+                    lens: None,
                 }
             }
         }
+    }
+
+    /// Edged with the light of a widget's lens (`crate::relief::Lens`), as the
+    /// popups' controls are, instead of the capsule's own rim.
+    #[must_use]
+    pub fn lensed(mut self) -> Look {
+        self.lens = Some(crate::relief::Lens::raised(if self.dark { 1.0 } else { 0.0 }));
+        if self.dark {
+            self.edge = None;
+        }
+        self
     }
 
     /// The look now: the shell's mode, the configured material.
@@ -404,14 +419,18 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Capsule<'_, M> {
             },
             Background::Color(look.fill),
         );
-        // On the grid, so the renderer moves the mesh by nothing (it snaps a
-        // mesh by its clip's origin).
-        let clip = snap_rect(bounds.expand(2.0 * px), scale);
-        renderer.draw_mesh(Mesh::Solid {
-            buffers: rim_mesh(bounds, radius, scale, look),
-            transformation: Transformation::IDENTITY,
-            clip_bounds: clip,
-        });
+        if let Some(lens) = look.lens {
+            crate::relief::draw_lens(renderer, bounds, radius, lens, scale);
+        } else {
+            // On the grid, so the renderer moves the mesh by nothing (it snaps
+            // a mesh by its clip's origin).
+            let clip = snap_rect(bounds.expand(2.0 * px), scale);
+            renderer.draw_mesh(Mesh::Solid {
+                buffers: rim_mesh(bounds, radius, scale, look),
+                transformation: Transformation::IDENTITY,
+                clip_bounds: clip,
+            });
+        }
         let child = layout.children().next().unwrap();
         self.content.as_widget().draw(&tree.children[0], renderer, theme, style, child, cursor, viewport);
     }
