@@ -1,0 +1,13 @@
+[Unit]
+Description=LumeOS on-screen keyboard
+PartOf=graphical-session.target
+After=graphical-session.target
+
+# lume-comp starts it by its D-Bus name the first time a text field wants it,
+# and again if it is gone: nothing enables it, and it does not restart itself.
+[Service]
+Type=dbus
+BusName=org.lumeos.Keyboard
+Slice=lume-ui.slice
+ExecStart=%h/.local/bin/lume-keyboard
+Restart=no

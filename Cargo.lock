@@ -5773,6 +5773,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "lume-keyboard"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "libc",
+ "libcosmic",
+ "log",
+ "lume-emoji",
+ "lume-keyboard-core",
+ "lume-ui",
+ "lume-wm",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "lume-keyboard-core"
 version = "0.1.0"
 dependencies = [

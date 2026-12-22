@@ -1,0 +1,20 @@
+[package]
+name = "lume-keyboard"
+description = "LumeOS's on-screen keyboard: it floats, and comes for the text field that is touched"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libcosmic.workspace = true
+lume-ui.workspace = true
+lume-emoji = { path = "../../crates/lume-emoji" }
+lume-keyboard-core = { path = "../../crates/lume-keyboard-core" }
+lume-wm = { path = "../../crates/lume-wm" }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+log = "0.4"
+env_logger = "0.11"

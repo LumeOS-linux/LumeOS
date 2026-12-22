@@ -23,6 +23,7 @@ members = [
     "apps/lume-files",
     "apps/lume-hints",
     "apps/lume-idle",
+    "apps/lume-keyboard",
     "apps/lume-launcher-ui",
     "apps/lume-launcherd",
     "apps/lume-launchpad",
