@@ -57,6 +57,9 @@ pub struct FastVisionPlan {
     pub guide: Vec<OverlayItem>,
     #[serde(default)]
     pub continue_loop: bool,
+    /// What the answer took to write.
+    #[serde(skip)]
+    pub tokens_out: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -254,6 +257,7 @@ impl WarmWorkerPool {
         let _ = worker.stdin.flush().await;
 
         let mut final_text = String::new();
+        let mut tokens_out = 0;
         let mut stream_err: Option<String> = None;
         let mut healthy = false;
 
@@ -302,6 +306,7 @@ impl WarmWorkerPool {
                                     }
                                 }
                                 "result" => {
+                                    tokens_out = val["usage"]["output_tokens"].as_u64().unwrap_or(0);
                                     if val.get("is_error").and_then(Value::as_bool) == Some(true) {
                                         stream_err = val
                                             .get("result")
@@ -344,7 +349,7 @@ impl WarmWorkerPool {
             return Err(err);
         }
 
-        Ok(parse_fast_vision_plan(&final_text))
+        Ok(FastVisionPlan { tokens_out, ..parse_fast_vision_plan(&final_text) })
     }
 }
 

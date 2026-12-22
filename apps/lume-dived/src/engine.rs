@@ -44,6 +44,8 @@ impl ExecutionTier {
 pub enum TurnEvent {
     Delta(String),
     Step(StepEntry),
+    /// Trips to the model so far, and what it wrote.
+    Spent { trips: u32, tokens_out: u64 },
     Finished { ok: bool, summary: String },
 }
 
@@ -249,6 +251,7 @@ pub async fn run_subscription_turn(
     let mut final_text = String::new();
     let mut stream_error: Option<String> = None;
     let mut aborted = false;
+    let (mut trips, mut last_message, mut tokens_out) = (0, String::new(), 0);
 
     loop {
         let quiet_until = tokio::time::Instant::now() + SILENCE;
@@ -273,6 +276,12 @@ pub async fn run_subscription_turn(
                             continue;
                         }
                         if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                            // One answer comes in several lines, with the same id.
+                            if let Some(id) = val["message"]["id"].as_str().filter(|id| val["type"] == "assistant" && *id != last_message) {
+                                trips += 1;
+                                last_message = id.to_string();
+                            }
+                            tokens_out = val["usage"]["output_tokens"].as_u64().unwrap_or(tokens_out);
                             process_stream_json_line(&val, &mut final_text, &mut stream_error, &tx).await;
                         }
                     }
@@ -291,6 +300,7 @@ pub async fn run_subscription_turn(
         }
     }
 
+    let _ = tx.send(TurnEvent::Spent { trips, tokens_out }).await;
     if aborted {
         let _ = tx
             .send(TurnEvent::Finished {

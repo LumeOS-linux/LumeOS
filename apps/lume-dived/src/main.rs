@@ -24,6 +24,7 @@ mod session;
 #[cfg(test)]
 mod sources;
 mod speaker;
+mod times;
 mod trace;
 mod tray;
 mod usage;
@@ -43,6 +44,7 @@ const USAGE: &str = "lume-dived                     run the daemon
   --scene [--check]            what Dive can click in the focused window (sends no input)
   --trace [N]                  last N turns, step by step
   --stats [DAYS]               latency and aim numbers
+  --times [DAYS]               where the time of typed requests goes, in numbers only
   --review [N]                 judge the last N turns and rank what went wrong
   --demo-overlay               draw sample guides on screen
   --mcp                        MCP server over stdio";
@@ -63,6 +65,10 @@ async fn main() {
     }
     if let Some(days) = number_after("--stats", 7) {
         trace::print_stats(days);
+        return;
+    }
+    if let Some(days) = number_after("--times", 7) {
+        print!("{}", times::table(&trace::read_events(days)));
         return;
     }
     if let Some(turns) = number_after("--review", 10) {

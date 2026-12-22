@@ -12,6 +12,7 @@
 //! - `ev`   dotted event name (`speech.stopped`, `scene.built`, `aim.resolved`, `input.sent`, ...)
 //! - every other key belongs to the event itself
 //!
+//! `turn.times` says where the time of a typed request went, in numbers only (see `times.rs`).
 //! `turn.summary` condenses a whole turn (latencies, aims, outcome) so most analysis only needs
 //! `jq 'select(.ev=="turn.summary")'`. Never pass secrets here: typed text into password fields
 //! is redacted by the caller, and API keys are never part of any event.

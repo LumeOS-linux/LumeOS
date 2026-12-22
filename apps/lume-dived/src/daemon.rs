@@ -62,6 +62,7 @@ use crate::voice::{
 };
 use crate::brake::{Action, Brake, HeldLease};
 use crate::peer::Peer;
+use crate::times::{self, End, Part, Path as TurnPath, Times};
 use crate::worker_pool::WarmWorkerPool;
 
 
@@ -120,6 +121,11 @@ pub(crate) struct SharedState {
     turn_gen: u64,
     /// The end of the turn was not said yet.
     turn_open: bool,
+    /// Where the time of a typed request goes.
+    pub(crate) times: Times,
+    /// The events of the ones that ended.
+    #[cfg(test)]
+    told_times: Vec<serde_json::Value>,
     pub(crate) active_cancel: Option<watch::Sender<bool>>,
     pub(crate) voice_stop: Option<watch::Sender<bool>>,
     /// The mind of the Scribe + Claude voice, while it runs: told when the user takes the controls back.
@@ -193,6 +199,9 @@ impl SharedState {
             only_looks: None,
             turn_gen: 0,
             turn_open: false,
+            times: Times::default(),
+            #[cfg(test)]
+            told_times: Vec::new(),
             active_cancel: None,
             voice_stop: None,
             brain_tx: None,
@@ -897,6 +906,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             start_prompt_turn(shared, prompt, mode, engine).await
         }
         ClientRequest::McpContext { include_a11y } => {
+            let _time = times::part(shared, Part::Tree).await;
             let wm_state = {
                 let comp = { shared.lock().await.comp.clone() };
                 let fresh = comp.snapshot().await;
@@ -929,6 +939,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         ClientRequest::McpCapture { window_id, max_dim } => {
             // An agent that looks is about to act: Esc twice must already stop it (R2-B5a).
             arm_kill_switch(shared).await;
+            let _time = times::part(shared, Part::Picture).await;
             let (wm_state, config, screen_cache) = {
                 let comp = { shared.lock().await.comp.clone() };
                 let fresh = comp.snapshot().await;
@@ -1044,11 +1055,16 @@ async fn window_action(
     comp: &LumeCompBackend,
     action: Action<'_>,
 ) -> Result<(), String> {
+    let times = { shared.lock().await.times.clone() };
+    let _time = times.part(epoch, Part::Hands);
     let admitted = in_task(epoch, Brake::admit(shared, &action)).await?;
-    match action {
-        Action::Window(action) | Action::Shortcut(action) => admitted.brake.window(comp, action.clone()).await,
-        _ => Err("not a window action".into()),
-    }
+    let (Action::Window(action) | Action::Shortcut(action)) = action else {
+        return Err("not a window action".into());
+    };
+    let sent_at = Instant::now();
+    admitted.brake.window(comp, action.clone()).await?;
+    times.acted(epoch, sent_at);
+    Ok(())
 }
 
 /// Starts an app in a systemd scope of its own. As a plain child it would live in the daemon's
@@ -1072,6 +1088,7 @@ async fn execute_mcp_open(
     args: Vec<String>,
 ) -> DaemonReply {
     let epoch = task_gen(shared).await;
+    let _time = times::part(shared, Part::Hands).await;
     let config_snapshot = {
         let st = shared.lock().await;
         if st.mode() != DiveMode::Act {
@@ -1122,8 +1139,10 @@ async fn execute_mcp_open(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
+    let sent_at = Instant::now();
     match brake.start(&mut cmd) {
         Ok(_child) => {
+            times::acted(shared, sent_at).await;
             let desc = format!("Opened {bin} {}", final_args.join(" ")).trim().to_string();
             let mut st = shared.lock().await;
             let cache = st.screen_cache.clone();
@@ -1544,6 +1563,18 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> bool {
     st.status.last_message = Some(summary.to_string());
     st.broadcast_status();
     let _ = st.events_tx.send(DaemonEvent::TurnFinished { ok, summary: summary.to_string() });
+    if tell_times(st, if ok { End::Done } else { End::NotDone }) {
+        trace::end_turn(if ok { "completed" } else { "failed" });
+    }
+    true
+}
+
+/// Writes down where the time of the typed request went. `false` when there is none.
+fn tell_times(st: &mut SharedState, end: End) -> bool {
+    let Some(event) = st.times.end(end) else { return false };
+    #[cfg(test)]
+    st.told_times.push(event.clone());
+    trace::emit("turn.times", event);
     true
 }
 
@@ -1625,8 +1656,13 @@ async fn start_prompt_turn(
     mode_override: Option<DiveMode>,
     engine_override: Option<DiveEngine>,
 ) -> DaemonReply {
+    let entered = Instant::now();
     let (turn, stops) = {
         let mut st = shared.lock().await;
+        // The one before, when it did not end.
+        tell_times(&mut st, End::Replaced);
+        let engine = st.config.engine.answering().0;
+        st.times.start(entered, engine);
         // What the turn before still does ends here, before this one is allowed anything.
         st.halt_motion();
         if let Some(prev) = st.active_cancel.take() {
@@ -1671,6 +1707,13 @@ async fn start_prompt_turn(
 
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
         let route = hold_shortcut(route, focus_read.then_some(&st.wm_state), &st.config);
+
+        let path = match route {
+            RouteDecision::Reflex(_) => TurnPath::Shortcut,
+            RouteDecision::Fast { .. } => TurnPath::Fast,
+            RouteDecision::Deep { .. } => TurnPath::Deep,
+        };
+        st.times.routed(epoch, path);
 
         // Tier 0 Reflex fast-path: execute in <30 ms with ZERO LLM round-trip!
         match route {
@@ -1885,6 +1928,8 @@ async fn start_prompt_turn(
         }
 
         // Deep: the model works through Dive's MCP tools.
+        let times = { shared_clone.lock().await.times.clone() };
+        let mut at_work = Some(times.model_at_work(epoch));
         let (tx, mut rx) = mpsc::channel::<TurnEvent>(64);
         tokio::spawn(run_subscription_turn(config, mode, tier, wm_state, prompt, cancel_rx, epoch, tx));
 
@@ -1901,7 +1946,9 @@ async fn start_prompt_turn(
                 TurnEvent::Step(step) => {
                     let _ = st.events_tx.send(DaemonEvent::StepLog { step });
                 }
+                TurnEvent::Spent { trips, tokens_out } => times.model(epoch, trips, tokens_out),
                 TurnEvent::Finished { ok, summary } => {
+                    drop(at_work.take());
                     let ended = end_turn(&mut st, turn, ok, &summary);
                     drop(st);
                     if ended && ok {
@@ -1943,6 +1990,7 @@ async fn run_claude_skydive_loop(
 
         // Parallel refresh of WmState + screenshot (cache hit <2 ms on step 0!).
         let (wm_state, frame_res): (WmState, Result<CapturedFrame, String>) = {
+            let _time = times::part(&shared, Part::Picture).await;
             let comp = { shared.lock().await.comp.clone() };
             let cached = if step_idx == 0 {
                 screen_cache.get_fresh(Duration::from_millis(1800)).await
@@ -1964,7 +2012,10 @@ async fn run_claude_skydive_loop(
             (wm_now, fr)
         };
 
-        let scene: Arc<Scene> = refresh_scene(&shared, "claude_fast").await;
+        let scene: Arc<Scene> = {
+            let _time = times::part(&shared, Part::Tree).await;
+            refresh_scene(&shared, "claude_fast").await
+        };
         let frame_res = frame_res.and_then(|f| {
             if private_tab(&scene, &config) { Err("a private tab is open, so Dive does not look".to_string()) } else { Ok(f) }
         });
@@ -1989,7 +2040,8 @@ async fn run_claude_skydive_loop(
             }
         };
 
-        let plan = match worker_pool
+        let time = times::part(&shared, Part::Model).await;
+        let answer = worker_pool
             .run_claude_inline_vision_step(
                 &config,
                 mode,
@@ -2000,8 +2052,14 @@ async fn run_claude_skydive_loop(
                 step_idx,
                 cancel_rx.clone(),
             )
-            .await
+            .await;
+        drop(time);
         {
+            let wrote = answer.as_ref().map_or(0, |plan| plan.tokens_out);
+            let epoch = task_gen(&shared).await;
+            shared.lock().await.times.model(epoch, 1, wrote);
+        }
+        let plan = match answer {
             Ok(p) => p,
             Err(err) => {
                 overall_ok = false;
@@ -2115,6 +2173,7 @@ async fn execute_mcp_act_batch(
     coord_space: Option<String>,
 ) -> DaemonReply {
     let turn = { shared.lock().await.turns };
+    let _time = times::part(shared, Part::Hands).await;
     let reply = as_task(shared, act_batch_now(shared, window, ops, reason, coord_space)).await;
     let mut st = shared.lock().await;
     if st.status.phase == DivePhase::Acting && st.turns == turn {
@@ -2487,7 +2546,11 @@ async fn dispatch_to(
             return Err(format!("lume-comp refused the input: {err}"));
         }
     };
+    let sent_at = Instant::now();
     let result = lease.send(ops.to_vec(), target).await;
+    if result.is_ok() {
+        times::acted(shared, sent_at).await;
+    }
     settle_lease(shared, lease, &result).await;
     result.map(|()| "lume-comp").map_err(|err| match err.to_string() {
         own if own == STOPPED => own,
@@ -4738,6 +4801,62 @@ sys.stdin.read()
         // The steps read the windows by themselves.
         let scroll = hold_shortcut(route_prompt("desce", true, &[]), None, &config);
         assert!(matches!(scroll, RouteDecision::Reflex(_)));
+    }
+
+    /// Asks for `prompt` with a model that prints `lines`, and gives back the times of the request.
+    async fn times_of(name: &str, prompt: &str, lines: &[Value]) -> Value {
+        let (sock, _) = fake_comp_showing(name, "ok", vec![Some(focused_on("firefox"))]);
+        let shared = acting(&sock);
+        let answer = lines.iter().map(|line| format!("echo '{line}'")).collect::<Vec<_>>().join("\n");
+        let claude = FakeCli::saying(name, &answer);
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        let screen = crate::capture::CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..Default::default() };
+        shared.lock().await.screen_cache.clone().store(screen).await;
+        assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+        assert_eq!(finished(&mut events).await.0, true, "{prompt}");
+        let told = std::mem::take(&mut shared.lock().await.told_times);
+        assert_eq!(told.len(), 1, "one event for each request");
+        told.into_iter().next().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_typed_request_leaves_its_times_and_only_numbers() {
+        let plan = json!({ "say": "Fechei.", "window": { "type": "close_window", "id": "1" } }).to_string();
+        let result = |text: &str| json!({ "type": "result", "result": text, "usage": { "output_tokens": 42 } });
+        let said = |id: &str| json!({ "type": "assistant", "message": { "id": id, "content": [] } });
+        let shortcut = times_of("times-shortcut", "copia", &[]).await;
+        let fast = times_of("times-fast", "o que tem nessa tela?", &[result(&plan)]).await;
+        let deep = times_of("times-deep", "compara os dois projetos", &[said("a"), said("a"), said("b"), result("ok")]).await;
+        for (event, path, trips, tokens, acts) in [(&shortcut, 0, 0, 0, 1), (&fast, 1, 1, 42, 1), (&deep, 2, 2, 42, 0)] {
+            for (key, value) in event.as_object().unwrap() {
+                assert!(value.is_u64() || value.is_null(), "{key} is not a number: {value}");
+            }
+            let seen = ["path", "trips", "tokens_out", "acts", "end"].map(|key| event[key].as_u64().unwrap());
+            assert_eq!(seen, [path, trips, tokens, acts, 0], "{event}");
+            assert_eq!(event["first_act_ms"].is_u64(), acts > 0, "{event}");
+            let whole = event["end_ms"].as_u64().unwrap();
+            let parts: u64 = ["picture_ms", "tree_ms", "model_ms", "hands_ms"].iter().map(|key| event[key].as_u64().unwrap()).sum();
+            assert!(parts <= whole && event["routed_ms"].as_u64().unwrap() <= whole, "no part is counted twice: {event}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_another_one_replaced_says_so() {
+        let (sock, _) = fake_comp("times-replaced", "ok");
+        let shared = acting(&sock);
+        let claude = FakeCli::mute("times-replaced");
+        shared.lock().await.config.claude_bin = Some(claude.bin.clone());
+        for _ in 0..2 {
+            assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
+        }
+        let mut st = shared.lock().await;
+        let ends: Vec<_> = st.told_times.iter().map(|e| e["end"].as_u64()).collect();
+        assert_eq!(ends, [Some(End::Replaced as u64)]);
+        st.cancel_turn_and_drop_lease(DivePhase::Idle, None);
     }
 
     /// Says `prompt` while the Dive last knew of a browser and the compositor shows `states`. Gives

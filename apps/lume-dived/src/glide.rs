@@ -20,7 +20,7 @@ use crate::brake::{Action, Brake};
 use crate::daemon::{OLD_SESSION, SharedState, settle_lease, take_lease, task_gen};
 use lume_wm::lume_comp::{DiveFailure, classify_dive_error};
 use crate::scene::{Mark, travel};
-use crate::trace;
+use crate::{times, trace};
 
 const TICK: Duration = Duration::from_micros(16_667);
 /// Time to reach full speed.
@@ -193,6 +193,7 @@ pub async fn scroll(
                 "error": stop.map(|_| "the compositor refused the input"),
             }),
         );
+        let mut acted = false;
         while stop.is_none() {
             clock.tick().await;
             // After a stall, go on from here: catching up would be a jump.
@@ -210,7 +211,11 @@ pub async fn scroll(
                 sent += pixels;
                 ticks += 1;
                 if units != 0.0 {
+                    let sent_at = Instant::now();
                     answer = lease.send(vec![op], target.clone()).await;
+                    if answer.is_ok() && !std::mem::replace(&mut acted, true) {
+                        times::acted(shared, sent_at).await;
+                    }
                 }
                 answer.is_err().then(refused)
             } else {
