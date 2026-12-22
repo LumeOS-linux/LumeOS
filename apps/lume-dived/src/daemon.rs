@@ -3313,8 +3313,8 @@ fn told(line: &str, read: bool, prompt: &str) -> String {
 enum Once {
     /// A click on something that is no text field: what it is called and where it is. `unsure` when
     /// nothing showed that it worked, or the batch broke off. `to_type` when it was to give a text the
-    /// keyboard and did not.
-    Click { names: Vec<String>, at: Option<(f64, f64)>, area: Option<Rect>, unsure: bool, to_type: bool },
+    /// keyboard and did not. `on` is the window, empty when nobody knows.
+    Click { names: Vec<String>, at: Option<(f64, f64)>, area: Option<Rect>, unsure: bool, to_type: bool, on: String },
     /// Text for a field, by its name when it is known, and whether Enter went with it.
     Text { text: String, field: Option<String>, sent: bool },
     /// A key that presses or erases, and what had the keyboard: a text field, or anything else.
@@ -3372,19 +3372,21 @@ impl Once {
             area: element.map(|e| e.rect),
             unsure: false,
             to_type: false,
+            on: scene.window_id.clone(),
         })
     }
 
     /// A click where one ended up.
     fn clicked(aim: &Aim) -> Self {
-        let mut once = Self::Click { names: Vec::new(), at: None, area: None, unsure: true, to_type: true };
+        let mut once = Self::Click { names: Vec::new(), at: None, area: None, unsure: true, to_type: true, on: String::new() };
         once.ended_at(aim);
         once
     }
 
     /// Where a click ended up, and what is there: it may have been asked for by its looks.
     fn ended_at(&mut self, aim: &Aim) {
-        let Self::Click { names, at, area, .. } = self else { return };
+        let Self::Click { names, at, area, on, .. } = self else { return };
+        on.clone_from(&aim.window);
         let name = known_as(&aim.name);
         if !name.is_empty() && !names.contains(&name) {
             names.push(name);
@@ -3398,6 +3400,12 @@ impl Once {
         let launch = crate::open::plan(open.app.as_deref(), open.url.as_deref(), &[], config, &command_exists);
         let app = launch.map_or_else(|_| open.app.clone().unwrap_or_default().trim().to_lowercase(), |launch| launch.bin);
         Self::Open { app, url: open.url.as_deref().map(same_address) }
+    }
+
+    /// Whether it may be done again in `window`: "OK" of another window is another button. What the user does with their
+    /// windows meanwhile makes no click new.
+    fn is_of_another(&self, window: &str) -> bool {
+        matches!(self, Self::Click { on, .. } if is_other_window(on, window))
     }
 
     /// Whether `next` would do once more what this one did.
@@ -3438,6 +3446,11 @@ impl Once {
             _ => self == next,
         }
     }
+}
+
+/// One that nobody knows may be any.
+fn is_other_window(a: &str, b: &str) -> bool {
+    !a.is_empty() && !b.is_empty() && a != b
 }
 
 fn known_as(name: &str) -> String {
@@ -3878,7 +3891,8 @@ async fn run_plan(
     let mut steps: Vec<Step> = ops.iter().filter_map(|raw| parse_step(raw).ok()).collect();
     let (capture, spent, config) = {
         let st = shared.lock().await;
-        (st.last_capture, st.ran_once.clone(), st.config.clone())
+        let spent = st.ran_once.iter().filter(|once| !once.is_of_another(&scene.window_id)).cloned().collect::<Vec<_>>();
+        (st.last_capture, spent, st.config.clone())
     };
     // Typing presses its target too. What was pressed is not pressed again, so the plan is turned down.
     // Only where the app describes nothing at all, "click the field, then type there" is one press: the click
@@ -4088,11 +4102,12 @@ async fn run_plan(
         log.doubt = !log.owed.is_empty();
     }
     spend(shared, turn, ran, !seen).await;
-    let other_page = changed.as_deref().is_some_and(|c| c.starts_with("the page changed") || c.starts_with("another window"));
-    if seen && other_page && after.is_some_and(|after| is_elsewhere(scene, &after)) {
+    // Only another page in the same window lets its clicks go: another window in front may be one that the user went to.
+    let other_page = changed.as_deref().is_some_and(|c| c.starts_with("the page changed"));
+    if seen && other_page && after.is_some_and(|after| !is_other_window(&after.window_id, &scene.window_id) && is_elsewhere(scene, &after)) {
         let mut st = shared.lock().await;
         if st.turns == turn {
-            st.ran_once.retain(|once| !matches!(once, Once::Click { .. }));
+            st.ran_once.retain(|once| !matches!(once, Once::Click { .. }) || once.is_of_another(&scene.window_id));
         }
     }
     Ok(Outcome { effect, changed })
@@ -4106,7 +4121,7 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
         return;
     }
     st.ran_once.extend(ran.into_iter().map(|once| match once {
-        Once::Click { names, at, area, to_type, .. } => Once::Click { names, at, area, unsure: doubtful, to_type },
+        Once::Click { names, at, area, to_type, on, .. } => Once::Click { names, at, area, unsure: doubtful, to_type, on },
         other => other,
     }));
 }
@@ -13864,7 +13879,7 @@ sys.stdin.read()
         async fn a_target_found_by_its_looks_is_known_again() {
             let looks = r#"{"ops":[{"type":"click","target":"a caixa dos termos"}]}"#;
             let aimed = || {
-                let aim = Aim { point: (640.0, 420.0), role: "", name: "Aceito".into(), area: None };
+                let aim = Aim { point: (640.0, 420.0), role: "", name: "Aceito".into(), area: None, window: String::new() };
                 Report { saw: vec![Saw { aim: Some(aim), ..Saw::default() }], ..worked("clicked \"Aceito\"", NOTHING, "") }
             };
             let turn = run("looks", &[looks, looks, GIVES_UP], vec![aimed()]).await;
@@ -14186,7 +14201,7 @@ sys.stdin.read()
             // only the click for the keyboard went out: the text may be tried again, and the click not
             let types = r#"{"ops":[{"type":"type_text","target":"campo do nome","text":"Ana"}]}"#;
             let clicked = || {
-                let aim = Aim { point: (100.0, 50.0), role: "button", name: "Seguir".into(), area: None };
+                let aim = Aim { point: (100.0, 50.0), role: "button", name: "Seguir".into(), area: None, window: String::new() };
                 let saw = Saw { aim: Some(aim), clicked: true, ..Saw::default() };
                 Report { saw: vec![saw], ..failed("\"campo do nome\" did not receive keyboard focus") }
             };
@@ -14207,6 +14222,29 @@ sys.stdin.read()
             let shortcut = r#"{"ops":[{"type":"key_combo","keys":["ctrl","w"]}]}"#;
             let turn = run("shortcut", &[shortcut; 4], vec![]).await;
             assert_eq!((turn.asked.len(), turn.inputs, CLIMBED.with(|c| c.borrow().len())), (1 + MAX_RETRIES_IN_A_ROW, 0, 1), "{}", turn.answer);
+        }
+
+        #[tokio::test]
+        async fn a_window_of_the_user_makes_no_click_new() {
+            let click = r#"{"ops":[{"type":"click","x":5,"y":5}],"continue_loop":true}"#;
+            // the user went to another window right after the click, and is back when the screen is read again
+            let mut away = worked("clicked \"Enviar\"", "another window is active now: \"Notas\"", "Notas");
+            let mut scene = (**away.scene.as_ref().unwrap()).clone();
+            scene.window_id = "2".into();
+            away.scene = Some(Arc::new(scene));
+            away.saw = vec![Saw { aim: Some(Aim { point: (5.0, 5.0), role: "button", name: "Enviar".into(), area: None, window: "1".into() }), ..Saw::default() }];
+            let turn = run("user-window", &[click, click, GIVES_UP], vec![away]).await;
+            assert!(turn.inputs == 0 && turn.asked.len() == 3 && turn.asked[2].contains(REPEATED), "{}: {:?}", turn.answer, turn.asked.last());
+            // the same button in another page of its window is another one, and so is what is there in another window
+            let mut next = worked("clicked \"Avançar\"", "the page changed from \"1\" to \"2\"", "2");
+            let mut scene = (**next.scene.as_ref().unwrap()).clone();
+            scene.window_id = "1".into();
+            next.scene = Some(Arc::new(scene));
+            let turn = run("next-page", &[click, r#"{"ops":[{"type":"click","x":5,"y":5}]}"#], vec![next, worked("clicked \"Avançar\"", "the page changed from \"2\" to \"3\"", "3")]).await;
+            assert!(turn.ok, "{}", turn.answer);
+            let once = |on: &str| Once::Click { names: vec!["ok".into()], at: None, area: None, unsure: true, to_type: false, on: on.into() };
+            assert!(once("1").is_of_another("2") && !once("1").is_of_another("1") && !once("").is_of_another("2") && !once("1").is_of_another(""));
+            assert!(!Once::Window("close 1".into()).is_of_another("2"));
         }
 
         /// A screen that is described, with a button and, if so, a text field that has the keyboard.
@@ -14332,7 +14370,7 @@ sys.stdin.read()
         #[tokio::test]
         async fn typing_after_a_click_that_gave_no_keyboard_is_turned_down() {
             crate::actions::tests::describe_screen(undescribed());
-            let aim = Aim { point: (5.0, 5.0), role: "", name: String::new(), area: None };
+            let aim = Aim { point: (5.0, 5.0), role: "", name: String::new(), area: None, window: String::new() };
             let saw = Saw { aim: Some(aim), clicked: true, ..Saw::default() };
             let no_focus = Report { saw: vec![saw], ..failed("\"campo\" did not receive keyboard focus") };
             let turn = run("types-no-focus", &[TYPES, TYPES, GIVES_UP], vec![no_focus]).await;
@@ -14618,7 +14656,7 @@ sys.stdin.read()
             let two = r#"{"ops":[{"type":"click","x":5,"y":5},{"type":"click","x":50,"y":50}]}"#;
             let next = r#"{"ops":[{"type":"click","x":90,"y":90}]}"#;
             let script = Script::new("along", &[two, next, next]);
-            let aim = |name: &str| Some(Aim { point: (5.0, 5.0), role: "button", name: name.into(), area: None });
+            let aim = |name: &str| Some(Aim { point: (5.0, 5.0), role: "button", name: name.into(), area: None, window: String::new() });
             let covered = || failed("\"Fechar\" is covered by \"Aviso\"");
             let half = Report {
                 done: vec!["clicked \"Salvar\"".into()],
@@ -14774,6 +14812,7 @@ sys.stdin.read()
         fn the_same_button_is_known_again() {
             let click = |names: &[&str], at: Option<(f64, f64)>, area: Option<(f64, f64, f64, f64)>| Once::Click {
                 to_type: false,
+                on: String::new(),
                 names: names.iter().map(|n| n.to_string()).collect(),
                 at,
                 area: area.map(|(x, y, w, h)| Rect { x, y, w, h }),

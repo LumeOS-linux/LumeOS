@@ -375,6 +375,8 @@ pub struct Aim {
     pub role: &'static str,
     pub name: String,
     pub area: Option<Rect>,
+    /// The window it is in.
+    pub window: String,
 }
 
 /// What one step of a batch leaves for the next, and for the report.
@@ -442,6 +444,7 @@ impl Hand {
             role: element.map_or("", |e| e.role),
             name: element.map(|e| e.name.clone()).unwrap_or_default(),
             area: element.map(|e| e.rect),
+            window: aimed.window.id.clone(),
         });
     }
 }
