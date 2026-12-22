@@ -296,8 +296,8 @@ impl<'a, M> Marquee<'a, M> {
 
     /// Two fingers pinch on the touchpad: the change of scale, the pointer in
     /// the pane and the live scroll offset.
-    pub fn on_pinch(mut self, on_pinch: impl Fn(f32, Point, f32) -> M + 'a) -> Self {
-        self.on_pinch = Some(Box::new(on_pinch));
+    pub fn on_pinch(mut self, on_pinch: Option<impl Fn(f32, Point, f32) -> M + 'a>) -> Self {
+        self.on_pinch = on_pinch.map(|f| Box::new(f) as _);
         self
     }
 
@@ -1381,6 +1381,40 @@ mod tests {
             f.on_viewport(2, 0.0, 720.0, false, t0 + Duration::from_millis(80)),
             Some((2, 0.0, 720.0))
         );
+    }
+
+    #[test]
+    fn a_pinch_reaches_the_app_unless_the_pane_is_locked() {
+        use cosmic::iced::core::clipboard;
+        use cosmic::iced::core::renderer::Headless;
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+
+        #[derive(Clone, Debug, PartialEq)]
+        enum Msg {
+            Pinch(f32, Point),
+            Other,
+        }
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+        let mut pinch = |locked: bool, x: f32| {
+            let empty = cosmic::widget::Space::new().width(Length::Fill).height(Length::Fill);
+            let pane: Element<'static, Msg> = marquee(
+                empty, false, false, (1, 1), 0.0, false, 0.0,
+                |_| None, |_, _, _| Msg::Other, |_| Msg::Other, |_| Msg::Other, |_, _| Msg::Other,
+                || Msg::Other, || Msg::Other, || Msg::Other,
+            )
+            .on_pinch((!locked).then_some(|delta, at, _| Msg::Pinch(delta, at)))
+            .into();
+            let mut ui = UserInterface::build(pane, Size::new(800.0, 600.0), Cache::default(), &mut renderer);
+            let mut msgs = Vec::new();
+            let event = Event::Mouse(mouse::Event::Pinched { delta: 0.1 });
+            let cursor = mouse::Cursor::Available(Point::new(x, 30.0));
+            let _ = ui.update(&[event], cursor, &mut renderer, &mut clipboard::Null, &mut msgs);
+            msgs
+        };
+        assert_eq!(pinch(false, 40.0), [Msg::Pinch(0.1, Point::new(40.0, 30.0))]);
+        assert_eq!(pinch(true, 40.0), []);
+        assert_eq!(pinch(false, 900.0), []);
     }
 
     #[test]

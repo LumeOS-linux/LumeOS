@@ -575,8 +575,6 @@ pub struct Tab {
     /// The grid rows' tops, with the fingerprint they were measured for
     /// (`view::rows`).
     pub grid_tops: std::cell::RefCell<Option<(u64, std::rc::Rc<[f32]>)>>,
-    /// The lines the grid's names take, by width (`view::rows`).
-    pub name_lines: std::cell::RefCell<crate::view::NameLines>,
     pub loading: bool,
     pub scan_gen: u64,
     /// Shared mirror of `scan_gen` so queued thumbnail tasks bail out once
@@ -654,7 +652,6 @@ impl Tab {
             extra_dates: HashMap::new(),
             natural_widths: std::cell::RefCell::new(None),
             grid_tops: std::cell::RefCell::new(None),
-            name_lines: Default::default(),
             loading: false,
             scan_gen: 0,
             live_gen: Arc::new(AtomicU64::new(0)),
@@ -795,10 +792,6 @@ impl Tab {
     pub fn parent_at(&self, pos: usize) -> Option<&Path> {
         let &idx = self.visible.get(pos)?;
         self.item_meta.get(idx)?.parent.as_deref()
-    }
-
-    pub fn has_expanded(&self) -> bool {
-        !self.expanded.is_empty()
     }
 
     pub fn is_expanded(&self, path: &Path) -> bool {
