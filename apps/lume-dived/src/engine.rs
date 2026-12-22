@@ -10,15 +10,12 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use lume_dive_core::config::{DiveConfig, DiveEngine};
-use lume_dive_core::protocol::StepEntry;
+use lume_dive_core::protocol::{CANCELLED, StepEntry};
 use lume_wm::{DiveMode, WmState};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
-
-/// The answer of a turn that the user stopped.
-pub(crate) const CANCELLED: &str = "Cancelled by user.";
 
 static AGY_MCP_REGISTERED: AtomicBool = AtomicBool::new(false);
 

@@ -477,7 +477,8 @@ fn print_costs(events: &[Value]) {
             }
             "model.response" => day.answers += 1,
             "look" => day.looks += 1,
-            "assistant.reply" => day.spoken += e["text"].as_str().unwrap_or_default().chars().count(),
+            // A written answer says it was not spoken.
+            "assistant.reply" if e["spoken"] != false => day.spoken += e["text"].as_str().unwrap_or_default().chars().count(),
             _ => {}
         }
     }
