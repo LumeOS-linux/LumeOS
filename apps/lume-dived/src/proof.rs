@@ -176,6 +176,11 @@ impl Proof {
         &self.acts
     }
 
+    /// Whether a text went out that its field no longer holds: nobody knows what became of it, whatever worked after it.
+    fn has_lost_sight(&self) -> bool {
+        self.acts.iter().any(|act| act.kind == Kind::Type && act.why.is_some_and(|why| TAKEN.contains(&why)))
+    }
+
     /// Where the request stands. The last press says it: a page that scrolled shows nothing of the click
     /// before it.
     pub fn standing(&self) -> Fate {
@@ -185,6 +190,9 @@ impl Proof {
         }
         if any(|act| matches!(act.fate, None | Some(Fate::Unknown))) {
             return Fate::Unknown;
+        }
+        if self.has_lost_sight() {
+            return Fate::Ran;
         }
         // A text after the last press, which nobody could read, is not seen because the press was.
         let since = self.acts.iter().rposition(|act| act.kind.presses() && act.fate != Some(Fate::Nothing)).map_or(0, |i| i + 1);
@@ -393,6 +401,10 @@ pub const GIVEN: &str = "the field held the whole text before Enter and is empty
 /// The same, and the page says something that may be a refusal. It begins like nothing that counts as seen.
 pub const GIVEN_AND_TOLD: &str = "after Enter the field is empty, but the window shows a notice, an error or a sign-in: look at what \
      it says before you say that the text was sent, and do NOT type it again";
+
+/// A text that its field no longer holds, in the user's words: it is empty, or shows a part.
+pub const TAKEN: [&str; 2] =
+    ["digitei o texto, e o campo está vazio agora; confira se foi enviado", "digitei o texto, e o campo só mostra uma parte dele agora; confira se foi enviado"];
 
 /// Why an Enter is in doubt, in the user's words.
 pub const ENTER_SENT: &str = "mandei o Enter, e o sistema não confirmou";

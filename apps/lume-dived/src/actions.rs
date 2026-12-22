@@ -183,7 +183,7 @@ impl TurnGuard {
         {
             // Telling a failure apart matters: "already done" made the assistant announce a
             // search that never happened.
-            return Err(match &last.error {
+            return Err(match last.error.as_deref().filter(|error| !error.starts_with(GONE)) {
                 None => "already done: this exact action ran a moment ago and the screen is the same. \
                          Do not repeat it; tell the user what was done"
                     .into(),
@@ -428,8 +428,9 @@ pub struct Saw {
     /// The app says what has the keyboard, and that takes no text: a button, a link, a tab. Saying nothing
     /// is another thing, as a page that draws itself does.
     pub nowhere: bool,
-    /// The page that a text was typed in.
+    /// The page that a text was typed in, and the field: its name, and which one of that name.
     pub typed_on: Option<About>,
+    pub typed_in: Option<(String, Option<(usize, usize)>)>,
 }
 
 /// The spot a step ended up at, and what is there.
@@ -1491,6 +1492,8 @@ enum Field {
     Differs(String),
     /// It is empty, shows less of the text than it did, or only its end: the page took the rest, or lost it. With what is left.
     Gone(String),
+    /// It shows the beginning, and never showed more: the first box of a code, or a field that takes no more.
+    Begins(String),
     /// The time ran out while it still grew, or while it did not answer.
     Growing,
     /// It does not say.
@@ -1509,6 +1512,12 @@ async fn or_stopped<T>(work: impl Future<Output = T>, stopped: &impl Fn() -> boo
         done = work => Some(done),
         () = stop => None,
     }
+}
+
+/// Whether a field shows nothing but the form of what goes into it: "___-___", "R$ 0,00".
+fn is_only_a_mask(shown: &str) -> bool {
+    let money = |word: &str| ["r", "us", "brl", "usd", "eur"].contains(&word.to_lowercase().as_str());
+    shown.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).all(|word| word.chars().all(|c| c == '0') || money(word))
 }
 
 async fn watch_field<F: Future<Output = Option<String>>>(
@@ -1554,17 +1563,29 @@ async fn watch_field<F: Future<Output = Option<String>>>(
         }
         // One slow reading does not tell that it stopped: two that show the same do.
         let same = length.replace(now) == Some(now);
+        let empty = |s: &str| s.trim().is_empty() || !typed.is_empty() && is_only_a_mask(s);
+        // Letters still come, one by one: typed again now, both would be there.
+        const STILL_COMING: Duration = Duration::from_millis(150);
+        let coming = part.len() < typed.len() && !part.is_empty() && typed.starts_with(&part) && !fewer && grew > began && grew.elapsed() < STILL_COMING;
+        // An app that is slow with a short text. One that took it never showed anything either, so not for long.
+        const SLOW_APP: Duration = Duration::from_millis(1500);
+        let nothing_yet = most == 0 && !fewer && empty(&shown) && !text.trim().is_empty();
+        if patience.most == patience.still && (coming || nothing_yet) && began.elapsed() < SLOW_APP {
+            or_stopped(tokio::time::sleep(patience.between), stopped).await;
+            continue;
+        }
         // A short text has one limit for both, and is judged by what it holds.
         if same && grew.elapsed() >= patience.still || began.elapsed() >= patience.most && patience.most == patience.still {
-            // What is left of it after a comma, too: the beginning is not in the field, and somebody has it.
-            let left = !part.is_empty() && typed.contains(&part) && (fewer || !typed.starts_with(&part));
-            // Letters still come, one by one: typed again now, both would be there.
-            const STILL_COMING: Duration = Duration::from_millis(150);
-            if part.len() < typed.len() && !part.is_empty() && typed.starts_with(&part) && !fewer && grew > began && grew.elapsed() < STILL_COMING {
+            if coming {
                 return Field::Growing;
             }
-            let gone = !text.trim().is_empty() && (shown.trim().is_empty() || left);
-            return if gone { Field::Gone(shown) } else { Field::Differs(shown) };
+            // What is left of it too: the last word after a comma, the first box of a code. Somebody has the rest.
+            let gone = !text.trim().is_empty() && (empty(&shown) || !typed.is_empty() && (fewer || typed.contains(&part)));
+            return match gone {
+                true if !fewer && !empty(&shown) && typed.starts_with(&part) => Field::Begins(shown),
+                true => Field::Gone(shown),
+                false => Field::Differs(shown),
+            };
         }
         if began.elapsed() >= patience.most {
             return Field::Growing;
@@ -1701,11 +1722,13 @@ async fn type_into(
                 trace::emit("text.checked", json!({ "element": element.name, "verified": null, "growing": true, "ms": started.elapsed().as_millis() as u64 }));
                 return Ok(None);
             }
+            // Nothing is typed again there, and what is in it is told as it is.
+            Field::Begins(shown) if !replace => break Some(shown),
             // Typed again, it would be in the conversation twice, or in the race.
-            Field::Gone(left) => {
+            Field::Gone(left) | Field::Begins(left) => {
                 trace::emit("text.checked", json!({ "element": element.name, "verified": null, "gone": true, "retried": retried, "ms": started.elapsed().as_millis() as u64 }));
                 shared.lock().await.text_is_unsure(true);
-                let now = if left.trim().is_empty() { "is empty now" } else { "holds only a part of it now" };
+                let now = if is_only_a_mask(&left) { "is empty now" } else { "holds only a part of it now" };
                 return Err(format!("{GONE}{now}{GONE_WHERE}"));
             }
             Field::Unread => break None,
@@ -2348,6 +2371,11 @@ async fn run_step(
                 // Announced as done, this was a search in a list of categories.
                 return Ok(format!("{}, but no known text field had the keyboard: check with dive_look", typed_line(*submit)));
             };
+            let scene = { shared.lock().await.scene_client.clone() }.latest().await;
+            #[cfg(test)]
+            let scene = tests::described().or(scene);
+            let among = scene.filter(|scene| scene.window_id == window.id).and_then(|scene| scene.among(element.role, &element.name, element.rect.center()));
+            hand.saw.typed_in = Some((element.name.clone(), among));
             ensure_focus(shared, &window, &element).await.map_err(said)?;
             // Meanwhile, so that the Enter waits for nothing more.
             let words = async {

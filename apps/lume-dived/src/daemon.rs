@@ -2975,8 +2975,8 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("unknown step type ", NOT_UNDERSTOOD),
     (REPEATED, "o passo seguinte seria repetir o que já foi feito"),
     (REPEATED_LATER, "o passo seguinte seria repetir o que já foi feito"),
-    ("the text was typed, and its field is empty now", "digitei o texto, e o campo está vazio agora; confira se foi enviado"),
-    (crate::actions::GONE, "digitei o texto, e o campo só mostra uma parte dele agora; confira se foi enviado"),
+    ("the text was typed, and its field is empty now", proof::TAKEN[0]),
+    (crate::actions::GONE, proof::TAKEN[1]),
     (NOT_IN_FRONT, "a janela não veio para a frente"),
     (crate::actions::PAGE_SILENT, "a página ainda não respondeu; tente de novo em alguns segundos"),
     (NO_SUCH_WINDOW, "o alvo não está mais na tela, ou não foi encontrado"),
@@ -3349,14 +3349,15 @@ struct Page {
 }
 
 impl Page {
-    /// Whether the same text belongs here too: in another field of the same name, or on another page. A text that Enter `sent`
-    /// may have changed the page itself, so only another site is one then. Where nobody knows, it is the same place.
+    /// Whether the same text belongs here too: on another site, or in another field of the same name beside this one. Another
+    /// address of the site may be the doing of the text itself: a conversation gets its own with the first message.
+    /// Where nobody knows, it is the same place.
     fn is_another_place_for_text(&self, other: &Self, sent: bool) -> bool {
         let address = |page: &Self| page.about.as_ref().and_then(|about| about.address.clone());
         let Some((a, b)) = address(self).zip(address(other)) else { return false };
         let site = |url: &str| same_address(url).split(['/', '?', '#']).next().unwrap_or_default().to_string();
         let beside = matches!((self.among, other.among), (Some((a, all)), Some((b, now))) if a != b && all == now);
-        site(&a) != site(&b) || !sent && (beside || is_another_address(&a, &b))
+        site(&a) != site(&b) || !sent && beside && !is_another_address(&a, &b)
     }
 
     /// Whether what is added here is another thing than what was added there: another button of a list, or another page. The
@@ -3481,6 +3482,13 @@ impl Once {
         once
     }
 
+    /// Where a text went, whatever had the keyboard when it was asked for. No field that is known may be any.
+    fn typed_at(&mut self, saw: &Saw) {
+        let Self::Text { field, on, .. } = self else { return };
+        on.about.clone_from(&saw.typed_on);
+        (*field, on.among) = saw.typed_in.as_ref().map_or((None, None), |(name, among)| (Some(known_as(name)), *among));
+    }
+
     /// Where a click ended up, and what is there: it may have been asked for by its looks.
     fn ended_at(&mut self, aim: &Aim) {
         let Self::Click { names, at, area, on, .. } = self else { return };
@@ -3535,14 +3543,6 @@ impl Once {
         if free {
             return false;
         }
-        let called = |click: &Self| matches!(click, Self::Click { names, .. } if names.iter().any(|name| asks_for_a_deed(name)));
-        let sends = sends || called(self) || called(next);
-        // A drawing or a game says nothing of its buttons, and a request that speaks of no such thing goes on there.
-        let by_tree = area.is_some() && there.is_none_or(|(_, known, _)| known);
-        if another_page && !by_tree && !sends {
-            return false;
-        }
-        const AS_HIGH: f64 = 30.0;
         // Another page has other buttons where the first one was. One that may have sent something leaves only what opens:
         // "Enviar" may be called "Enviar de novo" by now.
         let another_button = || {
@@ -3553,6 +3553,14 @@ impl Once {
         if another_page && another_button() {
             return false;
         }
+        let called = |click: &Self| matches!(click, Self::Click { names, .. } if names.iter().any(|name| asks_for_a_deed(name)));
+        let sends = sends || called(self) || called(next);
+        // A drawing or a game says nothing of its buttons, and a request that speaks of no such thing goes on there.
+        let by_tree = area.is_some() && there.is_none_or(|(_, known, _)| known);
+        if another_page && !by_tree && !sends {
+            return false;
+        }
+        const AS_HIGH: f64 = 30.0;
         let as_high = || at.zip(there.and_then(|(at, ..)| at)).is_some_and(|(a, b)| (a.1 - b.1).abs() < AS_HIGH);
         let blank = on.blank || there.is_some_and(|(_, _, next)| next.blank);
         // The button to send stands beside the field.
@@ -3880,7 +3888,9 @@ impl TurnLog {
         let mut out = if self.done.is_empty() {
             format!("Não consegui: {why}. Nenhum passo foi concluído.")
         } else {
-            format!("Não terminei: {why}. O que fiz: {}.", self.did())
+            // It may be the last of what was done.
+            let why = if self.done.last().is_some_and(|line| line == why) { String::new() } else { format!(": {why}") };
+            format!("Não terminei{why}. O que fiz: {}.", self.did())
         };
         if !self.left.is_empty() {
             out.push_str(&format!(" O que faltou: {}.", self.left.join("; ")));
@@ -4235,8 +4245,8 @@ async fn run_plan(
             if let (Some(Some(once)), Some(aim)) = (step_keys.get_mut(at), &saw.aim) {
                 once.ended_at(aim);
             }
-            if let Some(Some(Once::Text { on, .. })) = step_keys.get_mut(at) {
-                on.about.clone_from(&saw.typed_on);
+            if let Some(Some(once)) = step_keys.get_mut(at) {
+                once.typed_at(saw);
             }
         }
         let mut pressed: Vec<Once> = step_keys.into_iter().take(count).flatten().collect();
@@ -4251,9 +4261,7 @@ async fn run_plan(
             // The text that went out without its Enter does not go out again either.
             if let (Some(saw), Some(Step::Type { text, at, .. })) = (report.saw.last().filter(|saw| saw.typed), steps.get(count)) {
                 let mut once = Once::text(at, text, false, scene);
-                if let Once::Text { on, .. } = &mut once {
-                    on.about.clone_from(&saw.typed_on);
-                }
+                once.typed_at(saw);
                 ran.push(once);
             }
             let retry = report.fates.last().copied().unwrap_or_else(|| proof::fate_of_failure(&error, false)) == Fate::Nothing;
@@ -4497,6 +4505,7 @@ async fn end_act(shared: &Arc<Mutex<SharedState>>, act: ActId, fate: Fate, error
 /// Steps that ran as one have one fate, and `error` is of the last.
 async fn note_steps(shared: &Arc<Mutex<SharedState>>, act: ActId, steps: &[Step], scene: &Scene, words: Vec<(Kind, String)>, report: &Report, error: Option<&str>) {
     let mut acts: Vec<Act> = Vec::with_capacity(report.fates.len() + 1);
+    let taken = error.map(in_plain_words).filter(|why| proof::TAKEN.contains(why));
     for (i, fate) in report.fates.iter().enumerate() {
         let at = steps_behind(i, steps);
         let (Some((kind, what)), Some(step)) = (words.get(at), steps.get(at)) else { continue };
@@ -4505,6 +4514,7 @@ async fn note_steps(shared: &Arc<Mutex<SharedState>>, act: ActId, steps: &[Step]
         let mut add = |kind: Kind, what: String, fate: Fate| {
             let mut act = Act::new(kind, what, Some(fate));
             act.target.clone_from(&target);
+            act.why = taken.filter(|_| kind == Kind::Type && fate == Fate::Ran);
             acts.push(act);
         };
         if let Some(saw) = saw.filter(|_| error.is_some() && i + 1 == report.fates.len()) {
