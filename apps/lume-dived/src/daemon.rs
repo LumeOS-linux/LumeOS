@@ -11105,6 +11105,35 @@ sys.stdin.read()
         }
 
         #[tokio::test]
+        async fn a_claim_after_a_step_that_was_held_tells_what_ran_and_what_did_not() {
+            // F89: the first step opens a menu, the next one is held back, and the model only says that it is done
+            let opens = r#"{"say":"Abrindo o menu.","ops":[{"type":"click","x":5,"y":5}],"continue_loop":true}"#;
+            let both = r#"{"say":"Salvando.","ops":[{"type":"click","x":5,"y":5},{"type":"click","x":50,"y":50}]}"#;
+            let saves = r#"{"say":"Salvando.","ops":[{"type":"click","x":50,"y":50}]}"#;
+            let opened = || worked("clicked \"Arquivo\"", "appeared: \"Salvar\"", "Loja");
+            let here = "refused: another window came to the front before this step";
+            // the words of the branch that holds a step before anything of it goes out
+            let there = "the window in front is not the one you last saw, so nothing was sent: look at it again";
+            for (i, held) in [here, there].into_iter().enumerate() {
+                for (j, last) in [r#"{"say":"Pronto."}"#, r#"{"say":"Pronto.","done":true}"#].into_iter().enumerate() {
+                    let half = Report { fates: vec![Fate::Seen, proof::fate_of_failure(held, false)], error: Some(held.into()), ..opened() };
+                    for (way, answers, staged) in [
+                        ("apart", vec![opens, saves, last], vec![opened(), failed(held)]),
+                        ("in-one", vec![both, last], vec![half]),
+                    ] {
+                        let turn = run(&format!("held-{way}{i}{j}"), &answers, staged).await;
+                        let told = format!("{way}, {held}, {last}: {}", turn.answer);
+                        assert!(!turn.ok && turn.spoken.is_empty(), "{told}");
+                        assert!(held != here || turn.asked.len() == answers.len(), "the model had the last word: {told}");
+                        assert!(["Não terminei: ", "Não consegui clicar num ponto da tela: "].iter().any(|begins| turn.answer.starts_with(begins)), "{told}");
+                        assert!(turn.answer.contains("fiz: cliquei em um item da tela") && turn.answer.contains("clicar num ponto da tela"), "{told}");
+                        assert!(!turn.answer.contains("Pronto") && !turn.shown.iter().any(|shown| shown.contains("Pronto")), "{told}");
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn an_app_is_open_when_its_window_shows() {
             // R-VISTO B2: an app of the user that starts and shows nothing
             let dir = std::env::temp_dir().join(format!("lume-dived-app-{}", std::process::id()));
