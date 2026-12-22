@@ -805,6 +805,9 @@ pub struct Device {
     pub glyph_color: Color,
     /// What it sits on (a faded device is veiled with it).
     pub ground: Color,
+    /// The badge's size against the body's (1: as drawn on the table; a
+    /// device shrunk into the tray keeps its badge at its size).
+    pub badge: f32,
 }
 
 /// The body's size and bezel: a phone 70 px tall, a tablet 92 px wide, the
@@ -1113,13 +1116,24 @@ pub fn device(
     }
     // The badge.
     let b = Point::new(x + sz.width - 1.0, y + 1.0);
-    let disc = Path::circle(b, 8.0);
-    frame.fill(&disc, pal.card);
-    frame.stroke(
-        &disc,
-        Stroke::default().with_color(pal.card_edge).with_width(1.0),
-    );
-    glyph(frame, d.glyph, b, d.glyph_color);
+    let badge = |frame: &mut Frame<cosmic::Renderer>, b: Point| {
+        let disc = Path::circle(b, 8.0);
+        frame.fill(&disc, pal.card);
+        frame.stroke(
+            &disc,
+            Stroke::default().with_color(pal.card_edge).with_width(1.0),
+        );
+        glyph(frame, d.glyph, b, d.glyph_color);
+    };
+    if d.badge == 1.0 {
+        badge(frame, b);
+    } else {
+        frame.with_save(|f| {
+            f.translate(Vector::new(b.x, b.y));
+            f.scale(d.badge);
+            badge(f, Point::ORIGIN);
+        });
+    }
     // Off: the whole device at 72 %, as one layer would be. Drawn whole and
     // then veiled with what it sits on (`.72·device + .28·ground`) over the
     // union of its parts (one winding, non-zero), nothing counts twice.
@@ -1134,7 +1148,8 @@ pub fn device(
                 radius + 2.5,
             );
             rr_in(p, x, y, sz.width, sz.height, radius);
-            rr_in(p, b.x - 8.6, b.y - 8.6, 17.2, 17.2, 8.6);
+            let r = 8.6 * d.badge;
+            rr_in(p, b.x - r, b.y - r, 2.0 * r, 2.0 * r, r);
             match d.kind {
                 Kind::Phone => rr_in(
                     p,
@@ -1149,6 +1164,26 @@ pub fn device(
         });
         frame.fill(&veil, alpha(d.ground, 0.28));
     }
+}
+
+/// `s` as it fits in `max_w` px at `px`: whole, or cut with «…».
+pub fn fit(s: &str, px: f32, weight: Weight, max_w: f32) -> String {
+    if text_w(s, px, weight) <= max_w {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    // The longest start that fits with the «…» (the width grows with it).
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let cut: String = chars[..mid].iter().collect::<String>().trim_end().to_string() + "…";
+        if text_w(&cut, px, weight) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    chars[..lo].iter().collect::<String>().trim_end().to_string() + "…"
 }
 
 /// How wide the card under a device is.
@@ -1508,6 +1543,15 @@ fn pretty(model: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_name_is_cut_to_fit() {
+        let name = "S22 Ultra de Gabriel Fabian";
+        let cut = fit(name, 11.5, Weight::Semibold, 120.0);
+        assert!(cut.ends_with('…') && cut.len() < name.len(), "{cut}");
+        assert!(text_w(&cut, 11.5, Weight::Semibold) <= 120.0);
+        assert_eq!(fit("Galaxy S22", 11.5, Weight::Semibold, 120.0), "Galaxy S22");
+    }
 
     /// The thumbnail of a screen `w`×`h`, as `screen` makes it: the inner
     /// rectangle, the menu bar's height and its corner.
