@@ -1655,7 +1655,9 @@ impl Launchpad {
 
     /// The part of the surface made of the popups' material: the panels of
     /// its cards (stage::material_region). The rest keeps the Launchpad's own
-    /// glass, 1/16, and its veil.
+    /// glass, 1/16, and its veil. [`Launchpad::sync_material`] works it out
+    /// with the cards it keeps.
+    #[cfg(test)]
     fn material_region(&self) -> Vec<Rectangle> {
         stage::material_region(&self.part_cards(), self.monitor.scale)
     }
