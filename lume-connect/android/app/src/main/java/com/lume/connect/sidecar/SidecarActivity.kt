@@ -487,6 +487,20 @@ class SidecarActivity : ComponentActivity() {
         return super.dispatchGenericMotionEvent(ev)
     }
 
+    /**
+     * "Abrir" on an offer, with this screen already the top one, maybe left behind with a session
+     * long over: a new one takes its place. Any other intent leaves what is here alone, and so
+     * does an offer that is no more.
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (!(application as LumeApp).sidecarAsk.isOpen(intent.getIntExtra(SidecarAsk.EXTRA_ASK, 0))) return
+        // Now, not in onDestroy: that comes after the new one is up, and there is one session at a time.
+        client?.close()
+        finish()
+        startActivity(intent)
+    }
+
     override fun onStop() {
         // Home, recents, the screen off: the pen doesn't stay near on the desktop meanwhile,
         // and Samsung gets its system keys back until the Sidecar is in front again.
