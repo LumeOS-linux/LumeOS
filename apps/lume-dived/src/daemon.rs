@@ -2186,13 +2186,12 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     let stopped = st.stopped_by.take().or(cut.then_some(LOST));
     // A press that was on its way when lume-comp stopped answering: the user would ask for it again.
     let doubt = if stopped == Some(LOST) { st.proof.lost_in_doubt() } else { None };
-    if doubt.is_some() {
+    if let (Some(_), Some(what)) = (&doubt, st.proof.what_is_in_doubt()) {
         st.unsettled = Some((
             format!(
-                "BEFORE THIS (written by Lume Dive): the request before this one lost the controls, and its last action is {}, unless \
-                 the user has looked and asks for it again. What it did:\n{}\n",
-                proof::MAY_HAVE_HAPPENED,
-                st.proof.story()
+                "BEFORE THIS (written by Lume Dive): the request before this one lost the controls in its last action ({what}). It is \
+                 UNKNOWN: it may have happened. Do not finish or repeat that request on your own. What the user asks for now is \
+                 another request, and you may do it, also when it is alike or the same.\n"
             ),
             Instant::now(),
         ));
@@ -2216,12 +2215,12 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     Some(ok)
 }
 
-/// What the first question of a request begins with, once: see `SharedState::unsettled`. Nothing after a while,
-/// for by then the user has seen it.
+/// What the questions of a request begin with until a model has answered one: see `SharedState::unsettled`. Nothing
+/// after a while, for by then the user has seen it.
 async fn unsettled(shared: &Arc<Mutex<SharedState>>) -> String {
     const KEPT: Duration = Duration::from_secs(600);
-    let before = shared.lock().await.unsettled.take();
-    before.filter(|(_, at)| at.elapsed() < KEPT).map(|(words, _)| words).unwrap_or_default()
+    let st = shared.lock().await;
+    st.unsettled.as_ref().filter(|(_, at)| at.elapsed() < KEPT).map(|(words, _)| words.clone()).unwrap_or_default()
 }
 
 /// Writes down where the time of the typed request went. `false` when there is none.
@@ -2655,6 +2654,9 @@ async fn start_prompt_turn(
                     drop(at_work.take());
                     let on = still_on(&st, turn, epoch, &cancel_rx);
                     let ok = ok && on;
+                    if ok {
+                        st.unsettled = None;
+                    }
                     let summary = if ok {
                         summary
                     } else if on {
@@ -4320,6 +4322,9 @@ async fn run_claude_skydive_loop(
             }
         };
         drop(time);
+        if answer.is_ok() {
+            shared.lock().await.unsettled = None;
+        }
         shared.lock().await.times.model(epoch, spent);
         // Stop or Esc twice while the model answered: nothing of it is shown, spoken or done.
         if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {

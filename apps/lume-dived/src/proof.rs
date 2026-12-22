@@ -279,6 +279,11 @@ impl Proof {
         Some(format!("Não consegui confirmar isto: {}.{why} Confira na tela.", act.what))
     }
 
+    /// The action that nobody knows the end of, in the user's words and without its text.
+    pub fn what_is_in_doubt(&self) -> Option<&str> {
+        self.acts.iter().find(|act| matches!(act.fate, None | Some(Fate::Unknown))).map(|act| act.what.as_str())
+    }
+
     /// The same when the controls were lost before the answer to it came.
     pub fn lost_in_doubt(&self) -> Option<String> {
         let act = self.acts.iter().find(|act| matches!(act.fate, None | Some(Fate::Unknown)))?;

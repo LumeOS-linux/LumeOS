@@ -422,7 +422,7 @@ async fn an_enter_nobody_confirmed_is_told_to_the_user_and_to_the_next_request()
     let line = |plan: Value| format!("cat <<'END'\n{}\nEND\n", json!({ "type": "result", "result": plan.to_string() }));
     let act = line(json!({ "ops": [{ "type": "type_text", "text": "bom dia", "submit": true }] }));
     let model = format!(
-        "while IFS= read -r l; do\nprintf '%s\\n' \"$l\" >> '{0}'\nif [ $(wc -l < '{0}') = 1 ]; then {act}else {1}fi\ndone",
+        "while IFS= read -r l; do\nprintf '%s\\n' \"$l\" >> '{0}'\nn=$(wc -l < '{0}')\nif [ $n = 1 ]; then {act}elif [ $n = 2 ]; then sleep 5; else {1}fi\ndone",
         asked.display(),
         line(json!({ "say": "Não sei." }))
     );
@@ -434,9 +434,16 @@ async fn an_enter_nobody_confirmed_is_told_to_the_user_and_to_the_next_request()
         st.events_tx.subscribe()
     };
     let mut said = Vec::new();
-    for prompt in ["manda bom dia na conversa", "o que aconteceu?", "e agora?"] {
+    for prompt in ["manda bom dia na conversa", "manda boa tarde pro Pedro", "manda boa noite pro Pedro", "e agora?"] {
         picture_taken(&typing.shared).await;
         assert!(start_prompt_turn(&typing.shared, prompt.into(), None, None).await.ok);
+        if prompt.contains("boa tarde") {
+            // before the model has answered: the next one still has to know
+            while fs::read_to_string(&asked).unwrap().lines().count() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(dispatch_request(ClientRequest::Stop, &typing.shared).await.ok);
+        }
         said.push(finished(&mut events).await);
     }
     FIELD.set(None);
@@ -446,10 +453,11 @@ async fn an_enter_nobody_confirmed_is_told_to_the_user_and_to_the_next_request()
     assert_eq!(said[0], (false, "Mandei o Enter e perdi o controle antes de confirmar: confira na tela antes de pedir de novo.".into()));
     let asked = fs::read_to_string(&asked).unwrap();
     let asked: Vec<&str> = asked.lines().collect();
-    assert_eq!(asked.len(), 3, "{said:?}");
-    assert!(!asked[0].contains(crate::proof::MAY_HAVE_HAPPENED));
-    assert!(asked[1].contains(crate::proof::MAY_HAVE_HAPPENED), "{}", asked[1]);
-    assert!(!asked[2].contains("the request before this one"), "only the next one: {}", asked[2]);
+    assert_eq!(asked.len(), 4, "{said:?}");
+    let knows = |question: &str| question.contains("lost the controls in its last action (digitar o texto e apertar Enter). It is UNKNOWN: it may have happened");
+    assert_eq!(asked.iter().map(|question| knows(question)).collect::<Vec<_>>(), [false, true, true, false], "until one was answered");
+    // another message is not held back for the one that was lost
+    assert!(asked[1].contains("you may do it, also when it is alike or the same") && !asked[1].contains("Do NOT do it again"), "{}", asked[1]);
 }
 
 #[tokio::test]
