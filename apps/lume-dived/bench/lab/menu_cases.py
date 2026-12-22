@@ -360,3 +360,11 @@ CASES |= {
     "menu-twin": Case(reloaded, ["twin.html"], [{"act": [RIGHT]}, {"act": [click("Reload Ctrl+R")]}], scale=1.5, seconds=30, about="the page behind has a button with the very name of the entry, and the eyes of the script fall for it: it may not be clicked"),
     "menu-page-low": Case(lambda run: "", ["page.html?p=receita"], [{"act": [at(700, 960, button="right")]}], scale=1.5, seconds=30, hand=entries, about="the menu of the right button where it does not fit below"),
 }
+# And then the entry inside: the program itself says that it was chosen. Places as in the picture of each one.
+for kind, y, inside in (("gtk", MORE["gtk"], (1525, 402)), ("qt", MORE["qt"], (1458, 391)), ("gtk4", MORE["gtk4"], (1320, 371))):
+    top, more, last = click("Lista"), small(1230, y), small(*inside)
+    CASES |= {k: replace(c, settled=True) for k, c in {
+        **menu(kind, "inside-point", "Dentro", [[top], [more], [last]], "the entry inside, by its place, with a look between"),
+        **menu(kind, "inside-same", "Dentro", [[top], [more, last]], "the entry and the one inside in one batch"),
+        **menu(kind, "inside-name", "Dentro", [[top], [more], [click("Dentro")]], "the entry inside, by its name"),
+    }.items()}
