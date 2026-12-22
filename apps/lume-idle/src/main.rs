@@ -37,6 +37,8 @@ use tokio::sync::mpsc;
 /// How long the lock may take before sleep goes ahead anyway, whatever
 /// logind allows.
 const BEFORE_SLEEP_MAX: Duration = Duration::from_secs(10);
+/// What logind allows when it doesn't say: its default for InhibitDelayMaxSec.
+const LOGIND_DELAY_MAX: Duration = Duration::from_secs(5);
 /// Left of what logind allows: to let go of the delay lock in time.
 const BEFORE_SLEEP_SPARE: Duration = Duration::from_millis(250);
 
@@ -49,11 +51,11 @@ async fn locked_by(l: &logind::Logind, deadline: tokio::time::Instant) -> bool {
     tokio::time::timeout_at(answer, l.locked_hint()).await.unwrap_or(false)
 }
 
-/// How long to wait for the lock. Past `delay_max` (InhibitDelayMaxSec, 5 s
-/// by default) logind sleeps without asking, and an event loop that still
-/// waits then hears only later that the computer woke up.
+/// How long to wait for the lock. Past `delay_max` (InhibitDelayMaxSec)
+/// logind sleeps without asking, and an event loop that still waits then
+/// hears only later that the computer woke up.
 fn before_sleep_max(delay_max: Option<Duration>) -> Duration {
-    delay_max.map_or(BEFORE_SLEEP_MAX, |max| max.saturating_sub(BEFORE_SLEEP_SPARE)).min(BEFORE_SLEEP_MAX)
+    delay_max.unwrap_or(LOGIND_DELAY_MAX).saturating_sub(BEFORE_SLEEP_SPARE).min(BEFORE_SLEEP_MAX)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -554,7 +556,8 @@ mod tests {
         assert_eq!(max(5), Duration::from_millis(4750));
         assert_eq!(max(60), BEFORE_SLEEP_MAX);
         assert_eq!(max(0), Duration::ZERO);
-        assert_eq!(before_sleep_max(None), BEFORE_SLEEP_MAX);
+        // It doesn't say.
+        assert_eq!(before_sleep_max(None), max(5));
     }
 
     fn cfg(lock: i64, dpms: i64, bat: i64, ac: i64) -> Config {
