@@ -22,6 +22,7 @@ mod logging;
 mod preview_app;
 mod profile;
 mod right;
+mod secret_mark;
 mod services;
 mod settings;
 mod surfaces;
@@ -233,6 +234,10 @@ pub enum Message {
     PickOutput,
     /// First `RedrawRequested` observed on the bar's own window.
     FirstFrame(window::Id),
+    /// A frame drawn by the island or by the mark of a secret (secret_mark.rs).
+    SecretFrame(window::Id),
+    /// Now and then while the mark of a secret is there.
+    SecretTick,
     /// Fires right after the bar's first frame commits to start deferred services,
     /// overlays, shortcuts, watchers, and staggered app prewarms.
     BootReady,
@@ -311,6 +316,9 @@ struct Bar {
     /// Extended `Layer::Bottom` wallpaper scrim (88 px tall, click-through, behind windows)
     /// used in Tahoe `Transparent` mode so the scrim feathers smoothly past the 38 px bar.
     scrim_surface: Option<(window::Id, Option<String>)>,
+    /// The mark of a secret on the screen (secret_mark.rs): its layer while it is made.
+    secret: secret_mark::Mark,
+    secret_surface: Option<window::Id>,
     outputs: Vec<(Option<String>, WlOutput)>,
     now: chrono::DateTime<chrono::Local>,
     look: Look,
@@ -408,6 +416,44 @@ impl Bar {
                 Some((screen, output.clone()))
             })
             .collect()
+    }
+
+    /// Does what the mark of a secret needs (secret_mark.rs).
+    fn secret_step(&mut self, step: secret_mark::Step) -> Task<Message> {
+        match step {
+            secret_mark::Step::Nothing => Task::none(),
+            secret_mark::Step::Create => {
+                // On the bar's output: where the island is. Without one it is never
+                // shown, and the island draws the secret blank.
+                let Some((_, output)) = self.wanted_output().cloned() else { return Task::none() };
+                let id = window::Id::unique();
+                self.secret_surface = Some(id);
+                // Below the windows: invisible, it keeps no fullscreen window off the
+                // direct plane, and takes no pointer, no key and no room.
+                get_layer_surface(SctkLayerSurfaceSettings {
+                    id,
+                    layer: Layer::Background,
+                    keyboard_interactivity: KeyboardInteractivity::None,
+                    anchor: Anchor::TOP | Anchor::LEFT,
+                    output: IcedOutput::Output(output),
+                    namespace: secret_mark::NAMESPACE.to_string(),
+                    size: Some((Some(1), Some(1))),
+                    exclusive_zone: 0,
+                    input_zone: Some(Vec::new()),
+                    size_limits: Limits::NONE.min_width(1.0).min_height(1.0).max_width(1.0).max_height(1.0),
+                    ..Default::default()
+                })
+            }
+            // The island waits for it: drawn again, now with the secret.
+            secret_mark::Step::Shown => {
+                window::changed(self.surfaces.window_ids_of("island"));
+                Task::none()
+            }
+            secret_mark::Step::Destroy => match self.secret_surface.take() {
+                Some(id) => destroy_layer_surface(id),
+                None => Task::none(),
+            },
+        }
     }
 
     /// Takes settings.json as last read (settings.rs): no disk here.
@@ -980,6 +1026,8 @@ impl Application for Bar {
     }
 
     fn init(core: Core, _: ()) -> (Self, Task<Message>) {
+        // Lume Dive reads it: this bar marks the secrets it shows (secret_mark.rs).
+        secret_mark::announce();
         let look = read_look();
         let config = topbar::TopbarConfig::read();
         let (wallpaper_key, wallpaper_dark_top) =
@@ -996,6 +1044,8 @@ impl Application for Bar {
             sv: services::Services::default(),
             surface: None,
             scrim_surface: None,
+            secret: secret_mark::Mark::default(),
+            secret_surface: None,
             outputs: Vec::new(),
             now: chrono::Local::now(),
             look,
@@ -1089,6 +1139,20 @@ impl Application for Bar {
                     Event::Window(window::Event::RedrawRequested(_)) => Some(Message::FirstFrame(id)),
                     _ => None,
                 })
+            } else {
+                Subscription::none()
+            },
+            // The mark of a secret (secret_mark.rs): only while the island is open or the mark there.
+            if self.surfaces.is_open("island") || self.secret.made() {
+                event::listen_raw(|event, _, id| match event {
+                    Event::Window(window::Event::RedrawRequested(_)) => Some(Message::SecretFrame(id)),
+                    _ => None,
+                })
+            } else {
+                Subscription::none()
+            },
+            if self.secret.made() {
+                cosmic::iced::time::every(Duration::from_millis(50)).map(|_| Message::SecretTick)
             } else {
                 Subscription::none()
             },
@@ -1292,6 +1356,27 @@ impl Application for Bar {
                 }
                 return self.place();
             }
+            Message::SecretFrame(id) => {
+                window::changed(None);
+                let step = if self.secret_surface == Some(id) {
+                    self.secret.mark_drawn()
+                } else if self.surfaces.window_ids_of("island").contains(&id) {
+                    let wanted = secret_mark::island_wanted() && self.surfaces.is_open("island");
+                    self.secret.holder_drawn(wanted, std::time::Instant::now())
+                } else {
+                    secret_mark::Step::Nothing
+                };
+                return self.secret_step(step);
+            }
+            Message::SecretTick => {
+                window::changed(None);
+                let step = self.secret.tick(
+                    self.surfaces.is_open("island"),
+                    secret_mark::island_wanted(),
+                    std::time::Instant::now(),
+                );
+                return self.secret_step(step);
+            }
             Message::FirstFrame(id) => {
                 window::changed(None);
                 if !self.first_frame_seen && self.surface.as_ref().is_some_and(|(bar, _)| *bar == id) {
@@ -1441,6 +1526,9 @@ impl Application for Bar {
     }
 
     fn view_window(&self, id: window::Id) -> Element<'_, Message> {
+        if self.secret_surface == Some(id) {
+            return widget::Space::new().into();
+        }
         if let Some(view) = self.surfaces.view(id, &shared!(self)) {
             return view;
         }

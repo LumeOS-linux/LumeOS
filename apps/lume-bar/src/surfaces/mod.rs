@@ -1267,6 +1267,11 @@ impl Registry {
         self.slot(name).is_some_and(|s| s.host().is_open())
     }
 
+    /// The windows of the surface `name`, open or parked.
+    pub fn window_ids_of(&self, name: &str) -> Vec<window::Id> {
+        self.slot(name).map(|s| s.host().window_ids()).unwrap_or_default()
+    }
+
     /// A popup open (a MODAL one: the scrim is theirs).
     pub fn any_open(&self) -> bool {
         self.slots().iter().any(|s| s.modal() && s.host().is_open() && !s.leaving())

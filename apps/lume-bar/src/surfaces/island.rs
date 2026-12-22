@@ -2386,12 +2386,16 @@ impl Island {
         .align_y(Alignment::Center);
 
         let clip_body: Element<'a, Msg> = if self.clips.is_empty() {
+            crate::secret_mark::island_wants(false);
             ui_text::subheadline("Clipboard history empty")
                 .class(cosmic::style::Text::Color(t.sec))
                 .into()
         } else {
             let mut r1: Vec<Element<'a, Msg>> = Vec::new();
             let mut r2: Vec<Element<'a, Msg>> = Vec::new();
+            // Pieces of what was copied: only while the mark of a secret is on the screen
+            // (secret_mark.rs), else laid out the same but invisible, until it is.
+            let ink = if crate::secret_mark::island_wants(true) { t.fg } else { Color::TRANSPARENT };
             for (idx, c) in self.clips.iter().take(6).enumerate() {
                 let chip = lume_btn(
                     t,
@@ -2399,7 +2403,7 @@ impl Island {
                     true,
                     ui_text::footnote(truncate_chars(&c.preview, 18))
                         .wrapping(Wrapping::None)
-                        .class(cosmic::style::Text::Color(t.fg))
+                        .class(cosmic::style::Text::Color(ink))
                         .into(),
                     Msg::ClipCopy(c.raw.clone()),
                 );
@@ -3227,6 +3231,10 @@ impl Surface for Island {
             None => Tokens::new(&shared.look, shared.config.island_skin),
         };
         let tab = self.effective_tab(shared);
+        if tab != Tab::Shelf {
+            // No piece of the clipboard on it (secret_mark.rs).
+            crate::secret_mark::island_wants(false);
+        }
         let body = match tab {
             Tab::Live => self.live_tab(shared, t),
             Tab::Shelf => self.shelf_tab(t),
