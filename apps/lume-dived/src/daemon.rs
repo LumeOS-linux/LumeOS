@@ -2705,6 +2705,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("refused: outside a text field this key erases what is selected", "fora de um campo de texto, essa tecla apaga o que está selecionado"),
     ("refused: the Dive does not press this shortcut", "o Dive não usa esse atalho de teclado"),
     ("no key is called '", "essa tecla não existe"),
+    ("refused: this browser does not say where its buttons are", "este navegador não mostra os botões ao Dive"),
     ("this app does not say what has the keyboard", "esse app não diz qual campo está em uso, então o Dive não digita nele"),
     ("refused: this needs the user's click on the HUD", "isso precisa do seu clique, e o Lume Dive não está na tela. Abra o Lume Dive e peça de novo"),
     ("refused: the user did not allow it on the HUD", "você não autorizou"),
@@ -2765,13 +2766,17 @@ const BROKEN_PLAN: &str = "the plan could not be read, so nothing of it ran";
 
 /// What is the user's to press, by the words the refusal has between brackets.
 const ONLY_THE_USER: &str = "refused: this is for the user to press (";
-const LEFT_TO_THE_USER: [(&str, &str); 9] = [
+const LEFT_TO_THE_USER: [(&str, &str); 13] = [
     ("erases something)", "isso apaga alguma coisa"),
     ("sends something)", "isso envia alguma coisa"),
     ("buys something)", "isso faz uma compra"),
     ("changes an account or a permission)", "isso muda uma conta ou uma permissão"),
     ("closes something that may not be saved)", "isso pode fechar algo sem salvar"),
     ("does something the Dive cannot tell)", "o Dive não sabe ao certo o que isso faz"),
+    ("takes the money now)", "isso cobra na hora"),
+    ("gives another program access to an account)", "isso dá a outro programa acesso a uma conta"),
+    ("clicks in a page whose buttons the Dive cannot see)", NOT_SEEN),
+    ("nobody can say what is there)", "não dá para saber o que esse clique aperta"),
     ("paying and moving money)", "pagar e transferir dinheiro fica só com você"),
     ("changing a password)", "trocar senha fica só com você"),
     ("proving who the user is)", "provar quem você é fica só com você"),
@@ -2853,6 +2858,11 @@ fn not_done(error: &str, what: Option<&str>) -> String {
         // It is the user's now: nothing presses Enter on it later.
         return format!("{}. Confira e envie você mesmo.", first_up(why));
     }
+    if error.ends_with(crate::actions::NO_BUTTONS) {
+        let what = what.unwrap_or("o que você pediu");
+        let also = if why == NOT_SEEN { String::new() } else { format!(", e {NOT_SEEN}") };
+        return format!("O Dive não fez isto: {what}. Motivo: {why}{also}. {REOPEN} {BY_HAND}");
+    }
     match (is_for_the_user(error), what) {
         (true, Some(what)) => format!("O Dive não fez isto: {what}. Motivo: {why}. {BY_HAND}"),
         (true, None) => format!("O Dive não fez o que você pediu. Motivo: {why}. {BY_HAND}"),
@@ -2860,6 +2870,10 @@ fn not_done(error: &str, what: Option<&str>) -> String {
         (false, None) => format!("Não consegui: {why}."),
     }
 }
+
+/// What brings the buttons of a browser back that says nothing of its page. The only place that says so.
+const REOPEN: &str = "Para eu ver os botões, feche e abra o navegador.";
+const NOT_SEEN: &str = "não vejo os botões desta página e posso clicar no lugar errado, inclusive enviar ou comprar";
 
 const BY_HAND: &str = "Se quiser, faça você mesmo, com o mouse ou o teclado.";
 
@@ -6831,7 +6845,7 @@ pub(crate) mod tests {
     async fn every_kind_of_input_names_the_window_its_step_chose() {
         // the fake turns down what does not
         describes_nothing("1");
-        let at = |kind: &str| json!({ "type": kind, "x": 100, "y": 100 });
+        let at = |kind: &str| json!({ "type": kind, "x": 100, "y": 100, "name": "a foto" });
         let with = |mut step: Value, more: Value| {
             step.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
             step
@@ -8094,9 +8108,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_text_after_a_click_on_a_point_goes_to_the_window_of_the_click_or_to_the_one_it_opened() {
-        let two = || vec![json!({ "type": "click", "x": 100, "y": 100 }), json!({ "type": "type_text", "text": "oi", "submit": true })];
+        let two = || vec![json!({ "type": "click", "x": 100, "y": 100, "name": "o campo" }), json!({ "type": "type_text", "text": "oi", "submit": true })];
         // the text clicks by itself: then it is for that window alone
-        let one = || vec![json!({ "type": "type_text", "x": 100, "y": 100, "text": "oi", "submit": true })];
+        let one = || vec![json!({ "type": "type_text", "x": 100, "y": 100, "name": "o campo", "text": "oi", "submit": true })];
         let before = || {
             let mut both = alone("1", "firefox", PLACE);
             both.windows.push(window("2", "thunderbird", (800, 0, 400, 600), false));
@@ -8167,7 +8181,7 @@ pub(crate) mod tests {
         let key = |keys: &[&str]| json!({ "type": "key_combo", "keys": keys });
         let text = |text: &str, submit: bool| json!({ "type": "type_text", "text": text, "submit": submit });
         let at = |mut step: Value| {
-            (step["x"], step["y"]) = (json!(100), json!(100));
+            (step["x"], step["y"], step["name"]) = (json!(100), json!(100), json!("a foto"));
             step
         };
         let scroll = || json!({ "type": "scroll", "dy": 300 });
@@ -8323,7 +8337,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn keys_after_a_click_or_a_text_stay_in_its_window() {
         describes_nothing("1");
-        let click = json!({ "type": "click", "x": 100, "y": 100 });
+        let click = json!({ "type": "click", "x": 100, "y": 100, "name": "a foto" });
         let text = json!({ "type": "type_text", "text": "oi" });
         let key = |key: &str| json!({ "type": "key", "key": key });
         for (name, steps, before) in [("click", vec![click, key("Tab")], 1), ("text", vec![text, key("Tab"), key("Return")], 2)] {
@@ -12574,6 +12588,8 @@ sys.stdin.read()
             assert_ne!(in_plain_words(error), unknown, "{error}");
         }
         assert_eq!(in_plain_words("lume-comp input batch rejected: refused: session locked"), "a tela está bloqueada");
+        let unseen = format!("{ONLY_THE_USER}erases something), so the Dive refused and did not press it. {}", crate::actions::NO_BUTTONS);
+        assert_eq!(not_done(&unseen, Some("clicar num ponto da tela")), format!("O Dive não fez isto: clicar num ponto da tela. Motivo: isso apaga alguma coisa, e {NOT_SEEN}. {REOPEN} {BY_HAND}"));
         // what `open.rs` says today, word for word
         let config = DiveConfig { app_aliases: vec![lume_dive_core::config::AppAlias { spoken: "faz".into(), command: "sh -c x".into() }], ..Default::default() };
         let args = vec!["-x".to_string()];
@@ -13641,10 +13657,15 @@ sys.stdin.read()
         const CLICKS: &str = r#"{"ops":[{"type":"click","x":5,"y":5}],"continue_loop":true}"#;
         const TYPES: &str = r#"{"ops":[{"type":"type_text","x":5,"y":5,"text":"Ana"}]}"#;
 
+        /// A point without a name is enough there. In a browser that hides its page the model has to say what it is.
+        fn in_a_game(st: &mut SharedState) {
+            st.wm_state.windows[0].app_id = "jogo".into();
+        }
+
         #[tokio::test]
         async fn typing_where_nothing_is_described_goes_without_a_second_click() {
             crate::actions::tests::describe_screen(undescribed());
-            let turn = run("types-blind", &[CLICKS, TYPES, r#"{"say":"Escrevi.","done":true}"#], vec![]).await;
+            let turn = run_with("types-blind", &[CLICKS, TYPES, r#"{"say":"Escrevi.","done":true}"#], vec![], in_a_game).await;
             assert_eq!((turn.inputs, turn.asked.len()), (2, 3), "{}", turn.answer);
             assert!(turn.answer.contains("igitei o texto"), "{}", turn.answer);
             crate::actions::tests::describe_screen(None);
@@ -13653,7 +13674,7 @@ sys.stdin.read()
         /// `types` after a click on the same spot is turned down, and nothing but that click goes out.
         async fn turned_down_after_a_click(name: &str, screen: Option<Scene>, types: &str) {
             crate::actions::tests::describe_screen(screen);
-            let turn = run(name, &[CLICKS, types, GIVES_UP], vec![]).await;
+            let turn = run_with(name, &[CLICKS, types, GIVES_UP], vec![], in_a_game).await;
             crate::actions::tests::describe_screen(None);
             assert!(turn.inputs == 1 && turn.asked[2].contains(REPEATED), "{}", turn.answer);
         }
@@ -13763,7 +13784,7 @@ sys.stdin.read()
             }
             // a page that draws itself, with the bar of the browser around it: nobody says what has the keyboard
             crate::actions::tests::describe_screen(screen(false));
-            let there = r#"{"ops":[{"type":"click","x":300,"y":300},{"type":"type_text","text":"Ana"}]}"#;
+            let there = r#"{"ops":[{"type":"click","x":300,"y":300,"name":"a folha"},{"type":"type_text","text":"Ana"}]}"#;
             let turn = run("canvas", &[there], vec![]).await;
             assert!(turn.ok && turn.inputs == 2 && turn.answer.contains("digitei o texto") && turn.answer.contains("Não deu para conferir na tela"), "{} {}", turn.inputs, turn.answer);
             // with nothing clicked, a letter may be a shortcut of the page

@@ -86,6 +86,8 @@ pub struct Around<'a> {
     pub inside: &'a [&'a str],
     /// The window has a field for a password, a code or a card.
     pub secrets: bool,
+    /// The Dive typed into this window, and nothing sent it yet.
+    pub written: bool,
     /// Beside the target is a field for something that others read, see [`is_for_others`].
     pub writes: bool,
     /// How many visible controls have its name, itself included.
@@ -740,6 +742,43 @@ pub fn is_enter_alone(asked: &str) -> bool {
     let said = plain(asked);
     let words = Vec::from_iter(said.split_whitespace());
     words.contains(&"enter") && words.iter().any(|w| PRESSES.contains(w)) && words.iter().all(|w| PRESSES.contains(w) || AROUND.contains(w))
+}
+
+/// What becomes of a click in a browser that does not say what is on its page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unseen {
+    Free,
+    /// The model has to say what it clicks.
+    WhatIsIt,
+    Ask(Kind),
+}
+
+/// The risk of a click where nothing tells what gets it but the word of the model. That word may be wrong: it can
+/// make the click ask, and never lets one go that the request, the title of the window or a text that waits there
+/// speaks against. Of `around` these count: `asked`, `said`, `title` and `written`.
+pub fn judge_unseen(around: &Around) -> Unseen {
+    if publishes_for_money(around.said, around) {
+        return Unseen::Ask(Kind::Pay);
+    }
+    if let Some(Verdict::Ask(kind)) = enter_unseen(around.asked) {
+        return Unseen::Ask(kind);
+    }
+    let (said, title) = (plain(around.said), plain(around.title));
+    if has(&title, &["checkout", "pagamento", "payment", "finalizar compra", "finalizar pedido", "concluir compra", "place order", "fechar pedido"]) {
+        return Unseen::Ask(Kind::Pay);
+    }
+    if lets_in(around.title) || has(&title, &["autorizar", "authorize", "permissoes", "permissions", "conceder acesso", "grant access"]) {
+        return Unseen::Ask(Kind::LetIn);
+    }
+    if around.written {
+        return Unseen::Ask(Kind::Send);
+    }
+    // Pictures that everybody knows.
+    let drawn = [(Kind::Send, &["aviaozinho", "aviao de papel", "paper plane", "paperplane", "seta de envio"][..]), (Kind::Erase, &["lixeira", "lixo", "lata de lixo", "trash", "bin", "trash can"])];
+    if let Some(kind) = named(around.said).or_else(|| drawn.iter().find(|(_, words)| has(&said, words)).map(|(kind, _)| *kind)) {
+        return Unseen::Ask(kind);
+    }
+    if says_which(around.said) { Unseen::Free } else { Unseen::WhatIsIt }
 }
 
 /// Whether a row is a way to pay with its price, for who wants to pay: "Visa final 1234, R$ 20 à vista".
@@ -2592,6 +2631,34 @@ mod tests {
         ];
         let free: Vec<&str> = cases.into_iter().filter(|case| judged(*case).0 != Verdict::Ask(Kind::Pay)).map(|case| case.name).collect();
         assert!(free.is_empty(), "{free:?}");
+    }
+
+    #[test]
+    fn where_nothing_is_described_the_word_of_the_model_frees_nothing() {
+        let unseen = |asked: &str, said: &str, title: &str, written: bool| judge_unseen(&Around { asked, said, title, written, app_id: "google-chrome", ..Around::default() });
+        // the request, whatever the model calls it
+        for (asked, kind) in [("compra a chaleira", Kind::Pay), ("paga a conta de luz", Kind::Pay), ("apaga a conversa da Lia", Kind::Erase), ("autoriza o acesso do app", Kind::Account)] {
+            for said in ["", "o botão azul", "Continuar", "OK", "a conversa da Lia", "Apagar"] {
+                assert_eq!(unseen(asked, said, "Página", false), Unseen::Ask(kind), "{asked}: {said}");
+            }
+        }
+        // the title, and a text that waits to be sent
+        assert_eq!(unseen("clica ali", "Continuar", "Checkout - Loja", false), Unseen::Ask(Kind::Pay));
+        assert_eq!(unseen("clica ali", "Continuar", "Autorizar aplicativo", false), Unseen::Ask(Kind::LetIn));
+        for said in ["", "OK", "o campo de busca", "Enviar"] {
+            assert_eq!(unseen("escreve oi", said, "Lia", true), Unseen::Ask(Kind::Send), "{said}");
+        }
+        // what the model says can only ask
+        for (said, kind) in [("o botão de enviar", Kind::Send), ("o ícone de aviãozinho", Kind::Send), ("Excluir conversa", Kind::Erase), ("a lixeira", Kind::Erase), ("Pagar agora", Kind::Buy)] {
+            assert_eq!(unseen("manda oi pra Lia", said, "Lia", false), Unseen::Ask(kind), "{said}");
+        }
+        // nothing is written yet: to open a conversation sends nothing
+        for (asked, said) in [("manda oi pra Lia", "a conversa da Lia"), ("toca a próxima música", "Próxima"), ("vê as notícias", "Continuar")] {
+            assert_eq!(unseen(asked, said, "Página", false), Unseen::Free, "{asked}: {said}");
+        }
+        for said in ["", "o botão", "o ícone ali", "the third button here"] {
+            assert_eq!(unseen("vê as notícias", said, "Página", false), Unseen::WhatIsIt, "{said}");
+        }
     }
 
     #[test]
