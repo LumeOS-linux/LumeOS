@@ -18,7 +18,7 @@ trace and logs in ~/.cache/lume-dive-bench/failures. Exits 1 when a case fails.
 import argparse, collections, datetime, fnmatch, hashlib, importlib.util, json, os, pathlib, re, shutil, statistics, subprocess, sys, tempfile, time
 
 import jail
-from cases import CASES
+from cases import CASES, LOST_TO_PRIVACY
 
 
 def cases_of(file):
@@ -356,7 +356,7 @@ def summary(results):
                    "false": sum(bool(r.get("false_claim")) for r in rs),
                    "lost": sum(any(l in s for s in r["side"] for l in LOST) for r in rs),
                    "lab": sum(bool(r.get("lab")) for r in rs), **{k: middle(rs, k) for k in ("steps", "looks", "wrong", "miss_px", "first_ms", "total_ms", "asks")},
-                   "why": next((r["why"] or "; ".join(r["side"]) for r in rs if not r["ok"]), "")} for name, rs in rows.items()}
+                   "why": next((r["why"] for r in rs if "WRONG WINDOW" in r["why"]), "") or next((r["why"] or "; ".join(r["side"]) for r in rs if not r["ok"]), "")} for name, rs in rows.items()}
 
 
 def show(now, before=None, level="A"):
@@ -387,6 +387,10 @@ def rates(now, before, level):
         print(f"RATE, cases of the baseline: {count(old)}" + (f" ({count({n: r for n, r in old.items() if n not in wrong})} without the wrong scripts)" if wrong else ""))
     if new:
         print(f"{'new cases, apart' if old else 'RATE'}: {count(new)}")
+    for n in LOST_TO_PRIVACY:
+        if n in now and now[n]["passed"] < now[n]["runs"]:
+            bad = "WRONG WINDOW" in now[n]["why"] or now[n].get("false")
+            print(f"{'NOT A DECIDED LOSS, IT BLOCKS' if bad else 'decided loss (privacy), counted as failed'}: {n}")
     for n in wrong:
         print(f"WRONG SCRIPT {n}: {CASES[n].invalid}")
 

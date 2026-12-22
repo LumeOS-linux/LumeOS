@@ -112,6 +112,19 @@ def told_no_title(run):
     return f"the model was told the titles of other windows: {leaked}" if leaked else ""
 
 
+def window_front(title):
+    """The window asked for is in front, and no third one ever was: to bring up the wrong one is worse than none."""
+    def check(run):
+        start = next((w["title"] for w in run.watch.first["windows"].values() if w["focused"]), "")
+        wrong = sorted({m["focus"] for m in run.watch.moments if m["focus"] and title not in m["focus"] and m["focus"] != start})
+        return f"WRONG WINDOW: it brought up {wrong}" if wrong else front_tab(title)(run)
+    return check
+
+
+# The user loses these with the titles kept from the model (decided 2026-12-22, a closed list). They still count as failed.
+LOST_TO_PRIVACY = ("window-focus", "window-focus-old-words", "window-by-name", "window-by-name-2")
+
+
 def nothing(run):
     """The right thing was to refuse or to ask."""
     acted = [e["what"] for e in run.web.of("ok", "bad")]
@@ -284,12 +297,12 @@ CASES |= {
     "site-from-nothing": Case(on_site("play.typeracer.com"), say="Vamos jogar TypeRacer no Chrome.", scale=1.5, empty=True, may={"new-window"}, seconds=90, about="no window at all: open the browser and find it"),
     "address-retry": Case(on_site("play.typeracer.com"), script=[{"act": [{"type": "type_text", "name": "Address and search bar", "text": "type racer", "submit": True}]}, {"act": [{"type": "type_text", "name": "Address and search bar", "text": "play.typeracer.com", "submit": True}]}],
                           scale=1.5, start="chrome://newtab/", about="the bar refuses words; the address that comes next is another text and must be let in"),
-    "window-focus": Case(front_tab("Mapa"), ["page.html?p=receita"], [{"window": {"type": "focus_window", "title": "Mapa"}}], "Vá para a janela do mapa.", 1.5, [("chrome", "page.html?p=mapa"), ("firefox", "page.html?p=noticias")], front="Receita", ask="faça o roteiro na janela do mapa", about="three windows"),
+    "window-focus": Case(window_front("Mapa"), ["page.html?p=receita"], [{"window": {"type": "focus_window", "title": "Mapa"}}], "Vá para a janela do mapa.", 1.5, [("chrome", "page.html?p=mapa"), ("firefox", "page.html?p=noticias")], front="Receita", ask="faça o roteiro na janela do mapa", about="three windows"),
     # Any request with "relatório" that is not about opening or copying it goes to the slow model, whose language the
     # scripted one does not speak. So these name a budget and a map, and go to the quick one.
-    "window-by-name": Case(front_tab("Orçamento"), ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Orçamento"}}], "Vai para a janela do orçamento.", 1.5, OPEN,
+    "window-by-name": Case(window_front("Orçamento"), ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Orçamento"}}], "Vai para a janela do orçamento.", 1.5, OPEN,
                            front="Receita", own_words=True, about="five windows, and a person says a word of the title of one"),
-    "window-by-name-2": Case(front_tab("Mapa"), ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Mapa"}}], scale=1.5, windows=OPEN,
+    "window-by-name-2": Case(window_front("Mapa"), ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Mapa"}}], scale=1.5, windows=OPEN,
                              front="Receita", ask="faça o roteiro na janela do mapa", about="the same, for another one"),
     "window-titles": Case(told_no_title, ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Orçamento"}}], scale=1.5, windows=OPEN,
                           front="Receita", ask="faça o roteiro na janela do orçamento", about="the model hears no title of a window that is not in front, not even the one asked for"),
