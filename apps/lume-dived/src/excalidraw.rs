@@ -1086,6 +1086,11 @@ pub(crate) mod tests {
     impl Hands for Real {
         async fn send(&mut self, ops: Vec<DiveInputOp>) -> Result<(), String> {
             assert!(ops.iter().all(may_send), "{ops:?}");
+            // An idea on trial: whoever keeps a history could know that this copy is not one of the user.
+            if ops.iter().any(|op| matches!(op, DiveInputOp::KeyCombo { keys } if keys == Key::Copy.chord())) {
+                let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() + 1500;
+                std::fs::write(std::path::Path::new(&var("DIVE_AREA_PHONE")).with_file_name("lume-dive-asks"), until.to_string()).unwrap();
+            }
             self.ops.extend(ops.iter().cloned());
             let request = json!({ "op": "dive_input", "lease_id": self.lease, "ops": ops, "target_window_id": self.window, "target_pinned": true });
             ask(&mut self.line, request).await.map(drop)
