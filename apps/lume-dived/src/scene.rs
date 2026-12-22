@@ -272,6 +272,20 @@ pub struct Leaving {
     /// The document the link is in, and its address at the click.
     page: ObjRef,
     from: String,
+    window: String,
+}
+
+impl Leaving {
+    /// A look at the same window that found no page at all: the app was too slow to answer, or is
+    /// between two pages. That is no proof that the next one came.
+    fn is_unknown_on(&self, scene: &Scene) -> bool {
+        scene.window_id == self.window && scene.pages.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn of(scene: &Scene) -> Self {
+        Self { page: scene.pages[0].clone(), from: "http://app.test/a".into(), window: scene.window_id.clone() }
+    }
 }
 
 /// An element whose position shows how far a page went.
@@ -807,7 +821,7 @@ impl SceneClient {
             let obj = up?;
             if scene.pages.contains(&obj) {
                 let from = address(&conn, &obj).await?;
-                return (!same_document(&from, &to)).then_some(Leaving { page: obj, from });
+                return (!same_document(&from, &to)).then_some(Leaving { page: obj, from, window: scene.window_id.clone() });
             }
             up = parent(&conn, &obj).await;
         }
@@ -817,9 +831,9 @@ impl SceneClient {
     /// Whether the page of the clicked link is still the one on screen. One that does not answer is.
     pub async fn still_leaving(&self, scene: &Scene, leaving: &Leaving) -> bool {
         if !scene.pages.contains(&leaving.page) {
-            return false;
+            return leaving.is_unknown_on(scene);
         }
-        let Ok(conn) = self.connection().await else { return false };
+        let Ok(conn) = self.connection().await else { return true };
         address(&conn, &leaving.page).await.is_none_or(|now| now == leaving.from)
     }
 
@@ -1818,5 +1832,17 @@ mod tests {
         assert!(!page("1", &["/next"]).is_page_of(&before), "another tab or address");
         assert!(!page("2", &["/doc"]).is_page_of(&before));
         assert!(page("1", &[]).is_page_of(&page("1", &[])), "an app without documents");
+    }
+
+    #[tokio::test]
+    async fn a_look_that_found_no_page_does_not_prove_that_the_link_opened() {
+        let client = SceneClient::default();
+        let old = Scene::listing("1", "/a", &[("Continuar", true)]);
+        let link = Leaving::of(&old);
+        let win = WmWindow { id: "1".into(), ..window(0, 0, 9, 9) };
+        let timed_out = Scene::empty(0, Some(&win), "accessibility query timed out");
+        assert!(client.still_leaving(&timed_out, &link).await);
+        assert!(!client.still_leaving(&Scene::listing("1", "/b", &[]), &link).await, "the next page");
+        assert!(!client.still_leaving(&Scene::listing("2", "/b", &[]), &link).await, "a new window");
     }
 }

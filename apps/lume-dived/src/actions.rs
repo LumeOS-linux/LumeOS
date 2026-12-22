@@ -1067,6 +1067,13 @@ async fn resolve_inner(
 ) -> Result<Aimed, String> {
     let since = Instant::now();
     let client = { shared.lock().await.scene_client.clone() };
+    // A page on its way out gets no click, however the target was named.
+    let leaving = trail.leaving.is_some()
+        && is_leaving(&client, &*scene_for_lookup(shared, wm).await, trail).await;
+    if leaving && (target.element.is_some_and(|id| id > MARK_BASE) || target.element.is_none() && target.text.is_none()) {
+        // A mark of a picture or a point: nothing says that it is not in the page.
+        return Err(STILL_LEAVING.into());
+    }
     if let Some(id) = target.element.filter(|id| *id > MARK_BASE) {
         let window = focused_window(wm).map(|w| w.id.as_str());
         let (point, label) = shared.lock().await.marks.point(id, target.cell, window)?;
@@ -1089,6 +1096,9 @@ async fn resolve_inner(
             Some((_, element)) if target.name.as_ref().is_some_and(|name| !element.is_called(name)) => {
                 let name = target.name.as_deref().unwrap_or_default();
                 let scene = scene_for_lookup(shared, wm).await;
+                if leaving && scene.find_by_name(name).is_some_and(|e| !stays(e, leaving)) {
+                    return Err(STILL_LEAVING.into());
+                }
                 let Some(meant) = scene.find_by_name(name).cloned() else {
                     return Err(format!(
                         "element {id} is \"{}\", not \"{name}\". Choose again from the list",
@@ -1098,10 +1108,7 @@ async fn resolve_inner(
                 return aim_at_element(shared, &scene, &meant, wm, "element+renamed").await;
             }
             // The page it was listed on is on its way out.
-            Some((_, element))
-                if trail.leaving.is_some()
-                    && !stays(&element, is_leaving(&client, &*scene_for_lookup(shared, wm).await, trail).await) =>
-            {
+            Some((_, element)) if !stays(&element, leaving) => {
                 return Err(STILL_LEAVING.into());
             }
             Some((scene, element)) => {
@@ -1123,6 +1130,9 @@ async fn resolve_inner(
                 if let Some(name) = &target.name {
                     let scene = scene_for_lookup(shared, wm).await;
                     if let Some(meant) = scene.find_by_name(name).cloned() {
+                        if !stays(&meant, leaving) {
+                            return Err(STILL_LEAVING.into());
+                        }
                         return aim_at_element(shared, &scene, &meant, wm, "name+old-id").await;
                     }
                 }
@@ -1133,8 +1143,6 @@ async fn resolve_inner(
     }
     if let Some(text) = &target.text {
         let scene = scene_for_lookup(shared, wm).await;
-        // Not on a page that is on its way out: the next one may have the same button.
-        let leaving = is_leaving(&client, &scene, trail).await;
         if let Some(element) = scene.find_by_name(text).filter(|e| stays(e, leaving)).cloned() {
             match aim_at_element(shared, &scene, &element, wm, "name").await {
                 Err(err) if !err.contains("covered") => {
@@ -2219,5 +2227,31 @@ mod tests {
         let scene = Scene::listing("1", "/a", &[("Continuar", true), ("Outra aba", false)]);
         assert!(stays(&scene.elements[0], false) && !stays(&scene.elements[0], true));
         assert!(stays(&scene.elements[1], true), "the tab of the window is not part of the page");
+    }
+
+    #[tokio::test]
+    async fn a_leaving_page_gets_no_click_by_mark_point_or_old_id() {
+        let shared = nowhere();
+        let page = Scene::listing("1", "/a", &[("Continuar", true)]);
+        let trail = Trail { leaving: Some(Leaving::of(&page)), acted: Some(Instant::now()), ..Trail::default() };
+        let client = { shared.lock().await.scene_client.clone() };
+        let point = Target { point: Some((5.0, 5.0)), ..Target::default() };
+        let mark = Target { element: Some(MARK_BASE + 1), ..Target::default() };
+        for target in [&point, &mark] {
+            let refused = resolve(&shared, target, Some("global"), &trail).await;
+            assert_eq!(refused.map(|_| ()), Err(STILL_LEAVING.to_string()), "{target:?}");
+        }
+        // The list as it is on screen: ids forgotten, or with the name of another element.
+        let listed = keep(&shared, page).await;
+        let id = listed.elements[0].id;
+        let gone = Target { element: Some(7), name: Some("Continuar".into()), ..Target::default() };
+        let other = client.remember(Scene::listing("1", "/a", &[("Voltar", true), ("Continuar", true)])).await;
+        let renamed = Target { element: Some(other.elements[0].id), name: Some("Continuar".into()), ..Target::default() };
+        let plain = Target { element: Some(id), ..Target::default() };
+        for target in [&gone, &renamed, &plain] {
+            let refused = resolve(&shared, target, None, &trail).await;
+            assert_eq!(refused.map(|_| ()), Err(STILL_LEAVING.to_string()), "{target:?}");
+        }
+        assert!(resolve(&shared, &point, Some("global"), &Trail::default()).await.is_ok(), "nothing is leaving");
     }
 }
