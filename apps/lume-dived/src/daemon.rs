@@ -10072,6 +10072,40 @@ pub(crate) mod tests {
         turn_that_waits(&shared).await;
     }
 
+    /// Without any Esc: what was missed may have had one in it.
+    #[tokio::test]
+    async fn too_much_at_once_ends_what_acts_with_no_esc_at_all() {
+        let (sock, seen) = fake_comp_showing("missed-no-esc", "ok", vec![Some(shows_one())]);
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("missed-no-esc").bin);
+        let mut stream = watched(&shared, &sock).await;
+        let mut events = shared.lock().await.events_tx.subscribe();
+        turn_that_waits(&shared).await;
+        let epoch = shared.lock().await.turn_gen;
+        let state = json!({ "event": "state", "state": shows_one() });
+        too_much_after(&shared, &mut stream, state, None).await;
+        assert_eq!(finished(&mut events).await, (false, LOST.to_string()));
+        assert_eq!(in_task(epoch, dispatch_ops(&shared, &key())).await, Err(STOPPED.into()));
+        assert_eq!((inputs(&seen), shared.lock().await.status.outside_shut), (0, false), "no program outside had acted");
+    }
+
+    /// The same between two batches of a program outside.
+    #[tokio::test]
+    async fn too_much_at_once_while_esc_is_listened_for_turns_programs_outside_down() {
+        let (sock, seen) = fake_comp_showing("turn-missed-all", "ok", vec![Some(shows_one())]);
+        let shared = acting(&sock);
+        let mut stream = watched(&shared, &sock).await;
+        assert!(asks_as(&shared, Peer::Other, &a_key()).await.ok);
+        assert!(shared.lock().await.ear.is_some());
+        let state = json!({ "event": "state", "state": shows_one() });
+        too_much_after(&shared, &mut stream, state, None).await;
+        let st = shared.lock().await;
+        assert!(st.status.outside_shut && st.ear.is_none());
+        drop(st);
+        assert_eq!(asks_as(&shared, Peer::Other, &a_key()).await.error.as_deref(), Some(crate::peer::OUTSIDE_SHUT));
+        assert_eq!(inputs(&seen), 1);
+    }
+
     #[tokio::test]
     async fn a_window_that_closed_in_what_was_missed_gets_nothing() {
         // `None`: lume-comp does not say which windows there are, so nothing goes out either
