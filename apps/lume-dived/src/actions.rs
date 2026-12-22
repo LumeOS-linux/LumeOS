@@ -330,6 +330,11 @@ pub struct Report {
 }
 
 impl Report {
+    /// Nothing was done, because another window came in front since the model looked.
+    pub(crate) fn held_back(&self) -> bool {
+        self.done.is_empty() && self.error.as_deref().is_some_and(|err| [FRONT_CHANGED, LOOK_AGAIN].contains(&err))
+    }
+
     pub fn ok(&self) -> bool {
         self.error.is_none()
     }
@@ -1244,11 +1249,14 @@ async fn steps_now(
     if actor == Actor::Voice {
         st.before_action = Some((before, Instant::now()));
     }
-    st.guard(actor).record(LastBatch {
-        intent,
-        screen: after.signature(),
-        error: report.error.clone(),
-    });
+    // A step held back for another window in front is no failed try: the same one may be right after a look.
+    if !report.held_back() {
+        st.guard(actor).record(LastBatch {
+            intent,
+            screen: after.signature(),
+            error: report.error.clone(),
+        });
+    }
     drop(st);
     report.changed = Some(changed);
     report.scene = Some(after);

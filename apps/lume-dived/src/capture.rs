@@ -119,6 +119,12 @@ pub fn still_shareable(wm: &WmState, config: &DiveConfig, frame: &CapturedFrame)
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What a test gets for a picture, when it has one to give.
+    pub(crate) static PICTURE: std::cell::RefCell<Option<CapturedFrame>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Captures either a specific window (by `WmWindow::id`) or the focused output as compact JPEG.
 /// Refuses to capture blocklisted sensitive windows (password managers, lockscreens, polkit).
 pub async fn capture_screen(
@@ -132,8 +138,9 @@ pub async fn capture_screen(
         return Err("looking at the screen is turned off in the HUD (Picture)".into());
     }
     // A test must never take a picture of the screen of whoever runs it.
-    if cfg!(test) {
-        return Err("no pictures in tests".into());
+    #[cfg(test)]
+    if true {
+        return PICTURE.with_borrow(|given| given.clone().ok_or_else(|| "no pictures in tests".into()));
     }
     let max_dim = max_dim_override
         .unwrap_or(config.max_capture_dim)

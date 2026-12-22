@@ -1977,6 +1977,8 @@ async fn run_claude_skydive_loop(
     let mut held = false;
 
     for step_idx in 0..5usize {
+        // Only what the last round did says how it ends.
+        held = false;
         if *cancel_rx.borrow() {
             overall_ok = false;
             final_say = "Cancelled by user.".into();
@@ -2116,8 +2118,10 @@ async fn run_claude_skydive_loop(
                     run_steps(&shared, &plan.ops, plan.reason.clone(), Some("capture"), Actor::Voice, began).await;
                 mutated_ui = true;
                 // Another window came in front while the model thought, and nothing went out: it looks again.
-                held = res.done.is_empty() && res.error.as_deref().is_some_and(|err| [FRONT_CHANGED, LOOK_AGAIN].contains(&err));
+                held = res.held_back();
                 if held {
+                    // What it announced did not happen.
+                    final_say.clear();
                     screen_cache.invalidate().await;
                     continue;
                 }
@@ -2142,7 +2146,7 @@ async fn run_claude_skydive_loop(
 
     if held && overall_ok {
         overall_ok = false;
-        final_say = "Parei: a janela da frente mudou toda vez que eu ia agir.".into();
+        final_say = ALWAYS_ANOTHER.into();
     }
     if final_say.is_empty() {
         final_say = if overall_ok {
@@ -2666,6 +2670,9 @@ pub(crate) fn covers(w: &lume_wm::WmWindow, (x, y): (f64, f64)) -> bool {
     let (left, top) = (f64::from(w.x), f64::from(w.y));
     x >= left && y >= top && x < left + f64::from(w.width) && y < top + f64::from(w.height)
 }
+
+/// What the user reads when every look found another window in front.
+const ALWAYS_ANOTHER: &str = "Parei: a janela da frente mudou toda vez que eu ia agir.";
 
 /// Nobody knows where the input would go.
 pub(crate) const NO_FRONT: &str = "refused: no focused window to send this input to";
@@ -4085,6 +4092,109 @@ pub(crate) mod tests {
 
     fn targets(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<Value> {
         sent(seen).iter().map(|r| r["target_window_id"].clone()).collect()
+    }
+
+    /// Asks the fast tier for something while another window comes in front at each of the first `changes` answers
+    /// of the model. Gives back how the turn ended, how often the model was asked and what was sent.
+    async fn interrupted(name: &str, plans: &[&str], changes: usize) -> (bool, String, usize, usize) {
+        let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(alone("1", "firefox", PLACE))]);
+        let shared = acting(&sock);
+        let answers: String = plans
+            .iter()
+            .enumerate()
+            .map(|(at, plan)| {
+                let last = if at + 1 == plans.len() { "*".to_string() } else { (at + 1).to_string() };
+                format!("{last}) printf '%s\\n' '{}' ;;\n", json!({ "type": "result", "result": plan }))
+            })
+            .collect();
+        let script = format!(
+            "f=$(dirname \"$0\")/asked\nwhile read -r line; do\n[ -n \"$line\" ] || continue\nn=$(($(cat \"$f\" 2>/dev/null || echo 0) + 1))\n\
+             echo $n > \"$f\"\nsleep 0.3\ncase $n in\n{answers}esac\ndone"
+        );
+        let claude = FakeCli::saying(name, &script);
+        let file = Path::new(&claude.bin).with_file_name("asked");
+        let asked = move || fs::read_to_string(&file).ok().and_then(|n| n.trim().parse::<usize>().ok()).unwrap_or(0);
+        crate::capture::PICTURE.set(Some(CapturedFrame {
+            mime_type: "image/jpeg".into(),
+            base64: "x".into(),
+            width: 800,
+            height: 600,
+            logical_width: 800,
+            logical_height: 600,
+            ..CapturedFrame::default()
+        }));
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.config.enabled = true;
+            st.events_tx.subscribe()
+        };
+        let moves = tokio::spawn({
+            let (sock, asked) = (sock.clone(), asked.clone());
+            async move {
+                for change in 1..=changes {
+                    while asked() < change {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    after_inputs(&sock, 0, alone(&(change + 1).to_string(), "firefox", PLACE));
+                }
+            }
+        });
+        let turn = shared.lock().await.turns + 1;
+        {
+            let mut st = shared.lock().await;
+            open_turn(&mut st);
+            st.turns = turn;
+            st.status.voice_reply = false;
+        }
+        let (pool, cache, config) = {
+            let st = shared.lock().await;
+            (st.worker_pool.clone(), st.screen_cache.clone(), st.config.clone())
+        };
+        let (_keep, cancel) = watch::channel(false);
+        let round = run_claude_skydive_loop(Arc::clone(&shared), pool, cache, config, DiveMode::Act, "fecha".into(), turn, cancel);
+        tokio::time::timeout(Duration::from_secs(40), as_task(&shared, round)).await.expect("it ends");
+        moves.abort();
+        let mut ended = None;
+        while let Ok(event) = events.try_recv() {
+            if let DaemonEvent::TurnFinished { ok, summary } = event {
+                ended = Some((ok, summary));
+            }
+        }
+        let (ok, summary) = ended.expect("the turn ends");
+        (ok, summary, asked(), inputs(&seen))
+    }
+
+    const PRESSES: &str = r#"{"say":"Pronto, fechei.","ops":[{"type":"key","key":"Return"}],"continue_loop":false}"#;
+
+    #[tokio::test]
+    async fn an_answer_after_a_step_that_was_held_is_the_one_that_counts() {
+        let answers = r#"{"say":"São três janelas.","ops":[]}"#;
+        let ended = interrupted("held-then-says", &[PRESSES, answers], 1).await;
+        assert_eq!(ended, (true, "São três janelas.".into(), 2, 0));
+        // and the same step goes once the window stays
+        let ended = interrupted("held-then-goes", &[PRESSES], 1).await;
+        assert_eq!(ended, (true, "Pronto, fechei.".into(), 2, 1));
+    }
+
+    #[tokio::test]
+    async fn a_window_that_always_changes_ends_the_request_and_says_why() {
+        let ended = interrupted("held-always", &[PRESSES], 5).await;
+        assert_eq!(ended, (false, ALWAYS_ANOTHER.into(), 5, 0));
+    }
+
+    #[tokio::test]
+    async fn no_key_goes_to_a_blocked_app_whatever_the_way() {
+        let now = || vec![Some(alone("1", "org.keepassxc.KeePassXC", PLACE))];
+        let (sock, seen) = fake_comp_showing("blocked-shortcut", "ok", now());
+        let reply = execute_mcp_act_batch(&acting(&sock), "1", key(), None, Some("global".into())).await;
+        assert!(!reply.ok && reply.error.as_deref().is_some_and(|err| err.contains("blocklist")), "{reply:?}");
+        assert_eq!(inputs(&seen), 0);
+        let (sock, seen) = fake_comp_showing("blocked-steps", "ok", now());
+        let steps = vec![json!({ "type": "key", "key": "Return" })];
+        let reply = dispatch_request(ClientRequest::McpSteps { steps, reason: None, coord_space: None }, &acting(&sock)).await;
+        assert!(!reply.ok && reply.error.as_deref().is_some_and(|err| err.contains("blocklist")), "{reply:?}");
+        assert_eq!(inputs(&seen), 0);
     }
 
     #[tokio::test]
