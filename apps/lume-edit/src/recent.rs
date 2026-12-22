@@ -105,7 +105,7 @@ impl State {
                 self.loaded = false;
                 self.query.clear();
                 let load = cosmic::task::future(async {
-                    let entries = tokio::task::spawn_blocking(load_entries).await.unwrap_or_default();
+                    let entries = crate::disk::away(load_entries).await.unwrap_or_default();
                     crate::Message::Recent(Message::Loaded(entries))
                 });
                 let focus = widget::text_input::focus(self.search_id.clone());

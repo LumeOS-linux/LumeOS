@@ -26,6 +26,7 @@
 mod chrome;
 mod context;
 mod dbus;
+mod disk;
 mod close;
 mod doc;
 mod menu;
@@ -80,7 +81,11 @@ fn main() -> cosmic::iced::Result {
         .size(cosmic::iced::Size::new(900.0, 700.0))
         .exit_on_close(false);
     let settings = lume_ui::settings(settings);
-    cosmic::app::run::<App>(settings, Flags { paths })
+    let done = cosmic::app::run::<App>(settings, Flags { paths });
+    // A thread that waits for a disk keeps the process, and with it the name:
+    // the next one is to open a window of its own.
+    dbus::stop();
+    done
 }
 
 fn parse_args() -> Vec<PathBuf> {
@@ -456,8 +461,8 @@ impl App {
         let id = doc.draft_id.clone();
         cosmic::task::future(async move {
             let writing = save.clone();
-            let done = tokio::task::spawn_blocking(move || doc::write(&writing)).await;
-            let done = done.unwrap_or_else(|e| Err(Arc::new(std::io::Error::other(e))));
+            let done = disk::away(move || doc::write(&writing)).await;
+            let done = done.unwrap_or_else(|| Err(Arc::new(std::io::Error::other("it stopped half way"))));
             Message::Saved(id, save, done)
         })
     }
