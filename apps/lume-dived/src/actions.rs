@@ -58,6 +58,8 @@ const LOOK_EVERY: Duration = Duration::from_millis(90);
 const EMPTY_LOOKS: u32 = 3;
 /// Failures in a row after which the assistant must stop and tell the user.
 const MAX_FAILURES: usize = 3;
+/// The same for a window that has another size each time: as often as the quick way looks at the screen.
+const MAX_RESIZES: usize = 5;
 
 /// What was already done for the current request. A model that sees no visible change tends to
 /// repeat the same click forever (traced live: 8 identical clicks), which could submit a form
@@ -67,8 +69,9 @@ pub struct TurnGuard {
     actor: Actor,
     batches: usize,
     failures: usize,
-    /// Batches in a row of which nothing went out because the windows had changed.
+    /// Batches in a row of which nothing went out because the windows had changed, and how many there may be.
     held: usize,
+    may_hold: usize,
     last: Option<LastBatch>,
 }
 
@@ -111,10 +114,11 @@ impl TurnGuard {
                  Do not act again; tell the user in one sentence what did not work"
             ));
         }
-        if self.held >= MAX_FAILURES {
+        if self.held > 0 && self.held >= self.may_hold {
             return Err(format!(
-                "stopped: the windows changed {MAX_FAILURES} times in a row before anything could be done. \
-                 Do not act again; tell the user in one sentence what did not work"
+                "stopped: the windows changed {} times in a row before anything could be done. \
+                 Do not act again; tell the user in one sentence what did not work",
+                self.held
             ));
         }
         // Scrolling again by the same amount is how one goes on, and it reports when nothing moved.
@@ -1958,7 +1962,10 @@ async fn steps_now(
     // A step held back for another window in front is no failed try: the same one may be right after a look. But
     // that has an end as well.
     if report.held_back() {
-        st.guard(actor).held += 1;
+        let guard = st.guard(actor);
+        guard.held += 1;
+        // A window that changes its size is the user's doing, and the plan is right: that gets a little longer.
+        guard.may_hold = if report.error.as_deref() == Some(RESIZED) { MAX_RESIZES } else { MAX_FAILURES };
     } else {
         st.guard(actor).record(LastBatch {
             intent,
