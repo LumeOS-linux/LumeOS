@@ -148,6 +148,8 @@ pub(crate) struct SharedState {
     pub(crate) tts_cancel: Option<watch::Sender<bool>>,
     /// [`VOICE_READY`]; only a test changes it.
     voice_ready: bool,
+    /// [`crate::brake::POPUP_RULE`]; only a test changes it.
+    pub(crate) popup_rule: bool,
     /// How often the user turned the Dive on or off.
     clicks: u64,
     pub(crate) mic_gate: Arc<MicGate>,
@@ -281,6 +283,7 @@ impl SharedState {
             realtime_input: None,
             tts_cancel: None,
             voice_ready: VOICE_READY,
+            popup_rule: crate::brake::POPUP_RULE,
             clicks: 0,
             mic_gate: Arc::new(MicGate::default()),
             events_tx,
@@ -6425,6 +6428,8 @@ pub(crate) mod tests {
     mod outside;
 
     mod another_comp;
+
+    mod hidden_menu;
 
     /// The sockets of compositors that press an Enter and never answer to it.
     static SILENT_ENTER: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());

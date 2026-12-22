@@ -722,6 +722,18 @@ impl SceneClient {
         scene
     }
 
+    /// Whether the app of `win` lists a menu that is open over it. Only that is asked, and not what is on the window.
+    /// `None`: it did not say.
+    pub(crate) async fn shows_menu(&self, win: &WmWindow, wm: &WmState) -> Option<bool> {
+        let conn = self.connection().await.ok()?;
+        let frame = find_frame(&conn, win, wm).await.ok()??;
+        if let Some(menus) = matches(&conn, &frame, MENU_ROLES.iter().copied(), STATE_SHOWING).await {
+            return Some(!menus.is_empty());
+        }
+        let outer = extents(&conn, &frame).await?;
+        Some(!walk(&conn, &frame, outer, 1.0).await.1.is_empty())
+    }
+
     #[cfg(test)]
     pub(crate) async fn remember(&self, scene: Scene) {
         self.inner.lock().await.recent.push(Arc::new(scene));
