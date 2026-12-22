@@ -2091,7 +2091,6 @@ pub(crate) fn shows_a_terminal(wm: &WmState, action: &lume_wm::WmAction) -> Opti
 }
 
 /// The windows as they are now, and not as the last event left them.
-#[cfg(test)]
 pub(crate) async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) {
     let comp = { shared.lock().await.comp.clone() };
     if let Ok(now) = comp.snapshot().await {
