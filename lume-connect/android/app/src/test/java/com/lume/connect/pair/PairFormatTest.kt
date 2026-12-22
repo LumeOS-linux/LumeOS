@@ -35,6 +35,28 @@ class PairFormatTest {
         hex("${who}_point")
     )
 
+    private fun onlyThis(proof: ByteArray, verify: (ByteArray) -> Boolean) {
+        assertTrue(verify(proof))
+        assertFalse(verify(proof.copyOf().also { it[31] = (it[31].toInt() xor 1).toByte() }))
+        assertFalse(verify(proof.copyOf(31)))
+        assertFalse(verify(proof + 0))
+        assertFalse(verify(ByteArray(0)))
+    }
+
+    @Test
+    fun `a secret or key of another size is no input`() {
+        val v = list("pairings").first()
+        val commit = v.hex("commit")
+        for (n in listOf(0, 31, 33)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                PairFormat.agreed(v.ends(), commit, v.shown("device"), v.shown("pc"), ByteArray(n))
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                PairFormat.proof(ByteArray(n), Side.PC, v.ends(), v.hex("d1"), v.hex("d2"))
+            }
+        }
+    }
+
     @Test
     fun `the two sides reach the vectors' secret`() {
         for (v in list("pairings") + list("sealed")) {
@@ -61,6 +83,8 @@ class PairFormatTest {
             val k = got.key.forUse(Use.PROVE)
             assertArrayEquals(v.hex("pc_proof"), PairFormat.proof(k, Side.PC, v.ends(), v.hex("d1"), v.hex("d2")))
             assertArrayEquals(v.hex("device_proof"), PairFormat.proof(k, Side.DEVICE, v.ends(), v.hex("d1"), v.hex("d2")))
+            onlyThis(v.hex("pc_proof")) { PairFormat.verifyProof(k, Side.PC, v.ends(), v.hex("d1"), v.hex("d2"), it) }
+            assertFalse(PairFormat.verifyProof(k, Side.DEVICE, v.ends(), v.hex("d1"), v.hex("d2"), v.hex("pc_proof")))
         }
     }
 
@@ -70,6 +94,8 @@ class PairFormatTest {
             val h = Handshake(v.hex("exec_key"), v.ends(), v.hex("id"), v.shown("pc"))
             assertArrayEquals(v.getString("name"), v.hex("open_proof"), h.openProof())
             assertArrayEquals(v.hex("ready_proof"), h.readyProof(v.shown("device")))
+            onlyThis(v.hex("open_proof")) { h.verifyOpenProof(it) }
+            onlyThis(v.hex("ready_proof")) { h.verifyReadyProof(v.shown("device"), it) }
             val (req, res) = h.boxes(v.shown("device"), v.hex("shared"))
             for ((box, way) in listOf(req to "req", res to "res")) {
                 assertArrayEquals(way, v.hex("${way}_key"), box.key)
@@ -85,7 +111,7 @@ class PairFormatTest {
         val good = vectors.getJSONObject("good_points")
         for (name in good.keys()) assertNotNull(name, P256.ephemeral().agree(good.hex(name)))
         val bad = vectors.getJSONObject("bad_points")
-        assertTrue(bad.length() >= 10)
+        assertTrue(bad.length() >= 11)
         for (name in bad.keys()) assertNull(name, P256.ephemeral().agree(bad.hex(name)))
     }
 

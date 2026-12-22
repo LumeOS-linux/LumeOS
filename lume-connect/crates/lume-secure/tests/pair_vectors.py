@@ -99,10 +99,45 @@ def sealed(name, pc, device, key, request, response):
     return out
 
 
+def times(f, g, m):
+    """f·g mod the cubic x³ + m[1]·x + m[0]; polynomials are lists, x⁰ first."""
+    r = [0] * 5
+    for i, a in enumerate(f):
+        for j, b in enumerate(g):
+            r[i + j] = (r[i + j] + a * b) % P
+    for k in (4, 3):
+        r[k - 2], r[k - 3] = (r[k - 2] - r[k] * m[1]) % P, (r[k - 3] - r[k] * m[0]) % P
+    return r[:3]
+
+
+def x_of(y):
+    """The x of the point with this y, where there is just one: the root of x³ - 3x + b - y², by its gcd with x^p - x."""
+    m = [(B - y * y) % P, P - 3]
+    power, square, n = [1, 0, 0], [0, 1, 0], P
+    while n:
+        if n & 1:
+            power = times(power, square, m)
+        square, n = times(square, square, m), n >> 1
+    a, b = m + [0, 1], [power[0], (power[1] - 1) % P, power[2]]
+    while any(b):
+        while not b[-1]:
+            b.pop()
+        inverse = pow(b[-1], -1, P)
+        while len(a) >= len(b):
+            q, at = a[-1] * inverse % P, len(a) - len(b)
+            for i, c in enumerate(b):
+                a[at + i] = (a[at + i] - q * c) % P
+            a.pop()
+        a, b = b, a or [0]
+    return -a[0] * pow(a[1], -1, P) % P if len(a) == 2 else None
+
+
 def bad_points():
     good = point(private("a good point"))
     x = next(x for x in range(1, 1000) if pow((x**3 - 3 * x + B) % P, (P - 1) // 2, P) == 1)
     y = pow((x**3 - 3 * x + B) % P, (P + 1) // 4, P).to_bytes(32, "big")
+    small_y = next(v for v in range(1, 1000) if x_of(v) is not None)
+    its_x = x_of(small_y).to_bytes(32, "big")
     return {
         "nothing": b"", "infinity": b"\0", "infinity, padded": bytes(65), "zero coordinates": b"\4" + bytes(64),
         "one byte short": good[:-1], "one byte long": good + b"\0",
@@ -110,7 +145,11 @@ def bad_points():
         "hybrid prefix": bytes([6 + (good[64] & 1)]) + good[1:],
         "off the curve": good[:64] + bytes([good[64] ^ 1]),
         "x not reduced": b"\4" + (x + P).to_bytes(32, "big") + y,
-    }, good, b"\4" + x.to_bytes(32, "big") + y
+        "y not reduced": b"\4" + its_x + (small_y + P).to_bytes(32, "big"),
+    }, {
+        "any": good, "x is small": b"\4" + x.to_bytes(32, "big") + y,
+        "y is small": b"\4" + its_x + small_y.to_bytes(32, "big"),
+    }
 
 
 def plain(v):
@@ -127,7 +166,7 @@ pairs = [
     pairing("a code that starts with zeros", "computador do João", "tablet é", lambda z, c: c.startswith("00")),
 ]
 k = pairs[0]["uses"]["exec"]
-bad, good, small = bad_points()
+bad, good = bad_points()
 print(json.dumps(plain({
     "pairings": pairs,
     "sealed": [
@@ -135,5 +174,5 @@ print(json.dumps(plain({
         sealed("empty texts", "computador do João", "tablet é", k, "", ""),
         sealed("ids whose joined bytes are the same", "gr08s", "22", k, "x", "y"),
     ],
-    "good_points": {"any": good, "x is small": small}, "bad_points": bad,
+    "good_points": good, "bad_points": bad,
 }), indent=1, ensure_ascii=False))

@@ -183,6 +183,22 @@ pub fn proof(
     )
 }
 
+/// Whether `got` is `side`'s [`proof`]. What comes from the other side is compared here, never
+/// with `==`.
+pub fn verify_proof(
+    prove: &Bytes32,
+    side: Side,
+    ends: Ends,
+    device_challenge: &Bytes32,
+    pc_challenge: &Bytes32,
+    got: &[u8],
+) -> bool {
+    constant_time_eq(
+        &proof(prove, side, ends, device_challenge, pc_challenge),
+        got,
+    )
+}
+
 /// The handshake of one sealed request. `exec`: [`Use::Exec`].
 pub struct Handshake<'a> {
     exec: Bytes32,
@@ -209,6 +225,10 @@ impl<'a> Handshake<'a> {
         mac(&self.exec, "LMEX1 open", &self.a)
     }
 
+    pub fn verify_open_proof(&self, got: &[u8]) -> bool {
+        constant_time_eq(&self.open_proof(), got)
+    }
+
     fn b(&self, device: &Shown) -> Vec<u8> {
         [self.a.as_slice(), &fields(&[&device.nonce, &device.point])].concat()
     }
@@ -216,6 +236,10 @@ impl<'a> Handshake<'a> {
     /// The device's, in `ready`.
     pub fn ready_proof(&self, device: &Shown) -> Bytes32 {
         mac(&self.exec, "LMEX1 ready", &self.b(device))
+    }
+
+    pub fn verify_ready_proof(&self, device: &Shown, got: &[u8]) -> bool {
+        constant_time_eq(&self.ready_proof(device), got)
     }
 
     /// The boxes of the request and of its response.
@@ -303,6 +327,16 @@ mod tests {
         }
     }
 
+    fn only_this(proof: &Bytes32, verify: impl Fn(&[u8]) -> bool) {
+        let mut other = *proof;
+        other[31] ^= 1;
+        assert!(verify(proof));
+        assert!(!verify(&other));
+        assert!(!verify(&proof[..31]));
+        assert!(!verify(&[proof.as_slice(), &[0]].concat()));
+        assert!(!verify(&[]));
+    }
+
     #[test]
     fn the_pairing_is_the_vectors() {
         for v in list(&vectors(), "pairings") {
@@ -330,6 +364,13 @@ mod tests {
                 proof(&k, Side::Device, e, &d1, &d2),
                 arr(&v["device_proof"])
             );
+            only_this(&arr(&v["pc_proof"]), |p| {
+                verify_proof(&k, Side::Pc, e, &d1, &d2, p)
+            });
+            assert!(
+                !verify_proof(&k, Side::Device, e, &d1, &d2, &hex(&v["pc_proof"])),
+                "the other side's"
+            );
         }
     }
 
@@ -340,6 +381,8 @@ mod tests {
             let h = Handshake::new(arr(&v["exec_key"]), ends(v), arr(&v["id"]), &shown(v, "pc"));
             assert_eq!(h.open_proof(), arr(&v["open_proof"]), "{}", v["name"]);
             assert_eq!(h.ready_proof(&dev), arr(&v["ready_proof"]));
+            only_this(&arr(&v["open_proof"]), |p| h.verify_open_proof(p));
+            only_this(&arr(&v["ready_proof"]), |p| h.verify_ready_proof(&dev, p));
             let (req, res) = h.boxes(&dev, &arr(&v["shared"]));
             for (b, way) in [(req, "req"), (res, "res")] {
                 let (plain, sealed) = (
@@ -360,7 +403,7 @@ mod tests {
             assert!(Ephemeral::new().unwrap().agree(&hex(p)).is_some(), "{name}");
         }
         let bad = v["bad_points"].as_object().unwrap();
-        assert!(bad.len() >= 10);
+        assert!(bad.len() >= 11);
         for (name, p) in bad {
             assert!(Ephemeral::new().unwrap().agree(&hex(p)).is_none(), "{name}");
         }

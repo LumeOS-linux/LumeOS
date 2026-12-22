@@ -76,6 +76,7 @@ object PairFormat {
      * computer had committed to.
      */
     fun agreed(ends: Ends, commitment: ByteArray, device: Shown, pc: Shown, shared: ByteArray): Agreed? {
+        require(shared.size == 32)
         if (!MessageDigest.isEqual(commitment, commitment(ends, pc))) return null
         val t = sha256(
             "LMKP1",
@@ -92,9 +93,14 @@ object PairFormat {
 
     /** That [side] has the key, for the device's challenge and the computer's. [prove]: [Use.PROVE]. */
     fun proof(prove: ByteArray, side: Side, ends: Ends, deviceChallenge: ByteArray, pcChallenge: ByteArray): ByteArray {
-        require(deviceChallenge.size == 32 && pcChallenge.size == 32)
+        require(prove.size == 32 && deviceChallenge.size == 32 && pcChallenge.size == 32)
         return mac(prove, side.label, fields(ends.pc, ends.device, deviceChallenge, pcChallenge))
     }
+
+    /** Whether [got] is [side]'s [proof]. What comes from the other side is compared here, never with `==`. */
+    fun verifyProof(
+        prove: ByteArray, side: Side, ends: Ends, deviceChallenge: ByteArray, pcChallenge: ByteArray, got: ByteArray,
+    ): Boolean = MessageDigest.isEqual(proof(prove, side, ends, deviceChallenge, pcChallenge), got)
 
     /** The handshake of one sealed request. [exec]: [Use.EXEC]. */
     class Handshake(private val exec: ByteArray, private val ends: Ends, private val id: ByteArray, pc: Shown) {
@@ -107,10 +113,14 @@ object PairFormat {
         /** The computer's, in `open`. */
         fun openProof(): ByteArray = mac(exec, "LMEX1 open", a)
 
+        fun verifyOpenProof(got: ByteArray): Boolean = MessageDigest.isEqual(openProof(), got)
+
         private fun b(device: Shown) = a + fields(device.nonce, device.point)
 
         /** The device's, in `ready`. */
         fun readyProof(device: Shown): ByteArray = mac(exec, "LMEX1 ready", b(device))
+
+        fun verifyReadyProof(device: Shown, got: ByteArray): Boolean = MessageDigest.isEqual(readyProof(device), got)
 
         /** The boxes of the request and of its response. */
         fun boxes(device: Shown, shared: ByteArray): Pair<SealBox, SealBox> {
