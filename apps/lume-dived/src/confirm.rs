@@ -503,13 +503,20 @@ async fn in_front(shared: &Arc<Mutex<SharedState>>) -> Option<String> {
 /// everything again. A window that comes to the front after the answer ends it: the user moved on, or a program
 /// took the focus, and neither was asked about.
 async fn bring_back(shared: &Arc<Mutex<SharedState>>, asked: &Subject, front: Option<String>) -> Result<(), String> {
-    // `true` when it is there. A compositor that does not say who is in front gets no order about it.
+    // Nobody is in front while the HUD has the keyboard. It lets go of it with the answer.
     let there = async || match in_front(shared).await {
-        Some(id) if id != asked.window => if Some(&id) == front.as_ref() { Ok(false) } else { Err(CHANGED.to_string()) },
-        _ => Ok(true),
+        Some(id) if id == asked.window => Ok(true),
+        Some(id) if Some(&id) != front.as_ref() => Err(CHANGED.to_string()),
+        _ => Ok(false),
     };
-    if there().await? {
-        return Ok(());
+    for _ in 0..WINDOW_COMES_BACK {
+        if there().await? {
+            return Ok(());
+        }
+        if front.is_some() {
+            break;
+        }
+        tokio::time::sleep(CHECK_EVERY).await;
     }
     let focus = WmAction::FocusWindow { id: asked.window.clone() };
     let comp = shared.lock().await.comp.clone();
