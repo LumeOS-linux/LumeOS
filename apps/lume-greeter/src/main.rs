@@ -49,7 +49,6 @@ use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{
 use cosmic::iced::platform_specific::shell::commands::blur::blur as set_blur_region;
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, keep_undrawn_layers,
-    set_keyboard_interactivity,
 };
 use cosmic::iced::platform_specific::shell::wayland::keyboard_layout;
 use cosmic::iced::widget::{column, row, stack};
@@ -224,12 +223,13 @@ fn main() -> cosmic::iced::Result {
     cosmic::app::run::<GreeterApp>(settings, flags)
 }
 
-/// An output and its two layers.
+/// An output, its backdrop and, where the keyboard is, the controls over it.
 #[derive(Debug, Clone)]
 struct Monitor {
     output: WlOutput,
     backdrop: window::Id,
-    controls: window::Id,
+    controls: Option<window::Id>,
+    /// Of `controls`, once it is on the screen.
     size: Option<Size>,
 }
 
@@ -297,6 +297,8 @@ struct GreeterApp {
     waiting: Option<Vec<WlOutput>>,
     /// The output with the controls and the keyboard.
     active: Option<ObjectId>,
+    /// The controls the active ones take over from, until those are there.
+    old_controls: Option<window::Id>,
 
     users: Vec<UserEntry>,
     selected_user: usize,
@@ -395,7 +397,7 @@ impl GreeterApp {
     }
 
     fn monitor_of(&self, id: window::Id) -> Option<(&ObjectId, &Monitor)> {
-        self.monitors.iter().find(|(_, m)| m.controls == id || m.backdrop == id)
+        self.monitors.iter().find(|(_, m)| m.controls == Some(id) || m.backdrop == id)
     }
 
     fn add_output(&mut self, output: WlOutput) -> Task<Message> {
@@ -403,19 +405,10 @@ impl GreeterApp {
         if self.monitors.contains_key(&oid) {
             return Task::none();
         }
-        let first = self.active.is_none();
-        let monitor = Monitor { backdrop: window::Id::unique(), controls: window::Id::unique(), size: None, output };
-        let keyboard = if first { KeyboardInteractivity::Exclusive } else { KeyboardInteractivity::None };
-        let mut tasks = vec![
-            layer(monitor.backdrop, &monitor.output, Layer::Background, BACKDROP_NAMESPACE, KeyboardInteractivity::None),
-            layer(monitor.controls, &monitor.output, Layer::Overlay, CONTROLS_NAMESPACE, keyboard),
-        ];
-        self.monitors.insert(oid.clone(), monitor);
-        if first {
-            self.active = Some(oid);
-            tasks.push(focus_password());
-        }
-        Task::batch(tasks)
+        let backdrop = window::Id::unique();
+        let under = layer(backdrop, &output, Layer::Background, BACKDROP_NAMESPACE, KeyboardInteractivity::None);
+        self.monitors.insert(oid.clone(), Monitor { output, backdrop, controls: None, size: None });
+        if self.active.is_none() { Task::batch([under, self.activate(oid)]) } else { under }
     }
 
     /// Shows the outputs that were waiting for the wallpaper.
@@ -432,9 +425,12 @@ impl GreeterApp {
         let Some(gone) = self.monitors.remove(&oid) else {
             return Task::none();
         };
-        let mut tasks = vec![destroy_layer_surface(gone.controls), destroy_layer_surface(gone.backdrop)];
+        let mut tasks = vec![destroy_layer_surface(gone.backdrop)];
+        tasks.extend(gone.controls.map(destroy_layer_surface));
         if self.active.as_ref() == Some(&oid) {
             self.active = None;
+            // Gone before it took over: the old ones would block the next move.
+            tasks.extend(self.old_controls.take().map(destroy_layer_surface));
             if let Some(next) = self.monitors.keys().next().cloned() {
                 tasks.push(self.activate(next));
             }
@@ -442,22 +438,30 @@ impl GreeterApp {
         Task::batch(tasks)
     }
 
+    /// Moves the controls and the keyboard to an output.
+    ///
+    /// By a new layer that is born with the keyboard, the old one leaving once
+    /// it is on the screen: handing the keyboard from one layer to the other
+    /// (Exclusive to None, None to Exclusive) leaves nobody with it when
+    /// lume-comp sees the first half before the second.
     fn activate(&mut self, oid: ObjectId) -> Task<Message> {
-        if self.active.as_ref() == Some(&oid) || self.leaving {
+        // One move at a time: the next motion of the pointer asks again.
+        if self.active.as_ref() == Some(&oid) || self.old_controls.is_some() || self.leaving {
             return Task::none();
         }
-        let Some(target) = self.monitors.get(&oid).map(|m| m.controls) else {
+        let Some(target) = self.monitors.get_mut(&oid) else {
             return Task::none();
         };
-        let before = self.active.replace(oid).and_then(|o| self.monitors.get(&o)).map(|m| m.controls);
-        let mut tasks = Vec::new();
-        if let Some(before) = before {
-            tasks.push(set_keyboard_interactivity(before, KeyboardInteractivity::None));
+        let id = window::Id::unique();
+        target.controls = Some(id);
+        target.size = None;
+        let show = layer(id, &target.output, Layer::Overlay, CONTROLS_NAMESPACE, KeyboardInteractivity::Exclusive);
+        let before = self.active.replace(oid);
+        if let Some(m) = before.and_then(|o| self.monitors.get_mut(&o)) {
+            self.old_controls = m.controls.take();
+            m.size = None;
         }
-        tasks.push(set_keyboard_interactivity(target, KeyboardInteractivity::Exclusive));
-        tasks.push(self.sync_glass());
-        tasks.push(focus_password());
-        Task::batch(tasks)
+        show
     }
 
     fn session_menu_height(&self) -> f32 {
@@ -486,18 +490,15 @@ impl GreeterApp {
         out
     }
 
-    /// Tells lume-comp the regions of every output: none where the controls
-    /// are not.
+    /// Tells lume-comp where the glass is.
     fn sync_glass(&self) -> Task<Message> {
-        let tasks = self.monitors.iter().filter_map(|(oid, m)| {
-            let region = match m.size {
-                Some(size) if self.active.as_ref() == Some(oid) => self.glass_region(size),
-                Some(_) => Vec::new(),
-                None => return None,
-            };
-            Some(set_blur_region(m.controls, Some(region)).discard())
-        });
-        Task::batch(tasks.collect::<Vec<_>>())
+        let Some(m) = self.active.as_ref().and_then(|o| self.monitors.get(o)) else {
+            return Task::none();
+        };
+        match (m.controls, m.size) {
+            (Some(id), Some(size)) => set_blur_region(id, Some(self.glass_region(size))).discard(),
+            _ => Task::none(),
+        }
     }
 
     fn refresh_layout(&mut self) {
@@ -925,6 +926,7 @@ impl Application for GreeterApp {
             monitors: HashMap::new(),
             waiting: Some(Vec::new()),
             active: None,
+            old_controls: None,
             users,
             selected_user,
             avatar: None,
@@ -1092,16 +1094,14 @@ impl Application for GreeterApp {
                 }
             }
             Message::SurfaceSized(id, size) => {
-                let Some(oid) = self.monitor_of(id).filter(|(_, m)| m.controls == id).map(|(oid, _)| oid.clone()) else {
+                let Some(oid) = self.monitor_of(id).filter(|(_, m)| m.controls == Some(id)).map(|(oid, _)| oid.clone()) else {
                     return Task::none();
                 };
                 if let Some(m) = self.monitors.get_mut(&oid) {
                     m.size = Some(size);
                 }
-                let mut tasks = vec![self.sync_glass()];
-                if self.active.as_ref() == Some(&oid) {
-                    tasks.push(focus_password());
-                }
+                let mut tasks = vec![self.sync_glass(), focus_password()];
+                tasks.extend(self.old_controls.take().map(destroy_layer_surface));
                 if !self.ready {
                     self.ready = true;
                     tasks.push(Task::perform(tokio::time::sleep(READY_AFTER), |()| cosmic::Action::App(Message::Ready)));
@@ -1143,7 +1143,7 @@ impl Application for GreeterApp {
         let active = self.active.as_ref() == Some(oid);
         if monitor.backdrop == id {
             self.view_backdrop(active)
-        } else if active {
+        } else if active && monitor.controls == Some(id) {
             self.view_controls()
         } else {
             widget::Space::new().width(Length::Fill).height(Length::Fill).into()
