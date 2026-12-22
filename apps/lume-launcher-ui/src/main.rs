@@ -106,6 +106,8 @@ const SELECTED_SECONDARY_INK: (f32, f32) = (0.76, 0.86);
 /// How much of the bubble's light the selection keeps on the dark tone: its
 /// white 0.17 gave 3:1 under the kind, a light veil under white text.
 const DARK_SELECTION_VEIL: f32 = 0.6;
+/// And how much a keycap keeps, on a pill of the footer or on the card.
+const DARK_KEYCAP_VEIL: f32 = 0.4;
 
 fn inline_svg(w: u32, h: u32, body: &str) -> svg::Handle {
     let doc = format!(
@@ -1436,6 +1438,7 @@ struct Look {
     pop_frame: FrameColors,
     kbd_bg: Color,
     kbd_border: Color,
+    /// The keycaps' ink, and the footer's secondary label («Actions»).
     kbd_fg: Color,
     pop_bg: Color,
     pop_divider: Color,
@@ -1469,10 +1472,13 @@ impl Look {
         // On the dark tone the selection's veil lightens less than the
         // material's bubble, so the text on it keeps its contrast.
         let veil = 1.0 - (1.0 - DARK_SELECTION_VEIL) * t;
-        let selection_relief = lume_ui::relief::Relief {
-            fill: g.bubble.fill.map(|c| Color { a: c.a * veil, ..c }),
-            ..g.bubble
-        };
+        let dim = |c: Color, by: f32| Color { a: c.a * by, ..c };
+        let selection_relief = lume_ui::relief::Relief { fill: g.bubble.fill.map(|c| dim(c, veil)), ..g.bubble };
+        // The footer's pills lighten as little, and a keycap on a pill less
+        // still (two of the bubble's veils stacked gave 3.2:1 under ⌘ K); on
+        // the dark tone their labels are the primary ink.
+        let key_veil = 1.0 - (1.0 - DARK_KEYCAP_VEIL) * t;
+        let footer_ink = Color { a: secondary.a + (p.fg.a - secondary.a) * t, ..p.fg };
         Some(Look {
             dark: p.dark,
             accent: p.accent,
@@ -1492,12 +1498,12 @@ impl Look {
             glyph_bg: g.disc.fill[1],
             frame: p.card.frame,
             pop_frame: p.card.frame,
-            kbd_bg: g.bubble.fill[1],
+            kbd_bg: dim(g.bubble.fill[1], key_veil),
             kbd_border: g.bubble.ring,
-            kbd_fg: secondary,
+            kbd_fg: footer_ink,
             pop_bg: p.card.bg,
             pop_divider: g.separator,
-            pill_fill: g.bubble.fill[1],
+            pill_fill: dim(g.bubble.fill[1], veil),
             pill_edge: g.bubble.ring,
             pill_shadow: g.contact[0].color,
             glass: Some(g),
@@ -2558,7 +2564,7 @@ impl Application for Launcher {
             .on_press(primary_msg),
             mouse_area(
                 row![
-                    lume_ui::text::callout("Actions").class(cosmic::style::Text::Color(look.sub)),
+                    lume_ui::text::callout("Actions").class(cosmic::style::Text::Color(look.kbd_fg)),
                     row![keycap("⌘", 20.0, look), keycap("K", 20.0, look)].spacing(3),
                 ]
                 .spacing(6)
@@ -3971,6 +3977,17 @@ mod tests {
             for ink in [dark.section, dark.sub, dark.kind, dark.fg] {
                 assert!(ratio(ink, bg) >= 4.5, "dark {ink:?} over {bg:?}: {}", ratio(ink, bg));
             }
+        }
+        // The dark footer over the wallpaper's yellow (the card's pixels under
+        // the pill): «Actions» on the pill, ⌘ K on a keycap on it.
+        let base = rgb(95, 79, 12);
+        let pill = over(base, dark.pill_fill);
+        let key = over(pill, dark.kbd_bg);
+        for (ink, bg, what) in [(dark.kbd_fg, pill, "Actions"), (dark.fg, pill, "Open"), (dark.kbd_fg, key, "⌘ K")] {
+            assert!(ratio(ink, bg) >= 4.5, "dark footer {what}: {}", ratio(ink, bg));
+        }
+        for (ink, bg) in [(light.kbd_fg, over(rgb(246, 232, 150), light.kbd_bg)), (light.kbd_fg, rgb(246, 232, 150))] {
+            assert!(ratio(ink, bg) >= 4.5, "light footer: {}", ratio(ink, bg));
         }
         // The dark selection: the card's pixels under it, with the selection's
         // veil at the text's height (between its top and middle).
