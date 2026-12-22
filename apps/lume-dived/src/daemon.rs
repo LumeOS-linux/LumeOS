@@ -4033,7 +4033,8 @@ enum LeftMenu {
 fn writes_there(steps: &[Step], scene: &Scene) -> Option<bool> {
     steps.iter().rev().find_map(|step| match step {
         Step::Type { .. } => Some(true),
-        Step::Click { at, .. } => Some(element_of(at, scene).is_some_and(Element::is_editable)),
+        // The right button opens a menu on a field too.
+        Step::Click { at, button, .. } => Some(*button != lume_wm::DiveMouseButton::Right && element_of(at, scene).is_some_and(Element::is_editable)),
         _ => None,
     })
 }
@@ -4230,15 +4231,15 @@ impl TurnLog {
         Some(self.menu).filter(|menu| *menu != LeftMenu::No && !self.chose)
     }
 
-    /// The fact, for any request.
-    fn with_menu(&self, menu: LeftMenu) -> String {
+    /// The fact, for any request, after whatever else was done. And whether nothing of that is in doubt.
+    fn with_menu(&self, menu: LeftMenu, proof: &Proof) -> (bool, String) {
         let fact = match menu {
             LeftMenu::Ours(MenuNow::Open) => MENU_OURS,
             LeftMenu::Ours(_) => MENU_MAYBE_OURS,
             _ => MENU_THEIRS,
         };
-        // To have opened it is all of it, or what else was done comes first.
-        if menu != LeftMenu::Theirs && self.done.len() < 2 { fact.into() } else { format!("{} {fact}", self.finished()) }
+        let (others, sure) = proof.beside_the_menu();
+        (sure, others.map_or_else(|| fact.into(), |line| format!("{line} {fact}")))
     }
 
     /// `text`, and that there is a menu in which something was clicked.
@@ -4460,6 +4461,10 @@ async fn run_plan(
         return Err(Halted::before_anything(REPEATED, plan));
     }
 
+    if steps.is_empty() {
+        // What opens or changes a window leaves no menu that anybody looked at.
+        (log.menu, log.chose) = (LeftMenu::No, false);
+    }
     let mut ran: Vec<Once> = Vec::new();
     let mut effect = Effect::Seen(String::new());
     let mut changed = None;
@@ -4605,6 +4610,7 @@ async fn run_plan(
             _ => LeftMenu::Theirs,
         };
         log.chose = log.menu != LeftMenu::No && (log.chose || report.in_menu);
+        let opened = before == MenuNow::No && open != MenuNow::No;
         if let Some(error) = report.error.clone() {
             // The text that went out without its Enter does not go out again either.
             if let (true, Some(Step::Type { text, at, .. })) = (report.saw.last().is_some_and(|saw| saw.typed), steps.get(count)) {
@@ -4612,6 +4618,9 @@ async fn run_plan(
             }
             let retry = report.fates.last().copied().unwrap_or_else(|| proof::fate_of_failure(&error, false)) == Fate::Nothing || halfway > 0;
             note_steps(shared, act, &steps, scene, words, &report, Some(&error)).await;
+            if opened {
+                shared.lock().await.proof.opened_a_menu();
+            }
             log.cross_off(&ran);
             spend(shared, turn, ran, true).await;
             log.left = steps[count..].iter().map(|s| step_words(s, scene, prompt)).collect();
@@ -4636,6 +4645,9 @@ async fn run_plan(
             report.fates[last] = if effect == Effect::Unseen { Fate::Ran } else { Fate::Seen };
         }
         note_steps(shared, act, &steps, scene, words, &report, None).await;
+        if opened {
+            shared.lock().await.proof.opened_a_menu();
+        }
         after = report.scene;
     }
     let seen = effect != Effect::Unseen;
@@ -5212,11 +5224,10 @@ async fn run_claude_skydive_loop(
                     log.showed();
                 }
             }
-            if log.menu != LeftMenu::No && scene.window_id.is_empty() {
-                refresh_windows(&shared).await;
-            }
+            // It may have closed while the model thought.
+            let now = if log.menu == LeftMenu::No { Arc::clone(&scene) } else { refresh_scene(&shared, "claude_fast_menu").await };
             let st = shared.lock().await;
-            if log.menu_on(&scene, &st.wm_state) == MenuNow::No {
+            if log.menu_on(&now, &st.wm_state) == MenuNow::No {
                 log.menu = LeftMenu::No;
             }
             let (proof, standing, unread_only) = (&st.proof, st.proof.standing(), st.proof.is_only_unread());
@@ -5228,7 +5239,8 @@ async fn run_claude_skydive_loop(
                 // What is on the screen first, whatever was asked, and then what the model says.
                 verdict if matches!(standing, Fate::Seen | Fate::Ran) && let Some(open) = log.menu_unused() => {
                     let said = if say.is_empty() { String::new() } else { format!(" O modelo respondeu: {say}") };
-                    (verdict != Some(false), format!("{}{said}", log.with_menu(open)))
+                    let (sure, fact) = log.with_menu(open, proof);
+                    (sure && verdict != Some(false), format!("{fact}{said}"))
                 }
                 Some(false) if !say.is_empty() => (false, format!("{} {say}", log.unconfirmed(proof))),
                 // Nothing ran: whatever the model says it did, it did not.
@@ -5314,7 +5326,7 @@ async fn run_claude_skydive_loop(
                 if let Some(open) = log.menu_unused().filter(|_| !plan.continue_loop) {
                     // One more look, and then what is on the screen is told.
                     if std::mem::replace(&mut log.told_of_menu, true) || step_idx + 1 == MAX_LOOKS {
-                        end = Some((true, log.with_menu(open)));
+                        end = Some(log.with_menu(open, &shared.lock().await.proof));
                         break;
                     }
                     log.shows_the_menu();

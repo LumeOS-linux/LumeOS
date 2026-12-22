@@ -923,6 +923,10 @@ async fn loop_over(name: &str, prompt: &str, says: &[&str], first: Scene, later:
     let mut events = {
         let mut st = shared.lock().await;
         st.config.claude_bin = Some(cli.bin.clone());
+        // an app that starts and shows no window
+        let app = Path::new(&cli.bin).with_file_name("notas");
+        crate::model_cli::tests::script_at(&app, "#!/bin/sh\nexit 0\n");
+        st.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "notas".into(), command: app.to_string_lossy().into_owned() }];
         st.events_tx.subscribe()
     };
     assert!(start_prompt_turn(&shared, prompt.into(), None, Some(DiveEngine::Claude)).await.ok);
@@ -1024,16 +1028,53 @@ async fn the_look_at_an_open_menu_may_choose_in_it() {
     }
 }
 
-/// What was done before the menu opened is told too.
+/// R-INSTALA on 62aad051, L1: what was done before the menu opened is told too, and a press that nobody saw work is no
+/// success because a menu opened after it.
 #[tokio::test]
 async fn an_open_menu_does_not_hide_what_was_done_before_it() {
-    let page = || vec![Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) }, element("Negrito", 300.0, 80.0, false)];
+    let page = |more: Vec<Element>| listed([vec![Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) }, element("Negrito", 300.0, 80.0, false)], more].concat());
+    let entries = || vec![entry("Abrir", 24.0, 88.0), entry("Exportar", 24.0, 148.0)];
+    let on = || element("Negrito ligado", 300.0, 300.0, false);
     let click = |target: &str| json!({ "type": "click", "target": target });
-    let plan = json!({ "say": "Pronto.", "ops": [click("Negrito"), click("Arquivo")], "continue_loop": false }).to_string();
-    let open = listed([page(), vec![entry("Abrir", 24.0, 88.0), entry("Exportar", 24.0, 148.0)]].concat());
+    let plan = |ops: Value, more: bool| json!({ "say": "Pronto.", "ops": ops, "continue_loop": more }).to_string();
+    let (first, menu) = (plan(json!([click("Negrito")]), true), plan(json!([click("Arquivo")]), false));
+    let both = plan(json!([click("Negrito"), click("Arquivo")]), false);
+    let nothing = || r#"{"say":"","done":true}"#.to_string();
+    let open = || page(entries());
+    for (name, says, later, turns, sure, told) in [
+        ("seen", vec![first.clone(), menu.clone(), nothing()], vec![(1, page(vec![on()])), (2, page([vec![on()], entries()].concat()))], None, true, "Fiz: "),
+        ("in-doubt", vec![first, menu, nothing()], vec![(2, open())], None, false, "Fiz, sem ver o efeito: "),
+        ("one-plan", vec![both, nothing()], vec![(2, open())], None, false, "Fiz, sem ver o efeito: "),
+        // the menu itself is what it did, also when the model wanted more
+        ("only-gtk", vec![plan(json!([click("Arquivo")]), true), nothing()], vec![(1, hidden())], Some((1, gtk())), true, ""),
+    ] {
+        let says: Vec<&str> = says.iter().map(String::as_str).collect();
+        let (ok, answer, asked) = loop_over(&format!("menu-after-{name}"), "põe em negrito e abre o menu Arquivo", &says, page(vec![]), later, turns).await;
+        assert_eq!((ok, asked), (sure, says.len()), "{name}: {answer}");
+        assert!(answer.contains(told) && answer.ends_with(OURS) && (answer == OURS) == told.is_empty(), "{name}: {answer}");
+    }
+}
+
+/// L2: the menu of before is no answer once an app or a window was asked for.
+#[tokio::test]
+async fn a_menu_is_not_told_of_after_something_else_was_opened() {
+    let page = |more: Vec<Element>| listed([vec![Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) }], more].concat());
+    let opens = json!({ "say": "Pronto.", "ops": [{ "type": "click", "target": "Arquivo" }], "continue_loop": false }).to_string();
+    for (name, plan) in [("app", json!({ "say": "Abrindo.", "open": { "app": "notas" } })), ("window", json!({ "say": "Indo.", "window": { "type": "focus_window", "id": "1" } }))] {
+        let says = [&opens[..], &plan.to_string(), r#"{"say":"Abri.","done":true}"#];
+        let (_, answer, asked) = loop_of(&format!("menu-then-{name}"), "abre o notas", &says, page(vec![]), vec![(1, page(vec![entry("Abrir", 24.0, 88.0)]))]).await;
+        assert!(asked >= 2 && !answer.contains("menu"), "{name}: {asked} {answer}");
+    }
+}
+
+/// L3: the right button on a field opens a menu, and nothing is written there.
+#[tokio::test]
+async fn the_menu_of_the_right_button_on_a_field_is_a_menu() {
+    let plan = json!({ "say": "Pronto.", "ops": [{ "type": "click", "target": "Buscar", "button": "right" }], "continue_loop": false }).to_string();
     let says = [&plan[..], r#"{"say":"","done":true}"#];
-    let (ok, answer, asked) = loop_of("menu-after-another", "põe em negrito e abre o menu Arquivo", &says, listed(page()), vec![(2, open)]).await;
-    assert!(ok && asked == 2 && answer.contains("Negrito") && answer.ends_with(OURS) && answer != OURS, "{asked} {answer}");
+    let page = listed(vec![element("Buscar", 20.0, 80.0, true)]);
+    let (ok, answer, asked) = loop_over("menu-right-field", "cola aqui com o botão direito", &says, page, vec![(1, hidden())], Some((1, gtk()))).await;
+    assert_eq!((ok, asked, &answer[..]), (true, 2, OURS));
 }
 
 /// J2: what comes up under a field while the Dive types, or once it clicked there, is a list of suggestions.

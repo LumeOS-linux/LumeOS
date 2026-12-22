@@ -84,12 +84,14 @@ pub struct Act {
     /// by the page, so it goes in through [`of_the_page`], and it goes to that model only: not to the
     /// user, and not to the trace.
     pub target: Option<String>,
+    /// It is the press that a menu opened after.
+    opened_a_menu: bool,
 }
 
 impl Act {
     pub fn new(kind: Kind, what: String, fate: Option<Fate>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), kind, what, fate, why: None, target: None }
+        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), kind, what, fate, why: None, target: None, opened_a_menu: false }
     }
 }
 
@@ -170,6 +172,21 @@ impl Proof {
         if let Some(at) = self.acts.iter().position(|act| act.id == id) {
             self.acts.splice(at..=at, acts);
         }
+    }
+
+    /// A menu came up after the last press.
+    pub fn opened_a_menu(&mut self) {
+        if let Some(act) = self.acts.iter_mut().rfind(|act| act.kind.presses() && act.fate != Some(Fate::Nothing)) {
+            act.opened_a_menu = true;
+        }
+    }
+
+    /// What was done but to open a menu, as [`Proof::line`] tells it, and whether all of that was seen to work. A
+    /// scroll that nobody saw is no doubt.
+    pub fn beside_the_menu(&self) -> (Option<String>, bool) {
+        let mut others = self.acts.iter().filter(|act| !act.opened_a_menu && act.fate != Some(Fate::Nothing)).peekable();
+        let line = if others.peek().is_some() { self.line() } else { None };
+        (line, others.all(|act| act.fate == Some(Fate::Seen) || act.fate == Some(Fate::Ran) && matches!(act.kind, Kind::Hover | Kind::Scroll)))
     }
 
     pub fn acts(&self) -> &[Act] {
