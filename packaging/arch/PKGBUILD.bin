@@ -40,7 +40,7 @@ depends=(
   'python'
 )
 optdepends=(
-  'android-tools: Phone Mirroring by adb, without Lume Connect'
+  'android-tools: Phone Mirroring'
   'hyprpaper: wallpaper management for the Hyprland preset'
   'hyprlock: lock screen integration'
   'hypridle: idle daemon for the Hyprland preset (LumeOS ships lume-idle)'

@@ -70,7 +70,7 @@ impl Notice {
             Notice::Off(why) => (
                 "Phone Disconnected",
                 match why {
-                    Why::Away | Why::Stopped => format!("Keep your {phone} on and connected to Lume."),
+                    Why::Away | Why::Stopped => format!("Connect the {phone} by cable."),
                     Why::Shizuku => format!("Open Shizuku on your {phone} and start it."),
                     Why::Failed => format!("Your {phone} answered, but its screen did not come."),
                 },

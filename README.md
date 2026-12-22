@@ -79,7 +79,7 @@ Powered by upstream System76 COSMIC backends consumed cleanly as Rust libraries 
 | **Media Player** | `lume-player` | Hardware-accelerated GStreamer audio/video player with zero idle redraws when paused |
 | **Image Viewer** | `lume-viewer` | Crisp image viewer with EXIF support, animated GIF/WebP, SVG, and HEIF/AVIF decoding via `libheif` |
 | **Calculator** | `lume-calc` | Precision scientific & unit-aware calculator powered by `qalc` (`libqalculate`) with exact chaining and formula history |
-| **Phone Mirroring** | `lume-mirror` | An Android phone's screen in a window of its own shape, used with pointer, touch and keyboard, over Lume Connect or adb |
+| **Phone Mirroring** | `lume-mirror` | An Android phone's screen in a window of its own shape, used with pointer, touch and keyboard, over adb |
 
 ### Hyprland Configuration, GPU Plugins & Themes
 

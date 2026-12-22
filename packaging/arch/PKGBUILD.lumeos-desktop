@@ -110,7 +110,7 @@ makedepends=(
   'wayland-protocols'
 )
 optdepends=(
-  'android-tools: Phone Mirroring by adb, without Lume Connect'
+  'android-tools: Phone Mirroring'
   'flatpak: Flatpak application updates in LumeOS Settings'
   'fwupd: firmware updates in LumeOS Settings'
   'snapper: automatic pre-update Btrfs snapshots'

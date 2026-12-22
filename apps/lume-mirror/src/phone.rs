@@ -11,6 +11,14 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+/// Whether to go by Lume Connect, which is all that `Way::Connect` leads to:
+/// its `exec`, the phone's own address and the relay. Not until what it is
+/// asked to run is sealed with a key of the two devices (`require_key`): its
+/// relay could answer instead of the phone, with a key of its own, show this
+/// computer what it likes and read what is typed. By adb, there is nobody in
+/// between.
+pub const CONNECT: bool = false;
+
 /// Why there is no picture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Trouble {
@@ -85,6 +93,9 @@ pub fn find(wanted: &Wanted) -> Result<Phone, Trouble> {
     if let Wanted::Serial(serial) = wanted {
         return adb_phone(Some(serial));
     }
+    if !CONNECT {
+        return by_name(wanted);
+    }
     let status = match ask(json!({"cmd": "status"}), Duration::from_secs(2)) {
         Ok(status) => status,
         // No Lume Connect here: what is plugged in.
@@ -125,6 +136,55 @@ fn adb_phone(serial: Option<&str>) -> Result<Phone, Trouble> {
     let out = Command::new("adb").args(["devices", "-l"]).stdin(Stdio::null()).output();
     let out = out.map_err(|_| Trouble::Away)?;
     adb_choose(&String::from_utf8_lossy(&out.stdout), serial).ok_or(Trouble::Away)
+}
+
+/// The one that was asked for, among those of adb: by the name it goes by in
+/// the settings, which is what it calls itself.
+fn by_name(wanted: &Wanted) -> Result<Phone, Trouble> {
+    let out = Command::new("adb").args(["devices", "-l"]).stdin(Stdio::null()).output();
+    let list = out.map_err(|_| Trouble::Away)?;
+    let mut there = Vec::new();
+    for serial in ready(&String::from_utf8_lossy(&list.stdout)) {
+        let Ok(phone) = adb_phone(Some(&serial)) else { continue };
+        let own = phone.run("settings get global device_name", Duration::from_secs(5)).unwrap_or_default();
+        let own = own.trim();
+        there.push(if own.is_empty() || own == "null" { phone } else { Phone { name: own.to_string(), ..phone } });
+    }
+    let known = match meant(wanted) {
+        Wanted::Any => None,
+        wanted => Some(expected_name(&wanted)),
+    };
+    let names = there.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
+    called(there, known.as_deref()).ok_or_else(|| {
+        log::info!("no {} by adb, only: {names}", known.as_deref().unwrap_or("phone"));
+        Trouble::Away
+    })
+}
+
+/// Those that let us in, one on the cable before one on the network.
+fn ready(devices: &str) -> Vec<String> {
+    let mut all: Vec<String> = devices
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let (serial, state) = (words.next()?, words.next()?);
+            (state == "device").then(|| serial.to_string())
+        })
+        .collect();
+    all.sort_by_key(|serial| serial.contains([':', '_']));
+    all
+}
+
+/// Never another one than `known`: "Galaxy S22 Ultra" is "Galaxy S22 Ultra of
+/// Ana", too, but no tablet.
+fn called(there: Vec<Phone>, known: Option<&str>) -> Option<Phone> {
+    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let known = known.map(plain);
+    there.into_iter().find(|phone| {
+        let own = plain(&phone.name);
+        known.as_ref().is_none_or(|known| !known.is_empty() && own.contains(known.as_str()))
+    })
 }
 
 fn adb_choose(devices: &str, serial: Option<&str>) -> Option<Phone> {
@@ -267,6 +327,29 @@ mod tests {
         assert_eq!(adb_choose(list, Some("emulator-5554")).unwrap().name, "sdk gphone64");
         assert_eq!(adb_choose(list, Some("X1")), None);
         assert_eq!(adb_choose("List of devices attached\n", None), None);
+    }
+
+    #[test]
+    fn by_adb_the_phone_asked_for_is_never_another_one() {
+        let list = "List of devices attached\n\
+            192.168.0.7:5555 device product:b0q model:SM_S908E\n\
+            X1 unauthorized usb:1-3\n\
+            R9 device usb:1-2 product:b0q model:SM_S908E\n\n";
+        assert_eq!(ready(list), ["R9", "192.168.0.7:5555"]);
+        assert!(ready("List of devices attached\n\n").is_empty());
+
+        let there = || {
+            [("T1", "Tab S7 Lite"), ("R9", "Galaxy S22 Ultra of Ana")]
+                .map(|(serial, name)| Phone { name: name.into(), way: Way::Adb(serial.into()) })
+                .to_vec()
+        };
+        let serial = |known| called(there(), known).map(|p| p.way);
+        assert_eq!(serial(Some("Galaxy S22 Ultra")), Some(Way::Adb("R9".into())));
+        assert_eq!(serial(Some("Tab-S7-Lite")), Some(Way::Adb("T1".into())));
+        assert_eq!(serial(Some("moto g")), None);
+        assert_eq!(serial(Some("")), None);
+        // Nobody said which.
+        assert_eq!(serial(None), Some(Way::Adb("T1".into())));
     }
 
     #[test]

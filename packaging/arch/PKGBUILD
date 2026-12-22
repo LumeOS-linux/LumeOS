@@ -47,7 +47,7 @@ makedepends=(
   'cmake'
 )
 optdepends=(
-  'android-tools: Phone Mirroring by adb, without Lume Connect'
+  'android-tools: Phone Mirroring'
   'hyprpaper: wallpaper management for the Hyprland preset'
   'hyprlock: lock screen for the Hyprland preset (LumeOS ships lume-lock)'
   'hypridle: idle daemon for the Hyprland preset (LumeOS ships lume-idle)'

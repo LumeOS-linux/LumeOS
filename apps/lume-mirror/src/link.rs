@@ -1,10 +1,10 @@
 //! The connection to the phone's side (`lume-connect/mirror-server`): puts it
-//! there, starts it, and reaches it directly when it is on this network or
-//! this tailnet; by Lume Connect's relay not yet. Everything on it is sealed
+//! there, starts it, and reaches it: by adb. The way by Lume Connect, straight
+//! or by its relay, waits for [`crate::phone::CONNECT`]. Everything on it is sealed
 //! ([`crate::seal`], which says against whom).
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -23,14 +23,10 @@ const SERVER: &[u8] = include_bytes!("../assets/lume-mirror-server.dex");
 /// read or followed by others. The shell's folder is every shell's: when
 /// Shizuku runs as root it is one of root's own.
 const FOLDER: &str = "umask 077; U=$(id -u); D=/data/local/tmp; \
-    if [ \"$U\" = 0 ]; then D=/data/local/lume-mirror; mkdir -p $D; chmod 700 $D; \
-    [ ! -L $D ] && [ \"$(stat -c %u:%a $D)\" = 0:700 ] || { echo \"$D is not ours\"; exit 0; }; fi";
+    if [ \"$U\" = 0 ]; then D=/data/local/lume-mirror; mkdir -p $D; \
+    [ ! -L $D ] && chmod 700 $D && [ \"$(stat -c %u:%a $D)\" = 0:700 ] || { echo \"$D is not ours\"; exit 0; }; fi";
 /// How long the phone may take to say it listens. A cold start is half a second.
 const START: Duration = Duration::from_secs(8);
-/// Whether to go by the relay where the phone is on another network. Not until
-/// the keys have in them the one of the two devices, which the relay does not
-/// know ([`crate::seal`]): it could look on.
-const RELAY: bool = false;
 /// How long to try each of its addresses.
 const REACH: Duration = Duration::from_millis(900);
 
@@ -251,11 +247,7 @@ pub fn connect(phone: &Phone, quality: Quality) -> Result<Link, Trouble> {
     if matches!(phone.way, Way::Adb(_)) {
         return Err(Trouble::Away);
     }
-    if RELAY {
-        return over_relay(phone, quality);
-    }
-    log::info!("{} is not on this network", phone.name);
-    Err(Trouble::Away)
+    over_relay(phone, quality)
 }
 
 /// One socket for each direction, and which one it is, as only we can say it.
@@ -352,7 +344,8 @@ impl Started {
 }
 
 /// An address of the phone in a line of `ip -o addr`, and how soon to try it:
-/// the network at home before the tailnet. A mobile carrier's is of no use.
+/// the network at home before the tailnet. A mobile carrier's is of no use, and
+/// one of the internet at large is not the phone.
 fn address(line: &str) -> Option<(u8, IpAddr)> {
     let mut words = line.split_whitespace().skip(1);
     let device = words.next()?;
@@ -363,8 +356,10 @@ fn address(line: &str) -> Option<(u8, IpAddr)> {
     } else {
         return None;
     };
-    let ip = words.skip_while(|w| *w != "inet").nth(1)?.split('/').next()?.parse().ok()?;
-    Some((order, ip))
+    let ip: Ipv4Addr = words.skip_while(|w| *w != "inet").nth(1)?.split('/').next()?.parse().ok()?;
+    let [a, b, ..] = ip.octets();
+    let is_tailnet = a == 100 && (64..128).contains(&b);
+    (if order == 0 { ip.is_private() } else { is_tailnet }).then_some((order, ip.into()))
 }
 
 // ---- The relay --------------------------------------------------------------
@@ -553,6 +548,8 @@ mod tests {
             1: lo    inet 127.0.0.1/8 scope host lo\n\
             20: rmnet1    inet 10.1.2.3/30 scope global rmnet1\n\
             31: tun0    inet 100.77.1.2/32 scope global tun0\n\
+            32: tun1    inet 10.8.0.2/24 scope global tun1\n\
+            41: wlan1    inet 203.0.113.9/24 scope global wlan1\n\
             42: wlan0    inet 192.168.0.7/24 brd 192.168.0.255 scope global wlan0\n";
         let started = Started::read(said);
         assert_eq!((started.key.as_str(), started.port), ("BAbc=", Some(40123)));
