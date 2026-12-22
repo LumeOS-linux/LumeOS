@@ -366,12 +366,73 @@ _watch_ui_slice_fallbacks() {
     rm -f "${_UI_MARKS[@]}" 2>/dev/null || true
 }
 
+# Runs `<setpriv or ""> <once|always> <program>` and brings it back when it goes away: after
+# 1 s, at most 5 times a minute and only while the Wayland socket is there; TERM/HUP/INT stop
+# it with the session. `once`: an exit 0 is the end (a second copy). `always`: any exit brings
+# it back, but not beside another copy in this session (one restarted by hand): it waits for
+# that one to end. No brace expansions in it: systemd-run replaces every one in its arguments
+# with the environment's value (or nothing) before bash sees it.
+_KEEP_UP='
+    setpriv=$1 how=$2 name=$3
+    child=
+    stop() {
+        if [[ -n $child ]]; then kill -TERM "$child" 2>/dev/null; wait "$child" 2>/dev/null; fi
+        exit 143
+    }
+    trap stop TERM HUP INT
+    sock=$WAYLAND_DISPLAY
+    [[ -n $sock ]] || sock=wayland-0
+    [[ $sock == /* ]] || sock=$XDG_RUNTIME_DIR/$sock
+    # The pid of another copy on this display; its --preview and msg are not one.
+    another() {
+        local p c a e pid here run
+        for p in /proc/[0-9]*; do
+            c= a= here= run=
+            { read -r c < "$p/comm"; } 2>/dev/null
+            [[ $c == "$name" && -O $p ]] || continue
+            { { IFS= read -r -d "" a; a=; IFS= read -r -d "" a; } < "$p/cmdline"; } 2>/dev/null
+            [[ $a != --preview && $a != msg ]] || continue
+            { while IFS= read -r -d "" e; do
+                [[ $e == "WAYLAND_DISPLAY=$WAYLAND_DISPLAY" ]] && here=1
+                [[ $e == "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" ]] && run=1
+            done < "$p/environ"; } 2>/dev/null
+            [[ -n $here && -n $run ]] || continue
+            { read -r pid _ < "$p/stat"; } 2>/dev/null && other=$pid && return 0
+        done
+        return 1
+    }
+    rest() { "$@" & child=$!; wait "$child"; child=; }
+    since=$SECONDS falls=0
+    while :; do
+        if [[ -n $setpriv ]]; then "$setpriv" --pdeathsig=TERM -- "$name" & else "$name" & fi
+        child=$!
+        wait "$child"; rc=$?
+        child=
+        [[ $rc == 0 && $how == once ]] && exit 0
+        [[ -S $sock ]] || exit "$rc"
+        (( SECONDS - since < 60 )) || { since=$SECONDS; falls=0; }
+        falls=$(( falls + 1 ))
+        if (( falls > 5 )); then
+            echo "lume-session: $name exited with $rc, 5 restarts in a minute; giving up" >&2
+            exit "$rc"
+        fi
+        echo "lume-session: $name exited with $rc; restarting" >&2
+        rest sleep 1
+        while [[ $how == always ]] && another; do
+            echo "lume-session: another $name is running ($other); waiting for it to end" >&2
+            rest tail --pid="$other" -s 5 -f /dev/null
+            rest sleep 1
+        done
+        [[ -S $sock ]] || exit "$rc"
+    done
+'
+
 # 0. Start lume-bar at the top of the inner script (it does not depend on the
 #    portal drop-in, polkit, wallpaper or idle daemon) so systemd-run --scope
 #    overlaps with the setup work below instead of adding ~15 ms to bar start.
 _BAR_UI_IDX=-1
 if command -v lume-bar >/dev/null 2>&1; then
-    _spawn_ui "$LOGDIR/bar.log" lume-bar lume-bar
+    _spawn_ui "$LOGDIR/bar.log" lume-bar "${BASH:-bash}" -c "$_KEEP_UP" _ "$SETPRIV" always lume-bar
     (( ${#_UI_PIDS[@]} > 0 )) && _BAR_UI_IDX=$(( ${#_UI_PIDS[@]} - 1 ))
 fi
 
@@ -700,41 +761,8 @@ fi
 # Files and widgets over the wallpaper. Always started: turned off in Settings
 # (desktop_enabled) it maps no surface and only watches the settings file, so
 # turning it on needs no restart. A second copy exits 0 ("already running").
-# A crash (non-zero exit) restarts it after 1 s, at most 5 times a minute and
-# only while the Wayland socket is there; TERM/HUP/INT stop it with the session.
-# The program below has no brace expansions: systemd-run replaces every one in
-# its arguments with the environment's value (or nothing) before bash sees it.
 if command -v lume-desktop >/dev/null 2>&1; then
-    _spawn_ui "$LOGDIR/desktop.log" lume-desktop "${BASH:-bash}" -c '
-        setpriv=$1; shift
-        child=
-        stop() {
-            if [[ -n $child ]]; then kill -TERM "$child" 2>/dev/null; wait "$child" 2>/dev/null; fi
-            exit 143
-        }
-        trap stop TERM HUP INT
-        sock=$WAYLAND_DISPLAY
-        [[ -n $sock ]] || sock=wayland-0
-        [[ $sock == /* ]] || sock=$XDG_RUNTIME_DIR/$sock
-        since=$SECONDS crashes=0
-        while :; do
-            if [[ -n $setpriv ]]; then "$setpriv" --pdeathsig=TERM -- "$@" & else "$@" & fi
-            child=$!
-            wait "$child"; rc=$?
-            child=
-            (( rc == 0 )) && exit 0
-            [[ -S $sock ]] || exit "$rc"
-            (( SECONDS - since < 60 )) || { since=$SECONDS; crashes=0; }
-            crashes=$(( crashes + 1 ))
-            if (( crashes > 5 )); then
-                echo "lume-session: lume-desktop exited with $rc, 5 restarts in a minute; giving up" >&2
-                exit "$rc"
-            fi
-            echo "lume-session: lume-desktop exited with $rc; restarting" >&2
-            sleep 1 & child=$!
-            wait "$child"; child=
-        done
-    ' _ "$SETPRIV" lume-desktop
+    _spawn_ui "$LOGDIR/desktop.log" lume-desktop "${BASH:-bash}" -c "$_KEEP_UP" _ "$SETPRIV" once lume-desktop
 fi
 
 # 5. Clipboard history watchers (Super+V via cliphist)
