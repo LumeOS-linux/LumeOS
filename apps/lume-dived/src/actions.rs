@@ -4603,7 +4603,8 @@ mod tests {
                 on("asked::a_code_is_written_after_one_yes_and_a_password_never", Desk::new(None, vec![widget("CVV", ENTRY, ""), widget("Senha", PASSWORD, "")]), async |shared, desk| {
                     let mut hud = hud(&shared).await;
                     let into = |field: &str| [json!({ "type": "type_text", "target": field, "text": "123" })];
-                    let (report, asked) = tokio::join!(run(&shared, &into("CVV")), user(&mut hud, vec![(true, nothing())]));
+                    let steps = into("CVV");
+                    let (report, asked) = tokio::join!(run(&shared, &steps), user(&mut hud, vec![(true, nothing())]));
                     assert_eq!((report.error, asked[0].line().as_str()), (None, "Escrevo «123» em «CVV»?"));
                     assert_eq!(desk.lock().unwrap().widgets[0].text, "123");
                     new_request(&shared).await;
@@ -4616,7 +4617,8 @@ mod tests {
             fn one_yes_lets_a_request_type_where_nobody_sees_the_cursor() {
                 on("asked::one_yes_lets_a_request_type_where_nobody_sees_the_cursor", Desk { tree: Tree::None, ..Desk::new(None, page()) }, async |shared, desk| {
                     let mut hud = hud(&shared).await;
-                    let (report, asked) = tokio::join!(run(&shared, &[types("oi")]), user(&mut hud, vec![(true, nothing())]));
+                    let steps = [types("oi")];
+                    let (report, asked) = tokio::join!(run(&shared, &steps), user(&mut hud, vec![(true, nothing())]));
                     assert_eq!(report.error, None);
                     assert_eq!(asked[0].line(), "Uso o teclado em «Cadastro» até o fim deste pedido? Não consigo ver onde está o cursor.");
                     assert_eq!(desk.lock().unwrap().texts(), 1);
@@ -4631,7 +4633,8 @@ mod tests {
                     }
                     // another request asks again
                     new_request(&shared).await;
-                    let (report, asked) = tokio::join!(run(&shared, &[types("oi")]), user(&mut hud, vec![(false, nothing())]));
+                    let steps = [types("oi")];
+                    let (report, asked) = tokio::join!(run(&shared, &steps), user(&mut hud, vec![(false, nothing())]));
                     assert_eq!((report.error.as_deref(), asked.len()), (Some(confirm::SAID_NO), 1));
                     assert_eq!(desk.lock().unwrap().texts(), 2);
                 });
