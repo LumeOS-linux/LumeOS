@@ -256,7 +256,7 @@ pub enum Message {
     /// and each surface's tone (`popup_tone`).
     ToneNews(lume_wm::ToneNews),
     /// The tones lume-comp has now, asked for when the island's lens came back.
-    LensTones(Vec<lume_wm::PopupTone>),
+    LensTones(u64, Vec<lume_wm::PopupTone>),
     /// `--preview` with LUME_BAR_DEMO: the n-th step of the open/close cycle.
     Demo(u32),
     /// `--preview --shot`: draw it, write it, leave.
@@ -296,6 +296,14 @@ macro_rules! shared {
     };
 }
 
+/// lume-comp asked for its tones, as question `asked` (`LensAsk`).
+fn ask_lens_tones(asked: u64) -> Task<Message> {
+    cosmic::task::future(async move {
+        let path = lume_wm::lume_comp::socket_path();
+        Message::LensTones(asked, lume_wm::lume_comp::popup_tones_at(&path).await.unwrap_or_default())
+    })
+}
+
 struct Bar {
     sv: services::Services,
     core: Core,
@@ -322,6 +330,8 @@ struct Bar {
     surfaces: surfaces::Registry,
     media: media::State,
     topbar: topbar::Topbar,
+    /// lume-comp asked for the island's lenses' tones (R-25A).
+    lens_ask: surfaces::island::glass::LensAsk,
 }
 
 impl Bar {
@@ -460,6 +470,12 @@ impl Bar {
     }
 
     /// Rebuilds the topbar's speaker/battery/CC SVG glyphs whenever the effective foreground ink changes.
+    /// The theme turned, or lume-comp went or came back, while the island's
+    /// lenses' tones were asked: asked again (`LensAsk::again`).
+    fn ask_lens_tones_again(&mut self) -> Task<Message> {
+        self.lens_ask.again().map_or_else(Task::none, ask_lens_tones)
+    }
+
     fn sync_bar_glyphs(&mut self) -> bool {
         let fg = self.effective_bar_look().fg;
         if fg != self.last_bar_fg {
@@ -993,6 +1009,7 @@ impl Application for Bar {
             surfaces: surfaces::Registry::default(),
             media: media::State::default(),
             topbar: topbar::Topbar::new(look),
+            lens_ask: Default::default(),
         };
         bar.surfaces.set_overlays_ready(false);
         bar.sync_bar_glyphs();
@@ -1176,10 +1193,7 @@ impl Application for Bar {
                     self.config.island_glass,
                     &[surfaces::island::glass::BAR_LENS, surfaces::island::glass::ISLAND_LENS],
                 ) {
-                    cosmic::task::future(async {
-                        let path = lume_wm::lume_comp::socket_path();
-                        Message::LensTones(lume_wm::lume_comp::popup_tones_at(&path).await.unwrap_or_default())
-                    })
+                    ask_lens_tones(self.lens_ask.ask())
                 } else {
                     Task::none()
                 };
@@ -1333,14 +1347,13 @@ impl Application for Bar {
                 }
                 return Task::batch([boot, task]);
             }
-            Message::LensTones(tones) => {
+            Message::LensTones(asked, tones) => {
                 // Only the island's lenses: the popups' tones come as they always did.
-                for tone in tones.iter().filter(|t| {
-                    [surfaces::island::glass::BAR_LENS, surfaces::island::glass::ISLAND_LENS].contains(&t.namespace.as_str())
-                }) {
-                    surfaces::tone::set(&tone.namespace, tone.dark, std::time::Duration::ZERO);
+                use surfaces::island::glass::{BAR_LENS, ISLAND_LENS};
+                let island_open = self.surfaces.is_open("island");
+                if self.lens_ask.answer(asked, &tones, self.config.island_glass, island_open, (BAR_LENS, ISLAND_LENS)) {
+                    self.sync_bar_glyphs();
                 }
-                self.sync_bar_glyphs();
             }
             Message::ToneNews(lume_wm::ToneNews::Tone(tone)) => {
                 surfaces::tone::set(&tone.namespace, tone.dark, std::time::Duration::from_millis(tone.fade_ms));
@@ -1359,7 +1372,8 @@ impl Application for Bar {
                         log::info!("lume-bar: popup material on ({TRANSPARENCY_KEY} = {TRANSPARENCY_DEFAULT})");
                     }
                 }
-                return self.update(Message::Look(read_look()));
+                let again = self.ask_lens_tones_again();
+                return Task::batch([again, self.update(Message::Look(read_look()))]);
             }
             Message::TouchGesture(gesture) => match gesture.kind.as_str() {
                 "edge_bottom_up" => {
@@ -1388,21 +1402,23 @@ impl Application for Bar {
                 // The overlays that keep what the look says of the popups'
                 // material (the Dock's part, the preview's glass) follow it.
                 let overlays = self.surfaces(surfaces::Event::Look);
-                return Task::batch([self.sample_wallpaper(), overlays]);
+                let again = self.ask_lens_tones_again();
+                return Task::batch([self.sample_wallpaper(), overlays, again]);
             }
             Message::Look(look) => {
                 let remeasure = self.surfaces.remeasure();
                 // Even with the same look: lume-comp's material may have come or
                 // gone (`ToneNews::Material`), and the overlays ask it too.
                 let changed = look != self.look;
+                let again = if look.dark != self.look.dark { self.ask_lens_tones_again() } else { Task::none() };
                 self.look = look;
                 let overlays = self.surfaces(surfaces::Event::Look);
                 if changed {
                     self.last_bar_fg = self.effective_bar_look().fg;
                     self.topbar.rebuild_glyphs(&ctx!(self));
-                    return Task::batch([self.sample_wallpaper(), remeasure, overlays]);
+                    return Task::batch([self.sample_wallpaper(), remeasure, overlays, again]);
                 }
-                return Task::batch([remeasure, overlays]);
+                return Task::batch([remeasure, overlays, again]);
             }
             Message::Noop | Message::Demo(_) | Message::Shot => {
                 window::changed(None);

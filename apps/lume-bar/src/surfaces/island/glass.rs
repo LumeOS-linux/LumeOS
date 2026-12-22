@@ -73,6 +73,65 @@ pub(crate) fn lensing_changed(
     is == Lensing::Lens
 }
 
+/// Back on a lens, lume-comp is asked for its tones (`Message::LensTones`)
+/// over a connection of its own, beside the one its tones come by as they
+/// change: an answer can come after a newer tone, or after the theme turned,
+/// the lens went and came again, or lume-comp went or came back (R-25A B2).
+/// Each question has a number, and only the answer to the last one is taken.
+#[derive(Debug, Default)]
+pub(crate) struct LensAsk {
+    asked: u64,
+    waiting: bool,
+}
+
+impl LensAsk {
+    /// A new question, to be sent with the number it returns: the answer to an
+    /// older one is no longer taken.
+    pub(crate) fn ask(&mut self) -> u64 {
+        self.asked = self.asked.wrapping_add(1);
+        self.waiting = true;
+        self.asked
+    }
+
+    /// The theme turned, or lume-comp went or came back, while a question was
+    /// on its way: its answer may tell what was before; asked again.
+    pub(crate) fn again(&mut self) -> Option<u64> {
+        self.waiting.then(|| self.ask())
+    }
+
+    /// The answer to question `asked`, with `config` and the island as they are
+    /// now; `lenses` are the namespaces of the pill's lens and of the open
+    /// island's. Taken only when it answers the last question, the island is
+    /// still on a lens, and only for a lens lume-comp has told nothing of
+    /// since it was forgotten: what it told since is newer. The open island's
+    /// only while it is open (closing forgets it). `true` when a tone was set.
+    pub(crate) fn answer(
+        &mut self,
+        asked: u64,
+        tones: &[lume_shell_core::monitors::lume_wm::PopupTone],
+        config: Option<IslandGlassConfig>,
+        island_open: bool,
+        (bar, island): (&str, &str),
+    ) -> bool {
+        if !self.waiting || asked != self.asked {
+            return false;
+        }
+        self.waiting = false;
+        if Lensing::of(config) != Lensing::Lens {
+            return false;
+        }
+        let mut set = false;
+        for tone in tones {
+            let ours = tone.namespace == bar || (island_open && tone.namespace == island);
+            if ours && lume_ui::tone::of(&tone.namespace).is_none() {
+                lume_ui::tone::set(&tone.namespace, tone.dark, std::time::Duration::ZERO);
+                set = true;
+            }
+        }
+        set
+    }
+}
+
 /// The gray of the light glass's card and the dark one's, lume-comp's
 /// (`lume::glass::Tint`: 246 and 34).
 const LIGHT_INK: f32 = 246.0 / 255.0;
@@ -85,13 +144,19 @@ impl IslandGlass {
     /// lens (lume-comp draws none under it) and its tone is the theme's.
     pub(crate) fn now(config: Option<IslandGlassConfig>, namespace: &str, theme_dark: bool) -> Option<Self> {
         let config = config.filter(|_| lens::is_supported())?;
+        Some(Self { opacity: config.transparency, tone: Self::tone_of(config, namespace, theme_dark) })
+    }
+
+    /// The tone of the island with `config`: the theme's when opaque, else the
+    /// one lume-comp told for its lens by `namespace`, the theme's until then.
+    pub(crate) fn tone_of(config: IslandGlassConfig, namespace: &str, theme_dark: bool) -> f32 {
         let theme = if theme_dark { 1.0 } else { 0.0 };
         let tone = if Lensing::of(Some(config)) == Lensing::Opaque {
             theme
         } else {
             lume_ui::tone::of(namespace).unwrap_or(theme)
         };
-        Some(Self { opacity: config.transparency, tone: tone.clamp(0.0, 1.0) })
+        tone.clamp(0.0, 1.0)
     }
 
     pub(crate) fn dark(&self) -> bool {
@@ -435,35 +500,90 @@ mod tests {
     /// theme's until lume-comp tells it.
     #[test]
     fn opaque_it_takes_the_theme_s_tone_and_forgets_the_lens_s() {
-        if !lens::is_supported() {
-            // `now` is None without the protocol; `Lensing` and the forgetting are still checked.
-        }
         for (ns, theme_from, told) in [("test_opaca_a/lens", false, true), ("test_opaca_b/lens", true, false)] {
-            let tone = |c, dark| {
-                let theme = if dark { 1.0 } else { 0.0 };
-                match Lensing::of(c) {
-                    Lensing::Opaque => theme,
-                    _ => lume_ui::tone::of(ns).unwrap_or(theme),
-                }
-            };
+            let tone = |t: f32, dark| IslandGlass::tone_of(cfg(t).unwrap(), ns, dark);
             let as_f = |dark: bool| if dark { 1.0 } else { 0.0 };
             // At 0.99 lume-comp measured the other tone than the theme's.
             lume_ui::tone::set(ns, told, std::time::Duration::ZERO);
-            assert_eq!(tone(cfg(0.99), theme_from), as_f(told));
-            // 0 % transparency: the theme's, and what was told is forgotten.
+            assert_eq!(tone(0.99, theme_from), as_f(told));
+            // Opaque: the theme's, even before what was told is forgotten.
+            assert_eq!(tone(1.0, theme_from), as_f(theme_from));
             assert!(!lensing_changed(cfg(0.99), cfg(1.0), &[ns]));
             assert_eq!(lume_ui::tone::of(ns), None);
-            assert_eq!(tone(cfg(1.0), theme_from), as_f(theme_from));
+            assert_eq!(tone(1.0, theme_from), as_f(theme_from));
             // The theme turns while it is opaque: it follows.
             let theme_to = !theme_from;
-            assert_eq!(tone(cfg(1.0), theme_to), as_f(theme_to));
+            assert_eq!(tone(1.0, theme_to), as_f(theme_to));
             // Back to 26 %: the theme's until lume-comp tells, and it is asked to.
             assert!(lensing_changed(cfg(1.0), cfg(0.26), &[ns]));
-            assert_eq!(tone(cfg(0.26), theme_to), as_f(theme_to));
+            assert_eq!(tone(0.26, theme_to), as_f(theme_to));
             lume_ui::tone::set(ns, told, std::time::Duration::ZERO);
-            assert_eq!(tone(cfg(0.26), theme_to), as_f(told));
+            assert_eq!(tone(0.26, theme_to), as_f(told));
             lume_ui::tone::forget(ns);
         }
+    }
+
+    fn told(namespace: &str, dark: bool) -> lume_shell_core::monitors::lume_wm::PopupTone {
+        lume_shell_core::monitors::lume_wm::PopupTone { namespace: namespace.into(), dark, target: 0.0, luma: None, fade_ms: 0 }
+    }
+
+    /// R-25A B2: answers that come out of order, late, or after a newer tone
+    /// are not taken.
+    #[test]
+    fn only_the_answer_to_the_last_question_is_taken_and_never_over_a_newer_tone() {
+        let (bar, island) = ("test_pergunta_a/lens", "test_pergunta_b/lens");
+        let lenses = (bar, island);
+        let answer = |dark| vec![told(bar, dark), told(island, dark), told("lume_control_centre", dark)];
+        let forget = || {
+            lume_ui::tone::forget(bar);
+            lume_ui::tone::forget(island);
+        };
+        let mut ask = LensAsk::default();
+
+        // Back to a lens twice before the first answer came: the first is old.
+        forget();
+        let first = ask.ask();
+        let second = ask.ask();
+        assert!(!ask.answer(first, &answer(false), cfg(0.26), true, lenses), "an older question's");
+        assert_eq!(lume_ui::tone::of(bar), None);
+        assert!(ask.answer(second, &answer(true), cfg(0.26), true, lenses));
+        assert_eq!((lume_ui::tone::of(bar), lume_ui::tone::of(island)), (Some(1.0), Some(1.0)));
+        assert_eq!(lume_ui::tone::of("lume_control_centre"), None, "only the island's lenses");
+        // The same answer again, or a late one, after it was answered: nothing.
+        lume_ui::tone::set(bar, false, std::time::Duration::ZERO);
+        assert!(!ask.answer(second, &answer(true), cfg(0.26), true, lenses));
+        assert_eq!(lume_ui::tone::of(bar), Some(0.0));
+
+        // lume-comp told a tone live before the answer came: the answer is older.
+        forget();
+        let asked = ask.ask();
+        lume_ui::tone::set(bar, true, std::time::Duration::ZERO);
+        assert!(ask.answer(asked, &answer(false), cfg(0.26), true, lenses), "the island's still unknown");
+        assert_eq!(lume_ui::tone::of(bar), Some(1.0), "not over the live one");
+        assert_eq!(lume_ui::tone::of(island), Some(0.0));
+
+        // The theme turned while it was asked: asked again, and only that one is taken.
+        forget();
+        let before = ask.ask();
+        let after = ask.again().expect("asked again");
+        assert!(!ask.answer(before, &answer(false), cfg(0.26), true, lenses), "from before the theme turned");
+        assert_eq!(lume_ui::tone::of(bar), None);
+        assert!(ask.answer(after, &answer(true), cfg(0.26), true, lenses));
+        assert_eq!(lume_ui::tone::of(bar), Some(1.0));
+        assert_eq!(ask.again(), None, "nothing on its way: nothing to ask again");
+
+        // Opaque again (or blur off) when it comes: not taken.
+        forget();
+        let asked = ask.ask();
+        assert!(!ask.answer(asked, &answer(true), cfg(1.0), true, lenses));
+        assert!(!ask.answer(asked, &answer(true), None, true, lenses));
+        assert_eq!(lume_ui::tone::of(bar), None);
+
+        // The island closed while it was asked: only the pill's.
+        let asked = ask.ask();
+        assert!(ask.answer(asked, &answer(true), cfg(0.26), false, lenses));
+        assert_eq!((lume_ui::tone::of(bar), lume_ui::tone::of(island)), (Some(1.0), None));
+        forget();
     }
 
     #[test]
