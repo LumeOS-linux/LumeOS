@@ -8,7 +8,7 @@ use lume_dive_core::protocol::Accessibility;
 use super::*;
 use crate::a11y::tests::{HANGS, NOW, READER, READS, STUCK};
 use crate::a11y::{self, State};
-use crate::scene::tests::A11Y_ASKED;
+use crate::scene::tests::{A11Y_ASKED, DESCRIBES, DESCRIBES_ASKED};
 
 const ALL_OFF: State = State { enabled: false, setting: Some(false) };
 const ALL_ON: State = State { enabled: true, setting: Some(true) };
@@ -179,7 +179,7 @@ async fn session_starts(name: &str, on: bool, note: Option<&str>) -> (Arc<Mutex<
     let place = a11y::note_beside(&file);
     let _ = note.map(|note| fs::write(&place, note).unwrap());
     (READS.set(0), A11Y_ASKED.set(0));
-    let shared = start_from(&file, |st| {
+    let shared = start_from(&file, || {}, |st| {
         st.settings_file = file.clone();
         st.comp = LumeCompBackend::with_socket(&fake_comp(name, "ok").0);
         st.config.claude_bin = Some(FakeCli::mute(name).bin);
@@ -305,4 +305,107 @@ async fn settings_that_do_not_answer_are_not_off() {
     session(ALL_ON);
     let (shared, _) = session_starts("a11y-silent-note", false, Some(r#"{"enabled": false, "setting": null}"#)).await;
     assert_eq!(told(&shared).await, None);
+}
+
+/// Gestor 8: a Chrome that opens with the session stays blind when it comes half a second before the Dive.
+#[tokio::test]
+async fn accessibility_is_asked_for_before_the_daemon_does_anything_else() {
+    for on in [true, false] {
+        session(ALL_OFF);
+        let name = format!("a11y-first-{on}");
+        let file = started_with(&name, "{}").1;
+        fs::write(&file, json!({ "enabled": on, "enabled_for": SAFETY_VERSION, "default_mode": "act" }).to_string()).unwrap();
+        let (looks, mut first) = (file.clone(), None);
+        let shared = start_from(&file, || first = Some(a11y::tests::AT_ONCE.take()), |st| {
+            st.settings_file = looks;
+            st.comp = LumeCompBackend::with_socket(&fake_comp(&name, "ok").0);
+            st.config.claude_bin = Some(FakeCli::mute(&name).bin);
+        })
+        .await;
+        assert_eq!(first, Some(on), "asked for before the rest began, and only by a Dive that is on");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let st = shared.lock().await;
+        assert_eq!((A11Y_ASKED.get(), st.a11y_since.is_some(), st.a11y_asked.is_none()), (usize::from(on), on, true), "once, {on}");
+    }
+}
+
+/// A bus that did not take the first word is asked again.
+#[tokio::test]
+async fn a_first_word_that_failed_is_said_again() {
+    session(ALL_OFF);
+    let (shared, _) = off("a11y-first-fails");
+    let mut asked = a11y::Asked::new();
+    asked.spawn(async { Err("no bus".into()) });
+    shared.lock().await.a11y_asked = Some(asked);
+    assert_eq!(a11y::light_up(&shared, false).await, Ok(None));
+    assert_eq!((A11Y_ASKED.get(), NOW.get()), (1, Some(ALL_ON)));
+}
+
+/// A window of `app` in front, whose process began before or after accessibility was on, and what the screen says of it.
+async fn browser(name: &str, app: &str, old: bool, says: impl Fn(&WmWindow) -> Scene) -> Arc<Mutex<SharedState>> {
+    let now = alone("1", app, PLACE);
+    let (sock, _) = fake_comp_showing(name, "ok", vec![Some(now.clone())]);
+    let shared = acting(&sock);
+    let began = crate::peer::began(now.windows[0].pid).unwrap();
+    {
+        let mut st = shared.lock().await;
+        st.a11y_since = Some(if old { began + 1 } else { began });
+        st.wm_state = now.clone();
+    }
+    DESCRIBES_ASKED.set(0);
+    crate::actions::tests::describe_screen(Some(says(&now.windows[0])));
+    shared
+}
+
+/// A request that looks, takes a while and ends, and what the user reads then.
+async fn looks_and_ends(shared: &Arc<Mutex<SharedState>>) -> String {
+    crate::actions::refresh_scene(shared, "test").await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let mut st = shared.lock().await;
+    (st.turns, st.turn_open) = (st.turns + 1, true);
+    st.turn_gen = st.halt.load(Ordering::Acquire);
+    let turn = st.turns;
+    end_turn(&mut st, turn, true, "Pronto.");
+    st.status.last_message.clone().unwrap()
+}
+
+#[tokio::test]
+async fn a_browser_that_opened_before_the_dive_is_told_once_and_only_when_opening_it_again_helps() {
+    let no_tree = |w: &WmWindow| {
+        let mut scene = Scene::empty(1, Some(w), "'x' exposes no accessibility tree");
+        scene.no_tree = true;
+        scene
+    };
+    const SAID: &str = "Pronto.\nO Chrome abriu antes de mim, e não consigo ler a página. Feche todas as janelas dele e abra de novo.";
+    DESCRIBES.set(Some(Some(false)));
+    // it has no tree, or no app at all has one
+    for (name, says) in [("own", &no_tree as &dyn Fn(&WmWindow) -> Scene), ("none", &Scene::of_no_app)] {
+        let shared = browser(&format!("blind-{name}"), "google-chrome", true, says).await;
+        assert_eq!(looks_and_ends(&shared).await, SAID, "{name}");
+        assert_eq!(looks_and_ends(&shared).await, "Pronto.", "{name}: once");
+        assert_eq!(DESCRIBES_ASKED.get(), 1, "{name}");
+    }
+    // one that opened later, an app of Electron, and one that is no browser: another reason, and nothing is asked
+    for (name, app, old) in [("new", "google-chrome", false), ("code", "code", true), ("vesktop", "vesktop", true), ("calc", "lume-calc", true)] {
+        let shared = browser(&format!("blind-{name}"), app, old, no_tree).await;
+        assert_eq!((looks_and_ends(&shared).await.as_str(), DESCRIBES_ASKED.get()), ("Pronto.", 0), "{name}");
+    }
+    // with a tree, or when the reading only took too long, it costs no question
+    for note in ["", "accessibility query timed out"] {
+        let shared = browser("blind-not", "google-chrome", true, |w| Scene::empty(1, Some(w), note)).await;
+        assert_eq!((looks_and_ends(&shared).await.as_str(), DESCRIBES_ASKED.get()), ("Pronto.", 0), "{note}");
+    }
+    // the page was only arriving, or the bus did not say
+    for says in [Some(true), None] {
+        DESCRIBES.set(Some(says));
+        let shared = browser("blind-arrives", "google-chrome", true, no_tree).await;
+        assert_eq!((looks_and_ends(&shared).await.as_str(), DESCRIBES_ASKED.get()), ("Pronto.", 1), "{says:?}");
+    }
+    // a request that ended before that was known does not say it, and the next one does
+    DESCRIBES.set(Some(Some(false)));
+    let shared = browser("blind-quick", "google-chrome", true, no_tree).await;
+    crate::actions::refresh_scene(&shared, "test").await;
+    assert_eq!(a11y::tell_blind(&mut shared.lock().await.a11y_blind, Some("1")), None);
+    assert_eq!(looks_and_ends(&shared).await, SAID);
+    (DESCRIBES.set(None), crate::actions::tests::describe_screen(None));
 }

@@ -188,9 +188,21 @@ pub fn turn_of(pid: u32) -> Option<u64> {
 }
 
 /// When the process began, in ticks since the start of the machine: its number may be given to another one later.
-fn began(pid: u32) -> Option<u64> {
+pub fn began(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Now, in the ticks of [`began`]: a hundred of them are a second.
+pub fn ticks_now() -> Option<u64> {
+    let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
+    let seconds: f64 = uptime.split_whitespace().next()?.parse().ok()?;
+    Some((seconds * 100.0) as u64)
+}
+
+/// How long this process runs, to ten milliseconds.
+pub fn own_age_ms() -> Option<u64> {
+    Some(ticks_now()?.saturating_sub(began(std::process::id())?) * 10)
 }
 
 /// This binary, also after an update replaced it on disk.

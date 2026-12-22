@@ -692,6 +692,12 @@ pub async fn refresh_scene(shared: &Arc<Mutex<SharedState>>, trigger: &str) -> A
 }
 
 async fn read_scene(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene> {
+    let scene = scene_of(shared, wm).await;
+    crate::a11y::came_too_early(shared, wm, &scene).await;
+    scene
+}
+
+async fn scene_of(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene> {
     #[cfg(test)]
     if let Some(screen) = tests::screen() {
         return screen;

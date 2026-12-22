@@ -6,6 +6,7 @@
 //! written down before anything changes, in a file of its own: `dive.json` is written by others too. It is only
 //! ever given back when the user asks for that.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -14,13 +15,17 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use lume_dive_core::config::DiveConfig;
 use lume_dive_core::protocol::{Accessibility, DaemonReply};
+use lume_wm::WmState;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Mutex;
+use tokio::task::JoinSet;
 
 use crate::daemon::SharedState;
-use crate::scene::SceneClient;
+use crate::peer;
+use crate::scene::{Scene, SceneClient};
 use crate::trace;
 
 pub(crate) const DIVE_IS_ON: &str = "Dive needs accessibility while it is on. Turn Dive off first.";
@@ -115,6 +120,26 @@ async fn set(on: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// How long the process ran when it asked for accessibility, and when that was answered: what an app that opened with
+/// the session had to wait for.
+pub(crate) type Times = (Option<u64>, Option<u64>);
+
+/// It is asked for already. Whoever drops this takes it back, unless it went out.
+pub(crate) type Asked = JoinSet<Result<Times, String>>;
+
+/// The first thing that the daemon does, before it writes a line or reads anything but whether the Dive is on: an app
+/// that opens with the session asks once only. A Dive that is off asks for nothing.
+pub(crate) fn at_once(settings: &Path) -> Option<Asked> {
+    DiveConfig::load_from(settings).enabled.then(|| {
+        #[cfg(test)]
+        tests::AT_ONCE.set(true);
+        let mut asked = JoinSet::new();
+        let began = peer::own_age_ms();
+        asked.spawn(async move { set(true).await.map(|()| (began, peer::own_age_ms())) });
+        asked
+    })
+}
+
 /// Where it stands what it was like, beside the settings of the Dive.
 pub(crate) fn note_beside(settings: &Path) -> PathBuf {
     settings.with_file_name("dive-accessibility.json")
@@ -162,9 +187,13 @@ fn noted(note: &Path) -> Noted {
 /// it, and a note that is there stays: after a crash, what is on now is the Dive's own.
 ///
 /// `clicked`: the user turned the Dive on just now. Otherwise the session begins, and an app that opens with it asks once
-/// only whether to describe itself: it is turned on with nothing read before, however long the settings take to answer.
-pub(crate) async fn light_up(shared: &Arc<Mutex<SharedState>>, clicked: bool) -> Result<(), String> {
-    let (gate, note) = { let st = shared.lock().await; (Arc::clone(&st.a11y_gate), st.a11y_note()) };
+/// only whether to describe itself: it is turned on with nothing read before, however long the settings take to answer
+/// ([`at_once`]). The times are of that one alone.
+pub(crate) async fn light_up(shared: &Arc<Mutex<SharedState>>, clicked: bool) -> Result<Option<Times>, String> {
+    let (gate, note, asked) = {
+        let mut st = shared.lock().await;
+        (Arc::clone(&st.a11y_gate), st.a11y_note(), st.a11y_asked.take().filter(|_| !clicked))
+    };
     let _turn = gate.lock().await;
     let was = noted(&note);
     let mut way_back = matches!(was, Noted::Ours | Noted::Theirs);
@@ -178,13 +207,87 @@ pub(crate) async fn light_up(shared: &Arc<Mutex<SharedState>>, clicked: bool) ->
         way_back = if now.is_off() { written } else { was != Noted::Unreadable };
     }
     // The user read what it means and clicked: without a note it is turned on too, and they are told what is lost.
-    set(true).await?;
+    let times = match asked {
+        Some(mut asked) => asked.join_next().await.and_then(Result::ok).and_then(Result::ok),
+        None => None,
+    };
+    if times.is_none() {
+        set(true).await?;
+    }
+    shared.lock().await.a11y_since.get_or_insert_with(|| peer::ticks_now().unwrap_or_default());
     if !clicked && !way_back {
         // What it was like nobody can tell any more, so it is not the Dive's to take away. Told once, not at each login.
         write(&note, State { enabled: true, setting: None });
     }
     say(shared, (!way_back).then_some(Accessibility::NoWayBack)).await;
-    Ok(())
+    Ok(times)
+}
+
+/// The browsers that describe a page once accessibility is on, and only if it was when they opened. An app of Electron
+/// takes an option for that, and opening it again changes nothing.
+fn chromium(app_id: &str) -> Option<&'static str> {
+    const NAMES: [(&str, &str); 9] = [
+        ("google-chrome", "Chrome"), ("google.chrome", "Chrome"), ("chromium", "Chromium"), ("brave-browser", "Brave"), ("brave.browser", "Brave"),
+        ("vivaldi", "Vivaldi"), ("microsoft-edge", "Edge"), ("microsoft.edge", "Edge"), ("opera", "Opera"),
+    ];
+    let app = app_id.to_lowercase();
+    // an app that Chrome installed: `chrome-<number>-Default`
+    let own = (app == "chrome" || app.starts_with("chrome-")).then_some("Chrome");
+    own.or_else(|| NAMES.iter().find(|(id, _)| app == *id || app.starts_with(&format!("{id}-")) || app.ends_with(&format!(".{id}"))).map(|(_, name)| *name))
+}
+
+/// What the user is told of a browser that opened before accessibility was on. Once for each window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Blind {
+    /// Its tree may still come, or the title was changing.
+    Waits,
+    Sure(&'static str),
+    Told,
+}
+
+/// Browsers without a tree, by window.
+pub(crate) type Blinds = HashMap<String, Blind>;
+
+/// A page may only be arriving: what has no tree is asked once more after this.
+const TREE_WITHIN: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_millis(2500) };
+
+/// Whether the window in front is of a browser that opened before accessibility was on, and says nothing for that. A
+/// window with a tree costs no question, and nobody waits for the answer.
+pub(crate) async fn came_too_early(shared: &Arc<Mutex<SharedState>>, wm: &WmState, scene: &Scene) {
+    if !scene.is_blind() {
+        return;
+    }
+    let Some(browser) = chromium(&scene.app_id) else { return };
+    let Some(pid) = wm.windows.iter().find(|w| w.id == scene.window_id).map(|w| w.pid).filter(|pid| *pid != 0) else { return };
+    let client = {
+        let mut st = shared.lock().await;
+        if st.a11y_blind.contains_key(&scene.window_id) || !st.a11y_since.is_some_and(|since| peer::began(pid).is_some_and(|began| began < since)) {
+            return;
+        }
+        st.a11y_blind.insert(scene.window_id.clone(), Blind::Waits);
+        st.scene_client.clone()
+    };
+    let (shared, id) = (Arc::clone(shared), scene.window_id.clone());
+    tokio::spawn(async move {
+        tokio::time::sleep(TREE_WITHIN).await;
+        let blind = client.describes_itself(pid).await == Some(false);
+        let mut st = shared.lock().await;
+        if blind {
+            trace::emit("a11y.blind", json!({ "browser": browser }));
+            st.a11y_blind.insert(id, Blind::Sure(browser));
+        } else {
+            // The next look without a tree asks again.
+            st.a11y_blind.remove(&id);
+        }
+    });
+}
+
+/// The line about it for the end of a request, the first time.
+pub(crate) fn tell_blind(blind: &mut Blinds, front: Option<&str>) -> Option<String> {
+    let state = blind.get_mut(front?)?;
+    let Blind::Sure(browser) = *state else { return None };
+    *state = Blind::Told;
+    Some(format!("O {browser} abriu antes de mim, e não consigo ler a página. Feche todas as janelas dele e abra de novo."))
 }
 
 /// Whether it stands on the disk.
@@ -289,12 +392,28 @@ async fn take_back(shared: &Arc<Mutex<SharedState>>) -> Option<Accessibility> {
         }
     }
     forget(&note);
+    // Whoever opens from here on is not asked to describe itself.
+    shared.lock().await.a11y_since = None;
     None
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::State;
+    use super::{State, chromium};
+
+    #[test]
+    fn only_a_browser_that_opens_again_with_a_tree_is_one() {
+        for (app_id, name) in [
+            ("google-chrome", "Chrome"), ("Google-chrome", "Chrome"), ("com.google.Chrome", "Chrome"), ("chrome-abcdef-Default", "Chrome"),
+            ("chromium", "Chromium"), ("org.chromium.Chromium", "Chromium"), ("google-chrome-beta", "Chrome"), ("brave-browser", "Brave"),
+            ("com.brave.Browser", "Brave"), ("microsoft-edge", "Edge"), ("vivaldi-stable", "Vivaldi"),
+        ] {
+            assert_eq!(chromium(app_id), Some(name), "{app_id}");
+        }
+        for app_id in ["", "code", "vesktop", "discord", "obsidian", "electron", "chromium.code", "firefox", "org.gnome.Epiphany", "operator", "foot"] {
+            assert_eq!(chromium(app_id), None, "{app_id}");
+        }
+    }
 
     thread_local! {
         /// The accessibility of the session of a test. `None`: nobody answers.
@@ -305,6 +424,8 @@ pub(crate) mod tests {
         pub(crate) static STUCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// How often it was read, and whether that never ends.
         pub(crate) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// [`super::at_once`] asked.
+        pub(crate) static AT_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(crate) static HANGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 }

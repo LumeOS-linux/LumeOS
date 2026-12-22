@@ -114,6 +114,12 @@ pub(crate) struct SharedState {
     settings_file: PathBuf,
     /// One at a time turns the accessibility of the session on or off.
     pub(crate) a11y_gate: Arc<Mutex<()>>,
+    /// Accessibility that was asked for before there was any state.
+    pub(crate) a11y_asked: Option<crate::a11y::Asked>,
+    /// Since when it is on, in ticks of the machine.
+    pub(crate) a11y_since: Option<u64>,
+    /// See `a11y::came_too_early`.
+    pub(crate) a11y_blind: crate::a11y::Blinds,
     /// Where it stands that the user stopped the programs outside: see `shut_outside`.
     esc_mark: PathBuf,
     pub(crate) status: DiveStatus,
@@ -274,6 +280,9 @@ impl SharedState {
             config,
             settings_file: session::settings_file(),
             a11y_gate: Arc::default(),
+            a11y_asked: None,
+            a11y_since: None,
+            a11y_blind: HashMap::new(),
             esc_mark: session::esc_mark(),
             status,
             wm_state: WmState::default(),
@@ -887,17 +896,17 @@ fn comes_up_shut(mark: &Path) -> bool {
 
 /// Starts the resident `lume-dived` daemon.
 pub async fn run_daemon() -> io::Result<()> {
+    // Before accessibility, for a second daemon ends here and has nothing to ask for.
     let sock_path = session::daemon_socket();
     let listener = bind_socket(&sock_path)?;
-    log::info!("lume-dived listening on {}", sock_path.display());
-    trace::init();
-
     // Whoever connects meanwhile is answered in the loop below, once all of this is done.
-    let shared = start_from(&session::settings_file(), |state| {
+    let shared = start_from(&session::settings_file(), trace::init, |state| {
         state.status.outside_shut = state.outside_may_act && comes_up_shut(&state.esc_mark);
         crate::peer::know_the_hud();
     })
     .await;
+
+    log::info!("lume-dived listening on {}", sock_path.display());
 
     // Background task: expire timed overlay items every 250ms.
     spawn_overlay_sweeper(Arc::clone(&shared));
@@ -917,11 +926,15 @@ pub async fn run_daemon() -> io::Result<()> {
     }
 }
 
-/// From the settings to a Dive that hears lume-comp. `with` finishes the state before anything goes by it.
-async fn start_from(settings: &Path, with: impl FnOnce(&mut SharedState)) -> Arc<Mutex<SharedState>> {
+/// From the settings to a Dive that hears lume-comp. Accessibility goes first; then `init`, for what else the daemon
+/// needs, and `with`, which finishes the state before anything goes by it.
+async fn start_from(settings: &Path, init: impl FnOnce(), with: impl FnOnce(&mut SharedState)) -> Arc<Mutex<SharedState>> {
+    let asked = crate::a11y::at_once(settings);
+    init();
     let (config, off_notice) = come_up(settings);
     let mut state = SharedState::new(config, broadcast::channel::<DaemonEvent>(256).0);
     state.status.off_notice = off_notice;
+    state.a11y_asked = asked.filter(|_| state.config.enabled);
     with(&mut state);
     let socket = state.comp.socket_path().to_path_buf();
     let shared = Arc::new(Mutex::new(state));
@@ -980,7 +993,11 @@ async fn get_ready(shared: &Arc<Mutex<SharedState>>) {
     let flag = async {
         match crate::a11y::light_up(shared, clicked).await {
             // How long an app that opened with the session had to ask in vain.
-            Ok(()) => trace::emit("a11y.enabled", json!({ "ms": came_on.map(|at| at.elapsed().as_millis() as u64) })),
+            // From the start of the process as well: until it asked, and until the bus had answered.
+            Ok(times) => {
+                let (asked, answered) = times.unwrap_or_default();
+                trace::emit("a11y.enabled", json!({ "ms": came_on.map(|at| at.elapsed().as_millis() as u64), "asked_ms": asked, "answered_ms": answered }));
+            }
             Err(err) => {
                 log::warn!("cannot enable session accessibility: {err}");
                 trace::emit("a11y.enabled", json!({ "error": err }));
@@ -2862,7 +2879,11 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
             Instant::now(),
         ));
     }
-    let (ok, summary) = (ok && stopped.is_none(), doubt.as_deref().or(stopped).unwrap_or(summary));
+    let front = in_front(&st.wm_state).map(|w| w.id.clone());
+    // Whoever stopped it reads that alone.
+    let blind = if stopped.is_none() { crate::a11y::tell_blind(&mut st.a11y_blind, front.as_deref()) } else { None };
+    let blind = blind.map(|line| if summary.is_empty() { line } else { format!("{summary}\n{line}") });
+    let (ok, summary) = (ok && stopped.is_none(), doubt.as_deref().or(stopped).or(blind.as_deref()).unwrap_or(summary));
     st.halt_motion();
     st.ran_once.clear();
     st.unsure_text = false;
