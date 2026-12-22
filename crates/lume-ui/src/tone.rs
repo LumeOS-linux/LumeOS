@@ -116,6 +116,13 @@ pub fn turning() -> bool {
     tones().turning(Instant::now())
 }
 
+/// How much of the dark glass the surface of `namespace` is now (0 light, 1
+/// dark), if lume-comp told its tone: for those that draw their own colors
+/// from it, as the island's lenses (`<namespace>/lens`, F73).
+pub fn of(namespace: &str) -> Option<f32> {
+    tones().tone(namespace, Instant::now())
+}
+
 /// The look a surface of `namespace` draws with: of the popups' material,
 /// at its tone, if lume-comp tints it like the popups and the material is
 /// on; None otherwise (it draws with `base`).

@@ -1222,6 +1222,8 @@ impl Registry {
         for namespace in closed {
             if !open.contains(&namespace) {
                 tone::forget(namespace);
+                // Its lens's (the island's, F73), as lume-comp's goes with it.
+                tone::forget(&format!("{namespace}/lens"));
             }
         }
     }

@@ -18,7 +18,7 @@ use super::Ctx;
 use crate::color_picker::{PickerMsg, PickerState};
 use crate::look::{Look, parse_hex};
 use crate::widgets::{FONT_ROW, FONT_SUB, RADIUS_TOOLBAR, SLIDER_COMPACT_W, card, page, row, slider, switch_row};
-use lume_shell_core::{dock, hypr, popup_glass};
+use lume_shell_core::{dock, hypr, island_glass, popup_glass};
 use lume_shell_core::monitors::lume_wm;
 
 /// The accent swatches (the QML's list, in its order).
@@ -60,6 +60,9 @@ pub struct Page {
     /// The popups' material (F70), the same way, while dragged.
     popup_transparency: Option<f32>,
     popup_blur: Option<f32>,
+    /// The island's Liquid Glass (F73), the same way, while dragged.
+    island_transparency: Option<f32>,
+    island_blur: Option<f32>,
     cursor_sizes: Vec<String>,
     picker: Option<PickerState>,
 }
@@ -87,6 +90,10 @@ pub enum Msg {
     PopupTransparencyDone,
     PopupBlur(f32),
     PopupBlurDone,
+    IslandTransparency(f32),
+    IslandTransparencyDone,
+    IslandBlur(f32),
+    IslandBlurDone,
     UiFont(usize),
     MonoFont(usize),
     TextSize(f32),
@@ -392,6 +399,33 @@ impl Page {
         changed
     }
 
+    /// Writes the Island transparency slider let go (a transparency, in %) as the island card's
+    /// opacity, at least island_glass::TRANSPARENCY_MIN, if it changed. Whether it wrote.
+    fn write_island_transparency(&mut self, ctx: &mut Ctx) -> bool {
+        let Some(v) = self.island_transparency.take() else { return false };
+        let opacity = ((1.0 - f64::from(v) / 100.0).clamp(f64::from(island_glass::TRANSPARENCY_MIN), 1.0) * 100.0)
+            .round()
+            / 100.0;
+        let now = island_glass::IslandGlassConfig::from_store(&ctx.store).transparency;
+        let changed = ctx.store.get(island_glass::TRANSPARENCY_KEY).is_none() || (opacity - f64::from(now)).abs() > 0.001;
+        if changed {
+            ctx.set(island_glass::TRANSPARENCY_KEY, json!(opacity));
+        }
+        changed
+    }
+
+    /// Writes the Island blur slider let go (1 to island_glass::BLUR_STRENGTH_MAX), if it changed.
+    /// Whether it wrote.
+    fn write_island_blur(&mut self, ctx: &mut Ctx) -> bool {
+        let Some(v) = self.island_blur.take() else { return false };
+        let level = v.round().clamp(1.0, f32::from(island_glass::BLUR_STRENGTH_MAX)) as i64;
+        let changed = level != i64::from(island_glass::IslandGlassConfig::from_store(&ctx.store).blur_strength);
+        if changed {
+            ctx.set(island_glass::BLUR_KEY, json!(level));
+        }
+        changed
+    }
+
     /// lume-comp reads the popups' keys from settings.json at most four times a second, while
     /// drawing: told now (the same SetBlur the Dock's use), an open popup shows them at once.
     fn tell_comp(ctx: &Ctx) -> Task<Msg> {
@@ -409,6 +443,8 @@ impl Page {
             dock_blur: None,
             popup_transparency: None,
             popup_blur: None,
+            island_transparency: None,
+            island_blur: None,
             cursor_sizes: CURSOR_SIZES.iter().map(u32::to_string).collect(),
             picker: None,
         };
@@ -539,6 +575,26 @@ impl Page {
             }
             Msg::PopupBlurDone => {
                 if (!BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp()) && self.write_popup_blur(ctx) {
+                    return Self::tell_comp(ctx);
+                }
+            }
+            Msg::IslandTransparency(v) => {
+                if !BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp() {
+                    self.island_transparency = Some(v);
+                }
+            }
+            Msg::IslandTransparencyDone => {
+                if (!BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp()) && self.write_island_transparency(ctx) {
+                    return Self::tell_comp(ctx);
+                }
+            }
+            Msg::IslandBlur(v) => {
+                if !BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp() {
+                    self.island_blur = Some(v);
+                }
+            }
+            Msg::IslandBlurDone => {
+                if (!BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp()) && self.write_island_blur(ctx) {
                     return Self::tell_comp(ctx);
                 }
             }
@@ -805,6 +861,43 @@ impl Page {
                         1.0,
                         Msg::PopupBlur,
                         Some(Msg::PopupBlurDone),
+                        look,
+                    ),
+                    look,
+                ));
+            }
+            // The island's Liquid Glass (F73): a lens of lume-comp's, whose edge bends what is
+            // behind; the clearer its card, the more it bends.
+            let island_cfg = island_glass::IslandGlassConfig::from_store(store);
+            let island_transparency =
+                self.island_transparency.unwrap_or(((1.0 - island_cfg.transparency) * 100.0).round());
+            let island_max = ((1.0 - island_glass::TRANSPARENCY_MIN) * 100.0).round();
+            rows.push(slider_row(
+                "Island transparency",
+                Some("The island's Liquid Glass: clearer bends more at its edge"),
+                format!("{}%", island_transparency.round()),
+                slider(
+                    0.0..=island_max,
+                    island_transparency,
+                    1.0,
+                    Msg::IslandTransparency,
+                    Some(Msg::IslandTransparencyDone),
+                    look,
+                ),
+                look,
+            ));
+            if blur {
+                let island_blur = self.island_blur.unwrap_or(f32::from(island_cfg.blur_strength));
+                rows.push(slider_row(
+                    "Island blur",
+                    Some("How much the island frosts what is behind it"),
+                    format!("{}%", island_blur.round() * 10.0),
+                    slider(
+                        1.0..=f32::from(island_glass::BLUR_STRENGTH_MAX),
+                        island_blur,
+                        1.0,
+                        Msg::IslandBlur,
+                        Some(Msg::IslandBlurDone),
                         look,
                     ),
                     look,
@@ -1132,7 +1225,7 @@ mod tests {
     use super::{InterfaceGSettings, parse_interface_gsettings, px_to_pt, ron_quote, text_size_label};
 
     mod dock_exception {
-        use super::super::{Ctx, Page, dock, popup_glass};
+        use super::super::{Ctx, Page, dock, island_glass, popup_glass};
         use crate::look::Look;
         use cosmic::iced::Color;
         use lume_settings_core::store::Store;
@@ -1211,6 +1304,27 @@ mod tests {
             page.popup_transparency = Some(0.0);
             assert!(page.write_popup_transparency(&mut ctx));
             assert_eq!(ctx.store.f64("popup_transparency", 0.0), 1.0);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        /// The island's (F73): an opacity with its floor, written when the key was missing too.
+        #[test]
+        fn the_island_glass_is_written_as_an_opacity_and_steps() {
+            let (mut page, mut ctx, dir) = page_and_ctx("{}");
+            assert!(!page.write_island_transparency(&mut ctx), "nothing let go, nothing written");
+            page.island_transparency = Some(74.0);
+            assert!(page.write_island_transparency(&mut ctx), "no key yet: written");
+            assert_eq!(ctx.store.f64(island_glass::TRANSPARENCY_KEY, 0.0), 0.26);
+            page.island_transparency = Some(74.0);
+            assert!(!page.write_island_transparency(&mut ctx), "the same: not written again");
+            page.island_transparency = Some(100.0);
+            assert!(page.write_island_transparency(&mut ctx));
+            assert_eq!(ctx.store.f64(island_glass::TRANSPARENCY_KEY, 0.0), 0.2);
+            page.island_blur = Some(f32::from(island_glass::BLUR_STRENGTH_DEFAULT));
+            assert!(!page.write_island_blur(&mut ctx), "the default: nothing to write");
+            page.island_blur = Some(2.4);
+            assert!(page.write_island_blur(&mut ctx));
+            assert_eq!(ctx.store.i64(island_glass::BLUR_KEY, 0), 2);
             std::fs::remove_dir_all(dir).unwrap();
         }
 

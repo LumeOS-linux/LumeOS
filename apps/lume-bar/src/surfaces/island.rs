@@ -33,6 +33,7 @@ use super::{Cx, Placement, Screen, Shared, Surface, kit, run};
 use crate::topbar::{IslandPhysics, IslandSkin, IslandStyle};
 use crate::{Look, Message, glyphs};
 
+pub(crate) mod glass;
 mod grow;
 mod morph;
 pub(crate) mod trace;
@@ -555,6 +556,49 @@ impl Tokens {
     }
 }
 
+impl Tokens {
+    /// The island in Liquid Glass (F73): its own card is `glass`'s, over
+    /// lume-comp's lens; what is on it is lighter veils on the dark glass
+    /// (the obsidian island's colors) and white bubbles on the light one, as
+    /// the popups' (F70), in the colors of the tone lume-comp chose.
+    fn glass(look: &Look, g: glass::IslandGlass) -> Self {
+        let rgba = Color::from_rgba;
+        let mut t = if g.dark() {
+            let mut t = Self::new(look, IslandSkin::Obsidian);
+            t.obsidian = false;
+            t.card_bg = rgba(1.0, 1.0, 1.0, 0.10);
+            t.card_hover = rgba(1.0, 1.0, 1.0, 0.16);
+            t.ctl_bg = rgba(1.0, 1.0, 1.0, 0.12);
+            t.ctl_hover = rgba(1.0, 1.0, 1.0, 0.20);
+            t.well = rgba(1.0, 1.0, 1.0, 0.08);
+            t.edge = rgba(1.0, 1.0, 1.0, 0.12);
+            t.edge_soft = rgba(1.0, 1.0, 1.0, 0.08);
+            t.divider = rgba(1.0, 1.0, 1.0, 0.10);
+            t.track = rgba(1.0, 1.0, 1.0, 0.22);
+            t.shell_shadow = rgba(0.0, 0.0, 0.0, 0.30);
+            t
+        } else {
+            let mut t = Self::new(&Look { dark: false, ..*look }, IslandSkin::Frosted);
+            t.card_bg = rgba(1.0, 1.0, 1.0, 0.30);
+            t.card_hover = rgba(1.0, 1.0, 1.0, 0.42);
+            t.ctl_bg = rgba(1.0, 1.0, 1.0, 0.34);
+            t.ctl_hover = rgba(1.0, 1.0, 1.0, 0.48);
+            t.well = rgba(0.071, 0.082, 0.110, 0.06);
+            t.edge = rgba(0.059, 0.090, 0.165, 0.10);
+            t.track = rgba(0.071, 0.082, 0.110, 0.16);
+            t.sh_card = Shadow::default();
+            t.sh_btn = Shadow::default();
+            t
+        };
+        t.shell_bg = g.card(0.0);
+        t.shell_edge = g.rim();
+        t.fg = g.fg();
+        t.sec = g.fg_muted();
+        t.ter = g.fg_faint();
+        t
+    }
+}
+
 #[derive(Clone, Copy)]
 enum BtnKind {
     Normal,
@@ -716,12 +760,14 @@ struct Coat {
     /// There is something to show in the pill: it has the pill's shadow.
     live: bool,
     notch: bool,
+    /// Liquid Glass (F73): its card over a lens of lume-comp's.
+    glass: bool,
 }
 
 impl Coat {
     /// The fill, the border and the shadow at `shape`, the island's content
-    /// `open` opaque.
-    fn at(&self, shape: &Shape, open: f32) -> (Color, Border, Shadow) {
+    /// `open` opaque; `px` is a physical pixel, the glass's rim.
+    fn at(&self, shape: &Shape, open: f32, px: f32) -> (Color, Border, Shadow) {
         let p = shape.p;
         let mix = |a: Color, b: Color, k: f32| {
             let of = |a: f32, b: f32| a + (b - a) * k;
@@ -735,13 +781,15 @@ impl Coat {
         if self.ambient && self.obsidian {
             bg = Color::from_rgb(0.020 + 0.012 * open, 0.024, 0.035 + 0.002 * open);
         }
-        let mut width = 0.5;
+        let mut width = if self.glass { px } else { 0.5 };
         if !self.live {
             // The dormant handle's own colors (`topbar.rs`), opaque, so the one
-            // takes the other's place without a blink.
-            bg = mix(Color::from_rgb(0.020, 0.024, 0.035), Color { a: 1.0, ..bg }, p);
+            // takes the other's place without a blink; the glass's card keeps
+            // its own opacity once grown.
+            let grown = if self.glass { bg } else { Color { a: 1.0, ..bg } };
+            bg = mix(Color::from_rgb(0.020, 0.024, 0.035), grown, p);
             edge = mix(Color::from_rgb(0.22, 0.24, 0.29), edge, p);
-            width = 0.75 + (0.5 - 0.75) * p;
+            width = 0.75 + (width - 0.75) * p;
         }
         let (pill_alpha, pill_y, pill_blur) = match () {
             _ if !self.live => (0.0, 0.0, 0.0),
@@ -761,7 +809,8 @@ impl Coat {
                 bottom_right: shape.r,
                 bottom_left: shape.r,
             };
-            Border { radius, width: 0.0, color: Color::TRANSPARENT }
+            // The glass notch has its rim, the opaque one none.
+            Border { radius, width: if self.glass { width } else { 0.0 }, color: if self.glass { edge } else { Color::TRANSPARENT } }
         } else {
             Border { radius: shape.r.into(), width, color: edge }
         };
@@ -863,9 +912,14 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
                 }
             }
             if let Some(told) = told {
+                if told == Told::Collapsed {
+                    glass::collapsed();
+                }
                 shell.publish(Msg::Morph(told));
             }
-            if morph.is_moving() {
+            // Back in the bar's pill, the glass stays on until the bar has
+            // drawn the pill (F73): a frame after that, it goes.
+            if morph.is_moving() || (self.coat.glass && morph.is_closed() && !glass::handed_over()) {
                 shell.request_redraw();
             }
             true
@@ -937,7 +991,24 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
         let shape = morph.shape(open.height);
         let (pill_shown, island_shown) = morph.fades();
         let bounds = self.capsule(open, &shape);
-        let (bg, border, shadow) = self.coat.at(&shape, island_shown);
+        if self.coat.glass {
+            // This window is above the bar's: its lens would blur the bar's
+            // pill under it, and two cards would be twice as opaque. So the
+            // glass is the bar's pill's or this one's, never both, and the one
+            // that takes over is on screen first: this one is drawn from the
+            // frame that tells it is seen, the bar's pill goes after that
+            // (`Told::Seen`); back in the pill, this one stays until the bar
+            // has drawn its pill, and goes on the frame after (`handed_over`).
+            // At most a frame of both, never one of neither.
+            if !morph.is_seen() || (morph.is_closed() && glass::handed_over()) {
+                return;
+            }
+            // The lens under the capsule, where it is on this frame, in the
+            // window, which stays as large while it is open.
+            glass::set_lens(glass::island_area(*viewport, open.y, self.coat.notch), bounds, shape.r, self.coat.notch);
+        }
+        let px = lume_ui::frame::physical_px(style.scale_factor as f32);
+        let (bg, border, shadow) = self.coat.at(&shape, island_shown, px);
         let rest = renderer::Quad::default();
         renderer.fill_quad(
             // On its way its edges fall between pixels: snapped, each would
@@ -1254,6 +1325,18 @@ impl Island {
             Color::from_rgb(0.898, 0.224, 0.208)
         };
         let amber = Color::from_rgb(0.961, 0.620, 0.043);
+        // On the island's Liquid Glass (F73), in the colors of its tone.
+        let glass = glass::IslandGlass::now(shared.config.island_glass, glass::ISLAND_LENS, shared.look.dark);
+        let (dark, fg, fg_muted) = match glass {
+            Some(g) => (g.dark(), g.fg(), g.fg_muted()),
+            None => (dark, fg, fg_muted),
+        };
+        let obsidian = obsidian && glass.is_none();
+        let red = if glass.is_some() {
+            if dark { Color::from_rgb(1.0, 0.271, 0.227) } else { Color::from_rgb(0.898, 0.224, 0.208) }
+        } else {
+            red
+        };
 
         let rec_since = shared.sys.screenrec.or(shared.sys.voice);
         let inner: Element<'a, Msg> = if let Some(since) = rec_since {
@@ -1339,7 +1422,7 @@ impl Island {
         } else if self.opened_from_idle_hover && self.morph.get().is_open() {
             ui_text::emphasized("Open Hub", TextStyle::Subheadline)
                 .wrapping(Wrapping::None)
-                .class(cosmic::style::Text::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.94)))
+                .class(cosmic::style::Text::Color(if glass.is_some() { fg } else { Color::from_rgba(1.0, 1.0, 1.0, 0.94) }))
                 .into()
         } else {
             widget::Space::new().width(0).height(0).into()
@@ -2673,6 +2756,7 @@ impl Surface for Island {
         self.opened_from_idle_hover = !live && self.pill.h >= 16.0;
         self.covers = false;
         self.handover = self.handover.wrapping_add(1);
+        glass::opened();
         self.morph.set(Morph::open(
             self.pill,
             self.target_width(),
@@ -3058,7 +3142,11 @@ impl Surface for Island {
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
         trace::mark("view", format_args!(""));
-        let t = Tokens::new(&shared.look, shared.config.island_skin);
+        let glass = glass::IslandGlass::now(shared.config.island_glass, glass::ISLAND_LENS, shared.look.dark);
+        let t = match glass {
+            Some(g) => Tokens::glass(&shared.look, g),
+            None => Tokens::new(&shared.look, shared.config.island_skin),
+        };
         let tab = self.effective_tab(shared);
         let body = match tab {
             Tab::Live => self.live_tab(shared, t),
@@ -3086,6 +3174,7 @@ impl Surface for Island {
                 ambient: shared.config.island_ambient && tab == Tab::Live && shared.media.current().is_some(),
                 live: self.is_live(shared),
                 notch: shared.config.island_style == IslandStyle::Notch,
+                glass: glass.is_some(),
             },
             morph: &self.morph,
         });
@@ -3598,5 +3687,37 @@ mod tests {
         assert!(island.art_cache.len() <= ART_CACHE_CAP + 1);
         let latest = format!("https://example.com/art/{}.jpg", ART_CACHE_CAP + 2);
         assert!(island.art_cache.contains_key(&latest));
+    }
+
+    fn glass_coat(live: bool) -> Coat {
+        let g = glass::IslandGlass { opacity: 0.26, tone: 1.0 };
+        Coat {
+            bg: g.card(0.0),
+            edge: g.rim(),
+            shadow: Color::from_rgba(0.0, 0.0, 0.0, 0.3),
+            accent: Color::WHITE,
+            obsidian: false,
+            dark: true,
+            ambient: false,
+            live,
+            notch: true,
+            glass: true,
+        }
+    }
+
+    /// Opened from the dormant handle, the glass island grows out of its
+    /// opaque fill into its own card, which stays as clear as Settings says;
+    /// its rim is a physical pixel at any scale.
+    #[test]
+    fn the_glass_card_keeps_its_opacity_out_of_the_handle() {
+        let shape = |p: f32| Shape { w: 468.0, h: 236.0, r: 26.0, y: 0.0, dx: 0.0, p };
+        let (bg, border, _) = glass_coat(false).at(&shape(1.0), 1.0, 0.5);
+        assert!((bg.a - 0.26).abs() < 1e-6, "{bg:?}");
+        assert!((border.width - 0.5).abs() < 1e-6);
+        let (bg, ..) = glass_coat(false).at(&shape(0.0), 0.0, 0.5);
+        assert!((bg.a - 1.0).abs() < 1e-6, "the handle is opaque: {bg:?}");
+        let (bg, border, _) = glass_coat(true).at(&shape(0.5), 0.5, 1.0 / 1.5);
+        assert!((bg.a - 0.26).abs() < 1e-6);
+        assert!((border.width - 1.0 / 1.5).abs() < 1e-6);
     }
 }

@@ -171,6 +171,22 @@ impl PlatformSpecific {
         motions.set_material(rects)
     }
 
+    /// lume: the lens the window `id` drew (F73), sent with its frame where the
+    /// compositor can make it. A window that never had one is left alone.
+    #[cfg(wayland_platform)]
+    pub(crate) fn set_lens(
+        &mut self,
+        id: window::Id,
+        lens: Option<iced_runtime::platform_specific::wayland::lens::Lens>,
+    ) {
+        if !wayland::motion::is_lens_supported()
+            || (lens.is_none() && !self.wayland.motions.contains_key(&id))
+        {
+            return;
+        }
+        let _ = self.wayland.motions.entry(id).or_default().set_lens(lens);
+    }
+
     /// lume: the program closes a window, a popup or a layer surface.
     #[cfg(wayland_platform)]
     pub(crate) fn window_closed(&mut self, id: window::Id) {
