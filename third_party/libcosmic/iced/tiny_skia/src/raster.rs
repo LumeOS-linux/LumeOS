@@ -94,16 +94,31 @@ impl Pipeline {
             image = scratch.as_ref();
         }
 
-        let transform = transform.pre_scale(width_scale, height_scale);
-
         let quality = match filter_method {
             raster::FilterMethod::Linear => tiny_skia::FilterQuality::Bilinear,
             raster::FilterMethod::Nearest => tiny_skia::FilterQuality::Nearest,
         };
 
+        // lume: an image of pixels to be kept (`Nearest`) goes where it was
+        // put: a whole number of its own pixels, stretched, is a long way off.
+        let (transform, x, y) = match filter_method {
+            raster::FilterMethod::Nearest => (
+                transform
+                    .pre_translate(bounds.x, bounds.y)
+                    .pre_scale(width_scale, height_scale),
+                0,
+                0,
+            ),
+            raster::FilterMethod::Linear => (
+                transform.pre_scale(width_scale, height_scale),
+                (bounds.x / width_scale) as i32,
+                (bounds.y / height_scale) as i32,
+            ),
+        };
+
         pixels.draw_pixmap(
-            (bounds.x / width_scale) as i32,
-            (bounds.y / height_scale) as i32,
+            x,
+            y,
             image,
             &tiny_skia::PixmapPaint {
                 quality,
