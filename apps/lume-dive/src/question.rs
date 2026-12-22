@@ -13,6 +13,19 @@ use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow
 use cosmic::widget::{Id, mouse_area, text_input};
 use lume_dive_core::question::{Question, pt, typed_answer};
 
+/// Nobody but the user presses "Sim". With `a11y` of libcosmic the buttons of the HUD would be on the accessibility bus,
+/// where any program can press them, and another package of the same build can turn it on. The build ends here then:
+/// `iced_accessibility` is ambiguous, because libcosmic has one too.
+mod no_a11y {
+    mod none {
+        pub mod iced_accessibility {}
+    }
+    #[allow(unused_imports)]
+    use self::{iced_accessibility as _, none::*};
+    #[allow(unused_imports)]
+    use cosmic::*;
+}
+
 pub const ARMS_AFTER: Duration = Duration::from_millis(700);
 pub const WIDTH: f32 = 420.0;
 const PAD: f32 = 12.0;
