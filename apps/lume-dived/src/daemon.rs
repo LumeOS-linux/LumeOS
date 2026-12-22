@@ -2620,8 +2620,16 @@ async fn start_prompt_turn(
                     return finish_reflex_turn(shared, turn, false, FRONT_UNREAD.into()).await;
                 };
                 drop(st);
+                let enters = ops.iter().any(|op| matches!(op, DiveInputOp::KeyCombo { keys } if keys.iter().any(|key| ["enter", "return"].contains(&key.to_lowercase().as_str()))));
+                let what = if enters { "apertar Enter" } else { "apertar o atalho" };
+                let (act, sent) = begin_act(shared, Kind::Key, what.into()).await;
                 let exec_res =
                     in_task(epoch, execute_mcp_act_batch(shared, &window, ops, Some(badge), Some("global".into()))).await;
+                let fate = match &exec_res.error {
+                    None => Fate::Ran,
+                    Some(err) => proof::fate_of_failure(err, shared.lock().await.sent() != sent),
+                };
+                end_act(shared, act, fate, exec_res.error.as_deref()).await;
                 let ok = exec_res.ok;
                 let summary = if ok {
                     reply

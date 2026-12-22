@@ -581,3 +581,19 @@ async fn a_field_that_turns_a_text_into_a_tag_did_not_send_it() {
 fn line_of(plan: Value) -> String {
     format!("cat <<'END'\n{}\nEND\n", json!({ "type": "result", "result": plan.to_string() }))
 }
+
+#[tokio::test]
+async fn an_enter_by_shortcut_that_nobody_confirmed_is_told_too() {
+    let typing = Typing::into_an(SLOW, "reflex-lost");
+    SILENT_ENTER.lock().unwrap().push(typing.sock.clone());
+    let mut events = typing.shared.lock().await.events_tx.subscribe();
+    typing.shared.lock().await.wm_state = in_front_is("1");
+    start_prompt_turn(&typing.shared, "aperta enter".into(), None, None).await;
+    let (ok, said) = finished(&mut events).await;
+    FIELD.set(None);
+    WORDS.set(None);
+    describe_screen(None);
+    assert_eq!(typing.enters(), 1);
+    assert_eq!((ok, said.as_str()), (false, "Perdi o controle da tela antes de confirmar isto: apertar Enter. Confira na tela antes de pedir de novo."));
+    assert!(typing.shared.lock().await.unsettled.is_some(), "the next request knows");
+}
