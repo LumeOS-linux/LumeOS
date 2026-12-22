@@ -394,7 +394,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             result["places"] = [[w["app_id"], w["x"], w["y"], w["width"], w["height"]] for w in here.state()["windows"]]
             result["programs"] = here.programs()
             result["clis"], result["outside_box"] = here.outsiders()
-            result["reply"] = run.reply[:200]
+            result["reply"] = run.reply[:600]
             result["errors"] = [e.get("error") for e in events if e["ev"] in ("tool.result", "text.checked", "focus.checked", "aim.failed", "assistant.reply") and e.get("error")][:4]
             if result["stopped"]:  # the CLI then exits with 247: not a fault of the Dive or of the model
                 result["why"] = f"the bench killed the model ({result['stopped']}); {result['why']}"
