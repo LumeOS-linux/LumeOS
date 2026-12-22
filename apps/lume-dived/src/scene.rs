@@ -1062,7 +1062,9 @@ impl SceneClient {
                             Terminal::No => {}
                         }
                     }
-                    below.extend(pages.unwrap_or_default().into_iter().filter(|page| !places.contains(page)));
+                    // A frame that did not answer may hold one.
+                    let Some(pages) = pages else { known = Terminal::Untold; continue };
+                    below.extend(pages.into_iter().filter(|page| !places.contains(page)));
                 }
                 if below.is_empty() {
                     return Some(known);
@@ -1314,21 +1316,31 @@ async fn terminal_at(conn: &zbus::Connection, obj: &ObjRef) -> Terminal {
         return Terminal::Yes;
     }
     let mut at = obj.clone();
+    // Whether everything around it answered, up to the page or as far as one looks.
+    let mut told = true;
     for _ in 0..LEVELS {
-        let Some(up) = parent(conn, &at).await else { break };
+        let Some(up) = parent(conn, &at).await else {
+            told = false;
+            break;
+        };
         let (role, about) = tokio::join!(read_role(conn, &up), attributes(conn, &up));
         if role == Some(ROLE_TERMINAL) || about.as_ref().is_some_and(is_marked) {
             return Terminal::Yes;
         }
-        if role.is_none_or(|role| role == ROLE_FRAME || DOCUMENT_ROLES.contains(&role)) {
+        if role.is_some_and(|role| role == ROLE_FRAME || DOCUMENT_ROLES.contains(&role)) {
             break;
         }
+        told &= role.is_some() && about.is_some();
         at = up;
     }
     let Some(about) = about else { return Terminal::Untold };
     // A box for many lines where nobody can see one only catches keys.
     let many = about.get("tag").is_some_and(|tag| tag.eq_ignore_ascii_case("textarea"));
-    if many && area.is_none_or(|(_, _, w, _)| w < UNSEEN) { Terminal::Yes } else { Terminal::No }
+    match many && area.is_none_or(|(_, _, w, _)| w < UNSEEN) {
+        true => Terminal::Yes,
+        false if told => Terminal::No,
+        false => Terminal::Untold,
+    }
 }
 
 async fn attributes(conn: &zbus::Connection, obj: &ObjRef) -> Option<HashMap<String, String>> {

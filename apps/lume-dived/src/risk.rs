@@ -1001,7 +1001,10 @@ fn judged(press: Press, target: Option<&Target>, around: &Around) -> Verdict {
     let no = target.is_some_and(|t| SAYS_NO.contains(&plain(t.name).trim()));
     match weigh(press, target, around) {
         // What needs the user anyway is not even asked where it proves, pays or gives a password.
-        Verdict::Ask(kind) if !no && kind != Kind::Close => about_secret(target, around).map_or(Verdict::Ask(kind), |why| by("what needs the user, about a secret, a payment or the system", Verdict::Never(why))),
+        Verdict::Ask(kind) if !no && kind != Kind::Close => about_secret(target, around).map_or(Verdict::Ask(kind), |why| {
+            let looks = why == SHOWS && target.is_some_and(|t| only_looks(&plain(t.name)));
+            by(if looks { "a name that only looks, beside a secret" } else { "what needs the user, about a secret, a payment or the system" }, Verdict::Never(why))
+        }),
         found => found,
     }
 }
@@ -1608,6 +1611,7 @@ mod tests {
             }
             assert_ne!(judged("Voltar", "button", &[near], ""), Verdict::Free, "told {near}");
         }
+        assert_eq!(judge_and_say(Press::Click, Some(&named_as("Buscar", "button")), &Around { near: &["Esqueci minha senha"], twins: 1, ..Around::default() }).1, "a name that only looks, beside a secret");
         // a search beside it is lost with them
         assert!(matches!(judged("Buscar", "button", &["Esqueci minha senha", "Publicado há 2 horas"], "Loja"), Verdict::Never(_)));
         for near in [

@@ -3092,6 +3092,18 @@ mod tests {
         (path, seen)
     }
 
+    /// A program that is no browser, terminal, vault nor manager of files, so that no other rule holds
+    /// what is not about it.
+    const READER: &str = "org.gnome.Evince";
+
+    /// With an app in front that is no browser: these fakes have no accessibility, and without it a
+    /// browser gets no key.
+    fn acting_on_a_reader(socket: &Path) -> Arc<Mutex<SharedState>> {
+        let shared = acting(socket);
+        shared.try_lock().unwrap().wm_state = focused_on(READER);
+        shared
+    }
+
     fn acting(socket: &Path) -> Arc<Mutex<SharedState>> {
         let (events_tx, _) = broadcast::channel(16);
         let mut st = SharedState::new(DiveConfig::default(), events_tx);
@@ -3221,7 +3233,7 @@ mod tests {
     async fn a_step_in_flight_never_acts_after_a_stop() {
         // B5: a step that started before "Parei." / Esc twice gets no lease after it
         let (sock, seen) = fake_comp("stop", "ok");
-        let shared = acting(&sock);
+        let shared = acting_on_a_reader(&sock);
         let after_stop = as_task(&shared, async {
             assert_eq!(dispatch_ops(&shared, &key()).await, Ok("lume-comp"));
             shared.lock().await.cancel_turn_and_drop_lease(DivePhase::Idle, Some("Parei.".into()));
@@ -3233,7 +3245,7 @@ mod tests {
         assert!(shared.lock().await.lease.is_none(), "the lease did not come back to life");
 
         // a lease taken before the stop is not given back after it
-        let shared = acting(&sock);
+        let shared = acting_on_a_reader(&sock);
         as_task(&shared, async {
             let gate = Arc::clone(&shared.lock().await.lease_gate);
             let _turn = gate.lock().await;
@@ -3245,7 +3257,7 @@ mod tests {
         assert!(shared.lock().await.lease.is_none());
 
         // Guide mode refuses as well, and a new task after the stop acts again
-        let shared = acting(&sock);
+        let shared = acting_on_a_reader(&sock);
         shared.lock().await.status.mode = DiveMode::Guide;
         assert!(dispatch_ops(&shared, &key()).await.unwrap_err().contains("stopped by the user"));
         shared.lock().await.status.mode = DiveMode::Act;
@@ -3433,7 +3445,7 @@ mod tests {
     #[tokio::test]
     async fn a_password_manager_that_takes_the_focus_between_two_steps_is_left_alone() {
         let (sock, seen) = fake_comp("passwords", "ok");
-        let shared = acting(&sock);
+        let shared = acting_on_a_reader(&sock);
         let field = crate::scene::tests::element("Senha", 0.0, 0.0, false);
         let touch = |touch| Action::Element { element: &field, touch };
         // The whole batch runs in one task: its second step meets the new window.
@@ -3621,7 +3633,7 @@ mod tests {
     async fn a_turned_down_op_keeps_the_lease_and_only_the_user_stops() {
         // B4
         let (sock, seen) = fake_comp("keep", "ok");
-        let shared = acting(&sock);
+        let shared = acting_on_a_reader(&sock);
         dispatch_ops(&shared, &key()).await.unwrap();
         let id = shared.lock().await.lease.as_ref().unwrap().lease_id();
         // the fake turns down what is for a window called "grabbed"
@@ -3756,7 +3768,7 @@ mod tests {
     #[tokio::test]
     async fn a_lost_lease_ends_what_the_task_may_do() {
         let (sock, seen) = fake_comp("lost", "ok");
-        let shared = acting(&sock);
+        let shared = acting_on_a_reader(&sock);
         let after = as_task(&shared, async {
             assert!(dispatch_ops(&shared, &fails(FAILURES[3])).await.is_err());
             assert!(shared.lock().await.lease.is_none());
@@ -3773,7 +3785,7 @@ mod tests {
     #[tokio::test]
     async fn a_client_outside_a_turn_keeps_no_controls() {
         let (sock, seen) = fake_comp("outside", "ok");
-        let shared = acting(&sock);
+        let shared = acting_on_a_reader(&sock);
         let (client, server) = UnixStream::pair().unwrap();
         tokio::spawn(handle_client(server, Arc::clone(&shared)));
         let (read, mut write) = client.into_split();
@@ -4535,11 +4547,13 @@ mod tests {
 
     #[tokio::test]
     async fn the_focus_of_a_shortcut_is_read_as_it_is_sent() {
-        let (browser, terminal) = (focused_on("firefox"), focused_on("foot"));
-        assert_eq!(says("copy-browser", "copia", vec![Some(browser.clone())]).await, (false, 1, true));
+        let (reader, terminal) = (focused_on(READER), focused_on("foot"));
+        assert_eq!(says("copy-reader", "copia", vec![Some(reader.clone())]).await, (false, 1, true));
         assert_eq!(says("copy-terminal", "copia", vec![Some(terminal.clone())]).await, (true, 0, false), "not what it knew before");
         assert_eq!(says("copy-silent", "copia", vec![]).await, (true, 0, false), "an old state is no answer");
-        assert_eq!(says("copy-moved", "copia", vec![Some(browser), Some(terminal)]).await, (false, 0, false), "the focus moved on the way");
+        assert_eq!(says("copy-moved", "copia", vec![Some(reader.clone()), Some(terminal.clone())]).await, (false, 0, false), "the focus moved on the way");
+        let end = asks("copy-moved-why", "copia", vec![Some(reader), Some(terminal)]).await.1.unwrap();
+        assert!(end.contains(TERMINALS_OFF) || end.contains("window in front changed"), "{end}");
     }
 
     #[tokio::test]
@@ -4619,7 +4633,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_dive_does_not_speak_while_the_voice_is_not_ready() {
-        let (sock, _) = fake_comp_showing("said-nothing", "ok", vec![Some(focused_on("firefox"))]);
+        let (sock, _) = fake_comp_showing("said-nothing", "ok", vec![Some(focused_on(READER))]);
         let shared = acting(&sock);
         shared.lock().await.status.voice_reply = true;
         assert!(start_prompt_turn(&shared, "copia".into(), None, None).await.ok);
@@ -4683,9 +4697,32 @@ mod tests {
     async fn the_keys_of_a_shortcut_are_the_users() {
         // A door that judges what a model presses still lets these through: the user named them.
         for (said, keys) in [("fecha a aba", ["Control_L", "w"]), ("recarrega", ["Control_L", "r"]), ("nova aba", ["Control_L", "t"])] {
-            let (acts, end, _) = asks("by-user", said, vec![Some(two_windows("1"))]).await;
+            let (acts, end, _) = asks("by-user", said, vec![Some(focused_on(READER))]).await;
             assert_eq!(acts.len(), 1, "{said}: {end:?}");
             assert_eq!((&acts[0]["ops"][0]["keys"], &acts[0]["target_window_id"]), (&json!(keys), &json!("1")), "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_browser_that_says_nothing_of_itself_gets_no_key() {
+        // It could be a terminal in a page, where Ctrl+C stops what runs and Tab completes a command.
+        let keys = [&["Tab"][..], &["shift", "Tab"], &["Escape"], &["ctrl", "c"], &["ctrl", "f"], &["Page_Up"], &["Page_Down"], &["ctrl", "r"], &["ctrl", "Tab"]];
+        let (sock, seen) = fake_comp("silent-browser", "ok");
+        let shared = acting(&sock);
+        for keys in keys {
+            let ops = [DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() }];
+            assert_eq!(dispatch_ops(&shared, &ops).await, Err(crate::actions::FIELD_UNTOLD.into()), "{keys:?}");
+        }
+        assert_eq!(inputs(&seen), 0);
+        // nor when the user asks for it by name
+        for said in KEY_SHORTCUTS {
+            assert!(asks("silent-shortcut", said, vec![Some(focused_on("firefox"))]).await.0.is_empty(), "{said}");
+        }
+        // a program that is no browser may say nothing: a terminal is told by its process there
+        let shared = acting_on_a_reader(&sock);
+        for keys in keys.iter().take(7) {
+            let ops = [DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() }];
+            assert_eq!(dispatch_ops(&shared, &ops).await, Ok("lume-comp"), "{keys:?}");
         }
     }
 
@@ -4718,18 +4755,22 @@ mod tests {
 
     #[tokio::test]
     async fn the_screen_shows_an_act_only_when_there_was_one() {
-        let one = |id: &str| {
-            let mut wm = focused_on("firefox");
+        // "abre o firefox" needs one that is open
+        let one = |id: &str, said: &str| {
+            let mut wm = focused_on(if WINDOW_SHORTCUTS.contains(&said) { "firefox" } else { READER });
             wm.windows[0].id = id.into();
             wm.focused_window = Some(id.into());
             vec![Some(wm)]
         };
         for said in KEY_SHORTCUTS.into_iter().chain(WINDOW_SHORTCUTS) {
-            let (_, _, showed) = asks("shown-refused", said, one("bad")).await;
+            let (_, _, showed) = asks("shown-refused", said, one("bad", said)).await;
             assert!(!showed, "{said} was turned down");
         }
+        // by the compositor, and not by a rule before it
+        let (acts, end, _) = asks("shown-refused-why", "copia", one("bad", "copia")).await;
+        assert!(acts.len() == 1 && end.as_ref().is_some_and(|end| end.contains("lume-comp")), "{end:?}");
         for said in WINDOW_SHORTCUTS.into_iter().chain(["copia"]) {
-            let (_, _, showed) = asks("shown-done", said, one("1")).await;
+            let (_, _, showed) = asks("shown-done", said, one("1", said)).await;
             assert!(showed, "{said} was done");
         }
         // no window in front

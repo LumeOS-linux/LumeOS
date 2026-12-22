@@ -906,7 +906,7 @@ async fn type_into(
     if text.split('\n').any(has_keys) || !takes_many_lines(element) && text.contains('\n') {
         return Err(ONE_FIELD_PER_STEP.into());
     }
-    if element.page.is_some() && text.contains('\n') {
+    if text.contains('\n') && client.in_page(element).await {
         return Err(NO_LINE_BREAK.into());
     }
     let select_all = || DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "a".into()] };
@@ -1494,9 +1494,10 @@ fn use_of(keys: &[String], browser: bool, by_user: bool) -> Use {
 }
 
 /// Refuses keys that would go to a terminal: to `field`, or to one that is too small to be listed.
-/// `harmless` keys go to an app that says nothing of itself, as they do without a look.
+/// `harmless` keys go to an app that says nothing of itself, like a reader of documents, but not to a
+/// browser: any page can hold a terminal.
 async fn no_terminal(client: &SceneClient, scene: &Scene, field: Option<&Element>, harmless: bool) -> Result<(), String> {
-    if harmless && !scene.describes_itself() {
+    if harmless && !scene.describes_itself() && !is_browser(&scene.app_id) {
         return Ok(());
     }
     let listed = async {
@@ -1673,10 +1674,10 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
                     if element.role == "link" { client.link_of(&element).await } else { None }
                 });
                 let field = element.states >> STATE_EDITABLE & 1 == 1 || element.is_editable() && !in_page;
-                // A terminal is one wherever it is clicked. Only a field of a page has to say that it is none.
+                // A terminal is one wherever it is clicked, and what is in a page has to say that it is none.
                 match terminal {
                     Terminal::Yes => return Err(TERMINAL_IN_PAGE.into()),
-                    Terminal::Untold if field && in_page => return Err(FIELD_UNTOLD.into()),
+                    Terminal::Untold if in_page => return Err(FIELD_UNTOLD.into()),
                     _ => {}
                 }
                 let text = text.ok_or(FOCUS_UNKNOWN)?;
@@ -2393,6 +2394,10 @@ mod tests {
             paged: bool,
             /// The app lists what is in that page as if it were of the window, some frames down.
             crossed: bool,
+            /// What the box around every widget says of itself, when there is one.
+            wrap: Option<&'static [(&'static str, &'static str)]>,
+            /// The app does not answer which pages it has.
+            hides_pages: bool,
             /// How wide the widgets are.
             width: i32,
             app: &'static str,
@@ -2423,6 +2428,8 @@ mod tests {
                     floats: false,
                     paged: false,
                     crossed: false,
+                    wrap: None,
+                    hides_pages: false,
                     width: 200,
                     app: "org.example.form",
                     unlisted: None,
@@ -2637,11 +2644,12 @@ mod tests {
                 paths.into_iter().map(|p| (":1.7".to_string(), OwnedObjectPath::try_from(p).unwrap())).collect()
             };
             let at: Option<usize> = path.strip_prefix("/w/").and_then(|n| n.parse().ok());
-            let (tree, focus, one, count, points, floats, paged, crossed, unlisted) = {
+            let (tree, focus, one, count, points, floats, paged, crossed, unlisted, wrap, hides_pages) = {
                 let desk = desk.lock().unwrap();
-                (desk.tree, desk.focus, at.map(|i| desk.widgets[i].clone()), desk.widgets.len(), desk.points, desk.floats, desk.paged, desk.crossed, desk.unlisted)
+                (desk.tree, desk.focus, at.map(|i| desk.widgets[i].clone()), desk.widgets.len(), desk.points, desk.floats, desk.paged, desk.crossed, desk.unlisted, desk.wrap, desk.hides_pages)
             };
             const PAGE: u32 = 95;
+            const FILLER: u32 = 20;
             const MENU: u32 = 33;
             let h = &header;
             match (method.as_str(), path.as_str()) {
@@ -2664,7 +2672,7 @@ mod tests {
                     type Rule<'a> = (Vec<i32>, i32, std::collections::HashMap<String, String>, i32, Vec<i32>, i32, Vec<String>, i32, bool);
                     let (rule, ..): (Rule, u32, i32, bool) = call.body().deserialize().unwrap();
                     if rule.0[0] != 1 << 12 {
-                        return if rule.0[0] == 1 << 25 && rule.4[2] & 1 << 18 != 0 { reply(h, &refs(vec![])) } else { refuse(h) };
+                        return if !hides_pages && rule.0[0] == 1 << 25 && rule.4[2] & 1 << 18 != 0 { reply(h, &refs(vec![])) } else { refuse(h) };
                     }
                     reply(h, &refs(focus.filter(|i| Some(*i) == unlisted).map(|i| format!("/w/{i}")).into_iter().collect()))
                 }
@@ -2672,8 +2680,11 @@ mod tests {
                 ("Get", p) if header.interface().is_some() => {
                     let (_, what): (String, String) = call.body().deserialize().unwrap();
                     if what == "Parent" && at.is_some() {
-                        let frame = refs(vec![if floats { "/menu".into() } else if paged { "/page".into() } else { "/frame".into() }]).remove(0);
+                        let frame = refs(vec![if wrap.is_some() { "/wrap".into() } else if floats { "/menu".into() } else if paged { "/page".into() } else { "/frame".into() }]).remove(0);
                         return reply(h, &Variant::from(frame));
+                    }
+                    if what == "Parent" && p == "/wrap" {
+                        return reply(h, &Variant::from(refs(vec![if paged { "/page".into() } else { "/frame".into() }]).remove(0)));
                     }
                     if what == "Parent" && ["/menu", "/under", "/page"].contains(&p) {
                         return reply(h, &Variant::from(refs(vec!["/frame".into()]).remove(0)));
@@ -2687,6 +2698,11 @@ mod tests {
                 }
                 ("GetRole", "/menu") => reply(h, &MENU),
                 ("GetRole", "/page") => reply(h, &PAGE),
+                ("GetRole", "/wrap") => reply(h, &FILLER),
+                ("GetAttributes", "/wrap") if wrap != Some(SILENT) => {
+                    let about: std::collections::HashMap<&str, &str> = wrap.unwrap_or_default().iter().copied().collect();
+                    reply(h, &about)
+                }
                 ("GetRole", "/under") => reply(h, &PARAGRAPH),
                 ("GetExtents", "/menu") => reply(h, &((100, 100, 300, 400),)),
                 ("GetRole", _) => reply(h, &one.map_or(23, |w| w.role)),
@@ -3333,6 +3349,51 @@ mod tests {
                     desk.widgets[0].about = SILENT;
                 }
                 assert_eq!(dispatch_ops(&shared, &all[1..2]).await.err(), None);
+            });
+        }
+
+        #[test]
+        fn what_stands_around_has_to_answer_too() {
+            let widgets = vec![widget("Próximo", BUTTON, ""), widget("Mensagem", ENTRY, "")];
+            let desk = Desk { paged: true, wrap: Some(&[("class", "box")]), ..Desk::new(Some(1), widgets) };
+            on("what_stands_around_has_to_answer_too", desk, async |shared, desk| {
+                let click = DiveInputOp::PointerClick { x: Some(150.0), y: Some(115.0), button: DiveMouseButton::Left, count: 1 };
+                let text = DiveInputOp::TypeText { text: "a".into() };
+                let set = |wrap| desk.lock().unwrap().wrap = Some(wrap);
+                for (wrap, why) in [(SILENT, FIELD_UNTOLD), (&[("class", "terminal xterm")][..], TERMINAL_IN_PAGE)] {
+                    set(wrap);
+                    for op in [&text, &click] {
+                        assert_eq!(dispatch_ops(&shared, std::slice::from_ref(op)).await.err().as_deref(), Some(why), "{op:?}");
+                    }
+                }
+                // and a button that does not say what it is
+                set(&[]);
+                desk.lock().unwrap().widgets[0].about = SILENT;
+                assert_eq!(dispatch_ops(&shared, std::slice::from_ref(&click)).await.err().as_deref(), Some(FIELD_UNTOLD));
+                assert!(desk.lock().unwrap().sent.is_empty());
+                // an ordinary page, where everything answers, is as free as ever
+                desk.lock().unwrap().widgets[0].about = &[("tag", "button")];
+                for op in [&text, &click] {
+                    assert_eq!(dispatch_ops(&shared, std::slice::from_ref(op)).await.err(), None, "{op:?}");
+                }
+            });
+        }
+
+        #[test]
+        fn a_browser_that_hides_a_page_gets_no_key() {
+            // the last one is never listed, and never has the keyboard
+            let desk = Desk { app: "firefox", unlisted: Some(1), ..Desk::new(Some(0), vec![widget("Próximo", BUTTON, ""), widget("", ENTRY, "")]) };
+            on("a_browser_that_hides_a_page_gets_no_key", desk, async |shared, desk| {
+                let keys = [&["Tab"][..], &["Escape"], &["ctrl", "c"], &["Page_Down"]].map(|keys| [DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() }]);
+                desk.lock().unwrap().hides_pages = true;
+                for ops in &keys {
+                    assert_eq!(dispatch_ops(&shared, ops).await.err().as_deref(), Some(FIELD_UNTOLD), "{ops:?}");
+                }
+                desk.lock().unwrap().hides_pages = false;
+                for ops in &keys {
+                    desk.lock().unwrap().focus = Some(0);
+                    assert_eq!(dispatch_ops(&shared, ops).await.err(), None, "{ops:?}");
+                }
             });
         }
 
