@@ -483,7 +483,7 @@ class LumeConnectionManager(
             bitrateKbps = bitrateKbps
         )
         // Through the relay or straight from the desktop's port, it proves the token at most.
-        (context.applicationContext as LumeApp).sidecarAsk.offer(from, hostIps, open, ::answer)
+        (context.applicationContext as LumeApp).sidecarAsk.offer(from, hostIps, port, open, ::answer)
     }
 
     /** A clip from the computer: checked ([RemoteClip.parse]) before anything is decoded or set. */
