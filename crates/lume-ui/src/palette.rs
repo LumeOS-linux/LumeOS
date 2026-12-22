@@ -388,11 +388,13 @@ pub const POPUP_TRANSPARENCY_KEY: &str = "popup_transparency";
 /// settings.json: how strong the popups' blur is, 1 to 10 (lume-comp's own
 /// steps for them; it reads it, the bar never does).
 pub const POPUP_BLUR_KEY: &str = "popup_blur_strength";
-/// What the owner approved: a card 0.335 opaque, the Dock's.
-pub const POPUP_OPACITY_DEFAULT: f32 = 0.335;
+/// What the owner chose (22/12): a card 0.55 opaque, 45 % transparency. It
+/// was the Dock's 0.335 (21/12). lume-comp's `Tint::BASE`.
+pub const POPUP_OPACITY_DEFAULT: f32 = 0.55;
 /// Never quite clear, so that lume-comp's tint has a card to work with.
 pub const POPUP_OPACITY_MIN: f32 = 0.2;
-pub const POPUP_BLUR_DEFAULT: u8 = 3;
+/// The owner's 60 % (22/12); it was 3. lume-comp's popups' line of `OWN_STRENGTH`.
+pub const POPUP_BLUR_DEFAULT: u8 = 6;
 pub const POPUP_BLUR_MAX: u8 = 10;
 
 /// How opaque a popup's card is, from settings.json, as lume-comp reads it
@@ -1095,11 +1097,13 @@ mod popup_material {
     }
 
     /// What is drawn outside the card stays a shadow for lume-comp, at the
-    /// approved 0.335 (under 0.228) and at any opacity Settings allows.
+    /// default (under 0.8 · 0.85 · 0.55 = 0.374; 0.228 at the 0.335 of 21/12)
+    /// and at any opacity Settings allows.
     #[test]
     fn nothing_outside_the_card_is_taken_for_card() {
-        assert!(popup_shadow_ceiling(POPUP_OPACITY_DEFAULT) < 0.8 * 0.85 * 0.335);
-        assert!(popup_shadow_ceiling(POPUP_OPACITY_DEFAULT) < 0.228);
+        let taken = 0.8 * 0.85 * POPUP_OPACITY_DEFAULT;
+        assert!(popup_shadow_ceiling(POPUP_OPACITY_DEFAULT) < taken);
+        assert!(popup_shadow_ceiling(0.335) < 0.228);
         for op in [POPUP_OPACITY_MIN, POPUP_OPACITY_DEFAULT, 0.5, 1.0] {
             for tone in [0.0, 0.5, 1.0] {
                 let g = PopupGlass::new(op, tone);
@@ -1112,8 +1116,10 @@ mod popup_material {
             }
         }
         let g = PopupGlass::new(POPUP_OPACITY_DEFAULT, 0.0);
-        assert!(g.wire.a < 0.228 && g.contact.iter().all(|s| s.color.a < 0.228));
+        assert!(g.wire.a < taken && g.contact.iter().all(|s| s.color.a < taken));
         let g = PopupGlass::new(POPUP_OPACITY_DEFAULT, 1.0);
+        assert!(g.wire.a < taken && g.contact.iter().all(|s| s.color.a < taken));
+        let g = PopupGlass::new(0.335, 1.0);
         assert!(g.wire.a < 0.228 && g.contact.iter().all(|s| s.color.a < 0.228));
     }
 
