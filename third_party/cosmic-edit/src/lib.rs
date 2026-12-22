@@ -31,6 +31,7 @@ pub mod project;
 pub mod search;
 pub mod tab;
 pub mod text_box;
+pub mod write;
 
 pub static ICON_CACHE: OnceLock<Mutex<IconCache>> = OnceLock::new();
 pub static LINE_NUMBER_CACHE: OnceLock<Mutex<LineNumberCache>> = OnceLock::new();
@@ -60,6 +61,8 @@ pub fn init() {
         for (theme_name, theme_data) in &[
             ("COSMIC Dark", cosmic_syntax_theme::COSMIC_DARK_TM_THEME),
             ("COSMIC Light", cosmic_syntax_theme::COSMIC_LIGHT_TM_THEME),
+            ("Lume Dark", include_str!("../res/themes/lume-dark.tmTheme")),
+            ("Lume Light", include_str!("../res/themes/lume-light.tmTheme")),
         ] {
             let mut cursor = io::Cursor::new(theme_data);
             match syntect::highlighting::ThemeSet::load_from_reader(&mut cursor) {
@@ -90,4 +93,33 @@ pub fn init() {
             theme_set,
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use cosmic::iced::advanced::graphics::text::font_system;
+    use cosmic_text::{Cursor, Edit, Scroll};
+
+    use crate::text_box::shape_sized;
+
+    #[test]
+    fn a_cursor_set_before_the_first_draw_does_not_scroll_the_text_sideways() {
+        crate::init();
+        let tab = crate::tab::EditorTab::new(&crate::Config::default());
+        let mut editor = tab.editor.lock().unwrap();
+        let mut font_system = font_system().write().unwrap();
+        let end = editor.insert_at(Cursor::new(0, 0), "one\nand another line", None);
+        editor.set_cursor(end);
+
+        // Laid out, and only then drawn.
+        shape_sized(&mut editor.borrow_with(font_system.raw()));
+        editor.with_buffer_mut(|buffer| buffer.set_size(Some(800.0), Some(600.0)));
+        editor.shape_as_needed(font_system.raw(), true);
+        assert_eq!(editor.with_buffer(|buffer| buffer.scroll()), Scroll::default());
+
+        // Nor when the cursor goes back to the start, as a restored one may.
+        editor.set_cursor(Cursor::new(0, 1));
+        shape_sized(&mut editor.borrow_with(font_system.raw()));
+        assert_eq!(editor.with_buffer(|buffer| buffer.scroll()), Scroll::default());
+    }
 }

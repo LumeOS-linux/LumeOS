@@ -104,7 +104,7 @@ fn resolve(class: &str) -> Option<PathBuf> {
     if let Some(p) = lookup(class) {
         return Some(p);
     }
-    if let Some(icon) = entries().get(&lower) {
+    if let Some(Entry { icon, .. }) = entries().get(&lower) {
         if icon.starts_with('/') {
             return Some(PathBuf::from(icon));
         }
@@ -136,10 +136,45 @@ fn pwa(lower: &str) -> Option<PathBuf> {
         .find(|p| p.exists())
 }
 
+/// The name an app gives itself in its desktop entry, by class or app id.
+pub fn app_name(class: &str) -> Option<&'static str> {
+    entries().get(&class.to_lowercase()).map(|e| e.name.as_str()).filter(|n| !n.is_empty())
+}
+
+/// Whether one of `programs` (names of executables, one maybe cut at 15
+/// characters by the kernel) is what the app `class` runs: by its desktop
+/// entry, or by the last part of its id.
+pub fn is_program_of(class: &str, programs: &[&str]) -> bool {
+    let class = class.to_lowercase();
+    let last = class.rsplit('.').next().unwrap_or(&class);
+    let entry = entries().get(&class);
+    let runs = [Some(class.as_str()), Some(last), entry.and_then(|e| e.exec.as_deref()), entry.and_then(|e| e.wm.as_deref())];
+    let same = |name: &str, program: &str| {
+        !program.is_empty() && (name == program || (program.len() == 15 && name.starts_with(program)))
+    };
+    programs.iter().map(|p| p.to_lowercase()).any(|p| runs.iter().flatten().any(|name| same(name, &p)))
+}
+
+/// The program of an `Exec=` line, lowercase: past `env`, its variables and
+/// the path.
+fn program(exec: &str) -> Option<String> {
+    let mut words = exec.split_ascii_whitespace().map(|w| w.trim_matches('"'));
+    let word = words.find(|w| !w.contains('=') && w.rsplit('/').next() != Some("env"))?;
+    Some(word.rsplit('/').next()?.to_lowercase()).filter(|w| !w.is_empty())
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    icon: String,
+    name: String,
+    exec: Option<String>,
+    wm: Option<String>,
+}
+
 /// Desktop entries: StartupWMClass, the file id and its last dotted part
-/// (all lowercase) to the entry's Icon.
-fn entries() -> &'static HashMap<String, String> {
-    static ENTRIES: OnceLock<HashMap<String, String>> = OnceLock::new();
+/// (all lowercase) to the entry's Icon and Name.
+fn entries() -> &'static HashMap<String, Entry> {
+    static ENTRIES: OnceLock<HashMap<String, Entry>> = OnceLock::new();
     ENTRIES.get_or_init(|| {
         let mut out = HashMap::new();
         let mut dirs = vec![format!("{}/.local/share/applications", home())];
@@ -156,7 +191,7 @@ fn entries() -> &'static HashMap<String, String> {
                     continue;
                 }
                 let Ok(text) = std::fs::read_to_string(&path) else { continue };
-                let (mut icon, mut wm) = (None, None);
+                let (mut icon, mut wm, mut name, mut exec) = (None, None, String::new(), None);
                 let mut in_main = false;
                 for line in text.lines() {
                     let line = line.trim();
@@ -171,15 +206,20 @@ fn entries() -> &'static HashMap<String, String> {
                         icon = Some(v.trim().to_string());
                     } else if let Some(v) = line.strip_prefix("StartupWMClass=") {
                         wm = Some(v.trim().to_lowercase());
+                    } else if let Some(v) = line.strip_prefix("Name=") {
+                        name = v.trim().to_string();
+                    } else if let Some(v) = line.strip_prefix("Exec=") {
+                        exec = program(v);
                     }
                 }
                 let Some(icon) = icon.filter(|i| !i.is_empty()) else { continue };
+                let entry = Entry { icon, name, exec, wm: wm.clone() };
                 let stem = path.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
                 let last = stem.rsplit('.').next().unwrap_or(&stem).to_string();
-                out.insert(last, icon.clone());
-                out.insert(stem, icon.clone());
+                out.insert(last, entry.clone());
+                out.insert(stem, entry.clone());
                 if let Some(wm) = wm {
-                    out.insert(wm, icon);
+                    out.insert(wm, entry);
                 }
             }
         }

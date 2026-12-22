@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use lume_protocol::{Message, PeerInfo};
+use lume_protocol::{Message, PeerInfo, parse_error};
 use serde::Deserialize;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{RwLock, mpsc, oneshot};
@@ -245,7 +245,7 @@ async fn handle_connection(
                 Ok(Message::Pong { .. }) => {}
                 Ok(Message::Hello { .. }) => {}
                 Ok(msg) => state.route(&device_id, msg).await,
-                Err(e) => warn!(%device_id, error = %e, "invalid message json"),
+                Err(e) => warn!(%device_id, error = %parse_error(&e), "invalid message json"),
             },
             Ok(WsMessage::Ping(payload)) => {
                 let _ = tx.send(WsMessage::Pong(payload));

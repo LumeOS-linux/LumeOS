@@ -1449,7 +1449,23 @@ impl SctkEvent {
                 if let Some(id) =
                     surface_gone(surface_ids, &surface.id(), control_sender)
                 {
-                    _ = window_manager.remove(id.inner());
+                    // lume: let go of by the clipboard too, as a layer surface
+                    // is. Held there it was never destroyed, and the
+                    // compositor left the keyboard on a lock surface whose
+                    // output was gone.
+                    if let Some(w) = window_manager.remove(id.inner()) {
+                        clipboard.register_dnd_destination(
+                            DndSurface(Arc::new(Box::new(w.raw.clone()))),
+                            Vec::new(),
+                        );
+                        if clipboard
+                            .window_id()
+                            .is_some_and(|id| w.raw.id() == id)
+                        {
+                            // Kept, not dropped: see `Clipboard::rehome`.
+                            _ = clipboard.rehome(None);
+                        }
+                    }
                 }
             }
             SctkEvent::SessionUnlocked => events.push((

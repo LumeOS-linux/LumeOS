@@ -9,31 +9,79 @@ use cosmic_text::{
 use regex::Regex;
 use std::{
     fs,
-    io::{self, Write},
+    io,
     path::{self, PathBuf},
-    process::{Command, Stdio},
     sync::{Arc, Mutex},
 };
 
-use crate::{Config, SYNTAX_SYSTEM, fl, git::GitDiff};
+use crate::{Config, SYNTAX_SYSTEM, fl, git::GitDiff, write};
 
 /// Strips one trailing line ending for display (the final newline is implicit).
 pub fn shown_text(text: &str) -> &str {
     text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text)
 }
 
-pub fn editor_text(editor: &ViEditor<'static, 'static>) -> String {
+/// The one it strips.
+fn last_ending(text: &str) -> Option<LineEnding> {
+    match &text[shown_text(text).len()..] {
+        "\n" => Some(LineEnding::Lf),
+        "\r\n" => Some(LineEnding::CrLf),
+        _ => None,
+    }
+}
+
+/// The text with its final newline: `last`, or as new lines end.
+pub fn editor_text(editor: &ViEditor<'static, 'static>, last: Option<LineEnding>) -> String {
     editor.with_buffer(|buffer| {
         let mut text = String::new();
         for line in buffer.lines.iter() {
             text.push_str(line.text());
             text.push_str(line.ending().as_str());
         }
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
+        let last = last.unwrap_or(editor.new_line()).as_str();
+        if !text.is_empty() && !text.ends_with('\n') && !text.ends_with(last) {
+            text.push_str(last);
         }
         text
     })
+}
+
+/// How the lines of `text` end, for the ones written into it: as the first.
+fn new_line(text: &str) -> LineEnding {
+    match LineIter::new(text).next() {
+        Some((_, LineEnding::None)) | None => LineEnding::Lf,
+        Some((_, ending)) => ending,
+    }
+}
+
+/// A text on its way to a file.
+pub struct Save {
+    pub path: PathBuf,
+    text: String,
+    index: Option<usize>,
+}
+
+impl std::fmt::Debug for Save {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Save").field("path", &self.path).finish_non_exhaustive()
+    }
+}
+
+impl Save {
+    /// Whether both are the same text for the same file.
+    pub fn is(&self, other: &Self) -> bool {
+        (&self.path, self.index) == (&other.path, other.index)
+    }
+
+    /// Takes as long as the disk, or who types a password, does.
+    pub fn write(&self) -> io::Result<(PathBuf, fs::Metadata)> {
+        let done = write::write(&self.path, self.text.as_bytes());
+        match &done {
+            Ok(_) => log::info!("saved {:?}", self.path),
+            Err(err) => log::error!("failed to save {:?}: {}", self.path, err),
+        }
+        done
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -58,6 +106,8 @@ pub struct GitDiffTab {
 
 pub struct EditorTab {
     pub path_opt: Option<PathBuf>,
+    /// How the file's last line ended: it is not in the buffer.
+    pub last_ending: Option<LineEnding>,
     attrs: Attrs<'static>,
     pub editor: Mutex<ViEditor<'static, 'static>>,
     pub context_menu_open: bool,
@@ -85,6 +135,7 @@ impl EditorTab {
 
         let mut tab = Self {
             path_opt: None,
+            last_ending: None,
             attrs,
             editor: Mutex::new(ViEditor::new(editor)),
             context_menu_open: false,
@@ -115,7 +166,9 @@ impl EditorTab {
         editor.update_theme(config.syntax_theme());
     }
 
-    pub fn open(&mut self, path: PathBuf) {
+    /// A file that is not there is a new one; any other error is returned, and
+    /// the tab is left empty and with no path.
+    pub fn open(&mut self, path: PathBuf) -> io::Result<()> {
         let mut editor = self.editor.lock().unwrap();
         let mut font_system = font_system().write().unwrap();
         let mut editor = editor.borrow_with(font_system.raw());
@@ -133,6 +186,8 @@ impl EditorTab {
             Ok(()) => {
                 // Keep the final newline implicit (matching `shown_text` / `editor_text`).
                 if let Ok(raw) = fs::read_to_string(&absolute) {
+                    editor.set_new_line(new_line(&raw));
+                    self.last_ending = last_ending(&raw);
                     let shown = shown_text(&raw);
                     if shown.len() != raw.len() {
                         editor.with_buffer_mut(|buffer| {
@@ -152,140 +207,117 @@ impl EditorTab {
                 } else {
                     log::error!("failed to open {:?}: {}", absolute, err);
                     self.path_opt = None;
+                    return Err(err);
                 }
             }
         }
+        Ok(())
     }
 
-    pub fn reload(&mut self) {
+    /// On an error the text stays as it was.
+    pub fn reload(&mut self) -> io::Result<()> {
+        let Some(path) = &self.path_opt else {
+            log::warn!("tried to reload with no path");
+            return Ok(());
+        };
+        let text = fs::read_to_string(path)
+            .inspect_err(|err| log::error!("failed to reload {:?}: {}", path, err))?;
+        self.show(&text);
+        Ok(())
+    }
+
+    /// Puts `file_content`, what the file has now, in the place of the text:
+    /// saved, and a single step to undo.
+    pub fn show(&mut self, file_content: &str) {
         let mut editor = self.editor.lock().unwrap();
         let mut font_system = font_system().write().unwrap();
         let mut editor = editor.borrow_with(font_system.raw());
-        if let Some(path) = &self.path_opt {
-            // Save scroll
-            let scroll = editor.with_buffer(|buffer| buffer.scroll());
-            //TODO: save/restore more?
+        // Save scroll
+        let scroll = editor.with_buffer(|buffer| buffer.scroll());
+        //TODO: save/restore more?
 
-            match std::fs::read_to_string(path) {
-                Ok(file_content) => {
-                    log::info!("reloaded {:?}", path);
+        editor.set_new_line(new_line(file_content));
+        self.last_ending = last_ending(file_content);
+        let shown = shown_text(file_content);
+        let Some((del_start, del_end, insert_text)) =
+            editor.with_buffer(|buffer| diff_reload(buffer, shown))
+        else {
+            log::info!("text not changed");
+            editor.save_point();
+            return;
+        };
 
-                    let shown = shown_text(&file_content);
-                    let Some((del_start, del_end, insert_text)) =
-                        editor.with_buffer(|buffer| diff_reload(buffer, shown))
-                    else {
-                        log::info!("text not changed");
-                        editor.save_point();
-                        return;
-                    };
+        // Store only the changed middle as a single change for undo
+        editor.start_change();
 
-                    // Store only the changed middle as a single change for undo
-                    editor.start_change();
-
-                    if del_start != del_end {
-                        editor.delete_range(del_start, del_end);
-                    }
-                    if !insert_text.is_empty() {
-                        editor.insert_at(del_start, &insert_text, None);
-                    }
-
-                    // Adjust cursor to closest position
-                    let mut cursor = editor.cursor();
-                    editor.with_buffer(|buffer| {
-                        cursor.line = cursor.line.min(buffer.lines.len().saturating_sub(1));
-                        cursor.index = if let Some(line) = buffer.lines.get(cursor.line) {
-                            let mut closest = line.text().len();
-                            for (i, _) in line.text().char_indices().rev() {
-                                if i >= cursor.index {
-                                    closest = i;
-                                } else {
-                                    // i < cursor.index
-                                    if cursor.index - i < closest - cursor.index {
-                                        closest = i;
-                                    }
-                                    break;
-                                }
-                            }
-                            closest
-                        } else {
-                            0
-                        }
-                    });
-                    editor.set_cursor(cursor);
-
-                    editor.finish_change();
-                    editor.save_point();
-                }
-                Err(err) => {
-                    log::error!("failed to reload {:?}: {}", path, err);
-                }
-            }
-
-            // Restore scroll
-            editor.with_buffer_mut(|buffer| buffer.set_scroll(scroll));
-        } else {
-            log::warn!("tried to reload with no path");
+        if del_start != del_end {
+            editor.delete_range(del_start, del_end);
         }
+        if !insert_text.is_empty() {
+            editor.insert_at(del_start, &insert_text, None);
+        }
+
+        // Adjust cursor to closest position
+        let mut cursor = editor.cursor();
+        editor.with_buffer(|buffer| {
+            cursor.line = cursor.line.min(buffer.lines.len().saturating_sub(1));
+            cursor.index = if let Some(line) = buffer.lines.get(cursor.line) {
+                let mut closest = line.text().len();
+                for (i, _) in line.text().char_indices().rev() {
+                    if i >= cursor.index {
+                        closest = i;
+                    } else {
+                        // i < cursor.index
+                        if cursor.index - i < closest - cursor.index {
+                            closest = i;
+                        }
+                        break;
+                    }
+                }
+                closest
+            } else {
+                0
+            }
+        });
+        editor.set_cursor(cursor);
+
+        editor.finish_change();
+        editor.save_point();
+
+        // Restore scroll
+        editor.with_buffer_mut(|buffer| buffer.set_scroll(scroll));
     }
 
-    pub fn save(&mut self) {
-        if let Some(path) = &self.path_opt {
-            let mut editor = self.editor.lock().unwrap();
-            let text = editor_text(&editor);
-            match fs::write(path, &text) {
-                Ok(()) => {
-                    editor.save_point();
-                    log::info!("saved {:?}", path);
-                }
-                Err(err) => {
-                    if err.kind() == std::io::ErrorKind::PermissionDenied {
-                        log::warn!("Permission denied. Attempting to save with pkexec.");
-
-                        if let Ok(mut output) = Command::new("pkexec")
-                            .arg("tee")
-                            .arg(path)
-                            .stdin(Stdio::piped())
-                            .stdout(Stdio::null()) // Redirect stdout to /dev/null
-                            .stderr(Stdio::inherit()) // Retain stderr for error visibility
-                            .spawn()
-                        {
-                            if let Some(mut stdin) = output.stdin.take() {
-                                if let Err(e) = stdin.write_all(text.as_bytes()) {
-                                    log::error!("Failed to write to stdin: {}", e);
-                                }
-                            } else {
-                                log::error!("Failed to access stdin of pkexec process.");
-                            }
-
-                            // Ensure the child process is reaped
-                            match output.wait() {
-                                Ok(status) => {
-                                    if status.success() {
-                                        // Mark the editor's state as saved if the process succeeds
-                                        editor.save_point();
-                                        log::info!("File saved successfully with pkexec.");
-                                    } else {
-                                        log::error!(
-                                            "pkexec process exited with a non-zero status: {:?}",
-                                            status
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    log::error!("Failed to wait on pkexec process: {}", e);
-                                }
-                            }
-                        } else {
-                            log::error!(
-                                "Failed to spawn pkexec process. Check permissions or path."
-                            );
-                        }
-                    }
-                }
-            }
-        } else {
+    /// On an error what the file had is there still, and the text is not, whether
+    /// it was changed or not.
+    pub fn save(&mut self) -> io::Result<()> {
+        let Some(path) = self.path_opt.clone() else {
             log::warn!("tab has no path yet");
-        }
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let save = self.to_save(path);
+        save.write()?;
+        self.saved(&save);
+        Ok(())
+    }
+
+    /// The text as it is now, to be written to `path` on another thread.
+    pub fn to_save(&self, path: PathBuf) -> Save {
+        let editor = self.editor.lock().unwrap();
+        Save { path, text: editor_text(&editor, self.last_ending), index: editor.change_index() }
+    }
+
+    /// `save` was written: the text is unchanged since, or only what was done
+    /// after it was taken.
+    pub fn saved(&mut self, save: &Save) {
+        self.editor.lock().unwrap().set_save_point(save.index);
+    }
+
+    /// Takes how the lines of `text` end for the ones to be written, and for
+    /// the last one.
+    pub fn set_endings(&mut self, text: &str) {
+        self.editor.lock().unwrap().set_new_line(new_line(text));
+        self.last_ending = last_ending(text);
     }
 
     pub fn changed(&self) -> bool {

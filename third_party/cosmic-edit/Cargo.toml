@@ -51,6 +51,7 @@ features = ["about", "multi-window", "tokio", "winit", "surface-message"]
 
 [target.'cfg(unix)'.dependencies]
 fork = "0.2"
+rustix = { version = "1", features = ["fs", "process"] }
 
 [build-dependencies]
 xdgen = "0.1"

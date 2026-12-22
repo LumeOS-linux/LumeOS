@@ -880,7 +880,7 @@ impl Page {
 
         if !Self::overrides(ctx).is_empty() || !self.staged.is_empty() {
             let reset_sub = if is_lume {
-                "Discards this page's tweaks and restores LumeOS defaults, but for the sidebars' opacity"
+                "Discards this page's tweaks and restores LumeOS defaults, but for the sidebars' and the toolbar's opacity"
             } else {
                 "Discards this page's tweaks and returns to defaults"
             };
@@ -897,7 +897,7 @@ impl Page {
         items
     }
 
-    /// lume-comp: the windows are opaque but for the sidebars of these apps,
+    /// lume-comp: the windows are opaque but for the sidebar or toolbar of these apps,
     /// by their exceptions (`lume_ui::sidebar`).
     fn sidebars_card<'a>(ctx: &'a Ctx) -> Element<'a, Msg> {
         let look: &Look = &ctx.look;

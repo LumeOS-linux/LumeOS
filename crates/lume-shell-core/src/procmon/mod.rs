@@ -135,17 +135,20 @@ fn normalize_address(address: &str) -> Option<String> {
     Some(format!("0x{hex}"))
 }
 
-/// Asks the compositor to close a window politely over its IPC socket.
-pub async fn close_window(address: &str) {
+/// Asks the compositor to close a window politely over its IPC socket. Whether
+/// it was asked.
+pub async fn close_window(address: &str) -> bool {
     if crate::hypr::is_lume_comp() {
         let id = address.trim();
-        if !id.is_empty() && id != "0x0" {
-            let _ = lume_wm::lume_comp::send_action(lume_wm::WmAction::CloseWindow { id: id.to_string() }).await;
+        if id.is_empty() || id == "0x0" {
+            return false;
         }
-        return;
+        let asked = lume_wm::lume_comp::send_action(lume_wm::WmAction::CloseWindow { id: id.to_string() }).await;
+        return asked.inspect_err(|err| log::warn!("procmon: window {id} not closed: {err}")).is_ok();
     }
-    let Some(addr) = normalize_address(address) else { return };
+    let Some(addr) = normalize_address(address) else { return false };
     crate::hypr::dispatch(&format!("hl.dsp.window.close({{ window = \"address:{addr}\" }})")).await;
+    true
 }
 
 #[derive(Deserialize)]
@@ -490,7 +493,7 @@ async fn run_sampler(
                             if opts.dry_run {
                                 log::info!("[dry-run] procmon: would close window {} {}", w.address, w.title);
                             } else {
-                                tokio::spawn(async move { close_window(&w.address).await });
+                                tokio::spawn(async move { close_window(&w.address).await; });
                             }
                         }
                         let out = tracker.mark_close(key, name, now_ms());

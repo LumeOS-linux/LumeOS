@@ -639,12 +639,15 @@ mod tests {
     #[ignore = "starts units in the user's systemd and a command through lume-comp: only in a VM, with LUME_TEST_SESSION=1"]
     fn launched_outlives_its_unit() {
         assert!(has_user_manager(), "it takes a user systemd and LUME_TEST_SESSION=1");
+        // That of systemd, as the session may be on a bus of its own that has none.
+        let bus = format!("unix:path={}", runtime_dir().join("bus").display());
         let exe = std::env::current_exe().unwrap();
         for plain in [false, true] {
             let mark = runtime_dir().join(format!("lume-launch-unit-{}-{plain}", std::process::id()));
             let _ = std::fs::remove_file(&mark);
             let unit = format!("lume-launch-test-{}-{plain}", std::process::id());
             let status = std::process::Command::new("systemd-run")
+                .env("DBUS_SESSION_BUS_ADDRESS", &bus)
                 .args(["--user", "--wait", "--collect", "--quiet", "-p", "KillMode=control-group", "--unit", &unit])
                 .arg(format!("--setenv=LUME_LAUNCH_MARK={}", mark.display()))
                 .arg(format!("--setenv={SESSION_FOR_TESTS}=1"))
@@ -653,7 +656,7 @@ mod tests {
                 .args(["--exact", "detached::tests::launch_from_a_unit", "--ignored", "--test-threads=1"])
                 .status()
                 .unwrap();
-            assert!(status.success());
+            assert!(status.success(), "no unit of the user's systemd ran the test, asked for on {bus}: {status}");
             // The unit is gone, its cgroup ended; the launched sleep writes at 2 s.
             std::thread::sleep(Duration::from_secs(4));
             assert_eq!(mark.exists(), !plain, "plain={plain}");

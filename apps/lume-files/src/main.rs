@@ -28,6 +28,8 @@ mod groups;
 mod gsettings;
 mod gtk_icons;
 mod icons;
+#[cfg(test)]
+mod identity_tests;
 mod layout;
 mod marquee;
 mod motion;
@@ -63,6 +65,7 @@ use std::time::{Duration, Instant};
 use cosmic::app::{Core, Settings, Task};
 use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers, key::Named};
 use cosmic::iced::runtime::clipboard;
+use cosmic::iced::mouse::PinchPhase;
 use cosmic::iced::{self, Alignment, Color, Event, Length, Limits, Point, Size, Subscription, event, window};
 use cosmic::widget;
 use cosmic::{Application, ApplicationExt, Element, executor};
@@ -540,6 +543,39 @@ fn wheel_step(acc: &mut f32, delta: iced::mouse::ScrollDelta) -> i8 {
     step
 }
 
+/// A pinch on the touchpad: one zoom step per 20 % the fingers spread or
+/// close, about what a step grows the icons, so these follow the fingers.
+#[derive(Default)]
+struct Pinch {
+    /// The fingers' spread since they came down (1 there). None between
+    /// gestures, and for the rest of one that made no sense.
+    scale: Option<f32>,
+    /// The change (its logarithm) not yet a step.
+    acc: f32,
+}
+
+impl Pinch {
+    /// The steps an event makes. `delta` is what the scale changed by: 1 to 2
+    /// and 1 to 0.5 go as far, though by 1 and by 0.5.
+    fn step(&mut self, phase: PinchPhase, delta: f32) -> i8 {
+        if phase != PinchPhase::Moved {
+            *self = Self { scale: (phase == PinchPhase::Started).then_some(1.0), acc: 0.0 };
+            return 0;
+        }
+        let Some(was) = self.scale else { return 0 };
+        self.scale = Some(was + delta).filter(|now| now.is_finite() && *now > 0.0);
+        let Some(now) = self.scale else { return 0 };
+        let turned = (now / was).ln();
+        if self.acc * turned < 0.0 {
+            self.acc = 0.0;
+        }
+        let step = 1.2f32.ln();
+        let steps = ((self.acc + turned) / step).trunc();
+        self.acc += turned - steps * step;
+        steps as i8
+    }
+}
+
 /// Physical-pixel icon sizes for backend scans at the current window `scale`.
 fn icon_sizes(layout: &Layout, scale: f32) -> IconSizes {
     let scale = scale.max(1.0);
@@ -649,6 +685,9 @@ pub enum Message {
     /// Ctrl and the wheel: with the pointer's place in the pane and the live
     /// scroll offset, if there are items.
     ZoomWheel(iced::mouse::ScrollDelta, Option<(Point, f32)>),
+    /// Two fingers on the touchpad: the part of the gesture, the change of
+    /// scale, and the same place.
+    ZoomPinch(PinchPhase, f32, Point, f32),
     Thumbnail(thumbs::Ready),
     SearchOpen,
     SearchToggle,
@@ -762,7 +801,7 @@ pub enum Message {
     MarqueeEnd,
     MarqueeCancel,
     /// A drag of items started at this position (it selects it, if it was not).
-    FileDragStart(usize),
+    FileDragStart(PathBuf),
     /// Our drag ended, dropped or not.
     FileDragEnd,
     /// Files dropped somewhere in the window, with the compositor's action.
@@ -1010,7 +1049,8 @@ pub struct App {
     window_w: f32,
     window_h: f32,
     scale: f32,
-    last_click: Option<(u64, usize, Instant)>,
+    /// The tab, the item (its path, or its name if it has none) and when.
+    last_click: Option<(u64, PathBuf, Instant)>,
     /// A drag over a sidebar row or a tab (the pane draws its own).
     drop_hover: Option<DropHover>,
     /// Bumped by each change of `drop_hover`: a tab springs open only for
@@ -1040,6 +1080,7 @@ pub struct App {
     pending_rename: Option<(u64, PathBuf)>,
     prefs: ViewPrefs,
     wheel_zoom_acc: f32,
+    pinch: Pinch,
     /// The layout a zoom grows from, and when it started.
     zoom_from: Option<(Layout, Instant)>,
     /// What the zoom keeps in place, and the offset that does it.
@@ -1078,8 +1119,6 @@ pub struct App {
     starred: starred::Starred,
     /// Active when running as an XDG FileChooser dialog (`--chooser`).
     chooser: Option<chooser::ChooserState>,
-    /// Selection snapshot taken when a rubber-band (marquee) drag begins.
-    marquee_base: Option<std::collections::BTreeSet<usize>>,
     /// Deferred close state when closing while file operations are running.
     close_mode: CloseMode,
     /// Tracks zero-progress stalls during deferred close to surface an explicit
@@ -1453,7 +1492,10 @@ impl App {
                 self.tab_mut().rename = None;
                 let id = self.tab().id;
                 let now = Instant::now();
-                let double = matches!(self.last_click, Some((t, p, at)) if t == id && p == pos && now - at < DOUBLE_CLICK);
+                let Some(item) = self.tab().item_at(pos) else { return Task::none() };
+                let which = item.path_opt().cloned().unwrap_or_else(|| item.name.clone().into());
+                let double =
+                    matches!(&self.last_click, Some((t, w, at)) if *t == id && *w == which && now - *at < DOUBLE_CLICK);
                 let allow_multi = self.chooser.as_ref().map_or(true, chooser::ChooserState::allow_multiple);
                 let (ctrl, shift) = if allow_multi {
                     (self.modifiers.control(), self.modifiers.shift())
@@ -1462,9 +1504,12 @@ impl App {
                 };
                 if double {
                     self.last_click = None;
+                    if !self.tab().selected.contains(&pos) {
+                        self.tab_mut().click(pos, false, false);
+                    }
                     return self.activate();
                 }
-                self.last_click = Some((id, pos, now));
+                self.last_click = Some((id, which, now));
                 self.tab_mut().click(pos, ctrl, shift);
                 if let Some(ch) = &mut self.chooser
                     && ch.is_save_file()
@@ -1474,12 +1519,14 @@ impl App {
                     ch.save_name = item.name.clone();
                 }
             }
-            Message::FileDragStart(pos) => {
+            Message::FileDragStart(path) => {
                 self.menu = None;
                 self.bookmark_menu = None;
                 // The press that started it is not half of a double click.
                 self.last_click = None;
-                if !self.tab().selected.contains(&pos) {
+                if let Some(pos) = self.tab().position_of(&path)
+                    && !self.tab().selected.contains(&pos)
+                {
                     self.tab_mut().click(pos, false, false);
                 }
                 self.own_drag = true;
@@ -1803,14 +1850,11 @@ impl App {
             }
             Message::ZoomWheel(delta, at) => {
                 let step = wheel_step(&mut self.wheel_zoom_acc, delta);
-                if step != 0 {
-                    if let Some((_, scroll_y)) = at {
-                        self.tab_mut().scroll_y = scroll_y;
-                    }
-                    let view = self.tab().view;
-                    let next = self.prefs.zoom(view).saturating_add_signed(step);
-                    return self.apply_zoom(view, next, at.map(|(at, _)| at));
-                }
+                return self.zoom_at(step, at);
+            }
+            Message::ZoomPinch(phase, delta, at, scroll_y) => {
+                let step = self.pinch.step(phase, delta);
+                return self.zoom_at(step, Some((at, scroll_y)));
             }
             Message::Thumbnail(ready) => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == ready.tab) {
@@ -2525,7 +2569,7 @@ impl App {
                     for f in &files {
                         cmd.arg("--attach").arg(f);
                     }
-                    if let Err(err) = cosmic_files::spawn_detached::spawn_detached(&mut cmd) {
+                    if let Err(err) = open::start(&mut cmd) {
                         return self.ops.show_error(format!("Could not open the mail app: {err}"));
                     }
                 }
@@ -2625,7 +2669,7 @@ impl App {
             Message::EmptyClick => {
                 self.bookmark_menu = None;
                 self.bookmark_rename = None;
-                self.marquee_base = None;
+                self.tab_mut().end_marquee();
                 let commit = if self.tab().rename.is_some() {
                     self.update(Message::RenameSubmit)
                 } else {
@@ -2642,8 +2686,7 @@ impl App {
                 if let Some(ch) = &mut self.chooser {
                     ch.filter_menu_open = false;
                 }
-                let base = self.tab().selected.clone();
-                self.marquee_base = Some(base);
+                self.tab_mut().start_marquee();
                 self.apply_marquee_rect(rect);
             }
             Message::MarqueeMove(rect) => {
@@ -2667,12 +2710,10 @@ impl App {
                 }
             }
             Message::MarqueeEnd => {
-                self.marquee_base = None;
+                self.tab_mut().end_marquee();
             }
             Message::MarqueeCancel => {
-                if let Some(base) = self.marquee_base.take() {
-                    self.tab_mut().selected = base;
-                }
+                self.tab_mut().cancel_marquee();
             }
             Message::Op(event) => {
                 let op_failed = matches!(event, ops::Event::Error(..));
@@ -3906,6 +3947,20 @@ impl App {
         Task::none()
     }
 
+    /// One step in or out (or none) at the pointer's place in the pane and
+    /// the live scroll offset.
+    fn zoom_at(&mut self, step: i8, at: Option<(Point, f32)>) -> Task<Message> {
+        if step == 0 {
+            return Task::none();
+        }
+        if let Some((_, scroll_y)) = at {
+            self.tab_mut().scroll_y = scroll_y;
+        }
+        let view = self.tab().view;
+        let next = self.prefs.zoom(view).saturating_add_signed(step);
+        self.apply_zoom(view, next, at.map(|(at, _)| at))
+    }
+
     /// Zooms `view` to `step`; `pointer`: where in the pane the wheel turned.
     fn apply_zoom(&mut self, view: View, step: u8, pointer: Option<Point>) -> Task<Message> {
         let prev = self.prefs.zoom(view);
@@ -4112,9 +4167,8 @@ impl App {
         let header_h = self.header_h();
         let ctrl = self.modifiers.control();
         let shift = self.modifiers.shift();
-        let base = self.marquee_base.clone().unwrap_or_default();
         let hit = view::items_in_rect(self.tab(), &eff, content_w, header_h, rect);
-        self.tab_mut().apply_marquee(&base, &hit, ctrl, shift);
+        self.tab_mut().move_marquee(&hit, ctrl, shift);
     }
 
     fn columns(&self) -> usize {
@@ -4807,6 +4861,7 @@ impl Application for App {
             pending_rename: None,
             prefs,
             wheel_zoom_acc: 0.0,
+            pinch: Pinch::default(),
             zoom_from: None,
             zoom_hold: None,
             zoom_pin: Default::default(),
@@ -4826,7 +4881,6 @@ impl Application for App {
             watcher: watch::Watcher::new(),
             starred: starred::Starred::new(),
             chooser,
-            marquee_base: None,
             close_mode: CloseMode::None,
             close_stall: CloseStallTracker::default(),
         };
@@ -5583,6 +5637,51 @@ mod args_tests {
         // Turned back, it starts over.
         assert_eq!((turn(px(34.0)), turn(px(-20.0)), turn(px(-20.0))), (0, 0, -1));
         assert_eq!((turn(lines(0.0)), turn(px(f32::NAN))), (0, 0));
+    }
+
+    #[test]
+    fn a_pinch_zooms_as_far_as_the_fingers_go() {
+        use PinchPhase::{Cancelled, Ended, Moved, Started};
+        // From one spread to another in 60 moves, as the compositor tells it:
+        // the difference from the last one.
+        fn moves(pinch: &mut Pinch, from: f32, to: f32) -> i32 {
+            let at = |k: i32| from + (to - from) * k as f32 / 60.0;
+            (1..=60).map(|k| i32::from(pinch.step(Moved, at(k) - at(k - 1)))).sum()
+        }
+        fn gesture(pinch: &mut Pinch, to: f32, end: PinchPhase) -> i32 {
+            assert_eq!(pinch.step(Started, 0.0), 0);
+            let steps = moves(pinch, 1.0, to);
+            assert_eq!(pinch.step(end, 0.0), 0);
+            steps
+        }
+        // ln 2.2 / ln 1.2 = 4.3, spreading and closing alike, one gesture
+        // right after another.
+        let mut pinch = Pinch::default();
+        for (to, steps) in [(2.2, 4), (1.0 / 2.2, -4), (1.0 / 2.2, -4), (2.2, 4), (1.15, 0), (1.15, 0), (1.0 / 1.15, 0)] {
+            assert_eq!(gesture(&mut pinch, to, Ended), steps, "to {to}");
+        }
+        // One the compositor took away leaves nothing to the next.
+        assert_eq!(gesture(&mut pinch, 2.2, Cancelled), 4);
+        assert_eq!(gesture(&mut pinch, 1.0 / 2.2, Ended), -4);
+        // There and back without lifting the fingers.
+        pinch.step(Started, 0.0);
+        assert_eq!((moves(&mut pinch, 1.0, 2.2), moves(&mut pinch, 2.2, 1.0)), (4, -4));
+        // Turned back, what was left the other way is gone.
+        pinch.step(Started, 0.0);
+        assert_eq!([0.19, -0.19, -0.05].map(|d| pinch.step(Moved, d)), [0, 0, -1]);
+        // One big move goes as far as many small ones.
+        pinch.step(Started, 0.0);
+        assert_eq!([1.2, -1.2].map(|d| pinch.step(Moved, d)), [4, -4]);
+        // A scale that cannot be: the rest of the gesture does nothing, the
+        // next one does.
+        for wrong in [-1.0, -1.5, f32::NAN, f32::INFINITY] {
+            pinch.step(Started, 0.0);
+            assert_eq!([wrong, 1.0, 1.0, -0.5].map(|d| pinch.step(Moved, d)), [0; 4], "{wrong}");
+            pinch.step(Ended, 0.0);
+            assert_eq!(gesture(&mut pinch, 2.2, Ended), 4);
+        }
+        // One whose start was not seen (under a menu) does nothing.
+        assert_eq!(moves(&mut pinch, 1.0, 2.2), 0);
     }
 
     #[test]

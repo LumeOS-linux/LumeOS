@@ -6,7 +6,7 @@ Run under sudo as a line-delimited JSON server:
 
 Commands on stdin (one JSON object per line):
   {"op": "abs", "x": 0.72, "y": 0.96, "steps": 8, "step_ms": 12}
-  {"op": "click", "button": "left"}
+  {"op": "click", "button": "left", "hold_ms": 100}   (hold_ms optional: default 80-120 ms, 0 = instant)
   {"op": "btn", "button": "left", "down": true}
   {"op": "sweep", "dx": 1.0, "dy": 0.0, "speed": 420.0, "duration": 2.0, "hold_left": false}
   {"op": "drag_abs", "x0": 0.70, "y0": 0.50, "points": [[0.82, 0.50], [0.62, 0.50]], "duration": 1.4}
@@ -180,9 +180,16 @@ def serve() -> int:
 
             elif op == "click":
                 btn = BUTTON_MAP[req.get("button", "left")]
+                # A person holds a click 80-120 ms; an instant click passed a menu that a person cannot use.
+                # "hold_ms" fixes it (0 = instant); anything else than a number in [0, 5000] is refused before pressing.
+                hold = req.get("hold_ms")
+                if hold is not None and (isinstance(hold, bool) or not isinstance(hold, (int, float)) or not 0 <= hold <= 5000):
+                    sys.stdout.write(json.dumps({"ok": False, "error": f"click: hold_ms must be a number in [0, 5000], got {hold!r}"}) + "\n")
+                    sys.stdout.flush()
+                    continue
                 t_first = now_ms()
                 emit(abs_fd, (EV_KEY, btn, 1))
-                time.sleep(0.04)
+                time.sleep(random.uniform(0.08, 0.12) if hold is None else hold / 1000.0)
                 emit(abs_fd, (EV_KEY, btn, 0))
                 sys.stdout.write(json.dumps({"ok": True, "t_first_ms": t_first}) + "\n")
                 sys.stdout.flush()

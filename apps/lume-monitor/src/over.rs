@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! What lies over the window: the menu under the title, the dialogs and the
+//! graphs' tip.
+
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use cosmic::Element;
+use cosmic::iced::font::Weight;
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Point};
+use cosmic::widget::{self, Space, container, mouse_area};
+use lume_ui::relief::relief;
+use lume_ui::symbol::sym;
+
+use crate::icons::Icons;
+use crate::look::Look;
+use crate::table::{Scope, Target};
+use crate::{fmt, foot, text};
+
+const MENU_W: f32 = 180.0;
+const DIALOG_W: f32 = 330.0;
+
+/// What a dialog asks or tells.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Dialog {
+    /// `again`: it was asked before and still runs.
+    Quit { target: Target, again: bool },
+    Details(Target),
+    /// It could not be quit: its name and why.
+    Failed(Arc<str>, String),
+}
+
+/// A button whose plate shows under the pointer.
+fn plate<'a, M: Clone + 'static>(
+    content: impl Into<Element<'a, M>>,
+    rest: Color,
+    hover: Color,
+    radius: f32,
+    on_press: M,
+) -> widget::Button<'a, M> {
+    let style = move |bg: Color| {
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(bg));
+        s.border_radius = radius.into();
+        s
+    };
+    widget::button::custom(content)
+        .padding(0)
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| style(rest)),
+            disabled: Box::new(move |_| style(rest)),
+            hovered: Box::new(move |_, _| style(hover)),
+            pressed: Box::new(move |_, _| style(Color { a: (hover.a * 1.3).min(1.0), ..hover })),
+        })
+        .on_press(on_press)
+}
+
+/// The scopes, under the title. `lit` is the one under the pointer.
+pub fn menu<'a, M: Clone + 'static>(
+    now: Scope,
+    lit: Option<Scope>,
+    look: &Look,
+    pick: fn(Scope) -> M,
+    enter: fn(Option<Scope>) -> M,
+) -> Element<'a, M> {
+    let rows = Scope::ALL.map(|scope| -> Element<'a, M> {
+        let on = lit == Some(scope);
+        let color = if on { look.on_accent } else { look.fg };
+        let check: Element<'a, M> = if scope == now {
+            text::glyph(sym::CHECKMARK, 10.0, Weight::Semibold, color).into()
+        } else {
+            Space::new().into()
+        };
+        let row = widget::row::with_children(vec![
+            container(check).width(18).into(),
+            text::label(scope.label(), 13.0, Weight::Normal, color).into(),
+        ])
+        .align_y(Alignment::Center);
+        let plate = if on { look.accent } else { Color::TRANSPARENT };
+        let row = container(row)
+            .width(Length::Fill)
+            .height(27)
+            .padding([0.0, 8.0])
+            .align_y(Alignment::Center)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(Background::Color(plate)),
+                border: Border { radius: 8.0.into(), ..Default::default() },
+                ..Default::default()
+            })));
+        mouse_area(row).on_press(pick(scope)).on_enter(enter(Some(scope))).on_exit(enter(None)).into()
+    });
+    relief(
+        container(widget::column::with_children(rows)).padding(6).width(MENU_W),
+        look.floating(),
+        14.0,
+    )
+    .into()
+}
+
+/// What a dialog's buttons say.
+pub struct Says<M> {
+    pub cancel: M,
+    pub quit: M,
+    pub force: M,
+}
+
+pub fn dialog<'a, M: Clone + 'static>(dialog: &'a Dialog, icons: &Icons, look: &Look, say: Says<M>) -> Element<'a, M> {
+    let button = |label: &'static str, ink: Color, rest: Color, hover: Color, on: M| -> Element<'a, M> {
+        let label = container(text::label(label, 12.5, Weight::Medium, ink)).center_x(Length::Fill).center_y(Length::Fill);
+        plate(label, rest, hover, 15.0, on).width(Length::Fill).height(30).into()
+    };
+    let quiet = |label, on| button(label, look.fg, look.button, look.button_hover, on);
+    let main = |label, on| {
+        let deeper = lume_ui::palette::over(look.accent, Color::BLACK, 0.10);
+        button(label, look.on_accent, look.accent, deeper, on)
+    };
+    let mark = |target: &Target| icons.view(&target.mark, 45.0, look.sub);
+    let title = |words: String| widget::text(words).size(lume_ui::text::px(14.0)).font(heading()).class(ink(look.fg));
+    let body = |words: Cow<'a, str>| widget::text(words).size(lume_ui::text::px(12.0)).class(ink(look.sub));
+
+    let mut items: Vec<Element<'a, M>> = Vec::new();
+    let space = |items: &mut Vec<Element<'a, M>>, h: f32| items.push(Space::new().height(h).into());
+    let buttons = match dialog {
+        Dialog::Quit { target, again } => {
+            items.push(mark(target));
+            space(&mut items, 10.0);
+            items.push(title(format!("Quit “{}”?", target.name)).into());
+            space(&mut items, 5.0);
+            let many = target.ids.len();
+            let words = match (*again, many) {
+                (again, _) if !target.others.is_empty() => {
+                    let first = if again { "It was asked to quit and is still running. " } else { "" };
+                    format!(
+                        "{first}{} may end with it. Unsaved changes may be lost if you force it to quit.",
+                        listed(&target.others)
+                    )
+                }
+                (true, _) => "It was asked to quit and is still running. Force Quit ends it now; unsaved changes are lost.".into(),
+                (false, 0 | 1) => "Unsaved changes may be lost if you force it to quit.".into(),
+                (false, many) => format!(
+                    "It has {} processes and will be asked to close. Unsaved changes may be lost if you force it to quit.",
+                    fmt::count(many as u64)
+                ),
+            };
+            items.push(body(words.into()).into());
+            vec![
+                quiet("Cancel", say.cancel),
+                button("Force Quit", look.danger, look.button, look.button_hover, say.force),
+                main("Quit", say.quit),
+            ]
+        }
+        Dialog::Details(target) => {
+            items.push(mark(target));
+            space(&mut items, 10.0);
+            items.push(title(target.name.to_string()).into());
+            space(&mut items, 10.0);
+            let u = &target.usage;
+            let mut list = vec![
+                ("Process ID", if target.pid == 0 { fmt::NONE.into() } else { target.pid.to_string() }, None),
+                ("User", target.user.to_string(), None),
+                ("% CPU", fmt::or_none(u.cpu, fmt::tenth), None),
+                ("CPU Time", fmt::time(u.cpu_time), None),
+                ("Memory", fmt::or_none(u.memory, fmt::bytes), None),
+                ("Swap", fmt::or_none(u.swap, fmt::bytes), None),
+                ("Threads", fmt::count(u.threads.into()), None),
+                ("Data Written", fmt::or_none(u.written, fmt::bytes), None),
+            ];
+            list.extend(target.guard.reason().map(|why| ("Protected", why, None)));
+            items.push(foot::facts(list, false, look));
+            vec![quiet("Close", say.cancel)]
+        }
+        Dialog::Failed(name, why) => {
+            items.push(title(format!("“{name}” could not be quit")).into());
+            space(&mut items, 5.0);
+            items.push(body(why.as_str().into()).into());
+            vec![main("OK", say.cancel)]
+        }
+    };
+    space(&mut items, 17.5);
+    items.push(widget::row::with_children(buttons).spacing(7.5).into());
+    let card = container(widget::column::with_children(items)).padding(20).width(DIALOG_W);
+    relief(card, look.floating(), 18.0).into()
+}
+
+/// `A, B and C`, or the first ones and how many more.
+fn listed(names: &[std::sync::Arc<str>]) -> String {
+    const MOST: usize = 5;
+    let more = names.len().saturating_sub(MOST);
+    let mut parts: Vec<String> = names.iter().take(MOST).map(|n| n.to_string()).collect();
+    if more > 0 {
+        parts.push(format!("{more} more"));
+    }
+    match parts.pop() {
+        Some(last) if !parts.is_empty() => format!("{} and {last}", parts.join(", ")),
+        last => last.unwrap_or_default(),
+    }
+}
+
+fn heading() -> cosmic::iced::Font {
+    cosmic::iced::Font { weight: Weight::Semibold, ..cosmic::font::default() }
+}
+
+fn ink(color: Color) -> cosmic::style::Text {
+    cosmic::style::Text::Color(color)
+}
+
+/// A graph's tip, over and right of the pointer, inside a window `width` wide.
+pub fn tip<'a, M: 'a>(
+    at: Point,
+    lines: Vec<(Color, String)>,
+    note: Option<String>,
+    width: f32,
+    look: &Look,
+) -> Element<'a, M> {
+    const LINE: f32 = 15.0;
+    let many = lines.len() + usize::from(note.is_some());
+    let mut items: Vec<Element<'a, M>> = lines
+        .into_iter()
+        .map(|(color, words)| {
+            widget::row::with_children(vec![
+                foot::swatch(color),
+                text::number(words, 11.0, Weight::Medium, look.fg).into(),
+            ])
+            .spacing(6)
+            .height(LINE)
+            .align_y(Alignment::Center)
+            .into()
+        })
+        .collect();
+    items.extend(note.map(|n| container(text::number(n, 11.0, Weight::Normal, look.sub)).height(LINE).into()));
+    let height = many as f32 * LINE + 10.0;
+    let card = container(widget::column::with_children(items)).padding([5.0, 8.0]);
+    let floating = lume_ui::relief::Relief { shadows: look.card().shadows, ..look.floating() };
+    // The widest tip there is stays inside.
+    let x = (at.x + 12.0).min(width - 160.0).max(8.0);
+    let y = (at.y - height - 8.0).max(8.0);
+    cosmic::iced::widget::pin(relief(card, floating, 8.0)).x(x.round()).y(y.round()).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_list_says_how_many_more() {
+        let of = |n: usize| listed(&["a", "b", "c", "d", "e", "f", "g"][..n].iter().map(|s| (*s).into()).collect::<Vec<_>>());
+        assert_eq!((of(1).as_str(), of(2).as_str(), of(7).as_str()), ("a", "a and b", "a, b, c, d, e and 2 more"));
+    }
+}
