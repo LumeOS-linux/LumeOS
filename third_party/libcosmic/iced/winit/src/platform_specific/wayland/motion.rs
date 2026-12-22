@@ -317,9 +317,10 @@ pub(crate) struct Motions {
 }
 
 impl Motions {
-    /// The window drew this lens. Returns `true` if it is to be sent.
+    /// The window drew this lens. Returns `true` if it is to be sent. One
+    /// that is not all numbers is none.
     pub(crate) fn set_lens(&mut self, lens: Option<Lens>) -> bool {
-        self.lens = lens;
+        self.lens = lens.filter(Lens::is_finite);
         self.lens_is_due()
     }
 
@@ -376,7 +377,10 @@ impl Motions {
             self.material.clear();
             self.lens = None;
         }
-        closed && !self.queued.is_empty()
+        closed
+            && (!self.queued.is_empty()
+                || !self.material.is_empty()
+                || self.lens.is_some())
     }
 
     /// What is asked for now is for the window that comes after this one.
@@ -658,6 +662,11 @@ mod tests {
     /// The motion of a window that was shown, with nobody at the other end of
     /// the socket.
     fn shown() -> (Motions, WlSurface, (Connection, UnixStream)) {
+        shown_at(1)
+    }
+
+    /// The same, the manager bound at `version`.
+    fn shown_at(version: u32) -> (Motions, WlSurface, (Connection, UnixStream)) {
         let (program, compositor) = UnixStream::pair().unwrap();
         let connection = Connection::from_socket(program).unwrap();
         let queue = connection.new_event_queue::<Program>().handle();
@@ -666,7 +675,7 @@ mod tests {
             .bind::<WlCompositor, _, _>(1, 4, &queue, ())
             .create_surface(&queue, ());
         let manager: LumeSurfaceMotionManagerV1 =
-            registry.bind(2, 1, &queue, ());
+            registry.bind(2, version, &queue, ());
         let waiting = Waiting::default();
 
         let motions = Motions {
@@ -865,5 +874,102 @@ mod tests {
         assert!(motions.was_gone(), "still gone until the waking frame commits");
         motions.before_frame(&surface, OPEN);
         assert!(!motions.was_gone());
+    }
+
+    fn lens(x: f32) -> Lens {
+        Lens {
+            area: Rectangle::new(
+                iced_runtime::core::Point::ORIGIN,
+                Size::new(568.0, 552.0),
+            ),
+            rect: Rectangle::new(
+                iced_runtime::core::Point::new(x, 0.0),
+                Size::new(220.0, 30.0),
+            ),
+            radius: 15.0,
+        }
+    }
+
+    /// What the compositor was last sent.
+    fn sent(motions: &Motions) -> Option<Lens> {
+        motions.object.as_ref().unwrap().lens
+    }
+
+    #[test]
+    fn a_version_2_compositor_is_never_sent_a_lens() {
+        let (mut motions, surface, _wire) = shown_at(2);
+        assert!(!motions.set_lens(Some(lens(10.0))));
+        assert!(!motions.is_due(), "nothing waits for a frame");
+        motions.before_frame(&surface, OPEN);
+        assert_eq!(sent(&motions), None);
+    }
+
+    #[test]
+    fn a_lens_is_sent_once_and_none_takes_it_away() {
+        let (mut motions, surface, _wire) = shown_at(3);
+        assert!(motions.set_lens(Some(lens(10.0))));
+        motions.before_frame(&surface, OPEN);
+        assert_eq!(sent(&motions), Some(lens(10.0)));
+
+        // Drawn again where it is: nothing to send, frame after frame.
+        for _ in 0..3 {
+            assert!(!motions.set_lens(Some(lens(10.0))));
+            assert!(!motions.is_due());
+            motions.before_frame(&surface, OPEN);
+        }
+        assert!(motions.set_lens(Some(lens(11.5))), "it moved");
+        motions.before_frame(&surface, OPEN);
+        assert_eq!(sent(&motions), Some(lens(11.5)));
+
+        assert!(motions.set_lens(None));
+        motions.before_frame(&surface, OPEN);
+        assert_eq!(sent(&motions), None);
+        assert!(!motions.set_lens(None));
+    }
+
+    #[test]
+    fn a_lens_that_is_not_all_numbers_is_none() {
+        let (mut motions, surface, _wire) = shown_at(3);
+        let mut broken = lens(10.0);
+        broken.rect.width = f32::NAN;
+        assert!(!motions.set_lens(Some(broken)), "nothing to send");
+        broken = lens(10.0);
+        broken.radius = f32::INFINITY;
+        assert!(!motions.set_lens(Some(broken)));
+        motions.before_frame(&surface, OPEN);
+        assert_eq!(sent(&motions), None);
+
+        assert!(motions.set_lens(Some(lens(10.0))));
+        motions.before_frame(&surface, OPEN);
+        broken.area.x = f32::NAN;
+        assert!(motions.set_lens(Some(broken)), "the one sent goes");
+        motions.before_frame(&surface, OPEN);
+        assert_eq!(sent(&motions), None);
+        assert!(!motions.set_lens(Some(broken)), "and is not sent again");
+    }
+
+    #[test]
+    fn a_closed_window_takes_its_lens_along_and_keeps_the_next_ones() {
+        let id = window::Id::unique();
+        let mut platform = PlatformSpecific::default();
+        let (shown, surface, _wire) = shown_at(3);
+        _ = platform.wayland.motions.insert(id, shown);
+        let motions = platform.wayland.motions.get_mut(&id).unwrap();
+        assert!(motions.set_lens(Some(lens(10.0))));
+        close(&mut platform, id);
+
+        let motions = platform.wayland.motions.get_mut(&id).unwrap();
+        assert_eq!(motions.lens, None, "it was the closed window's");
+        assert!(!motions.is_due());
+        motions.before_frame(&surface, OPEN);
+        assert_eq!(sent(motions), None);
+
+        // The next window with the same id draws one before the closed one is
+        // gone: it is kept for it.
+        let _ = motions.set_lens(Some(lens(20.0)));
+        platform.retain_subsurfaces(|_| false);
+        let motions = &platform.wayland.motions[&id];
+        assert!(motions.object.is_none());
+        assert_eq!(motions.lens, Some(lens(20.0)));
     }
 }

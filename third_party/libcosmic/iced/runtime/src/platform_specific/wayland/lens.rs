@@ -28,6 +28,17 @@ pub struct Lens {
     pub radius: f32,
 }
 
+impl Lens {
+    /// Every number of it is one: a lens with a NaN or an infinity is no lens
+    /// (it would never equal the one sent, and be sent again on every frame).
+    pub fn is_finite(&self) -> bool {
+        let finite = |r: &Rectangle| {
+            r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite()
+        };
+        finite(&self.area) && finite(&self.rect) && self.radius.is_finite()
+    }
+}
+
 static SUPPORTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the compositor can make a part of a surface a lens: otherwise what

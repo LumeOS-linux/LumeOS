@@ -766,8 +766,8 @@ struct Coat {
 
 impl Coat {
     /// The fill, the border and the shadow at `shape`, the island's content
-    /// `open` opaque.
-    fn at(&self, shape: &Shape, open: f32) -> (Color, Border, Shadow) {
+    /// `open` opaque; `px` is a physical pixel, the glass's rim.
+    fn at(&self, shape: &Shape, open: f32, px: f32) -> (Color, Border, Shadow) {
         let p = shape.p;
         let mix = |a: Color, b: Color, k: f32| {
             let of = |a: f32, b: f32| a + (b - a) * k;
@@ -781,11 +781,13 @@ impl Coat {
         if self.ambient && self.obsidian {
             bg = Color::from_rgb(0.020 + 0.012 * open, 0.024, 0.035 + 0.002 * open);
         }
-        let mut width = if self.glass { 0.67 } else { 0.5 };
+        let mut width = if self.glass { px } else { 0.5 };
         if !self.live {
             // The dormant handle's own colors (`topbar.rs`), opaque, so the one
-            // takes the other's place without a blink.
-            bg = mix(Color::from_rgb(0.020, 0.024, 0.035), Color { a: 1.0, ..bg }, p);
+            // takes the other's place without a blink; the glass's card keeps
+            // its own opacity once grown.
+            let grown = if self.glass { bg } else { Color { a: 1.0, ..bg } };
+            bg = mix(Color::from_rgb(0.020, 0.024, 0.035), grown, p);
             edge = mix(Color::from_rgb(0.22, 0.24, 0.29), edge, p);
             width = 0.75 + (width - 0.75) * p;
         }
@@ -910,9 +912,14 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
                 }
             }
             if let Some(told) = told {
+                if told == Told::Collapsed {
+                    glass::collapsed();
+                }
                 shell.publish(Msg::Morph(told));
             }
-            if morph.is_moving() {
+            // Back in the bar's pill, the glass stays on until the bar has
+            // drawn the pill (F73): a frame after that, it goes.
+            if morph.is_moving() || (self.coat.glass && morph.is_closed() && !glass::handed_over()) {
                 shell.request_redraw();
             }
             true
@@ -985,18 +992,23 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
         let (pill_shown, island_shown) = morph.fades();
         let bounds = self.capsule(open, &shape);
         if self.coat.glass {
-            // The lens under the capsule, where it is on this frame; the
-            // window, which stays as large while it is open, is where it may go.
-            glass::set_lens(*viewport, bounds, shape.r, self.coat.notch);
-            // Back to the pill, the bar draws it from here on, over a lens of
-            // its own in the same place: this one stays under it until the
-            // window goes (`HANDOVER`), with nothing on it, or the two cards
-            // would be twice as opaque.
-            if !morph.is_open() && !morph.is_moving() {
+            // This window is above the bar's: its lens would blur the bar's
+            // pill under it, and two cards would be twice as opaque. So the
+            // glass is the bar's pill's or this one's, never both, and the one
+            // that takes over is on screen first: this one is drawn from the
+            // frame that tells it is seen, the bar's pill goes after that
+            // (`Told::Seen`); back in the pill, this one stays until the bar
+            // has drawn its pill, and goes on the frame after (`handed_over`).
+            // At most a frame of both, never one of neither.
+            if !morph.is_seen() || (morph.is_closed() && glass::handed_over()) {
                 return;
             }
+            // The lens under the capsule, where it is on this frame, in the
+            // window, which stays as large while it is open.
+            glass::set_lens(glass::island_area(*viewport, open.y, self.coat.notch), bounds, shape.r, self.coat.notch);
         }
-        let (bg, border, shadow) = self.coat.at(&shape, island_shown);
+        let px = lume_ui::frame::physical_px(style.scale_factor as f32);
+        let (bg, border, shadow) = self.coat.at(&shape, island_shown, px);
         let rest = renderer::Quad::default();
         renderer.fill_quad(
             // On its way its edges fall between pixels: snapped, each would
@@ -2744,6 +2756,7 @@ impl Surface for Island {
         self.opened_from_idle_hover = !live && self.pill.h >= 16.0;
         self.covers = false;
         self.handover = self.handover.wrapping_add(1);
+        glass::opened();
         self.morph.set(Morph::open(
             self.pill,
             self.target_width(),
@@ -3674,5 +3687,37 @@ mod tests {
         assert!(island.art_cache.len() <= ART_CACHE_CAP + 1);
         let latest = format!("https://example.com/art/{}.jpg", ART_CACHE_CAP + 2);
         assert!(island.art_cache.contains_key(&latest));
+    }
+
+    fn glass_coat(live: bool) -> Coat {
+        let g = glass::IslandGlass { opacity: 0.26, tone: 1.0 };
+        Coat {
+            bg: g.card(0.0),
+            edge: g.rim(),
+            shadow: Color::from_rgba(0.0, 0.0, 0.0, 0.3),
+            accent: Color::WHITE,
+            obsidian: false,
+            dark: true,
+            ambient: false,
+            live,
+            notch: true,
+            glass: true,
+        }
+    }
+
+    /// Opened from the dormant handle, the glass island grows out of its
+    /// opaque fill into its own card, which stays as clear as Settings says;
+    /// its rim is a physical pixel at any scale.
+    #[test]
+    fn the_glass_card_keeps_its_opacity_out_of_the_handle() {
+        let shape = |p: f32| Shape { w: 468.0, h: 236.0, r: 26.0, y: 0.0, dx: 0.0, p };
+        let (bg, border, _) = glass_coat(false).at(&shape(1.0), 1.0, 0.5);
+        assert!((bg.a - 0.26).abs() < 1e-6, "{bg:?}");
+        assert!((border.width - 0.5).abs() < 1e-6);
+        let (bg, ..) = glass_coat(false).at(&shape(0.0), 0.0, 0.5);
+        assert!((bg.a - 1.0).abs() < 1e-6, "the handle is opaque: {bg:?}");
+        let (bg, border, _) = glass_coat(true).at(&shape(0.5), 0.5, 1.0 / 1.5);
+        assert!((bg.a - 0.26).abs() < 1e-6);
+        assert!((border.width - 1.0 / 1.5).abs() < 1e-6);
     }
 }
