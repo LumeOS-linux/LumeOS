@@ -70,6 +70,12 @@ pub fn shows_settings_file(title: &str) -> bool {
     })
 }
 
+/// Whether this is the file manager with the folder of that file open. Its title is the name of the folder,
+/// and `LumeOS`, where the code may be, is another one.
+pub fn shows_settings_folder(app_id: &str, title: &str) -> bool {
+    app_id.eq_ignore_ascii_case("org.lumeos.files") && title.trim() == "lumeos"
+}
+
 /// Whether a text to type is the way to the settings file of the Dive: its name alone, as a dialog or a
 /// new name takes it, or a path that ends in it. A sentence that speaks of it is not.
 pub fn is_settings_file(text: &str) -> bool {
@@ -143,6 +149,10 @@ mod tests {
         }
         for text in ["skydive.json", "o arquivo dive.json está quebrado", "veja a/b/dive.json", "~/.config/lumeos", "dive.json.bak"] {
             assert!(!is_settings_file(text), "{text}");
+        }
+        assert!(shows_settings_folder("org.lumeos.Files", "lumeos"));
+        for (app, title) in [("org.lumeos.Files", "LumeOS"), ("org.lumeos.Files", "Documents"), ("firefox", "lumeos")] {
+            assert!(!shows_settings_folder(app, title), "{app} {title}");
         }
         assert!(is_own_window("org.lumeos.Dive") && is_own_window("lume-dived"));
         assert!(!is_own_window("org.lumeos.Settings") && !is_own_window("Skydive") && !is_own_window("org.lumeos.Files"));

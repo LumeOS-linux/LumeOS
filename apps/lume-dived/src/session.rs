@@ -118,7 +118,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_test_leaves_what_is_the_users_alone() {
-        for file in [settings_file(), lume_dive_core::paths::config_path()] {
+        // the home of a test is a temporary one, so this names a real place
+        for file in [settings_file(), "/home/somebody/.config/lumeos/dive.json".into()] {
             assert!(save_config(&DiveConfig::default(), &file).is_err());
             assert!(save_switch(&DiveConfig::default(), &file).is_err());
         }

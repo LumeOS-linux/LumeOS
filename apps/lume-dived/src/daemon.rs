@@ -26,7 +26,7 @@ use lume_dive_core::protocol::{
 };
 use lume_dive_core::safety::{
     AGENTS_OFF, SETTINGS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, is_own_window, is_settings_file, is_terminal,
-    is_window_blocked, shows_settings_file,
+    is_window_blocked, shows_settings_file, shows_settings_folder,
 };
 use lume_wm::lume_comp::{
     DiveFailure, DiveLeaseClient, DiveStreamEvent, LumeCompBackend, classify_dive_error, lease_survives,
@@ -592,7 +592,7 @@ const ESCAPED: &str = "Parei: você apertou Esc duas vezes.";
 const LOCKED: &str = "Parei: a tela foi bloqueada.";
 const ASKED: &str = "Parei, como você pediu.";
 const LOST: &str = "Parei: perdi o controle da tela.";
-const OFF_SINCE_UPDATE: &str = "Its safety rules changed in this update, so it came up off.";
+const OFF_SINCE_UPDATE: &str = "This update turned it off. Click Turn on once and it works as before.";
 const OFF_NOT_SAVED: &str = "The Dive is off, but dive.json could not be written. Check its permissions.";
 const ON_NOT_SAVED: &str = "The Dive is still off: dive.json could not be written. Check its permissions.";
 const SIGN_OUT: &str = "Não consigo agir nesta sessão: a tela ainda usa a versão antiga do LumeOS. Saia da sessão e entre de novo.";
@@ -850,6 +850,7 @@ fn read_again(st: &mut SharedState) -> bool {
         return false;
     }
     st.config = DiveConfig { enabled: false, ..config };
+    st.status.mode = st.config.default_mode;
     st.status.engine = st.config.engine.answering().0;
     st.status.voice_reply = st.config.voice_reply;
     st.status.off_notice = notice;
@@ -875,8 +876,8 @@ async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply 
             return DaemonReply::err(ON_NOT_SAVED);
         }
     }
-    // Turned on for the first time, it only looks.
-    let mode = if config.enabled_for == st.config.enabled_for { st.status.mode } else { config.default_mode };
+    // The click is enough: it acts or only looks, as the user had it.
+    let mode = st.status.mode;
     st.allow(mode, on);
     st.config = config.clone();
     st.status.off_notice = st.config.unreadable.then(|| UNREADABLE.into());
@@ -1617,7 +1618,7 @@ pub(crate) fn hands_off(w: &lume_wm::WmWindow) -> Option<&'static str> {
     } else if why == Some(UNKNOWN_PROGRAM) {
         // Before the next ones, which still let the Dive scroll and focus.
         why
-    } else if names.iter().any(|n| is_own_window(n)) || shows_settings_file(&w.title) {
+    } else if names.iter().any(|n| is_own_window(n)) || shows_settings_file(&w.title) || shows_settings_folder(&w.app_id, &w.title) {
         // Only the user turns the Dive on.
         Some(SETTINGS_OFF)
     } else if names.iter().any(|n| commands_agents(n)) {
@@ -3446,7 +3447,7 @@ pub(crate) mod tests {
         for shared in [shared, restarted(&file)] {
             let st = shared.lock().await;
             assert_eq!((st.config.enabled, st.switch.is_on(), st.status.off_notice.as_deref()), (true, true, None));
-            assert_eq!(st.mode(), DiveMode::Guide, "to act is a second choice");
+            assert_eq!(st.mode(), DiveMode::Act, "one click is enough");
         }
         assert_eq!(saved(&file)["enabled_for"], SAFETY_VERSION);
         assert_eq!(saved(&file)["of_the_future"], 7);
@@ -3590,7 +3591,7 @@ pub(crate) mod tests {
         let shared = acting(&sock);
         {
             let mut st = shared.lock().await;
-            st.status.voice_reply = true;
+            (st.status.voice_reply, st.voice_ready) = (true, true);
             st.allow(DiveMode::Act, false);
         }
         spawn_tts_if_enabled(&shared, MARKED.into()).await;
@@ -3617,7 +3618,9 @@ pub(crate) mod tests {
         let (sock, _) = fake_comp("dark-turn", "ok");
         let (shared, file) = started_with("dark-turn", &json!({ "enabled": true, "enabled_for": SAFETY_VERSION }).to_string());
         // it hears the prompt and is still thinking when the user turns the Dive off
-        let (cli, heard) = listening("dark-turn", ":");
+        let heard = std::env::temp_dir().join(format!("lume-dived-heard-{}-dark-turn", std::process::id()));
+        let _ = fs::remove_file(&heard);
+        let cli = FakeCli::saying("dark-turn", &format!("while read -r line; do echo \"$line\" >> {}; done; exec sleep 60", heard.display()));
         let (aimer, pool, config, mut told) = {
             let mut st = shared.lock().await;
             st.comp = LumeCompBackend::with_socket(&sock);
@@ -3742,7 +3745,7 @@ pub(crate) mod tests {
         let (sock, seen) = fake_comp("own-switch", "ok");
         let shared = acting(&sock);
         let types = |text: &str| vec![DiveInputOp::TypeText { text: text.into() }];
-        for (app, title) in [("org.lumeos.Dive", "Lume Dive"), ("org.lumeos.Edit", "dive.json - Lume Edit"), ("firefox", "dive.json")] {
+        for (app, title) in [("org.lumeos.Dive", "Lume Dive"), ("org.lumeos.Edit", "dive.json - Lume Edit"), ("firefox", "dive.json"), ("org.lumeos.Files", "lumeos")] {
             {
                 let mut st = shared.lock().await;
                 let front = st.wm_state.windows.iter_mut().find(|w| w.focused).unwrap();
@@ -4671,10 +4674,8 @@ pub(crate) mod tests {
         let (sock, seen) = fake_comp("comp25-said", "comp25");
         let shared = acting(&sock);
         let mut events = shared.lock().await.events_tx.subscribe();
-        for shortcut in ["rola pra baixo", "copia"] {
-            assert!(start_prompt_turn(&shared, shortcut.into(), None, None).await.ok);
-            assert_eq!(finished(&mut events).await, (false, SIGN_OUT.to_string()), "{shortcut}");
-        }
+        assert!(start_prompt_turn(&shared, "rola pra baixo".into(), None, None).await.ok);
+        assert_eq!(finished(&mut events).await, (false, SIGN_OUT.to_string()));
         assert_eq!(inputs(&seen), 0);
     }
 

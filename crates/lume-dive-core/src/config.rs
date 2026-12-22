@@ -391,9 +391,8 @@ impl DiveConfig {
     pub fn switch(&mut self, on: bool) {
         self.enabled = on;
         self.off_since_update = false;
-        // At first it only looks: to let it act is a second choice.
-        if on && self.enabled_for.replace(SAFETY_VERSION) != Some(SAFETY_VERSION) {
-            self.default_mode = DiveMode::Guide;
+        if on {
+            self.enabled_for = Some(SAFETY_VERSION);
         }
     }
 
@@ -595,16 +594,15 @@ mod tests {
         let mut config = DiveConfig::load_from(&path);
         config.switch(true);
         config.save_switch_to(&path).unwrap();
-        let now = json!({"enabled": true, "enabled_for": SAFETY_VERSION, "default_mode": "guide", "voice_language": "en", "of_the_future": {"a": [1, 2]}});
+        let now = json!({"enabled": true, "enabled_for": SAFETY_VERSION, "default_mode": "act", "voice_language": "en", "of_the_future": {"a": [1, 2]}});
         assert_eq!(on_disk(&path), now);
         let again = DiveConfig::load_from(&path);
         assert!(again.enabled && !again.off_since_update);
-        // to act is a second choice, and one that stays
-        assert_eq!(again.default_mode, DiveMode::Guide);
-        config.default_mode = DiveMode::Act;
+        // only looking stays the user's choice too
+        config.default_mode = DiveMode::Guide;
         config.switch(false);
         config.switch(true);
-        assert_eq!(config.default_mode, DiveMode::Act);
+        assert_eq!(config.default_mode, DiveMode::Guide);
     }
 
     #[test]
