@@ -90,7 +90,7 @@ impl Notice {
                 match why {
                     Why::Away | Why::Stopped => format!("Connect the {phone} by cable."),
                     Why::Shizuku => format!("Open Shizuku on your {phone} and start it."),
-                    Why::Failed => format!("Your {phone} answered, but its screen did not come."),
+                    Why::Failed => format!("The screen of your {phone} did not come. Check the cable and try again."),
                 },
             ),
             Notice::Choose if who.others.len() == 1 => {

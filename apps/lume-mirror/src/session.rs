@@ -213,24 +213,53 @@ fn run(
     if stopped() {
         return Err(Trouble::Stopped);
     }
-    let link = link::connect(&phone, quality)?;
-    *shared.hangup.lock().unwrap_or_else(PoisonError::into_inner) = Some(link.hangup);
-    if stopped() {
-        return Err(Trouble::Stopped);
+    let mut told = told;
+    for attempt in 1.. {
+        let link = link::connect(&phone, quality)?;
+        *shared.hangup.lock().unwrap_or_else(PoisonError::into_inner) = Some(link.hangup);
+        if stopped() {
+            return Err(Trouble::Stopped);
+        }
+        let control = link.control;
+        let ends = shared.clone();
+        let teller = std::thread::Builder::new().name("lume-mirror-tell".into()).spawn(move || {
+            tell(control, &told, &ends);
+            ends.hang_up();
+            told
+        })?;
+        let ended = watch(link.video, quality.codec, screen, events, shared);
+        if stopped() {
+            return Err(Trouble::Stopped);
+        }
+        let failure = shared.failure.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let Err(trouble) = ended else { return Ok(()) };
+        let seen = shared.seen.load(Ordering::Relaxed);
+        if !is_worth_another(attempt, failure.as_deref(), &trouble, seen) {
+            return Err(ended_by(failure, trouble, seen));
+        }
+        log::info!("cut before its first picture, once more: {trouble:?}");
+        shared.hang_up();
+        // It may be waiting for something to say.
+        shared.tell(Message::Bye);
+        told = teller.join().map_err(|_| Trouble::Failed("what tells the phone is gone".into()))?;
+        // That was for the one before.
+        while told.try_recv().is_ok() {}
+        shared.decoder().take();
+        shared.over.store(false, Ordering::Relaxed);
+        if shared.paused.load(Ordering::Acquire) {
+            shared.tell(Message::Stream(false));
+        }
     }
-    let control = link.control;
-    let ends = shared.clone();
-    std::thread::Builder::new().name("lume-mirror-tell".into()).spawn(move || {
-        tell(control, &told, &ends);
-        ends.hang_up();
-    })?;
-    let ended = watch(link.video, quality.codec, screen, events, shared);
-    if stopped() {
-        return Err(Trouble::Stopped);
-    }
-    let failure = shared.failure.lock().unwrap_or_else(PoisonError::into_inner).take();
-    let Err(trouble) = ended else { return Ok(()) };
-    Err(ended_by(failure, trouble, shared.seen.load(Ordering::Relaxed)))
+    unreachable!("the last attempt has an end")
+}
+
+/// How often to connect until there is a picture.
+const ATTEMPTS: u32 = 3;
+
+/// Whether to connect once more: the connection was cut before there was
+/// anything to see, as on a network that is slow.
+fn is_worth_another(attempt: u32, failure: Option<&str>, trouble: &Trouble, seen: bool) -> bool {
+    attempt < ATTEMPTS && failure.is_none() && !seen && matches!(trouble, Trouble::Failed(_))
 }
 
 /// What to say about the end of a connection. One that worked was cut: the
@@ -372,6 +401,17 @@ mod tests {
         assert_eq!(ended_by(None, cut(), false), cut());
         assert_eq!(ended_by(Some("no decoder".into()), cut(), true), Trouble::Failed("no decoder".into()));
         assert_eq!(ended_by(None, Trouble::Shizuku, true), Trouble::Shizuku);
+    }
+
+    #[test]
+    fn one_that_is_cut_before_its_picture_is_tried_again_and_not_for_ever() {
+        let cut = Trouble::Failed("end of file".into());
+        assert!(is_worth_another(1, None, &cut, false) && is_worth_another(2, None, &cut, false));
+        assert!(!is_worth_another(ATTEMPTS, None, &cut, false));
+        // It worked: it was unplugged. Or it is no use: nothing here decodes it, or it is away.
+        assert!(!is_worth_another(1, None, &cut, true));
+        assert!(!is_worth_another(1, Some("no decoder"), &cut, false));
+        assert!(!is_worth_another(1, None, &Trouble::Away, false));
     }
 
     #[test]

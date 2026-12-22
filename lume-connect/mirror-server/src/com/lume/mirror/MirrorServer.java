@@ -106,6 +106,8 @@ public final class MirrorServer {
     private static final long CONNECT_MS = 15_000;
     /** Not longer: a PC that cannot reach us goes to the relay, and starts another one of us. */
     private static final long LISTEN_MS = 8_000;
+    /** By adb there is no other way to go, and it may itself be on a slow network. */
+    private static final long LISTEN_ADB_MS = 20_000;
     /** The PC says something every 10 s. */
     private static final long SILENCE_MS = 35_000;
     /** How often to look whether the phone was turned or locked. */
@@ -416,7 +418,7 @@ public final class MirrorServer {
             try (ServerSocket server = new ServerSocket(port, 0, on)) {
                 System.out.println("LUME_LISTEN=" + server.getLocalPort());
                 System.out.flush();
-                long until = SystemClock.elapsedRealtime() + LISTEN_MS;
+                long until = SystemClock.elapsedRealtime() + (fromAdb ? LISTEN_ADB_MS : LISTEN_MS);
                 while (video == null || control == null) {
                     long left = until - SystemClock.elapsedRealtime();
                     if (left <= 0) throw new SocketTimeoutException("the PC did not connect");
