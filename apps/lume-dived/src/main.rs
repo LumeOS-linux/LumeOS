@@ -12,6 +12,8 @@ mod eleven_realtime;
 mod engine;
 mod glide;
 mod look;
+#[cfg_attr(not(test), allow(dead_code))] // until the gate of actions.rs asks it
+mod lumeos_apps;
 mod mcp_server;
 mod model_cli;
 mod open;

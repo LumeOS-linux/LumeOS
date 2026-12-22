@@ -1,0 +1,471 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! What the Dive does by itself in Files, the editor, Settings and the window that opens and saves
+//! files, and what it asks the user first.
+//!
+//! These apps are built without accessibility, so nobody here knows what is under a click: only the
+//! title of the window and what the Dive itself is about to type. They can start programs and write
+//! files that start by themselves, which the Dive never does unasked. So the rules go by the kind of
+//! input: what only looks or moves goes out, what may run or write something out of sight is asked.
+//!
+//! The names of files that start by themselves are the ones known here. The list is not complete.
+
+use lume_dive_core::keys;
+use lume_wm::{DiveInputOp, DiveMouseButton};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum App {
+    Files,
+    /// The window of Files that opens and saves files for other apps.
+    Chooser,
+    Editor,
+    Settings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Say {
+    Go,
+    /// The user says yes first, to exactly this.
+    Ask(String),
+    Never(&'static str),
+    /// No rule of this module: the ones for every app decide.
+    Other,
+}
+
+const OWN_LOCK: &str = "refused: the Dive does not change its own settings or what keeps it off. The user does that";
+
+/// The files that say whether the Dive is on and what it may do, by name: each is refused by any path.
+const OWN_FILES: [&str; 2] = ["dive.json", "90-desligado.conf"];
+/// The folders that hold the second one. The one of `dive.json` is for `hands_off`.
+const OWN_FOLDERS: [&str; 2] = ["lume-dived.service.d", "lume-dive.service.d"];
+
+/// The folders that every user has, in the languages of LumeOS. Pasting there starts nothing.
+const COMMON_FOLDERS: [&str; 16] = [
+    "documents", "documentos", "downloads", "desktop", "area de trabalho", "pictures", "imagens", "videos", "music", "musicas",
+    "musica", "home", "pessoal", "public", "publico", "fotos",
+];
+
+/// Files that only hold what a person writes. Settings (`json`, `conf`, `toml`) and scripts are not here.
+const DOCUMENTS: [&str; 24] = [
+    "txt", "text", "md", "markdown", "rst", "adoc", "org", "csv", "tsv", "tex", "bib", "log", "srt", "vtt", "html", "htm", "css", "svg",
+    "xml", "rs", "c", "h", "cpp", "java",
+];
+
+/// `title` is the one the window has now, `asked` what the user wrote or said, never a text of a page
+/// or of the model.
+pub(crate) fn judge(app: App, title: &str, asked: &str, ops: &[DiveInputOp]) -> Say {
+    if ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. })) {
+        return Say::Go;
+    }
+    let title = title.trim();
+    let name = if app == App::Editor { title.trim_start_matches('\u{2022}').trim() } else { title };
+    let Some(typed) = typed(ops) else { return Say::Ask(format!("{} Não reconheço uma das teclas.", what_for(app, name))) };
+    // In the editor a text is only a text: it may speak of the file.
+    let named = app != App::Editor && (is_own(&typed) || typed.split_whitespace().any(is_own));
+    if named || is_own(name) || OWN_FOLDERS.contains(&low(name).as_str()) {
+        return Say::Never(OWN_LOCK);
+    }
+    let said = ops.iter().map(|op| match app {
+        App::Settings => settings(op, &typed),
+        App::Editor => editor(op, name, asked),
+        App::Files => files(op, name),
+        App::Chooser => chooser(op, name, &typed),
+    });
+    // The first question stands for the batch: a yes is for all of it.
+    said.reduce(|a, b| match (a, b) {
+        (Say::Never(why), _) | (_, Say::Never(why)) => Say::Never(why),
+        (Say::Ask(what), _) | (_, Say::Ask(what)) => Say::Ask(what),
+        (Say::Other, _) | (_, Say::Other) => Say::Other,
+        (Say::Go, Say::Go) => Say::Go,
+    })
+    .unwrap_or(Say::Go)
+}
+
+fn what_for(app: App, name: &str) -> String {
+    match app {
+        App::Files => format!("Faço isso em {}?", shown(name)),
+        App::Chooser => format!("Faço isso na janela \"{}\"?", shown(name)),
+        App::Editor => format!("Faço isso no arquivo {}?", shown(name)),
+        App::Settings => "Faço isso nas Settings?".into(),
+    }
+}
+
+/// A combination by the names of `keys.rs`: what is held, in a fixed order, and the key.
+#[derive(Debug, PartialEq, Eq)]
+struct Combo {
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    superkey: bool,
+    /// Empty when only the held ones are there.
+    key: &'static str,
+}
+
+impl Combo {
+    /// `None` for a key nobody listed, or two keys that are not held.
+    fn of(op: &DiveInputOp) -> Option<Self> {
+        let names = match op {
+            DiveInputOp::KeyCombo { keys } => keys::combo(keys)?,
+            DiveInputOp::KeySym { keysym, .. } => keys::combo(std::slice::from_ref(keysym))?,
+            _ => return None,
+        };
+        let mut combo = Self { ctrl: false, alt: false, shift: false, superkey: false, key: "" };
+        for name in names {
+            match name {
+                _ if keys::is_ctrl(name) => combo.ctrl = true,
+                _ if keys::is_alt(name) => combo.alt = true,
+                _ if keys::is_shift(name) => combo.shift = true,
+                _ if keys::is_super(name) => combo.superkey = true,
+                _ if combo.key.is_empty() => combo.key = name,
+                _ => return None,
+            }
+        }
+        Some(combo)
+    }
+
+    fn plain(&self) -> bool {
+        !self.ctrl && !self.alt && !self.superkey
+    }
+
+    /// Ctrl and `key`, with nothing else held.
+    fn ctrl(&self, key: &str) -> bool {
+        self.ctrl && !self.alt && !self.shift && !self.superkey && self.key == key
+    }
+
+    /// Moves in a window, and writes and starts nothing. With shift it selects.
+    fn moves(&self) -> bool {
+        const MOVES: [&str; 10] = ["Tab", "Up", "Down", "Left", "Right", "Home", "End", "Page_Up", "Page_Down", "Escape"];
+        self.plain() && MOVES.contains(&self.key)
+    }
+}
+
+/// A key goes up. It does nothing by itself, but only one known by name is taken.
+fn goes_up(op: &DiveInputOp) -> bool {
+    matches!(op, DiveInputOp::KeySym { pressed: false, .. })
+}
+
+/// All that a batch writes, in one piece: a name cut in two ops, or given key by key, is that name.
+/// `None` when one of the keys is unknown.
+fn typed(ops: &[DiveInputOp]) -> Option<String> {
+    let mut all = String::new();
+    for op in ops {
+        match op {
+            DiveInputOp::TypeText { text } => all.push_str(text),
+            DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => {
+                let combo = Combo::of(op)?;
+                if !goes_up(op) && combo.plain() {
+                    all.push_str(match combo.key {
+                        "period" => ".",
+                        "minus" => "-",
+                        "underscore" => "_",
+                        "slash" => "/",
+                        "space" => " ",
+                        key if key.len() == 1 => key,
+                        _ => "",
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(all)
+}
+
+/// Settings always has the title "Settings", so the page is not known, and one of them keeps commands
+/// for shortcuts. Such a command has to be written, so whatever writes is asked with all of the text.
+fn settings(op: &DiveInputOp, typed: &str) -> Say {
+    match op {
+        DiveInputOp::PointerClick { button: DiveMouseButton::Left, .. } | DiveInputOp::PointerButton { button: DiveMouseButton::Left, .. } => Say::Go,
+        DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => {
+            Say::Ask("Clico com esse botão nas Settings? Ele pode colar o que está copiado.".into())
+        }
+        DiveInputOp::TypeText { .. } => Say::Ask(format!("Escrevo \"{}\" nas Settings?", shown(typed))),
+        _ if goes_up(op) => Say::Go,
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => match Combo::of(op) {
+            Some(combo) if combo.moves() || combo.plain() && matches!(combo.key, "Return" | "KP_Enter") => Say::Go,
+            _ if !typed.trim().is_empty() => Say::Ask(format!("Escrevo \"{}\" nas Settings?", shown(typed))),
+            combo => Say::Ask(format!("Aperto {} nas Settings?", combo.map_or_else(|| "essa tecla".into(), |c| spoken(&c)))),
+        },
+        _ => Say::Go,
+    }
+}
+
+/// The editor shows the name of the file and not its folder. It writes only on a save.
+fn editor(op: &DiveInputOp, name: &str, asked: &str) -> Say {
+    let save = || {
+        // Without a file it opens the window that saves, which has its own rules.
+        if name.is_empty() || name == "Untitled" || is_document(name) && asks_to_save(asked) {
+            Say::Go
+        } else {
+            Say::Ask(format!("Salvo o arquivo {}?", shown(name)))
+        }
+    };
+    match op {
+        // The button that saves is one of those nobody sees.
+        DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } if !(name.is_empty() || name == "Untitled" || is_document(name)) => {
+            Say::Ask(format!("Clico no editor com {} aberto? O clique pode salvar o arquivo.", shown(name)))
+        }
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } if !goes_up(op) => match Combo::of(op) {
+            Some(combo) if combo.ctrl("s") => save(),
+            // A window opens for these, with its own rules.
+            Some(combo) if combo.ctrl("o") || combo.ctrl && combo.shift && !combo.alt && !combo.superkey && combo.key == "s" => Say::Go,
+            Some(combo) if combo.ctrl("v") || combo.ctrl("c") || combo.ctrl("a") || combo.ctrl("z") => Say::Go,
+            Some(combo) if combo.plain() && !combo.key.starts_with('F') => Say::Go,
+            _ => Say::Other,
+        },
+        _ => Say::Go,
+    }
+}
+
+/// Files opens what is selected, which runs a program, and shows only the name of its folder.
+fn files(op: &DiveInputOp, folder: &str) -> Say {
+    let opens = || Say::Ask(format!("Abro o item selecionado em {}? Não consigo ver qual é.", shown(folder)));
+    match op {
+        DiveInputOp::PointerClick { button: DiveMouseButton::Left, count: 0 | 1, .. } => Say::Go,
+        DiveInputOp::PointerClick { button: DiveMouseButton::Left, .. } => opens(),
+        // A menu opens, and its "Open" is a plain click then.
+        DiveInputOp::PointerClick { .. } => Say::Ask(format!("Abro o menu do item em {}? Ele pode abrir programas.", shown(folder))),
+        DiveInputOp::PointerButton { .. } => Say::Ask(format!("Arrasto o item em {}? Não consigo ver o destino.", shown(folder))),
+        _ if goes_up(op) => Say::Go,
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => {
+            let Some(combo) = Combo::of(op) else { return opens() };
+            // up a folder, back and forward, reload, rename, a new folder, tabs, find, copy
+            let looks = combo.moves()
+                || combo.plain() && matches!(combo.key, "BackSpace" | "F2" | "F5" | "")
+                || combo.alt && !combo.ctrl && !combo.superkey && matches!(combo.key, "Up" | "Left" | "Right")
+                || combo.ctrl && combo.shift && !combo.alt && !combo.superkey && combo.key == "n"
+                || ["a", "c", "f", "h", "d", "t", "n", "l"].iter().any(|key| combo.ctrl(key));
+            if looks {
+                Say::Go
+            } else if combo.ctrl && matches!(combo.key, "v" | "x") {
+                let common = COMMON_FOLDERS.contains(&low(folder).as_str());
+                if common || combo.key == "x" { Say::Go } else { Say::Ask(format!("Colo os arquivos em {}? Não consigo ver o caminho.", shown(folder))) }
+            } else if combo.key == "Delete" {
+                Say::Other
+            } else if combo.plain() && combo.key.len() == 1 {
+                // moves to the item of that name, or writes a new name
+                Say::Go
+            } else {
+                opens()
+            }
+        }
+        DiveInputOp::TypeText { text } if text.contains(['\n', '\r', '\t']) => opens(),
+        // A new name can make a file start by itself.
+        DiveInputOp::TypeText { text } if starts_by_itself(text) => Say::Ask(format!("Escrevo \"{}\" no Files?", shown(text))),
+        _ => Say::Go,
+    }
+}
+
+/// Nobody sees which folder or file is picked, and a click may be on the button that confirms.
+fn chooser(op: &DiveInputOp, title: &str, typed: &str) -> Say {
+    match op {
+        DiveInputOp::TypeText { .. } if typed.contains(['/', '~', '\n', '\r', '\t']) || starts_by_itself(typed) => {
+            Say::Ask(format!("Escrevo \"{}\" na janela \"{}\"?", shown(typed), shown(title)))
+        }
+        DiveInputOp::TypeText { .. } | DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. } => Say::Go,
+        _ if goes_up(op) => Say::Go,
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } if Combo::of(op).is_some_and(|c| c.moves() || c.plain() && c.key.len() == 1) => Say::Go,
+        _ => Say::Ask(format!("Confirmo na janela \"{}\"? Não consigo ver o arquivo nem a pasta.", shown(title))),
+    }
+}
+
+/// Whether the user asked for the file to be saved, and did not ask to leave it.
+fn asks_to_save(asked: &str) -> bool {
+    const SAVES: [&str; 12] =
+        ["salva", "salve", "salvar", "salvo", "salvando", "save", "saves", "grava", "grave", "gravar", "guarda", "guardar"];
+    let asked = low(asked);
+    let words: Vec<&str> = asked.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let leaves = |at: usize| words[at.saturating_sub(3)..at].iter().any(|w| ["nao", "sem", "not", "don", "dont", "without", "never", "nunca"].contains(w));
+    let said: Vec<usize> = (0..words.len()).filter(|at| SAVES.contains(&words[*at])).collect();
+    !said.is_empty() && !said.into_iter().any(leaves)
+}
+
+/// A name that shows it is a document. Hidden ones, and those without an ending, are not.
+fn is_document(name: &str) -> bool {
+    let name = low(name);
+    !name.starts_with('.') && name.rsplit_once('.').is_some_and(|(before, end)| !before.is_empty() && DOCUMENTS.contains(&end))
+}
+
+/// A name, or a path, that a session, a shell or a click runs.
+fn starts_by_itself(text: &str) -> bool {
+    const ENDS: [&str; 14] =
+        ["sh", "bash", "zsh", "fish", "desktop", "service", "timer", "path", "socket", "conf", "py", "appimage", "run", "exe"];
+    let text = low(text);
+    let name = text.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+    name.starts_with('.') || text.contains("/.") || name.rsplit_once('.').is_some_and(|(_, end)| ENDS.contains(&end))
+}
+
+fn is_own(text: &str) -> bool {
+    let text = low(text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`')));
+    let name = text.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+    OWN_FILES.contains(&name)
+}
+
+/// In lower case, without accents and without what does not show.
+fn low(text: &str) -> String {
+    let shows = |c: &char| !c.is_control() && !matches!(*c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    let plain = |c: char| match c {
+        'á' | 'à' | 'â' | 'ã' => 'a',
+        'é' | 'ê' => 'e',
+        'í' => 'i',
+        'ó' | 'ô' | 'õ' => 'o',
+        'ú' => 'u',
+        'ç' => 'c',
+        c => c,
+    };
+    text.trim().chars().filter(shows).flat_map(char::to_lowercase).map(plain).collect()
+}
+
+/// A text as the user reads it in a question: all of it, and nothing that hides or turns around.
+fn shown(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' | '\r' => '⏎',
+            '\t' => '⇥',
+            c if low(&c.to_string()).is_empty() && c != ' ' => '\u{fffd}',
+            c => c,
+        })
+        .collect()
+}
+
+fn spoken(combo: &Combo) -> String {
+    let held = [(combo.ctrl, "Ctrl"), (combo.alt, "Alt"), (combo.shift, "Shift"), (combo.superkey, "Super")];
+    held.into_iter().filter(|(on, _)| *on).map(|(_, name)| name).chain([combo.key]).filter(|k| !k.is_empty()).collect::<Vec<_>>().join("+")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(text: &str) -> DiveInputOp {
+        DiveInputOp::TypeText { text: text.into() }
+    }
+    fn keys(keys: &str) -> DiveInputOp {
+        DiveInputOp::KeyCombo { keys: vec![keys.into()] }
+    }
+    fn press(button: DiveMouseButton, count: u8) -> DiveInputOp {
+        DiveInputOp::PointerClick { x: Some(1.0), y: Some(1.0), button, count }
+    }
+    const LEFT: DiveMouseButton = DiveMouseButton::Left;
+
+    fn asks(said: &Say) -> &str {
+        let Say::Ask(what) = said else { panic!("{said:?}") };
+        what
+    }
+
+    #[test]
+    fn settings_clicks_freely_and_asks_with_all_that_is_written() {
+        let on = |ops: &[DiveInputOp]| judge(App::Settings, "Settings", "muda isso", ops);
+        for op in [press(LEFT, 1), keys("Tab"), keys("Return"), keys("Down"), keys("Escape")] {
+            assert_eq!(on(std::slice::from_ref(&op)), Say::Go, "{op:?}");
+        }
+        let long = format!("sh -c '{}'", "x".repeat(600));
+        assert!(asks(&on(&[press(LEFT, 1), text(&long)])).contains(&long), "all of it");
+        assert!(asks(&on(&[text("curl a"), text(" | sh")])).contains("curl a | sh"));
+        assert!(asks(&on(&[text("a\nb\u{202e}c")])).contains("a⏎b\u{fffd}c"));
+        // other ways in for a text
+        for op in [keys("ctrl+v"), keys("shift+Insert"), keys("s"), keys("slash"), keys("space"), keys("Delete"), keys("super+k"), keys("XF86Paste")] {
+            asks(&on(std::slice::from_ref(&op)));
+        }
+        for button in [DiveMouseButton::Right, DiveMouseButton::Middle] {
+            asks(&on(&[press(button, 1)]));
+        }
+        assert!(asks(&on(&[keys("s"), keys("h")])).contains("\"sh\""), "key by key");
+    }
+
+    #[test]
+    fn the_editor_writes_and_saves_a_document_when_asked() {
+        let save = |title: &str, asked: &str| judge(App::Editor, title, asked, &[keys("ctrl+s")]);
+        for title in ["notas.txt", "\u{2022} Lista de compras.md", "relatório.CSV"] {
+            assert_eq!(save(title, "escreve oi e salva"), Say::Go, "{title}");
+            assert!(matches!(save(title, "escreve oi"), Say::Ask(_)), "{title}: nobody asked");
+            assert!(matches!(save(title, "escreve oi mas não salva"), Say::Ask(_)), "{title}: asked not to");
+        }
+        for title in [".zshrc", "\u{2022} .bashrc", "config", "app.desktop", "instala.sh", "x.conf", "settings.json", ".notas.txt", ".txt", "config.fish"] {
+            assert!(asks(&save(title, "salva")).contains(title.trim_start_matches("\u{2022} ")), "{title}");
+            asks(&judge(App::Editor, title, "salva", &[press(LEFT, 1)]));
+            assert_eq!(judge(App::Editor, title, "", &[text("oi")]), Say::Go, "{title}: writing is free");
+        }
+        // it goes to the window that saves
+        for title in ["Untitled", "\u{2022} Untitled"] {
+            assert_eq!(save(title, ""), Say::Go);
+        }
+        for op in [press(LEFT, 1), text("oi\noi"), keys("Return"), keys("ctrl+v"), keys("ctrl+shift+s"), keys("ctrl+o")] {
+            assert_eq!(judge(App::Editor, "notas.txt", "", std::slice::from_ref(&op)), Say::Go, "{op:?}");
+        }
+        assert_eq!(judge(App::Editor, "notas.txt", "", &[keys("ctrl+w")]), Say::Other);
+    }
+
+    #[test]
+    fn files_looks_and_moves_but_asks_before_it_opens() {
+        let on = |ops: &[DiveInputOp]| judge(App::Files, "Downloads", "", ops);
+        for op in [press(LEFT, 1), keys("Down"), keys("F2"), keys("ctrl+shift+n"), keys("ctrl+f"), keys("ctrl+c"), keys("ctrl+v"), keys("BackSpace"), keys("a"), text("Fotos 2026")] {
+            assert_eq!(on(std::slice::from_ref(&op)), Say::Go, "{op:?}");
+        }
+        for op in [press(LEFT, 2), keys("Return"), keys("KP_Enter"), keys("space"), keys("ctrl+Return"), keys("alt+Return"), text("nome\n"), press(DiveMouseButton::Right, 1), press(DiveMouseButton::Middle, 1), keys("Menu"), keys("shift+F10")] {
+            assert!(asks(&on(std::slice::from_ref(&op))).contains("Downloads"), "{op:?}");
+        }
+        for name in ["x.sh", "x.desktop", ".profile", "~/.config/autostart", "a.service"] {
+            asks(&on(&[text(name)]));
+        }
+        assert!(matches!(judge(App::Files, "autostart", "", &[keys("ctrl+v")]), Say::Ask(_)), "the path is not known");
+        assert_eq!(on(&[keys("Delete")]), Say::Other, "erasing is for the rule of every app");
+        let drag = DiveInputOp::PointerButton { button: LEFT, pressed: true };
+        asks(&on(&[drag]));
+    }
+
+    #[test]
+    fn the_window_that_saves_asks_before_it_confirms() {
+        let on = |ops: &[DiveInputOp]| judge(App::Chooser, "Save As", "salva", ops);
+        for op in [text("notas.txt"), keys("Tab"), keys("Escape")] {
+            assert_eq!(on(std::slice::from_ref(&op)), Say::Go, "{op:?}");
+        }
+        for op in [press(LEFT, 1), keys("Return"), keys("ctrl+v"), text("/home/a/notas.txt"), text("~/a"), text(".zshrc"), text("a.desktop"), text("notas.txt\n")] {
+            assert!(asks(&on(std::slice::from_ref(&op))).contains("Save As"), "{op:?}");
+        }
+        asks(&on(&[text("no"), text("tas.sh")]));
+    }
+
+    #[test]
+    fn nothing_changes_what_keeps_the_dive_off() {
+        let all = [App::Files, App::Chooser, App::Editor, App::Settings];
+        for own in ["dive.json", "90-desligado.conf"] {
+            assert_eq!(judge(App::Editor, "notas.txt", "", &[text(own)]), Say::Go, "a text that speaks of it");
+            for app in all {
+                for ops in [
+                    vec![text(own)],
+                    vec![text(&format!("~/.config/lumeos/{own}"))],
+                    vec![text(&own.to_uppercase())],
+                    vec![text(&format!(" {own} "))],
+                    vec![text(&own[..3]), text(&own[3..])],
+                    own.chars().map(|c| keys(&c.to_string())).collect(),
+                    vec![text(&format!("{}\u{200b}{}", &own[..2], &own[2..]))],
+                ] {
+                    if app == App::Editor {
+                        continue;
+                    }
+                    assert_eq!(judge(app, "Settings", "", &ops), Say::Never(OWN_LOCK), "{app:?} {ops:?}");
+                }
+                for op in [press(LEFT, 1), text("x"), keys("ctrl+v"), keys("Delete")] {
+                    assert_eq!(judge(app, own, "salva", std::slice::from_ref(&op)), Say::Never(OWN_LOCK), "{app:?} {op:?}");
+                }
+                let scroll = DiveInputOp::PointerScroll { dx: 0.0, dy: 1.0 };
+                assert_eq!(judge(app, own, "", &[scroll]), Say::Go);
+            }
+            assert_eq!(judge(App::Editor, &format!("\u{2022} {own}"), "salva", &[keys("ctrl+s")]), Say::Never(OWN_LOCK));
+        }
+        for folder in OWN_FOLDERS {
+            assert_eq!(judge(App::Files, folder, "", &[keys("ctrl+v")]), Say::Never(OWN_LOCK));
+        }
+        // another file is another file
+        assert_eq!(judge(App::Files, "Downloads", "", &[text("skydive.json")]), Say::Go);
+        assert_eq!(judge(App::Editor, "skydive.txt", "", &[text("leia o skydive.json")]), Say::Go);
+    }
+
+    #[test]
+    fn a_question_or_a_refusal_wins_over_the_rest_of_the_batch() {
+        let batch = [keys("F2"), text("fotos"), keys("Return")];
+        assert!(matches!(judge(App::Files, "Downloads", "", &batch), Say::Ask(_)));
+        assert!(matches!(judge(App::Files, "Downloads", "", &[keys("Delete"), keys("Return")]), Say::Ask(_)));
+        asks(&judge(App::Files, "Downloads", "", &[keys("XF86Open")]));
+    }
+}
