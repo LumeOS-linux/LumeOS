@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cosmic_edit::Config;
 use cosmic_edit::tab::EditorTab;
-use cosmic_text::Edit;
+use cosmic_text::{Edit, LineEnding};
 
 /// Last-seen file metadata on disk, used to tell our own saves apart from
 /// external edits without re-reading the file on every inotify event.
@@ -50,10 +50,12 @@ pub struct Doc {
     pub draft_id: String,
     /// The file name, or "Untitled".
     pub title: String,
-    /// The tab strip's label: the title, with a dot when unsaved.
-    pub label: String,
     /// The folder, home as "~", for the header's subtitle.
     pub folder: String,
+    /// For the footer: the language the text is highlighted as, and how its
+    /// lines end.
+    pub language: String,
+    pub line_ending: &'static str,
     pub dirty: bool,
     /// Metadata recorded on open, save or reload, to ignore our own writes.
     pub disk_stamp: Option<DiskStamp>,
@@ -71,8 +73,9 @@ impl Doc {
             tab: EditorTab::new(config),
             draft_id: next_draft_id(),
             title: String::new(),
-            label: String::new(),
             folder: String::new(),
+            language: String::new(),
+            line_ending: "LF",
             dirty: false,
             disk_stamp: None,
             disk_changed: false,
@@ -133,13 +136,40 @@ impl Doc {
         cosmic_edit::tab::editor_text(&self.tab.editor.lock().unwrap())
     }
 
+    /// Prose: no line numbers, no current line, wider margins.
+    pub fn is_text(&self) -> bool {
+        self.language == "Plain Text"
+    }
+
+    /// The caret's line and column, counted from 1, the column in characters.
+    pub fn position(&self) -> (usize, usize) {
+        let editor = self.tab.editor.lock().unwrap();
+        let cursor = editor.cursor();
+        let before = editor.with_buffer(|buffer| {
+            let text = buffer.lines.get(cursor.line).map_or("", |line| line.text());
+            text.char_indices().take_while(|&(i, _)| i < cursor.index).count()
+        });
+        (cursor.line + 1, before + 1)
+    }
+
     pub fn refresh(&mut self) {
         self.dirty = self.tab.changed();
+        {
+            let editor = self.tab.editor.lock().unwrap();
+            if self.language != editor.syntax_name() {
+                self.language = editor.syntax_name().to_string();
+            }
+            self.line_ending = editor.with_buffer(|buffer| match buffer.lines.first().map(|line| line.ending()) {
+                Some(LineEnding::CrLf) => "CRLF",
+                Some(LineEnding::Cr) => "CR",
+                Some(LineEnding::LfCr) => "LFCR",
+                Some(LineEnding::Lf | LineEnding::None) | None => "LF",
+            });
+        }
         self.title = match self.path().and_then(|p| p.file_name()) {
             Some(name) => name.to_string_lossy().into_owned(),
             None => "Untitled".to_string(),
         };
-        self.label = if self.dirty { format!("\u{2022} {}", self.title) } else { self.title.clone() };
         self.folder = self.path().and_then(Path::parent).map(tilde).unwrap_or_default();
     }
 }
