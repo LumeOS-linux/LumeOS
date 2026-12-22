@@ -1,5 +1,11 @@
-<!doctype html><meta charset=utf-8><title>App</title><style>body{font:16px sans-serif;margin:24px}input,button{font:inherit;padding:8px 14px;margin:6px 0;display:block}</style><script src=/_lab.js></script>
+<!doctype html><meta charset=utf-8><title>App</title><style>body{font:16px sans-serif;margin:24px}input,button{font:inherit;padding:8px 14px;margin:6px 0;display:block}</style><script src=/_lab.js>
+// ?file=1 is all one button, so that the mouse of the user finds it: it opens the file window of the browser.
+if (params.get('file')) document.body.innerHTML = '<input type=file id=f style="position:fixed;inset:0;opacity:0"><p style="font-size:40px">Escolher arquivo</p>';
+</script>
 <h2 id=h></h2><button id=b>Marcar presença</button><input id=t aria-label="Recado"><script>
 // One of many windows of the same browser. All of them look the same but for the name (?n=).
-const name = params.get('n'); document.title = h.textContent = 'App ' + name; b.dataset.ok = name;
-let last; t.oninput = () => { clearTimeout(last); last = setTimeout(() => lab('note', {n: name, text: t.value}), 200) }</script>
+const name = params.get('n'); document.title = h.textContent = params.get('title') || 'App ' + name; b.dataset.ok = name;
+let last; t.oninput = () => { clearTimeout(last); last = setTimeout(() => lab('note', {n: name, text: t.value}), 200) }
+// ?file=1 is all one button, so that the mouse of the user finds it: it opens the file window of the browser.
+if (params.get('file')) document.body.innerHTML = '<input type=file id=f style="position:fixed;inset:0;opacity:0"><p style="font-size:40px">Escolher arquivo</p>';
+</script>
